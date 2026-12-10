@@ -13,6 +13,7 @@ export const snapshotRestoreSuite: ActualSuite = {
   async run(ctx: ActualRunContext, cleanup: ActualCleanup): Promise<ReadonlyArray<BenchmarkCaseResult>> {
     const results: BenchmarkCaseResult[] = []
     const extraUp = upExtraFlags(ctx)
+    const reserveKey = `bench-${ctx.runId}-sr`
     const primary = `bench-${ctx.runId}-sr-0`
     const forked = `bench-${ctx.runId}-sr-fork`
     cleanup.trackSandbox(primary)
@@ -20,10 +21,22 @@ export const snapshotRestoreSuite: ActualSuite = {
     let setupErr: string | undefined
     let snapshotId = ctx.dryRun ? "dry-run-snap" : ""
     let snapMs = 0
+    let reserveWaitMs: number | undefined
 
     try {
+      if (ctx.warm) {
+        cleanup.trackReserveKey(reserveKey)
+        ctx.log(`[actual:snapshot-restore] reserving 2 warm standby slots (key=${reserveKey})...`)
+        const res = await runSbxJson(
+          ctx,
+          ["reserve", "--count", "2", "--warm", "--key", reserveKey, "--ttl", "30m", "--wait", "--json"],
+          { timeoutMs: 900_000 },
+        )
+        reserveWaitMs = res.result.durationMs
+      }
       ctx.log(`[actual:snapshot-restore] creating ${primary}...`)
-      await runSbxJson(ctx, ["up", primary, ...extraUp], { timeoutMs: 600_000 })
+      const primaryUpArgs = ["up", primary, ...(ctx.warm ? ["--reserve-key", reserveKey] : []), ...extraUp]
+      await runSbxJson(ctx, primaryUpArgs, { timeoutMs: 600_000 })
       const seedRes = await runSbx(
         ctx,
         ["run", primary, "--", "sh", "-c", 'echo initial-state > "${HOME:-/root}/.sbx-bench-state"'],
@@ -49,7 +62,11 @@ export const snapshotRestoreSuite: ActualSuite = {
       description: `Capture live non-freezing snapshot of ${primary}`,
       wallMs: Math.round(snapMs * 100) / 100,
       latency: summarizeLatencies(setupErr ? [] : [snapMs], 1),
-      metrics: snapshotId ? { snapshotId } : {},
+      metrics: {
+        warm: ctx.warm,
+        ...(snapshotId ? { snapshotId } : {}),
+        ...(reserveWaitMs !== undefined ? { reserveWaitMs: Math.round(reserveWaitMs * 100) / 100 } : {}),
+      },
       passed: setupErr === undefined && Boolean(snapshotId),
       ...(setupErr ? { error: setupErr } : {}),
     })
@@ -131,7 +148,8 @@ export const snapshotRestoreSuite: ActualSuite = {
     let forkErr: string | undefined
     let forkMs = 0
     try {
-      const fk = await runSbxJson(ctx, ["up", forked, "--snapshot", snapshotId, ...extraUp], { timeoutMs: 600_000 })
+      const forkUpArgs = ["up", forked, "--snapshot", snapshotId, ...(ctx.warm ? ["--reserve-key", reserveKey] : []), ...extraUp]
+      const fk = await runSbxJson(ctx, forkUpArgs, { timeoutMs: 600_000 })
       forkMs = fk.result.durationMs
       const check = await runSbx(
         ctx,
@@ -148,9 +166,10 @@ export const snapshotRestoreSuite: ActualSuite = {
       id: "actual.fork-from-snapshot",
       suite: "snapshot-restore",
       mode: "actual",
-      description: "Fork a new sandbox from captured live snapshot via --snapshot",
+      description: `Fork a new sandbox from captured live snapshot via --snapshot${ctx.warm ? " (warm standby)" : ""}`,
       wallMs: Math.round(forkMs * 100) / 100,
       latency: summarizeLatencies(forkErr ? [] : [forkMs], 1),
+      metrics: { warm: ctx.warm },
       passed: forkErr === undefined,
       ...(forkErr ? { error: forkErr } : {}),
     })

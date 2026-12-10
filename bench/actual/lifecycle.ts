@@ -4,7 +4,7 @@ import { runSbx, runSbxJson, upExtraFlags, type ActualCleanup, type ActualRunCon
 
 export const lifecycleSuite: ActualSuite = {
   name: "lifecycle",
-  description: "Live profile cold TTI (up + first run), sequential exec latency, sleep/wake persistence, and rm",
+  description: "Live profile cold/warm TTI (up + first run), sequential exec latency, sleep/wake persistence, and rm",
   cases: [
     "actual.cold-tti",
     "actual.exec-sequential",
@@ -15,32 +15,52 @@ export const lifecycleSuite: ActualSuite = {
     const results: BenchmarkCaseResult[] = []
     const createdNames: string[] = []
     const extraUp = upExtraFlags(ctx)
+    const reserveKey = `bench-${ctx.runId}-lc`
+    let reserveWaitMs: number | undefined
 
-    // 1. Cold TTI (create + first command execution)
+    // 1. Cold TTI (create + first command execution, optionally backed by --warm pre-reserved standby slots)
     const ttiTimes: number[] = []
     const upTimes: number[] = []
     const firstExecTimes: number[] = []
-    const ttiWall0 = performance.now()
     let ttiError: string | undefined
-    for (let i = 0; i < ctx.iterations; i++) {
-      const name = `bench-${ctx.runId}-lc-${i}`
-      cleanup.trackSandbox(name)
-      createdNames.push(name)
-      ctx.log(`[actual:lifecycle] cold-tti ${i + 1}/${ctx.iterations}: ${name}`)
-      const t0 = performance.now()
+    if (ctx.warm) {
+      cleanup.trackReserveKey(reserveKey)
+      const warmSlots = ctx.iterations + 1
+      ctx.log(`[actual:lifecycle] reserving ${warmSlots} warm standby slots (key=${reserveKey})...`)
       try {
-        const upRes = await runSbxJson(ctx, ["up", name, ...extraUp], { timeoutMs: 600_000 })
-        upTimes.push(upRes.result.durationMs)
-        const exec0 = performance.now()
-        const runRes = await runSbx(ctx, ["run", name, "--", "true"], { timeoutMs: 120_000 })
-        if (runRes.code !== 0) {
-          throw new Error(`first exec failed (exit ${runRes.code}): ${runRes.stderr.trim()}`)
-        }
-        firstExecTimes.push(performance.now() - exec0)
-        ttiTimes.push(performance.now() - t0)
+        const res = await runSbxJson(
+          ctx,
+          ["reserve", "--count", String(warmSlots), "--warm", "--key", reserveKey, "--ttl", "30m", "--wait", "--json"],
+          { timeoutMs: 900_000 },
+        )
+        reserveWaitMs = res.result.durationMs
       } catch (err) {
         ttiError = err instanceof Error ? err.message : String(err)
-        break
+      }
+    }
+    const ttiWall0 = performance.now()
+    if (!ttiError) {
+      for (let i = 0; i < ctx.iterations; i++) {
+        const name = `bench-${ctx.runId}-lc-${i}`
+        cleanup.trackSandbox(name)
+        createdNames.push(name)
+        ctx.log(`[actual:lifecycle] ${ctx.warm ? "warm-tti" : "cold-tti"} ${i + 1}/${ctx.iterations}: ${name}`)
+        const t0 = performance.now()
+        try {
+          const upArgs = ["up", name, ...(ctx.warm ? ["--reserve-key", reserveKey] : []), ...extraUp]
+          const upRes = await runSbxJson(ctx, upArgs, { timeoutMs: 600_000 })
+          upTimes.push(upRes.result.durationMs)
+          const exec0 = performance.now()
+          const runRes = await runSbx(ctx, ["run", name, "--", "true"], { timeoutMs: 120_000 })
+          if (runRes.code !== 0) {
+            throw new Error(`first exec failed (exit ${runRes.code}): ${runRes.stderr.trim()}`)
+          }
+          firstExecTimes.push(performance.now() - exec0)
+          ttiTimes.push(performance.now() - t0)
+        } catch (err) {
+          ttiError = err instanceof Error ? err.message : String(err)
+          break
+        }
       }
     }
     const ttiWall = performance.now() - ttiWall0
@@ -50,13 +70,15 @@ export const lifecycleSuite: ActualSuite = {
       id: "actual.cold-tti",
       suite: "lifecycle",
       mode: "actual",
-      description: `Cold sandbox create + first command (${ctx.iterations}x sequential)`,
+      description: `Sandbox create + first command (${ctx.iterations}x sequential${ctx.warm ? ", warm standby" : ""})`,
       wallMs: Math.round(ttiWall * 100) / 100,
       latency: summarizeLatencies(ttiTimes, ctx.iterations),
       metrics: {
+        warm: ctx.warm,
         upP50Ms: upStats.p50Ms,
         firstExecP50Ms: firstExecStats.p50Ms,
         iterations: ctx.iterations,
+        ...(reserveWaitMs !== undefined ? { reserveWaitMs: Math.round(reserveWaitMs * 100) / 100 } : {}),
       },
       passed: ttiError === undefined && ttiTimes.length === ctx.iterations,
       ...(ttiError ? { error: ttiError } : {}),
@@ -128,7 +150,8 @@ export const lifecycleSuite: ActualSuite = {
         if (writeMarker.code !== 0) throw new Error(`marker write failed: ${writeMarker.stderr.trim()}`)
         const sleepRes = await runSbxJson(ctx, ["sleep", targetName, "--json"], { timeoutMs: 300_000 })
         sleepMs = sleepRes.result.durationMs
-        const wakeRes = await runSbxJson(ctx, ["up", targetName, "--no-open", "--json"], { timeoutMs: 300_000 })
+        const wakeArgs = ["up", targetName, ...(ctx.warm ? ["--reserve-key", reserveKey] : []), "--no-open", "--json"]
+        const wakeRes = await runSbxJson(ctx, wakeArgs, { timeoutMs: 300_000 })
         wakeMs = wakeRes.result.durationMs
         const verify = await runSbx(
           ctx,
@@ -146,13 +169,15 @@ export const lifecycleSuite: ActualSuite = {
         id: "actual.sleep-and-wake",
         suite: "lifecycle",
         mode: "actual",
-        description: "Write marker -> sbx sleep -> sbx up wake -> verify persistence",
+        description: `Write marker -> sbx sleep -> sbx up wake${ctx.warm ? " (warm standby)" : ""} -> verify persistence`,
         wallMs: Math.round(wallMs * 100) / 100,
         latency: summarizeLatencies(swErr ? [] : [sleepMs + wakeMs], 1),
         metrics: {
+          warm: ctx.warm,
           sleepMs: Math.round(sleepMs * 100) / 100,
           wakeMs: Math.round(wakeMs * 100) / 100,
           markerVerified: swErr === undefined,
+          ...(reserveWaitMs !== undefined ? { reserveWaitMs: Math.round(reserveWaitMs * 100) / 100 } : {}),
         },
         passed: swErr === undefined,
         ...(swErr ? { error: swErr } : {}),

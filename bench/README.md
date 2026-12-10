@@ -32,9 +32,9 @@ bun bench/run.ts actual --profile <PROFILE> --suite lifecycle,burst --serve --wa
 - `cow-rollback`: Live snapshot `zstd -T2 -1` vs `gzip -1` compression, and full PID 1 `launch.sh` + TLS `agent.py` in-pod `POST /v1/rollback?stream=1` across Tier-1 local CoW swap, Tier-2 same-base delta skip, and full restore.
 
 ### `actual` suites
-- `lifecycle`: Cold TTI (`sbx up` + first `sbx run -- true`), sequential `sbx run`, `sbx sleep` + wake persistence verification, and `sbx rm`.
+- `lifecycle`: Cold/warm TTI (`sbx up` + first `sbx run -- true`), sequential `sbx run`, `sbx sleep` + wake persistence verification, and `sbx rm` (add `--warm` to pre-reserve keyed warm standbys for creates and wakes).
 - `burst`: Concurrent N-way `sbx up` + `sbx run -- true` (add `--warm` to pre-allocate keyed warm standbys via `sbx reserve --warm --wait`).
-- `snapshot-restore`: Live `sbx snapshot`, mutated-disk `sbx restore` rollbacks, and `sbx up --snapshot` fork verification.
+- `snapshot-restore`: Live `sbx snapshot`, mutated-disk `sbx restore` rollbacks, and `sbx up --snapshot` fork verification (add `--warm` to pre-reserve keyed warm standbys for initial create and fork).
 
 ## Notes
 - All progress logs go to `stderr`; `--json` emits a single JSON `BenchmarkReport` document on `stdout`.
