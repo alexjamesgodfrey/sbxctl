@@ -11,6 +11,7 @@ import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, ImageStep, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import caWatch from "./guest/ca-watch.sh" with { type: "text" }
 import postProject from "./guest/post-project.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
 import sessions from "./guest/sessions.py" with { type: "text" }
@@ -295,6 +296,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       files: [
         { path: "/run/sbx/t3/agents.json", content: JSON.stringify(welcomed(ctx)) },
         { path: "/run/sbx/sessions.d/t3.py", content: sessions },
+        { path: "/run/sbx/t3/ca-watch.sh", content: caWatch, mode: "700" },
       ],
       steps: [
         { kind: "boot", order: 80, name: "t3", script: boot },

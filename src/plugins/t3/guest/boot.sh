@@ -1,6 +1,16 @@
 # sbx-parallel: boot
 # T3 server: on the version the broker asks for, with a provider per enabled agent, supervised
 # until the broker asks us to stop, and with every repo added as a project in post-project.
+#
+# The aws plugin's boot step trusts the edge's current CA in the background and holds
+# /run/sbx/aws-edge-wait while it does. What talks through the edge (GitHub, AWS) before that is
+# done gets the old CA: a curl here fails, and the T3 server, which reads the CA bundle once when it
+# starts, would fail every such call for as long as it runs. So wait for it, a minute at most; with
+# the aws plugin off, or the CA already settled, there is no flag and no wait.
+t3_wait_edge() {
+  local n=$(( ${1:-60} * 20 ))
+  while [ -f /run/sbx/aws-edge-wait ]; do [ "$n" -gt 0 ] || return 1; n=$((n - 1)); sleep 0.05; done
+}
 T3_BIN=""
 if [ -n "${SBX_T3_VERSION:-}" ]; then
   T3_OPT="/opt/t3/runtime/versions/${SBX_T3_VERSION}"
@@ -13,6 +23,7 @@ if [ -n "${SBX_T3_VERSION:-}" ]; then
     T3_BIN="t3"
   else
     state "installing t3 ${SBX_T3_VERSION}"
+    t3_wait_edge || true
     if (
       set -euo pipefail
       arch=$(uname -m)
@@ -86,11 +97,17 @@ export T3CODE_SERVER_BROWSER_SANDBOX=0
 export T3CODE_ENVIRONMENT_LABEL="${SBX_T3_LABEL:-$SBX_NAME}"
 T3_HOST=127.0.0.1; T3_EXTRA=()
 [ "${SBX_NETWORK:-}" = tailscale ] && T3_EXTRA+=(--tailscale-serve)
-rm -f /run/sbx/t3-healthy /run/sbx/t3-failed
+rm -f /run/sbx/t3-healthy /run/sbx/t3-failed /run/sbx/t3-serve.pid
 mkdir -p /work
 log_off=$(( $( [ -f /var/log/t3.log ] && wc -c < /var/log/t3.log || echo 0 ) + 1 ))
+T3_EDGE_LATE=0
+if ! t3_wait_edge 60; then
+  T3_EDGE_LATE=1
+  echo "[sbx] warning: the edge CA is still being refreshed after 60s; starting t3 now, and again once it is done if the CA changed"
+fi
+T3_CA_SUM=$(cksum < /etc/ssl/certs/ca-certificates.crt 2>/dev/null || true)
 state starting-t3
-setsid bash -c 'cd /work 2>/dev/null || cd /root; host="$1"; shift; while [ ! -e /run/sbx/stopping ]; do "$1" serve --host "$host" --port 3773 --base-dir /root/.t3 --no-browser "${@:2}" >>/var/log/t3.log 2>&1; [ -e /run/sbx/stopping ] && break; [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }; echo "[sbx] t3 exited; restarting"; sleep 2; done' _ "$T3_HOST" "$T3_BIN" "${T3_EXTRA[@]}" 3>&- </dev/null >/dev/null 2>&1 &
+setsid bash -c 'cd /work 2>/dev/null || cd /root; host="$1"; shift; while [ ! -e /run/sbx/stopping ]; do "$1" serve --host "$host" --port 3773 --base-dir /root/.t3 --no-browser "${@:2}" >>/var/log/t3.log 2>&1 & echo $! > /run/sbx/t3-serve.pid; wait $!; [ -e /run/sbx/stopping ] && break; [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }; echo "[sbx] t3 exited; restarting"; sleep 2; done' _ "$T3_HOST" "$T3_BIN" "${T3_EXTRA[@]}" 3>&- </dev/null >/dev/null 2>&1 &
 for _ in $(seq 1 1500); do (exec 4<>/dev/tcp/127.0.0.1/3773) 2>/dev/null && break; [ -e /run/sbx/t3-failed ] && break; sleep 0.02; done
 T3_CODE=""
 for _ in $(seq 1 300); do
@@ -101,6 +118,8 @@ for _ in $(seq 1 300); do
 done
 [ "$T3_CODE" = 200 ] || fail "t3 not healthy"
 touch /run/sbx/t3-healthy
+# T3 started before the edge CA was settled: restart its server if the CA changed meanwhile.
+[ "$T3_EDGE_LATE" = 1 ] && setsid bash /run/sbx/t3/ca-watch.sh "$T3_CA_SUM" 3>&- </dev/null >>/var/log/sbx-boot.log 2>&1 &
 pair_url=""
 for _ in $(seq 1 50); do
   pair_url=$(tail -c +"$log_off" /var/log/t3.log 2>/dev/null | sed -n 's/^Pairing URL:[[:space:]]*//p' | tail -n1)
