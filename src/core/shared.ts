@@ -22,6 +22,7 @@ import { randomBytes } from "node:crypto"
 import { hostname, userInfo } from "node:os"
 import { Effect } from "effect"
 import type { ProfileConfig } from "./config.ts"
+import type { McpServer } from "./plugin.ts"
 import { envOf } from "./context.ts"
 import { duration, say } from "./host.ts"
 import { fail, type SbxError } from "./provider.ts"
@@ -57,6 +58,17 @@ export const makersOwn = <A>(
   if (!ctx.planning && JSON.stringify(kept ?? null) !== JSON.stringify(mine ?? null)) ctx.state.set({ [key]: mine ?? null })
   return mine
 }
+
+/** Whether whoever runs this command made the sandbox (one with no maker yet is theirs). */
+export const madeByMe = (owner: string): boolean => !owner || account(owner) === account()
+
+/**
+ * The MCP servers written into a sandbox's agents: everyone's, and a person's own
+ * (`makersOnly`) only in a sandbox that person made. One they wake of a teammate's gets the
+ * team's alone, and nothing of theirs is kept with it.
+ */
+export const mcpServersFor = (servers: ReadonlyArray<McpServer>, owner: string): McpServer[] =>
+  servers.filter((server) => !server.makersOnly || madeByMe(owner)).map(({ makersOnly: _, ...server }) => server as McpServer)
 
 /** The model proxy a sandbox's agents use: its maker's (see `makersOwn`), kept by each agent's plugin. */
 export const modelsFor = (ctx: Parameters<typeof makersOwn>[0] & { readonly registry: { readonly models?: { readonly anthropicBaseUrl?: string; readonly openaiBaseUrl?: string } } }) => {

@@ -196,6 +196,14 @@ that profile, in their own `config.toml`, never the repo's file. In a **shared**
 only what touches the person's own machine can be set that way: {{machine_only}}. The rest is
 the repo's: change `.sbxctl/config.toml` in the repo, as a change to the repo like any other.
 
+`mcp.servers` is one of those, and on a control plane it is the person's too: their own MCP
+servers, set as one whole table, `sbx profile set NAME mcp.servers '{ notes = { url =
+"https://mcp.example.com/mcp" } }'` (it replaces all of theirs; `profile unset` takes them out).
+They go next to the team's and only into sandboxes that person made, never into a teammate's,
+even one they wake. A server's address can work like a token: set one only when the person gave
+it to you, never copy one from a teammate's settings, and never set it with `--team`, which would
+hand it to everyone. One with a `secret` names a secret of the person's, `p.{person}.NAME`.
+
 A profile's config (or `[defaults]`) can also lock settings with `locked = ["aws.bedrock", "models.*"]`
 so personal settings cannot overwrite them, whether in a person's own `config.toml` or through a
 control plane: `sbx profile settings NAME --json` marks those entries `locked: true` (and

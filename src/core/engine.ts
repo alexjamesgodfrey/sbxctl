@@ -23,7 +23,7 @@ import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } 
 import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { served, type PersonInfo } from "./served.ts"
-import { account, makeSharing, me } from "./shared.ts"
+import { account, makeSharing, mcpServersFor, me } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
 import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
@@ -481,7 +481,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             // whoever wakes it tells what runs in it something (a commit, a pull request).
             // Read anew: `sbx up NAME --tag ...` sets them just before the boot it starts.
             { path: "/run/sbx/tags.json", content: JSON.stringify(tagsOf((store.get(sandbox.name) ?? sandbox).plugins.core?.tags)), mode: "644" },
-            { path: "/run/sbx/mcp.json", content: JSON.stringify(registry.mcpServers), mode: "644" },
+            // A person's own servers only in a sandbox they made: in a teammate's, the team's only.
+            { path: "/run/sbx/mcp.json", content: JSON.stringify(mcpServersFor(registry.mcpServers, sandbox.owner)), mode: "644" },
           ],
         }
         return yield* Effect.try({

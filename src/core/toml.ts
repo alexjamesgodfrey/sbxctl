@@ -315,7 +315,7 @@ const read = (path: string): Section => {
 /**
  * Settings that only change what happens on your own machine, never what a sandbox is: which
  * desktop apps hear of it, which AWS sign-in reads the profile's provider token, your model proxy
- * (only ever added to sandboxes you made), which browser of yours you lend and your commit author. In a shared repo profile these
+ * and your own MCP servers (only ever added to sandboxes you made), which browser of yours you lend and your commit author. In a shared repo profile these
  * are the only ones your own config can change; the rest is the repo's.
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
@@ -323,6 +323,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "nitro.aws_profile", "nitro.kubeconfig", "nitro.kube_context",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "opencode.model", "opencode.providers",
+  "mcp.servers",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
   "codex_app.enabled",
@@ -381,6 +382,8 @@ export interface Yours {
   readonly awsProfile?: string
   /** True when `awsProfile` comes from a person's own config layered onto a repo's. */
   readonly personal?: boolean
+  /** A person's own MCP servers in a shared profile, kept apart from the team's (`ownServers`). */
+  readonly mcpServers?: Section
 }
 
 /** The settings of a profile that name an AWS sign-in on this machine: `aws_profile` is each one's default. */
@@ -426,7 +429,24 @@ const ownName = (value: unknown, person: string): boolean =>
 export const ownSecretValue = (key: string, value: unknown, person: string): boolean => {
   if (key === "models.key_secret") return ownName(value, person)
   if (key === "opencode.providers") return isTable(value) && Object.values(value).every((provider) => isTable(provider) && ownName(provider.secret, person))
+  // An MCP server of theirs needs no secret, but one it names is theirs.
+  if (key === "mcp.servers") return isTable(value) && Object.values(value).every((server) => isTable(server) && (server.secret === undefined || ownName(server.secret, person)))
   return true
+}
+
+/**
+ * A person's own settings in a shared profile, with their MCP servers taken out to be given to
+ * the profile as theirs (`Yours.mcpServers`): not laid over the team's, where one of the same
+ * name would take the team's secret for an address they gave, and they go only into sandboxes
+ * that person made (plugins/mcp).
+ */
+const ownServers = (kept: Section): { kept: Section; servers?: Section } => {
+  const servers = isTable(kept.mcp) ? kept.mcp.servers : undefined
+  if (servers === undefined) return { kept }
+  const { servers: _, ...mcp } = kept.mcp as Section
+  const rest: Section = { ...kept, mcp }
+  if (!Object.keys(mcp).length) delete rest.mcp
+  return { kept: rest, servers }
 }
 
 /**
@@ -637,6 +657,8 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const browseOn = c.browse!.enabled === true
   const servers = c.mcp!.servers
   if (!isTable(servers)) refuse("[mcp] servers is a table of servers: [mcp.servers.NAME]")
+  const ownMcp = yours.mcpServers ?? {}
+  if (!isTable(ownMcp)) refuse("[mcp] servers of yours is a table of servers: [mcp.servers.NAME]")
   if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
   const panesOf = (repos: Section | undefined) => {
     const panes: Record<string, Array<{ label: string; command: string }>> = {}
@@ -818,7 +840,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           return egressAllow({ allow: c.egress!.allow as string[] })
         }),
       sandbox.docker && docker(),
-      Object.keys(servers).length > 0 && checked("[mcp]", () => mcp(servers)),
+      Object.keys({ ...servers, ...ownMcp }).length > 0 && checked("[mcp]", () => mcp(servers, ownMcp)),
       browseOn &&
         checked("[browse]", () =>
           browse({ ...(c.browse!.version ? { version: String(c.browse!.version) } : {}), lend: c.browse!.lend, ...(c.browse!.context ? { context: c.browse!.context } : {}) }),
@@ -1079,10 +1101,11 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
         throw new SbxError({ message: `profile ${name}: ${message}` })
       }, team.locked)
       const person = personLayer(name, locked)
-      const sections = person ? (merge(team, person.kept) as Record<string, Section>) : team
+      const own = person ? ownServers(person.kept) : undefined
+      const sections = own ? (merge(team, own.kept) as Record<string, Section>) : team
       return resolveProfile(
         name,
-        profileInput(name, sections, yours),
+        profileInput(name, sections, own?.servers ? { ...yours, mcpServers: own.servers } : yours),
         {},
         { source: sourceOf(name), ...(person?.ignored.length ? { ignored: person.ignored } : {}), ...(locked.length ? { locked } : {}) },
       )
@@ -1162,9 +1185,11 @@ export const controlledProfile = (name: string, sections: Section, url: string, 
   const locked = checkedLocked((message) => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }, normalized.locked)
-  const { kept, ignored } = filterPersonal(renamed(mine ?? {}), { allowed: MACHINE_ONLY, locked })
-  const all = merge(merge(merge(DEFAULTS, normalized), kept), { control: { url } }) as Record<string, Section>
-  return resolveProfile(name, profileInput(name, all), {}, { source, ignored, ...(locked.length ? { locked } : {}) })
+  const filtered = filterPersonal(renamed(mine ?? {}), { allowed: MACHINE_ONLY, locked })
+  const { ignored } = filtered
+  const own = ownServers(filtered.kept)
+  const all = merge(merge(merge(DEFAULTS, normalized), own.kept), { control: { url } }) as Record<string, Section>
+  return resolveProfile(name, profileInput(name, all, own.servers ? { mcpServers: own.servers } : {}), {}, { source, ignored, ...(locked.length ? { locked } : {}) })
 }
 
 /** A profile's sections for a person's machine, with the team's and their own settings in: everything but who signs in and where it is kept. */
@@ -1173,7 +1198,8 @@ export const sectionsForClient = (file: Section, name: string, person: Section |
   const locked = checkedLocked((message) => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }, all.locked)
-  const sections = person ? merge(all, ownModels(filterPersonal(renamed(person), { allowed: PERSON_ONLY, locked }).kept)) : all
+  // Their MCP servers are not laid over the team's: the control plane, which makes the sandboxes, adds them to theirs.
+  const sections = person ? merge(all, ownServers(ownModels(filterPersonal(renamed(person), { allowed: PERSON_ONLY, locked }).kept)).kept) : all
   if (locked.length) sections.locked = locked
   else delete sections.locked
   delete sections.auth
@@ -1220,7 +1246,9 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
       const shared = sharedIn(own, file.defaults)
       const yoursAll: Section = user?.toml?.profiles?.[name] ?? {}
       const { kept, ignored } = filterPersonal(yoursAll, { ...(shared ? { allowed: MACHINE_ONLY } : {}), locked, keepExtends: true })
-      const mine: Section = kept
+      // In a shared profile your MCP servers are yours alone, for the sandboxes you make.
+      const yourServers = shared ? ownServers(kept) : { kept, servers: undefined }
+      const mine: Section = yourServers.kept
       // Which profile of yours it builds on: your choice (`sbx trust --base`, or your own
       // [profiles.<name>] extends) before the repo's suggestion.
       const baseName: string | undefined = bases[name] ?? mine.extends ?? own.extends
@@ -1246,7 +1274,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
       else delete sections.locked
       return resolveProfile(
         name,
-        profileInput(name, sections, yours),
+        profileInput(name, sections, yourServers.servers ? { ...yours, mcpServers: yourServers.servers } : yours),
         {},
         { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}), ...(locked.length ? { locked } : {}) },
       )

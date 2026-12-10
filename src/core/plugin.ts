@@ -255,9 +255,14 @@ export interface PublishedPort {
  * It never holds a credential. A secret that an HTTP server needs is added to its requests
  * outside the sandbox, by an egress rule of the plugin that registers it.
  */
-export type McpServer =
+export type McpServer = (
   | { readonly name: string; readonly command: string; readonly args?: ReadonlyArray<string>; readonly env?: Readonly<Record<string, string>> }
   | { readonly name: string; readonly url: string; readonly headers?: Readonly<Record<string, string>> }
+) & {
+  /** A person's own (their `mcp.servers` in a shared profile): only in sandboxes they made, never
+   * in a teammate's, even one they wake. */
+  readonly makersOnly?: true
+}
 
 export const MCP_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/
 
