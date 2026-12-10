@@ -949,6 +949,7 @@ describe("MCP servers and browse", () => {
     expect(MACHINE_ONLY).toContain("browse.lend")
     expect(MACHINE_ONLY).toContain("browse.context")
     expect(MACHINE_ONLY).not.toContain("browse.enabled")
-    expect(MACHINE_ONLY).not.toContain("mcp.servers")
+    // A person's own MCP servers are theirs to add, only to sandboxes they made (test/person-mcp.test.ts).
+    expect(MACHINE_ONLY).toContain("mcp.servers")
   })
 })

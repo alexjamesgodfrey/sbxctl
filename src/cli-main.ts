@@ -922,7 +922,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         // A repo's own table is named after the repo: `repo.app '{ panes = [...] }'`.
         const repoTable = /^repo\.[\w.-]+$/.test(key)
         if (action === "set" && !SETTABLE.includes(key) && !repoTable) {
-          const nested = /^(preview\.repo|mcp\.servers)\./.test(key) ? ` ${key.split(".").slice(0, 2).join(".")} is a table of tables: write [profiles.${name}.${key.split(".").slice(0, 3).join(".")}] in the file itself.` : ""
+          const nested = /^(preview\.repo|mcp\.servers)\./.test(key)
+            ? ` ${key.split(".").slice(0, 2).join(".")} is a table of tables: write [profiles.${name}.${key.split(".").slice(0, 3).join(".")}] in the file itself${key.startsWith("mcp.servers.") ? `, or set the whole table: ${prog} profile set ${name} mcp.servers '{ ${key.split(".")[2]} = { url = "https://..." } }'` : ""}.`
+            : ""
           throw fail(`there is no setting ${key}.${nested || meantSetting(key, SETTABLE)} \`${prog} profile settings ${name}\` lists them`)
         }
         // Only for `set`: `unset` only ever takes something out of your own file.
@@ -1003,7 +1005,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             throw fail(
               key === "opencode.providers"
                 ? `each of your OpenCode providers names its secret, one of yours here: secret = "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`, API_KEY=... on stdin)`
-                : `${key} names a provider secret, which has to be one of yours here: "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`)`,
+                : key === "mcp.servers"
+                  ? `an MCP server of yours that has a secret names one of yours here: secret = "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`), or has none`
+                  : `${key} names a provider secret, which has to be one of yours here: "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`)`,
             )
           }
           const changed = await writePersonSetting(state, name, person, key, now)

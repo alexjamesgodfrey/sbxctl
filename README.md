@@ -1416,7 +1416,23 @@ server you add yourself inside a sandbox lasts for Claude (`claude mcp add --sco
 Antigravity (`agy mcp add`), which keep what sbx didn't write. It does not last for Codex when sbx sets Codex's model provider (a
 model proxy, or an OpenAI key): its `config.toml` is then written anew on every boot, so what
 `codex mcp add` put there is gone after the next sleep. Add a server that should stay as
-`[mcp.servers.NAME]`. In a shared repo profile the servers are the repo's.
+`[mcp.servers.NAME]`.
+
+In a shared profile the servers in its config are the team's, for everyone's sandboxes. You can add
+servers of your own next to them: in your own config for a shared repo profile, or with
+`sbx profile set` for one used through a control plane, which keeps them for you:
+
+```sh
+sbx profile set work mcp.servers '{ notes = { url = "https://mcp.example.com/mcp?connection=abc123" } }'
+```
+
+That sets all of your servers at once (`sbx profile unset work mcp.servers` takes them out). Yours go
+only into sandboxes you made, never into a teammate's, even when you wake theirs: so an address that
+works like a token, as this one does, stays with you. A teammate who wakes a sandbox of yours wakes it
+with the team's servers only, and yours are back the next time you wake it. One of yours named like
+one of the team's is left out, and one with a `secret` names a secret of yours,
+`secret = "p.{person}.NAME"`. In a sandbox of yours, the people you let in see the servers too, as
+they see everything else in it. `locked = ["mcp.servers"]` keeps a profile's servers the team's only.
 
 ## The browser
 
