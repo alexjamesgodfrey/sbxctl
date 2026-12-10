@@ -945,7 +945,7 @@ export default Alchemy.Stack(
       metadata: { name: systemRoleGroup, namespace: systemNamespace, labels: systemLabels },
       rules: [
         { apiGroups: [""], resources: ["pods"], verbs: ["get", "list", "watch"] },
-        { apiGroups: [""], resources: ["pods/portforward"], verbs: ["create"] },
+        { apiGroups: [""], resources: ["pods/portforward"], verbs: ["get", "create"] },
         { apiGroups: [""], resources: ["services"], verbs: ["get", "list"] },
         {
           apiGroups: [""],
