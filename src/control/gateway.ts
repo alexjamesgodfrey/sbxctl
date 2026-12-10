@@ -600,9 +600,12 @@ export const gateway = (deps: GatewayDeps) => {
         return upgrade(data, upstream.protocol ? { "sec-websocket-protocol": upstream.protocol } : {}) ? undefined : plain("this is a WebSocket", 426)
       }
       const bodied = request.method !== "GET" && request.method !== "HEAD"
+      // A body the browser gave a length goes on with that length: streamed, it would go chunked,
+      // which some apps (Python's http.server among them) read as empty.
+      const body = bodied ? (request.headers.has("content-length") ? await request.arrayBuffer() : request.body) : undefined
       let answer: Response
       try {
-        answer = await get(at, { method: request.method, headers: send, redirect: "manual", decompress: false, ...(bodied ? { body: request.body, duplex: "half" } : {}) } as RequestInit)
+        answer = await get(at, { method: request.method, headers: send, redirect: "manual", decompress: false, ...(body instanceof ArrayBuffer ? { body } : body ? { body, duplex: "half" } : {}) } as unknown as RequestInit)
       } catch (cause) {
         if (bodied) throw new GatewayFailure("proxy", `the provider's proxy did not answer (${cause instanceof Error ? cause.message : String(cause)})`)
         return "again"

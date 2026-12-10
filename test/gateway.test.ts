@@ -263,7 +263,7 @@ const world = (options: WorldOptions = {}) => {
   let sandbox = { name: "app", profile: "team", status: options.status ?? "awake", instanceId: "i-1", createdAt: 1, workdir: "/work/app", kind: "dev", plugins: { core: { provider: "modal" }, gateway: { secret: SECRET } } } as unknown as Sandbox
   const ran: string[][] = []
   const ways: number[] = []
-  const upstream: Array<{ url: string; headers: Headers; method: string }> = []
+  const upstream: Array<{ url: string; headers: Headers; method: string; body?: unknown }> = []
   const probes: Headers[] = []
   const fetches = async (url: string, init?: RequestInit): Promise<Response> => {
     if (url === `${ISSUER}/.well-known/openid-configuration`) return Response.json({ issuer: ISSUER, jwks_uri: `${ISSUER}/jwks`, authorization_endpoint: `${ISSUER}/authorize`, token_endpoint: `${ISSUER}/token` })
@@ -279,7 +279,7 @@ const world = (options: WorldOptions = {}) => {
       return options.probe ? options.probe() : new Response(null, { status: 204, headers: { "x-sbx-forwarder": "ok" } })
     }
     if (url.startsWith("https://way-in.example")) {
-      upstream.push({ url, headers: new Headers(init?.headers), method: init?.method ?? "GET" })
+      upstream.push({ url, headers: new Headers(init?.headers), method: init?.method ?? "GET", body: init?.body })
       return options.app ? options.app() : new Response("hello from the app", { status: 200, headers: { "content-type": "text/plain", location: "http://127.0.0.1:5733/next" } })
     }
     throw new Error(`unexpected fetch ${url}`)
@@ -303,12 +303,12 @@ const world = (options: WorldOptions = {}) => {
     fetch: fetches,
   }
   const gate = gateway(deps)
-  const ask = (url: string, init: { cookie?: string; accept?: string; origin?: string; method?: string; headers?: Record<string, string> } = {}) => {
+  const ask = (url: string, init: { cookie?: string; accept?: string; origin?: string; method?: string; headers?: Record<string, string>; body?: string } = {}) => {
     const parsed = new URL(url)
     const headers = new Headers({ host: parsed.host, accept: init.accept ?? "text/html", ...init.headers })
     if (init.cookie) headers.set("cookie", init.cookie)
     if (init.origin) headers.set("origin", init.origin)
-    return gate.handle(new Request(url, { headers, method: init.method ?? "GET" }), () => false)
+    return gate.handle(new Request(url, { headers, method: init.method ?? "GET", ...(init.body !== undefined ? { body: init.body } : {}) }), () => false)
   }
   const signIn = async (host = `app.${DOMAIN}`): Promise<string> => {
     const first = (await ask(`https://${host}/some/page?x=1`)) as Response
@@ -376,6 +376,14 @@ describe("a request's whole way through the gateway", () => {
     expect(upstream[0]!.headers.get("authorization")).toBeNull()
     expect(probes[0]!.get("authorization")).toBeNull()
     expect(upstream[0]!.headers.get("x-sbx-gateway")).toBe(SECRET)
+  })
+
+  test("a body the browser gave a length goes on with that length, not chunked", async () => {
+    const { ask, signIn, upstream } = world()
+    const session = await signIn()
+    await ask(`https://app.${DOMAIN}/post`, { cookie: session, method: "POST", body: "a body", headers: { "content-length": "6" } })
+    const sent = upstream[0]!.body
+    expect(sent instanceof ArrayBuffer && new TextDecoder().decode(sent)).toBe("a body")
   })
 
   test("a page of another sandbox can't fetch from this one without opening it", async () => {
