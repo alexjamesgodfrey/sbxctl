@@ -5,3 +5,6 @@ declare module "*.py" { const text: string; export default text }
 declare module "*.c" { const text: string; export default text }
 declare module "*.swift" { const text: string; export default text }
 declare module "*.md" { const text: string; export default text }
+declare module "*.rs" { const text: string; export default text }
+declare module "*.toml" { const text: string; export default text }
+declare module "*/Cargo.lock" { const text: string; export default text }

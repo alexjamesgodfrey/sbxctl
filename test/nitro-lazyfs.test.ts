@@ -16,6 +16,7 @@ import {
 } from "node:fs"
 import { access, lstat, readdir, readFile, stat, writeFile } from "node:fs/promises"
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http"
+import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
@@ -3255,5 +3256,237 @@ SBX_PROC_FILESYSTEMS="$fake_proc" _sbx_fuse_available && echo "NOFUSE_UNEXPECTED
     expect(codeRes.stdout).toContain("WAIT_FAILED:3")
     expect(codeRes.stdout).toContain("FUSE_DISABLED_OK")
     expect(codeRes.stdout).toContain("NOFUSE_OK")
+  })
+
+  test("launch.sh _sbx_lazy_backend prefers sbx-nfs over FUSE, _sbx_restore_json_can_fallback honors NFS, and base image compiles sbx-nfs", () => {
+    const work = mkTmpDir("sbx-nfs-launch-")
+    const fakeProcNfs = join(work, "proc_nfs")
+    const fakeProcFuse = join(work, "proc_fuse")
+    const fakeProcNone = join(work, "proc_none")
+    writeFileSync(fakeProcNfs, "nodev\toverlay\nnodev\tnfs\n")
+    writeFileSync(fakeProcFuse, "nodev\toverlay\nnodev\tfuse\n")
+    writeFileSync(fakeProcNone, "nodev\toverlay\n")
+
+    const fakeNfs = join(work, "sbx-nfs")
+    const fakeNydusd = join(work, "nydusd")
+    writeFileSync(fakeNfs, "#!/bin/sh\nexit 0\n")
+    writeFileSync(fakeNydusd, "#!/bin/sh\nexit 0\n")
+    chmodSync(fakeNfs, 0o755)
+    chmodSync(fakeNydusd, 0o755)
+
+    const restoreJson = join(work, "restore.json")
+    writeFileSync(restoreJson, JSON.stringify({ base: { format: "nydus", compression: "zstd" } }))
+
+    const res = spawnSync(
+      "bash",
+      [
+        "-c",
+        `SBX_LAUNCH_LIB_ONLY=1 source "${LAUNCH_SH}"
+echo "B_NFS=$(SBX_PROC_FILESYSTEMS="${fakeProcNfs}" SBX_NFS_BIN="${fakeNfs}" SBX_DISABLE_FUSE=1 _sbx_lazy_backend)"
+echo "B_DIS=$(SBX_PROC_FILESYSTEMS="${fakeProcNfs}" SBX_NFS_BIN="${fakeNfs}" SBX_DISABLE_NFS=1 SBX_DISABLE_FUSE=1 _sbx_lazy_backend || echo NONE)"
+echo "B_FORCE_FUSE=$(SBX_PROC_FILESYSTEMS="${fakeProcNone}" SBX_NFS_BIN="${fakeNfs}" SBX_NYDUSD_BIN="${fakeNydusd}" SBX_LAZY_BACKEND=fuse _sbx_lazy_backend || echo NONE)"
+SBX_PROC_FILESYSTEMS="${fakeProcNfs}" SBX_NFS_BIN="${fakeNfs}" SBX_DISABLE_FUSE=1 _sbx_restore_json_can_fallback "${restoreJson}" && echo "FB_NFS_OK" || echo "FB_NFS_FAIL"
+SBX_PROC_FILESYSTEMS="${fakeProcNone}" SBX_NFS_BIN="${fakeNfs}" SBX_DISABLE_FUSE=1 _sbx_restore_json_can_fallback "${restoreJson}" && echo "FB_NONE_UNEXPECTED" || echo "FB_NONE_BLOCKED"
+SBX_LAZY_NYDUS_ROOT="${work}/nr"
+_sbx_is_path_mounted() { [ "$1" = "${work}/nr/base" ]; }
+_sbx_is_lazy_mp_live "${work}/nr/base" && echo "LIVE_OK" || echo "LIVE_FAIL"`,
+      ],
+      { encoding: "utf8" },
+    )
+    expect(res.status).toBe(0)
+    expect(res.stdout).toContain("B_NFS=nfs")
+    expect(res.stdout).toContain("B_DIS=NONE")
+    expect(res.stdout).toContain("B_FORCE_FUSE=NONE")
+    expect(res.stdout).toContain("FB_NFS_OK")
+    expect(res.stdout).toContain("FB_NONE_BLOCKED")
+    expect(res.stdout).toContain("LIVE_OK")
+
+    const nitroSteps = basePlugin().image!({ settings: { image: [] }, provider: { name: "nitro" } } as any)
+    const nfsStep = nitroSteps.find((s) => s.id === "sbx-nfs")
+    expect(nfsStep).toBeDefined()
+    expect(nfsStep!.order).toBe(86)
+    const nfsCmds = nfsStep!.commands.join("\n")
+    expect(nfsCmds).toContain("/usr/local/bin/sbx-nfs")
+    expect(nfsCmds).toContain("cargo build --manifest-path")
+    for (const line of nfsStep!.commands) {
+      expect(line.length).toBeLessThan(65535)
+    }
+    expect(basePlugin().image!({ settings: { image: [] }, provider: { name: "docker" } } as any).find((s) => s.id === "sbx-nfs")).toBeUndefined()
+  })
+
+  test("sbx-nfs daemon --no-mount serves /health, /mount-stack, and live TCP MOUNTv3 + NFSv3 READ over HTTP Range", async () => {
+    const nfsBin = [process.env.SBX_NFS_BIN, "/tmp/sbx-nfs-build/sbx-nfs", "/usr/local/bin/sbx-nfs"].find(
+      (p) => typeof p === "string" && p.length > 0 && existsSync(p),
+    )
+    const niBin = existsSync("/tmp/sbx-nfs-build/nydus-image")
+      ? "/tmp/sbx-nfs-build/nydus-image"
+      : ensureTestNydusBins().nydusImage
+    if (!nfsBin || !niBin) return
+
+    const work = mkTmpDir("sbx-nfs-e2e-")
+    const srcDir = join(work, "src")
+    mkdirSync(srcDir, { recursive: true })
+    writeFileSync(join(srcDir, "hello.txt"), "hello-sbx-nfs-tcp\n")
+    chmodSync(join(srcDir, "hello.txt"), 0o644)
+
+    const nydusBlob = join(work, "base.nydus")
+    const pk = spawnSync("python3", [NYDUS_PY, "pack", "--src", srcDir, "-o", nydusBlob, "--nydus-image", niBin], { encoding: "utf8" })
+    expect(pk.status).toBe(0)
+    const blobBytes = readFileSync(nydusBlob)
+
+    // Serve the .nydus file over HTTP Range
+    const srv = createServer((req, res) => {
+      const rng = req.headers.range
+      if (typeof rng === "string" && rng.startsWith("bytes=")) {
+        const spec = rng.slice(6)
+        let start = 0
+        let end = blobBytes.length - 1
+        if (spec.startsWith("-")) {
+          const suf = Number(spec.slice(1))
+          start = Math.max(0, blobBytes.length - suf)
+        } else {
+          const [a, b] = spec.split("-")
+          start = Number(a)
+          if (b) end = Math.min(blobBytes.length - 1, Number(b))
+        }
+        const slice = blobBytes.subarray(start, end + 1)
+        res.writeHead(206, {
+          "Content-Range": `bytes ${start}-${end}/${blobBytes.length}`,
+          "Content-Length": String(slice.length),
+          "Accept-Ranges": "bytes",
+        })
+        res.end(slice)
+        return
+      }
+      res.writeHead(200, { "Content-Length": String(blobBytes.length) })
+      res.end(blobBytes)
+    })
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r))
+    const addr = srv.address() as { port: number }
+    const blobUrl = `http://127.0.0.1:${addr.port}/base.nydus`
+
+    const ctrlSock = join(work, "ctrl.sock")
+    const portFile = join(work, "proxy.port")
+    const pidFile = join(work, "daemon.pid")
+    const startDaemon = spawnSync(
+      nfsBin,
+      ["daemon", "--control-sock", ctrlSock, "--port-file", portFile, "--pid-file", pidFile, "--no-mount", "--daemon"],
+      { encoding: "utf8" },
+    )
+    expect(startDaemon.status).toBe(0)
+
+    const unixReq = (method: string, path: string, bodyObj?: unknown): Promise<any> =>
+      new Promise((resolveReq, rejectReq) => {
+        const body = bodyObj === undefined ? "" : JSON.stringify(bodyObj)
+        const req = httpRequest(
+          { socketPath: ctrlSock, method, path, headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) } },
+          (res) => {
+            const chunks: Buffer[] = []
+            res.on("data", (c) => chunks.push(c))
+            res.on("end", () => {
+              try {
+                resolveReq(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+              } catch (e) {
+                rejectReq(e)
+              }
+            })
+          },
+        )
+        req.on("error", rejectReq)
+        if (body) req.write(body)
+        req.end()
+      })
+
+    try {
+      const health = await unixReq("GET", "/health")
+      expect(health.ok).toBe(true)
+      expect(health.mode).toBe("nfs")
+      const nfsPort = Number(health.nfsPort)
+      expect(nfsPort).toBeGreaterThan(0)
+
+      const mres = await unixReq("POST", "/mount-stack", {
+        keep_existing: true,
+        layers: [{ part: "base", mount: join(work, "mnt-base"), url: blobUrl }],
+      })
+      expect(mres.ok).toBe(true)
+      expect(mres.mode).toBe("nfs")
+
+      // Send raw RPC record for MOUNTv3 MNT /base, NFSv3 LOOKUP hello.txt, NFSv3 READ
+      const sock = createConnection({ host: "127.0.0.1", port: nfsPort })
+      await new Promise<void>((r) => sock.once("connect", r))
+      const recvBufs: Buffer[] = []
+      let recvLen = 0
+      const readExactly = async (n: number): Promise<Buffer> => {
+        while (recvLen < n) {
+          await new Promise<void>((r) => sock.once("data", (d: Buffer) => {
+            recvBufs.push(d)
+            recvLen += d.length
+            r()
+          }))
+        }
+        const merged = Buffer.concat(recvBufs)
+        recvBufs.length = 0
+        if (merged.length > n) {
+          recvBufs.push(merged.subarray(n))
+          recvLen = merged.length - n
+        } else {
+          recvLen = 0
+        }
+        return merged.subarray(0, n)
+      }
+      const xdrOpaque = (b: Buffer): Buffer => {
+        const pad = (4 - (b.length % 4)) % 4
+        const out = Buffer.alloc(4 + b.length + pad)
+        out.writeUInt32BE(b.length, 0)
+        b.copy(out, 4)
+        return out
+      }
+      const callRpc = async (xid: number, prog: number, vers: number, proc: number, args: Buffer): Promise<Buffer> => {
+        const hdr = Buffer.alloc(40)
+        ;[xid, 0, 2, prog, vers, proc, 0, 0, 0, 0].forEach((v, idx) => hdr.writeUInt32BE(v, idx * 4))
+        const payload = Buffer.concat([hdr, args])
+        const rm = Buffer.alloc(4)
+        rm.writeUInt32BE((0x80000000 | payload.length) >>> 0, 0)
+        sock.write(Buffer.concat([rm, payload]))
+        const rh = await readExactly(4)
+        const rlen = rh.readUInt32BE(0) & 0x7fffffff
+        return readExactly(rlen)
+      }
+
+      const mntRes = await callRpc(1, 100005, 3, 1, xdrOpaque(Buffer.from("/base")))
+      expect(mntRes.readUInt32BE(24)).toBe(0)
+      const rootFhLen = mntRes.readUInt32BE(28)
+      const rootFh = mntRes.subarray(32, 32 + rootFhLen)
+
+      const lkRes = await callRpc(2, 100003, 3, 3, Buffer.concat([xdrOpaque(rootFh), xdrOpaque(Buffer.from("hello.txt"))]))
+      expect(lkRes.readUInt32BE(24)).toBe(0)
+      const fFhLen = lkRes.readUInt32BE(28)
+      const fFh = lkRes.subarray(32, 32 + fFhLen)
+
+      const tailArgs = Buffer.alloc(12)
+      tailArgs.writeBigUInt64BE(0n, 0)
+      tailArgs.writeUInt32BE(64, 8)
+      const rdRes = await callRpc(3, 100003, 3, 6, Buffer.concat([xdrOpaque(fFh), tailArgs]))
+      expect(rdRes.readUInt32BE(24)).toBe(0)
+      const hasAttr = rdRes.readUInt32BE(28)
+      let off = 32 + (hasAttr ? 84 : 0)
+      const rcount = rdRes.readUInt32BE(off)
+      const reof = rdRes.readUInt32BE(off + 4)
+      const rlen = rdRes.readUInt32BE(off + 8)
+      const content = rdRes.subarray(off + 12, off + 12 + rlen).toString("utf8")
+      expect(rcount).toBe(18)
+      expect(reof).toBe(1)
+      expect(content).toBe("hello-sbx-nfs-tcp\n")
+      sock.destroy()
+
+      await unixReq("POST", "/unmount-part", { part: "base" })
+      await unixReq("POST", "/shutdown", {})
+    } finally {
+      srv.close()
+      try {
+        const dp = Number(readFileSync(pidFile, "utf8").trim())
+        if (dp > 1) process.kill(dp, "SIGKILL")
+      } catch {}
+    }
   })
 })

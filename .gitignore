@@ -12,3 +12,4 @@ sdk/python/build/
 sdk/python/dist/
 sdk/python/src/sbxctl/_bin/sbx
 sdk/python/src/sbxctl/_bin/sbx.exe
+src/providers/nitro/guest/nfs/target/
