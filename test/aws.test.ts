@@ -403,7 +403,7 @@ print(json.dumps({h: ns["intercepted"](h) for h in json.loads(sys.argv[2])}))`,
     expect(existsSync(join(usrLib, "libnss_sbx.so.2.tmp"))).toBe(false)
     expect(readFileSync(join(optSbx, "nss_sbx.c"), "utf8")).toBe("/* v2 */\n")
     expect(readFileSync(etcNsswitch, "utf8")).toBe("hosts:          files sbx dns\n")
-    expect(readFileSync(join(runSbx, "nss"), "utf8")).toBe("172.20.99.9\namazonaws.com\ngithub.com\n!.eks.amazonaws.com\n!.eks.amazonaws.com.cn\n")
+    expect(readFileSync(join(runSbx, "nss"), "utf8")).toBe("172.20.99.9\n!.eks.amazonaws.com\n!.eks.amazonaws.com.cn\namazonaws.com\ngithub.com\n")
   })
 })
 

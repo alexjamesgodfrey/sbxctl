@@ -931,7 +931,8 @@ export const serve = (options: ServeOptions) => {
   /** One command to its end: what it printed, and the document that was, when it printed one. */
   const finish = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, opts?: CompleteOpts) => {
     takes(who, argv)
-    const done = await complete(who, argv, stdin, {}, opts)
+    const effOpts = typeof opts === "function" ? opts : opts?.signal && FINISHES_ALONE.test(wordsOf(argv)[0] ?? "") ? { ...(opts.progress ? { progress: opts.progress } : {}) } : opts
+    const done = await complete(who, argv, stdin, {}, effOpts)
     if (done.exit === 0 && changes(argv)) await reload()
     if (done.exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
     return done
@@ -946,22 +947,35 @@ export const serve = (options: ServeOptions) => {
       return { exit: done.exit, stdout: done.stdout, stderr: done.stderr, document: done.document }
     }
     const child = start(who, argv, stdin, more)
-    const stderrText = async () => {
-      const chunks = linesTo(progress)
-      const decoder = new TextDecoder()
-      for await (const chunk of child.stderr as unknown as AsyncIterable<Uint8Array>) chunks.push(decoder.decode(chunk, { stream: true }))
-      chunks.push(decoder.decode())
-      return chunks.join("")
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const onAbort = () => {
+      child.kill("SIGINT")
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 15_000)
+      killTimer.unref?.()
     }
-    const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), stderrText(), child.exited])
-    if (exit === 0 && mutatesSettings(argv)) invalidateAfterSubprocess(who.profile.name, who.identity?.person, argv)
-    let document: unknown
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener("abort", onAbort, { once: true })
     try {
-      document = JSON.parse(stdout)
-    } catch {
-      document = null
+      const stderrText = async () => {
+        const chunks = linesTo(progress)
+        const decoder = new TextDecoder()
+        for await (const chunk of child.stderr as unknown as AsyncIterable<Uint8Array>) chunks.push(decoder.decode(chunk, { stream: true }))
+        chunks.push(decoder.decode())
+        return chunks.join("")
+      }
+      const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), stderrText(), child.exited])
+      if (exit === 0 && mutatesSettings(argv)) invalidateAfterSubprocess(who.profile.name, who.identity?.person, argv)
+      let document: unknown
+      try {
+        document = JSON.parse(stdout)
+      } catch {
+        document = null
+      }
+      return { exit, stdout, stderr, document }
+    } finally {
+      signal?.removeEventListener("abort", onAbort)
+      if (killTimer) clearTimeout(killTimer)
     }
-    return { exit, stdout, stderr, document }
   }
 
   /** The same, for what this process asks of its own sbx: the document, or what the command said. */
@@ -1008,12 +1022,13 @@ export const serve = (options: ServeOptions) => {
         throw cause
       })
       if (direct) {
-        const bridge = await bridgeDirectTunnelLoopback(direct.first, direct.openTunnel)
+        const bridgeSecret = randomBytes(24).toString("base64url")
+        const bridge = await bridgeDirectTunnelLoopback(direct.first, direct.openTunnel, { secret: bridgeSecret })
         const id = randomBytes(18).toString("base64url")
         const carry: Carry = {
           token: randomBytes(32).toString("base64url"),
           target: bridge.url,
-          targetToken: "port-forward",
+          targetToken: bridgeSecret,
           header: "Authorization",
           metadata,
           close: bridge.close,
@@ -1552,7 +1567,7 @@ export const serve = (options: ServeOptions) => {
   }
   const about = async (): Promise<About> => {
     let providerFacts: About["providerFacts"]
-    if (inProcess) {
+    if (inProcess && !now.signIn) {
       const teamed = new Map<string, ProfileConfig>()
       const teamKeys = new Map<string, string>()
       await Promise.all(
@@ -2224,7 +2239,7 @@ export const serve = (options: ServeOptions) => {
     const skipPerson = (path === "/v1/run" || path === "/v1/call") && NO_SETTINGS_COMMANDS.has(leadingCommand(body))
     const who = await caller(request, body.profile, { needPersonSettings: !skipPerson, needTeamSettings: true })
     if (path === "/v1/run") return run(who, argv(), stdin, request.signal)
-    if (path === "/v1/call") return json(await finish(who, argv(), stdin))
+    if (path === "/v1/call") return json(await finish(who, argv(), stdin, { signal: request.signal }))
     return json({ error: `there is nothing at POST ${path}: see GET /v1` }, 404)
   }
 

@@ -30,8 +30,8 @@ for _ in $(seq 1 400); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}');
 # The AWS EKS control-plane API (eks.<region>.amazonaws.com) remains intercepted.
 {
   echo "$EDGE_IP"
-  tr ',' '\n' <<<"$SBX_INTERCEPT"
   printf '!.eks.amazonaws.com\n!.eks.amazonaws.com.cn\n'
+  tr ',' '\n' <<<"$SBX_INTERCEPT"
 } > /run/sbx/nss.tmp && mv /run/sbx/nss.tmp /run/sbx/nss
 chmod 644 /run/sbx/nss
 [ -n "${SBX_EDGE_HOSTS:-}" ] && printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
