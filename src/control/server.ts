@@ -92,6 +92,9 @@ const CHANGES_SANDBOXES = /^(up|sleep|rm|wake)$/
  * services stopped and no snapshot. Often the asker is in the sandbox, and the sleep stops it.
  */
 const FINISHES_ALONE = /^(sleep|rm)$/
+/** A command's words, after `--provider P` (which of the profile's providers), which may come first. */
+const wordsOf = (options: ReadonlyArray<string>) =>
+  options[0] === "--provider" ? options.slice(2) : options[0]?.startsWith("--provider=") ? options.slice(1) : options
 const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
 /** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
 const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by|a program's name/
@@ -546,8 +549,7 @@ export const serve = (options: ServeOptions) => {
     if (!argv.length || argv.length > 400 || argv.some((word) => typeof word !== "string" || word.length > 200_000)) throw new Refused(400, "argv is what follows `sbx` on a command line: a list of strings")
     const options = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv
     if (options.some((word) => PROFILE_FLAG.test(word))) throw new Refused(400, 'the profile is the request\'s "profile", not an option among argv')
-    // `--provider P` may come first: which of the profile's providers.
-    const words = options[0] === "--provider" ? options.slice(2) : options[0]?.startsWith("--provider=") ? options.slice(1) : options
+    const words = wordsOf(options)
     const command = words[0] ?? ""
     const found = row(words)
     // Before a profile is made, only that, and the team.
@@ -573,7 +575,7 @@ export const serve = (options: ServeOptions) => {
   const run = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, signal: AbortSignal): Response => {
     takes(who, argv)
     const child = start(who, argv, stdin)
-    const alone = FINISHES_ALONE.test(argv.filter((w) => !w.startsWith("-"))[0] ?? "")
+    const alone = FINISHES_ALONE.test(wordsOf(argv)[0] ?? "")
     const encoder = new TextEncoder()
     let closed = false
     const body = new ReadableStream<Uint8Array>({
@@ -605,7 +607,7 @@ export const serve = (options: ServeOptions) => {
           // What it changed is served before it is said to be done: the next request has it.
           .then(async ([, , exit]) => {
             if (exit === 0 && changes(argv)) await reload()
-            if (exit === 0 && CHANGES_SANDBOXES.test(argv.filter((w) => !w.startsWith("-"))[0] ?? "")) invalidateSandboxCache(who.profile.name)
+            if (exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
             send({ exit })
           })
           .catch((cause) => send({ error: text(cause) }))
@@ -635,7 +637,7 @@ export const serve = (options: ServeOptions) => {
     takes(who, argv)
     const done = await complete(who, argv, stdin)
     if (done.exit === 0 && changes(argv)) await reload()
-    if (done.exit === 0 && CHANGES_SANDBOXES.test(argv.filter((w) => !w.startsWith("-"))[0] ?? "")) invalidateSandboxCache(who.profile.name)
+    if (done.exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
     return done
   }
   /** Run one command in-process with isolated env, stdin, stdout/stderr, root, and warm stores. */
