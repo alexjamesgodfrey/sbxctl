@@ -53,11 +53,16 @@ const realpathOr = (path: string) => {
   }
 }
 
-/** The nearest repo config at or above `from`. `SBX_REPO=off` turns the lookup off; a path names the repo. */
+/** A git URL (`https://…`, `git@host:owner/repo`), not a path. Inside a sandbox `SBX_REPO` is the
+ * repo's URL (the guest's environment, see docs/plugins.md), which names no repo config here. */
+const isGitUrl = (value: string) => /^[a-z][a-z0-9+.-]*:\/\//i.test(value) || /^[\w.-]+@[\w.-]+:/.test(value)
+
+/** The nearest repo config at or above `from`. `SBX_REPO=off` turns the lookup off; a path names the
+ * repo. A URL there is a sandbox's own and is passed over. */
 export const findRepo = (from: string = process.cwd()): RepoSource | null => {
   const given = process.env.SBX_REPO
   if (given === "off") return null
-  if (given) return sourceAt(realpathSync(given))
+  if (given && !isGitUrl(given)) return sourceAt(realpathSync(given))
   let dir: string
   try {
     dir = realpathSync(from)
