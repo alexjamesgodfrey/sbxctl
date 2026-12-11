@@ -4,9 +4,10 @@
  * restored, and what a sandbox is handed. The exporters and the MCP server run inside a sandbox;
  * here they run under this machine's python3 on files in a temp directory.
  */
+import { Database } from "bun:sqlite"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { allEntries, indexKey, part, readIndex, repoKey } from "../src/core/knowledge.ts"
@@ -578,6 +579,145 @@ describe("the harnesses say where their sessions are", () => {
       { id: "conv-1", title: "why is the build slow", updatedAt: "2026-12-01T10:00:00Z", createdAt: "2026-12-01T09:00:00Z", transcript: "## User\n\nwhy is the build slow\n\n## Antigravity\n\nThe cache is cold.\n" },
     ])
     expect(lines(python(script, { "conv-1": "2026-12-01T10:00:00Z" }, { SBX_SESSION_ROOTS: root }))).toEqual([])
+  })
+
+  test.skipIf(!hasPython)("OpenCode: skips idle CLI invocations when nothing unsynced exists, uses --standalone, and falls back for 1.x", () => {
+    const root = dir()
+    const workdir = join(root, "work/app")
+    const otherDir = join(root, "elsewhere/repo")
+    const binDir = join(root, "bin")
+    const dataHome = join(root, "xdg")
+    const dbPath = join(dataHome, "opencode/opencode.db")
+    const logPath = join(root, "opencode-calls.jsonl")
+    mkdirSync(workdir, { recursive: true })
+    mkdirSync(otherDir, { recursive: true })
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(join(dbPath, ".."), { recursive: true })
+
+    const fakeBin = join(binDir, "opencode")
+    writeFileSync(
+      fakeBin,
+      [
+        "#!/usr/bin/env python3",
+        "import json, os, sys",
+        "args = sys.argv[1:]",
+        "with open(os.environ['FAKE_OPENCODE_LOG'], 'a', encoding='utf-8') as f:",
+        "    f.write(json.dumps({'cwd': os.getcwd(), 'args': args}) + '\\n')",
+        "if os.environ.get('FAKE_OPENCODE_V1') == '1' and '--standalone' in args:",
+        "    sys.stderr.write('Unknown argument: standalone\\n')",
+        "    sys.exit(1)",
+        "rest = [a for a in args if a != '--standalone']",
+        "if rest[:2] == ['session', 'list']:",
+        "    print(os.environ['FAKE_OPENCODE_LIST'])",
+        "elif rest[:2] == ['session', 'export']:",
+        "    sys.stdout.write(os.environ['FAKE_OPENCODE_EXPORT'])",
+      ].join("\n") + "\n",
+    )
+    chmodSync(fakeBin, 0o755)
+
+    const updatedMs = 1_764_583_200_000 // 2025-12-01T10:00:00Z
+    const createdMs = 1_764_579_600_000 // 2025-12-01T09:00:00Z
+    const updatedIso = "2025-12-01T10:00:00Z"
+    const createdIso = "2025-12-01T09:00:00Z"
+    const exportedJson = JSON.stringify({
+      messages: [
+        { type: "user", text: "debug sleep loop" },
+        { type: "assistant", content: [{ type: "text", text: "Fixed idle polling." }] },
+      ],
+    })
+    const baseEnv = (extra: Record<string, string> = {}) => ({
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      SBX_WORKDIR: workdir,
+      XDG_DATA_HOME: dataHome,
+      FAKE_OPENCODE_LOG: logPath,
+      FAKE_OPENCODE_LIST: JSON.stringify([{ id: "ses_1", created: createdMs, updated: updatedMs, directory: workdir }]),
+      FAKE_OPENCODE_EXPORT: exportedJson,
+      ...extra,
+    })
+    const calls = () => {
+      if (!existsSync(logPath)) return []
+      const content = readFileSync(logPath, "utf8").trim()
+      rmSync(logPath)
+      return content ? content.split("\n").map((line) => JSON.parse(line) as { cwd: string; args: string[] }) : []
+    }
+    const script = sources(opencode()).script("/run/sbx/sessions.d/opencode.py")
+
+    // 1. No DB yet -> zero CLI calls.
+    expect(lines(python(script, {}, baseEnv()))).toEqual([])
+    expect(calls()).toEqual([])
+
+    // 2. DB has only kv/project + empty session_v2 -> zero CLI calls.
+    const db = new Database(dbPath)
+    db.exec(`
+      CREATE TABLE kv (key TEXT PRIMARY KEY, time_updated INTEGER);
+      CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, time_active INTEGER);
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER);
+      INSERT INTO kv VALUES ('models-dev:v4:catalog', ${updatedMs});
+      INSERT INTO project VALUES ('p_app', '${workdir}', ${updatedMs});
+      INSERT INTO project VALUES ('p_other', '${otherDir}', ${updatedMs});
+    `)
+    expect(lines(python(script, {}, baseEnv()))).toEqual([])
+    expect(calls()).toEqual([])
+
+    // 3. Session with zero messages -> zero CLI calls.
+    db.exec(`INSERT INTO session_v2 VALUES ('ses_empty', 'p_app', NULL, '${workdir}', ${createdMs}, ${updatedMs});`)
+    expect(lines(python(script, {}, baseEnv()))).toEqual([])
+    expect(calls()).toEqual([])
+
+    // 4. Session with messages outside SBX_WORKDIR -> zero CLI calls.
+    db.exec(`
+      INSERT INTO session_v2 VALUES ('ses_other', 'p_other', NULL, '${otherDir}', ${createdMs}, ${updatedMs});
+      INSERT INTO session_message VALUES ('msg_other', 'ses_other', ${createdMs}, ${updatedMs});
+    `)
+    expect(lines(python(script, {}, baseEnv()))).toEqual([])
+    expect(calls()).toEqual([])
+
+    // 5. Session with messages in SBX_WORKDIR -> runs with --standalone and exports JSON.
+    db.exec(`
+      INSERT INTO session_v2 VALUES ('ses_1', 'p_app', NULL, '${workdir}', ${createdMs}, ${updatedMs});
+      INSERT INTO session_message VALUES ('msg_1', 'ses_1', ${createdMs}, ${updatedMs});
+    `)
+    db.close()
+
+    expect(lines(python(script, {}, baseEnv()))).toEqual([
+      {
+        id: "ses_1",
+        title: "debug sleep loop",
+        updatedAt: updatedIso,
+        createdAt: createdIso,
+        cwd: workdir,
+        transcript: "## User\n\ndebug sleep loop\n\n## OpenCode\n\nFixed idle polling.\n",
+        native: exportedJson,
+      },
+    ])
+    expect(calls().map((call) => call.args)).toEqual([
+      ["--standalone", "session", "list", "--format", "json", "-n", "200"],
+      ["--standalone", "session", "export", "ses_1"],
+    ])
+
+    // 6. Re-running once stored in known -> zero CLI calls.
+    expect(lines(python(script, { ses_1: updatedIso }, baseEnv()))).toEqual([])
+    expect(calls()).toEqual([])
+
+    // 7. 1.x fallback when --standalone is rejected.
+    expect(lines(python(script, {}, baseEnv({ FAKE_OPENCODE_V1: "1" })))).toEqual([
+      {
+        id: "ses_1",
+        title: "debug sleep loop",
+        updatedAt: updatedIso,
+        createdAt: createdIso,
+        cwd: workdir,
+        transcript: "## User\n\ndebug sleep loop\n\n## OpenCode\n\nFixed idle polling.\n",
+        native: exportedJson,
+      },
+    ])
+    expect(calls().map((call) => call.args)).toEqual([
+      ["--standalone", "session", "list", "--format", "json", "-n", "200"],
+      ["session", "list", "--format", "json", "-n", "200"],
+      ["--standalone", "session", "export", "ses_1"],
+      ["session", "export", "ses_1"],
+    ])
   })
 })
 
