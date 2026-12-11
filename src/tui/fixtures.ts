@@ -150,7 +150,7 @@ export const scripted = (command: string[]): { lines: string[]; code: number } =
         lines: [
           `${name} (profile work, Modal acme/dev)`,
           "  4 CPU, 8192 MiB, runtime vm, up to 24 h",
-          "  image: python:3.12-slim-bookworm + base, tailscale, docker, t3",
+          "  image: python:3.12-slim-trixie + base, tailscale, docker, t3",
           "  boot steps: repos tailscale docker t3",
         ],
       }

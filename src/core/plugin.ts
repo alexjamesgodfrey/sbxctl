@@ -70,7 +70,7 @@ export interface ImageFile {
 }
 
 export interface ImageSpec {
-  /** A registry reference any provider can pull, such as "python:3.12-slim-bookworm". */
+  /** A registry reference any provider can pull, such as "python:3.12-slim-trixie". */
   readonly base: string
   readonly steps: ReadonlyArray<ImageStep>
   /**

@@ -255,7 +255,7 @@ print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazon
   test("the edge image is python with aiohttp, cryptography and edge.py", async () => {
     const { ctx } = fakeProfile()
     const { image } = (await plain(plugin().sandbox!(sandboxOf(ctx)))).sidecars![0]!
-    expect(image.base).toBe("python:3.12-slim-bookworm")
+    expect(image.base).toBe("python:3.12-slim-trixie")
     const commands = [...image.steps].sort((a, b) => a.order - b.order).flatMap((s) => s.commands)
     expect(commands).toHaveLength(2)
     // The version specifiers are quoted: a bare `>` would be a shell redirection.

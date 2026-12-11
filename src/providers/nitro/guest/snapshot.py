@@ -16,7 +16,7 @@ microVM. Exposes a small HTTP/1.1 API on loopback/ClusterIP protected by a per-b
                                                               -> finalize + write refs/manifest/exit + warm cache
     POST /abort?id=ID[&part=upper|docker]                     -> abort uncommitted multipart uploads
 
-Python 3.12 standard library only (runs on public.ecr.aws/docker/library/python:3.12-slim-bookworm).
+Python 3.12 standard library only (runs on public.ecr.aws/docker/library/python:3.12-slim-trixie).
 """
 
 from __future__ import annotations

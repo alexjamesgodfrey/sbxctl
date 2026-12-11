@@ -10,7 +10,7 @@ while serving same-node wakes straight from node disk/page-cache:
     PUT  /blobs/<key>?exp=...&sig=...     -> write immutable blob to cache with LRU eviction
     POST /warm/<key>?exp=...&sig=...      -> async warm from signed URL {"url": "..."}
 
-Python 3.12 standard library only (runs on public.ecr.aws/docker/library/python:3.12-slim-bookworm).
+Python 3.12 standard library only (runs on public.ecr.aws/docker/library/python:3.12-slim-trixie).
 """
 
 from __future__ import annotations

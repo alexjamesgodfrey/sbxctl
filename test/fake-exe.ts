@@ -331,7 +331,7 @@ export const fakeExe = () => {
     },
     /** Make a VM as another sbx or a person would, straight at exe.dev. */
     make: (name: string, more: { tags?: string[]; comment?: string; status?: FakeVm["status"]; from?: string } = {}) => {
-      const vm = make(name, more.from ?? "python:3.12-slim-bookworm", flags([...(more.tags ?? []).map((t) => `--tag=${t}`), ...(more.comment !== undefined ? [`--comment=${more.comment}`] : [])]))
+      const vm = make(name, more.from ?? "python:3.12-slim-trixie", flags([...(more.tags ?? []).map((t) => `--tag=${t}`), ...(more.comment !== undefined ? [`--comment=${more.comment}`] : [])]))
       vm.status = more.status ?? "running"
       return vm
     },

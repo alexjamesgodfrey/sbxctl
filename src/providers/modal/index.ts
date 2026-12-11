@@ -557,7 +557,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         // print the variables it adds.
         readSecret: (name) =>
           attempt(`reading secret ${name}`, async () => {
-            const image = (await client()).images.fromRegistry("debian:bookworm-slim")
+            const image = (await client()).images.fromRegistry("debian:trixie-slim")
             // NUL-separated, so values with newlines (a PEM key) come back whole.
             const base = await (await client()).sandboxes.create(await app(), image, { command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000 })
             const withSecret = await (await client()).sandboxes.create(await app(), image, {

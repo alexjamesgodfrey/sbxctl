@@ -74,7 +74,7 @@ const STANDBY_EXPIRES = "sbxctl.dev/expires"
 const IMAGE = "sbxctl.dev/image"
 const ARCH = "sbxctl.dev/arch"
 const BOOTED = "sbxctl.dev/booted"
-const EGRESS_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-bookworm"
+const EGRESS_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-trixie"
 /** A pod that has not been given a node for this long was left by an sbx that was stopped. */
 const ABANDONED_PENDING_MS = 600_000
 /** A pod is marked as booted within a moment of running: one that still is not after this long never will be. */
