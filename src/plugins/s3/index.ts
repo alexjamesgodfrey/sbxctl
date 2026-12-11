@@ -47,27 +47,83 @@ const CLOUDFLARED = "2026.10.4"
 const T3 = "http://127.0.0.1:3773"
 
 /**
- * Asks the sandbox's T3 server something, with a session made for it there and then. $1: state,
- * proof or config; stdin: the request.
+ * Asks the sandbox's T3 server something, reusing a short-lived relay session token cached under
+ * /run/sbx across state/proof/config so the standalone `t3` binary only boots once per link.
+ * $1: state, proof or config; stdin: the request.
  */
 const ASK = `set -euo pipefail
-token=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null)
+cache=/run/sbx/s3-relay.token
+issue() {
+  local issued
+  issued=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null)
+  mkdir -p /run/sbx
+  install -m 600 /dev/null "$cache"
+  printf '%s\\n' "$issued" > "$cache"
+  printf '%s' "$issued"
+}
 case "$1" in
   state) path=/api/connect/link-state; method=GET ;;
   proof) path=/api/connect/link-proof; method=POST ;;
   config) path=/api/connect/relay-config; method=POST ;;
 esac
-if [ "$method" = GET ]; then
-  curl -sS --fail-with-body -H "authorization: Bearer $token" "${T3}$path"
-else
-  curl -sS --fail-with-body -X POST -H "authorization: Bearer $token" -H 'content-type: application/json' --data-binary @- "${T3}$path"
-fi`
+body=""
+if [ "$method" != GET ]; then
+  body=$(mktemp)
+  trap 'rm -f "$body"' EXIT
+  cat > "$body"
+fi
+token=""
+from_cache=0
+if [ -r "$cache" ]; then
+  IFS= read -r token < "$cache" || token=""
+  [ -n "$token" ] && from_cache=1
+fi
+[ -n "$token" ] || token=$(issue)
+call() {
+  if [ "$method" = GET ]; then
+    curl -sS -w '\\n%{http_code}' -H "authorization: Bearer $1" "${T3}$path"
+  else
+    curl -sS -w '\\n%{http_code}' -X POST -H "authorization: Bearer $1" -H 'content-type: application/json' --data-binary "@$body" "${T3}$path"
+  fi
+}
+out=$(call "$token")
+code=\${out##*$'\\n'}
+resp=\${out%$'\\n'*}
+if [ "$from_cache" = 1 ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then
+  token=$(issue)
+  out=$(call "$token")
+  code=\${out##*$'\\n'}
+  resp=\${out%$'\\n'*}
+fi
+[ "$1" = config ] && rm -f "$cache"
+printf '%s' "$resp"
+case "$code" in 2??) exit 0 ;; *) exit 22 ;; esac`
 
 export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrides = {}): SandboxPlugin => {
   const relay = String(options.relayUrl ?? "").replace(/\/+$/, "")
   if (!/^https:\/\/[^\s/]+$/.test(relay)) throw new Error(`s3: relay_url is the relay's https address, not ${JSON.stringify(options.relayUrl)}`)
   const secretName = options.secret ?? "s3-connect"
   const get = overrides.fetch ?? fetch
+  let secretPromise: Promise<string> | undefined
+
+  const readLinkSecret = (ctx: SandboxContext): Promise<string> => {
+    if (overrides.linkSecret) return overrides.linkSecret()
+    if (!secretPromise) {
+      const work = ctx.provider
+        .readSecret(secretName)
+        .then((values) => {
+          const found = values.S3_LINK_SECRET
+          if (!found) throw new Error(`the provider secret ${secretName} has no S3_LINK_SECRET`)
+          return found
+        })
+        .catch((cause) => {
+          if (secretPromise === work) secretPromise = undefined
+          throw cause
+        })
+      secretPromise = work
+    }
+    return secretPromise
+  }
 
   const ask = async (instance: Instance, action: "state" | "proof" | "config", body?: unknown) => {
     const done = await instance.exec(`bash -c ${shellQuote(ASK)} ask ${action}`, { ...(body === undefined ? {} : { stdin: JSON.stringify(body) }), timeoutSeconds: 120 })
@@ -77,8 +133,7 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
 
   /** The relay, as the team's service, for `email`'s account. */
   const relayCall = async (ctx: SandboxContext, email: string, method: string, path: string, body?: unknown) => {
-    const secret = overrides.linkSecret ? await overrides.linkSecret() : (await ctx.provider.readSecret(secretName)).S3_LINK_SECRET
-    if (!secret) throw new Error(`the provider secret ${secretName} has no S3_LINK_SECRET`)
+    const secret = await readLinkSecret(ctx)
     const response = await get(`${relay}${path}`, {
       method,
       headers: { authorization: `Bearer ${secret}`, "x-relay-link-for": email, ...(body === undefined ? {} : { "content-type": "application/json" }) },
@@ -179,8 +234,14 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
         ],
       },
     ],
-    // The sandbox's T3 server talks to the S3 relay, not T3's.
-    sandbox: () => ({ env: { T3CODE_RELAY_URL: relay } }),
+    // The sandbox's T3 server talks to the S3 relay, not T3's. Pre-warm reading the link secret
+    // in the background while the sandbox boots so `admit` does not wait for provider secret lookup.
+    sandbox: (ctx) => {
+      if (typeof ctx?.provider?.readSecret === "function" && !ctx.planning && !ctx.profile?.controlUrl) {
+        void readLinkSecret(ctx).catch(() => {})
+      }
+      return { env: { T3CODE_RELAY_URL: relay } }
+    },
     admit: (ctx, instance) => link(ctx, instance),
     // A wake nobody asked for by hand (a schedule's) lets nobody in, so `admit` is not called
     // for it. The sandbox is its maker's all the same, woken as them: one whose T3 server is not

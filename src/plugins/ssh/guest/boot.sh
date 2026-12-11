@@ -70,14 +70,16 @@ mkdir -p /work
 if [ ! -g /work ]; then
   chgrp sbx /work; chmod g+rwxs /work
   setfacl -m g:sbx:rwX -m d:g:sbx:rwX /work 2>/dev/null || echo "[sbx] warning: no ACLs on /work; files made there by root outside a boot (sbx run) may need sudo to change"
-  (
-    t0=$(date +%s%N)
-    # Group sbx everywhere; the group may do what the owner may; directories as /work above.
-    find /work -mindepth 1 \( ! -group sbx -exec chgrp -h sbx {} + \) , \
-      \( ! -type l \( -perm -u+r ! -perm -g+r -o -perm -u+w ! -perm -g+w -o -perm -u+x ! -perm -g+x \) -exec chmod g=u {} + \) , \
-      \( -type d \( ! -perm -g+s -exec chmod g+s {} + \) , \( -type d -exec setfacl -m g:sbx:rwX -m d:g:sbx:rwX {} + \) \) 2>/dev/null
-    echo "[sbx] /work shared with people's accounts: $(( ($(date +%s%N) - t0) / 1000000 )) ms"
-  ) &
+  if [ ! -e /var/lib/sbx/baked ] || [ ! -d "${SBX_WORKDIR:-/work}" ] || [ "$(stat -c '%G' "${SBX_WORKDIR:-/work}" 2>/dev/null || true)" != "sbx" ]; then
+    (
+      t0=$(date +%s%N)
+      # Group sbx everywhere; the group may do what the owner may; directories as /work above.
+      find /work -mindepth 1 \( ! -group sbx -exec chgrp -h sbx {} + \) , \
+        \( ! -type l \( -perm -u+r ! -perm -g+r -o -perm -u+w ! -perm -g+w -o -perm -u+x ! -perm -g+x \) -exec chmod g=u {} + \) , \
+        \( -type d \( ! -perm -g+s -exec chmod g+s {} + \) , \( -type d -exec setfacl -m g:sbx:rwX -m d:g:sbx:rwX {} + \) \) 2>/dev/null
+      echo "[sbx] /work shared with people's accounts: $(( ($(date +%s%N) - t0) / 1000000 )) ms"
+    ) &
+  fi
 fi
 # People's own sessions: sshd passes on no umask below 022, so theirs is set as a session opens.
 [ -f /etc/pam.d/sshd ] && ! grep -q 'pam_umask.so umask=002' /etc/pam.d/sshd && echo 'session optional pam_umask.so umask=002' >> /etc/pam.d/sshd

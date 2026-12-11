@@ -190,12 +190,14 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       }
       yield* Effect.addFinalizer(() => Effect.sync(() => close(made)))
       let appPromise: ReturnType<ModalClient["apps"]["fromName"]> | undefined
+      const secretCache = new Map<string, Promise<Readonly<Record<string, string>>>>()
       const resetOnAuthError = (cause: unknown) => {
         if (secret && !options.profile && /UNAUTHENTICATED|invalid.*token|auth/i.test(message(cause))) {
           forgetSecret(secret)
           close(made)
           made = undefined
           appPromise = undefined
+          secretCache.clear()
         }
       }
       const attempt = <A>(what: string, f: () => Promise<A>) =>
@@ -533,6 +535,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         // `secrets.fromObject` uses, with a name and overwrite.
         putSecret: (name, values) =>
           attempt(`secret ${name}`, async () => {
+            secretCache.delete(name)
             await (await client()).cpClient.secretGetOrCreate({
               deploymentName: name, environmentName: environment, objectCreationType: OVERWRITE_IF_EXISTS,
               envDict: { ...values }, appId: "", requiredKeys: [],
@@ -542,6 +545,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         deleteSecret: (name) =>
           Effect.tryPromise({
             try: async () => {
+              secretCache.delete(name)
               await loadModal()
               await (await client()).secrets.delete(name, { environment })
               return true
@@ -553,23 +557,34 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             ),
           ),
 
-        // Secrets can't be read through the API: start a small Modal Sandbox that has the secret and
-        // print the variables it adds.
+        // Secrets can't be read through the API: start two small Modal Sandboxes in parallel and
+        // diff the variables the secret adds, caching the result for the process's lifetime.
         readSecret: (name) =>
           attempt(`reading secret ${name}`, async () => {
-            const image = (await client()).images.fromRegistry("debian:trixie-slim")
-            // NUL-separated, so values with newlines (a PEM key) come back whole.
-            const base = await (await client()).sandboxes.create(await app(), image, { command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000 })
-            const withSecret = await (await client()).sandboxes.create(await app(), image, {
-              command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000, secrets: [await (await client()).secrets.fromName(name)],
+            const cached = secretCache.get(name)
+            if (cached) return cached
+            const work = (async () => {
+              const [c, resolvedApp] = await Promise.all([client(), app()])
+              const image = c.images.fromRegistry("debian:trixie-slim")
+              const secretRef = await c.secrets.fromName(name)
+              // NUL-separated, so values with newlines (a PEM key) come back whole.
+              const [base, withSecret] = await Promise.all([
+                c.sandboxes.create(resolvedApp, image, { command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000 }),
+                c.sandboxes.create(resolvedApp, image, { command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000, secrets: [secretRef] }),
+              ])
+              const read = async (sb: Sandbox) => {
+                const out = await sb.stdout.readText()
+                await sb.wait()
+                return new Map(out.split("\0").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)] as const))
+              }
+              const [plain, secret] = await Promise.all([read(base), read(withSecret)])
+              return Object.fromEntries([...secret].filter(([k, v]) => plain.get(k) !== v && !k.startsWith("MODAL_")))
+            })().catch((cause) => {
+              if (secretCache.get(name) === work) secretCache.delete(name)
+              throw cause
             })
-            const read = async (sb: Sandbox) => {
-              const out = await sb.stdout.readText()
-              await sb.wait()
-              return new Map(out.split("\0").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)] as const))
-            }
-            const [plain, secret] = await Promise.all([read(base), read(withSecret)])
-            return Object.fromEntries([...secret].filter(([k, v]) => plain.get(k) !== v && !k.startsWith("MODAL_")))
+            secretCache.set(name, work)
+            return work
           }),
 
         identity: (sidecar) =>

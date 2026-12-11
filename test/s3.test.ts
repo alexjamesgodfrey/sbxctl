@@ -157,4 +157,26 @@ describe("the S3 Connect plugin", () => {
     expect(() => plugin.register!({ registry: { ...registry(), clientPorts: [] } } as never)).toThrow("s3: needs the T3 server")
     expect(() => s3Connect({ relayUrl: "http://relay.example.com" })).toThrow("relay_url is the relay's https address")
   })
+
+  test("caches link secret across relay calls and pre-warms it during sandbox()", async () => {
+    let secretReads = 0
+    const w = world()
+    const baseCtx = w.ctx(account())
+    const ctx = {
+      ...baseCtx,
+      planning: false,
+      profile: { name: "team" },
+      provider: {
+        readSecret: async () => {
+          secretReads++
+          return { S3_LINK_SECRET: "relaylink_s" }
+        },
+      },
+    } as unknown as SandboxContext
+    // Pre-warm starts during sandbox() before admit(), and admit() reuses the cached secret for both relay calls.
+    expect(w.plugin.sandbox!(ctx)).toEqual({ env: { T3CODE_RELAY_URL: RELAY } })
+    await w.plugin.admit!(ctx, w.instance)
+    expect(secretReads).toBe(1)
+    expect(w.relay.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /v1/client/environment-link-challenges", "POST /v1/client/environment-links"])
+  })
 })

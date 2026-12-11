@@ -1,3 +1,4 @@
+# sbx-parallel: boot
 # The gateway: the control plane reaches published ports through the provider's proxy, which
 # connects to this sandbox's own address. forward.py takes the gateway's requests there, on one
 # port, and passes each on to its app on loopback. It is started again if it ends, until the
