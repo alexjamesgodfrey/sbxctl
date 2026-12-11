@@ -28,7 +28,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- | --- | --- | --- | --- |
 | How many per profile | one | one, or none | one, or none | one, or none | one, or none | any number |
 | What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | where a shared profile keeps its sandboxes, for everyone who uses it: a profile with one is shared | what runs `sbx wake --due` every minute with nobody's machine on, so that sandboxes wake on their schedules | who may use the profile through a [control plane](../README.md#a-control-plane) (`sbx serve`), and how they say who they are | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | AWS DynamoDB, Cloudflare D1, a SQLite file (one machine) | a Modal function on a schedule | any OpenID Connect issuer | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, cache, docker, lazyvim, t3, rex, sleep |
+| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, GCP Secret Manager, 1Password | AWS DynamoDB, GCP Firestore, Cloudflare D1, a SQLite file (one machine) | a Modal function on a schedule | any OpenID Connect issuer | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, cache, docker, lazyvim, t3, rex, sleep |
 | Written with | Effect (a service) | a plain object with one function | a plain object with five functions | a plain object with three functions | a plain object with two functions | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | nothing | nothing | nothing | nothing | the capabilities it `requires`, and what it `needs` from the network |
 
@@ -1080,8 +1080,9 @@ sleep, which is where `NameInUse` matters.
 A sandbox provider needs credentials of its own (Modal's token, exe.dev's key), and a team keeps those
 somewhere everyone already signs in to. A secret provider is that place, as sbxctl sees it: given a
 secret's name, it answers with the secret's fields. The contract is
-[src/core/secrets.ts](../src/core/secrets.ts), and the two built-in ones are about forty lines each:
-[src/secrets/aws.ts](../src/secrets/aws.ts) and [src/secrets/onepassword.ts](../src/secrets/onepassword.ts).
+[src/core/secrets.ts](../src/core/secrets.ts), and the built-in ones are
+[src/secrets/aws.ts](../src/secrets/aws.ts), [src/secrets/gcp.ts](../src/secrets/gcp.ts) and
+[src/secrets/onepassword.ts](../src/secrets/onepassword.ts).
 
 ```ts
 import type { SecretProvider } from "sbxctl"
@@ -1132,6 +1133,7 @@ A shared profile keeps its sandboxes in a store everyone who uses it can reach, 
 provider: that store is its state provider, and a profile with one is shared. It is a small key-value
 store with five calls. The contract is [src/core/state-provider.ts](../src/core/state-provider.ts); the
 built-in ones are [src/state/aws.ts](../src/state/aws.ts) (a DynamoDB table),
+[src/state/gcp.ts](../src/state/gcp.ts) (a Cloud Firestore database),
 [src/state/cloudflare.ts](../src/state/cloudflare.ts) (a D1 database) and
 [src/state/file.ts](../src/state/file.ts) (a SQLite file, for one machine).
 

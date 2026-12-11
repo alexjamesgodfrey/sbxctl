@@ -94,7 +94,7 @@ things, and `config check` says which is missing:
    Sandboxes, on a cluster that was set up for it: its other keys are that setup's names, to leave
    alone unless the person says theirs differ). A team keeps the provider's credentials in one place
    instead: `secret = "..."` in `[modal]` or `[exe]` names a secret of the profile's secret
-   provider, `[profiles.NAME.secrets]` (`provider = "aws"`, the default, or `"1password"`), which
+   provider, `[profiles.NAME.secrets]` (`provider = "aws"`, the default, `"gcp"`, or `"1password"`), which
    each person reads with their own sign-in there. It is read by exactly that name, as JSON fields
    (Modal: `token_id` and `token_secret`; exe.dev: `ssh_key`), and a control plane reads it with its
    own credentials, so it must be allowed to read that name. `sbx profile show NAME` says where a
@@ -121,7 +121,8 @@ things, and `config check` says which is missing:
 
 A profile is **shared** when it has a state provider: `[profiles.NAME.state] provider = "aws"`
 (a DynamoDB table, reached with each person's AWS sign-in; `region` and `profile` default to
-`[secrets]`'s) or `"cloudflare"` (a D1 database: `account_id`, and `secret`, a secret of the
+`[secrets]`'s), `"gcp"` (a Cloud Firestore database: `database`, `table` as collection, `project`,
+and `region` as location), `"cloudflare"` (a D1 database: `account_id`, and `secret`, a secret of the
 profile's secret provider holding the API token as `api_token`) or `"file"` (a SQLite file at
 `path`, for the people of one machine, such as a control plane's own). Its sandboxes are then kept
 there, and everyone who uses the profile sees and wakes the same ones. Someone allowed to makes
@@ -435,9 +436,8 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   `sbx profile history NAME` lists every such change. `locked`, `[auth]`, `[state]`, `[secrets]`, `[cron]`,
   `[knowledge]`, `[control]`, the provider's credentials and the names of provider secrets are not
   changed this way: only in the control plane's config file (for a profile made on the control
-  plane, an admin may set `locked`). Nor is `control.sandbox_url` changed this way. The databases
-  of telemetry and of a `"sql"` sessions store (`SBX_TELEMETRY_DATABASE_URL`,
-  `SBX_SESSIONS_DATABASE_URL`, `_FILE`, `_SECRET`, or `sbx serve --telemetry-db` / `--sessions-db`) are set on the control plane host itself, never
+  plane, an admin may set `locked`). Nor is `control.sandbox_url` changed this way. The databases of telemetry and of a `"sql"` sessions store (`SBX_TELEMETRY_DATABASE_URL`,
+  `SBX_SESSIONS_DATABASE_URL`, `_FILE`, `_SECRET` from AWS Secrets Manager or GCP Secret Manager, or `sbx serve --telemetry-db` / `--sessions-db`) are set on the control plane host itself, never
   in `config.toml` or inside sandboxes.
 - **Profiles and people made on a control plane.** `sbx profile add NAME --control` makes a
   profile for everyone who signs in there, kept by the control plane in its `[defaults]`' state

@@ -22,6 +22,8 @@ import { DEFAULT_SANDBOX_CAN } from "../control/board-token.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
+import { gcpSecrets } from "../secrets/gcp.ts"
+import { gcsStore } from "../knowledge/gcs.ts"
 import { localStore } from "../knowledge/local.ts"
 import { modalVolumeStore } from "../knowledge/modal.ts"
 import { person } from "../knowledge/person.ts"
@@ -34,6 +36,7 @@ import { secretFields } from "./secrets.ts"
 import { awsState } from "../state/aws.ts"
 import { cloudflareState } from "../state/cloudflare.ts"
 import { fileState } from "../state/file.ts"
+import { gcpState } from "../state/gcp.ts"
 import { nitro } from "../providers/nitro/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
@@ -51,15 +54,16 @@ export const DEFAULTS: Record<string, Section> = {
   // keep_hours, for 1Password, which asks you to approve: how long what was read is kept on your
   // machine before it is asked again (0: never kept). [modal] secret and [exe] secret name a
   // secret in it.
-  secrets: { provider: "aws", region: "us-west-2", profile: "", vault: "", account: "", keep_hours: 12 },
+  secrets: { provider: "aws", region: "us-west-2", profile: "", project: "", vault: "", account: "", keep_hours: 12 },
   // The profile's state provider: where its sandboxes are kept for everyone who uses it. A profile
   // with one is shared; one without keeps its sandboxes on each machine. provider: "aws" (a
   // DynamoDB table, reached with your AWS sign-in: table, region, and profile for a sign-in that
-  // isn't your default one; region and profile default to [secrets]'s) or "cloudflare" (a D1
+  // isn't your default one; region and profile default to [secrets]'s), "gcp" (a Firestore
+  // database: database, table as collection, project, and region as location), "cloudflare" (a D1
   // database: account_id, database, and secret, a secret of the profile's secret provider with
   // the field api_token) or "file" (a SQLite file, path: for one machine, such as a control plane's
   // own). Made once with `sbx state setup`.
-  state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "", path: "" },
+  state: { provider: "", table: "sbx-state", region: "", profile: "", project: "", account_id: "", database: "sbx-state", secret: "", path: "" },
   // The profile's cron provider: what runs `sbx wake --due` every minute with nobody's machine on,
   // so that sandboxes wake when their schedules say (`sbx wake NAME --cron "0 8 * * 1-5"`).
   // provider: "modal" (a Modal function on a schedule, in the workspace and environment of
@@ -225,7 +229,7 @@ export const DEFAULTS: Record<string, Section> = {
   // infra/knowledge). backend "modal": a Modal Volume v2 in [modal]'s workspace and environment
   // (volume, created on first use). person: who you are in it; "" is the GitHub name `gh` is
   // signed in with.
-  knowledge: { backend: "local", path: "", bucket: "", region: "us-west-2", aws_profile: "", volume: "sbx-knowledge", person: "" },
+  knowledge: { backend: "local", path: "", bucket: "", region: "us-west-2", aws_profile: "", project: "", volume: "sbx-knowledge", person: "" },
   // Cross-agent message board (`@vercel/board`) hosted alongside the control plane (`sbx serve`),
   // or external via url + egress secret. url: "" uses `[control] url` (`/v1/board/<profile>`).
   board: { enabled: false, url: "", secret: "", can: DEFAULT_SANDBOX_CAN, channels: [], mcp: true, cli: true, wake_on_inbox: true },
@@ -609,13 +613,15 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or secret = "<a secret of its secret provider, [secrets]>"`)
   if (which === "nitro" && !n.region && !process.env.AWS_REGION && !process.env.AWS_DEFAULT_REGION) refuse(`needs the AWS region of its cluster: [profiles.${name}.nitro] region = "us-west-2"`)
   const from = c.secrets!
-  if (from.provider !== "aws" && from.provider !== "1password") refuse(`[secrets] provider is "aws" or "1password", not ${JSON.stringify(from.provider)}`)
+  if (from.provider !== "aws" && from.provider !== "gcp" && from.provider !== "1password") refuse(`[secrets] provider is "aws", "gcp" or "1password", not ${JSON.stringify(from.provider)}`)
   if (typeof from.keep_hours !== "number" || !Number.isFinite(from.keep_hours) || from.keep_hours < 0) refuse(`[secrets] keep_hours is a number of hours, 0 or more, not ${JSON.stringify(from.keep_hours)}`)
   /** The profile's secret provider. Made only for a profile whose provider's credentials are a secret. */
   const secretProvider = (): SecretProvider =>
     from.provider === "1password"
       ? onePassword({ ...(from.vault ? { vault: from.vault } : {}), ...(from.account ? { account: from.account } : {}), keepHours: from.keep_hours })
-      : awsSecrets({ region: from.region, ...(awsProfile(from.profile, "secrets.profile") ? { profile: awsProfile(from.profile, "secrets.profile") } : {}) })
+      : from.provider === "gcp"
+        ? gcpSecrets({ ...(from.project ? { project: String(from.project) } : {}) })
+        : awsSecrets({ region: from.region, ...(awsProfile(from.profile, "secrets.profile") ? { profile: awsProfile(from.profile, "secrets.profile") } : {}) })
   if (x.llm !== "" && typeof x.llm !== "boolean") refuse(`[exe] llm is true, false or "" (leave the account as it is), not ${JSON.stringify(x.llm)}`)
   const tailnet = c.tailscale!.enabled === true
   const sshOn = c.ssh!.enabled === true
@@ -630,13 +636,16 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const knowledgeStore = (): KnowledgeStore => {
     if (madeStore) return madeStore
     const k = c.knowledge!
-    if (k.backend !== "local" && k.backend !== "s3" && k.backend !== "modal") {
-      throw new Error(`backend is "local" (a directory on this machine), "s3" (a bucket) or "modal" (a Modal Volume), not ${JSON.stringify(k.backend)}`)
+    if (k.backend !== "local" && k.backend !== "s3" && k.backend !== "gcs" && k.backend !== "modal") {
+      throw new Error(`backend is "local" (a directory on this machine), "s3" (a bucket), "gcs" (a Cloud Storage bucket) or "modal" (a Modal Volume), not ${JSON.stringify(k.backend)}`)
     }
+    const gcsProject = String(k.project || (from.provider === "gcp" ? from.project : "") || "")
     madeStore =
       k.backend === "s3"
         ? s3Store({ bucket: String(k.bucket ?? ""), region: String(k.region || "us-west-2"), ...(awsProfile(k.aws_profile, "knowledge.aws_profile") ? { profile: awsProfile(k.aws_profile, "knowledge.aws_profile") } : {}) })
-        : k.backend === "modal"
+        : k.backend === "gcs"
+          ? gcsStore({ bucket: String(k.bucket ?? ""), ...(gcsProject ? { project: gcsProject } : {}) })
+          : k.backend === "modal"
           ? (() => {
               if (!hasModal) throw new Error(`backend = "modal" keeps its volume in the Modal workspace of [modal], which this profile has no credentials for: [profiles.${name}.modal] profile = "..." or secret = "..."`)
               return modalVolumeStore({
@@ -671,7 +680,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const previewPanes = panesOf(c.preview!.repo)
   if (c.shared !== undefined && typeof c.shared !== "boolean") refuse(`shared is true or false, not ${JSON.stringify(c.shared)}`)
   const st = c.state!
-  if (!["", "aws", "cloudflare", "file"].includes(st.provider)) refuse(`[state] provider is "aws", "cloudflare" or "file", not ${JSON.stringify(st.provider)}`)
+  if (!["", "aws", "gcp", "cloudflare", "file"].includes(st.provider)) refuse(`[state] provider is "aws", "gcp", "cloudflare" or "file", not ${JSON.stringify(st.provider)}`)
   if (st.provider === "file" && !st.path) refuse(`[state] provider = "file" needs the SQLite file: path = "/var/lib/sbx/state.db"`)
   if ((c.shared as unknown) === true && !st.provider) {
     refuse(`shared = true is now said by where the sandboxes are kept. In its place: [profiles.${name}.state] provider = "aws" (a DynamoDB table, with your AWS sign-in) or "cloudflare" (a D1 database), then \`sbx state setup\` once`)
@@ -681,14 +690,24 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   /** The aws sign-in is the secret provider's, unless the state provider says another. */
   const fromAws = from.provider === "aws"
   const stateProfile = awsProfile(st.profile || (fromAws ? from.profile : ""), "state.profile")
+  const gcpProject = String(st.project || (from.provider === "gcp" ? from.project : "") || "")
   const state =
     st.provider === "aws"
       ? awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...(stateProfile ? { profile: stateProfile } : {}) })
-      : st.provider === "cloudflare"
-        ? checked("[state]", () => cloudflareState({ accountId: st.account_id, database: st.database, token: { from: secretProvider(), name: st.secret } }))
-        : st.provider === "file"
-          ? fileState({ path: st.path })
-          : undefined
+      : st.provider === "gcp"
+        ? checked("[state]", () =>
+            gcpState({
+              ...(gcpProject ? { project: gcpProject } : {}),
+              database: String(st.database || "sbx-state"),
+              collection: String(st.table || "sbx-state"),
+              ...(st.region ? { location: String(st.region) } : {}),
+            }),
+          )
+        : st.provider === "cloudflare"
+          ? checked("[state]", () => cloudflareState({ accountId: st.account_id, database: st.database, token: { from: secretProvider(), name: st.secret } }))
+          : st.provider === "file"
+            ? fileState({ path: st.path })
+            : undefined
 
   const cr = c.cron!
   if (!["", "modal"].includes(cr.provider)) refuse(`[cron] provider is "modal", not ${JSON.stringify(cr.provider)}`)

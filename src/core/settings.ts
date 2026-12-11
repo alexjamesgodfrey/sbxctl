@@ -11,19 +11,21 @@ import { DEFAULTS, todaysName } from "./toml.ts"
 
 /** By "section.key". */
 export const ABOUT: Readonly<Record<string, string>> = {
-  "secrets.provider": "where the sandbox provider's own credentials are kept when they are not on each person's machine: \"aws\" (Secrets Manager, read with the aws CLI) or \"1password\" (an item, read with the op CLI). [modal] secret and [exe] secret name a secret in it",
+  "secrets.provider": "where the sandbox provider's own credentials are kept when they are not on each person's machine: \"aws\" (Secrets Manager, read with the aws CLI), \"gcp\" (GCP Secret Manager, read with ADC, metadata, or gcloud) or \"1password\" (an item, read with the op CLI). [modal] secret and [exe] secret name a secret in it",
   "secrets.region": "for \"aws\": the region the secret is in",
   "secrets.profile": "for \"aws\": the local AWS profile that reads it, for this profile only; \"\" is your aws_profile, the one you name once for every profile (`sbx config aws-profile NAME`), else the aws CLI's default sign-in (yours, per machine)",
+  "secrets.project": "for \"gcp\": the GCP project ID holding the secret; \"\" is the ambient project (GOOGLE_CLOUD_PROJECT, ADC, metadata, or gcloud)",
   "secrets.vault": "for \"1password\": the vault the item is in",
   "secrets.account": "for \"1password\": which of your accounts, when you have several (yours, per machine)",
   "secrets.keep_hours": "for \"1password\", which asks you to approve each time it is read: how many hours what was read is kept on your machine, in a file only you can read, before it is asked again. 0: never kept, and asked every time (yours, per machine)",
 
-  "state.provider": "where the profile's sandboxes are kept for everyone who uses it: \"aws\" (a DynamoDB table), \"cloudflare\" (a D1 database) or \"file\" (a SQLite file, for the people of one machine, such as a control plane). A profile with one is shared; \"\" keeps its sandboxes on each machine. Made once with `sbx state setup`",
-  "state.table": "for \"aws\": the DynamoDB table",
-  "state.region": "for \"aws\": the table's region; \"\" is [secrets] region when the secret provider is AWS, else us-west-2",
+  "state.provider": "where the profile's sandboxes are kept for everyone who uses it: \"aws\" (a DynamoDB table), \"gcp\" (a Cloud Firestore database), \"cloudflare\" (a D1 database) or \"file\" (a SQLite file, for the people of one machine, such as a control plane). A profile with one is shared; \"\" keeps its sandboxes on each machine. Made once with `sbx state setup`",
+  "state.table": "for \"aws\": the DynamoDB table; for \"gcp\": the Firestore collection name",
+  "state.region": "for \"aws\": the table's region (\"\" is [secrets] region when the secret provider is AWS, else us-west-2); for \"gcp\": the Firestore database location when `sbx state setup` creates it (default us-central1)",
   "state.profile": "for \"aws\": the local AWS profile that reaches it, for this profile only; \"\" is [secrets] profile when the secret provider is AWS, else your aws_profile (`sbx config aws-profile NAME`), else the aws CLI's default sign-in (yours, per machine)",
+  "state.project": "for \"gcp\": the GCP project ID; \"\" is [secrets] project when the secret provider is GCP, else the ambient project",
   "state.account_id": "for \"cloudflare\": the Cloudflare account's id",
-  "state.database": "for \"cloudflare\": the D1 database, by name",
+  "state.database": "for \"cloudflare\": the D1 database, by name; for \"gcp\": the Firestore database ID (\"sbx-state\" or \"(default)\")",
   "state.path": "for \"file\": the SQLite file, made when it is first used. Not on a network share: its locks don't hold there",
   "state.secret": "for \"cloudflare\": the API token, a secret of the profile's secret provider ([secrets]) with the field api_token; it needs \"D1: Edit\"",
 
@@ -190,11 +192,12 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "codex_app.enabled": "the Codex desktop app on this machine gets each sandbox as a remote connection, its repos as project folders; needs [ssh] and [codex] (yours, per machine)",
 
-  "knowledge.backend": "where the profile keeps what should outlast its sandboxes, by repo and by person: \"local\" (a directory on this machine), \"s3\" (a bucket a team shares) or \"modal\" (a Modal Volume v2 in the profile's Modal workspace)",
+  "knowledge.backend": "where the profile keeps what should outlast its sandboxes, by repo and by person: \"local\" (a directory on this machine), \"s3\" (an S3 bucket a team shares), \"gcs\" (a Google Cloud Storage bucket) or \"modal\" (a Modal Volume v2 in the profile's Modal workspace)",
   "knowledge.path": "for \"local\": the directory; \"\" is knowledge in sbx's state directory (yours, per machine)",
-  "knowledge.bucket": "for \"s3\": the bucket (made once by infra/knowledge)",
+  "knowledge.bucket": "for \"s3\" or \"gcs\": the bucket (for S3, made once by infra/knowledge)",
   "knowledge.region": "for \"s3\": the bucket's region",
   "knowledge.aws_profile": "for \"s3\": the AWS sign-in to reach it with, for this profile only; \"\" is your aws_profile (`sbx config aws-profile NAME`), else the aws CLI's default sign-in (yours, per machine)",
+  "knowledge.project": "for \"gcs\": the GCP project ID; \"\" is [secrets] project when the secret provider is GCP, else the ambient project",
   "knowledge.volume": "for \"modal\": the Modal Volume's name (created as a Volume v2 on first use, in the workspace and environment of [modal])",
   "knowledge.person": "who you are in the knowledge store; \"\" is the GitHub name `gh` is signed in with, else this machine's account (yours, per machine)",
 

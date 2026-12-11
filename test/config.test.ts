@@ -300,7 +300,7 @@ describe("config.toml", () => {
     expect(from1Password.provider.credentials).toBe("secret sbx-modal in 1Password (vault Engineering; kept on this machine for 12 h)")
     // One secret provider for a team, set once for every profile.
     expect(root('[defaults.secrets]\nprovider = "1password"\n' + net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n').profile("solo").provider.credentials).toBe("secret sbx-modal in 1Password (any vault; kept on this machine for 12 h)")
-    expect(refusal(() => root(net + '[profiles.solo.modal]\nsecret = "x"\n[profiles.solo.secrets]\nprovider = "vault"\n').profile("solo"))).toBe('profile solo: [secrets] provider is "aws" or "1password", not "vault"')
+    expect(refusal(() => root(net + '[profiles.solo.modal]\nsecret = "x"\n[profiles.solo.secrets]\nprovider = "vault"\n').profile("solo"))).toBe('profile solo: [secrets] provider is "aws", "gcp" or "1password", not "vault"')
     // 1Password asks a person to approve, so what it gave is kept for a while: how long is each person's own to say.
     const asked = root(net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n[profiles.solo.secrets]\nprovider = "1password"\nkeep_hours = 0\n').profile("solo")
     expect(asked.provider.credentials).toBe("secret sbx-modal in 1Password (any vault; asked every time)")
@@ -331,7 +331,7 @@ describe("config.toml", () => {
     expect(before.profile("solo").provider).toMatchObject({ description: "Modal acme/dev", credentials: "secret team/dev/modal in AWS Secrets Manager (eu-west-1)" })
     const settings = before.describe!("solo")
     const section = (name: string) => Object.fromEntries((settings.sections.find((s) => s.name === name)?.entries ?? []).map((e) => [e.key, `${JSON.stringify(e.value)} (${e.from})`]))
-    expect(section("secrets")).toEqual({ provider: '"aws" (default)', region: '"eu-west-1" (yours)', profile: '"team" (yours)', vault: '"" (default)', account: '"" (default)', keep_hours: "12 (default)" })
+    expect(section("secrets")).toEqual({ provider: '"aws" (default)', region: '"eu-west-1" (yours)', profile: '"team" (yours)', project: '"" (default)', vault: '"" (default)', account: '"" (default)', keep_hours: "12 (default)" })
     expect(section("modal")).toMatchObject({ secret: '"team/dev/modal" (yours)' })
     expect(Object.keys(section("modal"))).not.toContain("aws_secret")
     const exeBefore = root('[profiles.solo]\nprovider = "exe"\n' + net + '[profiles.solo.exe]\naws_secret = "team/exe"\naws_region = "eu-west-1"\n').profile("solo")
@@ -873,7 +873,7 @@ describe("co-authors", () => {
       'profile a: [knowledge] bucket is the name of an S3 bucket, not ""',
     )
     expect(refusal(() => root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "efs"\n').profile("a"))).toBe(
-      'profile a: [knowledge] backend is "local" (a directory on this machine), "s3" (a bucket) or "modal" (a Modal Volume), not "efs"',
+      'profile a: [knowledge] backend is "local" (a directory on this machine), "s3" (a bucket), "gcs" (a Cloud Storage bucket) or "modal" (a Modal Volume), not "efs"',
     )
   })
 

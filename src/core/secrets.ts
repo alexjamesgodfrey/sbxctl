@@ -73,8 +73,8 @@ export const secretFields = async <K extends string>(ref: SecretRef, what: strin
     const said = cause instanceof Error ? cause.message : String(cause)
     // On a control plane, the usual cause: its role reads only the secrets it is let read.
     const onControlPlane = process.env.SBX_SERVED === "1" || process.env.SBX_STORED_PROFILES !== undefined
-    const hint = onControlPlane && /AccessDenied|ResourceNotFound|not authorized/i.test(said)
-      ? ` (it is read by exactly the name ${ref.name}, from the profile's [secrets], with the control plane's own credentials: a control plane must be allowed to read it, which with sbx-infra is SBX_CONTROL_READ_SECRETS)`
+    const hint = onControlPlane && /AccessDenied|ResourceNotFound|not authorized|PERMISSION_DENIED|NOT_FOUND|refused access|was not found/i.test(said)
+      ? ` (it is read by exactly the name ${ref.name}, from the profile's [secrets], with the control plane's own credentials: a control plane must be allowed to read it, which with infra/control or infra/control-gcp is SBX_CONTROL_READ_SECRETS)`
       : ""
     throw new SbxError({ message: `could not read ${what} from ${describeSecret(ref)}: ${said}${hint}`, cause })
   }
