@@ -57,7 +57,7 @@ export const awsStaticHosts = (region: string): string[] => [...AWS_GLOBAL, ...A
 const CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 
 const EDGE_IMAGE: ImageSpec = {
-  base: "python:3.12-slim-bookworm",
+  base: "python:3.12-slim-trixie",
   steps: [
     { id: "edge-packages", order: 10, commands: ["RUN python3 -m pip install --no-cache-dir 'aiohttp>=3.10' 'cryptography>=43'"] },
     fileStep("edge", 20, [{ path: "/opt/sbx/edge.py", content: edge }]),

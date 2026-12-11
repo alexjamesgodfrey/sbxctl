@@ -213,7 +213,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "board.wake_on_inbox": "automatically wake a sleeping sandbox in this profile when a new message or mention lands in its board inbox (true by default)",
 
   "image.enabled": "turns on images made ahead of time: the commands `sbx image build` and `sbx image bake` (Modal, AWS Nitro and local Docker), and the two settings below. Off: every new sandbox is built from sbxctl's base, cloned and set up",
-  "image.base": "the image the sandbox image is built on, in place of python:3.12-slim-bookworm: a registry reference such as \"ubuntu:24.04\" (Debian or Ubuntu underneath). The plugins' layers still go on top. Only new sandboxes get it",
+  "image.base": "the image the sandbox image is built on, in place of python:3.12-slim-trixie: a registry reference such as \"ubuntu:24.04\" (Debian or Ubuntu underneath). The plugins' layers still go on top. Only new sandboxes get it",
   "image.prebuilt": "an image built ahead of time that new sandboxes start from: the id `sbx image build` or `sbx image bake` printed, as it is. Layers the profile has gained since are added on top; after a change to image.base, make it again",
 
   "coauthors.enabled": "a commit made by the sandbox's shared account (T3, Rex, an agent) names the people connected at that moment, each in a Co-authored-by trailer; needs [ssh]",

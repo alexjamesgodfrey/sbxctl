@@ -380,7 +380,7 @@ slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
 
 `[image]`, off unless `enabled = true`, is for a profile that wants more say over its image:
 
-- `base`: what the image is built on, in place of sbx's own `python:3.12-slim-bookworm`. A
+- `base`: what the image is built on, in place of sbx's own `python:3.12-slim-trixie`. A
   registry reference (`"ubuntu:24.04"`, `"ghcr.io/acme/base:1"`), Debian or Ubuntu underneath,
   since the plugins' layers install with apt. It need not have Python. Node 24 is installed with
   apt as on sbx's own base; a base that has another Node earlier on the `PATH` keeps using that.

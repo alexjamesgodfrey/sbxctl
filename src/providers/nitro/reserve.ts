@@ -34,7 +34,7 @@ const EXPIRES = "sbxctl.dev/expires"
 /** What the pods next to a sandbox ask for (cluster.ts), for the two there usually are: an edge and the egress proxy. */
 const BESIDE = { cpuMilli: 500, memoryMiB: 1024 }
 /** For room without the profile's image (`--no-image`): the one the egress proxy runs, which the cluster pulls anyway. */
-const SMALL_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-bookworm"
+const SMALL_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-trixie"
 const TTL = { usual: 30 * 60, least: 60, most: 12 * 3600 }
 /** Trap TERM/INT on the hold container so Kubernetes preemption ends it right away without waiting for SIGKILL. */
 export const HOLD_COMMAND = [

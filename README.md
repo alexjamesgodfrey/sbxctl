@@ -857,7 +857,7 @@ browser](#the-browser)). `-p P` can go before or after the command.
 $ sbx plan api -p work
 api (profile work, Modal acme/dev)
   4 CPU, 8192 MiB, runtime vm, up to 24 h
-  image: python:3.12-slim-bookworm + base, node, cli-tools, tailscale, t3, codex, claude, lazyvim, rex, aws-nss, docker
+  image: python:3.12-slim-trixie + base, node, cli-tools, tailscale, t3, codex, claude, lazyvim, rex, aws-nss, docker
   environment: ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, AWS_ACCESS_KEY_ID, …
   egress headers added for: github.com, api.github.com, uploads.github.com, raw.githubusercontent.com
   sidecars: edge (512 MiB, own identity)
@@ -1577,7 +1577,7 @@ Off unless a profile turns it on:
 ```toml
 [profiles.work.image]
 enabled = true
-base = "ubuntu:24.04"     # optional: what the image is built on, in place of python:3.12-slim-bookworm
+base = "ubuntu:24.04"     # optional: what the image is built on, in place of python:3.12-slim-trixie
 prebuilt = ""             # the id `sbx image build` or `sbx image bake` printed
 ```
 

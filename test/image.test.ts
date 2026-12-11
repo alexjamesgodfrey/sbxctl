@@ -94,7 +94,7 @@ const setup = async (plugins: ReadonlyArray<SandboxPlugin>, provider: FakeProvid
 const stepsOf = (provider: FakeProvider, instance: number) => [...provider.instances[instance]!.files.keys()].filter((path) => /\/(boot|post|stop)\.d\//.test(path)).sort()
 
 describe("an image's id", () => {
-  const spec = { base: "python:3.12-slim-bookworm", steps: [{ id: "b", order: 20, commands: ["RUN b"] }, { id: "a", order: 10, commands: ["RUN a"] }] }
+  const spec = { base: "python:3.12-slim-trixie", steps: [{ id: "b", order: 20, commands: ["RUN b"] }, { id: "a", order: 10, commands: ["RUN a"] }] }
 
   test("says who holds the image and what is in it, and is read back", () => {
     const id = prebuiltId("modal", "im-01/with:odd", spec)
@@ -131,7 +131,7 @@ describe("a profile without the plugin", () => {
     const { engine, provider } = await setup([noisy("agent", "harness")])
     await run(engine.up("web", { open: false }))
     const request = provider.requests[0]!.image as unknown as { spec: { base: string; prebuilt?: string } }
-    expect(request.spec.base).toBe("python:3.12-slim-bookworm")
+    expect(request.spec.base).toBe("python:3.12-slim-trixie")
     expect(request.spec.prebuilt).toBeUndefined()
     expect(stepsOf(provider, 0).some((path) => path.includes("image"))).toBe(false)
   })
@@ -286,7 +286,7 @@ describe("a prebuilt image", () => {
   })
 
   test("of another provider is not used: a sandbox here is built from the base", async () => {
-    const id = prebuiltId("modal", "im-9", { base: "python:3.12-slim-bookworm", steps: [] })
+    const id = prebuiltId("modal", "im-9", { base: "python:3.12-slim-trixie", steps: [] })
     const { engine, provider } = await setup([image({ prebuilt: id })])
     await run(engine.up("web", { open: false }))
     expect((provider.requests[0]!.image as unknown as { spec: { prebuilt?: string } }).spec.prebuilt).toBeUndefined()
