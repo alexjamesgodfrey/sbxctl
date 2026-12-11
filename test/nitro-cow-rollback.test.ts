@@ -444,6 +444,7 @@ exec ${JSON.stringify(realZstd)} "$@"
         withXfs: boolean
         failOverlayOnBtrfs?: boolean
         procFilesystems: string
+        loopDevDir?: string
       }) {
         const sub = mkdtempSync(join(dir, "case-"))
         const runDir = join(sub, "run")
@@ -475,6 +476,7 @@ exec ${JSON.stringify(realZstd)} "$@"
           SBX_ROOT_DIR: rootDir,
           SBX_DISK_BACKING_DIR: backingDir,
           SBX_PROC_FILESYSTEMS: procFs,
+          ...(opts.loopDevDir ? { SBX_LOOP_DEV_DIR: opts.loopDevDir } : {}),
         }
         const res = await runCmd(
           "bash",
@@ -527,6 +529,22 @@ exec ${JSON.stringify(realZstd)} "$@"
         expect(c3.res.status).toBe(0)
         expect(readFileSync(join(c3.runDir, "sbx-disk-fs"), "utf8").trim()).toBe("ext4")
         expect(c3.res.stdout).toContain(`FS=ext4 UPPER=${c3.diskDir}/upper`)
+
+        // Case 3b: no /dev/loop-control or /dev/loop0 -> short-circuits straight to bind without running mkfs.*!
+        const noLoopDir = join(dir, "no-loop-dev")
+        mkdirSync(noLoopDir, { recursive: true })
+        const c3b = await runInitDisk({
+          withBtrfs: true,
+          withXfs: true,
+          procFilesystems: "nodev\toverlay\n\tbtrfs\n\txfs\n\text4\n",
+          loopDevDir: noLoopDir,
+        })
+        expect(c3b.res.status).toBe(0)
+        expect(readFileSync(join(c3b.runDir, "sbx-disk-fs"), "utf8").trim()).toBe("bind")
+        expect(c3b.res.stdout).toContain(`FS=bind UPPER=${c3b.diskDir}/upper`)
+        expect(c3b.log).not.toContain("mkfs.btrfs")
+        expect(c3b.log).not.toContain("mkfs.xfs")
+        expect(c3b.log).not.toContain("mkfs.ext4")
 
         // Case 4: btrfs live snapshots retain at most 3, archive root stays `upper/`, and <20% free prunes!
         const snapSub = mkdtempSync(join(dir, "btrfs-snap-"))

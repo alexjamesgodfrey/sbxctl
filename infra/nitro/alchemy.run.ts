@@ -177,6 +177,8 @@ const NODE_DISK_THROUGHPUT = Config.String("SBX_NODE_DISK_THROUGHPUT").pipe(Conf
 const NODE_DISK_IOPS = Config.String("SBX_NODE_DISK_IOPS").pipe(Config.withDefault("6000"))
 /** "auto" (NVMe instance-store primary + gp3 fallback, default), "instance-store" (NVMe only), or "gp3" (node EBS only). */
 const NODE_STORAGE = Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("auto"))
+/** Optional comma-separated EC2 instance type(s) to pin (e.g. "m8gd.16xlarge") for consistent benchmarking. */
+const NODE_INSTANCE_TYPE = Config.String("SBX_NODE_INSTANCE_TYPE").pipe(Config.withDefault(""))
 /** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks 200 GiB on instance-store or disk/3 capped at 80 GiB on auto/gp3). */
 const CACHE_MAX_GB = Config.String("SBX_CACHE_MAX_GB").pipe(Config.withDefault(""))
 /** Optional ECR/container image containing `/usr/local/bin/sbx-node-daemon` (defaults to Python DaemonSets when unset). */
@@ -268,6 +270,15 @@ export default Alchemy.Stack(
       )
     }
     const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
+    const nodeInstanceTypes = (yield* NODE_INSTANCE_TYPE)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+    for (const it of nodeInstanceTypes) {
+      if (!/^[a-z0-9-]+\.[a-z0-9]+$/.test(it)) {
+        throw new Error(`SBX_NODE_INSTANCE_TYPE has invalid instance type ${JSON.stringify(it)}`)
+      }
+    }
     const group = `${prefix}-users`
     const labels = { "sbxctl.dev/app": app }
 
@@ -1084,11 +1095,15 @@ export default Alchemy.Stack(
           // A node that is always there is a general purpose one, with 4 GiB to a vCPU: what a sandbox
           // is given of memory is its own, so memory is what runs out. One that comes for the
           // sandboxes waiting is whichever fits them.
-          { key: "eks.amazonaws.com/instance-category", operator: "In", values: opts?.cpus ? ["m"] : ["c", "m", "r"] },
-          { key: "eks.amazonaws.com/instance-generation", operator: "Gt", values: ["6"] },
+          ...(nodeInstanceTypes.length > 0
+            ? [{ key: "node.kubernetes.io/instance-type", operator: "In", values: nodeInstanceTypes }]
+            : [
+                { key: "eks.amazonaws.com/instance-category", operator: "In", values: opts?.cpus ? ["m"] : ["c", "m", "r"] },
+                { key: "eks.amazonaws.com/instance-generation", operator: "Gt", values: ["6"] },
+                ...(opts?.cpus ? [{ key: "eks.amazonaws.com/instance-cpu", operator: "In", values: [opts.cpus] }] : []),
+              ]),
           { key: "topology.kubernetes.io/zone", operator: "In", values: [zone] },
           ...(opts?.nvme ? [{ key: "eks.amazonaws.com/instance-local-nvme", operator: "Gt", values: ["0"] }] : []),
-          ...(opts?.cpus ? [{ key: "eks.amazonaws.com/instance-cpu", operator: "In", values: [opts.cpus] }] : []),
         ],
       },
     })

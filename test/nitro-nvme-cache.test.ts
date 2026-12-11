@@ -1213,6 +1213,8 @@ describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
   test("infra/nitro/alchemy.run.ts defines NVMe auto + gp3 fallback NodePools, safe WarmNodes (no weight+replicas CEL conflict), DiskPressure-safe cache clamping, OnDelete + 120s drain blob-cache, peer NetworkPolicy, and 120s snapshot-proxy drain", () => {
     const infra = readFileSync(join(REPO_ROOT, "infra", "nitro", "alchemy.run.ts"), "utf8")
     expect(infra).toContain('Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("auto"))')
+    expect(infra).toContain('Config.String("SBX_NODE_INSTANCE_TYPE").pipe(Config.withDefault(""))')
+    expect(infra).toContain("node.kubernetes.io/instance-type")
     expect(infra).toContain("weight: 50")
     expect(infra).toContain("weight: 10")
     expect(infra).toContain("`${prefix}-gp3`")

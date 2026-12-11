@@ -746,6 +746,14 @@ _sbx_smoke_test_overlay() {
   return 1
 }
 
+_sbx_has_loop_dev() {
+  local dev_dir="${SBX_LOOP_DEV_DIR:-/dev}"
+  if [ -z "${SBX_LOOP_DEV_DIR:-}" ] && [ -n "${SBX_PROC_FILESYSTEMS:-}" ]; then
+    return 0
+  fi
+  [ -e "${dev_dir}/loop-control" ] || [ -e "${dev_dir}/loop0" ]
+}
+
 _sbx_init_disk() {
   local gib="${1:-30}"
   local backing="${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}"
@@ -762,65 +770,67 @@ _sbx_init_disk() {
     return 0
   fi
 
-  # Tier A: btrfs (preferred — <10ms atomic subvolume CoW snapshots)
-  local mkfs_btrfs btrfs_bin
-  mkfs_btrfs=$(_sbx_find_bin mkfs.btrfs || true)
-  btrfs_bin=$(_sbx_find_bin btrfs || true)
-  if [ -n "$mkfs_btrfs" ] && [ -n "$btrfs_bin" ] && _sbx_kernel_has_fs btrfs; then
-    rm -f "$img" 2>/dev/null || true
-    if truncate -s "${gib}G" "$img" 2>/dev/null \
-      && { "$mkfs_btrfs" -q -f -K -O no-holes,free-space-tree "$img" >/dev/null 2>&1 || "$mkfs_btrfs" -f -K -O no-holes,free-space-tree "$img" >/dev/null 2>&1 || "$mkfs_btrfs" -f "$img" >/dev/null 2>&1; } \
-      && mount -o loop,noatime,compress=no,space_cache=v2 "$img" "$DISK" 2>/dev/null; then
-      # OverlayFS requires upperdir and workdir inside the SAME btrfs subvolume to avoid EXDEV.
-      if "$btrfs_bin" subvolume create "$DISK/active" >/dev/null 2>&1 \
-        && "$btrfs_bin" subvolume create "$DISK/docker" >/dev/null 2>&1 \
-        && mkdir -p "$DISK/active/upper" "$DISK/active/work" \
-        && _sbx_smoke_test_overlay "$DISK/active/upper" "$DISK/active/work"; then
-        printf '%s\n' "btrfs" > "${RUN_DIR}/sbx-disk-fs"
-        _sbx_refresh_disk_vars
-        return 0
+  if _sbx_has_loop_dev; then
+    # Tier A: btrfs (preferred — <10ms atomic subvolume CoW snapshots)
+    local mkfs_btrfs btrfs_bin
+    mkfs_btrfs=$(_sbx_find_bin mkfs.btrfs || true)
+    btrfs_bin=$(_sbx_find_bin btrfs || true)
+    if [ -n "$mkfs_btrfs" ] && [ -n "$btrfs_bin" ] && _sbx_kernel_has_fs btrfs; then
+      rm -f "$img" 2>/dev/null || true
+      if truncate -s "${gib}G" "$img" 2>/dev/null \
+        && { "$mkfs_btrfs" -q -f -K -O no-holes,free-space-tree "$img" >/dev/null 2>&1 || "$mkfs_btrfs" -f -K -O no-holes,free-space-tree "$img" >/dev/null 2>&1 || "$mkfs_btrfs" -f "$img" >/dev/null 2>&1; } \
+        && mount -o loop,noatime,compress=no,space_cache=v2 "$img" "$DISK" 2>/dev/null; then
+        # OverlayFS requires upperdir and workdir inside the SAME btrfs subvolume to avoid EXDEV.
+        if "$btrfs_bin" subvolume create "$DISK/active" >/dev/null 2>&1 \
+          && "$btrfs_bin" subvolume create "$DISK/docker" >/dev/null 2>&1 \
+          && mkdir -p "$DISK/active/upper" "$DISK/active/work" \
+          && _sbx_smoke_test_overlay "$DISK/active/upper" "$DISK/active/work"; then
+          printf '%s\n' "btrfs" > "${RUN_DIR}/sbx-disk-fs"
+          _sbx_refresh_disk_vars
+          return 0
+        fi
+        umount "$DISK" 2>/dev/null || umount -l "$DISK" 2>/dev/null || true
       fi
-      umount "$DISK" 2>/dev/null || umount -l "$DISK" 2>/dev/null || true
+      rm -f "$img" 2>/dev/null || true
     fi
-    rm -f "$img" 2>/dev/null || true
-  fi
 
-  # Tier B: xfs with reflinks (secondary CoW fallback)
-  local mkfs_xfs
-  mkfs_xfs=$(_sbx_find_bin mkfs.xfs || true)
-  if [ -n "$mkfs_xfs" ] && _sbx_kernel_has_fs xfs; then
-    rm -f "$img" 2>/dev/null || true
-    if truncate -s "${gib}G" "$img" 2>/dev/null \
-      && "$mkfs_xfs" -q -f -K -m reflink=1,crc=1 "$img" >/dev/null 2>&1 \
-      && mount -o loop,noatime "$img" "$DISK" 2>/dev/null; then
-      if mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" \
-        && _sbx_smoke_test_overlay "$DISK/upper" "$DISK/work"; then
-        printf '%s\n' "xfs" > "${RUN_DIR}/sbx-disk-fs"
-        _sbx_refresh_disk_vars
-        return 0
+    # Tier B: xfs with reflinks (secondary CoW fallback)
+    local mkfs_xfs
+    mkfs_xfs=$(_sbx_find_bin mkfs.xfs || true)
+    if [ -n "$mkfs_xfs" ] && _sbx_kernel_has_fs xfs; then
+      rm -f "$img" 2>/dev/null || true
+      if truncate -s "${gib}G" "$img" 2>/dev/null \
+        && "$mkfs_xfs" -q -f -K -m reflink=1,crc=1 "$img" >/dev/null 2>&1 \
+        && mount -o loop,noatime "$img" "$DISK" 2>/dev/null; then
+        if mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" \
+          && _sbx_smoke_test_overlay "$DISK/upper" "$DISK/work"; then
+          printf '%s\n' "xfs" > "${RUN_DIR}/sbx-disk-fs"
+          _sbx_refresh_disk_vars
+          return 0
+        fi
+        umount "$DISK" 2>/dev/null || umount -l "$DISK" 2>/dev/null || true
       fi
-      umount "$DISK" 2>/dev/null || umount -l "$DISK" 2>/dev/null || true
+      rm -f "$img" 2>/dev/null || true
     fi
-    rm -f "$img" 2>/dev/null || true
-  fi
 
-  # Tier C: ext4 (universal fallback)
-  local mkfs_ext4
-  mkfs_ext4=$(_sbx_find_mkfs || true)
-  if [ -n "$mkfs_ext4" ]; then
-    rm -f "$img" 2>/dev/null || true
-    if truncate -s "${gib}G" "$img" 2>/dev/null \
-      && "$mkfs_ext4" -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard -O ^has_journal "$img" >/dev/null 2>&1 \
-      && mount -o loop,noatime "$img" "$DISK" 2>/dev/null; then
-      if mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" \
-        && _sbx_smoke_test_overlay "$DISK/upper" "$DISK/work"; then
-        printf '%s\n' "ext4" > "${RUN_DIR}/sbx-disk-fs"
-        _sbx_refresh_disk_vars
-        return 0
+    # Tier C: ext4 (universal fallback)
+    local mkfs_ext4
+    mkfs_ext4=$(_sbx_find_mkfs || true)
+    if [ -n "$mkfs_ext4" ]; then
+      rm -f "$img" 2>/dev/null || true
+      if truncate -s "${gib}G" "$img" 2>/dev/null \
+        && "$mkfs_ext4" -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard -O ^has_journal "$img" >/dev/null 2>&1 \
+        && mount -o loop,noatime "$img" "$DISK" 2>/dev/null; then
+        if mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" \
+          && _sbx_smoke_test_overlay "$DISK/upper" "$DISK/work"; then
+          printf '%s\n' "ext4" > "${RUN_DIR}/sbx-disk-fs"
+          _sbx_refresh_disk_vars
+          return 0
+        fi
+        umount "$DISK" 2>/dev/null || umount -l "$DISK" 2>/dev/null || true
       fi
-      umount "$DISK" 2>/dev/null || umount -l "$DISK" 2>/dev/null || true
+      rm -f "$img" 2>/dev/null || true
     fi
-    rm -f "$img" 2>/dev/null || true
   fi
 
   # Tier D: bind mount fallback
