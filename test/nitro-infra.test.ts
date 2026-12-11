@@ -10,10 +10,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import {
+  NODE_DAEMON_BIN,
+  SNAPSHOT_PROXY_IMAGE,
+  buildDaemonCommand,
   buildNodePoolRequirements,
   buildNodePools,
   buildSystemControlRoleRules,
   parseNodeInstanceTypes,
+  resolveDaemonImage,
   resolveStorageConfig,
   validateControlCidr,
 } from "../infra/nitro/spec.ts"
@@ -134,17 +138,41 @@ describe("infra/nitro/spec.ts validators and builders", () => {
       "team-agent-master",
     ])
   })
+  test("resolveDaemonImage and buildDaemonCommand configure Rust node-daemon and trixie snapshot-proxy without Python blob/node fallbacks", () => {
+    expect(resolveDaemonImage("", "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images")).toBe(
+      "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-node-daemon",
+    )
+    expect(resolveDaemonImage("  123.dkr.ecr.us-west-2.amazonaws.com/custom:v2  ", "ignored")).toBe(
+      "123.dkr.ecr.us-west-2.amazonaws.com/custom:v2",
+    )
+    expect(() => resolveDaemonImage("", "  ")).toThrow()
+    expect(SNAPSHOT_PROXY_IMAGE).toBe("public.ecr.aws/docker/library/python:3.12-slim-trixie")
+    expect(buildDaemonCommand("blob-cache")).toEqual([NODE_DAEMON_BIN, "blob-cache", "/etc/sbx-cache-cfg/config.json"])
+    expect(buildDaemonCommand("node-proxy")).toEqual([NODE_DAEMON_BIN, "node-proxy", "/etc/sbx-node-proxy-cfg/config.json"])
+    expect(buildDaemonCommand("snapshot-proxy")).toEqual([
+      "python3",
+      "/etc/sbx-snapshot-cfg/snapshot-daemon.py",
+      "/etc/sbx-snapshot-cfg/config.json",
+    ])
+  })
 })
 
 describe("infra/nitro/alchemy.run.ts & infra/control/alchemy.run.ts wiring regressions", () => {
-  test("preserves main baseline and adds PR 2 RBAC, system namespace, control principals, and network outputs", () => {
+  test("preserves main baseline, x509.ts import, shared DaemonSets, NetworkPolicies, and Agent Gateway SG rules", () => {
     const src = readFileSync(join(REPO_ROOT, "infra", "nitro", "alchemy.run.ts"), "utf8")
     const controlSrc = readFileSync(join(REPO_ROOT, "infra", "control", "alchemy.run.ts"), "utf8")
+    expect(src).not.toContain('"pods/proxy"')
+    expect(src).not.toContain("blob-cache.py")
+    expect(src).not.toContain("node-proxy.py")
     for (const token of [
-      'from "./spec.ts"', "python:3.12-slim-trixie", "secretsmanager:DeleteSecret",
+      'from "./spec.ts"', 'from "../../src/providers/nitro/x509.ts"', "python:3.12-slim-trixie", "secretsmanager:DeleteSecret",
+      'buildDaemonCommand("blob-cache")', 'buildDaemonCommand("node-proxy")', 'buildDaemonCommand("snapshot-proxy")',
       'resources: ["nodes"], verbs: ["get", "list", "watch"]', 'const systemNamespaceName = `${app}-system`',
-      '"SystemNamespace"', '"SystemControlRole"', '"SystemControlRoleBinding"',
+      '"SystemNamespace"', '"SystemControlRole"', '"SystemControlRoleBinding"', '"SnapshotProxy"', '"NodeProxy"', '"BlobCache"',
       "buildSystemControlRoleRules", "CONTROL_PRINCIPALS", "systemNamespace: systemNamespaceName",
+      "node-proxy-auth", "snapshot-proxy-auth", "agent-master", "egress-ca", "egress-ca-pub", "agent-gateway",
+      "sandbox-isolation", '"sbx_daemon_lib.py"', "runAsNonRoot: true", 'updateStrategy: { type: "OnDelete" }',
+      'internalTrafficPolicy: "Local"', 'values: ["sandbox", "standby"]', 'values: ["sandbox", "standby", "snapshot"]',
       "vpcId: network.vpcId", "privateSubnetIds: network.privateSubnetIds",
       "clusterSecurityGroupId: cluster.resourcesVpcConfig.clusterSecurityGroupId",
     ]) {

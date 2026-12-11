@@ -441,6 +441,29 @@ export interface FakeK8sServerOptions {
   readonly onPortForwardOpen?: (ws: any, pod: string, port: number) => void
 }
 
+let cachedLocalTls: { cert: string; key: string; ca: string } | null = null
+export function getLocalhostTlsPair(): { cert: string; key: string; ca: string } {
+  if (cachedLocalTls) return cachedLocalTls
+  const dir = mkdtempSync(join(tmpdir(), "sbx-fake-k8s-"))
+  try {
+    const ca = generateSelfSignedCa("fake-k8s-ca")
+    writeFileSync(join(dir, "ca.crt"), ca.caCert)
+    writeFileSync(join(dir, "ca.key"), ca.caKey)
+    writeFileSync(join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1,DNS:localhost\n")
+    const run = (args: string[], input?: string) => {
+      const r = spawnSync("openssl", args, { input, encoding: "utf8" })
+      if (r.status !== 0) throw new Error(`openssl failed: ${r.stderr}`)
+      return r.stdout
+    }
+    const csr = run(["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", join(dir, "srv.key"), "-subj", "/CN=127.0.0.1"])
+    const cert = run(["x509", "-req", "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir, "ext.cnf")], csr)
+    cachedLocalTls = { cert, key: readFileSync(join(dir, "srv.key"), "utf8"), ca: ca.caCert }
+    return cachedLocalTls
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 export const createFakeK8sServer = (opts: FakeK8sServerOptions = {}) => {
   const ns = opts.namespace ?? "sbx"
   const dir = mkdtempSync(join(tmpdir(), "sbx-fake-k8s-"))

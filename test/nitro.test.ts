@@ -27,6 +27,7 @@ import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3Snaps
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import { defaultNitroTransport, type NitroTransport } from "../src/providers/nitro/types.ts"
 import { fakeNitro, type FakeNitro } from "./fake-nitro.ts"
+import { ensureNodeDaemonBin } from "./helpers/daemon-bin.ts"
 
 const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
@@ -1167,7 +1168,7 @@ describe("layer.py helper", () => {
 describe("snapshot.py sidecar", () => {
   const SNAPSHOT_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "snapshot.py")
   const LAYER_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "layer.py")
-  const BLOB_CACHE_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "blob-cache.py")
+  const daemonBin = ensureNodeDaemonBin()
   const hasPython = Bun.spawnSync(["python3", "--version"]).exitCode === 0
 
   const startHttp = (handler: (req: IncomingMessage, res: ServerResponse, body: Buffer) => void | boolean) =>
@@ -1555,7 +1556,7 @@ describe("snapshot.py sidecar", () => {
     }
   })
 
-  test.skipIf(!hasPython)("presigned direct S3 upload/ranged-restore, chunk stall retry, proxy fallback, and Tier 2 blob-cache", async () => {
+  test.skipIf(!hasPython || !daemonBin)("presigned direct S3 upload/ranged-restore, chunk stall retry, proxy fallback, and Tier 2 blob-cache", async () => {
     const dir = mkdtempSync(join(tmpdir(), "sbx-cache-e2e-"))
     const objects = new Map<string, Buffer>()
     const uploads = new Map<string, { key: string; parts: Map<number, { etag: string; data: Buffer }> }>()
@@ -1689,9 +1690,9 @@ describe("snapshot.py sidecar", () => {
     const cacheReady = join(dir, "cache-ready")
     const cacheKeyFile = join(dir, "cache-key")
     writeFileSync(cacheKeyFile, CACHE_SECRET)
-    writeFileSync(cacheCfg, JSON.stringify({ listen: "127.0.0.1", port: 0, cache_dir: cacheDir, max_bytes: 2 * 1024 * 1024, hmac_key_file: cacheKeyFile, ready_file: cacheReady }))
+    writeFileSync(cacheCfg, JSON.stringify({ listen: "127.0.0.1", port: 0, cache_dir: cacheDir, max_bytes: 2 * 1024 * 1024, hmac_key_file: cacheKeyFile, ready_file: cacheReady, allow_insecure_origin: true, allow_private_origin: true }))
 
-    const cacheProc = spawn("python3", [BLOB_CACHE_PY, cacheCfg], { stdio: ["ignore", "pipe", "pipe"] })
+    const cacheProc = spawn(daemonBin!, ["blob-cache", cacheCfg], { stdio: ["ignore", "pipe", "pipe"] })
     let cacheOut = ""
     let cacheErr = ""
     cacheProc.stdout.on("data", (d) => (cacheOut += String(d)))
@@ -1915,14 +1916,14 @@ describe("snapshot.py sidecar", () => {
     }
   })
 
-  test.skipIf(!hasPython)("blob-cache.py enforces HMAC, immutability, Range, and LRU eviction", async () => {
+  test.skipIf(!daemonBin)("sbx-node-daemon blob-cache enforces HMAC, immutability, Range, and LRU eviction", async () => {
     const dir = mkdtempSync(join(tmpdir(), "sbx-lru-"))
     const key = "test-hmac-key"
     const cacheDir = join(dir, "cache")
     const cfg = join(dir, "cfg.json")
     const ready = join(dir, "ready")
     writeFileSync(cfg, JSON.stringify({ listen: "127.0.0.1", port: 0, cache_dir: cacheDir, max_bytes: 20, hmac_key: key, ready_file: ready }))
-    const proc = spawn("python3", [BLOB_CACHE_PY, cfg], { stdio: ["ignore", "pipe", "pipe"] })
+    const proc = spawn(daemonBin!, ["blob-cache", cfg], { stdio: ["ignore", "pipe", "pipe"] })
     let errOut = ""
     proc.stderr.on("data", (d) => (errOut += String(d)))
 
