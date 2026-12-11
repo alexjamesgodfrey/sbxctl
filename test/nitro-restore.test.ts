@@ -24,6 +24,13 @@ const BLOB_CACHE_PY = join(GUEST_DIR, "blob-cache.py")
 const LAYER_PY = join(GUEST_DIR, "layer.py")
 const LAUNCH_SH = join(GUEST_DIR, "launch.sh")
 
+function spawnBlobCache(cfgPath: string) {
+  const bin = process.env.SBX_BLOB_CACHE_BIN?.trim()
+  return bin
+    ? spawn(bin, ["blob-cache", cfgPath], { stdio: ["ignore", "pipe", "pipe"] })
+    : spawn("python3", [BLOB_CACHE_PY, cfgPath], { stdio: ["ignore", "pipe", "pipe"] })
+}
+
 const hasPython = spawnSync("python3", ["--version"]).status === 0
 const hasCurl = spawnSync("curl", ["--version"]).status === 0
 const hasJq = spawnSync("jq", ["--version"]).status === 0
@@ -235,7 +242,7 @@ describe("Track 4: blob-cache.py sendfile, singleflight pull-through, and SSRF p
         }),
       )
 
-      const proc = spawn("python3", [BLOB_CACHE_PY, cacheCfg], { stdio: ["ignore", "pipe", "pipe"] })
+      const proc = spawnBlobCache(cacheCfg)
       let out = ""
       let err = ""
       proc.stdout.on("data", (d) => (out += String(d)))
@@ -325,7 +332,7 @@ describe("Track 4: blob-cache.py sendfile, singleflight pull-through, and SSRF p
       }),
     )
 
-    const proc = spawn("python3", [BLOB_CACHE_PY, cfg], { stdio: ["ignore", "pipe", "pipe"] })
+    const proc = spawnBlobCache(cfg)
     let err = ""
     proc.stderr.on("data", (d) => (err += String(d)))
 
@@ -857,7 +864,7 @@ describe("Track 4: launch.sh single-python --claim, fast --sync-ca, direct S3 fa
             allow_private_origin: true,
           }),
         )
-        const bcProc = spawn("python3", [BLOB_CACHE_PY, bcCfg], { stdio: ["ignore", "pipe", "pipe"] })
+        const bcProc = spawnBlobCache(bcCfg)
         try {
           const bcPort = await waitReadyFile(bcReady)
           const exp = Math.floor(Date.now() / 1000) + 300
@@ -1242,7 +1249,7 @@ describe("Cross-track integration: Seam C (engine -> Nitro warm-standby -> launc
           allow_private_origin: true,
         }),
       )
-      const bcProc = spawn("python3", [BLOB_CACHE_PY, bcCfg], { stdio: ["ignore", "pipe", "pipe"] })
+      const bcProc = spawnBlobCache(bcCfg)
       let bcLogs = ""
       bcProc.stdout?.on("data", (c) => {
         bcLogs += String(c)
@@ -1485,7 +1492,7 @@ describe("Cross-track integration: Seam C (engine -> Nitro warm-standby -> launc
           ready_file: bcReady,
         }),
       )
-      const bcProc = spawn("python3", [BLOB_CACHE_PY, bcCfg], { stdio: ["ignore", "pipe", "pipe"] })
+      const bcProc = spawnBlobCache(bcCfg)
 
       try {
         // 1. Failing async overlay with s3Url must fail cleanly WITHOUT deleting anything under live $ROOT.
@@ -1608,7 +1615,7 @@ describe("PR 3 audit hardening regressions", () => {
           ready_file: strictReady,
         }),
       )
-      const strictProc = spawn("python3", [BLOB_CACHE_PY, strictCfg], { stdio: ["ignore", "pipe", "pipe"] })
+      const strictProc = spawnBlobCache(strictCfg)
 
       // 2. Pull-through cancellation server (chunk 0 returns 206, chunk 1 returns 500)
       const cancelSrv = createServer((req, res) => {
@@ -1645,7 +1652,7 @@ describe("PR 3 audit hardening regressions", () => {
           range_workers: 4,
         }),
       )
-      const ptProc = spawn("python3", [BLOB_CACHE_PY, ptCfg], { stdio: ["ignore", "pipe", "pipe"] })
+      const ptProc = spawnBlobCache(ptCfg)
 
       try {
         const sPort = await waitReadyFile(strictReady)
@@ -2061,7 +2068,7 @@ describe("PR 3 audit hardening regressions", () => {
             allow_private_origin: true,
           }),
         )
-        const bcProc = spawn("python3", [BLOB_CACHE_PY, bcCfg], { stdio: ["ignore", "pipe", "pipe"] })
+        const bcProc = spawnBlobCache(bcCfg)
         try {
           const bcPort = await waitReadyFile(bcReady)
           const exp = Math.floor(Date.now() / 1000) + 120

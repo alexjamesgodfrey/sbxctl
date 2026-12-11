@@ -238,7 +238,12 @@ async function startBlobCache(
       ...cfg,
     }),
   )
-  const proc = trackChild(spawn("python3", [BLOB_CACHE_PY, cfgPath], { stdio: ["ignore", "pipe", "pipe"] }))
+  const blobCacheBin = process.env.SBX_BLOB_CACHE_BIN?.trim()
+  const proc = trackChild(
+    blobCacheBin
+      ? spawn(blobCacheBin, ["blob-cache", cfgPath], { stdio: ["ignore", "pipe", "pipe"] })
+      : spawn("python3", [BLOB_CACHE_PY, cfgPath], { stdio: ["ignore", "pipe", "pipe"] }),
+  )
   let out = ""
   let err = ""
   proc.stdout?.on("data", (d) => (out += String(d)))

@@ -179,6 +179,8 @@ const NODE_DISK_IOPS = Config.String("SBX_NODE_DISK_IOPS").pipe(Config.withDefau
 const NODE_STORAGE = Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("auto"))
 /** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks 200 GiB on instance-store or disk/3 capped at 80 GiB on auto/gp3). */
 const CACHE_MAX_GB = Config.String("SBX_CACHE_MAX_GB").pipe(Config.withDefault(""))
+/** Optional ECR/container image containing `/usr/local/bin/sbx-node-daemon` (defaults to Python DaemonSets when unset). */
+const DAEMON_IMAGE = Config.String("SBX_DAEMON_IMAGE").pipe(Config.withDefault(""))
 
 /** How many sandbox nodes stay up when no sandbox runs, so that `sbx up` never waits for one. 0: none. */
 const WARM_NODES = Config.String("SBX_WARM_NODES").pipe(Config.withDefault("1"))
@@ -253,6 +255,7 @@ export default Alchemy.Stack(
     const defaultCacheMaxGb =
       nodeStorage === "instance-store" ? 200 : Math.min(80, Math.max(20, Math.floor(nodeDiskGb / 3)))
     const cacheMaxGb = rawCacheMaxGb === "" ? defaultCacheMaxGb : Number(rawCacheMaxGb)
+    const daemonImage = (yield* DAEMON_IMAGE).trim()
     // Cap gp3/auto cache at 50% of nodeDiskGb (smooth curve, matching README) while keeping instance-store uncapped by nodeDiskGb
     // since NVMe size comes from the instance type and runtime `max_fs_fraction: 0.5` enforces safety.
     const maxAllowedCacheGb =
@@ -343,7 +346,7 @@ export default Alchemy.Stack(
         pending_s3_ttl_seconds: 3600,
         hmac_key_file: "/etc/sbx-cache/token",
       })
-      const blobCacheHash = createHash("sha256").update(blobCachePy).update("\0").update(blobCacheConfigJson).digest("hex").slice(0, 16)
+      const blobCacheHash = createHash("sha256").update(daemonImage).update("\0").update(blobCachePy).update("\0").update(blobCacheConfigJson).digest("hex").slice(0, 16)
       const cacheKey = yield* Alchemy.Random("BlobCacheKey", { bytes: 32 })
       const cacheLabels = { ...systemLabels, "sbxctl.dev/role": "blob-cache" }
       const cacheName = `${prefix}-blob-cache`
@@ -429,8 +432,10 @@ export default Alchemy.Stack(
               containers: [
                 {
                   name: "blob-cache",
-                  image: "public.ecr.aws/docker/library/python:3.12-slim-bookworm",
-                  command: ["python3", "/etc/sbx-cache-cfg/blob-cache.py", "/etc/sbx-cache-cfg/config.json"],
+                  image: daemonImage || "public.ecr.aws/docker/library/python:3.12-slim-bookworm",
+                  command: daemonImage
+                    ? ["/usr/local/bin/sbx-node-daemon", "blob-cache", "/etc/sbx-cache-cfg/config.json"]
+                    : ["python3", "/etc/sbx-cache-cfg/blob-cache.py", "/etc/sbx-cache-cfg/config.json"],
                   ports: [{ containerPort: 8081 }],
                   readinessProbe: {
                     httpGet: { path: "/health", port: 8081 },
