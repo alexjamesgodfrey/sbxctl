@@ -44,10 +44,34 @@ import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
 import { boardSettingsOf } from "../plugins/board/index.ts"
-import { gateway, hostOf, type GatewaySocket } from "./gateway.ts"
+import { gateway, hostOf, page as gatewayPage, type GatewaySocket } from "./gateway.ts"
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
-import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryStore } from "./telemetry-db.ts"
+import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
 import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
+import {
+  computeFacets,
+  createTrackingReader,
+  DashboardHistoryStore,
+  DEFAULT_TRACKING_REGION,
+  filtersFromSearch,
+  filterSandboxes,
+  GROUP_FIELDS,
+  hasNarrowingFilter,
+  matchesDashboardToken,
+  mergeSandboxes,
+  normalizeSandbox,
+  normalizeTrackingItem,
+  parseFilterValues,
+  resolveDashboardToken,
+  SNAPSHOT_INTERVAL_MS,
+  summarizeSandboxes,
+  type GroupByField,
+  type LoadedSandboxData,
+  type MonitoredSandbox,
+  type SandboxFilters,
+  type TrackingReader,
+} from "./dashboard.ts"
+import dashboardHtml from "./dashboard-ui.txt" with { type: "text" }
 
 /** What a WebSocket this process carries keeps: a way in of a client's, or the gateway's. */
 type Carried = { readonly id: string; upstream?: WebSocket; waiting?: Array<string | Uint8Array | ArrayBuffer> }
@@ -82,6 +106,20 @@ export interface ServeOptions {
   readonly boardMemory?: boolean
   /** HMAC signing key override for board bearer tokens (defaults to `telemetrySecret` / `SBX_SANDBOX_SECRET`). */
   readonly boardSecret?: string
+  /** Host the built-in sandbox tracking dashboard UI at `/dashboard` and record 15-minute history snapshots (`SBX_DASHBOARD=1`). */
+  readonly dashboard?: boolean
+  /** SQLite path for dashboard history snapshots (`SBX_DASHBOARD_DB` or `<STATE_DIR>/dashboard.db`; `:memory:` in tests). */
+  readonly dashboardDb?: string
+  /** Read-only bearer token accepted exclusively on `GET /v1/dashboard/*` (overrides `SBX_DASHBOARD_TOKEN`). */
+  readonly dashboardToken?: string
+  /** Optional DynamoDB tracking table name (e.g. `sbx-tracking`) to merge with control-plane sandboxes (`SBX_TRACKING_TABLE`). */
+  readonly trackingTable?: string
+  /** Optional AWS region for `trackingTable` (`SBX_TRACKING_REGION` or `AWS_REGION`, default `us-west-2`). */
+  readonly trackingRegion?: string
+  /** Optional custom tracking reader override (tests). */
+  readonly trackingReader?: TrackingReader | null
+  /** Interval for periodic dashboard history snapshots in ms (default 15m; 0 disables timer in tests). */
+  readonly dashboardSnapshotMs?: number
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
@@ -341,6 +379,35 @@ export const serve = (options: ServeOptions) => {
     carries.delete(id)
     if (carry.idle) clearTimeout(carry.idle)
     carry.child.kill()
+  }
+
+  // Dashboard UI + optional DynamoDB tracking table + 15-minute SQLite history store.
+  const dashboardEnabled = Boolean(options.dashboard || /^(1|true|yes)$/i.test(process.env.SBX_DASHBOARD?.trim() ?? ""))
+  const trackingTableName = (options.trackingTable ?? process.env.SBX_TRACKING_TABLE ?? "").trim()
+  const trackingRegion = (options.trackingRegion ?? process.env.SBX_TRACKING_REGION ?? process.env.AWS_REGION ?? DEFAULT_TRACKING_REGION).trim()
+  const trackingReader: TrackingReader | null =
+    options.trackingReader !== undefined
+      ? options.trackingReader
+      : trackingTableName
+        ? createTrackingReader({
+            table: trackingTableName,
+            region: trackingRegion,
+            ...(process.env.SBX_TRACKING_AWS_PROFILE?.trim() ? { profile: process.env.SBX_TRACKING_AWS_PROFILE.trim() } : {}),
+          })
+        : null
+  let dashboardHistory: DashboardHistoryStore | undefined
+  const getDashboardHistory = () =>
+    (dashboardHistory ??= new DashboardHistoryStore(options.dashboardDb ?? (process.env.SBX_DASHBOARD_DB?.trim() || join(STATE_DIR, "dashboard.db"))))
+  let dashboardTokenResolved: string | null | undefined
+  const getDashboardToken = (): string | null => {
+    if (dashboardTokenResolved !== undefined) return dashboardTokenResolved
+    try {
+      dashboardTokenResolved = resolveDashboardToken(options.dashboardToken)
+    } catch (cause) {
+      say(`warning: dashboard token could not be loaded: ${text(cause)}`)
+      dashboardTokenResolved = null
+    }
+    return dashboardTokenResolved
   }
 
   let stopped = false
@@ -1063,8 +1130,261 @@ export const serve = (options: ServeOptions) => {
       return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(made.held ? { held: true, close: () => child.kill() } : {}) }
     },
     keyPath: join(STATE_DIR, "gateway.key"),
+    dashboard: dashboardEnabled,
     say,
   })
+
+  type DashboardAccess =
+    | { readonly kind: "token" | "local" | "internal"; readonly allProfiles: true; readonly signedIn: false; readonly person?: undefined; readonly email?: undefined }
+    | { readonly kind: "user"; readonly request: Request; readonly who: Caller; readonly allProfiles: boolean; readonly signedIn: boolean; readonly person: string; readonly email: string | null }
+    | { readonly kind: "browser"; readonly allProfiles: boolean; readonly signedIn: true; readonly person: string; readonly email: string | null }
+
+  const dashboardAccess = async (request: Request, isApi: boolean): Promise<DashboardAccess> => {
+    const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""
+    if (bearer) {
+      if (matchesDashboardToken(bearer, getDashboardToken())) {
+        return { kind: "token", allProfiles: true, signedIn: false }
+      }
+      if (bearer.startsWith("v1.")) throw new Refused(403, "a sandbox token may not read the dashboard API")
+      const who = await caller(request, undefined)
+      return {
+        kind: "user",
+        request,
+        who,
+        allProfiles: !who.identity || who.identity.admin,
+        signedIn: who.identity !== null,
+        person: who.identity?.person ?? me(),
+        email: who.identity?.email ?? null,
+      }
+    }
+    const session = gate.dashboardSession(request, { api: isApi })
+    if (session) {
+      return { kind: "browser", allProfiles: true, signedIn: true, person: session.p, email: session.e ?? null }
+    }
+    if (local && !now.home.auth) {
+      return { kind: "local", allProfiles: true, signedIn: false }
+    }
+    throw new Refused(401, "not signed in: open /dashboard in a browser, or send Authorization: Bearer")
+  }
+
+  const loadDashboardData = async (access: DashboardAccess, filters: SandboxFilters = {}): Promise<LoadedSandboxData> => {
+    const sourceValues = parseFilterValues(filters.source)
+    const wantTracking = sourceValues.length === 0 || sourceValues.includes("sbx-tracking")
+    const wantState = sourceValues.length === 0 || sourceValues.includes("sbx-state")
+
+    const trackingPromise =
+      wantTracking && trackingReader
+        ? trackingReader
+            .read(filters)
+            .then((res) => ({
+              ok: true as const,
+              items: res.items.map(normalizeTrackingItem).filter((item): item is MonitoredSandbox => item !== null),
+              truncated: res.truncated,
+              configured: true as const,
+            }))
+            .catch((cause) => ({ ok: false as const, items: [] as MonitoredSandbox[], truncated: false, configured: true as const, error: text(cause) }))
+        : Promise.resolve({
+            ok: true as const,
+            items: [] as MonitoredSandbox[],
+            truncated: false,
+            configured: Boolean(trackingReader),
+          })
+
+    const statePromise = wantState
+      ? (async () => {
+          // Determine which profiles this caller may see.
+          const visibleProfiles = new Map<string, ProfileConfig>()
+          for (const [name, profile] of now.profiles) {
+            if (!access.allProfiles && access.kind === "user" && name !== access.who.profile.name && !(await admits(access.request, name))) {
+              continue
+            }
+            visibleProfiles.set(name, profile)
+          }
+
+          // Optional telemetry enrichment when a telemetry DB is configured.
+          const telemetryByKey = new Map<string, TelemetryLatest>()
+          if (explicitDb) {
+            try {
+              const latest = await getTelemetryStore().listLatest({})
+              for (const row of latest) telemetryByKey.set(`${row.profile}\0${row.sandbox}`, row)
+            } catch {
+              // Telemetry enrichment is best-effort.
+            }
+          }
+
+          const rawEntries: Array<{ sandbox: Sandbox; publishedAt?: number; publishedBy?: string }> = []
+          const seenKeys = new Set<string>()
+          const visitedProviders = new Map<string, StateProvider>()
+
+          for (const profile of visibleProfiles.values()) {
+            if (profile.state) visitedProviders.set(profile.state.description, profile.state)
+          }
+          if (access.allProfiles && catalogState) {
+            visitedProviders.set(catalogState.description, catalogState)
+          }
+
+          // Read each unique shared StateProvider once (instead of scanning per profile).
+          await Promise.all(
+            [...visitedProviders.values()].map(async (provider) => {
+              const rows = await provider.list("sandbox/")
+              for (const row of rows) {
+                try {
+                  const parsed = JSON.parse(row.value) as { sandbox?: Sandbox; at?: number; by?: string }
+                  const sb = parsed?.sandbox
+                  if (!sb || typeof sb !== "object" || typeof sb.name !== "string") continue
+                  if (!access.allProfiles && !visibleProfiles.has(sb.profile)) continue
+                  const dedupeKey = `${sb.profile}\0${sb.name}`
+                  if (seenKeys.has(dedupeKey)) continue
+                  seenKeys.add(dedupeKey)
+                  rawEntries.push({ sandbox: sb, publishedAt: parsed.at, publishedBy: parsed.by })
+                } catch {
+                  // Ignore malformed registry entries.
+                }
+              }
+            }),
+          )
+
+          // Profiles without a shared StateProvider (e.g. local SQLite) are read via sandboxesOf().
+          const localProfiles = [...visibleProfiles.values()].filter((p) => !p.state)
+          await Promise.all(
+            localProfiles.map(async (profile) => {
+              const records = await ask<{ sandboxes: Sandbox[] }>({ profile, identity: null, person: {} }, ["_records"]).then((r) => r.sandboxes ?? [])
+              for (const sb of records) {
+                const dedupeKey = `${sb.profile}\0${sb.name}`
+                if (seenKeys.has(dedupeKey)) continue
+                seenKeys.add(dedupeKey)
+                rawEntries.push({ sandbox: sb })
+              }
+            }),
+          )
+
+          const items = rawEntries.map(({ sandbox, publishedAt, publishedBy }) => {
+            const profile = now.profiles.get(sandbox.profile)
+            const defaultResources =
+              profile && (typeof profile.settings.cpu === "number" || typeof profile.settings.memoryMiB === "number")
+                ? {
+                    ...(typeof profile.settings.cpu === "number" ? { cpu: profile.settings.cpu } : {}),
+                    ...(typeof profile.settings.memoryMiB === "number" ? { memory_mb: profile.settings.memoryMiB } : {}),
+                  }
+                : null
+            return normalizeSandbox(sandbox, {
+              publishedAt,
+              publishedBy,
+              defaultProvider: profile?.provider.name ?? null,
+              defaultRegion: profile?.settings.region ?? trackingReader?.region ?? (process.env.AWS_REGION?.trim() || null),
+              defaultResources,
+              telemetry: telemetryByKey.get(`${sandbox.profile}\0${sandbox.name}`) ?? null,
+            })
+          })
+
+          return { ok: true as const, items, truncated: false }
+        })().catch((cause) => ({ ok: false as const, items: [] as MonitoredSandbox[], truncated: false, error: text(cause) }))
+      : Promise.resolve({ ok: true as const, items: [] as MonitoredSandbox[], truncated: false })
+
+    const [trackingRes, stateRes] = await Promise.all([trackingPromise, statePromise])
+    const trackingErr = !trackingRes.ok ? trackingRes.error : undefined
+    const stateErr = !stateRes.ok ? stateRes.error : undefined
+    const requestedFailed = wantTracking && trackingReader && !trackingRes.ok && (!wantState || !stateRes.ok)
+    const stateOnlyFailed = !wantTracking && wantState && !stateRes.ok
+    if (requestedFailed || stateOnlyFailed || (!trackingRes.ok && !stateRes.ok)) {
+      throw new Refused(
+        502,
+        [trackingErr && `sbx-tracking: ${trackingErr}`, stateErr && `sbx-state: ${stateErr}`].filter(Boolean).join("; ") ||
+          "could not load sandbox data",
+      )
+    }
+
+    return {
+      sandboxes: mergeSandboxes(trackingRes.items, stateRes.items),
+      sources: {
+        tracking: {
+          ok: trackingRes.ok,
+          count: trackingRes.items.length,
+          truncated: trackingRes.truncated,
+          configured: trackingRes.configured,
+          ...("error" in trackingRes && trackingRes.error ? { error: trackingRes.error } : {}),
+        },
+        state: {
+          ok: stateRes.ok,
+          count: stateRes.items.length,
+          truncated: stateRes.truncated,
+          ...("error" in stateRes && stateRes.error ? { error: stateRes.error } : {}),
+        },
+      },
+    }
+  }
+
+  const handleDashboardApi = async (request: Request, subPath: string, url: URL): Promise<Response | undefined> => {
+    if (request.method !== "GET") return undefined
+    if (subPath === "/sandboxes") {
+      const access = await dashboardAccess(request, true)
+      const filters = filtersFromSearch(url.searchParams)
+      const loaded = await loadDashboardData(access, filters)
+      if (!hasNarrowingFilter(filters) && access.allProfiles) {
+        try {
+          getDashboardHistory().maybeRecordLiveSnapshot(loaded)
+        } catch {
+          // Best-effort live snapshot recording.
+        }
+      }
+      const sandboxes = filterSandboxes(loaded.sandboxes, filters)
+      const groupParam = url.searchParams.get("groupBy")
+      const groupBy = GROUP_FIELDS.includes(groupParam as GroupByField) ? (groupParam as GroupByField) : undefined
+      return json({
+        fetchedAt: new Date().toISOString(),
+        region: trackingReader?.region ?? (process.env.AWS_REGION?.trim() || DEFAULT_TRACKING_REGION),
+        sources: loaded.sources,
+        sandboxes,
+        facets: computeFacets(loaded.sandboxes),
+        summary: summarizeSandboxes(sandboxes, groupBy),
+      })
+    }
+    if (subPath === "/history") {
+      const access = await dashboardAccess(request, true)
+      const filters = filtersFromSearch(url.searchParams)
+      const payload = await getDashboardHistory().loadHistory({
+        range: url.searchParams.get("range"),
+        seriesBy: url.searchParams.get("seriesBy"),
+        basis: url.searchParams.get("basis"),
+        filters,
+        loadSandboxes: () => loadDashboardData(access),
+        allowRecord: access.allProfiles,
+      })
+      return json(payload)
+    }
+    if (subPath.startsWith("/sandboxes/")) {
+      const access = await dashboardAccess(request, true)
+      const rawId = subPath.slice("/sandboxes/".length)
+      let id: string
+      try {
+        id = decodeURIComponent(rawId)
+      } catch {
+        throw new Refused(400, "invalid sandbox identifier")
+      }
+      if (!id) throw new Refused(400, "missing sandbox identifier")
+      const loaded = await loadDashboardData(access)
+      const sandbox = loaded.sandboxes.find((item) => item.sandbox_id === id) ?? loaded.sandboxes.find((item) => item.name === id)
+      if (!sandbox) return json({ error: `Sandbox "${id}" was not found.` }, 404)
+      return json({ sandbox })
+    }
+    return undefined
+  }
+
+  const snapshotEvery = options.dashboardSnapshotMs ?? SNAPSHOT_INTERVAL_MS
+  const recordPeriodicSnapshot = async () => {
+    if (stopped) return
+    try {
+      const loaded = await loadDashboardData({ kind: "internal", allProfiles: true, signedIn: false })
+      getDashboardHistory().recordSnapshot(loaded, { triggerKind: "cron" })
+    } catch (cause) {
+      say(`dashboard snapshot: ${text(cause)}`)
+    }
+  }
+  const dashboardSnapshots =
+    dashboardEnabled && snapshotEvery > 0
+      ? setInterval(() => void recordPeriodicSnapshot(), snapshotEvery)
+      : undefined
+  dashboardSnapshots?.unref?.()
 
   const handle = async (request: Request, upgrade: (data: SocketData, headers?: Record<string, string>) => boolean): Promise<Response | undefined> => {
     const url = new URL(request.url)
@@ -1074,6 +1394,47 @@ export const serve = (options: ServeOptions) => {
     // A sandbox's address, or the sign-in for one: the gateway's.
     const gated = await gate.handle(request, upgrade)
     if (gated !== "not-mine") return gated
+    if (path === "/v1/dashboard" || path.startsWith("/v1/dashboard/")) {
+      const sub = path.slice("/v1/dashboard".length)
+      const answered = await handleDashboardApi(request, sub, url)
+      if (answered) return answered
+    }
+    if (dashboardEnabled && (path === "/dashboard" || path.startsWith("/dashboard/"))) {
+      if (path === "/dashboard/sign-out" && request.method === "GET") {
+        return gate.dashboardSignOut(request)
+      }
+      if (path.startsWith("/dashboard/api/")) {
+        const sub = path.slice("/dashboard/api".length)
+        const answered = await handleDashboardApi(request, sub, url)
+        if (answered) return answered
+        return json({ error: `there is nothing at ${request.method} ${path}` }, 404)
+      }
+      if (path === "/dashboard" && request.method === "GET") {
+        let access: DashboardAccess
+        try {
+          access = await dashboardAccess(request, false)
+        } catch (cause) {
+          if (cause instanceof Refused && cause.status === 401) {
+            const redirect = await gate.dashboardSignIn(request)
+            if (redirect) return redirect
+            return gatewayPage(
+              "Sign in required",
+              "<p>This dashboard requires authentication. Configure <code>[gateway] domain</code> and <code>client_id</code> on the control plane for browser sign-in, or query <code>/v1/dashboard/sandboxes</code> with <code>Authorization: Bearer</code>.</p>",
+              401,
+            )
+          }
+          throw cause
+        }
+        const ctxJson = JSON.stringify({
+          signedIn: access.signedIn,
+          person: access.person ?? null,
+          email: access.email ?? null,
+          apiBase: "/dashboard/api",
+        }).replace(/</g, "\\u003c")
+        const html = dashboardHtml.replace("__DASHBOARD_CONTEXT__", ctxJson)
+        return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } })
+      }
+    }
     if (path === "/v1" && request.method === "GET") {
       return json({ name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn } satisfies About)
     }
@@ -1380,14 +1741,18 @@ export const serve = (options: ServeOptions) => {
   say(`serving ${[...now.profiles.keys()].join(", ") || (catalogState ? "the profiles made here" : "no profile")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${now.signIn ? `, signed in to at ${now.signIn.issuer}` : ": no sign-in, every request runs as you"}`)
   listenPort = server.port
   if (catalogState) say(`profiles and people made here are kept in ${catalogState.description}`)
+  if (dashboardEnabled) say(`dashboard at http://${options.host}:${server.port}/dashboard${trackingReader ? ` (with ${trackingReader.table} in ${trackingReader.region})` : ""}`)
   if (wakes) say(`acting on the schedules of ${now.scheduled.map((profile) => profile.name).join(", ") || "the profiles made here"} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
   return {
     server,
     stop: () => {
       stopped = true
       clearInterval(wakes)
+      clearInterval(dashboardSnapshots)
       carries.forEach((_carry, id) => dropCarry(id))
       gate.stop()
+      dashboardHistory?.close()
+      dashboardHistory = undefined
       for (const store of telemetryStores.values()) void store.close().catch(() => {})
       telemetryStores.clear()
       for (const store of sessionSearchStores.values()) void store.close().catch(() => {})

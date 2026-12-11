@@ -660,7 +660,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
 
   switch (command) {
     case "serve": {
-      const v = values({ host: { type: "string" }, port: { type: "string" }, "telemetry-db": { type: "string" }, "sessions-db": { type: "string" }, "board-dir": { type: "string" } }).values
+      const v = values({
+        host: { type: "string" },
+        port: { type: "string" },
+        "telemetry-db": { type: "string" },
+        "sessions-db": { type: "string" },
+        "board-dir": { type: "string" },
+        dashboard: { type: "boolean" },
+        "tracking-table": { type: "string" },
+      }).values
       const port = Number(v.port ?? 8321)
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
       const { serve } = await import("./control/server.ts")
@@ -673,6 +681,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           ...(v["telemetry-db"] ? { telemetryDb: v["telemetry-db"] } : {}),
           ...(v["sessions-db"] ? { sessionsDb: v["sessions-db"] } : {}),
           ...(v["board-dir"] ? { boardDir: v["board-dir"] } : {}),
+          ...(v.dashboard ? { dashboard: true } : {}),
+          ...(v["tracking-table"] ? { trackingTable: v["tracking-table"] } : {}),
         })
       } catch (cause) {
         throw fail(text(cause))
