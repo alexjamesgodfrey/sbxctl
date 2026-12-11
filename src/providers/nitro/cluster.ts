@@ -22,6 +22,8 @@ import { awsStateDir, readDiskCache, rfc3986, writeDiskCache } from "../../core/
 import { STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, Finding, ImageSpec, SidecarSpec } from "../../core/plugin.ts"
 import { NameInUse, SbxError, validateReserveKey, type CreateRequest, type ExitSnapshot } from "../../core/provider.ts"
+import { served, servedAdmin } from "../../core/served.ts"
+import { me } from "../../core/shared.ts"
 import { generateEphemeralCa, type AwsServices, type CaPair } from "./aws.ts"
 import egressPy from "./guest/egress.py" with { type: "text" }
 import launchSh from "./guest/launch.sh" with { type: "text" }
@@ -53,6 +55,8 @@ import {
   diskOf,
   diskSnapshotId,
   instanceId,
+  labelOf,
+  OWNER,
   parseInstanceId,
   parsePrebuiltId,
   parseSnapshotId,
@@ -405,7 +409,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     }
   }
   const activeForwards = new Map<string, Set<() => void>>()
-  const trackForwardClose = (pod: string, close: () => void) => {
+  const forwardAliases = new Map<string, Set<string>>()
+  const trackForwardClose = (pod: string, close: () => void, alias?: string) => {
+    if (alias && alias !== pod) {
+      let aliases = forwardAliases.get(alias)
+      if (!aliases) forwardAliases.set(alias, (aliases = new Set()))
+      aliases.add(pod)
+    }
     let set = activeForwards.get(pod)
     if (!set) activeForwards.set(pod, (set = new Set()))
     const wrapped = () => {
@@ -417,6 +427,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   }
   const closeForwards = (pod?: string) => {
     if (pod !== undefined) {
+      const aliased = forwardAliases.get(pod)
+      if (aliased) {
+        forwardAliases.delete(pod)
+        for (const target of aliased) closeForwards(target)
+      }
       const set = activeForwards.get(pod)
       if (!set) return
       for (const close of [...set]) {
@@ -429,15 +444,16 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       activeForwards.delete(pod)
       return
     }
+    forwardAliases.clear()
     for (const key of [...activeForwards.keys()]) closeForwards(key)
   }
 
   /** A port-forward to a pod on loopback: direct in-process K8s WS portforward first, falling back to `kubectl port-forward`. */
-  const forward = async (pod: string, port: number): Promise<number> => {
+  const forward = async (pod: string, port: number, alias?: string): Promise<number> => {
     if (k8s?.portForward) {
       const wsForward = await k8s.portForward(pod, port)
       if (!wsForward.fallbackToKubectl && wsForward.localPort !== undefined) {
-        if (wsForward.close) trackForwardClose(pod, wsForward.close)
+        if (wsForward.close) trackForwardClose(pod, wsForward.close, alias)
         return wsForward.localPort
       }
     }
@@ -1278,6 +1294,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const baseSnapshotKey = restore ? (restore.base?.dataKey ?? restore.dataKey) : undefined
       const reportedBlobs = baseSnapshotKey ? [baseSnapshotKey] : []
 
+      const reserveOwner = reserveKey && served() && !servedAdmin() ? labelOf(me()) : undefined
       const planReq: PlanCreateRequest = {
         podName: pod,
         app: config.app,
@@ -1287,6 +1304,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         image,
         ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
         ...(reserveKey ? { reserveKey } : {}),
+        ...(reserveOwner ? { reserveOwner } : {}),
         ...(config.reservePriorityClass ? { reservePriorityClass: config.reservePriorityClass } : {}),
         ephemeralDisk: Boolean(k8s && config.disk === "ephemeral"),
         legacyDisk: Boolean(legacyDisk),
@@ -1507,6 +1525,28 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       let claimedStandbyObj: KubeObject | undefined
       let claimedHoldNode: string | undefined
 
+      // Remove stopped/abandoned pods (including prior standby-claimed `warm-*` pods) and wait out
+      // any Terminating pods before standby claim or Wave B creates companions on the same sandbox key.
+      if (existingPods.length > 0) {
+        const terminating = existingPods.filter((p) => Boolean(p.metadata?.deletionTimestamp))
+        const nonTerminating = existingPods.filter((p) => !p.metadata?.deletionTimestamp)
+        if (terminating.length > 0 && k8s) {
+          for (const p of terminating) {
+            const name = String(p.metadata?.name ?? pod)
+            if (!(await waitPodDeleted(name, p))) throw new NameInUse({ name: request.name })
+          }
+        }
+        if (nonTerminating.length > 0 || (terminating.length > 0 && !k8s)) {
+          await stop(pod, { wait: true })
+          for (const p of nonTerminating) {
+            const name = String(p.metadata?.name ?? "")
+            if (k8s && name && p.metadata?.labels?.[SANDBOX] !== pod) {
+              await k8s.deleteOne("pod", name, { ignoreNotFound: true, wait: true, timeoutMs: 180_000 })
+            }
+          }
+        }
+      }
+
       const sortByOrder = (items: ReadonlyArray<KubeObject>, order: ReadonlyMap<string, number>) => {
         const baseSorted = newestFirst(items)
         if (!order.size) return baseSorted
@@ -1620,7 +1660,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             return isStandbyLabelMatch(p, planReq, nowMs) || isHoldLabelMatch(p, planReq, nowMs)
           })
         }
-        const keySelector = `sbxctl.dev/app=${config.app},${RESERVATION_KEY}=${reserveKey}`
+        const keySelector = `sbxctl.dev/app=${config.app},${RESERVATION_KEY}=${reserveKey}${planReq.reserveOwner ? `,${OWNER}=${planReq.reserveOwner}` : ""}`
         const waitForPendingKeyedSlot = async () => {
           announce(`waiting for a reserved slot for key "${reserveKey}" to become ready`)
           for (const deadline = Date.now() + 300_000; Date.now() < deadline; ) {
@@ -1683,6 +1723,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             latest = await listPods(keySelector)
             const liveSlots = latest.filter((p) => {
               if (p.metadata?.deletionTimestamp) return false
+              if (planReq.reserveOwner && p.metadata?.labels?.[OWNER] !== planReq.reserveOwner) return false
               const role = p.metadata?.labels?.[ROLE]
               const phase = p.status?.phase
               return (role === "standby" || role === "reservation") && phase !== "Succeeded" && phase !== "Failed"
@@ -1836,16 +1877,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         }
       }
 
-      // Cold-pod path: wait for any colliding existing pod on the deterministic `pod` name.
-      const sameNamePod = existingPods.find((p) => p.metadata?.name === pod)
-      if (sameNamePod) {
-        if (sameNamePod.metadata?.deletionTimestamp && k8s) {
-          if (!(await waitPodDeleted(pod, sameNamePod))) throw new NameInUse({ name: request.name })
-        } else {
-          await stop(pod, { wait: true })
-        }
-      }
-
+      // Cold-pod path: any colliding `existingPods` were cleaned up before standby/Wave B above.
       const resources = { cpu: String(request.cpu), memory: `${request.memoryMiB}Mi` }
       const diskMode = legacyDisk ? "ebs" : config.disk
       const diskVolName = legacyDisk ? "disk" : diskMode === "ebs" ? `disk-${boot}` : "disk"
@@ -2161,7 +2193,10 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             return undefined
           }
           if (ev.type === "INITIAL") return check(ev.items[0] ?? null)
-          if (ev.type === "DELETED") return true
+          if (ev.type === "DELETED") {
+            if (ev.object?.metadata?.labels?.[SANDBOX]) observedSandboxKey = String(ev.object.metadata.labels[SANDBOX])
+            return true
+          }
           return check(ev.object)
         },
         waitSeconds * 1000,

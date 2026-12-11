@@ -277,15 +277,22 @@ const nitroExecWs: NitroExecWs = (url, options = {}) =>
     }
 
     ws.onopen = () => {
-      opened = true
-      if (options.stdin === undefined) return
-      if (ws.protocol !== "v5.channel.k8s.io") {
-        fallbackToKubectl = true
-        try { ws.close() } catch { done() }
-        return
+      try {
+        opened = true
+        if (options.stdin === undefined) return
+        if (ws.protocol !== "v5.channel.k8s.io") {
+          fallbackToKubectl = true
+          try { ws.close() } catch { done() }
+          return
+        }
+        sendWsFrames(ws, WS_TEXT_ENCODER.encode(options.stdin), WS_STDIN_CHUNK_BYTES)
+        ws.send(new Uint8Array([255, 0]))
+      } catch (cause) {
+        exitCode ??= 1
+        errorMsg ||= shortMessage(cause)
+        try { ws.close() } catch {}
+        done()
       }
-      sendWsFrames(ws, WS_TEXT_ENCODER.encode(options.stdin), WS_STDIN_CHUNK_BYTES)
-      ws.send(new Uint8Array([255, 0]))
     }
 
     ws.onmessage = (ev) => {
@@ -372,6 +379,8 @@ const openPortForwardTunnel = (
     }
     const errDec = new TextDecoder("utf-8")
     const pendingData: Uint8Array[] = []
+    const MAX_PF_PENDING_BYTES = 2 * 1024 * 1024
+    let pendingBytes = 0
     let [hdrRem, errHdrRem, closed, settled] = [2, 2, false, false]
     let errorMsg = ""
     let upgradeStatus: number | undefined
@@ -390,6 +399,7 @@ const openPortForwardTunnel = (
         onDataCb = cb
         for (const c of pendingData) cb(c)
         pendingData.length = 0
+        pendingBytes = 0
       },
       onClose: ((cb: (err?: Error) => void) => {
         onCloseCb = cb
@@ -427,7 +437,15 @@ const openPortForwardTunnel = (
         if (hdrRem > 0) { const s = Math.min(hdrRem, body.length); hdrRem -= s; body = body.subarray(s) }
         if (body.length > 0) {
           if (onDataCb) onDataCb(body)
-          else pendingData.push(new Uint8Array(body))
+          else if (pendingBytes + body.length > MAX_PF_PENDING_BYTES) {
+            pendingData.length = 0
+            pendingBytes = 0
+            errorMsg ||= "portforward initial buffer exceeded 2 MiB limit"
+            closeWs()
+          } else {
+            pendingBytes += body.length
+            pendingData.push(new Uint8Array(body))
+          }
         }
       } else if (ch === 1) {
         if (errHdrRem > 0) { const s = Math.min(errHdrRem, body.length); errHdrRem -= s; body = body.subarray(s) }
@@ -568,6 +586,9 @@ export interface ExitRecord {
 }
 
 export const shortMessage = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)
+
+export const OWNER = "sbxctl.dev/owner"
+export const labelOf = (raw: string) => raw.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 63) || "someone"
 
 export const RESERVATION_KEY = "sbxctl.dev/reservation-key"
 export const AGENT_NONCE_ANN = "sbxctl.dev/agent-nonce"

@@ -23,7 +23,9 @@ import { createCluster } from "../src/providers/nitro/cluster.ts"
 import type { ImageBuilder } from "../src/providers/nitro/images.ts"
 import { nitro, resolveNitroOptions } from "../src/providers/nitro/index.ts"
 import { createK8sClient } from "../src/providers/nitro/k8s.ts"
+import { KubeStatusError } from "../src/providers/nitro/k8s.ts"
 import { createReservations } from "../src/providers/nitro/reserve.ts"
+import { isHoldLabelMatch, isStandbyLabelMatch } from "../src/providers/nitro/scheduling.ts"
 import {
   BASE_SNAPSHOT_ANN,
   buildLocalityNodeAffinity,
@@ -43,7 +45,7 @@ import {
   type InformerK8sSource,
   type ProxyRestartEvent,
 } from "../src/providers/nitro/scheduler.ts"
-import { AGENT_NONCE_ANN, defaultNitroTransport, RESERVATION_KEY, type NitroTransport } from "../src/providers/nitro/types.ts"
+import { AGENT_NONCE_ANN, defaultNitroTransport, OWNER, RESERVATION_KEY, type NitroTransport } from "../src/providers/nitro/types.ts"
 import { generateSelfSignedCa } from "../src/providers/nitro/x509.ts"
 import { fakeNitro } from "./fake-nitro.ts"
 import { createFakeK8sServer, createTestScope, imageHash16, makeK8sTransport, mkHoldPod, mkNode, mkPod, mkStandbyPod, waitUntil } from "./helpers/nitro-cluster.ts"
@@ -866,5 +868,153 @@ describe("AWS manifest/secret cache and AWS_CA_BUNDLE forwarding", () => {
     expect((await httpAws2.readSnapshotManifest(l2Bucket, "l2-snap"))?.id).toBe("l2-snap")
     expect(l2S3Gets).toBe(1)
     await httpAws2.deleteS3Snapshot(l2Bucket, "l2-snap")
+  })
+})
+
+describe("PR #97 review fixes", () => {
+  test("cleans up abandoned warm-* standby & companions before Wave B, closes forward aliases on stop, and captures SANDBOX on DELETED exitSnapshot", async () => {
+    const deadWarm = mkPod("warm-old-1", {
+      phase: "Succeeded",
+      nodeName: "n1",
+      labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox", "sbxctl.dev/sandbox": "sbx-recreate" },
+    })
+    const staleSnap = mkPod("sbx-recreate-sn-old", {
+      phase: "Running",
+      nodeName: "n1",
+      labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "snapshot", "sbxctl.dev/sandbox": "sbx-recreate" },
+    })
+    const freshStandby = mkStandbyPod("warm-fresh-1", { nodeName: "n1", image: TEST_IMAGE, resourceVersion: "25" })
+
+    let claimedBeforeCleanup = false
+    const { srv, cluster } = makeClusterEnv(
+      "pr97-recreate",
+      {
+        initialNodes: [mkNode("n1", { cpu: "8", memory: "16Gi", images: [TEST_IMAGE] })],
+        initialPods: [deadWarm, staleSnap, freshStandby],
+        onPatchPod: (name) => {
+          if (name === "warm-fresh-1" && (srv.pods.has("warm-old-1") || srv.pods.has("sbx-recreate-sn-old"))) {
+            claimedBeforeCleanup = true
+          }
+          return null
+        },
+        onExec: () => ({ code: 0, stdout: "" }),
+        onPortForwardData: (ws, chunk) => ws.send(Uint8Array.from([0, ...chunk])),
+      },
+      { configExtra: { reserve: 4 } },
+    )
+
+    const created = await cluster.create(reqOf({ name: "sbx-recreate" }), () => {})
+    expect(claimedBeforeCleanup).toBe(false)
+    expect(created.pod).toBe("warm-fresh-1")
+    expect(created.sandboxKey).toBe("sbx-recreate")
+    expect(srv.pods.has("warm-old-1")).toBe(false)
+    expect(srv.pods.has("sbx-recreate-sn-old")).toBe(false)
+
+    // Forward tracked under pod + sandboxKey alias closes when stopped via sandboxKey
+    const pfPort = await cluster.forward(created.pod, 2222, created.sandboxKey)
+    const sock = await new Promise<ReturnType<typeof createConnection>>((resolve, reject) => {
+      const s = createConnection({ host: "127.0.0.1", port: pfPort }, () => resolve(s))
+      s.once("error", reject)
+    })
+    const closedP = new Promise<void>((resolve) => sock.once("close", () => resolve()))
+    await cluster.stop("sbx-recreate")
+    await closedP
+    sock.destroy()
+
+    // exitSnapshot captures SANDBOX label on DELETED watch event and cleans up sandboxKey
+    const deletedWarm = mkPod("warm-exit-1", {
+      phase: "Running",
+      nodeName: "n1",
+      labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox", "sbxctl.dev/boot": "b1234", "sbxctl.dev/sandbox": "sbx-exit-key" },
+    })
+    srv.pods.set("warm-exit-1", deletedWarm)
+    srv.pods.set("sbx-exit-key-egress", mkPod("sbx-exit-key-egress", { phase: "Running", labels: { "sbxctl.dev/sandbox": "sbx-exit-key" } }))
+    setTimeout(() => {
+      srv.pods.delete("warm-exit-1")
+      srv.emitWatchEvent("pod", "DELETED", deletedWarm)
+    }, 30)
+    const exited = await cluster.exitSnapshot("nitro:pod:warm-exit-1:b1234", 5)
+    expect("none" in exited).toBe(true)
+    expect(srv.pods.has("sbx-exit-key-egress")).toBe(false)
+  })
+
+  test("enforces owner isolation on keyed reservations in served mode and recovers sysNs informer on non-403 errors", async () => {
+    const ownedStandby = mkStandbyPod("warm-alice", { nodeName: "n1", key: "team-k", image: TEST_IMAGE })
+    ownedStandby.metadata.labels[OWNER] = "alice"
+    const otherStandby = mkStandbyPod("warm-bob", { nodeName: "n1", key: "team-k", image: TEST_IMAGE })
+    otherStandby.metadata.labels[OWNER] = "bob"
+    const ownedHold = mkHoldPod("hold-alice", { nodeName: "n1", key: "team-k", cpu: 2, memoryMiB: 4096 })
+    ownedHold.metadata.labels[OWNER] = "alice"
+    const req = { podName: "sbx-t", app: "sbx", arch: "arm64", cpu: 2, memoryMiB: 4096, image: TEST_IMAGE, reserveKey: "team-k", reserveOwner: "bob" }
+    expect(isStandbyLabelMatch(ownedStandby, req)).toBe(false)
+    expect(isStandbyLabelMatch(otherStandby, req)).toBe(true)
+    expect(isHoldLabelMatch(ownedHold, req)).toBe(false)
+
+    const { srv, config, transport, cluster } = makeClusterEnv(
+      "pr97-owner",
+      {
+        initialNodes: [mkNode("n1", { cpu: "8", memory: "16Gi", images: [TEST_IMAGE] })],
+        initialPods: [],
+      },
+      { configExtra: { reserve: 4 } },
+    )
+    const reservations = createReservations(config, cluster, stubImages(), transport)
+    const aliceRes = await runWithServedContext({ served: true, user: "alice", admin: false }, () =>
+      reservations.reserve("team", { count: 1, seconds: 600, cpu: 2, memoryMiB: 4096, key: "alice-secret-key", image: IMAGE_SPEC }, () => {}),
+    )
+    const bobList = await runWithServedContext({ served: true, user: "bob", admin: false }, () => reservations.list("team"))
+    expect(bobList).toEqual([])
+    await expect(
+      runWithServedContext({ served: true, user: "bob", admin: false }, () => reservations.release("team", { key: "missing-k" })),
+    ).rejects.toThrow("profile team holds no reservation with key \"missing-k\" (it holds none)")
+    await expect(
+      runWithServedContext({ served: true, user: "bob", admin: false }, () => reservations.release("team", ["missing-id"])),
+    ).rejects.toThrow("profile team holds no reservation missing-id (it holds none)")
+    // Keyed standby/hold labels carry OWNER
+    const alicePod = [...srv.pods.values()].find((p) => p.metadata?.labels?.["sbxctl.dev/reservation"] === aliceRes.id)
+    expect(alicePod?.metadata?.labels?.[OWNER]).toBe("alice")
+
+    // ensureInformer: transient sysNs error starts sysNs watch loop and recovers; 403 skips cleanly
+    const reg = track(new NitroSchedulerRegistry())
+    let sysListCalls = 0
+    const sysWatches: string[] = []
+    const transientSource: InformerK8sSource = {
+      systemNamespace: "sbx-system",
+      list: async (kind, opts) => {
+        if (opts?.namespace === "sbx-system" && ++sysListCalls === 1) throw new KubeStatusError("ServiceUnavailable", 503, "ServiceUnavailable")
+        return { items: kind === "node" ? [mkNode("n-sys", { arch: "arm64" })] : [], resourceVersion: "1" }
+      },
+      watch: async <T>(kind: "pod" | "node", opts: { readonly signal?: AbortSignal; readonly namespace?: string }, onEvent: (ev: any) => T | undefined) => {
+        if (kind === "pod" && opts.namespace === "sbx-system") {
+          sysWatches.push("started")
+          onEvent({
+            type: "INITIAL",
+            items: [mkPod("np-sys", { phase: "Running", nodeName: "n-sys", labels: { "sbxctl.dev/role": "node-proxy", "sbxctl.dev/app": "sbx" } })],
+          })
+        }
+        await new Promise<void>((res) => opts.signal?.addEventListener("abort", () => res(), { once: true }))
+        return undefined
+      },
+    }
+    expect(await reg.ensureInformer("c-transient", transientSource)).toBe(true)
+    await waitUntil(() => sysWatches.length > 0 && Boolean(reg.getProxyPods("c-transient", "sbx").nodeProxyByNode["n-sys"]))
+
+    const regForbidden = track(new NitroSchedulerRegistry())
+    const forbiddenWatches: string[] = []
+    const forbiddenSource: InformerK8sSource = {
+      systemNamespace: "sbx-system",
+      list: async (kind, opts) => {
+        if (opts?.namespace === "sbx-system") throw new KubeStatusError("Forbidden", 403, "Forbidden")
+        return { items: kind === "node" ? [mkNode("n-sys")] : [], resourceVersion: "1" }
+      },
+      watch: async (_kind, opts) => {
+        if (opts.namespace === "sbx-system") forbiddenWatches.push("should-not-start")
+        await new Promise<void>((res) => opts.signal?.addEventListener("abort", () => res(), { once: true }))
+        return undefined
+      },
+    }
+    expect(await regForbidden.ensureInformer("c-403", forbiddenSource)).toBe(true)
+    await Bun.sleep(20)
+    expect(forbiddenWatches).toEqual([])
   })
 })

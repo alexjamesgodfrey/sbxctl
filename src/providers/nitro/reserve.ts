@@ -24,14 +24,13 @@ import type { Cluster } from "./cluster.ts"
 import { imageHash, type ImageBuilder } from "./images.ts"
 import type { WatchEvent } from "./k8s.ts"
 import { buildRequiredNodeAffinity, existingNodesHeadroom } from "./scheduling.ts"
-import { parsePrebuiltId, RESERVATION_KEY, type NitroConfig, type NitroTransport } from "./types.ts"
+import { labelOf, OWNER, parsePrebuiltId, RESERVATION_KEY, type NitroConfig, type NitroTransport } from "./types.ts"
 
 type KubeObject = Record<string, any>
 
 const ROLE = "sbxctl.dev/role"
 const RESERVATION = "sbxctl.dev/reservation"
 const PROFILE = "sbxctl.dev/profile"
-const OWNER = "sbxctl.dev/owner"
 const EXPIRES = "sbxctl.dev/expires"
 /** What the pods next to a sandbox ask for (cluster.ts), for the two there usually are: an edge and the egress proxy. */
 const BESIDE = { cpuMilli: 500, memoryMiB: 1024 }
@@ -47,8 +46,6 @@ export const HOLD_COMMAND = [
 
 const fail = (message: string) => new SbxError({ message })
 const lastLine = (text: string) => text.trim().split("\n").pop() ?? ""
-/** A label's value: letters, digits, and - _ . between them. */
-const labelOf = (raw: string) => raw.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 63) || "someone"
 
 /** A pod's CPU and memory as the cluster gives them back, which is not always as they were asked for ("9216Mi" comes back as "9Gi"). */
 const cpus = (quantity: string) => (quantity.endsWith("m") ? Number(quantity.slice(0, -1)) / 1000 : Number(quantity)) || 0
@@ -380,24 +377,30 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
 
   const list = async (profile: string, opts?: { readonly key?: string }): Promise<Reservation[]> => {
     const key = opts?.key !== undefined ? validateReserveKey(opts.key, "--key") : undefined
-    return reservations(await slots(profile, key))
+    const all = reservations(await slots(profile, key))
+    if (served() && !servedAdmin()) {
+      const person = labelOf(me())
+      return all.filter((r) => r.by === person)
+    }
+    return all
   }
 
   /** Let room go: the reservations named, by key, or every one this person made. Returns what was let go. */
   const release = async (profile: string, which: ReadonlyArray<string> | "mine" | { readonly key: string }): Promise<Reservation[]> => {
-    const held = await list(profile)
+    const allHeld = reservations(await slots(profile))
     const person = labelOf(me())
     const checkOwner = served() && !servedAdmin()
+    const visibleHeld = checkOwner ? allHeld.filter((r) => r.by === person) : allHeld
     let found: Reservation[]
     if (which === "mine") {
-      found = held.filter((r) => r.by === person)
+      found = allHeld.filter((r) => r.by === person)
     } else if (!Array.isArray(which) && "key" in which) {
       const key = validateReserveKey(which.key, "--key")
-      found = held.filter((r) => r.key === key)
+      found = allHeld.filter((r) => r.key === key)
       if (!found.length) {
-        const heldKeys = [...new Set(held.map((r) => r.key).filter(Boolean))]
+        const heldKeys = [...new Set(visibleHeld.map((r) => r.key).filter(Boolean))]
         throw fail(
-          `profile ${profile} holds no reservation with key "${key}"${heldKeys.length ? ` (it holds keys ${heldKeys.join(", ")})` : held.length ? " (only unkeyed reservations are held)" : " (it holds none)"}`,
+          `profile ${profile} holds no reservation with key "${key}"${heldKeys.length ? ` (it holds keys ${heldKeys.join(", ")})` : visibleHeld.length ? " (only unkeyed reservations are held)" : " (it holds none)"}`,
         )
       }
       if (checkOwner) {
@@ -409,9 +412,13 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         found = own
       }
     } else {
-      const matched = which.map((id) => held.find((r) => r.id === id) ?? id)
+      const matched = which.map((id) => allHeld.find((r) => r.id === id) ?? id)
       const unknown = matched.filter((r): r is string => typeof r === "string")
-      if (unknown.length) throw fail(`profile ${profile} holds no reservation ${unknown.join(", ")}${held.length ? ` (it holds ${held.map((r) => r.id).join(", ")})` : " (it holds none)"}`)
+      if (unknown.length) {
+        throw fail(
+          `profile ${profile} holds no reservation ${unknown.join(", ")}${visibleHeld.length ? ` (it holds ${visibleHeld.map((r) => r.id).join(", ")})` : " (it holds none)"}`,
+        )
+      }
       found = matched as Reservation[]
       if (checkOwner) {
         const other = found.find((r) => r.by !== person)

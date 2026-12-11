@@ -5,7 +5,7 @@
  * already hold the required container image and cached S3 artifacts, emitting soft affinity
  * terms (or hard affinity for `--no-scale`) while allowing Karpenter scale-out when needed.
  */
-import { RESERVATION_KEY } from "./types.ts"
+import { OWNER, RESERVATION_KEY } from "./types.ts"
 import type { KubeObject } from "./util.ts"
 
 export type { KubeObject } from "./util.ts"
@@ -200,6 +200,7 @@ export interface ScheduleRequest {
   readonly image: string
   readonly baseSnapshotKey?: string
   readonly reserveKey?: string
+  readonly reserveOwner?: string
   readonly reservePriorityClass?: string
   readonly standbyCandidates?: ReadonlyArray<StandbyCandidate>
   readonly holdCandidates?: ReadonlyArray<StandbyCandidate>
@@ -704,6 +705,7 @@ export interface PlanCreateRequest {
   readonly image: string
   readonly baseSnapshotKey?: string
   readonly reserveKey?: string
+  readonly reserveOwner?: string
   readonly reservePriorityClass?: string
   readonly ephemeralDisk?: boolean
   readonly legacyDisk?: boolean
@@ -897,6 +899,7 @@ export const isStandbyLabelMatch = (item: KubeObject, req: PlanCreateRequest, no
   const labels = labelsOf(item)
   if (labels["sbxctl.dev/role"] !== "standby") return false
   if (req.reserveKey ? labels[RESERVATION_KEY] !== req.reserveKey : Boolean(labels[RESERVATION_KEY])) return false
+  if (req.reserveOwner && labels[OWNER] !== req.reserveOwner) return false
   const sf = req.standbyFilter
   if (sf) {
     if (
@@ -924,6 +927,7 @@ export const isHoldLabelMatch = (item: KubeObject, req: PlanCreateRequest, nowMs
   if (!req.reserveKey || item.metadata?.deletionTimestamp) return false
   const labels = labelsOf(item)
   if (labels["sbxctl.dev/role"] !== "reservation" || labels[RESERVATION_KEY] !== req.reserveKey || !isNotExpiringAt(item, nowMs)) return false
+  if (req.reserveOwner && labels[OWNER] !== req.reserveOwner) return false
   const slotArch = labels["sbxctl.dev/arch"] ?? String(item.spec?.nodeSelector?.["kubernetes.io/arch"] ?? "")
   if (slotArch && slotArch !== req.arch) return false
   for (const [k, minVal] of [["sbxctl.dev/cpu", req.cpu], ["sbxctl.dev/mem", req.memoryMiB]] as const) {
