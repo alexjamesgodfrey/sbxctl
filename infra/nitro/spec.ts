@@ -207,6 +207,32 @@ export function buildNodePools(opts: {
   return pools
 }
 
+export const SNAPSHOT_PROXY_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-trixie"
+export const NODE_DAEMON_BIN = "/usr/local/bin/sbx-node-daemon"
+
+export type DaemonRole = "blob-cache" | "node-proxy" | "snapshot-proxy"
+
+/** Resolve the container image for Rust `sbx-node-daemon` DaemonSets (`SBX_DAEMON_IMAGE` or `<ecr>:sbx-node-daemon`). */
+export function resolveDaemonImage(rawDaemonImage: string, defaultRepoUri: string): string {
+  const explicit = rawDaemonImage.trim()
+  if (explicit) return explicit
+  const repo = defaultRepoUri.trim().replace(/\/+$/, "")
+  if (!repo) throw new Error("SBX_DAEMON_IMAGE or ECR repository URI is required")
+  return `${repo}:sbx-node-daemon`
+}
+
+/** Return the container command for a `${app}-system` DaemonSet role. */
+export function buildDaemonCommand(role: DaemonRole): string[] {
+  switch (role) {
+    case "blob-cache":
+      return [NODE_DAEMON_BIN, "blob-cache", "/etc/sbx-cache-cfg/config.json"]
+    case "node-proxy":
+      return [NODE_DAEMON_BIN, "node-proxy", "/etc/sbx-node-proxy-cfg/config.json"]
+    case "snapshot-proxy":
+      return ["python3", "/etc/sbx-snapshot-cfg/snapshot-daemon.py", "/etc/sbx-snapshot-cfg/config.json"]
+  }
+}
+
 /** Minimal `resourceNames`-scoped RBAC in `${app}-system`; never grants `egress-ca` or `pods/exec`. */
 export function buildSystemControlRoleRules(prefix: string, cacheMaxGb: number) {
   return [

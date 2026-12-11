@@ -23,14 +23,19 @@ import * as AWS from "@alchemy.run/aws"
 import * as Kubernetes from "@alchemy.run/kubernetes"
 import * as Alchemy from "alchemy"
 import * as Output from "alchemy/Output"
+import * as Provider from "alchemy/Provider"
 import * as Config from "effect/Config"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
+import { generateSelfSignedCa, x509SubjectHash } from "../../src/providers/nitro/x509.ts"
 import {
+  SNAPSHOT_PROXY_IMAGE,
+  buildDaemonCommand,
   buildNodePools,
   buildSystemControlRoleRules,
   parseNodeInstanceTypes,
+  resolveDaemonImage,
   resolveStorageConfig,
   validateControlCidr,
 } from "./spec.ts"
@@ -58,8 +63,54 @@ const NODE_INSTANCE_TYPE = Config.String("SBX_NODE_INSTANCE_TYPE").pipe(Config.w
 const WARM_NODE_INSTANCE_TYPE = Config.String("SBX_WARM_NODE_INSTANCE_TYPE").pipe(Config.withDefault(""))
 /** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks 200 GiB on instance-store or disk/3 capped at 80 GiB on auto/gp3). */
 const CACHE_MAX_GB = Config.String("SBX_CACHE_MAX_GB").pipe(Config.withDefault(""))
-/** Optional ECR/container image containing shared node daemons (reserved for PR 3+). */
+/** Optional container image URI containing `/usr/local/bin/sbx-node-daemon` (defaults to `<imagesRepo>:sbx-node-daemon`). */
 const DAEMON_IMAGE = Config.String("SBX_DAEMON_IMAGE").pipe(Config.withDefault(""))
+
+type EgressCa = Alchemy.Resource<
+  "Sbx.EgressCa",
+  { commonName?: string },
+  { commonName?: string; caKey: Redacted.Redacted<string>; caCert: string; caHash: string }
+>
+
+const EgressCa = Alchemy.Resource<EgressCa>("Sbx.EgressCa")
+
+const EgressCaProvider = () =>
+  Provider.succeed(EgressCa, {
+    reconcile: ({ news = {}, output }) =>
+      Effect.sync(() => {
+        const expectedCn = news.commonName ?? "sbx-nitro egress proxy"
+        const expectedHash = x509SubjectHash(expectedCn)
+        if (
+          output?.caKey &&
+          output?.caCert &&
+          output?.caHash &&
+          output.caHash === expectedHash &&
+          (!output.commonName || output.commonName === expectedCn)
+        ) {
+          return output.commonName ? output : { ...output, commonName: expectedCn }
+        }
+        const generated = generateSelfSignedCa(expectedCn, { validityDays: 3650 })
+        return {
+          commonName: expectedCn,
+          caKey: Redacted.make(generated.caKey),
+          caCert: generated.caCert,
+          caHash: generated.caHash,
+        }
+      }),
+    delete: () => Effect.void,
+    read: ({ output }) => Effect.succeed(output),
+    list: () => Effect.succeed([]),
+  })
+
+const readGuestScript = (name: string) => readFileSync(new URL(`../../src/providers/nitro/guest/${name}`, import.meta.url), "utf8")
+const sha256Short = (...parts: string[]) => {
+  const h = createHash("sha256")
+  for (const [i, p] of parts.entries()) {
+    if (i > 0) h.update("\0")
+    h.update(p)
+  }
+  return h.digest("hex").slice(0, 16)
+}
 
 /** How many sandbox nodes stay up when no sandbox runs, so that `sbx up` never waits for one. 0: none. */
 const WARM_NODES = Config.String("SBX_WARM_NODES").pipe(Config.withDefault("1"))
@@ -75,7 +126,7 @@ const KUBERNETES_VERSION = "1.37"
 
 export default Alchemy.Stack(
   "sbx-nitro",
-  { providers: Layer.mergeAll(AWS.providers(), Kubernetes.providers()), state: AWS.state({ name: "sbx" }) },
+  { providers: Layer.mergeAll(AWS.providers(), Kubernetes.providers(), EgressCaProvider()), state: AWS.state({ name: "sbx" }) },
   Effect.gen(function* () {
     const app = yield* APP
     const clusterName = yield* CLUSTER
@@ -102,7 +153,7 @@ export default Alchemy.Stack(
       warmNodeInstanceTypes,
     })
     const { cacheMaxGb } = storageConfig
-    const _daemonImage = (yield* DAEMON_IMAGE).trim()
+    const rawDaemonImage = (yield* DAEMON_IMAGE).trim()
     const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
     const group = `${prefix}-users`
     const labels = { "sbxctl.dev/app": app }
@@ -133,7 +184,19 @@ export default Alchemy.Stack(
       manifest: { apiVersion: "v1", kind: "Namespace", metadata: { name: systemNamespaceName, labels: systemLabels } },
     })
     const systemNamespace = systemMade.name
+    const appNsSelector = { matchLabels: { "kubernetes.io/metadata.name": app } }
+    const systemNsSelector = { matchLabels: { "kubernetes.io/metadata.name": systemNamespaceName } }
     const manifest = (id: string, object: Alchemy.Input<Kubernetes.KubernetesManifest>) => Kubernetes.Manifest(id, { cluster, manifest: object })
+    const daemonBasePodSpec = (role: string) => ({
+      nodeSelector: { "sbxctl.dev/app": app, "eks.amazonaws.com/nitro-sandbox": "true" },
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, fsGroup: 65534 },
+      roleLabel: { ...systemLabels, "sbxctl.dev/role": role },
+    })
+    const secDropAll = { runAsNonRoot: true, runAsUser: 65534, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+    const httpProbes = (port: number, readyPath: string, livePath = readyPath) => ({
+      readinessProbe: { httpGet: { path: readyPath, port }, initialDelaySeconds: 0, periodSeconds: 2, timeoutSeconds: 2, failureThreshold: 15 },
+      livenessProbe: { httpGet: { path: livePath, port }, initialDelaySeconds: 5, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 3 },
+    })
 
     // A running sandbox's disk: an encrypted EBS volume attached for one boot via a Generic
     // Ephemeral Volume (`Delete` so Kubernetes removes the volume when the pod stops; snapshots
@@ -161,53 +224,55 @@ export default Alchemy.Stack(
       description: "Room held for sandboxes to come (sbx reserve): a sandbox takes its place",
     })
 
-    // What an AWS edge next to a sandbox signs in as (`sbx aws-setup` makes a role trust it).
-    yield* manifest("SidecarAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-sidecar`, namespace, labels } })
+    // System ServiceAccounts live in `${app}-system`, outside `UsersRole`, so sandbox workloads
+    // and non-admin callers in `app` cannot bind Pods to the shared snapshot/sidecar identities.
+    yield* manifest("SidecarAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-sidecar`, namespace: systemNamespace, labels: systemLabels } })
+    yield* manifest("SnapshotAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-snapshot`, namespace: systemNamespace, labels: systemLabels } })
 
-    // What the snapshot sidecar next to a sandbox signs in as to reach S3 (via EKS Pod Identity).
-    yield* manifest("SnapshotAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-snapshot`, namespace, labels } })
+    // Sandbox + node-daemon image repository: declared early so `sbx-node-daemon` defaults to `<images>:sbx-node-daemon`.
+    const images = yield* AWS.ECR.Repository("Images", { repositoryName: `${prefix}-images`, tags: labels })
+    const daemonImage = Output.map(images.repositoryUri, (uri) => resolveDaemonImage(rawDaemonImage, uri))
 
     if (cacheMaxGb > 0) {
-      const blobCachePy = readFileSync(new URL("../../src/providers/nitro/guest/blob-cache.py", import.meta.url), "utf8")
       const blobCacheConfigJson = JSON.stringify({
         listen: "0.0.0.0",
         port: 8081,
+        peer_port: 8081,
         cache_dir: "/cache",
         max_bytes: cacheMaxGb * 1024 * 1024 * 1024,
+        max_fs_fraction: 0.5,
+        drain_timeout_seconds: 110,
+        pending_s3_ttl_seconds: 3600,
         hmac_key_file: "/etc/sbx-cache/token",
       })
-      const blobCacheHash = createHash("sha256").update(blobCachePy).update("\0").update(blobCacheConfigJson).digest("hex").slice(0, 16)
+      const blobCacheHash = Output.map(daemonImage, (img) => sha256Short(img, blobCacheConfigJson))
       const cacheKey = yield* Alchemy.Random("BlobCacheKey", { bytes: 32 })
-      const cacheLabels = { ...labels, "sbxctl.dev/role": "blob-cache" }
       const cacheName = `${prefix}-blob-cache`
+      const { nodeSelector, securityContext: podSec, roleLabel: cacheLabels } = daemonBasePodSpec("blob-cache")
 
       yield* manifest("BlobCacheAuth", {
         apiVersion: "v1",
         kind: "Secret",
-        metadata: { name: `${cacheName}-auth`, namespace, labels },
+        metadata: { name: `${cacheName}-auth`, namespace: systemNamespace, labels: systemLabels },
         type: "Opaque",
         stringData: { token: Output.map(cacheKey.text, (v) => Redacted.value(v)) },
       })
       yield* manifest("BlobCacheConfig", {
         apiVersion: "v1",
         kind: "ConfigMap",
-        metadata: { name: cacheName, namespace, labels },
-        data: { "blob-cache.py": blobCachePy, "config.json": blobCacheConfigJson },
+        metadata: { name: cacheName, namespace: systemNamespace, labels: systemLabels },
+        data: { "config.json": blobCacheConfigJson },
       })
       yield* manifest("BlobCacheService", {
         apiVersion: "v1",
         kind: "Service",
-        metadata: { name: cacheName, namespace, labels },
-        spec: {
-          internalTrafficPolicy: "Local",
-          selector: cacheLabels,
-          ports: [{ name: "http", port: 8081, targetPort: 8081 }],
-        },
+        metadata: { name: cacheName, namespace: systemNamespace, labels: systemLabels },
+        spec: { internalTrafficPolicy: "Local", selector: cacheLabels, ports: [{ name: "http", port: 8081, targetPort: 8081 }] },
       })
       yield* manifest("BlobCachePolicy", {
         apiVersion: "networking.k8s.io/v1",
         kind: "NetworkPolicy",
-        metadata: { name: cacheName, namespace, labels },
+        metadata: { name: cacheName, namespace: systemNamespace, labels: systemLabels },
         spec: {
           podSelector: { matchLabels: cacheLabels },
           policyTypes: ["Ingress"],
@@ -215,53 +280,48 @@ export default Alchemy.Stack(
             {
               from: [
                 {
+                  namespaceSelector: appNsSelector,
                   podSelector: {
                     matchLabels: labels,
-                    matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "snapshot"] }],
+                    matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby", "snapshot"] }],
                   },
                 },
+                { podSelector: { matchLabels: { ...systemLabels, "sbxctl.dev/role": "snapshot-proxy" } } },
+                { podSelector: { matchLabels: cacheLabels } },
               ],
               ports: [{ protocol: "TCP", port: 8081 }],
             },
+            ...(controlCidr ? [{ from: [{ ipBlock: { cidr: controlCidr } }], ports: [{ protocol: "TCP", port: 8081 }] }] : []),
           ],
         },
       })
       yield* manifest("BlobCache", {
         apiVersion: "apps/v1",
         kind: "DaemonSet",
-        metadata: { name: cacheName, namespace, labels },
+        metadata: { name: cacheName, namespace: systemNamespace, labels: systemLabels },
         spec: {
+          updateStrategy: { type: "OnDelete" },
           selector: { matchLabels: cacheLabels },
           template: {
             metadata: { labels: cacheLabels, annotations: { "sbxctl.dev/config-hash": blobCacheHash } },
             spec: {
               automountServiceAccountToken: false,
-              terminationGracePeriodSeconds: 5,
-              nodeSelector: { "sbxctl.dev/app": app, "eks.amazonaws.com/nitro-sandbox": "true" },
+              terminationGracePeriodSeconds: 120,
+              nodeSelector,
+              securityContext: podSec,
               containers: [
                 {
                   name: "blob-cache",
-                  image: "public.ecr.aws/docker/library/python:3.12-slim-trixie",
-                  command: ["python3", "/etc/sbx-cache-cfg/blob-cache.py", "/etc/sbx-cache-cfg/config.json"],
+                  image: daemonImage,
+                  command: buildDaemonCommand("blob-cache"),
                   ports: [{ containerPort: 8081 }],
-                  readinessProbe: {
-                    httpGet: { path: "/health", port: 8081 },
-                    initialDelaySeconds: 0,
-                    periodSeconds: 2,
-                    timeoutSeconds: 2,
-                    failureThreshold: 15,
-                  },
-                  livenessProbe: {
-                    httpGet: { path: "/health", port: 8081 },
-                    initialDelaySeconds: 5,
-                    periodSeconds: 10,
-                    timeoutSeconds: 2,
-                    failureThreshold: 3,
-                  },
+                  ...httpProbes(8081, "/health"),
+                  securityContext: secDropAll,
                   volumeMounts: [
                     { name: "config", mountPath: "/etc/sbx-cache-cfg", readOnly: true },
                     { name: "auth", mountPath: "/etc/sbx-cache", readOnly: true },
                     { name: "cache", mountPath: "/cache" },
+                    { name: "tmp", mountPath: "/tmp" },
                   ],
                   resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "512Mi" } },
                 },
@@ -270,12 +330,367 @@ export default Alchemy.Stack(
                 { name: "config", configMap: { name: cacheName, defaultMode: 0o644 } },
                 { name: "auth", secret: { secretName: `${cacheName}-auth`, defaultMode: 0o400 } },
                 { name: "cache", emptyDir: { sizeLimit: `${cacheMaxGb}Gi` } },
+                { name: "tmp", emptyDir: { medium: "Memory", sizeLimit: "16Mi" } },
               ],
             },
           },
         },
       })
     }
+
+    // ---------------------------------------------------------------- shared per-node proxies & static policies
+
+    const nodeProxyKey = yield* Alchemy.Random("NodeProxyKey", { bytes: 32 })
+    yield* manifest("NodeProxyAuth", {
+      apiVersion: "v1",
+      kind: "Secret",
+      metadata: { name: `${prefix}-node-proxy-auth`, namespace: systemNamespace, labels: systemLabels },
+      type: "Opaque",
+      stringData: { token: Output.map(nodeProxyKey.text, (v) => Redacted.value(v)) },
+    })
+
+    const snapshotProxyKey = yield* Alchemy.Random("SnapshotProxyKey", { bytes: 32 })
+    yield* manifest("SnapshotProxyAuth", {
+      apiVersion: "v1",
+      kind: "Secret",
+      metadata: { name: `${prefix}-snapshot-proxy-auth`, namespace: systemNamespace, labels: systemLabels },
+      type: "Opaque",
+      stringData: { token: Output.map(snapshotProxyKey.text, (v) => Redacted.value(v)) },
+    })
+
+    const agentMasterKey = yield* Alchemy.Random("AgentMasterKey", { bytes: 32 })
+    yield* manifest("AgentMaster", {
+      apiVersion: "v1",
+      kind: "Secret",
+      metadata: { name: `${prefix}-agent-master`, namespace: systemNamespace, labels: systemLabels },
+      type: "Opaque",
+      stringData: { token: Output.map(agentMasterKey.text, (v) => Redacted.value(v)) },
+    })
+
+    const egressCa = yield* EgressCa("EgressCa", { commonName: `${prefix}-egress-ca` })
+    yield* manifest("EgressCaSecret", {
+      apiVersion: "v1",
+      kind: "Secret",
+      metadata: { name: `${prefix}-egress-ca`, namespace: systemNamespace, labels: systemLabels },
+      type: "Opaque",
+      stringData: {
+        "ca.key": Output.map(egressCa.caKey, (v) => Redacted.value(v)),
+        "ca.crt": egressCa.caCert,
+        "ca.hash": egressCa.caHash,
+      },
+    })
+    yield* manifest("EgressCaPub", {
+      apiVersion: "v1",
+      kind: "ConfigMap",
+      metadata: { name: `${prefix}-egress-ca-pub`, namespace, labels },
+      data: { "ca.crt": egressCa.caCert, "ca.hash": egressCa.caHash },
+    })
+
+    const podWatchRules = [{ apiGroups: [""], resources: ["pods"], verbs: ["get", "list", "watch"] }]
+    yield* manifest("SnapshotWatchRole", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "Role",
+      metadata: { name: `${prefix}-snapshot-watch`, namespace, labels },
+      rules: podWatchRules,
+    })
+    yield* manifest("SnapshotWatchRoleBinding", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "RoleBinding",
+      metadata: { name: `${prefix}-snapshot-watch`, namespace, labels },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: `${prefix}-snapshot-watch` },
+      subjects: [{ kind: "ServiceAccount", name: `${prefix}-snapshot`, namespace: systemNamespace }],
+    })
+    yield* manifest("SidecarWatchRole", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "Role",
+      metadata: { name: `${prefix}-sidecar-watch`, namespace, labels },
+      rules: podWatchRules,
+    })
+    yield* manifest("SidecarWatchRoleBinding", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "RoleBinding",
+      metadata: { name: `${prefix}-sidecar-watch`, namespace, labels },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: `${prefix}-sidecar-watch` },
+      subjects: [{ kind: "ServiceAccount", name: `${prefix}-sidecar`, namespace: systemNamespace }],
+    })
+    yield* manifest("SnapshotSystemWatchRole", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "Role",
+      metadata: { name: `${prefix}-snapshot-system-watch`, namespace: systemNamespace, labels: systemLabels },
+      rules: podWatchRules,
+    })
+    yield* manifest("SnapshotSystemWatchRoleBinding", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "RoleBinding",
+      metadata: { name: `${prefix}-snapshot-system-watch`, namespace: systemNamespace, labels: systemLabels },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: `${prefix}-snapshot-system-watch` },
+      subjects: [{ kind: "ServiceAccount", name: `${prefix}-snapshot`, namespace: systemNamespace }],
+    })
+
+    // Shared per-node snapshot proxy DaemonSet (Python stdlib on python:3.12-slim-trixie).
+    const sbxDaemonLibPy = readGuestScript("sbx_daemon_lib.py")
+    const snapshotDaemonPy = readGuestScript("snapshot-daemon.py")
+    const snapshotProxyName = `${prefix}-snapshot-proxy`
+    const snapshotProxyConfigJson = JSON.stringify({
+      listen: "0.0.0.0",
+      port: 8080,
+      admin_port: 8081,
+      hmac_key_file: "/etc/sbx-proxy-auth/token",
+      ...(cacheMaxGb > 0
+        ? {
+            blob_cache_key_file: "/etc/sbx-cache/token",
+            blob_cache_url: `http://${prefix}-blob-cache.${systemNamespaceName}.svc.cluster.local:8081`,
+            async_s3_writeback: true,
+          }
+        : {}),
+      drain_timeout_seconds: 105,
+      k8s_watch: { namespace: app, blob_cache_namespace: systemNamespaceName },
+      state_file: "/run/sbx-proxy-state/sessions.enc",
+      region,
+    })
+    const snapshotProxyHash = sha256Short(sbxDaemonLibPy, snapshotDaemonPy, snapshotProxyConfigJson)
+    const { nodeSelector: snapNodeSel, securityContext: snapPodSec, roleLabel: snapshotProxyLabels } = daemonBasePodSpec("snapshot-proxy")
+
+    yield* manifest("SnapshotProxyConfig", {
+      apiVersion: "v1",
+      kind: "ConfigMap",
+      metadata: { name: snapshotProxyName, namespace: systemNamespace, labels: systemLabels },
+      data: {
+        "sbx_daemon_lib.py": sbxDaemonLibPy,
+        "snapshot-daemon.py": snapshotDaemonPy,
+        "config.json": snapshotProxyConfigJson,
+      },
+    })
+    yield* manifest("SnapshotService", {
+      apiVersion: "v1",
+      kind: "Service",
+      metadata: { name: `${prefix}-snapshot`, namespace: systemNamespace, labels: systemLabels },
+      spec: { internalTrafficPolicy: "Local", selector: snapshotProxyLabels, ports: [{ name: "http", port: 8080, targetPort: 8080 }] },
+    })
+    yield* manifest("SnapshotProxyPolicy", {
+      apiVersion: "networking.k8s.io/v1",
+      kind: "NetworkPolicy",
+      metadata: { name: snapshotProxyName, namespace: systemNamespace, labels: systemLabels },
+      spec: {
+        podSelector: { matchLabels: snapshotProxyLabels },
+        policyTypes: ["Ingress"],
+        ingress: [
+          {
+            from: [
+              {
+                namespaceSelector: appNsSelector,
+                podSelector: {
+                  matchLabels: labels,
+                  matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby"] }],
+                },
+              },
+            ],
+            ports: [{ protocol: "TCP", port: 8080 }],
+          },
+          ...(controlCidr ? [{ from: [{ ipBlock: { cidr: controlCidr } }], ports: [{ protocol: "TCP", port: 8081 }] }] : []),
+        ],
+      },
+    })
+    yield* manifest("SnapshotProxy", {
+      apiVersion: "apps/v1",
+      kind: "DaemonSet",
+      metadata: { name: snapshotProxyName, namespace: systemNamespace, labels: systemLabels },
+      spec: {
+        updateStrategy: { type: "OnDelete" },
+        selector: { matchLabels: snapshotProxyLabels },
+        template: {
+          metadata: { labels: snapshotProxyLabels, annotations: { "sbxctl.dev/config-hash": snapshotProxyHash } },
+          spec: {
+            serviceAccountName: `${prefix}-snapshot`,
+            terminationGracePeriodSeconds: 120,
+            nodeSelector: snapNodeSel,
+            securityContext: snapPodSec,
+            containers: [
+              {
+                name: "snapshot-proxy",
+                image: SNAPSHOT_PROXY_IMAGE, // public.ecr.aws/docker/library/python:3.12-slim-trixie
+                command: buildDaemonCommand("snapshot-proxy"),
+                env: [
+                  { name: "NODE_NAME", valueFrom: { fieldRef: { fieldPath: "spec.nodeName" } } },
+                  { name: "POD_NAMESPACE", valueFrom: { fieldRef: { fieldPath: "metadata.namespace" } } },
+                ],
+                ports: [{ name: "http", containerPort: 8080 }, { name: "admin", containerPort: 8081 }],
+                ...httpProbes(8080, "/readyz", "/livez"),
+                securityContext: secDropAll,
+                volumeMounts: [
+                  { name: "config", mountPath: "/etc/sbx-snapshot-cfg", readOnly: true },
+                  { name: "auth", mountPath: "/etc/sbx-proxy-auth", readOnly: true },
+                  ...(cacheMaxGb > 0 ? [{ name: "cache-auth", mountPath: "/etc/sbx-cache", readOnly: true }] : []),
+                  { name: "state", mountPath: "/run/sbx-proxy-state" },
+                  { name: "tmp", mountPath: "/tmp" },
+                ],
+                resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "2Gi" } },
+              },
+            ],
+            volumes: [
+              { name: "config", configMap: { name: snapshotProxyName, defaultMode: 0o644 } },
+              { name: "auth", secret: { secretName: `${prefix}-snapshot-proxy-auth`, defaultMode: 0o440 } },
+              ...(cacheMaxGb > 0 ? [{ name: "cache-auth", secret: { secretName: `${prefix}-blob-cache-auth`, defaultMode: 0o440 } }] : []),
+              { name: "state", emptyDir: { medium: "Memory", sizeLimit: "32Mi" } },
+              { name: "tmp", emptyDir: { medium: "Memory", sizeLimit: "64Mi" } },
+            ],
+          },
+        },
+      },
+    })
+
+    // Shared per-node AWS/GitHub edge, Egress MITM, and :8082 Agent Gateway DaemonSet (Rust sbx-node-daemon).
+    const nodeProxyName = `${prefix}-node-proxy`
+    const nodeProxyConfigJson = JSON.stringify({
+      listen: "0.0.0.0",
+      edge_port: 8443,
+      egress_port: 8444,
+      admin_port: 8445,
+      gateway_port: 8082,
+      hmac_key_file: "/etc/sbx-proxy-auth/token",
+      agent_hmac_key_file: "/etc/sbx-agent-auth/token",
+      egress_ca_cert_file: "/etc/sbx-egress-ca/ca.crt",
+      egress_ca_key_file: "/etc/sbx-egress-ca/ca.key",
+      k8s_watch: { namespace: app },
+      state_file: "/run/sbx-proxy-state/sessions.enc",
+      identity_token_file: "/var/run/sbx-identity/token",
+    })
+    const nodeProxyHash = Output.map(daemonImage, (img) => sha256Short(img, nodeProxyConfigJson))
+    const { nodeSelector: npNodeSel, securityContext: npPodSec, roleLabel: nodeProxyLabels } = daemonBasePodSpec("node-proxy")
+
+    yield* manifest("NodeProxyConfig", {
+      apiVersion: "v1",
+      kind: "ConfigMap",
+      metadata: { name: nodeProxyName, namespace: systemNamespace, labels: systemLabels },
+      data: { "config.json": nodeProxyConfigJson },
+    })
+    yield* manifest("EdgeService", {
+      apiVersion: "v1",
+      kind: "Service",
+      metadata: { name: `${prefix}-edge`, namespace: systemNamespace, labels: systemLabels },
+      spec: { internalTrafficPolicy: "Local", selector: nodeProxyLabels, ports: [{ name: "https", port: 443, targetPort: 8443 }] },
+    })
+    yield* manifest("EgressService", {
+      apiVersion: "v1",
+      kind: "Service",
+      metadata: { name: `${prefix}-egress`, namespace: systemNamespace, labels: systemLabels },
+      spec: { internalTrafficPolicy: "Local", selector: nodeProxyLabels, ports: [{ name: "https", port: 443, targetPort: 8444 }] },
+    })
+    yield* manifest("AgentGatewayService", {
+      apiVersion: "v1",
+      kind: "Service",
+      metadata: { name: `${prefix}-agent-gateway`, namespace: systemNamespace, labels: systemLabels },
+      spec: { internalTrafficPolicy: "Local", selector: nodeProxyLabels, ports: [{ name: "http", port: 8082, targetPort: 8082 }] },
+    })
+    yield* manifest("NodeProxy", {
+      apiVersion: "apps/v1",
+      kind: "DaemonSet",
+      metadata: { name: nodeProxyName, namespace: systemNamespace, labels: systemLabels },
+      spec: {
+        updateStrategy: { type: "OnDelete" },
+        selector: { matchLabels: nodeProxyLabels },
+        template: {
+          metadata: { labels: nodeProxyLabels, annotations: { "sbxctl.dev/config-hash": nodeProxyHash } },
+          spec: {
+            serviceAccountName: `${prefix}-sidecar`,
+            terminationGracePeriodSeconds: 15,
+            nodeSelector: npNodeSel,
+            securityContext: npPodSec,
+            containers: [
+              {
+                name: "node-proxy",
+                image: daemonImage,
+                command: buildDaemonCommand("node-proxy"),
+                env: [
+                  { name: "NODE_NAME", valueFrom: { fieldRef: { fieldPath: "spec.nodeName" } } },
+                  { name: "POD_NAMESPACE", valueFrom: { fieldRef: { fieldPath: "metadata.namespace" } } },
+                  { name: "SBX_IDENTITY_TOKEN_FILE", value: "/var/run/sbx-identity/token" },
+                ],
+                ports: [
+                  { name: "edge", containerPort: 8443 },
+                  { name: "egress", containerPort: 8444 },
+                  { name: "admin", containerPort: 8445 },
+                  { name: "gateway", containerPort: 8082 },
+                ],
+                ...httpProbes(8445, "/readyz", "/livez"),
+                securityContext: secDropAll,
+                volumeMounts: [
+                  { name: "config", mountPath: "/etc/sbx-node-proxy-cfg", readOnly: true },
+                  { name: "auth", mountPath: "/etc/sbx-proxy-auth", readOnly: true },
+                  { name: "agent-auth", mountPath: "/etc/sbx-agent-auth", readOnly: true },
+                  { name: "egress-ca", mountPath: "/etc/sbx-egress-ca", readOnly: true },
+                  { name: "identity", mountPath: "/var/run/sbx-identity", readOnly: true },
+                  { name: "state", mountPath: "/run/sbx-proxy-state" },
+                  { name: "tmp", mountPath: "/tmp" },
+                ],
+                resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "512Mi" } },
+              },
+            ],
+            volumes: [
+              { name: "config", configMap: { name: nodeProxyName, defaultMode: 0o644 } },
+              { name: "auth", secret: { secretName: `${prefix}-node-proxy-auth`, defaultMode: 0o440 } },
+              { name: "agent-auth", secret: { secretName: `${prefix}-agent-master`, defaultMode: 0o440 } },
+              { name: "egress-ca", secret: { secretName: `${prefix}-egress-ca`, defaultMode: 0o440 } },
+              {
+                name: "identity",
+                projected: {
+                  defaultMode: 0o440,
+                  sources: [{ serviceAccountToken: { audience: "sts.amazonaws.com", expirationSeconds: 3600, path: "token" } }],
+                },
+              },
+              { name: "state", emptyDir: { medium: "Memory", sizeLimit: "64Mi" } },
+              { name: "tmp", emptyDir: { medium: "Memory", sizeLimit: "64Mi" } },
+            ],
+          },
+        },
+      },
+    })
+
+    yield* manifest("SandboxIsolationPolicy", {
+      apiVersion: "networking.k8s.io/v1",
+      kind: "NetworkPolicy",
+      metadata: { name: `${prefix}-sandbox-isolation`, namespace, labels },
+      spec: {
+        podSelector: {
+          matchLabels: labels,
+          matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby"] }],
+        },
+        policyTypes: ["Ingress"],
+        ingress: [
+          {
+            from: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: nodeProxyLabels } }],
+            ports: [{ protocol: "TCP", port: 19222 }],
+          },
+        ],
+      },
+    })
+
+    yield* manifest("NodeProxyPolicy", {
+      apiVersion: "networking.k8s.io/v1",
+      kind: "NetworkPolicy",
+      metadata: { name: nodeProxyName, namespace: systemNamespace, labels: systemLabels },
+      spec: {
+        podSelector: { matchLabels: nodeProxyLabels },
+        policyTypes: ["Ingress"],
+        ingress: [
+          {
+            from: [
+              {
+                namespaceSelector: appNsSelector,
+                podSelector: {
+                  matchLabels: labels,
+                  matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby"] }],
+                },
+              },
+            ],
+            ports: [{ protocol: "TCP", port: 8443 }, { protocol: "TCP", port: 8444 }],
+          },
+          ...(controlCidr
+            ? [{ from: [{ ipBlock: { cidr: controlCidr } }], ports: [{ protocol: "TCP", port: 8082 }, { protocol: "TCP", port: 8445 }] }]
+            : []),
+        ],
+      },
+    })
 
     // Network policies are off on a new Auto Mode cluster. The provider writes one per sandbox,
     // so that only that sandbox reaches the pods holding its credentials.
@@ -404,9 +819,6 @@ export default Alchemy.Stack(
 
     // ---------------------------------------------------------------- in the account
 
-    // Sandbox images: built on the machine that runs `sbx up`, pushed here, pulled by the nodes.
-    const images = yield* AWS.ECR.Repository("Images", { repositoryName: `${prefix}-images`, tags: labels })
-
     const { accountId, region } = yield* AWS.AWSEnvironment.current
     const arn = (service: string, resource: string) => `arn:aws:${service}:${region}:${accountId}:${resource}`
     const snapshotBucketName = overrideBucket || `${prefix}-snapshots-${accountId}-${region}`
@@ -468,7 +880,7 @@ export default Alchemy.Stack(
 
     yield* AWS.EKS.PodIdentityAssociation("SnapshotPodIdentity", {
       clusterName: cluster.clusterName,
-      namespace: app,
+      namespace: systemNamespaceName,
       serviceAccount: `${prefix}-snapshot`,
       roleArn: snapshotRole.roleArn,
       tags: labels,
