@@ -1,6 +1,6 @@
 pub mod http;
 
-use ring::hmac;
+use aws_lc_rs::{hmac, rand::{SecureRandom, SystemRandom}};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -57,7 +57,7 @@ pub fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 pub fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
-    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut buf);
+    SystemRandom::new().fill(&mut buf).expect("system CSPRNG failure");
     buf
 }
 

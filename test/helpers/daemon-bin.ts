@@ -21,10 +21,13 @@ function ensureRustBin(manifestRel: string, targetDir: string, binName: string, 
   }
   const releaseBin = join(targetDir, "release", binName)
   if (spawnSync("cargo", ["--version"], { stdio: "ignore" }).status === 0) {
-    spawnSync("cargo", ["build", "--release", "--locked", "--manifest-path", manifestPath], {
+    const build = spawnSync("cargo", ["build", "--release", "--locked", "--manifest-path", manifestPath], {
       env: { ...process.env, CARGO_TARGET_DIR: targetDir },
       encoding: "utf8",
     })
+    if (build.status !== 0) {
+      throw new Error(`cargo build failed (${build.status ?? "unknown"}): ${build.stderr || build.stdout}`)
+    }
   }
   const found = existsSync(releaseBin) ? releaseBin : null
   CACHE.set(binName, found)

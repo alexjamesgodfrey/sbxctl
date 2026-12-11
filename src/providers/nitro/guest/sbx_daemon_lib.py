@@ -53,6 +53,8 @@ def read_text_opt(path: str, default: str = "") -> str:
 
 def open_http_conn(scheme: str, host: str, port: int, timeout: float, *, ssl_context: ssl.SSLContext | None = None) -> http.client.HTTPConnection:
     if scheme == "https":
+        if ssl_context is None and (ca_file := os.environ.get("AWS_CA_BUNDLE", "").strip()):
+            ssl_context = ssl.create_default_context(cafile=ca_file)
         return http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_context)
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
@@ -334,7 +336,7 @@ def start_k8s_pod_watch(
             log_fn(*parts)
 
     def _make_conn(timeout: float) -> http.client.HTTPConnection:
-        ctx = ssl.create_default_context(cafile=ca_file if os.path.exists(ca_file) else None) if scheme == "https" else None
+        ctx = ssl.create_default_context(cafile=ca_file) if scheme == "https" else None
         return open_http_conn(scheme, host, port, timeout, ssl_context=ctx)
 
     def _dispatch_pod(ev_type: str, pod: dict, live_pods: list[tuple[str, str, str]] | None = None) -> None:

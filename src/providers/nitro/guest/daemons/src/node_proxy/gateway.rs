@@ -149,7 +149,12 @@ async fn stream_and_pool_response(
     state: &NodeProxyState, method: &str, parsed: &ParsedHttpResponse, extra_headers: &[(&str, &str)],
     mut up: UpstreamConn, peer_fp: String, mut up_buf: Vec<u8>, stream: &mut TcpStream, pod_ip_str: &str, client_close: bool,
 ) -> bool {
-    match stream_parsed_http_response(method, parsed, extra_headers, &mut up, &mut up_buf, stream, None).await {
+    let mut all_extra = Vec::with_capacity(extra_headers.len() + 1);
+    all_extra.extend_from_slice(extra_headers);
+    if !peer_fp.is_empty() {
+        all_extra.push(("X-Sbx-Agent-Cert-Sha256", peer_fp.as_str()));
+    }
+    match stream_parsed_http_response(method, parsed, &all_extra, &mut up, &mut up_buf, stream, None).await {
         Ok((keep, up_keep)) => {
             if up_keep { state.agent_pool.put(pod_ip_str, peer_fp, up); }
             keep && !client_close

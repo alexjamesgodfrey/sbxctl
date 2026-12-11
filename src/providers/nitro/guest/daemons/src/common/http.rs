@@ -473,7 +473,19 @@ pub fn parse_http_status_and_headers(head_bytes: &[u8]) -> Result<ParsedHttpResp
     let raw_str: String = head_bytes[..head_bytes.len() - 4].iter().map(|&b| b as char).collect();
     let mut lines = raw_str.split("\r\n");
     let first = lines.next().filter(|s| !s.is_empty()).ok_or_else(|| "empty HTTP status line".to_string())?;
-    let status = first.splitn(3, ' ').nth(1).unwrap_or("").parse::<u16>().unwrap_or(502);
+    if first.contains('\r') || first.contains('\n') {
+        return Err("bare CR/LF in HTTP status line".into());
+    }
+    let mut parts = first.splitn(3, ' ');
+    let version = parts.next().unwrap_or("");
+    let code_str = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") || code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("malformed HTTP status line: {first}"));
+    }
+    let status = code_str.parse::<u16>().map_err(|_| format!("invalid HTTP status code: {code_str}"))?;
+    if !(100..=599).contains(&status) {
+        return Err(format!("HTTP status code out of range: {status}"));
+    }
     let (headers, has_chunked, content_length) = parse_headers_and_framing(lines, "upstream")?;
     Ok(ParsedHttpResponse { status_line: first.into(), status, headers, has_chunked, content_length })
 }
@@ -670,6 +682,28 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<u64, BodyReadError> {
     u64::from_str_radix(s, 16).map_err(|_| BodyReadError::BadRequest("invalid chunk size".into()))
 }
 
+fn validate_chunk_trailer_line(tr: &[u8]) -> Result<(), String> {
+    let body = &tr[..tr.len() - 2];
+    if body.contains(&b'\r') || body.contains(&b'\0') {
+        return Err("bare CR/NUL in chunk trailer".into());
+    }
+    let Some(colon) = body.iter().position(|&b| b == b':') else {
+        return Err("malformed chunk trailer".into());
+    };
+    let name = std::str::from_utf8(&body[..colon]).map_err(|_| "invalid chunk trailer name".to_string())?;
+    if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+        return Err("invalid chunk trailer name".into());
+    }
+    if name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("trailer")
+    {
+        return Err(format!("forbidden framing trailer: {name}"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_decoded_body<R, E, F>(
     reader: &mut R,
@@ -705,6 +739,7 @@ where
                     if tr == b"\r\n" {
                         return Ok(total);
                     }
+                    validate_chunk_trailer_line(&tr).map_err(BodyReadError::BadRequest)?;
                 }
                 return Err(BodyReadError::BadRequest("too many chunk trailers".into()));
             }
@@ -854,11 +889,13 @@ pub async fn copy_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 if tr.is_empty() || !tr.ends_with(b"\r\n") {
                     return Err("invalid chunk trailers".into());
                 }
-                writer.write_all(&tr).await.map_err(|e| format!("write error: {e}"))?;
                 if tr == b"\r\n" {
+                    writer.write_all(&tr).await.map_err(|e| format!("write error: {e}"))?;
                     writer.flush().await.map_err(|e| format!("flush error: {e}"))?;
                     return Ok(());
                 }
+                validate_chunk_trailer_line(&tr)?;
+                writer.write_all(&tr).await.map_err(|e| format!("write error: {e}"))?;
             }
             return Err("too many chunk trailers".into());
         }
@@ -885,7 +922,7 @@ pub async fn read_non100_response_head<R: AsyncRead + Unpin>(
         }
         let resp = parse_http_status_and_headers(&up_buf[..head_end])?;
         up_buf.drain(..head_end);
-        if resp.status != 100 {
+        if !(100..200).contains(&resp.status) || resp.status == 101 {
             return Ok(Some(resp));
         }
     }
@@ -1026,4 +1063,38 @@ pub async fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, St
     })
     .await
     .map_err(|e| format!("resolve join error: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{duplex, AsyncWriteExt};
+
+    #[test]
+    fn strict_status_line_and_chunk_trailers() {
+        assert!(parse_http_status_and_headers(b"GARBAGE\r\n\r\n").is_err());
+        assert!(parse_http_status_and_headers(b"HTTP/1.1 abc OK\r\n\r\n").is_err());
+        assert!(parse_http_status_and_headers(b"HTTP/2 200 OK\r\n\r\n").is_err());
+        let ok = parse_http_status_and_headers(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        assert_eq!(ok.status, 200);
+        assert!(validate_chunk_trailer_line(b"X-Checksum: abc\r\n").is_ok());
+        assert!(validate_chunk_trailer_line(b"Content-Length: 99\r\n").is_err());
+        assert!(validate_chunk_trailer_line(b"Transfer-Encoding: chunked\r\n").is_err());
+        assert!(validate_chunk_trailer_line(b"X-Bad\rSmug: 1\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn skips_interim_1xx_except_101() {
+        let (mut w, mut r) = duplex(4096);
+        w.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.js>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi").await.unwrap();
+        let mut buf = Vec::new();
+        let resp = read_non100_response_head(&mut r, &mut buf, 8192, Some(Duration::from_secs(2))).await.unwrap().unwrap();
+        assert_eq!(resp.status, 200);
+
+        let (mut w2, mut r2) = duplex(4096);
+        w2.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        let mut buf2 = Vec::new();
+        let resp2 = read_non100_response_head(&mut r2, &mut buf2, 8192, Some(Duration::from_secs(2))).await.unwrap().unwrap();
+        assert_eq!(resp2.status, 101);
+    }
 }

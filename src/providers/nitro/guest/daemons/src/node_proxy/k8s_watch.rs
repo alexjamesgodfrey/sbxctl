@@ -19,7 +19,14 @@ const MAX_LINE_LEN: usize = 4 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct K8sMeta { name: String, uid: String, #[serde(rename = "resourceVersion")] resource_version: String }
+struct K8sMeta {
+    name: String,
+    uid: String,
+    #[serde(rename = "resourceVersion")]
+    resource_version: String,
+    #[serde(rename = "continue")]
+    cont: String,
+}
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct K8sPodStatus { #[serde(rename = "podIP")] pod_ip: String, phase: String }
@@ -79,20 +86,39 @@ async fn run_watch_loop(state: Arc<NodeProxyState>, stop_rx: &mut watch::Receive
     while !*stop_rx.borrow() {
         let tok = load_secret_text(kw.token.as_deref(), Some(&kw.token_file)).unwrap_or_default();
         if need_list || rv.is_empty() {
-            let list_path = format!("{base_path}?fieldSelector={field_sel}&limit=500");
             let listed_before = Instant::now();
             match async {
-                let (mut conn, head, mut buf) = open_k8s_get(&state, &list_path, &tok).await?;
-                if head.status != 200 { return Err(format!("list returned HTTP {}", head.status)); }
-                let mut raw = Vec::new();
-                stream_decoded_body(&mut conn, &mut buf, head.has_chunked, head.content_length, None, 8192, Some(Duration::from_secs(15)), true, |c, _| {
-                    raw.extend_from_slice(c); Ok::<(), BodyReadError>(())
-                }).await.map_err(|e| format!("k8s list body: {}", e.into_string()))?;
-                serde_json::from_slice::<K8sPodList>(&raw).map_err(|e| format!("list json: {e}"))
+                let mut live = Vec::new();
+                let mut cont = String::new();
+                let mut list_rv = String::new();
+                loop {
+                    let cont_q = if cont.is_empty() {
+                        String::new()
+                    } else {
+                        format!("&continue={}", utf8_percent_encode(&cont, NON_ALPHANUMERIC))
+                    };
+                    let list_path = format!("{base_path}?fieldSelector={field_sel}&limit=500{cont_q}");
+                    let (mut conn, head, mut buf) = open_k8s_get(&state, &list_path, &tok).await?;
+                    if head.status != 200 { return Err(format!("list returned HTTP {}", head.status)); }
+                    let mut raw = Vec::new();
+                    stream_decoded_body(&mut conn, &mut buf, head.has_chunked, head.content_length, None, 8192, Some(Duration::from_secs(15)), true, |c, _| {
+                        raw.extend_from_slice(c); Ok::<(), BodyReadError>(())
+                    }).await.map_err(|e| format!("k8s list body: {}", e.into_string()))?;
+                    let doc = serde_json::from_slice::<K8sPodList>(&raw).map_err(|e| format!("list json: {e}"))?;
+                    if !doc.metadata.resource_version.is_empty() { list_rv = doc.metadata.resource_version; }
+                    for p in doc.items {
+                        if p.status.phase != "Succeeded" && p.status.phase != "Failed" {
+                            live.push((p.metadata.name, p.metadata.uid, normalize_ip(&p.status.pod_ip)));
+                        }
+                    }
+                    if doc.metadata.cont.is_empty() {
+                        return Ok::<_, String>((list_rv, live));
+                    }
+                    cont = doc.metadata.cont;
+                }
             }.await {
-                Ok(doc) => {
-                    rv = doc.metadata.resource_version;
-                    let live: Vec<_> = doc.items.into_iter().map(|p| (p.metadata.name, p.metadata.uid, normalize_ip(&p.status.pod_ip))).collect();
+                Ok((list_rv, live)) => {
+                    rv = list_rv;
                     state.reconcile_live_pods(&live, Some(listed_before));
                     need_list = false; backoff = 0.5;
                 }

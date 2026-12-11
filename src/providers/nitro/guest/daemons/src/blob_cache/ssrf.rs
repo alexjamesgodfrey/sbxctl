@@ -38,11 +38,20 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             Some(v4) => is_public_ipv4(v4),
             None => {
                 let s = v6.segments();
+                let is_nat64_priv = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0
+                    && !is_public_ipv4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
                 !(v6.is_unspecified()
                     || v6.is_loopback()
                     || v6.is_multicast()
                     || (s[0] & 0xfe00) == 0xfc00
                     || (s[0] & 0xffc0) == 0xfe80
+                    || (s[0] & 0xffc0) == 0xfec0
+                    || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+                    || is_nat64_priv
+                    || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                    || (s[0] == 0x2001 && s[1] == 0)
+                    || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+                    || (s[0] == 0x2001 && (0x0010..=0x002f).contains(&s[1]))
                     || (s[0] == 0x2001 && s[1] == 0x0db8)
                     || (s[0] == 0x2002 && !is_public_ipv4(Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8))))
             }
@@ -168,7 +177,10 @@ mod tests {
     #[test]
     fn public_ip_and_origin_validation() {
         assert!(is_public_ip("8.8.8.8".parse().unwrap()));
-        for priv_ip in ["127.0.0.1", "10.0.1.5", "169.254.169.254", "100.64.0.1", "::ffff:127.0.0.1"] {
+        for priv_ip in [
+            "127.0.0.1", "10.0.1.5", "169.254.169.254", "100.64.0.1", "::ffff:127.0.0.1",
+            "64:ff9b::10.0.0.1", "64:ff9b:1::1", "100::1", "2001::1", "2001:2::1", "2001:20::1", "fec0::1",
+        ] {
             assert!(!is_public_ip(priv_ip.parse().unwrap()));
         }
         assert!(validate_origin_url("http://s3.amazonaws.com/k", false, false).is_err());

@@ -323,7 +323,7 @@ export default Alchemy.Stack(
                     { name: "cache", mountPath: "/cache" },
                     { name: "tmp", mountPath: "/tmp" },
                   ],
-                  resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "512Mi" } },
+                  resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "768Mi" } },
                 },
               ],
               volumes: [
@@ -623,7 +623,7 @@ export default Alchemy.Stack(
                   { name: "state", mountPath: "/run/sbx-proxy-state" },
                   { name: "tmp", mountPath: "/tmp" },
                 ],
-                resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "512Mi" } },
+                resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "768Mi" } },
               },
             ],
             volumes: [
@@ -655,11 +655,49 @@ export default Alchemy.Stack(
           matchLabels: labels,
           matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby"] }],
         },
-        policyTypes: ["Ingress"],
+        policyTypes: ["Ingress", "Egress"],
         ingress: [
           {
             from: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: nodeProxyLabels } }],
             ports: [{ protocol: "TCP", port: 19222 }],
+          },
+        ],
+        egress: [
+          {
+            to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } }, podSelector: { matchLabels: { "k8s-app": "kube-dns" } } }],
+            ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }],
+          },
+          {
+            to: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: nodeProxyLabels } }],
+            ports: [{ protocol: "TCP", port: 8443 }, { protocol: "TCP", port: 8444 }],
+          },
+          {
+            to: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: snapshotProxyLabels } }],
+            ports: [{ protocol: "TCP", port: 8080 }],
+          },
+          {
+            to: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: { ...systemLabels, "sbxctl.dev/role": "blob-cache" } } }],
+            ports: [{ protocol: "TCP", port: 8081 }],
+          },
+          {
+            to: [
+              {
+                podSelector: {
+                  matchLabels: labels,
+                  matchExpressions: [{ key: "sbxctl.dev/role", operator: "NotIn", values: ["sandbox", "standby"] }],
+                },
+              },
+            ],
+          },
+          {
+            to: [
+              {
+                ipBlock: {
+                  cidr: "0.0.0.0/0",
+                  except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
+                },
+              },
+            ],
           },
         ],
       },

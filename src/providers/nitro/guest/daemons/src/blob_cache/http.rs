@@ -89,20 +89,23 @@ async fn send_file_range(stream: &mut TcpStream, file: &fs::File, start: u64, le
     let (in_fd, out_fd, mut off, mut rem) = (file.as_raw_fd(), stream.as_raw_fd(), start as libc::off_t, length);
     let stall_to = Duration::from_secs_f64(SOCKET_TIMEOUT_SECS);
     while rem > 0 {
-        let n = unsafe { libc::sendfile(out_fd, in_fd, &mut off, (rem as usize).min(SENDFILE_CHUNK)) };
-        if n > 0 { rem -= n as u64; continue; }
-        if n == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "sendfile EOF")); }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock {
-            tokio::time::timeout(stall_to, stream.ready(Interest::WRITABLE)).await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sendfile timeout"))??;
-            continue;
+        tokio::time::timeout(stall_to, stream.writable()).await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sendfile timeout"))??;
+        match stream.try_io(Interest::WRITABLE, || {
+            let n = unsafe { libc::sendfile(out_fd, in_fd, &mut off, (rem as usize).min(SENDFILE_CHUNK)) };
+            if n > 0 { Ok(n as u64) }
+            else if n == 0 { Err(io::Error::new(io::ErrorKind::UnexpectedEof, "sendfile EOF")) }
+            else { Err(io::Error::last_os_error()) }
+        }) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "sendfile EOF")),
+            Ok(written) => { rem -= written; }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)) => {
+                stream_pread_range(stream, file, off as u64, rem).await?;
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
         }
-        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)) {
-            stream_pread_range(stream, file, off as u64, rem).await?;
-            return Ok(false);
-        }
-        return Err(err);
     }
     Ok(true)
 }
@@ -156,26 +159,28 @@ impl Drop for TempFileGuard<'_> {
 async fn serve_file(
     stream: &mut TcpStream, store: &BlobStore, key: &str, range_hdr: &str,
     file: fs::File, total_size: u64, etag: &str, hit: &str, pull: &str, close: bool, t0: Instant,
-) {
+) -> bool {
     let hdrs = [("X-Sbx-Cache-Hit", hit), ("X-Sbx-Cache-Pull", pull), ("X-Sbx-Pinned", store.pin_label(key))];
     let span = if !range_hdr.is_empty() {
         match parse_byte_range(range_hdr, total_size) {
             RangeParse::Span(s, e) => Some((s, e)),
-            RangeParse::Unsatisfiable => return send_416(stream, total_size, close).await,
+            RangeParse::Unsatisfiable => { send_416(stream, total_size, close).await; return !close; }
             RangeParse::Ignore => None,
         }
     } else { None };
-    let sf = send_file_response(stream, &file, total_size, span, etag, &hdrs, close).await.unwrap_or(false);
+    let Ok(sf) = send_file_response(stream, &file, total_size, span, etag, &hdrs, close).await else { return false };
     let bytes = span.map_or(total_size, |(s, e)| e - s + 1);
     bc_log(&format!("sbx-timing: phase=cache_get hit={hit} pull={pull} sendfile={} key={key} bytes={bytes} range={} ms={}", u8::from(sf), u8::from(span.is_some()), t0.elapsed().as_millis()));
+    !close
 }
 
-async fn handle_get_blob(stream: &mut TcpStream, store: &Arc<BlobStore>, key: &str, qs: &HashMap<String, Vec<String>>, range_hdr: &str, close: bool) {
+async fn handle_get_blob(stream: &mut TcpStream, store: &Arc<BlobStore>, key: &str, qs: &HashMap<String, Vec<String>>, range_hdr: &str, close: bool) -> bool {
     let t0 = Instant::now();
-    if !require_auth(store, "GET", key, "", qs) { return send_err(stream, 403, "forbidden", close).await; }
+    if !require_auth(store, "GET", key, "", qs) { send_err(stream, 403, "forbidden", close).await; return !close; }
     let origin = qs_first(qs, "origin");
     if !origin.is_empty() && !verify_sig(&store.config.hmac_key, "WARM", key, &sha256_hex(origin.as_bytes()), qs_first(qs, "origin_exp"), qs_first(qs, "origin_sig")) {
-        return send_err(stream, 403, "forbidden origin signature", close).await;
+        send_err(stream, 403, "forbidden origin signature", close).await;
+        return !close;
     }
     if let Some((file, total_size, etag)) = store.open_for_read(key) {
         return serve_file(stream, store, key, range_hdr, file, total_size, &etag, "1", "0", close, t0).await;
@@ -183,22 +188,23 @@ async fn handle_get_blob(stream: &mut TcpStream, store: &Arc<BlobStore>, key: &s
     let peer = qs_first(qs, "peer");
     if !peer.is_empty() {
         if let Err((st, msg)) = validate_peer_url(&store.config, peer, key, qs_first(qs, "peer_exp"), qs_first(qs, "peer_sig")) {
-            return send_err(stream, st, &msg, close).await;
+            send_err(stream, st, &msg, close).await;
+            return !close;
         }
     }
     if !range_hdr.is_empty() && is_range_syntax(range_hdr) {
         match store.open_sparse_range_if_present(key, range_hdr) {
             SparseRangeLookup::Hit { file, total_size, start, end, etag } => {
                 let hdrs = [("X-Sbx-Cache-Hit", "1"), ("X-Sbx-Cache-Pull", "0"), ("X-Sbx-Pinned", "0"), ("X-Sbx-Sparse", "1")];
-                let sf = send_file_response(stream, &file, total_size, Some((start, end)), &etag, &hdrs, close).await.unwrap_or(false);
+                let Ok(sf) = send_file_response(stream, &file, total_size, Some((start, end)), &etag, &hdrs, close).await else { return false };
                 bc_log(&format!("sbx-timing: phase=cache_get hit=1 sparse=1 sendfile={} key={key} bytes={} range=1 ms={}", u8::from(sf), end - start + 1, t0.elapsed().as_millis()));
-                return;
+                return !close;
             }
-            SparseRangeLookup::Unsatisfiable(total) => return send_416(stream, total, close).await,
+            SparseRangeLookup::Unsatisfiable(total) => { send_416(stream, total, close).await; return !close; }
             SparseRangeLookup::None => {}
         }
-        if origin.is_empty() && peer.is_empty() { return send_err(stream, 404, "not found", close).await; }
-        let Some(pinned_ip) = resolve_opt_origin(stream, store, origin, close).await else { return };
+        if origin.is_empty() && peer.is_empty() { send_err(stream, 404, "not found", close).await; return !close; }
+        let Some(pinned_ip) = resolve_opt_origin(stream, store, origin, close).await else { return !close };
         match store.fetch_range(key, range_hdr, origin, pinned_ip, peer).await {
             Ok(h) => {
                 let hdrs = [
@@ -206,21 +212,22 @@ async fn handle_get_blob(stream: &mut TcpStream, store: &Arc<BlobStore>, key: &s
                     ("X-Sbx-Cache-Pull", if h.source == "origin" || h.source == "peer" { "1" } else { "0" }),
                     ("X-Sbx-Pinned", store.pin_label(key)), ("X-Sbx-Sparse", "1"),
                 ];
-                let sf = send_file_response(stream, &h.file, h.total_size, Some((h.start, h.end)), &h.etag, &hdrs, close).await.unwrap_or(false);
+                let Ok(sf) = send_file_response(stream, &h.file, h.total_size, Some((h.start, h.end)), &h.etag, &hdrs, close).await else { return false };
                 bc_log(&format!("sbx-timing: phase=cache_get hit=0 pull=1 sparse=1 src={} sendfile={} key={key} bytes={} range=1 ms={}", h.source, u8::from(sf), h.end - h.start + 1, t0.elapsed().as_millis()));
+                return !close;
             }
             Err(e) if e.status == 416 && e.unsatisfiable_total > 0 => send_416(stream, e.unsatisfiable_total, close).await,
             Err(e) => send_err(stream, e.status, &e.message, close).await,
         }
-        return;
+        return !close;
     }
 
-    if origin.is_empty() && peer.is_empty() { return send_err(stream, 404, "not found", close).await; }
-    let Some(pinned_ip) = resolve_opt_origin(stream, store, origin, close).await else { return };
+    if origin.is_empty() && peer.is_empty() { send_err(stream, 404, "not found", close).await; return !close; }
+    let Some(pinned_ip) = resolve_opt_origin(stream, store, origin, close).await else { return !close };
     let (res, st, err, existed_hit) = store.fetch_or_wait(key, origin, pinned_ip, peer).await;
     match res {
         Some((file, total_size, etag)) => serve_file(stream, store, key, range_hdr, file, total_size, &etag, if existed_hit { "1" } else { "0" }, if existed_hit { "0" } else { "1" }, close, t0).await,
-        None => send_err(stream, st, &err, close).await,
+        None => { send_err(stream, st, &err, close).await; !close }
     }
 }
 
@@ -264,6 +271,7 @@ async fn handle_put_blob(stream: &mut TcpStream, buf: &mut Vec<u8>, store: &Arc<
     let (mut written, mut write_err) = (0u64, None);
     let stream_res = stream_decoded_body(stream, buf, req.has_chunked, req.content_length, Some(store.config.max_bytes), PUT_STREAM_CHUNK, io_to, false, |chunk, _| {
         if !chunk.is_empty() {
+            space.reserve_up_to(written + chunk.len() as u64);
             if let Err(e) = pwrite_all(&file, chunk, written, Some(store)) {
                 let msg = e.to_string(); write_err = Some(e); return Err(BodyReadError::Custom(msg));
             }
@@ -407,7 +415,8 @@ pub async fn handle_connection(mut stream: TcpStream, store: Arc<BlobStore>) {
                 }
             } else if method == "GET" {
                 let range_hdr = req.header_first("Range").unwrap_or("").trim().to_string();
-                handle_get_blob(&mut stream, &store, key, &qs, &range_hdr, close).await;
+                if !handle_get_blob(&mut stream, &store, key, &qs, &range_hdr, close).await { return; }
+                continue;
             } else if method == "PUT" {
                 if !handle_put_blob(&mut stream, &mut buf, &store, &req, key, &qs, close).await { return; }
                 continue;
