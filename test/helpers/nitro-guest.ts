@@ -344,7 +344,7 @@ export async function startAgentFixture(
   dir: string,
   extraEnv: Record<string, string> = {},
   token = "super-secret-rollback-token",
-  opts: { tls?: boolean; withFifos?: boolean } = {},
+  opts: { tls?: boolean; withFifos?: boolean; pythonCmd?: ReadonlyArray<string> } = {},
 ) {
   const [runDir, nitroDir, snapDir, rootDir] = [join(dir, "run"), join(dir, "nitro"), join(dir, "snap"), join(dir, "root")] as const
   for (const d of [runDir, nitroDir, snapDir, rootDir]) mkdirSync(d, { recursive: true })
@@ -353,9 +353,10 @@ export async function startAgentFixture(
     writeFileSync(join(runDir, "sbx-standby-disk-ready"), "")
   }
   const readyJson = join(dir, "agent-ready.json")
-  const args = [AGENT_PY, "--listen", "127.0.0.1", "--port", "0", ...(opts.tls ? [] : ["--insecure-test"]), "--no-chroot", "--ready-file", readyJson]
+  const cmd = opts.pythonCmd ?? ["python3"]
+  const args = [...cmd.slice(1), AGENT_PY, "--listen", "127.0.0.1", "--port", "0", ...(opts.tls ? [] : ["--insecure-test"]), "--no-chroot", "--ready-file", readyJson]
   const proc = scope.trackChild(
-    spawn("python3", args, {
+    spawn(cmd[0]!, args, {
       env: {
         ...(process.env as Record<string, string>),
         SBX_AGENT_TOKEN_HASH: createHash("sha256").update(token).digest("hex"),

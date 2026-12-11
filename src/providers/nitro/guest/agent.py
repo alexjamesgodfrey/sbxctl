@@ -24,7 +24,6 @@ import signal
 import socket
 import ssl
 import stat
-import struct
 import subprocess
 import sys
 import tarfile
@@ -40,7 +39,6 @@ MAX_CLAIM_DECOMPRESSED = 128 * 1024 * 1024
 MAX_CLAIM_FILES = 4096
 CLAIM_STREAM_DEADLINE_SECONDS = 600.0
 DEFAULT_EXEC_KEEPALIVE_SECONDS = 20.0
-WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 HEX_CHUNK_RE = re.compile(rb"^[0-9a-fA-F]+\Z")
@@ -269,56 +267,6 @@ def close_writer(writer: asyncio.StreamWriter | None) -> None:
     if writer is not None:
         with suppress(Exception):
             writer.close()
-
-
-def encode_ws_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
-    first, n = (0x80 if fin else 0x00) | (opcode & 0x0F), len(payload)
-    if n < 126:
-        header = struct.pack("!BB", first, n)
-    elif n < 65536:
-        header = struct.pack("!BBH", first, 126, n)
-    else:
-        header = struct.pack("!BBQ", first, 127, n)
-    return header + payload
-
-
-def _xor_ws_mask(mask_key: bytes, payload: bytes) -> bytes:
-    if not payload:
-        return b""
-    out, mv = bytearray(), memoryview(payload)
-    for off in range(0, len(payload), CHUNK):
-        seg = mv[off : off + CHUNK]
-        n = len(seg)
-        full_mask = (mask_key * ((n >> 2) + 1))[:n]
-        out.extend((int.from_bytes(seg, "little") ^ int.from_bytes(full_mask, "little")).to_bytes(n, "little"))
-    return bytes(out)
-
-
-async def read_ws_frame(reader: asyncio.StreamReader, *, require_masked: bool = False) -> tuple[bool, int, bytes] | None:
-    try:
-        hdr = await reader.readexactly(2)
-    except asyncio.IncompleteReadError:
-        return None
-    b0, b1 = hdr[0], hdr[1]
-    if b0 & 0x70:
-        raise ValueError("non-zero WebSocket RSV bits")
-    fin, opcode, masked, length = bool(b0 & 0x80), b0 & 0x0F, bool(b1 & 0x80), b1 & 0x7F
-    if require_masked and not masked:
-        raise ValueError("client WebSocket frame must be masked")
-    if length == 126:
-        length = struct.unpack("!H", await reader.readexactly(2))[0]
-    elif length == 127:
-        length = struct.unpack("!Q", await reader.readexactly(8))[0]
-    if opcode >= 0x8:
-        if not fin:
-            raise ValueError("fragmented WebSocket control frame")
-        if length > 125:
-            raise ValueError("WebSocket control frame exceeds 125 bytes")
-    if length > MAX_BODY:
-        raise ValueError("WebSocket frame too large")
-    mask_key = await reader.readexactly(4) if masked else b""
-    payload = await reader.readexactly(length) if length > 0 else b""
-    return fin, opcode, (_xor_ws_mask(mask_key, payload) if (masked and payload) else payload)
 
 
 # ---------------------------------------------------------------- Claim & rollback staging
@@ -840,7 +788,7 @@ class SbxAgent:
                     if not await self._handle_exec(raw_body, reader, writer):
                         break
                 elif method == "GET" and path == "/v1/tunnel":
-                    await self._handle_tunnel(headers, qs, reader, writer)
+                    await self._handle_tunnel(head, qs, reader, writer)
                     break
                 else:
                     await send_json(writer, 404, "Not Found", {"error": "not found"})
@@ -1336,7 +1284,7 @@ class SbxAgent:
         return keep_alive and not writer.is_closing()
 
     async def _handle_tunnel(
-        self, headers: list[tuple[str, str]], qs: dict[str, list[str]], ws_reader: asyncio.StreamReader, ws_writer: asyncio.StreamWriter,
+        self, head: bytes, qs: dict[str, list[str]], ws_reader: asyncio.StreamReader, ws_writer: asyncio.StreamWriter,
     ) -> None:
         try:
             port = int((qs.get("port") or [""])[0])
@@ -1346,44 +1294,70 @@ class SbxAgent:
             return await send_json(ws_writer, 400, "Bad Request", {"error": "port out of range (1..65535)"}, close=True)
         if port == self.port:
             return await send_json(ws_writer, 403, "Forbidden", {"error": "cannot tunnel to agent control port"}, close=True)
-        upgrade, conn_hdr, ws_key = (get_header(headers, "Upgrade") or "").strip().lower(), ",".join(get_headers(headers, "Connection")).lower(), (get_header(headers, "Sec-WebSocket-Key") or "").strip()
-        if upgrade != "websocket" or "upgrade" not in conn_hdr or not ws_key:
-            return await send_json(ws_writer, 400, "Bad Request", {"error": "WebSocket upgrade headers required"}, close=True)
+        try:
+            from websockets.exceptions import InvalidState
+            from websockets.frames import Frame, Opcode
+            from websockets.http11 import Request
+            from websockets.protocol import State
+            from websockets.server import ServerProtocol
+        except ImportError:
+            return await send_json(ws_writer, 503, "Service Unavailable", {"error": "websockets package not installed"}, close=True)
+
+        proto = ServerProtocol(max_size=MAX_BODY, extensions=None)
+        proto.receive_data(head)
+        reqs = proto.events_received()
+        if not reqs or not isinstance(reqs[0], Request):
+            return await send_json(ws_writer, 400, "Bad Request", {"error": "invalid WebSocket upgrade request"}, close=True)
+        resp = proto.accept(reqs[0])
+        if resp.status_code != 101:
+            proto.send_response(resp)
+            for chunk in proto.data_to_send():
+                if chunk:
+                    ws_writer.write(chunk)
+            await ws_writer.drain()
+            return
         try:
             tcp_reader, tcp_writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port, limit=CHUNK * 2), timeout=5.0)
         except Exception as e:
             return await send_json(ws_writer, 502, "Bad Gateway", {"error": f"cannot connect to 127.0.0.1:{port}: {e}"}, close=True)
-        try:
-            accept = base64.b64encode(hashlib.sha1((ws_key + WS_MAGIC_GUID).encode("ascii")).digest()).decode("ascii")
-        except UnicodeEncodeError:
-            close_writer(tcp_writer)
-            return await send_json(ws_writer, 400, "Bad Request", {"error": "invalid WebSocket key"}, close=True)
 
-        ws_writer.write(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode("latin-1"))
-        await ws_writer.drain()
         ws_write_lock = asyncio.Lock()
 
-        async def ws_send(opcode: int, payload: bytes) -> None:
-            async with ws_write_lock:
-                ws_writer.write(encode_ws_frame(opcode, payload))
-                await ws_writer.drain()
+        async def _write_ws_locked(chunks: list[bytes]) -> bool:
+            eof = False
+            for chunk in chunks:
+                if chunk:
+                    ws_writer.write(chunk)
+                else:
+                    eof = True
+            await ws_writer.drain()
+            if eof and ws_writer.can_write_eof():
+                ws_writer.write_eof()
+            return eof
+
+        proto.send_response(resp)
+        async with ws_write_lock:
+            await _write_ws_locked(proto.data_to_send())
 
         async def ws_to_tcp() -> None:
             try:
-                while frame := await read_ws_frame(ws_reader, require_masked=True):
-                    _fin, opcode, payload = frame
-                    if opcode in (0x0, 0x1, 0x2):
-                        if payload:
-                            tcp_writer.write(payload)
+                while chunk := await ws_reader.read(CHUNK):
+                    async with ws_write_lock:
+                        proto.receive_data(chunk)
+                        eof = await _write_ws_locked(proto.data_to_send())
+                        events = proto.events_received()
+                        st = proto.state
+                    for ev in events:
+                        if isinstance(ev, Frame) and ev.opcode in (Opcode.CONT, Opcode.TEXT, Opcode.BINARY) and ev.data:
+                            tcp_writer.write(ev.data)
                             await tcp_writer.drain()
-                    elif opcode == 0x9:
-                        await ws_send(0xA, payload)
-                    elif opcode == 0x8:
-                        await ws_send(0x8, payload[:2] if len(payload) >= 2 else b"\x03\xe8")
+                    if eof or st is not State.OPEN:
                         break
-                    elif opcode != 0xA:
-                        raise ValueError(f"unsupported WebSocket opcode {opcode}")
-            except (ConnectionError, ssl.SSLError, OSError, ValueError, asyncio.CancelledError):
+                else:
+                    async with ws_write_lock:
+                        proto.receive_eof()
+                        await _write_ws_locked(proto.data_to_send())
+            except (ConnectionError, ssl.SSLError, OSError, ValueError, InvalidState, asyncio.CancelledError):
                 pass
             finally:
                 with suppress(Exception):
@@ -1393,9 +1367,17 @@ class SbxAgent:
         async def tcp_to_ws() -> None:
             try:
                 while data := await tcp_reader.read(CHUNK):
-                    await ws_send(0x2, data)
-                await ws_send(0x8, b"\x03\xe8")
-            except (ConnectionError, ssl.SSLError, OSError, asyncio.CancelledError):
+                    async with ws_write_lock:
+                        if proto.state is not State.OPEN:
+                            return
+                        proto.send_binary(data)
+                        if await _write_ws_locked(proto.data_to_send()):
+                            return
+                async with ws_write_lock:
+                    if proto.state is State.OPEN:
+                        proto.send_close(1000)
+                        await _write_ws_locked(proto.data_to_send())
+            except (ConnectionError, ssl.SSLError, OSError, InvalidState, asyncio.CancelledError):
                 pass
 
         t1, t2 = asyncio.create_task(ws_to_tcp()), asyncio.create_task(tcp_to_ws())

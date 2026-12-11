@@ -2,6 +2,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer as createTcpServer, type Socket } from "node:net"
 import { join } from "node:path"
 import { encodeCompactPayload, waitThenBoot } from "../src/core/guest.ts"
 import {
@@ -276,6 +277,72 @@ sleep 0.2
       expect(frames.some((f) => f.t === "k")).toBe(true)
       expect(frames.some((f) => f.t === "o" && Buffer.from(f.d ?? "", "base64").toString("utf8") === "done")).toBe(true)
       expect(frames.at(-1)).toEqual({ t: "x", code: 0 })
+    },
+  )
+
+  const pythonWsCmd = (() => {
+    if (spawnSync("python3", ["-c", "import websockets"], { stdio: "ignore" }).status === 0) return ["python3"]
+    if (spawnSync("uv", ["run", "--no-project", "--with", "websockets>=13", "python3", "-c", "import websockets"], { stdio: "ignore" }).status === 0) {
+      return ["uv", "run", "--no-project", "--with", "websockets>=13", "python3"]
+    }
+    return null
+  })()
+
+  test.skipIf(!pythonWsCmd)(
+    "GET /v1/tunnel bridges WebSocket <-> loopback TCP via websockets ServerProtocol and rejects unauthorized, self-port, and non-upgrade requests",
+    async () => {
+      const dir = scope.mkTmpDir("sbx-agent-tunnel-")
+      const tcpSockets = new Set<Socket>()
+      const echoSrv = createTcpServer((sock) => {
+        tcpSockets.add(sock)
+        sock.once("close", () => void tcpSockets.delete(sock))
+        sock.on("data", (d: Buffer) => sock.write(Buffer.concat([Buffer.from("echo:"), d])))
+      })
+      await new Promise<void>((res) => echoSrv.listen(0, "127.0.0.1", res))
+      scope.add(() => {
+        for (const s of tcpSockets) { try { s.destroy() } catch {} }
+        echoSrv.close()
+      })
+      const echoPort = (echoSrv.address() as { port: number }).port
+
+      const { port: agentPort, base, token } = await startAgentFixture(scope, dir, {}, "tunnel-tok-1", { pythonCmd: pythonWsCmd! })
+
+      // 1. Unauthorized without Bearer token
+      expect((await fetch(`${base}/v1/tunnel?port=${echoPort}`)).status).toBe(401)
+
+      // 2. Self-port forbidden (403)
+      const auth = { Authorization: `Bearer ${token}` }
+      expect((await fetch(`${base}/v1/tunnel?port=${agentPort}`, { headers: auth })).status).toBe(403)
+
+      // 3. Plain HTTP without Upgrade: websocket -> 400 or 426 without crashing agent
+      const nonUpgrade = await fetch(`${base}/v1/tunnel?port=${echoPort}`, { headers: auth })
+      expect([400, 426]).toContain(nonUpgrade.status)
+
+      // 4. Real WebSocket <-> loopback TCP echo (binary + text) & clean close
+      const received = await new Promise<string[]>((resolve, reject) => {
+        const out: string[] = []
+        const ws = new WebSocket(`ws://127.0.0.1:${agentPort}/v1/tunnel?port=${echoPort}`, { headers: auth } as unknown as string[])
+        ws.binaryType = "arraybuffer"
+        ws.onopen = () => {
+          ws.send(Buffer.from("bin-one|"))
+          ws.send("txt-two")
+        }
+        ws.onmessage = (ev) => {
+          const text = typeof ev.data === "string" ? ev.data : Buffer.from(ev.data as ArrayBuffer).toString("utf8")
+          out.push(text)
+          if (out.join("").includes("echo:") && out.join("").includes("txt-two")) {
+            ws.close(1000)
+          }
+        }
+        ws.onclose = () => resolve(out)
+        ws.onerror = () => reject(new Error("agent /v1/tunnel websocket failed"))
+      })
+      const joined = received.join("")
+      expect(joined).toContain("echo:bin-one|")
+      expect(joined).toContain("txt-two")
+
+      // Agent stays healthy after closing tunnel and handling rejections
+      expect((await fetch(`${base}/v1/health`, { headers: auth })).status).toBe(200)
     },
   )
 })
