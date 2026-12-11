@@ -13,9 +13,10 @@
  * Once linked, a sandbox stays linked across sleeps: what T3 keeps of the link is in its snapshot.
  * `sbx rm` unlinks it, so that removed sandboxes do not hold tunnels.
  */
+import { envOf, readStdinText } from "../../core/context.ts"
 import { servedEmail } from "../../core/served.ts"
 import { account } from "../../core/shared.ts"
-import type { Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import type { Awaitable, CommandContext, Instance, PluginState, ProfileContext, SandboxContext, SandboxInfo, SandboxPlugin } from "../../core/plugin.ts"
 
 export interface S3ConnectOptions {
   /** The S3 Connect relay. */
@@ -45,29 +46,133 @@ const CLOUDFLARED = "2026.10.4"
 
 /** T3's server inside a sandbox (plugins/t3). */
 const T3 = "http://127.0.0.1:3773"
+const FLAGS = { notificationsEnabled: true, liveActivitiesEnabled: true, managedTunnelsEnabled: true } as const
+const SLOT_RE = /^[a-z0-9-]{1,24}$/
+const MAX_EXTRA_SLOTS = 4
+const MAX_COMPLETE_CHARS = 65_536
+
+const sandboxCaller = (): { profile: string; sandbox: string; owner: string } | null => {
+  const raw = envOf("SBX_SANDBOX_CALLER")
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as { profile?: unknown; sandbox?: unknown; owner?: unknown }
+    return typeof parsed.profile === "string" && typeof parsed.sandbox === "string"
+      ? { profile: parsed.profile, sandbox: parsed.sandbox, owner: typeof parsed.owner === "string" ? parsed.owner : "" }
+      : null
+  } catch {
+    return null
+  }
+}
+
+/** Validate that a sandbox-supplied link proof is a 3-part JWS targeting loopback via cloudflare_tunnel. */
+export const validateLoopbackProof = (proof: unknown): { readonly port: number } => {
+  if (typeof proof !== "string" || !proof.trim()) throw new Error("s3: proof must be a signed JWT string")
+  const parts = proof.trim().split(".")
+  if (parts.length !== 3 || parts.some((p) => !p)) throw new Error("s3: proof must be a 3-part JWS")
+  let payload: Record<string, unknown>
+  try {
+    const decoded = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as unknown
+    if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded)) throw new Error("not an object")
+    payload = decoded as Record<string, unknown>
+  } catch {
+    throw new Error("s3: proof payload is not valid JSON")
+  }
+  const origin = payload.origin as Record<string, unknown> | undefined
+  const endpoint = payload.endpoint as Record<string, unknown> | undefined
+  const host = origin?.localHttpHost
+  const port = origin?.localHttpPort
+  if (host !== "127.0.0.1" || typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`s3: proof origin must be 127.0.0.1:<port>, not ${JSON.stringify(host)}:${JSON.stringify(port)}`)
+  }
+  if (endpoint?.providerKind !== "cloudflare_tunnel") {
+    throw new Error(`s3: proof endpoint providerKind must be cloudflare_tunnel, not ${JSON.stringify(endpoint?.providerKind)}`)
+  }
+  const httpUrl = typeof endpoint?.httpBaseUrl === "string" ? endpoint.httpBaseUrl.trim().replace(/\/+$/, "") : ""
+  const wsUrl = typeof endpoint?.wsBaseUrl === "string" ? endpoint.wsBaseUrl.trim().replace(/\/+$/, "") : ""
+  if (httpUrl !== `http://127.0.0.1:${port}` || wsUrl !== `ws://127.0.0.1:${port}`) {
+    throw new Error(`s3: proof endpoint URLs must target 127.0.0.1:${port}`)
+  }
+  return { port }
+}
 
 /**
- * Asks the sandbox's T3 server something, with a session made for it there and then. $1: state,
- * proof or config; stdin: the request.
+ * Asks the sandbox's T3 server something, reusing a short-lived relay session token cached under
+ * /run/sbx across state/proof/config so the standalone `t3` binary only boots once per link.
+ * $1: state, proof or config; stdin: the request.
  */
 const ASK = `set -euo pipefail
-token=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null)
+cache=/run/sbx/s3-relay.token
+issue() {
+  local issued
+  issued=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null)
+  mkdir -p /run/sbx
+  install -m 600 /dev/null "$cache"
+  printf '%s\\n' "$issued" > "$cache"
+  printf '%s' "$issued"
+}
 case "$1" in
   state) path=/api/connect/link-state; method=GET ;;
   proof) path=/api/connect/link-proof; method=POST ;;
   config) path=/api/connect/relay-config; method=POST ;;
 esac
-if [ "$method" = GET ]; then
-  curl -sS --fail-with-body -H "authorization: Bearer $token" "${T3}$path"
-else
-  curl -sS --fail-with-body -X POST -H "authorization: Bearer $token" -H 'content-type: application/json' --data-binary @- "${T3}$path"
-fi`
+body=""
+if [ "$method" != GET ]; then
+  body=$(mktemp)
+  trap 'rm -f "$body"' EXIT
+  cat > "$body"
+fi
+token=""
+from_cache=0
+if [ -r "$cache" ]; then
+  IFS= read -r token < "$cache" || token=""
+  [ -n "$token" ] && from_cache=1
+fi
+[ -n "$token" ] || token=$(issue)
+call() {
+  if [ "$method" = GET ]; then
+    curl -sS -w '\\n%{http_code}' -H "authorization: Bearer $1" "${T3}$path"
+  else
+    curl -sS -w '\\n%{http_code}' -X POST -H "authorization: Bearer $1" -H 'content-type: application/json' --data-binary "@$body" "${T3}$path"
+  fi
+}
+out=$(call "$token")
+code=\${out##*$'\\n'}
+resp=\${out%$'\\n'*}
+if [ "$from_cache" = 1 ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then
+  token=$(issue)
+  out=$(call "$token")
+  code=\${out##*$'\\n'}
+  resp=\${out%$'\\n'*}
+fi
+[ "$1" = config ] && rm -f "$cache"
+printf '%s' "$resp"
+case "$code" in 2??) exit 0 ;; *) exit 22 ;; esac`
 
 export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrides = {}): SandboxPlugin => {
   const relay = String(options.relayUrl ?? "").replace(/\/+$/, "")
   if (!/^https:\/\/[^\s/]+$/.test(relay)) throw new Error(`s3: relay_url is the relay's https address, not ${JSON.stringify(options.relayUrl)}`)
   const secretName = options.secret ?? "s3-connect"
   const get = overrides.fetch ?? fetch
+  let secretPromise: Promise<string> | undefined
+
+  const readLinkSecret = (ctx: ProfileContext): Promise<string> => {
+    if (overrides.linkSecret) return overrides.linkSecret()
+    if (!secretPromise) {
+      const work = ctx.provider
+        .readSecret(secretName)
+        .then((values) => {
+          const found = values.S3_LINK_SECRET
+          if (!found) throw new Error(`the provider secret ${secretName} has no S3_LINK_SECRET`)
+          return found
+        })
+        .catch((cause) => {
+          if (secretPromise === work) secretPromise = undefined
+          throw cause
+        })
+      secretPromise = work
+    }
+    return secretPromise
+  }
 
   const ask = async (instance: Instance, action: "state" | "proof" | "config", body?: unknown) => {
     const done = await instance.exec(`bash -c ${shellQuote(ASK)} ask ${action}`, { ...(body === undefined ? {} : { stdin: JSON.stringify(body) }), timeoutSeconds: 120 })
@@ -76,9 +181,8 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
   }
 
   /** The relay, as the team's service, for `email`'s account. */
-  const relayCall = async (ctx: SandboxContext, email: string, method: string, path: string, body?: unknown) => {
-    const secret = overrides.linkSecret ? await overrides.linkSecret() : (await ctx.provider.readSecret(secretName)).S3_LINK_SECRET
-    if (!secret) throw new Error(`the provider secret ${secretName} has no S3_LINK_SECRET`)
+  const relayCall = async (ctx: ProfileContext, email: string, method: string, path: string, body?: unknown) => {
+    const secret = await readLinkSecret(ctx)
     const response = await get(`${relay}${path}`, {
       method,
       headers: { authorization: `Bearer ${secret}`, "x-relay-link-for": email, ...(body === undefined ? {} : { "content-type": "application/json" }) },
@@ -97,16 +201,33 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     return options.account || options.accounts?.[maker] || servedEmail()
   }
 
+  /** An extra T3 server linked inside a sandbox (e.g. a dev server on another port). */
+  interface ExtraLink {
+    readonly environmentId: string
+    readonly email: string
+    readonly port?: number
+  }
+
   /** A link that was a sandbox's, as it is noted with the sandbox. */
   interface Noted {
     readonly environmentId?: string
     readonly email?: string
+    /** Extra servers linked from inside the sandbox, keyed by slot name. */
+    readonly extra?: Readonly<Record<string, ExtraLink>>
     /** Links of T3 servers this sandbox no longer has, still to be taken away at the relay. */
     readonly stale?: ReadonlyArray<{ readonly environmentId: string; readonly email: string }>
   }
 
+  /** Resolve the maker's S3 Connect email strictly server-side for sandbox-initiated links. */
+  const extraEmailOf = (owner: string, noted: Noted): string | undefined => {
+    const maker = account(owner || undefined)
+    return noted.email || options.accounts?.[maker]
+  }
+
+  const pause = overrides.pause ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)))
+
   /** Take one link away at the relay. true: gone (or it never was); false: not yet, ask again later. */
-  const unlink = async (ctx: SandboxContext, environmentId: string, email: string): Promise<boolean> => {
+  const unlink = async (ctx: ProfileContext, environmentId: string, email: string): Promise<boolean> => {
     try {
       await relayCall(ctx, email, "DELETE", `/v1/client/environment-links/${encodeURIComponent(environmentId)}`)
       return true
@@ -115,6 +236,23 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
       if (/upstream_unavailable/.test(String(cause))) return false
       if (/not_found|404/.test(String(cause))) return true
       throw cause
+    }
+  }
+
+  const updateWithRetry = async <A>(
+    ctx: CommandContext,
+    sandboxName: string,
+    what: string,
+    fn: (sandbox: SandboxInfo & { readonly status: string }, state: PluginState) => Awaitable<A>,
+  ): Promise<A | null> => {
+    if (!ctx.updateState) throw new Error("s3: this command context cannot update shared sandbox state")
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await ctx.updateState<A>(sandboxName, what, fn)
+      } catch (cause) {
+        if (!/is busy/i.test(String(cause)) || attempt >= 12) throw cause
+        await pause(attempt <= 4 ? 500 : 1_000)
+      }
     }
   }
 
@@ -127,15 +265,14 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     if (!email) return ctx.say(`s3: no S3 Connect account for ${account()}: [s3] accounts or a sign-in to the control plane names one`)
     const state = await ask(instance, "state")
     if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
-    const flags = { notificationsEnabled: true, liveActivitiesEnabled: true, managedTunnelsEnabled: true }
-    const { challenge } = await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", flags)
+    const { challenge } = await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", FLAGS)
     const proof = await ask(instance, "proof", {
       challenge,
       relayIssuer: relay,
       endpoint: { httpBaseUrl: T3, wsBaseUrl: T3.replace(/^http/, "ws"), providerKind: "cloudflare_tunnel" },
       origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
     })
-    const made = await relayCall(ctx, email, "POST", "/v1/client/environment-links", { proof, ...flags })
+    const made = await relayCall(ctx, email, "POST", "/v1/client/environment-links", { proof, ...FLAGS })
     // A sandbox whose T3 server is another than the one that was linked before (it starts every
     // wake from the profile's image) leaves that server's link behind: it is taken away below,
     // and kept in mind until the relay lets it go.
@@ -179,8 +316,20 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
         ],
       },
     ],
-    // The sandbox's T3 server talks to the S3 relay, not T3's.
-    sandbox: () => ({ env: { T3CODE_RELAY_URL: relay } }),
+    // The sandbox's T3 server talks to the S3 relay, not T3's. Pre-warm reading the link secret
+    // in the background while the sandbox boots so `admit` does not wait for provider secret lookup,
+    // and persist the maker's resolved S3 Connect email early so extra/dev servers can link before
+    // or alongside `admit` without racing on sign-in context.
+    sandbox: (ctx) => {
+      if (typeof ctx?.provider?.readSecret === "function" && !ctx.planning && !ctx.profile?.controlUrl) {
+        void readLinkSecret(ctx).catch(() => {})
+      }
+      if (ctx?.sandbox && ctx?.state && !ctx.planning) {
+        const email = emailOf(ctx)
+        if (email) ctx.state.set({ email })
+      }
+      return { env: { T3CODE_RELAY_URL: relay } }
+    },
     admit: (ctx, instance) => link(ctx, instance),
     // A wake nobody asked for by hand (a schedule's) lets nobody in, so `admit` is not called
     // for it. The sandbox is its maker's all the same, woken as them: one whose T3 server is not
@@ -188,18 +337,25 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     afterBoot: async (ctx, instance) => {
       if (ctx.sandbox.unattended) await link(ctx, instance)
     },
-    // Where the credentials are: the link goes with the sandbox.
+    // Where the credentials are: the link (and any extra servers' links) go with the sandbox.
     removed: async (ctx) => {
-      const { environmentId, email, stale } = ctx.state.get() as Noted
-      if (!environmentId || !email) return
+      const { environmentId, email, extra, stale } = ctx.state.get() as Noted
+      const byId = new Map<string, string>()
+      for (const old of stale ?? []) {
+        if (old?.environmentId && old?.email) byId.set(old.environmentId, old.email)
+      }
+      for (const entry of Object.values(extra ?? {})) {
+        if (entry?.environmentId && entry?.email) byId.set(entry.environmentId, entry.email)
+      }
+      if (environmentId && email) byId.set(environmentId, email)
+      if (!byId.size) return
       // A person's machine using a control plane has no secret to read: the control plane did it.
       const readable = overrides.linkSecret !== undefined || (await ctx.provider.readSecret(secretName).then(() => true, () => false))
       if (!readable) return
       // Each link goes at once. Its tunnel goes once Cloudflare has seen the server's connections
       // close, which can take a minute after it stopped: the relay is asked again until then.
       // That holds for the links of T3 servers this sandbox had before as much as for its
-      // last one: after this, nothing remembers them.
-      const pause = overrides.pause ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)))
+      // last one and any extra servers: after this, nothing remembers them.
       const gone = async (id: string, of: string) => {
         for (let attempt = 1; ; attempt++) {
           if (await unlink(ctx, id, of)) return
@@ -207,11 +363,133 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
           await pause(10_000)
         }
       }
-      const failed: string[] = []
-      for (const old of stale ?? []) await gone(old.environmentId, old.email).catch((cause) => void failed.push(String(cause instanceof Error ? cause.message : cause)))
-      await gone(environmentId, email)
+      const results = await Promise.allSettled([...byId.entries()].map(([id, of]) => gone(id, of)))
+      const failed = results.flatMap((result) => (result.status === "rejected" ? [String(result.reason instanceof Error ? result.reason.message : result.reason)] : []))
       if (failed.length) throw new Error(failed.join("; "))
     },
+    commands: [
+      {
+        name: "s3 _challenge",
+        summary: "issue an S3 Connect link challenge for an extra server inside the calling sandbox",
+        internal: true,
+        remote: true,
+        sandbox: true,
+        options: { json: { type: "boolean" } },
+        run: async (ctx) => {
+          const caller = sandboxCaller()
+          if (!caller || caller.profile !== ctx.profile.name) {
+            throw new Error("s3 _challenge is only for a sandbox calling its control plane")
+          }
+          const found = await ctx.sandboxState?.(caller.sandbox)
+          if (!found) throw new Error(`no sandbox named ${caller.sandbox} in profile ${ctx.profile.name}`)
+          if (found.sandbox.status !== "awake") throw new Error(`${caller.sandbox} is ${found.sandbox.status}, not awake`)
+          const email = extraEmailOf(found.sandbox.owner || caller.owner, found.state as Noted)
+          if (!email) throw new Error(`s3: no S3 Connect account recorded yet for ${caller.sandbox}`)
+          const { challenge } = await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", FLAGS)
+          console.log(JSON.stringify({ challenge, relayUrl: relay, flags: FLAGS }))
+        },
+      },
+      {
+        name: "s3 _complete",
+        summary: "exchange a loopback link proof from an extra server inside the calling sandbox and record it for cleanup",
+        internal: true,
+        remote: true,
+        sandbox: true,
+        options: { json: { type: "boolean" } },
+        run: async (ctx) => {
+          const caller = sandboxCaller()
+          if (!caller || caller.profile !== ctx.profile.name) {
+            throw new Error("s3 _complete is only for a sandbox calling its control plane")
+          }
+          const raw = await readStdinText()
+          if (raw.length > MAX_COMPLETE_CHARS) throw new Error(`s3: request exceeds ${MAX_COMPLETE_CHARS} characters`)
+          let body: { slot?: unknown; proof?: unknown }
+          try {
+            const parsed = JSON.parse(raw) as unknown
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object")
+            body = parsed as { slot?: unknown; proof?: unknown }
+          } catch {
+            throw new Error("s3: stdin must be a JSON object: { slot, proof }")
+          }
+          const slot = typeof body.slot === "string" ? body.slot.trim() : ""
+          if (!SLOT_RE.test(slot)) throw new Error(`s3: slot must match ${SLOT_RE.source}, not ${JSON.stringify(body.slot)}`)
+          const { port } = validateLoopbackProof(body.proof)
+          if (port === 3773) throw new Error("s3: port 3773 is managed by the sandbox's primary T3 link, not an extra slot")
+          const found = await ctx.sandboxState?.(caller.sandbox)
+          if (!found) throw new Error(`no sandbox named ${caller.sandbox} in profile ${ctx.profile.name}`)
+          if (found.sandbox.status !== "awake") throw new Error(`${caller.sandbox} is ${found.sandbox.status}, not awake`)
+          const initial = found.state as Noted
+          const initialExtra = initial.extra ?? {}
+          if (!(slot in initialExtra) && Object.keys(initialExtra).length >= MAX_EXTRA_SLOTS) {
+            throw new Error(`s3: at most ${MAX_EXTRA_SLOTS} extra S3 Connect links per sandbox`)
+          }
+          const email = extraEmailOf(found.sandbox.owner || caller.owner, initial)
+          if (!email) throw new Error(`s3: no S3 Connect account recorded yet for ${caller.sandbox}`)
+          const made = await relayCall(ctx, email, "POST", "/v1/client/environment-links", { proof: body.proof, ...FLAGS })
+          const madeId = typeof made.environmentId === "string" ? made.environmentId : ""
+          if (!madeId) throw new Error("s3: relay response had no environmentId")
+
+          type SaveOutcome =
+            | { readonly ok: true; readonly stale: ReadonlyArray<{ readonly environmentId: string; readonly email: string }> }
+            | { readonly ok: false; readonly why: string }
+
+          let saved: SaveOutcome | null
+          try {
+            saved = await updateWithRetry<SaveOutcome>(ctx, caller.sandbox, "linking S3 Connect", (sandbox, state) => {
+              if (sandbox.status !== "awake") return { ok: false, why: `${caller.sandbox} is ${sandbox.status}, not awake` }
+              const before = state.get() as Noted
+              const prevExtra = before.extra ?? {}
+              if (!(slot in prevExtra) && Object.keys(prevExtra).length >= MAX_EXTRA_SLOTS) {
+                return { ok: false, why: `s3: at most ${MAX_EXTRA_SLOTS} extra S3 Connect links per sandbox` }
+              }
+              const replaced = prevExtra[slot]
+              const stale = [
+                ...(before.stale ?? []),
+                ...(replaced && replaced.environmentId !== madeId && replaced.environmentId !== before.environmentId
+                  ? [{ environmentId: replaced.environmentId, email: replaced.email }]
+                  : []),
+              ]
+              state.set({
+                extra: { ...prevExtra, [slot]: { environmentId: madeId, email, port } },
+                ...(stale.length ? { stale } : {}),
+              })
+              return { ok: true, stale }
+            })
+          } catch (cause) {
+            await unlink(ctx, madeId, email).catch(() => false)
+            throw cause
+          }
+          if (!saved || !saved.ok) {
+            await unlink(ctx, madeId, email).catch(() => false)
+            throw new Error(saved ? saved.why : `${caller.sandbox} was removed while linking S3 Connect`)
+          }
+          if (saved.stale.length) {
+            const left: Array<{ environmentId: string; email: string }> = []
+            for (const old of saved.stale) {
+              if (!(await unlink(ctx, old.environmentId, old.email).catch(() => false))) left.push(old)
+            }
+            if (left.length !== saved.stale.length) {
+              await updateWithRetry(ctx, caller.sandbox, "cleaning stale S3 links", (_sandbox, state) => {
+                const current = (state.get() as Noted).stale ?? []
+                const removedIds = new Set(saved.stale.filter((o) => !left.some((l) => l.environmentId === o.environmentId)).map((o) => o.environmentId))
+                state.set({ stale: current.filter((item) => !removedIds.has(item.environmentId)) })
+              }).catch(() => {})
+            }
+          }
+          console.log(
+            JSON.stringify({
+              environmentId: madeId,
+              relayUrl: relay,
+              relayIssuer: made.relayIssuer,
+              cloudUserId: made.cloudUserId,
+              environmentCredential: made.environmentCredential,
+              cloudMintPublicKey: made.cloudMintPublicKey,
+              endpointRuntime: made.endpointRuntime,
+            }),
+          )
+        },
+      },
+    ],
   }
 }
 

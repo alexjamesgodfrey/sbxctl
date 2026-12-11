@@ -7,6 +7,11 @@ exec >>/var/log/sbx-welcome.log 2>&1
 [ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }
 [ "${SBX_WELCOME:-0}" = 1 ] && [ "${SBX_WELCOME_THREADS:-1}" = 1 ] || exit 0
 [ -e /var/lib/sbx/welcomed ] || [ -e /var/lib/sbx/welcomed-t3 ] && exit 0
+# Wait briefly for background post-project.sh so welcome threads land in the titled project.
+for _ in $(seq 1 150); do
+  [ -e /var/lib/sbx/project-added ] || [ ! -f /run/sbx/t3-project.pid ] && break
+  sleep 0.1
+done
 echo "[welcome] $(date -u +%FT%TZ) t3 threads"
 PROMPT="${SBX_WELCOME_PROMPT:-hello world}"
 while read -r agent; do

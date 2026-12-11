@@ -22,6 +22,7 @@ import { call } from "./api.ts"
 import { GuestError, partNames, readConfig, readPart } from "./config.ts"
 import { daemon } from "./daemon.ts"
 import { mcp } from "./mcp.ts"
+import { s3Link } from "./s3.ts"
 import { FILTERS, sessionsList, sessionsPush, sessionsReceive, sessionsSearch, sessionsShow, type Filter } from "./sessions.ts"
 import { pspCommand, statusCommand } from "./telemetry.ts"
 
@@ -32,6 +33,7 @@ export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
   ["sessions push [--json]", "store what is new in this sandbox's sessions now (the daemon does it every few minutes, and sbx at every sleep and wake)"],
   ["wake [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--json]", "when this sandbox wakes by itself: on a cron line, once at a time (2026-12-08T08:00 in --tz, else UTC; or +90m, +2h, +3d), or (--off) never; each option changes only what it names. With none: its schedule"],
   ["sleep [--until TIME] [--tz ZONE] [--json]", "put this sandbox to sleep now; --until: wake again by itself then, once (a cron line it has stays)"],
+  ["s3 link --port PORT --slot SLOT [--dev-url URL | --base-dir DIR] [--wait] [--timeout SECONDS] [--json]", "link an extra local T3/S3 server in this sandbox to the maker's S3 Connect account via the control plane"],
   ["status [--json]", "this sandbox's hardware use and its agents' status, now"],
   ["psp STATE [--app A] [--msg M] [--progress N] ... ", "say an agent's status (Program Status Protocol, OSC 7501): `sbx psp --help`"],
   ["daemon [--once]", "what runs in the background: telemetry and the sessions' push (started at boot; --once does one round)"],
@@ -135,7 +137,7 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
   }
   if (first === "commands") {
     const { values } = strict(argv.slice(1), { json: { type: "boolean" } })
-    if (values.json) print({ commands: GUEST_COMMANDS.map(([usage, summary]) => ({ name: usage.split(" ").filter((w) => /^[a-z]+$/.test(w)).slice(0, usage.startsWith("sessions") ? 2 : 1).join(" "), usage: `sbx ${usage}`, summary })) })
+    if (values.json) print({ commands: GUEST_COMMANDS.map(([usage, summary]) => ({ name: usage.split(" ").filter((w) => /^[a-z0-9]+$/.test(w)).slice(0, usage.startsWith("sessions") || usage.startsWith("s3 ") ? 2 : 1).join(" "), usage: `sbx ${usage}`, summary })) })
     else console.log(usage())
     return 0
   }
@@ -214,7 +216,43 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
     }
     throw new Usage(`sbx sessions has no command ${JSON.stringify(second ?? "")}: search, ls, show or push`)
   }
-  throw new Usage(`no command ${JSON.stringify(first)} in the sandbox's sbx: ${GUEST_COMMANDS.map(([c]) => c.split(" ").slice(0, c.startsWith("sessions") ? 2 : 1).join(" ")).join(", ")}`)
+  if (first === "s3") {
+    const rest = argv.slice(2)
+    if (second === "link") {
+      const { values } = strict(rest, {
+        port: { type: "string" },
+        slot: { type: "string" },
+        "dev-url": { type: "string" },
+        "base-dir": { type: "string" },
+        wait: { type: "boolean" },
+        timeout: { type: "string" },
+        json: { type: "boolean" },
+      })
+      if (values.help) return console.log(usage()), 0
+      const port = Number(values.port)
+      const slot = str(values.slot) ?? ""
+      if (!values.port || !Number.isInteger(port) || port < 1 || port > 65535) throw new Usage("give a valid --port (1-65535)")
+      if (!slot) throw new Usage("give a --slot name (e.g. --slot dev)")
+      let timeoutSeconds: number | undefined
+      if (values.timeout !== undefined) {
+        timeoutSeconds = Number(values.timeout)
+        if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) throw new Usage("--timeout must be a positive number of seconds")
+      }
+      const done = await s3Link({
+        port,
+        slot,
+        ...(str(values["dev-url"]) ? { devUrl: str(values["dev-url"])! } : {}),
+        ...(str(values["base-dir"]) ? { baseDir: str(values["base-dir"])! } : {}),
+        ...(values.wait ? { wait: true } : {}),
+        ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+      })
+      if (values.json) print(done)
+      else console.error(done.status === "already_linked" ? `s3: slot ${done.slot} (127.0.0.1:${done.port}) is already linked` : `s3: linked slot ${done.slot} (127.0.0.1:${done.port}) to S3 Connect (${done.environmentId ?? "ok"})`)
+      return 0
+    }
+    throw new Usage(`sbx s3 has no command ${JSON.stringify(second ?? "")}: link`)
+  }
+  throw new Usage(`no command ${JSON.stringify(first)} in the sandbox's sbx: ${GUEST_COMMANDS.map(([c]) => c.split(" ").slice(0, c.startsWith("sessions") || c.startsWith("s3 ") ? 2 : 1).join(" ")).join(", ")}`)
 }
 
 interface Row {

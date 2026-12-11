@@ -178,6 +178,10 @@ else if (command === "_instance") {
   const woke = { ...(found ?? { name, profile: "team", repo: null, branch: null, workdir: "/work/work", snapshotId: null, snapshotHistory: [], createdAt: Date.now() / 1000, sleptAt: null, plugins: { core: { provider: "fake" } }, kind: "dev", owner: process.env.SBX_USER ?? "", rev: 1 }), status: "awake", instanceId: found?.instanceId ?? "i-" + name + "-" + Date.now(), wokeAt: Date.now() / 1000 }
   save([...list.filter((sandbox) => sandbox.name !== name), woke])
   process.stderr.write("sbx: " + name + " ready in 0s\\n")
+  if (name.startsWith("slow-admit")) {
+    await Bun.sleep(350)
+    process.stderr.write("sbx: " + name + " admitted\\n")
+  }
 } else if (command === "sleep") {
   save(records().map((sandbox) => (sandbox.name === name ? { ...sandbox, status: "asleep", instanceId: null } : sandbox)))
   process.stderr.write("sbx: " + name + " asleep\\n")
@@ -652,6 +656,42 @@ describe("the engine on a person's machine, for a profile with a control plane",
     expect(await failure(engine.up("broken"))).toBe("team's control plane did not bring broken up: what it said is above")
     expect(lines).toContain("the provider said no")
     expect(await failure(engine.preview("pr-1", { branch: "feat" }))).toContain("team's control plane does not make them yet")
+  })
+
+  test("up: starts network ready() in parallel as soon as the control plane streams ready, without duplicating it, and falls back on error", async () => {
+    const events: string[] = []
+    let readyCalls = 0
+    let admittedSeenDuringReady = true
+    const net: SandboxPlugin = {
+      id: "net",
+      kind: "network",
+      ready: async (ctx, instance) => {
+        readyCalls++
+        admittedSeenDuringReady = lines.includes("slow-admit-ok admitted")
+        events.push(`net:${ctx.sandbox.name}:${instance.id.slice(0, 12)}`)
+      },
+    }
+    const { engine } = await through([net])
+    await run(engine.up("slow-admit-ok", { open: false }))
+    expect(readyCalls).toBe(1)
+    expect(admittedSeenDuringReady).toBe(false)
+    expect(events).toHaveLength(1)
+    expect(lines).toContain("slow-admit-ok ready in 0s")
+    expect(lines).toContain("slow-admit-ok admitted")
+
+    // If the early attempt fails, sequential introduce() retries cleanly after `up` exits.
+    let attempts = 0
+    const flakyNet: SandboxPlugin = {
+      id: "flaky-net",
+      kind: "network",
+      ready: async () => {
+        attempts++
+        if (attempts === 1) throw new Error("transient early connect error")
+      },
+    }
+    const { engine: engine2 } = await through([flakyNet])
+    await run(engine2.up("slow-admit-retry", { open: false }))
+    expect(attempts).toBe(2)
   })
 
   test("a command that enters a sandbox someone else woke asks the control plane to let this person in, once", async () => {
