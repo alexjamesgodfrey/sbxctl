@@ -167,6 +167,7 @@ interface ClusterEntry {
   nodesSynced: boolean
   informerInit?: Promise<boolean>
   nodesForbidden: boolean
+  sysPodsForbidden: boolean
   standbyCursor: number
   peerBlobCursor: number
 }
@@ -253,6 +254,7 @@ export class NitroSchedulerRegistry {
         informerSynced: false,
         nodesSynced: false,
         nodesForbidden: false,
+        sysPodsForbidden: false,
         standbyCursor: 0,
         peerBlobCursor: 0,
       }
@@ -741,13 +743,19 @@ export class NitroSchedulerRegistry {
       entry.systemNamespace = sysNs
 
       let nodesForbidden = false
+      let sysPodsForbidden = false
       const [nodesRes, podsRes, sysPodsRes] = await Promise.all([
         source.list("node").catch((err) => {
           if (isForbiddenError(err)) nodesForbidden = true
           return null
         }),
         source.list("pod").catch(() => null),
-        sysNs ? source.list("pod", { namespace: sysNs }).catch(() => null) : Promise.resolve(null),
+        sysNs
+          ? source.list("pod", { namespace: sysNs }).catch((err) => {
+              if (isForbiddenError(err)) sysPodsForbidden = true
+              return null
+            })
+          : Promise.resolve(null),
       ])
       if (ac.signal.aborted || entry.informerAc !== ac) return false
       if (!podsRes) {
@@ -757,6 +765,7 @@ export class NitroSchedulerRegistry {
         return false
       }
       entry.nodesForbidden = nodesForbidden
+      entry.sysPodsForbidden = sysPodsForbidden
       entry.nodesSynced = nodesRes !== null
       this.updateSnapshot(clusterKey, nodesRes?.items ?? [], sysPodsRes ? [...podsRes.items, ...sysPodsRes.items] : podsRes.items, Date.now(), {
         force: true,
@@ -820,6 +829,8 @@ export class NitroSchedulerRegistry {
                 if (kind === "node") {
                   entry.nodesForbidden = true
                   entry.nodesSynced = false
+                } else if (watchNs === sysNs) {
+                  entry.sysPodsForbidden = true
                 }
                 sawForbidden = true
                 break
@@ -833,7 +844,7 @@ export class NitroSchedulerRegistry {
         })()
       }
       runLoop("pod", podsRes, undefined, sysNs ? "__primary__" : undefined)
-      if (sysNs && sysPodsRes) runLoop("pod", sysPodsRes, sysNs, sysNs)
+      if (sysNs && !sysPodsForbidden) runLoop("pod", sysPodsRes ?? undefined, sysNs, sysNs)
       if (!nodesForbidden) runLoop("node", nodesRes ?? undefined)
       return true
     })().finally(() => {

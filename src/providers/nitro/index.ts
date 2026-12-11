@@ -102,7 +102,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     // good for a later connection (a connection is carried by the process that asked).
     connectToken: (port) =>
       attempt("connect", async () => {
-        const local = await cluster.forward(running.pod, port)
+        const local = await cluster.forward(running.pod, port, running.sandboxKey)
         return { url: `http://127.0.0.1:${local}`, token: "port-forward" }
       }),
     sidecarExec: (sidecar, command, options) => attempt(`exec in ${sidecar}`, () => cluster.execIn(cluster.sidecarPod(running.sandboxKey ?? running.pod, sidecar), "sidecar", command, options)),
