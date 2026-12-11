@@ -8,8 +8,8 @@ import { PortForwardPool } from "./agent-client.ts"
 import type { AwsServices } from "./aws.ts"
 import type { K8sClient } from "./k8s.ts"
 import { collectProxyPodsByNode, findPeerBlobNode, projectPod, type NitroSchedulerClient, type ProxyPodInfo } from "./scheduler.ts"
-import { buildRestoreParts, wrapPortForward } from "./shared-proxies.ts"
-import type { NitroConfig, NitroTransport, SnapshotManifest } from "./types.ts"
+import { buildRestoreParts, inferSnapshotFormat, wrapPortForward } from "./shared-proxies.ts"
+import type { NitroConfig, NitroTransport, SnapshotFormat, SnapshotManifest } from "./types.ts"
 import { readTtlJson, writeTtlJson, type KubeObject } from "./util.ts"
 
 const BLOB_CACHE_TTL_MS = 300_000
@@ -28,6 +28,8 @@ export interface DirectRestoreLayer {
   readonly compression: string
   readonly sizeBytes: number
   readonly unpackedBytes?: number
+  readonly format?: SnapshotFormat
+  readonly tocSizeBytes?: number
   readonly cacheUrl?: string
   readonly peerUrl?: string
   readonly peerExp?: string
@@ -167,6 +169,8 @@ export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
       readonly compression: string
       readonly sizeBytes: number
       readonly unpackedBytes?: number
+      readonly format?: SnapshotFormat
+      readonly tocSizeBytes?: number
       readonly fallbackDataKey?: string
       readonly fallbackCompression?: string
       readonly fallbackSizeBytes?: number
@@ -189,7 +193,7 @@ export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
         }
       : undefined
 
-    const signPart = async (part: { readonly dataKey: string; readonly compression: string; readonly sizeBytes: number; readonly unpackedBytes?: number }) => {
+    const signPart = async (part: { readonly dataKey: string; readonly compression: string; readonly sizeBytes: number; readonly unpackedBytes?: number; readonly format?: SnapshotFormat; readonly tocSizeBytes?: number }) => {
       const s3Url = aws.presignS3Get ? await aws.presignS3Get(bucket, part.dataKey, ttl) : null
       const cacheUrl = blobCacheInfo ? signBlobCacheUrl(blobCacheInfo, "GET", part.dataKey, ttl) : ""
       const cacheWarmUrl = blobCacheInfo && s3Url ? signBlobCacheUrl(blobCacheInfo, "WARM", part.dataKey, ttl, s3Url) : ""
@@ -208,10 +212,13 @@ export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
           peerSig = binding.peerSig
         }
       }
+      const fmt = inferSnapshotFormat(part)
       return {
         compression: part.compression,
         sizeBytes: part.sizeBytes,
         ...(part.unpackedBytes ? { unpackedBytes: part.unpackedBytes } : {}),
+        ...(fmt === "rafs" ? { format: fmt } : {}),
+        ...(part.tocSizeBytes ? { tocSizeBytes: part.tocSizeBytes } : {}),
         ...(cacheUrl ? { cacheUrl } : {}),
         ...(peerUrl ? { peerUrl, peerExp, peerSig } : {}),
         ...(s3Url ? { s3Url } : {}),

@@ -7,7 +7,7 @@
  * sandbox itself (its name, repo and snapshots) is the engine's to keep, in state.ts.
  */
 import { Context, Data, type Effect, type Layer } from "effect"
-import type { Capability, ExecResult, Finding, ImageSpec, PluginCommand, SandboxSpec } from "./plugin.ts"
+import type { Capability, ExecResult, Finding, ImageSpec, ImageStep, PluginCommand, SandboxSpec } from "./plugin.ts"
 
 /** A failure with a message meant for the person running the command. */
 export class SbxError extends Data.TaggedError("SbxError")<{ readonly message: string; readonly cause?: unknown }> {}
@@ -143,6 +143,8 @@ export interface SandboxProviderShape {
    * which stays as it was. Where a snapshot is a sandbox's own disk or VM, leave both out.
    */
   readonly buildImage?: (spec: ImageSpec, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<string, SbxError>
+  /** Provider-specific image layers merged into `imageSpec()` (e.g. Nitro's `sbx-nfs` lazy loader). */
+  readonly imageSteps?: () => ReadonlyArray<ImageStep>
   /** A running instance by id, or null when it no longer runs. */
   readonly find: (id: string) => Effect.Effect<ProviderInstance | null, SbxError>
   /** Return the set of currently running instance ids in a single provider call (`sbx ls`). */
