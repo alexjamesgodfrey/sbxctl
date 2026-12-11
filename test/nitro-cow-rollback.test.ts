@@ -263,8 +263,8 @@ exit 0
   return shimDir
 }
 
-describe("Track 2: Base image btrfs-progs", () => {
-  test("base plugin includes btrfs-progs in Debian apt-get install layer", () => {
+describe("Track 2: Base image btrfs-progs and xfsprogs", () => {
+  test("base plugin includes btrfs-progs and xfsprogs in Debian apt-get install layer", () => {
     const layers = basePlugin().image!({
       settings: {
         cpu: 2,
@@ -287,6 +287,7 @@ describe("Track 2: Base image btrfs-progs", () => {
     const cmds = baseLayer!.commands.join("\n")
     expect(cmds).toContain("zstd")
     expect(cmds).toContain("btrfs-progs")
+    expect(cmds).toContain("xfsprogs")
   })
 })
 
@@ -1713,4 +1714,121 @@ print("ok")
       }
     },
   )
+})
+
+describe("Rollback Option 1: atomic mv + background trash wipe", () => {
+  test("disk_fs=bind moves old upper/work/base to .rb-trash.* asynchronously without holding FD 8 flock, and falls back to sync rm when guards trigger", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-rb-trash-"))
+    try {
+      const makeBindFixture = (sub: string) => {
+        const base = join(dir, sub)
+        const shimDir = join(base, "shims")
+        const runDir = join(base, "run")
+        const diskDir = join(base, "disk")
+        const rootDir = join(base, "root")
+        const nitroDir = join(base, "nitro")
+        const snapDir = join(base, "snap")
+        const runtimeDir = join(base, "runtime")
+        for (const d of [shimDir, runDir, diskDir, rootDir, nitroDir, snapDir, runtimeDir, join(diskDir, "upper"), join(diskDir, "work"), join(diskDir, "base", "upper"), join(diskDir, "docker")]) {
+          mkdirSync(d, { recursive: true })
+        }
+        writeFileSync(join(runtimeDir, "launch.sh"), readFileSync(LAUNCH_SH))
+        chmodSync(join(runtimeDir, "launch.sh"), 0o755)
+        writeFileSync(join(runtimeDir, "layer.py"), readFileSync(LAYER_PY))
+        writeFileSync(join(runDir, "sbx-disk-fs"), "bind\n")
+        writeFileSync(join(diskDir, ".base-id"), "old-base\n")
+        writeFileSync(join(shimDir, "mount"), "#!/usr/bin/env bash\nexit 0\n")
+        chmodSync(join(shimDir, "mount"), 0o755)
+        writeFileSync(join(shimDir, "umount"), "#!/usr/bin/env bash\nexit 0\n")
+        chmodSync(join(shimDir, "umount"), 0o755)
+        writeFileSync(join(shimDir, "mountpoint"), "#!/usr/bin/env bash\nexit 1\n")
+        chmodSync(join(shimDir, "mountpoint"), 0o755)
+        return { base, shimDir, runDir, diskDir, rootDir, nitroDir, snapDir, runtimeDir }
+      }
+
+      // Case 1: Async wipe on disk_fs=bind completes rapidly, does NOT hold sbx-disk.lock (FD 8), and background reaper cleans .rb-trash.*
+      {
+        const f = makeBindFixture("async-ok")
+        for (let i = 0; i < 40; i++) {
+          writeFileSync(join(f.diskDir, "upper", `old-${i}.txt`), `payload-${i}\n`)
+        }
+        writeFileSync(join(f.diskDir, "base", "upper", "stale-base.txt"), "old-base\n")
+        writeFileSync(join(f.diskDir, "docker", "stale.img"), "old-docker\n")
+        const stage = join(f.runDir, "sbx-rollback-stage")
+        mkdirSync(stage, { recursive: true })
+        writeFileSync(join(stage, "rollback-meta.json"), JSON.stringify({ snapKeyId: "s-bind", targetBaseId: "new-base", hasBase: false, hasDelta: false, hasDocker: false }))
+
+        // Verify in the SAME shell right after _sbx_do_rollback returns that flock -n succeeds immediately from a child subshell.
+        const cmd = `SBX_LAUNCH_LIB_ONLY=1 source ${JSON.stringify(LAUNCH_SH)}; _sbx_do_rollback && flock -n ${JSON.stringify(join(f.runDir, "sbx-disk.lock"))} true`
+        const res = await runCmd("bash", ["-c", cmd], {
+          env: {
+            ...(process.env as Record<string, string>),
+            PATH: `${f.shimDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            SBX_RUN_DIR: f.runDir,
+            SBX_DISK_DIR: f.diskDir,
+            SBX_ROOT_DIR: f.rootDir,
+            SBX_NITRO_DIR: f.nitroDir,
+            SBX_SNAPSHOT_DIR: f.snapDir,
+            SBX_RUNTIME_DIR: f.runtimeDir,
+            SBX_ROLLBACK_TRASH_MIN_FREE_KB: "1",
+          },
+          timeoutMs: 10000,
+        })
+        expect(res.status, res.stderr).toBe(0)
+        expect(res.stderr).toContain("fs=bind")
+        expect(res.stderr).toContain("trash_wipe=async")
+        expect(existsSync(join(f.diskDir, "upper"))).toBe(true)
+        expect(existsSync(join(f.diskDir, "upper", "old-0.txt"))).toBe(false)
+        expect(existsSync(join(f.diskDir, "base"))).toBe(false)
+        expect(existsSync(join(f.diskDir, "docker", "stale.img"))).toBe(false)
+
+        // Wait up to 4s for background ionice/rm -rf reaper to finish deleting .rb-trash.*
+        const deadline = Date.now() + 4000
+        while (Date.now() < deadline) {
+          const { readdirSync } = await import("node:fs")
+          const leftover = readdirSync(f.diskDir).filter((n) => n.startsWith(".rb-trash."))
+          if (leftover.length === 0) break
+          await Bun.sleep(25)
+        }
+        const { readdirSync } = await import("node:fs")
+        expect(readdirSync(f.diskDir).filter((n) => n.startsWith(".rb-trash."))).toEqual([])
+      }
+
+      // Case 2: Low-space or max-dirs guard falls back cleanly to synchronous rm -rf leaving no .rb-trash.*
+      for (const [label, extraEnv] of [
+        ["low-space", { SBX_ROLLBACK_TRASH_MIN_FREE_KB: "999999999999" }],
+        ["max-dirs", { SBX_ROLLBACK_TRASH_MIN_FREE_KB: "1", SBX_ROLLBACK_TRASH_MAX_DIRS: "0" }],
+      ] as const) {
+        const f = makeBindFixture(`sync-${label}`)
+        writeFileSync(join(f.diskDir, "upper", "old.txt"), "sync-wipe\n")
+        mkdirSync(join(f.diskDir, ".rb-trash.stale"), { recursive: true })
+        writeFileSync(join(f.diskDir, ".rb-trash.stale", "orphan"), "1\n")
+        const stage = join(f.runDir, "sbx-rollback-stage")
+        mkdirSync(stage, { recursive: true })
+        writeFileSync(join(stage, "rollback-meta.json"), JSON.stringify({ snapKeyId: "s-sync", targetBaseId: "new-base", hasBase: false, hasDelta: false, hasDocker: false }))
+
+        const res = await runCmd("bash", ["-c", `SBX_LAUNCH_LIB_ONLY=1 source ${JSON.stringify(LAUNCH_SH)}; _sbx_do_rollback`], {
+          env: {
+            ...(process.env as Record<string, string>),
+            PATH: `${f.shimDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            SBX_RUN_DIR: f.runDir,
+            SBX_DISK_DIR: f.diskDir,
+            SBX_ROOT_DIR: f.rootDir,
+            SBX_NITRO_DIR: f.nitroDir,
+            SBX_SNAPSHOT_DIR: f.snapDir,
+            SBX_RUNTIME_DIR: f.runtimeDir,
+            ...extraEnv,
+          },
+          timeoutMs: 10000,
+        })
+        expect(res.status, res.stderr).toBe(0)
+        expect(res.stderr).toContain("trash_wipe=sync")
+        expect(existsSync(join(f.diskDir, "upper", "old.txt"))).toBe(false)
+        const { readdirSync } = await import("node:fs")
+        expect(readdirSync(f.diskDir).filter((n) => n.startsWith(".rb-trash."))).toEqual([])
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

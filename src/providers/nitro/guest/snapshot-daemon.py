@@ -21,7 +21,9 @@ Python 3.12 standard library only (runs on public.ecr.aws/docker/library/python:
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -31,6 +33,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import sys
 import threading
@@ -1131,17 +1134,73 @@ class DaemonState:
         self.writeback_retry_base = float(cfg.get("writeback_retry_base_seconds") or 0.5)
         self.writeback_requeue_seconds = float(cfg.get("writeback_requeue_seconds") or 30.0)
 
-        self.lock = threading.RLock()
-        self._commit_cond = threading.Condition(self.lock)
+        self._index_lock = threading.Lock()
+        self.lock = self._index_lock
+        self._writeback_lock = threading.Lock()
+        self._commit_lock = threading.Lock()
+        self._commit_cond = threading.Condition(self._commit_lock)
+        self._manifest_lock = threading.Lock()
+        self._ckpt_locks_guard = threading.Lock()
+        self._ckpt_locks: dict[tuple[str, str], list[object]] = {}
+        self._ckpt_epoch = uuid.uuid4().hex
+        self._manifest_ready = False
         self._shutting_down = False
         self._active_commits = 0
         self._s3_clients: dict[tuple[str, str], S3Client] = {}
         self.sessions_by_id: dict[str, TenantSession] = {}
         self.sessions_by_ip: dict[str, TenantSession] = {}
+        self.sessions_by_token_hash: dict[str, TenantSession] = {}
         self._evicted_tokens: OrderedDict[str, float] = OrderedDict()
         self._pending_flushes: OrderedDict[str, dict] = OrderedDict()
         self._flush_futures: dict[str, Future] = {}
         self._flush_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="s3-writeback")
+
+    def _idx_lock(self):
+        return getattr(self, "_index_lock", None) or self.lock
+
+    def _wb_lock(self):
+        return getattr(self, "_writeback_lock", None) or self.lock
+
+    @staticmethod
+    def _token_hash(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    @contextmanager
+    def _ckpt_item_lock(self, kind: str, item_id: str) -> Iterator[None]:
+        key = (kind, item_id)
+        with self._ckpt_locks_guard:
+            rec = self._ckpt_locks.get(key)
+            if rec is None:
+                rec = [threading.Lock(), 0]
+                self._ckpt_locks[key] = rec
+            rec[1] = int(rec[1]) + 1
+            lock = rec[0]
+        lock.acquire()  # type: ignore[union-attr]
+        try:
+            yield
+        finally:
+            lock.release()  # type: ignore[union-attr]
+            with self._ckpt_locks_guard:
+                cur = self._ckpt_locks.get(key)
+                if cur is not None:
+                    cur[1] = int(cur[1]) - 1
+                    if int(cur[1]) <= 0:
+                        self._ckpt_locks.pop(key, None)
+
+    def _remove_session_index_locked(self, sess: TenantSession) -> None:
+        self.sessions_by_id.pop(sess.session_id, None)
+        if self.sessions_by_ip.get(sess.pod_ip) is sess:
+            self.sessions_by_ip.pop(sess.pod_ip, None)
+        tok_hash = self._token_hash(sess.token)
+        if self.sessions_by_token_hash.get(tok_hash) is sess:
+            self.sessions_by_token_hash.pop(tok_hash, None)
+
+    def _insert_session_index_locked(self, sess: TenantSession) -> None:
+        tok_hash = self._token_hash(sess.token)
+        self.sessions_by_id[sess.session_id] = sess
+        self.sessions_by_ip[sess.pod_ip] = sess
+        self.sessions_by_token_hash[tok_hash] = sess
+        self._evicted_tokens.pop(tok_hash, None)
 
     def begin_shutdown(self) -> None:
         with self._commit_cond:
@@ -1149,7 +1208,7 @@ class DaemonState:
             self._commit_cond.notify_all()
 
     def is_shutting_down(self) -> bool:
-        with self.lock:
+        with self._commit_lock:
             return self._shutting_down
 
     def try_begin_commit(self) -> bool:
@@ -1461,7 +1520,7 @@ class DaemonState:
 
     def stage_s3_writebacks(self, items: list[dict]) -> list[str]:
         staged: list[str] = []
-        with self.lock:
+        with self._wb_lock():
             now = time.time()
             for raw in items:
                 key = str(raw["key"])
@@ -1477,26 +1536,26 @@ class DaemonState:
                     "attempts": 0,
                 }
                 staged.append(key)
-            if staged:
-                self._checkpoint_locked()
+        for key in staged:
+            self._sync_pending_checkpoint(key)
         return staged
 
     def rollback_s3_writebacks(self, keys: list[str]) -> None:
         if not keys:
             return
-        with self.lock:
-            changed = False
+        removed: list[str] = []
+        with self._wb_lock():
             for key in keys:
                 if key not in self._flush_futures and key in self._pending_flushes:
                     self._pending_flushes.pop(key, None)
-                    changed = True
-            if changed:
-                self._checkpoint_locked()
+                    removed.append(key)
+        for key in removed:
+            self._sync_pending_checkpoint(key)
 
     def start_s3_writebacks(self, keys: list[str]) -> None:
         if not keys:
             return
-        with self.lock:
+        with self._wb_lock():
             for key in keys:
                 if key not in self._pending_flushes:
                     continue
@@ -1508,9 +1567,10 @@ class DaemonState:
     def requeue_stalled_writebacks(self) -> int:
         now = time.time()
         requeued = 0
-        with self.lock:
+        with self._commit_lock:
             if self._shutting_down:
                 return 0
+        with self._wb_lock():
             for key, item in list(self._pending_flushes.items()):
                 fut = self._flush_futures.get(key)
                 if fut is not None and not fut.done():
@@ -1604,7 +1664,7 @@ class DaemonState:
         max_attempts = 6
         last_err = ""
         for attempt in range(1, max_attempts + 1):
-            with self.lock:
+            with self._wb_lock():
                 cur = self._pending_flushes.get(key)
                 if cur is None:
                     self._flush_futures.pop(key, None)
@@ -1614,10 +1674,10 @@ class DaemonState:
             try:
                 written = self._flush_blob_once(item)
                 unpinned = self.unpin_cache_blob(key, kind="pending_s3")
-                with self.lock:
+                with self._wb_lock():
                     self._pending_flushes.pop(key, None)
                     self._flush_futures.pop(key, None)
-                    self._checkpoint_locked()
+                self._sync_pending_checkpoint(key)
                 ms = int((time.monotonic() - t0) * 1000)
                 log(
                     f"sbx-timing: phase=s3_writeback key={key} bytes={written}"
@@ -1627,40 +1687,40 @@ class DaemonState:
             except CacheBlobMissingError as e:
                 last_err = str(e)
                 log(f"ERROR: s3_writeback dropping permanently missing blob {key}: {e}")
-                with self.lock:
+                with self._wb_lock():
                     self._pending_flushes.pop(key, None)
                     self._flush_futures.pop(key, None)
-                    self._checkpoint_locked()
+                self._sync_pending_checkpoint(key)
                 ms = int((time.monotonic() - t0) * 1000)
                 log(f"sbx-timing: phase=s3_writeback key={key} attempts={attempt} ms={ms} ok=0 dropped=404 err={last_err}")
                 return
             except Exception as e:
                 last_err = str(e)
                 log(f"s3_writeback attempt {attempt}/{max_attempts} failed for {key}: {e}")
-                with self.lock:
+                with self._wb_lock():
                     if key in self._pending_flushes:
                         self._pending_flushes[key]["lastError"] = last_err
                 if attempt < max_attempts:
                     backoff = min(16.0, self.writeback_retry_base * (2 ** (attempt - 1)))
                     time.sleep(backoff)
-        with self.lock:
+        with self._wb_lock():
             if key in self._pending_flushes:
                 self._pending_flushes[key]["lastError"] = last_err
                 self._pending_flushes[key]["nextRetryAt"] = time.time() + self.writeback_requeue_seconds
-                self._checkpoint_locked()
             self._flush_futures.pop(key, None)
+        self._sync_pending_checkpoint(key)
         ms = int((time.monotonic() - t0) * 1000)
         log(f"sbx-timing: phase=s3_writeback key={key} attempts={max_attempts} ms={ms} ok=0 err={last_err}")
 
     def pending_uploads_snapshot(self) -> list[dict]:
-        with self.lock:
+        with self._wb_lock():
             return [dict(v) for v in self._pending_flushes.values()]
 
     def drain_pending_uploads(self, timeout: float = 110.0) -> int:
         deadline = time.monotonic() + timeout
         submitted_during_drain: set[str] = set()
         while True:
-            with self.lock:
+            with self._wb_lock():
                 # Start any unsubmitted or backoff-waiting item at least once during shutdown drain.
                 now = time.time()
                 for pkey, pitem in list(self._pending_flushes.items()):
@@ -1686,7 +1746,7 @@ class DaemonState:
                 except Exception as e:
                     log("drain_pending_uploads worker error:", e)
         self._flush_pool.shutdown(wait=False)
-        with self.lock:
+        with self._wb_lock():
             left = len(self._pending_flushes)
         if left:
             log(f"drain_pending_uploads finished with {left} still pending")
@@ -1767,50 +1827,205 @@ class DaemonState:
         s3 = self.get_s3(bucket, region)
         return TenantSession(session_id, spec, s3, expires_at, restored=restored, unpin_fn=self.unpin_cache_blob)
 
-    def _checkpoint_locked(self) -> None:
+    def _ensure_manifest(self) -> str | None:
+        if not self.state_file:
+            return None
+        with self._manifest_lock:
+            if self._manifest_ready:
+                return self._ckpt_epoch
+            payload = {
+                "version": 2,
+                "mode": "sharded",
+                "epoch": self._ckpt_epoch,
+                "savedAt": time.time(),
+            }
+            try:
+                lib.write_checkpoint_atomic(self.state_file, self.hmac_key, payload)
+                self._manifest_ready = True
+                return self._ckpt_epoch
+            except Exception as e:
+                log("checkpoint manifest save failed:", e)
+                return None
+
+    def _sync_session_checkpoint(self, sid: str) -> None:
         if not self.state_file:
             return
-        sessions_data = []
-        committed_data: dict[str, dict[str, dict]] = {}
-        for s in self.sessions_by_id.values():
-            if s.is_expired():
-                continue
-            sessions_data.append(s.raw_spec)
-            with s.lock:
-                if s.committed:
-                    committed_data[s.session_id] = dict(s.committed)
-        payload: dict[str, object] = {
-            "version": 1,
-            "savedAt": time.time(),
-            "sessions": sessions_data,
-        }
-        if committed_data:
-            payload["committed"] = committed_data
-        if self._pending_flushes:
-            payload["pendingUploads"] = [dict(v) for v in self._pending_flushes.values()]
-        try:
-            lib.write_checkpoint_atomic(self.state_file, self.hmac_key, payload)
-        except Exception as e:
-            log("checkpoint save failed:", e)
+        with self._ckpt_item_lock("session", sid):
+            epoch = self._ensure_manifest()
+            if not epoch:
+                return
+            path = lib.checkpoint_item_path(self.state_file, "session", sid)
+            now = time.time()
+            with self._idx_lock():
+                sess = self.sessions_by_id.get(sid)
+            if sess is None or sess.is_expired(now):
+                lib.unlink_checkpoint_quiet(path)
+                return
+            with sess.lock:
+                committed = dict(sess.committed) if sess.committed else {}
+            payload = {
+                "version": 2,
+                "epoch": epoch,
+                "savedAt": now,
+                "session": dict(sess.raw_spec),
+                "committed": committed,
+            }
+            try:
+                lib.write_checkpoint_atomic(path, self.hmac_key, payload)
+            except Exception as e:
+                log("session checkpoint save failed:", sid, e)
+
+    def _sync_pending_checkpoint(self, key: str) -> None:
+        if not self.state_file:
+            return
+        with self._ckpt_item_lock("pending", key):
+            epoch = self._ensure_manifest()
+            if not epoch:
+                return
+            path = lib.checkpoint_item_path(self.state_file, "pending", key)
+            with self._wb_lock():
+                cur = self._pending_flushes.get(key)
+                item = dict(cur) if cur is not None else None
+            if item is None:
+                lib.unlink_checkpoint_quiet(path)
+                return
+            payload = {
+                "version": 2,
+                "epoch": epoch,
+                "savedAt": time.time(),
+                "pending": item,
+            }
+            try:
+                lib.write_checkpoint_atomic(path, self.hmac_key, payload)
+            except Exception as e:
+                log("pending checkpoint save failed:", key, e)
+
+    def checkpoint_session(self, sid: str) -> None:
+        self._sync_session_checkpoint(sid)
 
     def checkpoint(self) -> None:
-        with self.lock:
-            self._checkpoint_locked()
+        if not self.state_file:
+            return
+        self._ensure_manifest()
+        with self._idx_lock():
+            sids = list(self.sessions_by_id.keys())
+        with self._wb_lock():
+            pkeys = list(self._pending_flushes.keys())
+        for sid in sids:
+            self._sync_session_checkpoint(sid)
+        for pkey in pkeys:
+            self._sync_pending_checkpoint(pkey)
 
     def load_checkpoint(self) -> int:
         if not self.state_file:
             return 0
         lib.cleanup_stale_checkpoint_tmps(self.state_file)
+        shard_dir = lib.checkpoint_shard_dir(self.state_file)
+        sessions_dir = os.path.join(shard_dir, "sessions")
+        pending_dir = os.path.join(shard_dir, "pending")
+        lib.cleanup_stale_tmps_in_dir(sessions_dir)
+        lib.cleanup_stale_tmps_in_dir(pending_dir)
+
         data = lib.read_checkpoint(self.state_file, self.hmac_key, log_fn=log)
         if not data:
+            if os.path.exists(shard_dir):
+                shutil.rmtree(shard_dir, ignore_errors=True)
             return 0
-        raw_sessions = data.get("sessions")
-        raw_pending = data.get("pendingUploads")
-        raw_committed = data.get("committed") if isinstance(data.get("committed"), dict) else {}
+
         now = time.time()
         restored = 0
         resumed_keys: list[str] = []
-        with self.lock:
+        is_sharded = data.get("version") == 2 and data.get("mode") == "sharded"
+        migrated_from_v1 = False
+
+        if is_sharded:
+            epoch = str(data.get("epoch") or "").strip()
+            if not epoch:
+                shutil.rmtree(shard_dir, ignore_errors=True)
+                return 0
+            with self._manifest_lock:
+                self._ckpt_epoch = epoch
+                self._manifest_ready = True
+
+            sess_files: list[str] = []
+            if os.path.isdir(sessions_dir):
+                for fname in sorted(os.listdir(sessions_dir)):
+                    if fname.endswith(".enc"):
+                        sess_files.append(os.path.join(sessions_dir, fname))
+            loaded_sessions: list[TenantSession] = []
+            for fpath in sess_files:
+                shard = lib.read_checkpoint(fpath, self.hmac_key, log_fn=log)
+                if not shard or shard.get("version") != 2 or shard.get("epoch") != epoch:
+                    lib.unlink_checkpoint_quiet(fpath)
+                    continue
+                item = shard.get("session")
+                if not isinstance(item, dict):
+                    lib.unlink_checkpoint_quiet(fpath)
+                    continue
+                sid = str(item.get("sessionId") or "").strip()
+                exp = item.get("expiresAt")
+                if not sid or not isinstance(exp, (int, float)) or exp <= now:
+                    lib.unlink_checkpoint_quiet(fpath)
+                    continue
+                try:
+                    sess = self._build_session(sid, item, explicit_expires_at=float(exp), restored=True)
+                except Exception as e:
+                    log("skipping invalid checkpoint session:", sid, e)
+                    continue
+                saved_comm = shard.get("committed")
+                if isinstance(saved_comm, dict):
+                    for snap_id, res in saved_comm.items():
+                        if isinstance(snap_id, str) and isinstance(res, dict):
+                            sess.committed[snap_id] = res
+                loaded_sessions.append(sess)
+
+            with self._idx_lock():
+                for sess in loaded_sessions:
+                    self._insert_session_index_locked(sess)
+                    restored += 1
+
+            pend_files: list[str] = []
+            if os.path.isdir(pending_dir) and self.cache_url and self.cache_key:
+                for fname in sorted(os.listdir(pending_dir)):
+                    if fname.endswith(".enc"):
+                        pend_files.append(os.path.join(pending_dir, fname))
+            loaded_pending: list[dict] = []
+            for fpath in pend_files:
+                shard = lib.read_checkpoint(fpath, self.hmac_key, log_fn=log)
+                if not shard or shard.get("version") != 2 or shard.get("epoch") != epoch:
+                    lib.unlink_checkpoint_quiet(fpath)
+                    continue
+                p = shard.get("pending")
+                if not isinstance(p, dict):
+                    lib.unlink_checkpoint_quiet(fpath)
+                    continue
+                pkey = str(p.get("key") or "").strip()
+                pbucket = str(p.get("bucket") or self.default_bucket).strip()
+                pregion = str(p.get("region") or self.default_region).strip()
+                if not pkey or not pbucket or not pregion:
+                    lib.unlink_checkpoint_quiet(fpath)
+                    continue
+                loaded_pending.append(
+                    {
+                        "key": pkey,
+                        "bucket": pbucket,
+                        "region": pregion,
+                        "contentType": str(p.get("contentType") or "application/octet-stream"),
+                        "sizeBytes": int(p.get("sizeBytes") or 0),
+                        "enqueuedAt": float(p.get("enqueuedAt") or now),
+                        "attempts": int(p.get("attempts") or 0),
+                    }
+                )
+            with self._wb_lock():
+                for rec in loaded_pending:
+                    pkey = str(rec["key"])
+                    self._pending_flushes[pkey] = rec
+                    resumed_keys.append(pkey)
+        else:
+            raw_sessions = data.get("sessions")
+            raw_pending = data.get("pendingUploads")
+            raw_committed = data.get("committed") if isinstance(data.get("committed"), dict) else {}
+            loaded_v1_sessions: list[TenantSession] = []
             if isinstance(raw_sessions, list):
                 for item in raw_sessions:
                     if not isinstance(item, dict):
@@ -1829,30 +2044,38 @@ class DaemonState:
                         for snap_id, res in saved_comm.items():
                             if isinstance(snap_id, str) and isinstance(res, dict):
                                 sess.committed[snap_id] = res
-                    self.sessions_by_id[sid] = sess
-                    self.sessions_by_ip[sess.pod_ip] = sess
+                    loaded_v1_sessions.append(sess)
+            with self._idx_lock():
+                for sess in loaded_v1_sessions:
+                    self._insert_session_index_locked(sess)
                     restored += 1
             if isinstance(raw_pending, list) and self.cache_url and self.cache_key:
-                for p in raw_pending:
-                    if not isinstance(p, dict):
-                        continue
-                    pkey = str(p.get("key") or "").strip()
-                    pbucket = str(p.get("bucket") or self.default_bucket).strip()
-                    pregion = str(p.get("region") or self.default_region).strip()
-                    if not pkey or not pbucket or not pregion:
-                        continue
-                    self._pending_flushes[pkey] = {
-                        "key": pkey,
-                        "bucket": pbucket,
-                        "region": pregion,
-                        "contentType": str(p.get("contentType") or "application/octet-stream"),
-                        "sizeBytes": int(p.get("sizeBytes") or 0),
-                        "enqueuedAt": float(p.get("enqueuedAt") or now),
-                        "attempts": int(p.get("attempts") or 0),
-                    }
-                    resumed_keys.append(pkey)
+                with self._wb_lock():
+                    for p in raw_pending:
+                        if not isinstance(p, dict):
+                            continue
+                        pkey = str(p.get("key") or "").strip()
+                        pbucket = str(p.get("bucket") or self.default_bucket).strip()
+                        pregion = str(p.get("region") or self.default_region).strip()
+                        if not pkey or not pbucket or not pregion:
+                            continue
+                        self._pending_flushes[pkey] = {
+                            "key": pkey,
+                            "bucket": pbucket,
+                            "region": pregion,
+                            "contentType": str(p.get("contentType") or "application/octet-stream"),
+                            "sizeBytes": int(p.get("sizeBytes") or 0),
+                            "enqueuedAt": float(p.get("enqueuedAt") or now),
+                            "attempts": int(p.get("attempts") or 0),
+                        }
+                        resumed_keys.append(pkey)
+            migrated_from_v1 = bool(restored or resumed_keys)
+
+        if migrated_from_v1:
+            self.checkpoint()
+
         for pkey in resumed_keys:
-            with self.lock:
+            with self._wb_lock():
                 if pkey in self._pending_flushes and pkey not in self._flush_futures:
                     self._flush_futures[pkey] = self._flush_pool.submit(self._run_s3_writeback, pkey)
         if restored:
@@ -1864,11 +2087,11 @@ class DaemonState:
     def upsert_session(self, session_id: str, spec: dict) -> tuple[TenantSession, int]:
         sess = self._build_session(session_id, spec)
         evicted: list[TenantSession] = []
-        with self.lock:
+        sync_sids: list[str] = [session_id]
+        with self._idx_lock():
             old_same_id = self.sessions_by_id.get(session_id)
             if old_same_id is not None:
-                if self.sessions_by_ip.get(old_same_id.pod_ip) is old_same_id:
-                    self.sessions_by_ip.pop(old_same_id.pod_ip, None)
+                self._remove_session_index_locked(old_same_id)
                 if old_same_id.token != sess.token:
                     self._record_evicted(old_same_id)
                     evicted.append(old_same_id)
@@ -1877,15 +2100,14 @@ class DaemonState:
                         sess.committed.update(old_same_id.committed)
             old_same_ip = self.sessions_by_ip.get(sess.pod_ip)
             if old_same_ip is not None and old_same_ip.session_id != session_id:
-                self.sessions_by_id.pop(old_same_ip.session_id, None)
+                self._remove_session_index_locked(old_same_ip)
                 self._record_evicted(old_same_ip)
                 evicted.append(old_same_ip)
-            self.sessions_by_id[session_id] = sess
-            self.sessions_by_ip[sess.pod_ip] = sess
-            tok_hash = hashlib.sha256(sess.token.encode("utf-8")).hexdigest()
-            self._evicted_tokens.pop(tok_hash, None)
-            self._checkpoint_locked()
+                sync_sids.append(old_same_ip.session_id)
+            self._insert_session_index_locked(sess)
             count = len(self.sessions_by_id)
+        for sid in sync_sids:
+            self._sync_session_checkpoint(sid)
         for old in evicted:
             threading.Thread(target=old.abort_all_pending, daemon=True).start()
         return sess, count
@@ -1900,21 +2122,26 @@ class DaemonState:
                 raise ValueError("sessionId is required in bulk payload")
             built.append(self._build_session(sid, item))
         evicted: list[TenantSession] = []
-        with self.lock:
+        sync_sids: list[str] = []
+        seen_sync: set[str] = set()
+        def _mark_sync(sid: str) -> None:
+            if sid not in seen_sync:
+                seen_sync.add(sid)
+                sync_sids.append(sid)
+
+        with self._idx_lock():
             if replace:
                 new_ids = {s.session_id for s in built}
                 for sid, old in list(self.sessions_by_id.items()):
                     if sid not in new_ids:
-                        self.sessions_by_id.pop(sid, None)
-                        if self.sessions_by_ip.get(old.pod_ip) is old:
-                            self.sessions_by_ip.pop(old.pod_ip, None)
+                        self._remove_session_index_locked(old)
                         self._record_evicted(old)
                         evicted.append(old)
+                        _mark_sync(sid)
             for sess in built:
                 old_same_id = self.sessions_by_id.get(sess.session_id)
                 if old_same_id is not None:
-                    if self.sessions_by_ip.get(old_same_id.pod_ip) is old_same_id:
-                        self.sessions_by_ip.pop(old_same_id.pod_ip, None)
+                    self._remove_session_index_locked(old_same_id)
                     if old_same_id.token != sess.token:
                         self._record_evicted(old_same_id)
                         evicted.append(old_same_id)
@@ -1923,29 +2150,28 @@ class DaemonState:
                             sess.committed.update(old_same_id.committed)
                 old_same_ip = self.sessions_by_ip.get(sess.pod_ip)
                 if old_same_ip is not None and old_same_ip.session_id != sess.session_id:
-                    self.sessions_by_id.pop(old_same_ip.session_id, None)
+                    self._remove_session_index_locked(old_same_ip)
                     self._record_evicted(old_same_ip)
                     evicted.append(old_same_ip)
-                self.sessions_by_id[sess.session_id] = sess
-                self.sessions_by_ip[sess.pod_ip] = sess
-                tok_hash = hashlib.sha256(sess.token.encode("utf-8")).hexdigest()
-                self._evicted_tokens.pop(tok_hash, None)
-            self._checkpoint_locked()
+                    _mark_sync(old_same_ip.session_id)
+                self._insert_session_index_locked(sess)
+                _mark_sync(sess.session_id)
             total = len(self.sessions_by_id)
+        for sid in sync_sids:
+            self._sync_session_checkpoint(sid)
         for old in evicted:
             threading.Thread(target=old.abort_all_pending, daemon=True).start()
         return len(built), total
 
     def delete_session(self, session_id: str) -> bool:
         removed: TenantSession | None = None
-        with self.lock:
-            removed = self.sessions_by_id.pop(session_id, None)
+        with self._idx_lock():
+            removed = self.sessions_by_id.get(session_id)
             if removed is not None:
-                if self.sessions_by_ip.get(removed.pod_ip) is removed:
-                    self.sessions_by_ip.pop(removed.pod_ip, None)
+                self._remove_session_index_locked(removed)
                 self._record_evicted(removed)
-                self._checkpoint_locked()
         if removed is not None:
+            self._sync_session_checkpoint(session_id)
             threading.Thread(target=removed.abort_all_pending, daemon=True).start()
             return True
         return False
@@ -1953,19 +2179,16 @@ class DaemonState:
     def evict_for_pod_event(self, event_type: str, pod_name: str, pod_uid: str, pod_ip: str, phase: str) -> int:
         to_evict: list[TenantSession] = []
         norm_ip = lib.normalize_ip(pod_ip)
-        with self.lock:
+        with self._idx_lock():
             for sid, sess in list(self.sessions_by_id.items()):
                 if lib.should_evict_session_for_pod_event(
                     sess.pod_name, sess.pod_uid, sess.pod_ip, event_type, pod_name, pod_uid, norm_ip, phase
                 ):
-                    self.sessions_by_id.pop(sid, None)
-                    if self.sessions_by_ip.get(sess.pod_ip) is sess:
-                        self.sessions_by_ip.pop(sess.pod_ip, None)
+                    self._remove_session_index_locked(sess)
                     self._record_evicted(sess)
                     to_evict.append(sess)
-            if to_evict:
-                self._checkpoint_locked()
         for sess in to_evict:
+            self._sync_session_checkpoint(sess.session_id)
             log("pod-watch evicted session:", sess.session_id, f"event={event_type}", f"phase={phase}")
             threading.Thread(target=sess.abort_all_pending, daemon=True).start()
         return len(to_evict)
@@ -1979,7 +2202,7 @@ class DaemonState:
         live_names = {name for name, _, _ in live_pods if name}
         live_ips = {lib.normalize_ip(ip) for _, _, ip in live_pods if ip}
         to_evict: list[TenantSession] = []
-        with self.lock:
+        with self._idx_lock():
             for sid, sess in list(self.sessions_by_id.items()):
                 if listed_before_mono is not None and sess.created_mono > listed_before_mono:
                     continue
@@ -1991,14 +2214,11 @@ class DaemonState:
                 elif sess.pod_ip:
                     still_live = sess.pod_ip in live_ips
                 if not still_live:
-                    self.sessions_by_id.pop(sid, None)
-                    if self.sessions_by_ip.get(sess.pod_ip) is sess:
-                        self.sessions_by_ip.pop(sess.pod_ip, None)
+                    self._remove_session_index_locked(sess)
                     self._record_evicted(sess)
                     to_evict.append(sess)
-            if to_evict:
-                self._checkpoint_locked()
         for sess in to_evict:
+            self._sync_session_checkpoint(sess.session_id)
             log("pod-watch reconciled missing pod:", sess.session_id, sess.pod_name)
             threading.Thread(target=sess.abort_all_pending, daemon=True).start()
         return len(to_evict)
@@ -2006,23 +2226,20 @@ class DaemonState:
     def reap_expired(self) -> int:
         now = time.time()
         expired: list[TenantSession] = []
-        with self.lock:
+        with self._idx_lock():
             for sid, sess in list(self.sessions_by_id.items()):
                 if sess.is_expired(now):
-                    self.sessions_by_id.pop(sid, None)
-                    if self.sessions_by_ip.get(sess.pod_ip) is sess:
-                        self.sessions_by_ip.pop(sess.pod_ip, None)
+                    self._remove_session_index_locked(sess)
                     self._record_evicted(sess)
                     expired.append(sess)
-            if expired:
-                self._checkpoint_locked()
         for sess in expired:
+            self._sync_session_checkpoint(sess.session_id)
             log("reaped expired session:", sess.session_id)
             threading.Thread(target=sess.abort_all_pending, daemon=True).start()
         return len(expired)
 
     def abort_all(self) -> None:
-        with self.lock:
+        with self._idx_lock():
             all_sessions = list(self.sessions_by_id.values())
         for sess in all_sessions:
             sess.abort_all_pending()
@@ -2039,17 +2256,18 @@ class DaemonState:
             return None, 403, "forbidden"
         now = time.time()
         norm_ip = lib.normalize_ip(peer_ip)
+        tok_hash = self._token_hash(token)
         matched_by_token: TenantSession | None = None
         matched_by_ip: TenantSession | None = None
         expired_match: TenantSession | None = None
 
-        with self.lock:
-            for sess in self.sessions_by_id.values():
-                if hmac.compare_digest(token, sess.token):
-                    if sess.is_expired(now):
-                        expired_match = sess
-                    else:
-                        matched_by_token = sess
+        with self._idx_lock():
+            cand_tok = self.sessions_by_token_hash.get(tok_hash)
+            if cand_tok is not None and hmac.compare_digest(token, cand_tok.token):
+                if cand_tok.is_expired(now):
+                    expired_match = cand_tok
+                else:
+                    matched_by_token = cand_tok
             cand_ip = self.sessions_by_ip.get(norm_ip)
             if cand_ip is not None:
                 if cand_ip.is_expired(now):
@@ -2082,7 +2300,7 @@ class DaemonState:
             return (200, "ok\n") if sess is not None else (status, err)
         norm_ip = lib.normalize_ip(peer_ip)
         now = time.time()
-        with self.lock:
+        with self._idx_lock():
             sess = self.sessions_by_ip.get(norm_ip)
             if sess is not None and not sess.is_expired(now):
                 return 200, "ok\n"
@@ -2092,7 +2310,7 @@ class DaemonState:
 
     def active_count(self) -> int:
         now = time.time()
-        with self.lock:
+        with self._idx_lock():
             return sum(1 for s in self.sessions_by_id.values() if not s.is_expired(now))
 
 
@@ -3420,7 +3638,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     res["localFlushedKeys"] = flushed_keys
                 with sess.lock:
                     sess.committed[snap_id] = res
-                daemon.checkpoint()
+                daemon.checkpoint_session(sess.session_id)
                 self._send_json(200, res)
             except S3ConflictError as e:
                 cleanup_failed_commit()

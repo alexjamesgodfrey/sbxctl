@@ -206,6 +206,8 @@ export interface InProcessRunner {
   readonly invalidateProfile: (profileName: string) => void
   /** Clear all cached runtimes/profiles when the served catalog reloads. */
   readonly invalidateAll: () => void
+  /** Flush any queued Store writes to SQLite before spawning external child processes. */
+  readonly flushStore: () => void
   /** Dispose all cached ManagedRuntimes and close the shared Store if owned. */
   readonly dispose: () => Promise<void>
 }
@@ -217,7 +219,7 @@ export const createInProcessRunner = (options: {
 }): InProcessRunner => {
   const currentRoot = () => (options.getRoot ? options.getRoot() : options.root!)
   const ownsStore = !options.store
-  const store = options.store ?? new Store()
+  const store = options.store ?? new Store(undefined, { singleWriter: true })
   const runtimes = new Map<string, ManagedRuntime.ManagedRuntime<SandboxProvider, SbxError>>()
   const retiredRuntimes = new Set<ManagedRuntime.ManagedRuntime<SandboxProvider, SbxError>>()
   const factsCache = new Map<string, Promise<Record<string, ProviderFacts>>>()
@@ -540,6 +542,10 @@ export const createInProcessRunner = (options: {
     retireRuntimes([...runtimes.keys()])
   }
 
+  const flushStore = () => {
+    store.flush()
+  }
+
   const dispose = async () => {
     for (const fiber of activeFibers) {
       void Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {})
@@ -551,12 +557,18 @@ export const createInProcessRunner = (options: {
     await Promise.allSettled(all.map((rt) => rt.dispose()))
     if (ownsStore) {
       try {
-        store.db.close()
+        store.close()
+      } catch {
+        // Already closed.
+      }
+    } else {
+      try {
+        store.flush()
       } catch {
         // Already closed.
       }
     }
   }
 
-  return { canHandle, run, complete, providerFactsFor, findInstance, openDirectTunnel, invalidateProfile, invalidateAll, dispose }
+  return { canHandle, run, complete, providerFactsFor, findInstance, openDirectTunnel, invalidateProfile, invalidateAll, flushStore, dispose }
 }

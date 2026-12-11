@@ -579,6 +579,7 @@ export const serve = (options: ServeOptions) => {
    * signs in to, as this machine's person would run it themselves.
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+    inProcess?.flushStore()
     const env: Record<string, string | undefined> = {
       ...process.env,
       SBXCTL_PROG: "sbx",

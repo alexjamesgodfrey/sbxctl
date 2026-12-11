@@ -3425,4 +3425,145 @@ print("SIG_OK")
     })
     expect(commit2.status).toBe(409)
   })
+
+  test(
+    "OpenSSL EVP_aes_256_gcm checkpoint cipher, legacy V1 fallback decrypt, O(1) sharded checkpoints, concurrent upsert+delete race, and O(1) token hash auth",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sbx-sharded-ckpt-"))
+      try {
+        const pyCheck = spawnSync(
+          "python3",
+          [
+            "-c",
+            `
+import importlib.util, os, sys, threading, time
+guest_dir, work_dir = sys.argv[1], sys.argv[2]
+sys.path.insert(0, guest_dir)
+
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+lib = load_mod("sbx_daemon_lib", os.path.join(guest_dir, "sbx_daemon_lib.py"))
+sd = load_mod("snapshot_daemon", os.path.join(guest_dir, "snapshot-daemon.py"))
+
+# 1. Verify OpenSSL libcrypto EVP_aes_256_gcm is loaded (not falling back to slow Python CTR)
+assert lib._HAS_LIBCRYPTO_GCM is True, "expected OpenSSL EVP_aes_256_gcm to be loaded"
+key = b"super-secret-master-key"
+for payload in (b"", b"hello\\x00world", os.urandom(3 * 1024 * 1024 + 17)):
+    blob = lib.encrypt_checkpoint(key, payload)
+    assert blob.startswith(lib.CHECKPOINT_MAGIC_V2), f"expected V2 magic, got {blob[:8]!r}"
+    assert lib.decrypt_checkpoint(key, blob) == payload
+    # Tamper header, nonce, tag, and ciphertext (when non-empty)
+    for idx in (0, 8, 20, len(blob) - 1):
+        tampered = bytearray(blob)
+        tampered[idx] ^= 0x01
+        try:
+            lib.decrypt_checkpoint(key, bytes(tampered))
+            raise AssertionError(f"accepted tampered v2 checkpoint at byte {idx}")
+        except ValueError:
+            pass
+
+# Verify legacy SBXCHK1 decryption remains compatible
+enc_key, mac_key = lib._derive_checkpoint_keys(key)
+import hashlib, hmac
+v1_nonce = os.urandom(16)
+v1_pt = b'{"version":1,"sessions":[]}'
+v1_ct = lib._ctr_xor(enc_key, v1_nonce, v1_pt)
+v1_tag = hmac.new(mac_key, lib.CHECKPOINT_MAGIC + v1_nonce + v1_ct, hashlib.sha256).digest()
+v1_blob = lib.CHECKPOINT_MAGIC + v1_nonce + v1_tag + v1_ct
+assert lib.decrypt_checkpoint(key, v1_blob) == v1_pt
+
+# 2. Sharded checkpoints in snapshot-daemon.py: O(1) writes (unrelated shard ino/mtime unchanged)
+state_file = os.path.join(work_dir, "snap.enc")
+cfg = {"bucket": "test-bucket", "region": "us-west-2", "state_file": state_file, "allow_any_peer_ip": False}
+creds = sd.CredentialProvider("us-west-2")
+d1 = sd.DaemonState(cfg, creds, key)
+
+tok_a = "tok-a-" + ("a" * 32)
+tok_b = "tok-b-" + ("b" * 32)
+tok_c = "tok-c-" + ("c" * 32)
+d1.upsert_session("pod-a:b1", {"podName": "pod-a", "podIp": "10.0.0.1", "boot": "b1", "token": tok_a})
+shard_a = lib.checkpoint_item_path(state_file, "session", "pod-a:b1")
+st_a_before = os.stat(shard_a)
+assert (st_a_before.st_mode & 0o777) == 0o600
+assert (os.stat(state_file).st_mode & 0o777) == 0o600
+
+# Adding pod-b & pod-c MUST NOT touch pod-a's shard file inode or mtime_ns!
+d1.upsert_session("pod-b:b1", {"podName": "pod-b", "podIp": "10.0.0.2", "boot": "b1", "token": tok_b})
+d1.upsert_session("pod-c:b1", {"podName": "pod-c", "podIp": "10.0.0.3", "boot": "b1", "token": tok_c})
+st_a_after = os.stat(shard_a)
+assert st_a_after.st_ino == st_a_before.st_ino and st_a_after.st_mtime_ns == st_a_before.st_mtime_ns
+assert os.path.exists(lib.checkpoint_item_path(state_file, "session", "pod-b:b1"))
+
+# O(1) token hash authentication works cleanly + dual IP check still rejects mismatched IP
+s_match, code_match, _ = d1.authenticate_sandbox(tok_b, "10.0.0.2", cold_retryable=False)
+assert code_match == 200 and s_match is not None and s_match.session_id == "pod-b:b1"
+_, code_ip_mismatch, _ = d1.authenticate_sandbox(tok_b, "10.0.0.1", cold_retryable=False)
+assert code_ip_mismatch == 403
+
+# 3. Concurrent upsert + delete race on same session cannot resurrect deleted session on disk
+race_sid = "pod-race:b1"
+d1.upsert_session(race_sid, {"podName": "pod-race", "podIp": "10.0.0.9", "boot": "b1", "token": "tok-r0-" + ("r" * 32)})
+orig_write = lib.write_checkpoint_atomic
+entered = threading.Event()
+proceed = threading.Event()
+def slow_race_write(path, mk, payload, **kw):
+    if path == lib.checkpoint_item_path(state_file, "session", race_sid) and not entered.is_set():
+        entered.set()
+        proceed.wait(timeout=3.0)
+    return orig_write(path, mk, payload, **kw)
+lib.write_checkpoint_atomic = slow_race_write
+try:
+    t_up = threading.Thread(
+        target=lambda: d1.upsert_session(race_sid, {"podName": "pod-race", "podIp": "10.0.0.9", "boot": "b1", "token": "tok-r1-" + ("r" * 32)})
+    )
+    t_del = threading.Thread(target=lambda: d1.delete_session(race_sid))
+    t_up.start()
+    assert entered.wait(timeout=2.0)
+    t_del.start()
+    time.sleep(0.05)
+    proceed.set()
+    t_up.join(timeout=3.0)
+    t_del.join(timeout=3.0)
+finally:
+    lib.write_checkpoint_atomic = orig_write
+
+assert race_sid not in d1.sessions_by_id
+assert not os.path.exists(lib.checkpoint_item_path(state_file, "session", race_sid)), "deleted session shard was resurrected"
+
+# 4. Restart loads surviving 3 sessions cleanly from sharded checkpoint
+d2 = sd.DaemonState(cfg, creds, key)
+assert d2.load_checkpoint() == 3
+assert race_sid not in d2.sessions_by_id
+_, code_a, _ = d2.authenticate_sandbox(tok_a, "10.0.0.1", cold_retryable=False)
+assert code_a == 200
+
+# 5. Tampering manifest state_file rejects all shards on restart cleanly
+with open(state_file, "r+b") as f:
+    raw = bytearray(f.read())
+    raw[-1] ^= 0x55
+    f.seek(0)
+    f.write(bytes(raw))
+d3 = sd.DaemonState(cfg, creds, key)
+assert d3.load_checkpoint() == 0
+print("ok")
+`,
+            GUEST_DIR,
+            dir,
+          ],
+          { encoding: "utf8" },
+        )
+        if (pyCheck.status !== 0) {
+          throw new Error(`sharded checkpoint check failed:\n${pyCheck.stderr}\n${pyCheck.stdout}`)
+        }
+        expect(pyCheck.stdout.trim().split("\n").at(-1)).toBe("ok")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
 })

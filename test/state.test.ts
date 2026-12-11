@@ -55,7 +55,8 @@ const fakeDynamo = (options: { pageSize?: number } = {}) => {
       tables.set(body.TableName, new Map())
       return answer(200, { TableDescription: { TableStatus: "CREATING" } })
     }
-    const table = tables.get(body.TableName)
+    const tableName = body.TableName ?? body.TransactItems?.[0]?.Put?.TableName ?? body.TransactItems?.[0]?.Delete?.TableName
+    const table = tables.get(tableName)
     if (!table) return fail("ResourceNotFoundException", "Requested resource not found")
     switch (action) {
       case "DescribeTable":
@@ -71,6 +72,41 @@ const fakeDynamo = (options: { pageSize?: number } = {}) => {
       case "DeleteItem":
         table.delete(body.Key.k.S)
         return answer(200, {})
+      case "TransactWriteItems": {
+        const reasons: Array<{ Code: string; Message?: string }> = []
+        let cancelled = false
+        for (const item of body.TransactItems as Array<Record<string, any>>) {
+          if (item.Put) {
+            if (item.Put.ConditionExpression === "attribute_not_exists(k)" && table.has(item.Put.Item.k.S)) {
+              cancelled = true
+              reasons.push({ Code: "ConditionalCheckFailed", Message: "The conditional request failed" })
+            } else {
+              reasons.push({ Code: "None" })
+            }
+          } else if (item.Delete) {
+            const expected = item.Delete.ExpressionAttributeValues?.[":expected"]?.S
+            const cur = table.get(item.Delete.Key.k.S)
+            if (item.Delete.ConditionExpression === "v = :expected" && cur !== expected) {
+              cancelled = true
+              reasons.push({ Code: "ConditionalCheckFailed", Message: "The conditional request failed" })
+            } else {
+              reasons.push({ Code: "None" })
+            }
+          }
+        }
+        if (cancelled) {
+          return answer(400, {
+            __type: "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            message: "Transaction cancelled",
+            CancellationReasons: reasons,
+          })
+        }
+        for (const item of body.TransactItems as Array<Record<string, any>>) {
+          if (item.Put) table.set(item.Put.Item.k.S, item.Put.Item.v.S)
+          else if (item.Delete) table.delete(item.Delete.Key.k.S)
+        }
+        return answer(200, {})
+      }
       case "Scan": {
         const keys = [...table.keys()].sort()
         const from = body.ExclusiveStartKey ? keys.indexOf(body.ExclusiveStartKey.k.S) + 1 : 0
@@ -156,6 +192,60 @@ describe("aws: a DynamoDB table", () => {
     now = new Date("2026-12-05T10:59:30Z")
     await state.get("c")
     expect(asked).toBe(2)
+  })
+
+  test("transactWrite sends TransactWriteItems and returns false on ConditionalCheckFailed cancellation", async () => {
+    const dynamo = fakeDynamo()
+    dynamo.tables.set("sbx-state", new Map([["lock/api", '{"id":"l1"}'], ["gone/api", "{}"]]))
+    const state = awsState(
+      { region: "eu-west-1" },
+      { fetch: dynamo.fetch, run: async () => ({ code: 0, stdout: JSON.stringify(signedIn), stderr: "" }) },
+    )
+
+    const ok = await state.transactWrite!([
+      { op: "put", key: "sandbox/api", value: '{"rev":1}' },
+      { op: "delete", key: "gone/api" },
+      { op: "delete", key: "lock/api", ifValueEquals: '{"id":"l1"}' },
+    ])
+    expect(ok).toBe(true)
+    expect(dynamo.tables.get("sbx-state")!.get("sandbox/api")).toBe('{"rev":1}')
+    expect(dynamo.tables.get("sbx-state")!.has("gone/api")).toBe(false)
+    expect(dynamo.tables.get("sbx-state")!.has("lock/api")).toBe(false)
+
+    const call = dynamo.calls.find((c) => c.action === "TransactWriteItems")!
+    expect(call.body.TransactItems).toEqual([
+      { Put: { TableName: "sbx-state", Item: { k: { S: "sandbox/api" }, v: { S: '{"rev":1}' } } } },
+      { Delete: { TableName: "sbx-state", Key: { k: { S: "gone/api" } } } },
+      { Delete: { TableName: "sbx-state", Key: { k: { S: "lock/api" } }, ConditionExpression: "v = :expected", ExpressionAttributeValues: { ":expected": { S: '{"id":"l1"}' } } } },
+    ])
+
+    // Conditional lock mismatch -> returns false cleanly without writing sandbox/api
+    dynamo.tables.get("sbx-state")!.set("lock/api", '{"id":"stolen"}')
+    const conflict = await state.transactWrite!([
+      { op: "put", key: "sandbox/api", value: '{"rev":2}' },
+      { op: "delete", key: "lock/api", ifValueEquals: '{"id":"l1"}' },
+    ])
+    expect(conflict).toBe(false)
+    expect(dynamo.tables.get("sbx-state")!.get("sandbox/api")).toBe('{"rev":1}')
+    expect(dynamo.tables.get("sbx-state")!.get("lock/api")).toBe('{"id":"stolen"}')
+
+    // Non-ConditionalCheckFailed TransactionCanceledException still throws
+    const errState = awsState(
+      { region: "eu-west-1" },
+      {
+        run: async () => ({ code: 0, stdout: JSON.stringify(signedIn), stderr: "" }),
+        fetch: async () => ({
+          status: 400,
+          text: async () =>
+            JSON.stringify({
+              __type: "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+              message: "Transaction cancelled due to conflict",
+              CancellationReasons: [{ Code: "TransactionConflict" }],
+            }),
+        }),
+      },
+    )
+    await expect(errState.transactWrite!([{ op: "put", key: "k", value: "v" }])).rejects.toThrow("TransactionCanceledException")
   })
 })
 
@@ -328,6 +418,70 @@ describe("local SQLite Store WAL mode", () => {
       expect(store.get("wal-test")).toMatchObject({ name: "wal-test", owner: "ada", createdAt: sb.createdAt })
     } finally {
       store.db.close()
+    }
+  })
+
+  test("caches reads in RAM with PRAGMA data_version invalidation across Store instances", async () => {
+    const { Store } = await import("../src/core/state.ts")
+    const path = join(TMP, "multi-store", "state.db")
+    const s1 = new Store(path)
+    const s2 = new Store(path)
+    try {
+      expect(s2.all()).toEqual([])
+      s1.create("alpha", "team", null, null, "/work/alpha", { owner: "ada" })
+      s1.plugin("alpha", "ssh").set({ port: 2222 })
+      s1.local("alpha", "client").set({ paired: true })
+
+      expect(s2.get("alpha")).toMatchObject({ name: "alpha", owner: "ada", plugins: { ssh: { port: 2222 } } })
+      expect(s2.local("alpha", "client").get()).toEqual({ paired: true })
+
+      // Mutation via s2 invalidates s1 cache on next read/write
+      s2.update("alpha", { status: "awake", instanceId: "i-1", snapshotHistory: ["s-0"] })
+      s2.plugin("alpha", "s3").set({ ok: 1 })
+      expect(s1.get("alpha")).toMatchObject({ status: "awake", instanceId: "i-1", snapshotHistory: ["s-0"], plugins: { ssh: { port: 2222 }, s3: { ok: 1 } } })
+
+      // Deleting via s1 hides from s2
+      s1.delete("alpha")
+      expect(s2.get("alpha")).toBeNull()
+      expect(s2.all()).toEqual([])
+    } finally {
+      s1.close()
+      s2.close()
+    }
+  })
+
+  test("singleWriter mode serves reads from RAM, preserves local_state on put(), and coalesces microtask writes", async () => {
+    const { Store } = await import("../src/core/state.ts")
+    const path = join(TMP, "sw-store", "state.db")
+    const sw = new Store(path, { singleWriter: true })
+    const reader = new Store(path)
+    try {
+      const created = sw.create("zeta", "team", null, null, "/work/z", { owner: "bo" })
+      sw.create("beta", "team", null, null, "/work/b", { owner: "ada" })
+      sw.local("zeta", "client").set({ token: "secret-local" })
+      sw.update("zeta", { status: "awake", instanceId: "i-z", rev: 1 })
+      sw.put({ ...created, status: "awake", instanceId: "i-z2", rev: 2, plugins: { git: { clean: true } } })
+      sw.delete("beta")
+
+      // Immediate in-memory reads return sorted results and preserve local_state across put()
+      expect(sw.all().map((s) => s.name)).toEqual(["zeta"])
+      expect(sw.get("zeta")).toMatchObject({ status: "awake", instanceId: "i-z2", rev: 2, plugins: { git: { clean: true } } })
+      expect(sw.local("zeta", "client").get()).toEqual({ token: "secret-local" })
+      expect(sw.get("beta")).toBeNull()
+
+      // Awaiting a microtask flushes the coalesced batch in one transaction to SQLite
+      await Promise.resolve()
+      expect(reader.all().map((s) => s.name)).toEqual(["zeta"])
+      expect(reader.get("zeta")).toMatchObject({ instanceId: "i-z2", rev: 2, plugins: { git: { clean: true } } })
+      expect(reader.local("zeta", "client").get()).toEqual({ token: "secret-local" })
+
+      // Explicit close() flushes synchronous pending mutations before closing
+      sw.update("zeta", { rev: 3 })
+      sw.close()
+      expect(reader.get("zeta")!.rev).toBe(3)
+    } finally {
+      sw.close()
+      reader.close()
     }
   })
 })

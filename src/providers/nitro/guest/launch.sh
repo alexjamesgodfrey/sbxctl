@@ -614,6 +614,108 @@ _sbx_empty_dir() {
   find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
 }
 
+_sbx_rb_trash_seq=0
+_SBX_RB_LAST_TRASH=""
+_SBX_RB_LAST_WIPE="none"
+
+_sbx_clean_stale_rb_trash() {
+  local d
+  [ -n "${DISK:-}" ] && [ -d "$DISK" ] || return 0
+  for d in "$DISK"/.rb-trash.*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    rm -rf -- "$d" 2>/dev/null || true
+  done
+}
+
+_sbx_async_trash_dir() {
+  _SBX_RB_LAST_TRASH=""
+  _SBX_RB_LAST_WIPE="none"
+  local -a targets=()
+  local t
+  for t in "$@"; do
+    [ -n "$t" ] && [ "$t" != "/" ] && [ "$t" != "$ROOT" ] && [ "$t" != "$DISK" ] && [ "$t" != "$UPPER_PARENT" ] || continue
+    if [ -e "$t" ] || [ -L "$t" ]; then
+      targets+=("$t")
+    fi
+  done
+  [ "${#targets[@]}" -gt 0 ] || return 0
+
+  local async_on="${SBX_ROLLBACK_ASYNC_WIPE:-1}"
+  local min_free_kb="${SBX_ROLLBACK_TRASH_MIN_FREE_KB:-1048576}"
+  local max_dirs="${SBX_ROLLBACK_TRASH_MAX_DIRS:-4}"
+  local free_kb trash_count=0 d
+
+  if [ -n "${SBX_TEST_DISK_FREE_KB:-}" ] && [[ "$SBX_TEST_DISK_FREE_KB" =~ ^[0-9]+$ ]]; then
+    free_kb="$SBX_TEST_DISK_FREE_KB"
+  else
+    free_kb=$(df -Pk "$DISK" 2>/dev/null | awk 'NR==2 && $2 > 0 { printf "%d", $4 }')
+    [[ "$free_kb" =~ ^[0-9]+$ ]] || free_kb=104857600
+  fi
+  for d in "$DISK"/.rb-trash.*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    trash_count=$((trash_count + 1))
+  done
+
+  if [ "$async_on" != "1" ] || [ "$free_kb" -lt "$min_free_kb" ] || [ "$trash_count" -ge "$max_dirs" ]; then
+    _sbx_clean_stale_rb_trash
+    for t in "${targets[@]}"; do
+      rm -rf -- "$t" 2>/dev/null || true
+    done
+    _SBX_RB_LAST_WIPE="sync"
+    return 0
+  fi
+
+  _sbx_rb_trash_seq=$((_sbx_rb_trash_seq + 1))
+  local trash_root="$DISK/.rb-trash.$(_sbx_now_ms).$$.${_sbx_rb_trash_seq}"
+  if [ -z "$DISK" ] || [ "$DISK" = "/" ] || [ -e "$trash_root" ] || ! mkdir -p "$trash_root" 2>/dev/null; then
+    for t in "${targets[@]}"; do
+      rm -rf -- "$t" 2>/dev/null || true
+    done
+    _SBX_RB_LAST_WIPE="sync"
+    return 0
+  fi
+
+  local idx=0 moved_any=0 base_name
+  for t in "${targets[@]}"; do
+    base_name=$(basename -- "$t")
+    if mv -- "$t" "$trash_root/${idx}_${base_name}" 2>/dev/null; then
+      moved_any=1
+    else
+      rm -rf -- "$t" 2>/dev/null || true
+    fi
+    idx=$((idx + 1))
+  done
+
+  if [ "$moved_any" = "1" ]; then
+    _SBX_RB_LAST_TRASH="$trash_root"
+    _SBX_RB_LAST_WIPE="async"
+  else
+    rmdir "$trash_root" 2>/dev/null || rm -rf -- "$trash_root" 2>/dev/null || true
+    _SBX_RB_LAST_WIPE="sync"
+  fi
+  return 0
+}
+
+_sbx_reap_trash_dir() {
+  local trash_root="${1:-}"
+  [ -n "$trash_root" ] && [ -e "$trash_root" ] || return 0
+  # Close lock/FIFO FDs (3, 8, 9) and stdio so background rm never holds flock or blocks streams.
+  (
+    cd / 2>/dev/null || true
+    if command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1; then
+      if command -v nice >/dev/null 2>&1 && nice -n 19 true >/dev/null 2>&1; then
+        ionice -c3 nice -n 19 rm -rf -- "$trash_root" 2>/dev/null || rm -rf -- "$trash_root"
+      else
+        ionice -c3 rm -rf -- "$trash_root" 2>/dev/null || rm -rf -- "$trash_root"
+      fi
+    elif command -v nice >/dev/null 2>&1 && nice -n 19 true >/dev/null 2>&1; then
+      nice -n 19 rm -rf -- "$trash_root" 2>/dev/null || rm -rf -- "$trash_root"
+    else
+      rm -rf -- "$trash_root"
+    fi
+  ) 3>&- 8>&- 9>&- </dev/null >/dev/null 2>&1 &
+}
+
 _sbx_move_dir_contents() {
   local src="$1" dst="$2" entry
   [ -d "$src" ] || return 0
@@ -842,6 +944,9 @@ _sbx_prune_local_snapshots() {
     idx=$((idx + 1))
     free_pct=$(_sbx_disk_free_pct "$DISK")
   done
+  if [ "$free_pct" -lt "$min_free" ]; then
+    _sbx_clean_stale_rb_trash
+  fi
 }
 
 _sbx_extract_base_id() {
@@ -3923,7 +4028,7 @@ SBX_RB_META
   local disk_base_id=""
   disk_base_id=$(cat "$DISK/.base-id" 2>/dev/null || true)
 
-  local tier1_ok=0 rollback_tier="tier2_full"
+  local tier1_ok=0 rollback_tier="tier2_full" rb_wipe_mode="none"
   local cow_dir="$DISK/.snapshots/${snap_key_id}"
   if [ "$has_cow_meta" = "1" ] && [ -n "$snap_key_id" ] && [ -d "$cow_dir" ]; then
     local tier1_mode=""
@@ -3981,26 +4086,36 @@ SBX_RB_META
         local t1_upper_ok=0 t1_docker_ok=0
         if [ "$tier1_mode" = "delta" ]; then
           _sbx_umount_lazy_mounts 1
-          rm -rf "$UPPER_DIR" "$WORK_DIR"
+          _sbx_async_trash_dir "$UPPER_DIR" "$WORK_DIR"
+          rb_wipe_mode="$_SBX_RB_LAST_WIPE"
+          local rb_xfs_trash="$_SBX_RB_LAST_TRASH"
           if cp -a --reflink=always "$cow_dir/upper" "$UPPER_DIR" >/dev/null 2>&1; then
             mkdir -p "$WORK_DIR"
             t1_upper_ok=1
           fi
+          _sbx_reap_trash_dir "$rb_xfs_trash"
         else
           _sbx_umount_lazy_mounts 0
-          rm -rf "$DISK/base" && mkdir -p "$DISK/base"
+          _sbx_async_trash_dir "$DISK/base" "$UPPER_DIR" "$WORK_DIR"
+          rb_wipe_mode="$_SBX_RB_LAST_WIPE"
+          local rb_xfs_trash="$_SBX_RB_LAST_TRASH"
+          mkdir -p "$DISK/base"
           if cp -a --reflink=always "$cow_dir/upper" "$DISK/base/upper" >/dev/null 2>&1; then
-            rm -rf "$UPPER_DIR" "$WORK_DIR" && mkdir -p "$UPPER_DIR" "$WORK_DIR"
+            mkdir -p "$UPPER_DIR" "$WORK_DIR"
             printf '%s\n' "$target_base_id" > "$DISK/.base-id" 2>/dev/null || true
             t1_upper_ok=1
           fi
+          _sbx_reap_trash_dir "$rb_xfs_trash"
         fi
         if [ "$t1_upper_ok" = "1" ]; then
           if [ -d "$cow_dir/docker" ]; then
-            rm -rf "$DOCKER_DIR"
+            _sbx_async_trash_dir "$DOCKER_DIR"
+            [ "$rb_wipe_mode" = "none" ] && rb_wipe_mode="$_SBX_RB_LAST_WIPE"
+            local rb_xfs_dk_trash="$_SBX_RB_LAST_TRASH"
             if cp -a --reflink=always "$cow_dir/docker" "$DOCKER_DIR" >/dev/null 2>&1; then
               t1_docker_ok=1
             fi
+            _sbx_reap_trash_dir "$rb_xfs_dk_trash"
           else
             _sbx_empty_dir "$DOCKER_DIR"
             t1_docker_ok=1
@@ -4027,30 +4142,51 @@ SBX_RB_META
       fi
     fi
 
+    if [ "$same_base" != "1" ]; then
+      _sbx_umount_lazy_mounts 0
+    else
+      _sbx_umount_lazy_mounts 1
+    fi
+
     if [ "$DISK_FS" = "btrfs" ] && [ -n "$btrfs_bin" ]; then
       _sbx_btrfs_del_subvol "$btrfs_bin" "$DISK/active" || rm -rf "$DISK/active"
       "$btrfs_bin" subvolume create "$DISK/active" >/dev/null 2>&1 || mkdir -p "$DISK/active"
       mkdir -p "$DISK/active/upper" "$DISK/active/work"
-    else
-      rm -rf "$UPPER_DIR" "$WORK_DIR"
-      mkdir -p "$UPPER_DIR" "$WORK_DIR"
-    fi
-
-    if [ "$same_base" != "1" ]; then
-      _sbx_umount_lazy_mounts 0
-      if [ "$DISK_FS" = "btrfs" ] && [ -n "$btrfs_bin" ]; then
+      if [ "$same_base" != "1" ]; then
         _sbx_btrfs_del_subvol "$btrfs_bin" "$DISK/base" || true
+        rm -rf "$DISK/base" "$DISK/.base-id" 2>/dev/null || true
+        _sbx_prune_local_snapshots 0
       fi
-      rm -rf "$DISK/base" "$DISK/.base-id" 2>/dev/null || true
-      _sbx_prune_local_snapshots 0
+      if [ "$same_docker" != "1" ]; then
+        if [ ! -d "$DISK/docker" ]; then
+          "$btrfs_bin" subvolume create "$DISK/docker" >/dev/null 2>&1 || mkdir -p "$DISK/docker"
+        fi
+        _sbx_empty_dir "$DOCKER_DIR"
+      fi
     else
-      _sbx_umount_lazy_mounts 1
-    fi
-    if [ "$same_docker" != "1" ]; then
-      if [ "$DISK_FS" = "btrfs" ] && [ -n "$btrfs_bin" ] && [ ! -d "$DISK/docker" ]; then
-        "$btrfs_bin" subvolume create "$DISK/docker" >/dev/null 2>&1 || mkdir -p "$DISK/docker"
+      local -a trash_targets=("$UPPER_DIR" "$WORK_DIR")
+      if [ "$same_base" != "1" ]; then
+        if [ -e "$DISK/base" ] || [ -L "$DISK/base" ]; then
+          trash_targets+=("$DISK/base")
+        fi
+        rm -f "$DISK/.base-id" 2>/dev/null || true
       fi
-      _sbx_empty_dir "$DOCKER_DIR"
+      local clear_docker=0
+      if [ "$same_docker" != "1" ]; then
+        if [ -d "$DOCKER_DIR" ] && [ -n "$(ls -A "$DOCKER_DIR" 2>/dev/null)" ]; then
+          trash_targets+=("$DOCKER_DIR")
+          clear_docker=1
+        elif [ ! -d "$DOCKER_DIR" ]; then
+          clear_docker=1
+        fi
+      fi
+      _sbx_async_trash_dir "${trash_targets[@]}"
+      [ "$rb_wipe_mode" = "none" ] && rb_wipe_mode="$_SBX_RB_LAST_WIPE"
+      local rb_t2_trash="$_SBX_RB_LAST_TRASH"
+      mkdir -p "$UPPER_DIR" "$WORK_DIR"
+      [ "$clear_docker" = "1" ] && mkdir -p "$DOCKER_DIR"
+      [ "$same_base" != "1" ] && _sbx_prune_local_snapshots 0
+      _sbx_reap_trash_dir "$rb_t2_trash"
     fi
 
     local stage_direct="${stage_dir}/direct-restore.json"
@@ -4155,7 +4291,7 @@ SBX_RB_META
   _sbx_lock_release
   : > "$READY"
   local rb_ms=$(( $(_sbx_now_ms) - t_rb_start ))
-  _sbx_timing "phase=rollback snap=${snap_key_id:-unknown} tier=$rollback_tier fs=$DISK_FS total_ms=$rb_ms"
+  _sbx_timing "phase=rollback snap=${snap_key_id:-unknown} tier=$rollback_tier fs=$DISK_FS trash_wipe=$rb_wipe_mode total_ms=$rb_ms"
   return 0
 }
 

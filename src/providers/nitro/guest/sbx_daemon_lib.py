@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator
+import ctypes
+import ctypes.util
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import hmac
@@ -26,6 +28,12 @@ import uuid
 
 
 CHECKPOINT_MAGIC = b"SBXCHK1\x00"
+CHECKPOINT_MAGIC_V2 = b"SBXCHK2\x00"
+_GCM_NONCE_LEN = 12
+_GCM_TAG_LEN = 16
+_EVP_CTRL_GCM_SET_IVLEN = 0x9
+_EVP_CTRL_GCM_GET_TAG = 0x10
+_EVP_CTRL_GCM_SET_TAG = 0x11
 DEFAULT_HMAC_WINDOW_SECONDS = 60.0
 DEFAULT_STREAM_CHUNK = 262_144
 ASYNC_CHUNK = 65_536
@@ -146,10 +154,78 @@ def verify_admin_hmac(
 # ---------------------------------------------------------------- Encrypted tmpfs checkpoint
 
 
+def _load_libcrypto_gcm():
+    candidates: list[str] = []
+    found = ctypes.util.find_library("crypto")
+    if found:
+        candidates.append(found)
+    candidates.extend(["libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.dylib"])
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            lib = ctypes.CDLL(cand)
+            needed = (
+                "EVP_CIPHER_CTX_new",
+                "EVP_CIPHER_CTX_free",
+                "EVP_aes_256_gcm",
+                "EVP_EncryptInit_ex",
+                "EVP_EncryptUpdate",
+                "EVP_EncryptFinal_ex",
+                "EVP_DecryptInit_ex",
+                "EVP_DecryptUpdate",
+                "EVP_DecryptFinal_ex",
+                "EVP_CIPHER_CTX_ctrl",
+            )
+            if not all(hasattr(lib, sym) for sym in needed):
+                continue
+            int_ptr = ctypes.POINTER(ctypes.c_int)
+            lib.EVP_CIPHER_CTX_new.argtypes = []
+            lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            lib.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            lib.EVP_CIPHER_CTX_free.restype = None
+            lib.EVP_aes_256_gcm.argtypes = []
+            lib.EVP_aes_256_gcm.restype = ctypes.c_void_p
+            lib.EVP_CIPHER_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+            lib.EVP_CIPHER_CTX_ctrl.restype = ctypes.c_int
+
+            lib.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.EVP_EncryptInit_ex.restype = ctypes.c_int
+            lib.EVP_EncryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, int_ptr, ctypes.c_char_p, ctypes.c_int]
+            lib.EVP_EncryptUpdate.restype = ctypes.c_int
+            lib.EVP_EncryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, int_ptr]
+            lib.EVP_EncryptFinal_ex.restype = ctypes.c_int
+
+            lib.EVP_DecryptInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.EVP_DecryptInit_ex.restype = ctypes.c_int
+            lib.EVP_DecryptUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, int_ptr, ctypes.c_char_p, ctypes.c_int]
+            lib.EVP_DecryptUpdate.restype = ctypes.c_int
+            lib.EVP_DecryptFinal_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, int_ptr]
+            lib.EVP_DecryptFinal_ex.restype = ctypes.c_int
+
+            cipher = lib.EVP_aes_256_gcm()
+            if not cipher:
+                continue
+            return lib, cipher
+        except OSError:
+            continue
+    return None, None
+
+
+_LIBCRYPTO, _AES_256_GCM = _load_libcrypto_gcm()
+_HAS_LIBCRYPTO_GCM = _LIBCRYPTO is not None and _AES_256_GCM is not None
+
+
 def _derive_checkpoint_keys(master_key: bytes) -> tuple[bytes, bytes]:
     enc_key = hmac.new(master_key, b"sbx-checkpoint-enc-v1", hashlib.sha256).digest()
     mac_key = hmac.new(master_key, b"sbx-checkpoint-mac-v1", hashlib.sha256).digest()
     return enc_key, mac_key
+
+
+def _derive_checkpoint_gcm_key(master_key: bytes) -> bytes:
+    return hmac.new(master_key, b"sbx-checkpoint-gcm-v2", hashlib.sha256).digest()
 
 
 def _ctr_xor(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
@@ -164,7 +240,96 @@ def _ctr_xor(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
     return (int.from_bytes(data, "big") ^ int.from_bytes(keystream, "big")).to_bytes(total, "big")
 
 
+def _gcm_encrypt(key: bytes, plaintext: bytes) -> bytes:
+    assert _LIBCRYPTO is not None and _AES_256_GCM is not None
+    nonce = os.urandom(_GCM_NONCE_LEN)
+    aad = CHECKPOINT_MAGIC_V2 + nonce
+    ctx = _LIBCRYPTO.EVP_CIPHER_CTX_new()
+    if not ctx:
+        raise RuntimeError("EVP_CIPHER_CTX_new failed")
+    try:
+        out_len = ctypes.c_int(0)
+        if _LIBCRYPTO.EVP_EncryptInit_ex(ctx, _AES_256_GCM, None, None, None) != 1:
+            raise RuntimeError("EVP_EncryptInit_ex cipher failed")
+        if _LIBCRYPTO.EVP_CIPHER_CTX_ctrl(ctx, _EVP_CTRL_GCM_SET_IVLEN, _GCM_NONCE_LEN, None) != 1:
+            raise RuntimeError("EVP_CIPHER_CTX_ctrl ivlen failed")
+        key_buf = ctypes.create_string_buffer(key, len(key))
+        nonce_buf = ctypes.create_string_buffer(nonce, len(nonce))
+        if _LIBCRYPTO.EVP_EncryptInit_ex(ctx, None, None, key_buf, nonce_buf) != 1:
+            raise RuntimeError("EVP_EncryptInit_ex key/iv failed")
+        aad_buf = ctypes.create_string_buffer(aad, len(aad))
+        if _LIBCRYPTO.EVP_EncryptUpdate(ctx, None, ctypes.byref(out_len), aad_buf, len(aad)) != 1:
+            raise RuntimeError("EVP_EncryptUpdate aad failed")
+        out_buf = ctypes.create_string_buffer(len(plaintext) + 16)
+        n1 = 0
+        if plaintext:
+            in_buf = ctypes.create_string_buffer(plaintext, len(plaintext))
+            if _LIBCRYPTO.EVP_EncryptUpdate(ctx, out_buf, ctypes.byref(out_len), in_buf, len(plaintext)) != 1:
+                raise RuntimeError("EVP_EncryptUpdate data failed")
+            n1 = out_len.value
+        tail_ptr = ctypes.c_void_p((ctypes.cast(out_buf, ctypes.c_void_p).value or 0) + n1)
+        if _LIBCRYPTO.EVP_EncryptFinal_ex(ctx, tail_ptr, ctypes.byref(out_len)) != 1:
+            raise RuntimeError("EVP_EncryptFinal_ex failed")
+        total = n1 + out_len.value
+        tag_buf = ctypes.create_string_buffer(_GCM_TAG_LEN)
+        if _LIBCRYPTO.EVP_CIPHER_CTX_ctrl(ctx, _EVP_CTRL_GCM_GET_TAG, _GCM_TAG_LEN, tag_buf) != 1:
+            raise RuntimeError("EVP_CIPHER_CTX_ctrl get tag failed")
+        return CHECKPOINT_MAGIC_V2 + nonce + tag_buf.raw + out_buf.raw[:total]
+    finally:
+        _LIBCRYPTO.EVP_CIPHER_CTX_free(ctx)
+
+
+def _gcm_decrypt(key: bytes, blob: bytes) -> bytes:
+    if not _HAS_LIBCRYPTO_GCM:
+        raise ValueError("libcrypto AES-256-GCM unavailable")
+    assert _LIBCRYPTO is not None and _AES_256_GCM is not None
+    header_len = len(CHECKPOINT_MAGIC_V2) + _GCM_NONCE_LEN + _GCM_TAG_LEN
+    if len(blob) < header_len or blob[: len(CHECKPOINT_MAGIC_V2)] != CHECKPOINT_MAGIC_V2:
+        raise ValueError("invalid checkpoint v2 format")
+    nonce_off = len(CHECKPOINT_MAGIC_V2)
+    tag_off = nonce_off + _GCM_NONCE_LEN
+    nonce = blob[nonce_off:tag_off]
+    tag = blob[tag_off:header_len]
+    ciphertext = blob[header_len:]
+    aad = CHECKPOINT_MAGIC_V2 + nonce
+
+    ctx = _LIBCRYPTO.EVP_CIPHER_CTX_new()
+    if not ctx:
+        raise RuntimeError("EVP_CIPHER_CTX_new failed")
+    try:
+        out_len = ctypes.c_int(0)
+        if _LIBCRYPTO.EVP_DecryptInit_ex(ctx, _AES_256_GCM, None, None, None) != 1:
+            raise RuntimeError("EVP_DecryptInit_ex cipher failed")
+        if _LIBCRYPTO.EVP_CIPHER_CTX_ctrl(ctx, _EVP_CTRL_GCM_SET_IVLEN, _GCM_NONCE_LEN, None) != 1:
+            raise RuntimeError("EVP_CIPHER_CTX_ctrl ivlen failed")
+        key_buf = ctypes.create_string_buffer(key, len(key))
+        nonce_buf = ctypes.create_string_buffer(nonce, len(nonce))
+        if _LIBCRYPTO.EVP_DecryptInit_ex(ctx, None, None, key_buf, nonce_buf) != 1:
+            raise RuntimeError("EVP_DecryptInit_ex key/iv failed")
+        aad_buf = ctypes.create_string_buffer(aad, len(aad))
+        if _LIBCRYPTO.EVP_DecryptUpdate(ctx, None, ctypes.byref(out_len), aad_buf, len(aad)) != 1:
+            raise RuntimeError("EVP_DecryptUpdate aad failed")
+        out_buf = ctypes.create_string_buffer(len(ciphertext) + 16)
+        n1 = 0
+        if ciphertext:
+            in_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
+            if _LIBCRYPTO.EVP_DecryptUpdate(ctx, out_buf, ctypes.byref(out_len), in_buf, len(ciphertext)) != 1:
+                raise RuntimeError("EVP_DecryptUpdate data failed")
+            n1 = out_len.value
+        tag_buf = ctypes.create_string_buffer(tag, _GCM_TAG_LEN)
+        if _LIBCRYPTO.EVP_CIPHER_CTX_ctrl(ctx, _EVP_CTRL_GCM_SET_TAG, _GCM_TAG_LEN, tag_buf) != 1:
+            raise ValueError("EVP_CIPHER_CTX_ctrl set tag failed")
+        tail_ptr = ctypes.c_void_p((ctypes.cast(out_buf, ctypes.c_void_p).value or 0) + n1)
+        if _LIBCRYPTO.EVP_DecryptFinal_ex(ctx, tail_ptr, ctypes.byref(out_len)) != 1:
+            raise ValueError("checkpoint authentication failed")
+        return out_buf.raw[: n1 + out_len.value]
+    finally:
+        _LIBCRYPTO.EVP_CIPHER_CTX_free(ctx)
+
+
 def encrypt_checkpoint(master_key: bytes, plaintext: bytes) -> bytes:
+    if _HAS_LIBCRYPTO_GCM:
+        return _gcm_encrypt(_derive_checkpoint_gcm_key(master_key), plaintext)
     enc_key, mac_key = _derive_checkpoint_keys(master_key)
     nonce = os.urandom(16)
     ciphertext = _ctr_xor(enc_key, nonce, plaintext)
@@ -173,6 +338,8 @@ def encrypt_checkpoint(master_key: bytes, plaintext: bytes) -> bytes:
 
 
 def decrypt_checkpoint(master_key: bytes, blob: bytes) -> bytes:
+    if len(blob) >= len(CHECKPOINT_MAGIC_V2) and blob[: len(CHECKPOINT_MAGIC_V2)] == CHECKPOINT_MAGIC_V2:
+        return _gcm_decrypt(_derive_checkpoint_gcm_key(master_key), blob)
     header_len = len(CHECKPOINT_MAGIC) + 16 + 32
     if len(blob) < header_len or blob[: len(CHECKPOINT_MAGIC)] != CHECKPOINT_MAGIC:
         raise ValueError("invalid checkpoint format")
@@ -184,6 +351,40 @@ def decrypt_checkpoint(master_key: bytes, blob: bytes) -> bytes:
     if not hmac.compare_digest(tag, expected_tag):
         raise ValueError("checkpoint authentication failed")
     return _ctr_xor(enc_key, nonce, ciphertext)
+
+
+def checkpoint_shard_dir(state_file: str) -> str:
+    return f"{state_file}.d"
+
+
+def checkpoint_item_path(state_file: str, kind: str, item_id: str) -> str:
+    sub = "sessions" if kind == "session" else "pending"
+    digest = hashlib.sha256(item_id.encode("utf-8")).hexdigest()
+    return os.path.join(checkpoint_shard_dir(state_file), sub, f"{digest}.enc")
+
+
+def unlink_checkpoint_quiet(path: str) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def cleanup_stale_tmps_in_dir(dir_path: str) -> None:
+    if not dir_path or not os.path.isdir(dir_path):
+        return
+    try:
+        entries = os.listdir(dir_path)
+    except OSError:
+        return
+    for name in entries:
+        if name.endswith(".tmp"):
+            try:
+                os.unlink(os.path.join(dir_path, name))
+            except OSError:
+                pass
 
 
 def cleanup_stale_checkpoint_tmps(path: str) -> None:

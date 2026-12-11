@@ -873,3 +873,261 @@ describe("a scheduled wake, and whoever runs it", () => {
     expect(seen).toEqual(["guest as cron", "after boot"])
   })
 })
+
+describe("KV round-trip optimizations", () => {
+  test("skips redundant delete:gone/<name> on updates, while deleting gone/<name> when recreating after rm", async () => {
+    const { makeSharing } = await import("../src/core/shared.ts")
+    const provider = account()
+    const kvCalls: string[] = []
+    const kept: StateProvider = {
+      ...provider.state,
+      list: (prefix) => (kvCalls.push(`list:${prefix}`), provider.state.list(prefix)),
+      get: (key) => (kvCalls.push(`get:${key}`), provider.state.get(key)),
+      put: (key, value, opts) => (kvCalls.push(`put:${key}`), provider.state.put(key, value, opts)),
+      delete: (key) => (kvCalls.push(`delete:${key}`), provider.state.delete(key)),
+    }
+    const store = new state.Store(":memory:")
+    const profile = { name: "team", base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: [], settings: SETTINGS, state: kept, shared: true, source: "" }
+    const sharing = makeSharing(kept, store, profile)
+    process.env.SBX_USER = "alice"
+
+    // 1. Initial creation clears any prior gone/<name>
+    await Effect.runPromise(
+      sharing.exclusive(
+        "optbox",
+        "making",
+        Effect.sync(() => {
+          store.create("optbox", "team", null, null, "/work/app", { owner: "alice" })
+          store.update("optbox", { status: "awake", instanceId: "sb-1" })
+        }),
+      ),
+    )
+    expect(kvCalls).toContain("delete:gone/optbox")
+
+    // 2. Subsequent update (before.rev > 0) skips delete:gone/optbox AND nested refresh!
+    kvCalls.length = 0
+    await Effect.runPromise(
+      sharing.exclusive(
+        "optbox",
+        "sleeping",
+        Effect.gen(function* () {
+          yield* sharing.refresh("optbox")
+          store.update("optbox", { status: "asleep", instanceId: null, snapshotId: "im-1" })
+        }),
+      ),
+    )
+    expect(kvCalls.filter((c) => c === "delete:gone/optbox")).toHaveLength(0)
+    expect(kvCalls.filter((c) => c === "get:sandbox/optbox")).toHaveLength(1)
+
+    // 3. Removing writes gone/optbox; recreating deletes gone/optbox
+    await Effect.runPromise(
+      sharing.exclusive(
+        "optbox",
+        "removing",
+        Effect.sync(() => {
+          store.delete("optbox")
+        }),
+      ),
+    )
+    expect(provider.registry.has("gone/optbox")).toBe(true)
+
+    kvCalls.length = 0
+    await Effect.runPromise(
+      sharing.exclusive(
+        "optbox",
+        "making",
+        Effect.sync(() => {
+          store.create("optbox", "team", null, null, "/work/app", { owner: "alice" })
+          store.update("optbox", { status: "awake", instanceId: "sb-2" })
+        }),
+      ),
+    )
+    expect(kvCalls).toContain("delete:gone/optbox")
+    expect(provider.registry.has("gone/optbox")).toBe(false)
+  })
+
+  test("transactional StateProvider collapses publish+unlock and retract+unlock into 1 transactWrite, and fails cleanly when lock is stolen", async () => {
+    const { makeSharing } = await import("../src/core/shared.ts")
+    const provider = account()
+    const kvCalls: string[] = []
+    const kept: StateProvider = {
+      ...provider.state,
+      list: (prefix) => (kvCalls.push(`list:${prefix}`), provider.state.list(prefix)),
+      get: (key) => (kvCalls.push(`get:${key}`), provider.state.get(key)),
+      put: (key, value, opts) => (kvCalls.push(`put:${key}`), provider.state.put(key, value, opts)),
+      delete: (key) => (kvCalls.push(`delete:${key}`), provider.state.delete(key)),
+      transactWrite: async (ops) => {
+        kvCalls.push(`tx:${ops.map((o) => `${o.op}:${o.key}`).join(",")}`)
+        for (const op of ops) {
+          if (op.op === "put" && op.ifAbsent && provider.registry.has(op.key)) return false
+          if (op.op === "delete" && op.ifValueEquals !== undefined && provider.registry.get(op.key) !== op.ifValueEquals) return false
+        }
+        for (const op of ops) {
+          if (op.op === "put") provider.registry.set(op.key, op.value)
+          else provider.registry.delete(op.key)
+        }
+        return true
+      },
+    }
+    const store = new state.Store(":memory:")
+    const profile = { name: "team", base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: [], settings: SETTINGS, state: kept, shared: true, source: "" }
+    const sharing = makeSharing(kept, store, profile)
+    process.env.SBX_USER = "alice"
+
+    // Publish + unlock in 1 atomic transactWrite
+    await Effect.runPromise(
+      sharing.exclusive(
+        "txbox",
+        "waking",
+        Effect.sync(() => {
+          store.create("txbox", "team", null, null, "/work/app", { owner: "alice" })
+          store.update("txbox", { status: "awake", instanceId: "sb-1" })
+        }),
+      ),
+    )
+    expect(kvCalls.filter((c) => c.startsWith("tx:"))).toEqual(["tx:put:sandbox/txbox,delete:gone/txbox,delete:lock/txbox"])
+    expect(kvCalls.filter((c) => c === "delete:lock/txbox")).toHaveLength(0)
+    expect(store.get("txbox")!.rev).toBe(1)
+
+    // Retract + unlock in 1 atomic transactWrite
+    kvCalls.length = 0
+    await Effect.runPromise(
+      sharing.exclusive(
+        "txbox",
+        "removing",
+        Effect.sync(() => {
+          store.delete("txbox")
+        }),
+      ),
+    )
+    expect(kvCalls.filter((c) => c.startsWith("tx:"))).toEqual(["tx:put:gone/txbox,delete:sandbox/txbox,delete:lock/txbox"])
+    expect(kvCalls.filter((c) => c === "delete:lock/txbox")).toHaveLength(0)
+    expect(provider.registry.has("gone/txbox")).toBe(true)
+    expect(provider.registry.has("sandbox/txbox")).toBe(false)
+
+    // If lock was stolen before commit, transactWrite returns false -> "lost its turn" without corrupting local rev or deleting thief's lock
+    await Effect.runPromise(
+      sharing.exclusive(
+        "txbox",
+        "waking",
+        Effect.sync(() => {
+          store.create("txbox", "team", null, null, "/work/app", { owner: "alice" })
+          store.update("txbox", { status: "awake", instanceId: "sb-2" })
+        }),
+      ),
+    )
+    kvCalls.length = 0
+    const stolenExit = await Effect.runPromiseExit(
+      sharing.exclusive(
+        "txbox",
+        "sleeping",
+        Effect.sync(() => {
+          provider.registry.set("lock/txbox", JSON.stringify({ id: "thief", by: "bob", host: "other", pid: 1, what: "stealing", at: Date.now() / 1000 }))
+          store.update("txbox", { status: "asleep", instanceId: null })
+        }),
+      ),
+    )
+    expect(Exit.isFailure(stolenExit)).toBe(true)
+    if (Exit.isFailure(stolenExit)) {
+      expect((Cause.squash(stolenExit.cause) as Error).message).toContain("lost its turn (bob is stealing it now)")
+    }
+    expect(store.get("txbox")!.rev).toBe(1)
+    expect(JSON.parse(provider.registry.get("lock/txbox")!).id).toBe("thief")
+  })
+
+  test("SBX_STATE_SINGLE_WRITER=1 hydrates cold store once, skips lock & per-op refresh RTTs, and enforces in-memory mutual exclusion", async () => {
+    const { makeSharing } = await import("../src/core/shared.ts")
+    const { runWithServedContext } = await import("../src/core/served.ts")
+    const provider = account()
+    // Seed an existing sandbox in remote KV before this control-plane Store starts cold
+    const preSeeded = await person("alice", provider)
+    await preSeeded.does((e) => e.up("existing"))
+    await preSeeded.does((e) => e.sleep("existing"))
+
+    const kvCalls: string[] = []
+    const kept: StateProvider = {
+      ...provider.state,
+      list: (prefix) => (kvCalls.push(`list:${prefix}`), provider.state.list(prefix)),
+      get: (key) => (kvCalls.push(`get:${key}`), provider.state.get(key)),
+      put: (key, value, opts) => (kvCalls.push(`put:${key}`), provider.state.put(key, value, opts)),
+      delete: (key) => (kvCalls.push(`delete:${key}`), provider.state.delete(key)),
+    }
+    const coldStore = new state.Store(":memory:")
+    const profile = { name: "team", base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: [], settings: SETTINGS, state: kept, shared: true, source: "" }
+    const sharing = makeSharing(kept, coldStore, profile)
+
+    const prevEnv = process.env.SBX_STATE_SINGLE_WRITER
+    process.env.SBX_STATE_SINGLE_WRITER = "1"
+    try {
+      // Cold boot mutating an existing remote sandbox: hydrates via list: once, loads "existing", then writes sandbox/existing with 0 lock ops!
+      await runWithServedContext({ served: true, user: "alice" }, () =>
+        Effect.runPromise(
+          sharing.exclusive(
+            "existing",
+            "waking",
+            Effect.sync(() => {
+              const s = coldStore.get("existing")
+              expect(s).not.toBeNull()
+              expect(s!.snapshotId).toBe("im-1")
+              coldStore.update("existing", { status: "awake", instanceId: "sb-cold" })
+            }),
+          ),
+        ),
+      )
+      expect(kvCalls.filter((c) => c === "list:")).toHaveLength(1)
+      expect(kvCalls.filter((c) => c.includes("lock/"))).toHaveLength(0)
+      expect(kvCalls.filter((c) => c.startsWith("get:"))).toHaveLength(0)
+      expect(kvCalls.filter((c) => c === "put:sandbox/existing")).toHaveLength(1)
+
+      // Subsequent op on another sandbox makes 0 reads and 0 lock ops!
+      kvCalls.length = 0
+      await runWithServedContext({ served: true, user: "alice" }, () =>
+        Effect.runPromise(
+          sharing.exclusive(
+            "existing",
+            "snapshotting",
+            Effect.gen(function* () {
+              yield* sharing.refresh("existing")
+              coldStore.update("existing", { snapshotId: "im-2" })
+            }),
+          ),
+        ),
+      )
+      expect(kvCalls).toEqual(["put:sandbox/existing"])
+
+      // Still enforces in-memory activeExclusiveLocks busy rejection between concurrent requests
+      let releaseA!: () => void
+      const heldA = new Promise<void>((r) => (releaseA = r))
+      let enteredA!: () => void
+      const readyA = new Promise<void>((r) => (enteredA = r))
+      const reqA = runWithServedContext({ served: true, user: "alice" }, () =>
+        Effect.runPromise(
+          sharing.exclusive(
+            "existing",
+            "waking",
+            Effect.tryPromise({
+              try: async () => {
+                enteredA()
+                await heldA
+              },
+              catch: () => new SbxError({ message: "fail" }),
+            }),
+          ),
+        ),
+      )
+      await readyA
+      const reqBExit = await runWithServedContext({ served: true, user: "bob" }, () =>
+        Effect.runPromiseExit(sharing.exclusive("existing", "sleeping", Effect.void)),
+      )
+      releaseA()
+      await reqA
+      expect(Exit.isFailure(reqBExit)).toBe(true)
+      if (Exit.isFailure(reqBExit)) {
+        expect((Cause.squash(reqBExit.cause) as Error).message).toContain("existing is busy: alice is waking it")
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.SBX_STATE_SINGLE_WRITER
+      else process.env.SBX_STATE_SINGLE_WRITER = prevEnv
+    }
+  })
+})
