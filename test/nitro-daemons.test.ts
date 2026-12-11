@@ -23,6 +23,11 @@ const REPO_ROOT = resolve(import.meta.dir, "..")
 const GUEST_DIR = join(REPO_ROOT, "src", "providers", "nitro", "guest")
 const SNAPSHOT_DAEMON_PY = join(GUEST_DIR, "snapshot-daemon.py")
 const NODE_PROXY_PY = join(GUEST_DIR, "node-proxy.py")
+const NODE_PROXY_BIN = process.env.SBX_NODE_PROXY_BIN?.trim() || ""
+function spawnNodeProxy(cfgPath: string, opts?: Parameters<typeof spawn>[2]) {
+  if (NODE_PROXY_BIN) return spawn(NODE_PROXY_BIN, ["node-proxy", cfgPath], opts ?? { stdio: ["ignore", "pipe", "pipe"] })
+  return spawn("python3", [NODE_PROXY_PY, cfgPath], opts ?? { stdio: ["ignore", "pipe", "pipe"] })
+}
 const AGENT_PY = join(GUEST_DIR, "agent.py")
 
 const cleanups: Array<() => Promise<void> | void> = []
@@ -841,7 +846,7 @@ describe("node-proxy.py", () => {
         }),
       )
       const child = trackChild(
-        spawn("python3", [NODE_PROXY_PY, cfgPath], {
+        spawnNodeProxy(cfgPath, {
           stdio: ["ignore", "pipe", "pipe"],
         }),
       )
@@ -1296,7 +1301,7 @@ describe("agent.py + node-proxy :8082 Agent Gateway", () => {
         ready_file: proxyReadyFile,
       }),
     )
-    const proxyChild = trackChild(spawn("python3", [NODE_PROXY_PY, proxyCfgFile], { stdio: ["ignore", "pipe", "pipe"] }))
+    const proxyChild = trackChild(spawnNodeProxy(proxyCfgFile, { stdio: ["ignore", "pipe", "pipe"] }))
     const proxyInfo = await waitReadyJson<{ gatewayPort: number; adminPort: number }>(proxyReadyFile, proxyChild)
 
     // 1. Direct agent.py auth check: missing or wrong Bearer token -> 401
@@ -1720,7 +1725,7 @@ with open(stream_fifo, "w", buffering=1) as out:
         ready_file: proxyReady,
       }),
     )
-    const child = trackChild(spawn("python3", [NODE_PROXY_PY, proxyCfg], { stdio: ["ignore", "pipe", "pipe"] }))
+    const child = trackChild(spawnNodeProxy(proxyCfg, { stdio: ["ignore", "pipe", "pipe"] }))
     const info = await waitReadyJson<{ adminPort: number; gatewayPort: number }>(proxyReady, child)
 
     // Tampered checkpoint was safely ignored -> starts with 0 sessions
@@ -2249,7 +2254,7 @@ describe("PR 4 audit hardening regressions", () => {
       }),
     )
 
-    const pChild = trackChild(spawn("python3", [NODE_PROXY_PY, proxyCfg], { stdio: ["ignore", "pipe", "pipe"] }))
+    const pChild = trackChild(spawnNodeProxy(proxyCfg, { stdio: ["ignore", "pipe", "pipe"] }))
     const pInfo = await waitReadyJson<{ edgePort: number; adminPort: number; gatewayPort: number }>(proxyReady, pChild)
 
     const sessBody = JSON.stringify({
@@ -2782,7 +2787,7 @@ print("PR66_PY_AUDIT_OK")
         ready_file: readyPath,
       }),
     )
-    const npChild = trackChild(spawn("python3", [NODE_PROXY_PY, cfgPath], { stdio: ["ignore", "pipe", "pipe"] }))
+    const npChild = trackChild(spawnNodeProxy(cfgPath, { stdio: ["ignore", "pipe", "pipe"] }))
     const npInfo = await waitReadyJson<{ edgePort: number; adminPort: number; gatewayPort: number }>(readyPath, npChild)
 
     const sessSpec = JSON.stringify({

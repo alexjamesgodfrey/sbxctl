@@ -1638,12 +1638,12 @@ impl BlobStore {
                 map.remove(&key);
             }
         }
-        flight.notify.notify_waiters();
         let ms = t0.elapsed().as_millis();
         log_line(&format!(
             "sbx-timing: phase={phase} source={source} key={key} bytes={size} ms={ms} ok={}",
             if ok { 1 } else { 0 }
         ));
+        flight.notify.notify_waiters();
     }
 
     pub async fn fetch_or_wait(

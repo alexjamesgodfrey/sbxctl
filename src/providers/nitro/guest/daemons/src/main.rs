@@ -1,4 +1,5 @@
 mod blob_cache;
+mod node_proxy;
 
 use std::process::ExitCode;
 
@@ -38,8 +39,21 @@ fn main() -> ExitCode {
             }
         }
         "node-proxy" => {
-            eprintln!("sbx-node-daemon: node-proxy is not implemented yet");
-            ExitCode::from(2)
+            let Some(cfg_path) = args.next() else {
+                eprintln!("usage: sbx-node-daemon node-proxy <config.json>");
+                return ExitCode::from(2);
+            };
+            if args.next().is_some() {
+                eprintln!("usage: sbx-node-daemon node-proxy <config.json>");
+                return ExitCode::from(2);
+            }
+            match node_proxy::run_server(&cfg_path) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("sbx-node-daemon node-proxy error: {e}");
+                    ExitCode::from(1)
+                }
+            }
         }
         _ => usage(),
     }

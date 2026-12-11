@@ -753,6 +753,8 @@ export default Alchemy.Stack(
       identity_token_file: "/var/run/sbx-identity/token",
     })
     const nodeProxyHash = createHash("sha256")
+      .update(daemonImage)
+      .update("\0")
       .update(sbxDaemonLibPy)
       .update("\0")
       .update(nodeProxyPy)
@@ -818,8 +820,10 @@ export default Alchemy.Stack(
             containers: [
               {
                 name: "node-proxy",
-                image: "public.ecr.aws/docker/library/python:3.12-slim-bookworm",
-                command: ["python3", "/etc/sbx-node-proxy-cfg/node-proxy.py", "/etc/sbx-node-proxy-cfg/config.json"],
+                image: daemonImage || "public.ecr.aws/docker/library/python:3.12-slim-bookworm",
+                command: daemonImage
+                  ? ["/usr/local/bin/sbx-node-daemon", "node-proxy", "/etc/sbx-node-proxy-cfg/config.json"]
+                  : ["python3", "/etc/sbx-node-proxy-cfg/node-proxy.py", "/etc/sbx-node-proxy-cfg/config.json"],
                 env: [
                   { name: "NODE_NAME", valueFrom: { fieldRef: { fieldPath: "spec.nodeName" } } },
                   { name: "POD_NAMESPACE", valueFrom: { fieldRef: { fieldPath: "metadata.namespace" } } },

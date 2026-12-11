@@ -255,7 +255,9 @@ pub fn utc_timestamp_now() -> String {
 }
 
 pub fn log_line(msg: &str) {
+    use std::io::Write;
     println!("{} {msg}", utc_timestamp_now());
+    let _ = std::io::stdout().flush();
 }
 
 pub fn now_unix_secs() -> f64 {

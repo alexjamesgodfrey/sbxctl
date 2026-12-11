@@ -133,6 +133,14 @@ async function stopChild(child: ChildProcess): Promise<number | null> {
   return await exitP
 }
 
+async function waitForStdout(getOut: () => string, needle: string, timeoutMs = 1000): Promise<string> {
+  const deadline = Date.now() + timeoutMs
+  while (!getOut().includes(needle) && Date.now() < deadline) {
+    await Bun.sleep(10)
+  }
+  return getOut()
+}
+
 function makeArchive(files: Record<string, Buffer | string>): Buffer {
   const dir = mkdtempSync(join(tmpdir(), "sbx-nvme-arch-"))
   try {
@@ -641,7 +649,7 @@ describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-th
       expect(r1.status).toBe(200)
       expect(Buffer.from(await r1.arrayBuffer()).equals(blobPeerHit)).toBe(true)
       expect(s3HitsPeerKey).toBe(0)
-      expect(nodeB.stdout()).toContain("source=peer")
+      expect(await waitForStdout(nodeB.stdout, "source=peer")).toContain("source=peer")
 
       // Verify Node B cached it locally (HEAD 200)
       expect((await fetch(`${nodeB.base}/blobs/${hitKey}?exp=${exp}&sig=${hitGetSig}`, { method: "HEAD" })).status).toBe(200)
@@ -662,7 +670,7 @@ describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-th
       expect(r2.status).toBe(200)
       expect(Buffer.from(await r2.arrayBuffer()).equals(blobS3Only)).toBe(true)
       expect(s3HitsFallbackKey).toBeGreaterThanOrEqual(1)
-      expect(nodeB.stdout()).toContain("source=origin")
+      expect(await waitForStdout(nodeB.stdout, "source=origin")).toContain("source=origin")
 
       // 3. Strict SSRF + PEER HMAC binding validation on a default-strict instance (allow_loopback_peer=false, peer_port=8081)
       const strictNode = await startBlobCache(
