@@ -350,6 +350,7 @@ pub async fn download_origin_to_temp(
     if let Some(len) = cl { ftruncate_retry(&file, len, Some(store))?; }
     let mut off = 0u64;
     let res = read_upstream_body(&mut ac, &resp, Some(store.config.max_bytes), deadline.saturating_duration_since(Instant::now()), |chunk| {
+        store.reserve_up_to(reserved, off + chunk.len() as u64);
         pwrite_all(&file, chunk, off, Some(store))?;
         off += chunk.len() as u64;
         Ok(())

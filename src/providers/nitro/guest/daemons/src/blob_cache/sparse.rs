@@ -171,8 +171,8 @@ impl SparseBlob {
 }
 
 fn window_bounds(idx: u64, total_size: u64, window_size: u64) -> (u64, u64) {
-    let ws = idx * window_size;
-    (ws, total_size.min(ws + window_size))
+    let ws = idx.saturating_mul(window_size);
+    (ws, total_size.min(ws.saturating_add(window_size)))
 }
 
 fn has_window_bitmap(bitmap: &[u8], idx: u64, num_windows: u64) -> bool {
@@ -352,10 +352,14 @@ impl BlobStore {
                 Some(RawRange::Suffix(suf)) => { let fn_b = suf.min(cap); (format!("bytes=-{fn_b}"), true, fn_b) }
                 Some(RawRange::FromTo(rs, re_opt)) => {
                     let w = self.config.sparse_window_bytes;
-                    let ws = (rs / w) * w;
-                    let max_we = ws + self.config.sparse_coalesce_bytes - 1;
-                    let we = re_opt.map_or(max_we, |e| max_we.min((ws + w - 1).max(((e / w) + 1) * w - 1)));
-                    (format!("bytes={ws}-{we}"), rs == 0, we - ws + 1)
+                    let ws = (rs / w).saturating_mul(w);
+                    let max_we = ws.saturating_add(self.config.sparse_coalesce_bytes).saturating_sub(1);
+                    let we = re_opt.map_or(max_we, |e| {
+                        let e_end = (e / w).saturating_add(1).saturating_mul(w).saturating_sub(1);
+                        max_we.min(ws.saturating_add(w).saturating_sub(1).max(e_end))
+                    });
+                    if we < ws { out_status = 400; out_error = "invalid Range header".into(); return Ok(()); }
+                    (format!("bytes={ws}-{we}"), rs == 0, we.saturating_sub(ws).saturating_add(1))
                 }
                 None => { out_status = 400; out_error = "invalid Range header".into(); return Ok(()); }
             };
@@ -508,11 +512,11 @@ impl BlobStore {
             let (mut last_src, mut etag_inv) = ("sparse", false);
 
             for (ri, (rwins, wf)) in runs.iter().enumerate() {
-                let ws = rwins[0] * entry.window_size;
-                let we = (entry.total_size - 1).min((*rwins.last().unwrap() + 1) * entry.window_size - 1);
+                let ws = rwins[0].saturating_mul(entry.window_size);
+                let we = (entry.total_size.saturating_sub(1)).min(rwins.last().unwrap().saturating_add(1).saturating_mul(entry.window_size).saturating_sub(1));
                 let mut space = SpaceGuard::new(self, 0);
                 let r_out: Result<(), (u16, String, bool)> = async {
-                    space.reserved = self.reserve_sparse_space(we - ws + 1).map_err(|e| (507, e.to_string(), false))?;
+                    space.reserved = self.reserve_sparse_space(we.saturating_sub(ws).saturating_add(1)).map_err(|e| (507, e.to_string(), false))?;
                     let (data, rs, re_end, r_tot, r_et, src) = fetch_upstream_range(
                         self, origin_parsed.as_ref(), pinned_ip, &format!("bytes={ws}-{we}"), peer_url, &etag, ws == 0, cap,
                     ).await.map_err(|e| { let (s, m, _) = e.to_http_err(); (s, m, s == 412) })?;

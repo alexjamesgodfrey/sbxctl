@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes } from "node:crypto"
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { request as httpRequest, type ServerResponse } from "node:http"
+import { createServer as createHttpServer, request as httpRequest, type ServerResponse } from "node:http"
 import { connect as tcpConnect } from "node:net"
 import { join } from "node:path"
 import { connect as tlsConnect } from "node:tls"
@@ -62,7 +62,32 @@ describe("snapshot-daemon.py", () => {
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ metadata: { resourceVersion: "10" }, items: [{ metadata: { name: activeK8sPod.name, uid: activeK8sPod.uid }, status: { podIP: "127.0.0.1", phase: "Running" } }] }))
       })
 
-      const sdCfg = { admin_listen: "127.0.0.1", allow_any_peer_ip: false, s3_endpoint: s3.url, hmac_key_file: hmacKeyFile, state_file: stateFile, part_size_bytes: 1024, k8s_watch: { host: "127.0.0.1", port: k8sSrv.port, scheme: "http", node_name: "node-1", namespace: "sbx" } }
+      let onCommitJson: (() => Promise<number | null>) | null = null
+      const s3ProxyUrl = await new Promise<string>((res) => {
+        const srv = scope.trackServer(
+          createHttpServer((req, clientRes) => {
+            const chunks: Buffer[] = []
+            req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+            req.on("end", async () => {
+              const body = Buffer.concat(chunks)
+              if (req.method === "PUT" && req.url?.endsWith(".json") && onCommitJson) {
+                const st = await onCommitJson()
+                if (st !== null) return void clientRes.writeHead(st).end("injected error")
+              }
+              const up = httpRequest(`${s3.url}${req.url ?? "/"}`, { method: req.method, headers: req.headers, agent: false }, (upRes) => {
+                clientRes.writeHead(upRes.statusCode ?? 500, upRes.headers)
+                upRes.pipe(clientRes)
+              })
+              up.on("error", () => clientRes.writeHead(502).end())
+              if (body.length > 0) up.write(body)
+              up.end()
+            })
+          }),
+        )
+        srv.listen(0, "127.0.0.1", () => res(`http://127.0.0.1:${(srv.address() as { port: number }).port}`))
+      })
+
+      const sdCfg = { admin_listen: "127.0.0.1", allow_any_peer_ip: false, s3_endpoint: s3ProxyUrl, hmac_key_file: hmacKeyFile, state_file: stateFile, part_size_bytes: 1024, k8s_watch: { host: "127.0.0.1", port: k8sSrv.port, scheme: "http", node_name: "node-1", namespace: "sbx" } }
       const d1 = await startSnapshotDaemon(scope, dir, sdCfg, "sd1")
 
       // 1. Kubelet probes & admin HMAC checks (including NaN / Inf + stale ts)
@@ -143,6 +168,22 @@ describe("snapshot-daemon.py", () => {
       reqAbort.end()
       expect(await abortPutStatus).toBe(409)
       expect(abortCalledCount).toBeGreaterThan(prevAborts)
+
+      // Unpresigned localFlushedKeys -> 400; concurrent /commit -> 409 without dropping pending
+      expect((await rawHttp({ port: d1.port, method: "POST", path: "/commit?id=pod-a-boota-unpresigned", headers: { "X-Sbx-Snapshot-Token": tokA, "Content-Type": "application/json" }, body: JSON.stringify({ localFlushedKeys: ["snapshots/pod-a-boota-unpresigned.tar.gz"] }) })).status).toBe(400)
+      expect((await rawHttp({ port: d1.port, method: "PUT", path: "/upload?id=pod-a-boota-conc&compression=gzip", headers: { "X-Sbx-Snapshot-Token": tokA }, body: "conc-data" })).status).toBe(200)
+      let commitEntered!: () => void
+      let releaseCommit!: (status: number | null) => void
+      const commitStarted = new Promise<void>((r) => { commitEntered = r })
+      onCommitJson = () => new Promise<number | null>((r) => { releaseCommit = r; commitEntered() })
+      const c1Promise = rawHttp({ port: d1.port, method: "POST", path: "/commit?id=pod-a-boota-conc", headers: { "X-Sbx-Snapshot-Token": tokA } })
+      await commitStarted
+      expect((await rawHttp({ port: d1.port, method: "POST", path: "/commit?id=pod-a-boota-conc", headers: { "X-Sbx-Snapshot-Token": tokA } })).status).toBe(409)
+      releaseCommit(403)
+      onCommitJson = null
+      expect((await c1Promise).status).toBeGreaterThanOrEqual(500)
+      expect((await rawHttp({ port: d1.port, method: "POST", path: "/commit?id=pod-a-boota-conc", headers: { "X-Sbx-Snapshot-Token": tokA } })).status).toBe(200)
+      expect(s3.objects.has("snapshots/pod-a-boota-conc.json")).toBe(true)
 
       // 3. Sharded SBXCHK2 checkpoint recovery across restart + K8s watch backoff + DELETE 410
       expect(statSync(stateFile).mode & 0o777).toBe(0o600)
@@ -247,6 +288,27 @@ def fake_run(pk):
     flushed.append(pk)
     with ds.lock: ds._pending_flushes.pop(pk, None); ds._flush_futures.pop(pk, None)
 ds._run_s3_writeback = fake_run; assert ds.drain_pending_uploads(timeout=5.0) == 0 and flushed == ["kq"]
+
+# PR #98 staged writebacks, safe unpin guard, if-none-match 412 dedup, and 30d TTL
+assert sd.MAX_TTL_SECONDS == 30 * 86_400
+ds._commit_lock = threading.Lock(); ds._shutting_down = False
+ds._flush_futures = {}; ds._pending_flushes = {"k-staged": {"key": "k-staged", "staged": True, "nextRetryAt": 0.0}}
+ds._flush_pool = ThreadPoolExecutor(max_workers=1)
+assert ds.requeue_stalled_writebacks() == 0
+assert ds.is_writeback_pending("k-staged")
+assert not sd.DaemonState.safe_unpin_cache_blob(ds, "k-staged")
+ds._pending_flushes["k-staged"].pop("staged", None)
+unpinned_412 = []
+ds2 = sd.DaemonState.__new__(sd.DaemonState); ds2.lock = threading.Lock()
+ds2._pending_flushes = {"k-412": {"key": "k-412", "bucket": "b", "region": "us-west-2", "sizeBytes": 5}}
+ds2._flush_futures = {}; ds2._ckpt_locks_guard = threading.Lock(); ds2._ckpt_locks = {}; ds2.state_file = None
+class StubS3412:
+    def head_object(self, key): return 5
+ds2.get_s3 = lambda b, r: StubS3412()
+ds2._flush_blob_once = lambda item: (_ for _ in ()).throw(sd.S3ConflictError(409, "exists"))
+ds2.unpin_cache_blob = lambda key, kind="pending_s3": (unpinned_412.append((key, kind)), True)[1]
+ds2._run_s3_writeback("k-412")
+assert unpinned_412 == [("k-412", "pending_s3")] and "k-412" not in ds2._pending_flushes
 
 # Terminating local blob-cache Pod watch & shutdown drain timeout cap
 class CacheH(http.server.BaseHTTPRequestHandler):
@@ -452,6 +514,7 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       expect((await gwReq("GET", "/pods/127.0.0.1/v1/health", undefined, { certSha256: "0".repeat(64) })).status).toBe(502)
       const okPin = await gwReq("GET", "/pods/127.0.0.1/v1/health")
       expect(okPin.status).toBe(200)
+      expect(okPin.headers["x-sbx-agent-cert-sha256"]).toBe(stub.certSha256)
       expect(JSON.parse(okPin.body.toString()).certSha256).toBe(stub.certSha256)
 
       const beforeClaimConns = stub.acceptedConns
@@ -461,6 +524,7 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       expect(csRes.status).toBe(200)
       expect(csRes.headers["x-sbx-session-registered"]).toBe("1")
       expect(csRes.headers["x-sbx-agent-started"]).toBe("1")
+      expect(csRes.headers["x-sbx-agent-cert-sha256"]).toBe(stub.certSha256)
       expect(csRes.body.toString("utf8")).toContain("S:ready")
       expect(stub.startCalls).toBe(1)
 

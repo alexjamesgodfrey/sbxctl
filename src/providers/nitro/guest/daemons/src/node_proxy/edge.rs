@@ -6,6 +6,7 @@ use rustls::ClientConfig;
 use time::macros::format_description;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_rustls::TlsAcceptor;
 
 use crate::common::http::{
@@ -107,8 +108,8 @@ pub async fn handle_mitm_socket(sock: TcpStream, peer_ip: String, state: Arc<Nod
 
 async fn apply_edge_auth<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S, client_buf: &mut Vec<u8>, req: &ParsedHttpRequest, edge: &EdgeConfig, host: &str,
-    drop_hdrs: &HashSet<String>, out_headers: &mut Vec<(String, String)>,
-) -> Result<Option<Vec<u8>>, ()> {
+    state: &NodeProxyState, drop_hdrs: &HashSet<String>, out_headers: &mut Vec<(String, String)>,
+) -> Result<Option<(Vec<u8>, OwnedSemaphorePermit)>, ()> {
     let (raw_path, raw_query) = req.target.split_once('?').unwrap_or((req.target.as_str(), ""));
     let auth = req.header_first("Authorization").unwrap_or("");
     let parsed_sigv4 = parse_sigv4_authorization(auth);
@@ -163,6 +164,21 @@ async fn apply_edge_auth<S: AsyncRead + AsyncWrite + Unpin>(
     let payload_hash = match raw_ph {
         Some(ph) => ph.trim().to_string(),
         None => {
+            let permit_need = req.content_length.unwrap_or(MAX_SIGV4_BUFFER as u64);
+            if permit_need > MAX_SIGV4_BUFFER as u64 {
+                send_plain(stream, 413, "payload too large\n").await;
+                return Err(());
+            }
+            let permit = match tokio::time::timeout(
+                Duration::from_secs(30),
+                state.sigv4_buf_sem.clone().acquire_many_owned(permit_need as u32),
+            ).await {
+                Ok(Ok(p)) => p,
+                _ => {
+                    send_plain(stream, 503, "sbx edge: proxy SigV4 buffer busy\n").await;
+                    return Err(());
+                }
+            };
             let body = match read_body_bytes(stream, client_buf, req, MAX_SIGV4_BUFFER, Duration::from_secs(60)).await {
                 Ok(b) => b,
                 Err(BodyReadError::PayloadTooLarge(_)) => { send_plain(stream, 413, "payload too large\n").await; return Err(()); }
@@ -171,7 +187,7 @@ async fn apply_edge_auth<S: AsyncRead + AsyncWrite + Unpin>(
             let digest = sha256_hex(&body);
             out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Content-Length"));
             out_headers.push(("Content-Length".into(), body.len().to_string()));
-            buffered_body = Some(body);
+            buffered_body = Some((body, permit));
             digest
         }
     };
@@ -229,7 +245,7 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
                     let kl = k.to_ascii_lowercase();
                     if !drop_hdrs.contains(&kl) && kl != "host" { out_headers.push((k.clone(), v.clone())); }
                 }
-                let Ok(buf_b) = apply_edge_auth(stream, &mut client_buf, &req, edge, &host, &drop_hdrs, &mut out_headers).await else { break };
+                let Ok(buf_b) = apply_edge_auth(stream, &mut client_buf, &req, edge, &host, state, &drop_hdrs, &mut out_headers).await else { break };
                 buffered_body = buf_b;
             }
             MitmMode::Egress => {
@@ -254,8 +270,8 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
         let req_head = format_http_head(&format!("{} {} HTTP/1.1", req.method, req.target), &out_headers);
         let send_res = async {
             up.write_all(&req_head).await.map_err(|e| e.to_string())?;
-            if let Some(ref body) = buffered_body {
-                if !body.is_empty() { up.write_all(body).await.map_err(|e| e.to_string())?; }
+            if let Some((body, _permit)) = buffered_body.take() {
+                if !body.is_empty() { up.write_all(&body).await.map_err(|e| e.to_string())?; }
                 up.flush().await.map_err(|e| e.to_string())
             } else {
                 up.flush().await.map_err(|e| e.to_string())?;
@@ -292,8 +308,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_handshake_closes_on_invalid_sni() {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!("sbx-edge-sni-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (cert, key) = ensure_egress_ca(&dir, None, None).unwrap();

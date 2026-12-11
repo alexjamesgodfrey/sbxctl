@@ -316,6 +316,7 @@ pub struct NodeProxyState {
     sessions: RwLock<SessionsInner>,
     session_locks: SessionLockTable,
     manifest_lock: Mutex<ManifestState>,
+    pub sigv4_buf_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl NodeProxyState {
@@ -328,6 +329,7 @@ impl NodeProxyState {
             sessions: RwLock::new(SessionsInner { by_id: HashMap::new(), by_ip: HashMap::new() }),
             session_locks: SessionLockTable::new(),
             manifest_lock: Mutex::new(ManifestState { epoch: random_hex(12), ready: false }),
+            sigv4_buf_sem: Arc::new(tokio::sync::Semaphore::new(128 * 1024 * 1024)),
         })
     }
 

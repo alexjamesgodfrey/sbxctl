@@ -10,8 +10,7 @@ fn usage() -> ! {
 }
 
 fn main() -> ExitCode {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (res, label) = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {

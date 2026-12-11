@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::common::{load_hmac_key, load_json_config, load_secret_text, mkdir_0700, non_empty_trim, random_hex};
 
 pub const DEFAULT_TTL_SECONDS: i64 = 86_400;
-pub const MAX_TTL_SECONDS: i64 = 86_400;
+pub const MAX_TTL_SECONDS: i64 = 30 * 86_400;
 pub const MAX_ADMIN_BODY: usize = 16 * 1024 * 1024;
 pub const MAX_GATEWAY_BODY: usize = 64 * 1024 * 1024;
 pub const MAX_SIGV4_BUFFER: usize = 64 * 1024 * 1024;
@@ -230,8 +230,7 @@ pub fn test_node_proxy_state(
     dir: &std::path::Path, state_file: Option<String>, target_port: u16, target_tls: bool, allow_loopback: bool,
 ) -> std::sync::Arc<crate::node_proxy::session::NodeProxyState> {
     use std::sync::Arc;
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let _ = std::fs::create_dir_all(dir);
     let (cert, key) = crate::node_proxy::certs::ensure_egress_ca(dir, None, None).unwrap();
     let certs = Arc::new(crate::node_proxy::certs::CertManager::new(dir).unwrap());

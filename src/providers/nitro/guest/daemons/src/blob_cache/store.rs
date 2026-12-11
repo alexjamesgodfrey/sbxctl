@@ -16,7 +16,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::blob_cache::auth::digest_for_key;
 use crate::blob_cache::config::{
-    bc_log, BlobCacheConfig, PULL_THROUGH_TIMEOUT_SECS, UTIME_THROTTLE_SECS, WARM_CONCURRENCY, WARM_TIMEOUT_SECS,
+    bc_log, statvfs_space, BlobCacheConfig, PULL_THROUGH_TIMEOUT_SECS, UTIME_THROTTLE_SECS, WARM_CONCURRENCY, WARM_TIMEOUT_SECS,
 };
 use crate::blob_cache::sparse::SparseBlob;
 use crate::blob_cache::upstream::{download_origin_to_temp, download_peer_to_temp, OriginConnPool};
@@ -241,6 +241,7 @@ pub struct SpaceGuard<'a> {
 impl<'a> SpaceGuard<'a> {
     pub fn new(store: &'a BlobStore, reserved: u64) -> Self { Self { store, reserved } }
     pub fn take(&mut self) -> u64 { std::mem::take(&mut self.reserved) }
+    pub fn reserve_up_to(&mut self, target: u64) { self.store.reserve_up_to(&mut self.reserved, target); }
 }
 
 impl Drop for SpaceGuard<'_> {
@@ -609,7 +610,12 @@ impl BlobStore {
 
     pub fn evict_locked(&self, st: &mut StoreState, reserve: u64) {
         self.expire_stale_pending_s3_locked(st);
-        let needed = st.total_bytes.saturating_add(st.reserved_bytes).saturating_add(reserve).saturating_sub(self.config.max_bytes);
+        let mut needed = st.total_bytes.saturating_add(st.reserved_bytes).saturating_add(reserve).saturating_sub(self.config.max_bytes);
+        if let Ok((fs_tot, fs_avail)) = statvfs_space(&self.config.cache_dir) {
+            let min_free = ((fs_tot as f64) * (1.0 - self.config.max_fs_fraction)) as u64;
+            let fs_needed = min_free.saturating_add(reserve).saturating_sub(fs_avail).min(st.total_bytes);
+            needed = needed.max(fs_needed);
+        }
         self.evict_target_locked(st, needed, false);
     }
 
@@ -619,6 +625,16 @@ impl BlobStore {
         self.evict_locked(&mut st, needed_bytes);
         st.reserved_bytes += needed_bytes;
         needed_bytes
+    }
+
+    pub fn reserve_up_to(&self, reserved: &mut u64, target: u64) {
+        if target > *reserved {
+            const STEP: u64 = 4 * 1024 * 1024;
+            let step = STEP.min(self.config.max_bytes.max(1));
+            let delta = target - *reserved;
+            let alloc = delta.div_ceil(step).saturating_mul(step);
+            *reserved += self.reserve_space(alloc);
+        }
     }
 
     pub fn reserve_sparse_space(&self, needed_bytes: u64) -> Result<u64, BlobError> {
@@ -1099,7 +1115,7 @@ mod tests {
 
     fn test_cfg(cache_dir: PathBuf, max_bytes: u64) -> BlobCacheConfig {
         BlobCacheConfig {
-            listen: "127.0.0.1".into(), port: 0, cache_dir, max_bytes,
+            listen: "127.0.0.1".into(), port: 0, cache_dir, max_bytes, max_fs_fraction: 0.85,
             max_pin_bytes: max_bytes / 2, max_pending_s3_bytes: max_bytes / 2,
             pending_s3_ttl_seconds: 3600.0, drain_timeout_seconds: 10.0, peer_port: DEFAULT_PEER_PORT,
             hmac_key: b"k".to_vec(), ready_file: None,
@@ -1134,6 +1150,10 @@ mod tests {
         drop(store);
         let store2 = BlobStore::new(test_cfg(dir.clone(), 200));
         assert_eq!(store2.pin_label("overlays/b2"), "user");
+        let mut reserved = 0u64;
+        store2.reserve_up_to(&mut reserved, 50);
+        assert!(reserved >= 50);
+        store2.release_space(reserved);
         let _ = fs::remove_dir_all(&dir);
     }
 }

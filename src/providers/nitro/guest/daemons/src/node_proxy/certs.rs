@@ -78,11 +78,21 @@ impl CertManager {
             inner.inflight.entry(cache_key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
         };
 
+        struct InflightGuard<'a>(&'a Mutex<CertCacheInner>, (String, String), Arc<tokio::sync::Mutex<()>>);
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                if Arc::strong_count(&self.2) <= 2 {
+                    if let Ok(mut inner) = self.0.lock() {
+                        inner.inflight.remove(&self.1);
+                    }
+                }
+            }
+        }
+        let _inflight_cleanup = InflightGuard(&self.inner, cache_key.clone(), key_mutex.clone());
         let _inflight_guard = key_mutex.lock().await;
         let parsed_ca = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(cfg) = touch_and_get_cached(&mut inner, &cache_key) {
-                if Arc::strong_count(&key_mutex) <= 2 { inner.inflight.remove(&cache_key); }
                 return Ok(cfg);
             }
             if let Some(ca) = inner.cas.get(ca_fp).cloned() { ca } else {
@@ -94,13 +104,11 @@ impl CertManager {
         };
 
         let host_for_mint = host_lc.clone();
-        let mint_res = tokio::task::spawn_blocking(move || mint_leaf_server_config(&parsed_ca, &host_for_mint, is_ip))
+        let cfg = tokio::task::spawn_blocking(move || mint_leaf_server_config(&parsed_ca, &host_for_mint, is_ip))
             .await
-            .map_err(|e| format!("leaf cert task join failed: {e}"))?;
+            .map_err(|e| format!("leaf cert task join failed: {e}"))??;
 
         let mut inner = self.inner.lock().unwrap();
-        if Arc::strong_count(&key_mutex) <= 2 { inner.inflight.remove(&cache_key); }
-        let cfg = mint_res?;
         inner.seq += 1;
         let seq = inner.seq;
         inner.entries.insert(cache_key, CachedCertEntry { server_config: cfg.clone(), expires_at: Instant::now() + self.ttl, seq });
@@ -352,8 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_mint_leaf_from_openssl_sha1_ca_and_verify_webpki() {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!("sbx-cert-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
