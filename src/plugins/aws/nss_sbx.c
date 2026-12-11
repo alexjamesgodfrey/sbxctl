@@ -3,7 +3,10 @@
  * Modal mounts /etc/resolv.conf read-only and the container has no CAP_NET_ADMIN, so DNS
  * can't be redirected the usual ways. /etc/nsswitch.conf is writable, so this module sits
  * between "files" and "dns". It reads /run/sbx/nss: line 1 is the edge IPv4 address, each
- * following line a domain suffix. No file means UNAVAIL, so lookups fall through to DNS.
+ * following line a domain rule. A prefix of "!" excludes matches (e.g. "!domain" excludes
+ * domain and *.domain; "!.domain" excludes strict subdomains *.domain only while leaving bare
+ * domain eligible), and exclusions always override inclusions. No file means UNAVAIL, so
+ * lookups fall through to DNS.
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -14,10 +17,12 @@
 #include <string.h>
 #include <strings.h>
 
-#define CFG "/run/sbx/nss"
+#ifndef NSS_SBX_CFG
+#define NSS_SBX_CFG "/run/sbx/nss"
+#endif
 
 static int load(struct in_addr *ip, char *suf, size_t n) {
-    FILE *f = fopen(CFG, "re");
+    FILE *f = fopen(NSS_SBX_CFG, "re");
     if (!f) return 0;
     char line[256];
     if (!fgets(line, sizeof line, f)) { fclose(f); return 0; }
@@ -37,15 +42,31 @@ static int load(struct in_addr *ip, char *suf, size_t n) {
     return 1;
 }
 
+static int match_one(const char *name, size_t nl, const char *s, int strict) {
+    size_t sl = strlen(s);
+    while (sl && s[sl - 1] == '.') sl--;
+    if (!sl) return 0;
+    if (!strict && nl == sl && strncasecmp(name, s, sl) == 0) return 1;
+    if (nl > sl && name[nl - sl - 1] == '.' && strncasecmp(name + nl - sl, s, sl) == 0) return 1;
+    return 0;
+}
+
 static int matches(const char *name, const char *suf) {
     size_t nl = strlen(name);
-    if (nl && name[nl - 1] == '.') nl--;
+    while (nl && name[nl - 1] == '.') nl--;
+    if (!nl) return 0;
+    int matched = 0;
     for (const char *s = suf; *s; s += strlen(s) + 1) {
-        size_t sl = strlen(s);
-        if (nl == sl && strncasecmp(name, s, sl) == 0) return 1;
-        if (nl > sl && name[nl - sl - 1] == '.' && strncasecmp(name + nl - sl, s, sl) == 0) return 1;
+        int neg = (s[0] == '!');
+        const char *pat = neg ? s + 1 : s;
+        int strict = (pat[0] == '.');
+        if (strict) pat++;
+        if (match_one(name, nl, pat, strict)) {
+            if (neg) return 0;
+            matched = 1;
+        }
     }
-    return 0;
+    return matched;
 }
 
 static enum nss_status lookup(const char *name, struct in_addr *ip, int *errnop, int *herrnop) {
