@@ -816,6 +816,21 @@ describe("sleep", () => {
     expect(provider.execs.at(-1)!.timeoutSeconds).toBeGreaterThanOrEqual(60)
   })
 
+  test("a sleep cut off after its stop step is finished by the next up, which then wakes it", async () => {
+    const { engine, provider, store } = await setup()
+    await run(engine.up("api"))
+    provider.failing.snapshot = "cut off"
+    await expect(run(engine.sleep("api"))).rejects.toThrow("cut off")
+    delete provider.failing.snapshot
+    expect(provider.running().map((s) => s.id)).toEqual(["sb-1"])
+
+    await run(engine.up("api"))
+    expect(said).toContain("sleeping api (an earlier sleep stopped it and did not finish)")
+    expect(provider.running().map((s) => s.id)).toEqual(["sb-2"])
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-2", snapshotId: "im-1" })
+    expect(store.get("api")!.plugins.core!.stopping).toBeUndefined()
+  })
+
   // Each sleep takes one snapshot (im-1, im-3, ...); the instance's own exit snapshot (im-2, ...)
   // is discarded at the next wake.
   test.each<{ keep: number; history: string[][]; deleted: string[] }>([
