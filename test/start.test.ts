@@ -22,6 +22,9 @@ const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
 const { sandboxReport } = await import("../src/core/report.ts")
 const { fileKey, fileName, start } = await import("../src/plugins/start/index.ts")
+// host.ts reads SBX_STATE_DIR once, when first imported: in a full run another file may have
+// imported it before this one set it, so the schedules' notes are wherever it points.
+const { STATE_DIR } = await import("../src/core/host.ts")
 const EMPTY_DIR = join(TMP, "profile")
 mkdirSync(EMPTY_DIR)
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
@@ -295,5 +298,74 @@ describe("a profile whose sandboxes start every wake from its image", () => {
     await run(engine.sleep("job"))
     await run(engine.up("job"))
     expect(provider.requests.at(-1)!.image).toEqual({ snapshot: store.get("job")!.snapshotId! })
+  })
+})
+
+describe("a profile that makes a new sandbox for each run ([schedule])", () => {
+  const PLAN = { cron: "0 6 * * *", tz: "UTC", owner: "", keepFailed: true }
+  const at = (iso: string) => Date.parse(iso) / 1000
+  // An unshared profile keeps its schedule's notes on this machine.
+  beforeEach(() => rmSync(join(STATE_DIR, "schedules"), { recursive: true, force: true }))
+
+  test("makes one from the image when due, skips a run while the last is awake, and removes one that succeeded once it slept", async () => {
+    const { engine, provider, store } = await setup([start({ command: "true" })], { schedule: PLAN })
+    // The first look only notes when the schedule was set: nothing from before is made up for.
+    expect(await run(engine.scheduledRuns(at("2026-12-10T06:30:00Z")))).toEqual([])
+    expect(await run(engine.scheduledRuns(at("2026-12-11T05:59:00Z")))).toEqual([])
+    expect(await run(engine.scheduledRuns(at("2026-12-11T06:00:20Z")))).toEqual([{ sandbox: "jobs-12110600", outcome: "made" }])
+    const made = store.get("jobs-12110600")!
+    expect(made.status).toBe("awake")
+    expect(made.plugins.core?.tags).toEqual({ schedule: "jobs" })
+    expect(provider.requests.at(-1)!.image).toHaveProperty("spec")
+    expect(envOf(provider)).toMatchObject({ SBX_START_UNATTENDED: "1" })
+    // Once a minute is enough.
+    expect(await run(engine.scheduledRuns(at("2026-12-11T06:00:50Z")))).toEqual([])
+    // The next day it is still at work: that run is skipped, not stacked.
+    expect(await run(engine.scheduledRuns(at("2026-12-12T06:00:10Z")))).toEqual([{ sandbox: "jobs-12110600", outcome: "busy" }])
+    // It ended, its result was read out, and it slept: it goes, and the next run is made.
+    ended(provider)
+    await run(engine.wakeDue())
+    await run(engine.sleep("jobs-12110600"))
+    expect(await run(engine.scheduledRuns(at("2026-12-13T06:00:10Z")))).toEqual([
+      { sandbox: "jobs-12110600", outcome: "removed" },
+      { sandbox: "jobs-12130600", outcome: "made" },
+    ])
+    expect(store.get("jobs-12110600")).toBeNull()
+    // Sandboxes people made in the profile are never touched.
+    await run(engine.up("mine"))
+    await run(engine.sleep("mine"))
+    await run(engine.scheduledRuns(at("2026-12-13T06:30:00Z")))
+    expect(store.get("mine")).not.toBeNull()
+  })
+
+  test("keeps the newest failed run asleep to look into and removes the older ones; keep_failed = false keeps none", async () => {
+    const { engine, provider, store } = await setup([start({ command: "false" })], { schedule: PLAN })
+    ended(provider, { ...DONE, exit: 1 })
+    await run(engine.scheduledRuns(at("2026-12-10T05:00:00Z")))
+    for (const day of ["11", "12"]) {
+      await run(engine.scheduledRuns(at(`2026-12-${day}T06:00:05Z`)))
+      await run(engine.wakeDue())
+      await run(engine.sleep(`jobs-12${day}0600`))
+    }
+    expect(await run(engine.scheduledRuns(at("2026-12-12T07:00:00Z")))).toEqual([{ sandbox: "jobs-12110600", outcome: "removed" }])
+    expect(store.get("jobs-12120600")!.status).toBe("asleep")
+
+    const strict = await setup([start({ command: "false" })], { schedule: { ...PLAN, keepFailed: false } })
+    ended(strict.provider, { ...DONE, exit: 1 })
+    rmSync(join(STATE_DIR, "schedules"), { recursive: true, force: true })
+    await run(strict.engine.scheduledRuns(at("2026-12-10T05:00:00Z")))
+    await run(strict.engine.scheduledRuns(at("2026-12-11T06:00:05Z")))
+    await run(strict.engine.wakeDue())
+    await run(strict.engine.sleep("jobs-12110600"))
+    expect(await run(strict.engine.scheduledRuns(at("2026-12-11T07:00:00Z")))).toEqual([{ sandbox: "jobs-12110600", outcome: "removed" }])
+  })
+
+  test("a run missed by more than an hour is not made up for, and a profile without a schedule makes none", async () => {
+    const { engine } = await setup([start({ command: "true" })], { schedule: PLAN })
+    await run(engine.scheduledRuns(at("2026-12-10T05:00:00Z")))
+    expect(await run(engine.scheduledRuns(at("2026-12-10T09:00:00Z")))).toEqual([])
+    const none = await setup([start({ command: "true" })])
+    expect(await run(none.engine.scheduledRuns(at("2026-12-11T06:00:00Z")))).toEqual([])
+    expect(none.store.all()).toEqual([])
   })
 })

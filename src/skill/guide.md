@@ -22,8 +22,9 @@ read or change its configuration.
   itself: never pass `--provider` for a sandbox that exists.
 - **The broker host** is the machine `sbx` runs on, usually the person's own computer. It holds the
   configuration, the list of sandboxes and the provider's credentials. Inside a sandbox there is
-  another, smaller `sbx`, the sandbox's own: it searches stored sessions and says what the sandbox
-  is doing, and can't make, wake or remove anything (see "Inside a sandbox").
+  another, smaller `sbx`, the sandbox's own: it searches stored sessions, says what the sandbox
+  is doing, and can set when that one sandbox wakes and put it to sleep; it can't make, wake or
+  remove anything (see "Inside a sandbox").
 - **A control plane** is an `sbx` that runs where a team's credentials are (`sbx serve`), for a
   profile that names it (`control.url` in `sbx profile settings NAME --json`; its `provider` in
   `sbx profile ls --json` then ends with "through https://..."). The person's machine holds none
@@ -81,7 +82,9 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    one (`sbx wake NAME --cron ...`) only when the person asks, and say what you set. `sbx cron
    setup` and `sbx cron rm` deploy into the team's cloud account, or take away what wakes
    everyone's sandboxes: run them only when the person asks for that. Reading is free: `sbx wake`,
-   `sbx wake NAME`, `sbx cron status`.
+   `sbx wake NAME`, `sbx cron status`. A profile with `[schedule]` makes a new sandbox (named
+   `PROFILE-MMDDHHMM`, tagged `schedule=PROFILE`) for each run of its start command and removes it
+   again: leave those to it, and set or change `[schedule]` only when the person asks.
 9. **`sbx run` runs as root inside the sandbox** and returns the command's own exit status. It
    gives up after 10 minutes unless `--timeout` says otherwise, so pass `--timeout SECONDS` or
    start long jobs in the background there (see below).
@@ -158,7 +161,7 @@ command fails and says which there are.
 | command | what it does | JSON |
 | --- | --- | --- |
 | `sbx up NAME [--repo R] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--no-start] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. `--snapshot` boots a brand-new sandbox from an existing snapshot (where snapshots are separate images). Each `--tag` is set on it as `sbx tag` does, new or not. `--wait-setup` waits for the setup scripts to finish and fails if one exits non-zero. `--no-start`: in a profile with a start command (`[start]`), do not run it on this boot. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
-| `sbx sleep NAME` | snapshot it and stop it | `--json`: `{ sandbox }` |
+| `sbx sleep NAME [--until TIME] [--tz ZONE]` | snapshot it and stop it. `--until`: it wakes again by itself at `TIME` (as `sbx wake --at` takes it), once; a cron line it has stays. Only when the person asks for the wake: it is billed | `--json`: `{ sandbox }` |
 | `sbx rm NAME [MORE...] [--force] [--keep-snapshot]` | delete it for good. Refuses while T3 lists unarchived threads in it | `--json`: `{ removed }` |
 | `sbx snapshot NAME [--ls]` | snapshot an awake sandbox without stopping it, or (`--ls`) list its current snapshot and history | `--json`: `{ sandbox, snapshotId, history }` or `{ sandbox, current, history }` |
 | `sbx restore NAME [SNAPSHOT] [--no-wake] [--wait-setup]` | roll a sandbox back to `SNAPSHOT` (default: its current snapshot), discarding running changes and waking it unless `--no-wake` (immutable-snapshot providers such as Modal and Docker) | `--json`: `{ sandbox, snapshotId, urls }` |
@@ -171,10 +174,10 @@ command fails and says which there are.
 | `sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...` | run a command in it, streaming stdout as it runs. `--cwd`: start in `DIR`. `--timeout`: seconds before giving up (default 600). `--stdin`: forward standard input | the command's output |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them | |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again (T3 Code, Rex.app, the Codex app): for the person, when they ask | |
-| `sbx wake NAME [--cron "M H DOM MON DOW"] [--at TIME] [--tz ZONE]` | give it a schedule: it wakes by itself on the cron line (five fields, read in `ZONE`, an IANA name such as `America/Los_Angeles`; UTC without `--tz`), once at `TIME` (`2026-12-08T08:00` in `ZONE` or this machine's zone, `2026-12-08T16:00Z`, or `+90m`, `+2h`, `+3d` from now), or both. What is given is the whole schedule: it replaces the one before. A wake only wakes it; it sleeps again when idle. Only when the person asks: every wake is billed | `--json`: `{ sandbox, wake, acting }`; `acting` false means nothing is running `sbx wake --due` for its profile, so the schedule is kept but not acted on |
+| `sbx wake NAME [--cron "M H DOM MON DOW"] [--at TIME] [--tz ZONE]` | give it a schedule: it wakes by itself on the cron line (five fields, read in `ZONE`, an IANA name such as `America/Los_Angeles`; UTC without `--tz`), once at `TIME` (`2026-12-08T08:00` in `ZONE` or this machine's zone, `2026-12-08T16:00Z`, or `+90m`, `+2h`, `+3d` from now), or both. Each option changes only what it names: `--at` keeps its cron line, `--cron` keeps a single time still to come; `--off` takes both away. A wake only wakes it; it sleeps again when idle. Only when the person asks: every wake is billed | `--json`: `{ sandbox, wake, acting }`; `acting` false means nothing is running `sbx wake --due` for its profile, so the schedule is kept but not acted on |
 | `sbx wake NAME --off` | take its schedule away | `--json`: `{ sandbox, wake: null }` |
 | `sbx wake NAME`, `sbx wake` | one sandbox's schedule; every sandbox with one. Never wakes anything: `sbx up NAME` wakes a sandbox now | `--json`: `{ sandbox, wake, acting }`; `{ wakes, profiles }`, each profile with `acting` and `lastRun` |
-| `sbx wake --due [-p PROFILE]` | wake the profile's sandboxes whose schedule says now. It is what a cron runs every minute, on a machine that is always on; not for a task | `--json`: `{ profile, outcomes }`, each `{ sandbox, outcome }` with `woken`, `awake`, `skipped`, `busy` or `failed` (and `error`). Exit 1 when one failed |
+| `sbx wake --due [-p PROFILE]` | wake the profile's sandboxes whose schedule says now. It is what a cron runs every minute, on a machine that is always on; not for a task | `--json`: `{ profile, outcomes }`, each `{ sandbox, outcome }` with `woken`, `awake`, `skipped`, `busy` or `failed` (and `error`); for a profile with `[schedule]`, also `made` (a new sandbox for a run) and `removed` (a run that was over). Exit 1 when one failed |
 | `sbx tag NAME KEY=VALUE... [--rm KEY]...` | note something on it as tags: any key (no spaces, no `=`), any one-line value, which may be empty; sbx gives them no meaning. Sets the ones given, takes away each `--rm KEY`, and leaves the others as they are. Use the keys the other sandboxes already have (`sbx ls --json`) before making up one, and say which you used. Works on a sleeping one too, wakes nothing, and costs nothing. In a shared profile the tags are everyone's: change the ones the person asked for, or your own | `--json`: `{ sandbox, tags }`, with all its tags afterwards |
 | `sbx tag NAME` | its tags | `--json`: `{ sandbox, tags }` |
 | `sbx preview [BRANCH] [--name N] [--pr N] [--provider P] [--pair] [--comment] [--no-open]` | a sandbox for one branch, at the head that is pushed | `--json`: `{ sandbox, urls, branch, head, pr }` |
@@ -261,6 +264,8 @@ and exit 1, an option it does not know is exit 2.
 | `sbx sessions search QUERY... [--repo R] [--person P] [--sandbox S] [--harness H] [--branch B] [--since T] [--until T] [--limit N] [--offset N] [--json]` | earlier sessions of every sandbox, harness and person of the profile that match QUERY, best first: look here before solving a problem someone may have solved, or to learn why something was done. `--json`: `{ source, total, results }`, as outside |
 | `sbx sessions ls [same options] [--json]`, `sbx sessions show ID [--sandbox S] [--harness H] [--max-chars N] [--offset N] [--json]` | list them, read one (`--offset` reads long transcripts in chunks; `--json`: `{ source, session }`) |
 | `sbx sessions push [--json]` | send what is new in this sandbox's sessions now; the daemon does it every few minutes by itself |
+| `sbx wake [--cron "M H DOM MON DOW"] [--at TIME] [--tz ZONE] [--off] [--json]` | when this sandbox wakes by itself, as `sbx wake NAME` outside: a cron line, once at `TIME` (`2026-12-08T08:00` in `ZONE`, UTC without `--tz`; or `+90m`, `+2h`, `+3d`), or `--off`. Each option changes only what it names; with none it says the schedule. Only this sandbox, and only when the person asks or your task says to: every wake is billed. `--json`: `{ sandbox, wake }` |
+| `sbx sleep [--until TIME] [--tz ZONE] [--json]` | put this sandbox to sleep now, ending everything in it (your own session too: say what you did first); `--until`: wake again by itself then, once, to carry on. For work that waits on something slow (a review, a build elsewhere): sleep until then instead of staying awake. `--json`: `{ sandbox, sleeping, wake }` |
 | `sbx status [--json]` | this sandbox's CPU, memory, disk, power and network, and its agents' status, now |
 | `sbx psp STATE [--app A] [--msg M] [--progress N] [--kind K]` | say your status (`working`, `blocked`, `idle`, `done`, `error`, `clear`) by the Program Status Protocol, for the people watching: `sbx psp --help` |
 | `sbx config [--json]`, `sbx version [--json]`, `sbx commands [--json]` | which sandbox, profile, repo and control plane this is; the commands of this `sbx` |
@@ -827,6 +832,17 @@ sbx profile set jobs sandbox.fresh true                        # every wake from
 sbx config check --json
 sbx up nightly -p jobs --no-open --json                        # the first boot runs it too; --no-start: not this time
 sbx wake nightly --cron "0 3 * * *" --tz America/Los_Angeles --json
+```
+
+Or let the profile make a new sandbox for every run, so there is no sandbox to keep: set its
+schedule instead of giving a sandbox one. Each run's sandbox (`jobs-MMDDHHMM`, tagged
+`schedule=jobs`) is made from the profile's image on the cron line and removed once its run
+succeeded and it slept; the newest failed one stays asleep to look into (`schedule.keep_failed`):
+
+```sh
+sbx profile set jobs schedule.cron "0 3 * * *"
+sbx profile set jobs schedule.tz America/Los_Angeles
+sbx profile set jobs schedule.owner ana                        # whose credentials the runs use: an `owner` as `sbx ls --json` shows it
 ```
 
 The command is a shell command line, run as root after the setup scripts, with the output going

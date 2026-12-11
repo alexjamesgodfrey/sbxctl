@@ -22,7 +22,7 @@
 import { envOf, readStdinText } from "../../core/context.ts"
 import { sq } from "../../core/host.ts"
 import type { CommandContext, Finding, Instance, ProfileContext, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
-import { served } from "../../core/served.ts"
+import { sandboxCaller, served } from "../../core/served.ts"
 import { account } from "../../core/shared.ts"
 import { MAX_TRANSCRIPT_CHARS, repoOf, sessionStores, type Filter, type IncomingSession, type SessionStore, type SessionSummary, type Target } from "../../sessions/stores.ts"
 
@@ -77,18 +77,6 @@ const incoming = (harness: string, got: Exported): IncomingSession | null => {
     ...(commit ? { commit } : {}),
     transcript: transcript.slice(0, MAX_TRANSCRIPT_CHARS),
     ...(text(got.native) ? { native: text(got.native) } : {}),
-  }
-}
-
-/** Who a command is run for when the control plane runs it for a sandbox (control/server.ts). */
-const sandboxCaller = (): { profile: string; sandbox: string; owner: string } | null => {
-  const raw = envOf("SBX_SANDBOX_CALLER")
-  if (!raw) return null
-  try {
-    const parsed = JSON.parse(raw) as { profile?: unknown; sandbox?: unknown; owner?: unknown }
-    return typeof parsed.profile === "string" && typeof parsed.sandbox === "string" ? { profile: parsed.profile, sandbox: parsed.sandbox, owner: typeof parsed.owner === "string" ? parsed.owner : "" } : null
-  } catch {
-    return null
   }
 }
 

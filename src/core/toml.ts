@@ -10,6 +10,7 @@
  * where <base> is the profile of yours that the repo's profile `extends`.
  */
 import { readFileSync } from "node:fs"
+import { checkZone, parseCron } from "./wake.ts"
 import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
@@ -251,6 +252,11 @@ export const DEFAULTS: Record<string, Section> = {
   // a scheduled wake the sandbox sleeps again when the command has ended. How it ended is noted
   // on the sandbox, and its log and the files it left in $SBX_OUT are kept in [knowledge].
   start: { command: "", timeout_minutes: 60 },
+  // A new sandbox for each run of [start] command: on the cron line (in tz), one named after the
+  // profile and the time is made from the profile's image; once its run has ended and it has
+  // slept, it is removed if the command succeeded. keep_failed: the newest failed run's sandbox is
+  // kept, asleep, to look into. owner: whose sandboxes they are ("": whoever acts on schedules).
+  schedule: { cron: "", tz: "UTC", owner: "", keep_failed: true },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
@@ -652,6 +658,18 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const knowledgePerson = () => person(c.knowledge!.person ? String(c.knowledge!.person) : undefined)
   if (typeof c.start!.command !== "string") refuse(`[start] command is a shell command line, not ${JSON.stringify(c.start!.command)}`)
   const startCommand = String(c.start!.command).trim()
+  const sch = c.schedule!
+  const scheduleCron = typeof sch.cron === "string" ? sch.cron.trim().split(/\s+/).filter(Boolean).join(" ") : refuse(`[schedule] cron is a cron line, not ${JSON.stringify(sch.cron)}`)
+  if (scheduleCron) {
+    try {
+      parseCron(scheduleCron)
+      checkZone(String(sch.tz || "UTC"))
+    } catch (cause) {
+      refuse(`[schedule] ${cause instanceof Error ? cause.message : String(cause)}`)
+    }
+    if (!startCommand) refuse("[schedule] cron makes a new sandbox for each run of [start] command: set that too")
+    if (typeof sch.owner !== "string") refuse(`[schedule] owner is an account name, not ${JSON.stringify(sch.owner)}`)
+  }
   if (!Array.isArray(rest.ignore) || !Array.isArray(rest.keep_awake)) refuse("[sleep] ignore and keep_awake are lists")
   const xt = c.extra_tailnet!
   const models = c.models!
@@ -934,6 +952,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     ...(sandbox.repo_setup === true ? { repoSetup: true } : {}),
     ...(ctl.sandbox_url ? { sandboxControlUrl: String(ctl.sandbox_url) } : {}),
     ...(sandbox.fresh === true ? { fresh: true } : {}),
+    ...(scheduleCron ? { schedule: { cron: scheduleCron, tz: String(sch.tz || "UTC"), owner: String(sch.owner).trim(), keepFailed: sch.keep_failed !== false } } : {}),
     repos: sandbox.repos,
     repoPanes,
     ports: sandbox.ports,
