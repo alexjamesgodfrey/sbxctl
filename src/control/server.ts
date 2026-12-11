@@ -87,6 +87,11 @@ export interface ServeOptions {
 /** What a command changes that this process decides with: it reads them again when one is done. */
 const CHANGES_CATALOG = /^(profile (add|rm|set|unset)|team (add|rm))$/
 const CHANGES_SANDBOXES = /^(up|sleep|rm|wake)$/
+/**
+ * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
+ * services stopped and no snapshot. Often the asker is in the sandbox, and the sleep stops it.
+ */
+const FINISHES_ALONE = /^(sleep|rm)$/
 const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
 /** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
 const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by|a program's name/
@@ -568,6 +573,7 @@ export const serve = (options: ServeOptions) => {
   const run = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, signal: AbortSignal): Response => {
     takes(who, argv)
     const child = start(who, argv, stdin)
+    const alone = FINISHES_ALONE.test(argv.filter((w) => !w.startsWith("-"))[0] ?? "")
     const encoder = new TextEncoder()
     let closed = false
     const body = new ReadableStream<Uint8Array>({
@@ -590,6 +596,7 @@ export const serve = (options: ServeOptions) => {
         }
         // Whoever asked went away: the command stops as it would on Ctrl-C, giving back what it held.
         const stop = () => {
+          if (alone) return
           child.kill("SIGINT")
           setTimeout(() => child.kill("SIGKILL"), 15_000).unref()
         }
@@ -617,7 +624,7 @@ export const serve = (options: ServeOptions) => {
       },
       cancel() {
         closed = true
-        child.kill("SIGINT")
+        if (!alone) child.kill("SIGINT")
       },
     })
     return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" } })

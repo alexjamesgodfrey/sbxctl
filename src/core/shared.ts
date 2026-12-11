@@ -128,6 +128,15 @@ const content = (sandbox: Sandbox) => JSON.stringify({ ...sandbox, rev: 0 })
 const held = new Map<string, { readonly id: string; readonly release: () => Promise<unknown> }>()
 export const releaseHeld = () => Promise.allSettled([...held.values()].map((lock) => lock.release()))
 
+/** Steps that must not stop half-way, such as a sleep between its stop step and its snapshot: Ctrl-C waits for them. */
+let unfinished = 0
+export const finishing = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.acquireUseRelease(Effect.sync(() => void unfinished++), () => effect, () => Effect.sync(() => void unfinished--))
+export const isFinishing = () => unfinished > 0
+export const whenFinished = async () => {
+  while (unfinished > 0) await new Promise((resolve) => setTimeout(resolve, 200))
+}
+
 export interface Sharing {
   readonly enabled: boolean
   /** Bring this machine's copy of the profile's sandboxes up to date with the store. */

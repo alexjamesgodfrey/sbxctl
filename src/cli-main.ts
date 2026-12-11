@@ -24,7 +24,7 @@ import { readPersonSettings, writePersonSetting } from "./core/person-settings.t
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
 import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, profileWithTeam, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
-import { me, releaseHeld } from "./core/shared.ts"
+import { isFinishing, me, releaseHeld, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
 import { checkZone, parseCron, parseWhen } from "./core/wake.ts"
@@ -153,8 +153,15 @@ const since = (seconds: number | null) => {
 }
 
 // Interrupted while holding a shared sandbox's lock: give it back, so nobody waits for it.
+let waiting = false
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
+    if (isFinishing() && !waiting) {
+      waiting = true
+      say("finishing the sleep first: stopped here it would leave the sandbox stopped with no snapshot (again to leave anyway)")
+      void whenFinished().then(releaseHeld).finally(() => process.exit(130))
+      return
+    }
     void releaseHeld().finally(() => process.exit(130))
   })
 }

@@ -23,7 +23,7 @@ import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } 
 import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { served, type PersonInfo } from "./served.ts"
-import { account, makeSharing, mcpServersFor, me } from "./shared.ts"
+import { account, finishing, makeSharing, mcpServersFor, me } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
 import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
@@ -800,7 +800,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const unseen = scratchOf(sandbox) !== null
         const part = partOf(sandbox)
 
-        const already = yield* running(sandbox)
+        let already = yield* running(sandbox)
+        // A sleep cut off after its stop step (killed, or its control plane restarted) leaves the
+        // instance running with nothing serving in it. Finish that sleep, then wake it as usual.
+        if (already && notes(name).get().stopping === already.id) {
+          yield* sleeping(name, "an earlier sleep stopped it and did not finish")
+          sandbox = yield* need(name)
+          already = null
+        }
         if (already) {
           say(`${name} is already awake`)
           if (unseen) return
@@ -1083,7 +1090,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* eachSoft("before sleep", (p) => (part(p) && p.beforeSleep ? lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))) : undefined))
         const t1 = Date.now()
         let t2 = t1
-        const taken = yield* (instance.stopAndSnapshot
+        notes(name).set({ stopping: instance.id })
+        yield* sharing.flush(name)
+        const taken = yield* finishing(instance.stopAndSnapshot
           ? Effect.gen(function* () {
               yield* sharing.holding(name)
               return yield* instance.stopAndSnapshot!.pipe(Effect.result)
@@ -1111,8 +1120,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // Recorded as soon as it exists: if stopping or pruning fails below, the next wake still
         // restores this snapshot and not an older one.
         const older = keep(sandbox, snapshot)
-        yield* instance.terminate
+        yield* finishing(instance.terminate)
         store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
+        notes(name).set({ stopping: undefined })
         if (!provider.noExitSnapshotOnTerminate) {
           notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
         }
