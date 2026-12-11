@@ -31,6 +31,7 @@ import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type Pro
 import { createAwsServices } from "./aws.ts"
 import { createCluster, type Running } from "./cluster.ts"
 import { createImageBuilder, type ImageBuilder } from "./images.ts"
+import { SBX_NFS_IMAGE_STEP } from "./nfs-image.ts"
 import { createReservations, reserveCommands } from "./reserve.ts"
 import {
   AGENT_NONCE_ANN,
@@ -45,6 +46,7 @@ import {
 } from "./types.ts"
 
 export { dockerfileOf, imageHash, type ImageBuilder } from "./images.ts"
+export { SBX_NFS_IMAGE_STEP } from "./nfs-image.ts"
 export { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroScheduler } from "./scheduler.ts"
 export {
   AGENT_NONCE_ANN,
@@ -60,10 +62,12 @@ export {
   type ExitRecord,
   type NitroConfig,
   type NitroOptions,
+  type NitroSnapshotFormatOption,
   type NitroTransport,
   type ParsedPrebuiltId,
   type ParsedSnapshotId,
   type SnapshotBaseRef,
+  type SnapshotFormat,
   type SnapshotManifest,
 } from "./types.ts"
 
@@ -154,6 +158,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
         catch: (cause): SbxError | NameInUse => (cause instanceof NameInUse || cause instanceof SbxError ? cause : new SbxError({ message: `nitro create: ${shortMessage(cause)}`, cause })),
       }),
     buildImage: (spec, { announceBuild }) => attempt("build image", () => cluster.buildImage(spec, announceBuild)),
+    imageSteps: () => [SBX_NFS_IMAGE_STEP],
     find: (id) => attempt("find", () => cluster.find(id).then((running) => (running ? instance(running) : null))),
     ...(cluster.listRunning ? { listRunning: attempt("list running", () => cluster.listRunning!()) } : {}),
     ...(transport.execWs || transport.agentClient

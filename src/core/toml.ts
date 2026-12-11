@@ -104,6 +104,8 @@ export const DEFAULTS: Record<string, Section> = {
     sidecar_service_account: "", snapshot_service_account: "", snapshot_bucket: "", ecr_repo: "", disk_gib: 30, platform: "linux/arm64", kubeconfig: "", kube_context: "",
     // `sbx reserve`: how much room may be held on the cluster ahead of time, in sandboxes. 0: none.
     reserve: 0,
+    // "auto": .rafs lazy range-loaded image at >=64 MiB (.tar.zst below); "rafs"; or "tar".
+    snapshot_format: "auto",
   },
   sandbox: {
     // "auto": match the T3 desktop app on the broker host. Or pin an exact npm version of `t3`.
@@ -817,6 +819,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           ...(n.kubeconfig ? { kubeconfig: n.kubeconfig } : {}),
           ...(n.kube_context ? { kubeContext: n.kube_context } : {}),
           reserve: n.reserve,
+          snapshotFormat: n.snapshot_format,
         }),
       ),
   }

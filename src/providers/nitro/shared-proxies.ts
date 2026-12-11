@@ -29,7 +29,7 @@ import {
   type ProxyPodInfo,
   type ProxyRestartEvent,
 } from "./scheduler.ts"
-import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, type NitroConfig, type NitroTransport, type SnapshotManifest } from "./types.ts"
+import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, type NitroConfig, type NitroTransport, type SnapshotFormat, type SnapshotManifest } from "./types.ts"
 import { fail, readTtlJson, writeTtlJson, type KubeObject } from "./util.ts"
 
 const SHARED_PROXY_TTL_MS = 300_000
@@ -141,25 +141,37 @@ export const readSvcIp = (svc: KubeObject | null): string | null => {
   return ip && ip !== "None" ? ip : null
 }
 
+export const inferSnapshotFormat = (part: { readonly dataKey: string; readonly format?: SnapshotFormat }): SnapshotFormat | undefined =>
+  part.format ?? (part.dataKey.endsWith(".rafs") ? "rafs" : undefined)
+
 type ManifestPartInput = {
   readonly id?: string
   readonly dataKey: string
   readonly compression: string
   readonly sizeBytes: number
   readonly unpackedBytes?: number
+  readonly format?: SnapshotFormat
+  readonly tocSizeBytes?: number
 }
 
-const formatPart = (part: ManifestPartInput) => ({
-  id: part.id ?? "",
-  dataKey: part.dataKey,
-  compression: part.compression,
-  sizeBytes: part.sizeBytes,
-  ...(part.unpackedBytes ? { unpackedBytes: part.unpackedBytes } : {}),
-})
+const formatPart = (part: ManifestPartInput) => {
+  const fmt = inferSnapshotFormat(part)
+  return {
+    id: part.id ?? "",
+    dataKey: part.dataKey,
+    compression: part.compression,
+    sizeBytes: part.sizeBytes,
+    ...(part.unpackedBytes ? { unpackedBytes: part.unpackedBytes } : {}),
+    ...(fmt === "rafs" ? { format: fmt } : {}),
+    ...(part.tocSizeBytes ? { tocSizeBytes: part.tocSizeBytes } : {}),
+  }
+}
 
 const trimPart = (part: ReturnType<typeof formatPart>) => ({
   compression: part.compression,
   ...(part.unpackedBytes ? { unpackedBytes: part.unpackedBytes } : {}),
+  ...(part.format === "rafs" ? { format: "rafs" as const } : {}),
+  ...(part.tocSizeBytes ? { tocSizeBytes: part.tocSizeBytes } : {}),
 })
 
 export const buildRestoreParts = (restore?: SnapshotManifest) => {
@@ -209,7 +221,7 @@ export const buildSnapshotSessionPayload = (opts: {
   readonly exitId: string
   readonly lifetimeSeconds: number
   readonly restore?: SnapshotManifest
-  readonly restoreLayers?: Readonly<Record<string, { readonly id?: string; readonly dataKey: string; readonly compression?: string; readonly sizeBytes?: number }>>
+  readonly restoreLayers?: Readonly<Record<string, { readonly id?: string; readonly dataKey: string; readonly compression?: string; readonly sizeBytes?: number; readonly format?: SnapshotFormat; readonly tocSizeBytes?: number }>>
 }): Record<string, unknown> => {
   const { restoreBase, restoreDelta, restoreDocker } = buildRestoreParts(opts.restore)
   const restoreLayers = opts.restoreLayers
