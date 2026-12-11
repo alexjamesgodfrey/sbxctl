@@ -1,18 +1,27 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { randomBytes } from "node:crypto"
-import { existsSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import {
   COMP,
   DAEMON_BIN,
   EXT,
   GUEST_DIR,
+  LAUNCH_SH,
+  LAYER_PY,
   createTestScope,
+  hasCurl,
+  hasJq,
   hasPython,
   makeArchive,
+  rawHttp,
+  registerSnapshotSession,
+  runCmd,
+  signAdminHeaders,
   signCache,
   startRangeFakeS3,
   startRustBlobCache,
+  startSnapshotDaemon,
   stopProc,
   waitForStdout,
   waitUntil,
@@ -25,6 +34,27 @@ afterEach(async () => {
 afterAll(() => {
   rmSync(join(GUEST_DIR, "__pycache__"), { recursive: true, force: true })
 })
+
+async function startWriteThroughEnv(
+  dir: string,
+  opts: { bucket?: string; blobPutDelayMs?: number; maxBytes?: number; partSizeBytes?: number; cacheName?: string; daemonName?: string } = {},
+) {
+  const bucket = opts.bucket ?? "test-nvme-bucket"
+  const [cacheSecret, adminSecret, sbxToken] = ["wb-cache-secret", "wb-admin-secret", "wb-sandbox-token-1"]
+  const s3 = await startRangeFakeS3(scope, bucket, { delayMs: opts.blobPutDelayMs ?? 0 })
+  const bc = await startRustBlobCache(scope, dir, { cache_dir: join(dir, opts.cacheName ?? "blob-cache"), max_bytes: opts.maxBytes ?? 8 * 1024 * 1024, hmac_key: cacheSecret }, opts.cacheName ?? "bc")
+  const sd = await startSnapshotDaemon(
+    scope, dir,
+    {
+      admin_listen: "127.0.0.1", hmac_key: adminSecret, bucket, s3_endpoint: s3.url, unsigned_payload: false, cache_url: bc.base, cache_key: cacheSecret,
+      async_s3_writeback: true, node_name: "ip-10-77-1-42.us-west-2.compute.internal", state_file: join(dir, `${opts.daemonName ?? "sd"}-state.enc`),
+      writeback_retry_base_seconds: 0.05, ...(opts.partSizeBytes ? { part_size_bytes: opts.partSizeBytes } : {}),
+    },
+    opts.daemonName ?? "sd",
+  )
+  await registerSnapshotSession(sd.adminPort, adminSecret, { sessionId: "s1", podName: "sbx-pod-1", podIp: "127.0.0.1", boot: "b1", token: sbxToken, bucket, region: "us-west-2", image: "test-img:latest", arch: "arm64" })
+  return { bucket, cacheSecret, adminSecret, sbxToken, s3, bc, sd }
+}
 
 describe("Rust sbx-node-daemon blob-cache pinned tier, HEAD, stats, HMAC, and peer pull-through", () => {
   test.skipIf(!DAEMON_BIN)(
@@ -145,6 +175,26 @@ describe("Rust sbx-node-daemon blob-cache pinned tier, HEAD, stats, HMAC, and pe
       expect(await waitForStdout(nodeB.stdout, "source=peer")).toContain("source=peer")
       expect((await nodeB.head(hitKey)).status).toBe(200)
 
+      if (hasPython && hasCurl && hasJq) {
+        const disk = join(dir, "disk")
+        mkdirSync(disk, { recursive: true })
+        const [restoreJson, directJson, tok] = [join(dir, "r.json"), join(dir, "d.json"), join(dir, "tok")]
+        writeFileSync(restoreJson, "{}"); writeFileSync(tok, "unused")
+        const launchKey = `snapshots/launch-peer.tar.${EXT}`
+        expect((await peerA.put(launchKey, blobPeerHit)).status).toBe(200)
+        const getSig = signCache(secret, "GET", launchKey, exp)
+        const lpUrl = `${peerA.base}/blobs/${launchKey}?exp=${exp}&sig=${getSig}`
+        const entry = {
+          name: "base", phase: "sync", targetDir: "base", cacheUrl: `${nodeB.base}/blobs/${launchKey}?exp=${exp}&sig=${getSig}`,
+          s3Url: hitOrigin, cacheWarmUrl: `${nodeB.base}/warm/${launchKey}?exp=${exp}&sig=${signCache(secret, "WARM", launchKey, exp, hitOrigin)}`,
+          peerUrl: lpUrl, peerExp: String(exp), peerSig: signCache(secret, "PEER", launchKey, exp, lpUrl), compression: COMP, sizeBytes: blobPeerHit.length,
+        }
+        writeFileSync(directJson, JSON.stringify({ pullThrough: true, base: entry, layers: [entry] }))
+        expect((await runCmd("bash", [LAUNCH_SH, "--restore", disk, restoreJson, "", tok, LAYER_PY, directJson])).status).toBe(0)
+        expect(readFileSync(join(disk, "base", "upper", "from-peer.txt"), "utf8")).toBe("restored-via-peer-nvme")
+        expect(s3.requests.filter((r) => r.key === "peer-hit.tar.zst").length).toBe(0)
+      }
+
       // Peer 404 falls back transparently to origin
       const fbKey = "snapshots/s3-fallback.tar.zst"
       const r2 = await fetch(nodeB.pullThroughUrl(fbKey, `${s3.url}/s3-fallback.tar.zst`, 600, peerA.url("GET", fbKey)))
@@ -199,6 +249,93 @@ describe("Rust sbx-node-daemon blob-cache pinned tier, HEAD, stats, HMAC, and pe
       })
       expect([400, 403]).toContain(warmRes.status)
       expect(await warmRes.text()).toMatch(/non-public|rejected|private/i)
+    },
+  )
+})
+
+describe("snapshot-daemon.py + Rust blob-cache + layer.py write-through, SIGTERM drain, and 507/exit-75 fallbacks", () => {
+  test.skipIf(!hasPython || !DAEMON_BIN)(
+    "layer.py --local-keys-file writes through to local Rust blob-cache, commits before slow S3 finishes, rejects cross-tenant keys, flushes & unpins, drains on SIGTERM, and falls back on small/large 507",
+    async () => {
+      const dir = scope.mkTmpDir("sbx-nvme-wb-")
+      const { adminSecret, sbxToken, s3, bc, sd } = await startWriteThroughEnv(dir, { blobPutDelayMs: 600 })
+      const tokenFile = join(dir, "token")
+      writeFileSync(tokenFile, sbxToken)
+
+      // 1. layer.py upload -> writes directly to local blob-cache with pin=pending_s3
+      const snapId = "sbx-pod-1-b1-snap1"
+      const archive = makeArchive({ "upper/hello.txt": "write-through-nvme-" + "x".repeat(512) })
+      const localKeysFile = join(dir, "local-keys.txt")
+      const upRes = await runCmd("python3", [LAYER_PY, "upload", "--url", `http://127.0.0.1:${sd.port}`, "--token-file", tokenFile, "--id", snapId, "--compression", COMP, "--part", "upper", "--local-keys-file", localKeysFile], { stdin: archive })
+      expect(upRes.status).toBe(0)
+      expect(upRes.stderr).toContain("mode=local_write_through")
+      const recordedKeys = readFileSync(localKeysFile, "utf8").trim().split("\n").filter(Boolean)
+      const expectedKey = `snapshots/${snapId}.tar.${EXT}`
+      expect(recordedKeys).toEqual([expectedKey])
+
+      const headBefore = await bc.head(expectedKey)
+      expect(headBefore.status).toBe(200)
+      expect(headBefore.headers.get("x-sbx-pinned")).toBe("pending_s3")
+      expect(s3.objects.has(expectedKey)).toBe(false)
+
+      expect((await rawHttp({ port: sd.port, method: "POST", path: `/commit?id=${snapId}&kind=base&docker=none`, headers: { "X-Sbx-Snapshot-Token": sbxToken, "Content-Type": "application/json" }, body: JSON.stringify({ localFlushedKeys: ["snapshots/other-pod-snap.tar.zst"] }) })).status).toBe(403)
+
+      const t0 = Date.now()
+      const commitRes = await rawHttp({ port: sd.port, method: "POST", path: `/commit?id=${snapId}&kind=base&docker=none`, headers: { "X-Sbx-Snapshot-Token": sbxToken, "Content-Type": "application/json" }, body: JSON.stringify({ localFlushedKeys: recordedKeys }) })
+      expect(commitRes.status).toBe(200)
+      expect(Date.now() - t0).toBeLessThan(400)
+      expect(JSON.parse(s3.objects.get(`snapshots/${snapId}.json`)!.toString("utf8")).cacheNode).toBe("ip-10-77-1-42.us-west-2.compute.internal")
+
+      const pend1 = await rawHttp({ port: sd.adminPort, path: "/admin/pending-uploads", headers: signAdminHeaders(adminSecret, "GET", "/admin/pending-uploads") })
+      expect(JSON.parse(pend1.body.toString("utf8")).count).toBe(1)
+      await waitUntil(async () => JSON.parse((await rawHttp({ port: sd.adminPort, path: "/admin/pending-uploads", headers: signAdminHeaders(adminSecret, "GET", "/admin/pending-uploads") })).body.toString("utf8")).count === 0, 4000, 50)
+      expect(s3.objects.get(expectedKey)?.equals(archive)).toBe(true)
+      expect((await bc.head(expectedKey)).headers.get("x-sbx-pinned")).toBe("0")
+
+      // 2. Immediate SIGTERM drain
+      const snapId2 = "sbx-pod-1-b1-snap2"
+      const archive2 = Buffer.from("must-flush-on-sigterm")
+      const loc2 = JSON.parse((await rawHttp({ port: sd.port, method: "POST", path: `/presign/upload/local?id=${snapId2}&compression=zstd&part=upper`, headers: { "X-Sbx-Snapshot-Token": sbxToken } })).body.toString("utf8")) as { key: string; cachePutUrl: string }
+      expect((await fetch(loc2.cachePutUrl, { method: "PUT", body: new Uint8Array(archive2) })).status).toBe(200)
+      expect((await rawHttp({ port: sd.port, method: "POST", path: `/commit?id=${snapId2}&kind=base&docker=none`, headers: { "X-Sbx-Snapshot-Token": sbxToken, "Content-Type": "application/json" }, body: JSON.stringify({ localFlushedKeys: [loc2.key] }) })).status).toBe(200)
+      expect(s3.objects.has(loc2.key)).toBe(false)
+      expect(await stopProc(sd.proc)).toBe(0)
+      expect(s3.objects.get(loc2.key)?.equals(archive2)).toBe(true)
+      expect((await bc.head(loc2.key)).headers.get("x-sbx-pinned")).toBe("0")
+
+      // 3. Small 507 (presigned_single) & large >part_size 507 (exit 75 -> launch.sh --sync-s3 multipart)
+      const dirFull = scope.mkTmpDir("sbx-nvme-507fb-")
+      const { bc: bcFull, sd: fullDaemon, s3: s3Full, sbxToken: fullTok } = await startWriteThroughEnv(dirFull, { bucket: "large-507-bucket", maxBytes: 4096, partSizeBytes: 5 * 1024 * 1024, cacheName: "bc-full", daemonName: "sd-full" })
+      expect((await bcFull.put("snapshots/pinned-filler.tar.zst", randomBytes(1800), "pending_s3")).status).toBe(200)
+      const fullTokFile = join(dirFull, "token")
+      writeFileSync(fullTokFile, fullTok)
+      const [fallbackKeys, fbArchive] = [join(dirFull, "fallback-keys.txt"), makeArchive({ "upper/fallback.txt": "fell-back-to-s3-after-507".repeat(40) })]
+      const fbRes = await runCmd("python3", [LAYER_PY, "upload", "--url", `http://127.0.0.1:${fullDaemon.port}`, "--token-file", fullTokFile, "--id", "sbx-pod-1-b1-snap507", "--compression", COMP, "--part", "upper", "--local-keys-file", fallbackKeys], { stdin: fbArchive })
+      expect(fbRes.status).toBe(0)
+      expect(fbRes.stderr).toContain("507")
+      expect(fbRes.stderr).toContain("mode=presigned_single")
+      expect(existsSync(fallbackKeys)).toBe(false)
+      expect(s3Full.objects.get(`snapshots/sbx-pod-1-b1-snap507.tar.${EXT}`)?.equals(fbArchive)).toBe(true)
+
+      const r75 = await runCmd("python3", [LAYER_PY, "upload", "--url", `http://127.0.0.1:${fullDaemon.port}`, "--token-file", fullTokFile, "--id", "sbx-pod-1-b1-direct75", "--compression", COMP, "--part", "upper", "--part-size-bytes", "32768", "--local-keys-file", fallbackKeys], { stdin: randomBytes(128 * 1024) })
+      expect(r75.status).toBe(75)
+      expect(existsSync(fallbackKeys) ? readFileSync(fallbackKeys, "utf8").trim() : "").toBe("")
+
+      const [snapDisk, snapRoot, snapRun] = [join(dirFull, "big-disk"), join(dirFull, "big-root"), join(dirFull, "big-run")]
+      const [snapNitro, snapDir] = [join(snapRun, "sbx-nitro"), join(snapRun, "sbx-snapshot")]
+      for (const d of [join(snapDisk, "upper"), join(snapDisk, "docker"), snapRoot, snapNitro, snapDir]) mkdirSync(d, { recursive: true })
+      writeFileSync(join(snapDisk, "upper", "huge.bin"), randomBytes(17 * 1024 * 1024))
+      writeFileSync(join(snapRun, "sbx-root-ready"), "")
+      writeFileSync(join(snapNitro, "disk-mode"), "ephemeral")
+      writeFileSync(join(snapNitro, "snapshot-url"), `http://127.0.0.1:${fullDaemon.port}`)
+      writeFileSync(join(snapDir, "token"), fullTok)
+      const bigSnapId = "sbx-pod-1-b1-retry507"
+      const rLaunch = await runCmd("bash", [LAUNCH_SH, "--snapshot", bigSnapId], { env: { ...(process.env as Record<string, string>), SBX_DISK_DIR: snapDisk, SBX_ROOT_DIR: snapRoot, SBX_RUN_DIR: snapRun, SBX_NITRO_DIR: snapNitro, SBX_RUNTIME_DIR: GUEST_DIR, SBX_SNAPSHOT_DIR: snapDir } })
+      expect(rLaunch.status).toBe(0)
+      expect(rLaunch.stderr).toContain("code=75")
+      expect(rLaunch.stderr).toContain("retrying sync S3")
+      expect(s3Full.objects.has(`snapshots/${bigSnapId}.tar.${EXT}`)).toBe(true)
+      expect(s3Full.objects.has(`snapshots/${bigSnapId}.json`)).toBe(true)
     },
   )
 })
