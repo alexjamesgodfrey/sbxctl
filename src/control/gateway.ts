@@ -79,8 +79,9 @@ export const portHost = (sandbox: string, port: PublishedPort, ports: ReadonlyAr
 export const gatewayUrls = (gateway: Pick<Gateway, "domain">, sandbox: string, ports: ReadonlyArray<PublishedPort>): Array<{ name: string; url: string }> =>
   ports.map((port) => ({ name: port.name, url: `https://${portHost(sandbox, port, ports, gateway.domain)}` }))
 
-/** Where a sign-in may send a browser on to: a sandbox host under the domain, nowhere else. */
-export const safeTo = (to: string | null, domain: string): URL | null => {
+/** Where a sign-in may send a browser on to: a sandbox host under the domain (or `/dashboard` on the
+ * control plane host itself, when the dashboard is enabled), nowhere else. */
+export const safeTo = (to: string | null, domain: string, options?: { readonly dashboard?: boolean }): URL | null => {
   if (!to) return null
   let url: URL
   try {
@@ -90,7 +91,10 @@ export const safeTo = (to: string | null, domain: string): URL | null => {
   }
   if (url.protocol !== "https:" || url.username || url.password || url.port) return null
   const target = hostTarget(url.hostname.toLowerCase(), domain)
-  return target && "label" in target ? url : null
+  if (!target) return null
+  if ("label" in target) return url
+  if (options?.dashboard && "control" in target && (url.pathname === "/dashboard" || url.pathname.startsWith("/dashboard/"))) return url
+  return null
 }
 
 const b64 = (data: Buffer | string) => Buffer.from(data).toString("base64url")
@@ -274,6 +278,8 @@ export interface GatewayDeps {
   /** Where the key that signs the gateway's cookies is kept. */
   readonly keyPath: string
   readonly say: (line: string) => void
+  /** Allow browser sign-in to redirect back to `/dashboard` on the control plane's own host. */
+  readonly dashboard?: boolean
   /** Stand-ins (tests). */
   readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>
   readonly now?: () => number
@@ -366,16 +372,23 @@ export const gateway = (deps: GatewayDeps) => {
 
   const start = async (request: Request, domain: string): Promise<Response> => {
     const url = new URL(request.url)
-    const to = safeTo(url.searchParams.get("to"), domain)
+    const to = safeTo(url.searchParams.get("to"), domain, { dashboard: deps.dashboard })
     if (!to) return page("Not a sandbox address", "<p>A sign-in here is for an address of a sandbox under this control plane.</p>", 400)
     const where = hostTarget(to.hostname, domain)
-    if (!where || !("label" in where)) return page("Not a sandbox address", "<p>A sign-in here is for an address of a sandbox under this control plane.</p>", 400)
-    const target = await resolve(where.label, domain)
-    if ("ambiguous" in target) return page("More than one sandbox", `<p>${escape(target.ambiguous)}</p>`, 409)
-    // A host with no sandbox is signed in to as well (with a profile of the domain's), so that the
-    // browser ends up on that host, which then says there is none.
-    const profile = "profile" in target ? target.profile : (await profiles()).find((one) => one.gateway!.domain === domain)
-    if (!profile) return page("No such sandbox", `<p>${escape("missing" in target ? target.missing : where.label)}</p>`, 404)
+    if (!where) return page("Not a sandbox address", "<p>A sign-in here is for an address of a sandbox under this control plane.</p>", 400)
+    let profile: ProfileConfig | undefined
+    if ("control" in where) {
+      if (!deps.dashboard) return page("Not a sandbox address", "<p>A sign-in here is for an address of a sandbox under this control plane.</p>", 400)
+      profile = (await profiles()).find((one) => one.gateway!.domain === domain)
+      if (!profile) return page("Can't sign in", "<p>No profile on this control plane is configured for browser sign-in.</p>", 404)
+    } else {
+      const target = await resolve(where.label, domain)
+      if ("ambiguous" in target) return page("More than one sandbox", `<p>${escape(target.ambiguous)}</p>`, 409)
+      // A host with no sandbox is signed in to as well (with a profile of the domain's), so that the
+      // browser ends up on that host, which then says there is none.
+      profile = "profile" in target ? target.profile : (await profiles()).find((one) => one.gateway!.domain === domain)
+      if (!profile) return page("No such sandbox", `<p>${escape("missing" in target ? target.missing : where.label)}</p>`, 404)
+    }
     const issuer = profile.gateway!.auth!.signIn().issuer
     const found = await discover(issuer, get)
     if (!found.authorization_endpoint) return page("Can't sign in", `<p>${escape(issuer)} names no authorization endpoint.</p>`, 502)
@@ -404,9 +417,9 @@ export const gateway = (deps: GatewayDeps) => {
     if (url.searchParams.get("state") !== kept.s) return again("This answer is not for the sign-in started here. Open the sandbox's address again.")
     const error = url.searchParams.get("error")
     if (error) return again(`The issuer said: ${url.searchParams.get("error_description") ?? error}`, 403)
-    const to = safeTo(kept.t, domain)
+    const to = safeTo(kept.t, domain, { dashboard: deps.dashboard })
     const profile = (await profiles()).find((one) => one.name === kept.pr && one.gateway!.domain === domain)
-    if (!to || !profile) return again("The sandbox this sign-in was for is no longer served here.", 404)
+    if (!to || !profile) return again("The address this sign-in was for is no longer served here.", 404)
     const auth = profile.gateway!.auth!
     const found = await discover(auth.signIn().issuer, get)
     if (!found.token_endpoint) return again("The issuer names no token endpoint.", 502)
@@ -430,9 +443,17 @@ export const gateway = (deps: GatewayDeps) => {
     } catch {
       nonce = undefined
     }
-    if (nonce !== kept.n) return again("The sign-in is not the one started here. Open the sandbox's address again.", 403)
-    const code = randomBytes(24).toString("base64url")
+    if (nonce !== kept.n) return again("The sign-in is not the one started here. Open the address again.", 403)
     const session: Session = { p: identity.person, pr: profile.name, ...(identity.email ? { e: identity.email } : {}), a: identity.admin, h: to.hostname, x: Math.floor(nowSeconds()) + SESSION_SECONDS }
+    const where = hostTarget(to.hostname, domain)
+    if (where && "control" in where) {
+      deps.say(`gateway: ${identity.email ?? identity.person} signed in for ${to.hostname}/dashboard`)
+      const headers = new Headers({ location: `${to.pathname}${to.search}`, "cache-control": "no-store" })
+      headers.append("set-cookie", clear)
+      headers.append("set-cookie", setCookie(SESSION_COOKIE, sign(keyOf(), session), SESSION_SECONDS))
+      return new Response(null, { status: 302, headers })
+    }
+    const code = randomBytes(24).toString("base64url")
     for (const [one, handoff] of handoffs) if (handoff.until < Date.now()) handoffs.delete(one)
     handoffs.set(code, { session, until: Date.now() + HANDOFF_MS })
     deps.say(`gateway: ${identity.email ?? identity.person} signed in for ${to.hostname}`)
@@ -705,5 +726,38 @@ export const gateway = (deps: GatewayDeps) => {
   /** Whether a host is a sandbox's, as far as the gateway last knew: without waiting for anything. */
   const claims = (host: string) => domains.some((domain) => host.endsWith(`.${domain}`))
 
-  return { handle, socket, claims, stop: () => (clearInterval(sweep), [...ways.keys()].forEach(dropWay)) }
+  /** Verify a browser session cookie on the control plane host itself (for `/dashboard` and its API). */
+  const dashboardSession = (request: Request, options?: { readonly api?: boolean }): Session | null => {
+    const host = hostOf(request)
+    const session = sessionOf(keyOf(), cookies(request.headers.get("cookie")).get(SESSION_COOKIE), host, nowSeconds())
+    if (!session) return null
+    if (options?.api) {
+      const origin = request.headers.get("origin")
+      if (origin !== null && origin !== `https://${host}` && origin !== `http://${host}`) return null
+      const site = request.headers.get("sec-fetch-site")
+      if (site === "same-site" || site === "cross-site") return null
+    }
+    return session
+  }
+
+  /** Redirect a browser on the control plane host to sign in via OIDC for `/dashboard`, when `[gateway]` is configured. */
+  const dashboardSignIn = async (request: Request): Promise<Response | null> => {
+    const host = hostOf(request)
+    const domain = await domainOf(host)
+    if (!domain) return null
+    const where = hostTarget(host, domain)
+    if (!where || !("control" in where)) return null
+    const url = new URL(request.url)
+    const to = `https://${domain}${url.pathname}${url.search}`
+    return new Response(null, { status: 302, headers: { location: `https://${domain}${START_PATH}?to=${encodeURIComponent(to)}`, "cache-control": "no-store" } })
+  }
+
+  const dashboardSignOut = (request: Request): Response => {
+    const host = hostOf(request)
+    const headers = new Headers({ "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
+    headers.append("set-cookie", setCookie(SESSION_COOKIE, "", 0))
+    return new Response(page("Signed out", `<p>This browser is signed out of ${escape(host)}/dashboard. <a href="/dashboard">Sign in again</a>.</p>`).body, { headers })
+  }
+
+  return { handle, socket, claims, dashboardSession, dashboardSignIn, dashboardSignOut, stop: () => (clearInterval(sweep), [...ways.keys()].forEach(dropWay)) }
 }

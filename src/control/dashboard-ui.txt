@@ -1,0 +1,946 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sandbox monitor · sbx</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fafafa;
+  --surface: #ffffff;
+  --surface-2: #f4f4f5;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text: #18181b;
+  --muted: #71717a;
+  --subtle: #a1a1aa;
+  --accent: #0f766e;
+  --accent-soft: rgba(15, 118, 110, 0.11);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.12);
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, 0.12);
+  --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04);
+  --radius: 10px;
+  --font: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+:root[data-theme="dark"] {
+  --bg: #0b0c0e;
+  --surface: #131519;
+  --surface-2: #1c1f26;
+  --border: #262a33;
+  --border-strong: #373c47;
+  --text: #f4f4f5;
+  --muted: #a1a1aa;
+  --subtle: #71717a;
+  --accent: #2dd4bf;
+  --accent-soft: rgba(45, 212, 191, 0.13);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.14);
+  --ok: #4ade80;
+  --ok-soft: rgba(74, 222, 128, 0.14);
+  --shadow: 0 1px 2px rgba(0,0,0,.3), 0 6px 24px rgba(0,0,0,.35);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0b0c0e;
+    --surface: #131519;
+    --surface-2: #1c1f26;
+    --border: #262a33;
+    --border-strong: #373c47;
+    --text: #f4f4f5;
+    --muted: #a1a1aa;
+    --subtle: #71717a;
+    --accent: #2dd4bf;
+    --accent-soft: rgba(45, 212, 191, 0.13);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.14);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --ok: #4ade80;
+    --ok-soft: rgba(74, 222, 128, 0.14);
+    --shadow: 0 1px 2px rgba(0,0,0,.3), 0 6px 24px rgba(0,0,0,.35);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); -webkit-font-smoothing: antialiased; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { max-width: 1320px; margin: 0 auto; padding: 24px 20px 56px; }
+header.top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+.title-block h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.02em; }
+.subtitle { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font: 500 13px/1.2 var(--font); cursor: pointer; transition: background .12s, border-color .12s; }
+.btn:hover { background: var(--surface-2); border-color: var(--border-strong); }
+.btn:disabled { opacity: 0.55; cursor: default; }
+.btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn-ghost:hover { color: var(--text); background: var(--surface-2); }
+.user-chip { font-size: 12px; color: var(--muted); padding: 4px 9px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); }
+
+.callout { padding: 10px 14px; border-radius: var(--radius); margin-bottom: 14px; font-size: 13px; border: 1px solid var(--border); background: var(--surface); }
+.callout.error { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.callout.warn { border-color: var(--warn); background: var(--warn-soft); color: var(--warn); }
+
+.stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+@media (max-width: 960px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 520px) { .stats { grid-template-columns: 1fr; } }
+.stat { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 13px 15px; }
+.stat-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+.stat-value { font-size: 24px; font-weight: 650; letter-spacing: -0.02em; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.stat-note { font-size: 12px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+.toolbar { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 16px; display: flex; flex-direction: column; gap: 10px; }
+.toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+.toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.input, select.select { height: 32px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font: 13px/1 var(--font); }
+.input { min-width: 200px; }
+.input:focus, select.select:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: var(--bg); }
+.seg button { border: 0; background: transparent; color: var(--muted); padding: 6px 10px; font: 500 12px/1 var(--font); cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button.active { background: var(--surface-2); color: var(--text); }
+.field-label { font-size: 12px; color: var(--muted); margin-right: 2px; }
+
+.filter-wrap { position: relative; }
+.popover { position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; width: 290px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: var(--shadow); padding: 8px; }
+.popover-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-bottom: 6px; border-bottom: 1px solid var(--border); margin-bottom: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.popover-list { max-height: 240px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.pop-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; border: 0; background: transparent; color: var(--text); padding: 6px 8px; border-radius: 6px; font: 13px/1.2 var(--font); cursor: pointer; text-align: left; }
+.pop-item:hover { background: var(--surface-2); }
+.pop-item .cnt { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pop-item.selected { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+
+.pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 3px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--text); border: 1px solid var(--border); }
+.pill strong { color: var(--muted); font-weight: 500; }
+.pill button { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 13px; line-height: 1; }
+.pill button:hover { color: var(--text); }
+
+.section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 20px 0 10px; flex-wrap: wrap; }
+.section-head h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+.section-meta { font-size: 12px; color: var(--muted); }
+
+.charts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 900px) { .charts-grid { grid-template-columns: 1fr; } }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.card-head { padding: 12px 14px 8px; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.card-title { font-size: 13.5px; font-weight: 600; }
+.card-sub { font-size: 12px; color: var(--muted); }
+.card-body { padding: 4px 12px 12px; position: relative; }
+.chart-svg { width: 100%; height: 220px; display: block; overflow: visible; user-select: none; }
+.legend { display: flex; flex-wrap: wrap; gap: 10px; padding: 6px 2px 0; font-size: 11.5px; color: var(--muted); }
+.legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+.tooltip { position: fixed; z-index: 50; pointer-events: none; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; padding: 8px 10px; box-shadow: var(--shadow); font-size: 12px; min-width: 170px; max-width: 280px; }
+.tooltip-time { font-weight: 600; margin-bottom: 5px; font-variant-numeric: tabular-nums; color: var(--text); }
+.tooltip-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.tooltip-label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th { font-size: 11.5px; font-weight: 600; color: var(--muted); background: var(--surface-2); text-transform: uppercase; letter-spacing: 0.03em; }
+th.num, td.num { text-align: right; }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr.clickable { cursor: pointer; }
+tbody tr.clickable:hover { background: var(--surface-2); }
+.badge { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 500; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+.badge.active { background: var(--ok-soft); border-color: transparent; color: var(--ok); }
+.badge.asleep { background: var(--surface-2); color: var(--muted); }
+.badge.ended { background: var(--danger-soft); border-color: transparent; color: var(--danger); }
+.mono { font-family: var(--mono); font-size: 12px; }
+.empty { padding: 28px 16px; text-align: center; color: var(--muted); font-size: 13px; }
+
+details.inventory { margin-top: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+details.inventory > summary { list-style: none; padding: 12px 14px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-weight: 600; font-size: 14px; user-select: none; }
+details.inventory > summary::-webkit-details-marker { display: none; }
+details.inventory > summary:hover { background: var(--surface-2); }
+.inv-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+
+footer.notes { margin-top: 18px; color: var(--muted); font-size: 12px; display: flex; flex-direction: column; gap: 4px; }
+
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 60; display: flex; align-items: center; justify-content: center; padding: 16px; }
+.modal { width: min(720px, 100%); max-height: 85vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: var(--shadow); padding: 18px 20px; }
+.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.modal-head h3 { margin: 0; font-size: 16px; font-weight: 650; }
+.kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; font-size: 13px; margin-bottom: 14px; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; word-break: break-word; }
+pre.json { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font: 12px/1.45 var(--mono); overflow-x: auto; }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="title-block">
+      <h1>Sandbox monitor</h1>
+      <div class="subtitle" id="subtitle">Loading control plane data…</div>
+    </div>
+    <div class="actions">
+      <span class="user-chip hidden" id="user-chip"></span>
+      <button class="btn" id="refresh-btn" type="button">Refresh</button>
+      <button class="btn" id="theme-btn" type="button">Theme</button>
+      <a class="btn hidden" id="signout-link" href="/dashboard/sign-out">Sign out</a>
+    </div>
+  </header>
+
+  <div id="alerts"></div>
+
+  <section class="stats" id="stats">
+    <div class="stat"><div class="stat-label">Sandboxes</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
+    <div class="stat"><div class="stat-label">Active</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
+    <div class="stat"><div class="stat-label">Active GPUs</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
+    <div class="stat"><div class="stat-label">Active vCPU</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
+    <div class="stat"><div class="stat-label">People &amp; teams</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
+  </section>
+
+  <section class="toolbar">
+    <div class="toolbar-row">
+      <div class="toolbar-group">
+        <div class="filter-wrap">
+          <button class="btn" id="filter-btn" type="button">+ Filter</button>
+          <div class="popover hidden" id="filter-popover"></div>
+        </div>
+        <input class="input" id="search-input" type="search" placeholder="Search name, repo, branch, tag…">
+        <button class="btn btn-ghost hidden" id="reset-btn" type="button">Reset</button>
+      </div>
+      <div class="toolbar-group">
+        <label class="field-label" for="metric-select">Metric</label>
+        <select class="select" id="metric-select">
+          <option value="count">Sandboxes</option>
+          <option value="active">Active</option>
+          <option value="cpu">vCPU</option>
+          <option value="memory">Memory (GiB)</option>
+          <option value="gpu">GPUs</option>
+        </select>
+        <label class="field-label" for="basis-select">History</label>
+        <select class="select" id="basis-select">
+          <option value="auto">Auto</option>
+          <option value="recorded">Snapshots (15m)</option>
+          <option value="reconstructed">Lifecycle</option>
+        </select>
+        <div class="seg" id="range-seg" role="group" aria-label="Time range">
+          <button type="button" data-range="24h">24h</button>
+          <button type="button" data-range="7d">7d</button>
+          <button type="button" data-range="30d">30d</button>
+          <button type="button" data-range="90d">90d</button>
+        </div>
+      </div>
+    </div>
+    <div class="pills hidden" id="active-pills"></div>
+  </section>
+
+  <div class="section-head">
+    <h2>Allocation over time</h2>
+    <div class="section-meta" id="history-meta"></div>
+  </div>
+  <section class="charts-grid">
+    <div class="card">
+      <div class="card-head"><div class="card-title">Total over time</div><div class="card-sub" id="chart-total-sub"></div></div>
+      <div class="card-body"><svg class="chart-svg" id="chart-total"></svg><div class="legend" id="legend-total"></div></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div class="card-title">By team over time</div><div class="card-sub">Share of allocation</div></div>
+      <div class="card-body"><svg class="chart-svg" id="chart-team"></svg><div class="legend" id="legend-team"></div></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div class="card-title">By project over time</div><div class="card-sub">Share of allocation</div></div>
+      <div class="card-body"><svg class="chart-svg" id="chart-project"></svg><div class="legend" id="legend-project"></div></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><div class="card-title">By owner over time</div><div class="card-sub">Share of allocation</div></div>
+      <div class="card-body"><svg class="chart-svg" id="chart-owner"></svg><div class="legend" id="legend-owner"></div></div>
+    </div>
+  </section>
+
+  <div class="section-head">
+    <h2>Summary</h2>
+    <div class="toolbar-group">
+      <label class="field-label" for="groupby-select">Group by</label>
+      <select class="select" id="groupby-select">
+        <option value="project">Project</option>
+        <option value="team">Team</option>
+        <option value="owner">Owner</option>
+        <option value="provider">Provider</option>
+        <option value="type">Type</option>
+        <option value="status">Status</option>
+      </select>
+    </div>
+  </div>
+  <section class="card">
+    <div class="table-wrap" id="summary-table"></div>
+  </section>
+
+  <details class="inventory" id="inventory-details">
+    <summary>
+      <span>Individual sandboxes</span>
+      <span class="section-meta" id="inventory-count">0 sandboxes</span>
+    </summary>
+    <div class="inv-controls">
+      <input class="input" id="inv-search" type="search" placeholder="Filter rows…">
+      <button class="btn" id="csv-btn" type="button">Export CSV</button>
+    </div>
+    <div class="table-wrap" id="inventory-table"></div>
+  </details>
+
+  <footer class="notes" id="footer-notes"></footer>
+</div>
+
+<div class="tooltip hidden" id="tooltip"></div>
+<div class="modal-backdrop hidden" id="modal-backdrop" role="dialog" aria-modal="true">
+  <div class="modal" id="modal-body"></div>
+</div>
+
+<script id="dashboard-context" type="application/json">__DASHBOARD_CONTEXT__</script>
+<script type="module">
+const FILTER_FIELDS = [
+  { key: "team", label: "Team" },
+  { key: "project", label: "Project" },
+  { key: "owner", label: "Owner" },
+  { key: "state", label: "State" },
+  { key: "type", label: "Type" },
+  { key: "provider", label: "Provider" },
+  { key: "source", label: "Source" },
+]
+const PALETTE = ["#0f766e", "#2563eb", "#d97706", "#7c3aed", "#db2777", "#059669", "#dc2626", "#64748b"]
+const $ = (id) => document.getElementById(id)
+
+let ctx = { signedIn: false, person: null, email: null, apiBase: "/dashboard/api" }
+try {
+  const parsed = JSON.parse($("dashboard-context").textContent || "{}")
+  if (parsed && typeof parsed === "object") ctx = { ...ctx, ...parsed }
+} catch {}
+
+if (ctx.signedIn) {
+  $("user-chip").textContent = ctx.email || ctx.person || "Signed in"
+  $("user-chip").classList.remove("hidden")
+  $("signout-link").classList.remove("hidden")
+}
+
+// Theme toggle
+const savedTheme = localStorage.getItem("sbx-dashboard-theme")
+if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme
+$("theme-btn").addEventListener("click", () => {
+  const cur = document.documentElement.dataset.theme
+  const darkNow = cur ? cur === "dark" : matchMedia("(prefers-color-scheme: dark)").matches
+  const next = darkNow ? "light" : "dark"
+  document.documentElement.dataset.theme = next
+  localStorage.setItem("sbx-dashboard-theme", next)
+})
+
+const params = new URLSearchParams(location.search)
+const parseTokens = (v) => (v || "").split(",").map((s) => s.trim()).filter((s) => s && s.toLowerCase() !== "all")
+const state = {
+  filters: {
+    team: parseTokens(params.get("team")),
+    project: parseTokens(params.get("project")),
+    owner: parseTokens(params.get("owner")),
+    state: parseTokens(params.get("state")),
+    type: parseTokens(params.get("type")),
+    provider: parseTokens(params.get("provider")),
+    source: parseTokens(params.get("source")),
+  },
+  q: params.get("q") || "",
+  metric: ["count", "active", "cpu", "memory", "gpu"].includes(params.get("metric") || "") ? params.get("metric") : "count",
+  basis: ["auto", "recorded", "reconstructed"].includes(params.get("basis") || "") ? params.get("basis") : "auto",
+  range: ["24h", "7d", "30d", "90d"].includes(params.get("range") || "") ? params.get("range") : "7d",
+  groupBy: ["project", "team", "owner", "provider", "type", "status"].includes(params.get("groupBy") || "") ? params.get("groupBy") : "project",
+  invSearch: "",
+  popoverField: null,
+  rawSandboxes: null,
+  history: null,
+  hoverTs: null,
+  error: null,
+}
+
+const syncUrl = () => {
+  const next = new URLSearchParams()
+  for (const { key } of FILTER_FIELDS) if (state.filters[key].length) next.set(key, state.filters[key].join(","))
+  if (state.q.trim()) next.set("q", state.q.trim())
+  if (state.metric !== "count") next.set("metric", state.metric)
+  if (state.basis !== "auto") next.set("basis", state.basis)
+  if (state.range !== "7d") next.set("range", state.range)
+  if (state.groupBy !== "project") next.set("groupBy", state.groupBy)
+  const qs = next.toString()
+  history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname)
+}
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])
+const fmtNum = (n) => Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: 1 })
+const fmtGib = (mb) => `${(Number(mb || 0) / 1024).toFixed(1)} GiB`
+const fmtUtc = (ts) => {
+  const d = new Date(ts)
+  return d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC" }) + " UTC"
+}
+const fmtRel = (iso) => {
+  if (!iso) return "—"
+  const sec = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000))
+  if (sec < 60) return `${sec}s ago`
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`
+  return `${Math.floor(sec / 86400)}d ago`
+}
+
+const fieldVal = (item, field) => {
+  if (field === "state") return item.stateGroup
+  if (field === "provider") return item.provider || "unspecified"
+  return item[field] || "unknown"
+}
+
+const filterItems = (items, ignoreField = null) => {
+  const needle = state.q.trim().toLowerCase()
+  return items.filter((item) => {
+    for (const { key } of FILTER_FIELDS) {
+      if (key === ignoreField) continue
+      const vals = state.filters[key]
+      if (vals.length && !vals.includes(fieldVal(item, key))) return false
+    }
+    if (needle) {
+      const hay = [item.sandbox_id, item.name, item.type, item.owner, item.team, item.project, item.status, item.provider || "", item.repo || "", item.branch || "", item.run_id || "", item.env_name || "", ...Object.entries(item.tags || {}).flatMap(([k, v]) => [k, v, `${k}=${v}`])].join(" ").toLowerCase()
+      if (!hay.includes(needle)) return false
+    }
+    return true
+  })
+}
+
+const summarize = (items, groupBy) => {
+  let active = 0, asleep = 0, ended = 0, missing = 0, dev = 0, rl = 0, cpu = 0, mem = 0, gpu = 0
+  const owners = new Set(), teams = new Set(), projects = new Set()
+  const groups = new Map()
+  for (const item of items) {
+    if (item.stateGroup === "active") active++
+    else if (item.stateGroup === "asleep") asleep++
+    else ended++
+    if (!item.resources) missing++
+    if (item.type === "dev") dev++
+    else if (item.type === "rl") rl++
+    owners.add(item.owner); teams.add(item.team); projects.add(item.project)
+    const r = item.resources
+    const ic = r?.cpu || 0, im = r?.memory_mb || 0, ig = r?.gpu_count ?? (r?.gpu ? 1 : 0)
+    if (item.active && r) { cpu += ic; mem += im; gpu += ig }
+    const k = groupBy === "provider" ? (item.provider || "unknown") : item[groupBy]
+    let g = groups.get(k)
+    if (!g) {
+      g = { key: k, total: 0, active: 0, asleep: 0, ended: 0, missing: 0, activeCpu: 0, totalCpu: 0, totalMem: 0, activeGpu: 0 }
+      groups.set(k, g)
+    }
+    g.total++
+    if (item.stateGroup === "active") g.active++
+    else if (item.stateGroup === "asleep") g.asleep++
+    else g.ended++
+    if (r) {
+      g.totalCpu += ic; g.totalMem += im
+      if (item.active) { g.activeCpu += ic; g.activeGpu += ig }
+    } else g.missing++
+  }
+  return {
+    total: items.length, active, asleep, ended, missing, dev, rl, cpu, mem, gpu,
+    owners: owners.size, teams: teams.size, projects: projects.size,
+    groups: [...groups.values()].sort((a, b) => b.active - a.active || b.total - a.total || a.key.localeCompare(b.key)),
+  }
+}
+
+async function fetchJson(path) {
+  const res = await fetch(path, { headers: { Accept: "application/json" } })
+  if (res.status === 401) throw new Error("Your session ended. Reload the page to sign in again.")
+  const body = await res.json().catch(() => null)
+  if (!res.ok) throw new Error(body?.error || `Request failed (${res.status})`)
+  return body
+}
+
+const buildHistoryQuery = () => {
+  const q = new URLSearchParams({ range: state.range, basis: state.basis, seriesBy: "team" })
+  for (const { key } of FILTER_FIELDS) if (state.filters[key].length) q.set(key, state.filters[key].join(","))
+  if (state.q.trim()) q.set("q", state.q.trim())
+  return `${ctx.apiBase}/history?${q.toString()}`
+}
+
+let historyReqId = 0
+async function loadHistory() {
+  const id = ++historyReqId
+  try {
+    const h = await fetchJson(buildHistoryQuery())
+    if (id !== historyReqId) return
+    state.history = h
+    renderCharts()
+    renderNotes()
+  } catch (err) {
+    if (id !== historyReqId) return
+    state.error = err.message
+    renderAlerts()
+  }
+}
+
+async function loadAll() {
+  $("refresh-btn").disabled = true
+  state.error = null
+  try {
+    const [sandboxes, history] = await Promise.all([
+      fetchJson(`${ctx.apiBase}/sandboxes`),
+      fetchJson(buildHistoryQuery()),
+    ])
+    state.rawSandboxes = sandboxes
+    state.history = history
+    renderAll()
+  } catch (err) {
+    state.error = err.message
+    renderAlerts()
+  } finally {
+    $("refresh-btn").disabled = false
+  }
+}
+
+function renderAlerts() {
+  const box = $("alerts")
+  const msgs = []
+  if (state.error) msgs.push(`<div class="callout error">${esc(state.error)}</div>`)
+  const src = state.rawSandboxes?.sources
+  if (src?.tracking && !src.tracking.ok) msgs.push(`<div class="callout warn">sbx-tracking unavailable: ${esc(src.tracking.error || "error")}</div>`)
+  if (src?.state && !src.state.ok) msgs.push(`<div class="callout warn">Control plane state unavailable: ${esc(src.state.error || "error")}</div>`)
+  box.innerHTML = msgs.join("")
+}
+
+function renderPills() {
+  const pills = []
+  for (const { key, label } of FILTER_FIELDS) {
+    for (const v of state.filters[key]) {
+      pills.push(`<span class="pill"><strong>${esc(label)}</strong> ${esc(v)} <button type="button" data-rm-field="${key}" data-rm-val="${esc(v)}" aria-label="Remove">&times;</button></span>`)
+    }
+  }
+  const hasAny = pills.length > 0 || state.q.trim().length > 0
+  $("reset-btn").classList.toggle("hidden", !hasAny)
+  $("active-pills").classList.toggle("hidden", pills.length === 0)
+  $("active-pills").innerHTML = pills.join("")
+}
+
+function renderPopover() {
+  const pop = $("filter-popover")
+  if (pop.classList.contains("hidden")) return
+  const all = state.rawSandboxes?.sandboxes || []
+  if (!state.popoverField) {
+    pop.innerHTML = `<div class="popover-head"><span>Filter by</span><span></span></div><div class="popover-list">${FILTER_FIELDS.map(({ key, label }) => {
+      const sel = state.filters[key].length
+      return `<button type="button" class="pop-item" data-pick-field="${key}"><span>${esc(label)}</span><span class="cnt">${sel ? `${sel} selected` : "›"}</span></button>`
+    }).join("")}</div>`
+    return
+  }
+  const meta = FILTER_FIELDS.find((f) => f.key === state.popoverField)
+  const scoped = filterItems(all, state.popoverField)
+  const counts = new Map()
+  for (const item of scoped) {
+    const v = fieldVal(item, state.popoverField)
+    counts.set(v, (counts.get(v) || 0) + 1)
+  }
+  for (const v of state.filters[state.popoverField]) if (!counts.has(v)) counts.set(v, 0)
+  const rows = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  pop.innerHTML = `<div class="popover-head"><button type="button" class="btn btn-ghost" style="padding:2px 6px;font-size:12px" data-pop-back="1">&larr; ${esc(meta.label)}</button><span class="cnt">${rows.length}</span></div><div class="popover-list">${
+    rows.length
+      ? rows.map(([val, cnt]) => {
+          const active = state.filters[state.popoverField].includes(val)
+          return `<button type="button" class="pop-item ${active ? "selected" : ""}" data-toggle-val="${esc(val)}"><span>${active ? "✓ " : ""}${esc(val)}</span><span class="cnt">${cnt}</span></button>`
+        }).join("")
+      : `<div class="empty" style="padding:12px">No values</div>`
+  }</div>`
+}
+
+function metricValueOfPoint(pt, metric) {
+  if (metric === "active") return { total: pt.active, active: pt.active }
+  if (metric === "cpu") return { total: pt.cpu, active: pt.activeCpu }
+  if (metric === "memory") return { total: pt.memoryMb / 1024, active: pt.activeMemoryMb / 1024 }
+  if (metric === "gpu") return { total: pt.gpuCount, active: pt.activeGpuCount }
+  return { total: pt.total, active: pt.active }
+}
+
+function metricValueOfSeries(pt, metric) {
+  if (metric === "active") return pt.active
+  if (metric === "cpu") return pt.cpu
+  if (metric === "memory") return pt.memoryMb / 1024
+  if (metric === "gpu") return pt.gpuCount
+  return pt.total
+}
+
+function renderTotalChart(h) {
+  const svg = $("chart-total")
+  const legend = $("legend-total")
+  const pts = h?.points || []
+  const unitLabel = { count: "sandboxes", active: "active", cpu: "vCPU", memory: "GiB", gpu: "GPUs" }[state.metric]
+  $("chart-total-sub").textContent = state.metric === "active" ? `Active (${unitLabel})` : `Total vs Active (${unitLabel})`
+  if (!pts.length) {
+    svg.innerHTML = `<text x="50%" y="50%" text-anchor="middle" fill="var(--muted)" font-size="13">No history points yet</text>`
+    legend.innerHTML = ""
+    return
+  }
+  const W = 560, H = 220, pad = { l: 42, r: 12, t: 12, b: 26 }
+  const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b
+  const vals = pts.map((p) => ({ ts: p.ts, ...metricValueOfPoint(p, state.metric) }))
+  const maxY = Math.max(1, ...vals.map((v) => Math.max(v.total, v.active)))
+  const minT = pts[0].ts, maxT = pts[pts.length - 1].ts
+  const xOf = (t) => pad.l + (maxT === minT ? iw / 2 : ((t - minT) / (maxT - minT)) * iw)
+  const yOf = (v) => pad.t + ih - (v / maxY) * ih
+  const line = (fn) => vals.map((v, i) => `${i === 0 ? "M" : "L"}${xOf(v.ts).toFixed(1)},${yOf(fn(v)).toFixed(1)}`).join(" ")
+  const grid = [0, 0.5, 1].map((f) => {
+    const y = pad.t + ih * (1 - f)
+    return `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y}" y2="${y}" stroke="var(--border)" stroke-dasharray="2,3"/>` +
+      `<text x="${pad.l - 6}" y="${y + 4}" text-anchor="end" fill="var(--muted)" font-size="10">${fmtNum(maxY * f)}</text>`
+  }).join("")
+  const xTicks = [0, 0.5, 1].map((f) => {
+    const t = minT + (maxT - minT) * f
+    const d = new Date(t)
+    const lbl = state.range === "24h"
+      ? d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC" })
+      : d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
+    return `<text x="${xOf(t)}" y="${H - 6}" text-anchor="${f === 0 ? "start" : f === 1 ? "end" : "middle"}" fill="var(--muted)" font-size="10">${lbl}</text>`
+  }).join("")
+
+  let hoverLine = ""
+  if (state.hoverTs !== null) {
+    const hx = xOf(state.hoverTs)
+    hoverLine = `<line x1="${hx}" x2="${hx}" y1="${pad.t}" y2="${pad.t + ih}" stroke="var(--border-strong)" stroke-width="1"/>`
+  }
+
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`)
+  svg.innerHTML = `${grid}${xTicks}` +
+    (state.metric !== "active" ? `<path d="${line((v) => v.total)}" fill="none" stroke="${PALETTE[1]}" stroke-width="2"/>` : "") +
+    `<path d="${line((v) => v.active)}" fill="none" stroke="${PALETTE[0]}" stroke-width="2"/>` +
+    hoverLine +
+    `<rect class="hit" x="${pad.l}" y="${pad.t}" width="${iw}" height="${ih}" fill="transparent"/>`
+
+  legend.innerHTML = (state.metric !== "active" ? `<span class="legend-item"><span class="swatch" style="background:${PALETTE[1]}"></span>Total</span>` : "") +
+    `<span class="legend-item"><span class="swatch" style="background:${PALETTE[0]}"></span>Active</span>`
+
+  bindHover(svg, pts.map((p) => p.ts), pad.l, iw, (ts) => {
+    const pt = vals.find((v) => v.ts === ts)
+    if (!pt) return null
+    const rows = state.metric === "active"
+      ? [{ label: "Active", color: PALETTE[0], val: fmtNum(pt.active) }]
+      : [{ label: "Total", color: PALETTE[1], val: fmtNum(pt.total) }, { label: "Active", color: PALETTE[0], val: fmtNum(pt.active) }]
+    return { ts, rows }
+  })
+}
+
+function renderStackedChart(svgId, legendId, h, dim) {
+  const svg = $(svgId), legend = $(legendId)
+  const bd = h?.breakdowns?.[dim]
+  const pts = h?.points || []
+  if (!bd || !bd.seriesKeys.length || !pts.length) {
+    svg.innerHTML = `<text x="50%" y="50%" text-anchor="middle" fill="var(--muted)" font-size="13">No series data</text>`
+    legend.innerHTML = ""
+    return
+  }
+  const W = 560, H = 220, pad = { l: 42, r: 12, t: 12, b: 26 }
+  const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b
+  const timestamps = pts.map((p) => p.ts)
+  const minT = timestamps[0], maxT = timestamps[timestamps.length - 1]
+  const xOf = (t) => pad.l + (maxT === minT ? iw / 2 : ((t - minT) / (maxT - minT)) * iw)
+  const yOf = (frac) => pad.t + ih - frac * ih
+
+  const byTs = new Map()
+  for (const s of bd.series) {
+    let m = byTs.get(s.ts)
+    if (!m) { m = new Map(); byTs.set(s.ts, m) }
+    m.set(s.series, metricValueOfSeries(s, state.metric))
+  }
+
+  const keys = bd.seriesKeys
+  const cum = timestamps.map((ts) => {
+    const m = byTs.get(ts) || new Map()
+    let sum = 0
+    for (const k of keys) sum += m.get(k) || 0
+    let acc = 0
+    return keys.map((k) => {
+      const v = m.get(k) || 0
+      const y0 = sum > 0 ? acc / sum : 0
+      acc += v
+      const y1 = sum > 0 ? acc / sum : 0
+      return { y0, y1, v, sum }
+    })
+  })
+
+  const areas = keys.map((k, ki) => {
+    const top = timestamps.map((ts, ti) => `${ti === 0 ? "M" : "L"}${xOf(ts).toFixed(1)},${yOf(cum[ti][ki].y1).toFixed(1)}`).join(" ")
+    const bot = [...timestamps].reverse().map((ts, ri) => {
+      const ti = timestamps.length - 1 - ri
+      return `L${xOf(ts).toFixed(1)},${yOf(cum[ti][ki].y0).toFixed(1)}`
+    }).join(" ")
+    return `<path d="${top} ${bot} Z" fill="${PALETTE[ki % PALETTE.length]}" fill-opacity="0.78"/>`
+  }).join("")
+
+  const grid = [0, 0.5, 1].map((f) => {
+    const y = yOf(f)
+    return `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y}" y2="${y}" stroke="var(--border)" stroke-dasharray="2,3"/>` +
+      `<text x="${pad.l - 6}" y="${y + 4}" text-anchor="end" fill="var(--muted)" font-size="10">${Math.round(f * 100)}%</text>`
+  }).join("")
+  const xTicks = [0, 0.5, 1].map((f) => {
+    const t = minT + (maxT - minT) * f
+    const d = new Date(t)
+    const lbl = state.range === "24h"
+      ? d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC" })
+      : d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })
+    return `<text x="${xOf(t)}" y="${H - 6}" text-anchor="${f === 0 ? "start" : f === 1 ? "end" : "middle"}" fill="var(--muted)" font-size="10">${lbl}</text>`
+  }).join("")
+
+  let hoverLine = ""
+  if (state.hoverTs !== null) {
+    const hx = xOf(state.hoverTs)
+    hoverLine = `<line x1="${hx}" x2="${hx}" y1="${pad.t}" y2="${pad.t + ih}" stroke="var(--text)" stroke-opacity="0.6" stroke-width="1"/>`
+  }
+
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`)
+  svg.innerHTML = `${grid}${areas}${xTicks}${hoverLine}<rect class="hit" x="${pad.l}" y="${pad.t}" width="${iw}" height="${ih}" fill="transparent"/>`
+  legend.innerHTML = keys.map((k, i) => `<span class="legend-item"><span class="swatch" style="background:${PALETTE[i % PALETTE.length]}"></span>${esc(k)}</span>`).join("")
+
+  bindHover(svg, timestamps, pad.l, iw, (ts) => {
+    const ti = timestamps.indexOf(ts)
+    if (ti < 0) return null
+    const rows = keys.map((k, ki) => {
+      const cell = cum[ti][ki]
+      const pct = cell.sum > 0 ? Math.round((cell.v / cell.sum) * 100) : 0
+      return { label: k, color: PALETTE[ki % PALETTE.length], val: `${fmtNum(cell.v)} (${pct}%)` }
+    })
+    return { ts, rows }
+  })
+}
+
+function bindHover(svg, timestamps, padL, iw, tipBuilder) {
+  const hit = svg.querySelector(".hit")
+  if (!hit || !timestamps.length) return
+  hit.addEventListener("mousemove", (ev) => {
+    const rect = hit.getBoundingClientRect()
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)))
+    const idx = Math.round(frac * (timestamps.length - 1))
+    const ts = timestamps[idx]
+    const info = tipBuilder(ts)
+    if (!info) return
+    const tt = $("tooltip")
+    tt.innerHTML = `<div class="tooltip-time">${esc(fmtUtc(info.ts))}</div>` +
+      info.rows.map((r) => `<div class="tooltip-row"><span class="tooltip-label"><span class="swatch" style="background:${r.color}"></span>${esc(r.label)}</span><span>${esc(r.val)}</span></div>`).join("")
+    tt.classList.remove("hidden")
+    const x = Math.min(window.innerWidth - tt.offsetWidth - 12, ev.clientX + 14)
+    const y = Math.min(window.innerHeight - tt.offsetHeight - 12, ev.clientY + 14)
+    tt.style.left = `${Math.max(8, x)}px`
+    tt.style.top = `${Math.max(8, y)}px`
+  })
+  hit.addEventListener("mouseleave", () => {
+    $("tooltip").classList.add("hidden")
+  })
+}
+
+function renderCharts() {
+  const h = state.history
+  if (!h) return
+  $("history-meta").textContent = h.resolvedBasis === "recorded"
+    ? `${h.snapshotStats.snapshotsInRange} recorded snapshots (${h.intervalMinutes}m interval)`
+    : `Lifecycle reconstruction (${h.snapshotStats.totalSnapshots} snapshots recorded so far)`
+  renderTotalChart(h)
+  renderStackedChart("chart-team", "legend-team", h, "team")
+  renderStackedChart("chart-project", "legend-project", h, "project")
+  renderStackedChart("chart-owner", "legend-owner", h, "owner")
+}
+
+function renderNotes() {
+  const lines = []
+  const h = state.history
+  if (h) {
+    const basisNote = h.resolvedBasis === "recorded"
+      ? `History: 15-minute recorded snapshots (${h.snapshotStats.snapshotsInRange} in window, ${h.snapshotStats.totalSnapshots} total).`
+      : `History: reconstructed from sandbox lifecycle timestamps (${h.snapshotStats.totalSnapshots} 15-minute snapshots stored so far).`
+    lines.push(basisNote)
+  }
+  const all = state.rawSandboxes?.sandboxes || []
+  const filtered = filterItems(all)
+  const sum = summarize(filtered, state.groupBy)
+  if (sum.missing > 0) {
+    lines.push(`Compute reporting: ${sum.missing} of ${sum.total} matching sandboxes have no reported resources yet.`)
+  }
+  $("footer-notes").innerHTML = lines.map((l) => `<div>${esc(l)}</div>`).join("")
+}
+
+function openModal(item) {
+  const r = item.resources
+  const resText = r ? `${r.cpu ?? "—"} vCPU · ${r.memory_mb ? fmtGib(r.memory_mb) : "—"} · ${r.gpu_count ?? (r.gpu ? 1 : 0)} GPU${r.gpu ? ` (${r.gpu})` : ""}` : "Not reported"
+  $("modal-body").innerHTML = `
+    <div class="modal-head">
+      <div>
+        <h3>${esc(item.name)}</h3>
+        <div class="subtitle mono">${esc(item.sandbox_id)}</div>
+      </div>
+      <button class="btn" id="close-modal" type="button">Close</button>
+    </div>
+    <dl class="kv">
+      <dt>Status</dt><dd><span class="badge ${esc(item.stateGroup)}">${esc(item.status)}</span> (${esc(item.type)} · ${esc(item.source)})</dd>
+      <dt>Owner / Team</dt><dd>${esc(item.owner)} · ${esc(item.team)}</dd>
+      <dt>Project</dt><dd>${esc(item.project)}</dd>
+      <dt>Provider</dt><dd>${esc(item.provider || "—")}${item.provider_id ? ` <span class="mono">(${esc(item.provider_id)})</span>` : ""}</dd>
+      <dt>Repo / Branch</dt><dd>${esc(item.repo || "—")}${item.branch ? ` @ <span class="mono">${esc(item.branch)}</span>` : ""}</dd>
+      <dt>Resources</dt><dd>${esc(resText)}</dd>
+      <dt>Created</dt><dd>${esc(item.created_at)}</dd>
+      <dt>Woke / Slept</dt><dd>${esc(item.woke_at || "—")} / ${esc(item.slept_at || "—")}</dd>
+      ${item.ended_at ? `<dt>Ended</dt><dd>${esc(item.ended_at)}</dd>` : ""}
+      ${item.run_id || item.env_name ? `<dt>RL Run / Env</dt><dd>${esc(item.run_id || "—")} · ${esc(item.env_name || "—")}</dd>` : ""}
+    </dl>
+    <pre class="json">${esc(JSON.stringify({ tags: item.tags, metadata: item.metadata }, null, 2))}</pre>`
+  $("modal-backdrop").classList.remove("hidden")
+  $("close-modal").addEventListener("click", () => $("modal-backdrop").classList.add("hidden"))
+}
+
+function renderAll() {
+  renderAlerts()
+  renderPills()
+  renderPopover()
+  if (!state.rawSandboxes) return
+  const { sources, fetchedAt, sandboxes: all } = state.rawSandboxes
+  const parts = []
+  if (sources.tracking.configured !== false || sources.tracking.count > 0) parts.push(`sbx-tracking (${sources.tracking.count})`)
+  parts.push(`control plane (${sources.state.count})`)
+  parts.push(`updated ${fmtRel(fetchedAt)}`)
+  $("subtitle").textContent = parts.join(" · ")
+
+  const filtered = filterItems(all)
+  const sum = summarize(filtered, state.groupBy)
+
+  $("stats").innerHTML = [
+    { label: "Sandboxes", val: fmtNum(sum.total), note: `${sum.dev} dev · ${sum.rl} rl` },
+    { label: "Active", val: fmtNum(sum.active), note: `${sum.asleep} asleep · ${sum.ended} ended` },
+    { label: "Active GPUs", val: fmtNum(sum.gpu), note: sum.missing ? `${sum.total - sum.missing}/${sum.total} reported` : "all reported" },
+    { label: "Active vCPU", val: fmtNum(sum.cpu), note: `${fmtGib(sum.mem)} active RAM` },
+    { label: "People & teams", val: `${sum.owners} / ${sum.teams}`, note: `${sum.projects} projects` },
+  ].map((s) => `<div class="stat"><div class="stat-label">${esc(s.label)}</div><div class="stat-value">${esc(s.val)}</div><div class="stat-note">${esc(s.note)}</div></div>`).join("")
+
+  // Summary table
+  const sumEl = $("summary-table")
+  if (!sum.groups.length) {
+    sumEl.innerHTML = `<div class="empty">No sandboxes match the current filters.</div>`
+  } else {
+    sumEl.innerHTML = `<table><thead><tr><th>${esc(state.groupBy)}</th><th class="num">Total</th><th class="num">Active</th><th class="num">Asleep</th><th class="num">Ended</th><th class="num">Reported</th><th class="num">Active vCPU</th><th class="num">Total vCPU</th><th class="num">Total RAM</th><th class="num">Active GPUs</th></tr></thead><tbody>${
+      sum.groups.map((g) => {
+        const rep = g.total ? `${g.total - g.missing}/${g.total}` : "—"
+        return `<tr><td><strong>${esc(g.key)}</strong></td><td class="num">${g.total}</td><td class="num">${g.active}</td><td class="num">${g.asleep}</td><td class="num">${g.ended}</td><td class="num">${rep}</td><td class="num">${fmtNum(g.activeCpu)}</td><td class="num">${fmtNum(g.totalCpu)}</td><td class="num">${fmtGib(g.totalMem)}</td><td class="num">${fmtNum(g.activeGpu)}</td></tr>`
+      }).join("")
+    }</tbody></table>`
+  }
+
+  // Inventory table
+  const invNeedle = state.invSearch.trim().toLowerCase()
+  const rows = invNeedle
+    ? filtered.filter((s) => `${s.name} ${s.sandbox_id} ${s.owner} ${s.project} ${s.repo || ""} ${s.branch || ""}`.toLowerCase().includes(invNeedle))
+    : filtered
+  $("inventory-count").textContent = `${rows.length} sandbox${rows.length === 1 ? "" : "es"}`
+  const invEl = $("inventory-table")
+  if (!rows.length) {
+    invEl.innerHTML = `<div class="empty">No matching sandboxes.</div>`
+  } else {
+    invEl.innerHTML = `<table><thead><tr><th>Name</th><th>Status</th><th>Type</th><th>Owner</th><th>Team</th><th>Project</th><th>Provider</th><th class="num">vCPU</th><th class="num">RAM</th><th class="num">GPUs</th><th>Created</th></tr></thead><tbody>${
+      rows.map((s) => `<tr class="clickable" data-sbx-id="${esc(s.sandbox_id)}"><td class="mono">${esc(s.name)}</td><td><span class="badge ${esc(s.stateGroup)}">${esc(s.status)}</span></td><td>${esc(s.type)}</td><td>${esc(s.owner)}</td><td>${esc(s.team)}</td><td>${esc(s.project)}</td><td>${esc(s.provider || "—")}</td><td class="num">${s.resources?.cpu ?? "—"}</td><td class="num">${s.resources?.memory_mb ? fmtGib(s.resources.memory_mb) : "—"}</td><td class="num">${s.resources ? (s.resources.gpu_count ?? (s.resources.gpu ? 1 : 0)) : "—"}</td><td>${esc(fmtRel(s.created_at))}</td></tr>`).join("")
+    }</tbody></table>`
+    invEl.querySelectorAll("tr[data-sbx-id]").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        const found = rows.find((r) => r.sandbox_id === tr.dataset.sbxId)
+        if (found) openModal(found)
+      })
+    })
+  }
+
+  renderCharts()
+  renderNotes()
+}
+
+// Wire controls
+$("search-input").value = state.q
+$("metric-select").value = state.metric
+$("basis-select").value = state.basis
+$("groupby-select").value = state.groupBy
+const updateRangeSeg = () => {
+  $("range-seg").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.range === state.range))
+}
+updateRangeSeg()
+
+let qTimer
+$("search-input").addEventListener("input", (e) => {
+  state.q = e.target.value
+  syncUrl()
+  renderAll()
+  clearTimeout(qTimer)
+  qTimer = setTimeout(loadHistory, 250)
+})
+$("inv-search").addEventListener("input", (e) => { state.invSearch = e.target.value; renderAll() })
+$("metric-select").addEventListener("change", (e) => { state.metric = e.target.value; syncUrl(); renderCharts() })
+$("basis-select").addEventListener("change", (e) => { state.basis = e.target.value; syncUrl(); loadHistory() })
+$("groupby-select").addEventListener("change", (e) => { state.groupBy = e.target.value; syncUrl(); renderAll() })
+$("range-seg").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-range]")
+  if (!btn) return
+  state.range = btn.dataset.range
+  updateRangeSeg()
+  syncUrl()
+  loadHistory()
+})
+$("refresh-btn").addEventListener("click", loadAll)
+$("reset-btn").addEventListener("click", () => {
+  for (const { key } of FILTER_FIELDS) state.filters[key] = []
+  state.q = ""
+  $("search-input").value = ""
+  syncUrl()
+  renderAll()
+  loadHistory()
+})
+
+$("filter-btn").addEventListener("click", (e) => {
+  e.stopPropagation()
+  state.popoverField = null
+  $("filter-popover").classList.toggle("hidden")
+  renderPopover()
+})
+$("filter-popover").addEventListener("click", (e) => {
+  e.stopPropagation()
+  const pick = e.target.closest("[data-pick-field]")
+  if (pick) { state.popoverField = pick.dataset.pickField; renderPopover(); return }
+  if (e.target.closest("[data-pop-back]")) { state.popoverField = null; renderPopover(); return }
+  const tog = e.target.closest("[data-toggle-val]")
+  if (tog && state.popoverField) {
+    const val = tog.dataset.toggleVal
+    const arr = state.filters[state.popoverField]
+    const idx = arr.indexOf(val)
+    if (idx >= 0) arr.splice(idx, 1)
+    else arr.push(val)
+    syncUrl()
+    renderAll()
+    loadHistory()
+  }
+})
+$("active-pills").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-rm-field]")
+  if (!btn) return
+  const arr = state.filters[btn.dataset.rmField]
+  const idx = arr.indexOf(btn.dataset.rmVal)
+  if (idx >= 0) arr.splice(idx, 1)
+  syncUrl()
+  renderAll()
+  loadHistory()
+})
+document.addEventListener("click", () => $("filter-popover").classList.add("hidden"))
+$("modal-backdrop").addEventListener("click", (e) => { if (e.target === $("modal-backdrop")) $("modal-backdrop").classList.add("hidden") })
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { $("modal-backdrop").classList.add("hidden"); $("filter-popover").classList.add("hidden") } })
+
+$("csv-btn").addEventListener("click", () => {
+  const items = filterItems(state.rawSandboxes?.sandboxes || [])
+  const cols = ["sandbox_id", "name", "type", "status", "stateGroup", "owner", "team", "project", "provider", "source", "cpu", "memory_mb", "gpu_count", "repo", "branch", "created_at"]
+  const cell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`
+  const csv = [cols.join(","), ...items.map((s) => cols.map((c) => c === "cpu" ? cell(s.resources?.cpu) : c === "memory_mb" ? cell(s.resources?.memory_mb) : c === "gpu_count" ? cell(s.resources?.gpu_count ?? (s.resources?.gpu ? 1 : "")) : cell(s[c])).join(","))].join("\n")
+  const a = document.createElement("a")
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }))
+  a.download = `sandboxes-${new Date().toISOString().slice(0, 10)}.csv`
+  a.click()
+})
+
+loadAll()
+</script>
+</body>
+</html>
