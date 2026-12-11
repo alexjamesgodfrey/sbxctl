@@ -3,10 +3,24 @@ import { createHash, randomBytes } from "node:crypto"
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
+import { Effect } from "effect"
+import { makeEngine } from "../src/core/engine.ts"
 import { encodeCompactPayload } from "../src/core/guest.ts"
+import { STATE_DIR } from "../src/core/host.ts"
+import type { CoreSettings, ImageSpec, SandboxPlugin } from "../src/core/plugin.ts"
+import { Store } from "../src/core/state.ts"
+import type { AgentClaimSessionResult, AgentClaimStreamResult, AgentClient } from "../src/providers/nitro/agent-client.ts"
+import { createAwsServices } from "../src/providers/nitro/aws.ts"
+import { createCluster } from "../src/providers/nitro/cluster.ts"
+import { createImageBuilder } from "../src/providers/nitro/images.ts"
+import { imageHash, nitroWith, resolveNitroOptions, setInProcessNitroScheduler } from "../src/providers/nitro/index.ts"
+import { AGENT_NONCE_ANN, s3SnapshotId } from "../src/providers/nitro/types.ts"
 import { generateSelfSignedCa, x509SubjectHash } from "../src/providers/nitro/x509.ts"
+import { fakeNitro } from "./fake-nitro.ts"
+import { createFakeK8sServer, makeK8sTransport, makeStubProxyAndAgentClients, mkNode, mkStandbyPod, seedSharedProxiesOnFakeK8s } from "./helpers/nitro-cluster.ts"
 import {
   COMP,
+  DAEMON_BIN,
   GUEST_DIR,
   LAUNCH_SH,
   LAYER_PY,
@@ -23,6 +37,7 @@ import {
   runPyModule,
   signCache,
   startRangeFakeS3,
+  startRustBlobCache,
 } from "./helpers/nitro-guest.ts"
 
 const scope = createTestScope()
@@ -685,6 +700,181 @@ finally: layer._sidecar_json, layer._put_bytes_with_retry, layer._proxy_upload_s
       )
       expect(pyRes.stderr).toBe("")
       expect(pyRes.status).toBe(0)
+    },
+  )
+})
+
+describe("Cross-track integration: Seam C (engine -> Nitro warm-standby -> launch.sh --claim) & Seam D (cluster.ts direct-restore.json -> launch.sh -> Rust blob-cache HMAC)", () => {
+  const TEST_IMAGE: ImageSpec = { base: "debian:bookworm-slim", steps: [{ id: "base", order: 0, commands: ["RUN echo ok"] }] }
+  const TEST_SETTINGS: CoreSettings = {
+    cpu: 2, memoryMiB: 4096, timeoutHours: 1, idleMinutes: 30, keepSnapshots: 2,
+    git: { name: "Test", email: "test@example.com" }, welcome: { enabled: false, prompt: "" },
+    repos: [], repoPanes: {}, image: [], ports: [], preview: {},
+  }
+
+  test.skipIf(!hasPython || !hasOpenssl)(
+    "Seam C: engine.up() -> Nitro warm-standby getCompactBundle -> launch.sh --claim unpacks bundle & go-* flag and skips uploadCompact",
+    async () => {
+      setInProcessNitroScheduler(null)
+      const dir = scope.mkTmpDir("sbx-seam-c-")
+      const { runDir, nitroDir, snapDir } = makeClaimDirs(dir, "pod")
+      const img = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(TEST_IMAGE, "linux/arm64")}`
+
+      const srv = createFakeK8sServer({
+        initialNodes: [mkNode("node-c", { images: [img], internalIp: "10.88.0.1" })],
+        initialPods: [
+          mkStandbyPod("standby-c1", {
+            nodeName: "node-c", image: img, uid: "uid-standby-c1", resourceVersion: "11",
+            expires: new Date(Date.now() + 300_000).toISOString(), podIP: "10.88.0.10",
+            annotations: { [AGENT_NONCE_ANN]: "nonce-seam-c" },
+          }),
+        ],
+      })
+      scope.add(() => srv.stop())
+      const { egressCaHash } = seedSharedProxiesOnFakeK8s(srv, { nodeNames: ["node-c"], nodeInternalIp: "10.88.0.1", blobCacheSvcIp: "172.20.88.2" })
+
+      const clusterName = `seam-c-${Date.now()}`
+      const ownPrefix = join(STATE_DIR, "nitro", `us-west-2-${clusterName}`)
+      scope.add(() => {
+        rmSync(`${ownPrefix}.kubeconfig`, { force: true })
+        rmSync(`${ownPrefix}.token`, { force: true })
+      })
+
+      const execCommands: string[] = []
+      const fifoReader = runCmd("bash", ["-c", `cat "${join(runDir, "sbx-claim-fifo")}"`])
+      const claimEnv = { ...process.env, SBX_RUN_DIR: runDir, SBX_NITRO_DIR: nitroDir, SBX_SNAPSHOT_DIR: snapDir }
+      const { sharedProxyClient } = makeStubProxyAndAgentClients()
+      const stubAgentClient = {
+        claimWithSession: async (_target: any, opts: { readonly claim: Record<string, unknown>; readonly onLine?: (l: string) => void }): Promise<AgentClaimSessionResult> => {
+          expect((await runCmd("bash", [LAUNCH_SH, "--claim"], { stdin: JSON.stringify(opts.claim), env: claimEnv })).status).toBe(0)
+          return { status: 200, topology: "direct", sessionRegistered: true, agentStarted: true, done: (async () => { opts.onLine?.("E:ssh:ready"); opts.onLine?.("S:ready") })() }
+        },
+        claimStream: async (_target: any, payload: Record<string, unknown>, onLine: (l: string) => void): Promise<AgentClaimStreamResult> => {
+          expect((await runCmd("bash", [LAUNCH_SH, "--claim"], { stdin: JSON.stringify(payload), env: claimEnv })).status).toBe(0)
+          return { status: 200, topology: "direct", done: (async () => { onLine("E:ssh:ready"); onLine("S:ready") })() }
+        },
+        start: async () => ({ ok: true }), invalidateTunnel: () => {}, close: () => {},
+      } as unknown as AgentClient
+
+      const transport = makeK8sTransport(srv, fakeNitro(), {
+        sharedProxyClient,
+        agentClient: stubAgentClient,
+        onAwsFetch: (url) => (url.startsWith("https://secretsmanager.") ? { status: 200, headers: new Headers(), text: async () => JSON.stringify({ SecretString: JSON.stringify({ token: "tok-val" }) }), body: null } : null),
+        execWs: async (wsUrl) => {
+          const cmds = new URL(wsUrl).searchParams.getAll("command")
+          execCommands.push(cmds[cmds.length - 1] ?? "")
+          return { code: 0, stdout: "", stderr: "" }
+        },
+      })
+      const providerDef = nitroWith({ region: "us-west-2", cluster: clusterName }, { transport, imageBuilder: { ensure: async () => img } })
+      const samplePlugin: SandboxPlugin = {
+        id: "sample", kind: "tool",
+        sandbox: () => ({ egress: [{ domain: "api.example.com", headers: { Authorization: "Bearer ${token}" }, secret: "egress-tok" }] }),
+        guest: () => ({ files: [{ path: "/run/sbx/custom.txt", content: "from-engine-compact-bundle\n", mode: "644" }], steps: [{ kind: "boot", order: 55, name: "sample", script: "#!/bin/sh\necho hi\n" }] }),
+      }
+      const engine = await Effect.runPromise(
+        makeEngine({ name: "nitro-c", base: "nitro-c", dir, source: dir, provider: providerDef, providers: [providerDef], plugins: [samplePlugin], settings: TEST_SETTINGS, shared: false }, new Store(":memory:")).pipe(Effect.provide(providerDef.layer)),
+      )
+      const events: string[] = []
+      await Effect.runPromise(engine.up("warm-e2e", { open: false, onBootEvent: (ev) => void events.push(ev) }))
+
+      expect((await fifoReader).stdout).toBe("go\n")
+      expect(existsSync(join(runDir, "sbx-bundle-ready"))).toBe(true)
+      expect(readFileSync(join(runDir, "sbx-bundle", "custom.txt"), "utf8")).toBe("from-engine-compact-bundle\n")
+      expect(readFileSync(join(runDir, "sbx-bundle", "boot.d", "55-sample.sh"), "utf8")).toBe("#!/bin/sh\necho hi\n")
+      const claimCmd = JSON.parse(readFileSync(join(runDir, "sbx-claim-command.json"), "utf8")) as string[]
+      const flagMatch = /\/run\/sbx\/(go-[0-9a-f]+)/.exec(claimCmd.join(" "))
+      expect(flagMatch).not.toBeNull()
+      expect(existsSync(join(runDir, "sbx-bundle", flagMatch![1]!))).toBe(true)
+      expect(readFileSync(join(nitroDir, "egress-ca.hash"), "utf8")).toBe(x509SubjectHash("sbx-egress-ca"))
+      expect(readFileSync(join(nitroDir, "egress-ca.hash"), "utf8")).toBe(egressCaHash)
+      expect(execCommands.some((c) => c.includes("bash -s"))).toBe(false)
+      expect(events).toEqual(["created", "ssh:ready"])
+    },
+  )
+
+  test.skipIf(!DAEMON_BIN || !hasPython || !hasCurl || !hasJq || !hasOpenssl)(
+    "Seam D: cluster.ts direct-restore.json -> launch.sh --restore pull-through passes Rust blob-cache Mode 2 HMAC and extracts base/delta/docker to exact overlay dirs",
+    async () => {
+      setInProcessNitroScheduler(null)
+      const dir = scope.mkTmpDir("sbx-seam-d-")
+      const baseBlob = makeArchive({ "upper/base.txt": "from-base-layer\n" })
+      const deltaBlob = makeArchive({ "upper/delta.txt": "from-delta-layer\n" })
+      const dockerBlob = makeArchive({ "docker/containers.json": '{"ok":true}\n' })
+      const s3Origin = await startRangeFakeS3(scope, "seam-d-bkt")
+      s3Origin.objects.set("snapshots/base-d1.tar.zst", baseBlob)
+      s3Origin.objects.set("snapshots/delta-d1.tar.zst", deltaBlob)
+      s3Origin.objects.set("snapshots/docker-d1.tar.zst", dockerBlob)
+
+      const hmacKey = "seam-d-real-hmac-key"
+      const bc = await startRustBlobCache(scope, dir, { cache_dir: join(dir, "cache"), max_bytes: 128 * 1024 * 1024, hmac_key: hmacKey })
+
+      const img = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(TEST_IMAGE, "linux/arm64")}`
+      const k8sServer = createFakeK8sServer({ initialNodes: [mkNode("node-d", { images: [img], internalIp: "10.88.0.1" })] })
+      scope.add(() => k8sServer.stop())
+      seedSharedProxiesOnFakeK8s(k8sServer, { nodeNames: ["node-d"], nodeInternalIp: "10.88.0.1", blobCacheKey: hmacKey, blobCacheSvcIp: "172.20.88.2" })
+
+      const clusterName = `seam-d-${Date.now()}`
+      const ownPrefix = join(STATE_DIR, "nitro", `us-west-2-${clusterName}`)
+      scope.add(() => {
+        rmSync(`${ownPrefix}.kubeconfig`, { force: true })
+        rmSync(`${ownPrefix}.token`, { force: true })
+      })
+
+      const snapId = `snap-d-${Date.now()}`
+      const manifest = {
+        version: 2, kind: "delta", id: snapId, image: img, arch: "arm64", compression: COMP,
+        dataKey: "snapshots/delta-d1.tar.zst", sizeBytes: deltaBlob.length,
+        base: { id: "base-d1", dataKey: "snapshots/base-d1.tar.zst", compression: COMP, sizeBytes: baseBlob.length },
+        dockerKey: "snapshots/docker-d1.tar.zst", dockerCompression: COMP, dockerSizeBytes: dockerBlob.length,
+        sandbox: "sbx-seam-d", createdAt: new Date().toISOString(),
+      }
+      let capturedDirectRestoreJson = ""
+      const { sharedProxyClient } = makeStubProxyAndAgentClients()
+      const stubAgentClient = {
+        claimStream: async (_target: any, payload: Record<string, unknown>, onLine: (l: string) => void): Promise<AgentClaimStreamResult> => {
+          capturedDirectRestoreJson = String(payload.directRestoreJson ?? "")
+          return { status: 200, topology: "direct", done: (async () => { onLine("S:ready") })() }
+        },
+        invalidateTunnel: () => {}, close: () => {},
+      } as unknown as AgentClient
+
+      const transport = makeK8sTransport(k8sServer, fakeNitro(), {
+        sharedProxyClient,
+        agentClient: stubAgentClient,
+        onAwsFetch: (url) => (url.includes(".s3.") && url.includes(`snapshots/${snapId}.json`) ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null } : null),
+      })
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: clusterName })
+      const rawAws = createAwsServices(cfg, transport)
+      const aws = { ...rawAws, presignS3Get: async (_bucket: string, key: string) => `${s3Origin.url}/${key}?X-Amz-Signature=deadbeef&X-Amz-Expires=300` }
+      const cluster = createCluster(cfg, aws, createImageBuilder(cfg, aws, transport), transport)
+      await cluster.create({ name: "sbx-seam-d", image: { snapshot: s3SnapshotId(snapId) }, cpu: 2, memoryMiB: 4096, timeoutSeconds: 0, command: ["sleep", "infinity"], spec: { env: {}, sidecars: [], egress: [] } }, () => {})
+
+      expect(capturedDirectRestoreJson.length).toBeGreaterThan(20)
+      const directPath = join(dir, "direct-restore.json")
+      writeFileSync(directPath, capturedDirectRestoreJson.replaceAll("http://172.20.88.2:8081", bc.base))
+      const restorePath = writeJson(dir, "restore.json", { base: { compression: COMP }, delta: { compression: COMP }, docker: { compression: COMP } })
+      const tokenPath = join(dir, "token")
+      writeFileSync(tokenPath, "tok")
+
+      const disk1 = join(dir, "disk-1")
+      const r1 = await runCmd("bash", [LAUNCH_SH, "--restore", disk1, restorePath, "", tokenPath, LAYER_PY, directPath])
+      expect(r1.status).toBe(0)
+      expect(r1.stderr).toContain("part=base mode=pull_through")
+      expect(r1.stderr).toContain("part=delta mode=pull_through")
+      expect(r1.stderr).toContain("part=docker mode=pull_through")
+      expect(bc.stdout() + bc.stderr()).not.toContain("forbidden")
+      expect(readFileSync(join(disk1, "base", "upper", "base.txt"), "utf8")).toBe("from-base-layer\n")
+      expect(readFileSync(join(disk1, "upper", "delta.txt"), "utf8")).toBe("from-delta-layer\n")
+      expect(readFileSync(join(disk1, "docker", "containers.json"), "utf8")).toBe('{"ok":true}\n')
+      expect(existsSync(join(disk1, "delta"))).toBe(false)
+      expect(existsSync(join(disk1, "docker", "docker"))).toBe(false)
+      const s3AfterFirst = s3Origin.getCount
+      expect(s3AfterFirst).toBeGreaterThanOrEqual(3)
+
+      const disk2 = join(dir, "disk-2")
+      expect((await runCmd("bash", [LAUNCH_SH, "--restore", disk2, restorePath, "", tokenPath, LAYER_PY, directPath])).status).toBe(0)
+      expect(s3Origin.getCount).toBe(s3AfterFirst)
     },
   )
 })

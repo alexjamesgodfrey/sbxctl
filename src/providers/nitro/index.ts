@@ -32,11 +32,22 @@ import { createAwsServices } from "./aws.ts"
 import { createCluster, type Running } from "./cluster.ts"
 import { createImageBuilder, type ImageBuilder } from "./images.ts"
 import { createReservations, reserveCommands } from "./reserve.ts"
-import { defaultNitroTransport, instanceId, resolveNitroOptions, RESERVATION_KEY, shortMessage, type NitroOptions, type NitroTransport } from "./types.ts"
+import {
+  AGENT_NONCE_ANN,
+  defaultNitroTransport,
+  instanceId,
+  resolveNitroOptions,
+  RESERVATION_KEY,
+  SHARED_PROXY_ANN,
+  shortMessage,
+  type NitroOptions,
+  type NitroTransport,
+} from "./types.ts"
 
 export { dockerfileOf, imageHash, type ImageBuilder } from "./images.ts"
 export { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroScheduler } from "./scheduler.ts"
 export {
+  AGENT_NONCE_ANN,
   diskSnapshotId,
   parseInstanceId,
   parsePrebuiltId,
@@ -45,6 +56,7 @@ export {
   RESERVATION_KEY,
   resolveNitroOptions,
   s3SnapshotId,
+  SHARED_PROXY_ANN,
   type ExitRecord,
   type NitroConfig,
   type NitroOptions,
@@ -79,20 +91,26 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
 
   const instance = (running: Running): ProviderInstance => ({
     id: instanceId(running.pod, running.boot),
-    exec: (command, options) => attempt("exec", () => cluster.execIn(running.pod, "sandbox", command, options)),
+    ...(running.bundleDelivered ? { bundleDelivered: true } : {}),
+    ...(running.bootStream
+      ? {
+          streamBoot: (_payload, onLine, options) => attempt("boot stream", () => running.bootStream!.consume(onLine, options)),
+        }
+      : {}),
+    exec: (command, options) => attempt("exec", () => cluster.execIn(running.pod, "sandbox", command, options, running)),
     alive: attempt("alive", () => cluster.alive(running)),
     ...(running.companions.length
       ? { awaitSidecars: attempt("sidecars", () => Promise.all(running.companions.map((name) => cluster.waitRunning(name, "a pod next to the sandbox"))).then(() => undefined)) }
       : {}),
     snapshot: attempt("snapshot", () => cluster.snapshot(running)),
     stopAndSnapshot: attempt("snapshot", () => cluster.stopAndSnapshot(running)),
-    terminate: attempt("stop", () => cluster.stop(running.sandboxKey ?? running.pod)),
+    terminate: attempt("stop", () => cluster.stop(running.sandboxKey ?? running.pod, { running })),
     // Legacy disk-backed sandboxes keep a standalone PVC that `destroy` removes; S3-backed ones
     // use ephemeral disks that Kubernetes removes with the pod.
     ...(running.legacyDisk
       ? {
           destroy: attempt("remove", async () => {
-            await Promise.all([cluster.stop(running.sandboxKey ?? running.pod), cluster.removeDisk(running.legacyDisk!)])
+            await Promise.all([cluster.stop(running.sandboxKey ?? running.pod, { running }), cluster.removeDisk(running.legacyDisk!)])
           }),
         }
       : {}),
@@ -102,10 +120,21 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     // good for a later connection (a connection is carried by the process that asked).
     connectToken: (port) =>
       attempt("connect", async () => {
-        const local = await cluster.forward(running.pod, port, running.sandboxKey)
+        const local = await cluster.forward(running.pod, port, running)
         return { url: `http://127.0.0.1:${local}`, token: "port-forward" }
       }),
     sidecarExec: (sidecar, command, options) => attempt(`exec in ${sidecar}`, () => cluster.execIn(cluster.sidecarPod(running.sandboxKey ?? running.pod, sidecar), "sidecar", command, options)),
+    ...(running.sharedProxy
+      ? {
+          admitEdgePerson: (person, creds) => attempt("admit edge person", () => cluster.admitEdgePerson(running, person, creds)),
+        }
+      : {}),
+    openDirectTunnel: (port) => cluster.openDirectTunnel(running, port),
+    ...(!running.legacyDisk
+      ? {
+          rollbackInPlace: (req) => attempt("rollback", () => cluster.rollbackInPlace(running, req)),
+        }
+      : {}),
   })
 
   const service: SandboxProviderShape = {
@@ -127,8 +156,11 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     buildImage: (spec, { announceBuild }) => attempt("build image", () => cluster.buildImage(spec, announceBuild)),
     find: (id) => attempt("find", () => cluster.find(id).then((running) => (running ? instance(running) : null))),
     ...(cluster.listRunning ? { listRunning: attempt("list running", () => cluster.listRunning!()) } : {}),
-    ...(transport.execWs ? { directExec: (id: string, command: string, options) => attempt("exec", () => cluster.directExec(id, command, options)) } : {}),
+    ...(transport.execWs || transport.agentClient
+      ? { directExec: (id: string, command: string, options) => attempt("exec", () => cluster.directExec(id, command, options)) }
+      : {}),
     deleteSnapshot: (id) => attempt("remove", () => cluster.deleteSnapshot(id).then(() => undefined)),
+    validateRestoreSnapshot: (id) => attempt("restore", () => cluster.validateRestoreSnapshot(id)),
     exitSnapshot: (id, { waitSeconds }) => attempt("exit", () => cluster.exitSnapshot(id, waitSeconds)),
     discardExitSnapshot: (id) => attempt("discard exit", () => cluster.discardExitSnapshot(id)),
     hasSecret: (name) => attempt(`secret ${name}`, () => aws.hasSecret(name)),
@@ -145,7 +177,14 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     layer: Layer.effect(
       SandboxProvider,
       Effect.gen(function* () {
-        yield* Effect.addFinalizer(() => Effect.sync(() => cluster.closeForwards()))
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() =>
+            cluster
+              .flushPendingPatches()
+              .catch(() => undefined)
+              .finally(() => cluster.dispose()),
+          ),
+        )
         return service
       }),
     ),

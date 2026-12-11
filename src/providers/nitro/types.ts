@@ -9,6 +9,7 @@ import { run, sleep, STATE_DIR, type RunResult } from "../../core/host.ts"
 import { fitName } from "../../core/names.ts"
 import { bridgeDirectTunnelLoopback } from "../../core/loopback-bridge.ts"
 import { SbxError, type DirectTunnel } from "../../core/provider.ts"
+import type { AgentClient, SharedProxyClient } from "./agent-client.ts"
 import { combineSignals, toBytes } from "./util.ts"
 
 /**
@@ -177,6 +178,8 @@ export interface NitroTransport {
   readonly fetch?: NitroFetch
   readonly execWs?: NitroExecWs
   readonly portForwardWs?: NitroPortForwardWs
+  readonly sharedProxyClient?: SharedProxyClient
+  readonly agentClient?: AgentClient
 }
 
 const nitroFetch: NitroFetch = (url, init = {}) => {
