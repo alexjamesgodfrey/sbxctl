@@ -247,8 +247,7 @@ fn parse_args(args: &[String]) -> Result<DaemonArgs, (i32, String)> {
             "--pid-file" => out.pid_file = take_val(&mut i, a)?,
             "--mount-request" => out.mount_request = take_val(&mut i, a)?,
             "--mount-response" => out.mount_response = take_val(&mut i, a)?,
-            // Accepted for daemon CLI parity with nydus.py daemon:
-            "--nydusd" | "--nydus-root" | "--nydusd-pid-file" | "--fuse-threads" | "--threads" => {
+            "--threads" => {
                 let _ = take_val(&mut i, a)?;
             }
             "--no-mount" => out.no_mount = true,
@@ -471,7 +470,7 @@ async fn handle_mount_stack(ctx: &Arc<AppCtx>, req: MountStackReq) -> Result<ser
             let _ = write_atomic_private(&l.pid_file, format!("{pid}\n").as_bytes());
         }
         emit_timing(&format!(
-            "sbx-timing: phase=nydus_mount mode=nfs part={} rtts={rtts} size={tot_sz} prep_ms={prep_ms}",
+            "sbx-timing: phase=lazy_mount mode=nfs part={} rtts={rtts} size={tot_sz} prep_ms={prep_ms}",
             l.part
         ));
         mounts_out.push(MountPartRes {
@@ -886,7 +885,7 @@ fn main() {
         unsafe { libc::close(rfd) };
         let s = String::from_utf8_lossy(&msg).trim().to_string();
         if !s.starts_with("OK ") {
-            eprintln!("sbx: nydus nfs daemon failed: {}", if s.is_empty() { "no ready status" } else { &s });
+            eprintln!("sbx: sbx-nfs daemon failed: {}", if s.is_empty() { "no ready status" } else { &s });
             std::process::exit(1);
         }
         std::process::exit(0);

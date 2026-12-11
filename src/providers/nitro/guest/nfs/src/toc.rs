@@ -1,4 +1,4 @@
-//! 1-RTT `.nydus` EOF trailer (`rafs.blob.toc` / `image.boot` / `blob.meta`) parser.
+//! 1-RTT `.rafs` EOF trailer (`rafs.blob.toc` / `image.boot` / `blob.meta`) parser.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -99,10 +99,10 @@ fn parse_tar_size(field: &[u8]) -> Result<u64, TailError> {
         .map_err(|_| TailError::Invalid(format!("invalid tar size field: {raw:?}")))
 }
 
-pub fn parse_nydus_toc_tail(tail: &[u8], total_size: u64) -> Result<TocInfo, TailError> {
+pub fn parse_rafs_toc_tail(tail: &[u8], total_size: u64) -> Result<TocInfo, TailError> {
     if total_size < TAR_BLOCK as u64 {
         return Err(TailError::Invalid(format!(
-            "nydus blob too small: {total_size}"
+            "rafs blob too small: {total_size}"
         )));
     }
     if tail.len() < TAR_BLOCK {
@@ -125,7 +125,7 @@ pub fn parse_nydus_toc_tail(tail: &[u8], total_size: u64) -> Result<TocInfo, Tai
     if hdr_name == TOC_ENTRY_NAME {
         if entry_sz == 0 || entry_sz % TOC_ENTRY_SIZE != 0 || entry_sz > MAX_TOC_BYTES {
             return Err(TailError::Invalid(format!(
-                "invalid Nydus TOC size: {entry_sz}"
+                "invalid RAFS TOC size: {entry_sz}"
             )));
         }
         let needed = entry_sz + TAR_BLOCK;
@@ -149,7 +149,7 @@ pub fn parse_nydus_toc_tail(tail: &[u8], total_size: u64) -> Result<TocInfo, Tai
                 && comp_bits != TOC_FLAG_LZ4_BLOCK
             {
                 return Err(TailError::Invalid(format!(
-                    "unsupported Nydus TOC compressor flags: {flags:#x}"
+                    "unsupported RAFS TOC compressor flags: {flags:#x}"
                 )));
             }
             let nb = &ent[8..24];
@@ -215,12 +215,12 @@ pub fn parse_nydus_toc_tail(tail: &[u8], total_size: u64) -> Result<TocInfo, Tai
         );
     } else {
         return Err(TailError::Invalid(format!(
-            "unsupported Nydus EOF trailer: {hdr_name:?}"
+            "unsupported RAFS EOF trailer: {hdr_name:?}"
         )));
     }
 
     if !entries.contains_key("image.boot") {
-        return Err(TailError::Invalid("Nydus TOC missing image.boot".into()));
+        return Err(TailError::Invalid("RAFS TOC missing image.boot".into()));
     }
 
     Ok(TocInfo {
@@ -290,7 +290,7 @@ pub fn extract_boot_and_meta(
     tail_start: u64,
     total_size: u64,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>, TocInfo), TailError> {
-    let info = parse_nydus_toc_tail(tail, total_size)?;
+    let info = parse_rafs_toc_tail(tail, total_size)?;
     let boot_ent = info
         .entries
         .get("image.boot")

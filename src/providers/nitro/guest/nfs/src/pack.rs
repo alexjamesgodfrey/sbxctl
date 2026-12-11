@@ -1322,7 +1322,7 @@ fn build_image_boot(
         let _ = rough_dir_len;
     }
 
-    // Start at meta_offset + 32 (root_nid = 1) so Nydus direct_v6's strict `offset > meta_offset` check passes.
+    // Start at meta_offset + 32 (root_nid = 1) so RAFS v6 direct_v6's strict `offset > meta_offset` check passes.
     let mut cur_meta_off = meta_offset + 32;
     for pos in 0..bfs_order.len() {
         let idx = bfs_order[pos];
@@ -1681,7 +1681,7 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
             args.compression_label.trim()
         };
         let loc_path = format!(
-            "/presign/upload/local?id={enc_id}&compression={}&part=upper&format=nydus",
+            "/presign/upload/local?id={enc_id}&compression={}&part=upper&format=rafs",
             url_encode(comp_label)
         );
         let (loc_status, loc_body) = http_post_json(
@@ -1729,7 +1729,7 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
             );
             return Err(PackError::fallback_pipe("POST /presign/upload/local missing key"));
         };
-        if !data_key.ends_with(".nydus") {
+        if !data_key.ends_with(".rafs") {
             let _ = http_post_json(
                 &upload_base,
                 &format!("/abort?id={enc_id}&part=upper"),
@@ -1739,7 +1739,7 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
                 Duration::from_secs(10),
             );
             return Err(PackError::fatal(format!(
-                "refusing non-.nydus local key {data_key:?}"
+                "refusing non-.rafs local key {data_key:?}"
             )));
         }
         let put_parsed = match parse_http_url(cache_put_url) {
@@ -2238,7 +2238,7 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
                             bctx[4..8].copy_from_slice(&(done.uncomp_len as u32).to_le_bytes());
                             batch_ctxs_raw.extend_from_slice(&bctx);
 
-                            // Upstream nydusd requires CHUNK_V2_FLAG_COMPRESSED on all batch chunks even if uncomp.
+                            // RAFS v6 direct batch readers require CHUNK_V2_FLAG_COMPRESSED on all batch chunks even if uncomp.
                             let bflag = CHUNK_V2_FLAG_BATCH | CHUNK_V2_FLAG_COMPRESSED;
                             for sf in items {
                                 let ci_idx = chunk_count;
@@ -2538,7 +2538,7 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let meta = PackMeta {
-        format: "nydus",
+        format: "rafs",
         compressor: comp_algo_name(args.compressor),
         size_bytes: total_size,
         toc_size_bytes,
@@ -2608,7 +2608,7 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
     }
 
     eprintln!(
-        "sbx-timing: phase=nydus_pack mode={} comp={} threads={} size={} toc={} boot={} boot_hot={} prefix={} ms={}",
+        "sbx-timing: phase=rafs_pack mode={} comp={} threads={} size={} toc={} boot={} boot_hot={} prefix={} ms={}",
         if direct_upload { "rust_direct" } else { "rust" },
         meta.compressor,
         threads,

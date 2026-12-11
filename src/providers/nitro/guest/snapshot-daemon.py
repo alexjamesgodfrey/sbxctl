@@ -914,7 +914,7 @@ def _normalize_restore_layer(raw: object) -> dict | None:
         return None
     dk = data_key.strip()
     fmt = raw.get("format")
-    fmt_str = str(fmt).strip() if isinstance(fmt, str) and fmt.strip() else ("nydus" if dk.endswith(".nydus") else "tar")
+    fmt_str = str(fmt).strip() if isinstance(fmt, str) and fmt.strip() else ("rafs" if dk.endswith(".rafs") else "tar")
     toc_raw = raw.get("tocSizeBytes") if raw.get("tocSizeBytes") is not None else raw.get("toc_size_bytes")
     try:
         toc_sz = int(toc_raw) if toc_raw is not None else 0
@@ -926,8 +926,8 @@ def _normalize_restore_layer(raw: object) -> dict | None:
         "compression": str(raw.get("compression") or "zstd"),
         "size_bytes": int(raw.get("sizeBytes") if raw.get("sizeBytes") is not None else (raw.get("size_bytes") or 0)),
     }
-    if fmt_str == "nydus":
-        out["format"] = "nydus"
+    if fmt_str == "rafs":
+        out["format"] = "rafs"
     if toc_sz > 0:
         out["toc_size_bytes"] = toc_sz
     return out
@@ -2199,7 +2199,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(404, {"error": "no restore delta archive configured"})
                     return None
                 dk = str(sess.restore_delta["data_key"])
-                fmt = str(sess.restore_delta.get("format") or ("nydus" if dk.endswith(".nydus") else "tar"))
+                fmt = str(sess.restore_delta.get("format") or ("rafs" if dk.endswith(".rafs") else "tar"))
                 return (
                     part,
                     dk,
@@ -2213,7 +2213,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(404, {"error": "no restore snapshot configured"})
                     return None
                 dk = str(sess.restore_base["data_key"])
-                fmt = str(sess.restore_base.get("format") or ("nydus" if dk.endswith(".nydus") else "tar"))
+                fmt = str(sess.restore_base.get("format") or ("rafs" if dk.endswith(".rafs") else "tar"))
                 return (
                     part,
                     dk,
@@ -2229,7 +2229,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(404, {"error": f"no restore layer {layer_name!r} configured"})
                     return None
                 dk = str(layer["data_key"])
-                fmt = str(layer.get("format") or ("nydus" if dk.endswith(".nydus") else "tar"))
+                fmt = str(layer.get("format") or ("rafs" if dk.endswith(".rafs") else "tar"))
                 return (
                     f"layer:{layer_name}",
                     dk,
@@ -2331,8 +2331,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 "sizeBytes": size_bytes,
                 "url": s3_url,
             }
-            if restore_fmt == "nydus":
-                resp["format"] = "nydus"
+            if restore_fmt == "rafs":
+                resp["format"] = "rafs"
                 if toc_size_bytes > 0:
                     resp["tocSizeBytes"] = toc_size_bytes
             cache_get = daemon.sign_cache_url("GET", restore_key, expires=PRESIGN_TTL_SECONDS)
@@ -2486,13 +2486,13 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 self.close_connection = True
                 self._send_json(400, {"error": "part must be upper or docker"})
                 return
-            if fmt not in ("tar", "nydus"):
+            if fmt not in ("tar", "rafs"):
                 self.close_connection = True
-                self._send_json(400, {"error": "format must be tar or nydus"})
+                self._send_json(400, {"error": "format must be tar or rafs"})
                 return
-            if fmt == "nydus" and part != "upper":
+            if fmt == "rafs" and part != "upper":
                 self.close_connection = True
-                self._send_json(400, {"error": "nydus format is only supported for part=upper"})
+                self._send_json(400, {"error": "rafs format is only supported for part=upper"})
                 return
 
             upload_key = (snap_id, part)
@@ -2515,8 +2515,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 sess.upload_aborts[upload_key] = abort_ev
 
             ext = "zst" if compression == "zstd" else "gz"
-            if part == "upper" and fmt == "nydus":
-                data_key = f"snapshots/{snap_id}.nydus"
+            if part == "upper" and fmt == "rafs":
+                data_key = f"snapshots/{snap_id}.rafs"
                 content_type = "application/octet-stream"
             else:
                 data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
@@ -2753,11 +2753,11 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             if part not in ("upper", "docker"):
                 self._send_json(400, {"error": "part must be upper or docker"})
                 return
-            if fmt not in ("tar", "nydus"):
-                self._send_json(400, {"error": "format must be tar or nydus"})
+            if fmt not in ("tar", "rafs"):
+                self._send_json(400, {"error": "format must be tar or rafs"})
                 return
-            if fmt == "nydus" and part != "upper":
-                self._send_json(400, {"error": "nydus format is only supported for part=upper"})
+            if fmt == "rafs" and part != "upper":
+                self._send_json(400, {"error": "rafs format is only supported for part=upper"})
                 return
 
             upload_key = (snap_id, part)
@@ -2784,8 +2784,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(409, {"error": "snapshot id already exists"})
                     return
                 ext = "zst" if compression == "zstd" else "gz"
-                if part == "upper" and fmt == "nydus":
-                    data_key = f"snapshots/{snap_id}.nydus"
+                if part == "upper" and fmt == "rafs":
+                    data_key = f"snapshots/{snap_id}.rafs"
                     content_type = "application/octet-stream"
                 else:
                     data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
@@ -2837,11 +2837,11 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             if mode not in ("single", "multipart"):
                 self._send_json(400, {"error": "mode must be single or multipart"})
                 return
-            if fmt not in ("tar", "nydus"):
-                self._send_json(400, {"error": "format must be tar or nydus"})
+            if fmt not in ("tar", "rafs"):
+                self._send_json(400, {"error": "format must be tar or rafs"})
                 return
-            if fmt == "nydus" and part != "upper":
-                self._send_json(400, {"error": "nydus format is only supported for part=upper"})
+            if fmt == "rafs" and part != "upper":
+                self._send_json(400, {"error": "rafs format is only supported for part=upper"})
                 return
             try:
                 count = min(max(1, int((qs.get("parts") or ["16"])[0])), 64)
@@ -2865,8 +2865,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 sess.uploading.add(upload_key)
 
             ext = "zst" if compression == "zstd" else "gz"
-            if part == "upper" and fmt == "nydus":
-                data_key = f"snapshots/{snap_id}.nydus"
+            if part == "upper" and fmt == "rafs":
+                data_key = f"snapshots/{snap_id}.rafs"
                 content_type = "application/octet-stream"
             else:
                 data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
@@ -3078,7 +3078,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "id": snap_id,
                     "part": part,
                     "compression": entry["compression"],
-                    "format": entry.get("format") or ("nydus" if str(entry["data_key"]).endswith(".nydus") else "tar"),
+                    "format": entry.get("format") or ("rafs" if str(entry["data_key"]).endswith(".rafs") else "tar"),
                     "data_key": entry["data_key"],
                     "size_bytes": size_bytes,
                     **({"toc_size_bytes": toc_size_bytes} if toc_size_bytes is not None else {}),
@@ -3131,7 +3131,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             allowed_local_keys = {
                 f"snapshots/{snap_id}.tar.zst": ("upper", "zstd", "tar"),
                 f"snapshots/{snap_id}.tar.gz": ("upper", "gzip", "tar"),
-                f"snapshots/{snap_id}.nydus": ("upper", "zstd", "nydus"),
+                f"snapshots/{snap_id}.rafs": ("upper", "zstd", "rafs"),
                 f"snapshots/{snap_id}.docker.tar.zst": ("docker", "zstd", "tar"),
                 f"snapshots/{snap_id}.docker.tar.gz": ("docker", "gzip", "tar"),
             }
@@ -3175,7 +3175,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 for p_name, p_entry in existing_pending.items():
                     if p_entry.get("local_flushed"):
                         dk_p = str(p_entry["data_key"])
-                        fmt_p = str(p_entry.get("format") or ("nydus" if dk_p.endswith(".nydus") else "tar"))
+                        fmt_p = str(p_entry.get("format") or ("rafs" if dk_p.endswith(".rafs") else "tar"))
                         keys_to_head.setdefault(p_name, (dk_p, str(p_entry["compression"]), fmt_p))
 
             if keys_to_head and (not daemon.cache_url or not daemon.cache_key):
@@ -3292,7 +3292,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
 
                 now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 upper_size = int(upper_entry["size_bytes"])
-                upper_fmt = str(upper_entry.get("format") or ("nydus" if str(upper_entry["data_key"]).endswith(".nydus") else "tar"))
+                upper_fmt = str(upper_entry.get("format") or ("rafs" if str(upper_entry["data_key"]).endswith(".rafs") else "tar"))
                 upper_toc_sz = int(upper_entry.get("toc_size_bytes") or 0)
                 manifest: dict[str, object] = {
                     "version": 2,
@@ -3306,8 +3306,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "sandbox": sess.sandbox,
                     "createdAt": now,
                 }
-                if upper_fmt == "nydus":
-                    manifest["format"] = "nydus"
+                if upper_fmt == "rafs":
+                    manifest["format"] = "rafs"
                     if upper_toc_sz > 0:
                         manifest["tocSizeBytes"] = upper_toc_sz
                 if daemon.node_name:
@@ -3321,9 +3321,9 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         "compression": sess.restore_base["compression"],
                         "sizeBytes": int(sess.restore_base.get("size_bytes") or 0),
                     }
-                    rb_fmt = str(sess.restore_base.get("format") or ("nydus" if str(sess.restore_base["data_key"]).endswith(".nydus") else "tar"))
-                    if rb_fmt == "nydus":
-                        base_ref["format"] = "nydus"
+                    rb_fmt = str(sess.restore_base.get("format") or ("rafs" if str(sess.restore_base["data_key"]).endswith(".rafs") else "tar"))
+                    if rb_fmt == "rafs":
+                        base_ref["format"] = "rafs"
                         rb_toc = int(sess.restore_base.get("toc_size_bytes") or 0)
                         if rb_toc > 0:
                             base_ref["tocSizeBytes"] = rb_toc
@@ -3356,7 +3356,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         "key": str(entry["data_key"]),
                         "contentType": (
                             "application/octet-stream"
-                            if entry.get("format") == "nydus" or str(entry["data_key"]).endswith(".nydus")
+                            if entry.get("format") == "rafs" or str(entry["data_key"]).endswith(".rafs")
                             else ("application/zstd" if entry["compression"] == "zstd" else "application/gzip")
                         ),
                         "sizeBytes": int(entry["size_bytes"]),
@@ -3405,8 +3405,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "kind": kind,
                     "dataKey": upper_entry["data_key"],
                 }
-                if upper_fmt == "nydus":
-                    res["format"] = "nydus"
+                if upper_fmt == "rafs":
+                    res["format"] = "rafs"
                     if upper_toc_sz > 0:
                         res["tocSizeBytes"] = upper_toc_sz
                 if "base" in manifest and isinstance(manifest["base"], dict):

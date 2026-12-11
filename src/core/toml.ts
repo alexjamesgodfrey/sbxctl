@@ -98,7 +98,7 @@ export const DEFAULTS: Record<string, Section> = {
     sidecar_service_account: "", snapshot_service_account: "", snapshot_bucket: "", ecr_repo: "", disk_gib: 30, platform: "linux/arm64", kubeconfig: "", kube_context: "",
     // `sbx reserve`: how much room may be held on the cluster ahead of time, in sandboxes. 0: none.
     reserve: 0,
-    // "auto": .nydus lazy range-loaded image at >=64 MiB (.tar.zst below); "nydus"; or "tar".
+    // "auto": .rafs lazy range-loaded image at >=64 MiB (.tar.zst below); "rafs"; or "tar".
     snapshot_format: "auto",
   },
   sandbox: {

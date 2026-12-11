@@ -105,7 +105,7 @@ export const readSvcIp = (svc: KubeObject | null): string | null => {
 }
 
 export const inferSnapshotFormat = (part: { readonly dataKey: string; readonly format?: SnapshotFormat }): SnapshotFormat | undefined =>
-  part.format ?? (part.dataKey.endsWith(".nydus") ? "nydus" : undefined)
+  part.format ?? (part.dataKey.endsWith(".rafs") ? "rafs" : undefined)
 
 export const buildRestoreParts = (restore?: SnapshotManifest) => {
   const isDelta = restore?.kind === "delta" && Boolean(restore.base)
@@ -128,7 +128,7 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
         dataKey: rawBase.dataKey,
         compression: rawBase.compression,
         sizeBytes: rawBase.sizeBytes,
-        ...(baseFmt === "nydus" ? { format: baseFmt } : {}),
+        ...(baseFmt === "rafs" ? { format: baseFmt } : {}),
         ...(rawBase.tocSizeBytes ? { tocSizeBytes: rawBase.tocSizeBytes } : {}),
       }
     : undefined
@@ -139,7 +139,7 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
           dataKey: restore.dataKey,
           compression: restore.compression,
           sizeBytes: restore.sizeBytes,
-          ...(inferSnapshotFormat({ dataKey: restore.dataKey, format: restore.format }) === "nydus" ? { format: "nydus" as const } : {}),
+          ...(inferSnapshotFormat({ dataKey: restore.dataKey, format: restore.format }) === "rafs" ? { format: "rafs" as const } : {}),
           ...(restore.tocSizeBytes ? { tocSizeBytes: restore.tocSizeBytes } : {}),
         }
       : undefined
@@ -156,14 +156,14 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
     ? JSON.stringify({
         base: {
           compression: restoreBase.compression,
-          ...(restoreBase.format === "nydus" ? { format: "nydus" } : {}),
+          ...(restoreBase.format === "rafs" ? { format: "rafs" } : {}),
           ...(restoreBase.tocSizeBytes ? { tocSizeBytes: restoreBase.tocSizeBytes } : {}),
         },
         ...(restoreDelta
           ? {
               delta: {
                 compression: restoreDelta.compression,
-                ...(restoreDelta.format === "nydus" ? { format: "nydus" } : {}),
+                ...(restoreDelta.format === "rafs" ? { format: "rafs" } : {}),
                 ...(restoreDelta.tocSizeBytes ? { tocSizeBytes: restoreDelta.tocSizeBytes } : {}),
               },
             }
@@ -220,7 +220,7 @@ export const buildSnapshotSessionPayload = (opts: {
             dataKey: v.dataKey,
             compression: v.compression ?? "zstd",
             sizeBytes: v.sizeBytes ?? 0,
-            ...(inferSnapshotFormat({ dataKey: v.dataKey, format: v.format }) === "nydus" ? { format: "nydus" } : {}),
+            ...(inferSnapshotFormat({ dataKey: v.dataKey, format: v.format }) === "rafs" ? { format: "rafs" } : {}),
             ...(v.tocSizeBytes ? { tocSizeBytes: v.tocSizeBytes } : {}),
           },
         ]),
@@ -247,7 +247,7 @@ export const buildSnapshotSessionPayload = (opts: {
             dataKey: restoreBase.dataKey,
             compression: restoreBase.compression,
             sizeBytes: restoreBase.sizeBytes,
-            ...(restoreBase.format === "nydus" ? { format: restoreBase.format } : {}),
+            ...(restoreBase.format === "rafs" ? { format: restoreBase.format } : {}),
             ...(restoreBase.tocSizeBytes ? { tocSizeBytes: restoreBase.tocSizeBytes } : {}),
           },
         }
@@ -259,7 +259,7 @@ export const buildSnapshotSessionPayload = (opts: {
             dataKey: restoreDelta.dataKey,
             compression: restoreDelta.compression,
             sizeBytes: restoreDelta.sizeBytes,
-            ...(restoreDelta.format === "nydus" ? { format: restoreDelta.format } : {}),
+            ...(restoreDelta.format === "rafs" ? { format: restoreDelta.format } : {}),
             ...(restoreDelta.tocSizeBytes ? { tocSizeBytes: restoreDelta.tocSizeBytes } : {}),
           },
         }

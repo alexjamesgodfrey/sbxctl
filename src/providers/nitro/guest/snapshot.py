@@ -797,24 +797,24 @@ class SnapshotState:
         rb = cfg.get("restore_base")
         if isinstance(rb, dict) and rb.get("data_key"):
             rb_key = str(rb["data_key"])
-            rb_fmt = str(rb.get("format") or ("nydus" if rb_key.endswith(".nydus") else "tar"))
+            rb_fmt = str(rb.get("format") or ("rafs" if rb_key.endswith(".rafs") else "tar"))
             self.restore_base: dict | None = {
                 "id": str(rb.get("id") or cfg.get("restore_id") or ""),
                 "data_key": rb_key,
                 "compression": str(rb.get("compression") or "zstd"),
                 "size_bytes": int(rb.get("size_bytes") or 0),
-                **({"format": "nydus"} if rb_fmt == "nydus" else {}),
+                **({"format": "rafs"} if rb_fmt == "rafs" else {}),
                 **({"toc_size_bytes": int(rb.get("toc_size_bytes") or rb.get("tocSizeBytes") or 0)} if (rb.get("toc_size_bytes") or rb.get("tocSizeBytes")) else {}),
             }
         elif cfg.get("restore_key"):
             rk = str(cfg["restore_key"])
-            rk_fmt = str(cfg.get("restore_format") or ("nydus" if rk.endswith(".nydus") else "tar"))
+            rk_fmt = str(cfg.get("restore_format") or ("rafs" if rk.endswith(".rafs") else "tar"))
             self.restore_base = {
                 "id": str(cfg.get("restore_id") or ""),
                 "data_key": rk,
                 "compression": str(cfg.get("restore_compression") or "zstd"),
                 "size_bytes": int(cfg.get("restore_size_bytes") or 0),
-                **({"format": "nydus"} if rk_fmt == "nydus" else {}),
+                **({"format": "rafs"} if rk_fmt == "rafs" else {}),
             }
         else:
             self.restore_base = None
@@ -822,13 +822,13 @@ class SnapshotState:
         rdel = cfg.get("restore_delta")
         if isinstance(rdel, dict) and rdel.get("data_key"):
             rd_key = str(rdel["data_key"])
-            rd_fmt = str(rdel.get("format") or ("nydus" if rd_key.endswith(".nydus") else "tar"))
+            rd_fmt = str(rdel.get("format") or ("rafs" if rd_key.endswith(".rafs") else "tar"))
             self.restore_delta: dict | None = {
                 "id": str(rdel.get("id") or ""),
                 "data_key": rd_key,
                 "compression": str(rdel.get("compression") or "zstd"),
                 "size_bytes": int(rdel.get("size_bytes") or 0),
-                **({"format": "nydus"} if rd_fmt == "nydus" else {}),
+                **({"format": "rafs"} if rd_fmt == "rafs" else {}),
                 **({"toc_size_bytes": int(rdel.get("toc_size_bytes") or rdel.get("tocSizeBytes") or 0)} if (rdel.get("toc_size_bytes") or rdel.get("tocSizeBytes")) else {}),
             }
         else:
@@ -844,13 +844,13 @@ class SnapshotState:
                 lname = str(k or "").strip()
                 if lname and isinstance(v, dict) and (v.get("data_key") or v.get("dataKey")):
                     dk = str(v.get("data_key") or v.get("dataKey"))
-                    lfmt = str(v.get("format") or ("nydus" if dk.endswith(".nydus") else "tar"))
+                    lfmt = str(v.get("format") or ("rafs" if dk.endswith(".rafs") else "tar"))
                     self.restore_layers[lname] = {
                         "id": str(v.get("id") or ""),
                         "data_key": dk,
                         "compression": str(v.get("compression") or "zstd"),
                         "size_bytes": int(v.get("size_bytes") or v.get("sizeBytes") or 0),
-                        **({"format": "nydus"} if lfmt == "nydus" else {}),
+                        **({"format": "rafs"} if lfmt == "rafs" else {}),
                         **({"toc_size_bytes": int(v.get("toc_size_bytes") or v.get("tocSizeBytes") or 0)} if (v.get("toc_size_bytes") or v.get("tocSizeBytes")) else {}),
                     }
         elif isinstance(raw_layers, list):
@@ -858,14 +858,14 @@ class SnapshotState:
                 if isinstance(v, dict) and v.get("name") and (v.get("data_key") or v.get("dataKey")):
                     lname = str(v.get("name") or "").strip()
                     dk = str(v.get("data_key") or v.get("dataKey"))
-                    lfmt = str(v.get("format") or ("nydus" if dk.endswith(".nydus") else "tar"))
+                    lfmt = str(v.get("format") or ("rafs" if dk.endswith(".rafs") else "tar"))
                     if lname:
                         self.restore_layers[lname] = {
                             "id": str(v.get("id") or ""),
                             "data_key": dk,
                             "compression": str(v.get("compression") or "zstd"),
                             "size_bytes": int(v.get("size_bytes") or v.get("sizeBytes") or 0),
-                            **({"format": "nydus"} if lfmt == "nydus" else {}),
+                            **({"format": "rafs"} if lfmt == "rafs" else {}),
                             **({"toc_size_bytes": int(v.get("toc_size_bytes") or v.get("tocSizeBytes") or 0)} if (v.get("toc_size_bytes") or v.get("tocSizeBytes")) else {}),
                         }
 
@@ -1036,7 +1036,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     dk,
                     str(state.restore_delta.get("compression") or "zstd"),
                     int(state.restore_delta.get("size_bytes") or 0),
-                    str(state.restore_delta.get("format") or ("nydus" if dk.endswith(".nydus") else "tar")),
+                    str(state.restore_delta.get("format") or ("rafs" if dk.endswith(".rafs") else "tar")),
                     int(state.restore_delta.get("toc_size_bytes") or 0),
                 )
             if part == "base":
@@ -1049,7 +1049,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     dk,
                     str(state.restore_base.get("compression") or "zstd"),
                     int(state.restore_base.get("size_bytes") or 0),
-                    str(state.restore_base.get("format") or ("nydus" if dk.endswith(".nydus") else "tar")),
+                    str(state.restore_base.get("format") or ("rafs" if dk.endswith(".rafs") else "tar")),
                     int(state.restore_base.get("toc_size_bytes") or 0),
                 )
             if part == "layer":
@@ -1064,7 +1064,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     dk,
                     str(layer.get("compression") or "zstd"),
                     int(layer.get("size_bytes") or 0),
-                    str(layer.get("format") or ("nydus" if dk.endswith(".nydus") else "tar")),
+                    str(layer.get("format") or ("rafs" if dk.endswith(".rafs") else "tar")),
                     int(layer.get("toc_size_bytes") or 0),
                 )
             self._send_json(400, {"error": "part must be base, delta, docker, or layer"})
@@ -1134,8 +1134,8 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 "sizeBytes": size_bytes,
                 "url": s3_url,
             }
-            if restore_fmt == "nydus":
-                resp["format"] = "nydus"
+            if restore_fmt == "rafs":
+                resp["format"] = "rafs"
                 if toc_size_bytes > 0:
                     resp["tocSizeBytes"] = toc_size_bytes
             cache_get = state.sign_cache_url("GET", restore_key, expires=PRESIGN_TTL_SECONDS)
@@ -1360,13 +1360,13 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 self.close_connection = True
                 self._send_json(400, {"error": "part must be upper or docker"})
                 return
-            if fmt not in ("tar", "nydus"):
+            if fmt not in ("tar", "rafs"):
                 self.close_connection = True
-                self._send_json(400, {"error": "format must be tar or nydus"})
+                self._send_json(400, {"error": "format must be tar or rafs"})
                 return
-            if fmt == "nydus" and part != "upper":
+            if fmt == "rafs" and part != "upper":
                 self.close_connection = True
-                self._send_json(400, {"error": "nydus format is only supported for part=upper"})
+                self._send_json(400, {"error": "rafs format is only supported for part=upper"})
                 return
 
             upload_key = (snap_id, part)
@@ -1384,8 +1384,8 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
 
             t0 = time.monotonic()
             ext = "zst" if compression == "zstd" else "gz"
-            if part == "upper" and fmt == "nydus":
-                data_key = f"snapshots/{snap_id}.nydus"
+            if part == "upper" and fmt == "rafs":
+                data_key = f"snapshots/{snap_id}.rafs"
                 content_type = "application/octet-stream"
             else:
                 data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
@@ -1572,11 +1572,11 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             if mode not in ("single", "multipart"):
                 self._send_json(400, {"error": "mode must be single or multipart"})
                 return
-            if fmt not in ("tar", "nydus"):
-                self._send_json(400, {"error": "format must be tar or nydus"})
+            if fmt not in ("tar", "rafs"):
+                self._send_json(400, {"error": "format must be tar or rafs"})
                 return
-            if fmt == "nydus" and part != "upper":
-                self._send_json(400, {"error": "nydus format is only supported for part=upper"})
+            if fmt == "rafs" and part != "upper":
+                self._send_json(400, {"error": "rafs format is only supported for part=upper"})
                 return
             try:
                 count = min(max(1, int((qs.get("parts") or ["16"])[0])), 64)
@@ -1597,8 +1597,8 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 state.uploading.add(upload_key)
 
             ext = "zst" if compression == "zstd" else "gz"
-            if part == "upper" and fmt == "nydus":
-                data_key = f"snapshots/{snap_id}.nydus"
+            if part == "upper" and fmt == "rafs":
+                data_key = f"snapshots/{snap_id}.rafs"
                 content_type = "application/octet-stream"
             else:
                 data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
@@ -1750,7 +1750,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     "id": snap_id,
                     "part": part,
                     "compression": entry["compression"],
-                    "format": entry.get("format") or ("nydus" if str(entry["data_key"]).endswith(".nydus") else "tar"),
+                    "format": entry.get("format") or ("rafs" if str(entry["data_key"]).endswith(".rafs") else "tar"),
                     "data_key": entry["data_key"],
                     "size_bytes": size_bytes,
                     **({"toc_size_bytes": toc_size_bytes} if toc_size_bytes is not None else {}),
@@ -1826,7 +1826,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
 
                 now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 upper_size = int(upper_entry["size_bytes"])
-                upper_fmt = str(upper_entry.get("format") or ("nydus" if str(upper_entry["data_key"]).endswith(".nydus") else "tar"))
+                upper_fmt = str(upper_entry.get("format") or ("rafs" if str(upper_entry["data_key"]).endswith(".rafs") else "tar"))
                 upper_toc_sz = int(upper_entry.get("toc_size_bytes") or commit_toc_size or 0)
                 manifest: dict[str, object] = {
                     "version": 2,
@@ -1840,8 +1840,8 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     "sandbox": state.cfg["sandbox"],
                     "createdAt": now,
                 }
-                if upper_fmt == "nydus":
-                    manifest["format"] = "nydus"
+                if upper_fmt == "rafs":
+                    manifest["format"] = "rafs"
                     if upper_toc_sz > 0:
                         manifest["tocSizeBytes"] = upper_toc_sz
                 base_id = ""
@@ -1853,9 +1853,9 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                         "compression": state.restore_base["compression"],
                         "sizeBytes": int(state.restore_base.get("size_bytes") or 0),
                     }
-                    rb_fmt = str(state.restore_base.get("format") or ("nydus" if str(state.restore_base["data_key"]).endswith(".nydus") else "tar"))
-                    if rb_fmt == "nydus":
-                        base_ref["format"] = "nydus"
+                    rb_fmt = str(state.restore_base.get("format") or ("rafs" if str(state.restore_base["data_key"]).endswith(".rafs") else "tar"))
+                    if rb_fmt == "rafs":
+                        base_ref["format"] = "rafs"
                         rb_toc = int(state.restore_base.get("toc_size_bytes") or 0)
                         if rb_toc > 0:
                             base_ref["tocSizeBytes"] = rb_toc
@@ -1920,8 +1920,8 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 cache_warm_state = "ok" if "ok" in warm_results else ("err" if "err" in warm_results else "skip")
 
                 res: dict[str, object] = {"snapshot": full_id, "sizeBytes": upper_size, "kind": kind, "dataKey": upper_entry["data_key"]}
-                if upper_fmt == "nydus":
-                    res["format"] = "nydus"
+                if upper_fmt == "rafs":
+                    res["format"] = "rafs"
                     if upper_toc_sz > 0:
                         res["tocSizeBytes"] = upper_toc_sz
                 with state.lock:

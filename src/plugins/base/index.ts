@@ -140,24 +140,6 @@ export const base = (): SandboxPlugin => ({
     ...(ctx.provider?.name === "nitro"
       ? [
           {
-            id: "nydus",
-            order: 85,
-            commands: [
-              'RUN tmp=$(mktemp -d) && trap \'rm -rf "$tmp"\' EXIT' +
-                ' && arch=$(dpkg --print-architecture)' +
-                ' && case "$arch" in' +
-                ' amd64) sha="0647336102a9fb50490100a0bd1a6fd1ea31e063108333f3109d1881b64b08a4" ;;' +
-                ' arm64) sha="c23f0e87aebda171f62feecb4ed94d908dcf731be52ed5b961b667318b617164" ;;' +
-                ' *) echo "unsupported arch for nydus: $arch" >&2; exit 1 ;; esac' +
-                ' && curl -fsSL "https://github.com/dragonflyoss/nydus/releases/download/v2.4.6/nydus-static-v2.4.6-linux-${arch}.tgz" -o "$tmp/nydus.tgz"' +
-                ' && printf "%s  %s\\n" "$sha" "$tmp/nydus.tgz" | sha256sum -c -' +
-                ' && tar -xzf "$tmp/nydus.tgz" -C "$tmp"' +
-                ' && install -m 755 "$tmp/nydus-static/nydusd" /usr/local/bin/nydusd' +
-                ' && install -m 755 "$tmp/nydus-static/nydus-image" /usr/local/bin/nydus-image' +
-                ' && rm -rf "$tmp"',
-            ],
-          },
-          {
             id: "sbx-nfs",
             order: 86,
             commands: SBX_NFS_BUILD_COMMANDS,

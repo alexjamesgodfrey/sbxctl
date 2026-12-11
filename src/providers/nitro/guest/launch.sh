@@ -22,15 +22,14 @@ RUN_DIR="${SBX_RUN_DIR:-/run}"
 NITRO_DIR="${SBX_NITRO_DIR:-${RUN_DIR}/sbx-nitro}"
 RUNTIME_DIR="${SBX_RUNTIME_DIR:-/run/sbx-runtime}"
 SNAPSHOT_DIR="${SBX_SNAPSHOT_DIR:-${RUN_DIR}/sbx-snapshot}"
-LAZY_NYDUS_ROOT="${SBX_LAZY_NYDUS_ROOT:-${RUN_DIR}/nydus-root}"
-LAZY_BASE_DIR="${SBX_LAZY_BASE_DIR:-${LAZY_NYDUS_ROOT}/base}"
-LAZY_OVERLAY_PREFIX="${SBX_LAZY_OVERLAY_PREFIX:-${LAZY_NYDUS_ROOT}/overlay}"
+LAZY_ROOT="${SBX_LAZY_ROOT:-${RUN_DIR}/sbx-lazy}"
+LAZY_BASE_DIR="${SBX_LAZY_BASE_DIR:-${LAZY_ROOT}/base}"
+LAZY_OVERLAY_PREFIX="${SBX_LAZY_OVERLAY_PREFIX:-${LAZY_ROOT}/overlay}"
 LAZY_PIDS_FILE="${RUN_DIR}/sbx-lazy.pids"
-NYDUS_PROXY_PID_FILE="${RUN_DIR}/nydus-proxy.pid"
-NYDUS_PROXY_PORT_FILE="${RUN_DIR}/nydus-proxy.port"
-NYDUS_LAYERS_FILE="${RUN_DIR}/nydus-layers.json"
-NYDUS_CTRL_SOCK="${RUN_DIR}/nydus-ctrl.sock"
-NYDUSD_SHARED_PID_FILE="${RUN_DIR}/nydusd-shared.pid"
+LAZY_DAEMON_PID_FILE="${RUN_DIR}/sbx-nfs.pid"
+LAZY_DAEMON_PORT_FILE="${RUN_DIR}/sbx-nfs.port"
+LAZY_LAYERS_FILE="${RUN_DIR}/sbx-lazy-layers.json"
+LAZY_CTRL_SOCK="${RUN_DIR}/sbx-nfs.sock"
 # In the pod's own /run, which is not the sandbox's (never bind-mounted into $ROOT).
 READY="${RUN_DIR}/sbx-root-ready"
 FAILED="${RUN_DIR}/sbx-root-failed"
@@ -869,9 +868,9 @@ def id_from_url(u):
     qs = urllib.parse.parse_qs(parsed.query)
     key = (qs.get("key") or [""])[0]
     if key:
-        m = re.search(r"(?:^|/)([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.nydus)$", key)
+        m = re.search(r"(?:^|/)([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.rafs)$", key)
         return m.group(1) if m else key
-    m = re.search(r"/([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.nydus)$", parsed.path)
+    m = re.search(r"/([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.rafs)$", parsed.path)
     return m.group(1) if m else ""
 
 d = load(direct_p)
@@ -1040,117 +1039,71 @@ _sbx_upload_part_archive() {
   return 0
 }
 
-_sbx_upload_part_nydus() {
-  local nydus_py="$1" layer_py="$2" url="$3" snap_id="$4" src_upper="$5" local_keys_file="$6" toc_meta_file="$7" is_live="${8:-0}" allow_warn="${9:-1}"
+_sbx_upload_part_rafs() {
+  local layer_py="$1" url="$2" snap_id="$3" src_upper="$4" local_keys_file="$5" toc_meta_file="$6" is_live="${7:-0}" allow_warn="${8:-1}"
   local -a lpy_local_args=()
   [ -n "$local_keys_file" ] && lpy_local_args=(--local-keys-file "$local_keys_file")
   local -a toc_args=()
   [ -n "$toc_meta_file" ] && toc_args=(--toc-meta-file "$toc_meta_file")
 
   local sbx_nfs_bin=""
-  if [ "${SBX_DISABLE_NFS:-0}" != "1" ] && [ "${SBX_NYDUS_PACKER:-auto}" != "python" ] && declare -F _sbx_find_sbx_nfs >/dev/null 2>&1; then
+  if [ "${SBX_DISABLE_NFS:-0}" != "1" ] && declare -F _sbx_find_sbx_nfs >/dev/null 2>&1; then
     sbx_nfs_bin=$(_sbx_find_sbx_nfs || true)
   fi
+  [ -n "$sbx_nfs_bin" ] || {
+    echo "sbx: sbx-nfs binary not found for rafs snapshot pack" >&2
+    return 1
+  }
 
-  if [ -n "$sbx_nfs_bin" ]; then
-    local pack_threads=0
-    [ "$is_live" = "1" ] && pack_threads=4
-    local -a rust_pack_args=(--src "$src_upper" --exclude-throwaway --compressor lz4_block --threads "$pack_threads")
-    { [ "$is_live" = "1" ] || [ "$allow_warn" = "1" ]; } && rust_pack_args+=(--live)
-    [ -n "$toc_meta_file" ] && rust_pack_args+=(--meta-out "$toc_meta_file")
+  local pack_threads=0
+  [ "$is_live" = "1" ] && pack_threads=4
+  local -a rust_pack_args=(--src "$src_upper" --exclude-throwaway --compressor lz4_block --threads "$pack_threads")
+  { [ "$is_live" = "1" ] || [ "$allow_warn" = "1" ]; } && rust_pack_args+=(--live)
+  [ -n "$toc_meta_file" ] && rust_pack_args+=(--meta-out "$toc_meta_file")
 
-    local pack_err_file=""
-    pack_err_file=$(mktemp "${TMPDIR:-/tmp}/sbx-nydus-pack-err.XXXXXX" 2>/dev/null || true)
-    local rc=() pack_rc=1 put_rc=1 skip_pipe=0
+  local pack_err_file=""
+  pack_err_file=$(mktemp "${TMPDIR:-/tmp}/sbx-rafs-pack-err.XXXXXX" 2>/dev/null || true)
+  local rc=() pack_rc=1 put_rc=1 skip_pipe=0
 
-    if [ "${SBX_NYDUS_DIRECT_UPLOAD:-1}" != "0" ]; then
-      local -a direct_args=(--upload-url "$url" --token-file "${SNAPSHOT_DIR}/token" --snap-id "$snap_id" --compression-label zstd)
-      [ -n "$local_keys_file" ] && direct_args+=(--local-keys-file "$local_keys_file")
-      local direct_rc=0
-      if [ -n "$pack_err_file" ]; then
-        _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" "${direct_args[@]}" 2>"$pack_err_file" || direct_rc=$?
-      else
-        _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" "${direct_args[@]}" || direct_rc=$?
-      fi
-      if [ "$direct_rc" -eq 0 ]; then
-        if [ -n "$pack_err_file" ] && [ -s "$pack_err_file" ]; then
-          grep -E '^sbx-timing:' "$pack_err_file" >&2 || true
-        fi
-        [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
-        return 0
-      elif [ "$direct_rc" -eq 75 ]; then
-        echo "sbx: local blob-cache write-through rejected large nydus object (code=75); retrying sync S3" >&2
-        if ! command -v python3 >/dev/null 2>&1 || [ -z "$layer_py" ] || [ ! -f "$layer_py" ]; then
-          [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
-          echo "sbx: python3/layer.py missing for nydus sync-s3 retry" >&2
-          return 1
-        fi
-        if [ -n "$pack_err_file" ]; then
-          : > "$pack_err_file" 2>/dev/null || true
-          _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - 2>"$pack_err_file" \
-            | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} --sync-s3
-        else
-          _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - \
-            | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} --sync-s3
-        fi
-        rc=("${PIPESTATUS[@]}")
-        pack_rc="${rc[0]:-1}"
-        put_rc="${rc[1]:-1}"
-        skip_pipe=1
-      elif [ "$direct_rc" -eq 76 ]; then
-        if [ -n "$pack_err_file" ]; then
-          : > "$pack_err_file" 2>/dev/null || true
-        fi
-      else
-        local pack_err_tail=""
-        if [ -n "$pack_err_file" ] && [ -s "$pack_err_file" ]; then
-          cat "$pack_err_file" >&2
-          pack_err_tail=$(awk 'NF { line = $0 } END { print line }' "$pack_err_file" 2>/dev/null || true)
-        fi
-        [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
-        if [ -n "$pack_err_tail" ]; then
-          echo "sbx: snapshot nydus pack failed (${pack_err_tail})" >&2
-        else
-          echo "sbx: snapshot nydus pack failed" >&2
-        fi
-        return 1
-      fi
+  if [ "${SBX_LAZY_DIRECT_UPLOAD:-1}" != "0" ]; then
+    local -a direct_args=(--upload-url "$url" --token-file "${SNAPSHOT_DIR}/token" --snap-id "$snap_id" --compression-label zstd)
+    [ -n "$local_keys_file" ] && direct_args+=(--local-keys-file "$local_keys_file")
+    local direct_rc=0
+    if [ -n "$pack_err_file" ]; then
+      _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" "${direct_args[@]}" 2>"$pack_err_file" || direct_rc=$?
+    else
+      _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" "${direct_args[@]}" || direct_rc=$?
     fi
-
-    if [ "$skip_pipe" -eq 0 ]; then
+    if [ "$direct_rc" -eq 0 ]; then
+      if [ -n "$pack_err_file" ] && [ -s "$pack_err_file" ]; then
+        grep -E '^sbx-timing:' "$pack_err_file" >&2 || true
+      fi
+      [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
+      return 0
+    elif [ "$direct_rc" -eq 75 ]; then
+      echo "sbx: local blob-cache write-through rejected large rafs object (code=75); retrying sync S3" >&2
       if ! command -v python3 >/dev/null 2>&1 || [ -z "$layer_py" ] || [ ! -f "$layer_py" ]; then
         [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
-        echo "sbx: python3/layer.py missing for nydus snapshot upload fallback" >&2
+        echo "sbx: python3/layer.py missing for rafs sync-s3 retry" >&2
         return 1
       fi
       if [ -n "$pack_err_file" ]; then
+        : > "$pack_err_file" 2>/dev/null || true
         _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - 2>"$pack_err_file" \
-          | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} ${lpy_local_args[@]+"${lpy_local_args[@]}"}
+          | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format rafs ${toc_args[@]+"${toc_args[@]}"} --sync-s3
       else
         _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - \
-          | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} ${lpy_local_args[@]+"${lpy_local_args[@]}"}
+          | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format rafs ${toc_args[@]+"${toc_args[@]}"} --sync-s3
       fi
       rc=("${PIPESTATUS[@]}")
       pack_rc="${rc[0]:-1}"
       put_rc="${rc[1]:-1}"
-
-      if [ "$put_rc" -eq 75 ]; then
-        echo "sbx: local blob-cache write-through rejected large nydus object (code=75); retrying sync S3" >&2
-        if [ -n "$pack_err_file" ]; then
-          : > "$pack_err_file" 2>/dev/null || true
-          _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - 2>"$pack_err_file" \
-            | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} --sync-s3
-        else
-          _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - \
-            | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} --sync-s3
-        fi
-        rc=("${PIPESTATUS[@]}")
-        pack_rc="${rc[0]:-1}"
-        put_rc="${rc[1]:-1}"
+      skip_pipe=1
+    elif [ "$direct_rc" -eq 76 ]; then
+      if [ -n "$pack_err_file" ]; then
+        : > "$pack_err_file" 2>/dev/null || true
       fi
-    fi
-
-    if [ "$pack_rc" -ne 0 ]; then
+    else
       local pack_err_tail=""
       if [ -n "$pack_err_file" ] && [ -s "$pack_err_file" ]; then
         cat "$pack_err_file" >&2
@@ -1158,77 +1111,67 @@ _sbx_upload_part_nydus() {
       fi
       [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
       if [ -n "$pack_err_tail" ]; then
-        echo "sbx: snapshot nydus pack failed (${pack_err_tail})" >&2
+        echo "sbx: snapshot rafs pack failed (${pack_err_tail})" >&2
       else
-        echo "sbx: snapshot nydus pack failed" >&2
+        echo "sbx: snapshot rafs pack failed" >&2
       fi
       return 1
     fi
+  fi
+
+  if [ "$skip_pipe" -eq 0 ]; then
+    if ! command -v python3 >/dev/null 2>&1 || [ -z "$layer_py" ] || [ ! -f "$layer_py" ]; then
+      [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
+      echo "sbx: python3/layer.py missing for rafs snapshot upload fallback" >&2
+      return 1
+    fi
+    if [ -n "$pack_err_file" ]; then
+      _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - 2>"$pack_err_file" \
+        | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format rafs ${toc_args[@]+"${toc_args[@]}"} ${lpy_local_args[@]+"${lpy_local_args[@]}"}
+    else
+      _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - \
+        | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format rafs ${toc_args[@]+"${toc_args[@]}"} ${lpy_local_args[@]+"${lpy_local_args[@]}"}
+    fi
+    rc=("${PIPESTATUS[@]}")
+    pack_rc="${rc[0]:-1}"
+    put_rc="${rc[1]:-1}"
+
+    if [ "$put_rc" -eq 75 ]; then
+      echo "sbx: local blob-cache write-through rejected large rafs object (code=75); retrying sync S3" >&2
+      if [ -n "$pack_err_file" ]; then
+        : > "$pack_err_file" 2>/dev/null || true
+        _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - 2>"$pack_err_file" \
+          | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format rafs ${toc_args[@]+"${toc_args[@]}"} --sync-s3
+      else
+        _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - \
+          | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format rafs ${toc_args[@]+"${toc_args[@]}"} --sync-s3
+      fi
+      rc=("${PIPESTATUS[@]}")
+      pack_rc="${rc[0]:-1}"
+      put_rc="${rc[1]:-1}"
+    fi
+  fi
+
+  if [ "$pack_rc" -ne 0 ]; then
+    local pack_err_tail=""
     if [ -n "$pack_err_file" ] && [ -s "$pack_err_file" ]; then
-      grep -E '^sbx-timing:' "$pack_err_file" >&2 || true
+      cat "$pack_err_file" >&2
+      pack_err_tail=$(awk 'NF { line = $0 } END { print line }' "$pack_err_file" 2>/dev/null || true)
     fi
     [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
-    if [ "$put_rc" -ne 0 ]; then
-      echo "sbx: snapshot nydus upload failed (upload=$put_rc)" >&2
-      return 1
+    if [ -n "$pack_err_tail" ]; then
+      echo "sbx: snapshot rafs pack failed (${pack_err_tail})" >&2
+    else
+      echo "sbx: snapshot rafs pack failed" >&2
     fi
-    return 0
-  fi
-
-  [ -n "$nydus_py" ] && [ -f "$nydus_py" ] && command -v python3 >/dev/null 2>&1 || {
-    echo "sbx: nydus.py missing for nydus snapshot pack" >&2
-    return 1
-  }
-  local ni_bin=""
-  ni_bin=$(_sbx_find_nydus_image || true)
-  [ -n "$ni_bin" ] || {
-    echo "sbx: nydus-image binary not found for nydus snapshot pack" >&2
-    return 1
-  }
-  local -a pack_args=(--src "$src_upper" --exclude-throwaway --nydus-image "$ni_bin")
-  { [ "$is_live" = "1" ] || [ "$allow_warn" = "1" ]; } && pack_args+=(--live)
-  [ -n "$toc_meta_file" ] && pack_args+=(--meta-out "$toc_meta_file")
-
-  local pack_parent="${TMPDIR:-/tmp}"
-  [ -d "$DISK" ] && [ -w "$DISK" ] && pack_parent="$DISK"
-  local tmp_nydus="" pack_err_file=""
-  tmp_nydus=$(mktemp "${pack_parent}/.sbx-pack-$$.XXXXXX") || return 1
-  pack_err_file=$(mktemp "${TMPDIR:-/tmp}/sbx-nydus-pack-err.XXXXXX" 2>/dev/null || true)
-  if [ -n "$pack_err_file" ]; then
-    if ! _sbx_run_bg "$is_live" python3 "$nydus_py" pack "${pack_args[@]}" -o "$tmp_nydus" >/dev/null 2>"$pack_err_file"; then
-      local pack_err_tail=""
-      if [ -s "$pack_err_file" ]; then
-        cat "$pack_err_file" >&2
-        pack_err_tail=$(awk 'NF { line = $0 } END { print line }' "$pack_err_file" 2>/dev/null || true)
-      fi
-      rm -f "$tmp_nydus" "$pack_err_file" 2>/dev/null || true
-      if [ -n "$pack_err_tail" ]; then
-        echo "sbx: snapshot nydus pack failed (${pack_err_tail})" >&2
-      else
-        echo "sbx: snapshot nydus pack failed" >&2
-      fi
-      return 1
-    fi
-    if [ -s "$pack_err_file" ]; then
-      grep -E '^sbx-timing:' "$pack_err_file" >&2 || true
-    fi
-    rm -f "$pack_err_file" 2>/dev/null || true
-  elif ! _sbx_run_bg "$is_live" python3 "$nydus_py" pack "${pack_args[@]}" -o "$tmp_nydus" >/dev/null; then
-    rm -f "$tmp_nydus" 2>/dev/null || true
-    echo "sbx: snapshot nydus pack failed" >&2
     return 1
   fi
-
-  local put_rc=0
-  _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} ${lpy_local_args[@]+"${lpy_local_args[@]}"} < "$tmp_nydus" || put_rc=$?
-  if [ "$put_rc" -eq 75 ]; then
-    echo "sbx: local blob-cache write-through rejected large nydus object (code=75); retrying sync S3" >&2
-    put_rc=0
-    _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} --sync-s3 < "$tmp_nydus" || put_rc=$?
+  if [ -n "$pack_err_file" ] && [ -s "$pack_err_file" ]; then
+    grep -E '^sbx-timing:' "$pack_err_file" >&2 || true
   fi
-  rm -f "$tmp_nydus" 2>/dev/null || true
+  [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
   if [ "$put_rc" -ne 0 ]; then
-    echo "sbx: snapshot nydus upload failed (upload=$put_rc)" >&2
+    echo "sbx: snapshot rafs upload failed (upload=$put_rc)" >&2
     return 1
   fi
   return 0
@@ -1398,16 +1341,15 @@ _sbx_upload_snapshot() {
   local req_fmt="${SBX_SNAPSHOT_FORMAT:-}"
   [ -n "$req_fmt" ] || req_fmt=$(tr -d ' \t\r\n' < "${NITRO_DIR}/snapshot-format" 2>/dev/null || true)
   [ -n "$req_fmt" ] || req_fmt="auto"
-  local min_nydus_bytes="${SBX_NYDUS_MIN_BYTES:-67108864}"
-  local nydus_py="" upper_fmt="tar"
-  nydus_py=$(_sbx_runtime_file nydus.py)
+  local min_lazy_bytes="${SBX_LAZY_MIN_BYTES:-67108864}"
+  local upper_fmt="tar"
   if [ "$SBX_KIND" = "base" ]; then
-    if [ "$req_fmt" = "nydus" ]; then
-      upper_fmt="nydus"
+    if [ "$req_fmt" = "rafs" ]; then
+      upper_fmt="rafs"
     elif [ "$req_fmt" = "auto" ]; then
-      if _sbx_find_sbx_nfs >/dev/null 2>&1 || { [ -n "$nydus_py" ] && [ -f "$nydus_py" ] && _sbx_find_nydus_image >/dev/null 2>&1; }; then
-        if [ "${SBX_UPPER_BYTES:-0}" -ge "$min_nydus_bytes" ] 2>/dev/null || [ -s "${RUN_DIR}/sbx-base-lazy-mount" ]; then
-          upper_fmt="nydus"
+      if [ "${SBX_DISABLE_NFS:-0}" != "1" ] && _sbx_find_sbx_nfs >/dev/null 2>&1; then
+        if [ "${SBX_UPPER_BYTES:-0}" -ge "$min_lazy_bytes" ] 2>/dev/null || [ -s "${RUN_DIR}/sbx-base-lazy-mount" ]; then
+          upper_fmt="rafs"
         fi
       fi
     fi
@@ -1415,12 +1357,12 @@ _sbx_upload_snapshot() {
 
   local local_keys_file="" toc_meta_file=""
   local_keys_file=$(mktemp "${TMPDIR:-/tmp}/sbx-local-keys.XXXXXX" 2>/dev/null || true)
-  [ "$upper_fmt" = "nydus" ] && toc_meta_file=$(mktemp "${TMPDIR:-/tmp}/sbx-toc-meta.XXXXXX" 2>/dev/null || true)
+  [ "$upper_fmt" = "rafs" ] && toc_meta_file=$(mktemp "${TMPDIR:-/tmp}/sbx-toc-meta.XXXXXX" 2>/dev/null || true)
 
   t_step=$(_sbx_now_ms)
   local upper_upload_ok=0
-  if [ "$upper_fmt" = "nydus" ]; then
-    _sbx_upload_part_nydus "$nydus_py" "$layer_py" "$url" "$snap_id" "$upper_src/upper" "$local_keys_file" "$toc_meta_file" "$is_live" "$allow_upper_warn" && upper_upload_ok=1
+  if [ "$upper_fmt" = "rafs" ]; then
+    _sbx_upload_part_rafs "$layer_py" "$url" "$snap_id" "$upper_src/upper" "$local_keys_file" "$toc_meta_file" "$is_live" "$allow_upper_warn" && upper_upload_ok=1
   else
     _sbx_upload_part_archive "$layer_py" "$url" "$snap_id" "$comp" upper "$upper_src" "$local_keys_file" "$is_live" "$allow_upper_warn" ${excludes[@]+"${excludes[@]}"} && upper_upload_ok=1
   fi
@@ -1519,22 +1461,6 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
   _sbx_timing "phase=snapshot id=$snap_id exit=$is_exit live=$is_live fs=$DISK_FS cow=$cow_mode cow_ms=$cow_ms kind=$SBX_KIND reason=$SBX_REBASE_REASON comp=$comp sync_ms=$sync_ms plan_ms=$plan_ms merge_ms=$merge_ms upload_upper_ms=$upload_upper_ms upload_docker_ms=$upload_docker_ms commit_ms=$commit_ms total_ms=$total_ms"
 }
 
-_sbx_fuse_available() {
-  [ "${SBX_DISABLE_FUSE:-0}" != "1" ] || return 1
-  local proc_fs="${SBX_PROC_FILESYSTEMS:-/proc/filesystems}"
-  if [ -r "$proc_fs" ]; then
-    grep -qw fuse "$proc_fs" 2>/dev/null || return 1
-  fi
-  if [ ! -c /dev/fuse ] && [ ! -e /dev/fuse ] && [ -z "${SBX_PROC_FILESYSTEMS:-}" ] && command -v mknod >/dev/null 2>&1; then
-    mknod -m 666 /dev/fuse c 10 229 2>/dev/null || true
-  fi
-  [ -c /dev/fuse ] && [ -r /dev/fuse ] && [ -w /dev/fuse ] || return 1
-  if [ -z "${SBX_PROC_FILESYSTEMS:-}" ]; then
-    (exec 9<>/dev/fuse) 2>/dev/null || return 1
-  fi
-  return 0
-}
-
 _sbx_find_sbx_nfs() {
   if [ -n "${SBX_NFS_BIN:-}" ] && [ -x "$SBX_NFS_BIN" ]; then
     printf '%s\n' "$SBX_NFS_BIN"
@@ -1561,48 +1487,12 @@ _sbx_nfs_available() {
 
 _sbx_lazy_backend() {
   local pref="${SBX_LAZY_BACKEND:-auto}"
-  if [ "$pref" != "fuse" ] && _sbx_nfs_available; then
-    printf 'nfs\n'
-    return 0
-  fi
-  if [ "$pref" != "nfs" ] && _sbx_fuse_available && _sbx_find_nydusd >/dev/null 2>&1; then
-    printf 'fuse\n'
-    return 0
-  fi
-  return 1
-}
-
-_sbx_find_nydusd() {
-  if [ -n "${SBX_NYDUSD_BIN:-}" ] && [ -x "$SBX_NYDUSD_BIN" ]; then
-    printf '%s\n' "$SBX_NYDUSD_BIN"
-    return 0
-  fi
-  local cand
-  for cand in "${RUNTIME_DIR}/nydusd" "${RUN_DIR}/nydusd" "/usr/local/bin/nydusd" "/usr/bin/nydusd"; do
-    if [ -x "$cand" ]; then
-      printf '%s\n' "$cand"
+  if [ "$pref" = "nfs" ] || [ "$pref" = "auto" ]; then
+    if _sbx_nfs_available; then
+      printf 'nfs\n'
       return 0
     fi
-  done
-  cand=$(command -v nydusd 2>/dev/null || true)
-  [ -n "$cand" ] && [ -x "$cand" ] && { printf '%s\n' "$cand"; return 0; }
-  return 1
-}
-
-_sbx_find_nydus_image() {
-  if [ -n "${SBX_NYDUS_IMAGE_BIN:-}" ] && [ -x "$SBX_NYDUS_IMAGE_BIN" ]; then
-    printf '%s\n' "$SBX_NYDUS_IMAGE_BIN"
-    return 0
   fi
-  local cand
-  for cand in "${RUNTIME_DIR}/nydus-image" "${RUN_DIR}/nydus-image" "/usr/local/bin/nydus-image" "/usr/bin/nydus-image"; do
-    if [ -x "$cand" ]; then
-      printf '%s\n' "$cand"
-      return 0
-    fi
-  done
-  cand=$(command -v nydus-image 2>/dev/null || true)
-  [ -n "$cand" ] && [ -x "$cand" ] && { printf '%s\n' "$cand"; return 0; }
   return 1
 }
 
@@ -1618,10 +1508,10 @@ _sbx_is_path_mounted() {
   return 1
 }
 
-_sbx_sync_nydus_layers_json() {
+_sbx_sync_lazy_layers_json() {
   local direct_json="$1" snap_url="${2:-}" tok_file="${3:-}" keep_existing="${4:-0}"
   [ -n "$direct_json" ] && [ -s "$direct_json" ] && command -v python3 >/dev/null 2>&1 || return 1
-  python3 - "$direct_json" "$snap_url" "$tok_file" "$NYDUS_LAYERS_FILE" "$keep_existing" <<'SBX_SYNC_NYDUS'
+  python3 - "$direct_json" "$snap_url" "$tok_file" "$LAZY_LAYERS_FILE" "$keep_existing" <<'SBX_SYNC_LAZY'
 import json, os, re, sys, urllib.parse
 direct_p, snap_url, tok_f, out_p, keep_raw = sys.argv[1:6]
 keep = keep_raw == "1"
@@ -1667,14 +1557,14 @@ def build_pt(c_url, s_url, w_url, peer_url, p_exp, p_sig):
     sep = "&" if "?" in c_url else "?"
     return c_url + sep + urllib.parse.urlencode(params)
 
-def is_nydus(ent):
+def is_rafs(ent):
     fmt = str(ent.get("format") or "").strip().lower()
-    if fmt == "nydus":
+    if fmt == "rafs":
         return True
     if fmt == "tar":
         return False
     urls = (ent.get("cacheUrl") or "") + " " + (ent.get("s3Url") or "")
-    return bool(re.search(r"\.nydus(\?|$|\s)", urls))
+    return bool(re.search(r"\.rafs(\?|$|\s)", urls))
 
 layers = {}
 if keep and "base" in existing_layers:
@@ -1690,7 +1580,7 @@ for ent in (d.get("layers") or []):
         candidates.append((str(ent["name"]), ent))
 
 for pname, ent in candidates:
-    if not is_nydus(ent):
+    if not is_rafs(ent):
         continue
     c_url = str(ent.get("cacheUrl") or "").strip()
     s_url = str(ent.get("s3Url") or "").strip()
@@ -1723,106 +1613,62 @@ with open(tmp_p, "w", encoding="utf-8") as f:
     json.dump({"layers": layers}, f, separators=(",", ":"))
 os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, out_p)
-SBX_SYNC_NYDUS
+SBX_SYNC_LAZY
 }
 
-_sbx_ensure_nydus_proxy() {
-  local nydus_py="${1:-$(_sbx_runtime_file nydus.py)}"
+_sbx_ensure_lazy_daemon() {
   local backend="" sbx_nfs_bin=""
   backend=$(_sbx_lazy_backend 2>/dev/null || true)
-  if [ "$backend" = "nfs" ]; then
-    sbx_nfs_bin=$(_sbx_find_sbx_nfs || true)
-  fi
-  if [ -z "$backend" ]; then
-    [ -n "$nydus_py" ] && [ -f "$nydus_py" ] || return 1
-  fi
-  if [ -s "$NYDUS_PROXY_PID_FILE" ]; then
+  [ "$backend" = "nfs" ] || return 1
+  sbx_nfs_bin=$(_sbx_find_sbx_nfs || true)
+  [ -n "$sbx_nfs_bin" ] || return 1
+  if [ -s "$LAZY_DAEMON_PID_FILE" ]; then
     local existing_pid=""
-    existing_pid=$(cat "$NYDUS_PROXY_PID_FILE" 2>/dev/null || true)
-    if _sbx_pid_alive "$existing_pid" && [ -S "$NYDUS_CTRL_SOCK" ] && [ -s "$NYDUS_PROXY_PORT_FILE" ]; then
-      if [ -s "$NYDUS_LAYERS_FILE" ]; then
-        if ! (command -v curl >/dev/null 2>&1 && curl -fsS --unix-socket "$NYDUS_CTRL_SOCK" -X POST -H "Content-Type: application/json" -d '{}' "http://localhost/reload" >/dev/null 2>&1); then
+    existing_pid=$(cat "$LAZY_DAEMON_PID_FILE" 2>/dev/null || true)
+    if _sbx_pid_alive "$existing_pid" && [ -S "$LAZY_CTRL_SOCK" ] && [ -s "$LAZY_DAEMON_PORT_FILE" ]; then
+      if [ -s "$LAZY_LAYERS_FILE" ]; then
+        if ! (command -v curl >/dev/null 2>&1 && curl -fsS --unix-socket "$LAZY_CTRL_SOCK" -X POST -H "Content-Type: application/json" -d '{}' "http://localhost/reload" >/dev/null 2>&1); then
           kill -HUP "$existing_pid" 2>/dev/null || true
         fi
       fi
-      cat "$NYDUS_PROXY_PORT_FILE" 2>/dev/null || true
+      cat "$LAZY_DAEMON_PORT_FILE" 2>/dev/null || true
       return 0
     fi
   fi
-  rm -f "$NYDUS_PROXY_PID_FILE" "$NYDUS_PROXY_PORT_FILE" "$NYDUS_CTRL_SOCK" "$NYDUSD_SHARED_PID_FILE" 2>/dev/null || true
-  if [ -n "$sbx_nfs_bin" ]; then
-    mkdir -p "$LAZY_NYDUS_ROOT" 2>/dev/null || true
-    "$sbx_nfs_bin" daemon --control-sock "$NYDUS_CTRL_SOCK" --config-file "$NYDUS_LAYERS_FILE" --port-file "$NYDUS_PROXY_PORT_FILE" --pid-file "$NYDUS_PROXY_PID_FILE" --daemon 8>&- || return 1
-  else
-    [ -n "$nydus_py" ] && [ -f "$nydus_py" ] || return 1
-    local -a nydus_root_args=()
-    if _sbx_fuse_available; then
-      local nd_bin=""
-      nd_bin=$(_sbx_find_nydusd || true)
-      if [ -n "$nd_bin" ]; then
-        mkdir -p "$LAZY_NYDUS_ROOT" 2>/dev/null || true
-        nydus_root_args=(--nydusd "$nd_bin" --nydus-root "$LAZY_NYDUS_ROOT" --nydusd-pid-file "$NYDUSD_SHARED_PID_FILE")
-      fi
-    fi
-    python3 "$nydus_py" daemon --control-sock "$NYDUS_CTRL_SOCK" --config-file "$NYDUS_LAYERS_FILE" --port-file "$NYDUS_PROXY_PORT_FILE" --pid-file "$NYDUS_PROXY_PID_FILE" ${nydus_root_args[@]+"${nydus_root_args[@]}"} --daemon 8>&- || return 1
-  fi
-  [ -s "$NYDUS_PROXY_PORT_FILE" ] || return 1
-  cat "$NYDUS_PROXY_PORT_FILE" 2>/dev/null || true
+  rm -f "$LAZY_DAEMON_PID_FILE" "$LAZY_DAEMON_PORT_FILE" "$LAZY_CTRL_SOCK" 2>/dev/null || true
+  mkdir -p "$LAZY_ROOT" 2>/dev/null || true
+  "$sbx_nfs_bin" daemon --control-sock "$LAZY_CTRL_SOCK" --config-file "$LAZY_LAYERS_FILE" --port-file "$LAZY_DAEMON_PORT_FILE" --pid-file "$LAZY_DAEMON_PID_FILE" --daemon 8>&- || return 1
+  [ -s "$LAZY_DAEMON_PORT_FILE" ] || return 1
+  cat "$LAZY_DAEMON_PORT_FILE" 2>/dev/null || true
 }
 
 _sbx_mount_lazy_layer() {
-  local nydus_py="$1" nydusd_bin="$2" part="$3" mountpoint="$4" proxy_url="$5" primary_url="$6" fallback_url="${7:-}" toc_hint="${8:-0}" pid_file="$9" refresh_url="${10:-}" refresh_token_file="${11:-}"
+  local part="$1" mountpoint="$2" primary_url="$3" fallback_url="${4:-}" toc_hint="${5:-0}" pid_file="$6" refresh_url="${7:-}" refresh_token_file="${8:-}"
   local backend=""
   backend=$(_sbx_lazy_backend 2>/dev/null || true)
-  case "$mountpoint" in
-    "${LAZY_NYDUS_ROOT}/"*)
-      [ "$backend" = "nfs" ] && { mkdir -p "$mountpoint" || return 1; }
-      ;;
-    *) mkdir -p "$mountpoint" || return 1 ;;
-  esac
+  [ "$backend" = "nfs" ] || return 1
+  mkdir -p "$mountpoint" || return 1
   local toc_num=0
   case "${toc_hint:-0}" in
     ''|*[!0-9]*) toc_num=0 ;;
     *) toc_num="${toc_hint:-0}" ;;
   esac
-  if [ -S "$NYDUS_CTRL_SOCK" ] && command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  if [ -S "$LAZY_CTRL_SOCK" ] && command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
     local req_json=""
     req_json=$(printf '%s\n' \
       "$part" \
       "$mountpoint" \
-      "${RUN_DIR}/nydus-cache/${part}" \
       "$pid_file" \
-      "$nydusd_bin" \
-      "${SBX_NYDUS_MODE:-auto}" \
       "$primary_url" \
       "$fallback_url" \
       "$refresh_url" \
       "$refresh_token_file" | jq -Rsc --argjson toc_hint "$toc_num" \
-      'split("\n") | {keep_existing: true, layers: [{part: .[0], mount: .[1], cache_dir: .[2], pid_file: .[3], nydusd: .[4], mode: .[5], url: .[6], fallback_url: .[7], refresh_url: .[8], refresh_token_file: .[9], toc_hint: $toc_hint}]}') || req_json=""
-    if [ -n "$req_json" ] && printf '%s' "$req_json" | curl -fsS --unix-socket "$NYDUS_CTRL_SOCK" -H "Content-Type: application/json" --data-binary @- "http://localhost/mount-stack" >/dev/null 2>&1; then
+      'split("\n") | {keep_existing: true, layers: [{part: .[0], mount: .[1], pid_file: .[2], url: .[3], fallback_url: .[4], refresh_url: .[5], refresh_token_file: .[6], toc_hint: $toc_hint}]}') || req_json=""
+    if [ -n "$req_json" ] && printf '%s' "$req_json" | curl -fsS --unix-socket "$LAZY_CTRL_SOCK" -H "Content-Type: application/json" --data-binary @- "http://localhost/mount-stack" >/dev/null 2>&1; then
       return 0
     fi
   fi
-  [ "$backend" = "nfs" ] && return 1
-  [ -n "$nydus_py" ] && [ -f "$nydus_py" ] && [ -n "$nydusd_bin" ] || return 1
-  local -a toc_args=()
-  [ "${toc_hint:-0}" -gt 0 ] 2>/dev/null && toc_args=(--toc-hint "$toc_hint")
-  python3 "$nydus_py" mount \
-    --part "$part" \
-    --mount "$mountpoint" \
-    --proxy-url "$proxy_url" \
-    --cache-dir "${RUN_DIR}/nydus-cache/${part}" \
-    --pid-file "$pid_file" \
-    --nydusd "$nydusd_bin" \
-    --mode "${SBX_NYDUS_MODE:-auto}" \
-    ${toc_args[@]+"${toc_args[@]}"} \
-    --config-fd 3 8>&- >/dev/null 3<<SBX_LAZY_CFG
-url=${primary_url}
-${fallback_url:+fallback_url=${fallback_url}}
-${refresh_url:+refresh_url=${refresh_url}}
-${refresh_token_file:+refresh_token_file=${refresh_token_file}}
-${toc_hint:+toc_hint=${toc_hint}}
-SBX_LAZY_CFG
+  return 1
 }
 
 _sbx_copy_prefix_attrs() {
@@ -1877,9 +1723,9 @@ _sbx_is_lazy_mp_live() {
   local mp="${1:-}"
   [ -n "$mp" ] || return 1
   case "$mp" in
-    "${LAZY_NYDUS_ROOT}/"*)
+    "${LAZY_ROOT}/"*)
       _sbx_is_path_mounted "$mp" && return 0
-      _sbx_is_path_mounted "$LAZY_NYDUS_ROOT" && [ -d "$mp" ]
+      _sbx_is_path_mounted "$LAZY_ROOT" && [ -d "$mp" ]
       ;;
     *)
       _sbx_is_path_mounted "$mp"
@@ -1904,14 +1750,14 @@ _sbx_lazy_base_alive() {
 }
 
 _sbx_hup_lazy_mounts() {
-  if [ -s "${SNAPSHOT_DIR}/direct-restore.json" ] && [ -s "$NYDUS_PROXY_PID_FILE" ]; then
+  if [ -s "${SNAPSHOT_DIR}/direct-restore.json" ] && [ -s "$LAZY_DAEMON_PID_FILE" ]; then
     local sn_url="" tok_f="${SNAPSHOT_DIR}/token"
     sn_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
-    _sbx_sync_nydus_layers_json "${SNAPSHOT_DIR}/direct-restore.json" "$sn_url" "$tok_f" 1 >/dev/null 2>&1 || true
+    _sbx_sync_lazy_layers_json "${SNAPSHOT_DIR}/direct-restore.json" "$sn_url" "$tok_f" 1 >/dev/null 2>&1 || true
   fi
-  if [ -s "$NYDUS_PROXY_PID_FILE" ]; then
+  if [ -s "$LAZY_DAEMON_PID_FILE" ]; then
     local ppid=""
-    ppid=$(cat "$NYDUS_PROXY_PID_FILE" 2>/dev/null || true)
+    ppid=$(cat "$LAZY_DAEMON_PID_FILE" 2>/dev/null || true)
     _sbx_pid_alive "$ppid" && kill -HUP "$ppid" 2>/dev/null || true
   fi
 }
@@ -1939,10 +1785,10 @@ _sbx_umount_lazy_mounts() {
       continue
     fi
     case "$mp" in
-      "${LAZY_NYDUS_ROOT}/"*)
-        if [ -S "$NYDUS_CTRL_SOCK" ] && command -v curl >/dev/null 2>&1; then
+      "${LAZY_ROOT}/"*)
+        if [ -S "$LAZY_CTRL_SOCK" ] && command -v curl >/dev/null 2>&1; then
           local vmp_name="${mp##*/}"
-          curl -fsS --unix-socket "$NYDUS_CTRL_SOCK" -X POST -H "Content-Type: application/json" \
+          curl -fsS --unix-socket "$LAZY_CTRL_SOCK" -X POST -H "Content-Type: application/json" \
             -d "{\"mountpoint\":\"/${vmp_name}\"}" "http://localhost/unmount-part" >/dev/null 2>&1 || true
         fi
         if _sbx_is_path_mounted "$mp"; then
@@ -1985,12 +1831,12 @@ _sbx_umount_lazy_mounts() {
     rm -f "$LAZY_PIDS_FILE" 2>/dev/null || true
   fi
   if [ "$skip_base" != "1" ]; then
-    if [ -S "$NYDUS_CTRL_SOCK" ] && command -v curl >/dev/null 2>&1; then
-      curl -fsS --unix-socket "$NYDUS_CTRL_SOCK" -X POST -H "Content-Type: application/json" -d '{}' "http://localhost/shutdown" >/dev/null 2>&1 || true
+    if [ -S "$LAZY_CTRL_SOCK" ] && command -v curl >/dev/null 2>&1; then
+      curl -fsS --unix-socket "$LAZY_CTRL_SOCK" -X POST -H "Content-Type: application/json" -d '{}' "http://localhost/shutdown" >/dev/null 2>&1 || true
     fi
-    if [ -s "$NYDUS_PROXY_PID_FILE" ]; then
+    if [ -s "$LAZY_DAEMON_PID_FILE" ]; then
       local ppid="" ptry=0
-      ppid=$(cat "$NYDUS_PROXY_PID_FILE" 2>/dev/null || true)
+      ppid=$(cat "$LAZY_DAEMON_PID_FILE" 2>/dev/null || true)
       if _sbx_pid_alive "$ppid"; then
         while _sbx_pid_alive "$ppid" && [ "$ptry" -lt 10 ]; do
           sleep 0.02
@@ -2007,33 +1853,13 @@ _sbx_umount_lazy_mounts() {
         fi
       fi
     fi
-    if _sbx_is_path_mounted "$LAZY_NYDUS_ROOT"; then
-      umount "$LAZY_NYDUS_ROOT" >/dev/null 2>&1 || umount -l "$LAZY_NYDUS_ROOT" >/dev/null 2>&1 || true
+    if _sbx_is_path_mounted "$LAZY_ROOT"; then
+      umount "$LAZY_ROOT" >/dev/null 2>&1 || umount -l "$LAZY_ROOT" >/dev/null 2>&1 || true
     fi
-    if [ -s "$NYDUSD_SHARED_PID_FILE" ]; then
-      local spid="" stry=0
-      spid=$(cat "$NYDUSD_SHARED_PID_FILE" 2>/dev/null || true)
-      if _sbx_pid_alive "$spid"; then
-        kill -TERM "$spid" 2>/dev/null || true
-        while _sbx_pid_alive "$spid" && [ "$stry" -lt 20 ]; do
-          sleep 0.02
-          stry=$((stry + 1))
-        done
-        _sbx_pid_alive "$spid" && kill -KILL "$spid" 2>/dev/null || true
-      fi
-    fi
-    rm -f "${RUN_DIR}/sbx-base-lazy-mount" "$NYDUS_PROXY_PID_FILE" "$NYDUS_PROXY_PORT_FILE" "$NYDUS_LAYERS_FILE" "$NYDUS_CTRL_SOCK" "$NYDUSD_SHARED_PID_FILE" 2>/dev/null || true
-    rm -rf "$DISK/lazy-fallback" "${RUN_DIR}/nydus-cache" "${RUN_DIR}/nydus-boots" 2>/dev/null || true
+    rm -f "${RUN_DIR}/sbx-base-lazy-mount" "$LAZY_DAEMON_PID_FILE" "$LAZY_DAEMON_PORT_FILE" "$LAZY_LAYERS_FILE" "$LAZY_CTRL_SOCK" 2>/dev/null || true
+    rm -rf "$DISK/lazy-fallback" 2>/dev/null || true
   else
     rm -rf "$DISK/lazy-fallback" 2>/dev/null || true
-    if [ -d "${RUN_DIR}/nydus-cache" ]; then
-      local nc_entry
-      for nc_entry in "${RUN_DIR}/nydus-cache"/*; do
-        [ -e "$nc_entry" ] || continue
-        [ "${nc_entry##*/}" = "base" ] && continue
-        rm -rf "$nc_entry" 2>/dev/null || true
-      done
-    fi
   fi
   rm -f "${RUN_DIR}/sbx-lazy-overlay-mounts" "${RUN_DIR}/sbx-lazy-mounted.names" "${RUN_DIR}"/sbx-lazy-*.pid "${RUN_DIR}"/sbx-lazy-*.mode 2>/dev/null || true
 }
@@ -2193,16 +2019,16 @@ _sbx_direct_part() {
 _sbx_direct_has_sync() {
   local direct_json="$1"
   [ -s "$direct_json" ] || return 1
-  local fuse_ok=0
-  _sbx_lazy_backend >/dev/null 2>&1 && fuse_ok=1
+  local lazy_ok=0
+  _sbx_lazy_backend >/dev/null 2>&1 && lazy_ok=1
   if command -v jq >/dev/null 2>&1; then
     local cnt
-    cnt=$(jq -r --argjson fuse "$fuse_ok" '
-      def is_nydus: ((.format // "") == "nydus") or ((((.cacheUrl // "") + " " + (.s3Url // "")) | test("\\.nydus(\\?|$|\\s)")));
+    cnt=$(jq -r --argjson lazy "$lazy_ok" '
+      def is_rafs: ((.format // "") == "rafs") or ((((.cacheUrl // "") + " " + (.s3Url // "")) | test("\\.rafs(\\?|$|\\s)")));
       (
         [ .base, .delta, .docker ] | map(select(. != null)) | length
       ) + (
-        [ (.layers // [])[] | select(((.phase // "sync") == "sync") or ($fuse == 1 and is_nydus)) ] | length
+        [ (.layers // [])[] | select(((.phase // "sync") == "sync") or ($lazy == 1 and is_rafs)) ] | length
       )
     ' "$direct_json" 2>/dev/null || echo "0")
     [ "${cnt:-0}" -gt 0 ] 2>/dev/null
@@ -2211,12 +2037,12 @@ _sbx_direct_has_sync() {
   command -v python3 >/dev/null 2>&1 || return 1
   python3 -c 'import json, re, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-fuse_ok = sys.argv[2] == "1"
-def is_nydus(l):
-    return (l.get("format") == "nydus") or bool(re.search(r"\.nydus(\?|$|\s)", (l.get("cacheUrl") or "") + " " + (l.get("s3Url") or "")))
+lazy_ok = sys.argv[2] == "1"
+def is_rafs(l):
+    return (l.get("format") == "rafs") or bool(re.search(r"\.rafs(\?|$|\s)", (l.get("cacheUrl") or "") + " " + (l.get("s3Url") or "")))
 sync = sum(1 for k in ("base", "delta", "docker") if d.get(k) is not None)
-sync += sum(1 for l in (d.get("layers") or []) if isinstance(l, dict) and ((l.get("phase") or "sync") == "sync" or (fuse_ok and is_nydus(l))))
-sys.exit(0 if sync > 0 else 1)' "$direct_json" "$fuse_ok" 2>/dev/null
+sync += sum(1 for l in (d.get("layers") or []) if isinstance(l, dict) and ((l.get("phase") or "sync") == "sync" or (lazy_ok and is_rafs(l))))
+sys.exit(0 if sync > 0 else 1)' "$direct_json" "$lazy_ok" 2>/dev/null
 }
 
 _sbx_direct_has_async() {
@@ -2283,7 +2109,7 @@ _sbx_parse_direct_layers() {
     ((.peerExp // "") | tostring) as $pexp |
     (.peerSig // "") as $psig |
     ((if has("pullThrough") then .pullThrough else ($global_pt or ($peer != "")) end) | if . then "1" else "0" end) as $pt |
-    (.format // (if (($c + " " + $s) | test("\\.nydus(\\?|$|\\s)")) then "nydus" else "tar" end)) as $fmt |
+    (.format // (if (($c + " " + $s) | test("\\.rafs(\\?|$|\\s)")) then "rafs" else "tar" end)) as $fmt |
     ((.tocSizeBytes // 0) | tostring) as $toc |
     (.fallbackCacheUrl // "") as $fb_c |
     (.fallbackS3Url // "") as $fb_s |
@@ -2324,17 +2150,13 @@ _sbx_direct_restore() {
     upper_dir="$disk/active/upper"
   fi
 
-  local nydusd_bin="" nydus_py_direct="" lazy_backend="" lazy_ok=0
+  local lazy_backend="" lazy_ok=0
   lazy_backend=$(_sbx_lazy_backend 2>/dev/null || true)
-  if [ -n "$lazy_backend" ]; then
-    lazy_ok=1
-    [ "$lazy_backend" = "fuse" ] && nydusd_bin=$(_sbx_find_nydusd || true)
-  fi
-  nydus_py_direct=$(_sbx_runtime_file nydus.py)
+  [ -n "$lazy_backend" ] && lazy_ok=1
 
   local -a parts=() part_cache_urls=() part_s3_urls=() part_warm_urls=() part_pt_urls=() part_comps=() part_bytes=() part_targets=() part_raw_targets=() part_clean_dirs=() part_pts=() part_fmts=() part_tocs=() part_fb_cs=() part_fb_ss=() part_fb_comps=() part_fb_bytes=() part_lazy_mps=() part_from_async=()
   local p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag c_fmt c_toc fb_c fb_s fb_comp fb_bytes target clean_dir lazy_mp disk_real upper_parent_real upper_dir_real
-  local has_docker="0" has_base="0" has_nydus=0 skipped_any="0" ovl_idx=0
+  local has_docker="0" has_base="0" has_rafs=0 skipped_any="0" ovl_idx=0
   local eff_snap_url="$snap_url" eff_tok_file="${SNAPSHOT_DIR}/token"
   [ -n "$eff_snap_url" ] || eff_snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
   disk_real=$(_sbx_safe_target_dir "$disk" "/") || return 1
@@ -2348,7 +2170,7 @@ _sbx_direct_restore() {
   _collect_direct_line() {
     local from_async="$1"
     [ -n "$p" ] || return 0
-    if [ "$c_fmt" != "nydus" ]; then
+    if [ "$c_fmt" != "rafs" ]; then
       [ "$c_comp" = "zstd" ] || [ "$c_comp" = "gzip" ] || return 2
     fi
     [ -n "$c_url" ] || [ -n "$s_url" ] || return 2
@@ -2398,8 +2220,8 @@ _sbx_direct_restore() {
     [ "$p" = "base" ] && has_base="1"
     [ "$p" = "docker" ] && has_docker="1"
     lazy_mp=""
-    if [ "$c_fmt" = "nydus" ]; then
-      has_nydus=1
+    if [ "$c_fmt" = "rafs" ]; then
+      has_rafs=1
       if [ "$p" = "base" ]; then
         lazy_mp="$LAZY_BASE_DIR"
       else
@@ -2440,7 +2262,7 @@ _sbx_direct_restore() {
 
   if [ "$lazy_ok" -eq 1 ]; then
     while IFS='|' read -r p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag c_fmt c_toc fb_c fb_s fb_comp fb_bytes; do
-      [ "$c_fmt" = "nydus" ] || continue
+      [ "$c_fmt" = "rafs" ] || continue
       _collect_direct_line 1 || { parse_rc=1; break; }
     done < <(_sbx_parse_direct_layers "$direct_json" "async")
     [ "$parse_rc" -eq 0 ] || return 1
@@ -2462,9 +2284,9 @@ _sbx_direct_restore() {
   mkdir -p "$upper_dir" "$disk/docker"
 
   local proxy_port=""
-  if [ "$has_nydus" -eq 1 ] && [ "$lazy_ok" -eq 1 ]; then
-    if _sbx_sync_nydus_layers_json "$direct_json" "$eff_snap_url" "$eff_tok_file" "${SBX_SKIP_BASE_RESTORE:-0}"; then
-      proxy_port=$(_sbx_ensure_nydus_proxy "$nydus_py_direct" || true)
+  if [ "$has_rafs" -eq 1 ] && [ "$lazy_ok" -eq 1 ]; then
+    if _sbx_sync_lazy_layers_json "$direct_json" "$eff_snap_url" "$eff_tok_file" "${SBX_SKIP_BASE_RESTORE:-0}"; then
+      proxy_port=$(_sbx_ensure_lazy_daemon || true)
     fi
   fi
 
@@ -2474,7 +2296,7 @@ _sbx_direct_restore() {
 
   for i in "${!parts[@]}"; do
     rm -f "${RUN_DIR}/sbx-lazy-${i}.pid" "${RUN_DIR}/sbx-lazy-${i}.mode" 2>/dev/null || true
-    if [ "${part_fmts[$i]}" = "nydus" ]; then
+    if [ "${part_fmts[$i]}" = "rafs" ]; then
       (
         { exec 8>&-; } 2>/dev/null || true
         idx="$i"
@@ -2522,8 +2344,8 @@ _sbx_direct_restore() {
           fi
         fi
 
-        if [ "$lazy_ok" -eq 1 ] && [ -n "$proxy_port" ] && [ -n "$lp_mp" ] && { [ "$lazy_backend" = "nfs" ] || { [ -n "$nydusd_bin" ] && [ -n "$nydus_py_direct" ] && [ -f "$nydus_py_direct" ]; }; }; then
-          if _sbx_mount_lazy_layer "$nydus_py_direct" "$nydusd_bin" "$lp_name" "$lp_mp" "http://127.0.0.1:${proxy_port}" "$lp_primary" "$lp_fallback" "$lp_toc" "${RUN_DIR}/sbx-lazy-${idx}.pid" "$lp_refresh" "$lp_tok"; then
+        if [ "$lazy_ok" -eq 1 ] && [ -n "$proxy_port" ] && [ -n "$lp_mp" ] && [ "$lazy_backend" = "nfs" ]; then
+          if _sbx_mount_lazy_layer "$lp_name" "$lp_mp" "$lp_primary" "$lp_fallback" "$lp_toc" "${RUN_DIR}/sbx-lazy-${idx}.pid" "$lp_refresh" "$lp_tok"; then
             printf 'lazy|%s|%s\n' "$lp_mp" "$lp_is_base" > "${RUN_DIR}/sbx-lazy-${idx}.mode"
             exit 0
           fi
@@ -2535,7 +2357,7 @@ _sbx_direct_restore() {
           if [ -n "$lp_fb_c" ] || [ -n "$lp_fb_s" ]; then
             _sbx_direct_part "base" "$lp_fb_c" "$lp_fb_s" "" "" "$lp_fb_comp" "$lp_fb_bytes" "$disk/base" "$disk/base" "$layer_py" 0 || exit 1
           else
-            echo "sbx: cannot restore nydus base layer without sbx-nfs or /dev/fuse + nydusd or .tar.zst fallback" >&2
+            echo "sbx: cannot restore rafs base layer without sbx-nfs or .tar.zst fallback" >&2
             exit 1
           fi
           printf 'eager_base\n' > "${RUN_DIR}/sbx-lazy-${idx}.mode"
@@ -2549,7 +2371,7 @@ _sbx_direct_restore() {
           if [ -n "$lp_fb_c" ] || [ -n "$lp_fb_s" ]; then
             _sbx_direct_part "$lp_name" "$lp_fb_c" "$lp_fb_s" "" "" "$lp_fb_comp" "$lp_fb_bytes" "$fb_dest" "$fb_root" "$layer_py" 0 || exit 1
           else
-            echo "sbx: cannot restore nydus layer ${lp_name} without sbx-nfs or /dev/fuse + nydusd or .tar.zst fallback" >&2
+            echo "sbx: cannot restore rafs layer ${lp_name} without sbx-nfs or .tar.zst fallback" >&2
             exit 1
           fi
           printf 'fallback_dir|%s\n' "$fb_root" > "${RUN_DIR}/sbx-lazy-${idx}.mode"
@@ -2572,7 +2394,7 @@ _sbx_direct_restore() {
   local base_is_lazy=0
   local m_line m_kind m_val1 m_val2 f_pid
   for i in "${!parts[@]}"; do
-    if [ "${part_fmts[$i]}" = "nydus" ] && [ -s "${RUN_DIR}/sbx-lazy-${i}.mode" ]; then
+    if [ "${part_fmts[$i]}" = "rafs" ] && [ -s "${RUN_DIR}/sbx-lazy-${i}.mode" ]; then
       IFS='|' read -r m_kind m_val1 m_val2 < "${RUN_DIR}/sbx-lazy-${i}.mode" || true
       if [ "$m_kind" = "lazy" ]; then
         f_pid=$(cat "${RUN_DIR}/sbx-lazy-${i}.pid" 2>/dev/null || true)
@@ -2688,7 +2510,7 @@ _sbx_start_async_overlays() {
     if [ -n "$p" ] && [ -s "${RUN_DIR}/sbx-lazy-mounted.names" ] && grep -qxF "$p" "${RUN_DIR}/sbx-lazy-mounted.names" 2>/dev/null; then
       continue
     fi
-    if [ -z "$p" ] || { [ "$c_fmt" != "nydus" ] && [ "$c_comp" != "zstd" ] && [ "$c_comp" != "gzip" ]; } || { [ -z "$c_url" ] && [ -z "$s_url" ]; }; then
+    if [ -z "$p" ] || { [ "$c_fmt" != "rafs" ] && [ "$c_comp" != "zstd" ] && [ "$c_comp" != "gzip" ]; } || { [ -z "$c_url" ] && [ -z "$s_url" ]; }; then
       parse_failed=1
       break
     fi
@@ -2729,11 +2551,11 @@ _sbx_start_async_overlays() {
     local stage_dir rc=0
     stage_dir=$(mktemp -d "${sparent}/async-layer.XXXXXX") || return 1
     chmod 700 "$stage_dir" 2>/dev/null || true
-    if [ "$fmt" = "nydus" ]; then
+    if [ "$fmt" = "rafs" ]; then
       if [ -n "$fb_c" ] || [ -n "$fb_s" ]; then
         _sbx_direct_part "$part" "$fb_c" "$fb_s" "" "" "$fb_comp" "$fb_bytes" "$stage_dir" "$stage_dir" "$layer_py" 0 || rc=$?
       else
-        echo "sbx: async nydus layer ${part} requires sbx-nfs, /dev/fuse, or .tar.zst fallback" >&2
+        echo "sbx: async rafs layer ${part} requires sbx-nfs or .tar.zst fallback" >&2
         rc=1
       fi
     else
@@ -2892,27 +2714,23 @@ _sbx_fast_restore_cache() {
 
   local p c_url s_url pt_url c_comp c_bytes c_fmt c_toc target
   local -a part_urls=() part_s3_urls=() part_pt_urls=() part_comps=() part_bytes=() part_targets=() part_fmts=() part_tocs=()
-  local lazy_ok=0 lazy_backend="" nydusd_bin="" nydus_py_fast="" base_is_lazy=0 has_nydus=0
+  local lazy_ok=0 lazy_backend="" base_is_lazy=0 has_rafs=0
   lazy_backend=$(_sbx_lazy_backend 2>/dev/null || true)
-  if [ -n "$lazy_backend" ]; then
-    lazy_ok=1
-    [ "$lazy_backend" = "fuse" ] && nydusd_bin=$(_sbx_find_nydusd || true)
-  fi
-  nydus_py_fast=$(_sbx_runtime_file nydus.py)
+  [ -n "$lazy_backend" ] && lazy_ok=1
   for p in "${parts[@]}"; do
     c_url="" s_url="" pt_url="" c_comp="" c_bytes="0" c_fmt="tar" c_toc="0"
     IFS='|' read -r c_url s_url pt_url c_comp c_bytes c_fmt c_toc < <(
       jq -r '[(.cacheUrl // ""), (.url // ""), (.pullThroughUrl // ""), (.compression // ""), ((.sizeBytes // 0) | tostring), (.format // "tar"), ((.tocSizeBytes // 0) | tostring)] | join("|")' "${rf_tmp}/${p}.json" 2>/dev/null || true
     )
-    if [ "$c_fmt" != "nydus" ] && { [ -z "$c_url" ] || { [ "$c_comp" != "zstd" ] && [ "$c_comp" != "gzip" ]; }; }; then
+    if [ "$c_fmt" != "rafs" ] && { [ -z "$c_url" ] || { [ "$c_comp" != "zstd" ] && [ "$c_comp" != "gzip" ]; }; }; then
       rm -rf "$rf_tmp"
       return 1
     fi
-    if [ "$c_fmt" = "nydus" ] && [ -z "$pt_url" ] && [ -z "$c_url" ] && [ -z "$s_url" ]; then
+    if [ "$c_fmt" = "rafs" ] && [ -z "$pt_url" ] && [ -z "$c_url" ] && [ -z "$s_url" ]; then
       rm -rf "$rf_tmp"
       return 1
     fi
-    [ "$c_fmt" = "nydus" ] && has_nydus=1
+    [ "$c_fmt" = "rafs" ] && has_rafs=1
     target="$disk"
     [ "$p" = "base" ] && target="$disk/base"
     [ "$p" = "delta" ] && target="$upper_parent"
@@ -2927,8 +2745,8 @@ _sbx_fast_restore_cache() {
   done
 
   local fast_proxy_port=""
-  if [ "$has_nydus" -eq 1 ] && [ "$lazy_ok" -eq 1 ] && command -v python3 >/dev/null 2>&1; then
-    python3 - "$NYDUS_LAYERS_FILE" "${snap_url%/}/presign/restore?part=base" "$token_file" "${SBX_SKIP_BASE_RESTORE:-0}" "${parts[@]}" -- "${part_fmts[@]}" -- "${part_pt_urls[@]}" -- "${part_urls[@]}" -- "${part_s3_urls[@]}" -- "${part_bytes[@]}" <<'SBX_FAST_NYDUS_LAYERS'
+  if [ "$has_rafs" -eq 1 ] && [ "$lazy_ok" -eq 1 ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$LAZY_LAYERS_FILE" "${snap_url%/}/presign/restore?part=base" "$token_file" "${SBX_SKIP_BASE_RESTORE:-0}" "${parts[@]}" -- "${part_fmts[@]}" -- "${part_pt_urls[@]}" -- "${part_urls[@]}" -- "${part_s3_urls[@]}" -- "${part_bytes[@]}" <<'SBX_FAST_RAFS_LAYERS'
 import json, os, sys
 out_p, ref_base, tok_f, keep_raw = sys.argv[1:5]
 rest = sys.argv[5:]
@@ -2951,7 +2769,7 @@ if keep_raw == "1" and os.path.isfile(out_p):
     except Exception:
         pass
 for pname, fmt, pt, cu, su, sb in zip(pnames, fmts, pts, curls, surls, bts):
-    if fmt != "nydus":
+    if fmt != "rafs":
         continue
     prim = pt or cu or su
     fall = su if (su and su != prim) else ""
@@ -2969,15 +2787,15 @@ with open(tmp_p, "w", encoding="utf-8") as f:
     json.dump({"layers": layers}, f, separators=(",", ":"))
 os.chmod(tmp_p, 0o600)
 os.replace(tmp_p, out_p)
-SBX_FAST_NYDUS_LAYERS
-    fast_proxy_port=$(_sbx_ensure_nydus_proxy "$nydus_py_fast" || true)
+SBX_FAST_RAFS_LAYERS
+    fast_proxy_port=$(_sbx_ensure_lazy_daemon || true)
   fi
 
   local i
   local -a stream_pids=()
   mkdir -p "$upper_dir" "$disk/docker" "$disk/base"
   for i in "${!parts[@]}"; do
-    if [ "${part_fmts[$i]}" = "nydus" ]; then
+    if [ "${part_fmts[$i]}" = "rafs" ]; then
       (
         { exec 8>&-; } 2>/dev/null || true
         idx="$i"
@@ -2989,13 +2807,13 @@ SBX_FAST_NYDUS_LAYERS
         fprim="${fpt:-${fc:-$fs}}"
         ffall=""
         [ -n "$fs" ] && [ "$fs" != "$fprim" ] && ffall="$fs"
-        if [ "$fp" = "base" ] && [ "$lazy_ok" -eq 1 ] && [ -n "$fast_proxy_port" ] && { [ "$lazy_backend" = "nfs" ] || { [ -n "$nydusd_bin" ] && [ -n "$nydus_py_fast" ] && [ -f "$nydus_py_fast" ]; }; }; then
-          if _sbx_mount_lazy_layer "$nydus_py_fast" "$nydusd_bin" "base" "$LAZY_BASE_DIR" "http://127.0.0.1:${fast_proxy_port}" "$fprim" "$ffall" "$ftoc" "${RUN_DIR}/sbx-lazy-fast-${idx}.pid" "${snap_url%/}/presign/restore?part=base" "$token_file"; then
+        if [ "$fp" = "base" ] && [ "$lazy_ok" -eq 1 ] && [ -n "$fast_proxy_port" ] && [ "$lazy_backend" = "nfs" ]; then
+          if _sbx_mount_lazy_layer "base" "$LAZY_BASE_DIR" "$fprim" "$ffall" "$ftoc" "${RUN_DIR}/sbx-lazy-fast-${idx}.pid" "${snap_url%/}/presign/restore?part=base" "$token_file"; then
             printf 'lazy|%s|1\n' "$LAZY_BASE_DIR" > "${RUN_DIR}/sbx-lazy-fast-${idx}.mode"
             exit 0
           fi
         fi
-        echo "sbx: nydus fast restore part ${fp} requires sbx-nfs or /dev/fuse + nydusd" >&2
+        echo "sbx: rafs fast restore part ${fp} requires sbx-nfs" >&2
         exit 1
       ) &
       stream_pids+=($!)
@@ -3013,7 +2831,7 @@ SBX_FAST_NYDUS_LAYERS
 
   local f_kind f_mp f_ib f_pid
   for i in "${!parts[@]}"; do
-    if [ "${part_fmts[$i]}" = "nydus" ] && [ -s "${RUN_DIR}/sbx-lazy-fast-${i}.mode" ]; then
+    if [ "${part_fmts[$i]}" = "rafs" ] && [ -s "${RUN_DIR}/sbx-lazy-fast-${i}.mode" ]; then
       IFS='|' read -r f_kind f_mp f_ib < "${RUN_DIR}/sbx-lazy-fast-${i}.mode" || true
       if [ "$f_kind" = "lazy" ] && [ "$stream_failed" -eq 0 ]; then
         f_pid=$(cat "${RUN_DIR}/sbx-lazy-fast-${i}.pid" 2>/dev/null || true)
@@ -3048,12 +2866,12 @@ _sbx_restore_json_can_fallback() {
   local restore_json="$1"
   [ -s "$restore_json" ] || return 1
   if command -v jq >/dev/null 2>&1; then
-    local fuse_ok=0
-    _sbx_lazy_backend >/dev/null 2>&1 && fuse_ok=1
-    jq -e --argjson fuse "$fuse_ok" '
+    local lazy_ok=0
+    _sbx_lazy_backend >/dev/null 2>&1 && lazy_ok=1
+    jq -e --argjson lazy "$lazy_ok" '
       type == "object" and
       ((.base != null) or (.delta != null) or (.docker != null)) and
-      ($fuse == 1 or (((.base.format // "tar") != "nydus") and ((.delta.format // "tar") != "nydus")))
+      ($lazy == 1 or (((.base.format // "tar") != "rafs") and ((.delta.format // "tar") != "rafs")))
     ' "$restore_json" >/dev/null 2>&1
     return $?
   fi
@@ -3187,7 +3005,7 @@ nitro_fields = [
     ("snapshot-url", str(payload.get("snapshotUrl") or "")),
     ("exit-id", str(payload.get("exitId") or "")),
     ("restore-compression", str(payload.get("restoreCompression") or "")),
-    ("snapshot-format", str(payload.get("snapshotFormat") or "auto") if str(payload.get("snapshotFormat") or "") in ("auto", "nydus", "tar") else "auto"),
+    ("snapshot-format", str(payload.get("snapshotFormat") or "auto") if str(payload.get("snapshotFormat") or "") in ("auto", "rafs", "tar") else "auto"),
     ("restore.json", str(payload.get("restoreJson") or "")),
     ("restore-meta.json", str(payload.get("restoreMetaJson") or "")),
     ("timeout-seconds", str(payload.get("timeoutSeconds") if payload.get("timeoutSeconds") is not None else 0)),
@@ -3830,7 +3648,7 @@ _sbx_stop_guest_pids() {
     env -u SBX_AGENT_TOKEN_HASH timeout 5 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
   fi
   if [ -d /proc ] && command -v python3 >/dev/null 2>&1; then
-    python3 - "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" "$LAZY_PIDS_FILE" "$NYDUS_PROXY_PID_FILE" <<'SBX_KILL_GUEST' 2>/dev/null || true
+    python3 - "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" "$LAZY_PIDS_FILE" "$LAZY_DAEMON_PID_FILE" <<'SBX_KILL_GUEST' 2>/dev/null || true
 import os, signal, sys, time
 
 root_real = os.path.realpath(sys.argv[1])
@@ -3838,7 +3656,7 @@ self_pid = int(sys.argv[2])
 agent_pid = int(sys.argv[3] or "0")
 child_pid = int(sys.argv[4] or "0")
 lazyfs_pids_file = sys.argv[5] if len(sys.argv) > 5 else ""
-nydus_proxy_pid_file = sys.argv[6] if len(sys.argv) > 6 else ""
+lazy_daemon_pid_file = sys.argv[6] if len(sys.argv) > 6 else ""
 helper_pid = os.getpid()
 exclude = {1, self_pid, agent_pid, helper_pid}
 if lazyfs_pids_file and os.path.isfile(lazyfs_pids_file):
@@ -3850,9 +3668,9 @@ if lazyfs_pids_file and os.path.isfile(lazyfs_pids_file):
                     exclude.add(int(p_s))
     except OSError:
         pass
-if nydus_proxy_pid_file and os.path.isfile(nydus_proxy_pid_file):
+if lazy_daemon_pid_file and os.path.isfile(lazy_daemon_pid_file):
     try:
-        with open(nydus_proxy_pid_file, "r", encoding="utf-8", errors="ignore") as f:
+        with open(lazy_daemon_pid_file, "r", encoding="utf-8", errors="ignore") as f:
             p_s = f.read().strip()
             if p_s.isdigit():
                 exclude.add(int(p_s))
@@ -4064,9 +3882,9 @@ def id_from_url(u):
     qs = urllib.parse.parse_qs(parsed.query)
     key = (qs.get("key") or [""])[0]
     if key:
-        m = re.search(r"(?:^|/)([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.nydus)$", key)
+        m = re.search(r"(?:^|/)([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.rafs)$", key)
         return m.group(1) if m else key
-    m = re.search(r"/([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.nydus)$", parsed.path)
+    m = re.search(r"/([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.rafs)$", parsed.path)
     return m.group(1) if m else ""
 
 dj = load_obj(direct_p)
@@ -4355,8 +4173,8 @@ for k in list(os.environ.keys()):
         "SBX_DISK_DIR", "SBX_ROOT_DIR", "SBX_RUN_DIR", "SBX_NITRO_DIR",
         "SBX_RUNTIME_DIR", "SBX_SNAPSHOT_DIR", "SBX_DISK_BACKING_DIR",
         "SBX_PROC_FILESYSTEMS", "SBX_STANDBY_BIN_DIR", "SBX_STREAM_FD",
-        "SBX_TEST_DISK_FREE_PCT", "SBX_LAZY_NYDUS_ROOT", "SBX_LAZY_BASE_DIR", "SBX_LAZY_OVERLAY_PREFIX",
-        "SBX_NYDUSD_BIN", "SBX_NYDUS_IMAGE_BIN", "SBX_NYDUS_MODE", "SBX_DISABLE_FUSE", "SBX_SNAPSHOT_FORMAT", "SBX_NYDUS_MIN_BYTES",
+        "SBX_TEST_DISK_FREE_PCT", "SBX_LAZY_ROOT", "SBX_LAZY_BASE_DIR", "SBX_LAZY_OVERLAY_PREFIX",
+        "SBX_SNAPSHOT_FORMAT", "SBX_LAZY_MIN_BYTES", "SBX_LAZY_DIRECT_UPLOAD",
         "SBX_NFS_BIN", "SBX_DISABLE_NFS", "SBX_LAZY_BACKEND",
     ):
         os.environ.pop(k, None)
@@ -4514,7 +4332,6 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
   _sbx_copy_runtime_bin "launch.sh" 755 1 || die "missing launch.sh in runtime directory"
   _sbx_copy_runtime_bin "layer.py" 644 1 || die "missing layer.py in runtime directory"
   _sbx_copy_runtime_bin "agent.py" 644 0 || true
-  _sbx_copy_runtime_bin "nydus.py" 644 0 || true
 
   rm -f "${RUN_DIR}/sbx-claim-fifo"
   mkfifo -m 600 "${RUN_DIR}/sbx-claim-fifo" || die "cannot create standby claim fifo"
@@ -4538,7 +4355,7 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
   fi
   _sbx_prewarm_t3 </dev/null >/dev/null 2>&1 &
   if _sbx_lazy_backend >/dev/null 2>&1; then
-    _sbx_ensure_nydus_proxy "$(_sbx_runtime_file nydus.py)" </dev/null >/dev/null 2>&1 || true
+    _sbx_ensure_lazy_daemon </dev/null >/dev/null 2>&1 || true
   fi
   if [ "$wait_mode" = "--cold-agent" ]; then
     _sbx_timing "phase=cold_agent_ready disk_fs=$DISK_FS mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
@@ -4753,7 +4570,7 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
 fi
 
 rm -f "${RUN_DIR}/sbx-launcher.pid" 2>/dev/null || true
-if [ -s "$LAZY_PIDS_FILE" ] || [ -s "$NYDUS_PROXY_PID_FILE" ] || [ -s "$NYDUSD_SHARED_PID_FILE" ]; then
+if [ -s "$LAZY_PIDS_FILE" ] || [ -s "$LAZY_DAEMON_PID_FILE" ]; then
   _sbx_umount_root
   _sbx_umount_lazy_mounts 0
 fi

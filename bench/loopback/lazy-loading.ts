@@ -12,74 +12,35 @@ import type { BenchmarkCaseResult, BenchmarkReport, LoopbackRunContext, Loopback
 
 const REPO_ROOT = resolve(import.meta.dir, "../..")
 const GUEST_DIR = join(REPO_ROOT, "src", "providers", "nitro", "guest")
-const NYDUS_PY = join(GUEST_DIR, "nydus.py")
 const BLOB_CACHE_PY = join(GUEST_DIR, "blob-cache.py")
 
-const NYDUS_VERSION = "v2.4.6"
-const NYDUS_SHA256: Record<string, string> = {
-  x64: "0647336102a9fb50490100a0bd1a6fd1ea31e063108333f3109d1881b64b08a4",
-  arm64: "c23f0e87aebda171f62feecb4ed94d908dcf731be52ed5b961b667318b617164",
-}
 const MiB = 1024 * 1024
 
-let cachedBenchNydusBins: { nydusd: string; nydusImage: string } | null = null
+let cachedSbxNfsBin: string | null = null
 
-function findNydusPair(dir: string): { nydusd: string; nydusImage: string } | null {
-  const nd = join(dir, "nydusd")
-  const ni = join(dir, "nydus-image")
-  return existsSync(nd) && existsSync(ni) ? { nydusd: nd, nydusImage: ni } : null
-}
-
-function ensureBenchNydusBins(): { nydusd: string; nydusImage: string } {
-  if (cachedBenchNydusBins && existsSync(cachedBenchNydusBins.nydusd) && existsSync(cachedBenchNydusBins.nydusImage)) {
-    return cachedBenchNydusBins
-  }
-  const envNd = process.env.SBX_NYDUSD_BIN?.trim()
-  const envNi = process.env.SBX_NYDUS_IMAGE_BIN?.trim()
-  if (envNd && envNi && existsSync(envNd) && existsSync(envNi)) {
-    cachedBenchNydusBins = { nydusd: envNd, nydusImage: envNi }
-    return cachedBenchNydusBins
-  }
-  const cacheDir = join(tmpdir(), `sbx-nydus-${NYDUS_VERSION}-${process.arch}`)
-  for (const candDir of [
-    `/tmp/nydus-${NYDUS_VERSION}/nydus-static`,
-    "/usr/local/bin",
-    "/usr/bin",
-    join(cacheDir, "nydus-static"),
-  ]) {
-    const hit = findNydusPair(candDir)
-    if (hit) {
-      cachedBenchNydusBins = hit
-      return hit
+function findSbxNfsBin(): string {
+  if (cachedSbxNfsBin && existsSync(cachedSbxNfsBin)) return cachedSbxNfsBin
+  const candidates = [
+    process.env.SBX_NFS_BIN?.trim(),
+    "/tmp/sbx-nfs-build/sbx-nfs",
+    "/usr/local/bin/sbx-nfs",
+    "/usr/bin/sbx-nfs",
+  ]
+  for (const cand of candidates) {
+    if (cand && existsSync(cand)) {
+      cachedSbxNfsBin = cand
+      return cand
     }
   }
-  const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "amd64" : ""
-  const sha = NYDUS_SHA256[process.arch]
-  if (!arch || !sha) throw new Error(`unsupported arch for Nydus ${NYDUS_VERSION}: ${process.arch}`)
-  mkdirSync(cacheDir, { recursive: true })
-  const tgz = join(cacheDir, `nydus-${NYDUS_VERSION}.tgz`)
-  const url = `https://github.com/dragonflyoss/nydus/releases/download/${NYDUS_VERSION}/nydus-static-${NYDUS_VERSION}-linux-${arch}.tgz`
-  const dl = spawnSync("curl", ["-fsSL", url, "-o", tgz], { encoding: "utf8", timeout: 120_000 })
-  if (dl.status !== 0) throw new Error(`failed downloading Nydus ${NYDUS_VERSION}: ${dl.stderr}`)
-  const actual = createHash("sha256").update(readFileSync(tgz)).digest("hex")
-  if (actual !== sha) {
-    rmSync(tgz, { force: true })
-    throw new Error(`Nydus ${NYDUS_VERSION} checksum mismatch: ${actual} !== ${sha}`)
-  }
-  const untar = spawnSync("tar", ["-xzf", tgz, "-C", cacheDir], { encoding: "utf8" })
-  if (untar.status !== 0) throw new Error(`tar extract Nydus failed: ${untar.stderr}`)
-  const extracted = findNydusPair(join(cacheDir, "nydus-static"))
-  if (!extracted) throw new Error("extracted Nydus archive missing nydusd / nydus-image")
-  cachedBenchNydusBins = extracted
-  return extracted
+  throw new Error("sbx-nfs binary not found; build it or set SBX_NFS_BIN")
 }
 
-const canMountFuseAndOverlay = (() => {
-  if (process.platform !== "linux" || !existsSync("/dev/fuse")) return false
+const canMountNfsAndOverlay = (() => {
+  if (process.platform !== "linux") return false
   if (typeof process.getuid === "function" && process.getuid() !== 0) return false
   try {
     const fs = readFileSync("/proc/filesystems", "utf8")
-    return /\bfuse\b/.test(fs) && /\boverlay\b/.test(fs)
+    return /\bnfs\b/.test(fs) && /\boverlay\b/.test(fs)
   } catch {
     return false
   }
@@ -517,9 +478,9 @@ print(json.dumps({"totalBytes": written, "sampleFiles": files[:20], "importFiles
 }
 
 interface PackStats {
-  readonly nydusBytes: number
+  readonly rafsBytes: number
   readonly tarZstBytes: number
-  readonly nydusMs: number
+  readonly rafsMs: number
   readonly tarZstMs: number
   readonly tocSizeBytes: number
   readonly bootCompressedBytes: number
@@ -529,18 +490,18 @@ interface PackStats {
 
 async function packBothFormats(
   srcDir: string,
-  outNydus: string,
+  outRafs: string,
   outTarZst: string,
-  nydusImage: string,
+  sbxNfsBin: string,
   prefix = "",
 ): Promise<PackStats> {
-  const metaPath = `${outNydus}.meta.json`
-  const tNy = performance.now()
-  const packArgs = [NYDUS_PY, "pack", "--src", srcDir, "-o", outNydus, "--nydus-image", nydusImage, "--meta-out", metaPath]
+  const metaPath = `${outRafs}.meta.json`
+  const tRafs = performance.now()
+  const packArgs = ["pack", "--src", srcDir, "-o", outRafs, "--meta-out", metaPath, "--compressor", "lz4_block"]
   if (prefix) packArgs.push("--prefix", prefix)
-  const rNy = await runCmd("python3", packArgs, { timeoutMs: 180_000 })
-  const nydusMs = performance.now() - tNy
-  if (rNy.status !== 0) throw new Error(`nydus pack failed: ${rNy.stderr}`)
+  const rRafs = await runCmd(sbxNfsBin, packArgs, { timeoutMs: 180_000 })
+  const rafsMs = performance.now() - tRafs
+  if (rRafs.status !== 0) throw new Error(`rafs pack failed: ${rRafs.stderr}`)
   const meta = JSON.parse(readFileSync(metaPath, "utf8")) as {
     sizeBytes: number
     tocSizeBytes: number
@@ -556,9 +517,9 @@ async function packBothFormats(
   if (rTar.status !== 0) throw new Error(`tar.zst pack failed: ${rTar.stderr}`)
 
   return {
-    nydusBytes: statSync(outNydus).size,
+    rafsBytes: statSync(outRafs).size,
     tarZstBytes: statSync(outTarZst).size,
-    nydusMs: Math.round(nydusMs * 100) / 100,
+    rafsMs: Math.round(rafsMs * 100) / 100,
     tarZstMs: Math.round(tarZstMs * 100) / 100,
     tocSizeBytes: meta.tocSizeBytes,
     bootCompressedBytes: meta.bootCompressedBytes,
@@ -578,7 +539,7 @@ interface MountedSandbox {
   readonly pidFiles: ReadonlyArray<string>
   readonly tocRtts: number
   readonly ctrlSock?: string
-  readonly sharedNydusRoot?: string
+  readonly sharedLazyRoot?: string
   readonly ownsDaemon?: boolean
 }
 
@@ -676,35 +637,32 @@ async function unixPostJson(socketPath: string, path: string, body: unknown, tim
   })
 }
 
-interface StandbyNydusDaemon {
+interface StandbyLazyDaemon {
   readonly ctrlSock: string
   readonly portFile: string
   readonly pidFile: string
   readonly cfgFile: string
-  readonly nydusRoot: string
-  readonly nydusdPidFile: string
+  readonly lazyRoot: string
 }
 
-async function startStandbyNydusDaemon(scope: BenchScope, dir: string, nydusdBin: string): Promise<StandbyNydusDaemon> {
+async function startStandbyLazyDaemon(scope: BenchScope, dir: string, sbxNfsBin: string): Promise<StandbyLazyDaemon> {
   await mkdir(dir, { recursive: true })
-  const ctrlSock = join(dir, "nydus-ctrl.sock")
-  const portFile = join(dir, "nydus-proxy.port")
-  const pidFile = join(dir, "nydus-proxy.pid")
-  const cfgFile = join(dir, "nydus-layers.json")
-  const nydusRoot = join(dir, "nydus-root")
-  const nydusdPidFile = join(dir, "nydusd.pid")
-  await Promise.all([writeFile(cfgFile, "{}\n"), mkdir(nydusRoot, { recursive: true })])
+  const ctrlSock = join(dir, "sbx-nfs.sock")
+  const portFile = join(dir, "sbx-nfs.port")
+  const pidFile = join(dir, "sbx-nfs.pid")
+  const cfgFile = join(dir, "sbx-lazy-layers.json")
+  const lazyRoot = join(dir, "lazy-root")
+  await Promise.all([writeFile(cfgFile, "{}\n"), mkdir(lazyRoot, { recursive: true })])
 
   scope.onCleanup(async () => {
     await unixPostJson(ctrlSock, "/shutdown", {}).catch(() => {})
-    await unmountPathsAndPids([nydusRoot], [nydusdPidFile, pidFile])
+    await unmountPathsAndPids([lazyRoot], [pidFile])
     rmSync(ctrlSock, { force: true })
   })
 
   const res = await runCmd(
-    "python3",
+    sbxNfsBin,
     [
-      NYDUS_PY,
       "daemon",
       "--control-sock",
       ctrlSock,
@@ -714,55 +672,46 @@ async function startStandbyNydusDaemon(scope: BenchScope, dir: string, nydusdBin
       portFile,
       "--pid-file",
       pidFile,
-      "--nydusd",
-      nydusdBin,
-      "--nydus-root",
-      nydusRoot,
-      "--nydusd-pid-file",
-      nydusdPidFile,
-      "--fuse-threads",
-      "2",
       "--daemon",
     ],
     { timeoutMs: 15_000 },
   )
-  if (res.status !== 0) throw new Error(`standby nydus daemon failed: ${res.stderr}`)
-  return { ctrlSock, portFile, pidFile, cfgFile, nydusRoot, nydusdPidFile }
+  if (res.status !== 0) throw new Error(`standby sbx-nfs daemon failed: ${res.stderr}`)
+  return { ctrlSock, portFile, pidFile, cfgFile, lazyRoot }
 }
 
 async function mountLazySandbox(opts: {
   scope: BenchScope
-  nydusdBin: string
+  sbxNfsBin: string
   sandboxDir: string
   baseUrl: string
   ovlUrl: string
   baseTocHintBytes?: number
   ovlTocHintBytes?: number
   includeRootLowerdir?: boolean
-  standby?: StandbyNydusDaemon
+  standby?: StandbyLazyDaemon
 }): Promise<{ sandbox: MountedSandbox; mountMs: number }> {
-  const nydusRoot = opts.standby?.nydusRoot ?? join(opts.sandboxDir, "nydus-root")
-  const baseMp = join(nydusRoot, "base")
-  const ovlMp = join(nydusRoot, "overlay")
+  const lazyRoot = opts.standby?.lazyRoot ?? join(opts.sandboxDir, "lazy-root")
+  const baseMp = join(lazyRoot, "base")
+  const ovlMp = join(lazyRoot, "overlay")
   const upper = join(opts.sandboxDir, "upper")
   const ovlWork = join(opts.sandboxDir, "work")
   const merged = join(opts.sandboxDir, "merged")
-  const cacheRoot = join(opts.sandboxDir, "nydus-cache")
+  const cacheRoot = join(opts.sandboxDir, "lazy-cache")
   const baseCache = join(cacheRoot, "base")
   const ovlCache = join(cacheRoot, "overlay")
   const readyFile = join(opts.sandboxDir, "READY")
   const basePidFile = join(opts.sandboxDir, "base.pid")
   const ovlPidFile = join(opts.sandboxDir, "ovl.pid")
   const ownsDaemon = !opts.standby
-  const ctrlSock = opts.standby?.ctrlSock ?? join(opts.sandboxDir, "nydus-ctrl.sock")
-  const proxyCfgFile = opts.standby?.cfgFile ?? join(opts.sandboxDir, "nydus-layers.json")
-  const proxyPortFile = opts.standby?.portFile ?? join(opts.sandboxDir, "nydus-proxy.port")
-  const proxyPidFile = opts.standby?.pidFile ?? join(opts.sandboxDir, "nydus-proxy.pid")
-  const nydusdPidFile = opts.standby?.nydusdPidFile ?? join(opts.sandboxDir, "nydusd.pid")
-  const mountReqFile = join(opts.sandboxDir, "nydus-mount-req.json")
-  const mountRespFile = join(opts.sandboxDir, "nydus-mount-resp.json")
+  const ctrlSock = opts.standby?.ctrlSock ?? join(opts.sandboxDir, "sbx-nfs.sock")
+  const proxyCfgFile = opts.standby?.cfgFile ?? join(opts.sandboxDir, "sbx-lazy-layers.json")
+  const proxyPortFile = opts.standby?.portFile ?? join(opts.sandboxDir, "sbx-nfs.port")
+  const proxyPidFile = opts.standby?.pidFile ?? join(opts.sandboxDir, "sbx-nfs.pid")
+  const mountReqFile = join(opts.sandboxDir, "lazy-mount-req.json")
+  const mountRespFile = join(opts.sandboxDir, "lazy-mount-resp.json")
   await Promise.all([
-    ...(ownsDaemon ? [mkdir(nydusRoot, { recursive: true })] : []),
+    ...(ownsDaemon ? [mkdir(lazyRoot, { recursive: true })] : []),
     mkdir(upper, { recursive: true }),
     mkdir(ovlWork, { recursive: true }),
     mkdir(merged, { recursive: true }),
@@ -770,14 +719,14 @@ async function mountLazySandbox(opts: {
     mkdir(ovlCache, { recursive: true }),
   ])
 
-  const cleanupPidFiles = ownsDaemon ? [nydusdPidFile, proxyPidFile] : []
+  const cleanupPidFiles = ownsDaemon ? [proxyPidFile] : []
   // Register cleanup BEFORE starting daemons/mounts so partial failures or SIGINT never leak mounts or processes.
   opts.scope.onCleanup(async () => {
     await unmountPathsAndPids([merged], [])
     await unixPostJson(ctrlSock, "/unmount-part", { keep_base: false }).catch(() => {})
     if (ownsDaemon) {
       await unixPostJson(ctrlSock, "/shutdown", {}).catch(() => {})
-      await unmountPathsAndPids([nydusRoot], cleanupPidFiles)
+      await unmountPathsAndPids([lazyRoot], cleanupPidFiles)
       rmSync(ctrlSock, { force: true })
     }
   })
@@ -790,22 +739,14 @@ async function mountLazySandbox(opts: {
         url: opts.baseUrl,
         toc_hint: opts.baseTocHintBytes ?? 0,
         mount: baseMp,
-        cache_dir: baseCache,
         pid_file: basePidFile,
-        nydusd: opts.nydusdBin,
-        threads: 2,
-        mode: "auto",
       },
       {
         part: "overlay",
         url: opts.ovlUrl,
         toc_hint: opts.ovlTocHintBytes ?? 0,
         mount: ovlMp,
-        cache_dir: ovlCache,
         pid_file: ovlPidFile,
-        nydusd: opts.nydusdBin,
-        threads: 2,
-        mode: "auto",
       },
     ],
   }
@@ -820,9 +761,8 @@ async function mountLazySandbox(opts: {
     await Promise.all([writeFile(proxyCfgFile, "{}\n"), writeFile(mountReqFile, JSON.stringify(mountPayload))])
     t0 = performance.now()
     const dRes = await runCmd(
-      "python3",
+      opts.sbxNfsBin,
       [
-        NYDUS_PY,
         "daemon",
         "--control-sock",
         ctrlSock,
@@ -832,14 +772,6 @@ async function mountLazySandbox(opts: {
         proxyPortFile,
         "--pid-file",
         proxyPidFile,
-        "--nydusd",
-        opts.nydusdBin,
-        "--nydus-root",
-        nydusRoot,
-        "--nydusd-pid-file",
-        nydusdPidFile,
-        "--fuse-threads",
-        "2",
         "--mount-request",
         mountReqFile,
         "--mount-response",
@@ -848,7 +780,7 @@ async function mountLazySandbox(opts: {
       ],
       { timeoutMs: 25_000 },
     )
-    if (dRes.status !== 0) throw new Error(`nydus daemon mount failed: ${dRes.stderr}`)
+    if (dRes.status !== 0) throw new Error(`sbx-nfs daemon mount failed: ${dRes.stderr}`)
     if (existsSync(mountRespFile)) {
       const mountResp = JSON.parse(readFileSync(mountRespFile, "utf8")) as { tocRtts?: number }
       tocRtts = mountResp.tocRtts ?? 1
@@ -885,7 +817,7 @@ async function mountLazySandbox(opts: {
       pidFiles: cleanupPidFiles,
       tocRtts,
       ctrlSock,
-      sharedNydusRoot: nydusRoot,
+      sharedLazyRoot: lazyRoot,
       ownsDaemon,
     },
     mountMs,
@@ -893,13 +825,13 @@ async function mountLazySandbox(opts: {
 }
 
 async function unmountLazySandbox(sbx: MountedSandbox): Promise<void> {
-  // Always unmount overlayfs before FUSE lowerdirs, then unmount RAFS sub-mounts / daemons.
+  // Always unmount overlayfs before NFSv3 lowerdirs, then unmount RAFS sub-mounts / daemons.
   await unmountPathsAndPids([sbx.merged], [])
-  if (sbx.ctrlSock && sbx.sharedNydusRoot) {
+  if (sbx.ctrlSock && sbx.sharedLazyRoot) {
     await unixPostJson(sbx.ctrlSock, "/unmount-part", { keep_base: false }).catch(() => {})
     if (sbx.ownsDaemon) {
       await unixPostJson(sbx.ctrlSock, "/shutdown", {}).catch(() => {})
-      await unmountPathsAndPids([sbx.sharedNydusRoot], sbx.pidFiles)
+      await unmountPathsAndPids([sbx.sharedLazyRoot], sbx.pidFiles)
       for (const pid of sbx.pids) {
         await terminatePid(pid)
       }
@@ -1023,29 +955,23 @@ export async function runLazyLoadingSuiteInternal(
     mkdirSync(fixDir, { recursive: true })
     mkdirSync(s3Dir, { recursive: true })
 
-    // 1. Nydus static binary verification (zero runtime C compilation)
-    let nydusdBin = ""
-    let nydusImage = ""
+    // 1. Static sbx-nfs binary verification (zero runtime C compilation)
+    let sbxNfsBin = ""
     {
       const t0 = performance.now()
       try {
-        const bins = ensureBenchNydusBins()
-        nydusdBin = bins.nydusd
-        nydusImage = bins.nydusImage
-        const ndVer = spawnSync(nydusdBin, ["--version"], { encoding: "utf8" })
-        const niVer = spawnSync(nydusImage, ["--version"], { encoding: "utf8" })
-        const nydusdBytes = statSync(nydusdBin).size
-        const nydusImageBytes = statSync(nydusImage).size
-        const passed = ndVer.status === 0 && niVer.status === 0 && nydusdBytes > 0 && nydusImageBytes > 0
+        sbxNfsBin = findSbxNfsBin()
+        const ver = spawnSync(sbxNfsBin, ["--version"], { encoding: "utf8" })
+        const binBytes = statSync(sbxNfsBin).size
+        const passed = ver.status === 0 && binBytes > 0
         results.push({
-          id: "lazy.nydus-bins",
+          id: "lazy.sbx-nfs-bin",
           suite: "lazy-loading",
           mode: "loopback",
-          description: `Static Nydus ${NYDUS_VERSION} binaries (nydusd + nydus-image, zero runtime compile)`,
+          description: "Static Rust sbx-nfs binary (RAFS v6 packer + NFSv3 daemon, zero runtime compile)",
           wallMs: Math.round((performance.now() - t0) * 100) / 100,
           metrics: {
-            nydusdMiB: Math.round((nydusdBytes / MiB) * 100) / 100,
-            nydusImageMiB: Math.round((nydusImageBytes / MiB) * 100) / 100,
+            sbxNfsMiB: Math.round((binBytes / MiB) * 100) / 100,
             runtimeCompileMs: 0,
           },
           passed,
@@ -1053,10 +979,10 @@ export async function runLazyLoadingSuiteInternal(
         if (!passed) return results
       } catch (err) {
         results.push({
-          id: "lazy.nydus-bins",
+          id: "lazy.sbx-nfs-bin",
           suite: "lazy-loading",
           mode: "loopback",
-          description: `Static Nydus ${NYDUS_VERSION} binaries`,
+          description: "Static Rust sbx-nfs binary",
           wallMs: Math.round((performance.now() - t0) * 100) / 100,
           passed: false,
           error: err instanceof Error ? err.message : String(err),
@@ -1072,18 +998,18 @@ export async function runLazyLoadingSuiteInternal(
     const baseFix = await generateFixtureTree(baseTreeDir, { targetMiB: baseMiB, isOverlay: false })
     const ovlFix = await generateFixtureTree(ovlTreeDir, { targetMiB: ovlMiB, isOverlay: true })
 
-    const baseNydus = join(fixDir, "base.nydus")
+    const baseRafs = join(fixDir, "base.rafs")
     const baseTar = join(fixDir, "base.tar.zst")
-    const ovlNydus = join(fixDir, "ovl.nydus")
+    const ovlRafs = join(fixDir, "ovl.rafs")
     const ovlTar = join(fixDir, "ovl.tar.zst")
-    const basePack = await packBothFormats(baseTreeDir, baseNydus, baseTar, nydusImage)
-    const ovlPack = await packBothFormats(ovlTreeDir, ovlNydus, ovlTar, nydusImage, "srv")
+    const basePack = await packBothFormats(baseTreeDir, baseRafs, baseTar, sbxNfsBin)
+    const ovlPack = await packBothFormats(ovlTreeDir, ovlRafs, ovlTar, sbxNfsBin, "srv")
 
     let largeBasePack: PackStats | undefined
     let largeOvlPack: PackStats | undefined
-    const largeBaseNydus = join(fixDir, "base2g.nydus")
+    const largeBaseRafs = join(fixDir, "base2g.rafs")
     const largeBaseTar = join(fixDir, "base2g.tar.zst")
-    const largeOvlNydus = join(fixDir, "ovl500m.nydus")
+    const largeOvlRafs = join(fixDir, "ovl500m.rafs")
     const largeOvlTar = join(fixDir, "ovl500m.tar.zst")
     let largeBaseSampleFiles: string[] = []
     let largeBaseTotalBytes = 0
@@ -1097,8 +1023,8 @@ export async function runLazyLoadingSuiteInternal(
       largeBaseSampleFiles = lb.sampleFiles
       largeBaseTotalBytes = lb.totalBytes
       largeOvlTotalBytes = lo.totalBytes
-      largeBasePack = await packBothFormats(lBaseTree, largeBaseNydus, largeBaseTar, nydusImage)
-      largeOvlPack = await packBothFormats(lOvlTree, largeOvlNydus, largeOvlTar, nydusImage, "srv")
+      largeBasePack = await packBothFormats(lBaseTree, largeBaseRafs, largeBaseTar, sbxNfsBin)
+      largeOvlPack = await packBothFormats(lOvlTree, largeOvlRafs, largeOvlTar, sbxNfsBin, "srv")
       // Free uncompressed 2.5 GB source directories immediately after packing so page cache favors benchmarks.
       rmSync(lBaseTree, { recursive: true, force: true })
       rmSync(lOvlTree, { recursive: true, force: true })
@@ -1106,44 +1032,44 @@ export async function runLazyLoadingSuiteInternal(
     rmSync(baseTreeDir, { recursive: true, force: true })
     rmSync(ovlTreeDir, { recursive: true, force: true })
 
-    const sizeDeltaPct = Math.round(((basePack.nydusBytes - basePack.tarZstBytes) / basePack.tarZstBytes) * 1000) / 10
+    const sizeDeltaPct = Math.round(((basePack.rafsBytes - basePack.tarZstBytes) / basePack.tarZstBytes) * 1000) / 10
     results.push({
       id: "lazy.pack-and-dedup",
       suite: "lazy-loading",
       mode: "loopback",
-      description: `Pack comparison Nydus RAFS v6 (--prefix srv) vs .tar.zst (${baseMiB}MB/${ovlMiB}MB${isFull ? ` & ${largeBaseMiB}MB/${largeOvlMiB}MB` : ""})`,
-      wallMs: Math.round((basePack.nydusMs + ovlPack.nydusMs) * 100) / 100,
+      description: `Pack comparison RAFS v6 (--prefix srv) vs .tar.zst (${baseMiB}MB/${ovlMiB}MB${isFull ? ` & ${largeBaseMiB}MB/${largeOvlMiB}MB` : ""})`,
+      wallMs: Math.round((basePack.rafsMs + ovlPack.rafsMs) * 100) / 100,
       throughput: {
-        value: Math.round(((baseMiB + ovlMiB) / ((basePack.nydusMs + ovlPack.nydusMs) / 1000)) * 10) / 10,
+        value: Math.round(((baseMiB + ovlMiB) / ((basePack.rafsMs + ovlPack.rafsMs) / 1000)) * 10) / 10,
         unit: "MiB/s",
       },
       metrics: {
-        baseNydusMiB: Math.round((basePack.nydusBytes / MiB) * 100) / 100,
+        baseRafsMiB: Math.round((basePack.rafsBytes / MiB) * 100) / 100,
         baseTarZstMiB: Math.round((basePack.tarZstBytes / MiB) * 100) / 100,
         baseDeltaPct: sizeDeltaPct,
         baseTocKiB: Math.round((basePack.tocSizeBytes / 1024) * 10) / 10,
         baseBootKiB: Math.round((basePack.bootUncompressedBytes / 1024) * 10) / 10,
-        ovlNydusMiB: Math.round((ovlPack.nydusBytes / MiB) * 100) / 100,
+        ovlRafsMiB: Math.round((ovlPack.rafsBytes / MiB) * 100) / 100,
         ovlTarZstMiB: Math.round((ovlPack.tarZstBytes / MiB) * 100) / 100,
         ...(largeBasePack && largeOvlPack
           ? {
-              base2gNydusMiB: Math.round((largeBasePack.nydusBytes / MiB) * 100) / 100,
+              base2gRafsMiB: Math.round((largeBasePack.rafsBytes / MiB) * 100) / 100,
               base2gTarZstMiB: Math.round((largeBasePack.tarZstBytes / MiB) * 100) / 100,
               base2gTocKiB: Math.round((largeBasePack.tocSizeBytes / 1024) * 10) / 10,
               base2gBootKiB: Math.round((largeBasePack.bootUncompressedBytes / 1024) * 10) / 10,
-              ovl500mNydusMiB: Math.round((largeOvlPack.nydusBytes / MiB) * 100) / 100,
+              ovl500mRafsMiB: Math.round((largeOvlPack.rafsBytes / MiB) * 100) / 100,
             }
           : {}),
       },
-      passed: basePack.nydusBytes > 0 && basePack.tocSizeBytes > 0,
+      passed: basePack.rafsBytes > 0 && basePack.tocSizeBytes > 0,
     })
 
-    if (!canMountFuseAndOverlay) {
+    if (!canMountNfsAndOverlay) {
       results.push({
-        id: "lazy.fuse-skipped",
+        id: "lazy.nfs-skipped",
         suite: "lazy-loading",
         mode: "loopback",
-        description: "Linux /dev/fuse + overlayfs unavailable on host",
+        description: "Linux kernel nfs + overlayfs unavailable on host",
         wallMs: 0,
         passed: true,
         metrics: { skipped: true },
@@ -1152,15 +1078,15 @@ export async function runLazyLoadingSuiteInternal(
     }
 
     const s3Objects: Record<string, string> = {
-      "snapshots/base.nydus": baseNydus,
+      "snapshots/base.rafs": baseRafs,
       "snapshots/base.tar.zst": baseTar,
-      "overlays/ovl.nydus": ovlNydus,
+      "overlays/ovl.rafs": ovlRafs,
       "overlays/ovl.tar.zst": ovlTar,
       ...(isFull
         ? {
-            "snapshots/base2g.nydus": largeBaseNydus,
+            "snapshots/base2g.rafs": largeBaseRafs,
             "snapshots/base2g.tar.zst": largeBaseTar,
-            "overlays/ovl500m.nydus": largeOvlNydus,
+            "overlays/ovl500m.rafs": largeOvlRafs,
             "overlays/ovl500m.tar.zst": largeOvlTar,
           }
         : {}),
@@ -1230,13 +1156,13 @@ export async function runLazyLoadingSuiteInternal(
     const iters = isFull ? 3 : 3
     for (let i = 0; i < iters; i++) {
       const wDir = join(work, `m-warm-${i}`)
-      const standbyW = await startStandbyNydusDaemon(scope, wDir, nydusdBin)
+      const standbyW = await startStandbyLazyDaemon(scope, wDir, sbxNfsBin)
       const { sandbox, mountMs } = await mountLazySandbox({
         scope,
-        nydusdBin,
+        sbxNfsBin,
         sandboxDir: wDir,
-        baseUrl: mkUrl(bcWarm.base, "snapshots/base.nydus", "local"),
-        ovlUrl: mkUrl(bcWarm.base, "overlays/ovl.nydus", "local"),
+        baseUrl: mkUrl(bcWarm.base, "snapshots/base.rafs", "local"),
+        ovlUrl: mkUrl(bcWarm.base, "overlays/ovl.rafs", "local"),
         baseTocHintBytes: baseHint,
         ovlTocHintBytes: ovlHint,
         standby: standbyW,
@@ -1257,13 +1183,13 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const pDir = join(work, `m-peer-${i}`)
-      const standbyP = await startStandbyNydusDaemon(scope, pDir, nydusdBin)
+      const standbyP = await startStandbyLazyDaemon(scope, pDir, sbxNfsBin)
       const { sandbox, mountMs } = await mountLazySandbox({
         scope,
-        nydusdBin,
+        sbxNfsBin,
         sandboxDir: pDir,
-        baseUrl: mkUrl(bcP.base, "snapshots/base.nydus", "peer"),
-        ovlUrl: mkUrl(bcP.base, "overlays/ovl.nydus", "peer"),
+        baseUrl: mkUrl(bcP.base, "snapshots/base.rafs", "peer"),
+        ovlUrl: mkUrl(bcP.base, "overlays/ovl.rafs", "peer"),
         baseTocHintBytes: baseHint,
         ovlTocHintBytes: ovlHint,
         standby: standbyP,
@@ -1286,13 +1212,13 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const cDir = join(work, `m-cold-${i}`)
-      const standbyC = await startStandbyNydusDaemon(scope, cDir, nydusdBin)
+      const standbyC = await startStandbyLazyDaemon(scope, cDir, sbxNfsBin)
       const { sandbox, mountMs } = await mountLazySandbox({
         scope,
-        nydusdBin,
+        sbxNfsBin,
         sandboxDir: cDir,
-        baseUrl: mkUrl(bcC.base, "snapshots/base.nydus", "origin"),
-        ovlUrl: mkUrl(bcC.base, "overlays/ovl.nydus", "origin"),
+        baseUrl: mkUrl(bcC.base, "snapshots/base.rafs", "origin"),
+        ovlUrl: mkUrl(bcC.base, "overlays/ovl.rafs", "origin"),
         baseTocHintBytes: baseHint,
         ovlTocHintBytes: ovlHint,
         standby: standbyC,
@@ -1317,10 +1243,10 @@ export async function runLazyLoadingSuiteInternal(
       const cpDir = join(work, "m-cold-pod")
       const cp = await mountLazySandbox({
         scope,
-        nydusdBin,
+        sbxNfsBin,
         sandboxDir: cpDir,
-        baseUrl: mkUrl(bcCp.base, "snapshots/base.nydus", "origin"),
-        ovlUrl: mkUrl(bcCp.base, "overlays/ovl.nydus", "origin"),
+        baseUrl: mkUrl(bcCp.base, "snapshots/base.rafs", "origin"),
+        ovlUrl: mkUrl(bcCp.base, "overlays/ovl.rafs", "origin"),
         baseTocHintBytes: baseHint,
         ovlTocHintBytes: ovlHint,
       })
@@ -1341,13 +1267,13 @@ export async function runLazyLoadingSuiteInternal(
     const largeOvlHint = largeOvlPack ? Math.max(16384, largeOvlPack.tocSizeBytes + 4096) : undefined
     if (isFull) {
       const w2Dir = join(work, "m2g-warm")
-      const standbyW2 = await startStandbyNydusDaemon(scope, w2Dir, nydusdBin)
+      const standbyW2 = await startStandbyLazyDaemon(scope, w2Dir, sbxNfsBin)
       const w2 = await mountLazySandbox({
         scope,
-        nydusdBin,
+        sbxNfsBin,
         sandboxDir: w2Dir,
-        baseUrl: mkUrl(bcWarm.base, "snapshots/base2g.nydus", "local"),
-        ovlUrl: mkUrl(bcWarm.base, "overlays/ovl500m.nydus", "local"),
+        baseUrl: mkUrl(bcWarm.base, "snapshots/base2g.rafs", "local"),
+        ovlUrl: mkUrl(bcWarm.base, "overlays/ovl500m.rafs", "local"),
         baseTocHintBytes: largeBaseHint,
         ovlTocHintBytes: largeOvlHint,
         standby: standbyW2,
@@ -1363,13 +1289,13 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const p2Dir = join(work, "m2g-peer")
-      const standbyP2 = await startStandbyNydusDaemon(scope, p2Dir, nydusdBin)
+      const standbyP2 = await startStandbyLazyDaemon(scope, p2Dir, sbxNfsBin)
       const p2 = await mountLazySandbox({
         scope,
-        nydusdBin,
+        sbxNfsBin,
         sandboxDir: p2Dir,
-        baseUrl: mkUrl(bc2gPeer.base, "snapshots/base2g.nydus", "peer"),
-        ovlUrl: mkUrl(bc2gPeer.base, "overlays/ovl500m.nydus", "peer"),
+        baseUrl: mkUrl(bc2gPeer.base, "snapshots/base2g.rafs", "peer"),
+        ovlUrl: mkUrl(bc2gPeer.base, "overlays/ovl500m.rafs", "peer"),
         baseTocHintBytes: largeBaseHint,
         ovlTocHintBytes: largeOvlHint,
         standby: standbyP2,
@@ -1388,13 +1314,13 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const c2Dir = join(work, "m2g-cold")
-      const standbyC2 = await startStandbyNydusDaemon(scope, c2Dir, nydusdBin)
+      const standbyC2 = await startStandbyLazyDaemon(scope, c2Dir, sbxNfsBin)
       const c2 = await mountLazySandbox({
         scope,
-        nydusdBin,
+        sbxNfsBin,
         sandboxDir: c2Dir,
-        baseUrl: mkUrl(bc2gCold.base, "snapshots/base2g.nydus", "origin"),
-        ovlUrl: mkUrl(bc2gCold.base, "overlays/ovl500m.nydus", "origin"),
+        baseUrl: mkUrl(bc2gCold.base, "snapshots/base2g.rafs", "origin"),
+        ovlUrl: mkUrl(bc2gCold.base, "overlays/ovl500m.rafs", "origin"),
         baseTocHintBytes: largeBaseHint,
         ovlTocHintBytes: largeOvlHint,
         standby: standbyC2,
@@ -1421,13 +1347,13 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const aDir = join(work, "m-agent-cold")
-      const standbyAgent = await startStandbyNydusDaemon(scope, aDir, nydusdBin)
+      const standbyAgent = await startStandbyLazyDaemon(scope, aDir, sbxNfsBin)
       const { sandbox, mountMs } = await mountLazySandbox({
         scope,
-        nydusdBin,
+        sbxNfsBin,
         sandboxDir: aDir,
-        baseUrl: mkUrl(bcAgent.base, "snapshots/base.nydus", "origin"),
-        ovlUrl: mkUrl(bcAgent.base, "overlays/ovl.nydus", "origin"),
+        baseUrl: mkUrl(bcAgent.base, "snapshots/base.rafs", "origin"),
+        ovlUrl: mkUrl(bcAgent.base, "overlays/ovl.rafs", "origin"),
         baseTocHintBytes: baseHint,
         ovlTocHintBytes: ovlHint,
         standby: standbyAgent,
@@ -1460,13 +1386,13 @@ export async function runLazyLoadingSuiteInternal(
         })
         await s3.resetStats()
         const a2Dir = join(work, "m-agent-cold-2g")
-        const standbyAgent2g = await startStandbyNydusDaemon(scope, a2Dir, nydusdBin)
+        const standbyAgent2g = await startStandbyLazyDaemon(scope, a2Dir, sbxNfsBin)
         const m2g = await mountLazySandbox({
           scope,
-          nydusdBin,
+          sbxNfsBin,
           sandboxDir: a2Dir,
-          baseUrl: mkUrl(bcAgent2g.base, "snapshots/base2g.nydus", "origin"),
-          ovlUrl: mkUrl(bcAgent2g.base, "overlays/ovl500m.nydus", "origin"),
+          baseUrl: mkUrl(bcAgent2g.base, "snapshots/base2g.rafs", "origin"),
+          ovlUrl: mkUrl(bcAgent2g.base, "overlays/ovl500m.rafs", "origin"),
           baseTocHintBytes: largeBaseHint,
           ovlTocHintBytes: largeOvlHint,
           standby: standbyAgent2g,
@@ -1518,13 +1444,13 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const impDir = join(work, "m-import-cold")
-      const standbyImp = await startStandbyNydusDaemon(scope, impDir, nydusdBin)
+      const standbyImp = await startStandbyLazyDaemon(scope, impDir, sbxNfsBin)
       const { sandbox: impSbx, mountMs: impM } = await mountLazySandbox({
         scope,
-        nydusdBin,
+        sbxNfsBin,
         sandboxDir: impDir,
-        baseUrl: mkUrl(bcImp.base, "snapshots/base.nydus", "origin"),
-        ovlUrl: mkUrl(bcImp.base, "overlays/ovl.nydus", "origin"),
+        baseUrl: mkUrl(bcImp.base, "snapshots/base.rafs", "origin"),
+        ovlUrl: mkUrl(bcImp.base, "overlays/ovl.rafs", "origin"),
         baseTocHintBytes: baseHint,
         ovlTocHintBytes: ovlHint,
         standby: standbyImp,
@@ -1553,12 +1479,12 @@ export async function runLazyLoadingSuiteInternal(
         max_bytes: 16 * 1024 * 1024 * 1024,
       })
       await s3.resetStats()
-      const baseBurstUrl = mkUrl(bcBurst.base, "snapshots/base.nydus", "origin")
-      const ovlBurstUrl = mkUrl(bcBurst.base, "overlays/ovl.nydus", "origin")
+      const baseBurstUrl = mkUrl(bcBurst.base, "snapshots/base.rafs", "origin")
+      const ovlBurstUrl = mkUrl(bcBurst.base, "overlays/ovl.rafs", "origin")
 
       // Pre-start standby daemons before timing the claim burst (matches standby Nitro pod warm pool).
       const standbys = await Promise.all(
-        Array.from({ length: burstN }, (_, idx) => startStandbyNydusDaemon(scope, join(work, `burst-${idx}`), nydusdBin)),
+        Array.from({ length: burstN }, (_, idx) => startStandbyLazyDaemon(scope, join(work, `burst-${idx}`), sbxNfsBin)),
       )
 
       const tBurst = performance.now()
@@ -1571,7 +1497,7 @@ export async function runLazyLoadingSuiteInternal(
           Array.from({ length: burstN }, (_, idx) =>
             mountLazySandbox({
               scope,
-              nydusdBin,
+              sbxNfsBin,
               sandboxDir: join(work, `burst-${idx}`),
               baseUrl: baseBurstUrl,
               ovlUrl: ovlBurstUrl,
@@ -1700,7 +1626,7 @@ export async function runLazyLoadingSuiteInternal(
         id: "lazy.import-workload",
         suite: "lazy-loading",
         mode: "loopback",
-        description: `Import-heavy ${baseFix.importFiles.length}-file stat+read workload (cold Nydus FUSE -> warm repeat vs eager)`,
+        description: `Import-heavy ${baseFix.importFiles.length}-file stat+read workload (cold sbx-nfs RAFS -> warm repeat vs eager)`,
         wallMs: Math.round((impMountMs + coldImportMs) * 100) / 100,
         metrics: {
           fileCount: baseFix.importFiles.length,
@@ -1747,8 +1673,8 @@ export async function runLazyLoadingSuiteInternal(
 
 export const lazyLoadingSuite: LoopbackSuite = {
   name: "lazy-loading",
-  description: "Nydus RAFS v6 pack/dedup, sparse blob-cache Range proxy, nydusd FUSE mount-to-$READY, first-touch, 500-file import workload, and 50-burst",
-  cases: ["lazy.nydus-bins", "lazy.pack-and-dedup", "lazy.mount-to-ready", "lazy.agent-first-touch", "lazy.import-workload", "lazy.burst-50"],
+  description: "RAFS v6 pack/dedup, sparse blob-cache Range proxy, sbx-nfs NFSv3 mount-to-$READY, first-touch, 500-file import workload, and 50-burst",
+  cases: ["lazy.sbx-nfs-bin", "lazy.pack-and-dedup", "lazy.mount-to-ready", "lazy.agent-first-touch", "lazy.import-workload", "lazy.burst-50"],
   run: (ctx) => runLazyLoadingSuiteInternal(ctx),
 }
 

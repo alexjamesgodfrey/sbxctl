@@ -1,121 +1,24 @@
 use super::*;
 use crate::rafs::decode_linux_dev;
-use crate::toc::{parse_nydus_toc_tail, TailError};
+use crate::toc::{parse_rafs_toc_tail, TailError};
 use sha2::{Digest, Sha256};
-use std::process::Command;
 use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 
-fn make_tar_header(
-    path: &str,
-    mode: u32,
-    typeflag: u8,
-    size: u64,
-    linkname: &str,
-    devmajor: u32,
-    devminor: u32,
-) -> [u8; 512] {
-    let mut h = [0u8; 512];
-    let pb = path.as_bytes();
-    h[..pb.len()].copy_from_slice(pb);
-    h[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
-    h[108..116].copy_from_slice(b"0000000\0");
-    h[116..124].copy_from_slice(b"0000000\0");
-    h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
-    h[136..148].copy_from_slice(b"00000000000\0");
-    h[148..156].fill(b' ');
-    h[156] = typeflag;
-    if !linkname.is_empty() {
-        let lb = linkname.as_bytes();
-        h[157..157 + lb.len()].copy_from_slice(lb);
-    }
-    h[257..263].copy_from_slice(b"ustar\0");
-    h[263..265].copy_from_slice(b"00");
-    if typeflag == b'3' || typeflag == b'4' {
-        h[329..337].copy_from_slice(format!("{devmajor:07o}\0").as_bytes());
-        h[337..345].copy_from_slice(format!("{devminor:07o}\0").as_bytes());
-    }
-    let sum: u32 = h.iter().map(|&b| b as u32).sum();
-    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-    h
-}
-
-fn append_tar_entry(tar: &mut Vec<u8>, path: &str, mode: u32, typeflag: u8, data: &[u8], link: &str) {
-    tar.extend_from_slice(&make_tar_header(path, mode, typeflag, data.len() as u64, link, 0, 0));
-    if !data.is_empty() {
-        tar.extend_from_slice(data);
-        let pad = (512 - (data.len() % 512)) % 512;
-        tar.resize(tar.len() + pad, 0);
-    }
-}
-
-fn append_tar_pax_xattr(tar: &mut Vec<u8>, path: &str, mode: u32, key: &str, val: &[u8]) {
-    let rec_body = format!("SCHILY.xattr.{key}=");
-    let mut len_guess = 10;
-    let total_rec = loop {
-        let line_len = len_guess.to_string().len() + 1 + rec_body.len() + val.len() + 1;
-        if line_len == len_guess {
-            break line_len;
-        }
-        len_guess = line_len;
-    };
-    let mut pax = Vec::with_capacity(total_rec);
-    pax.extend_from_slice(format!("{total_rec} {rec_body}").as_bytes());
-    pax.extend_from_slice(val);
-    pax.push(b'\n');
-    let pax_name = format!("PaxHeaders/{}", path.trim_end_matches('/'));
-    append_tar_entry(tar, &pax_name, 0o644, b'x', &pax, "");
-    append_tar_entry(tar, path, mode, b'5', &[], "");
-}
-
-fn find_nydus_image() -> Option<String> {
-    if let Ok(p) = std::env::var("SBX_NYDUS_IMAGE_BIN") {
-        if Path::new(&p).is_file() {
-            return Some(p);
-        }
-    }
-    for cand in ["/tmp/sbx-nfs-build/nydus-image", "/usr/local/bin/nydus-image", "/usr/bin/nydus-image"] {
-        if Path::new(cand).is_file() {
-            return Some(cand.to_string());
-        }
-    }
-    None
-}
-
-fn pack_tar_to_nydus(ni: &str, tar_bytes: &[u8], out_path: &Path) {
-    let tar_path = out_path.with_extension("tar");
-    std::fs::write(&tar_path, tar_bytes).unwrap();
-    let out = Command::new(ni)
-        .args([
-            "create",
-            "-t",
-            "tar-rafs",
-            "--fs-version",
-            "6",
-            "--compressor",
-            "zstd",
-            "--chunk-size",
-            "0x20000",
-            "--batch-size",
-            "0x20000",
-            "--blob-inline-meta",
-            "--features",
-            "blob-toc",
-            "--whiteout-spec",
-            "none",
-            "-b",
-        ])
-        .arg(out_path)
-        .arg(&tar_path)
-        .output()
-        .expect("spawn nydus-image");
-    assert!(
-        out.status.success(),
-        "nydus-image failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn pack_dir_to_rafs(src: &Path, out_path: &Path, comp: CompAlgo) {
+    crate::pack::run_pack(crate::pack::PackArgs {
+        src: src.to_string_lossy().into_owned(),
+        output: out_path.to_string_lossy().into_owned(),
+        compressor: comp,
+        chunk_size: 131_072,
+        batch_size: 131_072,
+        threads: 2,
+        exclude_throwaway: false,
+        live: false,
+        ..Default::default()
+    })
+    .unwrap();
 }
 
 #[test]
@@ -125,9 +28,9 @@ fn test_decode_dev_and_toc_tail_errors() {
     assert_eq!(decode_linux_dev((0 << 8) | 0xff | (1 << 20)), (0, 0x1ff));
 
     // Empty / tiny blob
-    assert!(matches!(parse_nydus_toc_tail(&[], 100), Err(TailError::Invalid(_))));
+    assert!(matches!(parse_rafs_toc_tail(&[], 100), Err(TailError::Invalid(_))));
     // Small tail slice triggers NeedMoreTail
-    assert!(matches!(parse_nydus_toc_tail(&[0u8; 64], 4096), Err(TailError::NeedMoreTail(512))));
+    assert!(matches!(parse_rafs_toc_tail(&[0u8; 64], 4096), Err(TailError::NeedMoreTail(512))));
 }
 
 async fn spawn_http_mock(
@@ -144,8 +47,8 @@ async fn spawn_http_mock(
     let l_ref = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port_ref = l_ref.local_addr().unwrap().port();
 
-    let pri_url = format!("http://127.0.0.1:{port_pri}/blob.nydus");
-    let fb_url = format!("http://127.0.0.1:{port_fb}/blob.nydus");
+    let pri_url = format!("http://127.0.0.1:{port_pri}/blob.rafs");
+    let fb_url = format!("http://127.0.0.1:{port_fb}/blob.rafs");
     let ref_url = format!("http://127.0.0.1:{port_ref}/presign/restore");
 
     let blob_p = Arc::new(blob);
@@ -341,62 +244,65 @@ fn skip_fattr3(_b: &[u8], off: &mut usize) {
 }
 
 #[test]
-fn test_nydus_nfs_full_end_to_end() {
-    let Some(ni) = find_nydus_image() else {
-        eprintln!("skipping real nydus-image test: binary not found");
-        return;
-    };
+fn test_rafs_nfs_full_end_to_end() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
 
     let tmp_base = std::env::temp_dir().join(format!("sbx-nfs-test-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_base).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    let base_src = tmp_base.join("base_src");
+    let ovl_src = tmp_base.join("ovl_src");
+    std::fs::create_dir_all(base_src.join("hd")).unwrap();
+    std::fs::create_dir_all(base_src.join("opq")).unwrap();
+    std::fs::create_dir_all(base_src.join("many")).unwrap();
+    std::fs::create_dir_all(ovl_src.join("opq")).unwrap();
 
-    // 1. Build base tar with compact/extended/multi-chunk/batch/symlink/hardlink/whiteout/opaque/many-entries
+    // 1. Build base tree with compact/extended/multi-chunk/batch/symlink/hardlink/whiteout/opaque/many-entries
     let mut large_data = vec![0u8; 420 * 1024];
     for (i, byte) in large_data.iter_mut().enumerate() {
         *byte = ((i * 131 + (i >> 8) * 17) & 0xff) as u8;
     }
-    let mut tar1 = Vec::new();
-    append_tar_entry(&mut tar1, "./", 0o755, b'5', &[], "");
-    append_tar_entry(&mut tar1, "./!first.txt", 0o644, b'0', b"bang-first\n", "");
-    append_tar_entry(&mut tar1, "./empty.txt", 0o644, b'0', b"", "");
-    append_tar_entry(&mut tar1, "./run.sh", 0o755, b'0', b"#!/bin/sh\necho ok\n", "");
-    append_tar_entry(&mut tar1, "./data.txt", 0o644, b'0', b"plain-data", "");
-    append_tar_entry(&mut tar1, "./large.bin", 0o644, b'0', &large_data, "");
-    append_tar_entry(&mut tar1, "./sym.link", 0o777, b'2', &[], "data.txt");
-    append_tar_entry(&mut tar1, "./hard_b", 0o644, b'1', &[], "./data.txt");
-    // Hardlinks sharing the same directory
-    append_tar_entry(&mut tar1, "./hd/", 0o755, b'5', &[], "");
-    append_tar_entry(&mut tar1, "./hd/a", 0o644, b'0', b"same-inode", "");
-    append_tar_entry(&mut tar1, "./hd/b", 0o644, b'1', &[], "./hd/a");
-    // 0/0 char whiteout
-    tar1.extend_from_slice(&make_tar_header("./whiteout.txt", 0o000, b'3', 0, "", 0, 0));
-    // Opaque dir base population
-    append_tar_entry(&mut tar1, "./opq/", 0o755, b'5', &[], "");
-    append_tar_entry(&mut tar1, "./opq/old_a.txt", 0o644, b'0', b"old-a", "");
-    append_tar_entry(&mut tar1, "./opq/old_b.txt", 0o644, b'0', b"old-b", "");
-    // Directory with 60 entries for pagination test
-    append_tar_entry(&mut tar1, "./many/", 0o755, b'5', &[], "");
+    std::fs::write(base_src.join("!first.txt"), b"bang-first\n").unwrap();
+    std::fs::write(base_src.join("empty.txt"), b"").unwrap();
+    std::fs::write(base_src.join("run.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(base_src.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(base_src.join("data.txt"), b"plain-data").unwrap();
+    std::fs::write(base_src.join("large.bin"), &large_data).unwrap();
+    std::os::unix::fs::symlink("data.txt", base_src.join("sym.link")).unwrap();
+    std::fs::hard_link(base_src.join("data.txt"), base_src.join("hard_b")).unwrap();
+    std::fs::write(base_src.join("hd/a"), b"same-inode").unwrap();
+    std::fs::hard_link(base_src.join("hd/a"), base_src.join("hd/b")).unwrap();
+    std::fs::write(base_src.join("opq/old_a.txt"), b"old-a").unwrap();
+    std::fs::write(base_src.join("opq/old_b.txt"), b"old-b").unwrap();
     for k in 0..60 {
-        let nm = format!("./many/file_{k:03}.txt");
-        append_tar_entry(&mut tar1, &nm, 0o644, b'0', format!("val-{k}").as_bytes(), "");
+        std::fs::write(base_src.join(format!("many/file_{k:03}.txt")), format!("val-{k}").as_bytes()).unwrap();
     }
-    tar1.resize(tar1.len() + 1024, 0);
+    let has_base_wh = if unsafe { libc::geteuid() } == 0 {
+        let wo = CString::new(base_src.join("whiteout.txt").as_os_str().as_bytes()).unwrap();
+        unsafe { libc::mknod(wo.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(0, 0)) == 0 }
+    } else {
+        false
+    };
 
-    let base_nydus = tmp_base.join("base.nydus");
-    pack_tar_to_nydus(&ni, &tar1, &base_nydus);
-    let base_bytes = std::fs::read(&base_nydus).unwrap();
+    let base_rafs = tmp_base.join("base.rafs");
+    pack_dir_to_rafs(&base_src, &base_rafs, CompAlgo::Zstd);
+    let base_bytes = std::fs::read(&base_rafs).unwrap();
 
-    // 2. Build overlay tar with opaque dir + compressible file for corruption check
-    let mut tar2 = Vec::new();
-    append_tar_entry(&mut tar2, "./", 0o755, b'5', &[], "");
-    append_tar_pax_xattr(&mut tar2, "./opq/", 0o755, "trusted.overlay.opaque", b"y");
-    append_tar_entry(&mut tar2, "./opq/new_only.txt", 0o644, b'0', b"new-only", "");
+    // 2. Build overlay tree with opaque dir + compressible file for corruption check
+    std::fs::write(ovl_src.join("opq/new_only.txt"), b"new-only").unwrap();
     let comp_payload = vec![b'Z'; 8192];
-    append_tar_entry(&mut tar2, "./compressed.bin", 0o644, b'0', &comp_payload, "");
-    tar2.resize(tar2.len() + 1024, 0);
-    let ovl_nydus = tmp_base.join("overlay.nydus");
-    pack_tar_to_nydus(&ni, &tar2, &ovl_nydus);
-    let ovl_bytes = std::fs::read(&ovl_nydus).unwrap();
+    std::fs::write(ovl_src.join("compressed.bin"), &comp_payload).unwrap();
+    let has_ovl_opaq = if unsafe { libc::geteuid() } == 0 {
+        let p = CString::new(ovl_src.join("opq").as_os_str().as_bytes()).unwrap();
+        let k = CString::new("trusted.overlay.opaque").unwrap();
+        unsafe { libc::lsetxattr(p.as_ptr(), k.as_ptr(), b"y".as_ptr().cast(), 1, 0) == 0 }
+    } else {
+        false
+    };
+    let ovl_rafs = tmp_base.join("overlay.rafs");
+    pack_dir_to_rafs(&ovl_src, &ovl_rafs, CompAlgo::Zstd);
+    let ovl_bytes = std::fs::read(&ovl_rafs).unwrap();
 
     let tok_file = tmp_base.join("refresh.tok");
     std::fs::write(&tok_file, "secret-tok-123\n").unwrap();
@@ -704,32 +610,34 @@ fn test_nydus_nfs_full_end_to_end() {
         }
         assert_eq!(hd_seen.get("a"), hd_seen.get("b"), "hardlinks must share fileid");
 
-        // Verify opaque directory whiteout synthesis on /overlay/opq
-        let mut mnt_ovl = Vec::new();
-        push_xdr_opaque(&mut mnt_ovl, b"/overlay");
-        let r = rpc_call(&mut sock, 50, 100_005, 3, 1, &mnt_ovl).await;
-        off = 24;
-        assert_eq!(read_xdr_u32(&r, &mut off), 0);
-        let ovl_root_fh = read_xdr_opaque(&r, &mut off).to_vec();
+        if has_ovl_opaq {
+            // Verify opaque directory whiteout synthesis on /overlay/opq
+            let mut mnt_ovl = Vec::new();
+            push_xdr_opaque(&mut mnt_ovl, b"/overlay");
+            let r = rpc_call(&mut sock, 50, 100_005, 3, 1, &mnt_ovl).await;
+            off = 24;
+            assert_eq!(read_xdr_u32(&r, &mut off), 0);
+            let ovl_root_fh = read_xdr_opaque(&r, &mut off).to_vec();
 
-        let mut la_opq = Vec::new();
-        push_xdr_opaque(&mut la_opq, &ovl_root_fh);
-        push_xdr_opaque(&mut la_opq, b"opq");
-        let r = rpc_call(&mut sock, 51, 100_003, 3, 3, &la_opq).await;
-        off = 24;
-        assert_eq!(read_xdr_u32(&r, &mut off), 0);
-        let opq_fh = read_xdr_opaque(&r, &mut off).to_vec();
+            let mut la_opq = Vec::new();
+            push_xdr_opaque(&mut la_opq, &ovl_root_fh);
+            push_xdr_opaque(&mut la_opq, b"opq");
+            let r = rpc_call(&mut sock, 51, 100_003, 3, 3, &la_opq).await;
+            off = 24;
+            assert_eq!(read_xdr_u32(&r, &mut off), 0);
+            let opq_fh = read_xdr_opaque(&r, &mut off).to_vec();
 
-        let mut la_wh = Vec::new();
-        push_xdr_opaque(&mut la_wh, &opq_fh);
-        push_xdr_opaque(&mut la_wh, b"old_a.txt");
-        let r = rpc_call(&mut sock, 52, 100_003, 3, 3, &la_wh).await;
-        off = 24;
-        assert_eq!(read_xdr_u32(&r, &mut off), 0, "opaque hidden file must lookup as whiteout");
-        let _wh_fh = read_xdr_opaque(&r, &mut off);
-        assert_eq!(read_xdr_u32(&r, &mut off), 1);
-        let ftype = read_xdr_u32(&r, &mut off);
-        assert_eq!(ftype, 4, "synthetic whiteout must be NF3CHR");
+            let mut la_wh = Vec::new();
+            push_xdr_opaque(&mut la_wh, &opq_fh);
+            push_xdr_opaque(&mut la_wh, b"old_a.txt");
+            let r = rpc_call(&mut sock, 52, 100_003, 3, 3, &la_wh).await;
+            off = 24;
+            assert_eq!(read_xdr_u32(&r, &mut off), 0, "opaque hidden file must lookup as whiteout");
+            let _wh_fh = read_xdr_opaque(&r, &mut off);
+            assert_eq!(read_xdr_u32(&r, &mut off), 1);
+            let ftype = read_xdr_u32(&r, &mut off);
+            assert_eq!(ftype, 4, "synthetic whiteout must be NF3CHR");
+        }
 
         // READLINK on sym.link
         let mut la_sym = Vec::new();
@@ -749,19 +657,21 @@ fn test_nydus_nfs_full_end_to_end() {
         }
         assert_eq!(read_xdr_opaque(&r, &mut off), b"data.txt");
 
-        // Verify native 0/0 char whiteout on /base/whiteout.txt
-        let mut la_native_wh = Vec::new();
-        push_xdr_opaque(&mut la_native_wh, &root_fh);
-        push_xdr_opaque(&mut la_native_wh, b"whiteout.txt");
-        let r = rpc_call(&mut sock, 54, 100_003, 3, 3, &la_native_wh).await;
-        off = 24;
-        assert_eq!(read_xdr_u32(&r, &mut off), 0);
-        let _whn_fh = read_xdr_opaque(&r, &mut off);
-        assert_eq!(read_xdr_u32(&r, &mut off), 1);
-        assert_eq!(read_xdr_u32(&r, &mut off), 4, "0/0 whiteout must be NF3CHR");
+        if has_base_wh {
+            // Verify native 0/0 char whiteout on /base/whiteout.txt
+            let mut la_native_wh = Vec::new();
+            push_xdr_opaque(&mut la_native_wh, &root_fh);
+            push_xdr_opaque(&mut la_native_wh, b"whiteout.txt");
+            let r = rpc_call(&mut sock, 54, 100_003, 3, 3, &la_native_wh).await;
+            off = 24;
+            assert_eq!(read_xdr_u32(&r, &mut off), 0);
+            let _whn_fh = read_xdr_opaque(&r, &mut off);
+            assert_eq!(read_xdr_u32(&r, &mut off), 1);
+            assert_eq!(read_xdr_u32(&r, &mut off), 4, "0/0 whiteout must be NF3CHR");
+        }
 
         // Corrupt chunk must return NFS3ERR_IO (5), never silent zeroes
-        let corrupt_path = tmp_base.join("corrupt.nydus");
+        let corrupt_path = tmp_base.join("corrupt.rafs");
         std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
         let mbody_bad = serde_json::json!({
             "keep_existing": true,
@@ -818,15 +728,11 @@ fn test_nydus_nfs_full_end_to_end() {
 }
 
 #[test]
-fn test_nydus_nfs_multi_batch_reads() {
-    let Some(ni) = find_nydus_image() else {
-        eprintln!("skipping multi-batch nydus-image test: binary not found");
-        return;
-    };
-
+fn test_rafs_nfs_multi_batch_reads() {
     let tmp_base = std::env::temp_dir().join(format!("sbx-nfs-multibatch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_base);
-    std::fs::create_dir_all(&tmp_base).unwrap();
+    let mb_src = tmp_base.join("mb_src");
+    std::fs::create_dir_all(&mb_src).unwrap();
 
     // 300 unique 8 KiB incompressible files span ~20 Zstd batches at 128 KiB batch size (regression for 40-byte BatchInflateContext stride).
     let expected_payload = |i: usize| -> Vec<u8> {
@@ -842,16 +748,12 @@ fn test_nydus_nfs_multi_batch_reads() {
         buf
     };
 
-    let mut tar = Vec::new();
-    append_tar_entry(&mut tar, "./", 0o755, b'5', &[], "");
     for i in 0..300 {
-        let nm = format!("./f_{i:04}.bin");
-        append_tar_entry(&mut tar, &nm, 0o644, b'0', &expected_payload(i), "");
+        std::fs::write(mb_src.join(format!("f_{i:04}.bin")), &expected_payload(i)).unwrap();
     }
-    tar.resize(tar.len() + 1024, 0);
 
-    let mb_nydus = tmp_base.join("multibatch.nydus");
-    pack_tar_to_nydus(&ni, &tar, &mb_nydus);
+    let mb_rafs = tmp_base.join("multibatch.rafs");
+    pack_dir_to_rafs(&mb_src, &mb_rafs, CompAlgo::Zstd);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -867,7 +769,7 @@ fn test_nydus_nfs_multi_batch_reads() {
                 fallback_url: String::new(),
                 refresh_url: String::new(),
                 refresh_token_file: String::new(),
-                local_file: mb_nydus.to_string_lossy().to_string(),
+                local_file: mb_rafs.to_string_lossy().to_string(),
                 size_bytes: 0,
                 prefer_pull_through: false,
             },
@@ -1063,11 +965,11 @@ fn test_rust_pack_end_to_end() {
             CompAlgo::None => "none",
             CompAlgo::GZip => "gzip",
         };
-        let out_nydus = tmp_base.join(format!("pack_{tag}.nydus"));
+        let out_rafs = tmp_base.join(format!("pack_{tag}.rafs"));
         let meta_out = tmp_base.join(format!("meta_{tag}.json"));
         run_pack(PackArgs {
             src: src.to_string_lossy().into_owned(),
-            output: out_nydus.to_string_lossy().into_owned(),
+            output: out_rafs.to_string_lossy().into_owned(),
             prefix: if comp == CompAlgo::Lz4Block {
                 "work/repo".into()
             } else {
@@ -1086,11 +988,11 @@ fn test_rust_pack_end_to_end() {
 
         let meta_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&meta_out).unwrap()).unwrap();
-        assert_eq!(meta_json["format"], "nydus");
+        assert_eq!(meta_json["format"], "rafs");
         assert!(meta_json["tocFetchHintBytes"].as_u64().unwrap() > meta_json["tocSizeBytes"].as_u64().unwrap());
 
-        let blob_bytes = std::fs::read(&out_nydus).unwrap();
-        let toc = parse_nydus_toc_tail(
+        let blob_bytes = std::fs::read(&out_rafs).unwrap();
+        let toc = parse_rafs_toc_tail(
             &blob_bytes[blob_bytes.len().saturating_sub(65536)..],
             blob_bytes.len() as u64,
         )
@@ -1102,10 +1004,10 @@ fn test_rust_pack_end_to_end() {
     // Also test empty directory (0 chunks)
     let empty_dir = tmp_base.join("empty_dir");
     std::fs::create_dir_all(&empty_dir).unwrap();
-    let empty_nydus = tmp_base.join("empty.nydus");
+    let empty_rafs = tmp_base.join("empty.rafs");
     run_pack(PackArgs {
         src: empty_dir.to_string_lossy().into_owned(),
-        output: empty_nydus.to_string_lossy().into_owned(),
+        output: empty_rafs.to_string_lossy().into_owned(),
         prefix: String::new(),
         compressor: CompAlgo::Lz4Block,
         chunk_size: 131_072,
@@ -1119,7 +1021,7 @@ fn test_rust_pack_end_to_end() {
     .unwrap();
 
     // Serve the LZ4 prefixed pack over HTTP Range and verify reads + <=2 Range GETs on 20 small files
-    let lz4_bytes = std::fs::read(tmp_base.join("pack_lz4.nydus")).unwrap();
+    let lz4_bytes = std::fs::read(tmp_base.join("pack_lz4.rafs")).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1203,7 +1105,7 @@ fn test_rust_pack_end_to_end() {
         cfg.insert(
             "rp".into(),
             LayerConfig {
-                url: format!("http://127.0.0.1:{port}/pack.nydus"),
+                url: format!("http://127.0.0.1:{port}/pack.rafs"),
                 fallback_url: String::new(),
                 refresh_url: String::new(),
                 refresh_token_file: String::new(),
@@ -1335,11 +1237,11 @@ fn test_pack_boot_hot_tier0_and_prefetch() {
     std::fs::write(src.join("var/log/t3.log"), &log_data).unwrap();
     std::fs::write(src.join("work/repo/big.bin"), &big_data).unwrap();
 
-    let out_nydus = tmp_base.join("tier0.nydus");
+    let out_rafs = tmp_base.join("tier0.rafs");
     let meta_out = tmp_base.join("tier0.meta.json");
     run_pack(PackArgs {
         src: src.to_string_lossy().into_owned(),
-        output: out_nydus.to_string_lossy().into_owned(),
+        output: out_rafs.to_string_lossy().into_owned(),
         meta_out: meta_out.to_string_lossy().into_owned(),
         compressor: CompAlgo::Lz4Block,
         threads: 4,
@@ -1356,20 +1258,20 @@ fn test_pack_boot_hot_tier0_and_prefetch() {
     );
 
     // Also pack with Option-A prefix to verify collect_boot_hot_spans unwraps prefix dirs.
-    let prefixed_nydus = tmp_base.join("tier0_prefixed.nydus");
+    let prefixed_rafs = tmp_base.join("tier0_prefixed.rafs");
     run_pack(PackArgs {
         src: src.to_string_lossy().into_owned(),
-        output: prefixed_nydus.to_string_lossy().into_owned(),
+        output: prefixed_rafs.to_string_lossy().into_owned(),
         prefix: "snaproot/upper".into(),
         compressor: CompAlgo::Lz4Block,
         threads: 2,
         ..Default::default()
     })
     .unwrap();
-    let prefixed_bytes = std::fs::read(&prefixed_nydus).unwrap();
+    let prefixed_bytes = std::fs::read(&prefixed_rafs).unwrap();
     let rt_pref = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt_pref.block_on(async {
-        let local_pref = tmp_base.join("pref_local.nydus");
+        let local_pref = tmp_base.join("pref_local.rafs");
         std::fs::write(&local_pref, &prefixed_bytes).unwrap();
         let mut cfg = HashMap::new();
         cfg.insert(
@@ -1392,7 +1294,7 @@ fn test_pack_boot_hot_tier0_and_prefetch() {
         assert_eq!(spans[0].start, 0);
     });
 
-    let blob_bytes = std::fs::read(&out_nydus).unwrap();
+    let blob_bytes = std::fs::read(&out_rafs).unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async move {
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1457,7 +1359,7 @@ fn test_pack_boot_hot_tier0_and_prefetch() {
         cfg.insert(
             "upper".into(),
             LayerConfig {
-                url: format!("http://127.0.0.1:{port}/tier0.nydus"),
+                url: format!("http://127.0.0.1:{port}/tier0.rafs"),
                 fallback_url: String::new(),
                 refresh_url: String::new(),
                 refresh_token_file: String::new(),
@@ -1688,10 +1590,10 @@ fn test_pack_direct_upload_protocol() {
                                 MockMode::Presign409 => send_resp(&mut sock, 409, r#"{"error":"exists"}"#),
                                 MockMode::Ok | MockMode::Put413 => {
                                     assert!(target.contains("id=snap%201"));
-                                    assert!(target.contains("format=nydus"));
+                                    assert!(target.contains("format=rafs"));
                                     let resp = serde_json::json!({
-                                        "cachePutUrl": format!("http://127.0.0.1:{port}/blobs/snapshots%2Fsnap%201.nydus"),
-                                        "key": "snapshots/snap 1.nydus",
+                                        "cachePutUrl": format!("http://127.0.0.1:{port}/blobs/snapshots%2Fsnap%201.rafs"),
+                                        "key": "snapshots/snap 1.rafs",
                                         "contentType": "application/octet-stream",
                                     })
                                     .to_string();
@@ -1762,14 +1664,14 @@ fn test_pack_direct_upload_protocol() {
     let (res_ok, meta_out, keys_file, uploaded, fin_opt, aborted_ok) = run_case(MockMode::Ok, "ok");
     res_ok.unwrap();
     assert!(!aborted_ok);
-    let toc = parse_nydus_toc_tail(&uploaded[uploaded.len().saturating_sub(65536)..], uploaded.len() as u64).unwrap();
+    let toc = parse_rafs_toc_tail(&uploaded[uploaded.len().saturating_sub(65536)..], uploaded.len() as u64).unwrap();
     assert!(toc.entries.contains_key("image.boot"));
     let fin = fin_opt.expect("finish payload");
     assert_eq!(fin["sizeBytes"].as_u64().unwrap(), uploaded.len() as u64);
     assert_eq!(fin["localFlushed"], true);
-    assert_eq!(fin["key"], "snapshots/snap 1.nydus");
+    assert_eq!(fin["key"], "snapshots/snap 1.rafs");
     assert!(fin["tocSizeBytes"].as_u64().unwrap() > 0);
-    assert_eq!(std::fs::read_to_string(&keys_file).unwrap().trim(), "snapshots/snap 1.nydus");
+    assert_eq!(std::fs::read_to_string(&keys_file).unwrap().trim(), "snapshots/snap 1.rafs");
     assert!(meta_out.exists());
 
     let (res_413, _, _, _, _, aborted_413) = run_case(MockMode::Put413, "p413");

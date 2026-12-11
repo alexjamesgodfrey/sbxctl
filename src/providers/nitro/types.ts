@@ -15,8 +15,8 @@ import type { AgentClient, SharedProxyClient } from "./agent-client.ts"
  * recommended setup (infra/nitro) gives it, so a profile on that setup says nothing more. A
  * cluster set up another way names what differs.
  */
-export type SnapshotFormat = "tar" | "nydus"
-export type NitroSnapshotFormatOption = "auto" | "nydus" | "tar"
+export type SnapshotFormat = "tar" | "rafs"
+export type NitroSnapshotFormatOption = "auto" | "rafs" | "tar"
 
 export interface NitroOptions {
   /** The AWS region of the cluster. Without it, AWS_REGION or AWS_DEFAULT_REGION. */
@@ -57,7 +57,7 @@ export interface NitroOptions {
    * hold ahead of time, in all. 0, the default: none, and there is no `sbx reserve`.
    */
   readonly reserve?: number
-  /** Format for new Nitro base snapshots: "auto" (default: .nydus at >=64 MiB), "nydus", or "tar". */
+  /** Format for new Nitro base snapshots: "auto" (default: .rafs at >=64 MiB), "rafs", or "tar". */
   readonly snapshotFormat?: NitroSnapshotFormatOption
 }
 
@@ -115,8 +115,8 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
   const reserve = options.reserve ?? 0
   if (!Number.isInteger(reserve) || reserve < 0) refuse(`reserve is how many sandboxes' worth of room may be held ahead of time, 0 or more, not ${JSON.stringify(options.reserve)}`)
   const snapshotFormat = options.snapshotFormat ?? "auto"
-  if (snapshotFormat !== "auto" && snapshotFormat !== "nydus" && snapshotFormat !== "tar") {
-    refuse(`snapshotFormat is "auto", "nydus" or "tar", not ${JSON.stringify(options.snapshotFormat)}`)
+  if (snapshotFormat !== "auto" && snapshotFormat !== "rafs" && snapshotFormat !== "tar") {
+    refuse(`snapshotFormat is "auto", "rafs" or "tar", not ${JSON.stringify(options.snapshotFormat)}`)
   }
   const snapshotBucket = options.snapshotBucket || undefined
   if (snapshotBucket !== undefined && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(snapshotBucket)) {

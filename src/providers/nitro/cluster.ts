@@ -29,7 +29,6 @@ import agentPy from "./guest/agent.py" with { type: "text" }
 import egressPy from "./guest/egress.py" with { type: "text" }
 import launchSh from "./guest/launch.sh" with { type: "text" }
 import layerPy from "./guest/layer.py" with { type: "text" }
-import nydusPy from "./guest/nydus.py" with { type: "text" }
 import snapshotPy from "./guest/snapshot.py" with { type: "text" }
 import type { ImageBuilder } from "./images.ts"
 import { createK8sClient, KubeStatusError, type WatchEvent } from "./k8s.ts"
@@ -136,7 +135,7 @@ export const restoreBlobKeys = (restore?: SnapshotManifest): string[] => {
   ]
 }
 
-/** Generalized layer entry in `direct-restore.json` (extensible for sync/async & lazy `.nydus` layers). */
+/** Generalized layer entry in `direct-restore.json` (extensible for sync/async & lazy `.rafs` layers). */
 export interface DirectRestoreLayer {
   readonly name: string
   readonly phase: "sync" | "async"
@@ -328,7 +327,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     }
   }
   const runtimeCfgHash = createHash("sha256")
-    .update(`${launchSh}\0${layerPy}\0${agentPy}\0${nydusPy}`)
+    .update(`${launchSh}\0${layerPy}\0${agentPy}`)
     .digest("hex")
     .slice(0, 12)
   const legacyStandbyCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
@@ -449,7 +448,6 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           "launch.sh": launchSh,
           "layer.py": layerPy,
           "agent.py": agentPy,
-          "nydus.py": nydusPy,
         },
       }
       await apply("creating runtime ConfigMap", [cm])
@@ -1031,7 +1029,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       return {
         compression: part.compression,
         sizeBytes: part.sizeBytes,
-        ...(fmt === "nydus" ? { format: fmt } : {}),
+        ...(fmt === "rafs" ? { format: fmt } : {}),
         ...(part.tocSizeBytes ? { tocSizeBytes: part.tocSizeBytes } : {}),
         ...(cacheUrl ? { cacheUrl } : {}),
         ...(peerUrl ? { peerUrl, peerExp, peerSig } : {}),
@@ -1210,7 +1208,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               data_key: restoreBase.dataKey,
               compression: restoreBase.compression,
               size_bytes: restoreBase.sizeBytes,
-              ...(restoreBase.format === "nydus" ? { format: restoreBase.format } : {}),
+              ...(restoreBase.format === "rafs" ? { format: restoreBase.format } : {}),
               ...(restoreBase.tocSizeBytes ? { toc_size_bytes: restoreBase.tocSizeBytes } : {}),
             },
             ...(restoreDelta
@@ -1220,7 +1218,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
                     data_key: restoreDelta.dataKey,
                     compression: restoreDelta.compression,
                     size_bytes: restoreDelta.sizeBytes,
-                    ...(restoreDelta.format === "nydus" ? { format: restoreDelta.format } : {}),
+                    ...(restoreDelta.format === "rafs" ? { format: restoreDelta.format } : {}),
                     ...(restoreDelta.tocSizeBytes ? { toc_size_bytes: restoreDelta.tocSizeBytes } : {}),
                   },
                 }
@@ -3378,7 +3376,6 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         data: {
           "launch.sh": launchSh,
           "layer.py": layerPy,
-          "nydus.py": nydusPy,
           "disk-mode": diskMode,
           ...(config.snapshotFormat !== "auto" ? { "snapshot-format": config.snapshotFormat } : {}),
           "disk-gib": String(config.diskGiB),

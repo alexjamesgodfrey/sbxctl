@@ -959,7 +959,7 @@ impl ChunkFetcher {
             }
 
             crate::emit_timing(&format!(
-                "sbx-timing: phase=nydus_prefetch part={part_name} spans={total_spans} blocks={total_blocks} bytes={total_bytes} ms={}",
+                "sbx-timing: phase=lazy_prefetch part={part_name} spans={total_spans} blocks={total_blocks} bytes={total_bytes} ms={}",
                 t0.elapsed().as_millis()
             ));
         });
@@ -1028,7 +1028,7 @@ pub fn write_atomic_private(path: &str, data: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Bind and spawn loopback HTTP/1.1 Range/HEAD proxy compatible with `nydus.py proxy`.
+/// Bind and spawn loopback HTTP/1.1 Range/HEAD proxy for lazy RAFS v6 blobs.
 pub async fn spawn_loopback_proxy(reg: LayerRegistry) -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

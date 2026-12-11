@@ -741,7 +741,7 @@ def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str
             raw_fmt = payload.get("snapshotFormat")
             if raw_fmt is None or (isinstance(raw_fmt, str) and not raw_fmt.strip()):
                 norm_fmt: str | None = "auto"
-            elif isinstance(raw_fmt, str) and raw_fmt.strip() in ("auto", "tar", "nydus"):
+            elif isinstance(raw_fmt, str) and raw_fmt.strip() in ("auto", "tar", "rafs"):
                 norm_fmt = raw_fmt.strip()
             else:
                 raise ValueError(f"invalid snapshotFormat: {raw_fmt!r}")
@@ -792,7 +792,7 @@ def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_d
     snap_fmt_raw = payload.get("snapshotFormat")
     if snap_fmt_raw is None or snap_fmt_raw == "":
         snap_fmt = "auto"
-    elif isinstance(snap_fmt_raw, str) and snap_fmt_raw in ("auto", "nydus", "tar"):
+    elif isinstance(snap_fmt_raw, str) and snap_fmt_raw in ("auto", "rafs", "tar"):
         snap_fmt = snap_fmt_raw
     else:
         raise ValueError(f"invalid snapshotFormat: {snap_fmt_raw!r}")

@@ -766,7 +766,7 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
           deletions.push(s3DeleteObject(bucket, manifest.dataKey))
         } else {
           deletions.push(
-            s3DeleteObject(bucket, `snapshots/${targetId}.nydus`),
+            s3DeleteObject(bucket, `snapshots/${targetId}.rafs`),
             s3DeleteObject(bucket, `snapshots/${targetId}.tar.zst`),
             s3DeleteObject(bucket, `snapshots/${targetId}.tar.gz`),
           )

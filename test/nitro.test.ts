@@ -6532,9 +6532,8 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
     const launchShSrc = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh"), "utf8")
     const layerPySrc = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/layer.py"), "utf8")
     const agentPySrc = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/agent.py"), "utf8")
-    const nydusPySrc = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/nydus.py"), "utf8")
     const runtimeCfgHash = createHash("sha256")
-      .update(`${launchShSrc}\0${layerPySrc}\0${agentPySrc}\0${nydusPySrc}`)
+      .update(`${launchShSrc}\0${layerPySrc}\0${agentPySrc}`)
       .digest("hex")
       .slice(0, 12)
 

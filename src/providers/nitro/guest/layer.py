@@ -1309,8 +1309,8 @@ def _restore_one(
                 size_bytes = int(info.get("sizeBytes") or 0)
                 if isinstance(info.get("format"), str) and info["format"].strip():
                     eff_fmt = str(info["format"]).strip()
-                elif str(info.get("key") or "").endswith(".nydus") or s3_url.split("?", 1)[0].endswith(".nydus"):
-                    eff_fmt = "nydus"
+                elif str(info.get("key") or "").endswith(".rafs") or s3_url.split("?", 1)[0].endswith(".rafs"):
+                    eff_fmt = "rafs"
                 if info.get("tocSizeBytes"):
                     eff_toc = int(info["tocSizeBytes"])
                 if isinstance(info.get("cacheUrl"), str):
@@ -1331,8 +1331,8 @@ def _restore_one(
         except Exception:
             s3_url = None
 
-    if eff_fmt == "nydus":
-        raise RuntimeError(f"cannot eagerly restore Nydus layer {part!r} without /dev/fuse or .tar.zst fallback")
+    if eff_fmt == "rafs":
+        raise RuntimeError(f"cannot eagerly restore RAFS layer {part!r} without sbx-nfs or .tar.zst fallback")
 
     # Step A: Try node-local blob cache first.
     if cache_url:
@@ -1887,12 +1887,12 @@ def _normalize_direct_layers(
             if not cache_url and not s3_url:
                 raise ValueError(f"direct-restore layer {name!r} missing cacheUrl and s3Url")
             fmt = str(entry.get("format") or "").strip().lower()
-            if fmt not in ("tar", "nydus"):
-                if any(u.split("?", 1)[0].endswith(".nydus") for u in (cache_url, s3_url) if u):
-                    fmt = "nydus"
+            if fmt not in ("tar", "rafs"):
+                if any(u.split("?", 1)[0].endswith(".rafs") for u in (cache_url, s3_url) if u):
+                    fmt = "rafs"
                 else:
                     fmt = "tar"
-            if fmt != "nydus" and comp not in ("zstd", "gzip"):
+            if fmt != "rafs" and comp not in ("zstd", "gzip"):
                 raise ValueError(f"direct-restore layer {name!r} has unsupported compression: {comp!r}")
             raw_target = str(entry.get("targetDir") or "")
             if phase == "async":
@@ -1962,9 +1962,9 @@ def _normalize_direct_layers(
             continue
         comp = str(entry.get("compression") or "zstd").strip()
         fmt = str(entry.get("format") or "").strip().lower()
-        if fmt not in ("tar", "nydus"):
-            if any(u.split("?", 1)[0].endswith(".nydus") for u in (cache_url, s3_url) if u):
-                fmt = "nydus"
+        if fmt not in ("tar", "rafs"):
+            if any(u.split("?", 1)[0].endswith(".rafs") for u in (cache_url, s3_url) if u):
+                fmt = "rafs"
             else:
                 fmt = "tar"
         if legacy_name == "base":
@@ -2046,7 +2046,7 @@ def _restore_direct_layer(
     else:
         os.makedirs(extract_dir, exist_ok=True)
 
-    if fmt == "nydus":
+    if fmt == "rafs":
         if fb_cache_url or fb_s3_url:
             if stage_dir:
                 shutil.rmtree(stage_dir, ignore_errors=True)
@@ -2070,7 +2070,7 @@ def _restore_direct_layer(
         if stage_dir:
             shutil.rmtree(stage_dir, ignore_errors=True)
         raise RuntimeError(
-            f"cannot eagerly restore Nydus layer {name!r} without /dev/fuse or .tar.zst fallbackUrl"
+            f"cannot eagerly restore RAFS layer {name!r} without sbx-nfs or .tar.zst fallbackUrl"
         )
     t_total = time.monotonic()
 
@@ -2305,7 +2305,7 @@ def _proxy_upload_stream(
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if scheme == "https" else 80)
     base_path = parsed.path.rstrip("/")
-    fmt_q = f"&format={snap_format}" if snap_format == "nydus" else ""
+    fmt_q = f"&format={snap_format}" if snap_format == "rafs" else ""
     target = f"{base_path}/upload?id={urllib.parse.quote(snap_id)}&compression={compression}&part={part}{fmt_q}"
     total = 0
 
@@ -2443,14 +2443,14 @@ def _read_toc_size_from_meta(meta_path: str) -> int | None:
     return None
 
 
-def _assert_nydus_upload_key(snap_format: str, obj: dict[str, object]) -> None:
-    """Fail fast before uploading bytes if an older snapshot-proxy ignored format=nydus."""
-    if snap_format != "nydus":
+def _assert_rafs_upload_key(snap_format: str, obj: dict[str, object]) -> None:
+    """Fail fast before uploading bytes if an older snapshot-proxy ignored format=rafs."""
+    if snap_format != "rafs":
         return
     key = obj.get("key")
-    if isinstance(key, str) and not key.endswith(".nydus"):
+    if isinstance(key, str) and not key.endswith(".rafs"):
         raise RuntimeError(
-            f"snapshot-proxy does not support format=nydus (returned key={key!r}); update snapshot-proxy or use snapshot_format=tar"
+            f"snapshot-proxy does not support format=rafs (returned key={key!r}); update snapshot-proxy or use snapshot_format=tar"
         )
 
 
@@ -2481,7 +2481,7 @@ def upload_stream(
         raise RuntimeError("empty snapshot upload")
 
     q_id = urllib.parse.quote(snap_id)
-    fmt_q = f"&format={snap_format}" if snap_format == "nydus" else ""
+    fmt_q = f"&format={snap_format}" if snap_format == "rafs" else ""
 
     # Fast path: write-through directly to node-local NVMe blob-cache (with async S3 flush by daemon).
     if not proxy_only and not sync_s3:
@@ -2495,7 +2495,7 @@ def upload_stream(
         if loc_status in (403, 409, 410):
             raise RuntimeError(f"POST /presign/upload/local returned HTTP {loc_status}: {loc}")
         if loc_status == 200 and isinstance(loc.get("cachePutUrl"), str) and isinstance(loc.get("key"), str):
-            _assert_nydus_upload_key(snap_format, loc)
+            _assert_rafs_upload_key(snap_format, loc)
             cache_put_url = str(loc["cachePutUrl"])
             data_key = str(loc["key"])
             content_type = str(loc.get("contentType") or ("application/zstd" if compression == "zstd" else "application/gzip"))
@@ -2594,7 +2594,7 @@ def upload_stream(
         if status != 200 or not isinstance(init.get("url"), str):
             raise RuntimeError(f"POST /presign/upload/init returned HTTP {status}: {init}")
         try:
-            _assert_nydus_upload_key(snap_format, init)
+            _assert_rafs_upload_key(snap_format, init)
         except RuntimeError:
             _abort_part_best_effort(url, token, snap_id, part)
             raise
@@ -2604,7 +2604,7 @@ def upload_stream(
             init.get("contentType")
             or (
                 "application/octet-stream"
-                if snap_format == "nydus"
+                if snap_format == "rafs"
                 else ("application/zstd" if compression == "zstd" else "application/gzip")
             )
         )
@@ -2681,7 +2681,7 @@ def upload_stream(
     if status != 200 or not isinstance(init.get("partUrls"), dict):
         raise RuntimeError(f"POST /presign/upload/init (multipart) returned HTTP {status}: {init}")
     try:
-        _assert_nydus_upload_key(snap_format, init)
+        _assert_rafs_upload_key(snap_format, init)
     except RuntimeError:
         _abort_part_best_effort(url, token, snap_id, part)
         raise
@@ -2950,7 +2950,7 @@ def main(argv: list[str] | None = None) -> int:
     p_upload.add_argument("--id", required=True)
     p_upload.add_argument("--compression", choices=("zstd", "gzip"), required=True)
     p_upload.add_argument("--part", choices=("upper", "docker"), default="upper")
-    p_upload.add_argument("--format", choices=("tar", "nydus"), default="tar")
+    p_upload.add_argument("--format", choices=("tar", "rafs"), default="tar")
     p_upload.add_argument("--toc-meta-file", default="")
     p_upload.add_argument("--part-size-bytes", type=int, default=DEFAULT_PART_SIZE)
     p_upload.add_argument("--workers", type=int, default=DEFAULT_UPLOAD_WORKERS)
