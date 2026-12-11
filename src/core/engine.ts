@@ -1789,6 +1789,34 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             return { ctx: wctx(plugin, sandbox), instance: handle(instance) }
           }),
         ),
+      sandboxState: (name) =>
+        promise(
+          Effect.gen(function* () {
+            yield* sharing.refresh(name)
+            const sandbox = store.get(name)
+            if (!sandbox || sandbox.profile !== profile.name) return null
+            return {
+              sandbox: { ...info(sandbox, false), status: sandbox.status },
+              state: store.plugin(name, plugin.id).get(),
+            }
+          }),
+        ),
+      updateState: (name, what, fn) =>
+        promise(
+          sharing
+            .exclusive(
+              name,
+              what,
+              Effect.gen(function* () {
+                const sandbox = store.get(name)
+                if (!sandbox || sandbox.profile !== profile.name) return null
+                const out = fn({ ...info(sandbox, false), status: sandbox.status }, store.plugin(name, plugin.id))
+                if (Effect.isEffect(out)) return yield* (out as Effect.Effect<any, unknown, never>).pipe(Effect.mapError(asSbx(plugin.id)))
+                return yield* Effect.tryPromise({ try: () => Promise.resolve(out), catch: asSbx(plugin.id) })
+              }),
+            )
+            .pipe(Effect.map((value) => (value === undefined ? null : value))),
+        ),
       imageSpec,
       companionSpecs: () =>
         promise(

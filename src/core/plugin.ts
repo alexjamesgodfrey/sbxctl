@@ -532,6 +532,20 @@ export interface CommandContext extends ProfileContext {
    * enters it: someone else may have woken it.
    */
   readonly open: (name: string, options?: { readonly wake?: boolean; readonly admit?: boolean }) => Promise<{ readonly ctx: SandboxContext; readonly instance: Instance } | null>
+  /**
+   * Read a sandbox's record and this plugin's persistent state (refreshing from the shared state
+   * provider first, without contacting the sandbox provider). Null when not in this profile.
+   */
+  readonly sandboxState?: (name: string) => Promise<{ readonly sandbox: SandboxInfo & { readonly status: string }; readonly state: Record<string, unknown> } | null>
+  /**
+   * Update this plugin's persistent state for one sandbox under its shared lock (refreshing
+   * before `fn` and publishing afterwards). Returns null when the sandbox no longer exists.
+   */
+  readonly updateState?: <A>(
+    name: string,
+    what: string,
+    fn: (sandbox: SandboxInfo & { readonly status: string }, state: PluginState) => Awaitable<A>,
+  ) => Promise<A | null>
   /** What the profile's image is built from when no plugin changes it (`startFrom`): sbxctl's
    * base, and every plugin's layers. */
   readonly imageSpec: () => ImageSpec

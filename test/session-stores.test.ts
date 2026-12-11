@@ -423,7 +423,7 @@ describe("the sandbox's own sbx", () => {
     expect(Object.keys(files).sort()).toEqual(readdirSync(here).filter((f) => f.endsWith(".ts")).sort())
     for (const [name, text] of Object.entries(files)) {
       expect(text).toBe(readFileSync(join(here, name), "utf8"))
-      for (const [, from] of text.matchAll(/^\s*(?:import|export)[^"']*?from\s+["']([^"']+)["']/gm)) expect([name, from]).toEqual([name, expect.stringMatching(/^(\.\/[a-z-]+\.ts|node:[a-z_/]+|bun)$/)])
+      for (const [, from] of text.matchAll(/^\s*(?:import|export)[^"']*?from\s+["']([^"']+)["']/gm)) expect([name, from]).toEqual([name, expect.stringMatching(/^(\.\/[a-z0-9-]+\.ts|node:[a-z_/]+|bun)$/)])
     }
   })
 })

@@ -2042,7 +2042,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   // A provider's own command runs on that provider, and on no other.
   if (found.provider && asked !== undefined && asked !== found.provider) throw fail(`\`${prog} ${found.name}\` is the ${found.provider} provider's: it does not take --provider ${asked}`)
   // A plugin's command is about a sandbox when its first argument names one of the profile's
-  // (`sbx ssh NAME`): it runs on that sandbox's provider. --provider, when given, is what it runs on.
+  // (`sbx ssh NAME`) or when the control plane runs it for a sandbox (`SBX_SANDBOX_CALLER`):
+  // it runs on that sandbox's provider. --provider, when given, is what it runs on.
+  let callerSandbox: string | undefined
+  if (!args.positionals[0]) {
+    try {
+      const parsedCaller = JSON.parse(envOf("SBX_SANDBOX_CALLER") ?? "null") as { sandbox?: unknown } | null
+      if (typeof parsedCaller?.sandbox === "string" && parsedCaller.sandbox) callerSandbox = parsedCaller.sandbox
+    } catch {
+      // Ignore malformed caller env; the command itself validates SBX_SANDBOX_CALLER.
+    }
+  }
   const code = await engine(
     (e) =>
       Effect.tryPromise({
@@ -2054,7 +2064,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         },
         catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
       }),
-    found.provider ?? providerFor(args.positionals[0], false),
+    found.provider ?? providerFor(args.positionals[0] ?? callerSandbox, false),
   )
   return typeof code === "number" ? code : 0
 }
