@@ -4,7 +4,7 @@
  * is the credential, so no key exists anywhere; that tailnet's policy decides which hosts and
  * users the tag may reach. Each entry of `ssh` becomes `Host <alias>` in the sandbox.
  */
-import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
+import type { Finding, Instance, SandboxPlugin } from "../../core/plugin.ts"
 import { checkCanMint, deleteDevice, mintAuthKey, type TailnetAccess } from "../tailscale/api.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
@@ -19,6 +19,7 @@ export interface TailscaleSshOptions {
 
 export const tailscaleSsh = (options: TailscaleSshOptions): SandboxPlugin => {
   const access: TailnetAccess = { tag: options.tag, oauthFile: options.oauthFile }
+  const nodeIds = new WeakMap<Instance, string>()
   return {
     id: "tailscale-ssh",
     kind: "network",
@@ -57,16 +58,28 @@ export const tailscaleSsh = (options: TailscaleSshOptions): SandboxPlugin => {
           SBX_TS2_HOSTNAME: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
           SBX_TS2_SSH: options.ssh.map((t) => `${t.alias}=${t.host}=${t.user}`).join(" "),
         },
-        ...(key ? { secretEnv: { TS2_AUTHKEY: key } } : {}),
+        ...(key ? { files: [{ path: "/run/sbx/ts2-authkey", content: key, mode: "600" }] } : {}),
         steps: [
           { kind: "boot", order: 25, name: "tailscale-ssh", script: boot },
           { kind: "off", name: "tailscale-ssh", script: off },
         ],
       }
     },
+    bootEvent: (ctx, instance, event) => {
+      if (!event.startsWith("ts2:node-id:")) return
+      const node = event.slice("ts2:node-id:".length).trim()
+      if (node) {
+        nodeIds.set(instance, node)
+        ctx.state.set({ registered: true, nodeId: node })
+      }
+    },
     afterBoot: async (ctx, instance) => {
+      if (nodeIds.has(instance)) return
       const node = (await instance.exec("cat /var/lib/sbx/ts2-node-id 2>/dev/null", { timeoutSeconds: 30 })).stdout.trim()
-      if (node) ctx.state.set({ registered: true, nodeId: node })
+      if (node) {
+        nodeIds.set(instance, node)
+        ctx.state.set({ registered: true, nodeId: node })
+      }
     },
     removed: async (ctx) => {
       const node = ctx.state.get().nodeId

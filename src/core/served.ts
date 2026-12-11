@@ -15,7 +15,48 @@
  *
  * Anything else is plain: a profile without a control plane, where one `sbx` does both.
  */
-import { envOf } from "./context.ts"
+import { emitControlBootEvent, envOf, runInRequestContext, runWithQuietStdout } from "./context.ts"
+
+export { emitControlBootEvent, runWithQuietStdout }
+
+export interface ServedRequestContext {
+  readonly scope?: object
+  readonly served: boolean
+  readonly user?: string
+  readonly person?: PersonInfo
+  readonly admin?: boolean
+  readonly email?: string
+  readonly wakeFor?: string
+  readonly personSettings?: { readonly profile: string; readonly sections: Record<string, Record<string, unknown>> }
+  readonly teamSettings?: { readonly profile: string; readonly sections: Record<string, unknown> }
+  readonly onBootEvent?: (ev: string) => void
+  readonly stdout?: (chunk: string) => void
+  readonly stderr?: (chunk: string) => void
+}
+
+/** Compatibility wrapper that runs `fn` inside `RequestContext` ALS without mutating `process.env`. */
+export const runWithServedContext = <A>(ctx: ServedRequestContext, fn: () => A): A =>
+  runInRequestContext(
+    {
+      scope: ctx.scope ?? {},
+      env: {
+        SBX_SERVED: ctx.served ? "1" : "0",
+        SBX_USER: ctx.user,
+        SBX_PERSON_ADMIN: ctx.admin ? "1" : undefined,
+        SBX_EMAIL: ctx.email,
+        [WAKE_FOR]: ctx.wakeFor,
+        SBX_PERSON: ctx.person ? JSON.stringify(ctx.person) : undefined,
+        SBX_PERSON_SETTINGS: ctx.personSettings ? JSON.stringify(ctx.personSettings) : undefined,
+        SBX_TEAM_SETTINGS: ctx.teamSettings ? JSON.stringify(ctx.teamSettings) : undefined,
+      },
+      stdout: [],
+      stderr: [],
+      ...(ctx.stdout ? { onStdout: ctx.stdout } : {}),
+      ...(ctx.stderr ? { onStderr: ctx.stderr } : {}),
+      ...(ctx.onBootEvent ? { onBootEvent: ctx.onBootEvent } : {}),
+    },
+    fn,
+  )
 
 /** This `sbx` was started by a control plane to act for one person. */
 export const served = (): boolean => envOf("SBX_SERVED") === "1"
@@ -39,6 +80,15 @@ export const sandboxCaller = (): { profile: string; sandbox: string; owner: stri
     return null
   }
 }
+
+/** For a served `sbx`: whether the person signed in as an admin. */
+export const servedAdmin = (): boolean => served() && envOf("SBX_PERSON_ADMIN") === "1"
+
+/** For a served `sbx`: the OS/display user name set by `SBX_USER`, if any. */
+export const servedUser = (): string | undefined => envOf("SBX_USER") || undefined
+
+/** For a served `sbx`: the `SBX_WAKE_FOR` owner hint, if any. */
+export const servedWakeFor = (): string | undefined => envOf(WAKE_FOR) || undefined
 
 /** For a served `sbx`: the email the person signed in to the control plane with, as the issuer verified it. */
 export const servedEmail = (): string | undefined => (served() ? envOf("SBX_EMAIL") || undefined : undefined)

@@ -36,7 +36,7 @@ import { awsState } from "../state/aws.ts"
 import { cloudflareState } from "../state/cloudflare.ts"
 import { fileState } from "../state/file.ts"
 import { nitro } from "../providers/nitro/index.ts"
-import { missingBase, PROFILE_RE, resolveProfile, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
+import { memoizeProfile, missingBase, PROFILE_RE, resolveProfile, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
 import type { SecretProvider } from "./secrets.ts"
@@ -1113,7 +1113,7 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
     defaultProfile: file.default_profile || names[0] || "",
     names,
     toml: file,
-    profile: (name) => {
+    profile: memoizeProfile((name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
       // On a control plane: the team's settings it keeps over the file's, then the person's own
       // on top, what is theirs to change.
@@ -1130,7 +1130,7 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
         {},
         { source: sourceOf(name), ...(person?.ignored.length ? { ignored: person.ignored } : {}), ...(locked.length ? { locked } : {}) },
       )
-    },
+    }),
     describe: (name) => {
       const locked = checkedLocked((message) => {
         throw new SbxError({ message: `profile ${name}: ${message}` })
@@ -1254,7 +1254,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
     defaultProfile: names.includes(file.default_profile) ? file.default_profile : (names[0] ?? ""),
     names,
     repo: source,
-    profile: (name) => {
+    profile: memoizeProfile((name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (${source.file} has: ${names.join(", ") || "none"})` })
       const refuse = (message: string): never => {
         throw new SbxError({ message: `profile ${name} (${source.file}): ${message}` })
@@ -1299,7 +1299,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
         {},
         { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}), ...(locked.length ? { locked } : {}) },
       )
-    },
+    }),
     describe: (name) => {
       const own: Section = file.profiles?.[name] ?? {}
       const locked = checkedLocked((message) => {

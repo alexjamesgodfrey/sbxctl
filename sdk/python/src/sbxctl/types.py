@@ -422,6 +422,8 @@ class ReservationInfo:
     cpu: float
     memory_mib: int
     image: str
+    warm: bool = False
+    key: Optional[str] = None
     profile: Optional[str] = None
     ttl_seconds: Optional[int] = None
     max: Optional[int] = None
@@ -437,6 +439,8 @@ class ReservationInfo:
             cpu=float(data.get("cpu", 0)),
             memory_mib=int(data.get("memoryMiB", 0)),
             image=str(data.get("image", "")),
+            warm=bool(data.get("warm", False)),
+            key=data.get("key"),
             profile=data.get("profile"),
             ttl_seconds=int(data["ttlSeconds"]) if data.get("ttlSeconds") is not None else None,
             max=int(data["max"]) if data.get("max") is not None else None,

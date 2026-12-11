@@ -27,13 +27,34 @@ export interface CreateRequest {
   readonly memoryMiB: number
   readonly timeoutSeconds: number
   readonly region?: string
+  /** Optional reservation key (`--reserve-key`) to claim/schedule only onto slots reserved with `--key`. */
+  readonly reserveKey?: string
+  /**
+   * Optional lazy supplier of the compact gzip+base64 guest bundle (`encodeCompactPayload`),
+   * allowing providers to deliver the bundle during `create` (e.g. warm-standby `--claim`)
+   * without a separate post-create upload exec round-trip.
+   */
+  readonly getCompactBundle?: () => Promise<string>
 }
 
 /** What an instance left behind when it stopped by itself: a snapshot, or why there is none. */
 export type ExitSnapshot = { readonly snapshot: string } | { readonly none: string }
 
+/** A bidirectional byte tunnel opened directly to a port inside a running instance. */
+export interface DirectTunnel {
+  send(data: Uint8Array): void
+  onData(cb: (chunk: Uint8Array) => void): void
+  onClose(cb: () => void): void
+  close(): void
+}
+
 export interface ProviderInstance {
   readonly id: string
+  /**
+   * True when `create` already delivered and unpacked the guest bundle (e.g. via warm-standby
+   * `--claim`), so the engine can watch readiness directly without re-uploading the bundle.
+   */
+  readonly bundleDelivered?: boolean
   readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
   readonly alive: Effect.Effect<boolean, SbxError>
   readonly awaitSidecars?: Effect.Effect<void, SbxError>
@@ -64,6 +85,22 @@ export interface ProviderInstance {
   readonly connectToken: (port: number, metadata: string) => Effect.Effect<{ readonly url: string; readonly token: string; readonly header?: string }, SbxError>
   /** Run a shell command in a sidecar of the instance (capability `sidecars`). */
   readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
+  /** Dynamically admit a person's GitHub credentials into a shared edge proxy (avoids `sidecarExec("edge", ...)`). */
+  readonly admitEdgePerson?: (person: string, creds: { readonly token: string; readonly login: string }) => Effect.Effect<void, SbxError>
+  /** Open a direct in-process byte tunnel to `port` (used by `sbx serve` `/v1/carry` to skip spawning `sbx _connect`). Returns `null` when unavailable so callers fall back cleanly. */
+  readonly openDirectTunnel?: (port: number) => Promise<DirectTunnel | null>
+  /**
+   * Roll a running instance back in-place to `snapshotId` without recreating it.
+   * Returns `{ restored: true }` on success, or `null` when in-place rollback cannot run
+   * (e.g. base image/arch mismatch, legacy sidecar, or unreachable agent) so the engine
+   * falls back cleanly to terminate + wake.
+   */
+  readonly rollbackInPlace?: (request: {
+    readonly snapshotId: string
+    readonly spec: SandboxSpec
+    readonly getCompactBundle: () => Promise<string>
+    readonly onEvent?: (ev: string) => void
+  }) => Effect.Effect<{ readonly restored: boolean } | null, SbxError>
 }
 
 export interface SandboxProviderShape {
@@ -95,6 +132,8 @@ export interface SandboxProviderShape {
   readonly ephemeralConnectTokens?: boolean
   /** True when explicit `sleep` / `rm` skips leaving an exit snapshot in the background, so callers can omit `discardExitSnapshot` leftover lookups. */
   readonly noExitSnapshotOnTerminate?: boolean
+  /** True when `create` supports claiming/targeting keyed reservations (`sbx reserve --key` / `sbx up --reserve-key`). */
+  readonly supportsReserveKey?: boolean
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
   /**
    * Capability `images`: build an image now, without starting anything from it, and say what the
@@ -115,6 +154,8 @@ export interface SandboxProviderShape {
     options?: { readonly timeoutSeconds?: number; readonly stdin?: string; readonly onStdout?: (text: string) => void },
   ) => Effect.Effect<ExecResult | null, SbxError>
   readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>
+  /** Verify `snapshotId` is valid and restorable on this provider before stopping or modifying any running instance. */
+  readonly validateRestoreSnapshot?: (snapshotId: string) => Effect.Effect<void, SbxError>
   /**
    * The snapshot an instance left when it stopped, kept without expiry like one from `snapshot`.
    * Every provider takes one, which is what lets a sandbox put itself to sleep. Waits up to `waitSeconds` while it is still being written,
@@ -160,6 +201,17 @@ export interface ProviderDefinition {
 }
 
 export const fail = (message: string, cause?: unknown) => new SbxError({ message, cause })
+
+/** Valid Kubernetes label value for `sbx reserve --key` / `sbx up --reserve-key`. */
+export const RESERVE_KEY_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$/
+
+/** Validate a reservation key, failing with an actionable message if invalid. */
+export const validateReserveKey = (raw: string, flag = "--key"): string => {
+  if (!RESERVE_KEY_RE.test(raw)) {
+    throw fail(`${flag} must be 1–63 characters of letters, digits, dots, dashes or underscores, starting and ending with a letter or digit (got ${JSON.stringify(raw)})`)
+  }
+  return raw
+}
 
 /** What a sandbox's instance is called at the provider. Providers and identity policies rely on
  * the `sbx-` prefix. */

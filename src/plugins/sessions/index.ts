@@ -114,8 +114,16 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
       const known = await stores.known(target)
       const found: IncomingSession[] = []
       const byHarness: Record<string, number> = {}
-      for (const source of ctx.registry.sessionSources) {
-        const ran = await instance.exec(source.command, { stdin: JSON.stringify(known[source.harness] ?? {}), timeoutSeconds: 180 })
+      const sourceResults = await Promise.all(
+        ctx.registry.sessionSources.map((source) =>
+          instance
+            .exec(source.command, { stdin: JSON.stringify(known[source.harness] ?? {}), timeoutSeconds: 180 })
+            .catch((err): { code: number; stdout: string; stderr: string } => ({ code: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) })),
+        ),
+      )
+      for (let i = 0; i < ctx.registry.sessionSources.length; i++) {
+        const source = ctx.registry.sessionSources[i]!
+        const ran = sourceResults[i]!
         if (ran.code !== 0) {
           ctx.say(`sessions: could not read ${source.harness}'s (${(ran.stderr || ran.stdout).trim().split("\n").pop()?.slice(0, 200) ?? `exit ${ran.code}`})`)
           continue
@@ -158,8 +166,12 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
       const index: string[] = []
       let chars = 0
       const { sessions: newest } = await reader.list({ profile: ctx.profile.name, repo: repoOf(ctx.sandbox.repo), limit: HAND_OVER.sessions })
-      for (const e of newest) {
-        const got = await reader.get({ profile: ctx.profile.name, sandbox: e.sandbox, harness: e.harness, person: e.person }, e.id)
+      const loaded = await Promise.all(
+        newest.map((e) => reader.get({ profile: ctx.profile.name, sandbox: e.sandbox, harness: e.harness, person: e.person }, e.id)),
+      )
+      for (let i = 0; i < newest.length; i++) {
+        const e = newest[i]!
+        const got = loaded[i]!
         if (got.kind !== "found") continue
         const body = got.session.transcript
         if (!body || chars + body.length > HAND_OVER.chars) continue

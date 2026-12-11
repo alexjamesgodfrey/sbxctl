@@ -132,6 +132,7 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
       {
         name: "image build",
         summary: "build the profile's sandbox image now, and print its id",
+        remote: true,
         options: { json: { type: "boolean", description: "print what was built as JSON" } },
         run: async (ctx, { values, positionals }) => {
           if (positionals.length) throw new Error("usage: sbx image build [--json]")
@@ -147,6 +148,7 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
       {
         name: "image bake",
         summary: "an image with the repo cloned and its setup run, for new sandboxes to start from; it makes a sandbox of its own for that, and removes it. Prints the image's id",
+        remote: true,
         options: {
           repo: { type: "string", description: "the repo to clone in it, in place of the profile's own; with neither, the image has no repo" },
           branch: { type: "string", description: "the branch to bake it at" },

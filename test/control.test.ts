@@ -9,14 +9,24 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { connect as tcpConnect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Effect, Exit, Layer } from "effect"
 import { COMMANDS } from "../src/commands.ts"
-import type { CoreSettings, Instance, SandboxPlugin, SandboxSpec } from "../src/core/plugin.ts"
+import type { Capability, CoreSettings, Instance, SandboxPlugin, SandboxSpec } from "../src/core/plugin.ts"
+import type { DirectTunnel, ProviderInstance } from "../src/core/provider.ts"
 import { SbxError } from "../src/core/provider.ts"
 import type { Sandbox } from "../src/core/state.ts"
 import { fakeProvider } from "./fake-provider.ts"
+
+const waitUntil = async (pred: () => boolean | Promise<boolean>, timeoutMs = 4000, stepMs = 20): Promise<void> => {
+  for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; ) {
+    if (await pred()) return
+    await Bun.sleep(stepMs)
+  }
+  throw new Error(`timeout waiting for predicate (${timeoutMs}ms)`)
+}
 
 // core/host.ts reads these when it is first imported: point them at a temp dir before that.
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-control-test-")))
@@ -33,13 +43,23 @@ const { makeEngine } = await import("../src/core/engine.ts")
 // Where sbx keeps its state in this process: this file's own directory, unless another test
 // file was first to import core/host.ts.
 const { STATE_DIR } = await import("../src/core/host.ts")
-const { checkedPerson } = await import("../src/core/served.ts")
+const { checkedPerson, runWithQuietStdout, runWithServedContext } = await import("../src/core/served.ts")
 const { account, me } = await import("../src/core/shared.ts")
+const { person: knowledgePerson } = await import("../src/knowledge/person.ts")
 const state = await import("../src/core/state.ts")
 const { tomlRoot } = await import("../src/core/toml.ts")
 const { fileState } = await import("../src/state/file.ts")
 const { writePersonSetting } = await import("../src/core/person-settings.ts")
 const { writeTeamSetting } = await import("../src/core/team-settings.ts")
+const { emitControlBootEvent, served, servedPerson } = await import("../src/core/served.ts")
+const { SandboxProvider } = await import("../src/core/provider.ts")
+const { controlProvider } = await import("../src/control/provider.ts")
+const { makeMirror } = await import("../src/control/mirror.ts")
+const { createInProcessRunner } = await import("../src/control/in-process.ts")
+const { nitro } = await import("../src/providers/nitro/index.ts")
+const AGENT_CONTROL_PORT = 19222
+class AgentPortForbiddenError extends Error { readonly status = 403 }
+const { ssh } = await import("../src/plugins/ssh/index.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
 // ---------------------------------------------------------------- an issuer, in this process
@@ -257,8 +277,8 @@ beforeEach(() => world.reset())
 describe("the command table", () => {
   test("says where each command runs for a profile with a control plane", () => {
     const where = (kind: string) => COMMANDS.filter((c) => c.control === kind).map((c) => c.name)
-    expect(where("both")).toEqual(["up", "sleep", "rm", "ls", "preview ls", "preview rm"])
-    expect(where("forward")).toEqual(["inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rm", "team ls", "team add", "team rm", "doctor", "cron status"])
+    expect(where("both")).toEqual(["up", "sleep", "rm", "restore", "ls", "preview ls", "preview rm"])
+    expect(where("forward")).toEqual(["snapshot", "inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rm", "team ls", "team add", "team rm", "doctor", "cron status"])
     // What is about the machine it is typed on, or sets up a cloud account, stays there.
     for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
       expect(COMMANDS.find((c) => c.name === name)!.control, name).toBe("local")
@@ -317,6 +337,15 @@ describe("a team's control plane", () => {
     const bo = await post(TEAM, "/v1/call", { argv: ["activity", "api", "--json"] }, await as("bo@example.com"))
     expect(bo.body.document.env).toEqual({ SBX_SERVED: "1", SBX_USER: "bo", SBX_PERSON: "{}", SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: NO_SETTINGS, SBX_TEAM_SETTINGS: NO_SETTINGS })
     expect((await post(TEAM, "/v1/call", { argv: ["ls"] }, { ...(await as("bo@example.com")), "x-sbx-person": "not base64 json" })).body.error).toContain("x-sbx-person is not what a person's machine sends")
+    // snapshot and restore forward through a team control plane too.
+    const snapCall = await post(TEAM, "/v1/call", { argv: ["snapshot", "api", "--json"] }, await as("ada@example.com"))
+    expect(snapCall.status).toBe(200)
+    expect(snapCall.body.exit).toBe(0)
+    expect(snapCall.body.document.argv).toEqual(["snapshot", "api", "--json"])
+    const restoreCall = await post(TEAM, "/v1/call", { argv: ["restore", "api", "nitro:s3:snap-1", "--json"] }, await as("ada@example.com"))
+    expect(restoreCall.status).toBe(200)
+    expect(restoreCall.body.exit).toBe(0)
+    expect(restoreCall.body.document.argv).toEqual(["restore", "api", "nitro:s3:snap-1", "--json"])
   })
 
   test("what a person's machine says of them is taken only as far as it can be used", () => {
@@ -694,6 +723,17 @@ describe("the engine on a person's machine, for a profile with a control plane",
     expect(attempts).toBe(2)
   })
 
+  test("up: forwards --reserve-key to the control plane and validates locally first", async () => {
+    const { engine } = await through([])
+    await run(engine.up("keyed", { reserveKey: "eval-1", open: false }))
+    const up = world.calls().find((call) => call.argv.includes("up"))!
+    expect(up.argv).toEqual(["-p", "team", "up", "keyed", "--reserve-key", "eval-1"])
+
+    const before = world.calls().length
+    expect(await failure(engine.up("keyed", { reserveKey: "bad key!", open: false }))).toContain("--reserve-key")
+    expect(world.calls().length).toBe(before)
+  })
+
   test("a command that enters a sandbox someone else woke asks the control plane to let this person in, once", async () => {
     const said: string[] = []
     const plugin = noting(said)
@@ -1033,7 +1073,7 @@ describe("a control plane's scheduled wakes", () => {
     try {
       await until(() => wakes().length >= 3)
     } finally {
-      p.stop()
+      await p.stop()
     }
     expect(p.lines).toContain("acting on the schedules of team, broken every 0s (`sbx wake --due`)")
     const [ada, bo, nobody] = wakes()
@@ -1054,7 +1094,7 @@ describe("a control plane's scheduled wakes", () => {
     try {
       await until(() => wakes().length >= 2 && p.lines.some((line) => line.includes("broken")))
     } finally {
-      p.stop()
+      await p.stop()
     }
     expect(wakes()[0]!.env).toMatchObject({ SBX_WAKE_FOR: "-" })
     expect(p.lines).toContain("scheduled wakes in broken: the state provider said no")
@@ -1068,7 +1108,7 @@ describe("a control plane's scheduled wakes", () => {
     try {
       await until(() => world.calls().filter((call) => call.argv[0] === "(done)").length >= 2)
     } finally {
-      p.stop()
+      await p.stop()
       delete process.env.STUB_WAKE_MS
     }
     // Each run of the team's starts with its list, after the one before it is done.
@@ -1078,5 +1118,576 @@ describe("a control plane's scheduled wakes", () => {
 
   test("not for a profile nobody signs in to, nor for one that is not shared", () => {
     expect(said.some((line) => line.startsWith("acting on the schedules"))).toBe(false)
+  })
+})
+
+const modalToml = (
+  profiles: Record<string, { modal?: string; app?: string; allow?: string[]; admins?: string[]; statePath?: string }>,
+  defaults?: { modal?: string; statePath?: string; allow?: string[]; admins?: string[] },
+) => {
+  const sec = (hdr: string, kv: Record<string, unknown>) =>
+    [`[${hdr}]`, ...Object.entries(kv).filter(([, v]) => v !== undefined).map(([k, v]) => `${k} = ${JSON.stringify(v)}`)].join("\n")
+  const out: string[] = []
+  if (defaults) {
+    out.push(sec("defaults", { provider: "modal" }), sec("defaults.modal", { profile: defaults.modal ?? "m" }), sec("defaults.ssh", { enabled: true }))
+    if (defaults.statePath) out.push(sec("defaults.state", { provider: "file", path: defaults.statePath }))
+    out.push(sec("defaults.auth", { provider: "oidc", issuer: ISSUER, client_id: "sbx", allow: defaults.allow ?? ["ada@example.com"], admins: defaults.admins }))
+  }
+  for (const [name, p] of Object.entries(profiles)) {
+    out.push(sec(`profiles.${name}`, { provider: "modal" }))
+    if (!defaults || p.modal || p.app) out.push(sec(`profiles.${name}.modal`, { app: p.app, profile: p.modal ?? "t" }), sec(`profiles.${name}.ssh`, { enabled: true }))
+    if (p.statePath) out.push(sec(`profiles.${name}.state`, { provider: "file", path: p.statePath }))
+    if (!defaults || p.allow || p.admins) out.push(sec(`profiles.${name}.auth`, { provider: "oidc", issuer: ISSUER, client_id: "sbx", allow: p.allow ?? ["ada@example.com"], admins: p.admins }))
+  }
+  return `${out.join("\n")}\n`
+}
+
+const oidcTeamAuth = (admins: string[] = ["ada@example.com"], allow = ["ada@example.com", "bo@example.com"]) =>
+  oidc({ issuer: ISSUER, clientId: "sbx", allow, admins })
+
+const writeModalTomlRoot = (name: string, content: string) => {
+  const file = join(TMP, name)
+  writeFileSync(file, content)
+  return tomlRoot(file)
+}
+
+const askJson = (base: string, profile: string, argv: ReadonlyArray<string>, opts: { onEvent?: (ev: string) => void; stderr?: (s: string) => void; signal?: AbortSignal; person?: { key: string } } = {}) =>
+  client.ask(base, { profile, argv: [...argv], ...(opts.person ? { person: opts.person } : {}) }, { stdout: () => {}, stderr: opts.stderr ?? (() => {}), onEvent: opts.onEvent, signal: opts.signal })
+
+const startSrv = (root: ReturnType<typeof rootFromInput>, opts: Partial<Parameters<typeof serve>[0]> = {}) => {
+  const srv = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, store: new state.Store(":memory:"), wakeEveryMs: 0, ...opts })
+  return { srv, base: `http://127.0.0.1:${srv.server.port}` }
+}
+
+describe("provider commands and reserve integration through the control plane", () => {
+  test("lists nitro provider commands as forward, runs reserve through POST /v1/call with SBX_SERVED=1, and refuses with 400 when disabled", async () => {
+    const auth = oidcTeamAuth()
+    const nitroBase = fakeProvider().definition
+    const nitroWithCmds: typeof nitroBase = {
+      ...nitroBase, name: "nitro",
+      commands: [
+        { name: "reserve", summary: "hold room", remote: true, options: { count: { type: "string" }, warm: { type: "boolean" }, key: { type: "string" }, json: { type: "boolean" } }, run: () => {} },
+        { name: "reserve ls", summary: "list room", remote: true, options: { key: { type: "string" }, json: { type: "boolean" } }, run: () => {} },
+        { name: "reserve rm", summary: "release room", remote: true, positionals: "ID...", options: { all: { type: "boolean" }, key: { type: "string" }, json: { type: "boolean" } }, run: () => {} },
+      ],
+    }
+    const { srv, base } = startSrv(rootFromInput(join(TMP, "nitro-cp.ts"), {
+      profiles: {
+        nitroteam: { provider: nitroWithCmds, plugins: [], ...SETTINGS, auth },
+        noreserve: { provider: nitro({ region: "us-west-2", reserve: 0 }), plugins: [ssh()], ...SETTINGS, auth },
+        other: { provider: fakeProvider().definition, plugins: [], ...SETTINGS, auth },
+      },
+    }), { self: SELF })
+    try {
+      const bo = await as("bo@example.com")
+      const listed = (await (await fetch(`${base}/v1/commands?profile=nitroteam`, { headers: bo })).json()) as { profile: string; pluginCommands: Array<{ name: string; plugin: string; control: string }> }
+      expect(listed.profile).toBe("nitroteam")
+      expect(listed.pluginCommands).toEqual(["reserve", "reserve ls", "reserve rm"].map((name) => expect.objectContaining({ name, plugin: "nitro", control: "forward" })))
+
+      const called = await post(base, "/v1/call", { profile: "nitroteam", argv: ["reserve", "--count", "2", "--warm", "--key", "eval-1", "--json"] }, bo)
+      expect(called.status).toBe(200)
+      expect(called.body.exit).toBe(0)
+      const out = JSON.parse(called.body.stdout) as { argv: string[]; env: Record<string, string | undefined> }
+      expect(out.argv).toEqual(["reserve", "--count", "2", "--warm", "--key", "eval-1", "--json"])
+      expect(out.env).toMatchObject({ SBX_SERVED: "1", SBX_USER: "bo" })
+
+      const off = await post(base, "/v1/call", { profile: "noreserve", argv: ["reserve", "--count", "1"] }, bo)
+      expect(off.status).toBe(400)
+      expect(off.body.error).toContain("[nitro] reserve = 0")
+      expect(off.body.error).toContain("sbx profile set noreserve nitro.reserve N")
+
+      const wrong = await post(base, "/v1/call", { profile: "other", argv: ["reserve", "--count", "1"] }, bo)
+      expect(wrong.status).toBe(400)
+      expect(wrong.body.error).toContain("the nitro provider's")
+    } finally {
+      await srv.stop()
+    }
+  })
+})
+
+describe("in-process control plane, streaming boot events, providerFacts & settings TTL cache", () => {
+  test("runs concurrent requests in-process with isolated identity/settings/stdout, streams boot events + final sandbox frame, and embeds providerFacts", async () => {
+    const provider = fakeProvider()
+    const baseState = fileState({ path: join(TMP, "inproc-state.db") })
+    const stateGets: string[] = []
+    const countedState: typeof baseState = { ...baseState, get: (key) => (stateGets.push(key), baseState.get(key)) }
+    await writePersonSetting(baseState, "team", "ada", "git.name", "Ada Lovelace")
+    await writePersonSetting(baseState, "team", "bo", "git.name", "Bo Tester")
+
+    const eventsPlugin: SandboxPlugin = {
+      id: "events-probe", kind: "tool",
+      admit: async (ctx) => {
+        emitControlBootEvent("ssh:ready")
+        emitControlBootEvent(`t3:pair-url:https://secret.example/${ctx.sandbox.name}`)
+        await Bun.sleep(25)
+        ctx.say(`admitted ${ctx.sandbox.name} as ${me()} served=${served()} key=${servedPerson().key ?? "none"}`)
+      },
+      commands: [{
+        name: "whoami-inproc", summary: "print isolated caller info", remote: true,
+        run: async (ctx) => { await Bun.sleep(25); console.log(JSON.stringify({ user: me(), served: served(), person: servedPerson(), profile: ctx.profile.name })) },
+      }],
+    }
+
+    const { srv, base } = startSrv(rootFromInput(join(TMP, "inproc.ts"), { profiles: { team: { provider: provider.definition, plugins: [eventsPlugin], ...SETTINGS, state: countedState, auth: oidcTeamAuth() } } }))
+    try {
+      expect((await client.about(base)).providerFacts?.team?.fake).toMatchObject({ name: "fake", lifetimeLimit: true })
+      const proxied = controlProvider(provider.definition, { url: base }, "team")
+      const svc = await Effect.runPromise(Effect.scoped(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(proxied.layer))))
+      expect([svc.name, svc.capabilities.has("snapshots")]).toEqual(["fake", true])
+
+      const b64Json = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64")
+      const [adaRes, boRes] = await Promise.all([
+        post(base, "/v1/call", { argv: ["whoami-inproc"] }, { ...(await as("ada@example.com")), "x-sbx-person": b64Json({ key: "ssh-ed25519 AAAA ada@mac", gitName: "Ada" }) }),
+        post(base, "/v1/call", { argv: ["whoami-inproc"] }, { ...(await as("bo@example.com")), "x-sbx-person": b64Json({ key: "ssh-ed25519 BBBB bo@linux", gitName: "Bo" }) }),
+      ])
+      expect([adaRes.status, boRes.status]).toEqual([200, 200])
+      expect(adaRes.body.document).toEqual({ user: "ada", served: true, person: { key: "ssh-ed25519 AAAA ada@mac", gitName: "Ada" }, profile: "team" })
+      expect(boRes.body.document).toEqual({ user: "bo", served: true, person: { key: "ssh-ed25519 BBBB bo@linux", gitName: "Bo" }, profile: "team" })
+
+      const beforeGets = stateGets.length
+      await post(base, "/v1/call", { argv: ["whoami-inproc"] }, await as("ada@example.com"))
+      await fetch(`${base}/v1/me`, { headers: await as("bo@example.com") })
+      await post(base, "/v1/call", { argv: ["_provider"] }, await as("bo@example.com"))
+      expect(stateGets.slice(beforeGets)).toEqual([])
+
+      process.env.SBX_TOKEN = (await as("ada@example.com")).authorization.slice(7)
+      try {
+        const events: string[] = []
+        let stderrText = ""
+        const first = await askJson(base, "team", ["up", "streamed", "--no-open"], { person: { key: "ssh-ed25519 AAAA ada@mac" }, stderr: (c) => (stderrText += c), onEvent: (ev) => void events.push(ev) })
+        expect(first.exit).toBe(0)
+        expect(events).toEqual(["created", "ssh:ready", "t3:pair-url:https://secret.example/streamed"])
+        expect(stderrText).not.toContain("t3:pair-url:")
+        expect(stderrText).toContain("admitted streamed as ada served=true key=ssh-ed25519 AAAA ada@mac")
+        expect(first.result).toMatchObject({ firstBoot: true, sandbox: { name: "streamed", profile: "team", status: "awake", owner: "ada" } })
+
+        const clientStore = new state.Store(":memory:")
+        const mirror = makeMirror({ url: base }, clientStore, resolveProfile("team", { provider: provider.definition, control: { url: base }, ...SETTINGS }))
+        expect(mirror.adopt(first.result!.sandbox)).toBe(true)
+        expect(clientStore.get("streamed")).toMatchObject({ name: "streamed", status: "awake", owner: "ada" })
+        expect((await askJson(base, "team", ["up", "streamed", "--no-open"])).result?.firstBoot).toBe(false)
+      } finally {
+        delete process.env.SBX_TOKEN
+      }
+    } finally {
+      await srv.stop()
+    }
+  })
+
+  test("caches OIDC token_endpoint across refreshes and serves stale handedConfigs without blocking", async () => {
+    client.logout(TEAM); issuing.email = "ada@example.com"; issuing.ttl = 3600
+    await client.login(TEAM, { say: () => {} })
+    const keptDir = join(STATE_DIR, "control")
+    const keptFile = join(keptDir, (await Array.fromAsync(new Bun.Glob("*.json").scan(keptDir))).find((name) => /^[0-9a-f]{16}\.json$/.test(name))!)
+    expect((JSON.parse(readFileSync(keptFile, "utf8")) as { tokenEndpoint?: string }).tokenEndpoint).toBe(`${ISSUER}/token`)
+
+    const { srv, base: at } = startSrv(writeModalTomlRoot("swr.toml", modalToml({ swr: {} })))
+    try {
+      await client.login(at, { token: await idToken("ada@example.com"), say: () => {} })
+      const fetched = await client.fetchConfig(at)
+      expect(fetched.providerFacts?.swr?.modal).toMatchObject({ name: "modal" })
+      const configFile = join(keptDir, (await Array.fromAsync(new Bun.Glob("*.config.json").scan(keptDir))).find((name) => {
+        try { return (JSON.parse(readFileSync(join(keptDir, name), "utf8")) as { url?: string }).url === at } catch { return false }
+      })!)
+      writeFileSync(configFile, JSON.stringify({ ...fetched, at: Math.floor(Date.now() / 1000) - 3600, defaultProfile: "stale-sentinel" }))
+      expect((await client.handedConfigs()).find((h) => h.url === at)?.defaultProfile).toBe("stale-sentinel")
+      await waitUntil(() => (JSON.parse(readFileSync(configFile, "utf8")) as { defaultProfile: string }).defaultProfile === "swr", 1000, 25)
+      expect((JSON.parse(readFileSync(configFile, "utf8")) as { defaultProfile: string }).defaultProfile).toBe("swr")
+    } finally {
+      client.logout(at); client.logout(TEAM); await srv.stop()
+    }
+  })
+
+  test("aborting a streaming in-process request interrupts its Effect fiber and releases state locks", async () => {
+    const kept = fileState({ path: join(TMP, "abort-state.db") })
+    let interrupted = false
+    let started!: () => void
+    const startedP = new Promise<void>((r) => (started = r))
+    const hangPlugin: SandboxPlugin = {
+      id: "hang", kind: "tool",
+      preflight: () => Effect.sync(() => started()).pipe(Effect.andThen(Effect.never), Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))),
+    }
+    const { srv, base } = startSrv(rootFromInput(join(TMP, "abort.ts"), { profiles: { team: { provider: fakeProvider().definition, plugins: [hangPlugin], ...SETTINGS, state: kept, auth: oidcTeamAuth([], ["ada@example.com"]) } } }))
+    process.env.SBX_TOKEN = (await as("ada@example.com")).authorization.slice(7)
+    try {
+      const ac = new AbortController()
+      const req = askJson(base, "team", ["up", "cancelme", "--no-open"], { signal: ac.signal }).catch(() => "aborted")
+      await startedP; ac.abort(); await req
+      await waitUntil(() => interrupted, 1000, 25)
+      expect(interrupted).toBe(true)
+      await waitUntil(async () => (await kept.get("lock/cancelme")) === null, 1000, 25)
+      expect(await kept.get("lock/cancelme")).toBeNull()
+    } finally {
+      delete process.env.SBX_TOKEN; await srv.stop()
+    }
+  })
+
+  test("Seam A + C4: streams live bootEvents, client up + urls makes 0 _records RPCs, and client snapshot + restore forward cleanly", async () => {
+    const provider = fakeProvider({ exec: (c) => c.includes("cat /run/sbx/state") ? { stdout: "E:ssh:ready\nE:t3:ready\nE:t3:pair-url:https://pair.example/secret-tok-123\nE:overlay:ready\nS:ready\n" } : {} })
+    const netPlugin: SandboxPlugin = {
+      id: "testnet", kind: "network",
+      register: (ctx) => { ctx.registry.network = { kind: "tailscale", hostname: (sb) => sb, url: async (sb) => `https://${sb}.test.ts.net`, forwards: true } },
+    }
+    const { srv } = startSrv(rootFromInput(join(TMP, "seam-ab.ts"), { profiles: { team: { provider: provider.definition, plugins: [netPlugin], ...SETTINGS, auth: oidcTeamAuth([], ["ada@example.com"]) } } }))
+    const recordedCalls: Array<{ readonly path: string; readonly argv?: ReadonlyArray<string> }> = []
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: async (req) => {
+        const url = new URL(req.url)
+        const bodyText = req.method === "POST" ? await req.text() : undefined
+        let argv: ReadonlyArray<string> | undefined
+        if (bodyText !== undefined) { try { argv = (JSON.parse(bodyText) as { argv?: ReadonlyArray<string> }).argv } catch {} }
+        recordedCalls.push({ path: url.pathname, ...(argv ? { argv } : {}) })
+        return fetch(`http://127.0.0.1:${srv.server.port}${url.pathname}${url.search}`, { method: req.method, headers: req.headers, ...(bodyText !== undefined ? { body: bodyText } : {}) })
+      },
+    })
+    const proxyUrl = `http://127.0.0.1:${proxy.port}`
+    process.env.SBX_TOKEN = await idToken("ada@example.com")
+    try {
+      await client.about(proxyUrl); recordedCalls.length = 0
+      const said: string[] = []
+      const clientNet: SandboxPlugin = { ...netPlugin, bring: () => (said.push("bring"), { key: "ssh-ed25519 AAAA ada@laptop" }), bootEvent: (_c, _i, ev) => void said.push(`event:${ev}`), ready: (_c, _i, opts) => void said.push(`ready:pair=${opts.pair}`) }
+      const clientProfile = resolveProfile("team", { provider: provider.definition, plugins: [clientNet], control: { url: proxyUrl }, ...SETTINGS })
+      const clientStore = new state.Store(":memory:")
+      const clientEngine = await Effect.runPromise(makeEngine({ ...clientProfile, dir: join(TMP, "dir"), settings: { ...SETTINGS, timeoutHours: 1, idleMinutes: 10, keepSnapshots: 1, git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} } }, clientStore).pipe(Effect.provide(clientProfile.provider.layer)))
+
+      const liveEvents: string[] = []
+      const stderrBefore = lines.length
+      await Effect.runPromise(clientEngine.up("stream-api", { open: false, onBootEvent: (ev) => void liveEvents.push(ev) }))
+      const upStderr = lines.slice(stderrBefore).join("\n")
+      expect(liveEvents).toEqual(["created", "ssh:ready", "t3:ready", "t3:pair-url:https://pair.example/secret-tok-123", "overlay:ready"])
+      expect(upStderr).not.toContain("secret-tok-123")
+      expect(upStderr).not.toContain("t3:pair-url:")
+      expect(said).toContain("event:t3:pair-url:https://pair.example/secret-tok-123")
+      expect(said).toContain("ready:pair=true")
+      expect(clientStore.get("stream-api")).toMatchObject({ name: "stream-api", profile: "team", status: "awake", owner: "ada" })
+      expect(await Effect.runPromise(clientEngine.urls("stream-api", { refresh: false }))).toEqual([{ name: "sandbox", url: "https://stream-api.test.ts.net" }])
+      expect(recordedCalls.filter((c) => c.argv?.includes("_records"))).toEqual([])
+      expect(recordedCalls.filter((c) => c.path === "/v1/run" && c.argv?.[0] === "up")).toHaveLength(1)
+
+      said.length = 0; recordedCalls.length = 0
+      await Effect.runPromise(clientEngine.up("stream-api", { open: false }))
+      expect(said).toContain("ready:pair=false")
+      expect(recordedCalls.filter((c) => c.argv?.includes("_records"))).toEqual([])
+
+      const snap = await Effect.runPromise(clientEngine.snapshot("stream-api"))
+      expect(snap.sandbox).toBe("stream-api")
+      expect((await Effect.runPromise(clientEngine.snapshots("stream-api"))).current).toBe(snap.snapshotId)
+      expect(await Effect.runPromise(clientEngine.restore("stream-api", { snapshotId: snap.snapshotId, wake: false }))).toEqual({ sandbox: "stream-api", snapshotId: snap.snapshotId, status: "asleep" })
+      expect(clientStore.get("stream-api")).toMatchObject({ status: "asleep", snapshotId: snap.snapshotId })
+    } finally {
+      delete process.env.SBX_TOKEN; proxy.stop(true); await srv.stop()
+    }
+  })
+
+  test("Regression Bugs 2, 4, 6 & M1: AsyncLocalStorage personLayer/admin, knowledge/person isolation, runtime invalidation, and factsCache recovery", async () => {
+    const [prevUser, prevAdmin] = [process.env.SBX_USER, process.env.SBX_PERSON_ADMIN]
+    delete process.env.SBX_USER; delete process.env.SBX_PERSON_ADMIN
+    try {
+      const root = writeModalTomlRoot("als-person-layer.toml", `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "t"\n[profiles.team.models]\nenabled = true\nkey_secret = "team-key"\n`)
+      for (const [admin, key, expectedCpu, wantIgnored] of [[true, "p.ada.my-key", true, false], [false, "p.bob.stolen-key", false, true]] as const) {
+        runWithServedContext({ served: true, user: "ada", admin, personSettings: { profile: "team", sections: { models: { key_secret: key } } } }, () => {
+          const desc = root.describe!("team")
+          if (!wantIgnored) expect(desc.sections.find((s) => s.name === "models")?.entries.find((e) => e.key === "key_secret")?.value).toBe(key)
+          expect(desc.ignored.includes("models.key_secret")).toBe(wantIgnored)
+          expect(desc.sections.find((s) => s.name === "sandbox")?.entries.find((e) => e.key === "cpu")?.changeable).toBe(expectedCpu)
+        })
+      }
+      expect(await Promise.all([runWithServedContext({ served: true, user: "ada" }, () => knowledgePerson()), runWithServedContext({ served: true, user: "bo" }, () => knowledgePerson())])).toEqual(["ada", "bo"])
+    } finally {
+      if (prevUser !== undefined) process.env.SBX_USER = prevUser
+      if (prevAdmin !== undefined) process.env.SBX_PERSON_ADMIN = prevAdmin
+    }
+
+    let providerBuilds = 0
+    const makeTrackedProvider = (tag: string, failOnce = false) => {
+      const fk = fakeProvider({ description: `fake-${tag}` })
+      let fails = failOnce ? 1 : 0
+      return {
+        ...fk.definition,
+        layer: Layer.effect(SandboxProvider, Effect.gen(function* () {
+          if (fails-- > 0) return yield* Effect.fail(new SbxError({ message: "transient facts error" }))
+          providerBuilds++
+          return { ...(yield* SandboxProvider), description: `fake-${tag}` }
+        }).pipe(Effect.provide(fk.definition.layer))),
+      }
+    }
+    const [p1, p2] = [makeTrackedProvider("v1"), makeTrackedProvider("v2")]
+    const rtRoot = rootFromInput(join(TMP, "rt-inval.ts"), { profiles: { team: { provider: p1, plugins: [], ...SETTINGS } } })
+    const runner = createInProcessRunner({ root: rtRoot, store: new state.Store(":memory:") })
+    try {
+      const profV1 = rtRoot.profile("team")
+      const r1 = await runner.complete({ profile: profV1, identity: { subject: "s", person: "ada", admin: true }, person: {}, team: { nitro: { cpu: 2 } } }, ["_provider"], undefined)
+      expect([r1.exit, (r1.document as { description: string }).description, providerBuilds]).toEqual([0, "fake-v1", 1])
+
+      runner.invalidateProfile("team")
+      const profV2 = { ...profV1, provider: p2, providers: [p2], direct: { providers: [p2] } }
+      const r2 = await runner.complete({ profile: profV2, identity: { subject: "s", person: "ada", admin: true }, person: {}, team: { nitro: { cpu: 4 } } }, ["_provider"], undefined)
+      expect([r2.exit, (r2.document as { description: string }).description, providerBuilds]).toEqual([0, "fake-v2", 2])
+
+      const flakey = makeTrackedProvider("flakey", true)
+      const flakeyProf = { ...profV1, provider: flakey, providers: [flakey], direct: { providers: [flakey] } }
+      await expect(runner.providerFactsFor(new Map([["flakey", flakeyProf]]))).rejects.toThrow("transient facts error")
+      expect((await runner.providerFactsFor(new Map([["flakey", flakeyProf]]))).flakey?.fake?.description).toBe("fake-flakey")
+    } finally {
+      await runner.dispose()
+    }
+  })
+
+  test("C2, H1, H4, M1: cross-profile /v1/connect 404, in-process strict checks, concurrent quiet stdout, team settings under NO_SETTINGS_COMMANDS, and scoped invalidation", async () => {
+    const [pAlpha, pBeta] = [fakeProvider(), fakeProvider()]
+    const kept = fileState({ path: join(TMP, "audit-c2-h4.db") })
+    await writePersonSetting(kept, "alpha", "ada", "git.name", "Ada Alpha")
+    await writePersonSetting(kept, "alpha", "bo", "git.name", "Bo Alpha")
+    await writeTeamSetting(kept, "alpha", "ada", "sandbox.cpu", 16)
+
+    const auth = oidcTeamAuth()
+    const auditRoot = rootFromInput(join(TMP, "audit-c2.ts"), {
+      profiles: {
+        alpha: { provider: pAlpha.definition, plugins: [], ...SETTINGS, state: kept, auth },
+        beta: { provider: pBeta.definition, plugins: [], ...SETTINGS, state: kept, auth },
+      },
+    })
+    const { srv, base } = startSrv(auditRoot)
+    try {
+      const adaHdr = await as("ada@example.com")
+      process.env.SBX_TOKEN = adaHdr.authorization.slice(7)
+      const up = await askJson(base, "alpha", ["up", "alpha-box", "--no-open"])
+      expect(up.exit).toBe(0)
+      expect((await post(base, "/v1/connect", { profile: "beta", instance: up.result!.sandbox.instanceId!, port: 2222 }, adaHdr)).status).toBe(404)
+    } finally {
+      delete process.env.SBX_TOKEN; await srv.stop()
+    }
+
+    const m1Toml = writeModalTomlRoot("m1-inval.toml", modalToml({ alpha: { modal: "m", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] } }))
+    const m1Kept = fileState({ path: join(TMP, "m1-inval.db") })
+    const m1Reads: string[] = []
+    const m1Counted: typeof m1Kept = { ...m1Kept, get: (k) => (m1Reads.push(k), m1Kept.get(k)) }
+    await writePersonSetting(m1Kept, "alpha", "ada", "git.name", "Ada Alpha")
+    await writePersonSetting(m1Kept, "alpha", "bo", "git.name", "Bo Alpha")
+    const { srv: m1Srv, base: m1Base } = startSrv({ ...m1Toml, profile: (n) => ({ ...m1Toml.profile(n), state: m1Counted }) })
+    try {
+      const [adaHdr, boHdr] = [await as("ada@example.com"), await as("bo@example.com")]
+      const readSettings = (h: Record<string, string>) => post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "settings", "alpha", "--json"] }, h)
+      await readSettings(adaHdr); await readSettings(boHdr); m1Reads.length = 0
+      await readSettings(adaHdr); await readSettings(boHdr)
+      expect(m1Reads.filter((k) => k.startsWith("settings/") || k.startsWith("team/"))).toEqual([])
+
+      expect((await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "set", "alpha", "git.name", "Ada New"] }, adaHdr)).body.exit).toBe(0)
+      m1Reads.length = 0; await readSettings(adaHdr); await readSettings(boHdr)
+      expect(m1Reads.filter((k) => k.startsWith("settings/") || k.startsWith("team/"))).toEqual(["settings/alpha/ada"])
+
+      expect((await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "set", "alpha", "sandbox.cpu", "32", "--team"] }, adaHdr)).body.exit).toBe(0)
+      m1Reads.length = 0; await readSettings(boHdr)
+      expect(m1Reads.filter((k) => k.startsWith("settings/") || k.startsWith("team/"))).toEqual(["team/alpha"])
+    } finally {
+      await m1Srv.stop()
+    }
+
+    const runner = createInProcessRunner({ root: auditRoot, store: new state.Store(":memory:") })
+    try {
+      const caller = { profile: auditRoot.profile("alpha"), identity: { subject: "s", person: "ada", admin: true }, person: {} }
+      expect((await runner.complete(caller, ["_secret"], JSON.stringify({ action: "delete", name: "k" }))).exit).toBe(1)
+      expect((await runner.complete(caller, ["ls", "--provider", "fake"], undefined)).exit).toBe(2)
+      expect(((await runner.complete(caller, ["profile", "ls", "--json"], undefined)).document as { profiles: unknown[] }).profiles.length).toBeGreaterThanOrEqual(2)
+
+      const teamRoot = writeModalTomlRoot("h1-team.toml", modalToml({ team: {} }, { modal: "m", statePath: join(TMP, "h1-team.db"), allow: ["ada@example.com"], admins: ["ada@example.com"] }))
+      const teamRunner = createInProcessRunner({ root: teamRoot, store: new state.Store(":memory:") })
+      try {
+        expect((await teamRunner.complete({ profile: teamRoot.profile("team"), identity: { subject: "s", person: "ada", admin: true }, person: {} }, ["team", "ls", "--json"], undefined)).document).toMatchObject({ you: "ada" })
+      } finally {
+        await teamRunner.dispose()
+      }
+      expect((await runner.complete(caller, ["preview", "ls", "--json"], undefined)).document).toHaveProperty("previews")
+
+      let [outA, outB] = ["", ""]
+      await Promise.all([
+        runWithServedContext({ served: true, user: "ada", stdout: (c) => void (outA += c), stderr: () => {} }, () => runWithQuietStdout(async () => { console.log("suppressed-A"); await Bun.sleep(20) })),
+        runWithServedContext({ served: true, user: "bo", stdout: (c) => void (outB += c), stderr: () => {} }, async () => { await Bun.sleep(5); console.log("visible-B") }),
+      ])
+      expect([outA, outB]).toEqual(["", "visible-B\n"])
+    } finally {
+      await runner.dispose()
+    }
+
+    const { srv: h4Srv, base: h4Base } = startSrv(rootFromInput(join(TMP, "h4.ts"), { profiles: { alpha: auditRoot.profile("alpha") } }), { self: SELF })
+    try {
+      world.reset()
+      await post(h4Base, "/v1/call", { profile: "alpha", argv: ["ls", "--json"] }, await as("ada@example.com"))
+      const lsEnv = world.calls()[0]!.env
+      expect([JSON.parse(lsEnv.SBX_PERSON_SETTINGS!), JSON.parse(lsEnv.SBX_TEAM_SETTINGS!)]).toEqual([
+        { profile: "alpha", sections: {} }, { profile: "alpha", sections: { sandbox: { cpu: 16 } } },
+      ])
+    } finally {
+      await h4Srv.stop()
+    }
+
+    const wakeToml = writeModalTomlRoot("h4-wake.toml", modalToml({ team: { modal: "m", allow: ["ada@example.com"] } }))
+    const wakeKept = fileState({ path: join(TMP, "h4-wake.db") })
+    await writeTeamSetting(wakeKept, "team", "ada", "sandbox.cpu", 12)
+    const { srv: wakeSrv } = startSrv({ ...wakeToml, profile: (n) => ({ ...wakeToml.profile(n), state: wakeKept }) }, { self: SELF, wakeEveryMs: 40 })
+    world.reset()
+    try {
+      await waitUntil(() => world.calls().some((c) => c.argv.includes("--due")), 1000, 25)
+      expect(JSON.parse(world.calls().find((c) => c.argv.includes("--due"))!.env.SBX_TEAM_SETTINGS!)).toEqual({ profile: "team", sections: { sandbox: { cpu: 12 } } })
+    } finally {
+      await wakeSrv.stop()
+    }
+  })
+
+  test("PR #64 review fixes: callerProfile isolation, authoritative firstBoot, handedConfigs expiry guard, teamed providerFacts, and multi-provider secondary up --json", async () => {
+    const auth = oidcTeamAuth(["ada@example.com"], ["ada@example.com"])
+    const cpRoot = writeModalTomlRoot("pr64-caller.toml", modalToml({ alpha: { modal: "m-alpha", allow: ["ada@example.com"], admins: ["ada@example.com"] }, beta: { modal: "m-beta", allow: ["ada@example.com"], admins: ["ada@example.com"] } }))
+    const cpRunner = createInProcessRunner({ root: cpRoot, store: new state.Store(":memory:") })
+    try {
+      const same = { identity: { subject: "s", person: "ada", admin: true }, person: {}, team: { sandbox: { cpu: 12 } }, settings: { git: { name: "Ada" } } }
+      expect((await cpRunner.complete({ profile: cpRoot.profile("alpha"), ...same }, ["profile", "ls", "--json"], undefined)).exit).toBe(0)
+      const betaPlan = await cpRunner.complete({ profile: cpRoot.profile("beta"), ...same }, ["plan", "box", "--json"], undefined)
+      expect([betaPlan.exit, (betaPlan.document as { resources: { cpu: number } }).resources.cpu]).toEqual([0, 12])
+    } finally {
+      await cpRunner.dispose()
+    }
+
+    const [p1, p2Base] = [fakeProvider(), fakeProvider()]
+    const p2Def = { ...p2Base.definition, name: "fake2", layer: Layer.effect(SandboxProvider, Effect.map(SandboxProvider, (svc) => ({ ...svc, name: "fake2" }))).pipe(Layer.provide(p2Base.definition.layer)) }
+    const netPlugin: SandboxPlugin = { id: "pr64-net", kind: "network", register: (ctx) => { ctx.registry.network = { kind: "tailscale", hostname: (n) => n, url: async (n) => `https://${n}.${ctx.provider.name}.test` } } }
+    const mpRoot = rootFromInput(join(TMP, "pr64-mp.ts"), {
+      profiles: { "fresh-prof": { provider: p1.definition, plugins: [netPlugin], ...SETTINGS, fresh: true, auth }, multi: { provider: p1.definition, providers: [p1.definition, p2Def], plugins: [netPlugin], ...SETTINGS, auth } },
+    })
+    const mpStore = new state.Store(":memory:")
+    const { srv: mpSrv, base: mpBase } = startSrv(mpRoot, { store: mpStore })
+    process.env.SBX_TOKEN = await idToken("ada@example.com")
+    try {
+      expect((await askJson(mpBase, "fresh-prof", ["up", "fb-box", "--no-open"])).result?.firstBoot).toBe(true)
+      expect((await askJson(mpBase, "fresh-prof", ["up", "fb-box", "--no-open"])).result?.firstBoot).toBe(false)
+      expect((await askJson(mpBase, "fresh-prof", ["sleep", "fb-box"])).exit).toBe(0)
+      expect(mpStore.get("fb-box")?.snapshotId).toBeTruthy()
+      expect((await askJson(mpBase, "fresh-prof", ["up", "fb-box", "--no-open"])).result?.firstBoot).toBe(true)
+
+      await askJson(mpBase, "multi", ["up", "seed-box", "--no-open"])
+      const snapId = (await askJson(mpBase, "multi", ["sleep", "seed-box"])).result?.sandbox?.snapshotId ?? mpStore.get("seed-box")?.snapshotId!
+      expect((await askJson(mpBase, "multi", ["up", "from-snap", "--snapshot", snapId, "--no-open"])).result?.firstBoot).toBe(false)
+      expect((await askJson(mpBase, "multi", ["up", "--provider", "fake2", "sec-box", "--no-open"])).result?.sandbox.plugins.core?.provider).toBe("fake2")
+
+      const clientProfile = resolveProfile("multi", { provider: p1.definition, providers: [p1.definition, p2Def], plugins: [netPlugin], control: { url: mpBase }, ...SETTINGS })
+      const clientStore = new state.Store(":memory:")
+      const clientEngine = await Effect.runPromise(makeEngine({ ...clientProfile, dir: join(TMP, "dir2"), settings: { ...SETTINGS, timeoutHours: 1, idleMinutes: 10, keepSnapshots: 1, git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} } }, clientStore).pipe(Effect.provide(clientProfile.provider.layer)))
+      await Effect.runPromise(clientEngine.up("sec-box", { open: false }))
+      expect(clientStore.get("sec-box")?.plugins.core?.provider).toBe("fake2")
+      expect(await Effect.runPromise(clientEngine.urls("sec-box", { refresh: false }))).toEqual([{ name: "sandbox", url: "https://sec-box.fake2.test" }])
+    } finally {
+      delete process.env.SBX_TOKEN; await mpSrv.stop()
+    }
+
+    const { srv: swrSrv, base: swrUrl } = startSrv(writeModalTomlRoot("pr64-swr.toml", modalToml({ swr2: {} })))
+    try {
+      await client.login(swrUrl, { token: await idToken("ada@example.com"), say: () => {} })
+      const fetched = await client.fetchConfig(swrUrl)
+      const controlDir = join(STATE_DIR, "control")
+      const files = await Array.fromAsync(new Bun.Glob("*.json").scan(controlDir))
+      const findByUrl = (re: RegExp) => files.filter((f) => re.test(f)).map((f) => join(controlDir, f)).find((p) => (JSON.parse(readFileSync(p, "utf8")) as { url?: string }).url === swrUrl)!
+      const [keptPath, cfgPath] = [findByUrl(/^[0-9a-f]{16}\.json$/), findByUrl(/\.config\.json$/)]
+      writeFileSync(keptPath, JSON.stringify({ ...JSON.parse(readFileSync(keptPath, "utf8")), expiresAt: Math.floor(Date.now() / 1000) + 30 }))
+      writeFileSync(cfgPath, JSON.stringify({ ...fetched, at: Math.floor(Date.now() / 1000) - 3600, defaultProfile: "stale-sentinel" }))
+      issuing.refreshes = 0
+      expect((await client.handedConfigs()).find((h) => h.url === swrUrl)?.defaultProfile).toBe("stale-sentinel")
+      await Bun.sleep(150)
+      expect([issuing.refreshes, await Array.fromAsync(new Bun.Glob("*.renewing").scan(controlDir))]).toEqual([0, []])
+    } finally {
+      client.logout(swrUrl); await swrSrv.stop()
+    }
+
+    const teamToml = writeModalTomlRoot("pr64-team-facts.toml", modalToml({ t: { app: "base-app", modal: "base-p", allow: ["ada@example.com"], admins: ["ada@example.com"] } }))
+    const teamDb = fileState({ path: join(TMP, "pr64-team-facts.db") })
+    await writeTeamSetting(teamDb, "t", "ada", "modal.app", "team-app-1")
+    const { srv: teamSrv, base: teamUrl } = startSrv({ ...teamToml, profile: (n) => ({ ...teamToml.profile(n), state: teamDb }) })
+    try {
+      const hdr = await as("ada@example.com")
+      const appOf = async (path: string, headers?: Record<string, string>) => ((await (await fetch(`${teamUrl}${path}`, headers ? { headers } : undefined)).json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }).providerFacts?.t?.modal?.app
+      expect([await appOf("/v1"), await appOf("/v1/config", hdr)]).toEqual(["team-app-1", "team-app-1"])
+      await writeTeamSetting(teamDb, "t", "ada", "modal.app", "team-app-2")
+      expect([await appOf("/v1/config", hdr), await appOf("/v1")]).toEqual(["team-app-2", "team-app-2"])
+    } finally {
+      await teamSrv.stop()
+    }
+  })
+
+  test("/v1/connect bridges /v1/carry to openDirectTunnel, enforces 403 agent port, and falls back when null", async () => {
+    const store = new state.Store(":memory:")
+    store.put({ name: "demo", profile: "own", repo: null, branch: null, workdir: "/work", status: "awake", instanceId: "i-direct-1", snapshotId: null, snapshotHistory: [], createdAt: Date.now() / 1000, wokeAt: Date.now() / 1000, sleptAt: null, kind: "dev", owner: "me", rev: 0, plugins: {} })
+    let [directClosed, returnNull] = [0, false]
+    let capturedUserData: string | null = null
+    const relaySrv = Bun.serve<{ readonly port: number }>({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req, bun) {
+        capturedUserData = req.headers.get("x-verified-user-data")
+        return bun.upgrade(req, { data: { port: Number(new URL(req.url).searchParams.get("p") ?? "2222") } }) ? undefined : new Response("upgrade required", { status: 400 })
+      },
+      websocket: {
+        open: (ws) => { ws.send(Buffer.from(`SSH-BANNER:${ws.data.port}\n`)) },
+        message: (ws, msg) => { ws.send(Buffer.from(`DIRECT:${typeof msg === "string" ? msg : Buffer.from(msg).toString("utf8")}`)) },
+      },
+    })
+    const makeDirectTunnel = (): DirectTunnel => {
+      let onDataCb: ((c: Uint8Array) => void) | undefined
+      let onCloseCb: (() => void) | undefined
+      let closed = false
+      const pending: Uint8Array[] = []
+      const sock = tcpConnect({ host: "127.0.0.1", port: relaySrv.port! })
+      const finish = () => { if (!closed) { closed = true; directClosed++; onCloseCb?.() } }
+      sock.on("data", (chunk: Buffer) => { if (!closed) onDataCb ? onDataCb(new Uint8Array(chunk)) : pending.push(new Uint8Array(chunk)) })
+      sock.on("close", finish); sock.on("error", finish)
+      return {
+        send: (data) => { if (!closed && !sock.destroyed) sock.write(data) },
+        onData: (cb) => { onDataCb = cb; while (pending.length > 0 && !closed) cb(pending.shift()!) },
+        onClose: (cb) => { onCloseCb = cb },
+        close: () => { if (!closed) { closed = true; directClosed++; sock.destroy(); onCloseCb?.() } },
+      }
+    }
+    const baseFake = fakeProvider()
+    const inst: ProviderInstance = {
+      id: "i-direct-1", exec: () => Effect.succeed({ code: 0, stdout: "", stderr: "" }), alive: Effect.succeed(true), snapshot: Effect.succeed("s-1"),
+      terminate: Effect.void, tunnelUrl: () => Effect.fail({} as any), connectToken: () => Effect.succeed({ url: "http://127.0.0.1:9999", token: "legacy" }),
+      sidecarExec: () => Effect.succeed({ code: 0, stdout: "", stderr: "" }),
+      openDirectTunnel: async (port) => {
+        if (port === AGENT_CONTROL_PORT) throw new AgentPortForbiddenError(`port ${port} is reserved`)
+        return returnNull ? null : makeDirectTunnel()
+      },
+    }
+    const carryDef = { ...baseFake.definition, layer: Layer.effect(SandboxProvider, Effect.map(SandboxProvider, (svc) => ({ ...svc, find: () => Effect.succeed(inst) }))).pipe(Layer.provide(baseFake.definition.layer)) }
+    const root = rootFromInput(join(TMP, "carry.ts"), { profiles: { own: { provider: carryDef, ...SETTINGS } } })
+    const fbScript = join(TMP, "fallback-self.mjs")
+    writeFileSync(fbScript, `process.stdout.write(JSON.stringify({ url: "https://fallback.example/i-direct-1", token: "fallback-tok" }) + "\\n")\n`)
+    const { srv, base } = startSrv(root, { self: [process.execPath, fbScript], inProcess: true, store })
+    try {
+      const cRes = await fetch(`${base}/v1/connect`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ instance: "i-direct-1", port: 2222, metadata: JSON.stringify({ from: "test-cli" }) }) })
+      expect(cRes.status).toBe(200)
+      const cBody = (await cRes.json()) as { carry?: string; token?: string }
+      expect(cBody.carry).toMatch(/^\/v1\/carry\//)
+      await Bun.sleep(10)
+
+      const frames = await new Promise<string[]>((resolve, reject) => {
+        const out: string[] = []
+        const ws = new WebSocket(`ws://127.0.0.1:${srv.server.port}${cBody.carry}`, { headers: { Authorization: `Bearer ${cBody.token}` } } as unknown as string[])
+        ws.binaryType = "arraybuffer"
+        ws.onopen = () => ws.send(Buffer.from("hello-direct"))
+        ws.onmessage = (ev) => { out.push(typeof ev.data === "string" ? ev.data : Buffer.from(ev.data as ArrayBuffer).toString("utf8")); if (out.length >= 2) { ws.close(); resolve(out) } }
+        ws.onerror = () => reject(new Error("carry websocket failed"))
+      })
+      expect(frames).toEqual(["SSH-BANNER:2222\n", "DIRECT:hello-direct"])
+      expect(JSON.parse(capturedUserData!)).toMatchObject({ user: expect.any(String), from: "test-cli" })
+      await waitUntil(() => directClosed > 0, 1000, 10)
+      expect(directClosed).toBe(1)
+
+      const forbiddenRes = await fetch(`${base}/v1/connect`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ instance: "i-direct-1", port: AGENT_CONTROL_PORT }) })
+      expect([forbiddenRes.status, ((await forbiddenRes.json()) as { error: string }).error.includes("19222")]).toEqual([403, true])
+
+      returnNull = true
+      const fbRes = await fetch(`${base}/v1/connect`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ instance: "i-direct-1", port: 8080 }) })
+      expect(fbRes.status).toBe(200)
+      expect(await fbRes.json()).toEqual({ url: "https://fallback.example/i-direct-1", token: "fallback-tok" })
+    } finally {
+      relaySrv.stop(true); await srv.stop()
+    }
   })
 })

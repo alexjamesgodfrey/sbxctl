@@ -1,3 +1,4 @@
+# sbx-parallel: agents
 # OpenCode: on PATH, at the release sbx asks for, with your providers and model and the
 # registered MCP servers in root's config.
 [ -e /opt/sbx/disabled/opencode ] && mv /opt/sbx/disabled/opencode /usr/local/bin/opencode

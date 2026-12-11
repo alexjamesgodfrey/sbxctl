@@ -36,7 +36,7 @@ has_word() { case " $1 " in *" $2 "*) return 0;; *) return 1;; esac; }   # has_w
 set -a; . /run/sbx/env; set +a
 rm -f /run/sbx/env
 # Sandbox settings (SBX_*, no credentials) for scripts run later via `sbx setup` / `sbx run`.
-for name in ${!SBX_@}; do printf '%s=%q\n' "$name" "${!name}"; done > /var/lib/sbx/sbx.env
+for name in ${!SBX_@}; do [ "$name" = "SBX_STREAM_FD" ] || printf '%s=%q\n' "$name" "${!name}"; done > /var/lib/sbx/sbx.env
 chmod 644 /var/lib/sbx/sbx.env
 echo '[ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }' > /etc/profile.d/sbx-env.sh
 chmod 644 /etc/profile.d/sbx-env.sh
@@ -77,7 +77,7 @@ for step in /run/sbx/boot.d/*.sh; do
     if [ -n "$SBX_PAR_GROUP" ] && [ "$SBX_PAR_GROUP" != "$SBX_GRP" ]; then
       wait_parallel
     fi
-    touch /run/sbx/boot-serial-done
+    [ "$SBX_GRP" = "boot" ] && touch /run/sbx/boot-serial-done
     SBX_PAR_GROUP="$SBX_GRP"
     (
       fail() { [ -f /run/sbx/failed ] || echo "$1" > /run/sbx/failed; exit 1; }
@@ -94,6 +94,8 @@ for step in /run/sbx/boot.d/*.sh; do
   fi
 done
 [ -n "$SBX_PAR_GROUP" ] && wait_parallel
+for _sbx_one_shot in ${SBX_ONE_SHOT:-}; do unset "$_sbx_one_shot" 2>/dev/null || true; done
+unset _sbx_one_shot SBX_ONE_SHOT
 touch /run/sbx/boot-serial-done
 for pidf in /run/sbx/bg/*.pid; do
   [ -f "$pidf" ] || continue
@@ -106,12 +108,24 @@ if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/nul
   [ -n "$_edge_ip" ] && printf "$_edge_ip %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
 fi
 state ready
-[ -n "${SBX_STREAM_FD:-}" ] && eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true
+if [ -n "${SBX_STREAM_FD:-}" ]; then
+  eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true
+  unset SBX_STREAM_FD
+fi
 
 # In the background: the sandbox is already usable, and none of these may block or fail the boot.
 (
   for step in /run/sbx/post.d/*.sh; do
-    [ -f "$step" ] && bash "$step"
+    [ -f "$step" ] || continue
+    case "$(basename "$step")" in
+      *-unshallow.sh|*-cache-mirror.sh)
+        # Non-setup background maintenance must never delay 10-setup.sh (`--wait-setup`).
+        bash "$step" </dev/null >/dev/null 2>&1 &
+        ;;
+      *)
+        bash "$step"
+        ;;
+    esac
   done
 ) </dev/null >/dev/null 2>&1 &
 

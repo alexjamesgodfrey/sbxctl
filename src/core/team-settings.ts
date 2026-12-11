@@ -16,6 +16,14 @@ import { envOf } from "./context.ts"
 import { served } from "./served.ts"
 import type { StateProvider } from "./state-provider.ts"
 
+const teamWriteListeners = new Set<(state: StateProvider, profile: string) => void>()
+
+/** Subscribe to in-process team settings writes (used by `sbx serve` to invalidate its TTL cache). */
+export const onTeamSettingsWritten = (listener: (state: StateProvider, profile: string) => void): (() => void) => {
+  teamWriteListeners.add(listener)
+  return () => void teamWriteListeners.delete(listener)
+}
+
 /** As parsed from TOML: { provider: "nitro", sandbox: { cpu: 8 } }. A top-level setting is a value of its own. */
 export type TeamSections = Record<string, unknown>
 
@@ -147,6 +155,7 @@ export const writeTeamSetting = async (state: StateProvider, profile: string, pe
   const at = new Date().toISOString()
   const change: TeamChange = { person, setting, before: before ?? null, after: value ?? null, at }
   await state.put(`${teamLogPrefix(profile)}${at}-${randomBytes(4).toString("hex")}`, JSON.stringify(change))
+  for (const listener of teamWriteListeners) listener(state, profile)
   return { changed: true, before }
 }
 

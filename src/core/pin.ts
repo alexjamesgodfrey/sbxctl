@@ -9,7 +9,7 @@
  * sbxctl itself.
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { parse } from "smol-toml"
@@ -34,10 +34,60 @@ export const pinOf = (configToml: string): string | undefined => {
   return pin
 }
 
+/** Resolve `.git/HEAD` (including linked worktrees and loose/packed refs) without spawning `git`. */
+export const readGitHeadFast = (root: string): string | undefined => {
+  try {
+    const dotGit = join(root, ".git")
+    if (!existsSync(dotGit)) return undefined
+    let gitDir = dotGit
+    if (statSync(dotGit).isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"))
+      if (!m) return undefined
+      gitDir = resolve(root, m[1]!.trim())
+    }
+    const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim()
+    if (/^[0-9a-f]{40}$/.test(head)) return head
+    const refMatch = /^ref:\s*(\S+)$/.exec(head)
+    if (!refMatch) return undefined
+    const ref = refMatch[1]!
+    const candidates = [gitDir]
+    const commonPath = join(gitDir, "commondir")
+    if (existsSync(commonPath)) {
+      const rel = readFileSync(commonPath, "utf8").trim()
+      if (rel) candidates.push(resolve(gitDir, rel))
+    }
+    for (const dir of candidates) {
+      const loose = join(dir, ref)
+      if (existsSync(loose)) {
+        const val = readFileSync(loose, "utf8").trim()
+        if (/^[0-9a-f]{40}$/.test(val)) return val
+        // Nested symbolic ref: fall back to `git rev-parse HEAD` rather than stale `packed-refs`.
+        if (/^ref:\s*/.test(val)) return undefined
+      }
+      const packed = join(dir, "packed-refs")
+      if (existsSync(packed)) {
+        for (const line of readFileSync(packed, "utf8").split("\n")) {
+          if (!line || line.startsWith("#") || line.startsWith("^")) continue
+          const sp = line.indexOf(" ")
+          if (sp > 0 && line.slice(sp + 1).trim() === ref) {
+            const sha = line.slice(0, sp).trim()
+            if (/^[0-9a-f]{40}$/.test(sha)) return sha
+          }
+        }
+      }
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** The commit this sbxctl was built from (a release), or started from (a git checkout). */
 export const ownCommit = (root: string = resolve(import.meta.dir, "..", "..")) => {
   if (BUILD_COMMIT) return BUILD_COMMIT
   if (COMPILED) return undefined
+  const fast = readGitHeadFast(root)
+  if (fast) return fast
   const r = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" })
   return r.status === 0 ? r.stdout.trim() : undefined
 }

@@ -4,6 +4,7 @@
  * directories are temporary. Only `openssl` is real, making and checking throwaway CAs.
  */
 import { afterAll, describe, expect, spyOn, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import { createPrivateKey, createPublicKey, X509Certificate } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -33,6 +34,22 @@ const emptyDir = () => {
   mkdirSync(dir)
   return dir
 }
+
+const EKS_CASES: ReadonlyArray<readonly [host: string, intercepted: boolean]> = [
+  ["sts.amazonaws.com.", true],
+  ["sts.amazonaws.com", true],
+  ["bucket.s3.us-west-2.amazonaws.com", true],
+  ["eks.us-west-2.amazonaws.com", true],
+  ["eks-fips.us-west-2.amazonaws.com", true],
+  ["oidc.eks.us-west-2.amazonaws.com", true],
+  ["eks.amazonaws.com", true],
+  ["noteks.amazonaws.com", true],
+  ["api.github.com", true],
+  ["131ef0b40f71f0a30f6d9c39080652de.gr7.us-west-2.eks.amazonaws.com", false],
+  ["131EF0B40F71F0A30F6D9C39080652DE.GR7.US-WEST-2.EKS.AMAZONAWS.COM.", false],
+  ["abcd1234.gr7.cn-north-1.eks.amazonaws.com.cn", false],
+  ["example.com", false],
+]
 
 const ROLE = "arn:aws:iam::123456789012:role/teams/sbx-acme-dev"
 const IDENTITY = {
@@ -310,6 +327,170 @@ print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazon
     const certificate = /^RUN mkdir -p '\/usr\/local\/share\/ca-certificates' && echo (\S+) \| base64 -d > '\/usr\/local\/share\/ca-certificates\/sbx-edge\.crt'$/.exec(install!)
     expect(Buffer.from(certificate![1]!, "base64").toString()).toBe("-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n")
     expect(trust).toBe("RUN update-ca-certificates")
+  })
+
+  test("edge.py intercepted() excludes EKS cluster Kubernetes API endpoints while keeping AWS EKS control-plane APIs intercepted", () => {
+    const hosts = EKS_CASES.map(([h]) => h)
+    const check = spawnSync(
+      "python3",
+      [
+        "-c",
+        `import base64, json, os, re, sys
+os.environ["SBX_INTERCEPT"] = "amazonaws.com,github.com"
+src = open(sys.argv[1]).read()
+ns = {"os": os, "re": re, "json": json, "base64": base64}
+exec(src[src.index("INTERCEPT = "):src.index("def my_ip")], ns)
+print(json.dumps({h: ns["intercepted"](h) for h in json.loads(sys.argv[2])}))`,
+        join(import.meta.dir, "../src/plugins/aws/edge/edge.py"),
+        JSON.stringify(hosts),
+      ],
+      { encoding: "utf8" },
+    )
+    expect({ status: check.status, stderr: check.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(JSON.parse(check.stdout)).toEqual(Object.fromEntries(EKS_CASES))
+  })
+
+  test("boot.sh checks syntax, writes EKS cluster exclusions to /run/sbx/nss, and rebuilds libnss_sbx atomically when stale", () => {
+    const bootPath = join(import.meta.dir, "../src/plugins/aws/guest/boot.sh")
+    const syntax = spawnSync("bash", ["-n", bootPath], { encoding: "utf8" })
+    expect({ status: syntax.status, stderr: syntax.stderr }).toEqual({ status: 0, stderr: "" })
+    const bootSrc = readFileSync(bootPath, "utf8")
+    for (const t of ["cmp -s /run/sbx/aws/nss_sbx.c /opt/sbx/nss_sbx.c", 'mv -f "${AWS_NSS}.tmp" "$AWS_NSS"', "!.eks.amazonaws.com", "!.eks.amazonaws.com.cn", "openssl s_client -connect", "BEGIN CERTIFICATE", "edge-ca.live"]) {
+      expect(bootSrc).toContain(t)
+    }
+    expect(bootSrc).not.toContain("curl http://$EDGE_IP:443")
+
+    // Exercise the relocated NSS setup section in an isolated temp root without touching host files.
+    const root = emptyDir()
+    const runSbx = join(root, "run-sbx")
+    const optSbx = join(root, "opt-sbx")
+    const usrLib = join(root, "usr-lib")
+    const binDir = join(root, "bin")
+    const etcHosts = join(root, "hosts")
+    const etcNsswitch = join(root, "nsswitch.conf")
+    mkdirSync(join(runSbx, "aws"), { recursive: true })
+    mkdirSync(optSbx, { recursive: true })
+    mkdirSync(usrLib, { recursive: true })
+    mkdirSync(binDir, { recursive: true })
+    writeFileSync(etcHosts, "127.0.0.1 localhost\n172.20.99.9 edge\n")
+    writeFileSync(etcNsswitch, "hosts:          files dns\n")
+    writeFileSync(join(runSbx, "aws", "nss_sbx.c"), "/* v2 */\n")
+    writeFileSync(join(optSbx, "nss_sbx.c"), "/* v1 */\n")
+    writeFileSync(join(binDir, "gcc"), "#!/usr/bin/env bash\nout=''\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && { out=\"$2\"; shift 2; continue; }; shift; done\necho built > \"$out\"\n", { mode: 0o755 })
+    writeFileSync(
+      join(binDir, "getent"),
+      "#!/usr/bin/env bash\ncase \"$1:$2\" in\n  hosts:edge) echo '172.20.99.9 edge' ;;\n  ahostsv4:sts.amazonaws.com) echo '172.20.99.9 STREAM sts.amazonaws.com' ;;\n  *) exit 2 ;;\nesac\n",
+      { mode: 0o755 },
+    )
+
+    const preamble = bootSrc.slice(0, bootSrc.indexOf("mkdir -p /run/sbx/bg"))
+    const relocated = preamble
+      .replaceAll('AWS_NSS="/usr/lib/$(uname -m)-linux-gnu/libnss_sbx.so.2"', `AWS_NSS="${usrLib}/libnss_sbx.so.2"`)
+      .replaceAll("/run/sbx", runSbx)
+      .replaceAll("/opt/sbx", optSbx)
+      .replaceAll("/etc/hosts", etcHosts)
+      .replaceAll("/etc/nsswitch.conf", etcNsswitch)
+    for (const hostPath of ["/run/sbx", "/opt/sbx", "/etc/hosts", "/etc/nsswitch.conf", "/usr/lib"]) {
+      expect(relocated.split("\n").filter((l) => !l.trimStart().startsWith("#") && l.includes(hostPath))).toEqual([])
+    }
+
+    const res = spawnSync("bash", ["-euo", "pipefail", "-c", `fail() { echo "FAIL:$1" >&2; exit 1; }\n${relocated}`], {
+      encoding: "utf8",
+      env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, SBX_INTERCEPT: "amazonaws.com,github.com" },
+    })
+    expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(readFileSync(join(usrLib, "libnss_sbx.so.2"), "utf8")).toBe("built\n")
+    expect(existsSync(join(usrLib, "libnss_sbx.so.2.tmp"))).toBe(false)
+    expect(readFileSync(join(optSbx, "nss_sbx.c"), "utf8")).toBe("/* v2 */\n")
+    expect(readFileSync(etcNsswitch, "utf8")).toBe("hosts:          files sbx dns\n")
+    expect(readFileSync(join(runSbx, "nss"), "utf8")).toBe("172.20.99.9\namazonaws.com\ngithub.com\n!.eks.amazonaws.com\n!.eks.amazonaws.com.cn\n")
+  })
+})
+
+describe.skipIf(process.platform !== "linux" || !Bun.which("gcc"))("libnss_sbx (src/plugins/aws/nss_sbx.c)", () => {
+  test("excludes !.eks.amazonaws.com and !.eks.amazonaws.com.cn while keeping AWS EKS control-plane APIs intercepted and honoring !exclusions", () => {
+    const dir = emptyDir()
+    const cfgPath = join(dir, "nss.cfg")
+    const harnessPath = join(dir, "test_nss.c")
+    const binPath = join(dir, "test_nss")
+    const nssDir = join(import.meta.dir, "../src/plugins/aws")
+
+    writeFileSync(
+      harnessPath,
+      `
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <nss.h>
+#include <stdio.h>
+#include "nss_sbx.c"
+
+static const char *st_name(enum nss_status st) {
+    if (st == NSS_STATUS_SUCCESS) return "SUCCESS";
+    if (st == NSS_STATUS_NOTFOUND) return "NOTFOUND";
+    if (st == NSS_STATUS_UNAVAIL) return "UNAVAIL";
+    return "OTHER";
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        char buf4[1024], buf3[1024];
+        struct gaih_addrtuple *pat = NULL;
+        struct hostent he;
+        int err = 0, herr = 0;
+        enum nss_status s4 = _nss_sbx_gethostbyname4_r(argv[i], &pat, buf4, sizeof buf4, &err, &herr, NULL);
+        char ip4[INET_ADDRSTRLEN] = "-";
+        if (s4 == NSS_STATUS_SUCCESS && pat) inet_ntop(AF_INET, pat->addr, ip4, sizeof ip4);
+
+        enum nss_status s3 = _nss_sbx_gethostbyname3_r(argv[i], AF_INET, &he, buf3, sizeof buf3, &err, &herr, NULL, NULL);
+        char ip3[INET_ADDRSTRLEN] = "-";
+        if (s3 == NSS_STATUS_SUCCESS && he.h_addr_list && he.h_addr_list[0]) inet_ntop(AF_INET, he.h_addr_list[0], ip3, sizeof ip3);
+
+        printf("%s|%s|%s|%s|%s\\n", argv[i], st_name(s4), ip4, st_name(s3), ip3);
+    }
+    return 0;
+}
+`,
+    )
+
+    const compile = spawnSync("gcc", ["-O2", "-Wall", "-Wextra", "-Werror", `-I${nssDir}`, `-DNSS_SBX_CFG=${JSON.stringify(cfgPath)}`, "-o", binPath, harnessPath], {
+      encoding: "utf8",
+      env: { ...process.env, TMPDIR: dir },
+    })
+    expect({ status: compile.status, stderr: compile.stderr }).toEqual({ status: 0, stderr: "" })
+
+    const runLookup = (hosts: string[]) => {
+      const out = spawnSync(binPath, hosts, { encoding: "utf8" })
+      expect({ status: out.status, stderr: out.stderr }).toEqual({ status: 0, stderr: "" })
+      return Object.fromEntries(
+        out.stdout
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => {
+            const [host, s4, ip4, s3, ip3] = line.split("|")
+            expect(s4).toBe(s3!)
+            expect(ip4).toBe(ip3!)
+            return [host!, `${s4}:${ip4}`]
+          }),
+      )
+    }
+
+    // 1. Missing config -> UNAVAIL (fall through to DNS)
+    expect(runLookup(["sts.amazonaws.com"])).toEqual({ "sts.amazonaws.com": "UNAVAIL:-" })
+
+    // 2. Normal AWS/GitHub interception + !.eks.amazonaws.com(.cn) exclusions
+    writeFileSync(cfgPath, "172.20.47.12\namazonaws.com\ngithub.com\n!.eks.amazonaws.com\n!.eks.amazonaws.com.cn\n")
+    expect(runLookup(EKS_CASES.map(([h]) => h))).toEqual(
+      Object.fromEntries(EKS_CASES.map(([h, ok]) => [h, ok ? "SUCCESS:172.20.47.12" : "NOTFOUND:-"])),
+    )
+
+    // 3. !domain excludes exact + subdomains regardless of line order
+    writeFileSync(cfgPath, "172.20.47.12\n!exact.example.org\nexample.org\n")
+    expect(runLookup(["exact.example.org", "sub.exact.example.org", "other.example.org"])).toEqual({
+      "exact.example.org": "NOTFOUND:-",
+      "sub.exact.example.org": "NOTFOUND:-",
+      "other.example.org": "SUCCESS:172.20.47.12",
+    })
   })
 })
 
