@@ -20,7 +20,7 @@
  */
 import { randomBytes } from "node:crypto"
 import { hostname, userInfo } from "node:os"
-import { Effect } from "effect"
+import { Cause, Effect, Exit } from "effect"
 import type { ProfileConfig } from "./config.ts"
 import type { McpServer } from "./plugin.ts"
 import { currentRequestContext, envOf } from "./context.ts"
@@ -326,48 +326,24 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
   const ensureHydrated: Effect.Effect<void, SbxError> = Effect.suspend(() => {
     const hState = hydrationStateFor(store)
     if (hState.done.has(hydrationKey)) return Effect.void
-    const pending = hState.inflight.get(hydrationKey)
-    if (pending) {
-      return Effect.tryPromise({
-        try: () => pending,
-        catch: (cause) => (cause instanceof SbxError ? cause : fail(String(cause))),
-      })
-    }
-    let resolve!: () => void
-    let reject!: (err: unknown) => void
-    let finished = false
-    const flight = new Promise<void>((res, rej) => {
-      resolve = res
-      reject = rej
-    })
-    // Prevent unhandled rejection when no secondary waiter has attached.
-    flight.catch(() => {})
-    hState.inflight.set(hydrationKey, flight)
-    return pull.pipe(
-      Effect.tap(() =>
-        Effect.sync(() => {
-          finished = true
+    let flight = hState.inflight.get(hydrationKey)
+    if (!flight) {
+      // Run the shared pull decoupled from any single caller's fiber so client disconnects do not abort concurrent waiters.
+      flight = Effect.runPromiseExit(pull).then((exit) => {
+        hState.inflight.delete(hydrationKey)
+        if (Exit.isSuccess(exit)) {
           hState.done.add(hydrationKey)
-          hState.inflight.delete(hydrationKey)
-          resolve()
-        }),
-      ),
-      Effect.tapError((err) =>
-        Effect.sync(() => {
-          finished = true
-          hState.inflight.delete(hydrationKey)
-          reject(err)
-        }),
-      ),
-      Effect.onInterrupt(() =>
-        Effect.sync(() => {
-          if (!finished) {
-            hState.inflight.delete(hydrationKey)
-            reject(fail("hydration interrupted"))
-          }
-        }),
-      ),
-    )
+          return
+        }
+        throw Cause.squash(exit.cause)
+      })
+      flight.catch(() => {})
+      hState.inflight.set(hydrationKey, flight)
+    }
+    return Effect.tryPromise({
+      try: () => flight!,
+      catch: (cause) => (cause instanceof SbxError ? cause : fail(cause instanceof Error ? cause.message : String(cause))),
+    })
   })
 
   const refresh = (name: string) =>

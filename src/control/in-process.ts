@@ -167,6 +167,7 @@ export interface InProcessRunner {
     argv: ReadonlyArray<string>,
     stdin: string | undefined,
     more?: string | Readonly<Record<string, string>>,
+    signal?: AbortSignal,
   ) => Promise<InProcessResult>
   /** Cached ProviderFacts per profile -> provider, computed once on demand without I/O. */
   readonly providerFactsFor: (profiles: ReadonlyMap<string, ProfileConfig>, teamKeys?: ReadonlyMap<string, string>) => Promise<Record<string, Record<string, ProviderFacts>>>
@@ -365,12 +366,12 @@ export const createInProcessRunner = (options: {
     throw fail(`no sandbox of profile ${profileName} runs as ${id}: it went to sleep or was removed (\`sbx up\` it again)`)
   }
 
-  const findInstance = (who: InProcessCaller, id: string, providerName?: string): Promise<Sandbox> =>
+  const runWithCallerCtx = <A>(who: InProcessCaller, argv: ReadonlyArray<string>, fn: () => Promise<A>): Promise<A> =>
     currentRequestContext()
-      ? lookupInstance(who, id, providerName)
+      ? fn()
       : withRequestContext(
           {
-            env: buildRequestEnv(who, ["_instance"]),
+            env: buildRequestEnv(who, argv),
             stdout: [],
             stderr: [],
             scope: {},
@@ -378,32 +379,36 @@ export const createInProcessRunner = (options: {
             ...(options.sessionSearchStore ? { sessionSearchStore: options.sessionSearchStore } : {}),
             ...(options.telemetryStore ? { telemetryStore: options.telemetryStore } : {}),
           },
-          () => lookupInstance(who, id, providerName),
+          fn,
         )
 
-  const openDirectTunnel = async (
+  const findInstance = (who: InProcessCaller, id: string, providerName?: string): Promise<Sandbox> =>
+    runWithCallerCtx(who, ["_instance"], () => lookupInstance(who, id, providerName))
+
+  const openDirectTunnel = (
     who: InProcessCaller,
     instanceId: string,
     port: number,
     providerName?: string,
-  ): Promise<{ readonly first: DirectTunnel; readonly openTunnel: () => Promise<DirectTunnel | null> } | null> => {
-    const profile = callerProfile(who)
-    const defs = directProvidersOf(profile).filter((def) => !providerName || def.name === providerName)
-    for (const def of defs) {
-      try {
-        const found = await runWithProviderFor(profile, (prov) => prov.find(instanceId), def.name, who.team)
-        if (!found) continue
-        if (!found.openDirectTunnel) return null
-        const first = await found.openDirectTunnel(port)
-        if (!first) return null
-        return { first, openTunnel: () => found.openDirectTunnel!(port) }
-      } catch (cause) {
-        if ((cause as { status?: unknown } | null | undefined)?.status === 403) throw cause
-        // Fall back cleanly to `_connect` subprocess on any lookup/tunnel failure.
+  ): Promise<{ readonly first: DirectTunnel; readonly openTunnel: () => Promise<DirectTunnel | null> } | null> =>
+    runWithCallerCtx(who, ["_connect"], async () => {
+      const profile = callerProfile(who)
+      const defs = directProvidersOf(profile).filter((def) => !providerName || def.name === providerName)
+      for (const def of defs) {
+        try {
+          const found = await runWithProviderFor(profile, (prov) => prov.find(instanceId), def.name, who.team)
+          if (!found) continue
+          if (!found.openDirectTunnel) return null
+          const first = await found.openDirectTunnel(port)
+          if (!first) return null
+          return { first, openTunnel: () => runWithCallerCtx(who, ["_connect"], () => found.openDirectTunnel!(port)) }
+        } catch (cause) {
+          if ((cause as { status?: unknown } | null | undefined)?.status === 403) throw cause
+          // Fall back cleanly to `_connect` subprocess on any lookup/tunnel failure.
+        }
       }
-    }
-    return null
-  }
+      return null
+    })
 
   const canHandle = (_who: InProcessCaller, argv: ReadonlyArray<string>): boolean => {
     const { command, rest } = splitProviderFlag(argv)
@@ -480,6 +485,7 @@ export const createInProcessRunner = (options: {
     argv: ReadonlyArray<string>,
     stdin: string | undefined,
     more?: string | Readonly<Record<string, string>>,
+    signal?: AbortSignal,
   ): Promise<InProcessResult> => {
     let stdout = ""
     let stderr = ""
@@ -498,6 +504,7 @@ export const createInProcessRunner = (options: {
       },
       ...(wakeFor ? { wakeFor } : {}),
       ...(extraEnv ? { env: extraEnv } : {}),
+      ...(signal ? { signal } : {}),
     })
     let document: unknown
     try {

@@ -877,30 +877,44 @@ export const serve = (options: ServeOptions) => {
   }
 
   /** One command to its end: what it printed, and the document that was, when it printed one. */
-  const finish = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
+  const finish = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, signal?: AbortSignal) => {
     takes(who, argv)
-    const done = await complete(who, argv, stdin)
+    const effSignal = FINISHES_ALONE.test(wordsOf(argv)[0] ?? "") ? undefined : signal
+    const done = await complete(who, argv, stdin, {}, effSignal)
     if (done.exit === 0 && changes(argv)) await reload()
     if (done.exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
     return done
   }
 
   /** The same without asking whether a client may send it: for what this process starts itself. */
-  const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+  const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}, signal?: AbortSignal) => {
     if (inProcess?.canHandle(who, argv)) {
-      const done = await inProcess.complete(who, argv, stdin, more)
+      const done = await inProcess.complete(who, argv, stdin, more, signal)
       return { exit: done.exit, stdout: done.stdout, stderr: done.stderr, document: done.document }
     }
     const child = start(who, argv, stdin, more)
-    const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), new Response(child.stderr as ReadableStream<Uint8Array>).text(), child.exited])
-    if (exit === 0 && mutatesSettings(argv)) invalidateAfterSubprocess(who.profile.name, who.identity?.person, argv)
-    let document: unknown
-    try {
-      document = JSON.parse(stdout)
-    } catch {
-      document = null
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const onAbort = () => {
+      child.kill("SIGINT")
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 15_000)
+      killTimer.unref?.()
     }
-    return { exit, stdout, stderr, document }
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener("abort", onAbort, { once: true })
+    try {
+      const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), new Response(child.stderr as ReadableStream<Uint8Array>).text(), child.exited])
+      if (exit === 0 && mutatesSettings(argv)) invalidateAfterSubprocess(who.profile.name, who.identity?.person, argv)
+      let document: unknown
+      try {
+        document = JSON.parse(stdout)
+      } catch {
+        document = null
+      }
+      return { exit, stdout, stderr, document }
+    } finally {
+      signal?.removeEventListener("abort", onAbort)
+      if (killTimer) clearTimeout(killTimer)
+    }
   }
 
   /** The same, for what this process asks of its own sbx: the document, or what the command said. */
@@ -947,12 +961,13 @@ export const serve = (options: ServeOptions) => {
         throw cause
       })
       if (direct) {
-        const bridge = await bridgeDirectTunnelLoopback(direct.first, direct.openTunnel)
+        const bridgeSecret = randomBytes(24).toString("base64url")
+        const bridge = await bridgeDirectTunnelLoopback(direct.first, direct.openTunnel, { secret: bridgeSecret })
         const id = randomBytes(18).toString("base64url")
         const carry: Carry = {
           token: randomBytes(32).toString("base64url"),
           target: bridge.url,
-          targetToken: "port-forward",
+          targetToken: bridgeSecret,
           header: "Authorization",
           metadata,
           close: bridge.close,
@@ -1638,7 +1653,7 @@ export const serve = (options: ServeOptions) => {
     }
     if (path === "/v1" && request.method === "GET") {
       let providerFacts: About["providerFacts"]
-      if (inProcess) {
+      if (inProcess && !now.signIn) {
         const teamed = new Map<string, ProfileConfig>()
         const teamKeys = new Map<string, string>()
         await Promise.all(
@@ -1916,7 +1931,7 @@ export const serve = (options: ServeOptions) => {
     const skipPerson = path === "/v1/connect" || ((path === "/v1/run" || path === "/v1/call") && NO_SETTINGS_COMMANDS.has(leadingCommand(body)))
     const who = await caller(request, body.profile, { needPersonSettings: !skipPerson, needTeamSettings: true })
     if (path === "/v1/run") return run(who, argv(), stdin, request.signal)
-    if (path === "/v1/call") return json(await finish(who, argv(), stdin))
+    if (path === "/v1/call") return json(await finish(who, argv(), stdin, request.signal))
     if (path === "/v1/connect") return json(await connect(who, body))
     if (path === "/v1/secret") return json(await secret(who, body))
     return json({ error: `there is nothing at POST ${path}: see GET /v1` }, 404)

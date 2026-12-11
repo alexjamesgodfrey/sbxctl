@@ -2,18 +2,37 @@
  * Expose an in-process `DirectTunnel` on a loopback TCP port so `ProxyCarry`'s WebSocket client
  * performs a real RFC 6455 Upgrade handshake over the direct byte stream.
  */
+import { timingSafeEqual } from "node:crypto"
 import { createServer, type Socket } from "node:net"
 import type { DirectTunnel } from "./provider.ts"
+
+const MAX_BRIDGE_HEAD_BYTES = 16 * 1024
+const HEAD_END = Buffer.from("\r\n\r\n")
+
+const verifyUpgradeSecret = (head: Buffer, expected: Buffer): boolean => {
+  const lines = head.toString("latin1").split("\r\n")
+  for (let i = 1; i < lines.length; i++) {
+    const colon = lines[i]!.indexOf(":")
+    if (colon <= 0) continue
+    if (lines[i]!.slice(0, colon).trim().toLowerCase() !== "authorization") continue
+    const token = /^Bearer\s+(\S+)$/i.exec(lines[i]!.slice(colon + 1).trim())?.[1]
+    if (!token) return false
+    const given = Buffer.from(token)
+    return given.length === expected.length && timingSafeEqual(given, expected)
+  }
+  return false
+}
 
 export const bridgeDirectTunnelLoopback = async (
   first: DirectTunnel,
   openTunnel: () => Promise<DirectTunnel | null>,
-  options?: { readonly halfCloseIdleMs?: number },
+  options?: { readonly halfCloseIdleMs?: number; readonly secret?: string },
 ): Promise<{ readonly url: string; readonly close: () => void }> => {
   let preopened: DirectTunnel | null = first
   const activeSockets = new Set<Socket>()
   const activeTunnels = new Set<DirectTunnel>([first])
   const halfCloseIdleMs = options?.halfCloseIdleMs
+  const expectedSecret = options?.secret ? Buffer.from(options.secret) : null
 
   const attach = (socket: Socket, tunnel: DirectTunnel) => {
     activeTunnels.add(tunnel)
@@ -64,13 +83,18 @@ export const bridgeDirectTunnelLoopback = async (
     socket.on("data", (data: Buffer) => tunnel.send(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)))
   }
 
-  const tcpServer = createServer({ allowHalfOpen: true }, (socket) => {
-    activeSockets.add(socket)
-    socket.once("close", () => void activeSockets.delete(socket))
+  const connectTunnel = (socket: Socket, buffered?: Buffer) => {
+    const deliver = (tunnel: DirectTunnel) => {
+      attach(socket, tunnel)
+      if (buffered && buffered.length > 0) {
+        tunnel.send(new Uint8Array(buffered.buffer, buffered.byteOffset, buffered.byteLength))
+      }
+    }
     if (preopened) {
       const tunnel = preopened
       preopened = null
-      attach(socket, tunnel)
+      deliver(tunnel)
+      if (buffered) socket.resume()
       return
     }
     socket.pause()
@@ -81,12 +105,59 @@ export const bridgeDirectTunnelLoopback = async (
           if (!socket.destroyed) socket.destroy()
           return
         }
-        attach(socket, tunnel)
+        deliver(tunnel)
         socket.resume()
       })
       .catch(() => {
         if (!socket.destroyed) socket.destroy()
       })
+  }
+
+  const tcpServer = createServer({ allowHalfOpen: true }, (socket) => {
+    activeSockets.add(socket)
+    socket.once("close", () => void activeSockets.delete(socket))
+    if (!expectedSecret) {
+      connectTunnel(socket)
+      return
+    }
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    const timeout = setTimeout(() => {
+      cleanup()
+      if (!socket.destroyed) socket.destroy()
+    }, 5_000)
+    timeout.unref?.()
+    const cleanup = () => {
+      clearTimeout(timeout)
+      socket.off("data", onHeadData)
+      socket.off("end", onHandshakeFail)
+      socket.off("error", onHandshakeFail)
+    }
+    const onHandshakeFail = () => {
+      cleanup()
+      if (!socket.destroyed) socket.destroy()
+    }
+    const onHeadData = (chunk: Buffer) => {
+      totalBytes += chunk.length
+      if (totalBytes > MAX_BRIDGE_HEAD_BYTES) {
+        onHandshakeFail()
+        return
+      }
+      chunks.push(chunk)
+      const merged = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
+      const endIdx = merged.indexOf(HEAD_END)
+      if (endIdx < 0) return
+      cleanup()
+      socket.pause()
+      if (!verifyUpgradeSecret(merged.subarray(0, endIdx), expectedSecret)) {
+        if (!socket.destroyed) socket.destroy()
+        return
+      }
+      connectTunnel(socket, merged)
+    }
+    socket.on("data", onHeadData)
+    socket.once("end", onHandshakeFail)
+    socket.once("error", onHandshakeFail)
   })
 
   const localPort = await new Promise<number>((resolve, reject) => {

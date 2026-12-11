@@ -14,6 +14,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Cause, Effect, Exit, Layer } from "effect"
 import { COMMANDS } from "../src/commands.ts"
+import { bridgeDirectTunnelLoopback } from "../src/core/loopback-bridge.ts"
 import type { Capability, CoreSettings, Instance, SandboxPlugin, SandboxSpec } from "../src/core/plugin.ts"
 import type { DirectTunnel, ProviderInstance } from "../src/core/provider.ts"
 import { SbxError } from "../src/core/provider.ts"
@@ -1230,10 +1231,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
 
     const { srv, base } = startSrv(rootFromInput(join(TMP, "inproc.ts"), { profiles: { team: { provider: provider.definition, plugins: [eventsPlugin], ...SETTINGS, state: countedState, auth: oidcTeamAuth() } } }))
     try {
-      expect((await client.about(base)).providerFacts?.team?.fake).toMatchObject({ name: "fake", lifetimeLimit: true })
-      const proxied = controlProvider(provider.definition, { url: base }, "team")
-      const svc = await Effect.runPromise(Effect.scoped(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(proxied.layer))))
-      expect([svc.name, svc.capabilities.has("snapshots")]).toEqual(["fake", true])
+      expect((await client.about(base)).providerFacts).toBeUndefined()
 
       const b64Json = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64")
       const [adaRes, boRes] = await Promise.all([
@@ -1252,6 +1250,9 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
 
       process.env.SBX_TOKEN = (await as("ada@example.com")).authorization.slice(7)
       try {
+        const proxied = controlProvider(provider.definition, { url: base }, "team")
+        const svc = await Effect.runPromise(Effect.scoped(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(proxied.layer))))
+        expect([svc.name, svc.capabilities.has("snapshots")]).toEqual(["fake", true])
         const events: string[] = []
         let stderrText = ""
         const first = await askJson(base, "team", ["up", "streamed", "--no-open"], { person: { key: "ssh-ed25519 AAAA ada@mac" }, stderr: (c) => (stderrText += c), onEvent: (ev) => void events.push(ev) })
@@ -1604,9 +1605,9 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
     try {
       const hdr = await as("ada@example.com")
       const appOf = async (path: string, headers?: Record<string, string>) => ((await (await fetch(`${teamUrl}${path}`, headers ? { headers } : undefined)).json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }).providerFacts?.t?.modal?.app
-      expect([await appOf("/v1"), await appOf("/v1/config", hdr)]).toEqual(["team-app-1", "team-app-1"])
+      expect([await appOf("/v1"), await appOf("/v1/config", hdr)]).toEqual([undefined, "team-app-1"])
       await writeTeamSetting(teamDb, "t", "ada", "modal.app", "team-app-2")
-      expect([await appOf("/v1/config", hdr), await appOf("/v1")]).toEqual(["team-app-2", "team-app-2"])
+      expect([await appOf("/v1/config", hdr), await appOf("/v1")]).toEqual(["team-app-2", undefined])
     } finally {
       await teamSrv.stop()
     }
@@ -1688,6 +1689,88 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       expect(await fbRes.json()).toEqual({ url: "https://fallback.example/i-direct-1", token: "fallback-tok" })
     } finally {
       relaySrv.stop(true); await srv.stop()
+    }
+  })
+
+  test("openDirectTunnel runs in RequestContext with team settings and bridgeDirectTunnelLoopback rejects bad secrets", async () => {
+    const teamToml = writeModalTomlRoot("pr96-tunnel-ctx.toml", modalToml({ t: { app: "base-app", modal: "base-p", allow: ["ada@example.com"] } }))
+    const seenContexts: Array<{ served: boolean; app: string | undefined }> = []
+    const baseFake = fakeProvider()
+    const inst: ProviderInstance = {
+      id: "i-team-tun", exec: () => Effect.succeed({ code: 0, stdout: "", stderr: "" }), alive: Effect.succeed(true), snapshot: Effect.succeed("s-1"),
+      terminate: Effect.void, tunnelUrl: () => Effect.fail({} as any), connectToken: () => Effect.succeed({ url: "http://127.0.0.1:9999", token: "legacy" }),
+      sidecarExec: () => Effect.succeed({ code: 0, stdout: "", stderr: "" }),
+      openDirectTunnel: async () => {
+        const { served } = await import("../src/core/served.ts")
+        const { servedTeamSettings } = await import("../src/core/team-settings.ts")
+        seenContexts.push({ served: served(), app: (servedTeamSettings("t")?.modal as { app?: string } | undefined)?.app })
+        return { send: () => {}, onData: () => {}, onClose: () => {}, close: () => {} }
+      },
+    }
+    const tunDef = { ...baseFake.definition, layer: Layer.effect(SandboxProvider, Effect.map(SandboxProvider, (svc) => ({ ...svc, find: () => Effect.succeed(inst) }))).pipe(Layer.provide(baseFake.definition.layer)) }
+    const wrapProfile = (base: ReturnType<typeof teamToml.profile>) => ({
+      ...base,
+      provider: tunDef,
+      providers: [tunDef],
+      ...(base.direct ? { direct: { ...base.direct, providers: [tunDef] } } : {}),
+    })
+    const runner = createInProcessRunner({
+      root: {
+        ...teamToml,
+        names: ["t"],
+        profile: (n) => wrapProfile(teamToml.profile(n)),
+      },
+      store: new state.Store(":memory:"),
+    })
+    try {
+      const opened = await runner.openDirectTunnel(
+        { profile: wrapProfile(teamToml.profile("t")), identity: { subject: "s", person: "ada", admin: false }, person: {}, team: { modal: { app: "team-secret-app" } }, settings: {} },
+        "i-team-tun",
+        2222,
+      )
+      expect(opened).not.toBeNull()
+      await opened!.openTunnel()
+      opened!.first.close()
+      expect(seenContexts).toEqual([
+        { served: true, app: "team-secret-app" },
+        { served: true, app: "team-secret-app" },
+      ])
+    } finally {
+      await runner.dispose()
+    }
+
+    let closed = 0
+    const received: string[] = []
+    const bridge = await bridgeDirectTunnelLoopback(
+      {
+        send: (d) => void received.push(Buffer.from(d).toString("utf8")),
+        onData: () => {},
+        onClose: () => {},
+        close: () => { closed++ },
+      },
+      async () => null,
+      { secret: "top-secret-token" },
+    )
+    try {
+      const port = Number(new URL(bridge.url).port)
+      const unauthClosed = await new Promise<boolean>((resolve) => {
+        const s = tcpConnect({ host: "127.0.0.1", port })
+        s.on("close", () => resolve(true))
+        s.write("GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n")
+      })
+      expect(unauthClosed).toBe(true)
+      expect(received).toEqual([])
+      expect(closed).toBe(0)
+
+      await new Promise<void>((resolve) => {
+        const s = tcpConnect({ host: "127.0.0.1", port })
+        s.write("GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret-token\r\n\r\n", () => {
+          setTimeout(() => { s.destroy(); resolve() }, 30)
+        })
+      })
+      expect(received.join("")).toContain("Authorization: Bearer top-secret-token")
+    } finally {
+      bridge.close()
     }
   })
 })

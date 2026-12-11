@@ -201,8 +201,8 @@ export class Store {
       this.flushScheduled = false
       try {
         this.flush()
-      } catch {
-        // Best-effort microtask flush; explicit flush()/close() will retry or surface errors.
+      } catch (cause) {
+        process.stderr.write(`sbx: state flush failed: ${cause instanceof Error ? cause.message : String(cause)}\n`)
       }
     })
   }
@@ -297,7 +297,6 @@ export class Store {
       next[key] = key === "snapshotHistory" ? [...(value as ReadonlyArray<string>)] : value
     }
     if (!hasFields) return
-    entry.sandbox = next as unknown as Sandbox
     if (!this.singleWriter) {
       const sets: string[] = []
       const values: Array<string | number | null> = []
@@ -307,7 +306,9 @@ export class Store {
         values.push(key === "snapshotHistory" ? JSON.stringify(value) : (value as string | number | null))
       }
       if (sets.length) this.db.run(`update sandboxes set ${sets.join(", ")} where name = ?`, [...values, name])
+      entry.sandbox = next as unknown as Sandbox
     } else {
+      entry.sandbox = next as unknown as Sandbox
       this.markUpsert(name, entry)
     }
   }
@@ -320,7 +321,6 @@ export class Store {
       sandbox: cloneSandbox(sandbox),
       localState: existing ? { ...existing.localState } : {},
     }
-    this.cache.set(sandbox.name, entry)
     if (!this.singleWriter) {
       this.db.run(
         `insert into sandboxes(name, profile, repo, branch, workdir, status, instance_id, snapshot_id, snapshot_history, created_at, woke_at, slept_at, plugin_state, kind, owner, rev)
@@ -335,15 +335,22 @@ export class Store {
           sandbox.kind, sandbox.owner, sandbox.rev,
         ],
       )
+      this.cache.set(sandbox.name, entry)
     } else {
+      this.cache.set(sandbox.name, entry)
       this.markUpsert(sandbox.name, entry)
     }
   }
 
   delete(name: string): void {
     this.ensureFresh()
-    this.cache.delete(name)
-    this.markDelete(name)
+    if (!this.singleWriter) {
+      this.markDelete(name)
+      this.cache.delete(name)
+    } else {
+      this.cache.delete(name)
+      this.markDelete(name)
+    }
   }
 
   private blob(column: "plugin_state" | "local_state", name: string, plugin: string) {
@@ -361,18 +368,20 @@ export class Store {
         if (!entry) return
         if (column === "plugin_state") {
           const nextPlugins = { ...entry.sandbox.plugins, [plugin]: { ...(entry.sandbox.plugins[plugin] ?? {}), ...patch } }
-          entry.sandbox = { ...entry.sandbox, plugins: nextPlugins }
           if (!this.singleWriter) {
             this.db.run(`update sandboxes set plugin_state = ? where name = ?`, [JSON.stringify(nextPlugins), name])
+            entry.sandbox = { ...entry.sandbox, plugins: nextPlugins }
           } else {
+            entry.sandbox = { ...entry.sandbox, plugins: nextPlugins }
             this.markUpsert(name, entry)
           }
         } else {
           const nextLocal = { ...entry.localState, [plugin]: { ...(entry.localState[plugin] ?? {}), ...patch } }
-          entry.localState = nextLocal
           if (!this.singleWriter) {
             this.db.run(`update sandboxes set local_state = ? where name = ?`, [JSON.stringify(nextLocal), name])
+            entry.localState = nextLocal
           } else {
+            entry.localState = nextLocal
             this.markUpsert(name, entry)
           }
         }

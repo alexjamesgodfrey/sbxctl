@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mo
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Cause, Clock, Duration, Effect, Exit } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Fiber } from "effect"
 import type { Engine } from "../src/core/engine.ts"
 import type { CoreSettings, SandboxPlugin } from "../src/core/plugin.ts"
 import { SbxError } from "../src/core/provider.ts"
@@ -905,6 +905,38 @@ describe("KV round-trip optimizations", () => {
         expect(Exit.isFailure(reqBExit)).toBe(true)
         if (Exit.isFailure(reqBExit)) expect((Cause.squash(reqBExit.cause) as Error).message).toContain("existing is busy: alice is waking it")
       })
+    } finally {
+      if (prevEnv === undefined) delete process.env.SBX_STATE_SINGLE_WRITER
+      else process.env.SBX_STATE_SINGLE_WRITER = prevEnv
+    }
+  })
+
+  test("ensureHydrated completes for concurrent waiters even if initiating caller fiber is interrupted", async () => {
+    const provider = account()
+    const seed = await person("alice", provider)
+    await seed.does((e) => e.up("concurrent"))
+    const origList = provider.state.list.bind(provider.state)
+    let releaseList!: () => void
+    const listGate = new Promise<void>((r) => (releaseList = r))
+    Object.assign(provider.state, {
+      list: async (prefix: string) => {
+        await listGate
+        return origList(prefix)
+      },
+    })
+
+    const { store: coldStore, sharing } = makeCountingSharing({ provider })
+    const prevEnv = process.env.SBX_STATE_SINGLE_WRITER
+    process.env.SBX_STATE_SINGLE_WRITER = "1"
+    try {
+      const f1 = Effect.runFork(sharing.refresh("concurrent"))
+      const f2 = Effect.runFork(sharing.refresh("concurrent"))
+      await Bun.sleep(10)
+      await Effect.runPromise(Fiber.interrupt(f1))
+      releaseList()
+      const exit2 = await Effect.runPromise(Fiber.await(f2))
+      expect(Exit.isSuccess(exit2)).toBe(true)
+      expect(coldStore.get("concurrent")?.status).toBe("awake")
     } finally {
       if (prevEnv === undefined) delete process.env.SBX_STATE_SINGLE_WRITER
       else process.env.SBX_STATE_SINGLE_WRITER = prevEnv

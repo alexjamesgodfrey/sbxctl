@@ -466,6 +466,38 @@ describe("local SQLite Store WAL mode", () => {
       reader.close()
     }
   })
+
+  test("non-singleWriter Store leaves cache untouched when SQLite write fails, and singleWriter logs flush errors", async () => {
+    const s = new Store(":memory:")
+    s.create("alpha", "team", null, null, "/work/a", { owner: "ada" })
+    s.db.run(`create trigger fail_upd before update on sandboxes begin select raise(abort, 'disk full'); end;`)
+    s.db.run(`create trigger fail_del before delete on sandboxes begin select raise(abort, 'locked'); end;`)
+    expect(() => s.update("alpha", { status: "awake" })).toThrow("disk full")
+    expect(s.get("alpha")?.status).toBe("new")
+    expect(() => s.plugin("alpha", "p").set({ x: 1 })).toThrow("disk full")
+    expect(s.plugin("alpha", "p").get()).toEqual({})
+    expect(() => s.delete("alpha")).toThrow("locked")
+    expect(s.get("alpha")).not.toBeNull()
+    s.close()
+
+    const sw = new Store(":memory:", { singleWriter: true })
+    sw.db.run(`create trigger fail_sw before insert on sandboxes begin select raise(abort, 'sw err'); end;`)
+    const writes: string[] = []
+    const origWrite = process.stderr.write
+    process.stderr.write = ((chunk: unknown) => {
+      writes.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      sw.create("beta", "team", null, null, "/work/b")
+      await Promise.resolve()
+      expect(writes.some((w) => w.includes("state flush failed") && w.includes("sw err"))).toBe(true)
+    } finally {
+      process.stderr.write = origWrite
+      try { sw.db.run(`drop trigger fail_sw`) } catch {}
+      sw.close()
+    }
+  })
 })
 
 describe("direct EC2 IMDSv2 credential fetch (aws-sigv4.ts)", () => {
