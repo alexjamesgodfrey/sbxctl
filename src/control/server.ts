@@ -82,6 +82,7 @@ import {
 } from "./dashboard.ts"
 import dashboardHtml from "./dashboard-ui.txt" with { type: "text" }
 import { PROFILE_NAME_PATTERN } from "../core/names.ts"
+import { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroScheduler } from "../providers/nitro/scheduler.ts"
 
 /** /v1/profiles/NAME, /v1/profiles/NAME/history and /v1/profiles/NAME/rename. */
 const PROFILE_PATH = new RegExp(`^/v1/profiles/(${PROFILE_NAME_PATTERN})(/history|/rename)?$`)
@@ -279,6 +280,8 @@ export const serve = (options: ServeOptions) => {
   const { root, say } = options
   const self = options.self ?? selfCommand()
   const useInProcess = options.inProcess ?? (options.self === undefined || (options.self.length >= 2 && resolve(options.self.at(-1)!) === OWN_CLI))
+  const nitroScheduler = new NitroSchedulerRegistry()
+  if (useInProcess) setInProcessNitroScheduler(nitroScheduler)
   const local = LOOPBACK.has(options.host)
 
   // Where the profiles and the team made here are kept: for a configuration that is a config.toml
@@ -2327,8 +2330,11 @@ export const serve = (options: ServeOptions) => {
   if (wakes) say(`acting on the schedules of ${now.scheduled.map((profile) => profile.name).join(", ") || "the profiles made here"} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
   return {
     server,
+    nitroScheduler,
     stop: () => {
       stopped = true
+      if (useInProcess && getInProcessNitroScheduler() === nitroScheduler) setInProcessNitroScheduler(null)
+      nitroScheduler.stop()
       clearInterval(wakes)
       runs?.stop()
       clearInterval(dashboardSnapshots)

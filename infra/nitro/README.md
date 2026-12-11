@@ -39,12 +39,17 @@ added to `AWS.state({ name: "sbx" })` (`bun alchemy state migrate --stack sbx-ni
 | `SBX_CLUSTER` | `sbx` | `[nitro] cluster` |
 | `SBX_WARM_NODES` | `1` | Sandbox nodes that stay up when no sandbox runs, so that `sbx up` never waits for one. `0`: none |
 | `SBX_WARM_NODE_CPU` | `16` | The vCPUs of such a node. A default sandbox reserves 4, so three fit on 16 |
+| `SBX_NODE_INSTANCE_TYPE` | none | Optional comma-separated Graviton (`arm64`) EC2 instance type(s) to pin sandbox `NodePool`s to (e.g. `m8gd.16xlarge`). Applies to both scale-out and warm pools (unless `SBX_WARM_NODE_INSTANCE_TYPE` overrides warm), overrides `SBX_WARM_NODE_CPU`, and omits the unpinned `gp3` fallback pool under `SBX_NODE_STORAGE=auto` |
+| `SBX_WARM_NODE_INSTANCE_TYPE` | `SBX_NODE_INSTANCE_TYPE` | Optional comma-separated Graviton (`arm64`) EC2 instance type(s) specifically for the warm `NodePool` (`<prefix>-warm`), overriding `SBX_WARM_NODE_CPU` without pinning scale-out pools |
 | `SBX_SNAPSHOT_BUCKET` | `<prefix>-snapshots-<account>-<region>` | `[nitro] snapshot_bucket`: private S3 bucket for sleeping sandboxes' snapshots |
 | `SBX_NODE_DISK_GB` | `300` | Node ephemeral disk size (GiB) on the custom EKS Auto Mode `NodeClass` (minimum 80) |
 | `SBX_NODE_DISK_THROUGHPUT` | `500` | Node `gp3` ephemeral disk throughput (MiB/s) |
 | `SBX_NODE_DISK_IOPS` | `6000` | Node `gp3` ephemeral disk IOPS |
-| `SBX_NODE_STORAGE` | `gp3` | `gp3` (fast node EBS volume) or `instance-store` (Graviton NVMe instances such as `m7gd`/`c7gd`) |
-| `SBX_CACHE_MAX_GB` | auto (`min(80, max(20, floor(disk/3)))`) | Per-node Tier 2 snapshot blob cache size in GiB on the node's fast disk (`0` disables it) |
+| `SBX_NODE_STORAGE` | `auto` | `auto` (Graviton NVMe primary `NodePool` + `gp3` fallback `NodePool`), `instance-store` (NVMe only, e.g. `m7gd`/`c7gd`/`r7gd`), or `gp3` (fast node EBS volume only) |
+| `SBX_CACHE_MAX_GB` | auto (`200` on `instance-store`; `min(80, max(20, floor(disk/3)))` on `auto`/`gp3`, clamped to 50% of node disk) | Per-node Tier 2 snapshot blob cache size in GiB on the node's fast disk (`0` disables it) |
+| `SBX_DAEMON_IMAGE` | none | Optional container image URI for cluster node daemons (reserved for PR 3+ shared daemon switchover) |
+| `SBX_CONTROL_CIDR` | none | Optional dedicated `/24`–`/32` CIDR (e.g. a `/32` in-VPC `sbx serve` host IP, never a sandbox subnet) validated at deploy time |
+| `SBX_CONTROL_PRINCIPALS` | `SBX_USERS` | Optional comma-separated IAM ARNs granted minimal `${app}-system` read/port-forward access (HMAC secrets only, never `sbx-egress-ca` or `pods/exec`) |
 
 Then attach the policy it prints (`usersPolicy`) to each of `SBX_USERS`, give the profile its region,
 and ask sbx:
@@ -64,21 +69,25 @@ sbx doctor -p work
 - An EKS Auto Mode cluster, `sbx`, Kubernetes 1.37, with a public API endpoint behind IAM. Auto Mode
   starts nodes when sandboxes need them and removes them after; it runs Nitro Sandboxes with no
   node setup.
-- Two node pools for sandboxes, both Graviton (arm64) and in one zone (to avoid cross-AZ NAT
-  traffic; S3 snapshots wake on nodes in any zone), backed by a custom EKS Auto Mode `NodeClass`
-  (`sbx`) with `300 GiB` gp3 ephemeral storage at `500 MiB/s` / `6000 IOPS` (or NVMe instance-store
-  when `SBX_NODE_STORAGE=instance-store`) so running `emptyDir` sandboxes start with zero EBS
-  attach delay: `sbx-warm`, the node that is always on (`m7g.4xlarge` or the like), and `sbx`,
-  nodes that come when that one is full and go ten minutes after the last sandbox left them.
-- In the cluster: the namespace `sbx`; the `StorageClass` `sbx` (encrypted gp3, removed with its
-  claim, for opt-in `[nitro] disk = "ebs"` and legacy PVC wakes); the service accounts `sbx-sidecar`
-  (for AWS edges) and `sbx-snapshot` (for S3 snapshot sidecars); network policies turned on; the
-  node-local snapshot blob cache (`DaemonSet`/`Service` `sbx-blob-cache` with
-  `internalTrafficPolicy: Local`, holding up to `SBX_CACHE_MAX_GB` GiB of immutable snapshot
-  archives behind an HMAC capability secret `sbx-blob-cache-auth` and a `NetworkPolicy`); the
-  priority class `sbx-reserve`, which nothing uses unless a profile holds room ahead of time
-  (`sbx reserve`); and a role, bound to the group `sbx-users`, that allows what the provider does
-  and nothing else.
+- Graviton (`arm64`) sandbox node pools in one zone (to avoid cross-AZ NAT traffic; S3 snapshots
+  wake on nodes in any zone), backed by a custom EKS Auto Mode `NodeClass` (`sbx`) with `300 GiB`
+  gp3 ephemeral storage at `500 MiB/s` / `6000 IOPS` so running `emptyDir` sandboxes start with zero
+  EBS attach delay. Under the default `SBX_NODE_STORAGE=auto` (when unpinned): `sbx-warm` stays on,
+  `sbx` (`weight: 50`) scales out on NVMe instance-store nodes (`m7gd`/`c7gd`/`r7gd`), and `sbx-gp3`
+  (`weight: 10`) provides an automatic gp3 fallback pool if NVMe capacity is unavailable in the AZ.
+- In the cluster: the namespace `sbx` and the isolated system namespace `sbx-system`; the
+  `StorageClass` `sbx` (encrypted gp3, removed with its claim, for opt-in `[nitro] disk = "ebs"` and
+  legacy PVC wakes); the service accounts `sbx-sidecar` (for AWS edges) and `sbx-snapshot` (for S3
+  snapshot sidecars); network policies turned on; the node-local snapshot blob cache
+  (`DaemonSet`/`Service` `sbx-blob-cache` with `internalTrafficPolicy: Local`, holding up to
+  `SBX_CACHE_MAX_GB` GiB of immutable snapshot archives behind an HMAC capability secret
+  `sbx-blob-cache-auth` and a `NetworkPolicy`); the priority class `sbx-reserve`, which nothing uses
+  unless a profile holds room ahead of time (`sbx reserve`); a role in `sbx` bound to `sbx-users`
+  (including read-only `nodes` `get`/`list`/`watch` for locality-aware sandbox scheduling); and a
+  minimal `resourceNames`-scoped role in `sbx-system` for HMAC secret reads and port-forwarding.
+- Stack outputs include `namespace`, `systemNamespace`, `vpcId`, `privateSubnetIds`, and
+  `clusterSecurityGroupId` for wiring `infra/control` directly into the cluster VPC
+  (`SBX_CONTROL_VPC`, `SBX_CONTROL_SUBNET`, `SBX_CONTROL_LET_IN`).
 - In the account: the ECR repository `sbx-images`; the private encrypted S3 bucket
   `sbx-snapshots-<account>-<region>` (with lifecycle rules aborting incomplete multipart uploads
   after 1 day and expiring exit-pointer records after 7 days); the IAM role `sbx-snapshot` bound to
@@ -86,7 +95,7 @@ sbx doctor -p work
   `s3:PutObject` and `s3:AbortMultipartUpload` on `snapshots/*`, `exits/*`, and `refs/*`); the IAM
   policy `sbx-users` (cluster describe/Pod Identity listing, ECR, S3 snapshot/ref/tombstone
   operations, secrets under `sbx/secret/`, DynamoDB state table `sbx-state`); and an access entry on
-  the cluster for each of `SBX_USERS`.
+  the cluster for each of `SBX_USERS` (and `SBX_CONTROL_PRINCIPALS` when set).
 
 There is no load balancer and nothing that listens on the internet except the cluster's API.
 

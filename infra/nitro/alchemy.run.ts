@@ -27,6 +27,13 @@ import * as Config from "effect/Config"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
+import {
+  buildNodePools,
+  buildSystemControlRoleRules,
+  parseNodeInstanceTypes,
+  resolveStorageConfig,
+  validateControlCidr,
+} from "./spec.ts"
 
 /** `sbx` as the provider reads it: `[nitro] app`. It names the namespace and prefixes the rest. */
 const APP = Config.String("SBX_APP").pipe(Config.withDefault("sbx"))
@@ -43,15 +50,25 @@ const NODE_DISK_GB = Config.String("SBX_NODE_DISK_GB").pipe(Config.withDefault("
 const NODE_DISK_THROUGHPUT = Config.String("SBX_NODE_DISK_THROUGHPUT").pipe(Config.withDefault("500"))
 /** Node gp3 ephemeral disk IOPS. */
 const NODE_DISK_IOPS = Config.String("SBX_NODE_DISK_IOPS").pipe(Config.withDefault("6000"))
-/** "gp3" (node EBS ephemeral volume, default) or "instance-store" (Graviton NVMe instances like m7gd/c7gd). */
-const NODE_STORAGE = Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("gp3"))
-/** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks based on SBX_NODE_DISK_GB). */
+/** "auto" (NVMe instance-store primary + gp3 fallback, default), "instance-store" (NVMe only), or "gp3" (node EBS only). */
+const NODE_STORAGE = Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("auto"))
+/** Optional comma-separated Graviton EC2 instance type(s) to pin sandbox nodes to (e.g. "m8gd.16xlarge"). */
+const NODE_INSTANCE_TYPE = Config.String("SBX_NODE_INSTANCE_TYPE").pipe(Config.withDefault(""))
+/** Optional comma-separated Graviton EC2 instance type(s) specifically for the warm NodePool (defaults to SBX_NODE_INSTANCE_TYPE when unset; overrides SBX_WARM_NODE_CPU). */
+const WARM_NODE_INSTANCE_TYPE = Config.String("SBX_WARM_NODE_INSTANCE_TYPE").pipe(Config.withDefault(""))
+/** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks 200 GiB on instance-store or disk/3 capped at 80 GiB on auto/gp3). */
 const CACHE_MAX_GB = Config.String("SBX_CACHE_MAX_GB").pipe(Config.withDefault(""))
+/** Optional ECR/container image containing shared node daemons (reserved for PR 3+). */
+const DAEMON_IMAGE = Config.String("SBX_DAEMON_IMAGE").pipe(Config.withDefault(""))
 
 /** How many sandbox nodes stay up when no sandbox runs, so that `sbx up` never waits for one. 0: none. */
 const WARM_NODES = Config.String("SBX_WARM_NODES").pipe(Config.withDefault("1"))
 /** The size of such a node, in vCPUs. A default sandbox takes 4 of them. */
 const WARM_NODE_CPU = Config.String("SBX_WARM_NODE_CPU").pipe(Config.withDefault("16"))
+/** Optional dedicated `/24`..`/32` CIDR (never a sandbox subnet) allowed to reach internal node services directly inside the VPC. */
+const CONTROL_CIDR = Config.String("SBX_CONTROL_CIDR").pipe(Config.withDefault(""))
+/** Optional IAM role/user ARNs (comma-separated) granted minimal system-namespace access (defaults to SBX_USERS when unset). */
+const CONTROL_PRINCIPALS = Config.String("SBX_CONTROL_PRINCIPALS").pipe(Config.withDefault(""))
 
 /** Nitro Sandboxes need Kubernetes 1.36 or later. */
 const KUBERNETES_VERSION = "1.37"
@@ -64,6 +81,9 @@ export default Alchemy.Stack(
     const clusterName = yield* CLUSTER
     const users = (yield* USERS).split(",").map((arn: string) => arn.trim()).filter(Boolean)
     const overrideBucket = yield* SNAPSHOT_BUCKET
+    const controlCidr = (yield* CONTROL_CIDR).trim()
+    if (controlCidr) validateControlCidr(controlCidr)
+    const controlPrincipals = (yield* CONTROL_PRINCIPALS).split(",").map((arn: string) => arn.trim()).filter(Boolean)
     const nodeDiskGb = Number(yield* NODE_DISK_GB)
     if (!Number.isInteger(nodeDiskGb) || nodeDiskGb < 80) throw new Error(`SBX_NODE_DISK_GB must be an integer >= 80, not ${nodeDiskGb}`)
     const nodeDiskThroughput = Number(yield* NODE_DISK_THROUGHPUT)
@@ -72,15 +92,17 @@ export default Alchemy.Stack(
     }
     const nodeDiskIops = Number(yield* NODE_DISK_IOPS)
     if (!Number.isInteger(nodeDiskIops) || nodeDiskIops < 3000) throw new Error(`SBX_NODE_DISK_IOPS must be an integer >= 3000, not ${nodeDiskIops}`)
-    const nodeStorage = yield* NODE_STORAGE
-    if (nodeStorage !== "gp3" && nodeStorage !== "instance-store") {
-      throw new Error(`SBX_NODE_STORAGE must be "gp3" or "instance-store", not ${JSON.stringify(nodeStorage)}`)
-    }
-    const rawCacheMaxGb = (yield* CACHE_MAX_GB).trim()
-    const cacheMaxGb = rawCacheMaxGb === "" ? Math.min(80, Math.max(20, Math.floor(nodeDiskGb / 3))) : Number(rawCacheMaxGb)
-    if (!Number.isInteger(cacheMaxGb) || cacheMaxGb < 0 || (cacheMaxGb > 0 && cacheMaxGb > nodeDiskGb - 40)) {
-      throw new Error(`SBX_CACHE_MAX_GB must be 0 or an integer between 1 and ${nodeDiskGb - 40}, not ${JSON.stringify(rawCacheMaxGb)}`)
-    }
+    const nodeInstanceTypes = parseNodeInstanceTypes(yield* NODE_INSTANCE_TYPE, "SBX_NODE_INSTANCE_TYPE")
+    const warmNodeInstanceTypes = parseNodeInstanceTypes(yield* WARM_NODE_INSTANCE_TYPE, "SBX_WARM_NODE_INSTANCE_TYPE")
+    const storageConfig = resolveStorageConfig({
+      nodeStorage: yield* NODE_STORAGE,
+      nodeDiskGb,
+      rawCacheMaxGb: yield* CACHE_MAX_GB,
+      nodeInstanceTypes,
+      warmNodeInstanceTypes,
+    })
+    const { cacheMaxGb } = storageConfig
+    const _daemonImage = (yield* DAEMON_IMAGE).trim()
     const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
     const group = `${prefix}-users`
     const labels = { "sbxctl.dev/app": app }
@@ -104,6 +126,13 @@ export default Alchemy.Stack(
     const made = yield* Kubernetes.Manifest("Namespace", { cluster, manifest: { apiVersion: "v1", kind: "Namespace", metadata: { name: app, labels } } })
     // Taken from the namespace as it was made, so that what goes in it is applied after it.
     const namespace = made.name
+    const systemNamespaceName = `${app}-system`
+    const systemLabels = { ...labels, "sbxctl.dev/tier": "system" }
+    const systemMade = yield* Kubernetes.Manifest("SystemNamespace", {
+      cluster,
+      manifest: { apiVersion: "v1", kind: "Namespace", metadata: { name: systemNamespaceName, labels: systemLabels } },
+    })
+    const systemNamespace = systemMade.name
     const manifest = (id: string, object: Alchemy.Input<Kubernetes.KubernetesManifest>) => Kubernetes.Manifest(id, { cluster, manifest: object })
 
     // A running sandbox's disk: an encrypted EBS volume attached for one boot via a Generic
@@ -275,6 +304,23 @@ export default Alchemy.Stack(
       roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: group },
       subjects: [{ apiGroup: "rbac.authorization.k8s.io", kind: "Group", name: group }],
     })
+    const controlGroup = `${prefix}-control`
+    const systemRoleGroup = controlPrincipals.length > 0 ? controlGroup : group
+    // Minimal resourceNames-scoped RBAC in `${app}-system` for control-plane secret reads &
+    // port-forwarding; never grants pods/exec, egress-ca private key, configmaps, or networkpolicies.
+    yield* manifest("SystemControlRole", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "Role",
+      metadata: { name: systemRoleGroup, namespace: systemNamespace, labels: systemLabels },
+      rules: buildSystemControlRoleRules(prefix, cacheMaxGb),
+    })
+    yield* manifest("SystemControlRoleBinding", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "RoleBinding",
+      metadata: { name: systemRoleGroup, namespace: systemNamespace, labels: systemLabels },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: systemRoleGroup },
+      subjects: [{ apiGroup: "rbac.authorization.k8s.io", kind: "Group", name: systemRoleGroup }],
+    })
     // What `sbx doctor` looks at outside the namespace: the classes, and whether network policies are on.
     yield* manifest("UsersNetworkPoliciesRole", {
       apiVersion: "rbac.authorization.k8s.io/v1",
@@ -295,6 +341,7 @@ export default Alchemy.Stack(
       metadata: { name: group, labels },
       rules: [
         { apiGroups: [""], resources: ["namespaces"], verbs: ["get"] },
+        { apiGroups: [""], resources: ["nodes"], verbs: ["get", "list", "watch"] },
         { apiGroups: ["node.k8s.io"], resources: ["runtimeclasses"], verbs: ["get"] },
         { apiGroups: ["storage.k8s.io"], resources: ["storageclasses"], verbs: ["get"] },
         { apiGroups: ["karpenter.sh"], resources: ["nodepools"], verbs: ["get", "list"] },
@@ -336,43 +383,22 @@ export default Alchemy.Stack(
     // traffic uses the gateway endpoint and snapshots wake in any zone). A profile that builds for
     // linux/amd64 lands on Auto Mode's own `general-purpose` pool instead.
     const zone = network.availabilityZones[0]!
-    const nodes = (always?: { readonly cpus: string }) => ({
-      metadata: { labels },
-      spec: {
-        nodeClassRef: { group: "eks.amazonaws.com", kind: "NodeClass", name: nodeClass.name },
-        requirements: [
-          // Launched able to run Nitro Sandboxes. A node that comes for a waiting sandbox is anyway;
-          // one that is made ahead of time is only when the pool says so.
-          { key: "eks.amazonaws.com/nitro-sandbox", operator: "In", values: ["true"] },
-          { key: "kubernetes.io/arch", operator: "In", values: ["arm64"] },
-          { key: "kubernetes.io/os", operator: "In", values: ["linux"] },
-          { key: "karpenter.sh/capacity-type", operator: "In", values: ["on-demand"] },
-          // A node that is always there is a general purpose one, with 4 GiB to a vCPU: what a sandbox
-          // is given of memory is its own, so memory is what runs out. One that comes for the
-          // sandboxes waiting is whichever fits them.
-          { key: "eks.amazonaws.com/instance-category", operator: "In", values: always ? ["m"] : ["c", "m", "r"] },
-          { key: "eks.amazonaws.com/instance-generation", operator: "Gt", values: ["6"] },
-          { key: "topology.kubernetes.io/zone", operator: "In", values: [zone] },
-          ...(nodeStorage === "instance-store" ? [{ key: "eks.amazonaws.com/instance-local-nvme", operator: "Gt", values: ["0"] }] : []),
-          ...(always ? [{ key: "eks.amazonaws.com/instance-cpu", operator: "In", values: [always.cpus] }] : []),
-        ],
-      },
-    })
-    // Nodes that come when sandboxes need them and go ten minutes after the last one left.
-    yield* manifest("Nodes", {
-      apiVersion: "karpenter.sh/v1",
-      kind: "NodePool",
-      metadata: { name: prefix, labels },
-      spec: { template: nodes(), disruption: { consolidationPolicy: "WhenEmpty", consolidateAfter: "10m" } },
-    })
-    // And the ones that stay: with one always there, a sandbox starts on a node that is up and has its image.
     const warm = Number(yield* WARM_NODES)
-    if (warm > 0) {
-      yield* manifest("WarmNodes", {
+    for (const pool of buildNodePools({
+      prefix,
+      nodeClassName: nodeClass.name as unknown as string,
+      zone,
+      labels,
+      warmNodes: warm,
+      warmCpu: yield* WARM_NODE_CPU,
+      storage: storageConfig,
+      nodeInstanceTypes,
+    })) {
+      yield* manifest(pool.manifestId, {
         apiVersion: "karpenter.sh/v1",
         kind: "NodePool",
-        metadata: { name: `${prefix}-warm`, labels },
-        spec: { replicas: warm, limits: { nodes: warm + 1 }, template: nodes({ cpus: yield* WARM_NODE_CPU }) },
+        metadata: { name: pool.name, labels },
+        spec: pool.spec,
       })
     }
 
@@ -488,8 +514,20 @@ export default Alchemy.Stack(
     })
 
     // Whoever deploys this is the cluster's admin. Everyone else comes in through the group.
+    const controlSet = new Set(controlPrincipals)
+    const userSet = new Set(users)
     for (const [index, principalArn] of users.entries()) {
-      yield* AWS.EKS.AccessEntry(`User${index}`, { clusterName: cluster.clusterName, principalArn, kubernetesGroups: [group] })
+      const groups = controlSet.has(principalArn) ? [group, controlGroup] : [group]
+      yield* AWS.EKS.AccessEntry(`User${index}`, { clusterName: cluster.clusterName, principalArn, kubernetesGroups: groups })
+    }
+    let extraControlIdx = 0
+    for (const principalArn of controlPrincipals) {
+      if (userSet.has(principalArn)) continue
+      yield* AWS.EKS.AccessEntry(`Control${extraControlIdx++}`, {
+        clusterName: cluster.clusterName,
+        principalArn,
+        kubernetesGroups: [group, controlGroup],
+      })
     }
 
     return {
@@ -502,11 +540,16 @@ export default Alchemy.Stack(
       },
       cluster: cluster.clusterName,
       namespace: app,
+      systemNamespace: systemNamespaceName,
       images: images.repositoryUri,
       snapshots: snapshots.bucketName,
       snapshotRole: snapshotRole.roleArn,
       /** Attach to each of SBX_USERS. */
       usersPolicy: policy.policyArn,
+      /** For deploying infra/control inside this VPC (SBX_CONTROL_VPC, SBX_CONTROL_SUBNET, SBX_CONTROL_LET_IN). */
+      vpcId: network.vpcId,
+      privateSubnetIds: network.privateSubnetIds,
+      clusterSecurityGroupId: cluster.resourcesVpcConfig.clusterSecurityGroupId,
     }
   }),
 )
