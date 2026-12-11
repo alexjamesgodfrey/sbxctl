@@ -281,7 +281,7 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
       if (!found) {
         const name = `${mine}-${rand(3)}`
         say(`creating ${description}'s vault for secrets and shared sandboxes (${name})`)
-        await lobby(`new --name=${q(name)} --image=python:3.12-slim-bookworm --cpu=1 --memory=2GB --no-email --egress=integrations --tag=${q(mine)} --comment=${q("sbxctl vault: secrets and shared sandboxes")} ${helperPlacement.join(" ")} --json`)
+        await lobby(`new --name=${q(name)} --image=python:3.12-slim-trixie --cpu=1 --memory=2GB --no-email --egress=integrations --tag=${q(mine)} --comment=${q("sbxctl vault: secrets and shared sandboxes")} ${helperPlacement.join(" ")} --json`)
         // Two people may have made one at the same moment: everyone settles on the same one.
         found = existing(await vms())
         if (found && found.vm_name !== name) await remove(name)
@@ -1064,6 +1064,7 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     discardExitSnapshot: () => Effect.void,
     hasSecret: (name) => attempt(`secret ${name}`, () => vaultCall<boolean>({ op: "secret.has", name })),
     putSecret: (name, values) => attempt(`secret ${name}`, () => vaultCall<null>({ op: "secret.put", name, values }).then(() => undefined)),
+    deleteSecret: (name) => attempt(`removing secret ${name}`, () => vaultCall<boolean>({ op: "secret.delete", name })),
     readSecret: (name) => attempt(`reading secret ${name}`, () => secretValues(name)),
     identity: (sidecar) =>
       attempt("identity", async () => {

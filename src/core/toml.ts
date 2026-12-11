@@ -239,7 +239,7 @@ export const DEFAULTS: Record<string, Section> = {
   sessions: { enabled: false, in_sandbox: true, stores: ["knowledge"], push_seconds: 300 },
   // Images made ahead of time, off unless enabled: `sbx image build`, `sbx image bake`.
   // base: the registry image the sandbox image is built on ("" is sbxctl's own,
-  // python:3.12-slim-bookworm). prebuilt: the id one of those two commands printed, which new
+  // python:3.12-slim-trixie). prebuilt: the id one of those two commands printed, which new
   // sandboxes then start from ("" builds the image when it is first needed).
   image: { enabled: false, base: "", prebuilt: "" },
   // A cache that outlives sandboxes: a volume of the provider's (Modal, local Docker), mounted at

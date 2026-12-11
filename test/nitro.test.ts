@@ -58,7 +58,7 @@ const refused = async (effect: Effect.Effect<unknown, unknown>): Promise<string>
 }
 
 const REGION = { region: "us-west-2" }
-const IMAGE = { base: "python:3.12-slim-bookworm", steps: [{ id: "base", order: 10, commands: ["RUN apt-get install -y git"] }] }
+const IMAGE = { base: "python:3.12-slim-trixie", steps: [{ id: "base", order: 10, commands: ["RUN apt-get install -y git"] }] }
 const SPEC: SandboxSpec = { env: { GIT_TERMINAL_PROMPT: "0" }, egress: [], sidecars: [] }
 const request = (over: Partial<CreateRequest> = {}): CreateRequest => ({
   name: "sbx-api",
@@ -153,10 +153,17 @@ describe("what a profile keeps in the AWS account", () => {
     expect(await run(service.hasSecret("github"))).toBe(false)
     await run(service.putSecret("github", { GITHUB_TOKEN: "ghp_456" }))
     expect(await run(service.readSecret("github"))).toEqual({ GITHUB_TOKEN: "ghp_456" })
+    // Taken away: AWS holds it for its recovery window, and keeping it again brings it back.
+    expect(await run(service.deleteSecret!("github"))).toBe(true)
+    expect(await run(service.hasSecret("github"))).toBe(false)
+    expect(await run(service.deleteSecret!("github"))).toBe(false)
+    expect(await run(service.deleteSecret!("never-kept"))).toBe(false)
+    await run(service.putSecret("github", { GITHUB_TOKEN: "ghp_789" }))
+    expect(await run(service.readSecret("github"))).toEqual({ GITHUB_TOKEN: "ghp_789" })
   })
 
   test("an image is built and pushed once, into the repository the setup made", async () => {
-    expect(dockerfileOf(IMAGE)).toBe("FROM python:3.12-slim-bookworm\nRUN apt-get install -y git\n")
+    expect(dockerfileOf(IMAGE)).toBe("FROM python:3.12-slim-trixie\nRUN apt-get install -y git\n")
     const { fake, service } = await makeService()
     await create(service)
     expect(fake.dockerBuilds).toHaveLength(1)
@@ -668,7 +675,7 @@ describe("room held ahead of time (sbx reserve)", () => {
     const { fake, sbx, slots } = holding()
     const id = await sbx("reserve", { count: "1", "no-image": true })
     expect(id).toMatch(/^[0-9a-f]{6}$/)
-    expect(fake.the("pod", slots()[0]!)!.spec.containers[0].image).toBe("public.ecr.aws/docker/library/python:3.12-slim-bookworm")
+    expect(fake.the("pod", slots()[0]!)!.spec.containers[0].image).toBe("public.ecr.aws/docker/library/python:3.12-slim-trixie")
     expect(fake.the("pod", slots()[0]!)!.spec.activeDeadlineSeconds).toBe(1800)
     expect(fake.dockerBuilds).toEqual([])
   })
@@ -713,7 +720,7 @@ describe("room held ahead of time (sbx reserve)", () => {
       profile: "work",
       max: 4,
       held: 3,
-      reservations: [{ id: made.id, by: expect.any(String), slots: 3, ready: 3, expires: made.expires, cpu: 4.5, memoryMiB: 9216, image: "public.ecr.aws/docker/library/python:3.12-slim-bookworm" }],
+      reservations: [{ id: made.id, by: expect.any(String), slots: 3, ready: 3, expires: made.expires, cpu: 4.5, memoryMiB: 9216, image: "public.ecr.aws/docker/library/python:3.12-slim-trixie" }],
     })
     // The cluster gives a size back as it likes to write it.
     fake.the("pod", slots()[0]!)!.spec.containers[0].resources.requests = { cpu: "4500m", memory: "9Gi" }
@@ -869,7 +876,7 @@ describe("the engine on the nitro provider", () => {
     const boot4 = store.get("api")!.instanceId!.split(":").pop()!
     const snap4Id = `sbx-api-${boot4}-exit`
     const snap4 = s3SnapshotId(snap4Id)
-    const imgUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash({ base: "python:3.12-slim-bookworm", steps: [] }, "linux/arm64")}`
+    const imgUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash({ base: "python:3.12-slim-trixie", steps: [] }, "linux/arm64")}`
     bucket.set(`snapshots/${snap4Id}.tar.zst`, "exit-bytes")
     bucket.set(`snapshots/${snap4Id}.json`, JSON.stringify({ version: 2, kind: "base", id: snap4Id, image: imgUri, arch: "arm64", compression: "zstd", dataKey: `snapshots/${snap4Id}.tar.zst`, sizeBytes: 10, createdAt: "2026-12-07T00:00:00Z" }))
     bucket.set(`exits/sbx-api/${boot4}.json`, JSON.stringify({ snapshot: snap4, createdAt: "2026-12-07T00:00:00Z" }))
@@ -2650,7 +2657,7 @@ print(json.dumps({"certs": crts, "shared": proxy.contexts["api.github.com"] is p
       },
       {
         name: "warm-2",
-        image: "public.ecr.aws/docker/library/python:3.12-slim-bookworm",
+        image: "public.ecr.aws/docker/library/python:3.12-slim-trixie",
         command: ["true"],
         resources: { requests: { cpu: "50m", memory: "64Mi" }, limits: { cpu: "50m", memory: "64Mi" } },
       },

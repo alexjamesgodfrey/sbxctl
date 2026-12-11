@@ -539,11 +539,25 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             })
           }),
 
+        deleteSecret: (name) =>
+          Effect.tryPromise({
+            try: async () => {
+              await loadModal()
+              await (await client()).secrets.delete(name, { environment })
+              return true
+            },
+            catch: (cause) => (resetOnAuthError(cause), cause),
+          }).pipe(
+            Effect.catch((cause) =>
+              modalSdk && cause instanceof modalSdk.NotFoundError ? Effect.succeed(false) : Effect.fail(new SbxError({ message: `removing Modal secret ${name}: ${message(cause)}`, cause })),
+            ),
+          ),
+
         // Secrets can't be read through the API: start a small Modal Sandbox that has the secret and
         // print the variables it adds.
         readSecret: (name) =>
           attempt(`reading secret ${name}`, async () => {
-            const image = (await client()).images.fromRegistry("debian:bookworm-slim")
+            const image = (await client()).images.fromRegistry("debian:trixie-slim")
             // NUL-separated, so values with newlines (a PEM key) come back whole.
             const base = await (await client()).sandboxes.create(await app(), image, { command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000 })
             const withSecret = await (await client()).sandboxes.create(await app(), image, {

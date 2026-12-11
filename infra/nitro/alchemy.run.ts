@@ -477,7 +477,7 @@ export default Alchemy.Stack(
           // Named secrets (`sbx secret …`), kept as `<prefix>/secret/<name>`.
           {
             Effect: "Allow",
-            Action: ["secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue", "secretsmanager:CreateSecret", "secretsmanager:RestoreSecret", "secretsmanager:TagResource"],
+            Action: ["secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue", "secretsmanager:CreateSecret", "secretsmanager:RestoreSecret", "secretsmanager:DeleteSecret", "secretsmanager:TagResource"],
             Resource: [arn("secretsmanager", `secret:${prefix}/secret/*`)],
           },
           // A shared profile's sandboxes, with the AWS state provider ([state] provider = "aws"): the

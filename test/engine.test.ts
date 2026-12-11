@@ -296,12 +296,26 @@ describe("up", () => {
     const spec = provider.instances[0]!.request.spec
     // Environments are merged, a later plugin winning; core's own settings are underneath.
     expect(spec.env).toMatchObject({ A: "from first", B: "from second", SHARED: "from second", GIT_TERMINAL_PROMPT: "0" })
-    // Lists are concatenated in plugin order, nothing dropped.
-    expect(spec.egress).toEqual([one, two, one])
+    // Lists are concatenated in plugin order; a header rule another plugin already set for its host is kept once.
+    expect(spec.egress).toEqual([one, two])
     expect(spec.sidecars).toEqual([edge])
     expect(spec.ports).toEqual([3773, 8080])
     expect(spec.inboundCidrs).toEqual(["203.0.113.7/32"])
     expect(spec.runtime).toBeUndefined()
+  })
+
+  test("refuses two different header rules for one host, from two plugins or from one", async () => {
+    const models: SandboxPlugin = { id: "models", kind: "credential", sandbox: () => ({ egress: [{ domain: "wink.example", headers: { Authorization: "Bearer $KEY" }, secret: "p.{person}.models" }] }) }
+    const mcp: SandboxPlugin = { id: "mcp", kind: "tool", sandbox: () => ({ egress: [{ domain: "WINK.example", headers: { Authorization: "Bearer $TOKEN" }, secret: "p.{person}.executor" }] }) }
+    const both = await setup([models, mcp])
+    const message = await refused(both.engine.up("api"))
+    expect(message).toContain("the models plugin and the mcp plugin both set headers for wink.example")
+    expect(message).toContain("give one of them a host of its own")
+    expect(both.provider.instances).toHaveLength(0)
+
+    const twice: SandboxPlugin = { id: "mcp", kind: "tool", sandbox: () => ({ egress: [{ domain: "a.example", headers: { A: "1" } }, { domain: "a.example", headers: { A: "2" } }] }) }
+    const one = await setup([twice])
+    expect(await refused(one.engine.up("api"))).toContain("the mcp plugin sets two headers for a.example")
   })
 
   test("a plugin may replace one of core's environment settings", async () => {
@@ -800,6 +814,21 @@ describe("sleep", () => {
     expect(said.some((line) => /^api asleep \(snapshot im-1, \d+s\)$/.test(line))).toBe(true)
     // The stop steps may take their time.
     expect(provider.execs.at(-1)!.timeoutSeconds).toBeGreaterThanOrEqual(60)
+  })
+
+  test("a sleep cut off after its stop step is finished by the next up, which then wakes it", async () => {
+    const { engine, provider, store } = await setup()
+    await run(engine.up("api"))
+    provider.failing.snapshot = "cut off"
+    await expect(run(engine.sleep("api"))).rejects.toThrow("cut off")
+    delete provider.failing.snapshot
+    expect(provider.running().map((s) => s.id)).toEqual(["sb-1"])
+
+    await run(engine.up("api"))
+    expect(said).toContain("sleeping api (an earlier sleep stopped it and did not finish)")
+    expect(provider.running().map((s) => s.id)).toEqual(["sb-2"])
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-2", snapshotId: "im-1" })
+    expect(store.get("api")!.plugins.core!.stopping).toBeUndefined()
   })
 
   // Each sleep takes one snapshot (im-1, im-3, ...); the instance's own exit snapshot (im-2, ...)

@@ -24,7 +24,7 @@ import { readPersonSettings, writePersonSetting } from "./core/person-settings.t
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
 import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, profileWithTeam, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
-import { me, releaseHeld } from "./core/shared.ts"
+import { isFinishing, me, releaseHeld, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
 import { checkZone, parseCron, parseWhen, scheduleOf } from "./core/wake.ts"
@@ -153,8 +153,15 @@ const since = (seconds: number | null) => {
 }
 
 // Interrupted while holding a shared sandbox's lock: give it back, so nobody waits for it.
+let waiting = false
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
+    if (isFinishing() && !waiting) {
+      waiting = true
+      say("finishing the sleep first: stopped here it would leave the sandbox stopped with no snapshot (again to leave anyway)")
+      void whenFinished().then(releaseHeld).finally(() => process.exit(130))
+      return
+    }
     void releaseHeld().finally(() => process.exit(130))
   })
 }
@@ -653,7 +660,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
 
   switch (command) {
     case "serve": {
-      const v = values({ host: { type: "string" }, port: { type: "string" }, "telemetry-db": { type: "string" }, "sessions-db": { type: "string" }, "board-dir": { type: "string" } }).values
+      const v = values({
+        host: { type: "string" },
+        port: { type: "string" },
+        "telemetry-db": { type: "string" },
+        "sessions-db": { type: "string" },
+        "board-dir": { type: "string" },
+        dashboard: { type: "boolean" },
+        "tracking-table": { type: "string" },
+      }).values
       const port = Number(v.port ?? 8321)
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
       const { serve } = await import("./control/server.ts")
@@ -666,6 +681,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           ...(v["telemetry-db"] ? { telemetryDb: v["telemetry-db"] } : {}),
           ...(v["sessions-db"] ? { sessionsDb: v["sessions-db"] } : {}),
           ...(v["board-dir"] ? { boardDir: v["board-dir"] } : {}),
+          ...(v.dashboard ? { dashboard: true } : {}),
+          ...(v["tracking-table"] ? { trackingTable: v["tracking-table"] } : {}),
         })
       } catch (cause) {
         throw fail(text(cause))
@@ -1265,23 +1282,27 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       await new Promise<void>((done) => setInterval(() => process.ppid !== parent && done(), 5_000))
       return 0
     }
-    // Internal, only ever started by a control plane: keep a provider secret, or look for one
-    // (stdin: the request, as JSON). Nothing of a secret is printed.
+    // Internal, only ever started by a control plane: keep a provider secret, look for one, or
+    // take one away (stdin: the request, as JSON). Nothing of a secret is printed.
     case "_secret": {
       values({})
-      const request = JSON.parse(await readStdinText()) as { action: "has" | "put"; name: string; values?: Record<string, string> }
-      if (request.action === "put" && !(await engine((e) => Effect.succeed(e.mayKeep(request.name))))) {
+      const request = JSON.parse(await readStdinText()) as { action: "has" | "put" | "rm"; name: string; values?: Record<string, string> }
+      if (request.action !== "has" && !(await engine((e) => Effect.succeed(e.mayKeep(request.name))))) {
         throw fail(`${request.name} is not a secret of your own, and you are not among profile ${profileName}'s admins ([auth] admins), who keep the team's`)
       }
-      const has = await execute(
+      const answer = await execute(
         Effect.gen(function* () {
           const provider = yield* SandboxProvider
-          if (request.action === "has") return yield* provider.hasSecret(request.name)
+          if (request.action === "has") return { has: yield* provider.hasSecret(request.name) }
+          if (request.action === "rm") {
+            if (!provider.deleteSecret) return yield* Effect.fail(new SbxError({ message: `${provider.description} can't take a secret away` }))
+            return { removed: yield* provider.deleteSecret(request.name) }
+          }
           yield* provider.putSecret(request.name, request.values ?? {})
-          return true
+          return { has: true }
         }).pipe(Effect.provide(onProvider(root.profile(profileName), asked).provider.layer)),
       )
-      printJson({ has })
+      printJson(answer)
       return 0
     }
     case "up": {
@@ -1810,7 +1831,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     // A secret kept with the profile's provider: a person's own (`p.<account>.NAME`), or with
     // --team one for everyone. Anything else after `secret` is a plugin's (`secret github`).
     case "secret": {
-      if (rest[0] !== "set" && rest[0] !== "has") break
+      if (rest[0] !== "set" && rest[0] !== "has" && rest[0] !== "rm") break
       const given = parseArgs({ args: rest.slice(1), options: { team: { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: true, strict: true })
       const [secretName, ...more] = given.positionals
       if (!secretName || more.length) throw fail(`usage: ${prog} secret ${rest[0]} NAME [--team] [--json]`)
@@ -1819,11 +1840,37 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const { account } = await import("./core/shared.ts")
       const kept = given.values.team ? secretName : ownSecret(account(), secretName)
       const whose = given.values.team ? "the team's" : "yours"
+      // With every provider the profile makes sandboxes on, or the one --provider names: a sandbox
+      // reads its secrets where it runs, so one kept with only the first is missing on the others.
+      const profile = root.profile(profileName)
+      const known = providersOf(profile)
+      const targets = asked !== undefined ? known.filter((p) => p.name === asked) : known
+      const onEach = async <A>(act: (provider: Engine["context"]["provider"]) => Promise<A>) => {
+        const done: Array<{ provider: string; description: string; value: A }> = []
+        for (const target of targets) {
+          const value = await engine((e) => Effect.tryPromise({ try: () => act(e.context.provider), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }), target.name)
+          done.push({ provider: target.name, description: target.description, value })
+        }
+        return done
+      }
+      const where = (list: ReadonlyArray<{ description: string }>) => list.map((p) => p.description).join(" and ")
       if (rest[0] === "has") {
-        const has = await engine((e) => Effect.tryPromise({ try: () => e.context.provider.hasSecret(kept), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }))
-        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, has })
-        else console.log(has ? `${kept} is kept (${whose})` : `${kept} is not kept`)
+        const each = await onEach((provider) => provider.hasSecret(kept))
+        const has = each.every((p) => p.value)
+        const missing = each.filter((p) => !p.value)
+        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, has, providers: each.map((p) => ({ provider: p.provider, has: p.value })) })
+        else console.log(has ? `${kept} is kept (${whose}) with ${where(each)}` : missing.length < each.length ? `${kept} is kept with ${where(each.filter((p) => p.value))}, not with ${where(missing)}: \`${prog} secret set ${secretName}\` keeps it with all of them` : `${kept} is not kept`)
         return has ? 0 : 1
+      }
+      if (rest[0] === "rm") {
+        const each = await onEach((provider) => {
+          if (!provider.deleteSecret) throw fail(`${provider.description} can't take a secret away: remove ${kept} there yourself`)
+          return provider.deleteSecret(kept)
+        })
+        const removed = each.some((p) => p.value)
+        say(removed ? `removed ${kept} (${whose}) from ${where(each.filter((p) => p.value))}; a sandbox already running keeps what it was given` : `${kept} is not kept: nothing to remove`)
+        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, removed, providers: each.map((p) => ({ provider: p.provider, removed: p.value })) })
+        return 0
       }
       const values: Record<string, string> = {}
       for (const line of (await readStdinText()).split("\n")) {
@@ -1833,9 +1880,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         values[found[1]!] = found[2]!
       }
       if (!Object.keys(values).length) throw fail(`nothing on stdin: a secret is given as KEY=VALUE lines, e.g. printf 'LINEAR_API_KEY=%s\\n' "$KEY" | ${prog} secret set ${secretName}`)
-      await engine((e) => Effect.tryPromise({ try: () => e.context.provider.putSecret(kept, values), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }))
-      say(`kept ${Object.keys(values).join(", ")} as ${kept} (${whose}) with ${root.profile(profileName).provider.description}${given.values.team ? "" : `; a profile names it "p.{person}.${secretName}"`}`)
-      if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, keys: Object.keys(values) })
+      const each = await onEach((provider) => provider.putSecret(kept, values))
+      say(`kept ${Object.keys(values).join(", ")} as ${kept} (${whose}) with ${where(each)}${given.values.team ? "" : `; a profile names it "p.{person}.${secretName}"`}`)
+      if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, keys: Object.keys(values), providers: each.map((p) => p.provider) })
       return 0
     }
     case "tag": {

@@ -85,8 +85,9 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "change", "flag", "wake [NAME] [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--due] [--json]", "when NAME wakes by itself: on a cron line, once at a time, or (--off) never; --cron and --at each change only what they name. With no option: its schedule, or without NAME every schedule. --due wakes what is due now and makes the runs of a profile's [schedule] (what a cron runs every minute)"),
   command("sandboxes", "change", "flag", "tag NAME [KEY=VALUE...] [--rm KEY] [--json]", "note something on NAME as tags: any keys, any values (team=search). Sets the ones given, takes away each --rm KEY, leaves the rest; shared profiles: for everyone. With neither: its tags"),
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
-  command("profiles", "change", "flag", "secret set NAME [--team] [--json]", "keep a secret of your own with PROFILE's provider, for the sandboxes you make (stdin: KEY=VALUE lines); a profile names it \"p.{person}.NAME\". --team: one for everyone, under NAME as it is (through a control plane: admins only)"),
-  command("profiles", "read", "flag", "secret has NAME [--team] [--json]", "whether that secret is kept (exit 1 when not); a secret is never printed"),
+  command("profiles", "change", "flag", "secret set NAME [--team] [--json]", "keep a secret of your own with each of PROFILE's providers (or the one --provider names), for the sandboxes you make (stdin: KEY=VALUE lines); a profile names it \"p.{person}.NAME\". --team: one for everyone, under NAME as it is (through a control plane: admins only)"),
+  command("profiles", "change", "flag", "secret rm NAME [--team] [--json]", "take away a secret kept with `secret set`, from each of PROFILE's providers (--team: the team's, admins only); a sandbox already running keeps what it was given. Not kept is not an error: \"removed\": false"),
+  command("profiles", "read", "flag", "secret has NAME [--team] [--json]", "whether that secret is kept with each of PROFILE's providers (exit 1 when one lacks it); a secret is never printed"),
 
   command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),
   command("profiles", "change", "flag", "profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--control] [--like PROFILE] [--set SECTION.KEY=VALUE] [--settings FILE] [--default] [--dry-run] [--json]", "make a profile of your own on a provider (modal when none is given); what it needs is taken from this machine when not given. --control: make it on the control plane you are signed in to, for everyone there, on its credentials: --like copies another of its profiles, --set and --settings (TOML or JSON sections, - reads stdin) give its settings"),
@@ -126,7 +127,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("elsewhere", "change", "flag", "update [--version V] [--dry-run] [--json]", "update sbx itself to the latest release (or V), where the install script put it"),
   command("elsewhere", "change", "flag", "uninstall [--dry-run] [--json]", "take sbx off this machine, as the install script put it there; your configuration and sandboxes stay"),
   command("elsewhere", "serve", "no", "doorman [--port N]", "serve links that wake a sandbox when opened (on an always-on host)"),
-  command("elsewhere", "serve", "no", "serve [--host H] [--port N] [--telemetry-db URL] [--sessions-db URL] [--board-dir DIR]", "sbx's commands and agent board over HTTP: for programs on this machine, or (for profiles with [auth], on a host that has their credentials) as a team's control plane"),
+  command("elsewhere", "serve", "no", "serve [--host H] [--port N] [--telemetry-db URL] [--sessions-db URL] [--board-dir DIR] [--dashboard] [--tracking-table TABLE]", "sbx's commands, dashboard (/dashboard with --dashboard) and agent board over HTTP: for programs on this machine, or (for profiles with [auth], on a host that has their credentials) as a team's control plane"),
 ]
 
 const COLUMN = 64

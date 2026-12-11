@@ -258,6 +258,8 @@ export const fakeExe = () => {
           return null
         case "secret.get":
           return vault.secrets.get(request.name) ?? null
+        case "secret.delete":
+          return vault.secrets.delete(request.name)
       }
       throw new Error(`unknown vault op ${request.op}`)
     })()
@@ -329,7 +331,7 @@ export const fakeExe = () => {
     },
     /** Make a VM as another sbx or a person would, straight at exe.dev. */
     make: (name: string, more: { tags?: string[]; comment?: string; status?: FakeVm["status"]; from?: string } = {}) => {
-      const vm = make(name, more.from ?? "python:3.12-slim-bookworm", flags([...(more.tags ?? []).map((t) => `--tag=${t}`), ...(more.comment !== undefined ? [`--comment=${more.comment}`] : [])]))
+      const vm = make(name, more.from ?? "python:3.12-slim-trixie", flags([...(more.tags ?? []).map((t) => `--tag=${t}`), ...(more.comment !== undefined ? [`--comment=${more.comment}`] : [])]))
       vm.status = more.status ?? "running"
       return vm
     },

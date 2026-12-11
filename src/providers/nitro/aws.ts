@@ -65,6 +65,8 @@ export interface AwsServices {
   readonly hasPodIdentity: (cluster: string, namespace: string, serviceAccount: string) => Promise<"ok" | "missing" | { readonly unknown: string }>
   readonly hasSecret: (name: string) => Promise<boolean>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Promise<void>
+  /** Schedule it for deletion (AWS keeps it 7 days, and `putSecret` brings it back): false when there was none. */
+  readonly deleteSecret: (name: string) => Promise<boolean>
   readonly readSecret: (name: string) => Promise<Readonly<Record<string, string>>>
   /** Each egress rule's headers with its secret's values filled in, by domain. */
   readonly resolveEgressRoutes: (rules: ReadonlyArray<EgressRule>) => Promise<Record<string, ReadonlyArray<readonly [string, string]>>>
@@ -873,6 +875,27 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     await upsertSecretString(secretId(name), JSON.stringify(values), [`sbxctl:app=${config.app}`, "sbxctl:kind=secret"])
   }
 
+  const deleteSecret = async (name: string): Promise<boolean> => {
+    secretCache.delete(name)
+    const id = secretId(name)
+    const info = await describeSecret(id)
+    if (!info || info.DeletedDate) return false
+    // The shortest window AWS allows: until then a `putSecret` of the same name restores it.
+    const request = { SecretId: id, RecoveryWindowInDays: 7 }
+    if (canHttp()) {
+      const deleted = await awsHttpJsonTarget("secretsmanager", smHost, "secretsmanager", "DeleteSecret", request, ["secretsmanager", "delete-secret"])
+      if (!deleted.fallback) {
+        if (deleted.res.ok) return true
+        if (deleted.res.errType === "ResourceNotFoundException") return false
+        throwHttpError(["secretsmanager", "delete-secret"], deleted.res)
+      }
+    }
+    const res = await awsRaw(["secretsmanager", "delete-secret"], { json: true, cliInputJson: JSON.stringify(request) })
+    if (res.code === 0) return true
+    if (/ResourceNotFoundException/.test(res.stderr)) return false
+    throw formatAwsError(["secretsmanager", "delete-secret"], res.stderr, res.code)
+  }
+
   const readSecretUncached = async (name: string): Promise<Readonly<Record<string, string>>> => {
     const id = secretId(name)
     let secretString: string | undefined
@@ -967,6 +990,7 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     hasPodIdentity,
     hasSecret,
     putSecret,
+    deleteSecret,
     readSecret,
     resolveEgressRoutes,
   }

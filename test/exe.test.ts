@@ -50,7 +50,7 @@ const refused = async (effect: Effect.Effect<unknown, unknown>): Promise<string>
   return (Cause.squash(exit.cause) as Error).message
 }
 
-const IMAGE = { base: "python:3.12-slim-bookworm", steps: [{ id: "base", order: 10, commands: ["RUN apt-get install -y git"] }] }
+const IMAGE = { base: "python:3.12-slim-trixie", steps: [{ id: "base", order: 10, commands: ["RUN apt-get install -y git"] }] }
 const SPEC: SandboxSpec = { env: { GIT_TERMINAL_PROMPT: "0" }, egress: [], sidecars: [] }
 const request = (over: Partial<CreateRequest> = {}): CreateRequest => ({
   name: "sbx-api", image: { spec: IMAGE }, command: ["bash", "-c", "echo it's the runner"], spec: SPEC, cpu: 2, memoryMiB: 4096, timeoutSeconds: 86400, ...over,
@@ -103,7 +103,7 @@ describe("an image", () => {
     const templates = () => [...fake.vms.values()].filter((v) => v.tags.has("sbx-image"))
     expect(templates()).toHaveLength(1)
     const template = templates()[0]!
-    expect(template.from).toBe("python:3.12-slim-bookworm")
+    expect(template.from).toBe("python:3.12-slim-trixie")
     expect(template.status).toBe("paused")
     expect(template.comment).toMatch(/^sbx-image [0-9a-f]{16} ready 20/)
     expect(said).toContain("building the image in a VM at exe.dev (a few minutes, once per image)")
@@ -191,7 +191,7 @@ describe("an image", () => {
     const fake = fakeExe()
     fake.vault.secrets.set("sbx-edge-ca", { SBX_CA_KEY: "key", SBX_CA_CERT: "cert" })
     const { service } = await provider({}, fake)
-    const side: SidecarSpec = { name: "edge", image: { base: "python:3.12-slim-bookworm", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] }, command: ["python3", "/opt/sbx/edge.py"], env: {}, memoryMiB: 512, ports: [443] }
+    const side: SidecarSpec = { name: "edge", image: { base: "python:3.12-slim-trixie", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] }, command: ["python3", "/opt/sbx/edge.py"], env: {}, memoryMiB: 512, ports: [443] }
     await create(service, { spec: { ...SPEC, sidecars: [side] } })
     const made = fake.lobbyCalls.filter((c) => c.startsWith("new ") || c.startsWith("cp "))
     expect(made.map((c) => c.split(" ")[0])).toEqual(["new", "new", "cp", "cp"])
@@ -597,7 +597,7 @@ describe("egress header rules", () => {
 
 describe("a sidecar", () => {
   const edge: SidecarSpec = {
-    name: "edge", image: { base: "python:3.12-slim-bookworm", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
+    name: "edge", image: { base: "python:3.12-slim-trixie", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
     command: ["python3", "/opt/sbx/edge.py"], env: { AWS_ROLE_ARN: "arn:aws:iam::1:role/r" }, secrets: ["sbx-edge-ca"], identityToken: true, memoryMiB: 512, ports: [443],
   }
   const withCa = () => {
@@ -714,6 +714,11 @@ describe("the vault", () => {
     expect(await run(other.service.hasSecret("sbx-github"))).toBe(true)
     expect([...fake.vms.values()].filter((v) => v.tags.has("sbx-team-vault"))).toHaveLength(1)
     expect(vault.status as string).toBe("running")
+
+    // Taken away: whether there was one.
+    expect(await run(other.service.deleteSecret!("sbx-github"))).toBe(true)
+    expect(await run(other.service.hasSecret("sbx-github"))).toBe(false)
+    expect(await run(other.service.deleteSecret!("sbx-github"))).toBe(false)
   })
 })
 
@@ -973,7 +978,7 @@ describe("fast exe transport and isolation", () => {
     fake.vault.secrets.set("sbx-edge-ca", { SBX_CA_KEY: "k", SBX_CA_CERT: "c" })
     const side: SidecarSpec = {
       name: "edge",
-      image: { base: "python:3.12-slim-bookworm", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
+      image: { base: "python:3.12-slim-trixie", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
       command: ["python3", "/opt/sbx/edge.py"],
       env: {},
       memoryMiB: 512,

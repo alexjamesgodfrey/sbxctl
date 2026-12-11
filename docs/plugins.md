@@ -216,7 +216,7 @@ image: () => [{ id: "just", order: 55, commands: ["RUN curl -fsSL https://just.s
 ```
 
 An `ImageStep` is `{ id, order, commands }`, where `commands` are Dockerfile commands. All plugins' steps
-are applied on top of the base image (`python:3.12-slim-bookworm`) in ascending `order`, then by `id`, so
+are applied on top of the base image (`python:3.12-slim-trixie`) in ascending `order`, then by `id`, so
 the build cache doesn't depend on the order of the plugin list. The built-in steps:
 
 | order | id | what it adds |

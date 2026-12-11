@@ -18,7 +18,7 @@ import postSetup from "./guest/post-setup.sh" with { type: "text" }
 import postUnshallow from "./guest/post-unshallow.sh" with { type: "text" }
 import runSetup from "./guest/run-setup.sh" with { type: "text" }
 
-export const BASE_IMAGE = "python:3.12-slim-bookworm"
+export const BASE_IMAGE = "python:3.12-slim-trixie"
 
 /** Your setup scripts that apply to a sandbox, with the runner (which also runs the repos' own). */
 export const setupFiles = (ctx: ProfileContext, sandbox: SandboxInfo): GuestFile[] => {

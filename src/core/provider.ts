@@ -127,6 +127,9 @@ export interface SandboxProviderShape {
   /** Named secrets (capability `secrets`). */
   readonly hasSecret: (name: string) => Effect.Effect<boolean, SbxError>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Effect.Effect<void, SbxError>
+  /** Take a named secret away: true when there was one, false when nothing was kept under that
+   * name. Left out by a provider that can't (`sbx secret rm` then says so). */
+  readonly deleteSecret?: (name: string) => Effect.Effect<boolean, SbxError>
   /** Read a named secret back, by running a throwaway instance that has it. */
   readonly readSecret: (name: string) => Effect.Effect<Readonly<Record<string, string>>, SbxError>
   /**

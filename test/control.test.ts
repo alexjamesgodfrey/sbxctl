@@ -155,7 +155,8 @@ else if (command === "_instance") {
     process.stderr.write("sbx: " + request.name + " is not a secret of your own\\n")
     process.exit(1)
   }
-  out({ has: request.action === "put" || request.name === "there" })
+  if (request.action === "rm") out({ removed: request.name === "there" || request.name.startsWith("team-") })
+  else out({ has: request.action === "put" || request.name === "there" })
 } else if (command === "_connect") {
   const port = rest[rest.indexOf("--port") + 1]
   if (port === "2222") {
@@ -391,12 +392,19 @@ describe("a team's control plane", () => {
     // The team's: refused by the command, which knows whether they are an admin.
     expect(await post(TEAM, "/v1/secret", { action: "put", name: "team-key", values: { A: "b" } }, bo)).toEqual({ status: 400, body: { error: "team-key is not a secret of your own" } })
     expect((await post(TEAM, "/v1/secret", { action: "put", name: "team-key", values: { A: "b" } }, await as("ada@example.com"))).body).toEqual({ has: true })
+    // Taken away the same way: their own, or the team's as an admin.
+    expect(await post(TEAM, "/v1/secret", { action: "rm", name: "there" }, bo)).toEqual({ status: 200, body: { removed: true } })
+    expect(JSON.parse(world.calls().at(-1)!.stdin)).toEqual({ action: "rm", name: "there" })
+    expect(await post(TEAM, "/v1/secret", { action: "rm", name: "absent" }, bo)).toEqual({ status: 200, body: { removed: false } })
+    expect(await post(TEAM, "/v1/secret", { action: "rm", name: "team-key" }, bo)).toEqual({ status: 400, body: { error: "team-key is not a secret of your own" } })
+    expect((await post(TEAM, "/v1/secret", { action: "rm", name: "team-key" }, await as("ada@example.com"))).body).toEqual({ removed: true })
     for (const bad of [
       { action: "put", name: "../etc", values: { A: "b" } },
       { action: "put", name: "ok", values: {} },
       { action: "put", name: "ok", values: { "not a name": "b" } },
       { action: "put", name: "ok", values: { A: 1 } },
       { action: "read", name: "ok" },
+      { action: "rm", name: "../etc" },
     ]) {
       expect((await post(TEAM, "/v1/secret", bad, bo)).status, JSON.stringify(bad)).toBe(400)
     }
@@ -687,6 +695,9 @@ describe("the engine on a person's machine, for a profile with a control plane",
     await engine.context.provider.putSecret("sbx-github-ada", { T: "x" })
     expect(JSON.parse(world.calls().at(-1)!.stdin)).toEqual({ action: "put", name: "sbx-github-ada", values: { T: "x" } })
     expect(await engine.context.provider.hasSecret("there")).toBe(true)
+    expect(await engine.context.provider.deleteSecret!("there")).toBe(true)
+    expect(JSON.parse(world.calls().at(-1)!.stdin)).toEqual({ action: "rm", name: "there" })
+    expect(await engine.context.provider.deleteSecret!("absent")).toBe(false)
     expect(await refused(engine.context.provider.readSecret("sbx-github-ada"))).toContain("reading a secret back is done by profile team's control plane")
   })
 

@@ -206,6 +206,14 @@ export const fakeNitro = (): FakeNitro => {
       const found = secrets.get(id)
       if (op === "describe-secret") return found ? ok(JSON.stringify({ ARN: found.arn, ...(found.deleted ? { DeletedDate: "2026-12-04T00:00:00Z" } : {}) })) : err("ResourceNotFoundException")
       if (op === "get-secret-value") return found && !found.deleted ? ok(JSON.stringify({ ARN: found.arn, SecretString: found.value })) : err("ResourceNotFoundException")
+      if (op === "delete-secret") {
+        const payload = body() as { SecretId: string }
+        const target = secrets.get(payload.SecretId)
+        if (!target) return err("ResourceNotFoundException")
+        if (target.deleted) return err("InvalidRequestException: already scheduled for deletion")
+        target.deleted = true
+        return ok(JSON.stringify({ ARN: target.arn }))
+      }
       if (op === "restore-secret") {
         if (!found) return err("ResourceNotFoundException")
         found.deleted = false

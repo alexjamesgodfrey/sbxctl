@@ -397,7 +397,7 @@ slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
 
 `[image]`, off unless `enabled = true`, is for a profile that wants more say over its image:
 
-- `base`: what the image is built on, in place of sbx's own `python:3.12-slim-bookworm`. A
+- `base`: what the image is built on, in place of sbx's own `python:3.12-slim-trixie`. A
   registry reference (`"ubuntu:24.04"`, `"ghcr.io/acme/base:1"`), Debian or Ubuntu underneath,
   since the plugins' layers install with apt. It need not have Python. Node 24 is installed with
   apt as on sbx's own base; a base that has another Node earlier on the `PATH` keeps using that.
@@ -418,7 +418,7 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   `sbx secret opencode PROVIDER`, `sbx secret aws` and `sbx secret set NAME` read a secret from stdin and store it with the provider. Tell the person the
   command; do not ask for the token and do not put one in a file. `sbx secret set NAME` keeps
   one that is the person's own: a setting names it `p.{person}.NAME`, which is, in each
-  sandbox, the secret of whoever made it (`sbx secret has NAME --json` says whether theirs is kept). A secret that a setting only
+  sandbox, the secret of whoever made it (`sbx secret has NAME --json` says whether theirs is kept; `sbx secret rm NAME` takes it away, only when the person asks). A secret that a setting only
   names (`secret = "..."` of an MCP server or an egress header) is one the person creates with
   the provider's own tool, under that name, with the keys the headers use: on Modal,
   `modal secret create NAME KEY=value --env ENVIRONMENT`. When you were handed a token, do not

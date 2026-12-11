@@ -5,9 +5,10 @@
  * The shell scripts are run for real, under this machine's bash, against a temp directory that
  * stands in for /run/sbx and /var/lib/sbx.
  */
+import { Database } from "bun:sqlite"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, ProfileContext, SandboxContext } from "../src/core/plugin.ts"
@@ -259,6 +260,96 @@ describe.skipIf(!has("find", "/", "-maxdepth", "0", "-printf", ""))("Claude's pr
     }
     const script = readFileSync(join(import.meta.dir, "../src/plugins/claude/guest/activity.sh"), "utf8").replace(/\/(root|home)\//g, (_m, dir) => `${root}/${dir}/`)
     expect(spawnSync("bash", ["-c", script], { encoding: "utf8" }).stdout).toBe("1700000850\n")
+  })
+})
+
+describe.skipIf(!has("python3", "--version"))("OpenCode's probe", () => {
+  const runProbe = (root: string) => {
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/opencode/guest/activity.sh"), "utf8").replace(/\/(root|home)\//g, (_m, dir) => `${root}/${dir}/`)
+    const done = spawnSync("bash", ["-c", script], { encoding: "utf8" })
+    expect(done.status).toBe(0)
+    return done.stdout
+  }
+
+  test("prints nothing when no database exists or only non-session metadata has been written", () => {
+    const missingRoot = sandboxRoot()
+    expect(runProbe(missingRoot)).toBe("")
+
+    const root = sandboxRoot()
+    const dbPath = join(root, "root/.local/share/opencode/opencode.db")
+    mkdirSync(join(dbPath, ".."), { recursive: true })
+    const db = new Database(dbPath)
+    db.exec(`
+      CREATE TABLE kv (key TEXT PRIMARY KEY, time_updated INTEGER);
+      CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, time_active INTEGER);
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_created INTEGER, time_updated INTEGER, time_busy INTEGER);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER);
+      INSERT INTO kv VALUES ('models-dev:v4:catalog', 1700000900000);
+      INSERT INTO project VALUES ('p1', '/work/app', 1700000900000);
+    `)
+    db.close()
+    utimesSync(dbPath, 1_700_000_900, 1_700_000_900)
+    expect(runProbe(root)).toBe("")
+  })
+
+  test("reads v2 session/message/part timestamps including uncheckpointed WAL rows without touching mtimes", () => {
+    const root = sandboxRoot()
+    const dbPath = join(root, "root/.local/share/opencode/opencode.db")
+    mkdirSync(join(dbPath, ".."), { recursive: true })
+    const db = new Database(dbPath)
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE kv (key TEXT PRIMARY KEY, time_updated INTEGER);
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_created INTEGER, time_updated INTEGER, time_busy INTEGER);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER);
+      INSERT INTO kv VALUES ('models-dev:v4:catalog', 1700000999000);
+      INSERT INTO session_v2 VALUES ('s1', 1700000100000, 1700000200000, 1700000250000);
+      INSERT INTO session_message VALUES ('m1', 's1', 1700000300000, 1700000300000);
+    `)
+    // Keep the WAL writer open so this newer row lives only in -wal while the probe runs.
+    db.exec("INSERT INTO session_part VALUES ('pt1', 's1', 1700000500000, 1700000550000);")
+
+    const oldSec = 1_600_000_000
+    // Track .db and .db-wal (not -shm, which SQLite readers map shared for wal-index state).
+    const trackedFiles = [dbPath, `${dbPath}-wal`].filter((file) => existsSync(file))
+    for (const file of trackedFiles) utimesSync(file, oldSec, oldSec)
+    const beforeMtimes = trackedFiles.map((file) => statSync(file).mtimeMs)
+
+    try {
+      expect(runProbe(root)).toBe("1700000550\n")
+      expect(trackedFiles.map((file) => statSync(file).mtimeMs)).toEqual(beforeMtimes)
+    } finally {
+      db.close()
+    }
+  })
+
+  test("picks the newest session across root and SSH user homes, including v1 tables", () => {
+    const root = sandboxRoot()
+    const rootDb = join(root, "root/.local/share/opencode/opencode.db")
+    const aliceDb = join(root, "home/alice/.local/share/opencode/opencode.db")
+    mkdirSync(join(rootDb, ".."), { recursive: true })
+    mkdirSync(join(aliceDb, ".."), { recursive: true })
+
+    const db1 = new Database(rootDb)
+    db1.exec(`
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_created INTEGER, time_updated INTEGER);
+      INSERT INTO session_v2 VALUES ('s1', 1700000300000, 1700000400000);
+    `)
+    db1.close()
+
+    const db2 = new Database(aliceDb)
+    db2.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER);
+      INSERT INTO session VALUES ('s2', 1700000450000, 1700000500000);
+      INSERT INTO part VALUES ('p1', 's2', 1700000800000, 1700000850000);
+    `)
+    db2.close()
+
+    expect(runProbe(root)).toBe("1700000850\n")
   })
 })
 

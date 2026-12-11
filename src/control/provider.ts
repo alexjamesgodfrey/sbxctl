@@ -98,8 +98,18 @@ export const controlProvider = (inner: ProviderDefinition, control: Control, pro
         deleteSnapshot: () => theirs("deleting a snapshot"),
         exitSnapshot: () => theirs("reading what a sandbox left behind"),
         discardExitSnapshot: () => theirs("deleting a snapshot"),
-        hasSecret: (name) => attempt(async () => (await secretRemote(url, { profile, provider: inner.name, action: "has", name })).has),
+        hasSecret: (name) => attempt(async () => (await secretRemote(url, { profile, provider: inner.name, action: "has", name })).has === true),
         putSecret: (name, values) => attempt(() => secretRemote(url, { profile, provider: inner.name, action: "put", name, values })).pipe(Effect.asVoid),
+        deleteSecret: (name) =>
+          attempt(async () => {
+            try {
+              return (await secretRemote(url, { profile, provider: inner.name, action: "rm", name })).removed === true
+            } catch (cause) {
+              // A control plane from before `secret rm` knows only "has" and "put".
+              if (/"has" or "put"/.test(text(cause))) throw new SbxError({ message: `the control plane at ${url} runs an sbx that can't take a secret away yet: it has to be updated before \`secret rm\` works through it`, cause })
+              throw cause
+            }
+          }),
         readSecret: () => theirs("reading a secret back"),
         identity: () => theirs("asking who a sidecar is"),
       }
