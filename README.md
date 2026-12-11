@@ -59,8 +59,8 @@ one, and everything that touches credentials or the network comes from it:
 | Per profile | Where it lives |
 | --- | --- |
 | Sandbox provider: a Modal workspace + environment, or an exe.dev account | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile), or `secret` (a token kept with the profile's [secret provider](#secret-providers)). Or `[profiles.P.exe] ssh_key` (see [Providers](#providers)) |
-| Secret provider: where the sandbox provider's own credentials are kept, for a team | `[profiles.P.secrets] provider` (`"aws"` or `"1password"`); none needed when they are on your machine |
-| State provider: where a [shared](#shared-sandboxes) profile keeps its sandboxes, for everyone | `[profiles.P.state] provider` (`"aws"` or `"cloudflare"`); none for a profile whose sandboxes are each machine's own |
+| Secret provider: where the sandbox provider's own credentials are kept, for a team | `[profiles.P.secrets] provider` (`"aws"`, `"gcp"`, or `"1password"`); none needed when they are on your machine |
+| State provider: where a [shared](#shared-sandboxes) profile keeps its sandboxes, for everyone | `[profiles.P.state] provider` (`"aws"`, `"gcp"`, or `"cloudflare"`); none for a profile whose sandboxes are each machine's own |
 | Plugins | the profile's sections in `config.toml`, or its `plugins` list in `sbxctl.config.ts` |
 | AWS role | `sbx aws-setup -p P --aws-profile X`: Modal OIDC provider + role `sbx-P` in that account |
 | GitHub token, OpenAI key, edge CA key | Modal Secrets in that profile's Modal environment (`sbx secret github -p P`, `sbx init -p P`) |
@@ -532,6 +532,7 @@ secret = "team/cloudflare"  # a secret of the profile's secret provider, with th
 | `[state] provider` | Kept in | Reached with | Made by `sbx state setup` |
 | --- | --- | --- | --- |
 | `"aws"` | a DynamoDB table (on demand: a team's sandboxes cost nothing to speak of) | your AWS sign-in, the same one the AWS secret provider reads with | the table, with the key `k` |
+| `"gcp"` | a Cloud Firestore database (`sbx-state`), collection `sbx-state` | ADC, a GCE/Cloud Run metadata token, or `gcloud` | the Firestore Native database |
 | `"cloudflare"` | a D1 database, table `sbx_state` | an API token with "D1: Edit" on the account, kept with the profile's secret provider: nobody needs anything of Cloudflare's on their machine | the database and its table |
 
 Someone allowed to makes the store once: `sbx state setup -p app`. After that `sbx doctor -p app` says
@@ -659,8 +660,10 @@ profile's configuration and what its provider signs in with, behind HTTPS. Only 
 `[auth]` are served to other machines. It adds nothing of its own: a request is one sbx command, run
 as a process of its own as the person who signed in, and answered with what it printed, so the
 control plane always does exactly what that sbx does. [infra/control](infra/control/README.md) is the
-recommended setup on AWS (one small EC2 instance behind CloudFront); nothing in it is about one
-provider, and a profile whose sandboxes run on Modal needs none of the rest of AWS.
+recommended setup on AWS (one small EC2 instance behind CloudFront);
+[infra/control-gcp](infra/control-gcp/README.md) is the matching setup on GCP (one small GCE VM
+behind an External HTTPS Load Balancer). Nothing in either is about one provider, and a profile
+whose sandboxes run on Modal needs no cloud-specific sandbox infrastructure.
 
 **For programs.** `sbx serve` without `[auth]`, on loopback (the default), is the same thing for
 your own machine: whoever reaches it is you, and every command runs as you would run it. An app
