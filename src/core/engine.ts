@@ -20,7 +20,7 @@ import type {
   Awaitable, CommandContext, ExecResult, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
-import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
+import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { served, type PersonInfo } from "./served.ts"
 import { account, makeSharing, mcpServersFor, me } from "./shared.ts"
@@ -415,6 +415,27 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             mounts.set(at, { plugin: plugin.id, volume: { ...volume, mountPath: at } })
           }
         }
+        // Headers are added per host: one host takes one rule. Two plugins (or two servers of one)
+        // that set different ones for a host would leave one of them silently without its token.
+        const byHost = new Map<string, { plugin: string; rule: EgressRule }>()
+        const egressOf = new Map<object, EgressRule[]>()
+        const sameRule = (a: EgressRule, b: EgressRule) => a.secret === b.secret && JSON.stringify(Object.entries(a.headers).sort()) === JSON.stringify(Object.entries(b.headers).sort())
+        for (const { plugin, value: part } of parts) {
+          const kept: EgressRule[] = []
+          for (const rule of part.egress ?? []) {
+            const host = rule.domain.toLowerCase()
+            const taken = byHost.get(host)
+            if (!taken) {
+              byHost.set(host, { plugin: plugin.id, rule })
+              kept.push(rule)
+              continue
+            }
+            if (sameRule(taken.rule, rule)) continue
+            const who = taken.plugin === plugin.id ? `the ${plugin.id} plugin sets two` : `the ${taken.plugin} plugin and the ${plugin.id} plugin both set`
+            return yield* fail(`profile ${profile.name}: ${who} headers for ${host}${taken.rule.secret || rule.secret ? ` (from ${[taken.rule.secret, rule.secret].filter(Boolean).join(" and ")})` : ""}, and a host takes one set: give one of them a host of its own`)
+          }
+          egressOf.set(part, kept)
+        }
         for (const { value: part } of parts) {
           const runtime = part.runtime === "vm" || spec.runtime === "vm" ? "vm" : (part.runtime ?? spec.runtime)
           const ports = [...(spec.ports ?? []), ...(part.ports ?? [])]
@@ -425,7 +446,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               : undefined
           spec = {
             env: { ...spec.env, ...part.env },
-            egress: [...spec.egress, ...(part.egress ?? [])],
+            egress: [...spec.egress, ...(egressOf.get(part) ?? part.egress ?? [])],
             sidecars: [...spec.sidecars, ...(part.sidecars ?? [])],
             ...(ports.length ? { ports } : {}),
             ...(inboundCidrs.length ? { inboundCidrs } : {}),

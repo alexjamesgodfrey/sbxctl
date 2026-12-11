@@ -1792,25 +1792,36 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const { account } = await import("./core/shared.ts")
       const kept = given.values.team ? secretName : ownSecret(account(), secretName)
       const whose = given.values.team ? "the team's" : "yours"
+      // With every provider the profile makes sandboxes on, or the one --provider names: a sandbox
+      // reads its secrets where it runs, so one kept with only the first is missing on the others.
+      const profile = root.profile(profileName)
+      const known = providersOf(profile)
+      const targets = asked !== undefined ? known.filter((p) => p.name === asked) : known
+      const onEach = async <A>(act: (provider: Engine["context"]["provider"]) => Promise<A>) => {
+        const done: Array<{ provider: string; description: string; value: A }> = []
+        for (const target of targets) {
+          const value = await engine((e) => Effect.tryPromise({ try: () => act(e.context.provider), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }), target.name)
+          done.push({ provider: target.name, description: target.description, value })
+        }
+        return done
+      }
+      const where = (list: ReadonlyArray<{ description: string }>) => list.map((p) => p.description).join(" and ")
       if (rest[0] === "has") {
-        const has = await engine((e) => Effect.tryPromise({ try: () => e.context.provider.hasSecret(kept), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }))
-        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, has })
-        else console.log(has ? `${kept} is kept (${whose})` : `${kept} is not kept`)
+        const each = await onEach((provider) => provider.hasSecret(kept))
+        const has = each.every((p) => p.value)
+        const missing = each.filter((p) => !p.value)
+        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, has, providers: each.map((p) => ({ provider: p.provider, has: p.value })) })
+        else console.log(has ? `${kept} is kept (${whose}) with ${where(each)}` : missing.length < each.length ? `${kept} is kept with ${where(each.filter((p) => p.value))}, not with ${where(missing)}: \`${prog} secret set ${secretName}\` keeps it with all of them` : `${kept} is not kept`)
         return has ? 0 : 1
       }
       if (rest[0] === "rm") {
-        const removed = await engine((e) =>
-          Effect.tryPromise({
-            try: () => {
-              const { deleteSecret } = e.context.provider
-              if (!deleteSecret) throw fail(`${e.context.provider.description} can't take a secret away: remove ${kept} there yourself`)
-              return deleteSecret(kept)
-            },
-            catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
-          }),
-        )
-        say(removed ? `removed ${kept} (${whose}) from ${root.profile(profileName).provider.description}; a sandbox already running keeps what it was given` : `${kept} is not kept: nothing to remove`)
-        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, removed })
+        const each = await onEach((provider) => {
+          if (!provider.deleteSecret) throw fail(`${provider.description} can't take a secret away: remove ${kept} there yourself`)
+          return provider.deleteSecret(kept)
+        })
+        const removed = each.some((p) => p.value)
+        say(removed ? `removed ${kept} (${whose}) from ${where(each.filter((p) => p.value))}; a sandbox already running keeps what it was given` : `${kept} is not kept: nothing to remove`)
+        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, removed, providers: each.map((p) => ({ provider: p.provider, removed: p.value })) })
         return 0
       }
       const values: Record<string, string> = {}
@@ -1821,9 +1832,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         values[found[1]!] = found[2]!
       }
       if (!Object.keys(values).length) throw fail(`nothing on stdin: a secret is given as KEY=VALUE lines, e.g. printf 'LINEAR_API_KEY=%s\\n' "$KEY" | ${prog} secret set ${secretName}`)
-      await engine((e) => Effect.tryPromise({ try: () => e.context.provider.putSecret(kept, values), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }))
-      say(`kept ${Object.keys(values).join(", ")} as ${kept} (${whose}) with ${root.profile(profileName).provider.description}${given.values.team ? "" : `; a profile names it "p.{person}.${secretName}"`}`)
-      if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, keys: Object.keys(values) })
+      const each = await onEach((provider) => provider.putSecret(kept, values))
+      say(`kept ${Object.keys(values).join(", ")} as ${kept} (${whose}) with ${where(each)}${given.values.team ? "" : `; a profile names it "p.{person}.${secretName}"`}`)
+      if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, keys: Object.keys(values), providers: each.map((p) => p.provider) })
       return 0
     }
     case "tag": {

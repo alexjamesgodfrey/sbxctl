@@ -824,7 +824,7 @@ starts a new one from the latest snapshot.
 | `sbx state setup [--json]` | make the store a [shared](#state-providers) profile keeps its sandboxes in, once: by someone allowed to |
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
-| `sbx secret set NAME [--team]`, `sbx secret has NAME [--team]`, `sbx secret rm NAME [--team]` | keep a secret of your own with the profile's provider (`KEY=VALUE` lines on stdin), or with `--team` one for everyone; say whether it is kept; take it away (on AWS, Secrets Manager holds it 7 days, and `secret set` brings it back). A setting names yours `p.{person}.NAME`: in each sandbox, the secret of whoever made it |
+| `sbx secret set NAME [--team]`, `sbx secret has NAME [--team]`, `sbx secret rm NAME [--team]` | keep a secret of your own with each of the profile's providers, since a sandbox reads its secrets where it runs (`KEY=VALUE` lines on stdin; `--provider P`: that one alone), or with `--team` one for everyone; say whether it is kept; take it away (on AWS, Secrets Manager holds it 7 days, and `secret set` brings it back). A setting names yours `p.{person}.NAME`: in each sandbox, the secret of whoever made it |
 | `sbx login [URL] [--token-stdin] [--no-open]`, `sbx logout [URL]`, `sbx whoami [URL]` | sign in to a profile's [control plane](#a-control-plane), forget the sign-in, say who it takes you to be |
 | `sbx serve [--host H] [--port N] [--telemetry-db URL] [--sessions-db URL] [--board-dir DIR]` | sbx's commands and agent board over HTTP: for programs on this machine, as a team's [control plane](#a-control-plane), and for [sandboxes' own sbx](#the-sandboxs-own-sbx) |
 | `sbx board status\|channels\|read\|post\|reply\|tasks\|actors\|grants\|inbox [--json]` | read, post, scope channels to member sandboxes, and follow channels/inboxes on the profile's cross-agent message board (`[board] enabled = true`) |
@@ -1411,8 +1411,10 @@ headers = { Authorization = "Bearer $LINEAR_TOKEN" }
 
 With `secret`, the agents' configuration has the address only, and the headers are set on HTTPS
 requests to that host as they leave the sandbox, whoever in it makes them (the same mechanism as
-`[[egress.header]]`). Without `secret`, `headers` are written into the agents' configuration as they
-are, so they are for things that aren't secret. The command of a stdio server must be in the sandbox:
+`[[egress.header]]`). Headers are added per host, on HTTPS to port 443: give such a server a host
+of its own, not one another setting already adds headers for (a model proxy's, say). Two that set
+different headers for one host are refused when a sandbox is made. Without `secret`, `headers` are
+written into the agents' configuration as they are, so they are for things that aren't secret. The command of a stdio server must be in the sandbox:
 install it in `[sandbox] image` or a [setup script](#setup-scripts).
 
 The servers are written on every boot, and one that is no longer registered is taken out again. A
