@@ -18,6 +18,7 @@ import { runWithServedContext } from "../src/core/served.ts"
 import { rootFromInput } from "../src/core/config.ts"
 import { serve } from "../src/control/server.ts"
 import { ssh } from "../src/plugins/ssh/index.ts"
+import { AgentRequestError } from "../src/providers/nitro/agent-client.ts"
 import { createAwsServices } from "../src/providers/nitro/aws.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import type { ImageBuilder } from "../src/providers/nitro/images.ts"
@@ -48,7 +49,7 @@ import {
 import { AGENT_NONCE_ANN, defaultNitroTransport, OWNER, RESERVATION_KEY, type NitroTransport } from "../src/providers/nitro/types.ts"
 import { generateSelfSignedCa } from "../src/providers/nitro/x509.ts"
 import { fakeNitro } from "./fake-nitro.ts"
-import { createFakeK8sServer, createTestScope, imageHash16, makeK8sTransport, mkHoldPod, mkNode, mkPod, mkStandbyPod, waitUntil } from "./helpers/nitro-cluster.ts"
+import { createFakeK8sServer, createTestScope, imageHash16, makeK8sTransport, makeStubProxyAndAgentClients, mkHoldPod, mkNode, mkPod, mkStandbyPod, seedSharedProxiesOnFakeK8s, waitUntil } from "./helpers/nitro-cluster.ts"
 
 const TEST_IMAGE = "123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-base"
 const TEST_IMG_HASH = imageHash16(TEST_IMAGE)
@@ -94,15 +95,21 @@ const reqOf = (over: Partial<CreateRequest> = {}): CreateRequest => ({
 const makeClusterEnv = (
   prefix: string,
   srvOpts: Parameters<typeof createFakeK8sServer>[0] = {},
-  opts: { readonly configExtra?: Record<string, unknown> } = {},
+  opts: {
+    readonly configExtra?: Record<string, unknown>
+    readonly seedNodes?: ReadonlyArray<string>
+    readonly onExec?: Parameters<typeof makeStubProxyAndAgentClients>[1]
+  } = {},
 ) => {
   const srv = track(createFakeK8sServer(srvOpts))
+  if (opts.seedNodes) seedSharedProxiesOnFakeK8s(srv, { nodeNames: opts.seedNodes })
+  const stubs = makeStubProxyAndAgentClients(srv, opts.onExec)
   const fake = fakeNitro()
   const config = testConfig(prefix, opts.configExtra)
-  const transport = makeK8sTransport(srv, fake)
+  const transport = makeK8sTransport(srv, fake, opts.seedNodes ? { sharedProxyClient: stubs.sharedProxyClient, agentClient: stubs.agentClient } : {})
   const aws = createAwsServices(config, transport)
   const cluster = createCluster(config, aws, stubImages(), transport)
-  return { srv, fake, config, transport, aws, cluster, clusterKey: `us-west-2:${config.cluster}:sbx` }
+  return { srv, stubs, fake, config, transport, aws, cluster, clusterKey: `us-west-2:${config.cluster}:sbx` }
 }
 
 describe("scheduling.ts: pure resource parsing, ranking, headroom, preemption & projections", () => {
@@ -525,7 +532,7 @@ describe("NitroSchedulerRegistry: informer, Peak-50 RV/tombstones/leases, evicti
 
 describe("keyed reservations, --no-scale, standby preemption, Wave 1 dedup & companion pod specs", () => {
   test("keyed standby isolation, 409/404 claim retry, and Wave 1 informer 0-LIST dedup", async () => {
-    const { srv, cluster } = makeClusterEnv(
+    const { srv, stubs, cluster } = makeClusterEnv(
       "kstandby",
       {
         initialNodes: [mkNode("n1", { cpu: "16", memory: "64Gi", images: [TEST_IMAGE] })],
@@ -538,7 +545,7 @@ describe("keyed reservations, --no-scale, standby preemption, Wave 1 dedup & com
         onPatchPod: (name) => (name === "warm-race-1" ? Response.json({ status: "Failure", reason: "Conflict", code: 409 }, { status: 409 }) : null),
         onExec: () => ({ code: 0, stdout: "" }),
       },
-      { configExtra: { reserve: 8 } },
+      { configExtra: { reserve: 8 }, seedNodes: ["n1"] },
     )
 
     const reg = track(new NitroSchedulerRegistry())
@@ -549,6 +556,7 @@ describe("keyed reservations, --no-scale, standby preemption, Wave 1 dedup & com
     expect(srv.pods.get("warm-unkeyed")?.metadata?.labels?.["sbxctl.dev/role"]).toBe("standby")
     expect(srv.pods.get("warm-other")?.metadata?.labels?.["sbxctl.dev/role"]).toBe("standby")
     expect(srv.counts.exec).toBe(1)
+    expect(stubs.sessions.has("warm-match-2-" + created.boot)).toBe(true)
 
     // Wave 1 dedup: informer is now warm, so a second create executes ZERO node/pod LIST calls
     const listsBefore = srv.counts.listNodes + srv.counts.listPods
@@ -577,7 +585,7 @@ describe("keyed reservations, --no-scale, standby preemption, Wave 1 dedup & com
         },
         onDeletePod: (name) => (deleteOrder.push(name), null),
       },
-      { configExtra: { reserve: 8 } },
+      { configExtra: { reserve: 8 }, seedNodes: ["n1"] },
     )
     const reservations = createReservations(config, cluster, stubImages(), transport)
 
@@ -656,7 +664,7 @@ describe("keyed reservations, --no-scale, standby preemption, Wave 1 dedup & com
     const deletedNames: string[] = []
     let failEvictWith422 = false
 
-    const { srv, cluster } = makeClusterEnv(
+    const { srv, stubs, cluster } = makeClusterEnv(
       "preempt",
       {
         initialNodes: [fullNode],
@@ -672,7 +680,9 @@ describe("keyed reservations, --no-scale, standby preemption, Wave 1 dedup & com
           return null
         },
       },
+      { seedNodes: ["n-full", "n-full-2"] },
     )
+    srv.nodes.delete("n-full-2")
 
     // Different CPU/mem forces cold create (does not claim 2-vCPU standby), triggers standby eviction of warm-victim
     await cluster.create(
@@ -693,12 +703,13 @@ describe("keyed reservations, --no-scale, standby preemption, Wave 1 dedup & com
     )
     expect(deletedNames).toContain("warm-victim")
 
-    // Verify built-in companions omit runtimeClassName while sandbox & custom sidecar keep isolated-sandbox
+    // Custom sidecar retains isolated-sandbox while built-in edge/egress/snapshot run via shared DaemonSets (0 per-pod companions)
     expect(srv.pods.get("sbx-preempt")?.spec?.runtimeClassName).toBe("isolated-sandbox")
     expect(srv.pods.get("sbx-preempt-custom")?.spec?.runtimeClassName).toBe("isolated-sandbox")
-    expect(srv.pods.get("sbx-preempt-edge")?.spec?.runtimeClassName).toBeUndefined()
-    expect(srv.pods.get("sbx-preempt-egress")?.spec?.runtimeClassName).toBeUndefined()
-    expect(srv.pods.get("sbx-preempt-snapshot")?.spec?.runtimeClassName).toBeUndefined()
+    expect(srv.pods.get("sbx-preempt-edge")).toBeUndefined()
+    expect(srv.pods.get("sbx-preempt-egress")).toBeUndefined()
+    expect(srv.pods.get("sbx-preempt-snapshot")).toBeUndefined()
+    expect(stubs.claims.length).toBeGreaterThanOrEqual(1)
 
     // Now test 422 race aborts deletion safely
     deletedNames.length = 0
@@ -1016,5 +1027,85 @@ describe("PR #97 review fixes", () => {
     expect(await regForbidden.ensureInformer("c-403", forbiddenSource)).toBe(true)
     await Bun.sleep(20)
     expect(forbiddenWatches).toEqual([])
+  })
+})
+
+describe("Peak-50 Seam: cluster.ts 50-way warm-standby concurrency and standby lease release", () => {
+  const mkPeak50Harness = async (standbyCount: number) => {
+    const now = Date.now()
+    const standbys = Array.from({ length: standbyCount }, (_, i) => {
+      const idx = i + 1
+      const name = `warm-p50-${String(idx).padStart(2, "0")}`
+      return mkStandbyPod(name, {
+        nodeName: "node-p50",
+        image: TEST_IMAGE,
+        uid: `uid-${name}`,
+        resourceVersion: String(20 + idx),
+        creationTimestamp: new Date(now - (standbyCount - idx) * 1000).toISOString(),
+        expires: new Date(now + 300_000).toISOString(),
+        activeDeadlineSeconds: 90000,
+        startTime: new Date(now - (standbyCount - idx) * 1000).toISOString(),
+        podIP: `10.20.2.${idx}`,
+        annotations: { [AGENT_NONCE_ANN]: `nonce-${idx}` },
+      })
+    })
+    const srv = track(createFakeK8sServer({
+      initialNodes: [mkNode("node-p50", { cpu: "192", memory: "384Gi", images: [TEST_IMAGE], zone: "us-west-2a", internalIp: "10.20.0.10" })],
+      initialPods: standbys,
+    }))
+    seedSharedProxiesOnFakeK8s(srv, { nodeNames: ["node-p50"] })
+    const claimedIps = new Set<string>()
+    let [claimAttempts, conflict409s, nodePutCalls, snapshotPutCalls] = [0, 0, 0, 0]
+    let failWith: Error | null = null
+    const stubs = makeStubProxyAndAgentClients(srv, {
+      onPutSession: (target) => { if (target.port === 8081) snapshotPutCalls++; else nodePutCalls++ },
+      onClaimWithSession: async (target, req) => {
+        claimAttempts++
+        if (failWith) throw failWith
+        await Bun.sleep(5)
+        if (claimedIps.has(target.podIp)) { conflict409s++; return { status: 409 as const, topology: "direct" as const } }
+        claimedIps.add(target.podIp)
+        return { status: 200 as const, topology: "direct" as const, done: Promise.resolve(), sessionRegistered: Boolean(req.sessionId && req.session), agentStarted: Boolean(req.autoStart) }
+      },
+    })
+    const reg = track(new NitroSchedulerRegistry({ standbyLeaseTtlMs: 5_000 }))
+    setInProcessNitroScheduler(reg)
+    const config = testConfig("p50")
+    const transport = makeK8sTransport(srv, fakeNitro(), { sharedProxyClient: stubs.sharedProxyClient, agentClient: stubs.agentClient })
+    const cluster = createCluster(config, createAwsServices(config, transport), stubImages(), transport)
+    const clusterKey = `us-west-2:${config.cluster}:sbx`
+    await cluster.loadSharedProxyInfo()
+    reg.updateSnapshot(clusterKey, [...srv.nodes.values()], [...srv.pods.values()])
+    return {
+      reg, cluster, clusterKey,
+      setFailWith: (e: Error | null) => { failWith = e },
+      getStats: () => ({ claimAttempts, conflict409s, claimedCount: claimedIps.size, nodePutCalls, snapshotPutCalls, patchCount: srv.counts.patchPod }),
+    }
+  }
+
+  test("50 concurrent cluster.create() warm-standby claims produce 0 409 retries, skip :8445 PUT via claimWithSession, and claim 50 distinct pods", async () => {
+    const h = await mkPeak50Harness(50)
+    const results = await Promise.all(
+      Array.from({ length: 50 }, (_, i) =>
+        h.cluster.create(reqOf({ name: `burst-${String(i + 1).padStart(2, "0")}`, getCompactBundle: async () => "H4sIAAAAAAAA/burst" }), () => {}),
+      ),
+    )
+    expect(new Set(results.map((r) => r.pod)).size).toBe(50)
+    const streams = await Promise.all(results.map((r) => r.bootStream!.consume(() => {})))
+    expect(streams.every((s) => s.ok)).toBe(true)
+    expect(h.getStats()).toMatchObject({ claimedCount: 50, claimAttempts: 50, conflict409s: 0, nodePutCalls: 0, snapshotPutCalls: 50 })
+    await h.cluster.flushPendingPatches()
+    expect(h.getStats().patchCount).toBe(50)
+  })
+
+  test("cluster.create() releases standby lease on non-409 agent failure so the next caller immediately reuses that pod", async () => {
+    const h = await mkPeak50Harness(1)
+    h.setFailWith(new AgentRequestError("agent 500", 500, "boom"))
+    await expect(h.cluster.create(reqOf({ name: "fail-first" }), () => {})).rejects.toThrow("agent 500")
+    expect(h.reg.snapshotState(h.clusterKey)?.standbyLeases).toEqual([])
+    h.setFailWith(null)
+    const ok = await h.cluster.create(reqOf({ name: "succeed-second" }), () => {})
+    expect(ok.pod).toBe("warm-p50-01")
+    await h.cluster.flushPendingPatches()
   })
 })
