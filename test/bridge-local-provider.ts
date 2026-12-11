@@ -3,7 +3,7 @@
  * Runs real bash commands and real file/snapshot operations under an isolated `baseDir`.
  */
 import { spawn } from "node:child_process"
-import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Effect, Layer } from "effect"
 import { NameInUse, SandboxProvider, SbxError, type Capability, type ExecResult, type PluginCommand, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/index.ts"
@@ -12,6 +12,8 @@ export interface LocalProviderOptions {
   readonly baseDir: string
   readonly name?: string
   readonly withMockReserve?: boolean
+  /** Keep secrets as files under baseDir/secrets, so a test can see where `sbx secret` put them. */
+  readonly keepSecrets?: boolean
 }
 
 const CAPS: ReadonlySet<Capability> = new Set([
@@ -161,8 +163,20 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
       }),
     exitSnapshot: () => Effect.succeed({ none: "local provider only snapshots explicitly" }),
     discardExitSnapshot: () => Effect.void,
-    hasSecret: () => Effect.succeed(false),
-    putSecret: () => Effect.void,
+    hasSecret: (secret) => Effect.sync(() => options.keepSecrets === true && existsSync(join(options.baseDir, "secrets", secret))),
+    putSecret: (secret, values) =>
+      Effect.sync(() => {
+        if (!options.keepSecrets) return
+        mkdirSync(join(options.baseDir, "secrets"), { recursive: true })
+        writeFileSync(join(options.baseDir, "secrets", secret), JSON.stringify(values))
+      }),
+    deleteSecret: (secret) =>
+      Effect.sync(() => {
+        const at = join(options.baseDir, "secrets", secret)
+        if (!options.keepSecrets || !existsSync(at)) return false
+        rmSync(at)
+        return true
+      }),
     readSecret: () => Effect.succeed({}),
     identity: () => Effect.succeed({ issuer: "https://local.test", audience: "test", subjects: ["test"], account: "local" }),
   }
