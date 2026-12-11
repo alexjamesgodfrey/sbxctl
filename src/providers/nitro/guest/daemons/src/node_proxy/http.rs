@@ -471,6 +471,7 @@ pub async fn send_json_response<W: AsyncWrite + Unpin>(
     send_simple_response(writer, status, reason, &body, "application/json", close).await
 }
 
+#[derive(Debug)]
 pub enum BodyReadError {
     BadRequest(String),
     PayloadTooLarge(String),
@@ -748,27 +749,34 @@ async fn read_line_opt_timeout<R: AsyncRead + Unpin>(
         })
 }
 
-pub async fn forward_http_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    method: &str,
+pub async fn read_non100_response_head<R: AsyncRead + Unpin>(
     up_reader: &mut R,
     up_buf: &mut Vec<u8>,
-    client_writer: &mut W,
     head_timeout: Option<Duration>,
-    body_timeout: Option<Duration>,
-) -> Result<(bool, bool), String> {
-    let parsed = loop {
+) -> Result<Option<ParsedHttpResponse>, String> {
+    loop {
         let head_end = read_http_head_bytes(up_reader, up_buf, head_timeout).await?;
         if head_end == 0 {
-            return Ok((false, false));
+            return Ok(None);
         }
         let resp = parse_http_status_and_headers(&up_buf[..head_end])?;
         up_buf.drain(..head_end);
         if resp.status == 100 {
             continue;
         }
-        break resp;
-    };
+        return Ok(Some(resp));
+    }
+}
 
+pub async fn stream_parsed_http_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    method: &str,
+    parsed: &ParsedHttpResponse,
+    extra_headers: &[(&str, &str)],
+    up_reader: &mut R,
+    up_buf: &mut Vec<u8>,
+    client_writer: &mut W,
+    body_timeout: Option<Duration>,
+) -> Result<(bool, bool, bool), String> {
     let mut drop_headers: HashSet<String> = crate::node_proxy::config::GATEWAY_HOP_BY_HOP_HEADERS
         .iter()
         .map(|s| s.to_string())
@@ -791,9 +799,11 @@ pub async fn forward_http_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .map(|(_, v)| v.to_ascii_lowercase())
         .collect::<Vec<_>>()
         .join(",");
-    let mut keep_alive = !conn_hdr.contains("close");
+    let is_http10 = parsed.status_line.starts_with("HTTP/1.0");
+    let mut keep_alive =
+        !conn_hdr.contains("close") && (!is_http10 || conn_hdr.contains("keep-alive"));
 
-    let mut out_headers = Vec::with_capacity(parsed.headers.len() + 1);
+    let mut out_headers = Vec::with_capacity(parsed.headers.len() + extra_headers.len() + 1);
     for (k, v) in &parsed.headers {
         let kl = k.to_ascii_lowercase();
         if kl == "transfer-encoding" && !no_body && parsed.has_chunked {
@@ -804,6 +814,13 @@ pub async fn forward_http_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             continue;
         }
         out_headers.push((k.clone(), v.clone()));
+    }
+    for &(k, v) in extra_headers {
+        let kl = k.to_ascii_lowercase();
+        if drop_headers.contains(&kl) || kl == "connection" {
+            continue;
+        }
+        out_headers.push((k.to_string(), v.to_string()));
     }
     if !no_body && !is_chunked && cl_len.is_none() {
         keep_alive = false;
@@ -832,15 +849,18 @@ pub async fn forward_http_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .map_err(|e| format!("client flush error: {e}"))?;
 
     if no_body {
-        return Ok((keep_alive, true));
+        let up_keep = keep_alive && up_buf.is_empty();
+        return Ok((keep_alive, up_keep, true));
     }
     if is_chunked {
         copy_chunked(up_reader, up_buf, client_writer, body_timeout).await?;
-        return Ok((keep_alive, true));
+        let up_keep = keep_alive && up_buf.is_empty();
+        return Ok((keep_alive, up_keep, true));
     }
     if let Some(n) = cl_len {
         copy_exactly(up_reader, up_buf, client_writer, n, body_timeout).await?;
-        return Ok((keep_alive, true));
+        let up_keep = keep_alive && up_buf.is_empty();
+        return Ok((keep_alive, up_keep, true));
     }
 
     if !up_buf.is_empty() {
@@ -869,7 +889,30 @@ pub async fn forward_http_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             .await
             .map_err(|e| format!("client flush error: {e}"))?;
     }
-    Ok((false, true))
+    Ok((false, false, true))
+}
+
+pub async fn forward_http_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    method: &str,
+    up_reader: &mut R,
+    up_buf: &mut Vec<u8>,
+    client_writer: &mut W,
+    head_timeout: Option<Duration>,
+    body_timeout: Option<Duration>,
+) -> Result<(bool, bool, bool), String> {
+    let Some(parsed) = read_non100_response_head(up_reader, up_buf, head_timeout).await? else {
+        return Ok((false, false, false));
+    };
+    stream_parsed_http_response(
+        method,
+        &parsed,
+        &[],
+        up_reader,
+        up_buf,
+        client_writer,
+        body_timeout,
+    )
+    .await
 }
 
 #[derive(Debug)]

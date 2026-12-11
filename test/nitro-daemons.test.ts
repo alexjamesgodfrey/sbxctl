@@ -1656,6 +1656,399 @@ with open(stream_fifo, "w", buffering=1) as out:
     }
   })
 
+  test("agent.py keeps TLS HTTP/1.1 connection alive across POST /v1/claim?stream=1 -> /v1/exec -> /v1/exec (Connection: close)", async () => {
+    const dir = mkTmpDir("sbx-agent-ka-")
+    const runDir = join(dir, "run")
+    const nitroDir = join(runDir, "sbx-nitro")
+    const snapshotDir = join(runDir, "sbx-snapshot")
+    const rootDir = join(dir, "root")
+    mkdirSync(runDir, { recursive: true })
+    mkdirSync(rootDir, { recursive: true })
+    expect(spawnSync("mkfifo", ["-m", "600", join(runDir, "sbx-claim-fifo")]).status).toBe(0)
+    writeFileSync(join(runDir, "sbx-standby-disk-ready"), "")
+
+    const podToken = randomBytes(32).toString("hex")
+    const podTokenHash = createHash("sha256").update(podToken).digest("hex")
+    const readyFile = join(dir, "agent-ka-ready.json")
+    const agentChild = trackChild(
+      spawn("python3", [AGENT_PY, "--listen", "127.0.0.1", "--port", "0", "--no-chroot", "--ready-file", readyFile], {
+        env: {
+          ...process.env,
+          SBX_AGENT_TOKEN_HASH: podTokenHash,
+          SBX_RUN_DIR: runDir,
+          SBX_NITRO_DIR: nitroDir,
+          SBX_SNAPSHOT_DIR: snapshotDir,
+          SBX_ROOT_DIR: rootDir,
+          POD_NAME: "ka-agent-1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    )
+    const info = await waitReadyJson<{ port: number }>(readyFile, agentChild)
+
+    const fakeLaunch = trackChild(
+      spawn(
+        "python3",
+        [
+          "-c",
+          `
+import os, sys, time
+run_dir = sys.argv[1]
+with open(os.path.join(run_dir, "sbx-claim-fifo"), "r") as f:
+    assert f.readline().strip() == "go"
+stream_fifo = os.path.join(run_dir, "sbx-boot-stream.fifo")
+for _ in range(200):
+    if os.path.exists(stream_fifo):
+        break
+    time.sleep(0.01)
+with open(stream_fifo, "w", buffering=1) as out:
+    open(os.path.join(run_dir, "sbx-root-ready"), "w").close()
+    out.write("E:booting\\nS:ready\\n")
+    out.flush()
+`,
+          runDir,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      ),
+    )
+
+    const sock = await new Promise<import("node:tls").TLSSocket>((res, rej) => {
+      const s = tlsConnect({ host: "127.0.0.1", port: info.port, rejectUnauthorized: false }, () => res(s))
+      s.once("error", rej)
+    })
+    cleanups.push(() => {
+      if (!sock.destroyed) sock.destroy()
+    })
+
+    let rxBuf = Buffer.alloc(0)
+    let ended: boolean = false
+    const waiters: Array<() => void> = []
+    const wake = () => {
+      while (waiters.length) waiters.shift()!()
+    }
+    sock.on("data", (chunk: Buffer) => {
+      rxBuf = Buffer.concat([rxBuf, chunk])
+      wake()
+    })
+    sock.on("end", () => {
+      ended = true
+      wake()
+    })
+    const waitMore = async (ms = 5000) => {
+      if (ended) return
+      await new Promise<void>((res, rej) => {
+        const t = setTimeout(() => rej(new Error("timed out reading from agent keep-alive socket")), ms)
+        waiters.push(() => {
+          clearTimeout(t)
+          res()
+        })
+      })
+    }
+    const readHttpChunkedResp = async () => {
+      let headEnd = -1
+      while ((headEnd = rxBuf.indexOf("\r\n\r\n")) < 0) {
+        if (ended) throw new Error("unexpected EOF in headers")
+        await waitMore()
+      }
+      const headRaw = rxBuf.subarray(0, headEnd).toString("latin1")
+      rxBuf = rxBuf.subarray(headEnd + 4)
+      const status = Number(headRaw.split("\r\n")[0]!.split(" ")[1])
+      const chunks: Buffer[] = []
+      while (true) {
+        let crlf = -1
+        while ((crlf = rxBuf.indexOf("\r\n")) < 0) {
+          if (ended) throw new Error("unexpected EOF in chunk size")
+          await waitMore()
+        }
+        const sz = parseInt(rxBuf.subarray(0, crlf).toString("latin1").split(";")[0]!.trim(), 16)
+        rxBuf = rxBuf.subarray(crlf + 2)
+        if (sz === 0) {
+          while (rxBuf.length < 2) {
+            if (ended) throw new Error("unexpected EOF in chunk terminator")
+            await waitMore()
+          }
+          expect(rxBuf.subarray(0, 2).toString("latin1")).toBe("\r\n")
+          rxBuf = rxBuf.subarray(2)
+          break
+        }
+        while (rxBuf.length < sz + 2) {
+          if (ended) throw new Error("unexpected EOF in chunk data")
+          await waitMore()
+        }
+        chunks.push(Buffer.from(rxBuf.subarray(0, sz)))
+        rxBuf = rxBuf.subarray(sz + 2)
+      }
+      return { status, headRaw, body: Buffer.concat(chunks).toString("utf8") }
+    }
+
+    const sendReq = (path: string, payload: unknown, close = false) => {
+      const b = Buffer.from(JSON.stringify(payload), "utf8")
+      const head =
+        `POST ${path} HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${info.port}\r\n` +
+        `Authorization: Bearer ${podToken}\r\n` +
+        `Content-Type: application/json\r\n` +
+        `Content-Length: ${b.length}\r\n` +
+        `Connection: ${close ? "close" : "keep-alive"}\r\n\r\n`
+      sock.write(head)
+      sock.write(b)
+    }
+
+    // 1. POST /v1/claim?stream=1 leaves keep-alive socket open!
+    sendReq("/v1/claim?stream=1", { cmd: ["sleep", "infinity"] }, false)
+    const r1 = await readHttpChunkedResp()
+    expect(r1.status).toBe(200)
+    expect(r1.headRaw.toLowerCase()).not.toContain("connection: close")
+    expect(r1.body).toContain("S:ready")
+    expect(ended).toBe(false)
+
+    // 2. First POST /v1/exec on the SAME TLS socket succeeds and stays open!
+    sendReq("/v1/exec", { cmd: ["echo", "ka-one"], inSandbox: false }, false)
+    const r2 = await readHttpChunkedResp()
+    expect(r2.status).toBe(200)
+    const f2 = r2.body.trim().split("\n").map((l) => JSON.parse(l) as { t: string; d?: string; code?: number })
+    expect(Buffer.from(f2.find((x) => x.t === "o")?.d ?? "", "base64").toString("utf8")).toBe("ka-one\n")
+    expect(f2.find((x) => x.t === "x")?.code).toBe(0)
+    expect(ended).toBe(false)
+
+    // 3. Second POST /v1/exec with Connection: close on the SAME TLS socket returns result and EOF!
+    sendReq("/v1/exec", { cmd: ["echo", "ka-two"], inSandbox: false }, true)
+    const r3 = await readHttpChunkedResp()
+    expect(r3.status).toBe(200)
+    const f3 = r3.body.trim().split("\n").map((l) => JSON.parse(l) as { t: string; d?: string; code?: number })
+    expect(Buffer.from(f3.find((x) => x.t === "o")?.d ?? "", "base64").toString("utf8")).toBe("ka-two\n")
+    expect(f3.find((x) => x.t === "x")?.code).toBe(0)
+    const isEnded = () => ended
+    while (!isEnded()) await waitMore()
+    expect(isEnded()).toBe(true)
+    if (fakeLaunch.exitCode === null) {
+      await new Promise<void>((res) => fakeLaunch.once("exit", () => res()))
+    }
+  })
+
+  test("sbx-node-daemon (Rust) :8082 /v1/claim-session, sharded v2 checkpoints, and upstream AgentConnPool reuse", async () => {
+    if (!NODE_PROXY_BIN) return
+
+    // Part A: Real agent.py + compiled Rust sbx-node-daemon end-to-end /v1/claim-session + sharded v2 checkpoint + /v1/exec
+    const dir = mkTmpDir("sbx-rust-cs-")
+    const runDir = join(dir, "run")
+    const rootDir = join(dir, "root")
+    mkdirSync(runDir, { recursive: true })
+    mkdirSync(rootDir, { recursive: true })
+    expect(spawnSync("mkfifo", ["-m", "600", join(runDir, "sbx-claim-fifo")]).status).toBe(0)
+    writeFileSync(join(runDir, "sbx-standby-disk-ready"), "")
+
+    const podToken = randomBytes(32).toString("hex")
+    const podTokenHash = createHash("sha256").update(podToken).digest("hex")
+    const agentReady = join(dir, "agent-ready.json")
+    const agentChild = trackChild(
+      spawn("python3", [AGENT_PY, "--listen", "127.0.0.1", "--port", "0", "--no-chroot", "--ready-file", agentReady], {
+        env: {
+          ...process.env,
+          SBX_AGENT_TOKEN_HASH: podTokenHash,
+          SBX_RUN_DIR: runDir,
+          SBX_NITRO_DIR: join(runDir, "sbx-nitro"),
+          SBX_SNAPSHOT_DIR: join(runDir, "sbx-snapshot"),
+          SBX_ROOT_DIR: rootDir,
+          POD_NAME: "rust-cs-pod",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    )
+    const aInfo = await waitReadyJson<{ port: number; certSha256?: string }>(agentReady, agentChild)
+
+    const fakeLaunch = trackChild(
+      spawn(
+        "python3",
+        [
+          "-c",
+          `
+import os, sys, time
+run_dir = sys.argv[1]
+with open(os.path.join(run_dir, "sbx-claim-fifo"), "r") as f:
+    assert f.readline().strip() == "go"
+stream_fifo = os.path.join(run_dir, "sbx-boot-stream.fifo")
+for _ in range(200):
+    if os.path.exists(stream_fifo):
+        break
+    time.sleep(0.01)
+with open(stream_fifo, "w", buffering=1) as out:
+    open(os.path.join(run_dir, "sbx-root-ready"), "w").close()
+    out.write("S:ready\\n")
+    out.flush()
+`,
+          runDir,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      ),
+    )
+
+    const adminKey = randomBytes(32).toString("hex")
+    const agentKey = randomBytes(32).toString("hex")
+    const adminFile = join(dir, "admin.key")
+    const agentFile = join(dir, "agent.key")
+    const stateFile = join(dir, "state.enc")
+    const proxyReady = join(dir, "proxy-ready.json")
+    const proxyCfg = join(dir, "proxy-cfg.json")
+    writeFileSync(adminFile, adminKey, { mode: 0o600 })
+    writeFileSync(agentFile, agentKey, { mode: 0o600 })
+    writeFileSync(
+      proxyCfg,
+      JSON.stringify({
+        listen: "127.0.0.1",
+        edge_port: 0,
+        egress_port: 0,
+        admin_port: 0,
+        gateway_port: 0,
+        hmac_key_file: adminFile,
+        agent_hmac_key_file: agentFile,
+        state_file: stateFile,
+        allow_loopback_target: true,
+        gateway_target_port: aInfo.port,
+        gateway_target_tls: true,
+        ready_file: proxyReady,
+      }),
+    )
+    const proxyChild = trackChild(spawnNodeProxy(proxyCfg, { stdio: ["ignore", "pipe", "pipe"] }))
+    const pInfo = await waitReadyJson<{ gatewayPort: number; adminPort: number }>(proxyReady, proxyChild)
+
+    const sessionId = "rust-cs-pod-b1"
+    const csPath = "/pods/127.0.0.1/v1/claim-session?stream=1"
+    const csBody = JSON.stringify({
+      claim: { diskMode: "ephemeral", command: ["sleep", "infinity"] },
+      sessionId,
+      session: { podName: "rust-cs-pod", podUid: "uid-rcs-1", podIp: "127.0.0.1", ttlSeconds: 300 },
+      autoStart: true,
+    })
+    const tsSec = Math.floor(Date.now() / 1000)
+    const csRes = await rawHttp({
+      port: pInfo.gatewayPort,
+      method: "POST",
+      path: csPath,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Sbx-Agent-Auth": `Bearer ${podToken}`,
+        ...(aInfo.certSha256 ? { "X-Sbx-Agent-Cert-Sha256": aInfo.certSha256 } : {}),
+        ...signAdminHeaders(agentKey, "POST", csPath, csBody, tsSec),
+        "X-Sbx-Admin-Signature": signAdminHeaders(adminKey, "POST", csPath, csBody, tsSec)["X-Sbx-Signature"]!,
+      },
+      body: csBody,
+    })
+    expect(csRes.status).toBe(200)
+    expect(csRes.headers["x-sbx-session-registered"]).toBe("1")
+    expect(csRes.headers["x-sbx-agent-started"]).toBe("1")
+    expect(csRes.body.toString("utf8")).toContain("S:ready")
+    if (fakeLaunch.exitCode === null) {
+      await new Promise<void>((res) => fakeLaunch.once("exit", () => res()))
+    }
+
+    // Verify sharded v2 checkpoint + registered session
+    const sidHash = createHash("sha256").update(sessionId).digest("hex")
+    expect(existsSync(stateFile)).toBe(true)
+    expect(existsSync(join(`${stateFile}.d`, "sessions", `${sidHash}.enc`))).toBe(true)
+    const healthRes = await rawHttp({
+      port: pInfo.adminPort,
+      path: "/admin/health",
+      headers: signAdminHeaders(adminKey, "GET", "/admin/health"),
+    })
+    expect(JSON.parse(healthRes.body.toString()).sessions).toBe(1)
+
+    // Subsequent /v1/exec succeeds through gateway
+    const execPath = "/pods/127.0.0.1/v1/exec"
+    const execBody = JSON.stringify({ cmd: ["echo", "post-claim-exec"], inSandbox: false })
+    const execRes = await rawHttp({
+      port: pInfo.gatewayPort,
+      method: "POST",
+      path: execPath,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Sbx-Agent-Auth": `Bearer ${podToken}`,
+        ...signAdminHeaders(agentKey, "POST", execPath, execBody),
+      },
+      body: execBody,
+    })
+    expect(execRes.status).toBe(200)
+    const execFrames = execRes.body.toString("utf8").trim().split("\n").map((l) => JSON.parse(l) as { t: string; d?: string; code?: number })
+    expect(Buffer.from(execFrames.find((x) => x.t === "o")?.d ?? "", "base64").toString("utf8")).toBe("post-claim-exec\n")
+    expect(execFrames.find((x) => x.t === "x")?.code).toBe(0)
+
+    // Part B: Upstream AgentConnPool reuses a single TCP connection across /v1/claim-session and /v1/exec
+    let acceptedConns = 0
+    const mockAgentSrv = createHttpServer((req, res) => {
+      req.resume()
+      req.on("end", () => {
+        if (req.url?.startsWith("/v1/claim")) {
+          res.writeHead(200, { "Content-Type": "text/plain", "Transfer-Encoding": "chunked" })
+          res.end("S:ready\n")
+        } else {
+          const out = '{"t":"x","code":0}\n'
+          res.writeHead(200, { "Content-Type": "application/x-ndjson", "Content-Length": String(Buffer.byteLength(out)) })
+          res.end(out)
+        }
+      })
+    })
+    mockAgentSrv.on("connection", () => {
+      acceptedConns++
+    })
+    await new Promise<void>((res) => mockAgentSrv.listen(0, "127.0.0.1", () => res()))
+    cleanups.push(async () => {
+      await new Promise<void>((res) => mockAgentSrv.close(() => res()))
+    })
+    const mockAgentPort = (mockAgentSrv.address() as { port: number }).port
+
+    const poolCfg = join(dir, "pool-cfg.json")
+    const poolReady = join(dir, "pool-ready.json")
+    writeFileSync(
+      poolCfg,
+      JSON.stringify({
+        listen: "127.0.0.1",
+        edge_port: 0,
+        egress_port: 0,
+        admin_port: 0,
+        gateway_port: 0,
+        hmac_key_file: adminFile,
+        agent_hmac_key_file: agentFile,
+        allow_loopback_target: true,
+        gateway_target_port: mockAgentPort,
+        gateway_target_tls: false,
+        ready_file: poolReady,
+      }),
+    )
+    const poolProxy = trackChild(spawnNodeProxy(poolCfg, { stdio: ["ignore", "pipe", "pipe"] }))
+    const poolInfo = await waitReadyJson<{ gatewayPort: number }>(poolReady, poolProxy)
+
+    const p1Body = JSON.stringify({ claim: { diskMode: "ephemeral" }, autoStart: false })
+    const p1Res = await rawHttp({
+      port: poolInfo.gatewayPort,
+      method: "POST",
+      path: csPath,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Sbx-Agent-Auth": `Bearer ${podToken}`,
+        ...signAdminHeaders(agentKey, "POST", csPath, p1Body),
+      },
+      body: p1Body,
+    })
+    expect(p1Res.status).toBe(200)
+    expect(p1Res.headers["x-sbx-session-registered"]).toBe("0")
+    expect(p1Res.headers["x-sbx-agent-started"]).toBe("0")
+    expect(p1Res.body.toString("utf8")).toBe("S:ready\n")
+
+    const p2Res = await rawHttp({
+      port: poolInfo.gatewayPort,
+      method: "POST",
+      path: execPath,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Sbx-Agent-Auth": `Bearer ${podToken}`,
+        ...signAdminHeaders(agentKey, "POST", execPath, execBody),
+      },
+      body: execBody,
+    })
+    expect(p2Res.status).toBe(200)
+    expect(acceptedConns).toBe(1)
+  })
+
   test("snapshot-daemon & node-proxy: bulk replace, tampered checkpoint resilience, loopback block by default, and K8s pod-watch eviction", async () => {
     const dir = mkTmpDir("sbx-watch-bulk-")
     const hmacKey = randomBytes(32).toString("hex")

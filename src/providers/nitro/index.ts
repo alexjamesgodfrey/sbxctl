@@ -165,7 +165,14 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     layer: Layer.effect(
       SandboxProvider,
       Effect.gen(function* () {
-        yield* Effect.addFinalizer(() => Effect.sync(() => cluster.dispose()))
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() =>
+            cluster
+              .flushPendingPatches()
+              .catch(() => undefined)
+              .finally(() => cluster.dispose()),
+          ),
+        )
         return service
       }),
     ),

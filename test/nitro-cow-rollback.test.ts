@@ -1849,4 +1849,171 @@ describe("Rollback Option 1: atomic mv + background trash wipe", () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test("stop.sh --no-sync / SBX_STOP_NO_SYNC skips sync and propagates to stop.d; _sbx_mount_root mounts ,volatile on ephemeral with fallback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-nosync-volatile-"))
+    try {
+      const stopShPath = join(REPO_ROOT, "src", "core", "guest", "stop.sh")
+      const cacheStopPath = join(REPO_ROOT, "src", "plugins", "cache", "guest", "stop.sh")
+      const stopSrc = readFileSync(stopShPath, "utf8")
+      const cacheStopSrc = readFileSync(cacheStopPath, "utf8")
+
+      // 1. Verify stop.sh supports --no-sync & SBX_STOP_NO_SYNC=1 and propagates SBX_STOP_NO_SYNC=1 to stop.d + cache stop
+      for (const mode of ["flag", "env", "default"] as const) {
+        const sub = join(dir, `stop-${mode}`)
+        const sbxDir = join(sub, "run-sbx")
+        const stopD = join(sbxDir, "stop.d")
+        const binDir = join(sub, "bin")
+        const cacheDir = join(sub, "cache")
+        mkdirSync(stopD, { recursive: true })
+        mkdirSync(binDir, { recursive: true })
+        mkdirSync(cacheDir, { recursive: true })
+        const syncLog = join(sub, "sync.log")
+        const stepLog = join(sub, "step.log")
+        const stopLog = join(sub, "stop.log")
+        writeFileSync(join(binDir, "sync"), `#!/usr/bin/env bash\necho "SYNC $*" >> ${JSON.stringify(syncLog)}\n`)
+        chmodSync(join(binDir, "sync"), 0o755)
+
+        const patchedCacheStop = cacheStopSrc.replace("/var/lib/sbx/sbx.env", join(sub, "nonexistent.env"))
+        writeFileSync(join(stopD, "10-cache.sh"), patchedCacheStop)
+        writeFileSync(
+          join(stopD, "20-probe.sh"),
+          `echo "NO_SYNC=\${SBX_STOP_NO_SYNC:-unset}" >> ${JSON.stringify(stepLog)}\n`,
+        )
+        const patchedStop = stopSrc
+          .replaceAll("/run/sbx", sbxDir)
+          .replaceAll("/var/log/sbx-stop.log", stopLog)
+        const stopBin = join(sbxDir, "stop.sh")
+        writeFileSync(stopBin, patchedStop)
+        chmodSync(stopBin, 0o755)
+
+        const args = mode === "flag" ? [stopBin, "--no-sync"] : [stopBin]
+        const res = await runCmd("bash", args, {
+          env: {
+            ...(process.env as Record<string, string>),
+            PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            SBX_CACHE_DIR: cacheDir,
+            ...(mode === "env" ? { SBX_STOP_NO_SYNC: "1" } : {}),
+          },
+          timeoutMs: 5000,
+        })
+        expect(res.status, res.stderr).toBe(0)
+        expect(res.stdout.trim()).toBe("stopped")
+        expect(existsSync(join(sbxDir, "stopped"))).toBe(true)
+
+        const syncCalls = existsSync(syncLog) ? readFileSync(syncLog, "utf8").trim() : ""
+        const stepOut = readFileSync(stepLog, "utf8").trim()
+        if (mode === "default") {
+          expect(stepOut).toBe("NO_SYNC=unset")
+          expect(syncCalls).toContain("SYNC")
+        } else {
+          expect(stepOut).toBe("NO_SYNC=1")
+          expect(syncCalls).toBe("")
+        }
+      }
+
+      // 2. Verify _sbx_stop_guest_pids passes SBX_STOP_NO_SYNC=1 and --no-sync to $ROOT/run/sbx/stop.sh
+      {
+        const sub = join(dir, "guest-stop")
+        const runDir = join(sub, "run")
+        const rootDir = join(sub, "root")
+        const diskDir = join(sub, "disk")
+        const shimDir = makeShimBin(sub, {})
+        mkdirSync(join(rootDir, "run", "sbx"), { recursive: true })
+        mkdirSync(runDir, { recursive: true })
+        mkdirSync(diskDir, { recursive: true })
+        const stopArgsLog = join(sub, "stop-args.log")
+        writeFileSync(
+          join(rootDir, "run", "sbx", "stop.sh"),
+          `#!/usr/bin/env bash\necho "args=$* env=\${SBX_STOP_NO_SYNC:-0}" >> ${JSON.stringify(stopArgsLog)}\nexit 0\n`,
+        )
+        chmodSync(join(rootDir, "run", "sbx", "stop.sh"), 0o755)
+
+        const res = await runCmd(
+          "bash",
+          ["-c", `SBX_LAUNCH_LIB_ONLY=1 source ${JSON.stringify(LAUNCH_SH)}; _sbx_stop_guest_pids 999999`],
+          {
+            env: {
+              ...(process.env as Record<string, string>),
+              PATH: `${shimDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+              SBX_RUN_DIR: runDir,
+              SBX_ROOT_DIR: rootDir,
+              SBX_DISK_DIR: diskDir,
+            },
+            timeoutMs: 5000,
+          },
+        )
+        expect(res.status, res.stderr).toBe(0)
+        expect(readFileSync(stopArgsLog, "utf8").trim()).toBe("args=--no-sync env=1")
+      }
+
+      // 3. Verify _sbx_mount_root uses ,volatile for ephemeral, falls back if kernel rejects ,volatile, and skips ,volatile for ebs or SBX_OVERLAY_VOLATILE=0
+      for (const tc of [
+        { name: "ephemeral", diskMode: "ephemeral", rejectVolatile: false, disableEnv: false, expectVolatile: true, expectCalls: 1 },
+        { name: "ephemeral-fallback", diskMode: "ephemeral", rejectVolatile: true, disableEnv: false, expectVolatile: false, expectCalls: 2 },
+        { name: "ebs", diskMode: "ebs", rejectVolatile: false, disableEnv: false, expectVolatile: false, expectCalls: 1 },
+        { name: "disabled-env", diskMode: "ephemeral", rejectVolatile: false, disableEnv: true, expectVolatile: false, expectCalls: 1 },
+      ] as const) {
+        const sub = join(dir, `mnt-${tc.name}`)
+        const runDir = join(sub, "run")
+        const nitroDir = join(sub, "nitro")
+        const diskDir = join(sub, "disk")
+        const rootDir = join(sub, "root")
+        const shimDir = join(sub, "shims")
+        mkdirSync(runDir, { recursive: true })
+        mkdirSync(nitroDir, { recursive: true })
+        mkdirSync(join(diskDir, "work", "work", "incompat"), { recursive: true })
+        mkdirSync(rootDir, { recursive: true })
+        mkdirSync(shimDir, { recursive: true })
+        // Pre-seed stale incompat marker to verify _sbx_mount_root removes it before mounting
+        writeFileSync(join(diskDir, "work", "work", "incompat", "volatile"), "")
+        writeFileSync(join(nitroDir, "disk-mode"), `${tc.diskMode}\n`)
+        const mntLog = join(sub, "mount.log")
+        writeFileSync(
+          join(shimDir, "mount"),
+          `#!/usr/bin/env bash
+echo "$*" >> ${JSON.stringify(mntLog)}
+if [ "${tc.rejectVolatile ? "1" : "0"}" = "1" ]; then
+  case "$*" in
+    *",volatile"*) exit 1 ;;
+  esac
+fi
+exit 0
+`,
+        )
+        chmodSync(join(shimDir, "mount"), 0o755)
+        writeFileSync(join(shimDir, "chmod"), "#!/usr/bin/env bash\nexit 0\n")
+        chmodSync(join(shimDir, "chmod"), 0o755)
+
+        const res = await runCmd(
+          "bash",
+          ["-c", `SBX_LAUNCH_LIB_ONLY=1 source ${JSON.stringify(LAUNCH_SH)}; _sbx_mount_root "/"`],
+          {
+            env: {
+              ...(process.env as Record<string, string>),
+              PATH: `${shimDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+              SBX_RUN_DIR: runDir,
+              SBX_NITRO_DIR: nitroDir,
+              SBX_DISK_DIR: diskDir,
+              SBX_ROOT_DIR: rootDir,
+              ...(tc.disableEnv ? { SBX_OVERLAY_VOLATILE: "0" } : {}),
+            },
+            timeoutMs: 5000,
+          },
+        )
+        expect(res.status, res.stderr).toBe(0)
+        expect(existsSync(join(diskDir, "work", "work", "incompat"))).toBe(false)
+        const lines = readFileSync(mntLog, "utf8")
+          .trim()
+          .split("\n")
+          .filter((l) => l.includes("-t overlay"))
+        expect(lines.length).toBe(tc.expectCalls)
+        const lastOvl = lines[lines.length - 1]!
+        if (tc.expectVolatile) expect(lastOvl).toContain(",volatile")
+        else expect(lastOvl).not.toContain(",volatile")
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

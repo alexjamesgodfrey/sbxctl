@@ -1,12 +1,15 @@
 use crate::node_proxy::certs::CertManager;
 use crate::node_proxy::checkpoint::{
-    cleanup_stale_checkpoint_tmps, read_checkpoint, write_checkpoint_atomic,
+    checkpoint_session_path, checkpoint_shard_dir, cleanup_stale_checkpoint_tmps,
+    cleanup_stale_tmps_in_dir, read_checkpoint, unlink_checkpoint_quiet,
+    write_checkpoint_atomic_opts,
 };
 use crate::node_proxy::config::{
     has_ctl_or_crlf, is_aws_host, is_safe_person_key, is_valid_header_name, log_line,
     normalize_ip, now_unix_secs, pem_fingerprint, random_hex, NodeProxyConfig, DEFAULT_TTL_SECONDS,
     MAX_TTL_SECONDS,
 };
+use crate::node_proxy::gateway::AgentConnPool;
 use crate::node_proxy::http::build_tls_client_config;
 use crate::node_proxy::sigv4::SandboxAwsCredentials;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -14,7 +17,8 @@ use base64::Engine;
 use rustls::ClientConfig;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::fs;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -447,6 +451,38 @@ fn value_as_string(v: &Value) -> String {
     }
 }
 
+struct SessionLockTable {
+    map: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+}
+
+impl SessionLockTable {
+    fn new() -> Self {
+        Self {
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get(&self, sid: &str) -> Arc<Mutex<()>> {
+        let mut map = self.map.lock().unwrap();
+        if map.len() > 128 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        if let Some(weak) = map.get(sid) {
+            if let Some(arc) = weak.upgrade() {
+                return arc;
+            }
+        }
+        let arc = Arc::new(Mutex::new(()));
+        map.insert(sid.to_string(), Arc::downgrade(&arc));
+        arc
+    }
+}
+
+struct ManifestState {
+    epoch: String,
+    ready: bool,
+}
+
 struct SessionsInner {
     by_id: HashMap<String, Arc<ProxySession>>,
     by_ip: HashMap<String, Arc<ProxySession>>,
@@ -461,8 +497,10 @@ pub struct NodeProxyState {
     pub certs: Arc<CertManager>,
     pub default_upstream_tls: Arc<ClientConfig>,
     pub gateway_tls: Arc<ClientConfig>,
+    pub agent_pool: AgentConnPool,
     sessions: RwLock<SessionsInner>,
-    checkpoint_lock: std::sync::Mutex<()>,
+    session_locks: SessionLockTable,
+    manifest_lock: Mutex<ManifestState>,
 }
 
 impl NodeProxyState {
@@ -484,11 +522,16 @@ impl NodeProxyState {
             certs,
             default_upstream_tls,
             gateway_tls,
+            agent_pool: AgentConnPool::new(),
             sessions: RwLock::new(SessionsInner {
                 by_id: HashMap::new(),
                 by_ip: HashMap::new(),
             }),
-            checkpoint_lock: std::sync::Mutex::new(()),
+            session_locks: SessionLockTable::new(),
+            manifest_lock: Mutex::new(ManifestState {
+                epoch: random_hex(16),
+                ready: false,
+            }),
         })
     }
 
@@ -540,30 +583,81 @@ impl NodeProxyState {
         active
     }
 
-    fn snapshot_checkpoint_locked(&self, inner: &SessionsInner) -> Option<Value> {
-        self.config.state_file.as_ref()?;
-        let now = now_unix_secs();
-        let mut sessions = Vec::new();
-        for s in inner.by_id.values() {
-            if !s.is_expired(now) {
-                let raw = s.raw_spec.read().unwrap().clone();
-                sessions.push(raw);
-            }
+    fn ensure_manifest(&self) -> Option<String> {
+        let path = self.config.state_file.as_ref()?;
+        let mut st = self.manifest_lock.lock().unwrap();
+        if st.ready {
+            return Some(st.epoch.clone());
         }
-        Some(json!({
-            "version": 1,
-            "savedAt": now,
-            "sessions": sessions,
-        }))
+        let payload = json!({
+            "version": 2,
+            "mode": "sharded",
+            "epoch": st.epoch,
+            "savedAt": now_unix_secs(),
+        });
+        if let Err(e) = write_checkpoint_atomic_opts(path, &self.config.hmac_key, &payload, true) {
+            log_line(&format!("checkpoint manifest save failed: {e}"));
+            return None;
+        }
+        st.ready = true;
+        Some(st.epoch.clone())
     }
 
-    fn write_checkpoint(&self, payload: Option<Value>) {
-        let (Some(ref path), Some(ref payload)) = (&self.config.state_file, &payload) else {
+    fn write_session_shard_with_lock(
+        &self,
+        sid: &str,
+        epoch: &str,
+        _guard: &MutexGuard<'_, ()>,
+    ) {
+        let Some(ref state_file) = self.config.state_file else {
             return;
         };
-        if let Err(e) = write_checkpoint_atomic(path, &self.config.hmac_key, payload) {
-            log_line(&format!("checkpoint save failed: {e}"));
+        let shard_path = checkpoint_session_path(state_file, sid);
+        let now = now_unix_secs();
+        let raw_opt = {
+            let inner = self.sessions.read().unwrap();
+            match inner.by_id.get(sid) {
+                Some(sess) if !sess.is_expired(now) => Some(sess.raw_spec.read().unwrap().clone()),
+                _ => None,
+            }
+        };
+        let Some(raw) = raw_opt else {
+            unlink_checkpoint_quiet(&shard_path);
+            return;
+        };
+        let payload = json!({
+            "version": 2,
+            "epoch": epoch,
+            "savedAt": now,
+            "session": raw,
+        });
+        let Some(shard_str) = shard_path.to_str() else {
+            log_line(&format!("session checkpoint non-utf8 path: {sid}"));
+            return;
+        };
+        if let Err(e) = write_checkpoint_atomic_opts(shard_str, &self.config.hmac_key, &payload, false)
+        {
+            log_line(&format!("session checkpoint save failed: {sid} {e}"));
         }
+    }
+
+    fn sync_session_checkpoint_with_lock(&self, sid: &str, guard: &MutexGuard<'_, ()>) {
+        if self.config.state_file.is_none() {
+            return;
+        }
+        let Some(epoch) = self.ensure_manifest() else {
+            return;
+        };
+        self.write_session_shard_with_lock(sid, &epoch, guard);
+    }
+
+    fn sync_session_checkpoint(&self, sid: &str) {
+        if self.config.state_file.is_none() {
+            return;
+        }
+        let lk = self.session_locks.get(sid);
+        let guard = lk.lock().unwrap();
+        self.sync_session_checkpoint_with_lock(sid, &guard);
     }
 
     pub fn load_checkpoint(&self) -> usize {
@@ -571,43 +665,155 @@ impl NodeProxyState {
             return 0;
         };
         cleanup_stale_checkpoint_tmps(path);
+        let shard_dir = checkpoint_shard_dir(path);
+        let sessions_dir = shard_dir.join("sessions");
+        cleanup_stale_tmps_in_dir(&sessions_dir);
+
         let Some(data) = read_checkpoint(path, &self.config.hmac_key) else {
+            let _ = fs::remove_dir_all(&shard_dir);
             return 0;
         };
-        let Some(raw_sessions) = data.get("sessions").and_then(|v| v.as_array()) else {
-            return 0;
-        };
+
         let now = now_unix_secs();
+        let is_sharded = data.get("version").and_then(|v| v.as_i64()) == Some(2)
+            && data.get("mode").and_then(|v| v.as_str()) == Some("sharded");
+
         let mut restored = 0usize;
-        {
+
+        if is_sharded {
+            let epoch = data
+                .get("epoch")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if epoch.is_empty() {
+                let _ = fs::remove_dir_all(&shard_dir);
+                return 0;
+            }
+            {
+                let mut st = self.manifest_lock.lock().unwrap();
+                st.epoch = epoch.clone();
+                st.ready = true;
+            }
+
+            let mut shard_files = Vec::new();
+            if sessions_dir.is_dir() {
+                if let Ok(entries) = fs::read_dir(&sessions_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("enc") {
+                            shard_files.push(p);
+                        }
+                    }
+                }
+                shard_files.sort();
+            }
+
             let mut inner = self.sessions.write().unwrap();
-            for item in raw_sessions {
-                let Some(obj) = item.as_object() else {
+            for fpath in shard_files {
+                let Some(fpath_str) = fpath.to_str() else {
+                    unlink_checkpoint_quiet(&fpath);
                     continue;
                 };
-                let sid = obj
+                let Some(shard) = read_checkpoint(fpath_str, &self.config.hmac_key) else {
+                    unlink_checkpoint_quiet(&fpath);
+                    continue;
+                };
+                let ver_ok = shard.get("version").and_then(|v| v.as_i64()) == Some(2);
+                let epoch_ok = shard.get("epoch").and_then(|v| v.as_str()) == Some(epoch.as_str());
+                if !ver_ok || !epoch_ok {
+                    unlink_checkpoint_quiet(&fpath);
+                    continue;
+                }
+                let Some(item) = shard.get("session").filter(|v| v.is_object()) else {
+                    unlink_checkpoint_quiet(&fpath);
+                    continue;
+                };
+                let sid = item
                     .get("sessionId")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .unwrap_or("");
-                let Some(exp) = obj.get("expiresAt").and_then(|v| v.as_f64()) else {
+                let Some(exp) = item.get("expiresAt").and_then(|v| v.as_f64()) else {
+                    unlink_checkpoint_quiet(&fpath);
                     continue;
                 };
                 if sid.is_empty() || !exp.is_finite() || exp <= now {
+                    unlink_checkpoint_quiet(&fpath);
                     continue;
                 }
                 match self.build_session(sid, item, Some(exp), true) {
                     Ok(sess) => {
+                        if let Some(old_same_ip) = inner.by_ip.get(&sess.pod_ip).cloned() {
+                            if old_same_ip.session_id != sid {
+                                inner.by_id.remove(&old_same_ip.session_id);
+                                restored = restored.saturating_sub(1);
+                            }
+                        }
                         let ip = sess.pod_ip.clone();
-                        inner.by_id.insert(sid.to_string(), sess.clone());
+                        if inner.by_id.insert(sid.to_string(), sess.clone()).is_none() {
+                            restored += 1;
+                        }
                         inner.by_ip.insert(ip, sess);
-                        restored += 1;
                     }
                     Err(e) => {
+                        unlink_checkpoint_quiet(&fpath);
                         log_line(&format!("skipping invalid checkpoint session: {sid} {e}"));
                     }
                 }
             }
+        } else {
+            let Some(raw_sessions) = data.get("sessions").and_then(|v| v.as_array()) else {
+                let _ = fs::remove_dir_all(&shard_dir);
+                return 0;
+            };
+            let migrated_sids: Vec<String> = {
+                let mut inner = self.sessions.write().unwrap();
+                for item in raw_sessions {
+                    let Some(obj) = item.as_object() else {
+                        continue;
+                    };
+                    let sid = obj
+                        .get("sessionId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let Some(exp) = obj.get("expiresAt").and_then(|v| v.as_f64()) else {
+                        continue;
+                    };
+                    if sid.is_empty() || !exp.is_finite() || exp <= now {
+                        continue;
+                    }
+                    match self.build_session(sid, item, Some(exp), true) {
+                        Ok(sess) => {
+                            if let Some(old_same_ip) = inner.by_ip.get(&sess.pod_ip).cloned() {
+                                if old_same_ip.session_id != sid {
+                                    inner.by_id.remove(&old_same_ip.session_id);
+                                    restored = restored.saturating_sub(1);
+                                }
+                            }
+                            let ip = sess.pod_ip.clone();
+                            if inner.by_id.insert(sid.to_string(), sess.clone()).is_none() {
+                                restored += 1;
+                            }
+                            inner.by_ip.insert(ip, sess);
+                        }
+                        Err(e) => {
+                            log_line(&format!("skipping invalid checkpoint session: {sid} {e}"));
+                        }
+                    }
+                }
+                inner.by_id.keys().cloned().collect()
+            };
+            let _ = fs::remove_dir_all(&shard_dir);
+            let epoch = self.manifest_lock.lock().unwrap().epoch.clone();
+            for sid in &migrated_sids {
+                let lk = self.session_locks.get(sid);
+                let guard = lk.lock().unwrap();
+                self.write_session_shard_with_lock(sid, &epoch, &guard);
+            }
+            let _ = self.ensure_manifest();
         }
         if restored > 0 {
             log_line(&format!(
@@ -619,9 +825,12 @@ impl NodeProxyState {
 
     pub fn upsert_session(&self, session_id: &str, spec: &Value) -> Result<usize, String> {
         let sess = self.build_session(session_id, spec, None, false)?;
-        let _ck = self.checkpoint_lock.lock().unwrap();
+        let lk = self.session_locks.get(session_id);
+        let guard = lk.lock().unwrap();
         let mut replaced = false;
-        let (count, active_fps, payload) = {
+        let mut evicted_sid: Option<String> = None;
+        let mut evict_ips: Vec<String> = Vec::new();
+        let (count, active_fps) = {
             let mut inner = self.sessions.write().unwrap();
             if let Some(old_same_id) = inner.by_id.get(session_id).cloned() {
                 replaced = true;
@@ -631,11 +840,18 @@ impl NodeProxyState {
                     .is_some_and(|cur| Arc::ptr_eq(cur, &old_same_id))
                 {
                     inner.by_ip.remove(&old_same_id.pod_ip);
+                    if old_same_id.pod_ip != sess.pod_ip {
+                        evict_ips.push(old_same_id.pod_ip.clone());
+                    }
                 }
             }
             if let Some(old_same_ip) = inner.by_ip.get(&sess.pod_ip).cloned() {
                 if old_same_ip.session_id != session_id {
                     replaced = true;
+                    evicted_sid = Some(old_same_ip.session_id.clone());
+                    if old_same_ip.pod_uid != sess.pod_uid {
+                        evict_ips.push(old_same_ip.pod_ip.clone());
+                    }
                     inner.by_id.remove(&old_same_ip.session_id);
                 }
             }
@@ -648,10 +864,16 @@ impl NodeProxyState {
             } else {
                 None
             };
-            let payload = self.snapshot_checkpoint_locked(&inner);
-            (count, active_fps, payload)
+            (count, active_fps)
         };
-        self.write_checkpoint(payload);
+        for ip in evict_ips {
+            self.agent_pool.evict_ip(&ip);
+        }
+        self.sync_session_checkpoint_with_lock(session_id, &guard);
+        drop(guard);
+        if let Some(old_sid) = evicted_sid {
+            self.sync_session_checkpoint(&old_sid);
+        }
         if let Some(fps) = active_fps {
             self.certs.prune_unused_cas(&fps);
         }
@@ -678,8 +900,9 @@ impl NodeProxyState {
                 return Err("invalid login".into());
             }
         }
-        let _ck = self.checkpoint_lock.lock().unwrap();
-        let (updated, payload) = {
+        let lk = self.session_locks.get(session_id);
+        let guard = lk.lock().unwrap();
+        let updated = {
             let inner = self.sessions.read().unwrap();
             let now = now_unix_secs();
             let Some(sess) = inner.by_id.get(session_id) else {
@@ -729,11 +952,10 @@ impl NodeProxyState {
                     }
                 }
             }
-            let payload = self.snapshot_checkpoint_locked(&inner);
-            (true, payload)
+            true
         };
         if updated {
-            self.write_checkpoint(payload);
+            self.sync_session_checkpoint_with_lock(session_id, &guard);
         }
         Ok(updated)
     }
@@ -755,10 +977,12 @@ impl NodeProxyState {
             built.push(self.build_session(sid, item, None, false)?);
         }
         let added = built.len();
-        let _ck = self.checkpoint_lock.lock().unwrap();
         let mut pruned = false;
-        let (total, active_fps, payload) = {
+        let mut touched_sids: HashSet<String> = HashSet::with_capacity(added);
+        let (total, active_fps, evict_ips) = {
             let mut inner = self.sessions.write().unwrap();
+            let mut removed_ips: Vec<String> = Vec::new();
+            let mut replaced_ips: Vec<String> = Vec::new();
             if replace {
                 let new_ids: HashSet<String> =
                     built.iter().map(|s| s.session_id.clone()).collect();
@@ -771,12 +995,14 @@ impl NodeProxyState {
                 for sid in to_remove {
                     if let Some(old) = inner.by_id.remove(&sid) {
                         pruned = true;
+                        touched_sids.insert(sid);
                         if inner
                             .by_ip
                             .get(&old.pod_ip)
                             .is_some_and(|cur| Arc::ptr_eq(cur, &old))
                         {
                             inner.by_ip.remove(&old.pod_ip);
+                            removed_ips.push(old.pod_ip.clone());
                         }
                     }
                 }
@@ -790,29 +1016,49 @@ impl NodeProxyState {
                         .is_some_and(|cur| Arc::ptr_eq(cur, &old_same_id))
                     {
                         inner.by_ip.remove(&old_same_id.pod_ip);
+                        if old_same_id.pod_ip != sess.pod_ip {
+                            removed_ips.push(old_same_id.pod_ip.clone());
+                        }
                     }
                 }
                 if let Some(old_same_ip) = inner.by_ip.get(&sess.pod_ip).cloned() {
                     if old_same_ip.session_id != sess.session_id {
                         pruned = true;
+                        touched_sids.insert(old_same_ip.session_id.clone());
+                        if old_same_ip.pod_uid != sess.pod_uid {
+                            replaced_ips.push(old_same_ip.pod_ip.clone());
+                        }
                         inner.by_id.remove(&old_same_ip.session_id);
                     }
                 }
                 let sid = sess.session_id.clone();
                 let ip = sess.pod_ip.clone();
+                touched_sids.insert(sid.clone());
                 inner.by_id.insert(sid, sess.clone());
                 inner.by_ip.insert(ip, sess);
             }
+            removed_ips.retain(|ip| !inner.by_ip.contains_key(ip));
+            removed_ips.extend(replaced_ips);
             let total = inner.by_id.len();
             let active_fps = if pruned {
                 Some(self.active_ca_fps_locked(&inner))
             } else {
                 None
             };
-            let payload = self.snapshot_checkpoint_locked(&inner);
-            (total, active_fps, payload)
+            (total, active_fps, removed_ips)
         };
-        self.write_checkpoint(payload);
+        for ip in evict_ips {
+            self.agent_pool.evict_ip(&ip);
+        }
+        if self.config.state_file.is_some() {
+            if !touched_sids.is_empty() {
+                for sid in &touched_sids {
+                    self.sync_session_checkpoint(sid);
+                }
+            } else {
+                let _ = self.ensure_manifest();
+            }
+        }
         if let Some(fps) = active_fps {
             self.certs.prune_unused_cas(&fps);
         }
@@ -820,27 +1066,33 @@ impl NodeProxyState {
     }
 
     pub fn delete_session(&self, session_id: &str) -> bool {
-        let _ck = self.checkpoint_lock.lock().unwrap();
-        let (removed, active_fps, payload) = {
+        let lk = self.session_locks.get(session_id);
+        let guard = lk.lock().unwrap();
+        let (removed, active_fps, removed_ip) = {
             let mut inner = self.sessions.write().unwrap();
             let rem = inner.by_id.remove(session_id);
             if let Some(ref r) = rem {
-                if inner
+                let evicted_ip = if inner
                     .by_ip
                     .get(&r.pod_ip)
                     .is_some_and(|cur| Arc::ptr_eq(cur, r))
                 {
                     inner.by_ip.remove(&r.pod_ip);
-                }
+                    Some(r.pod_ip.clone())
+                } else {
+                    None
+                };
                 let fps = self.active_ca_fps_locked(&inner);
-                let payload = self.snapshot_checkpoint_locked(&inner);
-                (true, Some(fps), payload)
+                (true, Some(fps), evicted_ip)
             } else {
                 (false, None, None)
             }
         };
+        if let Some(ip) = removed_ip {
+            self.agent_pool.evict_ip(&ip);
+        }
         if removed {
-            self.write_checkpoint(payload);
+            self.sync_session_checkpoint_with_lock(session_id, &guard);
         }
         if let Some(fps) = active_fps {
             self.certs.prune_unused_cas(&fps);
@@ -880,8 +1132,7 @@ impl NodeProxyState {
 
     pub fn reap_expired(&self) -> usize {
         let now = now_unix_secs();
-        let _ck = self.checkpoint_lock.lock().unwrap();
-        let (reaped, active_fps, payload) = {
+        let (reaped, active_fps, expired_ids, expired_ips) = {
             let mut inner = self.sessions.write().unwrap();
             let expired_ids: Vec<String> = inner
                 .by_id
@@ -890,27 +1141,33 @@ impl NodeProxyState {
                 .map(|(sid, _)| sid.clone())
                 .collect();
             let n = expired_ids.len();
-            for sid in expired_ids {
-                if let Some(sess) = inner.by_id.remove(&sid) {
+            let mut expired_ips = Vec::with_capacity(n);
+            for sid in &expired_ids {
+                if let Some(sess) = inner.by_id.remove(sid) {
                     if inner
                         .by_ip
                         .get(&sess.pod_ip)
                         .is_some_and(|cur| Arc::ptr_eq(cur, &sess))
                     {
                         inner.by_ip.remove(&sess.pod_ip);
+                        expired_ips.push(sess.pod_ip.clone());
                     }
                 }
             }
             if n > 0 {
                 let fps = self.active_ca_fps_locked(&inner);
-                let payload = self.snapshot_checkpoint_locked(&inner);
-                (n, Some(fps), payload)
+                (n, Some(fps), expired_ids, expired_ips)
             } else {
-                (0, None, None)
+                (0, None, Vec::new(), Vec::new())
             }
         };
+        for ip in expired_ips {
+            self.agent_pool.evict_ip(&ip);
+        }
         if reaped > 0 {
-            self.write_checkpoint(payload);
+            for sid in &expired_ids {
+                self.sync_session_checkpoint(sid);
+            }
             log_line(&format!("reaped {reaped} expired sessions"));
         }
         if let Some(fps) = active_fps {
@@ -928,8 +1185,7 @@ impl NodeProxyState {
         phase: &str,
     ) -> usize {
         let norm_ip = normalize_ip(pod_ip);
-        let _ck = self.checkpoint_lock.lock().unwrap();
-        let (evicted, active_fps, payload) = {
+        let (evicted, active_fps, to_evict, evicted_ips) = {
             let mut inner = self.sessions.write().unwrap();
             let to_evict: Vec<String> = inner
                 .by_id
@@ -949,30 +1205,39 @@ impl NodeProxyState {
                 .map(|(sid, _)| sid.clone())
                 .collect();
             let n = to_evict.len();
-            for sid in to_evict {
-                if let Some(sess) = inner.by_id.remove(&sid) {
+            let mut evicted_ips = Vec::with_capacity(n + 1);
+            for sid in &to_evict {
+                if let Some(sess) = inner.by_id.remove(sid) {
                     if inner
                         .by_ip
                         .get(&sess.pod_ip)
                         .is_some_and(|cur| Arc::ptr_eq(cur, &sess))
                     {
                         inner.by_ip.remove(&sess.pod_ip);
+                        evicted_ips.push(sess.pod_ip.clone());
                     }
                     log_line(&format!(
                         "pod-watch evicted session: {sid} event={event_type} phase={phase}"
                     ));
                 }
             }
+            if event_type == "DELETED" && !norm_ip.is_empty() && !inner.by_ip.contains_key(&norm_ip) {
+                evicted_ips.push(norm_ip.clone());
+            }
             if n > 0 {
                 let fps = self.active_ca_fps_locked(&inner);
-                let payload = self.snapshot_checkpoint_locked(&inner);
-                (n, Some(fps), payload)
+                (n, Some(fps), to_evict, evicted_ips)
             } else {
-                (0, None, None)
+                (0, None, Vec::new(), evicted_ips)
             }
         };
+        for ip in evicted_ips {
+            self.agent_pool.evict_ip(&ip);
+        }
         if evicted > 0 {
-            self.write_checkpoint(payload);
+            for sid in &to_evict {
+                self.sync_session_checkpoint(sid);
+            }
         }
         if let Some(fps) = active_fps {
             self.certs.prune_unused_cas(&fps);
@@ -1001,8 +1266,7 @@ impl NodeProxyState {
             .filter(|ip| !ip.is_empty())
             .collect();
 
-        let _ck = self.checkpoint_lock.lock().unwrap();
-        let (evicted, active_fps, payload) = {
+        let (evicted, active_fps, to_evict, evicted_ips) = {
             let mut inner = self.sessions.write().unwrap();
             let to_evict: Vec<String> = inner
                 .by_id
@@ -1027,14 +1291,16 @@ impl NodeProxyState {
                 .map(|(sid, _)| sid.clone())
                 .collect();
             let n = to_evict.len();
-            for sid in to_evict {
-                if let Some(sess) = inner.by_id.remove(&sid) {
+            let mut evicted_ips = Vec::with_capacity(n);
+            for sid in &to_evict {
+                if let Some(sess) = inner.by_id.remove(sid) {
                     if inner
                         .by_ip
                         .get(&sess.pod_ip)
                         .is_some_and(|cur| Arc::ptr_eq(cur, &sess))
                     {
                         inner.by_ip.remove(&sess.pod_ip);
+                        evicted_ips.push(sess.pod_ip.clone());
                     }
                     log_line(&format!(
                         "pod-watch reconciled missing pod: {sid} {}",
@@ -1044,14 +1310,18 @@ impl NodeProxyState {
             }
             if n > 0 {
                 let fps = self.active_ca_fps_locked(&inner);
-                let payload = self.snapshot_checkpoint_locked(&inner);
-                (n, Some(fps), payload)
+                (n, Some(fps), to_evict, evicted_ips)
             } else {
-                (0, None, None)
+                (0, None, Vec::new(), Vec::new())
             }
         };
+        for ip in evicted_ips {
+            self.agent_pool.evict_ip(&ip);
+        }
         if evicted > 0 {
-            self.write_checkpoint(payload);
+            for sid in &to_evict {
+                self.sync_session_checkpoint(sid);
+            }
         }
         if let Some(fps) = active_fps {
             self.certs.prune_unused_cas(&fps);
@@ -1115,9 +1385,10 @@ mod tests {
     use crate::node_proxy::certs::{ensure_egress_ca, CertManager};
     use crate::node_proxy::config::K8sWatchConfig;
 
-    fn test_state(dir: &std::path::Path) -> NodeProxyState {
+    fn test_state_with_file(dir: &std::path::Path, state_file: Option<String>) -> NodeProxyState {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = fs::create_dir_all(dir);
         let (cert, key) = ensure_egress_ca(dir, None, None).unwrap();
         let certs = Arc::new(CertManager::new(dir).unwrap());
         let cfg = NodeProxyConfig {
@@ -1130,7 +1401,7 @@ mod tests {
             gateway_port: 0,
             hmac_key: b"k1".to_vec(),
             agent_hmac_key: b"k2".to_vec(),
-            state_file: None,
+            state_file,
             identity_token_file: "/nonexistent".into(),
             sts_endpoint: None,
             allow_loopback_target: false,
@@ -1157,6 +1428,163 @@ mod tests {
             ready_file: None,
         };
         NodeProxyState::new(cfg, cert, key, certs).unwrap()
+    }
+
+    fn test_state(dir: &std::path::Path) -> NodeProxyState {
+        test_state_with_file(dir, None)
+    }
+
+    #[test]
+    fn test_sharded_checkpoint_roundtrip_patch_and_v1_migration() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sbx-shard-ckpt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state_file = dir.join("node-proxy.enc").to_string_lossy().to_string();
+
+        // 1. Sharded upsert + patch_person + delete
+        let st1 = test_state_with_file(&dir, Some(state_file.clone()));
+        st1.upsert_session(
+            "s-one",
+            &json!({
+                "podName": "pod-1",
+                "podUid": "uid-1",
+                "podIp": "10.77.1.11",
+                "ttlSeconds": 3600,
+                "edge": {
+                    "intercept": ["github.com"],
+                    "github": { "domains": ["api.github.com"], "people": {} }
+                }
+            }),
+        )
+        .unwrap();
+        st1.upsert_session(
+            "s-two",
+            &json!({
+                "podName": "pod-2",
+                "podUid": "uid-2",
+                "podIp": "10.77.1.12",
+                "ttlSeconds": 3600,
+            }),
+        )
+        .unwrap();
+        assert!(st1
+            .patch_person("s-one", "alice", Some("ghp_alice"), Some("alice-gh"))
+            .unwrap());
+
+        let shard1 = checkpoint_session_path(&state_file, "s-one");
+        let shard2 = checkpoint_session_path(&state_file, "s-two");
+        assert!(shard1.exists());
+        assert!(shard2.exists());
+        assert_eq!(
+            fs::metadata(&state_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&shard1).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        assert!(st1.delete_session("s-two"));
+        assert!(!shard2.exists());
+
+        // Reload in fresh state -> s-one (with alice) survives, s-two stays gone
+        let st2 = test_state_with_file(&dir, Some(state_file.clone()));
+        assert_eq!(st2.load_checkpoint(), 1);
+        let s1 = st2.lookup_by_ip("10.77.1.11").expect("s-one restored");
+        assert_eq!(s1.session_id, "s-one");
+        let (tok, _) = s1.edge.as_ref().unwrap().github_auth("token sbx-gh-alice");
+        assert_eq!(tok.as_deref(), Some("token ghp_alice"));
+        assert!(st2.lookup_by_ip("10.77.1.12").is_none());
+
+        // 2. Legacy v1 monolithic file migrates cleanly to sharded v2 on load
+        let legacy_dir = std::env::temp_dir().join(format!("sbx-v1-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&legacy_dir);
+        let legacy_state = legacy_dir.join("legacy.enc").to_string_lossy().to_string();
+        let exp = now_unix_secs() + 3600.0;
+        write_checkpoint_atomic_opts(
+            &legacy_state,
+            b"k1",
+            &json!({
+                "version": 1,
+                "savedAt": now_unix_secs(),
+                "sessions": [
+                    { "sessionId": "v1-a", "podName": "p-a", "podUid": "u-a", "podIp": "10.77.2.1", "expiresAt": exp },
+                    { "sessionId": "v1-expired", "podName": "p-x", "podUid": "u-x", "podIp": "10.77.2.2", "expiresAt": now_unix_secs() - 10.0 }
+                ]
+            }),
+            true,
+        )
+        .unwrap();
+        let st_mig = test_state_with_file(&legacy_dir, Some(legacy_state.clone()));
+        assert_eq!(st_mig.load_checkpoint(), 1);
+        assert!(st_mig.lookup_by_ip("10.77.2.1").is_some());
+        assert!(checkpoint_session_path(&legacy_state, "v1-a").exists());
+        assert!(!checkpoint_session_path(&legacy_state, "v1-expired").exists());
+        let manifest = read_checkpoint(&legacy_state, b"k1").unwrap();
+        assert_eq!(manifest["version"], 2);
+        assert_eq!(manifest["mode"], "sharded");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&legacy_dir);
+    }
+
+    #[test]
+    fn test_concurrent_per_sandbox_checkpoints() {
+        let dir = std::env::temp_dir().join(format!("sbx-conc-ckpt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state_file = dir.join("conc.enc").to_string_lossy().to_string();
+        let st = Arc::new(test_state_with_file(&dir, Some(state_file.clone())));
+
+        let mut handles = Vec::new();
+        for i in 0..16usize {
+            let st_c = st.clone();
+            handles.push(std::thread::spawn(move || {
+                let sid = format!("sess-{i}");
+                let ip = format!("10.77.5.{}", 10 + i);
+                st_c.upsert_session(
+                    &sid,
+                    &json!({
+                        "podName": format!("pod-{i}"),
+                        "podUid": format!("uid-{i}"),
+                        "podIp": ip,
+                        "ttlSeconds": 3600,
+                        "edge": {
+                            "intercept": ["github.com"],
+                            "github": { "domains": ["api.github.com"], "people": {} }
+                        }
+                    }),
+                )
+                .unwrap();
+                assert!(st_c
+                    .patch_person(&sid, "bob", Some(&format!("tok-{i}")), Some("bob"))
+                    .unwrap());
+                if i % 2 == 1 {
+                    assert!(st_c.delete_session(&sid));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(st.active_count(), 8);
+
+        let st_reloaded = test_state_with_file(&dir, Some(state_file.clone()));
+        assert_eq!(st_reloaded.load_checkpoint(), 8);
+        for i in 0..16usize {
+            let sid = format!("sess-{i}");
+            let shard = checkpoint_session_path(&state_file, &sid);
+            let ip = format!("10.77.5.{}", 10 + i);
+            if i % 2 == 0 {
+                assert!(shard.exists(), "missing shard for {sid}");
+                let s = st_reloaded.lookup_by_ip(&ip).unwrap();
+                let (tok, _) = s.edge.as_ref().unwrap().github_auth("token sbx-gh-bob");
+                assert_eq!(tok.as_deref(), Some(format!("token tok-{i}").as_str()));
+            } else {
+                assert!(!shard.exists(), "deleted shard leaked for {sid}");
+                assert!(st_reloaded.lookup_by_ip(&ip).is_none());
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

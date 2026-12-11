@@ -104,7 +104,11 @@ async fn async_main(config: NodeProxyConfig) -> Result<(), String> {
             tokio::select! {
                 _ = tokio::time::sleep(reaper_interval) => {
                     let s = st_reap.clone();
-                    let _ = tokio::task::spawn_blocking(move || s.reap_expired()).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        s.reap_expired();
+                        s.agent_pool.prune_expired();
+                    })
+                    .await;
                 }
                 _ = reap_stop.changed() => {
                     if *reap_stop.borrow() {

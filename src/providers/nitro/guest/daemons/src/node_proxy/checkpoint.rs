@@ -1,11 +1,11 @@
-use crate::node_proxy::config::{log_line, random_hex};
+use crate::node_proxy::config::{log_line, random_hex, sha256_hex};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
 pub const CHECKPOINT_MAGIC_V1: &[u8; 8] = b"SBXCHK1\x00";
@@ -144,6 +144,39 @@ pub fn decrypt_checkpoint(master_key: &[u8], blob: &[u8]) -> Result<Vec<u8>, Str
     Ok(ctr_xor_v1(&enc_key, &nonce, ciphertext))
 }
 
+pub fn checkpoint_shard_dir(state_file: &str) -> PathBuf {
+    PathBuf::from(format!("{state_file}.d"))
+}
+
+pub fn checkpoint_session_path(state_file: &str, session_id: &str) -> PathBuf {
+    let digest = sha256_hex(session_id.as_bytes());
+    checkpoint_shard_dir(state_file)
+        .join("sessions")
+        .join(format!("{digest}.enc"))
+}
+
+pub fn unlink_checkpoint_quiet(path: &Path) {
+    if !path.as_os_str().is_empty() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn cleanup_stale_tmps_in_dir(dir: &Path) {
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.ends_with(".tmp") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 pub fn cleanup_stale_checkpoint_tmps(path: &str) {
     if path.is_empty() {
         return;
@@ -166,10 +199,11 @@ pub fn cleanup_stale_checkpoint_tmps(path: &str) {
     }
 }
 
-pub fn write_checkpoint_atomic(
+pub fn write_checkpoint_atomic_opts(
     path: &str,
     master_key: &[u8],
     payload: &serde_json::Value,
+    sync_dir: bool,
 ) -> Result<(), String> {
     let p = Path::new(path);
     if let Some(parent) = p.parent().filter(|s| !s.as_os_str().is_empty()) {
@@ -199,9 +233,11 @@ pub fn write_checkpoint_atomic(
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("chmod temp checkpoint failed: {e}"))?;
         fs::rename(&tmp, p).map_err(|e| format!("rename checkpoint failed: {e}"))?;
-        if let Some(parent) = p.parent().filter(|s| !s.as_os_str().is_empty()) {
-            if let Ok(dir_f) = fs::File::open(parent) {
-                let _ = dir_f.sync_all();
+        if sync_dir {
+            if let Some(parent) = p.parent().filter(|s| !s.as_os_str().is_empty()) {
+                if let Ok(dir_f) = fs::File::open(parent) {
+                    let _ = dir_f.sync_all();
+                }
             }
         }
         Ok(())
@@ -210,6 +246,15 @@ pub fn write_checkpoint_atomic(
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+#[allow(dead_code)]
+pub fn write_checkpoint_atomic(
+    path: &str,
+    master_key: &[u8],
+    payload: &serde_json::Value,
+) -> Result<(), String> {
+    write_checkpoint_atomic_opts(path, master_key, payload, true)
 }
 
 pub fn read_checkpoint(path: &str, master_key: &[u8]) -> Option<serde_json::Value> {

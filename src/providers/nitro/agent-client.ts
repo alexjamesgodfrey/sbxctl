@@ -99,6 +99,8 @@ export class AgentRequestError extends Error {
   }
 }
 
+class CrossNodeGatewayError extends Error {}
+
 export type ProxyPodFn = (
   podName: string,
   port: number,
@@ -800,6 +802,23 @@ export type AgentClaimStreamResult =
       readonly topology: "direct" | "tunnel"
     }
 
+export type AgentClaimSessionResult =
+  | {
+      readonly status: 200
+      readonly topology: "direct" | "tunnel"
+      readonly done: Promise<void>
+      readonly sessionRegistered: boolean
+      readonly agentStarted: boolean
+    }
+  | {
+      readonly status: 404
+      readonly topology: "direct" | "tunnel"
+    }
+  | {
+      readonly status: 409
+      readonly topology: "direct" | "tunnel"
+    }
+
 export interface AgentExecRequest {
   readonly cmd: ReadonlyArray<string>
   readonly stdinB64?: string
@@ -919,6 +938,7 @@ export class AgentClient {
   private readonly probeInFlight = new Map<string, Promise<boolean>>()
   private readonly directNodeBackoff = new Map<string, number>()
   private readonly failedDirectNodes = new Map<string, number>()
+  private readonly claimSessionUnsupported = new Map<string, number>()
 
   constructor(options: AgentClientOptions) {
     this.gatewayHmacKey = toBuffer(options.gatewayHmacKey)
@@ -941,10 +961,12 @@ export class AgentClient {
       this.topologyByCluster.delete(clusterKey)
       this.directNodeBackoff.clear()
       this.failedDirectNodes.clear()
+      this.claimSessionUnsupported.delete(clusterKey)
     } else {
       this.topologyByCluster.clear()
       this.directNodeBackoff.clear()
       this.failedDirectNodes.clear()
+      this.claimSessionUnsupported.clear()
     }
   }
 
@@ -963,6 +985,7 @@ export class AgentClient {
     this.topologyByCluster.clear()
     this.directNodeBackoff.clear()
     this.failedDirectNodes.clear()
+    this.claimSessionUnsupported.clear()
   }
 
   /** Current cached topology mode for inspection/testing. */
@@ -1115,11 +1138,23 @@ export class AgentClient {
     throw new AgentUnavailableError(`agent gateway unavailable for pod ${target.podIp} (cluster ${clusterKey})`)
   }
 
-  private gatewayHeaders(target: AgentTarget, method: string, pathWithQuery: string, bodyBytes?: Buffer | string, extra?: Record<string, string>): Record<string, string> {
-    const hmac = signSbxAdminRequest(this.gatewayHmacKey, method, pathWithQuery, bodyBytes, this.nowSec?.())
+  private gatewayHeaders(
+    target: AgentTarget,
+    method: string,
+    pathWithQuery: string,
+    bodyBytes?: Buffer | string,
+    extra?: Record<string, string>,
+    adminKey?: Buffer | Uint8Array | string,
+  ): Record<string, string> {
+    const nowSec = this.nowSec?.() ?? Date.now() / 1000
+    const hmac = signSbxAdminRequest(this.gatewayHmacKey, method, pathWithQuery, bodyBytes, nowSec)
+    const adminSig = adminKey
+      ? signSbxAdminRequest(adminKey, method, pathWithQuery, bodyBytes, nowSec)["X-Sbx-Signature"]
+      : undefined
     const bearer = `Bearer ${target.podToken}`
     return {
       ...hmac,
+      ...(adminSig ? { "X-Sbx-Admin-Signature": adminSig } : {}),
       "X-Sbx-Agent-Auth": bearer,
       Authorization: bearer,
       ...(target.certSha256 ? { "X-Sbx-Agent-Cert-Sha256": target.certSha256 } : {}),
@@ -1134,6 +1169,8 @@ export class AgentClient {
     opts: {
       readonly body?: string
       readonly extraHeaders?: Record<string, string>
+      readonly adminKey?: Buffer | Uint8Array | string
+      readonly expectedGatewayPodName?: string
       readonly timeoutMs?: number
       readonly signal?: AbortSignal
       readonly idempotent: boolean
@@ -1145,7 +1182,10 @@ export class AgentClient {
       preferFreshGateway = false,
     ): Promise<{ readonly res: Response; readonly topology: "direct" | "tunnel" }> => {
       const { baseUrl, topology, clusterKey, directHost, tunnel } = await this.resolveGateway(target, forceTunnel, preferFreshGateway)
-      const headers = this.gatewayHeaders(target, method, pathWithQuery, opts.body, opts.extraHeaders)
+      if (opts.expectedGatewayPodName && topology === "tunnel" && tunnel?.podName !== opts.expectedGatewayPodName) {
+        throw new CrossNodeGatewayError(`tunnel gateway ${tunnel?.podName ?? "none"} does not match ${opts.expectedGatewayPodName}`)
+      }
+      const headers = this.gatewayHeaders(target, method, pathWithQuery, opts.body, opts.extraHeaders, opts.adminKey)
       const init: Record<string, unknown> = {
         method,
         headers,
@@ -1208,40 +1248,15 @@ export class AgentClient {
     }
   }
 
-  private async postLineStream(
-    target: AgentTarget,
-    action: "claim" | "rollback",
-    payload: Record<string, unknown>,
+  private consumeLineStream(
+    res: Response,
+    action: string,
     onLine?: (line: string) => void,
     signal?: AbortSignal,
-    opts: { readonly timeoutMs?: number } = {},
-  ): Promise<AgentClaimStreamResult> {
-    const path = `/pods/${target.podIp}/v1/${action}?stream=1`
-    const body = JSON.stringify(payload)
-    const { res, topology } = await this.fetchGateway(target, "POST", path, {
-      body,
-      extraHeaders: { "content-type": "application/json" },
-      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-      ...(signal ? { signal } : {}),
-      idempotent: false,
-    })
-
-    if (res.status === 409) {
-      await res.body?.cancel().catch(() => undefined)
-      return { status: 409, topology }
-    }
-    if (res.status === 502 || res.status === 503 || res.status === 504) {
-      const errBody = await res.text().catch(() => "")
-      throw new AgentUnavailableError(`agent ${action} unavailable (HTTP ${res.status}): ${errBody.slice(0, 200)}`)
-    }
-    if (res.status < 200 || res.status >= 300) {
-      const errBody = await res.text().catch(() => "")
-      throw new AgentRequestError(`agent ${action} failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`, res.status, errBody)
-    }
-
+  ): Promise<void> {
     const bodyStream = res.body
     if (!bodyStream) {
-      return { status: 200, topology, done: Promise.resolve() }
+      return Promise.resolve()
     }
 
     const reader = bodyStream.getReader()
@@ -1252,7 +1267,7 @@ export class AgentClient {
     if (signal?.aborted) onAbort()
     else signal?.addEventListener("abort", onAbort, { once: true })
 
-    const done = (async () => {
+    return (async () => {
       let buf = ""
       let reachedEof = false
       try {
@@ -1290,8 +1305,121 @@ export class AgentClient {
         }
       }
     })()
+  }
 
+  private async postLineStream(
+    target: AgentTarget,
+    action: "claim" | "rollback",
+    payload: Record<string, unknown>,
+    onLine?: (line: string) => void,
+    signal?: AbortSignal,
+    opts: { readonly timeoutMs?: number } = {},
+  ): Promise<AgentClaimStreamResult> {
+    const path = `/pods/${target.podIp}/v1/${action}?stream=1`
+    const body = JSON.stringify(payload)
+    const { res, topology } = await this.fetchGateway(target, "POST", path, {
+      body,
+      extraHeaders: { "content-type": "application/json" },
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(signal ? { signal } : {}),
+      idempotent: false,
+    })
+
+    if (res.status === 409) {
+      await res.body?.cancel().catch(() => undefined)
+      return { status: 409, topology }
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      const errBody = await res.text().catch(() => "")
+      throw new AgentUnavailableError(`agent ${action} unavailable (HTTP ${res.status}): ${errBody.slice(0, 200)}`)
+    }
+    if (res.status < 200 || res.status >= 300) {
+      const errBody = await res.text().catch(() => "")
+      throw new AgentRequestError(`agent ${action} failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`, res.status, errBody)
+    }
+
+    const done = this.consumeLineStream(res, action, onLine, signal)
     return { status: 200, topology, done }
+  }
+
+  /**
+   * Consolidate standby pod claim + shared node-proxy session registration (+ optional deferred start)
+   * into a single Agent Gateway round-trip (`POST /pods/<podIp>/v1/claim-session?stream=1`).
+   * Returns `{ status: 404 }` when talking to an older `node-proxy` that lacks this endpoint.
+   */
+  async claimWithSession(
+    target: AgentTarget,
+    opts: {
+      readonly claim: Record<string, unknown>
+      readonly sessionId?: string
+      readonly session?: Record<string, unknown>
+      readonly adminKey?: Buffer | Uint8Array | string
+      readonly expectedGatewayPodName?: string
+      readonly autoStart?: boolean
+      readonly onLine?: (line: string) => void
+      readonly signal?: AbortSignal
+      readonly timeoutMs?: number
+    },
+  ): Promise<AgentClaimSessionResult> {
+    const clusterKey = target.clusterKey ?? "default"
+    const unsupportedUntil = this.claimSessionUnsupported.get(clusterKey)
+    if (unsupportedUntil !== undefined) {
+      if (Date.now() < unsupportedUntil) {
+        return { status: 404, topology: "direct" }
+      }
+      this.claimSessionUnsupported.delete(clusterKey)
+    }
+
+    const path = `/pods/${target.podIp}/v1/claim-session?stream=1`
+    const hasSession = Boolean(opts.sessionId && opts.session)
+    const body = JSON.stringify({
+      claim: opts.claim,
+      ...(hasSession ? { sessionId: opts.sessionId, session: opts.session } : {}),
+      autoStart: Boolean(opts.autoStart),
+    })
+    let res: Response
+    let topology: "direct" | "tunnel"
+    try {
+      const fetched = await this.fetchGateway(target, "POST", path, {
+        body,
+        extraHeaders: { "content-type": "application/json" },
+        ...(hasSession && opts.adminKey ? { adminKey: opts.adminKey } : {}),
+        ...(hasSession && opts.expectedGatewayPodName ? { expectedGatewayPodName: opts.expectedGatewayPodName } : {}),
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+        idempotent: false,
+      })
+      res = fetched.res
+      topology = fetched.topology
+    } catch (cause) {
+      if (cause instanceof CrossNodeGatewayError) {
+        return { status: 404, topology: "tunnel" }
+      }
+      throw cause
+    }
+
+    if (res.status === 404) {
+      this.claimSessionUnsupported.set(clusterKey, Date.now() + DEFAULT_TOPOLOGY_TTL_MS)
+      await res.body?.cancel().catch(() => undefined)
+      return { status: 404, topology }
+    }
+    if (res.status === 409) {
+      await res.body?.cancel().catch(() => undefined)
+      return { status: 409, topology }
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      const errBody = await res.text().catch(() => "")
+      throw new AgentUnavailableError(`agent claim-session unavailable (HTTP ${res.status}): ${errBody.slice(0, 200)}`)
+    }
+    if (res.status < 200 || res.status >= 300) {
+      const errBody = await res.text().catch(() => "")
+      throw new AgentRequestError(`agent claim-session failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`, res.status, errBody)
+    }
+
+    const sessionRegistered = res.headers.get("x-sbx-session-registered") === "1"
+    const agentStarted = res.headers.get("x-sbx-agent-started") === "1"
+    const done = this.consumeLineStream(res, "claimSession", opts.onLine, opts.signal)
+    return { status: 200, topology, done, sessionRegistered, agentStarted }
   }
 
   /**

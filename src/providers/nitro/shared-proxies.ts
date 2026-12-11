@@ -824,6 +824,56 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
       }) ?? null
   }
 
+  const prepareNodeProxySession = async (opts: {
+    readonly podName: string
+    readonly podUid: string
+    readonly podIp: string
+    readonly boot: string
+    readonly sandboxName: string
+    readonly lifetimeSeconds: number
+    readonly edgeSidecar?: SidecarSpec
+    readonly placeholderAkid?: string
+    readonly egressRoutes?: Readonly<Record<string, ReadonlyArray<readonly [string, string]>>>
+    readonly prefetchedSecrets?: ReadonlyMap<string, Readonly<Record<string, string>>>
+  }): Promise<{ readonly sessionId: string; readonly payload: Record<string, unknown> } | null> => {
+    if (!opts.edgeSidecar && !opts.egressRoutes) return null
+    const sessionId = proxySessionId(opts.podName, opts.boot)
+    const payload = await buildNodeProxySessionPayload({
+      sessionId,
+      podName: opts.podName,
+      podUid: opts.podUid,
+      podIp: opts.podIp,
+      sandboxName: opts.sandboxName,
+      region: config.region,
+      lifetimeSeconds: opts.lifetimeSeconds,
+      ...(opts.edgeSidecar ? { edgeSidecar: opts.edgeSidecar } : {}),
+      ...(opts.placeholderAkid ? { placeholderAkid: opts.placeholderAkid } : {}),
+      ...(opts.egressRoutes ? { egressRoutes: opts.egressRoutes } : {}),
+      readSecret: aws.readSecret,
+      ...(opts.prefetchedSecrets ? { prefetchedSecrets: opts.prefetchedSecrets } : {}),
+    })
+    return { sessionId, payload }
+  }
+
+  const recordActiveNodeSession = (opts: {
+    readonly sessionId: string
+    readonly podName: string
+    readonly podUid: string
+    readonly sandboxKey: string
+    readonly nodeName: string
+    readonly payload: Record<string, unknown>
+  }): void => {
+    activeNodeSessions.set(opts.sessionId, {
+      sessionId: opts.sessionId,
+      podName: opts.podName,
+      podUid: opts.podUid,
+      sandboxKey: opts.sandboxKey,
+      nodeName: opts.nodeName,
+      expiresAtMs: Date.now() + Number(opts.payload.ttlSeconds) * 1000,
+      payload: opts.payload,
+    })
+  }
+
   const registerSharedSessionsForPod = async (opts: {
     readonly podName: string
     readonly podUid: string
@@ -880,23 +930,21 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
           ...(opts.restore ? { restore: opts.restore } : {}),
         })
       : null
-    const nodePayload =
-      opts.registerNode && (opts.edgeSidecar || opts.egressRoutes)
-        ? await buildNodeProxySessionPayload({
-            sessionId: sid,
-            podName: opts.podName,
-            podUid: opts.podUid,
-            podIp: opts.podIp,
-            sandboxName: opts.sandboxName,
-            region: config.region,
-            lifetimeSeconds: opts.lifetimeSeconds,
-            ...(opts.edgeSidecar ? { edgeSidecar: opts.edgeSidecar } : {}),
-            ...(opts.placeholderAkid ? { placeholderAkid: opts.placeholderAkid } : {}),
-            ...(opts.egressRoutes ? { egressRoutes: opts.egressRoutes } : {}),
-            readSecret: aws.readSecret,
-            ...(opts.prefetchedSecrets ? { prefetchedSecrets: opts.prefetchedSecrets } : {}),
-          })
-        : null
+    const preparedNode = opts.registerNode
+      ? await prepareNodeProxySession({
+          podName: opts.podName,
+          podUid: opts.podUid,
+          podIp: opts.podIp,
+          boot: opts.boot,
+          sandboxName: opts.sandboxName,
+          lifetimeSeconds: opts.lifetimeSeconds,
+          ...(opts.edgeSidecar ? { edgeSidecar: opts.edgeSidecar } : {}),
+          ...(opts.placeholderAkid ? { placeholderAkid: opts.placeholderAkid } : {}),
+          ...(opts.egressRoutes ? { egressRoutes: opts.egressRoutes } : {}),
+          ...(opts.prefetchedSecrets ? { prefetchedSecrets: opts.prefetchedSecrets } : {}),
+        })
+      : null
+    const nodePayload = preparedNode?.payload ?? null
 
     let snapRegistered = false
     let nodeRegistered = false
@@ -939,13 +987,12 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
           tasks.push(
             withProxyAuthRetry("node-proxy", (_info, client) => client.putSession(target, sid, nodePayload)).then(() => {
               nodeRegistered = true
-              activeNodeSessions.set(sid, {
+              recordActiveNodeSession({
                 sessionId: sid,
                 podName: opts.podName,
                 podUid: opts.podUid,
                 sandboxKey: opts.sandboxKey,
                 nodeName: opts.nodeName,
-                expiresAtMs: Date.now() + Number(nodePayload.ttlSeconds) * 1000,
                 payload: nodePayload,
               })
             }),
@@ -1460,6 +1507,8 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     lookupProxyForNode,
     handleProxyRestart,
     ensureProxyRestartHook,
+    prepareNodeProxySession,
+    recordActiveNodeSession,
     registerSharedSessionsForPod,
     warmTransportForNode,
     cleanupProxySessionsFor,

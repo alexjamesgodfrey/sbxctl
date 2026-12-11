@@ -278,7 +278,7 @@ async fn serve_egress_tls<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await
         {
-            Ok((keep, _)) => {
+            Ok((keep, _up_keep, _)) => {
                 let client_close = req
                     .header_first("Connection")
                     .is_some_and(|v| v.eq_ignore_ascii_case("close"));

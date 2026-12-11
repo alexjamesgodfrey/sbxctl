@@ -3408,7 +3408,23 @@ _sbx_mount_root() {
   local ldir="${1:-/}"
   _sbx_refresh_disk_vars
   mkdir -p "$UPPER_DIR" "$WORK_DIR" "$DOCKER_DIR" || return 1
-  mount -t overlay overlay -o "lowerdir=${ldir},upperdir=${UPPER_DIR},workdir=${WORK_DIR}" "$ROOT" || return 1
+  rm -rf "$WORK_DIR/work/incompat" 2>/dev/null || true
+  local disk_mode=""
+  if [ -s "${NITRO_DIR}/disk-mode" ]; then
+    disk_mode=$(cat "${NITRO_DIR}/disk-mode" 2>/dev/null || echo "ebs")
+  elif [ -d "${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}" ]; then
+    disk_mode="ephemeral"
+  else
+    disk_mode="ebs"
+  fi
+  if [ "$disk_mode" = "ephemeral" ] && [ "${SBX_OVERLAY_VOLATILE:-1}" != "0" ]; then
+    if ! mount -t overlay overlay -o "lowerdir=${ldir},upperdir=${UPPER_DIR},workdir=${WORK_DIR},volatile" "$ROOT" 2>/dev/null; then
+      rm -rf "$WORK_DIR/work/incompat" 2>/dev/null || true
+      mount -t overlay overlay -o "lowerdir=${ldir},upperdir=${UPPER_DIR},workdir=${WORK_DIR}" "$ROOT" || return 1
+    fi
+  else
+    mount -t overlay overlay -o "lowerdir=${ldir},upperdir=${UPPER_DIR},workdir=${WORK_DIR}" "$ROOT" || return 1
+  fi
   local dir file
   for dir in proc sys dev; do
     mount --rbind "/$dir" "$ROOT/$dir" || return 1
@@ -3760,7 +3776,7 @@ _sbx_start_timeout() {
 _sbx_stop_guest_pids() {
   local main_child="${1:-}"
   if [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ]; then
-    env -u SBX_AGENT_TOKEN_HASH timeout 5 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
+    env -u SBX_AGENT_TOKEN_HASH SBX_STOP_NO_SYNC=1 timeout 5 chroot "$ROOT" /run/sbx/stop.sh --no-sync >/dev/null 2>&1 || true
   fi
   if [ -d /proc ] && command -v python3 >/dev/null 2>&1; then
     python3 - "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" "$LAZY_PIDS_FILE" "$LAZY_DAEMON_PID_FILE" <<'SBX_KILL_GUEST' 2>/dev/null || true

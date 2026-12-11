@@ -1191,8 +1191,9 @@ class SbxAgent:
                     except ValueError as e:
                         await send_json(writer, 400, "Bad Request", {"error": str(e)}, close=True)
                         break
-                    await self._handle_exec(raw_body, reader, writer)
-                    break
+                    keep = await self._handle_exec(raw_body, reader, writer)
+                    if not keep:
+                        break
                 elif method == "GET" and path == "/v1/tunnel":
                     await self._handle_tunnel(headers, qs, reader, writer)
                     break
@@ -1430,8 +1431,7 @@ class SbxAgent:
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: text/plain; charset=utf-8\r\n"
             b"Transfer-Encoding: chunked\r\n"
-            b"Cache-Control: no-cache\r\n"
-            b"Connection: close\r\n\r\n"
+            b"Cache-Control: no-cache\r\n\r\n"
         )
         await writer.drain()
 
@@ -1523,12 +1523,12 @@ class SbxAgent:
                     await send_chunk(writer, f"{line}\n".encode("utf-8"))
                     await send_final_chunk(writer)
                     await _cleanup_pending_stream_fifo()
-                    return False
+                    return not writer.is_closing()
                 if time.monotonic() > total_deadline:
                     await send_chunk(writer, f"{trigger_err_prefix}{timeout_prefix} open timeout\n".encode("utf-8"))
                     await send_final_chunk(writer)
                     await _cleanup_pending_stream_fifo()
-                    return False
+                    return not writer.is_closing()
                 try:
                     fd = await asyncio.wait_for(asyncio.shield(open_task), timeout=0.05)
                     break
@@ -1561,22 +1561,26 @@ class SbxAgent:
 
         loop.add_reader(fd, on_readable)
         buf = bytearray()
+        clean_done = False
         try:
             finished = False
             while not finished:
                 rem = total_deadline - time.monotonic()
                 if rem <= 0:
                     await send_chunk(writer, f"{trigger_err_prefix}{timeout_prefix} read timeout\n".encode("utf-8"))
+                    clean_done = True
                     break
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=rem)
                 except TimeoutError:
                     await send_chunk(writer, f"{trigger_err_prefix}{timeout_prefix} read timeout\n".encode("utf-8"))
+                    clean_done = True
                     break
                 if item is None:
                     if buf:
                         await send_chunk(writer, bytes(buf))
                         buf.clear()
+                    clean_done = True
                     break
                 buf.extend(item)
                 while True:
@@ -1589,6 +1593,7 @@ class SbxAgent:
                     stripped = line_bytes.decode("utf-8", errors="replace").strip()
                     if stripped in ("S:ready", "S:failed") or stripped.startswith("S:failed:"):
                         finished = True
+                        clean_done = True
                         break
             await send_final_chunk(writer)
         finally:
@@ -1605,7 +1610,7 @@ class SbxAgent:
                     os.unlink(stream_fifo)
             except OSError:
                 pass
-        return False
+        return clean_done and not writer.is_closing()
 
     async def _handle_rollback(self, raw_body: bytes, stream: bool, writer: asyncio.StreamWriter) -> bool:
         stage_dir = os.path.join(self.run_dir, "sbx-rollback-stage")
@@ -1686,46 +1691,46 @@ class SbxAgent:
         raw_body: bytes,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
-    ) -> None:
+    ) -> bool:
         try:
             body = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
             if not isinstance(body, dict):
                 raise ValueError("exec body must be JSON object")
         except Exception as e:
             await send_json(writer, 400, "Bad Request", {"error": f"invalid json: {e}"}, close=True)
-            return
+            return False
 
         cmd = body.get("cmd")
         if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
             await send_json(writer, 400, "Bad Request", {"error": "cmd must be a non-empty string array"}, close=True)
-            return
+            return False
 
         in_sandbox = body.get("inSandbox", True)
         if not isinstance(in_sandbox, bool):
             await send_json(writer, 400, "Bad Request", {"error": "inSandbox must be boolean"}, close=True)
-            return
+            return False
 
         stdin_b64 = body.get("stdinB64")
         stdin_bytes: bytes | None = None
         if stdin_b64 is not None:
             if not isinstance(stdin_b64, str):
                 await send_json(writer, 400, "Bad Request", {"error": "stdinB64 must be string"}, close=True)
-                return
+                return False
             try:
                 stdin_bytes = base64.b64decode(stdin_b64)
             except Exception as e:
                 await send_json(writer, 400, "Bad Request", {"error": f"invalid stdinB64: {e}"}, close=True)
-                return
+                return False
 
         req_env = body.get("env") or {}
         if not isinstance(req_env, dict):
             await send_json(writer, 400, "Bad Request", {"error": "env must be object"}, close=True)
-            return
+            return False
 
         cwd = body.get("cwd")
         if cwd is not None and not isinstance(cwd, str):
             await send_json(writer, 400, "Bad Request", {"error": "cwd must be string"}, close=True)
-            return
+            return False
 
         timeout_ms = body.get("timeoutMs")
         timeout_s: float | None = None
@@ -1737,7 +1742,7 @@ class SbxAgent:
                 or timeout_ms < 0
             ):
                 await send_json(writer, 400, "Bad Request", {"error": "timeoutMs must be non-negative number"}, close=True)
-                return
+                return False
             if timeout_ms > 0:
                 timeout_s = float(timeout_ms) / 1000.0
 
@@ -1754,7 +1759,7 @@ class SbxAgent:
                     except OSError:
                         msg = "sandbox boot failed"
                     await send_json(writer, 503, "Service Unavailable", {"error": msg}, close=True)
-                    return
+                    return False
                 if time.monotonic() > deadline:
                     await send_json(
                         writer,
@@ -1763,7 +1768,7 @@ class SbxAgent:
                         {"error": "sandbox filesystem was never mounted"},
                         close=True,
                     )
-                    return
+                    return False
                 await asyncio.sleep(0.01)
 
         child_env = {
@@ -1790,8 +1795,7 @@ class SbxAgent:
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: application/x-ndjson\r\n"
             b"Transfer-Encoding: chunked\r\n"
-            b"Cache-Control: no-cache\r\n"
-            b"Connection: close\r\n\r\n"
+            b"Cache-Control: no-cache\r\n\r\n"
         )
         await writer.drain()
 
@@ -1811,9 +1815,10 @@ class SbxAgent:
             await send_chunk(writer, err_line.encode("utf-8"))
             await send_chunk(writer, exit_line.encode("utf-8"))
             await send_final_chunk(writer)
-            return
+            return not writer.is_closing()
 
         write_lock = asyncio.Lock()
+        keep_alive = True
 
         def _kill_proc_group() -> None:
             try:
@@ -1854,6 +1859,7 @@ class SbxAgent:
                     await send_chunk(writer, line)
 
         async def watch_disconnect() -> None:
+            nonlocal keep_alive
             while True:
                 if writer.is_closing():
                     raise ConnectionResetError("client writer closing")
@@ -1863,6 +1869,8 @@ class SbxAgent:
                     raise ConnectionResetError(f"client disconnected: {e}") from e
                 if not extra:
                     raise ConnectionResetError("client closed connection")
+                keep_alive = False
+                await asyncio.Future()
 
         async def send_keepalives() -> None:
             if self.exec_keepalive_s <= 0:
@@ -1928,7 +1936,7 @@ class SbxAgent:
                 t.cancel()
             await proc.wait()
             await asyncio.gather(t_wait, t_disc, t_ka, t_in, t_out, t_err, return_exceptions=True)
-            return
+            return False
         finally:
             to_cancel = [t for t in (t_disc, t_ka) if not t.done()]
             for t in to_cancel:
@@ -1937,7 +1945,7 @@ class SbxAgent:
                 await asyncio.gather(*to_cancel, return_exceptions=True)
 
         if disconnected:
-            return
+            return False
         raw_rc = proc.returncode
         if timed_out:
             exit_code = 124
@@ -1953,6 +1961,7 @@ class SbxAgent:
         async with write_lock:
             await send_chunk(writer, (json.dumps(final_obj, separators=(",", ":")) + "\n").encode("utf-8"))
             await send_final_chunk(writer)
+        return keep_alive and not writer.is_closing()
 
     async def _handle_tunnel(
         self,

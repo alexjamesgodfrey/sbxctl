@@ -601,7 +601,7 @@ async fn serve_edge_tls<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await
         {
-            Ok((keep, _headers_sent)) => {
+            Ok((keep, _up_keep, _headers_sent)) => {
                 let client_close = req
                     .header_first("Connection")
                     .is_some_and(|v| v.eq_ignore_ascii_case("close"));

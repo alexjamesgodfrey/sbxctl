@@ -432,6 +432,10 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
   let runtimeCmEnsured = false
   let runtimeCmInFlight: Promise<string> | null = null
+  const pendingClaimPatches = new Map<
+    string,
+    { readonly boot: string; readonly sandboxKey: string; cancelled: boolean; promise: Promise<void> }
+  >()
   const ensureRuntimeConfigMap = async (opts?: { readonly force?: boolean }): Promise<string> => {
     if (!opts?.force && runtimeCmEnsured) return runtimeConfigMapName
     if (runtimeCmInFlight) return runtimeCmInFlight
@@ -1388,6 +1392,21 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       (Boolean(opts.running?.sharedProxy && opts.running.companions.length === 0) ||
         Boolean(metaHit?.sharedProxy && !metaHit.hasCustomSidecars))
 
+    // Cancel any background claim PATCH still in flight for this pod so it cannot race with stop/cleanup.
+    if (singlePodName) {
+      const pending = pendingClaimPatches.get(singlePodName)
+      if (pending) {
+        pending.cancelled = true
+        pendingClaimPatches.delete(singlePodName)
+      }
+    }
+    for (const [pName, pending] of pendingClaimPatches) {
+      if (pending.sandboxKey === pod || pName === pod) {
+        pending.cancelled = true
+        pendingClaimPatches.delete(pName)
+      }
+    }
+
     // S4 fix: deregister shared-proxy sessions BEFORE deleting the pod so VPC CNI cannot recycle the pod IP first.
     await Promise.race([
       sharedProxies.cleanupProxySessionsFor(pod, opts.running),
@@ -2290,14 +2309,80 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
           const claimAc = new AbortController()
           const bootStream = createBootStream(() => claimAc.abort())
-          let claimRes: Awaited<ReturnType<typeof client.claimStream>>
+          const hasRestore = Boolean(restore || candDirectRestoreJson)
+          const sameNodeProxy = nodeProxyByNode[candNode]
+          const hasSameNodeProxy = Boolean(sameNodeProxy?.ready && sameNodeProxy.podIp && sameNodeProxy.podName)
+          const preparedNode =
+            useSharedNodeProxy && sharedProxyInfo?.adminKey && typeof sharedProxies.prepareNodeProxySession === "function"
+              ? await sharedProxies.prepareNodeProxySession({
+                  podName: candName,
+                  podUid: candUid,
+                  podIp: candIp,
+                  boot,
+                  sandboxName: request.name,
+                  lifetimeSeconds: lifetime,
+                  ...(edgeSidecar ? { edgeSidecar } : {}),
+                  ...(placeholderAkid ? { placeholderAkid } : {}),
+                  ...(sharedEgressRoutes ? { egressRoutes: sharedEgressRoutes } : {}),
+                  prefetchedSecrets,
+                })
+              : null
+          const embedNodeSession = Boolean(preparedNode && sharedProxyInfo?.adminKey && hasSameNodeProxy)
+          const autoStart = !hasRestore && (!preparedNode || hasSameNodeProxy)
+
+          let claimDone: Promise<void>
+          let sessionRegistered = false
+          let agentStarted = false
           try {
-            claimRes = await client.claimStream(
-              target,
-              { ...claimPayloadObj, deferStart: true },
-              (line) => bootStream.pushLine(line),
-              claimAc.signal,
-            )
+            if (typeof client.claimWithSession === "function") {
+              const sessionRes = await client.claimWithSession(target, {
+                claim: { ...claimPayloadObj, deferStart: true },
+                ...(embedNodeSession && preparedNode && sharedProxyInfo?.adminKey && sameNodeProxy?.podName
+                  ? {
+                      sessionId: preparedNode.sessionId,
+                      session: preparedNode.payload,
+                      adminKey: sharedProxyInfo.adminKey,
+                      expectedGatewayPodName: sameNodeProxy.podName,
+                    }
+                  : {}),
+                autoStart,
+                onLine: (line) => bootStream.pushLine(line),
+                signal: claimAc.signal,
+              })
+              if (sessionRes.status === 409) {
+                if (candName === activeStandbyLease) releaseActiveStandbyLease(candName)
+                continue
+              }
+              if (sessionRes.status === 404) {
+                const legacyRes = await client.claimStream(
+                  target,
+                  { ...claimPayloadObj, deferStart: true },
+                  (line) => bootStream.pushLine(line),
+                  claimAc.signal,
+                )
+                if (legacyRes.status === 409) {
+                  if (candName === activeStandbyLease) releaseActiveStandbyLease(candName)
+                  continue
+                }
+                claimDone = legacyRes.done
+              } else {
+                claimDone = sessionRes.done
+                sessionRegistered = sessionRes.sessionRegistered
+                agentStarted = sessionRes.agentStarted
+              }
+            } else {
+              const legacyRes = await client.claimStream(
+                target,
+                { ...claimPayloadObj, deferStart: true },
+                (line) => bootStream.pushLine(line),
+                claimAc.signal,
+              )
+              if (legacyRes.status === 409) {
+                if (candName === activeStandbyLease) releaseActiveStandbyLease(candName)
+                continue
+              }
+              claimDone = legacyRes.done
+            }
           } catch (cause) {
             if (cause instanceof AgentUnavailableError) {
               // Topology C (gateway unreachable): fall back to K8s PATCH + WS --claim --stream.
@@ -2312,15 +2397,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             }
             throw cause
           }
-          if (claimRes.status === 409) {
-            if (candName === activeStandbyLease) releaseActiveStandbyLease(candName)
-            continue
-          }
 
           if (candName === activeStandbyLease) activeStandbyLease = undefined
           else releaseActiveStandbyLease()
 
-          void claimRes.done.then(
+          void claimDone.then(
             () => bootStream.finish({ ok: true }),
             (err) => bootStream.finish({ ok: false, error: shortMessage(err) }),
           )
@@ -2351,6 +2432,39 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               return patched
             })
 
+          const pendingPatch: {
+            readonly boot: string
+            readonly sandboxKey: string
+            cancelled: boolean
+            promise: Promise<void>
+          } = {
+            boot,
+            sandboxKey: pod,
+            cancelled: false,
+            promise: Promise.resolve(),
+          }
+          pendingClaimPatches.set(candName, pendingPatch)
+
+          if (sched) {
+            const optimisticPod: KubeObject = {
+              ...cand,
+              metadata: {
+                ...cand.metadata,
+                labels: {
+                  ...(cand.metadata?.labels ?? {}),
+                  [ROLE]: "sandbox",
+                  [SANDBOX]: pod,
+                  [BOOT]: boot,
+                },
+                annotations: {
+                  ...(cand.metadata?.annotations ?? {}),
+                  ...claimAnnotations,
+                },
+              },
+            }
+            void sched.upsertPod(clusterKey, optimisticPod).catch(() => undefined)
+          }
+
           const running: Running = {
             pod: candName,
             sandboxKey: pod,
@@ -2368,6 +2482,17 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           }
           cleanupRunningRef = running
 
+          if (sessionRegistered && preparedNode) {
+            sharedProxies.recordActiveNodeSession?.({
+              sessionId: preparedNode.sessionId,
+              podName: candName,
+              podUid: candUid,
+              sandboxKey: pod,
+              nodeName: candNode,
+              payload: preparedNode.payload,
+            })
+          }
+
           const regP = registerPodSessions({
             podName: candName,
             podUid: candUid,
@@ -2376,7 +2501,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             snapToken,
             exitId,
             registerSnapshot: true,
-            registerNode: useSharedNodeProxy,
+            registerNode: useSharedNodeProxy && !sessionRegistered,
           })
           const regSettledP = regP.then(
             () => ({ ok: true as const }),
@@ -2390,6 +2515,10 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
           const runCleanupOnce = (opts: { readonly deletePod: boolean; readonly abortAgentClaim?: boolean }): Promise<void> => {
             if (cleanupPromise) return cleanupPromise
+            pendingPatch.cancelled = true
+            if (pendingClaimPatches.get(candName) === pendingPatch) {
+              pendingClaimPatches.delete(candName)
+            }
             cleanupPromise = (async () => {
               claimAc.abort()
               await regSettledP
@@ -2409,13 +2538,20 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               ])
               sharedProxies.podRuntimeMeta.delete(candName)
               if (cleanupRunningRef === running) cleanupRunningRef = undefined
-              if (sched) await sched.invalidate(clusterKey, pod).catch(() => undefined)
+              if (sched) {
+                if (mayDeletePod) void sched.removePod(clusterKey, candName).catch(() => undefined)
+                await sched.invalidate(clusterKey, pod).catch(() => undefined)
+              }
             })()
             return cleanupPromise
           }
 
-          void patchP.then(
+          pendingPatch.promise = patchP.then(
             (patched) => {
+              if (pendingClaimPatches.get(candName) === pendingPatch) {
+                pendingClaimPatches.delete(candName)
+              }
+              if (pendingPatch.cancelled) return
               patchOutcome = { ok: true, pod: patched }
               if (sched) {
                 void sched
@@ -2430,45 +2566,60 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               }
             },
             (err) => {
+              if (pendingClaimPatches.get(candName) === pendingPatch) {
+                pendingClaimPatches.delete(candName)
+              }
+              if (pendingPatch.cancelled) return
               patchOutcome = { ok: false, error: err }
               bootStream.finish({ ok: false, error: `updating claimed standby pod ${candName}: ${shortMessage(err)}` })
-              void runCleanupOnce({ deletePod: !isPatchConflict(err), abortAgentClaim: true })
+              void runCleanupOnce({ deletePod: !isPatchConflict(err), abortAgentClaim: !agentStarted })
             },
           )
 
-          const regRes = await regSettledP
-          if (!regRes.ok) {
-            const po = getPatchOutcome()
-            const deletePod = !(po && !po.ok && isPatchConflict(po.error))
-            await runCleanupOnce({ deletePod, abortAgentClaim: true })
-            throw regRes.error
-          }
-
-          {
-            const po = getPatchOutcome()
-            if (cleanupPromise || (po && !po.ok)) {
-              const err = po && !po.ok ? po.error : fail("standby claim aborted")
-              await runCleanupOnce({ deletePod: !isPatchConflict(err), abortAgentClaim: true })
-              throw fail(`updating claimed standby pod ${candName}: ${shortMessage(err)}`)
+          if (agentStarted) {
+            void regSettledP.then((regRes) => {
+              if (!regRes.ok && !cleanupPromise) {
+                bootStream.finish({ ok: false, error: shortMessage(regRes.error) })
+                const po = getPatchOutcome()
+                const deletePod = !(po && !po.ok && isPatchConflict(po.error))
+                void runCleanupOnce({ deletePod, abortAgentClaim: false })
+              }
+            })
+          } else {
+            const regRes = await regSettledP
+            if (!regRes.ok) {
+              const po = getPatchOutcome()
+              const deletePod = !(po && !po.ok && isPatchConflict(po.error))
+              await runCleanupOnce({ deletePod, abortAgentClaim: true })
+              throw regRes.error
             }
-          }
 
-          // Only release guest boot AFTER proxy sessions (:8081 / :8445) are registered on the node.
-          try {
-            if (typeof client.startStandby === "function") {
-              await client.startStandby(target, { signal: claimAc.signal })
+            {
+              const po = getPatchOutcome()
+              if (cleanupPromise || (po && !po.ok)) {
+                const err = po && !po.ok ? po.error : fail("standby claim aborted")
+                await runCleanupOnce({ deletePod: !isPatchConflict(err), abortAgentClaim: true })
+                throw fail(`updating claimed standby pod ${candName}: ${shortMessage(err)}`)
+              }
             }
-          } catch (cause) {
-            await runCleanupOnce({ deletePod: true, abortAgentClaim: true })
-            throw cause
-          }
 
-          {
-            const po = getPatchOutcome()
-            if (cleanupPromise || (po && !po.ok)) {
-              const err = po && !po.ok ? po.error : fail("standby claim aborted")
-              await runCleanupOnce({ deletePod: !isPatchConflict(err), abortAgentClaim: true })
-              throw fail(`updating claimed standby pod ${candName}: ${shortMessage(err)}`)
+            // Only release guest boot AFTER proxy sessions (:8081 / :8445) are registered on the node.
+            try {
+              if (typeof client.startStandby === "function") {
+                await client.startStandby(target, { signal: claimAc.signal })
+              }
+            } catch (cause) {
+              await runCleanupOnce({ deletePod: true, abortAgentClaim: true })
+              throw cause
+            }
+
+            {
+              const po = getPatchOutcome()
+              if (cleanupPromise || (po && !po.ok)) {
+                const err = po && !po.ok ? po.error : fail("standby claim aborted")
+                await runCleanupOnce({ deletePod: !isPatchConflict(err), abortAgentClaim: true })
+                throw fail(`updating claimed standby pod ${candName}: ${shortMessage(err)}`)
+              }
             }
           }
 
@@ -2488,10 +2639,17 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           })
 
           if (!bundleB64) {
+            const regRes = await regSettledP
+            if (!regRes.ok) {
+              const po = getPatchOutcome()
+              const deletePod = !(po && !po.ok && isPatchConflict(po.error))
+              await runCleanupOnce({ deletePod, abortAgentClaim: !agentStarted })
+              throw regRes.error
+            }
             try {
               await patchP
             } catch (cause) {
-              await runCleanupOnce({ deletePod: !isPatchConflict(cause), abortAgentClaim: true })
+              await runCleanupOnce({ deletePod: !isPatchConflict(cause), abortAgentClaim: !agentStarted })
               throw fail(`updating claimed standby pod ${candName}: ${shortMessage(cause)}`)
             }
             if (cleanupPromise) {
@@ -2502,11 +2660,17 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           }
 
           bootStream.setFinalize(async () => {
-            try {
-              await patchP
-            } catch (cause) {
-              await runCleanupOnce({ deletePod: !isPatchConflict(cause), abortAgentClaim: true })
-              throw fail(`updating claimed standby pod ${candName}: ${shortMessage(cause)}`)
+            const regRes = await regSettledP
+            if (!regRes.ok) {
+              const po = getPatchOutcome()
+              const deletePod = !(po && !po.ok && isPatchConflict(po.error))
+              await runCleanupOnce({ deletePod, abortAgentClaim: !agentStarted })
+              throw regRes.error
+            }
+            const po = getPatchOutcome()
+            if (po && !po.ok) {
+              await runCleanupOnce({ deletePod: !isPatchConflict(po.error), abortAgentClaim: !agentStarted })
+              throw fail(`updating claimed standby pod ${candName}: ${shortMessage(po.error)}`)
             }
             if (cleanupPromise) {
               await cleanupPromise
@@ -3554,6 +3718,29 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     if (sched?.waitForPod && (await sched.isSnapshotFresh(clusterKey))) {
       found = await sched.waitForPod(clusterKey, parsed.pod, () => true, 0).catch(() => null)
     }
+    const pending = pendingClaimPatches.get(parsed.pod)
+    if (pending && !pending.cancelled && pending.boot === parsed.boot) {
+      if (found && (found.metadata?.deletionTimestamp || (found.status?.phase && found.status.phase !== "Running"))) {
+        return null
+      }
+      const meta = sharedProxies.podRuntimeMeta.get(parsed.pod)
+      if (meta && meta.boot === parsed.boot) {
+        return {
+          pod: parsed.pod,
+          sandboxKey: meta.sandboxKey,
+          boot: parsed.boot,
+          ...(meta.nodeName ? { nodeName: meta.nodeName } : {}),
+          ...(meta.podIp ? { podIp: meta.podIp } : {}),
+          ...(meta.podUid ? { podUid: meta.podUid } : {}),
+          ...(meta.agentNonce ? { agentNonce: meta.agentNonce } : {}),
+          ...(meta.image ? { image: meta.image } : {}),
+          ...(meta.arch ? { arch: meta.arch } : {}),
+          ...(meta.baseSnapshotKey ? { baseSnapshotKey: meta.baseSnapshotKey } : {}),
+          ...(meta.sharedProxy ? { sharedProxy: true } : {}),
+          companions: [],
+        }
+      }
+    }
     if (!found) found = await get("pod", parsed.pod)
     if (found?.status?.phase !== "Running" || found.metadata?.labels?.[BOOT] !== parsed.boot) return null
     const nodeName = typeof found.spec?.nodeName === "string" && found.spec.nodeName ? found.spec.nodeName : undefined
@@ -3603,6 +3790,12 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   }
 
   const alive = async ({ pod, boot }: Running) => {
+    const pending = pendingClaimPatches.get(pod)
+    if (pending && !pending.cancelled && pending.boot === boot) {
+      const sched = schedulerClient()
+      const cached = sched?.getPod?.(clusterKey, pod)
+      if (!cached || (!cached.metadata?.deletionTimestamp && cached.status?.phase === "Running")) return true
+    }
     const found = await get("pod", pod)
     return found?.status?.phase === "Running" && found.metadata?.labels?.[BOOT] === boot
   }
@@ -4245,6 +4438,23 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     restoreBlobKeys,
   })
 
+  const flushPendingPatches = async (timeoutMs = 5_000): Promise<void> => {
+    const inFlight = [...pendingClaimPatches.values()].map((p) => p.promise)
+    if (!inFlight.length) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        Promise.allSettled(inFlight),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   return {
     create,
     find,
@@ -4284,6 +4494,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     openDirectTunnel: sharedProxies.openDirectTunnel,
     handleProxyRestart: sharedProxies.handleProxyRestart,
     prewarmSnapshotBlobs,
+    flushPendingPatches,
     dispose: () => {
       sharedProxies.dispose()
       closeForwards()
