@@ -1752,7 +1752,7 @@ _sbx_ensure_nydus_proxy() {
   rm -f "$NYDUS_PROXY_PID_FILE" "$NYDUS_PROXY_PORT_FILE" "$NYDUS_CTRL_SOCK" "$NYDUSD_SHARED_PID_FILE" 2>/dev/null || true
   if [ -n "$sbx_nfs_bin" ]; then
     mkdir -p "$LAZY_NYDUS_ROOT" 2>/dev/null || true
-    "$sbx_nfs_bin" daemon --control-sock "$NYDUS_CTRL_SOCK" --config-file "$NYDUS_LAYERS_FILE" --port-file "$NYDUS_PROXY_PORT_FILE" --pid-file "$NYDUS_PROXY_PID_FILE" --daemon || return 1
+    "$sbx_nfs_bin" daemon --control-sock "$NYDUS_CTRL_SOCK" --config-file "$NYDUS_LAYERS_FILE" --port-file "$NYDUS_PROXY_PORT_FILE" --pid-file "$NYDUS_PROXY_PID_FILE" --daemon 8>&- || return 1
   else
     [ -n "$nydus_py" ] && [ -f "$nydus_py" ] || return 1
     local -a nydus_root_args=()
@@ -1764,7 +1764,7 @@ _sbx_ensure_nydus_proxy() {
         nydus_root_args=(--nydusd "$nd_bin" --nydus-root "$LAZY_NYDUS_ROOT" --nydusd-pid-file "$NYDUSD_SHARED_PID_FILE")
       fi
     fi
-    python3 "$nydus_py" daemon --control-sock "$NYDUS_CTRL_SOCK" --config-file "$NYDUS_LAYERS_FILE" --port-file "$NYDUS_PROXY_PORT_FILE" --pid-file "$NYDUS_PROXY_PID_FILE" ${nydus_root_args[@]+"${nydus_root_args[@]}"} --daemon || return 1
+    python3 "$nydus_py" daemon --control-sock "$NYDUS_CTRL_SOCK" --config-file "$NYDUS_LAYERS_FILE" --port-file "$NYDUS_PROXY_PORT_FILE" --pid-file "$NYDUS_PROXY_PID_FILE" ${nydus_root_args[@]+"${nydus_root_args[@]}"} --daemon 8>&- || return 1
   fi
   [ -s "$NYDUS_PROXY_PORT_FILE" ] || return 1
   cat "$NYDUS_PROXY_PORT_FILE" 2>/dev/null || true
@@ -1816,7 +1816,7 @@ _sbx_mount_lazy_layer() {
     --nydusd "$nydusd_bin" \
     --mode "${SBX_NYDUS_MODE:-auto}" \
     ${toc_args[@]+"${toc_args[@]}"} \
-    --config-fd 3 >/dev/null 3<<SBX_LAZY_CFG
+    --config-fd 3 8>&- >/dev/null 3<<SBX_LAZY_CFG
 url=${primary_url}
 ${fallback_url:+fallback_url=${fallback_url}}
 ${refresh_url:+refresh_url=${refresh_url}}
@@ -2476,6 +2476,7 @@ _sbx_direct_restore() {
     rm -f "${RUN_DIR}/sbx-lazy-${i}.pid" "${RUN_DIR}/sbx-lazy-${i}.mode" 2>/dev/null || true
     if [ "${part_fmts[$i]}" = "nydus" ]; then
       (
+        { exec 8>&-; } 2>/dev/null || true
         idx="$i"
         lp_name="${parts[$idx]}"
         lp_c="${part_cache_urls[$idx]}"
@@ -2978,6 +2979,7 @@ SBX_FAST_NYDUS_LAYERS
   for i in "${!parts[@]}"; do
     if [ "${part_fmts[$i]}" = "nydus" ]; then
       (
+        { exec 8>&-; } 2>/dev/null || true
         idx="$i"
         fp="${parts[$idx]}"
         fc="${part_urls[$idx]}"

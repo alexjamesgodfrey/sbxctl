@@ -1507,6 +1507,21 @@ def _build_proxy_server(state: _LayerState, reload_flag: list[bool]) -> Threadin
     return _ReusableTCPServer(("127.0.0.1", 0), _NydusProxyHandler)
 
 
+def _close_inherited_fds(keep: set[int]) -> None:
+    """Close inherited file descriptors (such as flock FD 8) before daemon loops run."""
+    fds: list[int]
+    try:
+        fds = [int(name) for name in os.listdir("/proc/self/fd") if name.isdigit()]
+    except OSError:
+        fds = list(range(3, 1024))
+    for fd in fds:
+        if fd > 2 and fd not in keep:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def cmd_proxy(args: argparse.Namespace) -> int:
     cfg = _read_config_fd_or_args(args)
     state = _LayerState(cfg, args.config_file)
@@ -1580,6 +1595,7 @@ def cmd_proxy(args: argparse.Namespace) -> int:
 
     os.close(r_fd)
     os.setsid()
+    _close_inherited_fds({0, 1, 2, w_fd})
     try:
         rc = _run_server(w_fd)
     except Exception as exc:
@@ -2630,6 +2646,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
     os.close(r_fd)
     os.setsid()
+    _close_inherited_fds({0, 1, 2, w_fd})
     try:
         rc = _run_daemon(w_fd)
     except Exception as exc:

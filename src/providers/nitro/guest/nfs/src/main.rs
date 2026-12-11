@@ -806,6 +806,21 @@ pub(crate) fn emit_timing(line: &str) {
     }
 }
 
+fn close_inherited_fds(keep_fd: i32) {
+    let fds: Vec<i32> = match std::fs::read_dir("/proc/self/fd") {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()))
+            .collect(),
+        Err(_) => (3..1024).collect(),
+    };
+    for fd in fds {
+        if fd > 2 && fd != keep_fd {
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.len() == 1 && (argv[0] == "--version" || argv[0] == "-V" || argv[0] == "version") {
@@ -882,6 +897,7 @@ fn main() {
         libc::setsid();
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    close_inherited_fds(wfd);
     let code = run_runtime(args, initial, Some(wfd));
     unsafe { libc::_exit(code) };
 }

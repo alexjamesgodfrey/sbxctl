@@ -4104,4 +4104,158 @@ _sbx_upload_part_nydus "${NYDUS_PY}" "${LAYER_PY}" "http://127.0.0.1:${ports2.po
     expect((meta75.sizeBytes ?? 0) > 0).toBe(true)
     expect(s3.objects.get(key75)!.length).toBe(meta75.sizeBytes!)
   })
+
+  test("launch.sh _sbx_ensure_nydus_proxy and nydus/sbx-nfs daemons close inherited disk-lock FD 8", async () => {
+    const hasFlock = spawnSync("flock", ["--version"]).status === 0
+    if (!isLinux || !hasPython || !hasFlock) return
+
+    const mainRsSrc = readFileSync(join(GUEST_DIR, "nfs", "src", "main.rs"), "utf8")
+    expect(mainRsSrc).toContain("fn close_inherited_fds(")
+    expect(mainRsSrc).toContain("close_inherited_fds(wfd);")
+
+    const work = mkTmpDir("sbx-fd8-lock-")
+    const run1 = join(work, "run1")
+    const run2 = join(work, "run2")
+    const run3 = join(work, "run3")
+    mkdirSync(run1, { recursive: true })
+    mkdirSync(run2, { recursive: true })
+    mkdirSync(run3, { recursive: true })
+
+    // 1. launch.sh _sbx_ensure_nydus_proxy (python daemon path) while FD 8 holds sbx-disk.lock
+    const resPy = await runCmd(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail
+SBX_LAUNCH_LIB_ONLY=1 source "${LAUNCH_SH}"
+RUN_DIR="${run1}"
+RUNTIME_DIR="${GUEST_DIR}"
+LAZY_NYDUS_ROOT="${run1}/lazy"
+NYDUS_CTRL_SOCK="${run1}/nydus-ctrl.sock"
+NYDUS_LAYERS_FILE="${run1}/nydus-layers.json"
+NYDUS_PROXY_PORT_FILE="${run1}/nydus-proxy.port"
+NYDUS_PROXY_PID_FILE="${run1}/nydus-proxy.pid"
+NYDUSD_SHARED_PID_FILE="${run1}/nydusd-shared.pid"
+SBX_PROC_FILESYSTEMS="${work}/no-fuse"
+printf 'nodev\\toverlay\\n' > "$SBX_PROC_FILESYSTEMS"
+SBX_DISABLE_NFS=1
+SBX_DISABLE_FUSE=1
+echo '{"layers":{}}' > "$NYDUS_LAYERS_FILE"
+_sbx_lock_acquire 5
+port=$(_sbx_ensure_nydus_proxy "${NYDUS_PY}")
+[ -n "$port" ]
+_sbx_lock_release
+pid=$(cat "$NYDUS_PROXY_PID_FILE")
+kill -0 "$pid"
+flock -n "${run1}/sbx-disk.lock" true
+echo "PY_PID=$pid"`,
+      ],
+      { timeoutMs: 15_000 },
+    )
+    const pyPidMatch = resPy.stdout.match(/PY_PID=(\d+)/)
+    if (pyPidMatch?.[1]) trackPid(Number(pyPidMatch[1]))
+    expect(resPy.status).toBe(0)
+    expect(pyPidMatch?.[1]).toBeTruthy()
+
+    // 2. launch.sh _sbx_ensure_nydus_proxy (fake sbx-nfs binary that intentionally keeps inherited FDs open)
+    const procFsNfs = join(work, "proc-nfs")
+    writeFileSync(procFsNfs, "nodev\toverlay\nnodev\tnfs\n")
+    const fakeNfs = join(work, "sbx-nfs-mock")
+    writeFileSync(
+      fakeNfs,
+      `#!/usr/bin/env python3
+import os, sys, time
+pid_file = port_file = sock = ""
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--pid-file" and i + 1 < len(args): pid_file = args[i + 1]
+    elif a == "--port-file" and i + 1 < len(args): port_file = args[i + 1]
+    elif a == "--control-sock" and i + 1 < len(args): sock = args[i + 1]
+r_fd, w_fd = os.pipe()
+os.set_inheritable(w_fd, True)
+child = os.fork()
+if child > 0:
+    os.close(w_fd)
+    while os.read(r_fd, 64):
+        pass
+    os.close(r_fd)
+    os._exit(0)
+os.close(r_fd)
+os.setsid()
+dn = os.open("/dev/null", os.O_RDWR)
+os.dup2(dn, 0); os.dup2(dn, 1); os.dup2(dn, 2)
+if dn > 2: os.close(dn)
+open(pid_file, "w").write(f"{os.getpid()}\\n")
+open(port_file, "w").write("12345\\n")
+open(sock, "w").write("")
+os.write(w_fd, b"OK\\n")
+os.close(w_fd)
+time.sleep(30)
+`,
+      { mode: 0o755 },
+    )
+    const resNfs = await runCmd(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail
+SBX_LAUNCH_LIB_ONLY=1 source "${LAUNCH_SH}"
+RUN_DIR="${run2}"
+RUNTIME_DIR="${GUEST_DIR}"
+LAZY_NYDUS_ROOT="${run2}/lazy"
+NYDUS_CTRL_SOCK="${run2}/nydus-ctrl.sock"
+NYDUS_LAYERS_FILE="${run2}/nydus-layers.json"
+NYDUS_PROXY_PORT_FILE="${run2}/nydus-proxy.port"
+NYDUS_PROXY_PID_FILE="${run2}/nydus-proxy.pid"
+NYDUSD_SHARED_PID_FILE="${run2}/nydusd-shared.pid"
+SBX_PROC_FILESYSTEMS="${procFsNfs}"
+SBX_NFS_BIN="${fakeNfs}"
+SBX_DISABLE_NFS=0
+SBX_LAZY_BACKEND=nfs
+echo '{"layers":{}}' > "$NYDUS_LAYERS_FILE"
+_sbx_lock_acquire 5
+port=$(_sbx_ensure_nydus_proxy "${NYDUS_PY}")
+[ "$port" = "12345" ]
+_sbx_lock_release
+pid=$(cat "$NYDUS_PROXY_PID_FILE")
+kill -0 "$pid"
+flock -n "${run2}/sbx-disk.lock" true
+echo "NFS_PID=$pid"`,
+      ],
+      { timeoutMs: 15_000 },
+    )
+    const nfsPidMatch = resNfs.stdout.match(/NFS_PID=(\d+)/)
+    if (nfsPidMatch?.[1]) trackPid(Number(nfsPidMatch[1]))
+    if (resNfs.status !== 0) {
+      throw new Error(`resNfs failed (${resNfs.status}): stdout=${resNfs.stdout} stderr=${resNfs.stderr}`)
+    }
+    expect(nfsPidMatch?.[1]).toBeTruthy()
+
+    // 3. Direct invocation of nydus.py daemon --daemon WITHOUT 8>&- while FD 8 holds sbx-disk.lock
+    const directLayers = join(run3, "layers.json")
+    const directPort = join(run3, "port")
+    const directPid = join(run3, "pid")
+    const directSock = join(run3, "ctrl.sock")
+    writeFileSync(directLayers, '{"layers":{}}')
+    const resDirect = await runCmd(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail
+exec 8>"${run3}/sbx-disk.lock"
+flock -w 5 8
+SBX_DISABLE_FUSE=1 python3 "${NYDUS_PY}" daemon --control-sock "${directSock}" --config-file "${directLayers}" --port-file "${directPort}" --pid-file "${directPid}" --daemon
+exec 8>&-
+pid=$(cat "${directPid}")
+kill -0 "$pid"
+flock -n "${run3}/sbx-disk.lock" true
+echo "DIRECT_PID=$pid"`,
+      ],
+      { timeoutMs: 15_000 },
+    )
+    const dirPidMatch = resDirect.stdout.match(/DIRECT_PID=(\d+)/)
+    if (dirPidMatch?.[1]) trackPid(Number(dirPidMatch[1]))
+    expect(resDirect.status).toBe(0)
+    expect(dirPidMatch?.[1]).toBeTruthy()
+  })
 })
