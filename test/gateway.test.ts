@@ -16,8 +16,9 @@ process.env.SBX_STATE_DIR = join(TMP, "state")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
 import type { Identity } from "../src/core/auth.ts"
-import type { ProfileConfig } from "../src/core/config.ts"
+import type { ProfileConfig, Root } from "../src/core/config.ts"
 import type { PublishedPort } from "../src/core/plugin.ts"
+import { sandboxReport, sandboxReportOf } from "../src/core/report.ts"
 import type { Sandbox } from "../src/core/state.ts"
 import { tomlRoot } from "../src/core/toml.ts"
 import {
@@ -64,6 +65,72 @@ describe("what the gateway decides by itself", () => {
       { name: "web", url: `https://app.${DOMAIN}` },
       { name: "api", url: `https://app--api.${DOMAIN}` },
     ])
+  })
+
+  test("sandboxReport includes gateway URLs for awake or asleep sandboxes when the profile publishes ports, and omits them otherwise", () => {
+    const baseSandbox = (overrides: Partial<Sandbox> = {}): Sandbox => ({
+      name: "app",
+      profile: "s3dev",
+      repo: "https://github.com/acme/repo",
+      branch: null,
+      workdir: "/work/repo",
+      status: "asleep",
+      instanceId: null,
+      snapshotId: "snap-1",
+      snapshotHistory: ["snap-1"],
+      createdAt: 1_700_000_000,
+      wokeAt: null,
+      sleptAt: 1_700_000_100,
+      plugins: {},
+      kind: "dev",
+      owner: "alex",
+      rev: 1,
+      ...overrides,
+    })
+    const withGateway = {
+      gateway: { domain: "dev.example.com", clientId: "sbx-control" },
+      settings: {
+        ports: [{ name: "web", port: 5733 }, { name: "admin", port: 8080 }],
+        preview: { ports: [{ name: "preview", port: 4000 }] },
+      },
+    } as unknown as ProfileConfig
+    const withoutPorts = {
+      gateway: { domain: "dev.example.com", clientId: "sbx-control" },
+      settings: { ports: [], preview: {} },
+    } as unknown as ProfileConfig
+
+    expect(sandboxReport(baseSandbox(), withGateway).gateway).toEqual([
+      { name: "web", url: "https://app.dev.example.com" },
+      { name: "admin", url: "https://app--admin.dev.example.com" },
+    ])
+    expect(sandboxReport(baseSandbox({ kind: "preview" }), withGateway).gateway).toEqual([
+      { name: "preview", url: "https://app.dev.example.com" },
+    ])
+    expect("gateway" in sandboxReport(baseSandbox(), withoutPorts)).toBe(false)
+    expect("gateway" in sandboxReport(baseSandbox())).toBe(false)
+
+    let lookups = 0
+    const root = {
+      names: ["s3dev"],
+      defaultProfile: "s3dev",
+      profile: (name: string) => {
+        lookups++
+        if (name === "s3dev") return withGateway
+        throw new Error(`unknown profile ${name}`)
+      },
+    } as unknown as Root
+    const reportOf = sandboxReportOf(root)
+    expect(reportOf(baseSandbox({ name: "one" })).gateway).toEqual([
+      { name: "web", url: "https://one.dev.example.com" },
+      { name: "admin", url: "https://one--admin.dev.example.com" },
+    ])
+    expect(reportOf(baseSandbox({ name: "two" })).gateway).toEqual([
+      { name: "web", url: "https://two.dev.example.com" },
+      { name: "admin", url: "https://two--admin.dev.example.com" },
+    ])
+    // Profile is resolved once and cached across sandboxes; unknown profiles degrade cleanly.
+    expect(lookups).toBe(1)
+    expect("gateway" in reportOf(baseSandbox({ name: "orphan", profile: "gone" }))).toBe(false)
   })
 
   test("a sign-in sends a browser on only to a sandbox under the domain", () => {

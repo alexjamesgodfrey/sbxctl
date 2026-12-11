@@ -18,7 +18,7 @@ import { gatewayUrls } from "./control/gateway.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
-import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/report.ts"
+import { profilesOf, sandboxReport, sandboxReportOf, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { served } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
@@ -610,6 +610,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     )
   }
   const store = currentRequestContext()?.store ?? new Store()
+  const reportOf = sandboxReportOf(root)
 
   const sharedProfiles = () =>
     root.names.filter((profileName) => {
@@ -734,7 +735,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (v.json) {
         // A profile that could not be read is said in the document too: its sandboxes here are
         // only what this machine last saw, which may be none.
-        printJson({ sandboxes: store.all().filter(shown).map(sandboxReport), ...(unread.length ? { unread } : {}) })
+        printJson({ sandboxes: store.all().filter(shown).map(reportOf), ...(unread.length ? { unread } : {}) })
         return 0
       }
       if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
@@ -1188,7 +1189,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
   }
   /** A sandbox after `up`: what it is now, and where it is reached. */
-  const result = async (sandbox: string) => ({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(await engine((e) => e.urls(sandbox), providerFor(sandbox))) })
+  const result = async (sandbox: string) => ({ sandbox: reportOf(store.get(sandbox)!), urls: addresses(await engine((e) => e.urls(sandbox), providerFor(sandbox))) })
 
   /**
    * For a profile that is used through its control plane (core/served.ts): run this command there,
@@ -1333,7 +1334,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     case "sleep": {
       const v = values({ json: { type: "boolean" } }).values
       await quietly(v.json, () => engine((e) => e.sleep(name())))
-      if (v.json) printJson({ sandbox: sandboxReport(store.get(name())!) })
+      if (v.json) printJson({ sandbox: reportOf(store.get(name())!) })
       return 0
     }
     case "rm": {
@@ -1379,7 +1380,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       )
       if (v.json) {
         printJson({
-          sandbox: sandboxReport(store.get(sandboxName)!),
+          sandbox: reportOf(store.get(sandboxName)!),
           snapshotId: restored.snapshotId,
           urls: restored.status === "awake" ? addresses(await engine((e) => e.urls(sandboxName), providerFor(sandboxName))) : [],
         })
@@ -1547,7 +1548,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         const listing = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, strict: true }).values
         await engine((e) => e.sync)
         if (listing.json) {
-          printJson({ profile: profileName, previews: previews().map((preview) => ({ ...sandboxReport(preview), pr: noted(preview.name).pr ?? null })) })
+          printJson({ profile: profileName, previews: previews().map((preview) => ({ ...reportOf(preview), pr: noted(preview.name).pr ?? null })) })
           return 0
         }
         console.log(`${"NAME".padEnd(28)} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} ${"PR".padEnd(6)} BRANCH`)
@@ -1597,7 +1598,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       await quietly(v.values.json, () => engine((e) => e.preview(sandbox, { branch, head, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] }), providerFor(sandbox)))
       const urls = await engine((e) => e.urls(sandbox), providerFor(sandbox))
       const wakeUrl = profile.settings.preview.wakeUrl
-      if (v.values.json) printJson({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(urls), branch, head, pr: pr ?? null, ...(wakeUrl ? { wakeUrl: `${wakeUrl}/${sandbox}` } : {}) })
+      if (v.values.json) printJson({ sandbox: reportOf(store.get(sandbox)!), urls: addresses(urls), branch, head, pr: pr ?? null, ...(wakeUrl ? { wakeUrl: `${wakeUrl}/${sandbox}` } : {}) })
       else if (wakeUrl) console.log(`  a link that wakes it: ${wakeUrl}/${sandbox}`)
       if (v.values.comment) {
         if (!pr || !repo) say(`no comment written: ${branch} has no open pull request on GitHub`)

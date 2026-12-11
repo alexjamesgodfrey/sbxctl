@@ -17,7 +17,7 @@ import { sq } from "./core/host.ts"
 import { ownCommit } from "./core/pin.ts"
 import type { Finding, PluginCommand, SandboxPlugin } from "./core/plugin.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
-import { profilesOf, sandboxReport } from "./core/report.ts"
+import { profilesOf, sandboxReport, sandboxReportOf } from "./core/report.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 import { parseTag, tagKey, tagsOf } from "./core/tags.ts"
@@ -324,7 +324,7 @@ export const runBridge = async (): Promise<number> => {
   const resultReport = async (root: Root, name: string, profileName: string) => {
     const sb = store.get(name)!
     const urls = await withEngine(root, profileName, (e) => e.urls(name), madeOn(root, name)).catch(() => [])
-    return { sandbox: sandboxReport(sb), urls: formatUrls(urls) }
+    return { sandbox: sandboxReportOf(root)(sb), urls: formatUrls(urls) }
   }
 
   const invokePluginCommand = async (
@@ -508,7 +508,7 @@ export const runBridge = async (): Promise<number> => {
             const tags = tagsOf(s.plugins.core?.tags)
             return wantedTags.every(([k, v]) => (v === undefined ? Object.hasOwn(tags, k) : tags[k] === v))
           })
-          .map(sandboxReport)
+          .map(sandboxReportOf(root))
         return { sandboxes }
       }
       case "sandbox.get": {
@@ -524,7 +524,7 @@ export const runBridge = async (): Promise<number> => {
         if (profileFilter && sb.profile !== profileFilter) {
           throw fail(`${name} belongs to profile ${sb.profile}, not ${profileFilter}`)
         }
-        return { sandbox: sandboxReport(sb) }
+        return { sandbox: sandboxReportOf(root)(sb) }
       }
       case "sandbox.check": {
         const root = await getRoot()
@@ -550,7 +550,7 @@ export const runBridge = async (): Promise<number> => {
         const sandboxes = store
           .all()
           .filter((s) => !profileFilter || s.profile === profileFilter)
-          .map(sandboxReport)
+          .map(sandboxReportOf(root))
         return { sandboxes }
       }
       case "sandbox.up": {
@@ -602,7 +602,7 @@ export const runBridge = async (): Promise<number> => {
         const requestedProfile = optString(params, "profile")
         const profileName = pickProfile(root, requestedProfile, name)
         await withEngine(root, profileName, (e) => e.sleep(name), madeOn(root, name), id)
-        return { sandbox: sandboxReport(store.get(name)!) }
+        return { sandbox: sandboxReportOf(root)(store.get(name)!) }
       }
       case "sandbox.rm": {
         const root = await getRoot()
@@ -653,7 +653,7 @@ export const runBridge = async (): Promise<number> => {
           restored.status === "awake"
             ? formatUrls(await withEngine(root, profileName, (e) => e.urls(name), madeOn(root, name)).catch(() => []))
             : []
-        return { sandbox: sandboxReport(store.get(name)!), snapshotId: restored.snapshotId, urls }
+        return { sandbox: sandboxReportOf(root)(store.get(name)!), snapshotId: restored.snapshotId, urls }
       }
       case "sandbox.url": {
         const root = await getRoot()

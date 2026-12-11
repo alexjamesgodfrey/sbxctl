@@ -3,7 +3,9 @@
  * --json` print, and what the TUI lists. One definition, so that what a person sees in the TUI
  * and what an agent reads from the CLI are the same thing.
  */
-import { providersOf, type Root } from "./config.ts"
+import { gatewayUrls } from "../control/gateway.ts"
+import { providersOf, type ProfileConfig, type Root } from "./config.ts"
+import { publishedPorts } from "./plugin.ts"
 import type { Sandbox } from "./state.ts"
 import { tagsOf, type Tags } from "./tags.ts"
 import { nextWake, scheduleOf } from "./wake.ts"
@@ -91,6 +93,8 @@ export interface SandboxReport {
   tags: Tags
   /** Its environment in its maker's S3 Connect account ([s3]), once linked; else null. */
   s3EnvironmentId: string | null
+  /** Published port URLs served by the profile's gateway ([gateway]), when configured; omitted when none. */
+  gateway?: Array<{ name: string; url: string }>
   /** How its start command ended the last time it ran ([start]): `exit` 0 is success, 124 with
    * `timedOut` that it ran into its time limit; `unattended`: the wake was a schedule's. null:
    * the profile has no start command, or no run of it has ended and been looked at yet. */
@@ -129,21 +133,42 @@ const lastRunReport = (sandbox: Sandbox): SandboxReport["lastRun"] => {
   return { run: last.run, exit: last.exit, startedAt: iso(last.startedAt)!, endedAt: iso(last.endedAt)!, timedOut: last.timedOut === true, unattended: last.unattended === true, stored: typeof last.stored === "string" ? last.stored : null }
 }
 
-export const sandboxReport = (sandbox: Sandbox): SandboxReport => ({
-  name: sandbox.name,
-  profile: sandbox.profile,
-  status: sandbox.status,
-  kind: sandbox.kind,
-  repo: sandbox.repo,
-  branch: sandbox.branch,
-  workdir: sandbox.workdir,
-  owner: sandbox.owner,
-  provider: typeof sandbox.plugins.core?.provider === "string" ? sandbox.plugins.core.provider : null,
-  createdAt: iso(sandbox.createdAt)!,
-  wokeAt: iso(sandbox.wokeAt),
-  sleptAt: iso(sandbox.sleptAt),
-  wake: wakeReport(sandbox),
-  tags: tagsOf(sandbox.plugins.core?.tags),
-  s3EnvironmentId: typeof sandbox.plugins.s3?.environmentId === "string" ? sandbox.plugins.s3.environmentId : null,
-  lastRun: lastRunReport(sandbox),
-})
+export const sandboxReport = (sandbox: Sandbox, profile?: Pick<ProfileConfig, "gateway" | "settings">): SandboxReport => {
+  const gateway = profile?.gateway ? gatewayUrls(profile.gateway, sandbox.name, publishedPorts(profile.settings, sandbox.kind)) : []
+  return {
+    name: sandbox.name,
+    profile: sandbox.profile,
+    status: sandbox.status,
+    kind: sandbox.kind,
+    repo: sandbox.repo,
+    branch: sandbox.branch,
+    workdir: sandbox.workdir,
+    owner: sandbox.owner,
+    provider: typeof sandbox.plugins.core?.provider === "string" ? sandbox.plugins.core.provider : null,
+    createdAt: iso(sandbox.createdAt)!,
+    wokeAt: iso(sandbox.wokeAt),
+    sleptAt: iso(sandbox.sleptAt),
+    wake: wakeReport(sandbox),
+    tags: tagsOf(sandbox.plugins.core?.tags),
+    s3EnvironmentId: typeof sandbox.plugins.s3?.environmentId === "string" ? sandbox.plugins.s3.environmentId : null,
+    ...(gateway.length ? { gateway } : {}),
+    lastRun: lastRunReport(sandbox),
+  }
+}
+
+/** Resolve each sandbox's profile once so list/command reports carry gateway URLs without repeated lookups. */
+export const sandboxReportOf = (root: Root): ((sandbox: Sandbox) => SandboxReport) => {
+  const profiles = new Map<string, ProfileConfig | null>()
+  return (sandbox) => {
+    let profile = profiles.get(sandbox.profile)
+    if (profile === undefined) {
+      try {
+        profile = root.profile(sandbox.profile)
+      } catch {
+        profile = null
+      }
+      profiles.set(sandbox.profile, profile)
+    }
+    return sandboxReport(sandbox, profile ?? undefined)
+  }
+}
