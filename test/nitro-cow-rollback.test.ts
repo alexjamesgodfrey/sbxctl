@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { join } from "node:path"
 import { encodeCompactPayload } from "../src/core/guest.ts"
 import { base as basePlugin } from "../src/plugins/base/index.ts"
+import { ssh as sshPlugin } from "../src/plugins/ssh/index.ts"
 import {
   COMP,
   GUEST_DIR,
@@ -74,15 +75,17 @@ async function startMockSnapServer(blobs: Record<string, Buffer> = {}) {
   return { port: srv.port, url: `http://127.0.0.1:${srv.port}`, uploadedBlobs, committed, exitCommits, blobHits }
 }
 
-describe("Track 2: Base image xfsprogs", () => {
-  test("base plugin includes xfsprogs in Debian apt-get install layer", () => {
-    const layers = basePlugin().image!({
+describe("Track 2: Base image xfsprogs + websockets", () => {
+  test("base plugin includes xfsprogs and websockets>=13 in Debian layer; ssh does not duplicate websockets", () => {
+    const ctx = {
       settings: { cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, git: { name: "Test", email: "t@example.com" }, welcome: { enabled: true, prompt: "hi" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} },
       profile: { name: "test", dir: "/tmp" },
-    } as never)
-    const cmds = layers.find((l) => l.id === "base")!.commands.join("\n")
+    } as never
+    const cmds = basePlugin().image!(ctx).find((l) => l.id === "base")!.commands.join("\n")
     expect(cmds).toContain("zstd")
     expect(cmds).toContain("xfsprogs")
+    expect(cmds).toContain("'websockets>=13'")
+    expect(sshPlugin().image!(ctx).map((l) => l.commands.join("\n")).join("\n")).not.toContain("websockets")
   })
 })
 
