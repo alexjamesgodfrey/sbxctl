@@ -241,13 +241,19 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     /** For a shared profile: its state provider, where everyone's sandboxes are kept (see shared.ts). */
     const sharing = mirror ?? makeSharing(profile.state, store, profile)
     /** One sbx command run by the control plane, with what it prints shown here as it comes. */
-    const ask = (argv: ReadonlyArray<string>, person?: PersonInfo) =>
+    const ask = (argv: ReadonlyArray<string>, person?: PersonInfo, onStderr?: (text: string) => void) =>
       Effect.tryPromise({
         try: () =>
           runRemote(
             control!.url,
             { profile: profile.name, argv: own ? argv : ["--provider", provider.name, ...argv], ...(person ? { person } : {}) },
-            { stdout: (text) => process.stderr.write(text), stderr: (text) => process.stderr.write(text) },
+            {
+              stdout: (text) => process.stderr.write(text),
+              stderr: (text) => {
+                process.stderr.write(text)
+                onStderr?.(text)
+              },
+            },
           ),
         catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
       })
@@ -730,6 +736,56 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const before = store.get(name)
         if (before && before.profile !== profile.name) return yield* fail(`${name} belongs to profile ${before.profile}, not ${profile.name}`)
         const firstBoot = !before || (before.snapshotId === null && before.status !== "awake")
+        const introOpts = { pair: options.pair || firstBoot, open: options.open ?? true }
+        const earlyReadyFor = new Map<string, string>()
+        let earlyWork: Promise<void> | undefined
+        let askDone = false
+        let stderrPending = ""
+        const readyPrefix = `${name} ready in `
+        const startEarlyNetwork = async () => {
+          const prevId = before?.instanceId ?? null
+          let earlySandbox: Sandbox | undefined
+          let earlyInstance: ProviderInstance | null = null
+          for (let attempt = 0; attempt < 10 && !askDone; attempt++) {
+            await Effect.runPromise(sharing.refresh(name).pipe(Effect.catch(() => Effect.void)))
+            if (askDone) return
+            const cur = store.get(name)
+            if (cur && cur.status === "awake" && cur.instanceId && (cur.instanceId !== prevId || before?.status === "awake")) {
+              const inst = await Effect.runPromise(running(cur).pipe(Effect.catch(() => Effect.succeed(null))))
+              if (inst) {
+                earlySandbox = cur
+                earlyInstance = inst
+                break
+              }
+            }
+            if (!askDone) await new Promise((resolve) => setTimeout(resolve, 150))
+          }
+          if (!earlySandbox || !earlyInstance || askDone) return
+          for (const p of plugins) {
+            if (p.kind !== "network" || !p.ready) continue
+            try {
+              await Promise.resolve(p.ready(wctx(p, earlySandbox, { firstBoot }), handle(earlyInstance), introOpts))
+              earlyReadyFor.set(p.id, earlyInstance.id)
+            } catch {
+              // Fall back to normal sequential introduce() after `up` completes.
+            }
+          }
+        }
+        const onUpStderr = options.unattended
+          ? undefined
+          : (chunk: string) => {
+              if (earlyWork) return
+              stderrPending += chunk
+              let nl: number
+              while ((nl = stderrPending.indexOf("\n")) >= 0) {
+                const line = stderrPending.slice(0, nl).trim()
+                stderrPending = stderrPending.slice(nl + 1)
+                if (/^sbx(?:ctl)?: /.test(line) && line.replace(/^sbx(?:ctl)?: /, "").startsWith(readyPrefix)) {
+                  earlyWork = startEarlyNetwork().catch(() => {})
+                  return
+                }
+              }
+            }
         const exit = yield* ask(
           [
             "up", name,
@@ -741,8 +797,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.start === false ? ["--no-start"] : []),
           ],
           person,
+          onUpStderr,
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              askDone = true
+            }),
+          ),
         )
         if (exit !== 0) return yield* fail(`${profile.name}'s control plane did not bring ${name} up: what it said is above`)
+        if (earlyWork) yield* Effect.promise(() => earlyWork!)
         yield* sharing.refresh(name)
         const sandbox = store.get(name)
         if (!sandbox) return yield* fail(`${name} is not among ${profile.name}'s sandboxes after all`)
@@ -751,7 +815,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // Let in to this instance: asked again only after it wakes anew.
         store.local(name, "core").set({ admitted: instance.id })
         if (options.unattended) return
-        yield* introduce(sandbox, instance, { pair: options.pair || firstBoot, open: options.open ?? true }, firstBoot, sandbox.kind === "preview" && !options.pair)
+        const skipReady = new Set<string>()
+        for (const [pluginId, instId] of earlyReadyFor) {
+          if (instId === instance.id) skipReady.add(pluginId)
+        }
+        yield* introduce(sandbox, instance, introOpts, firstBoot, sandbox.kind === "preview" && !options.pair, skipReady)
         yield* printInfo(sandbox, instance)
       })
 
@@ -1050,14 +1118,24 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     /** Tell the plugins a sandbox is up on this machine (its way in, pairing, host lists).
      * `networkOnly`: only the network plugin, for a sandbox that isn't added to apps. */
-    const introduce = (sandbox: Sandbox, instance: ProviderInstance, options: { pair: boolean; open: boolean }, firstBoot = false, networkOnly = false) =>
+    const introduce = (
+      sandbox: Sandbox,
+      instance: ProviderInstance,
+      options: { pair: boolean; open: boolean },
+      firstBoot = false,
+      networkOnly = false,
+      skipReady?: ReadonlySet<string>,
+    ) =>
       Effect.gen(function* () {
         const takes = (p: SandboxPlugin) => !networkOnly || p.kind === "network"
         // Letting the person in takes the profile's credentials: here, unless a control plane has
         // them (it did this when it was asked to bring the sandbox up).
         if (!control) yield* eachSoft("letting you in", (p) => (takes(p) && p.admit ? lift(p.id, () => p.admit!(wctx(p, sandbox, { firstBoot }), handle(instance))) : undefined))
         // This machine's half: never a control plane's, which is nobody's machine.
-        if (!acting) yield* eachSoft("introducing the sandbox", (p) => (takes(p) && p.ready ? lift(p.id, () => p.ready!(wctx(p, sandbox, { firstBoot }), handle(instance), options)) : undefined))
+        if (!acting)
+          yield* eachSoft("introducing the sandbox", (p) =>
+            takes(p) && p.ready && !skipReady?.has(p.id) ? lift(p.id, () => p.ready!(wctx(p, sandbox, { firstBoot }), handle(instance), options)) : undefined,
+          )
       })
 
     const pair = (name: string, options: { open?: boolean } = {}) =>
