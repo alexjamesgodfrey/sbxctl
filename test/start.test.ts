@@ -22,6 +22,9 @@ const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
 const { sandboxReport } = await import("../src/core/report.ts")
 const { fileKey, fileName, start } = await import("../src/plugins/start/index.ts")
+// host.ts reads SBX_STATE_DIR once, when first imported: in a full run another file may have
+// imported it before this one set it, so the schedules' notes are wherever it points.
+const { STATE_DIR } = await import("../src/core/host.ts")
 const EMPTY_DIR = join(TMP, "profile")
 mkdirSync(EMPTY_DIR)
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
@@ -302,7 +305,7 @@ describe("a profile that makes a new sandbox for each run ([schedule])", () => {
   const PLAN = { cron: "0 6 * * *", tz: "UTC", owner: "", keepFailed: true }
   const at = (iso: string) => Date.parse(iso) / 1000
   // An unshared profile keeps its schedule's notes on this machine.
-  beforeEach(() => rmSync(join(TMP, "state", "schedules"), { recursive: true, force: true }))
+  beforeEach(() => rmSync(join(STATE_DIR, "schedules"), { recursive: true, force: true }))
 
   test("makes one from the image when due, skips a run while the last is awake, and removes one that succeeded once it slept", async () => {
     const { engine, provider, store } = await setup([start({ command: "true" })], { schedule: PLAN })
@@ -349,7 +352,7 @@ describe("a profile that makes a new sandbox for each run ([schedule])", () => {
 
     const strict = await setup([start({ command: "false" })], { schedule: { ...PLAN, keepFailed: false } })
     ended(strict.provider, { ...DONE, exit: 1 })
-    rmSync(join(TMP, "state", "schedules"), { recursive: true, force: true })
+    rmSync(join(STATE_DIR, "schedules"), { recursive: true, force: true })
     await run(strict.engine.scheduledRuns(at("2026-12-10T05:00:00Z")))
     await run(strict.engine.scheduledRuns(at("2026-12-11T06:00:05Z")))
     await run(strict.engine.wakeDue())
