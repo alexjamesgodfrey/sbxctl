@@ -227,13 +227,15 @@ const forwardArgs = (ctx: SandboxContext, allocation: Allocation) => [
 
 const waitForHttp = async (url: string, seconds: number) => {
   const deadline = Date.now() + seconds * 1000
+  const fetchMs = Math.min(2000, Math.max(50, Math.round(seconds * 1000)))
   while (Date.now() < deadline) {
     try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(2000) })
+      const r = await fetch(url, { signal: AbortSignal.timeout(fetchMs) })
       if (r.status < 500) return true
     } catch {
       // not yet
     }
+    if (Date.now() >= deadline) break
     await sleep(25)
   }
   return false
@@ -284,9 +286,16 @@ const end = (pid: number) => {
  */
 export const lendWait = (quick: number) => (quick ? Math.min(10_000 * quick, 60_000) : 2000)
 
+interface SshState {
+  readonly bootedUsers: Set<string>
+  readonly preTokens: Map<string, Promise<{ readonly url: string; readonly token: string } | null>>
+  readonly createdPrep: Map<string, Promise<Allocation>>
+  readonly earlyForward: Map<string, Promise<void>>
+  readonly startedEarly: Set<string>
+}
+
 export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): SandboxPlugin => {
   const relayPort = options.relayPort ?? 2222
-  const user = account()
   // With nothing to forward (no T3, no Rex, no published port) there is no forwarder: it would be
   // a process and an ssh connection per sandbox that carry nothing.
   const start = (profile: string, sandbox: string, args: string[], proxy: string) => {
@@ -294,14 +303,25 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   }
   const lend = overrides.startLender ?? startLender
   const reachable = overrides.reachable ?? waitForHttp
-  const bootedUsers = new Set<string>()
-  const preTokens = new Map<string, Promise<{ readonly url: string; readonly token: string } | null>>()
-  const createdPrep = new Map<string, Promise<Allocation>>()
-  const earlyForward = new Map<string, Promise<void>>()
-  const startedEarly = new Set<string>()
+  // Scoped per Engine registry so concurrent in-process users/requests and separate runtimes stay isolated.
+  const byReg = new WeakMap<object, SshState>()
+  const regState = (reg: object): SshState => {
+    let s = byReg.get(reg)
+    if (!s) {
+      s = {
+        bootedUsers: new Set(),
+        preTokens: new Map(),
+        createdPrep: new Map(),
+        earlyForward: new Map(),
+        startedEarly: new Set(),
+      }
+      byReg.set(reg, s)
+    }
+    return s
+  }
 
   // The no-wake name is for apps, which try again by themselves.
-  const hostEntry = (profile: string, name: string) => (wake: boolean): HostEntry => ({ user, proxy: proxyCommand(profile, name, wake, !wake) })
+  const hostEntry = (profile: string, name: string) => (wake: boolean): HostEntry => ({ user: account(), proxy: proxyCommand(profile, name, wake, !wake) })
 
   const prepareHost = (ctx: SandboxContext, name: string) => {
     ensureKey()
@@ -310,7 +330,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   }
 
   const mintToken = (instance: Instance) =>
-    instance.connectToken(relayPort, JSON.stringify({ user, from: hostname() })).catch(() => null)
+    instance.connectToken(relayPort, JSON.stringify({ user: account(), from: hostname() })).catch(() => null)
 
   /**
    * Who is let in, and with which key: the person at this machine, with its key; or, for the
@@ -326,8 +346,9 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   /** This person's account in the sandbox, with their key: what lets them in. */
   const letIn = async (ctx: SandboxContext, instance: Instance) => {
     const { name } = ctx.sandbox
+    const user = account()
     // Made while it booted (`init-person`).
-    if (bootedUsers.delete(name)) return
+    if (regState(ctx.registry).bootedUsers.delete(`${user}\0${name}`)) return
     const { key, gitName, gitEmail } = served() ? entrant(ctx) : { key: ensureKey(), gitName: gitGlobal("name"), gitEmail: gitGlobal("email") }
     if (!key) return
     const made = await instance.exec(`/run/sbx/ssh/person.sh ${sq(user)}`, { stdin: `${key}\n${gitName}\n${gitEmail}\n`, timeoutSeconds: 120 })
@@ -335,25 +356,48 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     for (const line of made.stdout.split("\n")) if (line.startsWith("[sbx]")) ctx.say(line.slice(6))
   }
 
+  const stopForwarders = (name: string) => {
+    end(forwarderPid(name))
+    rmSync(pidPath(name), { force: true })
+    end(lenderPid(name))
+    rmSync(lendPidPath(name), { force: true })
+    rmSync(tokenPath(name), { force: true })
+  }
+
   /** This machine's host entry and forwarder for a sandbox its person was let in to. */
   const connect = async (ctx: SandboxContext, instance: Instance) => {
     const { name } = ctx.sandbox
-    const pendingEarly = earlyForward.get(name)
+    const s = regState(ctx.registry)
+    const pendingEarly = s.earlyForward.get(name)
     if (pendingEarly) {
-      earlyForward.delete(name)
+      s.earlyForward.delete(name)
       await pendingEarly
     }
     ensureKey()
     // It is awake, whatever a connection that doesn't wake it found a moment ago.
     noteAwake(name)
-    const pendingPrep = createdPrep.get(name)
-    createdPrep.delete(name)
+    const pendingPrep = s.createdPrep.get(name)
+    s.createdPrep.delete(name)
     const allocation = await (pendingPrep ?? prepareHost(ctx, name))
     const args = forwardArgs(ctx, allocation)
-    const alreadyStarted = startedEarly.delete(name)
-    const pendingToken = preTokens.get(name)
-    preTokens.delete(name)
-    if (!alreadyStarted && !forwarderPid(name)) {
+    const alreadyStarted = s.startedEarly.delete(name)
+    const pendingToken = s.preTokens.get(name)
+    s.preTokens.delete(name)
+    const first = Object.entries(allocation.clients)[0]
+    let runningPid = !alreadyStarted ? forwarderPid(name) : 0
+    if (!alreadyStarted && runningPid && first) {
+      if (!(await reachable(`http://127.0.0.1:${first[1]}/`, 0.25))) {
+        end(runningPid)
+        rmSync(pidPath(name), { force: true })
+        rmSync(tokenPath(name), { force: true })
+        const deadline = Date.now() + 500
+        while (Date.now() < deadline && !(await free(first[1]))) {
+          await sleep(15)
+        }
+        runningPid = 0
+      }
+    }
+    if (!alreadyStarted && !runningPid) {
       const made = ctx.provider.ephemeralConnectTokens ? null : (pendingToken ? await pendingToken : await mintToken(instance))
       if (made) writeJson(tokenPath(name), cachedToken(instance.id, made))
       start(ctx.profile.name, name, args, proxyCommand(ctx.profile.name, name, false))
@@ -366,7 +410,6 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         break
       }
     }
-    const first = Object.entries(allocation.clients)[0]
     if (first && !(await reachable(`http://127.0.0.1:${first[1]}/`, 90))) {
       ctx.say(`warning: ${name}'s ${first[0]} isn't reachable at http://127.0.0.1:${first[1]} yet (see ${logPath(name)})`)
     }
@@ -420,7 +463,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           return 255
         }
         noteAwake(name)
-        const made = await opened.instance.connectToken(relayPort, JSON.stringify({ user, from: hostname() }))
+        const made = await opened.instance.connectToken(relayPort, JSON.stringify({ user: account(), from: hostname() }))
         writeJson(tokenFile, cachedToken(opened.instance.id, made))
         // A new instance can take a moment before its proxy route answers.
         for (let attempt = 0; attempt < 10; attempt++) {
@@ -547,6 +590,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
             log(`nothing to lend ${name}`)
             return 0
           }
+          const user = account()
           const forwards = lent.flatMap((l) => ["-R", `${lendSocket(l.name, user)}:127.0.0.1:${l.port}`])
           let quick = 0
           while (!stopping) {
@@ -609,7 +653,9 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         },
         ssh: {
           host: hostAlias,
-          user,
+          get user() {
+            return account()
+          },
           // Made when asked for, so that nobody gets a second host per sandbox they didn't want.
           noWakeHost: (sandbox) => {
             ensureKey()
@@ -656,8 +702,9 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       if (!ctx.planning && !ctx.sandbox.unattended) {
         const { key, gitName, gitEmail } = entrant(ctx)
         if (key) {
+          const user = account()
           files.push({ path: "/run/sbx/ssh/init-person", content: `${user}\n${key}\n${gitName}\n${gitEmail}\n`, mode: "600" })
-          bootedUsers.add(ctx.sandbox.name)
+          regState(ctx.registry).bootedUsers.add(`${user}\0${ctx.sandbox.name}`)
         }
       }
       return {
@@ -678,34 +725,37 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     },
     bootEvent: async (ctx, instance, event) => {
       const { name } = ctx.sandbox
+      const s = regState(ctx.registry)
       if (event === "created") {
-        if (!ctx.provider.ephemeralConnectTokens && !forwarderPid(name) && !preTokens.has(name)) preTokens.set(name, mintToken(instance))
-        if (!createdPrep.has(name)) createdPrep.set(name, prepareHost(ctx, name))
-        await createdPrep.get(name)
+        if (!ctx.provider.ephemeralConnectTokens && !forwarderPid(name) && !s.preTokens.has(name)) s.preTokens.set(name, mintToken(instance))
+        if (!s.createdPrep.has(name)) s.createdPrep.set(name, prepareHost(ctx, name))
+        await s.createdPrep.get(name)
         return
       }
+      const user = account()
+      const bootKey = `${user}\0${name}`
       const ownerMatch = !ctx.sandbox.firstBoot && Boolean(ctx.sandbox.owner) && account(ctx.sandbox.owner) === user
-      if (event === "ssh:ready" && (bootedUsers.has(name) || ownerMatch) && !forwarderPid(name) && !earlyForward.has(name)) {
+      if (event === "ssh:ready" && (s.bootedUsers.has(bootKey) || ownerMatch) && !forwarderPid(name) && !s.earlyForward.has(name)) {
         const p = (async () => {
-          const pendingToken = preTokens.get(name)
-          preTokens.delete(name)
+          const pendingToken = s.preTokens.get(name)
+          s.preTokens.delete(name)
           const [allocation, tok] = await Promise.all([
-            createdPrep.get(name) ?? prepareHost(ctx, name),
+            s.createdPrep.get(name) ?? prepareHost(ctx, name),
             ctx.provider.ephemeralConnectTokens ? Promise.resolve(null) : (pendingToken ?? mintToken(instance)),
           ])
-          createdPrep.delete(name)
+          s.createdPrep.delete(name)
           if (tok) writeJson(tokenPath(name), cachedToken(instance.id, tok))
-          if (!startedEarly.has(name) && !forwarderPid(name)) {
-            startedEarly.add(name)
+          if (!s.startedEarly.has(name) && !forwarderPid(name)) {
+            s.startedEarly.add(name)
             try {
               start(ctx.profile.name, name, forwardArgs(ctx, allocation), proxyCommand(ctx.profile.name, name, false))
             } catch (e) {
-              startedEarly.delete(name)
+              s.startedEarly.delete(name)
               throw e
             }
           }
         })()
-        earlyForward.set(name, p)
+        s.earlyForward.set(name, p)
         await p
       }
     },
@@ -720,6 +770,15 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     // pairing link points at the forward).
     ready: async (ctx, instance) => {
       await connect(ctx, instance)
+    },
+    beforeSleep: (ctx) => {
+      if (served()) return
+      const { name } = ctx.sandbox
+      const s = regState(ctx.registry)
+      s.earlyForward.delete(name)
+      s.startedEarly.delete(name)
+      s.preTokens.delete(name)
+      stopForwarders(name)
     },
     info: async (ctx) => {
       const allocation = allocated(ctx.sandbox.name)
@@ -736,13 +795,16 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     },
     removed: (ctx) => {
       const { name } = ctx.sandbox
-      end(forwarderPid(name))
-      end(lenderPid(name))
-      rmSync(lendPidPath(name), { force: true })
+      const s = regState(ctx.registry)
+      s.bootedUsers.delete(`${account()}\0${name}`)
+      s.preTokens.delete(name)
+      s.createdPrep.delete(name)
+      s.earlyForward.delete(name)
+      s.startedEarly.delete(name)
+      stopForwarders(name)
       rmSync(lendLogPath(name), { force: true })
       setHost(name, null)
       noteAwake(name)
-      rmSync(tokenPath(name), { force: true })
       const all = readJson<Record<string, Allocation>>(portsPath(), {})
       delete all[name]
       writeJson(portsPath(), all)

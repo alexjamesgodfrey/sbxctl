@@ -11,15 +11,18 @@
  * for everyone (setup, panes, ports, the sleep rule).
  */
 import { existsSync } from "node:fs"
-import { spawnSync } from "node:child_process"
 import { join } from "node:path"
-import { CONFIG_DIR, isRepo, isRepoSpec } from "./host.ts"
+import { CONFIG_DIR, gitGlobal, isRepo, isRepoSpec } from "./host.ts"
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./names.ts"
+import { envOf } from "./context.ts"
 import type { CoreSettings, ProfileSchedule, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import type { AuthProvider } from "./auth.ts"
 import type { CronProvider } from "./cron-provider.ts"
 import { controlOff, served } from "./served.ts"
+import { me } from "./shared.ts"
+import { servedSettings } from "./person-settings.ts"
+import { servedTeamSettings } from "./team-settings.ts"
 import { controlProvider, type Control } from "../control/provider.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { DEFAULT_PLUGIN_POLICY, ensureSelfPlugin, type PluginPolicy } from "./external-plugins.ts"
@@ -240,9 +243,33 @@ export interface ConfigInput {
 
 export const defineConfig = (config: ConfigInput): ConfigInput => config
 
-const gitGlobal = (key: string) => spawnSync("git", ["config", "--global", `user.${key}`], { encoding: "utf8" }).stdout?.trim() ?? ""
-
 export const profileDir = (name: string) => join(CONFIG_DIR, "profiles", name)
+
+const MAX_PROFILE_CACHE = 128
+
+export type MemoizedProfile = ((name: string) => ProfileConfig) & { readonly clear: () => void }
+
+/**
+ * Memoize `root.profile(name)` per Root instance, keyed by name + dynamic caller context
+ * (`me()`, `served()`, `controlOff()`, and any served person/team settings) so repeated lookups
+ * avoid reconstructing plugins/providers while staying isolated across concurrent users/settings.
+ */
+export const memoizeProfile = (resolve: (name: string) => ProfileConfig): MemoizedProfile => {
+  const cache = new Map<string, ProfileConfig>()
+  const fn = (name: string) => {
+    const isServed = served()
+    const key = isServed
+      ? `${name}\x00${me()}\x001\x00${controlOff() ? "1" : "0"}\x00${JSON.stringify(servedTeamSettings(name) ?? null)}\x00${JSON.stringify(servedSettings(name) ?? null)}`
+      : `${name}\x00${me()}\x000\x00${controlOff() ? "1" : "0"}`
+    const hit = cache.get(key)
+    if (hit) return { ...hit, settings: structuredClone(hit.settings) }
+    const value = resolve(name)
+    if (cache.size >= MAX_PROFILE_CACHE) cache.clear()
+    cache.set(key, value)
+    return { ...value, settings: structuredClone(value.settings) }
+  }
+  return Object.assign(fn, { clear: () => cache.clear() })
+}
 
 /** Where a profile comes from, and what it is built on. */
 export interface Origin {
@@ -456,6 +483,7 @@ export const rootFromInput = (path: string, input: ConfigInput, context: { user?
     const base = input.profiles[baseName] ? profile(baseName, [...seen, name]) : (context.user ?? missingBase(name, baseName, path)).profile(baseName)
     return resolveProfile(name, own, input.defaults, { ...origin, base })
   }
+  const memoized = memoizeProfile((name) => profile(name))
   const preloadProfile = async (name: string, opts?: { readonly cachedOnly?: boolean }, seen: ReadonlyArray<string> = []): Promise<void> => {
     const own = input.profiles[name]
     if (!own || seen.includes(name)) return
@@ -463,11 +491,12 @@ export const rootFromInput = (path: string, input: ConfigInput, context: { user?
     if (!baseName) return
     if (input.profiles[baseName]) await preloadProfile(baseName, opts, [...seen, name])
     else await context.user?.preloadProfile?.(baseName, opts)
+    if (seen.length === 0) memoized.clear()
   }
   // A repo's default is only ever one of its own profiles: naming one of yours would move your
   // commands to other accounts.
   const defaultProfile = input.defaultProfile !== undefined && (!context.repo || names.includes(input.defaultProfile)) ? input.defaultProfile : (names[0] ?? "")
-  return { path, defaultProfile, names, profile: (name) => profile(name), preloadProfile: (name, opts) => preloadProfile(name, opts), ...(context.repo ? { repo: context.repo } : {}) }
+  return { path, defaultProfile, names, profile: memoized, preloadProfile: (name, opts) => preloadProfile(name, opts), ...(context.repo ? { repo: context.repo } : {}) }
 }
 
 export const missingBase = (name: string, base: string, source: string): never => {
@@ -536,7 +565,7 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
 
   // Profiles of other repos you trust, read when one of them is asked for.
   const elsewhere = new Map<string, Root | SbxError>()
-  for (const repo of process.env.SBX_REPO === "off" ? [] : knownRepos()) {
+  for (const repo of envOf("SBX_REPO") === "off" ? [] : knownRepos()) {
     for (const name of repo.profiles) {
       // Also when your own config has sections under that name: those are your additions to the
       // repo's profile (see toml.ts), not a profile to use instead of it.
@@ -565,28 +594,31 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
     if (user?.names.includes(name)) return user
     return undefined
   }
+  const memoized = memoizeProfile((name) => {
+    if (here?.names.includes(name)) return here.profile(name)
+    const control = fromControl(name)
+    if (control) return controlledProfile(name, control.sections, control.url, user?.toml?.profiles?.[name], control.url)
+    const other = elsewhere.get(name)
+    if (other instanceof SbxError) throw other
+    if (other) return other.profile(name)
+    if (user?.names.includes(name)) return user.profile(name)
+    throw unknown(name, names)
+  })
   return {
     path: here?.path ?? user?.path ?? [...handed.values()][0]!.url,
     // In a repo, its profile is the one you mean.
     defaultProfile: here?.defaultProfile || user?.defaultProfile || handedDefault || "",
     names,
-    profile: (name) => {
-      if (here?.names.includes(name)) return here.profile(name)
-      const control = fromControl(name)
-      if (control) return controlledProfile(name, control.sections, control.url, user?.toml?.profiles?.[name], control.url)
-      const other = elsewhere.get(name)
-      if (other instanceof SbxError) throw other
-      if (other) return other.profile(name)
-      if (user?.names.includes(name)) return user.profile(name)
-      throw unknown(name, names)
-    },
+    profile: memoized,
     preloadProfile: async (name, opts) => {
       const owner = ownerRootOf(name)
       await owner?.preloadProfile?.(name, opts)
+      memoized.clear()
     },
     preloadDefaults: async (opts) => {
       await user?.preloadDefaults?.(opts)
       await here?.preloadDefaults?.(opts)
+      memoized.clear()
     },
     externalPlugins: (name) => ownerRootOf(name)?.externalPlugins?.(name) ?? [],
     pluginPolicy: (name) => ownerRootOf(name)?.pluginPolicy?.(name) ?? DEFAULT_PLUGIN_POLICY,

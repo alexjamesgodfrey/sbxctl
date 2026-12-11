@@ -3,11 +3,13 @@
  * instance is a stand-in that records what it is asked, and the forwarder is never started.
  */
 import { beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { lendSocket, type CommandContext, type GuestContribution, type Instance, type Lend, type NetworkInfo, type ProfileContext, type Registry, type SandboxContext } from "../src/core/plugin.ts"
+import { runWithServedContext } from "../src/core/served.ts"
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
@@ -762,6 +764,102 @@ describe("ephemeralConnectTokens providers (such as Nitro)", () => {
       expect(existsSync(paths.tokenPath("api"))).toBe(false)
       expect(readFileSync(paths.configPath(), "utf8")).toContain(`Host ${hostAlias("api")}\n`)
     } finally {
+      if (prevRepo === undefined) delete process.env.SBX_REPO
+      else process.env.SBX_REPO = prevRepo
+    }
+  })
+
+  test("C1: shared ssh and github plugin instances stay isolated across concurrent ALS users", async () => {
+    const sshPlugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const reg = registry()
+    const base = context({ reg })
+    sshPlugin.register!(base)
+
+    const ran = await Promise.all(
+      [
+        { user: "alice", key: "ssh-ed25519 AAAA alice@m", gitName: "Alice", delay: 15, admit: true },
+        { user: "bob", key: "ssh-ed25519 BBBB bob@m", gitName: "Bob", delay: 5, admit: false },
+      ].map(({ user, key, gitName, delay, admit }) =>
+        runWithServedContext({ served: true, user, person: { key, gitName } }, async () => {
+          const userBefore = reg.network!.ssh!.user
+          await Bun.sleep(delay)
+          const contrib = admit ? (sshPlugin.guest!({ ...base, sandbox: { ...base.sandbox, name: "box-c1" } }) as GuestContribution) : undefined
+          const calls: Call[] = []
+          await sshPlugin.admit!({ ...base, sandbox: { ...base.sandbox, name: "box-c1" } }, instance(calls))
+          return { userBefore, userAfter: reg.network!.ssh!.user, initFile: contrib?.files!.find((f) => f.path === "/run/sbx/ssh/init-person")!.content, calls }
+        }),
+      ),
+    )
+    expect([ran[0]!.userBefore, ran[0]!.userAfter, ran[0]!.initFile!.startsWith("alice\nssh-ed25519 AAAA alice@m"), ran[0]!.calls]).toEqual(["alice", "alice", true, []])
+    expect([ran[1]!.userBefore, ran[1]!.userAfter, ran[1]!.calls]).toEqual([
+      "bob",
+      "bob",
+      [expect.objectContaining({ command: expect.stringContaining("person.sh 'bob'"), stdin: expect.stringContaining("ssh-ed25519 BBBB bob@m") })],
+    ])
+
+    const secrets = new Map<string, Record<string, string>>([
+      [personSecret("alice"), { SBX_GH_TOKEN_ALICE: "tok-a", SBX_GH_LOGIN_ALICE: "alice-gh" }],
+      [personSecret("bob"), { SBX_GH_TOKEN_BOB: "tok-b", SBX_GH_LOGIN_BOB: "bob-gh" }],
+    ])
+    const ghReg = registry()
+    const ghBase = context({ reg: ghReg, secrets })
+    github({ perPerson: true }, { token: () => "", login: async () => "" }).register!(ghBase)
+    const [secAlice, secBob] = await Promise.all([
+      runWithServedContext({ served: true, user: "alice" }, () => ghReg.edge.secrets[0]!(ghBase.sandbox, false)),
+      runWithServedContext({ served: true, user: "bob" }, () => ghReg.edge.secrets[0]!(ghBase.sandbox, false)),
+    ])
+    expect([secAlice, secBob]).toEqual([[personSecret("alice")], [personSecret("bob")]])
+  })
+
+  test("github.admit prefers admitEdgePerson and falls back to sidecarExec", async () => {
+    const plugin = github({ perPerson: true }, { token: () => "gho_test_token_123", login: async () => "octocat" })
+    const ctx = context({ name: "api", owner: "other" })
+    const sidecarCalls: Call[] = []
+    const admitted: unknown[] = []
+    await plugin.admit!(ctx, { ...instance([], sidecarCalls), admitEdgePerson: async (_p: unknown, creds: unknown) => void admitted.push(creds) } as Instance & { admitEdgePerson: any })
+    expect(admitted).toEqual([{ token: "gho_test_token_123", login: "octocat" }])
+    expect(sidecarCalls).toEqual([])
+    await plugin.admit!(ctx, instance([], sidecarCalls))
+    expect(sidecarCalls).toHaveLength(1)
+    expect(JSON.parse(sidecarCalls[0]!.stdin!)).toEqual({ token: "gho_test_token_123", login: "octocat" })
+  })
+
+  test("beforeSleep stops forwarder/lender/token files when local, skips under served(), and connect() restarts unreachable forwarders", async () => {
+    const prevRepo = process.env.SBX_REPO
+    process.env.SBX_REPO = "off"
+    const sleepers: ReturnType<typeof spawn>[] = []
+    const spawnSleeper = () => { const c = spawn("sleep", ["30"]); sleepers.push(c); return c }
+    try {
+      const [fwdChild, lendChild, sleeperAlive, sleeperDead] = [spawnSleeper(), spawnSleeper(), spawnSleeper(), spawnSleeper()]
+      for (const dir of ["forward", "lend", "tokens"]) mkdirSync(join(sshDir(), dir), { recursive: true, mode: 0o700 })
+      writeJson(paths.pidPath("sleepy"), { pid: fwdChild.pid })
+      writeJson(paths.lendPidPath("sleepy"), { pid: lendChild.pid })
+      writeJson(paths.tokenPath("sleepy"), { url: "https://x", token: "t", header: "h" })
+
+      const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+      const ctx = context({ name: "sleepy" })
+      await runWithServedContext({ served: true, user: "alice" }, () => plugin.beforeSleep!(ctx, instance()))
+      expect(existsSync(paths.pidPath("sleepy")) && existsSync(paths.tokenPath("sleepy"))).toBe(true)
+
+      await plugin.beforeSleep!(ctx, instance())
+      expect([existsSync(paths.pidPath("sleepy")), existsSync(paths.lendPidPath("sleepy")), existsSync(paths.tokenPath("sleepy"))]).toEqual([false, false, false])
+      await Promise.all([fwdChild, lendChild].map((c) => new Promise((r) => c.once("exit", r))))
+
+      const started: string[] = []
+      const ctx2 = context({ name: "conn-test" })
+      writeJson(paths.pidPath("conn-test"), { pid: sleeperAlive.pid })
+      await plugin.ready!(ctx2, instance(), { pair: false, open: false })
+      expect(started).toEqual([])
+      expect(existsSync(paths.pidPath("conn-test"))).toBe(true)
+
+      writeJson(paths.pidPath("conn-test"), { pid: sleeperDead.pid })
+      const exitP = new Promise<void>((r) => sleeperDead.once("exit", () => r()))
+      let calls = 0
+      await ssh({}, { startForwarder: (_p, s) => void started.push(s), reachable: async () => ++calls > 1 }).ready!(ctx2, instance(), { pair: false, open: false })
+      await exitP
+      expect(started).toEqual(["conn-test"])
+    } finally {
+      for (const c of sleepers) try { c.kill("SIGKILL") } catch {}
       if (prevRepo === undefined) delete process.env.SBX_REPO
       else process.env.SBX_REPO = prevRepo
     }

@@ -64,6 +64,7 @@ class SandboxPool:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         wait_setup: bool = False,
         on_release: str = "reuse",
         on_exit: str = "rm",
@@ -86,6 +87,7 @@ class SandboxPool:
         self.repo = repo
         self.branch = branch
         self.snapshot = snapshot
+        self.reserve_key = reserve_key
         self.wait_setup = wait_setup
         self.on_release = on_release
         self.on_exit = on_exit
@@ -133,6 +135,7 @@ class SandboxPool:
             wait_setup=self.wait_setup,
             pair=False,
             open=False,
+            **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
         )
         if self.mounts:
             try:
@@ -151,6 +154,7 @@ class SandboxPool:
             wait_setup=self.wait_setup,
             pair=False,
             open=False,
+            **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
         )
         if self.mounts:
             apply_mounts_sync(box, self.mounts)
@@ -530,6 +534,7 @@ class AsyncSandboxPool:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         wait_setup: bool = False,
         on_release: str = "reuse",
         on_exit: str = "rm",
@@ -552,6 +557,7 @@ class AsyncSandboxPool:
         self.repo = repo
         self.branch = branch
         self.snapshot = snapshot
+        self.reserve_key = reserve_key
         self.wait_setup = wait_setup
         self.on_release = on_release
         self.on_exit = on_exit
@@ -603,6 +609,7 @@ class AsyncSandboxPool:
                 wait_setup=self.wait_setup,
                 pair=False,
                 open=False,
+                **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
             )
             if self.mounts:
                 try:
@@ -623,6 +630,7 @@ class AsyncSandboxPool:
                 wait_setup=self.wait_setup,
                 pair=False,
                 open=False,
+                **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
             )
             if self.mounts:
                 await apply_mounts_async(box, self.mounts)

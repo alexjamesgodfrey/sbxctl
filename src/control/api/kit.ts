@@ -33,7 +33,7 @@ export interface Kit {
   /** The person as the profile sees them: who, and whether an admin. */
   readonly me: (ctx: OpContext, profile: string | undefined) => Promise<{ person: string; email: string | null; admin: boolean; signedIn: boolean }>
   /** What this control plane is: its version, profiles, and how people sign in. */
-  readonly about: () => Record<string, unknown>
+  readonly about: () => Record<string, unknown> | Promise<Record<string, unknown>>
   /** The profiles as a person's machine uses them, with their own settings in (`sbx login`). */
   readonly config: (ctx: OpContext, profile: string | undefined) => Promise<Record<string, unknown>>
   /** Every command, with the ones the profile's plugins add. */
