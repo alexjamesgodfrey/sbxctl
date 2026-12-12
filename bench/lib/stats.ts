@@ -114,7 +114,18 @@ export const compareReports = (
   baseline: BenchmarkReport,
   candidate: BenchmarkReport,
   regressionThresholdPct = 15,
-): { readonly rows: ReadonlyArray<ComparisonRow>; readonly regressions: ReadonlyArray<ComparisonRow> } => {
+): { readonly rows: ReadonlyArray<ComparisonRow>; readonly regressions: ReadonlyArray<ComparisonRow>; readonly warnings: ReadonlyArray<string> } => {
+  const warnings: string[] = []
+  if (baseline.env.profile && candidate.env.profile && baseline.env.profile !== candidate.env.profile) {
+    warnings.push(`profile mismatch: baseline=${baseline.env.profile}, candidate=${candidate.env.profile}`)
+  }
+  for (const key of ["warm", "concurrency", "iterations", "execCount", "serve", "dryRun"] as const) {
+    const bv = baseline.options[key]
+    const cv = candidate.options[key]
+    if (bv !== undefined && cv !== undefined && bv !== cv) {
+      warnings.push(`option ${key} mismatch: baseline=${JSON.stringify(bv)}, candidate=${JSON.stringify(cv)}`)
+    }
+  }
   const baseById = new Map(baseline.cases.map((c) => [c.id, c]))
   const candById = new Map(candidate.cases.map((c) => [c.id, c]))
   const orderedIds: string[] = []
@@ -146,7 +157,7 @@ export const compareReports = (
       continue
     }
     if (b && !c) {
-      rows.push({
+      const row: ComparisonRow = {
         id,
         ...(b.latency ? { baselineP50Ms: b.latency.p50Ms } : {}),
         baselineWallMs: b.wallMs,
@@ -156,7 +167,9 @@ export const compareReports = (
         baselinePassed: b.passed,
         candidatePassed: false,
         status: "removed",
-      })
+      }
+      rows.push(row)
+      if (b.passed) regressions.push(row)
       continue
     }
     const base = b!
@@ -209,7 +222,7 @@ export const compareReports = (
     }
   }
 
-  return { rows, regressions }
+  return { rows, regressions, warnings }
 }
 
 const fmtPct = (pct: number | undefined): string => {

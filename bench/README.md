@@ -24,5 +24,5 @@ bun bench/run.ts compare /tmp/baseline.json /tmp/candidate.json --fail-regressio
 ## Notes
 
 - Progress logs go to `stderr`; `--json` emits a single `BenchmarkReport` JSON document on `stdout`.
-- Use `--serve` to start an isolated warm `sbx serve` process (or `--server-url URL` for an already-running control plane) and route commands through `POST /v1/call`. Both enable `--warmup` (an untimed probe sandbox to warm informers, tunnel pools, and image cache) unless `--no-warmup` is passed.
+- Use `--serve` to start an isolated warm `sbx serve` process (or `--server-url URL` for an already-running control plane; set `SBX_TOKEN` if the target requires `[auth]` bearer auth, otherwise `--server-url` expects an unauthenticated local `sbx serve`) and route commands through `POST /v1/call`. Both enable `--warmup` (an untimed probe sandbox to warm informers, tunnel pools, and image cache) unless `--no-warmup` is passed.
 - Use `--sbx "sbx"` with `actual` to benchmark an installed binary instead of `bun src/cli.ts`.
