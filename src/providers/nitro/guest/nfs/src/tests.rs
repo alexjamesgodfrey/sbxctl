@@ -933,3 +933,218 @@ fn test_pack_direct_upload_protocol() {
     assert_eq!(run_case(Mode::Presign404, "p404").0.unwrap_err().exit_code, 76);
     assert_eq!(run_case(Mode::Presign409, "p409").0.unwrap_err().exit_code, 1);
 }
+
+#[test]
+fn test_pr101_pack_security_and_chunk_cap() {
+    use crate::pack::{open_dir_nofollow, open_reg_under_root};
+    use std::os::unix::io::AsRawFd;
+
+    let tmp = TempDir::new("sbx-pr101-pack");
+    let src = tmp.join("src");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    let secret = tmp.join("host-secret.txt");
+    std::fs::write(&secret, b"TOP_SECRET_HOST_TOKEN\n").unwrap();
+    std::fs::write(src.join("ok.txt"), b"hello-ok").unwrap();
+    std::os::unix::fs::symlink(&secret, src.join("sym_secret")).unwrap();
+    std::os::unix::fs::symlink(&*tmp, src.join("dir_escape")).unwrap();
+
+    let fifo_path = src.join("sub/pipe_trap");
+    let cfifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+
+    let root_fd = open_dir_nofollow(&src).unwrap();
+    assert!(open_reg_under_root(root_fd.as_raw_fd(), std::path::Path::new("ok.txt")).is_ok());
+    assert!(open_reg_under_root(root_fd.as_raw_fd(), std::path::Path::new("sym_secret")).is_err());
+    assert!(open_reg_under_root(root_fd.as_raw_fd(), std::path::Path::new("dir_escape/host-secret.txt")).is_err());
+    assert!(open_reg_under_root(root_fd.as_raw_fd(), std::path::Path::new("sub/pipe_trap")).is_err());
+
+    let out_16m = tmp.join("bad16m.rafs");
+    let res_16m = run_pack(PackArgs {
+        src: src.to_string_lossy().into_owned(),
+        output: out_16m.to_string_lossy().into_owned(),
+        chunk_size: 16 * 1024 * 1024,
+        ..Default::default()
+    });
+    assert!(res_16m.is_err());
+}
+
+#[test]
+fn test_pr101_fetcher_refresh_fallback_and_streaming_cap() {
+    let tmp = TempDir::new("sbx-pr101-fetch");
+    let tok_file = tmp.join("tok");
+    std::fs::write(&tok_file, "tok-1\n").unwrap();
+
+    mt_rt().block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let rc = refresh_count.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let rcc = rc.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                    async fn send_resp(mut st: TcpStream, code: u16, headers: &str, body: &[u8]) {
+                        let hdr = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n", body.len());
+                        let _ = st.write_all(hdr.as_bytes()).await;
+                        let _ = st.write_all(body).await;
+                    }
+                    if path.starts_with("/refresh") {
+                        rcc.fetch_add(1, Ordering::Relaxed);
+                        let j = serde_json::json!({
+                            "cacheUrl": format!("http://127.0.0.1:{port}/cache-new"),
+                            "url": format!("http://127.0.0.1:{port}/s3-new"),
+                        }).to_string();
+                        send_resp(s, 200, "Content-Type: application/json\r\n", j.as_bytes()).await;
+                    } else if path == "/cache-old" || path == "/cache-new" {
+                        send_resp(s, 502, "", b"cache bad").await;
+                    } else if path == "/s3-old" {
+                        send_resp(s, 403, "", b"ExpiredToken").await;
+                    } else if path == "/s3-new" {
+                        send_resp(s, 206, "Content-Range: bytes 0-4/5\r\n", b"hello").await;
+                    } else if path == "/huge-cl" {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 268435456\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut init = HashMap::new();
+        init.insert("base".into(), LayerConfig {
+            url: format!("http://127.0.0.1:{port}/cache-old"),
+            fallback_url: format!("http://127.0.0.1:{port}/s3-old"),
+            refresh_url: format!("http://127.0.0.1:{port}/refresh"),
+            refresh_token_file: tok_file.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        init.insert("huge".into(), LayerConfig {
+            url: format!("http://127.0.0.1:{port}/huge-cl"),
+            ..Default::default()
+        });
+        let reg = LayerRegistry::new(init, None).unwrap();
+        let (st, _cr, body) = reg.fetch_range_raw("base", Some("bytes=0-4")).await.unwrap();
+        assert_eq!((st, body, refresh_count.load(Ordering::Acquire)), (206, b"hello".to_vec(), 1));
+        assert_eq!(reg.get("base").unwrap().fallback_url, format!("http://127.0.0.1:{port}/s3-new"));
+        assert!(reg.fetch_range_raw("huge", Some("bytes=0-4")).await.unwrap_err().contains("exceeds"));
+    });
+}
+
+#[test]
+fn test_pr101_nfs3_auth_sys_access_and_rafs_hardening() {
+    use crate::nfs3::NfsServer;
+    use crate::rafs::{decompress_bytes_capped, MAX_BLOB_META_UNCOMP_BYTES, MAX_TOC_UNCOMP_BYTES};
+    use crate::toc::decompress_toc_slice;
+
+    let tmp = TempDir::new("sbx-pr101-hardening");
+    let src = tmp.join("src");
+    let deep = (0..70).fold(src.clone(), |p, i| p.join(format!("d{i}")));
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(src.join("secret_0600"), b"secret").unwrap();
+    std::fs::set_permissions(src.join("secret_0600"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(src.join("group_0640"), b"group").unwrap();
+    std::fs::set_permissions(src.join("group_0640"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::write(deep.join("leaf.txt"), b"leaf").unwrap();
+    let rafs_p = tmp.join("h.rafs");
+    pack_dir(&src, &rafs_p, CompAlgo::Zstd);
+
+    mt_rt().block_on(async {
+        let mut init = HashMap::new();
+        init.insert("base".into(), LayerConfig { local_file: rafs_p.to_string_lossy().into_owned(), ..Default::default() });
+        let reg = LayerRegistry::new(init, None).unwrap();
+        let (boot, bmeta, _, _) = reg.extract_boot("base", 0).await.unwrap();
+        let img = RafsImage::from_boot(boot.clone(), bmeta).unwrap();
+        let vfs = NfsVfs::new(ChunkFetcher::new(reg, 16), false);
+        vfs.mount_part("base".into(), "/tmp/h-base".into(), img, Some(0));
+
+        // Corrupt chunk_size < block_size must be rejected
+        let mut bad_boot = boot.clone();
+        bad_boot[crate::rafs::EROFS_SUPER_OFFSET + crate::rafs::EROFS_SUPER_BLOCK_SIZE + 20..crate::rafs::EROFS_SUPER_OFFSET + crate::rafs::EROFS_SUPER_BLOCK_SIZE + 24]
+            .copy_from_slice(&512u32.to_le_bytes());
+        assert!(RafsImage::from_boot(bad_boot, None).is_err());
+
+        // Compressed TOC with expected_len == 0 rejected
+        assert!(decompress_toc_slice(b"abc", crate::toc::TOC_FLAG_ZSTD, 0, &[0u8; 32], "test").is_err());
+        // Oversized expected_len rejected before allocation
+        assert!(decompress_bytes_capped(std::borrow::Cow::Borrowed(b""), CompAlgo::Zstd, Some(MAX_BLOB_META_UNCOMP_BYTES + 1), MAX_BLOB_META_UNCOMP_BYTES, "meta").is_err());
+        // Zstd bomb exceeding small cap rejected
+        let big_zeros = vec![0u8; 8192];
+        let z = zstd::stream::encode_all(std::io::Cursor::new(&big_zeros), 1).unwrap();
+        assert!(decompress_bytes_capped(std::borrow::Cow::Owned(z), CompAlgo::Zstd, None, 1024, "bomb").is_err());
+        let _ = MAX_TOC_UNCOMP_BYTES;
+
+        // ACCESS3 with AUTH_SYS enforces owner/other bits; require_priv_port rejects AUTH_NULL
+        let srv = NfsServer::bind("127.0.0.1:0", vfs.clone()).await.unwrap();
+        let port = srv.port();
+        tokio::spawn(async move { let _ = srv.serve_forever().await; });
+
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        async fn rpc_auth_sys(sock: &mut TcpStream, xid: u32, uid: u32, gid: u32, fh: &[u8]) -> u32 {
+            let mut cred = Vec::new();
+            put_u32(&mut cred, 0); // stamp
+            put_opaque(&mut cred, b"h");
+            put_u32(&mut cred, uid);
+            put_u32(&mut cred, gid);
+            put_u32(&mut cred, 0);
+            let mut pkt = Vec::new();
+            for v in [xid, 0, 2, 100_003, 3, 4, 1] { put_u32(&mut pkt, v); }
+            put_opaque(&mut pkt, &cred);
+            put_u32(&mut pkt, 0);
+            put_opaque(&mut pkt, &[]);
+            put_opaque(&mut pkt, fh);
+            put_u32(&mut pkt, 0x3f);
+            let hdr = (0x8000_0000u32 | (pkt.len() as u32)).to_be_bytes();
+            sock.write_all(&hdr).await.unwrap();
+            sock.write_all(&pkt).await.unwrap();
+            let mut rh = [0u8; 4];
+            sock.read_exact(&mut rh).await.unwrap();
+            let rlen = (u32::from_be_bytes(rh) & 0x7fff_ffff) as usize;
+            let mut rb = vec![0u8; rlen];
+            sock.read_exact(&mut rb).await.unwrap();
+            let mut r = XdrReader::new(&rb[24..]);
+            assert_eq!(r.u32().unwrap(), 0);
+            if r.u32().unwrap() == 1 { r.take::<84>().unwrap(); }
+            r.u32().unwrap()
+        }
+        let root_fid = vfs.path_to_fid(b"/base").unwrap();
+        let secret_fid = vfs.path_to_fid(b"/base/secret_0600").unwrap();
+        let secret_fh = vfs.fid_to_fh(secret_fid);
+        let owner_uid = vfs.getattr(secret_fid).unwrap().uid;
+        // Owner can read secret_0600, non-owner unprivileged user cannot
+        assert_eq!(rpc_auth_sys(&mut sock, 1, owner_uid, 0, &secret_fh).await & 1, 1);
+        assert_eq!(rpc_auth_sys(&mut sock, 2, owner_uid.wrapping_add(12345).max(1), 65534, &secret_fh).await, 0);
+        // Root (uid=0) can read
+        assert_eq!(rpc_auth_sys(&mut sock, 3, 0, 0, &secret_fh).await & 1, 1);
+
+        // Verify readlink rejects regular file (non-S_IFLNK) & unmount invalidates higher-ranked opaque cache
+        assert!(vfs.readlink(secret_fid).is_err());
+        let ovl_src = tmp.join("ovl_opq");
+        std::fs::create_dir_all(ovl_src.join("opq")).unwrap();
+        let ovl_rafs = tmp.join("ovl_opq.rafs");
+        pack_dir(&ovl_src, &ovl_rafs, CompAlgo::Zstd);
+        let mut init2 = HashMap::new();
+        init2.insert("ovl".into(), LayerConfig { local_file: ovl_rafs.to_string_lossy().into_owned(), ..Default::default() });
+        let reg2 = LayerRegistry::new(init2, None).unwrap();
+        let (ob, om, _, _) = reg2.extract_boot("ovl", 0).await.unwrap();
+        vfs.mount_part("ovl".into(), "/tmp/h-ovl".into(), RafsImage::from_boot(ob, om).unwrap(), Some(10));
+        let ovl_opq = vfs.path_to_fid(b"/ovl/opq").unwrap();
+        assert!(vfs.readdir(ovl_opq, 0, 64, false).is_ok());
+        assert_eq!(vfs.unmount_by_mount_or_part("base").len(), 1);
+        assert!(vfs.readdir(ovl_opq, 0, 64, false).is_ok());
+
+        // require_priv_port closes connection from unprivileged port (>=1024)
+        let priv_srv = NfsServer::bind_with_opts("127.0.0.1:0", vfs.clone(), true).await.unwrap();
+        let pport = priv_srv.port();
+        tokio::spawn(async move { let _ = priv_srv.serve_forever().await; });
+        let mut unpriv = TcpStream::connect(("127.0.0.1", pport)).await.unwrap();
+        let mut buf = [0u8; 16];
+        // Either EOF (0 bytes) or reset error when server closes socket immediately
+        assert!(matches!(unpriv.read(&mut buf).await, Ok(0) | Err(_)));
+        let _ = root_fid;
+    });
+}

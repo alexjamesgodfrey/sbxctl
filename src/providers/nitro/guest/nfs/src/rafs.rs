@@ -33,9 +33,13 @@ pub const EROFS_INODE_FLAT_PLAIN: u16 = 0;
 pub const EROFS_INODE_FLAT_INLINE: u16 = 2;
 pub const EROFS_INODE_CHUNK_BASED: u16 = 4;
 
-const EROFS_XATTR_IBODY_HDR_SIZE: usize = 12;
+pub const EROFS_XATTR_IBODY_HDR_SIZE: usize = 12;
 const EROFS_XATTR_ENTRY_SIZE: usize = 4;
 const EROFS_XATTR_INDEX_TRUSTED: u8 = 4;
+
+pub const MAX_TOC_UNCOMP_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BLOB_META_UNCOMP_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CHUNK_UNCOMP_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompAlgo {
@@ -233,14 +237,23 @@ pub fn decode_linux_dev(raw: u32) -> (u32, u32) {
     ((raw >> 8) & 0xfff, (raw & 0xff) | ((raw >> 12) & !0xff))
 }
 
-pub(crate) fn decompress_bytes<'a>(
+pub(crate) fn decompress_bytes_capped<'a>(
     raw: Cow<'a, [u8]>,
     algo: CompAlgo,
     expected_len: Option<usize>,
+    max_len: usize,
     label: &str,
 ) -> Result<Vec<u8>, String> {
+    if let Some(exp) = expected_len {
+        if exp > max_len {
+            return Err(format!("{label} expected size {exp} exceeds cap {max_len}"));
+        }
+    }
     let out = match algo {
         CompAlgo::None => {
+            if raw.len() > max_len {
+                return Err(format!("uncompressed {label} size {} exceeds cap {max_len}", raw.len()));
+            }
             if let Some(exp) = expected_len {
                 if raw.len() != exp {
                     return Err(format!("uncompressed {label} size mismatch: {} != {exp}", raw.len()));
@@ -249,10 +262,15 @@ pub(crate) fn decompress_bytes<'a>(
             return Ok(raw.into_owned());
         }
         CompAlgo::Zstd => {
-            let mut dec = zstd::stream::Decoder::new(Cursor::new(raw.as_ref()))
+            let dec = zstd::stream::Decoder::new(Cursor::new(raw.as_ref()))
                 .map_err(|e| format!("zstd decoder init for {label}: {e}"))?;
-            let mut out = Vec::with_capacity(expected_len.unwrap_or(0));
-            dec.read_to_end(&mut out).map_err(|e| format!("zstd decode {label}: {e}"))?;
+            let mut out = Vec::with_capacity(expected_len.map_or(0, |n| n.min(1024 * 1024)));
+            dec.take((max_len as u64).saturating_add(1))
+                .read_to_end(&mut out)
+                .map_err(|e| format!("zstd decode {label}: {e}"))?;
+            if out.len() > max_len {
+                return Err(format!("zstd output for {label} exceeds cap {max_len}"));
+            }
             out
         }
         CompAlgo::Lz4Block => {
@@ -288,10 +306,13 @@ pub fn decompress_blob_meta(
     if header_bytes.len() != BLOB_CCT_HEADER_SIZE {
         return Err(format!("invalid blob.meta header length {}", header_bytes.len()));
     }
-    let uncomp = decompress_bytes(
+    let ci_uncomp = usize::try_from(blob.ci_uncompressed_size)
+        .map_err(|_| "blob.meta uncompressed size overflow".to_string())?;
+    let uncomp = decompress_bytes_capped(
         Cow::Borrowed(raw_ci),
         blob.ci_compressor,
-        Some(blob.ci_uncompressed_size as usize),
+        Some(ci_uncomp),
+        MAX_BLOB_META_UNCOMP_BYTES,
         "blob.meta",
     )?;
     Ok(combine_blob_meta(uncomp, header_bytes))
@@ -325,8 +346,8 @@ impl RafsImage {
         let blob_table_offset = le_u64(ext, 8) as usize;
         let blob_table_size = le_u32(ext, 16) as usize;
         let chunk_size = le_u32(ext, 20);
-        if chunk_size == 0 || !chunk_size.is_power_of_two() {
-            return Err(format!("invalid RAFS chunk_size: {chunk_size}"));
+        if chunk_size == 0 || !chunk_size.is_power_of_two() || (chunk_size as usize) < block_size {
+            return Err(format!("invalid RAFS chunk_size: {chunk_size} (block_size={block_size})"));
         }
         if blob_table_size % RAFS_V6_BLOB_ENTRY_SIZE != 0
             || blob_table_offset.checked_add(blob_table_size).is_none_or(|e| e > boot.len())
@@ -429,15 +450,16 @@ impl RafsImage {
     }
 
     fn raw_inode(&self, nid: u64) -> Result<RawInode, String> {
-        let off = (nid as usize)
-            .checked_mul(EROFS_INODE_SLOT_SIZE)
+        let off = usize::try_from(nid)
+            .ok()
+            .and_then(|n| n.checked_mul(EROFS_INODE_SLOT_SIZE))
             .and_then(|s| self.meta_offset.checked_add(s))
-            .filter(|&o| o + 32 <= self.boot.len())
+            .filter(|&o| o.checked_add(32).is_some_and(|e| e <= self.boot.len()))
             .ok_or_else(|| format!("nid {nid} outside image.boot"))?;
         let i_format = le_u16(&self.boot, off);
         let extended = (i_format & EROFS_INODE_LAYOUT_EXTENDED) != 0;
         let inode_size = if extended { 64 } else { 32 };
-        if off + inode_size > self.boot.len() {
+        if off.checked_add(inode_size).is_none_or(|e| e > self.boot.len()) {
             return Err(format!("extended inode nid {nid} outside image.boot"));
         }
         let b = &self.boot[off..off + inode_size];
@@ -564,12 +586,16 @@ impl RafsImage {
 
     pub fn readlink(&self, nid: u64) -> Result<Vec<u8>, String> {
         let ino = self.raw_inode(nid)?;
-        let size = ino.size as usize;
-        let data_off = self.data_block_offset(&ino, 0)?;
-        if data_off + size > self.boot.len() {
-            return Err("readlink payload out of bounds".into());
+        if (ino.mode & (libc::S_IFMT as u16)) != (libc::S_IFLNK as u16) {
+            return Err(format!("nid {nid} is not a symlink"));
         }
-        Ok(self.boot[data_off..data_off + size].to_vec())
+        let size = usize::try_from(ino.size).map_err(|_| "readlink size overflow".to_string())?;
+        let data_off = self.data_block_offset(&ino, 0)?;
+        let end = data_off
+            .checked_add(size)
+            .filter(|&e| e <= self.boot.len())
+            .ok_or_else(|| "readlink payload out of bounds".to_string())?;
+        Ok(self.boot[data_off..end].to_vec())
     }
 
     fn dir_block_entries<'a>(
@@ -617,7 +643,11 @@ impl RafsImage {
                 let slice = &self.boot[blk_off + e_nameoff..blk_off + blk_end];
                 slice.iter().position(|&b| b == 0).unwrap_or(slice.len())
             };
-            out.push((e_nid, &self.boot[blk_off + e_nameoff..blk_off + e_nameoff + name_len]));
+            let ent_name = &self.boot[blk_off + e_nameoff..blk_off + e_nameoff + name_len];
+            if ent_name.is_empty() || ent_name.contains(&b'/') || ent_name.contains(&0) {
+                return Err("invalid dirent name".into());
+            }
+            out.push((e_nid, ent_name));
         }
         Ok(out)
     }
@@ -709,8 +739,15 @@ impl RafsImage {
 
         let chunk_size = self.chunk_size as u64;
         let total_chunks = ino.size.div_ceil(chunk_size);
-        let addr_base = ino.off + round_up(ino.inode_size + ino.xattr_size, RAFS_V6_CHUNK_ADDR_SIZE);
-        if addr_base + (total_chunks as usize) * RAFS_V6_CHUNK_ADDR_SIZE > self.boot.len() {
+        let meta_sz = ino.inode_size.checked_add(ino.xattr_size)
+            .ok_or_else(|| format!("inode header size overflow on nid {nid}"))?;
+        let addr_base = ino.off.checked_add(round_up(meta_sz, RAFS_V6_CHUNK_ADDR_SIZE))
+            .ok_or_else(|| format!("chunk address base overflow on nid {nid}"))?;
+        let table_bytes = usize::try_from(total_chunks)
+            .ok()
+            .and_then(|c| c.checked_mul(RAFS_V6_CHUNK_ADDR_SIZE))
+            .ok_or_else(|| format!("chunk address table overflow on nid {nid}"))?;
+        if addr_base.checked_add(table_bytes).is_none_or(|e| e > self.boot.len()) {
             return Err(format!("chunk address table out of bounds on nid {nid}"));
         }
 
@@ -760,8 +797,11 @@ impl RafsImage {
                     le_u32(&meta.uncompressed, boff),
                     le_u32(&meta.uncompressed, boff + 4) as usize,
                 );
-                if off_in_batch + chunk_uncomp_size > b_uncomp_sz {
+                if off_in_batch.checked_add(chunk_uncomp_size).is_none_or(|e| e > b_uncomp_sz) {
                     return Err("batch chunk offset exceeds uncompressed_batch_size".into());
+                }
+                if b_uncomp_sz > MAX_CHUNK_UNCOMP_BYTES {
+                    return Err(format!("batch chunk size {b_uncomp_sz} exceeds cap {MAX_CHUNK_UNCOMP_BYTES}"));
                 }
                 (b_comp_sz, off_in_batch, b_uncomp_sz, (b_comp_sz as usize) != b_uncomp_sz)
             } else {
@@ -769,8 +809,12 @@ impl RafsImage {
             };
 
             let chunk_start = (cidx as u64) * chunk_size;
+            let chunk_end = chunk_start.saturating_add(chunk_uncomp_size as u64);
             let seg_start = offset.max(chunk_start);
-            let seg_end = end_off.min(chunk_start + chunk_uncomp_size as u64);
+            let seg_end = end_off.min(chunk_end);
+            if seg_end < seg_start {
+                return Err(format!("invalid chunk span on nid {nid} chunk {cidx}: seg_end {seg_end} < seg_start {seg_start}"));
+            }
             plans.push(ChunkPlan {
                 block: BlockRef {
                     blob_index,
@@ -780,7 +824,8 @@ impl RafsImage {
                     comp_algo: blob.comp_algo,
                     compressed,
                 },
-                slice_off: batch_off + (seg_start - chunk_start) as usize,
+                slice_off: batch_off.checked_add((seg_start - chunk_start) as usize)
+                    .ok_or_else(|| "slice_off overflow".to_string())?,
                 slice_len: (seg_end - seg_start) as usize,
             });
         }

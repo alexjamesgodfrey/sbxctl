@@ -22,7 +22,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, IoSlice, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -374,7 +375,7 @@ fn read_http_response(stream: TcpStream) -> io::Result<(u16, String)> {
             if sz == 0 {
                 break;
             }
-            if out.len() + sz > MAX_RESP {
+            if out.len().checked_add(sz).is_none_or(|n| n > MAX_RESP) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP response exceeded cap"));
             }
             let old = out.len();
@@ -649,6 +650,79 @@ fn read_xattrs(path: &Path) -> Vec<XattrEntry> {
 
 fn is_transient_live_err(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ESTALE) | Some(libc::EACCES))
+}
+
+struct FdGuard(libc::c_int);
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0); }
+        }
+    }
+}
+
+pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub(crate) fn open_reg_under_root(root_fd: libc::c_int, rel: &Path) -> io::Result<File> {
+    let mut comps = rel.components().peekable();
+    let mut cur_guard: Option<FdGuard> = None;
+    let mut cur_fd = root_fd;
+    while let Some(comp) = comps.next() {
+        let Component::Normal(seg) = comp else {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        let cname = CString::new(seg.as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        if comps.peek().is_some() {
+            let next = unsafe {
+                libc::openat(
+                    cur_fd,
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            cur_guard = Some(FdGuard(next));
+            cur_fd = next;
+        } else {
+            let fd = unsafe {
+                libc::openat(
+                    cur_fd,
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            drop(cur_guard);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let file = unsafe { File::from_raw_fd(fd) };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (st.st_mode as libc::mode_t & libc::S_IFMT) != libc::S_IFREG {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            return Ok(file);
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::EINVAL))
 }
 
 fn dev_major_minor(rdev: u64) -> (u32, u32) {
@@ -1289,7 +1363,7 @@ fn begin_direct_upload(args: &PackArgs, upload_url: &str) -> Result<(DirectUploa
 
 pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
     let t0 = Instant::now();
-    if !args.chunk_size.is_power_of_two() || args.chunk_size < 4096 || args.chunk_size > 16 * 1024 * 1024 {
+    if !args.chunk_size.is_power_of_two() || args.chunk_size < 4096 || args.chunk_size > 8 * 1024 * 1024 {
         return Err(PackError::err(1, format!("invalid --chunk-size {}", args.chunk_size)));
     }
     if args.batch_size != 0 && (!args.batch_size.is_power_of_two() || args.batch_size < 4096 || args.batch_size > args.chunk_size) {
@@ -1445,12 +1519,20 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
         std::thread::scope(|s| -> Result<(), String> {
             let done_tx_f = done_tx.clone();
             let abort_f = abort.clone();
+            let src_real_feeder = src_real.clone();
             let feeder = s.spawn(move || -> Result<(Vec<usize>, Vec<(usize, u64)>), String> {
+                let root_fd = open_dir_nofollow(&src_real_feeder)
+                    .map_err(|e| format!("open {}: {e}", src_real_feeder.display()))?;
                 let (tx, mut seq, mut drops, mut updates) = (work_tx, 0u64, Vec::new(), Vec::new());
                 let open_live = |path: &Path, ino_idx: usize, drops: &mut Vec<usize>| -> Result<Option<File>, String> {
-                    match File::open(path) {
+                    let rel = path.strip_prefix(&src_real_feeder)
+                        .map_err(|_| format!("path {} outside root {}", path.display(), src_real_feeder.display()))?;
+                    match open_reg_under_root(root_fd.as_raw_fd(), rel) {
                         Ok(f) => Ok(Some(f)),
-                        Err(e) if is_live && is_transient_live_err(&e) => { drops.push(ino_idx); Ok(None) }
+                        Err(e) if is_live && (is_transient_live_err(&e) || matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::ENXIO))) => {
+                            drops.push(ino_idx);
+                            Ok(None)
+                        }
                         Err(e) => Err(format!("open {}: {e}", path.display())),
                     }
                 };
