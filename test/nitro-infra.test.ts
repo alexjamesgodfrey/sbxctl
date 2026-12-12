@@ -164,6 +164,7 @@ describe("infra/nitro/alchemy.run.ts & infra/control/alchemy.run.ts wiring regre
     expect(src).not.toContain('"pods/proxy"')
     expect(src).not.toContain("blob-cache.py")
     expect(src).not.toContain("node-proxy.py")
+    expect(src).not.toContain('"k8s-app": "kube-dns"')
     for (const token of [
       'from "./spec.ts"', 'from "../../src/providers/nitro/x509.ts"', "python:3.12-slim-trixie", "secretsmanager:DeleteSecret",
       'buildDaemonCommand("blob-cache")', 'buildDaemonCommand("node-proxy")', 'buildDaemonCommand("snapshot-proxy")',
@@ -173,6 +174,7 @@ describe("infra/nitro/alchemy.run.ts & infra/control/alchemy.run.ts wiring regre
       "node-proxy-auth", "snapshot-proxy-auth", "agent-master", "egress-ca", "egress-ca-pub", "agent-gateway",
       "sandbox-isolation", '"sbx_daemon_lib.py"', "runAsNonRoot: true", 'updateStrategy: { type: "OnDelete" }',
       'internalTrafficPolicy: "Local"', 'values: ["sandbox", "standby"]', 'values: ["sandbox", "standby", "snapshot"]',
+      'policyTypes: ["Ingress", "Egress"]', '{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }',
       "vpcId: network.vpcId", "privateSubnetIds: network.privateSubnetIds",
       "clusterSecurityGroupId: cluster.resourcesVpcConfig.clusterSecurityGroupId",
     ]) {
