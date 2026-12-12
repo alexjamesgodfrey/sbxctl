@@ -57,8 +57,9 @@ export const base = (): SandboxPlugin => ({
       commands: [
         "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends " +
           "git curl wget ca-certificates gnupg procps psmisc jq iproute2 dnsutils less vim-tiny openssh-client ripgrep fd-find " +
-          "unzip zip build-essential pkg-config socat sqlite3 tmux lsof zstd && rm -rf /var/lib/apt/lists/*",
+          "unzip zip build-essential pkg-config socat sqlite3 tmux lsof zstd xfsprogs && rm -rf /var/lib/apt/lists/*",
         "RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd && git config --system init.defaultBranch main && git config --system advice.detachedHead false",
+        "RUN python3 -m pip install --no-cache-dir -q 'websockets>=13'",
       ],
     },
     {

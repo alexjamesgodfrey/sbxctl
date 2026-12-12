@@ -689,7 +689,6 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         order: 31,
         commands: [
           "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd",
-          "RUN python3 -m pip install --no-cache-dir -q 'websockets>=13'",
         ],
       },
     ],
