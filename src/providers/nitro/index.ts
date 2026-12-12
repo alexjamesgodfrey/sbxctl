@@ -32,15 +32,17 @@ import { createAwsServices } from "./aws.ts"
 import { createCluster, type Running } from "./cluster.ts"
 import { createImageBuilder, type ImageBuilder } from "./images.ts"
 import { createReservations, reserveCommands } from "./reserve.ts"
-import { defaultNitroTransport, instanceId, resolveNitroOptions, shortMessage, type NitroOptions, type NitroTransport } from "./types.ts"
+import { defaultNitroTransport, instanceId, resolveNitroOptions, RESERVATION_KEY, shortMessage, type NitroOptions, type NitroTransport } from "./types.ts"
 
 export { dockerfileOf, imageHash, type ImageBuilder } from "./images.ts"
+export { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroScheduler } from "./scheduler.ts"
 export {
   diskSnapshotId,
   parseInstanceId,
   parsePrebuiltId,
   parseSnapshotId,
   prebuiltImageId,
+  RESERVATION_KEY,
   resolveNitroOptions,
   s3SnapshotId,
   type ExitRecord,
@@ -100,7 +102,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     // good for a later connection (a connection is carried by the process that asked).
     connectToken: (port) =>
       attempt("connect", async () => {
-        const local = await cluster.forward(running.pod, port)
+        const local = await cluster.forward(running.pod, port, running.sandboxKey)
         return { url: `http://127.0.0.1:${local}`, token: "port-forward" }
       }),
     sidecarExec: (sidecar, command, options) => attempt(`exec in ${sidecar}`, () => cluster.execIn(cluster.sidecarPod(running.sandboxKey ?? running.pod, sidecar), "sidecar", command, options)),
@@ -114,6 +116,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     supportsCompactWatch: true,
     ephemeralConnectTokens: true,
     noExitSnapshotOnTerminate: true,
+    supportsReserveKey: true,
     check: attempt("credentials", () => aws.accountId().then(() => undefined)),
     doctor: attempt("doctor", () => cluster.doctor()),
     create: (request, { announceBuild }) =>
@@ -139,7 +142,13 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     kind: "provider",
     name: "nitro",
     description: config.description,
-    layer: Layer.succeed(SandboxProvider, service),
+    layer: Layer.effect(
+      SandboxProvider,
+      Effect.gen(function* () {
+        yield* Effect.addFinalizer(() => Effect.sync(() => cluster.closeForwards()))
+        return service
+      }),
+    ),
     // Only in a profile that may hold room ahead of time: `sbx reserve` (reserve.ts).
     ...(config.reserve > 0 ? { commands: reserveCommands(config, createReservations(config, cluster, images, transport)) } : {}),
   }

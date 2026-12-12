@@ -525,6 +525,7 @@ describe("sbx doctor on a setup", () => {
       "ok Docker, to build sandbox images on this machine",
       "ok S3 snapshot bucket sbx-snapshots-123456789012-us-west-2",
       "ok node blob cache sbx-blob-cache",
+      "ok locality-aware scheduling: 0 cluster nodes visible",
       "ok service account sbx-snapshot",
       "ok pod identity for sbx-snapshot",
     ])
@@ -3208,6 +3209,10 @@ EOF
           const patch = JSON.parse(await req.text()) as Record<string, any>
           if (patch.metadata?.annotations) cur.metadata.annotations = { ...(cur.metadata.annotations ?? {}), ...patch.metadata.annotations }
           return Response.json(cur)
+        }
+        if (req.method === "GET" && !name) {
+          const items = [...objects.entries()].filter(([k]) => k.startsWith(`${plural}/sbx/`)).map(([, o]) => o)
+          return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items })
         }
         return Response.json({ kind: "List", items: [] })
       },

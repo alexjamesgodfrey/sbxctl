@@ -6,7 +6,9 @@ import { spawn } from "node:child_process"
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { run, sleep, STATE_DIR, type RunResult } from "../../core/host.ts"
-import { SbxError } from "../../core/provider.ts"
+import { bridgeDirectTunnelLoopback } from "../../core/loopback-bridge.ts"
+import { SbxError, type DirectTunnel } from "../../core/provider.ts"
+import { combineSignals, toBytes } from "./util.ts"
 
 /**
  * Where the sandboxes run. Only `region` has no default: everything else is the name the
@@ -14,43 +16,22 @@ import { SbxError } from "../../core/provider.ts"
  * cluster set up another way names what differs.
  */
 export interface NitroOptions {
-  /** The AWS region of the cluster. Without it, AWS_REGION or AWS_DEFAULT_REGION. */
   readonly region?: string
-  /** A profile of the local AWS CLI: the one credential. Without it, the CLI's default chain. */
   readonly awsProfile?: string
-  /** Groups a profile's sandboxes and secrets. It is the namespace's name. Default "sbx". */
   readonly app?: string
-  /** The EKS cluster (Auto Mode, Kubernetes 1.36 or later). Default "sbx". */
   readonly cluster?: string
-  /** Default: `app`. */
   readonly namespace?: string
-  /** Default "isolated-sandbox". */
   readonly runtimeClass?: string
-  /** How a running sandbox's writable disk is backed. "ephemeral" (default): fast local emptyDir + loopback ext4. "ebs": Generic Ephemeral EBS volume. */
   readonly disk?: "ephemeral" | "ebs"
-  /** The StorageClass of a sandbox's EBS disk (when `disk` is "ebs" or waking legacy PVCs). Default: `app`, with "sbx-" before it if it has none. */
   readonly storageClass?: string
-  /** The ServiceAccount a sidecar takes its identity from. Default "<prefix>-sidecar". */
   readonly sidecarServiceAccount?: string
-  /** The ServiceAccount the snapshot sidecar takes its identity from. Default "<prefix>-snapshot". */
   readonly snapshotServiceAccount?: string
-  /** The S3 bucket where snapshots are kept. Default "<prefix>-snapshots-<account>-<region>". */
   readonly snapshotBucket?: string
-  /** The ECR repository images are pushed to. Default "<prefix>-images". */
   readonly ecrRepo?: string
-  /** The size of a new sandbox's disk. Default 30. */
   readonly diskGiB?: number
-  /** What images are built for, and so which nodes run them. Default "linux/arm64": the nodes of
-   * the recommended setup, and what an Apple Silicon machine builds without emulation. */
   readonly platform?: string
-  /** A kubeconfig to use as it is. Without it, the provider keeps one of its own for the cluster,
-   * signed in with the AWS credential. */
   readonly kubeconfig?: string
   readonly kubeContext?: string
-  /**
-   * `sbx reserve`: how many sandboxes' worth of room on the cluster the profile's people may
-   * hold ahead of time, in all. 0, the default: none, and there is no `sbx reserve`.
-   */
   readonly reserve?: number
 }
 
@@ -58,7 +39,6 @@ export interface NitroConfig {
   readonly region: string
   readonly awsProfile?: string
   readonly app: string
-  /** What AWS-side names start with: `app`, with "sbx-" before it if it has none. */
   readonly prefix: string
   readonly cluster: string
   readonly namespace: string
@@ -73,9 +53,7 @@ export interface NitroConfig {
   readonly platform: string
   readonly kubeconfig?: string
   readonly kubeContext?: string
-  /** The most room `sbx reserve` may hold for the profile, in sandboxes. 0: it is off. */
   readonly reserve: number
-  /** The PriorityClass of what holds that room: lower than a sandbox's, so a sandbox takes its place. */
   readonly reservePriorityClass: string
   readonly description: string
 }
@@ -102,8 +80,6 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
   if (!Number.isInteger(diskGiB) || diskGiB < 1) refuse(`diskGiB must be a positive integer, not ${JSON.stringify(options.diskGiB)}`)
   const platform = options.platform || "linux/arm64"
   if (!/^linux\/(amd64|arm64)$/.test(platform)) refuse(`platform is "linux/amd64" or "linux/arm64", not ${JSON.stringify(platform)}`)
-  const cluster = options.cluster || "sbx"
-  const namespace = named("namespace", options.namespace, app)
   const reserve = options.reserve ?? 0
   if (!Number.isInteger(reserve) || reserve < 0) refuse(`reserve is how many sandboxes' worth of room may be held ahead of time, 0 or more, not ${JSON.stringify(options.reserve)}`)
   const snapshotBucket = options.snapshotBucket || undefined
@@ -115,8 +91,8 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
     ...(options.awsProfile ? { awsProfile: options.awsProfile } : {}),
     app,
     prefix,
-    cluster,
-    namespace,
+    cluster: options.cluster || "sbx",
+    namespace: named("namespace", options.namespace, app),
     runtimeClass: named("runtimeClass", options.runtimeClass, "isolated-sandbox"),
     disk,
     storageClass: named("storageClass", options.storageClass, prefix),
@@ -130,11 +106,9 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
     ...(options.kubeContext ? { kubeContext: options.kubeContext } : {}),
     reserve,
     reservePriorityClass: `${prefix}-reserve`,
-    description: `AWS Nitro ${cluster}/${namespace} (${region})`,
+    description: `AWS Nitro ${options.cluster || "sbx"}/${named("namespace", options.namespace, app)} (${region})`,
   }
 }
-
-// ---------------------------------------------------------------- local commands
 
 export interface NitroFetchInit {
   readonly method?: string
@@ -172,7 +146,25 @@ export interface NitroExecWsResult {
 
 export type NitroExecWs = (url: string, options?: NitroExecWsOptions) => Promise<NitroExecWsResult>
 
-/** Everything the provider does goes through local commands (`aws`, `kubectl`, `docker`) and HTTPS: tests replace this. */
+export interface NitroPortForwardWsConnection {
+  readonly url: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly ca?: string
+}
+
+export interface NitroPortForwardWsResult {
+  readonly localPort?: number
+  readonly upgradeStatus?: number
+  readonly fallbackToKubectl?: boolean
+  readonly error?: string
+  readonly close?: () => void
+}
+
+export type NitroPortForwardWs = (
+  openConnection: (retry?: { readonly upgradeStatus?: number }) => Promise<NitroPortForwardWsConnection>,
+  options?: { readonly timeoutMs?: number },
+) => Promise<NitroPortForwardWsResult>
+
 export interface NitroTransport {
   readonly exec: (
     command: string,
@@ -180,60 +172,65 @@ export interface NitroTransport {
     options?: { readonly input?: string; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void },
   ) => Promise<RunResult>
   readonly sleep: (ms: number) => Promise<void>
-  /**
-   * Start a `kubectl port-forward` that picks its own local port, and give that port. It keeps
-   * running for as long as this process does, and never keeps it from ending.
-   */
   readonly forward: (command: string, args: ReadonlyArray<string>) => Promise<number>
-  /** Optional HTTPS transport (used by defaultNitroTransport; omitted in legacy CLI-only test doubles). */
   readonly fetch?: NitroFetch
-  /** Optional direct Kubernetes WebSocket exec transport (used by defaultNitroTransport). */
   readonly execWs?: NitroExecWs
+  readonly portForwardWs?: NitroPortForwardWs
 }
 
 const nitroFetch: NitroFetch = (url, init = {}) => {
-  let signal = init.signal
-  if (init.timeoutMs !== undefined) {
-    const timed = AbortSignal.timeout(init.timeoutMs)
-    signal = signal ? AbortSignal.any([signal, timed]) : timed
-  }
-  const reqInit = {
+  const { signal, cleanup } = combineSignals(init.signal, init.timeoutMs)
+  return fetch(url, {
     ...(init.method ? { method: init.method } : {}),
     ...(init.headers ? { headers: init.headers } : {}),
     ...(init.body !== undefined ? { body: init.body } : {}),
     ...(signal ? { signal } : {}),
     ...(init.ca ? { tls: { ca: init.ca } } : {}),
-  } as RequestInit
-  return fetch(url, reqInit)
+  } as RequestInit).finally(cleanup)
 }
 
-const WS_STDIN_CHUNK_BYTES = 32_768
 const WS_TEXT_ENCODER = new TextEncoder()
+const WS_STDIN_CHUNK_BYTES = 32_768
+const WS_PF_CHUNK_BYTES = 65_536
+const PF_HALF_CLOSE_IDLE_MS = 2_000
 
-const toBytes = (data: unknown): Uint8Array => {
-  if (data instanceof ArrayBuffer) return new Uint8Array(data)
-  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-  if (typeof data === "string") return WS_TEXT_ENCODER.encode(data)
-  return new Uint8Array(0)
+const parseWsUpgradeStatus = (ev: any): { readonly status?: number; readonly message: string } => {
+  const message = String(ev?.message ?? ev?.error?.message ?? ev?.error ?? "")
+  const m = /Expected 101 status code:\s*(\d+)/i.exec(message)
+  return { ...(m ? { status: Number(m[1]) } : {}), message }
+}
+
+const openK8sWs = (url: string, protocols: ReadonlyArray<string>, opts?: { readonly headers?: Readonly<Record<string, string>>; readonly ca?: string }) => {
+  const ws = new WebSocket(url, {
+    protocols: [...protocols],
+    ...(opts?.headers ? { headers: opts.headers } : {}),
+    ...(opts?.ca ? { tls: { ca: opts.ca } } : {}),
+  } as any)
+  ws.binaryType = "arraybuffer"
+  return ws
+}
+
+const sendWsFrames = (ws: WebSocket, bytes: Uint8Array, chunkBytes: number) => {
+  for (let off = 0; off < bytes.length; off += chunkBytes) {
+    const chunk = bytes.subarray(off, Math.min(bytes.length, off + chunkBytes))
+    const frame = new Uint8Array(1 + chunk.length)
+    frame[0] = 0
+    frame.set(chunk, 1)
+    ws.send(frame)
+  }
 }
 
 const nitroExecWs: NitroExecWs = (url, options = {}) =>
-  new Promise<NitroExecWsResult>((resolve) => {
+  new Promise((resolve) => {
     let ws: WebSocket
     try {
-      ws = new WebSocket(url, {
-        protocols: ["v5.channel.k8s.io", "v4.channel.k8s.io"],
-        ...(options.headers ? { headers: options.headers } : {}),
-        ...(options.ca ? { tls: { ca: options.ca } } : {}),
-      } as any)
+      ws = openK8sWs(url, ["v5.channel.k8s.io", "v4.channel.k8s.io"], options)
     } catch (cause) {
       resolve({ code: 1, stdout: "", stderr: shortMessage(cause) })
       return
     }
-    ws.binaryType = "arraybuffer"
-
-    const outDecoder = new TextDecoder("utf-8", { fatal: false })
-    const errDecoder = new TextDecoder("utf-8", { fatal: false })
+    const outDec = new TextDecoder("utf-8", { fatal: false })
+    const errDec = new TextDecoder("utf-8", { fatal: false })
     let stdout = ""
     let stderr = ""
     let exitCode: number | null = null
@@ -246,32 +243,24 @@ const nitroExecWs: NitroExecWs = (url, options = {}) =>
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined
     let closeGraceTimer: ReturnType<typeof setTimeout> | undefined
 
-    const done = (override?: NitroExecWsResult) => {
+    const done = () => {
       if (settled) return
       settled = true
       if (timeoutTimer) clearTimeout(timeoutTimer)
       if (closeGraceTimer) clearTimeout(closeGraceTimer)
-      if (override) {
-        resolve(override)
-        return
-      }
-      const outTail = outDecoder.decode()
-      if (outTail) {
-        stdout += outTail
-        options.onStdout?.(outTail)
-      }
-      const errTail = errDecoder.decode()
+      const outTail = outDec.decode()
+      if (outTail) { stdout += outTail; options.onStdout?.(outTail) }
+      const errTail = errDec.decode()
       if (errTail) stderr += errTail
       if (fallbackToKubectl) {
         resolve({ code: -1, stdout: "", stderr: "", fallbackToKubectl: true })
         return
       }
       const code = timedOut ? 124 : exitCode !== null ? exitCode : !opened || upgradeStatus !== undefined ? 1 : 0
-      const finalStderr = !stderr && code !== 0 && errorMsg ? errorMsg : stderr
       resolve({
         code,
         stdout,
-        stderr: finalStderr,
+        stderr: !stderr && code !== 0 && errorMsg ? errorMsg : stderr,
         ...(upgradeStatus !== undefined ? { upgradeStatus } : {}),
       })
     }
@@ -280,75 +269,51 @@ const nitroExecWs: NitroExecWs = (url, options = {}) =>
       timeoutTimer = setTimeout(() => {
         timedOut = true
         errorMsg ||= `timed out after ${Math.round(options.timeoutMs! / 1000)}s`
-        try {
-          ws.close()
-        } catch {
-          // ignore
-        }
-        closeGraceTimer = setTimeout(() => done(), 150)
+        try { ws.close() } catch {}
+        closeGraceTimer = setTimeout(done, 150)
         closeGraceTimer.unref?.()
       }, options.timeoutMs)
       timeoutTimer.unref?.()
     }
 
     ws.onopen = () => {
-      opened = true
-      if (options.stdin === undefined) return
-      if (ws.protocol !== "v5.channel.k8s.io") {
-        fallbackToKubectl = true
-        try {
-          ws.close()
-        } catch {
-          done()
+      try {
+        opened = true
+        if (options.stdin === undefined) return
+        if (ws.protocol !== "v5.channel.k8s.io") {
+          fallbackToKubectl = true
+          try { ws.close() } catch { done() }
+          return
         }
-        return
+        sendWsFrames(ws, WS_TEXT_ENCODER.encode(options.stdin), WS_STDIN_CHUNK_BYTES)
+        ws.send(new Uint8Array([255, 0]))
+      } catch (cause) {
+        exitCode ??= 1
+        errorMsg ||= shortMessage(cause)
+        try { ws.close() } catch {}
+        done()
       }
-      const bytes = WS_TEXT_ENCODER.encode(options.stdin)
-      for (let offset = 0; offset < bytes.length; offset += WS_STDIN_CHUNK_BYTES) {
-        const end = Math.min(bytes.length, offset + WS_STDIN_CHUNK_BYTES)
-        const frame = new Uint8Array(1 + end - offset)
-        frame[0] = 0
-        frame.set(bytes.subarray(offset, end), 1)
-        ws.send(frame)
-      }
-      // v5.channel.k8s.io channel 255 byte 0 closes stdin cleanly (EOF).
-      ws.send(new Uint8Array([255, 0]))
     }
 
     ws.onmessage = (ev) => {
       const frame = toBytes(ev.data)
       if (frame.length < 1) return
-      const channel = frame[0]
-      const body = frame.subarray(1)
-      if (channel === 1) {
-        if (body.length === 0) return
-        const chunk = outDecoder.decode(body, { stream: true })
-        if (chunk) {
-          stdout += chunk
-          options.onStdout?.(chunk)
-        }
-      } else if (channel === 2) {
-        if (body.length === 0) return
-        const chunk = errDecoder.decode(body, { stream: true })
+      const [ch, body] = [frame[0], frame.subarray(1)]
+      if (ch === 1 && body.length > 0) {
+        const chunk = outDec.decode(body, { stream: true })
+        if (chunk) { stdout += chunk; options.onStdout?.(chunk) }
+      } else if (ch === 2 && body.length > 0) {
+        const chunk = errDec.decode(body, { stream: true })
         if (chunk) stderr += chunk
-      } else if (channel === 3) {
+      } else if (ch === 3) {
         const raw = new TextDecoder().decode(body)
         try {
-          const parsed = JSON.parse(raw) as {
-            status?: string
-            reason?: string
-            message?: string
-            details?: { causes?: ReadonlyArray<{ reason?: string; message?: string }> }
-          }
-          if (parsed.status === "Success") {
-            exitCode = 0
-          } else {
-            const cause = parsed.details?.causes?.find((c) => c.reason === "ExitCode")
-            const parsedCode = cause?.message !== undefined ? Number(cause.message) : NaN
-            exitCode = Number.isInteger(parsedCode) && parsedCode >= 0 ? parsedCode : 1
-            if (parsed.reason !== "NonZeroExitCode" && parsed.message) {
-              errorMsg ||= parsed.message
-            }
+          const parsed = JSON.parse(raw) as { status?: string; reason?: string; message?: string; details?: { causes?: ReadonlyArray<{ reason?: string; message?: string }> } }
+          if (parsed.status === "Success") exitCode = 0
+          else {
+            const c = Number(parsed.details?.causes?.find((x) => x.reason === "ExitCode")?.message ?? NaN)
+            exitCode = Number.isInteger(c) && c >= 0 ? c : 1
+            if (parsed.reason !== "NonZeroExitCode" && parsed.message) errorMsg ||= parsed.message
           }
         } catch {
           exitCode = 1
@@ -358,12 +323,10 @@ const nitroExecWs: NitroExecWs = (url, options = {}) =>
     }
 
     ws.onerror = (ev: any) => {
-      const msg = String(ev?.message ?? ev?.error?.message ?? ev?.error ?? "")
-      const match = /Expected 101 status code:\s*(\d+)/i.exec(msg)
-      if (match) upgradeStatus = Number(match[1])
-      if (msg) errorMsg ||= msg
+      const { status, message } = parseWsUpgradeStatus(ev)
+      if (status !== undefined) upgradeStatus = status
+      if (message) errorMsg ||= message
     }
-
     ws.onclose = (ev) => {
       if (!opened && upgradeStatus === undefined && exitCode === null && !ev.wasClean && !errorMsg) {
         errorMsg = ev.reason || `websocket closed (${ev.code})`
@@ -376,17 +339,12 @@ let forwards = 0
 const forward = async (command: string, args: ReadonlyArray<string>): Promise<number> => {
   const dir = join(STATE_DIR, "nitro")
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  // Its output goes to a file, not a pipe: a pipe would hold this process open, and closing one
-  // would end kubectl at its next line.
   const log = join(dir, `forward-${process.pid}-${++forwards}.log`)
   const fd = openSync(log, "w", 0o600)
-  // It ends when this process does, however that is: ssh ends its ProxyCommand with a signal,
-  // which leaves no moment to stop a child. So a shell next to it watches for this process.
   const watched = '"$@" & child=$!; trap "kill $child 2>/dev/null" TERM INT HUP; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null; do sleep 1; done; kill $child 2>/dev/null'
   const child = spawn("sh", ["-c", watched, "sh", command, ...args], { stdio: ["ignore", fd, fd] })
   closeSync(fd)
   child.unref()
-  const stop = () => void child.kill()
   const state = { ended: "" }
   child.once("error", (e) => (state.ended ||= String(e)))
   child.once("exit", (code) => (state.ended ||= `exit ${code}`))
@@ -397,25 +355,180 @@ const forward = async (command: string, args: ReadonlyArray<string>): Promise<nu
       if (port) return Number(port)
       if (state.ended) throw new SbxError({ message: `${command} port-forward: ${said.trim().split("\n").pop() || state.ended}` })
     }
-    stop()
+    child.kill()
     throw new SbxError({ message: `${command} port-forward did not start in 20 seconds` })
   } finally {
     rmSync(log, { force: true })
   }
 }
 
-export const defaultNitroTransport: NitroTransport = { exec: (command, args, options) => run(command, args, options), sleep, forward, fetch: nitroFetch, execWs: nitroExecWs }
+const openPortForwardTunnel = (
+  conn: NitroPortForwardWsConnection,
+  timeoutMs: number,
+): Promise<
+  | { readonly ok: true; readonly tunnel: DirectTunnel }
+  | { readonly ok: false; readonly upgradeStatus?: number; readonly fallbackToKubectl?: boolean; readonly error: string }
+> =>
+  new Promise((resolve) => {
+    let ws: WebSocket
+    try {
+      ws = openK8sWs(conn.url, ["v4.channel.k8s.io"], conn)
+    } catch (cause) {
+      resolve({ ok: false, fallbackToKubectl: true, error: shortMessage(cause) })
+      return
+    }
+    const errDec = new TextDecoder("utf-8")
+    const pendingData: Uint8Array[] = []
+    const MAX_PF_PENDING_BYTES = 2 * 1024 * 1024
+    let pendingBytes = 0
+    let [hdrRem, errHdrRem, closed, settled] = [2, 2, false, false]
+    let errorMsg = ""
+    let upgradeStatus: number | undefined
+    let onDataCb: ((chunk: Uint8Array) => void) | undefined
+    let onCloseCb: ((err?: Error) => void) | undefined
 
-// ---------------------------------------------------------------- ids
+    const closeWs = () => {
+      if (!closed) { try { ws.close() } catch {} }
+    }
+    const tunnel: DirectTunnel = {
+      send: (data) => {
+        if (closed || ws.readyState !== WebSocket.OPEN) return
+        try { sendWsFrames(ws, data, WS_PF_CHUNK_BYTES) } catch { closeWs() }
+      },
+      onData: (cb) => {
+        onDataCb = cb
+        for (const c of pendingData) cb(c)
+        pendingData.length = 0
+        pendingBytes = 0
+      },
+      onClose: ((cb: (err?: Error) => void) => {
+        onCloseCb = cb
+        if (closed) cb(errorMsg ? new Error(errorMsg) : undefined)
+      }) as DirectTunnel["onClose"],
+      close: closeWs,
+    }
 
-/** An instance is a pod, for one boot of it: a sandbox woken again has the same pod name. */
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      closeWs()
+      resolve({ ok: false, fallbackToKubectl: true, error: `portforward websocket timed out after ${Math.round(timeoutMs / 1000)}s` })
+    }, timeoutMs)
+    timer.unref?.()
+
+    ws.onopen = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (ws.protocol !== "v4.channel.k8s.io") {
+        closeWs()
+        resolve({ ok: false, fallbackToKubectl: true, error: `unsupported portforward protocol: ${ws.protocol || "(none)"}` })
+        return
+      }
+      resolve({ ok: true, tunnel })
+    }
+
+    ws.onmessage = (ev) => {
+      const frame = toBytes(ev.data)
+      if (frame.length < 1) return
+      const ch = frame[0]
+      let body = frame.subarray(1)
+      if (ch === 0) {
+        if (hdrRem > 0) { const s = Math.min(hdrRem, body.length); hdrRem -= s; body = body.subarray(s) }
+        if (body.length > 0) {
+          if (onDataCb) onDataCb(body)
+          else if (pendingBytes + body.length > MAX_PF_PENDING_BYTES) {
+            pendingData.length = 0
+            pendingBytes = 0
+            errorMsg ||= "portforward initial buffer exceeded 2 MiB limit"
+            closeWs()
+          } else {
+            pendingBytes += body.length
+            pendingData.push(new Uint8Array(body))
+          }
+        }
+      } else if (ch === 1) {
+        if (errHdrRem > 0) { const s = Math.min(errHdrRem, body.length); errHdrRem -= s; body = body.subarray(s) }
+        if (body.length > 0) {
+          errorMsg += errDec.decode(body, { stream: true })
+          closeWs()
+        }
+      }
+    }
+
+    ws.onerror = (ev: any) => {
+      const { status, message } = parseWsUpgradeStatus(ev)
+      if (status !== undefined) upgradeStatus = status
+      if (message) errorMsg ||= message
+    }
+    ws.onclose = (ev) => {
+      errorMsg += errDec.decode()
+      closed = true
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        resolve({
+          ok: false,
+          ...(upgradeStatus !== undefined ? { upgradeStatus } : {}),
+          fallbackToKubectl: upgradeStatus !== 401,
+          error: errorMsg || ev.reason || `websocket closed (${ev.code})`,
+        })
+        return
+      }
+      onCloseCb?.(errorMsg ? new Error(errorMsg) : undefined)
+    }
+  })
+
+/** Direct in-process Kubernetes WebSocket port-forward (`v4.channel.k8s.io`), avoiding `kubectl port-forward` spawn. */
+export const nitroPortForwardWs: NitroPortForwardWs = async (openConnection, options = {}) => {
+  const timeoutMs = options.timeoutMs ?? 10_000
+  const openWithAuthRetry = async () => {
+    let opened = await openPortForwardTunnel(await openConnection(), timeoutMs)
+    if (!opened.ok && opened.upgradeStatus === 401) {
+      opened = await openPortForwardTunnel(await openConnection({ upgradeStatus: 401 }), timeoutMs)
+    }
+    return opened
+  }
+
+  const opened = await openWithAuthRetry()
+  if (!opened.ok) {
+    return {
+      ...(opened.upgradeStatus !== undefined ? { upgradeStatus: opened.upgradeStatus } : {}),
+      ...(opened.fallbackToKubectl ? { fallbackToKubectl: true } : {}),
+      error: opened.error,
+    }
+  }
+  try {
+    const { url, close } = await bridgeDirectTunnelLoopback(
+      opened.tunnel,
+      async () => {
+        const next = await openWithAuthRetry().catch(() => null)
+        return next?.ok ? next.tunnel : null
+      },
+      { halfCloseIdleMs: PF_HALF_CLOSE_IDLE_MS },
+    )
+    return { localPort: Number(new URL(url).port), close }
+  } catch (cause) {
+    opened.tunnel.close()
+    return { fallbackToKubectl: true, error: shortMessage(cause) }
+  }
+}
+
+export const defaultNitroTransport: NitroTransport = {
+  exec: (command, args, options) => run(command, args, options),
+  sleep,
+  forward,
+  fetch: nitroFetch,
+  execWs: nitroExecWs,
+  portForwardWs: nitroPortForwardWs,
+}
+
 export const instanceId = (pod: string, boot: string) => `nitro:pod:${pod}:${boot}`
 export const parseInstanceId = (id: string): { readonly pod: string; readonly boot: string } | null => {
   const [provider, kind, pod, boot, ...rest] = id.split(":")
   return provider === "nitro" && kind === "pod" && pod && boot && !rest.length ? { pod, boot } : null
 }
 
-/** A sandbox's snapshot is an immutable S3 archive (`nitro:s3:<id>`), or from an earlier version its kept PVC (`nitro:disk:<pvc>`). */
 export const SNAPSHOT_ID_RE = /^[a-z0-9][a-z0-9-]{0,80}$/
 export const diskOf = (pod: string) => `${pod}-disk`
 export const s3SnapshotId = (id: string) => `nitro:s3:${id}`
@@ -426,11 +539,9 @@ export const parseSnapshotId = (id: string): ParsedSnapshotId | null => {
   const [provider, kind, value, ...rest] = id.split(":")
   if (provider !== "nitro" || !value || rest.length) return null
   if (kind === "s3") return SNAPSHOT_ID_RE.test(value) ? { kind: "s3", id: value } : null
-  if (kind === "disk") return { kind: "disk", disk: value }
-  return null
+  return kind === "disk" ? { kind: "disk", disk: value } : null
 }
 
-/** A prebuilt image for `sbx image build` (`nitro:image:<arch>:<ecrUri>`) or `sbx image bake` (`nitro:s3:<id>`). */
 export const prebuiltImageId = (arch: string, uri: string) => `nitro:image:${arch}:${uri}`
 export type ParsedPrebuiltId = { readonly kind: "image"; readonly arch: string; readonly uri: string } | { readonly kind: "s3"; readonly id: string }
 export const parsePrebuiltId = (raw: string): ParsedPrebuiltId | null => {
@@ -445,6 +556,7 @@ export interface SnapshotBaseRef {
   readonly dataKey: string
   readonly compression: "zstd" | "gzip"
   readonly sizeBytes: number
+  readonly unpackedBytes?: number
 }
 
 export interface SnapshotManifest {
@@ -455,12 +567,13 @@ export interface SnapshotManifest {
   readonly compression: "zstd" | "gzip"
   readonly dataKey: string
   readonly sizeBytes: number
+  readonly unpackedBytes?: number
   readonly kind?: "base" | "delta"
-  /** For kind = "delta": the single base snapshot this delta sits on top of (never another delta). */
   readonly base?: SnapshotBaseRef
   readonly dockerKey?: string
   readonly dockerCompression?: "zstd" | "gzip"
   readonly dockerSizeBytes?: number
+  readonly dockerUnpackedBytes?: number
   readonly dockerOwner?: string
   readonly dockerDigest?: string
   readonly sandbox?: string
@@ -473,3 +586,10 @@ export interface ExitRecord {
 }
 
 export const shortMessage = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)
+
+export const OWNER = "sbxctl.dev/owner"
+export const labelOf = (raw: string) => raw.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 63) || "someone"
+
+export const RESERVATION_KEY = "sbxctl.dev/reservation-key"
+export const AGENT_NONCE_ANN = "sbxctl.dev/agent-nonce"
+export const SHARED_PROXY_ANN = "sbxctl.dev/shared-proxy"
