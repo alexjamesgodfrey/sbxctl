@@ -13,12 +13,28 @@ export const burstSuite: ActualSuite = {
     if (ctx.warm) {
       cleanup.trackReserveKey(reserveKey)
       ctx.log(`[actual:burst] reserving ${ctx.concurrency} warm standby slots (key=${reserveKey})...`)
-      const res = await runSbxJson(
-        ctx,
-        ["reserve", "--count", String(ctx.concurrency), "--warm", "--key", reserveKey, "--ttl", "30m", "--wait", "--json"],
-        { timeoutMs: 900_000 },
-      )
-      reserveWaitMs = res.result.durationMs
+      try {
+        const res = await runSbxJson(
+          ctx,
+          ["reserve", "--count", String(ctx.concurrency), "--warm", "--key", reserveKey, "--ttl", "30m", "--wait", "--json"],
+          { timeoutMs: 900_000 },
+        )
+        reserveWaitMs = res.result.durationMs
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return [
+          {
+            id: "actual.burst-tti",
+            suite: "burst",
+            mode: "actual",
+            description: `${ctx.concurrency}-way concurrent \`sbx up\` + \`sbx run -- true\` (warm standby)`,
+            wallMs: 0,
+            metrics: { concurrency: ctx.concurrency, warm: true, ok: 0, failed: ctx.concurrency },
+            passed: false,
+            error: msg,
+          },
+        ]
+      }
     }
 
     const extraUp = upExtraFlags(ctx)

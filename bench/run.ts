@@ -189,16 +189,19 @@ async function main(): Promise<number> {
       log: say,
     }
 
-    const started = serve ? await startBenchServer(baseCtx) : null
-    const ctx: ActualRunContext = started ? { ...baseCtx, serverUrl: started.url } : baseCtx
+    const ctx: ActualRunContext & { serverUrl?: string } = { ...baseCtx }
     const cleanup = new ActualCleanup(ctx)
-    if (started) cleanup.trackServer(started.stop)
     let warmupMs: number | undefined
     const cases: BenchmarkCaseResult[] = []
     let hadFailure = false
     let pre: { readonly provider?: string } = {}
     let t0 = performance.now()
+    let wallMs = 0
     try {
+      if (serve) {
+        const started = await startBenchServer(ctx, { cleanup })
+        ctx.serverUrl = started.url
+      }
       pre = await preflightProfile(ctx)
       if (ctx.warmup) {
         warmupMs = await warmupCluster(ctx, cleanup)
@@ -206,17 +209,31 @@ async function main(): Promise<number> {
       t0 = performance.now()
       for (const suite of selected) {
         say(`==> suite ${suite.name}: ${suite.description}`)
-        const out = await suite.run(ctx, cleanup)
-        cases.push(...out)
-        if (out.some((c) => !c.passed)) hadFailure = true
+        const suiteT0 = performance.now()
+        try {
+          const out = await suite.run(ctx, cleanup)
+          cases.push(...out)
+          if (out.some((c) => !c.passed)) hadFailure = true
+        } catch (err) {
+          hadFailure = true
+          cases.push({
+            id: `actual.${suite.name}`,
+            suite: suite.name,
+            mode: "actual",
+            description: suite.description,
+            wallMs: Math.round((performance.now() - suiteT0) * 100) / 100,
+            passed: false,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
       }
+      wallMs = Math.round((performance.now() - t0) * 100) / 100
     } catch (err) {
       hadFailure = true
       await cleanup.dispose(hadFailure)
       throw err
     }
     await cleanup.dispose(hadFailure)
-    const wallMs = Math.round((performance.now() - t0) * 100) / 100
 
     const report: BenchmarkReport = {
       schemaVersion: 1,
@@ -279,9 +296,10 @@ async function main(): Promise<number> {
 
     const baseline = JSON.parse(readFileSync(basePath, "utf8")) as BenchmarkReport
     const candidate = JSON.parse(readFileSync(candPath, "utf8")) as BenchmarkReport
-    const { rows, regressions } = compareReports(baseline, candidate, threshold)
+    const { rows, regressions, warnings } = compareReports(baseline, candidate, threshold)
+    for (const w of warnings) say(`bench: warning: ${w}`)
     if (v.json === true) {
-      console.log(JSON.stringify({ baseline: baseline.git, candidate: candidate.git, thresholdPct: threshold, rows, regressions }, null, 2))
+      console.log(JSON.stringify({ baseline: baseline.git, candidate: candidate.git, thresholdPct: threshold, ...(warnings.length ? { warnings } : {}), rows, regressions }, null, 2))
     } else {
       console.log(formatComparisonTable(baseline, candidate, rows))
       if (regressions.length > 0) {

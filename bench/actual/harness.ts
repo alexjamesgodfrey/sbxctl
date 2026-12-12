@@ -100,8 +100,8 @@ export interface SbxExecResult {
 }
 
 const cleanupByCtx = new WeakMap<ActualRunContext, ActualCleanup>()
-const isNotFoundMessage = (out: string): boolean =>
-  /not found|no such|does not exist|unknown sandbox|not\s+a\s+sandbox|holds no reservation|no room is held/i.test(out)
+export const isNotFoundMessage = (out: string): boolean =>
+  /(?:^|sbx:\s*)no sandbox named\b|profile\s+\S+\s+holds no reservation\b|\bno room is held\b/im.test(out)
 
 /** Tracks created sandboxes, active child processes, and warm reservations for guaranteed teardown. */
 export class ActualCleanup {
@@ -110,6 +110,7 @@ export class ActualCleanup {
   private readonly reserveKeys = new Set<string>()
   private readonly activeChildren = new Set<ChildProcess>()
   private readonly activeAborts = new Set<AbortController>()
+  private readonly activeCalls = new Set<Promise<unknown>>()
   private serverStop: (() => Promise<void>) | null = null
   private readonly onSigInt: () => void
   private readonly onSigTerm: () => void
@@ -146,6 +147,12 @@ export class ActualCleanup {
 
   untrackAbort(ac: AbortController): void {
     this.activeAborts.delete(ac)
+  }
+
+  trackCall(p: Promise<unknown>): void {
+    const settled = p.then(() => undefined, () => undefined)
+    this.activeCalls.add(settled)
+    void settled.finally(() => this.activeCalls.delete(settled))
   }
 
   trackServer(stop: () => Promise<void>): void {
@@ -187,6 +194,9 @@ export class ActualCleanup {
             }
           }
           this.activeAborts.clear()
+        }
+        if (this.activeCalls.size > 0) {
+          await Promise.race([Promise.allSettled([...this.activeCalls]), Bun.sleep(2000)])
         }
 
         if (this.ctx.dryRun) return
@@ -288,7 +298,7 @@ export interface StartedBenchServer {
 
 export async function startBenchServer(
   ctx: ActualRunContext,
-  opts: { readonly timeoutMs?: number } = {},
+  opts: { readonly timeoutMs?: number; readonly cleanup?: ActualCleanup } = {},
 ): Promise<StartedBenchServer> {
   const [bin, ...prefixArgs] = ctx.sbxCmd
   if (!bin) throw new Error("empty --sbx command")
@@ -311,6 +321,7 @@ export async function startBenchServer(
   const stop = async () => {
     await stopChild(child, 3000)
   }
+  opts.cleanup?.trackServer(stop)
   const deadline = Date.now() + (opts.timeoutMs ?? 20_000)
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.signalCode !== null) {
@@ -375,60 +386,68 @@ export async function runSbx(
     if (opts.timeoutMs) {
       timer = setTimeout(() => ac.abort(new Error(`timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs)
     }
-    try {
-      const res = await fetch(`${baseUrl}/v1/call`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ profile: ctx.profile, argv: [...args] }),
-        signal: ac.signal,
-      })
-      const text = await res.text()
-      const durationMs = performance.now() - t0
-      let parsed: { exit?: unknown; stdout?: unknown; stderr?: unknown; document?: unknown; error?: unknown } = {}
+    const token = process.env.SBX_TOKEN?.trim()
+    const execP = (async (): Promise<SbxExecResult> => {
       try {
-        parsed = text ? (JSON.parse(text) as typeof parsed) : {}
-      } catch {
+        const res = await fetch(`${baseUrl}/v1/call`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ profile: ctx.profile, argv: [...args] }),
+          signal: ac.signal,
+        })
+        const text = await res.text()
+        const durationMs = performance.now() - t0
+        let parsed: { exit?: unknown; stdout?: unknown; stderr?: unknown; document?: unknown; error?: unknown } = {}
+        try {
+          parsed = text ? (JSON.parse(text) as typeof parsed) : {}
+        } catch {
+          return {
+            code: res.ok ? 0 : 1,
+            stdout: res.ok ? text : "",
+            stderr: res.ok ? "" : text,
+            durationMs,
+          }
+        }
+        if (!res.ok) {
+          return {
+            code: typeof parsed.exit === "number" ? parsed.exit : 1,
+            stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
+            stderr:
+              typeof parsed.stderr === "string" && parsed.stderr
+                ? parsed.stderr
+                : typeof parsed.error === "string"
+                  ? parsed.error
+                  : text,
+            durationMs,
+          }
+        }
+        const stdout =
+          typeof parsed.stdout === "string"
+            ? parsed.stdout
+            : parsed.document !== undefined && parsed.document !== null
+              ? JSON.stringify(parsed.document)
+              : ""
         return {
-          code: res.ok ? 0 : 1,
-          stdout: res.ok ? text : "",
-          stderr: res.ok ? "" : text,
+          code: typeof parsed.exit === "number" ? parsed.exit : 0,
+          stdout,
+          stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
           durationMs,
         }
-      }
-      if (!res.ok) {
-        return {
-          code: typeof parsed.exit === "number" ? parsed.exit : 1,
-          stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
-          stderr:
-            typeof parsed.stderr === "string" && parsed.stderr
-              ? parsed.stderr
-              : typeof parsed.error === "string"
-                ? parsed.error
-                : text,
-          durationMs,
+      } catch (err) {
+        if (ac.signal.aborted && opts.timeoutMs && String(ac.signal.reason ?? "").includes("timed out")) {
+          throw new Error(`sbx ${args.join(" ")} timed out after ${opts.timeoutMs}ms`)
         }
+        throw err
+      } finally {
+        if (timer) clearTimeout(timer)
+        activeCleanup?.untrackAbort(ac)
       }
-      const stdout =
-        typeof parsed.stdout === "string"
-          ? parsed.stdout
-          : parsed.document !== undefined && parsed.document !== null
-            ? JSON.stringify(parsed.document)
-            : ""
-      return {
-        code: typeof parsed.exit === "number" ? parsed.exit : 0,
-        stdout,
-        stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
-        durationMs,
-      }
-    } catch (err) {
-      if (ac.signal.aborted && opts.timeoutMs && String(ac.signal.reason ?? "").includes("timed out")) {
-        throw new Error(`sbx ${args.join(" ")} timed out after ${opts.timeoutMs}ms`)
-      }
-      throw err
-    } finally {
-      if (timer) clearTimeout(timer)
-      activeCleanup?.untrackAbort(ac)
-    }
+    })()
+    activeCleanup?.trackCall(execP)
+    return await execP
   }
   const [bin, ...prefixArgs] = ctx.sbxCmd
   if (!bin) throw new Error("empty --sbx command")
@@ -450,14 +469,22 @@ export async function runSbx(
     let stdout = ""
     let stderr = ""
     let timer: ReturnType<typeof setTimeout> | undefined
+    let killTimer: ReturnType<typeof setTimeout> | undefined
     if (opts.timeoutMs) {
       timer = setTimeout(() => {
         try {
-          if (child.pid) process.kill(-child.pid, "SIGKILL")
-          else child.kill("SIGKILL")
+          signalChildOrGroup(child, "SIGTERM")
         } catch {
-          child.kill("SIGKILL")
+          // ignore
         }
+        killTimer = setTimeout(() => {
+          try {
+            signalChildOrGroup(child, "SIGKILL")
+          } catch {
+            // ignore
+          }
+        }, 500)
+        killTimer.unref?.()
         reject(new Error(`sbx ${args.join(" ")} timed out after ${opts.timeoutMs}ms`))
       }, opts.timeoutMs)
     }
@@ -465,11 +492,13 @@ export async function runSbx(
     child.stderr.on("data", (d) => (stderr += String(d)))
     child.on("error", (err) => {
       if (timer) clearTimeout(timer)
+      if (killTimer) clearTimeout(killTimer)
       activeCleanup?.untrackChild(child)
       reject(err)
     })
     child.on("close", (code) => {
       if (timer) clearTimeout(timer)
+      if (killTimer) clearTimeout(killTimer)
       activeCleanup?.untrackChild(child)
       resolveDone({ code: code ?? 1, stdout, stderr, durationMs: performance.now() - t0 })
     })

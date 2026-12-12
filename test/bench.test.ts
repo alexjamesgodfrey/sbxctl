@@ -3,7 +3,8 @@ import { spawn, spawnSync } from "node:child_process"
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { ActualCleanup, runSbx, startBenchServer, stopChild, warmupCluster, type ActualRunContext } from "../bench/actual/harness.ts"
+import { ActualCleanup, isNotFoundMessage, runSbx, startBenchServer, stopChild, warmupCluster, type ActualRunContext } from "../bench/actual/harness.ts"
+import { burstSuite } from "../bench/actual/burst.ts"
 import { lifecycleSuite } from "../bench/actual/lifecycle.ts"
 import { snapshotRestoreSuite } from "../bench/actual/snapshot-restore.ts"
 import { compareReports, formatComparisonTable, formatReportTable, summarizeLatencies } from "../bench/lib/stats.ts"
@@ -44,13 +45,13 @@ const makeTrackedCleanup = (extra: Partial<ActualRunContext> = {}) => {
   return { ctx, logs, cleanup: new ActualCleanup(ctx) }
 }
 
-const startMockBenchServer = (onCall: (body: { profile?: string; argv?: string[] }) => Response) =>
+const startMockBenchServer = (onCall: (body: { profile?: string; argv?: string[] }, req: Request) => Response) =>
   Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const { pathname } = new URL(req.url)
       if (pathname === "/healthz") return new Response("ok\n")
-      if (pathname === "/v1/call" && req.method === "POST") return onCall((await req.json()) as { profile?: string; argv?: string[] })
+      if (pathname === "/v1/call" && req.method === "POST") return onCall((await req.json()) as { profile?: string; argv?: string[] }, req)
       return new Response("not found", { status: 404 })
     },
   })
@@ -136,8 +137,8 @@ describe("bench harness", () => {
         `#!/usr/bin/env bash
 set -u
 echo "$*" >> ${JSON.stringify(logFile)}
-[ "\${3:-}" = "rm" ] && [ "\${4:-}" = "sbx-missing" ] && { echo "sbx: sandbox not found" >&2; exit 1; }
-[ "\${3:-}" = "rm" ] && [ "\${4:-}" = "sbx-err" ] && { echo "sbx: permission denied" >&2; exit 1; }
+[ "\${3:-}" = "rm" ] && [ "\${4:-}" = "sbx-missing" ] && { echo "sbx: no sandbox named sbx-missing" >&2; exit 1; }
+[ "\${3:-}" = "rm" ] && [ "\${4:-}" = "sbx-err" ] && { echo "kubectl: command not found" >&2; exit 1; }
 [ "\${3:-}" = "rm" ] && { sleep 0.03; echo "{}"; exit 0; }
 [ "\${3:-}" = "up" ] && { sleep 30; exit 0; }
 echo "{}"
@@ -240,12 +241,12 @@ process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
     const srv = startMockBenchServer((body) => {
       const argv = body.argv ?? []
       seen.push({ argv })
-      if (argv[0] === "reserve" && argv[1] === "rm") return Response.json({ code: 1, stdout: "", stderr: 'sbx: profile benchp holds no reservation with key "bench-w1-lc" (it holds none)\n' })
+      if (argv[0] === "reserve" && argv[1] === "rm") return Response.json({ exit: 1, stdout: "", stderr: 'sbx: profile benchp holds no reservation with key "bench-w1-lc" (it holds none)\n' })
       if (argv[0] === "run") {
         const cmdStr = argv.slice(argv.indexOf("--") + 1).join(" ")
-        return Response.json({ code: 0, stdout: cmdStr.includes("echo ok") ? "ok\n" : cmdStr.includes("sbx-bench-marker") ? "bench-ok\n" : cmdStr.includes("sbx-bench-state") ? "initial-state\n" : "", stderr: "" })
+        return Response.json({ exit: 0, stdout: cmdStr.includes("echo ok") ? "ok\n" : cmdStr.includes("sbx-bench-marker") ? "bench-ok\n" : cmdStr.includes("sbx-bench-state") ? "initial-state\n" : "", stderr: "" })
       }
-      return Response.json({ code: 0, stdout: argv[0] === "snapshot" ? JSON.stringify({ snapshotId: "nitro:s3:snap-w1" }) : "{}", stderr: "" })
+      return Response.json({ exit: 0, stdout: argv[0] === "snapshot" ? JSON.stringify({ snapshotId: "nitro:s3:snap-w1" }) : "{}", stderr: "" })
     })
 
     try {
@@ -274,6 +275,71 @@ process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
       for (const c of srUps) expect(c.argv).toEqual(expect.arrayContaining(["--reserve-key", "bench-w2-sr"]))
       expect(sr.logs.some((l) => l.includes("warning:"))).toBe(false)
     } finally {
+      srv.stop(true)
+    }
+  })
+
+  test("PR #102 fixes: strict isNotFoundMessage, removed-passing regression + warnings, suite error capture, and SBX_TOKEN forwarding", async () => {
+    expect(isNotFoundMessage("sbx: no sandbox named foo")).toBe(true)
+    expect(isNotFoundMessage('sbx: profile p holds no reservation with key "k" (it holds none)')).toBe(true)
+    expect(isNotFoundMessage("sbx: no room is held for profile p")).toBe(true)
+    expect(isNotFoundMessage("kubectl: command not found")).toBe(false)
+    expect(isNotFoundMessage("AWS profile dev not found")).toBe(false)
+    expect(isNotFoundMessage("sbx: permission denied")).toBe(false)
+
+    // compareReports flags removed passing cases as regressions and warns on mismatched profile/options
+    const c = (id: string, passed: boolean, wallMs: number) => ({ id, suite: "s1", mode: "actual" as const, description: id, wallMs, passed })
+    const b = { ...mkReport([c("keep.ok", true, 50), c("gone.pass", true, 40), c("gone.fail", false, 0)]), env: { ...mkReport([]).env, profile: "prof-a" }, options: { warm: false, concurrency: 4 } }
+    const cand = { ...mkReport([c("keep.ok", true, 50)]), env: { ...mkReport([]).env, profile: "prof-b" }, options: { warm: true, concurrency: 8 } }
+    const cmp = compareReports(b, cand, 15)
+    expect(cmp.regressions.map((r) => r.id)).toEqual(["gone.pass"])
+    expect(cmp.warnings.some((w) => w.includes("profile mismatch"))).toBe(true)
+    expect(cmp.warnings.some((w) => w.includes("option warm mismatch"))).toBe(true)
+    expect(cmp.warnings.some((w) => w.includes("option concurrency mismatch"))).toBe(true)
+
+    // Suite run error handling & SBX_TOKEN header
+    const seenAuth: Array<string | null> = []
+    const prevTok = process.env.SBX_TOKEN
+    process.env.SBX_TOKEN = "bench-secret-tok"
+    let runCount = 0
+    const srv = startMockBenchServer((body, req) => {
+      seenAuth.push(req.headers.get("authorization"))
+      const argv = body.argv ?? []
+      if (argv[0] === "run") {
+        runCount++
+        if (runCount === 2) queueMicrotask(() => srv.stop(true))
+        if (runCount >= 2) return Response.error()
+        return Response.json({ exit: 0, stdout: "", stderr: "" })
+      }
+      if (argv[0] === "reserve") return Response.json({ exit: 1, stdout: "", stderr: "reserve capacity exceeded" })
+      return Response.json({ exit: 0, stdout: "{}", stderr: "" })
+    })
+    try {
+      const lc = makeTrackedCleanup({ profile: "p", serverUrl: `http://127.0.0.1:${srv.port}`, iterations: 1, execCount: 1, keepOnFail: false, runId: "err1" })
+      const lcRes = await lifecycleSuite.run(lc.ctx, lc.cleanup)
+      expect(lcRes.find((r) => r.id === "actual.cold-tti")?.passed).toBe(true)
+      expect(lcRes.find((r) => r.id === "actual.exec-sequential")?.passed).toBe(false)
+      await lc.cleanup.dispose(true)
+      expect(seenAuth.every((h) => h === "Bearer bench-secret-tok")).toBe(true)
+
+      const srv2 = startMockBenchServer((body) => {
+        const argv = body.argv ?? []
+        if (argv[0] === "reserve") return Response.json({ exit: 1, stdout: "", stderr: "reserve capacity exceeded" })
+        return Response.json({ exit: 0, stdout: "{}", stderr: "" })
+      })
+      try {
+        const bs = makeTrackedCleanup({ profile: "p", serverUrl: `http://127.0.0.1:${srv2.port}`, concurrency: 2, warm: true, keepOnFail: false, runId: "err2" })
+        const bsRes = await burstSuite.run(bs.ctx, bs.cleanup)
+        expect(bsRes).toHaveLength(1)
+        expect(bsRes[0]!.passed).toBe(false)
+        expect(bsRes[0]!.error).toContain("reserve capacity exceeded")
+        await bs.cleanup.dispose(true)
+      } finally {
+        srv2.stop(true)
+      }
+    } finally {
+      if (prevTok === undefined) delete process.env.SBX_TOKEN
+      else process.env.SBX_TOKEN = prevTok
       srv.stop(true)
     }
   })

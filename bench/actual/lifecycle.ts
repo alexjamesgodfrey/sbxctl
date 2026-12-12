@@ -103,12 +103,17 @@ export const lifecycleSuite: ActualSuite = {
       let execErr: string | undefined
       const execWall0 = performance.now()
       for (let i = 0; i < ctx.execCount; i++) {
-        const r = await runSbx(ctx, ["run", targetName, "--", "echo", "ok"], { timeoutMs: 60_000 })
-        if (r.code !== 0 || (!ctx.dryRun && r.stdout.trim() !== "ok")) {
-          execErr = `exec ${i} failed (exit ${r.code}): ${r.stderr.trim() || r.stdout.trim()}`
+        try {
+          const r = await runSbx(ctx, ["run", targetName, "--", "echo", "ok"], { timeoutMs: 60_000 })
+          if (r.code !== 0 || (!ctx.dryRun && r.stdout.trim() !== "ok")) {
+            execErr = `exec ${i} failed (exit ${r.code}): ${r.stderr.trim() || r.stdout.trim()}`
+            break
+          }
+          execTimes.push(r.durationMs)
+        } catch (err) {
+          execErr = `exec ${i} threw: ${err instanceof Error ? err.message : String(err)}`
           break
         }
-        execTimes.push(r.durationMs)
       }
       const execWall = performance.now() - execWall0
       results.push({
