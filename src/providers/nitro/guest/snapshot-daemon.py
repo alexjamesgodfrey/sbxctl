@@ -161,6 +161,7 @@ class CredentialProvider:
         self.region = region
         self._lock = threading.Lock()
         self._cached: tuple[str, str, str | None, float | None] | None = None
+        self._last_fetch: float = 0.0
         self._generation = 0
 
     def warm(self, attempts: int = 4) -> tuple[bool, int, str]:
@@ -175,21 +176,23 @@ class CredentialProvider:
                     time.sleep(0.2 * (2**i))
         return False, int((time.monotonic() - t0) * 1000), last_err
 
-    def get_versioned(self, *, force_refresh: bool = False, refresh_if_generation: int | None = None, min_ttl: float = 300.0) -> tuple[str, str, str | None, int]:
+    def get_versioned(self, *, force_refresh: bool = False, refresh_if_generation: int | None = None, min_ttl: float = 300.0, force_cooldown: float = 60.0) -> tuple[str, str, str | None, int]:
         with self._lock:
-            now = time.time()
+            now, mono_now = time.time(), time.monotonic()
             need_refresh = force_refresh and (refresh_if_generation is None or self._generation == refresh_if_generation)
-            if not need_refresh and self._cached is not None:
+            if self._cached is not None:
                 ak, sk, tok, exp = self._cached
-                if exp is None or exp - now > min_ttl:
+                fresh = exp is None or exp - now > min_ttl
+                if fresh and (not need_refresh or (force_cooldown > 0.0 and mono_now - self._last_fetch < force_cooldown)):
                     return ak, sk, tok, self._generation
             ak, sk, tok, exp = self._fetch()
             self._cached = (ak, sk, tok, exp)
+            self._last_fetch = time.monotonic()
             self._generation += 1
             return ak, sk, tok, self._generation
 
-    def get(self, force_refresh: bool = False, *, min_ttl: float = 300.0) -> tuple[str, str, str | None]:
-        return self.get_versioned(force_refresh=force_refresh, min_ttl=min_ttl)[:3]
+    def get(self, force_refresh: bool = False, *, min_ttl: float = 300.0, force_cooldown: float = 60.0) -> tuple[str, str, str | None]:
+        return self.get_versioned(force_refresh=force_refresh, min_ttl=min_ttl, force_cooldown=force_cooldown)[:3]
 
     def _fetch(self) -> tuple[str, str, str | None, float | None]:
         if full_uri := os.environ.get("AWS_CONTAINER_CREDENTIALS_FULL_URI", "").strip():
@@ -378,15 +381,16 @@ class S3Client:
     def _open(
         self, method: str, key: str, query: list[tuple[str, str]] | None = None, body: bytes | bytearray | memoryview = b"",
         extra_headers: dict[str, str] | None = None, timeout: float = 120.0, use_pool: bool = True, unsigned: bool = False, ambiguous_retry: list[bool] | None = None,
+        allow_head_403_refresh: bool = True,
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
         q, hdrs = query or [], extra_headers or {}
         payload_hash = "UNSIGNED-PAYLOAD" if (unsigned and len(body) > 0) else (EMPTY_SHA256 if len(body) == 0 else hashlib.sha256(body).hexdigest())
         canonical_uri = self._uri_for(key)
         cq = self._canonical_query(q)
         target = f"{canonical_uri}?{cq}" if cq else canonical_uri
-        refreshed, refresh_gen, stale_retried, last_err, attempt = False, None, False, None, 0
+        refreshed, refresh_gen, refresh_cooldown, stale_retried, last_err, attempt = False, None, 0.0, False, None, 0
         while attempt < 3:
-            ak, sk, tok, cur_gen = self.creds.get_versioned(force_refresh=refreshed, refresh_if_generation=refresh_gen)
+            ak, sk, tok, cur_gen = self.creds.get_versioned(force_refresh=refreshed, refresh_if_generation=refresh_gen, force_cooldown=refresh_cooldown)
             signed = self._signed_headers(method, canonical_uri, q, hdrs, payload_hash, ak, sk, tok)
             if len(body) > 0:
                 signed["Content-Length"] = str(len(body))
@@ -403,9 +407,14 @@ class S3Client:
                 if resp.status == 403 and not refreshed:
                     text = resp.read().decode(errors="replace")
                     self._release_conn(conn, use_pool, resp.will_close)
-                    if _is_expired_token(text) or (method == "HEAD" and not text):
-                        refreshed, refresh_gen = True, cur_gen
+                    if _is_expired_token(text):
+                        refreshed, refresh_gen, refresh_cooldown = True, cur_gen, 0.0
                         continue
+                    if method == "HEAD" and not text and allow_head_403_refresh:
+                        _, _, _, next_gen = self.creds.get_versioned(force_refresh=True, refresh_if_generation=cur_gen, force_cooldown=60.0)
+                        if next_gen != cur_gen:
+                            refreshed, refresh_gen, refresh_cooldown = True, cur_gen, 60.0
+                            continue
                     raise S3Error(403, f"S3 {method} {key} HTTP 403: {text[:250]}")
                 return conn, resp
             except S3Error:
@@ -429,10 +438,11 @@ class S3Client:
     def _request(
         self, method: str, key: str, query: list[tuple[str, str]] | None = None, body: bytes | bytearray | memoryview = b"",
         extra_headers: dict[str, str] | None = None, timeout: float = 120.0, unsigned: bool = False, ambiguous_retry: list[bool] | None = None,
+        allow_head_403_refresh: bool = True,
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
         last_err: Exception | None = None
         for attempt in range(3):
-            _, resp = self._open(method, key, query=query, body=body, extra_headers=extra_headers, timeout=timeout, use_pool=True, unsigned=unsigned, ambiguous_retry=ambiguous_retry)
+            _, resp = self._open(method, key, query=query, body=body, extra_headers=extra_headers, timeout=timeout, use_pool=True, unsigned=unsigned, ambiguous_retry=ambiguous_retry, allow_head_403_refresh=allow_head_403_refresh)
             try:
                 data, status, hdrs = resp.read(), resp.status, resp.headers
                 if resp.will_close:
@@ -447,15 +457,15 @@ class S3Client:
                 raise S3Error(502, f"S3 {method} {key} read failed: {e}") from e
         raise S3Error(502, f"S3 {method} {key} read failed: {last_err}")
 
-    def head_object(self, key: str) -> int | None:
-        status, hdrs, _ = self._request("HEAD", key, timeout=15.0)
+    def head_object(self, key: str, *, allow_403_refresh: bool = True) -> int | None:
+        status, hdrs, _ = self._request("HEAD", key, timeout=15.0, allow_head_403_refresh=allow_403_refresh)
         if status != 200:
             raise _s3_err(status, f"S3 HEAD {key} returned HTTP {status}")
         return _parse_int(hdrs.get("Content-Length") or hdrs.get("content-length"), -1) if (hdrs.get("Content-Length") or hdrs.get("content-length")) is not None else None
 
     def object_exists(self, key: str) -> bool:
         try:
-            self.head_object(key)
+            self.head_object(key, allow_403_refresh=False)
             return True
         except S3Error as e:
             if e.status in (403, 404):
@@ -540,7 +550,7 @@ class S3Client:
             if resp.status == 403:
                 text = body.decode(errors="replace")
                 if _is_expired_token(text):
-                    self.creds.get(force_refresh=True)
+                    self.creds.get(force_refresh=True, force_cooldown=0.0)
                 raise S3Error(403, f"S3 PUT {key} HTTP 403: {text[:250]}")
             if resp.status in (409, 412):
                 raise S3ConflictError(409, f"S3 key already exists: {key}")
@@ -2178,26 +2188,63 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 return self._fail(400, str(e))
             if (keys_to_head := self._parse_local_flushed_keys(snap_id, body)) is None:
                 return
+            resume_exit_only = False
+            resume_exit_at = ""
+            resume_res: dict[str, object] = {}
             with sess.lock:
                 if not self._check_session_commit_state(sess, snap_id, is_exit):
                     return
                 if snap_id in sess.committing:
                     return self._fail(409, "commit already in progress")
                 pend_map = sess.pending.get(snap_id) or {}
-                for p_name, (dkey, _, _) in keys_to_head.items():
-                    pend_e = pend_map.get(p_name)
-                    pres_e = sess.presigned.get((snap_id, p_name))
-                    valid_pend = pend_e is not None and (pend_e.get("local_flushed") or pend_e.get("mode") == "local-write-through") and pend_e.get("data_key") == dkey
-                    valid_pres = pres_e is not None and pres_e.get("mode") == "local-write-through" and pres_e.get("data_key") == dkey
-                    if not (valid_pend or valid_pres):
-                        return self._fail(400, f"localFlushedKeys key was not presigned as local-write-through: {dkey}")
-                for p_name, p_entry in pend_map.items():
-                    if p_entry.get("local_flushed"):
-                        dk_p = str(p_entry["data_key"])
-                        keys_to_head.setdefault(p_name, (dk_p, str(p_entry["compression"]), _layer_fmt(p_entry, dk_p)))
-                if keys_to_head and (not daemon.cache_url or not daemon.cache_key):
-                    return self._fail(501, "local write-through cache not configured")
+                pend_upper = pend_map.get("upper")
+                if pend_upper is not None and pend_upper.get("manifest_written"):
+                    if not is_exit:
+                        return self._fail(400, "manifest already committed for exit snapshot; retry with exit=1")
+                    resume_exit_only = True
+                    resume_exit_at = str(pend_upper.get("exit_created_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                    resume_res = dict(pend_upper.get("commit_res") or {"snapshot": f"nitro:s3:{snap_id}"})
+                else:
+                    for p_name, (dkey, _, _) in keys_to_head.items():
+                        pend_e = pend_map.get(p_name)
+                        pres_e = sess.presigned.get((snap_id, p_name))
+                        valid_pend = pend_e is not None and (pend_e.get("local_flushed") or pend_e.get("mode") == "local-write-through") and pend_e.get("data_key") == dkey
+                        valid_pres = pres_e is not None and pres_e.get("mode") == "local-write-through" and pres_e.get("data_key") == dkey
+                        if not (valid_pend or valid_pres):
+                            return self._fail(400, f"localFlushedKeys key was not presigned as local-write-through: {dkey}")
+                    for p_name, p_entry in pend_map.items():
+                        if p_entry.get("local_flushed"):
+                            dk_p = str(p_entry["data_key"])
+                            keys_to_head.setdefault(p_name, (dk_p, str(p_entry["compression"]), _layer_fmt(p_entry, dk_p)))
+                    if keys_to_head and (not daemon.cache_url or not daemon.cache_key):
+                        return self._fail(501, "local write-through cache not configured")
                 sess.committing.add(snap_id)
+
+            if resume_exit_only:
+                try:
+                    sess.s3.put_object(
+                        f"exits/{sess.pod_name}/{sess.boot}.json",
+                        json.dumps({"snapshot": f"nitro:s3:{snap_id}", "createdAt": resume_exit_at}).encode("utf-8"),
+                        "application/json",
+                        if_none_match=True,
+                    )
+                    with sess.lock:
+                        sess.pending.pop(snap_id, None)
+                        sess.committed[snap_id] = resume_res
+                        while len(sess.committed) > MAX_COMMITTED_PER_SESSION:
+                            sess.committed.pop(next(iter(sess.committed)))
+                    daemon._sync_session_checkpoint(sess.session_id)
+                    return self._send_json(200, resume_res)
+                except Exception as e:
+                    if isinstance(e, (S3ConflictError, ValueError)):
+                        with sess.lock:
+                            sess.pending.pop(snap_id, None)
+                    else:
+                        log("exit commit retry error:", snap_id, repr(e))
+                    return self._fail(_err_status(e), str(e))
+                finally:
+                    with sess.lock:
+                        sess.committing.discard(snap_id)
 
             try:
                 verified_local: dict[str, tuple[str, str, str, int]] = {}
@@ -2240,9 +2287,28 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 completed_entries: set[str] = set()
                 staged_wb_keys: list[str] = []
                 manifest_written = False
+                saved_exit_at = ""
+                saved_commit_res: dict[str, object] = {}
 
                 def cleanup_failed_commit(exc: Exception) -> None:
                     (daemon.start_s3_writebacks if manifest_written else daemon.rollback_s3_writebacks)(staged_wb_keys)
+                    if manifest_written and is_exit and not isinstance(exc, (S3ConflictError, ValueError)):
+                        retry_entry = {
+                            "id": snap_id, "part": "upper", "compression": upper_entry["compression"],
+                            "format": _layer_fmt(upper_entry, upper_entry["data_key"]), "data_key": upper_entry["data_key"],
+                            "size_bytes": int(upper_entry["size_bytes"]), "upload_id": None, "parts": [],
+                            "verified_by_proxy": True, "local_flushed": False, "manifest_written": True,
+                            "exit_created_at": saved_exit_at, "commit_res": saved_commit_res,
+                        }
+                        with sess.lock:
+                            sess.pending[snap_id] = {"upper": retry_entry}
+                            for p_done in ("upper", "docker"):
+                                sess.presigned.pop((snap_id, p_done), None)
+                                if (snap_id, p_done) not in sess.upload_aborts:
+                                    sess.uploading.discard((snap_id, p_done))
+                        if discarded_docker is not None:
+                            _abort_upload_entries(sess.s3, [discarded_docker], unpin_fn=daemon.safe_unpin_cache_blob, log_prefix="discard docker:")
+                        return
                     unrecoverable = manifest_written or isinstance(exc, (S3ConflictError, ValueError))
                     if not unrecoverable:
                         return
@@ -2292,16 +2358,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     sess.s3.put_object(f"snapshots/{snap_id}.json", json.dumps(manifest).encode("utf-8"), "application/json", if_none_match=True)
                     manifest_written = True
                     full_id = f"nitro:s3:{snap_id}"
-                    if is_exit:
-                        sess.s3.put_object(f"exits/{sess.pod_name}/{sess.boot}.json", json.dumps({"snapshot": full_id, "createdAt": now}).encode("utf-8"), "application/json", if_none_match=True)
-
                     flushed_keys = [str(e["data_key"]) for e in uncompleted if e.get("local_flushed")]
-                    if flushed_keys:
-                        daemon.start_s3_writebacks(flushed_keys)
-                    for e in uncompleted:
-                        if not e.get("local_flushed"):
-                            daemon.warm_cache_blob(sess.s3, str(e["data_key"]), timeout=1.0)
-
                     res: dict[str, object] = {
                         "snapshot": full_id, "sizeBytes": int(upper_entry["size_bytes"]), "kind": kind, "dataKey": upper_entry["data_key"],
                         **_rafs_meta(_layer_fmt(upper_entry, upper_entry["data_key"]), int(upper_entry.get("toc_size_bytes") or 0)),
@@ -2309,6 +2366,15 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         **({"dockerKey": manifest["dockerKey"]} if "dockerKey" in manifest else {}),
                         **({"localFlushedKeys": flushed_keys} if flushed_keys else {}),
                     }
+                    saved_exit_at, saved_commit_res = now, res
+                    if is_exit:
+                        sess.s3.put_object(f"exits/{sess.pod_name}/{sess.boot}.json", json.dumps({"snapshot": full_id, "createdAt": now}).encode("utf-8"), "application/json", if_none_match=True)
+
+                    if flushed_keys:
+                        daemon.start_s3_writebacks(flushed_keys)
+                    for e in uncompleted:
+                        if not e.get("local_flushed"):
+                            daemon.warm_cache_blob(sess.s3, str(e["data_key"]), timeout=1.0)
                     with sess.lock:
                         sess.pending.pop(snap_id, None)
                         for p_done in ("upper", "docker"):
