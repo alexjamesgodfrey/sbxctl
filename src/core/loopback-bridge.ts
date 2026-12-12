@@ -8,19 +8,29 @@ import type { DirectTunnel } from "./provider.ts"
 
 const MAX_BRIDGE_HEAD_BYTES = 16 * 1024
 const HEAD_END = Buffer.from("\r\n\r\n")
+export const BRIDGE_AUTH_HEADER = "X-Sbx-Bridge-Auth"
+const BRIDGE_AUTH_HEADER_LC = BRIDGE_AUTH_HEADER.toLowerCase()
 
-const verifyUpgradeSecret = (head: Buffer, expected: Buffer): boolean => {
-  const lines = head.toString("latin1").split("\r\n")
+const verifyAndStripUpgradeSecret = (merged: Buffer, endIdx: number, expected: Buffer): Buffer | null => {
+  const lines = merged.subarray(0, endIdx).toString("latin1").split("\r\n")
+  if (lines.length === 0) return null
+  const kept: string[] = [lines[0]!]
+  let matched = false
   for (let i = 1; i < lines.length; i++) {
-    const colon = lines[i]!.indexOf(":")
-    if (colon <= 0) continue
-    if (lines[i]!.slice(0, colon).trim().toLowerCase() !== "authorization") continue
-    const token = /^Bearer\s+(\S+)$/i.exec(lines[i]!.slice(colon + 1).trim())?.[1]
-    if (!token) return false
-    const given = Buffer.from(token)
-    return given.length === expected.length && timingSafeEqual(given, expected)
+    const line = lines[i]!
+    const colon = line.indexOf(":")
+    if (colon > 0 && line.slice(0, colon).trim().toLowerCase() === BRIDGE_AUTH_HEADER_LC) {
+      const token = /^Bearer\s+(\S+)$/i.exec(line.slice(colon + 1).trim())?.[1]
+      if (!token) return null
+      const given = Buffer.from(token)
+      if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
+      matched = true
+      continue
+    }
+    kept.push(line)
   }
-  return false
+  if (!matched) return null
+  return Buffer.concat([Buffer.from(kept.join("\r\n"), "latin1"), merged.subarray(endIdx)])
 }
 
 export const bridgeDirectTunnelLoopback = async (
@@ -149,11 +159,12 @@ export const bridgeDirectTunnelLoopback = async (
       if (endIdx < 0) return
       cleanup()
       socket.pause()
-      if (!verifyUpgradeSecret(merged.subarray(0, endIdx), expectedSecret)) {
+      const stripped = verifyAndStripUpgradeSecret(merged, endIdx, expectedSecret)
+      if (!stripped) {
         if (!socket.destroyed) socket.destroy()
         return
       }
-      connectTunnel(socket, merged)
+      connectTunnel(socket, stripped)
     }
     socket.on("data", onHeadData)
     socket.once("end", onHandshakeFail)

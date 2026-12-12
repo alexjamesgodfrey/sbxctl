@@ -1753,22 +1753,30 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
     )
     try {
       const port = Number(new URL(bridge.url).port)
-      const unauthClosed = await new Promise<boolean>((resolve) => {
-        const s = tcpConnect({ host: "127.0.0.1", port })
-        s.on("close", () => resolve(true))
-        s.write("GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n")
-      })
-      expect(unauthClosed).toBe(true)
+      for (const badHead of [
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Sbx-Bridge-Auth: Bearer wrong\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret-token\r\n\r\n",
+      ]) {
+        const unauthClosed = await new Promise<boolean>((resolve) => {
+          const s = tcpConnect({ host: "127.0.0.1", port })
+          s.on("close", () => resolve(true))
+          s.write(badHead)
+        })
+        expect(unauthClosed).toBe(true)
+      }
       expect(received).toEqual([])
       expect(closed).toBe(0)
 
       await new Promise<void>((resolve) => {
         const s = tcpConnect({ host: "127.0.0.1", port })
-        s.write("GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret-token\r\n\r\n", () => {
+        s.write("GET / HTTP/1.1\r\nHost: localhost\r\nX-Sbx-Bridge-Auth: Bearer top-secret-token\r\nAuthorization: Bearer app-token\r\n\r\n", () => {
           setTimeout(() => { s.destroy(); resolve() }, 30)
         })
       })
-      expect(received.join("")).toContain("Authorization: Bearer top-secret-token")
+      const forwarded = received.join("")
+      expect(forwarded).toBe("GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer app-token\r\n\r\n")
+      expect(forwarded).not.toContain("top-secret-token")
+      expect(forwarded).not.toContain("X-Sbx-Bridge-Auth")
     } finally {
       bridge.close()
     }
