@@ -595,4 +595,5 @@ export const labelOf = (raw: string) => raw.replace(/[^A-Za-z0-9_.-]+/g, "-").re
 
 export const RESERVATION_KEY = "sbxctl.dev/reservation-key"
 export const AGENT_NONCE_ANN = "sbxctl.dev/agent-nonce"
+export const AGENT_CERT_SHA256_ANN = "sbxctl.dev/agent-cert-sha256"
 export const SHARED_PROXY_ANN = "sbxctl.dev/shared-proxy"

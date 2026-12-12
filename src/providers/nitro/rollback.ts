@@ -133,7 +133,7 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
     const snapshotAdminKey = sharedProxyInfo ? (sharedProxyInfo.snapshotAdminKey ?? sharedProxyInfo.adminKey) : null
     if (!sharedProxyInfo || !snapshotAdminKey || !sharedProxyInfo.agentMasterKey || !sharedProxyInfo.snapshotSvcIp) return null
     if (edgeSidecar && (!sharedProxyInfo.edgeSvcIp || !sharedProxyInfo.adminKey)) return null
-    if (request.spec.egress.length > 0 && (!sharedProxyInfo.egressSvcIp || !sharedProxyInfo.adminKey)) return null
+    if (request.spec.egress.length > 0 && (!sharedProxyInfo.egressSvcIp || !sharedProxyInfo.adminKey || !sharedProxyInfo.egressCaCert || !sharedProxyInfo.egressCaHash)) return null
 
     const agentResolved = await sharedProxies.resolveAgentTarget(running.pod, { pod: running.pod, nodeName, podIp, agentNonce })
     if (!agentResolved) return null
@@ -350,8 +350,8 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
             const target = proxyTargetOf(staleNodeProxy, 8445, sharedProxyInfo.systemNamespace)
             try {
               await sharedProxies.withProxyAuthRetry("node-proxy", (_info, client) => client.deleteSession(target, sid))
-            } catch (cause) {
-              if (!(cause instanceof SharedProxyError && cause.status === 404)) throw cause
+            } catch {
+              // Stale node-proxy session cleanup is best-effort once rollback succeeded.
             }
           }
         }
@@ -368,6 +368,7 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
         arch: currentArch,
         ...(nextBaseSnapshotKey ? { baseSnapshotKey: nextBaseSnapshotKey } : {}),
         sharedProxy: true,
+        ...(agentResolved.target.certSha256 ? { certSha256: agentResolved.target.certSha256 } : {}),
       })
       if (nextBaseSnapshotKey && nextBaseSnapshotKey !== currentBaseSnapshotKey) {
         void k8s.patchAnnotations("pod", running.pod, { [BASE_SNAPSHOT_ANN]: nextBaseSnapshotKey }).catch(() => undefined)

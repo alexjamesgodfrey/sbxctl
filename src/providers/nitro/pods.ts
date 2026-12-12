@@ -43,7 +43,7 @@ export const POD_ANNOTATIONS = {
   "sandbox.amazonaws.com/overlay-disk-iops": "6000",
 } as const
 
-export const RUNTIME_CFG_HASH = createHash("sha256").update(`${launchSh}\0${layerPy}\0${agentPy}`).digest("hex").slice(0, 12)
+export const RUNTIME_CFG_HASH = createHash("sha256").update(`${launchSh}\0${launchDiskSh}\0${launchSnapshotSh}\0${launchRestoreSh}\0${layerPy}\0${agentPy}`).digest("hex").slice(0, 12)
 export const LEGACY_STANDBY_CFG_HASH = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
 
 const warmInitContainers = (initImages?: ReadonlyArray<string>) =>

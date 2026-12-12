@@ -672,7 +672,7 @@ export function seedSharedProxiesOnFakeK8s(
   const setSec = (name: string, val: string) =>
     setOther("secrets", `${prefix}-${name}`, { apiVersion: "v1", kind: "Secret", metadata: { name: `${prefix}-${name}`, namespace }, data: { token: Buffer.from(val).toString("base64") } })
   setSec("node-proxy-auth", adminKey)
-  if (snapshotAdminKey !== adminKey) setSec("snapshot-proxy-auth", snapshotAdminKey)
+  setSec("snapshot-proxy-auth", snapshotAdminKey)
   setSec("agent-master", agentMasterKey)
   if (opts.withBlobCache !== false) setSec("blob-cache-auth", blobCacheKey)
   setOther("configmaps", `${prefix}-egress-ca-pub`, { apiVersion: "v1", kind: "ConfigMap", metadata: { name: `${prefix}-egress-ca-pub`, namespace }, data: { "ca.crt": ca.caCert, "ca.hash": ca.caHash } })
@@ -682,6 +682,7 @@ export function seedSharedProxiesOnFakeK8s(
   setSvc("snapshot", snapshotSvcIp, "http", 8080)
   setSvc("edge", edgeSvcIp, "https", 443, 8443)
   setSvc("egress", egressSvcIp, "https", 443)
+  setSvc("agent-gateway", "172.20.2.13", "http", 8082)
   if (opts.withBlobCache !== false) setSvc("blob-cache", blobCacheSvcIp, "http", 8081)
 
   const nodeNames = opts.nodeNames?.length

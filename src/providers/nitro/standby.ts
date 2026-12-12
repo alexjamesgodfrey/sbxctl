@@ -23,7 +23,7 @@ import {
   type ProxyPodInfo,
 } from "./scheduler.ts"
 import { metaToRunning, type SharedProxyInfo, type SharedProxyManager } from "./shared-proxies.ts"
-import { AGENT_NONCE_ANN, OWNER, RESERVATION_KEY, SHARED_PROXY_ANN, shortMessage, type NitroConfig, type SnapshotManifest } from "./types.ts"
+import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, OWNER, RESERVATION_KEY, SHARED_PROXY_ANN, shortMessage, type NitroConfig, type SnapshotManifest } from "./types.ts"
 import { escapeJsonPointer, fail, settled, type KubeObject } from "./util.ts"
 
 export interface PendingClaimPatch {
@@ -172,6 +172,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
   let agentGatewayUnavailable = false
   let claimedReserveToken: string | undefined
   let claimedAgentTarget: AgentTarget | undefined
+  let claimedCertSha256: string | undefined
 
   const sortByOrder = (items: ReadonlyArray<KubeObject>, order: ReadonlyMap<string, number>) => {
     const baseSorted = newestFirst(items)
@@ -191,9 +192,11 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
     releaseAllEvictLeases()
   }
 
-  const masterKey = sharedProxyInfo.agentMasterKey!
-  const buildStandbyAgentTarget = (candName: string, candNode: string, candIp: string, candNonce: string): AgentTarget => {
-    const { podToken } = derivePodAgentToken(masterKey, ns, candName, candNonce)
+  const currentSharedProxyInfo = () => sharedProxies.getSharedProxyInfo() ?? sharedProxyInfo
+  const currentMasterKey = () => currentSharedProxyInfo().agentMasterKey!
+  const buildStandbyAgentTarget = (candName: string, candNode: string, candIp: string, candNonce: string, certSha256?: string): AgentTarget => {
+    const infoNow = currentSharedProxyInfo()
+    const { podToken } = derivePodAgentToken(infoNow.agentMasterKey!, ns, candName, candNonce)
     const sameNodeProxy = proxyMaps.nodeProxyByNode[candNode]
     const proxyRec =
       (sameNodeProxy?.ready && sameNodeProxy.podIp ? sameNodeProxy : undefined) ??
@@ -203,7 +206,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       sched?.getNodeInternalIp?.(clusterKey, candNode) ??
       proxyRec?.nodeInternalIp ??
       sharedProxies.lastNodeInternalIpByNode[candNode]
-    const gatewayNs = proxyRec?.namespace ?? sharedProxyInfo?.systemNamespace ?? undefined
+    const gatewayNs = proxyRec?.namespace ?? infoNow.systemNamespace ?? undefined
     return {
       clusterKey,
       podIp: candIp,
@@ -212,12 +215,14 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       ...(nodeInternalIp ? { nodeInternalIp } : {}),
       ...(proxyRec?.podName ? { gatewayPodName: proxyRec.podName } : {}),
       ...(gatewayNs ? { gatewayNamespace: gatewayNs } : {}),
+      ...(certSha256 ? { certSha256 } : {}),
     }
   }
 
-  const buildStandbyClaimAnnotations = (companionsCount: number) => ({
+  const buildStandbyClaimAnnotations = (companionsCount: number, certSha256?: string) => ({
     ...(first ? { [BOOTED]: boot } : {}),
     ...(baseSnapshotKey ? { [BASE_SNAPSHOT_ANN]: baseSnapshotKey } : {}),
+    ...(certSha256 ? { [AGENT_CERT_SHA256_ANN]: certSha256 } : {}),
     [SHARED_PROXY_ANN]: companionsCount > 0 ? "companions" : "1",
   })
 
@@ -231,7 +236,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
     assembleClaimPayload({
       pod,
       sidecars: request.spec.sidecars,
-      sharedProxyInfo,
+      sharedProxyInfo: currentSharedProxyInfo(),
       ...(sb.sharedEgressRoutes ? { sharedEgressRoutes: sb.sharedEgressRoutes } : {}),
       useSharedNode: useSharedNodeProxy,
       useSharedSnap: useSharedSnapshotProxy,
@@ -273,7 +278,8 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
             .catch(() => undefined)
         : Promise.resolve(),
     ])
-    const client = sharedProxies.getAgentClient(masterKey)
+    const infoNow = currentSharedProxyInfo()
+    const client = sharedProxies.getAgentClient(infoNow.agentMasterKey!)
 
     for (const cand of agentCandidates) {
       const candName = String(cand.metadata?.name ?? "")
@@ -284,18 +290,20 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       if (!candName || !candNode || !candIp || !candNonce) continue
       if ((sb.edgeSidecar || sb.sharedEgressRoutes) && !proxyMaps.nodeProxyByNode[candNode]?.podIp) continue
 
+      const existingCert = String(cand.metadata?.annotations?.[AGENT_CERT_SHA256_ANN] ?? "").trim().toLowerCase()
+      let certSha256 = /^[0-9a-f]{64}$/.test(existingCert) ? existingCert : undefined
       const snapToken = randomBytes(32).toString("hex")
       const exitId = `${candName}-${boot}-exit`
       const candDirectRestoreJson = await deps.buildDirectRestoreForNode(candNode)
       const claimPayloadObj = buildPayloadForNode({ exitId, snapToken, directRestoreJson: candDirectRestoreJson, ...(bundleB64 ? { bundleB64 } : {}) })
 
-      const target = buildStandbyAgentTarget(candName, candNode, candIp, candNonce)
+      const target = buildStandbyAgentTarget(candName, candNode, candIp, candNonce, certSha256)
       const claimAc = new AbortController()
       const bootStream = createBootStream(() => claimAc.abort())
       const sameNodeProxy = proxyMaps.nodeProxyByNode[candNode]
       const hasSameNodeProxy = Boolean(sameNodeProxy?.ready && sameNodeProxy.podIp && sameNodeProxy.podName)
       const preparedNode =
-        useSharedNodeProxy && sharedProxyInfo?.adminKey
+        useSharedNodeProxy && infoNow.adminKey
           ? await sharedProxies.prepareNodeProxySession({
               podName: candName,
               podUid: candUid,
@@ -320,8 +328,8 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
         if (!fellBack) {
           const sRes = await client.claimWithSession(target, {
             claim: { ...claimPayloadObj, deferStart: true },
-            ...(preparedNode && sharedProxyInfo?.adminKey && hasSameNodeProxy && sameNodeProxy?.podName
-              ? { sessionId: preparedNode.sessionId, session: preparedNode.payload, adminKey: sharedProxyInfo.adminKey, expectedGatewayPodName: sameNodeProxy.podName }
+            ...(preparedNode && infoNow.adminKey && hasSameNodeProxy && sameNodeProxy?.podName
+              ? { sessionId: preparedNode.sessionId, session: preparedNode.payload, adminKey: infoNow.adminKey, expectedGatewayPodName: sameNodeProxy.podName }
               : {}),
             autoStart,
             onLine: push,
@@ -336,6 +344,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
             claimDone = sRes.done
             sessionRegistered = sRes.sessionRegistered
             agentStarted = sRes.agentStarted
+            if (sRes.certSha256) certSha256 = sRes.certSha256
           }
         }
         if (fellBack) {
@@ -345,6 +354,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
             continue
           }
           claimDone = legacyRes.done
+          if (legacyRes.certSha256) certSha256 = legacyRes.certSha256
         }
       } catch (cause) {
         if (cause instanceof AgentUnavailableError) {
@@ -356,6 +366,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
           await sharedProxies.refreshSharedProxyInfoOn401().catch(() => null)
           return null
         }
+        if (typeof client.abortClaim === "function") await client.abortClaim(target).catch(() => undefined)
         throw cause
       }
 
@@ -365,7 +376,8 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
         (err) => bootStream.finish({ ok: false, error: shortMessage(err) }),
       )
 
-      const claimAnnotations = buildStandbyClaimAnnotations(0)
+      const claimAnnotations = buildStandbyClaimAnnotations(0, certSha256)
+      const targetWithCert = certSha256 && !target.certSha256 ? { ...target, certSha256 } : target
       const patchP = k8s
         .patchJson("pod", candName, buildClaimPatchOps({ fromRole: "standby", toRole: "sandbox", pod, boot, annotations: claimAnnotations }))
         .then((patched) => {
@@ -395,6 +407,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
         podIp: candIp,
         ...(candUid ? { podUid: candUid } : {}),
         agentNonce: candNonce,
+        ...(certSha256 ? { certSha256 } : {}),
         image,
         arch,
         ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
@@ -441,21 +454,28 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
         if (pendingClaimPatches.get(candName) === pendingPatch) pendingClaimPatches.delete(candName)
         return (cleanupPromise = (async () => {
           claimAc.abort()
+          const resolvedPatch = patchOutcome ?? await patchP.then(
+            (patched) => ({ ok: true as const, pod: patched }),
+            (error) => ({ ok: false as const, error }),
+          )
+          patchOutcome = resolvedPatch
           await regSettledP
           if (opts.abortAgentClaim && typeof client.abortClaim === "function") {
-            await client.abortClaim(target).catch(() => undefined)
+            await client.abortClaim(targetWithCert).catch(() => undefined)
           }
           sched?.releaseStandbyLease(clusterKey, candName, pod)
-          let mayDeletePod = opts.deletePod
-          if (!mayDeletePod) {
+          let mayDeletePod = resolvedPatch.ok ? true : opts.deletePod && !isPatchConflict(resolvedPatch.error)
+          if (!resolvedPatch.ok) {
             const curPod = await k8s.get("pod", candName).catch(() => null)
-            mayDeletePod = curPod?.metadata?.labels?.[SANDBOX] === pod
+            const owner = curPod?.metadata?.labels?.[SANDBOX]
+            if (owner) mayDeletePod = owner === pod
+            else if (isPatchConflict(resolvedPatch.error)) mayDeletePod = false
           }
           await Promise.all([
             mayDeletePod ? k8s.deleteOne("pod", candName, { ignoreNotFound: true, wait: false }).catch(() => undefined) : Promise.resolve(),
             sharedProxies.cleanupProxySessionsFor(pod, running).catch(() => undefined),
           ])
-          sharedProxies.podRuntimeMeta.delete(candName)
+          if (sharedProxies.podRuntimeMeta.get(candName)?.boot === boot) sharedProxies.podRuntimeMeta.delete(candName)
           setCleanupRunningRef(undefined)
           if (sched) {
             if (mayDeletePod) sched.removePod(clusterKey, candName)
@@ -466,15 +486,15 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
 
       pendingPatch.promise = patchP.then(
         (patched) => {
+          patchOutcome = { ok: true, pod: patched }
           if (pendingClaimPatches.get(candName) === pendingPatch) pendingClaimPatches.delete(candName)
           if (pendingPatch.cancelled) return
-          patchOutcome = { ok: true, pod: patched }
           sched?.report(clusterKey, { podName: pod, nodeName: candNode, image, ...(reportedBlobs.length ? { blobs: reportedBlobs } : {}), pod: patched })
         },
         (err) => {
+          patchOutcome = { ok: false, error: err }
           if (pendingClaimPatches.get(candName) === pendingPatch) pendingClaimPatches.delete(candName)
           if (pendingPatch.cancelled) return
-          patchOutcome = { ok: false, error: err }
           bootStream.finish({ ok: false, error: `updating claimed standby pod ${candName}: ${shortMessage(err)}` })
           void runCleanupOnce({ deletePod: !isPatchConflict(err), abortAgentClaim: !agentStarted })
         },
@@ -511,7 +531,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       } else {
         await assertHealthy({ abortAgentClaim: true })
         try {
-          if (typeof client.startStandby === "function") await client.startStandby(target, { signal: claimAc.signal })
+          if (typeof client.startStandby === "function") await client.startStandby(targetWithCert, { signal: claimAc.signal })
         } catch (cause) {
           await runCleanupOnce({ deletePod: true, abortAgentClaim: true })
           throw cause
@@ -524,7 +544,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
         await assertHealthy({ abortAgentClaim: !agentStarted, awaitPatch: true })
         return running
       }
-      bootStream.setFinalize(() => assertHealthy({ abortAgentClaim: !agentStarted }))
+      bootStream.setFinalize(() => assertHealthy({ abortAgentClaim: !agentStarted, awaitPatch: true }))
       return running
     }
     return null
@@ -537,8 +557,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       releaseActiveStandbyLease()
       return false
     }
-    const client = hasAgentGateway ? sharedProxies.getAgentClient(masterKey) : null
-    const opsBase = { fromRole: "standby" as const, toRole: "sandbox" as const, pod, boot, annotations: buildStandbyClaimAnnotations(sb.customSidecars.length) }
+    const client = hasAgentGateway ? sharedProxies.getAgentClient(currentMasterKey()) : null
     for (const cand of candidates) {
       const candName = String(cand.metadata?.name ?? "")
       const rv = String(cand.metadata?.resourceVersion ?? "")
@@ -546,17 +565,23 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       const candNonce = String(cand.metadata?.annotations?.[AGENT_NONCE_ANN] ?? "")
       const candIp = String(cand.status?.podIP ?? "")
       const candNode = String(cand.spec?.nodeName ?? "")
+      const existingCert = String(cand.metadata?.annotations?.[AGENT_CERT_SHA256_ANN] ?? "").trim().toLowerCase()
+      let candCertSha256 = /^[0-9a-f]{64}$/.test(existingCert) ? existingCert : undefined
 
       let reservedToken: string | undefined
       let agentTarget: AgentTarget | undefined
       if (client && typeof client.reserveStandby === "function" && !agentGatewayUnavailable && candNonce && candIp && candNode) {
-        agentTarget = buildStandbyAgentTarget(candName, candNode, candIp, candNonce)
+        agentTarget = buildStandbyAgentTarget(candName, candNode, candIp, candNonce, candCertSha256)
         const tok = randomBytes(16).toString("hex")
         try {
           const res = await client.reserveStandby(agentTarget, tok)
           if (res.status === 409) {
             if (candName === plan.activeStandbyLeaseRef.current) releaseActiveStandbyLease(candName)
             continue
+          }
+          if (res.certSha256) {
+            candCertSha256 = res.certSha256
+            agentTarget = { ...agentTarget, certSha256: res.certSha256 }
           }
           reservedToken = tok
         } catch (cause) {
@@ -571,13 +596,15 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       }
 
       try {
-        const patched = await k8s.patchJson("pod", candName, buildClaimPatchOps({ ...opsBase, resourceVersion: rv }))
+        const annotations = buildStandbyClaimAnnotations(sb.customSidecars.length, candCertSha256)
+        const patched = await k8s.patchJson("pod", candName, buildClaimPatchOps({ fromRole: "standby", toRole: "sandbox", pod, boot, annotations, resourceVersion: rv }))
         markClaimedStandbyLeases(candName)
         claimedPod = candName
         claimedNode = cand.spec?.nodeName ? String(cand.spec.nodeName) : undefined
         claimedStandbyObj = patched
         claimedReserveToken = reservedToken
         claimedAgentTarget = agentTarget
+        claimedCertSha256 = candCertSha256
         sched?.upsertPod(clusterKey, patched)
         return true
       } catch (cause) {
@@ -736,7 +763,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
     let bootStream: BootStream | undefined
     let claimedReservedViaAgent = false
     if (claimedReserveToken && claimedAgentTarget) {
-      const client = sharedProxies.getAgentClient(masterKey)
+      const client = sharedProxies.getAgentClient(currentMasterKey())
       const reserveAc = new AbortController()
       const reservedStream = createBootStream(() => reserveAc.abort())
       try {
@@ -746,6 +773,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
           claimedReserveToken = undefined
           throw fail(`standby pod ${claimedPod} lost atomic reservation on claim`)
         }
+        if (res.certSha256) claimedCertSha256 = res.certSha256
         claimedReservedViaAgent = true
         claimedReserveToken = undefined
         if (bundleB64) {
@@ -793,6 +821,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       podIp: claimedPodIp,
       ...(claimedPodUid ? { podUid: claimedPodUid } : {}),
       ...(claimedNonce ? { agentNonce: claimedNonce } : {}),
+      ...(claimedCertSha256 ? { certSha256: claimedCertSha256 } : {}),
       image,
       arch,
       ...(baseSnapshotKey ? { baseSnapshotKey } : {}),

@@ -24,6 +24,7 @@ import { createAwsServices, generateEphemeralCa } from "../src/providers/nitro/a
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
 import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
+import { RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import { BASE_SNAPSHOT_ANN, NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
 import { AGENT_NONCE_ANN, SHARED_PROXY_ANN, defaultNitroTransport, diskSnapshotId, type NitroTransport } from "../src/providers/nitro/types.ts"
@@ -548,7 +549,7 @@ describe("sbx doctor on a setup", () => {
       "ok Docker, to build sandbox images on this machine",
       "ok S3 snapshot bucket sbx-snapshots-123456789012-us-west-2",
       "ok node blob cache sbx-blob-cache",
-      "ok shared node proxies (sbx-snapshot, sbx-edge, sbx-egress)",
+      "ok shared node proxies (sbx-snapshot, sbx-edge, sbx-egress, sbx-agent-gateway)",
       "ok locality-aware scheduling: 1 cluster node visible",
       "ok service account sbx-snapshot",
       "ok pod identity for sbx-snapshot",
@@ -594,7 +595,7 @@ describe("sbx doctor on a setup", () => {
     // Missing required shared node proxy reports a fix.
     const noShared = await doctor((fake) => void fake.objects.delete("service/sbx-system/sbx-egress"))
     expect(fixes(noShared.findings)).toEqual([
-      "shared node proxies (sbx-egress): this cluster does not have the required shared node proxy Services (sbx-egress): deploy/update infra/nitro in sbxctl's repository",
+      "shared node proxies (sbx-egress): this cluster does not have the required shared node proxy resources/pods ready (sbx-egress): deploy/update infra/nitro in sbxctl's repository",
     ])
 
     // Missing snapshot service account reports that directly.
@@ -1504,7 +1505,7 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
                       : plural
 
         if (req.method === "GET") {
-          const sharedSvcNames = new Set(["sbx-snapshot", "sbx-edge", "sbx-egress", "sbx-blob-cache"])
+          const sharedSvcNames = new Set(["sbx-snapshot", "sbx-edge", "sbx-egress", "sbx-blob-cache", "sbx-agent-gateway"])
           if (plural === "services" && objName && !sharedSvcNames.has(objName)) serviceGetCount++
           if (url.searchParams.get("watch") === "true") {
             const labelSelector = url.searchParams.get("labelSelector")
@@ -3317,14 +3318,19 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       expect(claims[1]!.target.podToken).toBe(derivePodAgentToken(h.shared.agentMasterKey, "sbx", "warm-w2-1", "nonce-w2-1").podToken)
       expect(claims[1]!.payload.env.AWS_ACCESS_KEY_ID).toMatch(/^AKIASBX[A-Z2-7]{13}$/)
 
-      // streamBoot, find(), and alive() succeed while async K8s PATCH is still gated!
+      // find() and alive() succeed while async K8s PATCH is still gated, while streamBoot awaits PATCH before completing.
       const seenLines: string[] = []
-      expect((await Effect.runPromise(created.streamBoot!("", (l) => seenLines.push(l)))).ok).toBe(true)
-      expect(seenLines).toEqual(["S:booting", "E:ts:ip=100.64.0.7", "P:https://pair.example/xyz", "S:ready"])
+      const bootP = Effect.runPromise(created.streamBoot!("", (l) => seenLines.push(l)))
+      let bootDone = false
+      void bootP.then(() => { bootDone = true }, () => { bootDone = true })
       expect(await Effect.runPromise(service.find(created.id))).not.toBeNull()
       expect(await Effect.runPromise(created.alive)).toBe(true)
+      await Bun.sleep(15)
+      expect(bootDone).toBe(false)
 
       h.releasePatch()
+      expect((await bootP).ok).toBe(true)
+      expect(seenLines).toEqual(["S:booting", "E:ts:ip=100.64.0.7", "P:https://pair.example/xyz", "S:ready"])
       await waitUntil(() => h.srv.pods.get("warm-w2-1")?.metadata?.labels?.["sbxctl.dev/role"] === "sandbox")
       expect(h.srv.pods.get("warm-w2-1")!.metadata.labels["sbxctl.dev/sandbox"]).toBe("sbx-fast")
       expect(h.srv.pods.get("warm-w2-1")!.metadata.annotations[SHARED_PROXY_ANN]).toBe("1")
@@ -3734,10 +3740,11 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       reg.updateSnapshot(`us-west-2:${h.clusterName}:sbx`, [...h.srv.nodes.values()], [...h.srv.pods.values()])
       gwQueue.push((_p, body) => (expect(body.autoStart).toBe(true), new Response("S:booting\nS:ready\n", { status: 200, headers: { "X-Sbx-Session-Registered": "1", "X-Sbx-Agent-Started": "1" } })))
       const fresh = await Effect.runPromise(service.create(pr5Req(h, "sbx-cs-fresh", "H4sIAAAAAAAA/cs1"), { announceBuild: () => {} }))
-      expect((await Effect.runPromise(fresh.streamBoot!("", () => {}))).ok).toBe(true)
       expect(gwRequests.map((r) => r.path)).toEqual(["/pods/10.77.2.230/v1/claim-session?stream=1"])
       expect(h.proxyCalls.some((c) => c.op === "put" && c.target.port === 8445)).toBe(false)
+      const freshBootP = Effect.runPromise(fresh.streamBoot!("", () => {}))
       h.releasePatch()
+      expect((await freshBootP).ok).toBe(true)
       h.proxyCalls.length = 0
       await Effect.runPromise(fresh.terminate)
       expect(h.proxyCalls.filter((c) => c.op === "delete").map((c) => c.target.port).sort()).toEqual([8081, 8445])
@@ -3774,6 +3781,101 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       realClient.close()
     } finally {
       reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("PR #100 fixes: RUNTIME_CFG_HASH covers all 6 scripts, rollbackInPlace CA guard + best-effort deleteSession, doctor 403 vs 404 & proxy checks", async () => {
+    const guestDir = join(import.meta.dir, "..", "src", "providers", "nitro", "guest")
+    const expectedHash = createHash("sha256")
+      .update(
+        ["launch.sh", "launch-disk.sh", "launch-snapshot.sh", "launch-restore.sh", "layer.py", "agent.py"]
+          .map((f) => readFileSync(join(guestDir, f), "utf8"))
+          .join("\0"),
+      )
+      .digest("hex")
+      .slice(0, 12)
+    expect(RUNTIME_CFG_HASH).toBe(expectedHash)
+
+    // doctor: 403 Forbidden on sysNs serviceaccounts emits info + still runs Pod Identity; missing agent-gateway/agent-master/pod readiness emits fix
+    const fake403 = fakeNitro()
+    fake403.objects.delete("serviceaccount/sbx/sbx-sidecar")
+    fake403.objects.delete("serviceaccount/sbx/sbx-snapshot")
+    const origFetch403 = fake403.transport.fetch!
+    const svc403 = await makeService(REGION, {
+      ...fake403,
+      transport: {
+        ...fake403.transport,
+        fetch: async (url, init) => {
+          if (url.includes("/namespaces/sbx-system/serviceaccounts/")) {
+            return { status: 403, headers: new Headers(), text: async () => JSON.stringify({ kind: "Status", code: 403, reason: "Forbidden", message: "forbidden" }), body: null }
+          }
+          return origFetch403(url, init)
+        },
+      },
+    } as FakeNitro)
+    const findings403 = await run(svc403.service.doctor!)
+    expect(findings403.filter((f) => f.level === "fix")).toEqual([])
+    expect(findings403.some((f) => f.level === "info" && f.label.includes("service account sbx-sidecar") && f.label.includes("403 Forbidden"))).toBe(true)
+    expect(findings403.some((f) => f.level === "info" && f.label.includes("service account sbx-snapshot") && f.label.includes("403 Forbidden"))).toBe(true)
+    expect(findings403.some((f) => f.level === "ok" && f.label === "pod identity for sbx-snapshot")).toBe(true)
+
+    const fakeMissingGw = fakeNitro()
+    fakeMissingGw.objects.delete("service/sbx-system/sbx-agent-gateway")
+    fakeMissingGw.objects.delete("secret/sbx-system/sbx-agent-master")
+    fakeMissingGw.objects.get("pod/sbx-system/sbx-node-proxy-node-1")!.status = { phase: "Pending" }
+    const svcMissingGw = await makeService(REGION, fakeMissingGw)
+    const missingFix = (await run(svcMissingGw.service.doctor!)).find((f) => f.level === "fix" && f.label.startsWith("shared node proxies"))
+    expect(missingFix?.label).toContain("sbx-agent-gateway")
+    expect(missingFix?.label).toContain("sbx-agent-master")
+    expect(missingFix?.label).toContain("sbx-node-proxy pod")
+
+    // rollbackInPlace: missing egressCaCert/Hash returns null; stale deleteSession 500 does not fail rollback
+    const h = await makePr5Harness({ sharedNamespace: "sbx-system" })
+    try {
+      const snapId = "snap-rb-pr100"
+      const manifest = { version: 2, id: snapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-pr100.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z" }
+      const origFetch = h.transport.fetch!
+      let failDeleteSessionOnce = false
+      const baseProxy = h.transport.sharedProxyClient!
+      const wrappedProxy: SharedProxyClient = {
+        ...baseProxy,
+        deleteSession: async (target, sid, opts) => {
+          if (failDeleteSessionOnce) {
+            failDeleteSessionOnce = false
+            throw new SharedProxyError("node-proxy 500", 500, "err", "direct")
+          }
+          return baseProxy.deleteSession(target, sid, opts)
+        },
+      } as SharedProxyClient
+      const svc = await provideSvc(h, {
+        ...h.transport,
+        sharedProxyClient: wrappedProxy,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetch(url, init),
+      })
+      const inst = await Effect.runPromise(svc.create(pr5Req(h, "sbx-rb-p100", "H4sIAAAAAAAA/p100", { image: { snapshot: s3SnapshotId(snapId) } }), { announceBuild: () => {} }))
+      await Effect.runPromise(inst.streamBoot!("", () => {}))
+
+      // Stale deleteSession failure does not abort rollback
+      failDeleteSessionOnce = true
+      expect(await Effect.runPromise(inst.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: { env: {}, sidecars: [], egress: [] }, getCompactBundle: async () => "H4sIAAAAAAAA/rb1" }))).toEqual({ restored: true })
+
+      // Missing egressCaCert / egressCaHash causes rollbackInPlace with egress rules to fall back (return null)
+      h.srv.others.delete("configmaps/sbx-system/sbx-egress-ca-pub")
+      // Fresh cluster/service sees empty CA cache
+      const svcNoCa = await provideSvc(h, {
+        ...h.transport,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetch(url, init),
+      })
+      const foundNoCa = await Effect.runPromise(svcNoCa.find(inst.id))
+      expect(foundNoCa).not.toBeNull()
+      expect(await Effect.runPromise(foundNoCa!.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: h.fullEdgeEgressSpec, getCompactBundle: async () => "H4sIAAAAAAAA/rb2" }))).toBeNull()
+      await Effect.runPromise(inst.terminate)
+    } finally {
       h.cleanup()
     }
   })

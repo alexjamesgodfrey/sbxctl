@@ -528,6 +528,156 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
     await waitUntil(() => closed2)
     expect(closed2).toBe(true)
   })
+
+  test("PR #100 fixes: SharedProxyClient rethrows full-budget TimeoutError, AgentClient clears failedDirectNodes on direct success, and captures X-Sbx-Agent-Cert-Sha256", async () => {
+    // 1. SharedProxyClient rethrows TimeoutError when reachable direct attempt exhausts full budget
+    const key = Buffer.from("proxy-timeout-key-32-bytes-12345")
+    let pfCalls = 0
+    let mode: "ok" | "timeout" = "ok"
+    const spClient = mkProxyClient({
+      adminKey: key,
+      directConnectTimeoutMs: 50,
+      requestTimeoutMs: 200,
+      portForwardFn: async () => { pfCalls++; throw new Error("should not fall back to port-forward after full TimeoutError") },
+      fetch: async () => {
+        if (mode === "ok") return new Response('{"ok":true}', { status: 200 })
+        const e = new Error("timed out")
+        e.name = "TimeoutError"
+        throw e
+      },
+    })
+    const spTarget = { podName: "np-1", podIp: "10.0.0.1", port: 8445 }
+    await expect(spClient.health(spTarget)).resolves.toMatchObject({ ok: true, transport: "direct" })
+    mode = "timeout"
+    await expect(spClient.request(spTarget, "GET", "/admin/health", { timeoutMs: 200 })).rejects.toMatchObject({ name: "TimeoutError" })
+    expect(pfCalls).toBe(0)
+
+    // 2. AgentClient clears failedDirectNodes on direct success & parses X-Sbx-Agent-Cert-Sha256 across all endpoints
+    const fp1 = "11".repeat(32)
+    const fp2 = "22".repeat(32)
+    const tok = derivePodAgentToken(key, "sbx", "pod-fp", "nonce-fp").podToken
+    let execHitCount = 0
+    let failNextDirectOnNode1 = true
+    let failNextDirectOnNode2 = false
+    const srv = startHmacMock((_req, pwq) => {
+      if (pwq.includes("/v1/health")) {
+        return new Response(JSON.stringify({ ok: true, state: "ready" }), { status: 200, headers: { "X-Sbx-Agent-Cert-Sha256": fp1.toUpperCase() } })
+      }
+      if (pwq.includes("/v1/claim-session")) {
+        return new Response("S:ready\n", { status: 200, headers: { "X-Sbx-Session-Registered": "1", "X-Sbx-Agent-Started": "1", "X-Sbx-Agent-Cert-Sha256": fp1 } })
+      }
+      if (pwq.includes("/v1/claim?")) {
+        return new Response("S:ready\n", { status: 200, headers: { "X-Sbx-Agent-Cert-Sha256": fp1 } })
+      }
+      if (pwq.includes("/v1/claim")) {
+        return new Response("{}", { status: 200, headers: { "X-Sbx-Agent-Cert-Sha256": fp2 } })
+      }
+      if (pwq.includes("/v1/rollback")) {
+        return new Response("S:ready\n", { status: 200, headers: { "X-Sbx-Agent-Cert-Sha256": fp2 } })
+      }
+      if (pwq.includes("/v1/exec")) {
+        execHitCount++
+        return new Response(`${JSON.stringify({ t: "x", code: 0 })}\n`, { status: 200, headers: { "X-Sbx-Agent-Cert-Sha256": fp2 } })
+      }
+      return new Response("{}", { status: 404 })
+    })
+
+    const agClient = mkAgentClient({
+      gatewayHmacKey: key,
+      gatewayPort: srv.port,
+      tcpProbe: async (host) => {
+        if (host === "10.0.0.1" && failNextDirectOnNode1) return true
+        return true
+      },
+      portForwardFn: async () => ({
+        localPort: srv.port,
+        close: () => {},
+      }),
+      fetch: async (input, init) => {
+        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
+        if (u.hostname === "10.0.0.1" && failNextDirectOnNode1) {
+          failNextDirectOnNode1 = false
+          throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" })
+        }
+        if (u.hostname === "10.0.0.2" && failNextDirectOnNode2) {
+          failNextDirectOnNode2 = false
+          throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" })
+        }
+        return fetch(u.toString().replace(/10\.0\.0\.[12]/, "127.0.0.1"), init)
+      },
+    })
+    const n1 = { clusterKey: "c-fp", podIp: "10.77.0.5", podToken: tok, nodeInternalIp: "10.0.0.1", gatewayPodName: "gw-1" }
+    const n2 = { clusterKey: "c-fp", podIp: "10.77.0.6", podToken: tok, nodeInternalIp: "10.0.0.2", gatewayPodName: "gw-1" }
+
+    // Node 1 fails once (switches that call to tunnel), then direct success on n1 clears failedDirectNodes
+    await expect(agClient.health(n1)).resolves.toMatchObject({ ok: true, certSha256: fp1, topology: "tunnel" })
+    // Direct backoff prevents probing n1 only if within backoff; let's force a clean cluster to test clearDirectNodeFailure before backoff:
+    const clearClient = mkAgentClient({
+      gatewayHmacKey: key,
+      gatewayPort: srv.port,
+      tcpProbe: async () => true,
+      portForwardFn: async () => ({ localPort: srv.port, close: () => {} }),
+      fetch: async (input, init) => {
+        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
+        if (u.hostname === "10.0.0.2" && failNextDirectOnNode2) {
+          failNextDirectOnNode2 = false
+          throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" })
+        }
+        return fetch(u.toString().replace(/10\.0\.0\.[12]/, "127.0.0.1"), init)
+      },
+    })
+    // Record failure on n2 via private call simulation? Simpler: fail n2 once, succeed n2 once? Wait backoff lasts 15s for SAME IP, so fail n2 once -> succeed on n2 via wait or use 3 nodes!
+    // Fail n2 once -> succeed n1? That only clears n1. Succeed n1 first wouldn't record n1. Wait: fail n1 once when another client clears on direct open, or verify n2 isn't poisoned:
+    failNextDirectOnNode2 = true
+    await clearClient.health(n2) // 1 failure on n2 -> tunnel (stays "direct" cluster-wide, count=1 < 2)
+    expect(clearClient.cachedTopology("c-fp")).toBe("direct")
+    // Now succeed directly on n1 -> does not affect n2, AND verify health/claimWithSession/reserveStandby/claimStream/rollbackStream/exec capture certSha256
+    const hRes = await clearClient.health(n1)
+    expect(hRes).toMatchObject({ topology: "direct", certSha256: fp1 })
+    const csRes = await clearClient.claimWithSession(n1, { claim: { sandbox: "sbx-1" } })
+    expect(csRes).toMatchObject({ status: 200, certSha256: fp1 })
+    if (csRes.status === 200) await csRes.done
+    const rsRes = await clearClient.reserveStandby(n1, "tok-1")
+    expect(rsRes).toMatchObject({ status: 200, certSha256: fp2 })
+    const stRes = await clearClient.claimStream(n1, {}, () => {})
+    expect(stRes).toMatchObject({ status: 200, certSha256: fp1 })
+    if (stRes.status === 200) await stRes.done
+    const rbRes = await clearClient.rollbackStream(n1, {}, () => {})
+    expect(rbRes).toMatchObject({ status: 200, certSha256: fp2 })
+    if (rbRes.status === 200) await rbRes.done
+    const exRes = await clearClient.exec(n1, { cmd: ["true"] })
+    expect(exRes).toMatchObject({ exitCode: 0, certSha256: fp2 })
+    expect(execHitCount).toBe(1)
+
+    // Verify clearDirectNodeFailure clears failedDirectNodes: force recordDirectNodeFailure via failing n1 on first call, wait 0ms via mock Date.now is private, OR use openTunnel / reset:
+    let realNow = 1_000_000
+    const origDateNow = Date.now
+    Date.now = () => realNow
+    try {
+      let failN1Once = true
+      let failN2Once = true
+      const c2 = mkAgentClient({
+        gatewayHmacKey: key,
+        gatewayPort: srv.port,
+        topologyTtlMs: 300_000,
+        tcpProbe: async () => true,
+        portForwardFn: async () => ({ localPort: srv.port, close: () => {} }),
+        fetch: async (input, init) => {
+          const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
+          if (u.hostname === "10.0.0.1" && failN1Once) { failN1Once = false; throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" }) }
+          if (u.hostname === "10.0.0.2" && failN2Once) { failN2Once = false; throw Object.assign(new Error("ECONNRESET"), { code: "ECONNRESET" }) }
+          return fetch(u.toString().replace(/10\.0\.0\.[12]/, "127.0.0.1"), init)
+        },
+      })
+      await c2.health(n1) // fail n1 -> backoff 15s, failedDirectNodes = {n1}
+      realNow += 20_000 // past 15s node backoff, still inside 300s topologyTtlMs
+      expect((await c2.health(n1)).topology).toBe("direct") // clears n1 from failedDirectNodes!
+      await c2.health(n2) // fail n2 -> failedDirectNodes has ONLY {n2} (size 1 < 2), so cluster stays "direct" (must NOT flip to "tunnel")!
+      expect(c2.cachedTopology("c-fp")).toBe("direct")
+    } finally {
+      Date.now = origDateNow
+    }
+  })
 })
 
 

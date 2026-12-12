@@ -18,7 +18,7 @@ import { runWithServedContext } from "../src/core/served.ts"
 import { rootFromInput } from "../src/core/config.ts"
 import { serve } from "../src/control/server.ts"
 import { ssh } from "../src/plugins/ssh/index.ts"
-import { AgentRequestError } from "../src/providers/nitro/agent-client.ts"
+import { derivePodAgentToken, AgentRequestError } from "../src/providers/nitro/agent-client.ts"
 import { createAwsServices } from "../src/providers/nitro/aws.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import type { ImageBuilder } from "../src/providers/nitro/images.ts"
@@ -27,6 +27,7 @@ import { createK8sClient } from "../src/providers/nitro/k8s.ts"
 import { KubeStatusError } from "../src/providers/nitro/k8s.ts"
 import { createReservations } from "../src/providers/nitro/reserve.ts"
 import { isHoldLabelMatch, isStandbyLabelMatch } from "../src/providers/nitro/scheduling.ts"
+import { buildNodeProxySessionPayload, buildSnapshotSessionPayload } from "../src/providers/nitro/shared-proxies.ts"
 import {
   BASE_SNAPSHOT_ANN,
   buildLocalityNodeAffinity,
@@ -911,7 +912,7 @@ describe("PR #97 review fixes", () => {
         onExec: () => ({ code: 0, stdout: "" }),
         onPortForwardData: (ws, chunk) => ws.send(Uint8Array.from([0, ...chunk])),
       },
-      { configExtra: { reserve: 4 } },
+      { configExtra: { reserve: 4 }, seedNodes: ["n1"] },
     )
 
     const created = await cluster.create(reqOf({ name: "sbx-recreate" }), () => {})
@@ -967,7 +968,7 @@ describe("PR #97 review fixes", () => {
         initialNodes: [mkNode("n1", { cpu: "8", memory: "16Gi", images: [TEST_IMAGE] })],
         initialPods: [],
       },
-      { configExtra: { reserve: 4 } },
+      { configExtra: { reserve: 4 }, seedNodes: ["n1"] },
     )
     const reservations = createReservations(config, cluster, stubImages(), transport)
     const aliceRes = await runWithServedContext({ served: true, user: "alice", admin: false }, () =>
@@ -1107,5 +1108,145 @@ describe("Peak-50 Seam: cluster.ts 50-way warm-standby concurrency and standby l
     const ok = await h.cluster.create(reqOf({ name: "succeed-second" }), () => {})
     expect(ok.pod).toBe("warm-p50-01")
     await h.cluster.flushPendingPatches()
+  })
+
+  test("PR #100 fixes: cold listProxyPodsBySelector finds sbx-system, 30d session TTL, standby 409 conflict cleanup safety, and 401 masterKey refresh", async () => {
+    // 1. 30d session TTL instead of 86,400s cap
+    const snapUnlimited = buildSnapshotSessionPayload({
+      sessionId: "s-1", podName: "p-1", podUid: "u-1", podIp: "10.0.0.1", boot: "b1", sandboxName: "s1",
+      image: TEST_IMAGE, arch: "arm64", bucket: "b", region: "us-west-2", token: "tok", exitId: "ex-1", lifetimeSeconds: 0,
+    })
+    expect(snapUnlimited.ttlSeconds).toBe(30 * 86_400)
+    const nodeTenDays = await buildNodeProxySessionPayload({
+      sessionId: "s-2", podName: "p-2", podUid: "u-2", podIp: "10.0.0.2", sandboxName: "s2", region: "us-west-2", lifetimeSeconds: 10 * 86_400, readSecret: async () => ({}),
+    })
+    expect(nodeTenDays.ttlSeconds).toBe(10 * 86_400)
+
+    // 2. Cold listProxyPodsBySelector discovers ${ns}-system even before loadSharedProxyInfo()
+    const srvSys = track(createFakeK8sServer({
+      initialNodes: [mkNode("n-sys", { cpu: "8", memory: "16Gi", images: [TEST_IMAGE], internalIp: "10.30.0.10" })],
+      initialPods: [],
+    }))
+    srvSys.others.set("namespaces//sbx-system", { apiVersion: "v1", kind: "Namespace", metadata: { name: "sbx-system" } })
+    const seededSys = seedSharedProxiesOnFakeK8s(srvSys, { namespace: "sbx-system", nodeNames: ["n-sys"] })
+    const deletedTargets: Array<{ port: number; namespace?: string; sid: string }> = []
+    const stubsSys = makeStubProxyAndAgentClients(srvSys, {
+      onDeleteSession: (target, sid) => {
+        deletedTargets.push({ port: target.port, ...(target.namespace ? { namespace: target.namespace } : {}), sid })
+      },
+    })
+    const cfgSys = testConfig("cold-sys")
+    const baseTransportSys = makeK8sTransport(srvSys, fakeNitro(), { sharedProxyClient: stubsSys.sharedProxyClient, agentClient: stubsSys.agentClient })
+    const transportSys: NitroTransport = { ...baseTransportSys, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) }
+    // Create running pod on warm cluster, then stop from a FRESH cold cluster with empty sharedProxyMem!
+    const podRunning = mkPod("sbx-cold-rm", {
+      phase: "Running",
+      nodeName: "n-sys",
+      uid: "uid-cold-rm",
+      podIP: "10.30.1.5",
+      labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox", "sbxctl.dev/sandbox": "sbx-cold-rm", "sbxctl.dev/boot": "bcold1" },
+      annotations: { "sbxctl.dev/shared-proxy": "1", "sbxctl.dev/agent-nonce": "ncold" },
+    })
+    srvSys.pods.set("sbx-cold-rm", podRunning)
+    const freshCluster = createCluster(cfgSys, createAwsServices(cfgSys, transportSys), stubImages(), transportSys)
+    await freshCluster.stop("sbx-cold-rm", {
+      running: { pod: "sbx-cold-rm", sandboxKey: "sbx-cold-rm", boot: "bcold1", nodeName: "n-sys", podIp: "10.30.1.5", podUid: "uid-cold-rm", sharedProxy: true, companions: [] },
+    })
+    expect(srvSys.requests.some((r) => r.path === "/api/v1/namespaces/sbx-system/pods")).toBe(true)
+    expect(deletedTargets.some((d) => d.port === 8081 && d.sid === "sbx-cold-rm-bcold1")).toBe(true)
+    expect(deletedTargets.some((d) => d.port === 8445 && d.sid === "sbx-cold-rm-bcold1")).toBe(true)
+
+    // 3. Standby 401 refresh updates masterKey for fallback + early regSettledP rejection does not delete pod won by another caller
+    const standbys = [
+      mkStandbyPod("warm-r401", { nodeName: "n-sys", image: TEST_IMAGE, uid: "uid-r401", resourceVersion: "1", podIP: "10.30.1.20", annotations: { [AGENT_NONCE_ANN]: "n-r401" } }),
+    ]
+    srvSys.pods.set("warm-r401", standbys[0]!)
+    const rotatedKey = "rotated-agent-master-key-32bytes"
+    const seenTokens: string[] = []
+    let claimStep = 0
+    const rotatedStubs = makeStubProxyAndAgentClients(srvSys, {
+      onClaimWithSession: async (target) => {
+        claimStep++
+        if (claimStep === 1) {
+          // Rotate secret in fake K8s before throwing 401 so refreshSharedProxyInfoOn401 reads rotatedKey
+          srvSys.others.set("secrets/sbx-system/sbx-agent-master", {
+            apiVersion: "v1", kind: "Secret", metadata: { name: "sbx-agent-master", namespace: "sbx-system" },
+            data: { token: Buffer.from(rotatedKey).toString("base64") },
+          })
+          throw new AgentRequestError("unauthorized", 401)
+        }
+        return { status: 200 as const, topology: "direct" as const, done: Promise.resolve(), sessionRegistered: true, agentStarted: true }
+      },
+      onClaimStream: async (target) => {
+        seenTokens.push(target.podToken)
+        return { status: 200 as const, topology: "direct" as const, done: Promise.resolve() }
+      },
+    })
+    // Override agentClient with reserveStandby spy so tryClaimStandby sends rotated podToken
+    const reserveTokens: string[] = []
+    const origReserve = rotatedStubs.agentClient.reserveStandby.bind(rotatedStubs.agentClient)
+    const wrappedAgent = {
+      ...rotatedStubs.agentClient,
+      reserveStandby: async (target: any, tok: string, opts?: any) => {
+        reserveTokens.push(target.podToken)
+        return origReserve(target, tok, opts)
+      },
+    }
+    const reg = track(new NitroSchedulerRegistry())
+    setInProcessNitroScheduler(reg)
+    const tRot = makeK8sTransport(srvSys, fakeNitro(), { sharedProxyClient: rotatedStubs.sharedProxyClient, agentClient: wrappedAgent as any })
+    const cRot = createCluster(cfgSys, createAwsServices(cfgSys, tRot), stubImages(), tRot)
+    const ck = `us-west-2:${cfgSys.cluster}:sbx`
+    await cRot.loadSharedProxyInfo()
+    reg.updateSnapshot(ck, [...srvSys.nodes.values()], [...srvSys.pods.values()])
+    const rotRunning = await cRot.create(reqOf({ name: "sbx-rot-1", getCompactBundle: async () => "H4sIAAAAAAAA/rot" }), () => {})
+    expect(rotRunning.pod).toBe("warm-r401")
+    expect(reserveTokens[0]).toBe(derivePodAgentToken(rotatedKey, "sbx", "warm-r401", "n-r401").podToken)
+    if (rotRunning.bootStream) await rotRunning.bootStream.consume(() => {})
+
+    // 4. Early regSettledP rejection while K8s PATCH fails with 409 conflict owned by another caller does not delete other caller's pod
+    const conflictPod = mkStandbyPod("warm-race", { nodeName: "n-sys", image: TEST_IMAGE, uid: "uid-race", resourceVersion: "1000", podIP: "10.30.1.30", annotations: { [AGENT_NONCE_ANN]: "n-race" } })
+    srvSys.pods.set("warm-race", conflictPod)
+    srvSys.emitWatchEvent("pod", "ADDED", conflictPod)
+    reg.updateSnapshot(ck, [...srvSys.nodes.values()], [...srvSys.pods.values()], Date.now(), { force: true })
+    let releaseConflictPatch!: () => void
+    const origFetch = tRot.fetch!
+    const tRace: NitroTransport = {
+      ...tRot,
+      fetch: async (url, init) => {
+        if (init?.method === "PATCH" && url.endsWith("/pods/warm-race")) {
+          // Simulate another caller winning warm-race while our PATCH is in flight!
+          const cur = structuredClone(srvSys.pods.get("warm-race")!)
+          cur.metadata.labels["sbxctl.dev/role"] = "sandbox"
+          cur.metadata.labels["sbxctl.dev/sandbox"] = "other-caller"
+          srvSys.pods.set("warm-race", cur)
+          await new Promise<void>((res) => { releaseConflictPatch = res })
+          return {
+            status: 409,
+            headers: new Headers(),
+            text: async () => JSON.stringify({ kind: "Status", status: "Failure", reason: "Conflict", message: "Operation cannot be fulfilled on pods", code: 409 }),
+            body: null,
+          }
+        }
+        return origFetch(url, init)
+      },
+      sharedProxyClient: {
+        ...rotatedStubs.sharedProxyClient,
+        putSession: async (target: any, sid: string, payload: Record<string, unknown>, opts?: any) => {
+          if (target.port === 8081 && sid.startsWith("warm-race-")) {
+            await Bun.sleep(10)
+            releaseConflictPatch?.()
+            throw new Error("reg failed on race")
+          }
+          return rotatedStubs.sharedProxyClient.putSession(target, sid, payload, opts)
+        },
+      } as any,
+    }
+    const cRace = createCluster(cfgSys, createAwsServices(cfgSys, tRace), stubImages(), tRace)
+    await cRace.loadSharedProxyInfo()
+    await expect(cRace.create(reqOf({ name: "sbx-loser" }), () => {})).rejects.toThrow("reg failed on race")
+    expect(srvSys.pods.get("warm-race")?.metadata?.labels?.["sbxctl.dev/sandbox"]).toBe("other-caller")
+    void seenTokens
+    void seededSys
   })
 })
