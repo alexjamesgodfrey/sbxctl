@@ -432,6 +432,7 @@ export class SharedProxyClient {
         return out
       } catch (cause) {
         if (opts.signal?.aborted) throw cause
+        if (cause instanceof Error && cause.name === "TimeoutError" && timeoutMs >= remaining) throw cause
         directError = cause
         this.recordDirectFailure(target.podIp!, Date.now())
       }
@@ -516,11 +517,11 @@ export interface AgentHealthResult {
 }
 
 export type AgentClaimStreamResult =
-  | { readonly status: 200; readonly topology: "direct" | "tunnel"; readonly done: Promise<void> }
+  | { readonly status: 200; readonly topology: "direct" | "tunnel"; readonly done: Promise<void>; readonly certSha256?: string }
   | { readonly status: 409; readonly topology: "direct" | "tunnel" }
 
 export type AgentClaimSessionResult =
-  | { readonly status: 200; readonly topology: "direct" | "tunnel"; readonly done: Promise<void>; readonly sessionRegistered: boolean; readonly agentStarted: boolean }
+  | { readonly status: 200; readonly topology: "direct" | "tunnel"; readonly done: Promise<void>; readonly sessionRegistered: boolean; readonly agentStarted: boolean; readonly certSha256?: string }
   | { readonly status: 404; readonly topology: "direct" | "tunnel" }
   | { readonly status: 409; readonly topology: "direct" | "tunnel" }
 
@@ -539,6 +540,12 @@ export interface AgentExecResult {
   readonly stdout: string
   readonly stderr: string
   readonly topology: "direct" | "tunnel"
+  readonly certSha256?: string
+}
+
+const readCertSha256 = (res?: Response): string | undefined => {
+  const raw = res?.headers?.get("x-sbx-agent-cert-sha256")?.trim().toLowerCase()
+  return raw && /^[0-9a-f]{64}$/.test(raw) ? raw : undefined
 }
 
 export interface AgentTunnel {
@@ -682,6 +689,12 @@ export class AgentClient {
     )
   }
 
+  private clearDirectNodeFailure(clusterKey: string, nodeIp: string): void {
+    const k = `${clusterKey}:${nodeIp}`
+    this.directNodeBackoff.delete(k)
+    this.failedDirectNodes.delete(k)
+  }
+
   private recordDirectNodeFailure(clusterKey: string, nodeIp: string, now: number): void {
     const k = `${clusterKey}:${nodeIp}`
     this.directNodeBackoff.set(k, now + DIRECT_NODE_BACKOFF_MS)
@@ -819,7 +832,9 @@ export class AgentClient {
         ...(this.ca && resolved.baseUrl.startsWith("https://") ? { tls: { ca: this.ca } } : {}),
       }
       try {
-        return { res: await this.fetchImpl(`${resolved.baseUrl}${pathWithQuery}`, init as RequestInit), topology: resolved.topology }
+        const res = await this.fetchImpl(`${resolved.baseUrl}${pathWithQuery}`, init as RequestInit)
+        if (resolved.topology === "direct" && resolved.directHost) this.clearDirectNodeFailure(resolved.clusterKey, resolved.directHost)
+        return { res, topology: resolved.topology }
       } catch (cause) {
         if (opts.signal?.aborted) throw cause
         if (isTimeoutCause(cause, sig.signal, opts.signal)) throw toTimeoutError(cause)
@@ -853,12 +868,13 @@ export class AgentClient {
       idempotent: true,
     })
     const parsed = tryParseJson<{ ok?: boolean; state?: string; pod?: string; certSha256?: string }>(await res.text().catch(() => ""))
+    const certSha256 = parsed?.certSha256 ?? readCertSha256(res)
     return {
       ok: res.status >= 200 && res.status < 300 && parsed?.ok !== false,
       status: res.status,
       ...(parsed?.state !== undefined ? { state: parsed.state } : {}),
       ...(parsed?.pod !== undefined ? { pod: parsed.pod } : {}),
-      ...(parsed?.certSha256 !== undefined ? { certSha256: parsed.certSha256 } : {}),
+      ...(certSha256 !== undefined ? { certSha256 } : {}),
       topology,
     }
   }
@@ -950,16 +966,18 @@ export class AgentClient {
       return { status: 404, topology: out.topology }
     }
     if (out.status === 409) return { status: 409, topology: out.topology }
+    const certSha256 = readCertSha256(out.res)
     return {
       status: 200,
       topology: out.topology,
       done: out.done!,
       sessionRegistered: out.res?.headers.get("x-sbx-session-registered") === "1",
       agentStarted: out.res?.headers.get("x-sbx-agent-started") === "1",
+      ...(certSha256 ? { certSha256 } : {}),
     }
   }
 
-  async reserveStandby(target: AgentTarget, reserveToken: string, opts: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<{ readonly status: 200 | 409; readonly topology: "direct" | "tunnel" }> {
+  async reserveStandby(target: AgentTarget, reserveToken: string, opts: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<{ readonly status: 200 | 409; readonly topology: "direct" | "tunnel"; readonly certSha256?: string }> {
     const { res, topology } = await this.fetchGateway(target, "POST", `/pods/${target.podIp}/v1/claim`, {
       body: JSON.stringify({ reserveOnly: true, reserveToken }),
       extraHeaders: { "content-type": "application/json" },
@@ -972,8 +990,9 @@ export class AgentClient {
       return { status: 409, topology }
     }
     await this.assertGatewayStatus(res, "reserveStandby", 400)
+    const certSha256 = readCertSha256(res)
     await res.body?.cancel().catch(() => undefined)
-    return { status: 200, topology }
+    return { status: 200, topology, ...(certSha256 ? { certSha256 } : {}) }
   }
 
   async startStandby(target: AgentTarget, opts: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<void> {
@@ -1005,12 +1024,16 @@ export class AgentClient {
 
   async claimStream(target: AgentTarget, claimPayload: Record<string, unknown>, onLine: (line: string) => void, signal?: AbortSignal, opts: { readonly timeoutMs?: number } = {}): Promise<AgentClaimStreamResult> {
     const out = await this.postStreamRequest(target, "claim", "claim", claimPayload, { onLine, ...(signal ? { signal } : {}), ...opts })
-    return out.status === 409 ? { status: 409, topology: out.topology } : { status: 200, topology: out.topology, done: out.done! }
+    if (out.status === 409) return { status: 409, topology: out.topology }
+    const certSha256 = readCertSha256(out.res)
+    return { status: 200, topology: out.topology, done: out.done!, ...(certSha256 ? { certSha256 } : {}) }
   }
 
   async rollbackStream(target: AgentTarget, payload: Record<string, unknown>, onLine?: (line: string) => void, signal?: AbortSignal, opts: { readonly timeoutMs?: number } = {}): Promise<AgentClaimStreamResult> {
     const out = await this.postStreamRequest(target, "rollback", "rollback", payload, { ...(onLine ? { onLine } : {}), ...(signal ? { signal } : {}), ...opts })
-    return out.status === 409 ? { status: 409, topology: out.topology } : { status: 200, topology: out.topology, done: out.done! }
+    if (out.status === 409) return { status: 409, topology: out.topology }
+    const certSha256 = readCertSha256(out.res)
+    return { status: 200, topology: out.topology, done: out.done!, ...(certSha256 ? { certSha256 } : {}) }
   }
 
   async exec(
@@ -1067,8 +1090,9 @@ export class AgentClient {
     if (outTail) { stdout += outTail; opts.onStdout?.(outTail) }
     const errTail = errDecoder.decode()
     if (errTail) { stderr += errTail; opts.onStderr?.(errTail) }
+    const certSha256 = readCertSha256(res)
     if (exitCode === null) throw new AgentRequestError("agent exec stream closed without exit code frame", 502)
-    return { exitCode, stdout, stderr, topology }
+    return { exitCode, stdout, stderr, topology, ...(certSha256 ? { certSha256 } : {}) }
   }
 
   async openTunnel(target: AgentTarget, port: number, signal?: AbortSignal, opts: { readonly timeoutMs?: number } = {}): Promise<AgentTunnel> {
@@ -1143,6 +1167,7 @@ export class AgentClient {
             if (closed || localClosed) { try { ws.close() } catch {}; return }
             opened = true
             clearTimeout(timer)
+            if (resolved.topology === "direct" && resolved.directHost) this.clearDirectNodeFailure(resolved.clusterKey, resolved.directHost)
             resolve({
               send(data) {
                 if (!closed && !remoteClosed && !localClosed && ws.readyState === WebSocket.OPEN) {

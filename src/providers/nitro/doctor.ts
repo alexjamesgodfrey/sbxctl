@@ -4,7 +4,7 @@
  */
 import type { Finding } from "../../core/plugin.ts"
 import type { AwsServices } from "./aws.ts"
-import type { K8sClient } from "./k8s.ts"
+import { KubeStatusError, type K8sClient } from "./k8s.ts"
 import { shortMessage, type NitroConfig, type NitroTransport } from "./types.ts"
 import { lastLine, type KubeObject } from "./util.ts"
 
@@ -45,25 +45,38 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
 
   if (!theirs) await writeKubeconfig()
 
-  const listKind = async (kind: string): Promise<ReadonlyArray<KubeObject> | null> => {
-    if (deps.list) return (await deps.list(kind).catch(() => null))?.items ?? null
-    if (k8s) return (await k8s.list(kind).catch(() => null))?.items ?? null
-    const listed = await kubectl(["get", kind, "-o", "json"], { namespaced: false })
+  const listKind = async (kind: string, namespace?: string): Promise<ReadonlyArray<KubeObject> | null> => {
+    if (deps.list) return (await deps.list(kind, namespace ? { namespace } : undefined).catch(() => null))?.items ?? null
+    if (k8s) return (await k8s.list(kind, namespace ? { namespace } : undefined).catch(() => null))?.items ?? null
+    const listed = await kubectl(namespace ? ["get", kind, "-n", namespace, "-o", "json"] : ["get", kind, "-o", "json"], { namespaced: Boolean(namespace) })
     return listed.code === 0 ? ((JSON.parse(listed.stdout) as { items?: ReadonlyArray<KubeObject> }).items ?? []) : null
   }
 
-  const probeGet = async (kind: string, name: string, opts: { readonly namespace?: string; readonly namespaced?: boolean } = {}) => {
+  const probeGetObj = async (
+    kind: string,
+    name: string,
+    opts: { readonly namespace?: string; readonly namespaced?: boolean } = {},
+  ): Promise<{ readonly obj: KubeObject | null } | { readonly forbidden: boolean; readonly error: string }> => {
     if (k8s) {
       try {
-        return { found: Boolean(await k8s.get(kind, name, opts.namespace)) }
+        return { obj: await k8s.get(kind, name, opts.namespace) }
       } catch (cause) {
-        return { error: lastLine(shortMessage(cause)) }
+        return {
+          forbidden: cause instanceof KubeStatusError && cause.status === 403,
+          error: lastLine(shortMessage(cause)),
+        }
       }
     }
     const args = opts.namespace ? ["get", kind, "-n", opts.namespace, name, "-o", "json"] : ["get", kind, name, "-o", "json"]
     const res = await kubectl(args, { namespaced: opts.namespaced ?? Boolean(opts.namespace) })
-    if (res.code === 0) return { found: Boolean(res.stdout.trim() && JSON.parse(res.stdout)) }
-    return /NotFound|not found/i.test(res.stderr) ? { found: false } : { error: lastLine(res.stderr) }
+    if (res.code === 0) return { obj: res.stdout.trim() ? (JSON.parse(res.stdout) as KubeObject) : null }
+    if (/NotFound|not found/i.test(res.stderr)) return { obj: null }
+    return { forbidden: /Forbidden|forbidden/i.test(res.stderr), error: lastLine(res.stderr) }
+  }
+
+  const probeGet = async (kind: string, name: string, opts: { readonly namespace?: string; readonly namespaced?: boolean } = {}) => {
+    const r = await probeGetObj(kind, name, opts)
+    return "obj" in r ? { found: Boolean(r.obj) } : { forbidden: r.forbidden, error: r.error }
   }
 
   const checkNamespace = async (): Promise<Finding> => {
@@ -78,6 +91,9 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
     if (fallbackNs) {
       const fb = await probeGet(kind, name, { namespace: fallbackNs, namespaced: false })
       if ("found" in fb && fb.found) return { level: "ok", label }
+      if ("forbidden" in fb && fb.forbidden) {
+        return { level: "info", label: `${label}: cannot verify in ${fallbackNs} (403 Forbidden; expected under SystemControlRole)` }
+      }
     }
     return { level: "fix", label, fix: setup(key) }
   }
@@ -129,12 +145,42 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
   }
 
   const sharedProxiesFinding = async (): Promise<Finding> => {
-    const names = ["snapshot", "edge", "egress"].map((s) => `${config.prefix}-${s}`)
-    const hits = await Promise.all(names.map((n) => get("service", n, sysNsOpt).catch(() => null)))
-    const missing = names.filter((_, i) => !hits[i])
+    const svcNames = ["snapshot", "edge", "egress", "agent-gateway"].map((s) => `${config.prefix}-${s}`)
+    const secNames = ["node-proxy-auth", "snapshot-proxy-auth", "agent-master"].map((s) => `${config.prefix}-${s}`)
+    const caName = `${config.prefix}-egress-ca-pub`
+    const isPodReady = (p: KubeObject): boolean => {
+      if (p.status?.phase !== "Running") return false
+      const conds = (p.status?.conditions ?? []) as ReadonlyArray<KubeObject>
+      if (conds.some((c) => c.type === "Ready" && c.status === "True")) return true
+      const cs = (p.status?.containerStatuses ?? []) as ReadonlyArray<KubeObject>
+      return cs.length > 0 && cs.every((c) => Boolean(c.ready))
+    }
+    const [svcHits, secHits, caHit, proxyPods] = await Promise.all([
+      Promise.all(svcNames.map((n) => get("service", n, sysNsOpt).catch(() => null))),
+      Promise.all(secNames.map((n) => get("secret", n, sysNsOpt).catch(() => null))),
+      get("configmap", caName).catch(() => null).then((cm) => cm ?? (sysNsOpt ? get("configmap", caName, sysNsOpt).catch(() => null) : null)),
+      listKind("pod", sysNsOpt ?? ns),
+    ])
+    const missing = [
+      ...svcNames.filter((_, i) => !svcHits[i]),
+      ...secNames.filter((_, i) => !secHits[i]),
+      ...(caHit ? [] : [caName]),
+    ]
+    if (proxyPods !== null) {
+      for (const role of ["node-proxy", "snapshot-proxy"] as const) {
+        const ready = proxyPods.some(
+          (p) => p.metadata?.labels?.["sbxctl.dev/app"] === config.app && p.metadata?.labels?.["sbxctl.dev/role"] === role && isPodReady(p),
+        )
+        if (!ready) missing.push(`${config.prefix}-${role} pod`)
+      }
+    }
     return missing.length === 0
-      ? { level: "ok", label: `shared node proxies (${names.join(", ")})` }
-      : { level: "fix", label: `shared node proxies (${missing.join(", ")})`, fix: `this cluster does not have the required shared node proxy Services (${missing.join(", ")}): deploy/update infra/nitro in sbxctl's repository` }
+      ? { level: "ok", label: `shared node proxies (${svcNames.join(", ")})` }
+      : {
+          level: "fix",
+          label: `shared node proxies (${missing.join(", ")})`,
+          fix: `this cluster does not have the required shared node proxy resources/pods ready (${missing.join(", ")}): deploy/update infra/nitro in sbxctl's repository`,
+        }
   }
 
   const nodeLocality = async (): Promise<Finding> => {
@@ -146,14 +192,28 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
 
   const snapshotIdentity = async (): Promise<Finding[]> => {
     let saNs = ns
-    let sa = await get("serviceaccount", config.snapshotServiceAccount)
+    const primary = await probeGetObj("serviceaccount", config.snapshotServiceAccount)
+    let sa = "obj" in primary ? primary.obj : null
+    let sysSaForbidden = false
     if (!sa && sysNsOpt) {
-      sa = await get("serviceaccount", config.snapshotServiceAccount, sysNsOpt).catch(() => null)
-      if (sa) saNs = sysNsOpt
+      const fb = await probeGetObj("serviceaccount", config.snapshotServiceAccount, { namespace: sysNsOpt, namespaced: false })
+      if ("obj" in fb && fb.obj) {
+        sa = fb.obj
+        saNs = sysNsOpt
+      } else if ("forbidden" in fb && fb.forbidden) {
+        sysSaForbidden = true
+        saNs = sysNsOpt
+      }
     }
-    if (!sa) return [{ level: "fix", label: `service account ${config.snapshotServiceAccount}`, fix: setup("snapshot_service_account") }]
-    const out: Finding[] = [{ level: "ok", label: `service account ${config.snapshotServiceAccount}` }]
-    const irsa = sa.metadata?.annotations?.["eks.amazonaws.com/role-arn"] as string | undefined
+    if (!sa && !sysSaForbidden) {
+      return [{ level: "fix", label: `service account ${config.snapshotServiceAccount}`, fix: setup("snapshot_service_account") }]
+    }
+    const out: Finding[] = [
+      sa
+        ? { level: "ok", label: `service account ${config.snapshotServiceAccount}` }
+        : { level: "info", label: `service account ${config.snapshotServiceAccount}: cannot verify in ${sysNsOpt} (403 Forbidden; expected under SystemControlRole)` },
+    ]
+    const irsa = sa?.metadata?.annotations?.["eks.amazonaws.com/role-arn"] as string | undefined
     const podId = await aws.hasPodIdentity(config.cluster, saNs, config.snapshotServiceAccount)
     if (podId === "ok") out.push({ level: "ok", label: `pod identity for ${config.snapshotServiceAccount}` })
     else if (irsa) out.push({ level: "ok", label: `IAM role for ${config.snapshotServiceAccount} (${irsa})` })

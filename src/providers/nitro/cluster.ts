@@ -43,6 +43,7 @@ import {
 import { AGENT_CONTROL_PORT, AgentPortForbiddenError, buildRestoreParts, createSharedProxyManager, metaToRunning, randomPlaceholderAkid, type PodRuntimeMeta, type SharedProxyInfo } from "./shared-proxies.ts"
 import { claimStandbyOrHold, mergeProxyMaps, type PendingClaimPatch, type ProxyMapSet } from "./standby.ts"
 import {
+  AGENT_CERT_SHA256_ANN,
   AGENT_NONCE_ANN,
   defaultNitroTransport,
   diskOf,
@@ -77,6 +78,7 @@ export interface Running {
   readonly podIp?: string
   readonly podUid?: string
   readonly agentNonce?: string
+  readonly certSha256?: string
   readonly image?: string
   readonly arch?: string
   readonly baseSnapshotKey?: string
@@ -124,6 +126,8 @@ const podToRuntimeMeta = (podName: string, boot: string, found: KubeObject): Pod
   const podIp = typeof found.status?.podIP === "string" && found.status.podIP ? found.status.podIP : undefined
   const podUid = typeof found.metadata?.uid === "string" && found.metadata.uid ? found.metadata.uid : undefined
   const agentNonce = typeof found.metadata?.annotations?.[AGENT_NONCE_ANN] === "string" && found.metadata.annotations[AGENT_NONCE_ANN] ? String(found.metadata.annotations[AGENT_NONCE_ANN]) : undefined
+  const rawCert = typeof found.metadata?.annotations?.[AGENT_CERT_SHA256_ANN] === "string" ? found.metadata.annotations[AGENT_CERT_SHA256_ANN].trim().toLowerCase() : ""
+  const certSha256 = /^[0-9a-f]{64}$/.test(rawCert) ? rawCert : undefined
   const image = podImageOf(found)
   const arch = podArchOf(found)
   const baseSnapshotKey = typeof found.metadata?.annotations?.[BASE_SNAPSHOT_ANN] === "string" && found.metadata.annotations[BASE_SNAPSHOT_ANN] ? String(found.metadata.annotations[BASE_SNAPSHOT_ANN]) : undefined
@@ -138,6 +142,7 @@ const podToRuntimeMeta = (podName: string, boot: string, found: KubeObject): Pod
     ...(podIp ? { podIp } : {}),
     ...(podUid ? { podUid } : {}),
     ...(agentNonce ? { agentNonce } : {}),
+    ...(certSha256 ? { certSha256 } : {}),
     ...(image ? { image } : {}),
     ...(arch ? { arch } : {}),
     ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
@@ -576,7 +581,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     }
 
     // S4: deregister shared-proxy sessions before deleting pod so VPC CNI cannot recycle the pod IP first.
-    await Promise.race([sharedProxies.cleanupProxySessionsFor(pod, opts.running), transport.sleep(5_000)]).catch(() => undefined)
+    const cleanupRef = opts.running ?? (metaHit ? metaToRunning(metaHit) : undefined)
+    await Promise.race([sharedProxies.cleanupProxySessionsFor(pod, cleanupRef), transport.sleep(5_000)]).catch(() => undefined)
     if (singlePodName) sharedProxies.podRuntimeMeta.delete(singlePodName)
     sharedProxies.podRuntimeMeta.delete(pod)
 
@@ -1195,12 +1201,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       let bootStreamCtrl: BootStream | undefined = createBootStream(() => claimAc.abort())
       const client = sharedProxies.getAgentClient(masterKey)
       let claimedViaAgent = false
+      let coldCertSha256: string | undefined
       const retryBackoffs = [50, 100, 150, 200, 300, 500]
       for (let attempt = 0; attempt < 12; attempt++) {
         try {
           const res = await client.claimStream(target, claimPayloadObj, (line) => (bootStreamCtrl as ReturnType<typeof createBootStream>).pushLine(line), claimAc.signal)
           if (res.status !== 200) throw fail(`cold sandbox ${pod} returned unexpected 409 on claim`)
           claimedViaAgent = true
+          if (res.certSha256) coldCertSha256 = res.certSha256
           void res.done.then(
             () => (bootStreamCtrl as ReturnType<typeof createBootStream>).finish({ ok: true }),
             (err) => (bootStreamCtrl as ReturnType<typeof createBootStream>).finish({ ok: false, error: shortMessage(err) }),
@@ -1233,10 +1241,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       } else if (chainedPodPs.length) await Promise.all(chainedPodPs)
 
       sched?.report(clusterKey, { podName: pod, nodeName: scheduledNode, image, ...(reportedBlobs.length ? { blobs: reportedBlobs } : {}), pod: startedPod ?? createdPod })
-      if (first) void k8s.patchAnnotations("pod", pod, { [BOOTED]: boot }).catch(() => undefined)
-      sharedProxies.podRuntimeMeta.set(pod, baseMeta)
+      const coldPatchAnns: Record<string, string> = {
+        ...(first ? { [BOOTED]: boot } : {}),
+        ...(coldCertSha256 ? { [AGENT_CERT_SHA256_ANN]: coldCertSha256 } : {}),
+      }
+      if (Object.keys(coldPatchAnns).length > 0) void k8s.patchAnnotations("pod", pod, coldPatchAnns).catch(() => undefined)
+      const storedMeta: PodRuntimeMeta = coldCertSha256 ? { ...baseMeta, certSha256: coldCertSha256 } : baseMeta
+      sharedProxies.podRuntimeMeta.set(pod, storedMeta)
       return {
-        ...metaToRunning(baseMeta, { companions: companionPodNames, ...(legacyDisk ? { legacyDisk } : {}), bundleDelivered: Boolean(bundleB64) }),
+        ...metaToRunning(storedMeta, { companions: companionPodNames, ...(legacyDisk ? { legacyDisk } : {}), bundleDelivered: Boolean(bundleB64) }),
         ...(bundleB64 && bootStreamCtrl ? { bootStream: bootStreamCtrl } : {}),
       }
     } catch (cause) {

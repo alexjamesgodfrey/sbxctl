@@ -304,6 +304,7 @@ export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
       const res = transport.fetch
         ? await transport.fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, timeoutMs })
         : await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal: AbortSignal.timeout(timeoutMs) })
+      await res.body?.cancel().catch(() => undefined)
       return res.status
     }
 
@@ -325,15 +326,19 @@ export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
           }
         }
         if (k8s && target.podName) {
-          const tunnel = await pfPool.getOrOpen(`${targetNs ?? ""}/${target.podName}`, () => ({ podName: target.podName, ...(targetNs ? { namespace: targetNs } : {}) }), 8081)
-          if (!tunnel) return false
-          try {
-            const status = await httpPostStatus(`http://127.0.0.1:${tunnel.localPort}${pathAndQuery}`, body, 15_000)
-            if (status === 401 || status === 403) deps.invalidateSharedProxyInfo()
-            return status >= 200 && status < 300
-          } catch {
-            return false
+          const tunnelKey = `${targetNs ?? ""}/${target.podName}`
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const tunnel = await pfPool.getOrOpen(tunnelKey, () => ({ podName: target.podName, ...(targetNs ? { namespace: targetNs } : {}) }), 8081)
+            if (!tunnel) return false
+            try {
+              const status = await httpPostStatus(`http://127.0.0.1:${tunnel.localPort}${pathAndQuery}`, body, 15_000)
+              if (status === 401 || status === 403) deps.invalidateSharedProxyInfo()
+              return status >= 200 && status < 300
+            } catch {
+              pfPool.invalidate(tunnelKey, tunnel)
+            }
           }
+          return false
         }
         return false
       }

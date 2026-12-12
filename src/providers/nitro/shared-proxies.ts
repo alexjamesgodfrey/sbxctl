@@ -29,10 +29,11 @@ import {
   type ProxyPodInfo,
   type ProxyRestartEvent,
 } from "./scheduler.ts"
-import { AGENT_NONCE_ANN, type NitroConfig, type NitroTransport, type SnapshotManifest } from "./types.ts"
+import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, type NitroConfig, type NitroTransport, type SnapshotManifest } from "./types.ts"
 import { fail, readTtlJson, writeTtlJson, type KubeObject } from "./util.ts"
 
 const SHARED_PROXY_TTL_MS = 300_000
+const MAX_SESSION_TTL_SECONDS = 30 * 86_400
 const ROLE = "sbxctl.dev/role"
 const BOOT = "sbxctl.dev/boot"
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
@@ -99,6 +100,7 @@ export interface PodRuntimeMeta {
   readonly podIp?: string
   readonly podUid?: string
   readonly agentNonce?: string
+  readonly certSha256?: string
   readonly image?: string
   readonly arch?: string
   readonly baseSnapshotKey?: string
@@ -117,6 +119,7 @@ export const metaToRunning = (
   ...(meta.podIp ? { podIp: meta.podIp } : {}),
   ...(meta.podUid ? { podUid: meta.podUid } : {}),
   ...(meta.agentNonce ? { agentNonce: meta.agentNonce } : {}),
+  ...(meta.certSha256 ? { certSha256: meta.certSha256 } : {}),
   ...(meta.image ? { image: meta.image } : {}),
   ...(meta.arch ? { arch: meta.arch } : {}),
   ...(meta.baseSnapshotKey ? { baseSnapshotKey: meta.baseSnapshotKey } : {}),
@@ -227,7 +230,7 @@ export const buildSnapshotSessionPayload = (opts: {
     region: opts.region,
     token: opts.token,
     exitId: opts.exitId,
-    ttlSeconds: opts.lifetimeSeconds > 0 ? Math.min(opts.lifetimeSeconds, 86_400) : 86_400,
+    ttlSeconds: opts.lifetimeSeconds > 0 ? Math.min(opts.lifetimeSeconds, MAX_SESSION_TTL_SECONDS) : MAX_SESSION_TTL_SECONDS,
     ...(restoreBase ? { restoreBase } : {}),
     ...(restoreDelta ? { restoreDelta } : {}),
     ...(restoreLayers && Object.keys(restoreLayers).length ? { restoreLayers } : {}),
@@ -320,7 +323,7 @@ export const buildNodeProxySessionPayload = async (opts: {
     podUid: opts.podUid,
     podIp: opts.podIp,
     sandbox: opts.sandboxName,
-    ttlSeconds: opts.lifetimeSeconds > 0 ? Math.min(opts.lifetimeSeconds, 86_400) : 86_400,
+    ttlSeconds: opts.lifetimeSeconds > 0 ? Math.min(opts.lifetimeSeconds, MAX_SESSION_TTL_SECONDS) : MAX_SESSION_TTL_SECONDS,
     ...(edge ? { edge } : {}),
     ...(opts.egressRoutes && Object.keys(opts.egressRoutes).length > 0 ? { egress: { routes: opts.egressRoutes } } : {}),
   }
@@ -477,12 +480,15 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
 
   const listProxyPodsBySelector = async (labelSelector: string): Promise<KubeObject[]> => {
     if (!k8s) return []
-    const sysNs = sharedProxyMem?.info.systemNamespace ?? undefined
+    const info = sharedProxyMem?.info ?? (await loadSharedProxyInfo().catch(() => null))
+    const sysNs = info?.systemNamespace ?? undefined
     if (sysNs) {
       const sysItems = await k8s.list("pod", { labelSelector, namespace: sysNs }).then((r) => r.items).catch(() => [])
       if (sysItems.length > 0) return sysItems
     }
-    return k8s.list("pod", { labelSelector }).then((r) => r.items).catch(() => [])
+    const defaultItems = await k8s.list("pod", { labelSelector }).then((r) => r.items).catch(() => [])
+    if (defaultItems.length > 0 || sysNs || `${ns}-system` === ns) return defaultItems
+    return k8s.list("pod", { labelSelector, namespace: `${ns}-system` }).then((r) => r.items).catch(() => [])
   }
 
   const portForwardFn = wrapPortForward(k8s)
@@ -891,6 +897,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     readonly podIp: string
     readonly agentNonce: string
     readonly nodeName?: string
+    readonly certSha256?: string
   }): Promise<{ readonly target: AgentTarget; readonly client: AgentClient } | null> => {
     const info = await loadSharedProxyInfo()
     const masterKey = info?.agentMasterKey
@@ -922,12 +929,21 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
         ...(nodeInternalIp ? { nodeInternalIp } : {}),
         ...(gatewayPodName ? { gatewayPodName } : {}),
         ...(gatewayNamespace ? { gatewayNamespace } : {}),
+        ...(opts.certSha256 ? { certSha256: opts.certSha256 } : {}),
       },
       client: getAgentClient(masterKey),
     }
   }
 
-  type RunningAgentRef = { readonly pod: string; readonly boot?: string; readonly expectedBoot?: string; readonly nodeName?: string; readonly podIp?: string; readonly agentNonce?: string }
+  type RunningAgentRef = {
+    readonly pod: string
+    readonly boot?: string
+    readonly expectedBoot?: string
+    readonly nodeName?: string
+    readonly podIp?: string
+    readonly agentNonce?: string
+    readonly certSha256?: string
+  }
 
   const resolveAgentTarget = async (podName: string, running?: RunningAgentRef) => {
     const expectedBoot = running?.expectedBoot
@@ -937,6 +953,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     let podIp = useRunningDirect ? (running?.podIp ?? metaHit?.podIp) : metaHit?.podIp
     let agentNonce = useRunningDirect ? (running?.agentNonce ?? metaHit?.agentNonce) : metaHit?.agentNonce
     let nodeName = useRunningDirect ? (running?.nodeName ?? metaHit?.nodeName) : metaHit?.nodeName
+    let certSha256 = useRunningDirect ? (running?.certSha256 ?? metaHit?.certSha256) : metaHit?.certSha256
     let bootVerified = Boolean(!expectedBoot || (running?.boot && running.boot === expectedBoot) || (metaHit && metaHit.boot === expectedBoot))
     if (!podIp || !agentNonce || !bootVerified) {
       const sched = deps.schedulerClient()
@@ -949,10 +966,12 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
         podIp ??= String(cachedPod.podIP ?? cachedPod.status?.podIP ?? "") || undefined
         agentNonce ??= String(cachedPod.metadata?.annotations?.[AGENT_NONCE_ANN] ?? "") || undefined
         nodeName ??= typeof cachedPod.spec?.nodeName === "string" ? cachedPod.spec.nodeName : undefined
+        const cachedCert = String(cachedPod.metadata?.annotations?.[AGENT_CERT_SHA256_ANN] ?? "").trim().toLowerCase()
+        if (!certSha256 && /^[0-9a-f]{64}$/.test(cachedCert)) certSha256 = cachedCert
       }
     }
     if (!podIp || !agentNonce || (expectedBoot && !bootVerified)) return null
-    return buildAgentTarget({ podName, podIp, agentNonce, ...(nodeName ? { nodeName } : {}) })
+    return buildAgentTarget({ podName, podIp, agentNonce, ...(nodeName ? { nodeName } : {}), ...(certSha256 ? { certSha256 } : {}) })
   }
 
   const openDirectTunnel = async (running: RunningAgentRef, port: number): Promise<DirectTunnel | null> => {
@@ -1021,6 +1040,10 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
         { cmd, inSandbox, ...(options.stdin !== undefined ? { stdin: options.stdin } : {}), timeoutMs: options.timeoutMs },
         { onStdout, onStderr, ...(transportTimeoutMs !== undefined ? { timeoutMs: transportTimeoutMs } : {}) },
       )
+      if (res.certSha256) {
+        const curMeta = podRuntimeMeta.get(podName)
+        if (curMeta && !curMeta.certSha256) podRuntimeMeta.set(podName, { ...curMeta, certSha256: res.certSha256 })
+      }
       return { code: res.exitCode, stdout: res.stdout, stderr: res.stderr }
     }
     const handleExecErr = (cause: unknown): ExecResult | null => {
@@ -1087,6 +1110,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     getLastBlobCacheByNode: () => lastBlobCacheByNode,
     invalidateSharedProxyInfo,
     refreshSharedProxyInfoOn401,
+    getSharedProxyInfo: () => sharedProxyMem?.info ?? null,
     knownSystemNamespace: () => sharedProxyMem?.info.systemNamespace ?? null,
     loadSharedProxyInfo,
     updateCachedProxyMaps,
