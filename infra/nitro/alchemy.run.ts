@@ -664,7 +664,8 @@ export default Alchemy.Stack(
         ],
         egress: [
           {
-            to: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } }, podSelector: { matchLabels: { "k8s-app": "kube-dns" } } }],
+            // Allow DNS (UDP/TCP 53) to cluster CoreDNS (which runs as a node-level systemd service
+            // on EKS Auto Mode rather than `k8s-app: kube-dns` pods in `kube-system`) and external resolvers.
             ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }],
           },
           {
