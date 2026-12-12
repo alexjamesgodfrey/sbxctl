@@ -47,7 +47,7 @@ added to `AWS.state({ name: "sbx" })` (`bun alchemy state migrate --stack sbx-ni
 | `SBX_NODE_DISK_IOPS` | `6000` | Node `gp3` ephemeral disk IOPS |
 | `SBX_NODE_STORAGE` | `auto` | `auto` (Graviton NVMe primary `NodePool` + `gp3` fallback `NodePool`), `instance-store` (NVMe only, e.g. `m7gd`/`c7gd`/`r7gd`), or `gp3` (fast node EBS volume only) |
 | `SBX_CACHE_MAX_GB` | auto (`200` on `instance-store`; `min(80, max(20, floor(disk/3)))` on `auto`/`gp3`, clamped to 50% of node disk) | Per-node Tier 2 snapshot blob cache size in GiB on the node's fast disk (`0` disables it) |
-| `SBX_DAEMON_IMAGE` | none | Optional container image URI for cluster node daemons (reserved for PR 3+ shared daemon switchover) |
+| `SBX_DAEMON_IMAGE` | `<imagesRepo>:sbx-node-daemon` | Container image URI with `/usr/local/bin/sbx-node-daemon` for `sbx-blob-cache` and `sbx-node-proxy` DaemonSets |
 | `SBX_CONTROL_CIDR` | none | Optional dedicated `/24`–`/32` CIDR (e.g. a `/32` in-VPC `sbx serve` host IP, never a sandbox subnet) validated at deploy time |
 | `SBX_CONTROL_PRINCIPALS` | `SBX_USERS` | Optional comma-separated IAM ARNs granted minimal `${app}-system` read/port-forward access (HMAC secrets only, never `sbx-egress-ca` or `pods/exec`) |
 
@@ -77,14 +77,16 @@ sbx doctor -p work
   (`weight: 10`) provides an automatic gp3 fallback pool if NVMe capacity is unavailable in the AZ.
 - In the cluster: the namespace `sbx` and the isolated system namespace `sbx-system`; the
   `StorageClass` `sbx` (encrypted gp3, removed with its claim, for opt-in `[nitro] disk = "ebs"` and
-  legacy PVC wakes); the service accounts `sbx-sidecar` (for AWS edges) and `sbx-snapshot` (for S3
-  snapshot sidecars); network policies turned on; the node-local snapshot blob cache
-  (`DaemonSet`/`Service` `sbx-blob-cache` with `internalTrafficPolicy: Local`, holding up to
-  `SBX_CACHE_MAX_GB` GiB of immutable snapshot archives behind an HMAC capability secret
-  `sbx-blob-cache-auth` and a `NetworkPolicy`); the priority class `sbx-reserve`, which nothing uses
-  unless a profile holds room ahead of time (`sbx reserve`); a role in `sbx` bound to `sbx-users`
-  (including read-only `nodes` `get`/`list`/`watch` for locality-aware sandbox scheduling); and a
-  minimal `resourceNames`-scoped role in `sbx-system` for HMAC secret reads and port-forwarding.
+  legacy PVC wakes); the service accounts `sbx-sidecar` and `sbx-snapshot` in `sbx-system`;
+  network policies turned on; three shared per-node DaemonSets in `sbx-system` —
+  `sbx-blob-cache` (Rust `sbx-node-daemon blob-cache`, holding up to `SBX_CACHE_MAX_GB` GiB of
+  snapshot archives behind `sbx-blob-cache-auth`), `sbx-snapshot-proxy` (Python `snapshot-daemon.py`
+  on `python:3.12-slim-trixie`, S3 presign/upload/restore/write-back), and `sbx-node-proxy` (Rust
+  `sbx-node-daemon node-proxy`, AWS/GitHub edge, Egress MITM CA, and `:8082` Agent Gateway); the
+  priority class `sbx-reserve`, which nothing uses unless a profile holds room ahead of time
+  (`sbx reserve`); a role in `sbx` bound to `sbx-users` (including read-only `nodes`
+  `get`/`list`/`watch` for locality-aware sandbox scheduling); and a minimal `resourceNames`-scoped
+  role in `sbx-system` for HMAC secret reads and port-forwarding.
 - Stack outputs include `namespace`, `systemNamespace`, `vpcId`, `privateSubnetIds`, and
   `clusterSecurityGroupId` for wiring `infra/control` directly into the cluster VPC
   (`SBX_CONTROL_VPC`, `SBX_CONTROL_SUBNET`, `SBX_CONTROL_LET_IN`).
