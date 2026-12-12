@@ -250,6 +250,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       timeoutSeconds: request.timeoutSeconds,
       token: opts.snapToken,
       directRestoreJson: opts.directRestoreJson,
+      ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}),
       ...(opts.bundleB64 ? { bundleB64: opts.bundleB64 } : {}),
       env: sb.effectiveEnv,
       command: request.command,

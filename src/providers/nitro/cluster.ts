@@ -1211,7 +1211,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         diskMode, diskGib: config.diskGiB, exitId, restoreCompression: restore?.compression ?? "",
         restoreJson: restoreParts.restoreJson, restoreMetaJson: restoreParts.restoreMetaJson, timeoutSeconds: request.timeoutSeconds,
         token: snapToken, directRestoreJson: coldDirectRestoreJson,
-        ...(bundleB64 ? { bundleB64 } : {}),
+        ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}), ...(bundleB64 ? { bundleB64 } : {}),
         env: effectiveEnv, command: request.command,
       })
 

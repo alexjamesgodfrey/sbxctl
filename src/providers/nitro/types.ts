@@ -11,6 +11,9 @@ import { SbxError, type DirectTunnel } from "../../core/provider.ts"
 import type { AgentClient, SharedProxyClient } from "./agent-client.ts"
 import { combineSignals, toBytes } from "./util.ts"
 
+export type SnapshotFormat = "tar" | "rafs"
+export type NitroSnapshotFormatOption = "auto" | "rafs" | "tar"
+
 /**
  * Where the sandboxes run. Only `region` has no default: everything else is the name the
  * recommended setup (infra/nitro) gives it, so a profile on that setup says nothing more. A
@@ -34,6 +37,7 @@ export interface NitroOptions {
   readonly kubeconfig?: string
   readonly kubeContext?: string
   readonly reserve?: number
+  readonly snapshotFormat?: NitroSnapshotFormatOption
 }
 
 export interface NitroConfig {
@@ -56,6 +60,7 @@ export interface NitroConfig {
   readonly kubeContext?: string
   readonly reserve: number
   readonly reservePriorityClass: string
+  readonly snapshotFormat: NitroSnapshotFormatOption
   readonly description: string
 }
 
@@ -83,6 +88,10 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
   if (!/^linux\/(amd64|arm64)$/.test(platform)) refuse(`platform is "linux/amd64" or "linux/arm64", not ${JSON.stringify(platform)}`)
   const reserve = options.reserve ?? 0
   if (!Number.isInteger(reserve) || reserve < 0) refuse(`reserve is how many sandboxes' worth of room may be held ahead of time, 0 or more, not ${JSON.stringify(options.reserve)}`)
+  const snapshotFormat = options.snapshotFormat ?? "auto"
+  if (snapshotFormat !== "auto" && snapshotFormat !== "rafs" && snapshotFormat !== "tar") {
+    refuse(`snapshotFormat is "auto", "rafs" or "tar", not ${JSON.stringify(options.snapshotFormat)}`)
+  }
   const snapshotBucket = options.snapshotBucket || undefined
   if (snapshotBucket !== undefined && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(snapshotBucket)) {
     refuse(`snapshotBucket must be a valid S3 bucket name, not ${JSON.stringify(options.snapshotBucket)}`)
@@ -107,6 +116,7 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
     ...(options.kubeContext ? { kubeContext: options.kubeContext } : {}),
     reserve,
     reservePriorityClass: `${prefix}-reserve`,
+    snapshotFormat,
     description: `AWS Nitro ${options.cluster || "sbx"}/${named("namespace", options.namespace, app)} (${region})`,
   }
 }
@@ -560,6 +570,8 @@ export interface SnapshotBaseRef {
   readonly compression: "zstd" | "gzip"
   readonly sizeBytes: number
   readonly unpackedBytes?: number
+  readonly format?: SnapshotFormat
+  readonly tocSizeBytes?: number
 }
 
 export interface SnapshotManifest {
@@ -571,6 +583,8 @@ export interface SnapshotManifest {
   readonly dataKey: string
   readonly sizeBytes: number
   readonly unpackedBytes?: number
+  readonly format?: SnapshotFormat
+  readonly tocSizeBytes?: number
   readonly kind?: "base" | "delta"
   readonly base?: SnapshotBaseRef
   readonly dockerKey?: string

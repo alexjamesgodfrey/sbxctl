@@ -522,7 +522,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const running = (sandbox: Sandbox) => (sandbox.instanceId ? provider.find(sandbox.instanceId) : Effect.succeed(null))
 
     /** The profile's image as it is built from sbxctl's base: every plugin's layers. */
-    const imageSpec = (): ImageSpec => ({ base: BASE_IMAGE, steps: plugins.flatMap((p) => p.image?.(pctx) ?? []) })
+    const imageSpec = (): ImageSpec => ({
+      base: BASE_IMAGE,
+      steps: [...plugins.flatMap((p) => p.image?.(pctx) ?? []), ...(provider.imageSteps?.() ?? [])],
+    })
     const canPrebuild = provider.capabilities.has("images") && provider.buildImage !== undefined
     const noImages = () =>
       fail(`the ${provider.name} provider has no images built ahead of a sandbox: it builds a sandbox's image when the sandbox is first made, and what it keeps of one is that sandbox's own`)
