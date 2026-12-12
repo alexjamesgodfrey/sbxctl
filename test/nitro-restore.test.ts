@@ -623,7 +623,65 @@ try:
         raise AssertionError("expected DiskFullError")
     except layer.DiskFullError:
         assert not s3_called and os.listdir(owned) == []
-finally: layer._stream_url_to_tar, layer.restore_direct_url = orig_s, orig_d`,
+finally: layer._stream_url_to_tar, layer.restore_direct_url = orig_s, orig_d
+
+# PR #99: sync_lazy_layers uses 0o600, 404 cache miss skips _clean_owned_dir, delta runs before custom layers, fallback_to_proxy checks s3_reachable
+import io, json, threading
+lazy_dir = os.path.join(${JSON.stringify(dir)}, "lazy-sync")
+os.makedirs(lazy_dir, exist_ok=True)
+d_json = os.path.join(lazy_dir, "direct.json")
+out_json = os.path.join(lazy_dir, "lazy.json")
+open(d_json, "w").write(json.dumps({"base": {"format": "rafs", "cacheUrl": "http://127.0.0.1:9/b.rafs", "s3Url": "https://example.com/b.rafs", "sizeBytes": 100}}))
+layer.sync_lazy_layers(d_json, out_json)
+assert (os.stat(out_json).st_mode & 0o777) == 0o600
+
+owned_404 = os.path.join(${JSON.stringify(dir)}, "owned-404")
+os.makedirs(owned_404, exist_ok=True); open(os.path.join(owned_404, "keep"), "wb").write(b"ok")
+called_404 = []
+def cache_404(*a, **k): raise layer.HttpStatusError(404, "miss")
+def rec_s3(*a, **k): called_404.append("s3")
+orig_s2, orig_d2 = layer._stream_url_to_tar, layer.restore_direct_url
+try:
+    layer._stream_url_to_tar, layer.restore_direct_url = cache_404, rec_s3
+    layer._restore_direct_layer({"name": "delta", "phase": "sync", "target_dir": os.path.dirname(owned_404), "owned_dir": owned_404, "cache_url": "http://127.0.0.1:1/c", "s3_url": "http://127.0.0.1:1/s", "cache_warm_url": "", "pull_through": False, "compression": "zstd", "size_bytes": 10}, range_threshold=1024, range_chunk=1024, range_workers=1, read_timeout=5.0)
+    assert called_404 == ["s3"] and open(os.path.join(owned_404, "keep"), "rb").read() == b"ok"
+finally: layer._stream_url_to_tar, layer.restore_direct_url = orig_s2, orig_d2
+
+order = []
+orig_rdl = layer._restore_direct_layer
+try:
+    def stub_rdl(l, **kw): order.append(l["name"])
+    layer._restore_direct_layer = stub_rdl
+    m_json = os.path.join(lazy_dir, "order.json")
+    open(m_json, "w").write(json.dumps({"delta": {"s3Url": "http://x/d.tar.zst", "compression": "zstd"}, "layers": [{"name": "custom1", "s3Url": "http://x/c.tar.zst", "compression": "zstd", "targetDir": "/app"}]}))
+    layer.restore_direct_manifest(${JSON.stringify(join(dir, "order-disk"))}, m_json, workers=4)
+    assert order == ["delta", "custom1"], order
+finally: layer._restore_direct_layer = orig_rdl
+
+proxy_called = []
+orig_sc, orig_put, orig_px = layer._sidecar_json, layer._put_bytes_with_retry, layer._proxy_upload_stream
+try:
+    def stub_sc(m, u, path, tok, **kw):
+        if "/presign/upload/init" in path:
+            return 200, {"partUrls": {"1": "http://s3/p1", "2": "http://s3/p2"}, "partSizeBytes": 30}
+        return 404, {"error": "not found"}
+    p1_fail, p2_ok = threading.Event(), threading.Event()
+    def race_put(u, data, ct, **kw):
+        if u.endswith("/p2"):
+            p2_ok.set()
+            return ("etag2", 0)
+        p2_ok.wait(1.0)
+        raise ConnectionError("p1 failed after p2 set s3_reachable")
+    layer._sidecar_json = stub_sc
+    layer._put_bytes_with_retry = race_put
+    layer._proxy_upload_stream = lambda *a, **k: (proxy_called.append(True), 0)[1]
+    tok_f = os.path.join(lazy_dir, "tok"); open(tok_f, "w").write("tok")
+    try:
+        layer.upload_stream("http://127.0.0.1:9", tok_f, "snap-race", "zstd", "upper", part_size_bytes=30, workers=2, stdin_stream=io.BytesIO(b"a" * 30 + b"b" * 30))
+        raise AssertionError("expected ConnectionError")
+    except ConnectionError:
+        assert not proxy_called
+finally: layer._sidecar_json, layer._put_bytes_with_retry, layer._proxy_upload_stream = orig_sc, orig_put, orig_px`,
       )
       expect(pyRes.stderr).toBe("")
       expect(pyRes.status).toBe(0)

@@ -101,19 +101,54 @@ def _clean_child_env(*extra_drop: str) -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("SBX_AGENT_") and k not in drop}
 
 
-def _open_fifo_writer_retry(fifo: str, timeout_s: float, *, step: float = 0.01) -> int | None:
+def _find_chroot_bin() -> str:
+    return shutil.which("chroot") or ("/usr/sbin/chroot" if os.path.exists("/usr/sbin/chroot") else "chroot")
+
+
+def _open_fifo_writer_retry(fifo: str, timeout_s: float, *, step: float = 0.01, abort_fn=None) -> int | None:
     deadline = time.monotonic() + timeout_s
+    open_flags = os.O_WRONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     while True:
+        if abort_fn and abort_fn():
+            return None
+        fd = -1
         try:
-            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            fd = os.open(fifo, open_flags)
             flags = fcntl.fcntl(fd, fcntl.F_GETFL)
             fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
             return fd
         except OSError as e:
+            _close_quiet_fd(fd)
             if e.errno == errno.ENXIO and time.monotonic() < deadline:
                 time.sleep(step)
                 continue
             return None
+
+
+async def _write_fifo_nonblock_retry(path: str, data: bytes, timeout_s: float = 10.0, *, abort_fn=None) -> None:
+    deadline = time.monotonic() + timeout_s
+    open_flags = os.O_WRONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    while True:
+        if abort_fn and abort_fn():
+            raise RuntimeError("claim aborted")
+        fd = -1
+        try:
+            fd = os.open(path, open_flags)
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+        except OSError as e:
+            _close_quiet_fd(fd)
+            if e.errno == errno.ENXIO and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+                continue
+            if e.errno == errno.ENXIO:
+                raise TimeoutError("timed out opening FIFO writer (no reader)") from e
+            raise
+        try:
+            await asyncio.to_thread(_write_all, fd, data, "short FIFO write")
+            return
+        finally:
+            _close_quiet_fd(fd)
 
 
 # ---------------------------------------------------------------- TLS cert & HTTP/WS helpers
@@ -589,7 +624,7 @@ def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str
         raise
 
 
-def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_dir: str) -> dict[str, str]:
+def stage_claim_payload(payload: dict, run_dir: str) -> tuple[dict[str, object], dict[str, str]]:
     os.makedirs(run_dir, exist_ok=True)
     snap_fmt = _normalize_snapshot_format(payload.get("snapshotFormat"), strip=False)
     nitro_fields = [
@@ -618,31 +653,50 @@ def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_d
             for d in (stage_bundle, stage_bundle_root):
                 shutil.rmtree(d, ignore_errors=True)
             raise
+    staged: dict[str, object] = {
+        "nitro_fields": nitro_fields, "snap_fields": snap_fields, "env_sh": env_sh, "cmd": cmd,
+        "bundle_b64": bundle_b64, "stage_bundle": stage_bundle, "stage_bundle_root": stage_bundle_root,
+    }
+    return staged, cached_env
 
+
+def cleanup_staged_claim(staged: dict[str, object] | None) -> None:
+    if not staged:
+        return
+    for key in ("stage_bundle", "stage_bundle_root"):
+        if d := str(staged.get(key) or ""):
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def promote_staged_claim(staged: dict[str, object], cached_env: dict[str, str], nitro_dir: str, snapshot_dir: str, run_dir: str) -> dict[str, str]:
+    stage_bundle, stage_bundle_root = str(staged.get("stage_bundle") or ""), str(staged.get("stage_bundle_root") or "")
     try:
         os.makedirs(nitro_dir, exist_ok=True)
         os.makedirs(snapshot_dir, mode=0o700, exist_ok=True)
         os.chmod(snapshot_dir, 0o700)
-        for fname, val in nitro_fields:
+        for fname, val in staged["nitro_fields"]:  # type: ignore[attr-defined]
             _write_file_mode(os.path.join(nitro_dir, fname), val.encode("utf-8"), 0o644)
-        for fname, val in snap_fields:
+        for fname, val in staged["snap_fields"]:  # type: ignore[attr-defined]
             _write_file_mode(os.path.join(snapshot_dir, fname), val.encode("utf-8"), 0o400)
-        _write_claim_files(run_dir, cached_env, env_sh, cmd)
+        _write_claim_files(run_dir, cached_env, str(staged["env_sh"]), list(staged["cmd"]))  # type: ignore[arg-type]
         bundle_dir, bundle_root_dir, ready_file = os.path.join(run_dir, "sbx-bundle"), os.path.join(run_dir, "sbx-bundle-root"), os.path.join(run_dir, "sbx-bundle-ready")
         shutil.rmtree(bundle_dir, ignore_errors=True)
         shutil.rmtree(bundle_root_dir, ignore_errors=True)
-        if bundle_b64:
+        if staged.get("bundle_b64"):
             os.replace(stage_bundle, bundle_dir)
             os.replace(stage_bundle_root, bundle_root_dir)
             _write_file_mode(ready_file, b"1\n", 0o600)
         else:
             _unlink_quiet(ready_file)
     except BaseException:
-        for d in (stage_bundle, stage_bundle_root):
-            if d:
-                shutil.rmtree(d, ignore_errors=True)
+        cleanup_staged_claim(staged)
         raise
     return cached_env
+
+
+def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_dir: str) -> dict[str, str]:
+    staged, cached_env = stage_claim_payload(payload, run_dir)
+    return promote_staged_claim(staged, cached_env, nitro_dir, snapshot_dir, run_dir)
 
 
 def load_claim_env_file(sh_path: str, json_path: str | None = None) -> dict[str, str]:
@@ -691,6 +745,7 @@ class SbxAgent:
         self.pod_name, self.no_chroot, self.cert_sha256, self.port = pod_name, no_chroot, cert_sha256, int(port)
         self.claim_lock, self.rollback_lock = asyncio.Lock(), asyncio.Lock()
         self.claimed = self._deferred_pending = self._claim_aborted = self._claim_started = self.rolling_back = False
+        self._claim_gen = 0
         self._reserve_token: str | None = None
         self._start_event = asyncio.Event()
         self._deferred_task: asyncio.Task[None] | None = None
@@ -807,6 +862,30 @@ class SbxAgent:
         for rel_dir in ("sbx-bundle", "sbx-bundle-root", "sbx-claimed"):
             shutil.rmtree(os.path.join(self.run_dir, rel_dir), ignore_errors=True)
 
+    def _reset_claim_locked(self, expected_gen: int | None = None, *, aborted: bool = True) -> bool:
+        if expected_gen is not None and self._claim_gen != expected_gen:
+            return False
+        self._claim_gen += 1
+        self._claim_aborted = aborted
+        self._deferred_pending = False
+        self._reserve_token = None
+        self._claim_started = False
+        self.claimed = False
+        self.claim_env = {}
+        self._claim_env_stat = None
+        self._start_event.set()
+        self._start_event = asyncio.Event()
+        cur_task = asyncio.current_task()
+        if self._deferred_task is not None and self._deferred_task is not cur_task:
+            self._deferred_task.cancel()
+        self._deferred_task = None
+        self._cleanup_aborted_claim_files()
+        return True
+
+    async def _reset_claim_async(self, expected_gen: int | None = None) -> None:
+        async with self.claim_lock:
+            self._reset_claim_locked(expected_gen, aborted=True)
+
     async def _handle_start(self, writer: asyncio.StreamWriter) -> None:
         async with self.claim_lock:
             if not self.claimed:
@@ -821,13 +900,7 @@ class SbxAgent:
             if self.claimed and not self._deferred_pending and self._reserve_token is None:
                 return await send_json(writer, 409, "Conflict", {"error": "claim already started"})
             was_claimed = self.claimed
-            self._claim_aborted, self._deferred_pending, self._reserve_token, self._claim_started, self.claimed, self.claim_env = True, False, None, False, False, {}
-            self._start_event.set()
-            if self._deferred_task is not None:
-                self._deferred_task.cancel()
-                self._deferred_task = None
-            if was_claimed:
-                self._cleanup_aborted_claim_files()
+            self._reset_claim_locked(aborted=True)
         await send_json(writer, 200, "OK", {"aborted": was_claimed})
 
     async def _handle_claim(self, raw_body: bytes, stream: bool, writer: asyncio.StreamWriter) -> bool:
@@ -847,7 +920,7 @@ class SbxAgent:
             await send_json(writer, 400, "Bad Request", {"error": "reserveOnly requires reserveToken"})
             return True
 
-        claimed_dir, created_claimed_dir = os.path.join(self.run_dir, "sbx-claimed"), False
+        claimed_dir = os.path.join(self.run_dir, "sbx-claimed")
         async with self.claim_lock:
             if not reserve_only and reserve_token and self.claimed and self._reserve_token is not None and hmac.compare_digest(reserve_token, self._reserve_token):
                 self._reserve_token = None
@@ -858,7 +931,6 @@ class SbxAgent:
                 try:
                     os.makedirs(self.run_dir, exist_ok=True)
                     os.mkdir(claimed_dir)
-                    created_claimed_dir = True
                 except FileExistsError:
                     self.claimed = True
                     await send_json(writer, 409, "Conflict", {"error": "already claimed"})
@@ -866,58 +938,95 @@ class SbxAgent:
                 self.claimed = True
                 if reserve_only:
                     self._reserve_token, self._deferred_pending, self._claim_aborted, self._claim_started = reserve_token, False, False, False
-                    self._start_event.clear()
+                    self._start_event = asyncio.Event()
                     await send_json(writer, 200, "OK", {"reserved": True})
                     return True
+            self._claim_gen += 1
+            my_gen = self._claim_gen
             self._claim_aborted, self._claim_started, self._deferred_pending = False, not defer_start, defer_start
-            self._start_event.clear() if defer_start else self._start_event.set()
+            self._start_event = asyncio.Event()
+            if not defer_start:
+                self._start_event.set()
+            claim_start_event = self._start_event
+
+        def is_aborted() -> bool:
+            return self._claim_gen != my_gen or self._claim_aborted
 
         try:
-            self.claim_env = await asyncio.to_thread(unpack_claim_payload, payload, self.nitro_dir, self.snapshot_dir, self.run_dir)
+            staged, staged_env = await asyncio.to_thread(stage_claim_payload, payload, self.run_dir)
         except Exception as e:
             async with self.claim_lock:
-                self.claimed = self._deferred_pending = False
-                self._reserve_token = None
-                if created_claimed_dir:
-                    with suppress(OSError):
-                        os.rmdir(claimed_dir)
+                self._reset_claim_locked(my_gen, aborted=True)
             await send_json(writer, 400, "Bad Request", {"error": f"invalid claim payload: {e}"})
             return True
 
+        async with self.claim_lock:
+            if is_aborted():
+                cleanup_staged_claim(staged)
+                await send_json(writer, 409, "Conflict", {"error": "claim aborted"})
+                return True
+            try:
+                self.claim_env = promote_staged_claim(staged, staged_env, self.nitro_dir, self.snapshot_dir, self.run_dir)
+                self._claim_env_stat = None
+            except Exception as e:
+                self._reset_claim_locked(my_gen, aborted=True)
+                await send_json(writer, 500, "Internal Server Error", {"error": f"failed to stage claim payload: {e}"}, close=True)
+                return False
+
         claim_fifo, disk_ready, deadline = os.path.join(self.run_dir, "sbx-claim-fifo"), os.path.join(self.run_dir, "sbx-standby-disk-ready"), time.monotonic() + 60.0
         while True:
-            if self._claim_aborted:
+            if is_aborted():
+                await send_json(writer, 409, "Conflict", {"error": "claim aborted"})
                 return True
             with suppress(FileNotFoundError):
                 if stat.S_ISFIFO(os.stat(claim_fifo).st_mode) and os.path.exists(disk_ready):
                     break
             if time.monotonic() > deadline:
+                async with self.claim_lock:
+                    self._reset_claim_locked(my_gen, aborted=True)
                 await send_json(writer, 504, "Gateway Timeout", {"error": "claim fifo / standby disk did not become ready"}, close=True)
                 return False
             await asyncio.sleep(0.01)
 
-        if self._claim_aborted:
-            return True
-        _write_file_mode(os.path.join(self.run_dir, "sbx-standby-claimed"), b"", 0o600)
+        async with self.claim_lock:
+            if is_aborted():
+                await send_json(writer, 409, "Conflict", {"error": "claim aborted"})
+                return True
+            _write_file_mode(os.path.join(self.run_dir, "sbx-standby-claimed"), b"", 0o600)
 
         if not stream:
             if defer_start:
                 async def _wait_and_go() -> None:
                     try:
-                        await asyncio.wait_for(self._start_event.wait(), timeout=60.0)
+                        await asyncio.wait_for(claim_start_event.wait(), timeout=60.0)
                     except TimeoutError:
+                        async with self.claim_lock:
+                            self._reset_claim_locked(my_gen, aborted=True)
                         return
-                    if self._claim_aborted:
+                    except asyncio.CancelledError:
                         return
                     async with self.claim_lock:
+                        if is_aborted():
+                            return
                         self._deferred_pending, self._claim_started = False, True
-                    await asyncio.wait_for(asyncio.to_thread(_write_fifo_blocking, claim_fifo, b"go\n"), timeout=10.0)
+                    try:
+                        await _write_fifo_nonblock_retry(claim_fifo, b"go\n", 10.0, abort_fn=is_aborted)
+                    except Exception as e:
+                        log("deferred claim FIFO write failed:", e)
+                        async with self.claim_lock:
+                            self._reset_claim_locked(my_gen, aborted=True)
                 self._deferred_task = asyncio.create_task(_wait_and_go())
                 await send_json(writer, 200, "OK", {"claimed": True, "deferred": True})
                 return True
             try:
-                await asyncio.wait_for(asyncio.to_thread(_write_fifo_blocking, claim_fifo, b"go\n"), timeout=10.0)
+                await _write_fifo_nonblock_retry(claim_fifo, b"go\n", 10.0, abort_fn=is_aborted)
             except Exception as e:
+                was_aborted = is_aborted()
+                async with self.claim_lock:
+                    self._reset_claim_locked(my_gen, aborted=True)
+                if was_aborted:
+                    await send_json(writer, 409, "Conflict", {"error": "claim aborted"})
+                    return True
                 await send_json(writer, 500, "Internal Server Error", {"error": f"claim signal failed: {e}"}, close=True)
                 return False
             await send_json(writer, 200, "OK", {"claimed": True})
@@ -926,13 +1035,16 @@ class SbxAgent:
         return await self._stream_boot_fifo(
             writer, os.path.join(self.run_dir, "sbx-boot-stream.fifo"), os.path.join(self.run_dir, "sbx-root-failed"),
             total_deadline=time.monotonic() + CLAIM_STREAM_DEADLINE_SECONDS,
-            trigger_fn=lambda: asyncio.wait_for(asyncio.to_thread(_write_fifo_blocking, claim_fifo, b"go\n"), timeout=10.0),
-            trigger_err_prefix="S:failed:", timeout_prefix="boot stream", default_fail_reason="boot failed", defer_start=defer_start,
+            trigger_fn=lambda: _write_fifo_nonblock_retry(claim_fifo, b"go\n", 10.0, abort_fn=is_aborted),
+            trigger_err_prefix="S:failed:", timeout_prefix="boot stream", default_fail_reason="boot failed",
+            defer_start=defer_start, start_event=claim_start_event, abort_fn=is_aborted,
+            reset_claim_fn=lambda: self._reset_claim_async(my_gen),
         )
 
     async def _stream_boot_fifo(
         self, writer: asyncio.StreamWriter, stream_fifo: str, failed_marker: str, *,
-        total_deadline: float, trigger_fn, trigger_err_prefix: str, timeout_prefix: str, default_fail_reason: str, defer_start: bool = False,
+        total_deadline: float, trigger_fn, trigger_err_prefix: str, timeout_prefix: str, default_fail_reason: str,
+        defer_start: bool = False, start_event: asyncio.Event | None = None, abort_fn=None, reset_claim_fn=None,
     ) -> bool:
         try:
             os.makedirs(self.run_dir, exist_ok=True)
@@ -940,6 +1052,8 @@ class SbxAgent:
             os.mkfifo(stream_fifo, 0o600)
             os.chmod(stream_fifo, 0o600)
         except OSError as e:
+            if reset_claim_fn is not None:
+                await reset_claim_fn()
             await send_json(writer, 500, "Internal Server Error", {"error": f"cannot create boot stream fifo: {e}"}, close=True)
             return False
 
@@ -949,27 +1063,31 @@ class SbxAgent:
         if defer_start:
             await send_chunk(writer, b"S:claimed\n")
             wait_deadline = time.monotonic() + 60.0
+            ev = start_event or self._start_event
+            is_claim_aborted = abort_fn or (lambda: self._claim_aborted)
             async def _fail_deferred(msg: bytes, *, clear_claim: bool) -> bool:
                 if clear_claim:
-                    async with self.claim_lock:
-                        self._deferred_pending = self.claimed = False
-                        self._cleanup_aborted_claim_files()
+                    if reset_claim_fn is not None:
+                        await reset_claim_fn()
+                    else:
+                        async with self.claim_lock:
+                            self._reset_claim_locked(aborted=True)
                 if not writer.is_closing():
                     with suppress(OSError):
                         await send_chunk(writer, msg)
                         await send_final_chunk(writer)
                 return False
 
-            while not self._start_event.is_set():
-                if self._claim_aborted or writer.is_closing():
+            while not ev.is_set():
+                if is_claim_aborted() or writer.is_closing():
                     return await _fail_deferred(b"S:failed:claim aborted\n", clear_claim=True)
                 if os.path.exists(failed_marker):
                     return await _fail_deferred(f"S:failed:{_read_text_or(failed_marker, 'boot failed')}\n".encode("utf-8"), clear_claim=False)
                 if time.monotonic() > wait_deadline:
                     return await _fail_deferred(b"S:failed:deferred start timeout\n", clear_claim=True)
                 with suppress(TimeoutError):
-                    await asyncio.wait_for(asyncio.shield(self._start_event.wait()), timeout=0.05)
-            if self._claim_aborted:
+                    await asyncio.wait_for(asyncio.shield(ev.wait()), timeout=0.05)
+            if is_claim_aborted():
                 return await _fail_deferred(b"S:failed:claim aborted\n", clear_claim=False)
 
         open_task = asyncio.create_task(asyncio.to_thread(os.open, stream_fifo, os.O_RDONLY))
@@ -986,6 +1104,8 @@ class SbxAgent:
         try:
             await trigger_fn()
         except Exception as e:
+            if reset_claim_fn is not None:
+                await reset_claim_fn()
             await send_chunk(writer, f"{trigger_err_prefix}{e}\n".encode("utf-8"))
             await send_final_chunk(writer)
             await _cleanup_pending_stream_fifo()
@@ -1071,10 +1191,26 @@ class SbxAgent:
         failed_marker = os.path.join(self.run_dir, "sbx-rollback-failed")
         stream_fifo = os.path.join(self.run_dir, "sbx-boot-stream.fifo")
 
+        lock_path = os.path.join(self.run_dir, "sbx-disk.lock")
         async with self.rollback_lock:
             if self.rolling_back or os.path.exists(req_file):
                 await send_json(writer, 409, "Conflict", {"error": "rollback already in progress"})
                 return True
+            if os.path.exists(lock_path):
+                lfd = -1
+                try:
+                    lfd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+                    try:
+                        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                            await send_json(writer, 409, "Conflict", {"error": "disk operation in progress"})
+                            return True
+                        raise
+                    with suppress(OSError):
+                        fcntl.flock(lfd, fcntl.LOCK_UN)
+                finally:
+                    _close_quiet_fd(lfd)
             self.rolling_back = True
 
         try:
@@ -1161,12 +1297,13 @@ class SbxAgent:
                     return False
                 await asyncio.sleep(0.01)
 
+        chroot_bin = _find_chroot_bin()
         child_env = _clean_child_env()
         child_env.update(self._effective_claim_env())
         child_env.update({k: str(v) for k, v in req_env.items() if isinstance(k, str) and k and not k.startswith("SBX_AGENT_")})
 
         if use_chroot:
-            argv = ["chroot", self.root_dir, "sh", "-c", 'cd -- "$1" && shift && exec "$@"', "--", cwd, *cmd] if cwd else ["chroot", self.root_dir, *cmd]
+            argv = [chroot_bin, self.root_dir, "sh", "-c", 'cd -- "$1" && shift && exec "$@"', "--", cwd, *cmd] if cwd else [chroot_bin, self.root_dir, *cmd]
             proc_cwd = None
         else:
             argv, proc_cwd = list(cmd), cwd or None
@@ -1174,11 +1311,23 @@ class SbxAgent:
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\n\r\n")
         await writer.drain()
 
+        class _ExecProtocol(asyncio.subprocess.SubprocessStreamProtocol):
+            def __init__(self, limit: int, lp: asyncio.AbstractEventLoop) -> None:
+                super().__init__(limit=limit, loop=lp)
+                self.exit_event = asyncio.Event()
+
+            def process_exited(self) -> None:
+                super().process_exited()
+                self.exit_event.set()
+
+        loop = asyncio.get_running_loop()
         try:
-            proc = await asyncio.create_subprocess_exec(
+            transport, sub_proto = await loop.subprocess_exec(
+                lambda: _ExecProtocol(asyncio.streams._DEFAULT_LIMIT, loop),  # type: ignore[attr-defined]
                 *argv, stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=child_env, cwd=proc_cwd, start_new_session=True,
             )
+            proc = asyncio.subprocess.Process(transport, sub_proto, loop)
         except Exception as e:
             await send_chunk(writer, (_j({"t": "e", "d": base64.b64encode(f"{e}\n".encode("utf-8")).decode("ascii")}) + "\n").encode("utf-8"))
             await send_chunk(writer, (_j({"t": "x", "code": 127}) + "\n").encode("utf-8"))
@@ -1231,24 +1380,33 @@ class SbxAgent:
                 async with write_lock:
                     await send_chunk(writer, b'{"t":"k"}\n')
 
-        t_wait, t_in, t_out, t_err = (asyncio.create_task(c) for c in (proc.wait(), feed_stdin(), stream_pipe(proc.stdout, "o"), stream_pipe(proc.stderr, "e")))
+        t_wait, t_in, t_out, t_err = (asyncio.create_task(c) for c in (sub_proto.exit_event.wait(), feed_stdin(), stream_pipe(proc.stdout, "o"), stream_pipe(proc.stderr, "e")))
         t_disc, t_ka = asyncio.create_task(watch_disconnect()), asyncio.create_task(send_keepalives())
         work_tasks = {t_wait, t_in, t_out, t_err}
         pending: set[asyncio.Task[object]] = set(work_tasks) | {t_disc, t_ka}
         deadline, timed_out = (time.monotonic() + timeout_s) if timeout_s is not None else None, False
+        pipe_deadline: float | None = None
         try:
             while work_tasks & pending:
-                wait_timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+                now = time.monotonic()
+                eff_dl = deadline if pipe_deadline is None else (pipe_deadline if deadline is None else min(deadline, pipe_deadline))
+                wait_timeout = None if eff_dl is None else max(0.0, eff_dl - now)
                 if wait_timeout is not None and wait_timeout <= 0:
+                    if t_wait.done() and pipe_deadline is not None and (deadline is None or pipe_deadline <= deadline):
+                        break
                     raise TimeoutError
                 done, pending = await asyncio.wait(pending, timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED)
                 if not done:
+                    if t_wait.done() and pipe_deadline is not None and (deadline is None or pipe_deadline <= deadline):
+                        break
                     raise TimeoutError
                 for task in done:
                     if task in (t_disc, t_ka):
                         raise task.exception() or ConnectionResetError("client disconnected")
                     if (exc := task.exception()) is not None:
                         raise exc
+                if t_wait.done() and pipe_deadline is None:
+                    pipe_deadline = time.monotonic() + 0.25
         except TimeoutError:
             timed_out = True
             _kill_proc_group()
@@ -1270,6 +1428,18 @@ class SbxAgent:
             await asyncio.gather(t_wait, t_disc, t_ka, t_in, t_out, t_err, return_exceptions=True)
             return False
         finally:
+            if to_drain := [t for t in (t_in, t_out, t_err) if not t.done()]:
+                for t in to_drain:
+                    t.cancel()
+                with suppress(Exception):
+                    if proc.stdin is not None and not proc.stdin.is_closing():
+                        proc.stdin.close()
+                if (tr := getattr(proc, "_transport", None)) is not None:
+                    for pipe_fd in (0, 1, 2):
+                        with suppress(Exception):
+                            if (pt := tr.get_pipe_transport(pipe_fd)) is not None:
+                                pt.close()
+                await asyncio.gather(*to_drain, return_exceptions=True)
             if to_cancel := [t for t in (t_disc, t_ka) if not t.done()]:
                 for t in to_cancel:
                     t.cancel()
@@ -1525,6 +1695,7 @@ def _run_stream_claim_cli(claim_fifo: str, stream_fifo: str, failed_file: str) -
 def _run_spawn_guest_cli(fifo: str, root: str, env_json: str, env_sh: str, cmd: list[str]) -> None:
     if not cmd:
         raise SystemExit("sbx-agent --spawn-guest: missing command")
+    chroot_bin = _find_chroot_bin()
     keep = _clean_child_env("SBX_DISK_BACKING_DIR", "SBX_PROC_FILESYSTEMS", "SBX_STANDBY_BIN_DIR", "SBX_TEST_DISK_FREE_PCT")
     os.environ.clear()
     os.environ.update(keep)
@@ -1540,7 +1711,7 @@ def _run_spawn_guest_cli(fifo: str, root: str, env_json: str, env_sh: str, cmd: 
         else:
             os.environ.pop("SBX_STREAM_FD", None)
             _unlink_quiet(fifo)
-    os.execvp("chroot", ["chroot", root, *cmd])
+    os.execvp(chroot_bin, [chroot_bin, root, *cmd])
 
 
 def _run_install_bundle_cli(root_dir: str, src_sbx: str, src_root: str) -> None:

@@ -236,6 +236,7 @@ _sbx_init_disk() {
   if [ ! -d "$backing" ]; then
     [ -s "${RUN_DIR}/sbx-disk-fs" ] || printf '%s\n' "ext4" > "${RUN_DIR}/sbx-disk-fs"
     _sbx_refresh_disk_vars
+    _sbx_clean_stale_rb_trash
     mkdir -p "$UPPER_DIR" "$WORK_DIR" "$DOCKER_DIR" || return 1
     return 0
   fi
@@ -278,6 +279,7 @@ _sbx_init_disk() {
   mount --bind "$backing" "$DISK" || return 1
   printf '%s\n' "bind" > "${RUN_DIR}/sbx-disk-fs"
   _sbx_refresh_disk_vars
+  _sbx_clean_stale_rb_trash
   mkdir -p "$UPPER_DIR" "$WORK_DIR" "$DOCKER_DIR" || return 1
 }
 

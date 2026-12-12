@@ -64,9 +64,17 @@ if [ "${1:-}" = "--in" ]; then
     [ "$tries" -gt 60000 ] && { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 70; }
     sleep 0.01
   done
+  _sbx_root="$ROOT"
+  _sbx_chroot=$(command -v chroot 2>/dev/null || true)
+  if [ -z "$_sbx_chroot" ]; then
+    for _c in /usr/sbin/chroot /sbin/chroot /usr/bin/chroot /bin/chroot; do
+      [ -x "$_c" ] && { _sbx_chroot="$_c"; break; }
+    done
+  fi
+  [ -n "$_sbx_chroot" ] || _sbx_chroot="chroot"
   if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then set -a; . "${RUN_DIR}/sbx-claim-env.sh"; set +a; fi
   unset SBX_AGENT_TOKEN_HASH
-  exec chroot "$ROOT" "$@"
+  exec "$_sbx_chroot" "$_sbx_root" "$@"
 fi
 
 _sbx_runtime_file() {
@@ -294,9 +302,9 @@ _sbx_pick_compression() { command -v zstd >/dev/null 2>&1 && echo zstd || echo g
 _sbx_compress() {
   local comp="$1" is_live="${2:-0}"
   if [ "$comp" = "zstd" ]; then
-    [ "$is_live" = "1" ] && _sbx_run_bg 1 zstd -T2 -1 -c || zstd -T0 -1 -c
+    if [ "$is_live" = "1" ]; then _sbx_run_bg 1 zstd -T2 -1 -c; else zstd -T0 -1 -c; fi
   elif command -v pigz >/dev/null 2>&1; then
-    [ "$is_live" = "1" ] && _sbx_run_bg 1 pigz -p 2 -1 -c || pigz -1 -c
+    if [ "$is_live" = "1" ]; then _sbx_run_bg 1 pigz -p 2 -1 -c; else pigz -1 -c; fi
   else
     _sbx_run_bg "$is_live" gzip -1 -c
   fi
@@ -325,6 +333,8 @@ _sbx_find_bin() {
   done
   return 1
 }
+
+CHROOT_BIN=$(_sbx_find_bin chroot || echo chroot)
 
 _sbx_bg_prefix_init() {
   _sbx_bg_cmd=()
@@ -595,7 +605,7 @@ _sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { (
 
 _sbx_stop_guest_pids() {
   local main_child="${1:-}" agent_py=""
-  [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ] && env -u SBX_AGENT_TOKEN_HASH SBX_STOP_NO_SYNC=1 timeout 5 chroot "$ROOT" /run/sbx/stop.sh --no-sync >/dev/null 2>&1 || true
+  [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ] && env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 timeout 5 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || true
   agent_py=$(_sbx_runtime_file agent.py)
   if [ -d /proc ] && command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
     python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
@@ -615,9 +625,11 @@ _sbx_spawn_guest() {
   else
     (
       { exec 8>&-; } 2>/dev/null || true
+      _sbx_root="$ROOT"
+      _sbx_chroot="${CHROOT_BIN:-$(_sbx_find_bin chroot || echo chroot)}"
       if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then set -a; . "${RUN_DIR}/sbx-claim-env.sh"; set +a; fi
       unset SBX_AGENT_TOKEN_HASH SBX_STREAM_FD
-      exec chroot "$ROOT" "$@"
+      exec "$_sbx_chroot" "$_sbx_root" "$@"
     ) &
     child=$!
   fi
@@ -644,8 +656,9 @@ case "${1:-}" in
     [ -n "$snap_id" ] || { echo "sbx: missing snapshot id" >&2; exit 1; }
     [ -e "$READY" ] || { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 1; }
     _sbx_lock_acquire 60 || { echo "sbx: timed out waiting for disk lock" >&2; exit 1; }
+    [ -e "$READY" ] || { _sbx_lock_release; echo "sbx: this sandbox's filesystem is not mounted" >&2; exit 1; }
     if [ "$stop_first" = "1" ] && [ -x "$ROOT/run/sbx/stop.sh" ]; then
-      env -u SBX_AGENT_TOKEN_HASH timeout 180 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
+      env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 180 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
     fi
     if ! _sbx_upload_snapshot "$snap_id" 0 "$stop_first"; then _sbx_lock_release; exit 1; fi
     if [ "$stop_first" = "1" ]; then
@@ -733,6 +746,7 @@ if [ ! -e "${RUN_DIR}/sbx-standby-disk-ready" ]; then
   else
     [ -s "${RUN_DIR}/sbx-disk-fs" ] || printf '%s\n' "ext4" > "${RUN_DIR}/sbx-disk-fs" 2>/dev/null || true
     _sbx_refresh_disk_vars
+    _sbx_clean_stale_rb_trash
   fi
 fi
 
@@ -822,15 +836,19 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
       snap_token=$(cat "${SNAPSHOT_DIR}/token" 2>/dev/null || true)
       if [ -n "$snap_url" ] && _sbx_http_health "${snap_url}/health" "$snap_token"; then
         if [ -x "$ROOT/run/sbx/stop.sh" ] && [ ! -e "$ROOT/run/sbx/stopped" ]; then
-          env -u SBX_AGENT_TOKEN_HASH timeout 60 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
+          env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 60 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
           rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
           [ "$disk_mode" != "ephemeral" ] && sync
         fi
         exit_id=$(cat "${NITRO_DIR}/exit-id" 2>/dev/null || true)
-        [ -n "$exit_id" ] && _sbx_upload_snapshot "$exit_id" 1 0 || true
+        [ -n "$exit_id" ] && { _sbx_upload_snapshot "$exit_id" 1 0 || echo "sbx: warning: exit snapshot upload failed" >&2; }
+      else
+        echo "sbx: warning: skipping exit snapshot (snapshot sidecar unhealthy)" >&2
       fi
     fi
     _sbx_lock_release
+  else
+    echo "sbx: warning: skipping exit snapshot (timed out waiting for disk lock)" >&2
   fi
 fi
 

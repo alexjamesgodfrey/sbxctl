@@ -668,8 +668,20 @@ class _ExtractPipeline:
 
 def _start_extract_pipeline(compression: str, target_dir: str) -> _ExtractPipeline:
     os.makedirs(target_dir, exist_ok=True)
-    decomp = subprocess.Popen(_decompress_argv(compression), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    tar_proc = subprocess.Popen(["tar", *_tar_xattr_args(), "--numeric-owner", "-xf", "-", "-C", target_dir], stdin=decomp.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        decomp = subprocess.Popen(_decompress_argv(compression), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        raise RuntimeError(f"failed to start decompressor: {e}") from e
+    try:
+        tar_proc = subprocess.Popen(["tar", *_tar_xattr_args(), "--numeric-owner", "-xf", "-", "-C", target_dir], stdin=decomp.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except OSError as e:
+        _close_quiet(decomp.stdin, decomp.stdout, decomp.stderr)
+        if decomp.poll() is None:
+            with suppress(OSError):
+                decomp.kill()
+            with suppress(OSError):
+                decomp.wait()
+        raise RuntimeError(f"failed to start tar extractor: {e}") from e
     assert decomp.stdout is not None and decomp.stdin is not None
     decomp.stdout.close()
     return _ExtractPipeline(decomp, tar_proc)
@@ -710,7 +722,7 @@ def _stream_url_to_tar(
     connect_timeout: float, read_timeout: float, max_retries: int, label: str,
 ) -> tuple[int, int, int, int]:
     scheme, host, port, _, target = _url_parts(url)
-    t0, sent, expected_len, initial_etag, retries, ttfb_ms, pipe = time.monotonic(), 0, None, "", 0, -1, None
+    t0, sent, expected_len, initial_etag, retries, ttfb_ms, pipe, started_extract = time.monotonic(), 0, None, "", 0, -1, None, False
     try:
         while True:
             conn = resp = None
@@ -738,6 +750,7 @@ def _stream_url_to_tar(
                     if expected_len is None and (cl := resp.getheader("Content-Length")) is not None:
                         with suppress(ValueError):
                             expected_len = int(cl)
+                    started_extract = True
                     pipe = _start_extract_pipeline(eff_comp, target_dir)
 
                 skip, pipe_broken = (sent if (sent > 0 and resp.status == 200) else 0), False
@@ -774,6 +787,11 @@ def _stream_url_to_tar(
                 raise RuntimeError(f"GET {label} stalled/failed after {retries} retries: {e}") from e
             finally:
                 _close_quiet(resp, conn)
+    except Exception as e:
+        if not started_extract:
+            with suppress(Exception):
+                setattr(e, "_sbx_no_extract", True)
+        raise
     finally:
         _kill_pipeline(pipe)
 
@@ -1317,7 +1335,16 @@ def _make_direct_layer(name: str, entry: dict, disk: str, root: str | None, eff_
     else:
         target_dir = os.path.join(disk, "base") if name == "base" else disk
 
-    owned_dir = "" if name not in ("base", "delta", "docker") else (eff_upper_dir if name == "delta" else os.path.join(disk, "docker") if name == "docker" else (target_dir if os.path.realpath(target_dir) != disk_real else ""))
+    if name not in ("base", "delta", "docker"):
+        owned_dir = ""
+    elif raw_target not in ("", ".", "/"):
+        owned_dir = target_dir if os.path.realpath(target_dir) != disk_real else ""
+    elif name == "delta":
+        owned_dir = eff_upper_dir
+    elif name == "docker":
+        owned_dir = os.path.join(disk, "docker")
+    else:
+        owned_dir = target_dir if os.path.realpath(target_dir) != disk_real else ""
     peer_url = str(entry.get("peerUrl") or "")
     return {
         "name": name, "phase": phase, "target_dir": target_dir, "owned_dir": owned_dir, "raw_target": raw_target,
@@ -1364,11 +1391,21 @@ def sync_lazy_layers(direct_path: str, out_path: str, *, snap_url: str = "", tok
         }
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    tmp_p = f"{out_path}.tmp.{os.getpid()}"
-    with open(tmp_p, "w", encoding="utf-8") as f:
-        json.dump({"layers": layers}, f, separators=(",", ":"))
-    os.chmod(tmp_p, 0o600)
-    os.replace(tmp_p, out_path)
+    tmp_p = f"{out_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with suppress(OSError):
+        os.unlink(tmp_p)
+    tmp_fd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            tmp_fd = -1
+            json.dump({"layers": layers}, f, separators=(",", ":"))
+        os.chmod(tmp_p, 0o600)
+        os.replace(tmp_p, out_path)
+    except Exception:
+        _close_quiet(tmp_fd)
+        with suppress(OSError):
+            os.unlink(tmp_p)
+        raise
 
 
 def _restore_direct_layer(layer: dict[str, object], *, range_threshold: int, range_chunk: int, range_workers: int, read_timeout: float) -> None:
@@ -1402,8 +1439,11 @@ def _restore_direct_layer(layer: dict[str, object], *, range_threshold: int, ran
             if owned_dir:
                 _clean_owned_dir(owned_dir)
             raise
-        except Exception:
-            if owned_dir:
+        except HttpStatusError as e:
+            if owned_dir and e.status != 404 and not getattr(e, "_sbx_no_extract", False):
+                _clean_owned_dir(owned_dir)
+        except Exception as e:
+            if owned_dir and not getattr(e, "_sbx_no_extract", False):
                 _clean_owned_dir(owned_dir)
 
     if not restored_via_cache:
@@ -1432,12 +1472,32 @@ def restore_direct_manifest(
     os.makedirs(os.path.join(disk, "docker"), exist_ok=True)
     _check_disk_fit(disk, sum(max(int(l.get("unpacked_bytes") or 0), int(l.get("size_bytes") or 0)) for l in selected))
 
+    core_names = {"base", "delta", "docker"}
+    core_layers = [l for l in selected if str(l["name"]) in core_names]
+    custom_layers = [l for l in selected if str(l["name"]) not in core_names]
+    order_delta_first = any(str(l["name"]) == "delta" for l in core_layers) and bool(custom_layers)
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(selected))), thread_name_prefix="direct-layer") as pool:
-        for fut in as_completed([
-            pool.submit(_restore_direct_layer, layer, range_threshold=range_threshold, range_chunk=range_chunk, range_workers=range_workers, read_timeout=read_timeout)
-            for layer in selected
-        ]):
-            fut.result()
+        if order_delta_first:
+            core_futs = {
+                str(l["name"]): pool.submit(_restore_direct_layer, l, range_threshold=range_threshold, range_chunk=range_chunk, range_workers=range_workers, read_timeout=read_timeout)
+                for l in core_layers
+            }
+            core_futs["delta"].result()
+            custom_futs = [
+                pool.submit(_restore_direct_layer, l, range_threshold=range_threshold, range_chunk=range_chunk, range_workers=range_workers, read_timeout=read_timeout)
+                for l in custom_layers
+            ]
+            for name_k, fut in core_futs.items():
+                if name_k != "delta":
+                    fut.result()
+            for fut in as_completed(custom_futs):
+                fut.result()
+        else:
+            for fut in as_completed([
+                pool.submit(_restore_direct_layer, layer, range_threshold=range_threshold, range_chunk=range_chunk, range_workers=range_workers, read_timeout=read_timeout)
+                for layer in selected
+            ]):
+                fut.result()
     names = {str(l["name"]) for l in selected}
     if "base" in names and phase in ("sync", "all"):
         _finalize_base_dir(disk, "docker" not in names and "docker" not in skip)
@@ -1689,14 +1749,14 @@ def upload_stream(
 
     max_workers = max(1, workers)
     sem, s3_reachable, fallback_lock = threading.BoundedSemaphore(max_workers), threading.Event(), threading.Lock()
-    fallback_parts, futures = [], []
+    fell_back, fallback_parts, futures = False, [], []
     total_bytes, total_retries = len(part1) + len(carry), 0
 
     def upload_part_task(purl: str, pdata: bytes) -> tuple[str, int]:
         try:
             res = _put_bytes_with_retry(purl, pdata, content_type, connect_timeout=DEFAULT_CONNECT_TIMEOUT, timeout=timeout, expect_etag=True)
             with fallback_lock:
-                if not s3_reachable.is_set():
+                if not fell_back and not s3_reachable.is_set():
                     s3_reachable.set()
                     fallback_parts.clear()
             return res
@@ -1708,7 +1768,7 @@ def upload_stream(
         sem.acquire()
         if not s3_reachable.is_set():
             with fallback_lock:
-                if not s3_reachable.is_set():
+                if not fell_back and not s3_reachable.is_set():
                     fallback_parts.append(pdata)
         futures.append((pnum, pool.submit(upload_part_task, purl, pdata)))
 
@@ -1718,8 +1778,12 @@ def upload_stream(
                 with suppress(Exception):
                     fut.result()
 
-    def fallback_to_proxy() -> dict[str, object]:
+    def fallback_to_proxy(cause: Exception | None = None) -> dict[str, object]:
+        nonlocal fell_back
         with fallback_lock:
+            if s3_reachable.is_set():
+                raise cause if cause is not None else RuntimeError("S3 upload already reachable")
+            fell_back = True
             buffered = list(fallback_parts)
             fallback_parts.clear()
         drain_pending()
@@ -1728,13 +1792,13 @@ def upload_stream(
             buffered.append(bytes(carry))
         return upload_via_proxy(buffered, stream, 0)
 
-    def check_fut(fut: Future[tuple[str, int]]) -> bool:
+    def check_fut(fut: Future[tuple[str, int]]) -> Exception | None:
         try:
             fut.result()
-            return True
-        except Exception:
+            return None
+        except Exception as exc:
             if not s3_reachable.is_set():
-                return False
+                return exc
             raise
 
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="s3-mp") as pool:
@@ -1742,11 +1806,11 @@ def upload_stream(
             submit_part(pool, 1, part1)
             next_pnum = 2
             while True:
-                if not s3_reachable.is_set() and len(fallback_parts) >= 2 and not check_fut(futures[0][1]):
-                    return fallback_to_proxy()
+                if not s3_reachable.is_set() and len(fallback_parts) >= 2 and (err := check_fut(futures[0][1])) is not None:
+                    return fallback_to_proxy(err)
                 for _, fut in futures:
-                    if fut.done() and not check_fut(fut):
-                        return fallback_to_proxy()
+                    if fut.done() and (err := check_fut(fut)) is not None:
+                        return fallback_to_proxy(err)
                 if len(carry) >= part_size_bytes:
                     submit_part(pool, next_pnum, bytes(carry[:part_size_bytes]))
                     del carry[:part_size_bytes]
@@ -1756,8 +1820,8 @@ def upload_stream(
                     break
                 carry.extend(chunk)
                 total_bytes += len(chunk)
-            if not s3_reachable.is_set() and not check_fut(futures[0][1]):
-                return fallback_to_proxy()
+            if not s3_reachable.is_set() and (err := check_fut(futures[0][1])) is not None:
+                return fallback_to_proxy(err)
             while len(carry) >= part_size_bytes:
                 submit_part(pool, next_pnum, bytes(carry[:part_size_bytes]))
                 del carry[:part_size_bytes]
@@ -1857,6 +1921,9 @@ def _cmd_check_fit(args: argparse.Namespace) -> int:
                 for p_name in ("base", "delta", "docker")
                 if p_name not in skip and isinstance(ps := spec.get(p_name), dict) and not (args.skip_rafs and str(ps.get("format") or "").strip().lower() == "rafs")
             )
+    if args.print_bytes:
+        print(req_bytes)
+        return 0
     _check_disk_fit(args.disk, req_bytes, args.backing)
     return 0
 
@@ -1905,7 +1972,7 @@ def main(argv: list[str] | None = None) -> int:
         "docker-digest": [(("dir",), {})],
         "plan": [(("--disk",), {"required": True}), (("--meta",), {"default": ""}), (("--upper-dir",), {"default": ""}), (("--docker-dir",), {"default": ""}), (("--base-dir",), {"default": ""}), (("--rebase-delta-bytes",), {"type": int, "default": DEFAULT_REBASE_DELTA_BYTES}), (("--min-rebase-bytes",), {"type": int, "default": DEFAULT_MIN_REBASE_BYTES}), (("--rebase-ratio",), {"type": float, "default": DEFAULT_REBASE_RATIO}), (("--shell",), {"action": "store_true"})],
         "merge": [(("--disk",), {"required": True}), (("--dest",), {"required": True}), (("--upper-dir",), {"default": ""}), (("--base-dir",), {"default": ""}), (("--opaque-xattr",), {"default": "trusted.overlay.opaque"}), (("--whiteout-xattr",), {"default": ""}), (("--bytes-file",), {"default": ""})],
-        "check-fit": [(("--disk",), {"required": True}), (("--backing",), {"default": ""}), (("--direct-json",), {"default": ""}), (("--restore-json",), {"default": ""}), (("--skip-part",), {"action": "append", "default": []}), (("--skip-rafs",), {"action": "store_true"}), (("--phase",), {"choices": ("sync", "async", "all"), "default": "sync"})],
+        "check-fit": [(("--disk",), {"required": True}), (("--backing",), {"default": ""}), (("--direct-json",), {"default": ""}), (("--restore-json",), {"default": ""}), (("--skip-part",), {"action": "append", "default": []}), (("--skip-rafs",), {"action": "store_true"}), (("--phase",), {"choices": ("sync", "async", "all"), "default": "sync"}), (("--print-bytes",), {"action": "store_true"})],
         "sync-lazy-layers": [(("--direct-json",), {"required": True}), (("--out",), {"required": True}), (("--snap-url",), {"default": ""}), (("--token-file",), {"default": ""}), (("--keep-existing",), {"action": "store_true"})],
         "sync-ca": [(("root",), {}), (("src",), {"nargs": "?", "default": ""}), (("ca_hash",), {"nargs": "?", "default": ""})],
         "restore": [(("--url",), {"required": True}), (("--token-file",), {"required": True}), (("--disk",), {"required": True}), (("--restore-json",), {"required": True}), (("--upper-parent",), {"default": ""}), (("--skip-part",), {"action": "append", "default": []}), (("--workers",), {"type": int, "default": 3}), (("--proxy-only",), {"action": "store_true"})],
