@@ -682,6 +682,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const prebuiltManifestP = first && parsedPrebuilt?.kind === "s3" ? settled(bucketP.then((b) => aws.readSnapshotManifest(b, parsedPrebuilt.id))) : null
     const mainFindP = first && !request.image.spec.prebuilt && images.find ? settled(images.find(request.image.spec, `linux/${defaultArch}`)) : null
     const customSidecarFindP = images.find ? Promise.all(customSidecars.map((s) => settled(images.find!(s.image, `linux/${defaultArch}`)))) : null
+    const customIdentitySidecars = customSidecars.filter((s) => s.identityToken)
+    const customSidecarSaP = customIdentitySidecars.length ? k8s.get("serviceaccount", config.sidecarServiceAccount).catch(() => null) : null
     const blobCacheP = snapManifestP || prebuiltManifestP ? settled(loadBlobCacheInfo()) : null
 
     type ClusterFetch = { readonly fromCache: boolean; readonly nodes: ReadonlyArray<KubeObject> | null; readonly pods: ReadonlyArray<KubeObject> | null; readonly fetchedAtMs?: number; readonly podsResourceVersion?: string }
@@ -707,7 +709,12 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       )
     }
 
-    const [stateRes, bucket] = await Promise.all([clusterStateP, bucketP])
+    const [stateRes, bucket, customSidecarSa] = await Promise.all([clusterStateP, bucketP, customSidecarSaP])
+    if (customIdentitySidecars.length && !customSidecarSa) {
+      throw fail(
+        `custom sidecar ${customIdentitySidecars.map((s) => `"${s.name}"`).join(", ")} requests identityToken, which requires ServiceAccount "${config.sidecarServiceAccount}" in namespace "${ns}" (the shared node-proxy ServiceAccount is isolated in "${systemNs}"; create a dedicated ServiceAccount in "${ns}" with its own IAM trust policy to opt in)`,
+      )
+    }
     let clusterFetch: ClusterFetch = stateRes.ok ? stateRes.value : { fromCache: false, nodes: null, pods: null }
     let earlyExisting: KubeObject[] | null = null
     if (!clusterFetch.fromCache) {
@@ -1398,13 +1405,22 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   }
 
   const identity = async (sidecar: string) => {
-    const issuer = (await aws.describeCluster(config.cluster)).identity?.oidc?.issuer
+    const resolveSidecarNs = async (): Promise<string> => {
+      if (sidecar !== "edge") return ns
+      if (k8s) return (await detectSystemNamespace()) ?? ns
+      const known = sharedProxies.knownSystemNamespace()
+      if (known) return known
+      const r = await kubectl(["get", "namespace", systemNs, "-o", "json"], { namespaced: false, timeoutMs: 10_000 }).catch(() => null)
+      return r?.code === 0 ? systemNs : ns
+    }
+    const [described, saNs] = await Promise.all([aws.describeCluster(config.cluster), resolveSidecarNs()])
+    const issuer = described.identity?.oidc?.issuer
     if (!issuer) throw fail(`EKS cluster ${config.cluster} has no OIDC issuer`)
     return {
       issuer,
       audience: "sts.amazonaws.com",
-      subjects: [`system:serviceaccount:${ns}:${config.sidecarServiceAccount}`],
-      account: `${config.description}, service account ${config.sidecarServiceAccount} (sidecar ${sidecar})`,
+      subjects: [`system:serviceaccount:${saNs}:${config.sidecarServiceAccount}`],
+      account: `${config.description}, service account ${saNs}/${config.sidecarServiceAccount} (sidecar ${sidecar})`,
     }
   }
 
