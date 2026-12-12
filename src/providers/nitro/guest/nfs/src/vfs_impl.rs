@@ -180,7 +180,15 @@ impl NfsVfs {
                     .then(|| st.by_mount.iter().find(|(mp, _)| mp.ends_with(trimmed)).map(|(_, &id)| id))
                     .flatten()
             });
-        pid_opt.and_then(|id| st.remove_part(id)).map(|p| vec![p.mountpoint.clone()]).unwrap_or_default()
+        let Some(removed) = pid_opt.and_then(|id| st.remove_part(id)) else {
+            return Vec::new();
+        };
+        for other in st.by_id.values() {
+            if other.rank > removed.rank {
+                other.opaque_cache.lock().unwrap().clear();
+            }
+        }
+        vec![removed.mountpoint.clone()]
     }
 
     pub fn unmount_all(&self, keep_base: bool) -> Vec<String> {
@@ -190,7 +198,22 @@ impl NfsVfs {
             .iter()
             .filter_map(|(&id, p)| (!(keep_base && p.part_name == "base")).then_some(id))
             .collect();
-        ids.into_iter().filter_map(|id| st.remove_part(id).map(|p| p.mountpoint.clone())).collect()
+        let mut removed = Vec::with_capacity(ids.len());
+        let mut min_rank: Option<u32> = None;
+        for id in ids {
+            if let Some(p) = st.remove_part(id) {
+                min_rank = Some(min_rank.map_or(p.rank, |r| r.min(p.rank)));
+                removed.push(p.mountpoint.clone());
+            }
+        }
+        if let Some(r) = min_rank {
+            for other in st.by_id.values() {
+                if other.rank > r {
+                    other.opaque_cache.lock().unwrap().clear();
+                }
+            }
+        }
+        removed
     }
 
     pub fn active_mountpoints(&self) -> Vec<String> {
@@ -279,9 +302,10 @@ impl NfsVfs {
         }
 
         let mut rel_parts: Vec<Vec<u8>> = Vec::new();
+        let mut visited: HashSet<u64> = HashSet::new();
         let mut cur = dir_nid;
-        for _ in 0..64 {
-            if cur == part.image.root_nid {
+        while cur != part.image.root_nid && rel_parts.len() < 256 {
+            if !visited.insert(cur) {
                 break;
             }
             let Ok(Some(parent)) = part.image.lookup_child(cur, b"..") else { break };
@@ -294,6 +318,11 @@ impl NfsVfs {
             let Some(seg) = found else { break };
             rel_parts.push(seg);
             cur = parent.nid;
+        }
+        if cur != part.image.root_nid {
+            let entry = Arc::new(OpaqueCacheEntry { hidden_names: Vec::new(), name_to_wh_fid: HashMap::new() });
+            part.opaque_cache.lock().unwrap().insert(dir_nid, entry.clone());
+            return entry;
         }
         rel_parts.reverse();
 

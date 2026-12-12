@@ -1,6 +1,6 @@
 //! 1-RTT `.rafs` EOF trailer (`rafs.blob.toc` / `image.boot` / `blob.meta`) parser.
 
-use crate::rafs::{combine_blob_meta, decompress_bytes, le_u32, le_u64, CompAlgo};
+use crate::rafs::{combine_blob_meta, decompress_bytes_capped, le_u32, le_u64, CompAlgo, MAX_TOC_UNCOMP_BYTES};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -181,10 +181,19 @@ pub fn decompress_toc_slice(
         TOC_FLAG_LZ4_BLOCK => CompAlgo::Lz4Block,
         other => return Err(format!("unsupported compressor flags {other:#x} for {label}")),
     };
-    let out = decompress_bytes(
+    if algo != CompAlgo::None && expected_len == 0 {
+        return Err(format!("compressed {label} TOC entry missing uncompressed size"));
+    }
+    let exp_usize = if expected_len > 0 {
+        Some(usize::try_from(expected_len).map_err(|_| format!("{label} size overflow"))?)
+    } else {
+        None
+    };
+    let out = decompress_bytes_capped(
         Cow::Borrowed(raw),
         algo,
-        (expected_len > 0).then_some(expected_len as usize),
+        exp_usize,
+        MAX_TOC_UNCOMP_BYTES,
         label,
     )?;
     if expected_sha256.iter().any(|&b| b != 0) && Sha256::digest(&out).as_slice() != expected_sha256 {

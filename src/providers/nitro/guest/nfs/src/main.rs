@@ -315,8 +315,11 @@ async fn handle_mount_stack(ctx: &Arc<AppCtx>, req: MountStackReq) -> Result<ser
             let (boot_bytes, blob_meta_opt, toc, rtts) = reg.extract_boot(&l.part, l.toc_hint).await?;
             let mut img = RafsImage::from_boot(boot_bytes, blob_meta_opt)?;
             for (bidx, bdesc) in img.missing_blob_metas() {
-                let ci_len = bdesc.ci_compressed_size as usize;
-                let fetched = reg.fetch_exact_range(&l.part, bdesc.ci_offset, ci_len + rafs::BLOB_CCT_HEADER_SIZE).await?;
+                let ci_len = usize::try_from(bdesc.ci_compressed_size)
+                    .map_err(|_| "ci_compressed_size overflow".to_string())?;
+                let fetch_len = ci_len.checked_add(rafs::BLOB_CCT_HEADER_SIZE)
+                    .ok_or_else(|| "ci_compressed_size + header overflow".to_string())?;
+                let fetched = reg.fetch_exact_range(&l.part, bdesc.ci_offset, fetch_len).await?;
                 img.set_blob_meta(bidx, decompress_blob_meta(&fetched[..ci_len], &fetched[ci_len..], &bdesc)?)?;
             }
             Ok::<_, String>((idx, l, img, toc.total_size, rtts, t0.elapsed().as_millis()))
@@ -333,7 +336,8 @@ async fn handle_mount_stack(ctx: &Arc<AppCtx>, req: MountStackReq) -> Result<ser
     }
 
     let (mut max_rtts, pid) = (1u32, std::process::id());
-    let (mut mounts_out, mut newly_mounted) = (Vec::with_capacity(prepared.len()), Vec::new());
+    let (mut mounts_out, mut newly_mounted, mut newly_mounted_parts) =
+        (Vec::with_capacity(prepared.len()), Vec::new(), Vec::<String>::new());
 
     for entry in prepared {
         let (l, img, tot_sz, rtts, prep_ms) = entry.unwrap();
@@ -353,10 +357,14 @@ async fn handle_mount_stack(ctx: &Arc<AppCtx>, req: MountStackReq) -> Result<ser
                 .map_err(|e| format!("mount join: {e}"))?
             {
                 ctx.vfs.unmount_by_mount_or_part(&l.part);
+                for prev in &newly_mounted_parts {
+                    ctx.vfs.unmount_by_mount_or_part(prev);
+                }
                 let _ = tokio::task::spawn_blocking(move || umount_kernel_paths(&newly_mounted)).await;
                 return Err(err);
             }
             newly_mounted.push(mp.clone());
+            newly_mounted_parts.push(l.part.clone());
         }
         if !prefetch_spans.is_empty() {
             ctx.vfs.fetcher().spawn_prefetch_spans(layer_id, l.part.clone(), prefetch_spans);
@@ -530,7 +538,9 @@ async fn run_daemon_async(
     let cache_mb = std::env::var("SBX_NFS_CACHE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_CACHE_MB);
     let vfs = NfsVfs::new(ChunkFetcher::new(reg.clone(), cache_mb), !args.no_mount);
 
-    let nfs_srv = NfsServer::bind("127.0.0.1:0", vfs.clone()).await.map_err(|e| format!("bind nfs3 server: {e}"))?;
+    let nfs_srv = NfsServer::bind_with_opts("127.0.0.1:0", vfs.clone(), !args.no_mount)
+        .await
+        .map_err(|e| format!("bind nfs3 server: {e}"))?;
     let nfs_port = nfs_srv.port();
     tokio::spawn(async move { let _ = nfs_srv.serve_forever().await; });
 

@@ -15,6 +15,9 @@ const PROG_UNAVAIL: u32 = 1;
 const PROG_MISMATCH: u32 = 2;
 const PROC_UNAVAIL: u32 = 3;
 const GARBAGE_ARGS: u32 = 4;
+const MSG_DENIED: u32 = 1;
+const AUTH_ERROR: u32 = 1;
+const AUTH_BADCRED: u32 = 1;
 
 const PROG_NFS: u32 = 100_003;
 const PROG_MOUNT: u32 = 100_005;
@@ -31,13 +34,19 @@ pub struct NfsServer {
     listener: TcpListener,
     port: u16,
     vfs: Arc<NfsVfs>,
+    require_priv_port: bool,
 }
 
 impl NfsServer {
+    #[cfg(test)]
     pub async fn bind(addr: &str, vfs: NfsVfs) -> io::Result<Self> {
+        Self::bind_with_opts(addr, vfs, false).await
+    }
+
+    pub async fn bind_with_opts(addr: &str, vfs: NfsVfs, require_priv_port: bool) -> io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let port = listener.local_addr()?.port();
-        Ok(Self { listener, port, vfs: Arc::new(vfs) })
+        Ok(Self { listener, port, vfs: Arc::new(vfs), require_priv_port })
     }
 
     pub fn port(&self) -> u16 {
@@ -46,11 +55,14 @@ impl NfsServer {
 
     pub async fn serve_forever(self) -> io::Result<()> {
         loop {
-            let (sock, _) = self.listener.accept().await?;
+            let (sock, peer) = self.listener.accept().await?;
+            if self.require_priv_port && peer.port() >= 1024 {
+                continue;
+            }
             let _ = sock.set_nodelay(true);
-            let vfs = self.vfs.clone();
+            let (vfs, require_auth_sys) = (self.vfs.clone(), self.require_priv_port);
             tokio::spawn(async move {
-                let _ = handle_tcp_conn(sock, vfs).await;
+                let _ = handle_tcp_conn(sock, vfs, require_auth_sys).await;
             });
         }
     }
@@ -79,7 +91,7 @@ async fn read_rpc_record(rd: &mut tokio::net::tcp::OwnedReadHalf) -> io::Result<
     }
 }
 
-async fn handle_tcp_conn(sock: TcpStream, vfs: Arc<NfsVfs>) -> io::Result<()> {
+async fn handle_tcp_conn(sock: TcpStream, vfs: Arc<NfsVfs>, require_auth_sys: bool) -> io::Result<()> {
     let (mut rd, mut wr) = sock.into_split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
 
@@ -95,7 +107,7 @@ async fn handle_tcp_conn(sock: TcpStream, vfs: Arc<NfsVfs>) -> io::Result<()> {
     while let Some(rec) = read_rpc_record(&mut rd).await? {
         let (vfs_c, tx_c) = (vfs.clone(), tx.clone());
         tokio::spawn(async move {
-            let _ = tx_c.send(dispatch_rpc(&rec, &vfs_c).await).await;
+            let _ = tx_c.send(dispatch_rpc(&rec, &vfs_c, require_auth_sys).await).await;
         });
     }
     drop(tx);
@@ -114,7 +126,7 @@ impl<'a> XdrReader<'a> {
     }
 
     pub(crate) fn take<const N: usize>(&mut self) -> Result<[u8; N], ()> {
-        if self.pos + N > self.buf.len() {
+        if self.pos.checked_add(N).is_none_or(|e| e > self.buf.len()) {
             return Err(());
         }
         let out: [u8; N] = self.buf[self.pos..self.pos + N].try_into().unwrap();
@@ -133,7 +145,7 @@ impl<'a> XdrReader<'a> {
     pub(crate) fn opaque(&mut self) -> Result<&'a [u8], ()> {
         let len = self.u32()? as usize;
         let total = len.checked_add((4 - (len % 4)) % 4).ok_or(())?;
-        if self.pos + total > self.buf.len() {
+        if self.pos.checked_add(total).is_none_or(|e| e > self.buf.len()) {
             return Err(());
         }
         let slice = &self.buf[self.pos..self.pos + len];
@@ -217,7 +229,75 @@ fn decode_fh_or_stale(out: &mut Vec<u8>, vfs: &NfsVfs, fh: &[u8]) -> Option<u64>
     }
 }
 
-async fn dispatch_rpc(rec: &[u8], vfs: &Arc<NfsVfs>) -> Vec<u8> {
+#[derive(Debug, Clone)]
+enum RpcCred {
+    Null,
+    Sys { uid: u32, gid: u32, aux_gids: Vec<u32> },
+    Other,
+}
+
+fn parse_cred(flavor: u32, body: &[u8]) -> Result<RpcCred, ()> {
+    match flavor {
+        0 => Ok(RpcCred::Null),
+        1 => {
+            let mut crd = XdrReader::new(body);
+            let _stamp = crd.u32()?;
+            let _mach = crd.opaque()?;
+            let (uid, gid, glen) = (crd.u32()?, crd.u32()?, crd.u32()?);
+            if glen > 64 {
+                return Err(());
+            }
+            let mut aux_gids = Vec::with_capacity(glen as usize);
+            for _ in 0..glen {
+                aux_gids.push(crd.u32()?);
+            }
+            Ok(RpcCred::Sys { uid, gid, aux_gids })
+        }
+        _ => Ok(RpcCred::Other),
+    }
+}
+
+fn allowed_access(a: &VfsAttr, cred: &RpcCred) -> u32 {
+    let mut allowed = 0u32;
+    match cred {
+        RpcCred::Sys { uid: 0, .. } => {
+            allowed |= ACCESS3_READ;
+            if a.ftype == 2 {
+                allowed |= ACCESS3_LOOKUP | ACCESS3_EXECUTE;
+            } else if (a.mode & 0o111) != 0 {
+                allowed |= ACCESS3_EXECUTE;
+            }
+        }
+        RpcCred::Sys { uid, gid, aux_gids } => {
+            let perm = if *uid == a.uid {
+                (a.mode >> 6) & 0o7
+            } else if *gid == a.gid || aux_gids.contains(&a.gid) {
+                (a.mode >> 3) & 0o7
+            } else {
+                a.mode & 0o7
+            };
+            if (perm & 0o4) != 0 {
+                allowed |= ACCESS3_READ;
+            }
+            if (perm & 0o1) != 0 {
+                allowed |= if a.ftype == 2 { ACCESS3_LOOKUP | ACCESS3_EXECUTE } else { ACCESS3_EXECUTE };
+            }
+        }
+        RpcCred::Null => {
+            let perm = a.mode & 0o7;
+            if (perm & 0o4) != 0 {
+                allowed |= ACCESS3_READ;
+            }
+            if (perm & 0o1) != 0 {
+                allowed |= if a.ftype == 2 { ACCESS3_LOOKUP | ACCESS3_EXECUTE } else { ACCESS3_EXECUTE };
+            }
+        }
+        RpcCred::Other => {}
+    }
+    allowed
+}
+
+async fn dispatch_rpc(rec: &[u8], vfs: &Arc<NfsVfs>, require_auth_sys: bool) -> Vec<u8> {
     let mut rd = XdrReader::new(rec);
     let mut out = Vec::with_capacity(256);
     let Ok(xid) = rd.u32() else {
@@ -238,10 +318,16 @@ async fn dispatch_rpc(rec: &[u8], vfs: &Arc<NfsVfs>) -> Vec<u8> {
         put_u32s(&mut out, &[xid, RPC_REPLY, 1, 0, 2, 2]);
         return out;
     }
-    if rd.u32().is_err() || rd.opaque().is_err() || rd.u32().is_err() || rd.opaque().is_err() {
+    let (Ok(cred_flavor), Ok(cred_body), Ok(_verf_flavor), Ok(_verf_body)) =
+        (rd.u32(), rd.opaque(), rd.u32(), rd.opaque())
+    else {
         put_accept_hdr(&mut out, xid, GARBAGE_ARGS);
         return out;
-    }
+    };
+    let Ok(cred) = parse_cred(cred_flavor, cred_body) else {
+        put_u32s(&mut out, &[xid, RPC_REPLY, MSG_DENIED, AUTH_ERROR, AUTH_BADCRED]);
+        return out;
+    };
     if !matches!(prog, PROG_MOUNT | PROG_NFS | PROG_NFSACL) {
         put_accept_hdr(&mut out, xid, PROG_UNAVAIL);
         return out;
@@ -251,11 +337,15 @@ async fn dispatch_rpc(rec: &[u8], vfs: &Arc<NfsVfs>) -> Vec<u8> {
         put_u32s(&mut out, &[3, 3]);
         return out;
     }
+    if require_auth_sys && prog == PROG_NFS && proc_num != 0 && !matches!(cred, RpcCred::Sys { .. }) {
+        put_u32s(&mut out, &[xid, RPC_REPLY, MSG_DENIED, AUTH_ERROR, AUTH_BADCRED]);
+        return out;
+    }
 
     let res = match prog {
         PROG_MOUNT => handle_mount3(xid, proc_num, &mut rd, vfs, &mut out),
         PROG_NFSACL => handle_nfsacl3(xid, proc_num, &mut rd, vfs, &mut out),
-        PROG_NFS => handle_nfs3(xid, proc_num, &mut rd, vfs, &mut out).await,
+        PROG_NFS => handle_nfs3(xid, proc_num, &mut rd, vfs, &cred, &mut out).await,
         _ => unreachable!(),
     };
     if res.is_err() {
@@ -392,6 +482,7 @@ async fn handle_nfs3(
     proc_num: u32,
     rd: &mut XdrReader<'_>,
     vfs: &NfsVfs,
+    cred: &RpcCred,
     out: &mut Vec<u8>,
 ) -> Result<(), ()> {
     match proc_num {
@@ -432,14 +523,7 @@ async fn handle_nfs3(
             };
             match vfs.getattr(fid) {
                 Ok(a) => {
-                    let allowed = ACCESS3_READ
-                        | if a.ftype == 2 {
-                            ACCESS3_LOOKUP | ACCESS3_EXECUTE
-                        } else if (a.mode & 0o111) != 0 {
-                            ACCESS3_EXECUTE
-                        } else {
-                            0
-                        };
+                    let allowed = allowed_access(&a, cred);
                     put_u32(out, 0);
                     put_post_op_attr(out, Some(&a));
                     put_u32(out, req_access & allowed);

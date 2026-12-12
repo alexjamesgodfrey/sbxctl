@@ -1,7 +1,7 @@
 //! Async HTTP Range + local-file chunk fetcher, URL refresh/failover registry,
 //! per-chunk singleflight deduplication, and byte-bounded LRU cache.
 
-use crate::rafs::{decompress_bytes, BlockRef, CompAlgo, PrefetchSpan};
+use crate::rafs::{decompress_bytes_capped, BlockRef, CompAlgo, PrefetchSpan, MAX_CHUNK_UNCOMP_BYTES};
 use crate::toc::{extract_boot_and_meta, TailError, TocInfo, DEFAULT_TOC_HINT_BYTES};
 use lru::LruCache;
 use reqwest::header::RANGE;
@@ -116,6 +116,22 @@ fn is_auth_refresh_status(status: u16, body: &[u8]) -> bool {
         || (status == 502
             && (body.windows(8).any(|w| w == b"HTTP 403" || w == b"HTTP 401")
                 || body.windows(12).any(|w| w == b"ExpiredToken")))
+}
+
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > cap as u64 {
+            return Err(format!("HTTP body Content-Length {cl} exceeds {cap} cap"));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("HTTP read body: {e}"))? {
+        if out.len().checked_add(chunk.len()).is_none_or(|n| n > cap) {
+            return Err(format!("HTTP body exceeds {cap} cap"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -248,7 +264,7 @@ impl LayerRegistry {
             .clone();
         let _guard = rlock.lock().await;
         let cur = self.get(part).ok_or_else(|| format!("unknown layer {part:?}"))?;
-        if !cur.url.is_empty() && cur.url != prev_url {
+        if !cur.url.is_empty() && cur.url != prev_url && cur.fallback_url != prev_url {
             return Ok(cur);
         }
         if cur.refresh_url.is_empty() || cur.refresh_token_file.is_empty() {
@@ -265,7 +281,7 @@ impl LayerRegistry {
             .header("X-Sbx-Snapshot-Token", tok)
             .send().await.map_err(|e| format!("refresh request failed: {e}"))?;
         let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(|e| format!("refresh body read: {e}"))?;
+        let body = read_body_capped(resp, 1024 * 1024).await.map_err(|e| format!("refresh body read: {e}"))?;
         if status != 200 {
             return Err(format!("refresh URL returned HTTP {status}"));
         }
@@ -277,7 +293,7 @@ impl LayerRegistry {
             .find(|s| !s.is_empty())
             .ok_or_else(|| "refresh response contained no primary URL".to_string())?;
         let primary = validate_http_url(primary, "refreshed primary")?;
-        let fb_cand = [p.fallback_url.as_str(), p.s3_url.as_str()]
+        let fb_cand = [p.fallback_url.as_str(), p.s3_url.as_str(), p.url.as_str()]
             .into_iter()
             .map(str::trim)
             .find(|s| !s.is_empty() && *s != primary)
@@ -349,11 +365,7 @@ impl LayerRegistry {
                 let hdr = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
                 let cr = hdr("content-range");
                 let cl_hdr = hdr("content-length");
-                let b = resp.bytes().await.map_err(|e| format!("HTTP read body: {e}"))?;
-                if b.len() > MAX_HTTP_BODY {
-                    return Err(format!("HTTP body exceeds {MAX_HTTP_BODY} cap"));
-                }
-                let body = b.to_vec();
+                let body = read_body_capped(resp, MAX_HTTP_BODY).await?;
 
                 if is_auth_refresh_status(status, &body) && refresh_try == 0 && !cfg.refresh_url.is_empty() {
                     if let Ok(updated) = self.refresh_layer(part, &cur_url).await {
@@ -392,15 +404,15 @@ impl LayerRegistry {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let end = offset + (len as u64) - 1;
+        let end = offset.checked_add((len as u64).checked_sub(1).unwrap_or(0))
+            .ok_or_else(|| format!("range end overflow for {offset}+{len}"))?;
         let range = format!("bytes={offset}-{end}");
         let (status, cr, mut body) = self.fetch_range_raw(part, Some(&range)).await?;
         if status == 200 {
-            let start = offset as usize;
-            if start + len > body.len() {
-                return Err(format!("short HTTP 200 body for {range}: {}", body.len()));
-            }
-            return Ok(body.drain(start..start + len).collect());
+            let start = usize::try_from(offset).map_err(|_| format!("range start overflow: {offset}"))?;
+            let end_idx = start.checked_add(len).filter(|&e| e <= body.len())
+                .ok_or_else(|| format!("short HTTP 200 body for {range}: {}", body.len()))?;
+            return Ok(body.drain(start..end_idx).collect());
         }
         if let Some(ref cr_val) = cr {
             let (s, e, _tot) = parse_content_range(cr_val)?;
@@ -581,7 +593,7 @@ impl ChunkFetcher {
 
     fn decode_and_cache(&self, key: CacheKey, raw: Vec<u8>, blk: &BlockRef) -> Result<Arc<Vec<u8>>, String> {
         let algo = if blk.compressed { blk.comp_algo } else { CompAlgo::None };
-        let decoded = decompress_bytes(Cow::Owned(raw), algo, Some(blk.uncomp_chunk_len), "chunk")?;
+        let decoded = decompress_bytes_capped(Cow::Owned(raw), algo, Some(blk.uncomp_chunk_len), MAX_CHUNK_UNCOMP_BYTES, "chunk")?;
         let arc = Arc::new(decoded);
         self.cache.lock().unwrap().insert(key, arc.clone());
         Ok(arc)
