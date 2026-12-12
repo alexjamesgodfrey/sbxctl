@@ -3321,19 +3321,14 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       expect(claims[1]!.target.podToken).toBe(derivePodAgentToken(h.shared.agentMasterKey, "sbx", "warm-w2-1", "nonce-w2-1").podToken)
       expect(claims[1]!.payload.env.AWS_ACCESS_KEY_ID).toMatch(/^AKIASBX[A-Z2-7]{13}$/)
 
-      // find() and alive() succeed while async K8s PATCH is still gated, while streamBoot awaits PATCH before completing.
+      // streamBoot, find(), and alive() succeed while async K8s PATCH is still gated!
       const seenLines: string[] = []
-      const bootP = Effect.runPromise(created.streamBoot!("", (l) => seenLines.push(l)))
-      let bootDone = false
-      void bootP.then(() => { bootDone = true }, () => { bootDone = true })
+      expect((await Effect.runPromise(created.streamBoot!("", (l) => seenLines.push(l)))).ok).toBe(true)
+      expect(seenLines).toEqual(["S:booting", "E:ts:ip=100.64.0.7", "P:https://pair.example/xyz", "S:ready"])
       expect(await Effect.runPromise(service.find(created.id))).not.toBeNull()
       expect(await Effect.runPromise(created.alive)).toBe(true)
-      await Bun.sleep(15)
-      expect(bootDone).toBe(false)
 
       h.releasePatch()
-      expect((await bootP).ok).toBe(true)
-      expect(seenLines).toEqual(["S:booting", "E:ts:ip=100.64.0.7", "P:https://pair.example/xyz", "S:ready"])
       await waitUntil(() => h.srv.pods.get("warm-w2-1")?.metadata?.labels?.["sbxctl.dev/role"] === "sandbox")
       expect(h.srv.pods.get("warm-w2-1")!.metadata.labels["sbxctl.dev/sandbox"]).toBe("sbx-fast")
       expect(h.srv.pods.get("warm-w2-1")!.metadata.annotations[SHARED_PROXY_ANN]).toBe("1")
@@ -3935,6 +3930,24 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       expect(await Effect.runPromise(foundFresh!.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: { env: {}, sidecars: [], egress: [] }, getCompactBundle: async () => "H4sIAAAAAAAA/rbpin" }))).toEqual({ restored: true })
       expect(seenTargets.at(-1)?.certSha256).toBe(expectedCert)
       await Effect.runPromise(created.terminate)
+
+      // Immediate wake (no custom sidecars) skips waiting on a prior Terminating `warm-*` pod and claims fresh standby.
+      const priorTerminating = {
+        ...mkPr5Standby(hPin, "warm-prior-term", "10.77.2.219", "nonce-prior-term"),
+        metadata: {
+          name: "warm-prior-term",
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox", "sbxctl.dev/sandbox": "sbx-wake-fast", "sbxctl.dev/boot": "old1" },
+          deletionTimestamp: new Date().toISOString(),
+        },
+        status: { phase: "Running", podIP: "10.77.2.219" },
+      }
+      hPin.srv.pods.set("warm-prior-term", priorTerminating)
+      hPin.srv.pods.set("warm-wake-next", mkPr5Standby(hPin, "warm-wake-next", "10.77.2.220", "nonce-wake-next"))
+      const reqCountBeforeWake = hPin.srv.requests.length
+      const wokeFast = await Effect.runPromise(svcCreate.create(pr5Req(hPin, "sbx-wake-fast", "H4sIAAAAAAAA/wakefast"), { announceBuild: () => {} }))
+      expect(wokeFast.id).toStartWith("nitro:pod:warm-wake-next:")
+      expect(hPin.srv.requests.slice(reqCountBeforeWake).some((r) => r.query.includes("warm-prior-term"))).toBe(false)
+      await Effect.runPromise(wokeFast.terminate)
     } finally {
       hPin.cleanup()
     }

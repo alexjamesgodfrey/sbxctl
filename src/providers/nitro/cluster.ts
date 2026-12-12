@@ -1044,23 +1044,35 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       }
 
       const masterKey = sharedProxyInfo.agentMasterKey!
-      // Remove stopped/abandoned pods (including prior standby-claimed `warm-*` pods) and wait out
-      // any Terminating pods before standby claim or Wave B creates companions on the same sandbox key.
+      const hasCustomCompanions = customSidecars.length > 0
+      // Only wait on pre-existing Terminating/stopped pods before standby claim when this request
+      // creates deterministic companion resources on the same sandbox key (which would 409). For
+      // normal shared-proxy claims, warm standby picks a fresh `warm-*` pod with no name collision.
       if (existingPods.length > 0) {
         const terminating = existingPods.filter((p) => Boolean(p.metadata?.deletionTimestamp))
         const nonTerminating = existingPods.filter((p) => !p.metadata?.deletionTimestamp)
-        if (terminating.length > 0) {
-          for (const p of terminating) {
-            const name = String(p.metadata?.name ?? "")
-            if (name && !(await waitPodDeleted(name, p))) throw new NameInUse({ name: request.name })
+        if (hasCustomCompanions) {
+          if (terminating.length > 0) {
+            for (const p of terminating) {
+              const name = String(p.metadata?.name ?? "")
+              if (name && !(await waitPodDeleted(name, p))) throw new NameInUse({ name: request.name })
+            }
           }
-        }
-        if (nonTerminating.length > 0) {
-          await stop(pod, { wait: true })
+          if (nonTerminating.length > 0) {
+            await stop(pod, { wait: true })
+            for (const p of nonTerminating) {
+              const name = String(p.metadata?.name ?? "")
+              if (name && p.metadata?.labels?.[SANDBOX] !== pod) {
+                await k8s.deleteOne("pod", name, { ignoreNotFound: true, wait: true, timeoutMs: 180_000 })
+              }
+            }
+          }
+        } else if (nonTerminating.length > 0) {
+          await stop(pod, { wait: false })
           for (const p of nonTerminating) {
             const name = String(p.metadata?.name ?? "")
             if (name && p.metadata?.labels?.[SANDBOX] !== pod) {
-              await k8s.deleteOne("pod", name, { ignoreNotFound: true, wait: true, timeoutMs: 180_000 })
+              await k8s.deleteOne("pod", name, { ignoreNotFound: true, wait: false })
             }
           }
         }
@@ -1123,6 +1135,18 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             }
           }),
         )
+      }
+
+      // Cold-pod path: wait for any colliding existing pod on the deterministic `pod` name.
+      if (!hasCustomCompanions) {
+        const sameNamePod = existingPods.find((p) => p.metadata?.name === pod)
+        if (sameNamePod) {
+          if (sameNamePod.metadata?.deletionTimestamp) {
+            if (!(await waitPodDeleted(pod, sameNamePod))) throw new NameInUse({ name: request.name })
+          } else {
+            await stop(pod, { wait: true })
+          }
+        }
       }
 
       const bundleB64P = request.getCompactBundle ? settled(request.getCompactBundle()) : null

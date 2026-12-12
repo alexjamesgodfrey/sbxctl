@@ -544,7 +544,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
         await assertHealthy({ abortAgentClaim: !agentStarted, awaitPatch: true })
         return running
       }
-      bootStream.setFinalize(() => assertHealthy({ abortAgentClaim: !agentStarted, awaitPatch: true }))
+      bootStream.setFinalize(() => assertHealthy({ abortAgentClaim: !agentStarted }))
       return running
     }
     return null
