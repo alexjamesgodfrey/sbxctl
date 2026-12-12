@@ -20,6 +20,7 @@ import {
   readLaunchBundleText,
   runCmd,
   runLaunchLib,
+  runPyModule,
   startAgentFixture,
   waitForFile,
   waitReadyJson,
@@ -343,6 +344,49 @@ sleep 0.2
 
       // Agent stays healthy after closing tunnel and handling rejections
       expect((await fetch(`${base}/v1/health`, { headers: auth })).status).toBe(200)
+    },
+  )
+
+  test.skipIf(!hasPython)(
+    "PR #99: agent.py resets failed confirm-reserve claims, returns 409 on sbx-disk.lock LOCK_NB, exits /v1/exec on backgrounded pipes, and resolves absolute chroot",
+    async () => {
+      const dir = scope.mkTmpDir("sbx-agent-pr99-")
+      const { runDir, base, token } = await startAgentFixture(scope, dir, { POD_NAME: "warm-pr99-1" }, randomBytes(32).toString("hex"), { tls: true, withFifos: true })
+      const auth = { authorization: `Bearer ${token}`, "content-type": "application/json" }
+      const tlsFetch = (path: string, bodyObj: object) =>
+        fetch(`${base}${path}`, { method: "POST", headers: auth, body: JSON.stringify(bodyObj), tls: { rejectUnauthorized: false } } as unknown as RequestInit)
+
+      // 1. Reserve then fail confirming claim -> resets sbx-claimed so subsequent claim succeeds
+      expect((await tlsFetch("/v1/claim", { reserveOnly: true, reserveToken: "tok-pr99" })).status).toBe(200)
+      expect(existsSync(join(runDir, "sbx-claimed"))).toBe(true)
+      expect((await tlsFetch("/v1/claim", { reserveToken: "tok-pr99", snapshotFormat: "invalid-fmt", command: ["true"] })).status).toBe(400)
+      expect(existsSync(join(runDir, "sbx-claimed"))).toBe(false)
+      scope.trackChild(spawn("bash", ["-c", `IFS= read -r _ < ${JSON.stringify(join(runDir, "sbx-claim-fifo"))}`], { stdio: "ignore" }))
+      expect((await tlsFetch("/v1/claim", { diskMode: "ephemeral", diskGib: 10, command: ["true"] })).status).toBe(200)
+
+      // 2. Rollback returns 409 when sbx-disk.lock is held, then 200 after release
+      const lockFile = join(runDir, "sbx-disk.lock")
+      const lockReady = join(dir, "lock.held")
+      const lockStop = join(dir, "lock.release")
+      const lockHolder = scope.trackChild(spawn("python3", ["-c", `import fcntl, os, time\nfd = os.open(${JSON.stringify(lockFile)}, os.O_CREAT | os.O_RDWR, 0o600)\nfcntl.flock(fd, fcntl.LOCK_EX)\nopen(${JSON.stringify(lockReady)}, 'w').close()\nwhile not os.path.exists(${JSON.stringify(lockStop)}): time.sleep(0.02)\nfcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)`], { stdio: "ignore" }))
+      await waitForFile(lockReady)
+      expect((await tlsFetch("/v1/rollback", { snapKeyId: "s-lock", directRestoreJson: {} })).status).toBe(409)
+      expect(existsSync(join(runDir, "sbx-rollback-req"))).toBe(false)
+      writeFileSync(lockStop, "1")
+      await new Promise((res) => lockHolder.once("exit", res))
+      expect((await tlsFetch("/v1/rollback", { snapKeyId: "s-lock", directRestoreJson: {} })).status).toBe(200)
+
+      // 3. /v1/exec exits promptly when child spawns backgrounded process holding stdout/stderr open
+      const tExec = Date.now()
+      const exBg = await tlsFetch("/v1/exec", { cmd: ["sh", "-c", "sleep 5 &"], inSandbox: false })
+      expect(exBg.status).toBe(200)
+      const bgFrames = (await exBg.text()).trim().split("\n").map((l) => JSON.parse(l) as { t: string; code?: number })
+      expect(bgFrames.at(-1)).toEqual({ t: "x", code: 0 })
+      expect(Date.now() - tExec).toBeLessThan(2000)
+
+      // 4. _find_chroot_bin resolves absolute path before user env overrides PATH
+      const pyBin = await runPyModule(`import agent, os\nc = agent._find_chroot_bin()\nassert c == "chroot" or os.path.isabs(c)`)
+      expect(pyBin.status, pyBin.stderr).toBe(0)
     },
   )
 })

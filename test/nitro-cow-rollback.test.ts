@@ -536,6 +536,47 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
         expect(existsSync(join(sr.sb.diskDir, "upper", "old.txt"))).toBe(false)
         expect(readdirSync(sr.sb.diskDir).filter((n) => n.startsWith(".rb-trash."))).toEqual([])
       }
+
+      // PR #99 Tier-2: force sync wipe when free bytes < req_bytes even if >=1 GiB policy threshold
+      {
+        const blob = makeArchive({ "upper/fit.txt": "fit-sync\n" })
+        const fitSrv = await listenHttp(scope, (_req, _b, res) => res.writeHead(200, { "Content-Length": String(blob.length) }).end(blob))
+        const sbFit = makeLaunchSandbox(dir, "t2-req-sync", {
+          diskSubdirs: ["upper", "work", "base/upper", "docker"], shims: { busyMount: false },
+          extraEnv: { SBX_ROLLBACK_TRASH_MIN_FREE_KB: "1", SBX_TEST_DISK_FREE_KB: "2048" },
+        })
+        writeFileSync(join(sbFit.runDir, "sbx-disk-fs"), "bind\n")
+        writeFileSync(join(sbFit.diskDir, ".base-id"), "old-base\n")
+        writeFileSync(join(sbFit.diskDir, "upper", "old.txt"), "wipe-sync\n")
+        const stageFit = join(sbFit.runDir, "sbx-rollback-stage")
+        mkdirSync(stageFit, { recursive: true })
+        writeFileSync(join(stageFit, "rollback-meta.json"), JSON.stringify({ snapKeyId: "s-fit", targetBaseId: "b-fit", hasBase: true, hasDelta: false, hasDocker: false }))
+        writeFileSync(join(stageFit, "direct-restore.json"), JSON.stringify({ base: { compression: COMP, s3Url: `http://127.0.0.1:${fitSrv.port}/base.tar`, sizeBytes: blob.length, unpackedBytes: 5 * 1024 * 1024 } }))
+        const fitRes = await runLaunchLib(scope, "_sbx_do_rollback", { rtDir: sbFit.runtimeDir, env: sbFit.env, timeoutMs: 10_000 })
+        expect(fitRes.status, fitRes.stderr).toBe(0)
+        expect(fitRes.stderr).toContain("trash_wipe=sync")
+        expect(readFileSync(join(sbFit.diskDir, "base", "upper", "fit.txt"), "utf8")).toBe("fit-sync\n")
+      }
+
+      // PR #99: failed Tier-1 promote_base removes partial $DISK/base + .base-id so Tier-2 does not set same_base=1
+      {
+        const sbFailCp = makeLaunchSandbox(dir, "promote-fail", { diskSubdirs: ["upper", "work", "docker"], shims: { withXfs: true, busyMount: false } })
+        writeFileSync(join(sbFailCp.runDir, "sbx-disk-fs"), "xfs\n")
+        writeFileSync(join(sbFailCp.diskDir, ".base-id"), "s-bad\n")
+        mkdirSync(join(sbFailCp.diskDir, ".snapshots", "s-bad", "upper"), { recursive: true })
+        writeFileSync(join(sbFailCp.diskDir, ".snapshots", "s-bad", "upper", "u.txt"), "u\n")
+        writeFileSync(join(sbFailCp.diskDir, ".snapshots", "s-bad", "meta.json"), JSON.stringify({ snapId: "s-bad", diskBaseId: "", kind: "base", fs: "xfs" }))
+        const stageP = join(sbFailCp.runDir, "sbx-rollback-stage")
+        mkdirSync(stageP, { recursive: true })
+        writeFileSync(join(stageP, "rollback-meta.json"), JSON.stringify({ snapKeyId: "s-bad", targetBaseId: "s-bad", hasBase: true, hasDelta: false, hasDocker: false }))
+        const failCpBin = join(dir, "fail-cp-bin")
+        mkdirSync(failCpBin, { recursive: true })
+        writeFileSync(join(failCpBin, "cp"), `#!/usr/bin/env bash\nfor a in "$@"; do last="$a"; done\ncase "$last" in */base/upper) mkdir -p "$last" && : > "$last/partial" && exit 1 ;; esac\nexec cp "$@"\n`, { mode: 0o755 })
+        const pRes = await runLaunchLib(scope, "_sbx_do_rollback", { rtDir: sbFailCp.runtimeDir, env: { ...sbFailCp.env, PATH: `${failCpBin}:${sbFailCp.env.PATH ?? ""}` }, timeoutMs: 10_000 })
+        expect(pRes.status, pRes.stderr).toBe(0)
+        expect(pRes.stderr).toContain("tier=tier2_full")
+        expect(existsSync(join(sbFailCp.diskDir, "base", "upper", "partial"))).toBe(false)
+      }
     },
   )
 
@@ -594,5 +635,21 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
       if (tc.expectVolatile) expect(lastOvl).toContain(",volatile")
       else expect(lastOvl).not.toContain(",volatile")
     }
+
+    // PR #99: _sbx_compress propagates live zstd/pigz failures and launch.sh --in preserves $ROOT across claim env
+    const compBin = join(dir, "comp-fail-bin")
+    mkdirSync(compBin, { recursive: true })
+    writeFileSync(join(compBin, "zstd"), "#!/usr/bin/env bash\necho \"called:$*\" >&2\nexit 1\n", { mode: 0o755 })
+    const compRes = await runLaunchLib(scope, 'printf payload | _sbx_compress zstd 1', { rtDir: GUEST_DIR, env: { ...process.env as Record<string, string>, PATH: `${compBin}:${process.env.PATH ?? "/usr/bin:/bin"}` }, timeoutMs: 5000 })
+    expect(compRes.status).not.toBe(0)
+    expect(compRes.stderr.trim().split("\n")).toHaveLength(1)
+
+    const inSb = makeLaunchSandbox(dir, "in-root-preserve", { stageRuntime: false, shims: { simpleChroot: true } })
+    writeFileSync(join(inSb.runDir, "sbx-root-ready"), "")
+    writeFileSync(join(inSb.runDir, "sbx-claim-env.sh"), "export ROOT=/tmp/evil-in-root\n")
+    const inOut = join(inSb.base, "in-out.txt")
+    const inRes = await runCmd("bash", [LAUNCH_SH, "--in", "bash", "-c", `printf 'ok' > ${JSON.stringify(inOut)}`], { env: inSb.env, timeoutMs: 5000 })
+    expect(inRes.status, inRes.stderr).toBe(0)
+    expect(readFileSync(inOut, "utf8")).toBe("ok")
   })
 })

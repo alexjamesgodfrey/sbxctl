@@ -592,8 +592,8 @@ _sbx_fast_restore_cache() {
   _sbx_finalize_base_docker "$disk" "$has_docker" "${SBX_SKIP_BASE_RESTORE:-0}"
 }
 
-_sbx_check_disk_fit() {
-  local disk="$1" direct_json="$2" restore_json="$3" layer_py="${4:-}" req_bytes="0" lazy_ok=0
+_sbx_required_disk_bytes() {
+  local direct_json="$1" restore_json="$2" layer_py="${3:-}" req_bytes="0" lazy_ok=0
   _sbx_lazy_backend >/dev/null 2>&1 && lazy_ok=1
   if command -v jq >/dev/null 2>&1; then
     local sb="${SBX_SKIP_BASE_RESTORE:-0}" sd="${SBX_SKIP_DOCKER_RESTORE:-0}"
@@ -610,10 +610,28 @@ _sbx_check_disk_fit() {
         . as $r | [(["base","delta","docker"][] as $p | select($r[$p]!=null and (skip($p)|not) and ($lazy==0 or (($r[$p].format//"tar")!="rafs"))) | (($r[$p].unpackedBytes//0)|floor))] | add // 0 | floor
       ' "$restore_json" 2>/dev/null || echo "0")
     fi
+  elif [ -n "$layer_py" ] && [ -f "$layer_py" ] && command -v python3 >/dev/null 2>&1 && { [ -s "$direct_json" ] || [ -s "$restore_json" ]; }; then
+    local -a fit_args=(check-fit --disk "$DISK" --backing "${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}" --phase sync --print-bytes)
+    [ -s "$direct_json" ] && fit_args+=(--direct-json "$direct_json")
+    [ -s "$restore_json" ] && fit_args+=(--restore-json "$restore_json")
+    [ "${SBX_SKIP_BASE_RESTORE:-0}" = "1" ] && fit_args+=(--skip-part base)
+    [ "${SBX_SKIP_DOCKER_RESTORE:-0}" = "1" ] && fit_args+=(--skip-part docker)
+    [ "$lazy_ok" -eq 1 ] && fit_args+=(--skip-rafs)
+    req_bytes=$(python3 "$layer_py" ${fit_args[@]+"${fit_args[@]}"} 2>/dev/null || echo "0")
+  fi
+  [[ "$req_bytes" =~ ^[0-9]+$ ]] && printf '%s\n' "$req_bytes" || printf '0\n'
+}
+
+_sbx_check_disk_fit() {
+  local disk="$1" direct_json="$2" restore_json="$3" layer_py="${4:-}" req_bytes="0"
+  req_bytes=$(_sbx_required_disk_bytes "$direct_json" "$restore_json" "$layer_py")
+  if [ "${req_bytes:-0}" -gt 0 ] 2>/dev/null; then
     _sbx_assert_disk_bytes "$disk" "$req_bytes"
     return $?
   fi
-  if [ -n "$layer_py" ] && [ -f "$layer_py" ] && command -v python3 >/dev/null 2>&1 && { [ -s "$direct_json" ] || [ -s "$restore_json" ]; }; then
+  if ! command -v jq >/dev/null 2>&1 && [ -n "$layer_py" ] && [ -f "$layer_py" ] && command -v python3 >/dev/null 2>&1 && { [ -s "$direct_json" ] || [ -s "$restore_json" ]; }; then
+    local lazy_ok=0
+    _sbx_lazy_backend >/dev/null 2>&1 && lazy_ok=1
     local -a fit_args=(check-fit --disk "$disk" --backing "${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}" --phase sync)
     [ -s "$direct_json" ] && fit_args+=(--direct-json "$direct_json")
     [ -s "$restore_json" ] && fit_args+=(--restore-json "$restore_json")
@@ -710,7 +728,7 @@ _sbx_do_rollback() {
   [ -w "$NITRO_DIR" ] && [ -w "$SNAPSHOT_DIR" ] || { _sbx_rollback_fail "read-only nitro or snapshot mount"; return 1; }
   rm -f "$READY" "${RUN_DIR}/sbx-rollback-failed" "${RUN_DIR}/sbx-standby-premounted" 2>/dev/null || true
   [ -d "$stage_dir" ] || { _sbx_rollback_fail "missing stage directory"; return 1; }
-  _sbx_lock_acquire 30 || { _sbx_rollback_fail "disk lock timeout"; return 1; }
+  _sbx_lock_acquire "${SBX_ROLLBACK_LOCK_WAIT:-240}" || { _sbx_rollback_fail "disk lock timeout"; return 1; }
 
   # 1. Stop all processes inside $ROOT (SIGTERM -> 2s -> SIGKILL).
   _sbx_stop_guest_pids "${child:-}"
@@ -757,6 +775,9 @@ _sbx_do_rollback() {
           if cp -a --reflink=always "$cow_dir/upper" "$DISK/base/upper" >/dev/null 2>&1; then
             mkdir -p "$UPPER_DIR" "$WORK_DIR"
             printf '%s\n' "$target_base_id" > "$DISK/.base-id" 2>/dev/null || true; t1_upper_ok=1
+          else
+            rm -rf "$DISK/base" "$DISK/.base-id" 2>/dev/null || true
+            disk_base_id=""
           fi
         fi
         _sbx_reap_trash_dir "$rb_xfs_trash"
@@ -786,6 +807,12 @@ _sbx_do_rollback() {
     fi
     _sbx_umount_lazy_mounts "$same_base"
 
+    local stage_direct="${stage_dir}/direct-restore.json" stage_restore="${stage_dir}/restore.json"
+    local stage_tok="${stage_dir}/token" stage_url=""
+    [ -s "$stage_tok" ] || stage_tok="${SNAPSHOT_DIR}/token"
+    [ -s "${stage_dir}/snapshot-url" ] && stage_url=$(cat "${stage_dir}/snapshot-url" 2>/dev/null || true)
+    [ -n "$stage_url" ] || stage_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
+
     local -a trash_targets=("$UPPER_DIR" "$WORK_DIR")
     local clear_docker=0
     [ "$same_base" != "1" ] && { { [ -e "$DISK/base" ] || [ -L "$DISK/base" ]; } && trash_targets+=("$DISK/base"); rm -f "$DISK/.base-id" 2>/dev/null || true; }
@@ -793,7 +820,20 @@ _sbx_do_rollback() {
       if [ -d "$DOCKER_DIR" ] && [ -n "$(ls -A "$DOCKER_DIR" 2>/dev/null)" ]; then trash_targets+=("$DOCKER_DIR"); clear_docker=1
       elif [ ! -d "$DOCKER_DIR" ]; then clear_docker=1; fi
     fi
-    _sbx_async_trash_dir "${trash_targets[@]}"
+    local rb_async_wipe="${SBX_ROLLBACK_ASYNC_WIPE:-1}" rb_req_bytes="0" rb_avail_bytes=""
+    if [ "$rb_async_wipe" = "1" ] && { [ -s "$stage_direct" ] || [ -s "$stage_restore" ]; }; then
+      rb_req_bytes=$(SBX_SKIP_BASE_RESTORE="$same_base" SBX_SKIP_DOCKER_RESTORE="$same_docker" _sbx_required_disk_bytes "$stage_direct" "$stage_restore" "$(_sbx_runtime_file layer.py)")
+      if [ -n "${SBX_TEST_DISK_FREE_KB:-}" ] && [[ "$SBX_TEST_DISK_FREE_KB" =~ ^[0-9]+$ ]]; then
+        rb_avail_bytes=$(( SBX_TEST_DISK_FREE_KB * 1024 ))
+      else
+        rb_avail_bytes=$(_sbx_min_avail_bytes "$DISK" || true)
+      fi
+      if [[ "${rb_req_bytes:-0}" =~ ^[0-9]+$ ]] && [ "$rb_req_bytes" -gt 0 ] 2>/dev/null \
+        && [[ "${rb_avail_bytes:-}" =~ ^[0-9]+$ ]] && [ "$rb_avail_bytes" -lt "$rb_req_bytes" ] 2>/dev/null; then
+        rb_async_wipe=0
+      fi
+    fi
+    SBX_ROLLBACK_ASYNC_WIPE="$rb_async_wipe" _sbx_async_trash_dir "${trash_targets[@]}"
     [ "$rb_wipe_mode" = "none" ] && rb_wipe_mode="$_SBX_RB_LAST_WIPE"
     local rb_t2_trash="$_SBX_RB_LAST_TRASH"
     mkdir -p "$UPPER_DIR" "$WORK_DIR"
@@ -801,11 +841,6 @@ _sbx_do_rollback() {
     [ "$same_base" != "1" ] && _sbx_prune_local_snapshots 0
     _sbx_reap_trash_dir "$rb_t2_trash"
 
-    local stage_direct="${stage_dir}/direct-restore.json" stage_restore="${stage_dir}/restore.json"
-    local stage_tok="${stage_dir}/token" stage_url=""
-    [ -s "$stage_tok" ] || stage_tok="${SNAPSHOT_DIR}/token"
-    [ -s "${stage_dir}/snapshot-url" ] && stage_url=$(cat "${stage_dir}/snapshot-url" 2>/dev/null || true)
-    [ -n "$stage_url" ] || stage_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
     if [ -s "$stage_direct" ] || [ -s "$stage_restore" ]; then
       SBX_SKIP_BASE_RESTORE="$same_base" SBX_SKIP_DOCKER_RESTORE="$same_docker" SBX_RESTORE_RETURN_ON_ERR=1 \
         _sbx_restore_layers "$DISK" "$stage_restore" "$stage_url" "$stage_tok" "$(_sbx_runtime_file layer.py)" "$stage_direct" \
@@ -829,8 +864,18 @@ _sbx_do_rollback() {
   done
   _sbx_hup_lazy_mounts
   if [ "$tier1_ok" = "1" ] && [ "${tier1_mode:-}" = "delta" ] && [ -s "${SNAPSHOT_DIR}/direct-restore.json" ]; then
+    local custom_rc=0
     SBX_SKIP_BASE_RESTORE=1 SBX_SKIP_DELTA_RESTORE=1 SBX_SKIP_DOCKER_RESTORE=1 SBX_RESTORE_RETURN_ON_ERR=1 \
-      _sbx_direct_restore "$DISK" "$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)" "${SNAPSHOT_DIR}/direct-restore.json" "$(_sbx_runtime_file layer.py)" || true
+      _sbx_direct_restore "$DISK" "$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)" "${SNAPSHOT_DIR}/direct-restore.json" "$(_sbx_runtime_file layer.py)" || custom_rc=$?
+    if [ "$custom_rc" -ne 0 ] && [ "$custom_rc" -ne 28 ]; then
+      local lpy_custom
+      lpy_custom=$(_sbx_runtime_file layer.py)
+      if [ -f "$lpy_custom" ] && command -v python3 >/dev/null 2>&1; then
+        custom_rc=0
+        python3 "$lpy_custom" restore-direct --disk "$DISK" --direct-json "${SNAPSHOT_DIR}/direct-restore.json" --phase sync --upper-parent "$UPPER_PARENT" --skip-part base --skip-part delta --skip-part docker || custom_rc=$?
+      fi
+    fi
+    [ "$custom_rc" -eq 0 ] || { _sbx_rollback_fail "custom layer restore failed"; return 1; }
   fi
   for nf in sbx-claim-env.sh sbx-claim-env.json sbx-claim-command.json; do
     [ -f "${stage_dir}/${nf}" ] && { chmod 600 "${stage_dir}/${nf}" 2>/dev/null || true; mv -f "${stage_dir}/${nf}" "${RUN_DIR}/${nf}"; }
