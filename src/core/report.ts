@@ -5,6 +5,7 @@
  */
 import { gatewayUrls } from "../control/gateway.ts"
 import { providersOf, type ProfileConfig, type Root } from "./config.ts"
+import { extraRepos } from "./host.ts"
 import { publishedPorts } from "./plugin.ts"
 import type { Sandbox } from "./state.ts"
 import { tagsOf, type Tags } from "./tags.ts"
@@ -75,6 +76,9 @@ export interface SandboxReport {
   /** preview: made by `sbx preview` for one branch. */
   kind: Sandbox["kind"]
   repo: string | null
+  /** The repos cloned next to its main one, each in /work/<name>: its own (`sbx up --repo A
+   * --repo B`), then its profile's `repos`. As URLs. */
+  repos: string[]
   branch: string | null
   /** Where its repo is, inside it. */
   workdir: string
@@ -141,6 +145,7 @@ export const sandboxReport = (sandbox: Sandbox, profile?: Pick<ProfileConfig, "g
     status: sandbox.status,
     kind: sandbox.kind,
     repo: sandbox.repo,
+    repos: extraRepos(sandbox, profile?.settings.repos ?? []),
     branch: sandbox.branch,
     workdir: sandbox.workdir,
     owner: sandbox.owner,

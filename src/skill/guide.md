@@ -5,8 +5,8 @@ read or change its configuration.
 
 ## What you are working with
 
-- **A sandbox** is a dev machine in the cloud that lasts: a name, a repo cloned into
-  `/work/<repo>`, and whatever the profile puts in it (coding agents, a T3 server, a Rex server).
+- **A sandbox** is a dev machine in the cloud that lasts: a name, its main repo cloned into
+  `/work/<repo>` (and any others it has, each in `/work/<name>` beside it), and whatever the profile puts in it (coding agents, a T3 server, a Rex server).
   It is **awake** (running, and billed) or **asleep** (stopped, its disk kept as a snapshot, which
   costs next to nothing). Waking takes seconds and brings back everything on disk. Processes do
   not survive a sleep.
@@ -51,11 +51,10 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    and still print the report.) Exit 2 is a command or an option that does not exist: an option
    a command does not have is refused, not passed over. A command and each of its options are
    separate words: `sbx ls --json`.
-2. **Nothing prompts.** No command waits for an answer. Three things are for a person at a
-   terminal: `sbx tui` and `sbx config setup`, which you never run (the commands below do what
-   they do), and `sbx ssh NAME` without a command, which opens a shell; always give `sbx ssh` a
-   command after `--`. Commands that take a secret read it from
-   stdin.
+2. **Nothing prompts.** No command you run waits for an answer. A few are for a person at a
+   terminal, and you never run them: `sbx tui` and `sbx config setup` (the commands below do what
+   they do), `sbx login` (rule 10), and `sbx ssh NAME` without a command, which opens a shell;
+   always give `sbx ssh` a command after `--`. Commands that take a secret read it from stdin.
 3. **Pass `--no-open` to `sbx up`, `sbx pair` and `sbx preview`** unless the person asked to have
    the sandbox in their apps. Without it sbx opens a pairing prompt in T3 Code on the person's
    machine, quits and relaunches Rex.app there, and, where `[codex_app]` is on, adds the sandbox
@@ -125,7 +124,9 @@ instead, and one that a repo's config defines has `fromRepo`.
 read just now, `"unread": [{ profile, why }]`: what the list has of that profile is then only
 what this machine last saw, which may be nothing, so say `why` (for a control plane it is
 usually that the person has to run `sbx login`) and do not report the list as complete. Each sandbox has `name`, `profile`, `status`, `kind`
-(`dev` or `preview`), `repo`, `branch` (the one asked for with `--branch`; null means the repo's
+(`dev` or `preview`), `repo` (its main repo, as a URL), `repos` (the other repos cloned next to
+it, each in `/work/<name>`, as URLs: the ones its `sbx up` was given after the main one, then the
+profile's `sandbox.repos`; `[]` for none), `branch` (the one asked for with `--branch`; null means the repo's
 default), `workdir` (where its repo is, inside it), `owner`, `provider` (the name of the one it
 was made on and stays on; null for an old sandbox, which is on its profile's own), `createdAt`,
 `wokeAt` and `sleptAt` (ISO 8601, or null), `wake`: null, or when it wakes by itself (`sbx
@@ -160,7 +161,7 @@ command fails and says which there are.
 
 | command | what it does | JSON |
 | --- | --- | --- |
-| `sbx up NAME [--repo R] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--no-start] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. `--snapshot` boots a brand-new sandbox from an existing snapshot (where snapshots are separate images). Each `--tag` is set on it as `sbx tag` does, new or not. `--wait-setup` waits for the setup scripts to finish and fails if one exits non-zero. `--no-start`: in a profile with a start command (`[start]`), do not run it on this boot. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
+| `sbx up NAME [--repo R]... [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--no-start] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. More than one `--repo`: the first is the main one, each after it is cloned next to it (see "Several repos in one sandbox"). `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. `--snapshot` boots a brand-new sandbox from an existing snapshot (where snapshots are separate images). Each `--tag` is set on it as `sbx tag` does, new or not. `--wait-setup` waits for the setup scripts to finish and fails if one exits non-zero. `--no-start`: in a profile with a start command (`[start]`), do not run it on this boot. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
 | `sbx sleep NAME [--until TIME] [--tz ZONE]` | snapshot it and stop it. `--until`: it wakes again by itself at `TIME` (as `sbx wake --at` takes it), once; a cron line it has stays. Only when the person asks for the wake: it is billed | `--json`: `{ sandbox }` |
 | `sbx rm NAME [MORE...] [--force] [--keep-snapshot]` | delete it for good. Refuses while T3 lists unarchived threads in it | `--json`: `{ removed }` |
 | `sbx snapshot NAME [--ls]` | snapshot an awake sandbox without stopping it, or (`--ls`) list its current snapshot and history | `--json`: `{ sandbox, snapshotId, history }` or `{ sandbox, current, history }` |
@@ -170,7 +171,7 @@ command fails and says which there are.
 | `sbx activity NAME` | what is in use in it, and whether it would sleep now | `--json` |
 | `sbx url NAME` | where it and its published ports are reached | `--json` |
 | `sbx logs NAME [-n LINES]` | the end of its boot, T3 and network logs | text |
-| `sbx plan NAME [--repo R] [--provider P]` | what it would be made of: image, environment, boot steps. Creates nothing; NAME need not exist | `--json` |
+| `sbx plan NAME [--repo R]... [--provider P]` | what it would be made of: its repos, image, environment, boot steps. Creates nothing; NAME need not exist. `--repo` as for `up` | `--json`: `repo` and `repos` (the others, as URLs) among the rest |
 | `sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...` | run a command in it, streaming stdout as it runs. `--cwd`: start in `DIR`. `--timeout`: seconds before giving up (default 600). `--stdin`: forward standard input | the command's output |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them | |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again (T3 Code, Rex.app, the Codex app): for the person, when they ask | |
@@ -283,7 +284,7 @@ Every action of the terminal UI is one of the commands above.
 | --- | --- |
 | the list of sandboxes, `r` refresh | `sbx ls --json` |
 | `i` what runs in a sandbox | `sbx inspect NAME --json` |
-| `n` new sandbox (it asks which provider when the profile has several, and for tags) | `sbx up NAME -p PROFILE [--provider P] [--repo R] [--branch B] [--tag KEY=VALUE]... --no-open` |
+| `n` new sandbox (it asks which provider when the profile has several, and for tags) | `sbx up NAME -p PROFILE [--provider P] [--repo R]... [--branch B] [--tag KEY=VALUE]... --no-open` |
 | `w` wake, boot, or create again | `sbx up NAME --no-open` |
 | `s` sleep | `sbx sleep NAME` |
 | `p` add to this machine's apps again | `sbx pair NAME` |
@@ -438,6 +439,46 @@ sbx up web -p work --repo acme/web --branch fix/login --no-open
 sbx url web --json                             # where it is reached
 ```
 
+### Several repos in one sandbox
+
+One `--repo` per repo, the main one first:
+
+```sh
+sbx up web -p work --repo acme/web --repo acme/api --repo acme/shared --no-open
+sbx ls --json        # web: "repo" .../acme/web, "repos" [.../acme/api, .../acme/shared]
+```
+
+The main repo, `acme/web`, is in `/work/web`: the sandbox's `workdir`, where its agents and
+terminals start (`sbx run` starts there only with `--cwd /work/web`). The others are in
+`/work/api` and `/work/shared`, each its own project in T3 Code. `--branch` is for the main repo;
+the others are on their default branch. The sandbox keeps its repos, so `sbx up web` wakes it with
+all three without naming them again.
+
+**Add a repo to a sandbox that exists:** give its main repo first (its `repo` in `sbx ls --json`),
+then the new one:
+
+```sh
+sbx up web --repo acme/web --repo acme/docs --no-open
+```
+
+An asleep sandbox clones it as it wakes. An awake one clones it on its next boot: `sbx sleep web`,
+then that `sbx up` again. A first `--repo` that is not its main repo is refused, with the command
+to run instead: a sandbox's main repo never changes. There is no command to take a repo away.
+
+**One sandbox or all of them.** Repos for one sandbox go on `sbx up`. Repos that every new
+sandbox of a profile should have go in the profile, `sandbox.repos` (`sbx profile set work
+sandbox.repos '["acme/api", "acme/shared"]'`): change it when the person asks for that, and
+not to make one sandbox. A sandbox has its own repos first, then the profile's, and `repos` in
+`sbx ls --json` and `sbx plan NAME --json` lists both. A repo whose directory name is already
+taken (`acme/api` and `other/api`) is left out.
+
+### When `sbx up` fails
+
+When `sbx up` fails after it said `created sandbox NAME`, the sandbox is there as `new`, with
+the repos it was given. Fix what the error names (often the person's to fix), then run `sbx up
+NAME --no-open` again: it finishes that sandbox. Do not make another under a new name.
+
+
 The first `sbx up` of a profile builds its image, which can take several minutes; later ones
 take seconds. `--branch` checks the branch out, creating it when the repo does not have it.
 `sbx up` ends when the sandbox is ready. The setup scripts run after that, in the background,
@@ -447,7 +488,7 @@ unless `--wait-setup` asks `sbx up` to wait for them (and fail with the end of
 that and when the profile has no setup script (`/var/log/sbx-setup.log` in the sandbox says).
 
 What a new sandbox spends its time on, in order: the image (built once per profile, then reused,
-so only the very first is slow), the clone of the repo, and the setup scripts. `sbx logs NAME` on
+so only the very first is slow), the clone of its repos, and the setup scripts. `sbx logs NAME` on
 a sandbox that was slow shows each step's time (`[sbx] step …: N ms`), and `sbx inspect NAME
 --json` when its setup finished. When every new sandbox is slow, not only the first, it is the
 clone or the setup scripts, never the image.
@@ -629,15 +670,17 @@ the settings are the `entries` of each section (any entry locked against persona
 (`sandbox.memory`), and `about` says what it is for and in which unit. `profile set` writes to
 the person's `config.toml`, keeps the rest of the file as it was, and leaves a dated copy of the
 old file beside it. A profile that is defined in code (`sbxctl.config.ts`) has neither, and `profile settings` and `profile set` are refused for it:
-`sbx profile show NAME` prints its settings, and changing them means changing that code. For anything it cannot express (a new profile, a
-repo's panes, an MCP server, the default profile) edit the file: `sbx skill show config` has
-every setting, the layout and worked examples.
+`sbx profile show NAME` prints its settings, and changing them means changing that code. In
+`config.toml`, what no command writes (`[defaults.*]`, an MCP server, anything deeper than one
+setting) is edited in the file: `sbx skill show config` has every setting, the layout and worked
+examples. A new profile is `sbx profile add`, the default one `sbx profile default`.
 
 A setting that seems to have no effect is usually a mistyped key, which sbx ignores without a
 word: `sbx config check --json` names it.
 
 A changed setting reaches a sandbox on its next wake (`sbx sleep NAME`, then `sbx up NAME`).
-Image settings (`sandbox.image`) only reach sandboxes made afterwards.
+Image settings (`sandbox.image`, `image.base`, `image.prebuilt`) only reach sandboxes made
+afterwards. New `sandbox.repos` are cloned into a sandbox that exists on its next boot too.
 
 ### A profile that has a control plane
 
@@ -915,7 +958,7 @@ person's: `sbx profile set` refuses it there, and the change is a commit to the 
 
 ### Install this guide for other agents
 
-Only when the person asked for it (rule 10).
+Only when the person asked for it (rule 11).
 
 ```sh
 sbx skill status --json     # per agent: detected, path, state

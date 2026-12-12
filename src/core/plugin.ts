@@ -496,8 +496,11 @@ export interface SandboxInfo {
   readonly repo: string | null
   readonly branch: string | null
   readonly workdir: string
-  /** Directory names under /work of the sandbox's repos: its own first, then the profile's. */
+  /** Directory names under /work of the sandbox's repos: its main one first, then the others. */
   readonly repos: ReadonlyArray<string>
+  /** The repos cloned next to the main one, as URLs: the sandbox's own (`sbx up --repo A --repo
+   * B`), then the profile's `repos`. */
+  readonly extraRepos: ReadonlyArray<string>
   readonly firstBoot: boolean
   /** "preview": made by `sbx preview` for one branch, to look at the running app. */
   readonly kind: "dev" | "preview"

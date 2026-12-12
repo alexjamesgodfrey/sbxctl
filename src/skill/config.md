@@ -69,9 +69,13 @@ enabled = true
 profile = "acme"
 
 [profiles.work.sandbox]
-repo = "acme/app"
+repo = "acme/app"                     # the main repo: /work/app, where sandboxes start
+repos = ["acme/api", "acme/shared"]   # cloned next to it in every sandbox: /work/api, /work/shared
 memory = 16384
 ```
+
+`repos` is for every sandbox of the profile. For one sandbox, the repos go on the command, not
+into the configuration: `sbx up NAME --repo acme/app --repo acme/api` (`sbx skill show`).
 
 A setting's value is, in order: the built-in default, then `[defaults.SECTION]`, then
 `[profiles.NAME.SECTION]`. `sbx profile settings NAME --json` shows each setting with the value
@@ -217,7 +221,8 @@ settings, never unlock what `[defaults]` locked.
 - On the next command: everything read on the broker host (which profile is the default, `rex.app`,
   `t3.app`, `browse.lend`).
 - On a sandbox's next wake (`sbx sleep NAME`, then `sbx up NAME --no-open`): sizing, ports,
-  panes, the sleep rule, agents, MCP servers, a plugin turned on or off. A plugin turned on
+  panes, the sleep rule, agents, MCP servers, a plugin turned on or off, repos added to
+  `sandbox.repos` (cloned then; one taken out stays where it is). A plugin turned on
   installs what it needs on that wake.
 - For sandboxes made afterwards only: `sandbox.image`, `image.base`, `image.prebuilt`.
 - A profile with no sandboxes yet has nothing to wake: the next `sbx up` makes one as configured.

@@ -65,7 +65,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot) or wake; the first --repo is its main repo, each one after it is cloned next to it and kept for every wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--until TIME] [--tz ZONE] [--json]", "snapshot and stop; --until: wake again by itself then, once (as `wake --at`; a cron line it has stays)"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "change", "flag", "snapshot NAME [--ls] [--json]", "snapshot a running sandbox without stopping it, or (--ls) list its snapshots"),
@@ -75,7 +75,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
-  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--provider P] [--json]", "what it would be made of"),
+  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--provider P] [--json]", "what it would be made of (--repo as for up)"),
   command("sandboxes", "change", "no", "run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...", "run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),

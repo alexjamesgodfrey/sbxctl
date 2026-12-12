@@ -14,7 +14,7 @@ import { dirname, join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
 import { envOf } from "./context.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
-import { duration, isRepo, repoDirname, repoUrl, say, sq, STATE_DIR } from "./host.ts"
+import { duration, extraRepos, isRepo, repoDirname, repoUrl, reposOf, say, sq, STATE_DIR, uniqueRepos } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
 import type {
@@ -131,6 +131,9 @@ export interface ExecOptions extends RunOptions {
 
 export interface UpOptions {
   readonly repo?: string
+  /** More repos cloned next to the main one, for this sandbox only (`sbx up NAME --repo A --repo
+   * B`): kept on it, so every wake has them; the profile's `repos` come after. */
+  readonly repos?: ReadonlyArray<string>
   readonly branch?: string
   /** Boot a brand-new sandbox directly from an existing provider snapshot (`sbx up --snapshot`). */
   readonly snapshot?: string
@@ -183,6 +186,10 @@ export interface Plan {
   readonly sandbox: string
   readonly profile: string
   readonly provider: string
+  /** Its main repo, where it starts (`workdir`), and the repos cloned next to it under /work:
+   * the sandbox's own, then the profile's `repos`. As URLs. */
+  readonly repo: string | null
+  readonly repos: ReadonlyArray<string>
   /** What a new sandbox's image is built from: `base` and the `steps` put on top of it. With
    * `prebuilt`, an image the provider already has is what it starts from, and `steps` are only
    * the layers that image lacks. */
@@ -309,14 +316,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     // ------------------------------------------------------------ helpers
 
     const info = (sandbox: Sandbox, firstBoot: boolean, unattended = false, skipStart = false): SandboxInfo => {
-      const repos = sandbox.repo ? [repoDirname(sandbox.workdir)] : []
-      for (const r of settings.repos) if (!repos.includes(repoDirname(repoUrl(r)))) repos.push(repoDirname(repoUrl(r)))
+      const others = extraRepos(sandbox, settings.repos)
       return {
         name: sandbox.name,
         repo: sandbox.repo,
         branch: sandbox.branch,
         workdir: sandbox.workdir,
-        repos,
+        repos: [...(sandbox.repo ? [repoDirname(sandbox.workdir)] : []), ...others.map(repoDirname)],
+        extraRepos: others,
         firstBoot,
         kind: sandbox.kind,
         owner: sandbox.owner,
@@ -718,13 +725,26 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ? Effect.fail(fail("sandbox names are lowercase letters, digits and dashes (max 31)"))
         : options.branch !== undefined && !BRANCH_RE.test(options.branch)
           ? Effect.fail(fail(`${JSON.stringify(options.branch)} is not a branch name`))
-          : options.repo !== undefined && !isRepo(options.repo)
-            ? Effect.fail(fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`))
+          : [options.repo, ...(options.repos ?? [])].some((r) => r !== undefined && !isRepo(r))
+            ? Effect.fail(fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify([options.repo, ...(options.repos ?? [])].find((r) => r !== undefined && !isRepo(r)))}`))
+            : options.repos?.length && !options.repo
+              ? Effect.fail(fail("the first --repo is the sandbox's main repo, and the others are cloned next to it: give its main repo first"))
             : options.snapshot !== undefined && !options.snapshot.trim()
               ? Effect.fail(fail("snapshot id must not be empty"))
               : control
                 ? asked(name, options)
-                : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
+                : Effect.suspend(() => {
+                    const before = store.get(name)
+                    return sharing.exclusive(name, "waking", waking(name, options)).pipe(
+                      Effect.asVoid,
+                      // A sandbox this made and could not boot is kept, with what it was given.
+                      Effect.tapError(() =>
+                        Effect.sync(() => {
+                          if (!before && !options.scratch && store.get(name)?.status === "new") say(`${name} is kept as new, with its repos: once that is fixed, \`sbx up ${name}\` boots it`)
+                        }),
+                      ),
+                    )
+                  })
 
     /**
      * `up` for a profile used through its control plane: the control plane makes or wakes the
@@ -794,6 +814,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           [
             "up", name,
             ...(options.repo ? ["--repo", options.repo] : []),
+            ...(options.repos ?? []).flatMap((r) => ["--repo", r]),
             ...(options.branch ? ["--branch", options.branch] : []),
             ...(options.snapshot ? ["--snapshot", options.snapshot] : []),
             ...Object.entries(options.tags ?? {}).flatMap(([key, value]) => ["--tag", `${key}=${value}`]),
@@ -851,6 +872,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           notes(name).set({
             provider: provider.name,
             resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB },
+            ...(options.repos?.length ? { repos: uniqueRepos(options.repos) } : {}),
             ...(options.scratch ? { scratch: options.scratch.plugin } : {}),
           })
           if (options.snapshot !== undefined) {
@@ -863,11 +885,22 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         } else if (madeElsewhere(sandbox)) {
           return yield* elsewhere(sandbox, madeElsewhere(sandbox)!)
         } else if (options.repo && repoUrl(options.repo) !== sandbox.repo) {
-          return yield* fail(`${name} already exists for ${sandbox.repo}; pick another name or \`sbx rm ${name}\``)
+          // Its main repo stays. One more is added after it: what someone who said only that one meant, often.
+          const main = sandbox.repo ?? "<its repo>"
+          return yield* fail(`${name} already exists for ${main}, and keeps it as its main repo. To add ${options.repo} next to it: \`sbx up ${name} --repo ${main} --repo ${options.repo}\`. For a sandbox of its own, pick another name`)
         } else if (scratchOf(sandbox) && !options.scratch) {
           return yield* fail(`${name} is a throwaway sandbox the ${scratchOf(sandbox)} plugin made, left over from a command that did not finish: remove it with \`sbx rm ${name} --force ${pctx.profile.flags}\``)
         }
         if (options.tags && Object.keys(options.tags).length) notes(name).set({ tags })
+        // More repos for one that exists: kept with the ones it has, cloned from its next boot on.
+        sandbox = store.get(name)!
+        const added = (options.repos ?? []).map(repoUrl).filter((url) => !reposOf(sandbox!).includes(url))
+        if (added.length) {
+          notes(name).set({ repos: uniqueRepos([...reposOf(sandbox), ...added]) })
+          sandbox = store.get(name)!
+          say(`${name} has ${added.length === 1 ? "a repo" : "repos"} added: ${added.join(", ")}`)
+          if (sandbox.status === "awake") say(`${name} is awake: ${added.length === 1 ? "it is" : "they are"} cloned when it next boots (\`sbx sleep ${name}\`, then \`sbx up ${name}\`)`)
+        }
         // A scratch sandbox is nobody's: it is in no one's apps, and no way in is printed.
         const unseen = scratchOf(sandbox) !== null
         const part = partOf(sandbox)
@@ -1502,15 +1535,21 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
 
     /** What `up` would create, without creating or minting anything. */
-    const plan = (name: string, options: { repo?: string } = {}): Effect.Effect<Plan, SbxError> =>
+    const plan = (name: string, options: { repo?: string; repos?: ReadonlyArray<string> } = {}): Effect.Effect<Plan, SbxError> =>
       Effect.gen(function* () {
+        const bad = [options.repo, ...(options.repos ?? [])].find((r) => r !== undefined && !isRepo(r))
+        if (bad !== undefined) return yield* fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(bad)}`)
         const chosen = options.repo ?? settings.repo
         const repo = chosen ? repoUrl(chosen) : null
-        const sandbox: Sandbox = store.get(name) ?? {
+        const found = store.get(name)
+        const given: Sandbox = found ?? {
           name, profile: profile.name, repo, branch: null, workdir: `/work/${repoDirname(repo)}`, status: "new",
           instanceId: null, snapshotId: null, snapshotHistory: [], createdAt: 0, wokeAt: null, sleptAt: null, plugins: {},
           kind: "dev", owner: me(), rev: 0,
         }
+        // The repos it would have: the ones it was given before, and these.
+        const repos = uniqueRepos([...reposOf(given), ...(options.repos ?? [])])
+        const sandbox: Sandbox = repos.length ? { ...given, plugins: { ...given.plugins, core: { ...given.plugins.core, repos } } } : given
         const flags = { firstBoot: sandbox.snapshotId === null, planning: true }
         const spec = yield* sandboxSpec(sandbox, flags)
         const bundle: GuestBundle = yield* guestBundle(sandbox, flags)
@@ -1521,6 +1560,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           sandbox: name,
           profile: profile.name,
           provider: provider.description,
+          repo: sandbox.repo,
+          repos: extraRepos(sandbox, settings.repos),
           image: { base: image.base, steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })), ...(image.prebuilt !== undefined ? { prebuilt: image.prebuilt } : {}) },
           resources: { cpu: settings.cpu, memoryMiB: settings.memoryMiB, timeoutHours: settings.timeoutHours, lifetimeLimit: provider.lifetimeLimit !== false, ...(settings.region ? { region: settings.region } : {}) },
           spec,

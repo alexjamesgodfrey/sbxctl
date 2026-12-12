@@ -413,7 +413,7 @@ describe("up", () => {
     await run(engine.up("api"))
 
     expect(story(provider)).toEqual(["create sbx-api", "upload to sb-1", "boot state of sb-1?", "afterBoot", "exec sb-1: echo hi", "ready", "info"])
-    const sandbox: SandboxInfo = { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: true, kind: "dev", owner: me() }
+    const sandbox: SandboxInfo = { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], extraRepos: [], firstBoot: true, kind: "dev", owner: me() }
     expect(seen.afterBoot).toEqual({ sandbox, planning: false, instance: "sb-1", answer: 0 })
     expect(seen.ready).toEqual({ firstBoot: true, instance: "sb-1", options: { pair: true, open: true } })
     // Where the sandbox is comes from the network plugin; here there is none, so its instance is named.
@@ -452,7 +452,7 @@ describe("up", () => {
     await run(engine.up("one", { repo: "acme/api", branch: "feature/x" }))
     expect(store.get("one")).toMatchObject({ repo: "https://github.com/acme/api", branch: "feature/x", workdir: "/work/api" })
     // Its own repo first, then the profile's others, each once.
-    expect(seen.at(-1)).toEqual({ name: "one", repo: "https://github.com/acme/api", branch: "feature/x", workdir: "/work/api", repos: ["api", "web", "tools"], firstBoot: true, kind: "dev", owner: me() })
+    expect(seen.at(-1)).toEqual({ name: "one", repo: "https://github.com/acme/api", branch: "feature/x", workdir: "/work/api", repos: ["api", "web", "tools"], extraRepos: ["https://github.com/acme/web", "https://git.example/tools.git"], firstBoot: true, kind: "dev", owner: me() })
     for (const line of ["SBX_REPO='https://github.com/acme/api'", "SBX_BRANCH='feature/x'", "SBX_WORKDIR='/work/api'"]) expect(envFile(provider, 0)).toContain(line)
 
     await run(engine.up("two"))
@@ -467,10 +467,49 @@ describe("up", () => {
     expect(none.store.get("empty")).toMatchObject({ repo: null, workdir: "/work/work" })
   })
 
+  test("more repos for one sandbox: cloned next to its main one, kept for every wake, the profile's after", async () => {
+    const seen: SandboxInfo[] = []
+    const watcher: SandboxPlugin = { id: "watcher", kind: "tool", sandbox: (ctx) => (seen.push(ctx.sandbox), {}) }
+    const { engine, provider, store } = await setup([watcher], { settings: { repos: ["acme/docs", "acme/web"] } })
+
+    await run(engine.up("multi", { repo: "acme/api", repos: ["acme/web", "git@git.example:team/tools.git", "acme/web"] }))
+    expect(store.get("multi")!.plugins.core?.repos).toEqual(["https://github.com/acme/web", "git@git.example:team/tools.git"])
+    // Its own first, then the profile's; acme/web once.
+    expect(seen.at(-1)!.repos).toEqual(["api", "web", "tools", "docs"])
+    expect(seen.at(-1)!.extraRepos).toEqual(["https://github.com/acme/web", "git@git.example:team/tools.git", "https://github.com/acme/docs"])
+    expect(envFile(provider, 0)).toContain("SBX_EXTRA_REPOS='https://github.com/acme/web git@git.example:team/tools.git https://github.com/acme/docs'")
+
+    // A later wake has them without being told again, and one more is added to the ones it has.
+    await run(engine.sleep("multi"))
+    await run(engine.up("multi", { repo: "acme/api", repos: ["acme/infra"] }))
+    expect(store.get("multi")!.plugins.core?.repos).toEqual(["https://github.com/acme/web", "git@git.example:team/tools.git", "https://github.com/acme/infra"])
+    expect(seen.at(-1)!.repos).toEqual(["api", "web", "tools", "infra", "docs"])
+
+    // More repos need a main one, and each is a repo.
+    expect(await refused(engine.up("nomain", { repos: ["acme/web"] }))).toBe("the first --repo is the sandbox's main repo, and the others are cloned next to it: give its main repo first")
+    expect(await refused(engine.up("bad", { repo: "acme/api", repos: ["--upload-pack=x"] }))).toBe('a repo is "owner/name" or a git URL, not "--upload-pack=x"')
+    expect(store.get("nomain")).toBeNull()
+
+    // plan says the same, creating nothing.
+    const plan = await run(engine.plan("later", { repo: "acme/api", repos: ["acme/web"] }))
+    expect(plan.repo).toBe("https://github.com/acme/api")
+    expect(plan.repos).toEqual(["https://github.com/acme/web", "https://github.com/acme/docs"])
+    expect(store.get("later")).toBeNull()
+  })
+
+  test("a new sandbox that could not boot is kept as new, with its repos, and says how to finish it", async () => {
+    const broken: SandboxPlugin = { id: "broken", kind: "tool", sandbox: () => { throw new Error("no way") } }
+    const { engine, store } = await setup([broken])
+    await refused(engine.up("half", { repo: "acme/api", repos: ["acme/web"] }))
+    expect(store.get("half")).toMatchObject({ status: "new", repo: "https://github.com/acme/api" })
+    expect(store.get("half")!.plugins.core?.repos).toEqual(["https://github.com/acme/web"])
+    expect(said).toContain("half is kept as new, with its repos: once that is fixed, `sbx up half` boots it")
+  })
+
   test("an existing sandbox keeps its repo; asking for another one is refused", async () => {
     const { engine, provider } = await setup()
     await run(engine.up("api", { repo: "acme/api" }))
-    expect(await refused(engine.up("api", { repo: "acme/other" }))).toBe("api already exists for https://github.com/acme/api; pick another name or `sbx rm api`")
+    expect(await refused(engine.up("api", { repo: "acme/other" }))).toBe("api already exists for https://github.com/acme/api, and keeps it as its main repo. To add acme/other next to it: `sbx up api --repo https://github.com/acme/api --repo acme/other`. For a sandbox of its own, pick another name")
     // The same repo, however it is written, is not "another one".
     await run(engine.up("api", { repo: "https://github.com/acme/api" }))
     expect(provider.requests).toHaveLength(1)

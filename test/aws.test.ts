@@ -83,7 +83,7 @@ const fakeProfile = (options: { dir?: string; secrets?: string[]; capabilities?:
 
 const sandboxOf = (ctx: ProfileContext, flags: { firstBoot?: boolean; planning?: boolean } = {}): SandboxContext => ({
   ...ctx,
-  sandbox: { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: flags.firstBoot ?? false, kind: "dev", owner: "" },
+  sandbox: { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], extraRepos: [], firstBoot: flags.firstBoot ?? false, kind: "dev", owner: "" },
   state: { get: () => ({}), set: () => {} },
   local: { get: () => ({}), set: () => {} },
   planning: flags.planning ?? false,

@@ -89,6 +89,32 @@ export const repoDirname = (repo: string | null | undefined) => {
   return base.endsWith(".git") ? base.slice(0, -4) : base
 }
 
+/** Repos as URLs, each once, in the order given. */
+export const uniqueRepos = (specs: ReadonlyArray<string>): string[] => [...new Set(specs.map(repoUrl))]
+
+/** The repos a sandbox was given after its main one (`sbx up NAME --repo A --repo B`), as URLs:
+ * what its core notes keep as `repos`. */
+export const reposOf = (sandbox: { readonly plugins: Readonly<Record<string, Readonly<Record<string, unknown>> | undefined>> }): string[] => {
+  const kept = sandbox.plugins.core?.repos
+  return Array.isArray(kept) ? kept.filter((r): r is string => typeof r === "string" && isRepo(r)) : []
+}
+
+/** The repos cloned next to a sandbox's main one, as URLs: its own, then the profile's. One whose
+ * directory under /work is already taken (the main repo's, an earlier one's) is left out. */
+export const extraRepos = (
+  sandbox: { readonly repo: string | null; readonly workdir: string; readonly plugins: Readonly<Record<string, Readonly<Record<string, unknown>> | undefined>> },
+  profileRepos: ReadonlyArray<string>,
+): string[] => {
+  const taken = new Set(sandbox.repo ? [repoDirname(sandbox.workdir)] : [])
+  const out: string[] = []
+  for (const url of [...reposOf(sandbox), ...profileRepos.map(repoUrl)]) {
+    if (taken.has(repoDirname(url))) continue
+    taken.add(repoDirname(url))
+    out.push(url)
+  }
+  return out
+}
+
 /** A length of time for people: "12s", "4m", "3h 05m". */
 export const duration = (ms: number) => {
   const s = Math.max(0, Math.round(ms / 1000))

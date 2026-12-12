@@ -1307,7 +1307,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, snapshot: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -1317,7 +1317,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       await quietly(v.json, () =>
         engine((e) =>
           e.up(name(), {
-            ...(v.repo ? { repo: v.repo } : {}),
+            // The first --repo is its main repo; each one after it is cloned next to it.
+            ...(v.repo?.length ? { repo: v.repo[0]! } : {}),
+            ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}),
             ...(v.branch ? { branch: v.branch } : {}),
             ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
             ...(v.tag?.length ? { tags } : {}),
@@ -1458,13 +1460,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       values({}) // it takes no option: one that is given is refused, not passed over
       return engine((e) => e.setup(name()))
     case "plan": {
-      const v = values({ repo: { type: "string" }, json: { type: "boolean" } }).values
-      const plan = await engine((e) => e.plan(name(), v.repo ? { repo: v.repo } : {}))
+      const v = values({ repo: { type: "string", multiple: true }, json: { type: "boolean" } }).values
+      const plan = await engine((e) => e.plan(name(), { ...(v.repo?.length ? { repo: v.repo[0]! } : {}), ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}) }))
       if (v.json) {
         console.log(JSON.stringify(plan, null, 2))
         return 0
       }
       console.log(`${plan.sandbox} (profile ${plan.profile}, ${plan.provider})`)
+      console.log(`  repos: ${plan.repo ?? "none"}${plan.repos.length ? `, and next to it ${plan.repos.join(", ")}` : ""}`)
       console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}`)
       const layers = plan.image.steps.map((s) => s.id).join(", ")
       console.log(
