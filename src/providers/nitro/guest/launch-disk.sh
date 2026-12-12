@@ -318,7 +318,7 @@ _sbx_prune_local_snapshots() {
 
 _sbx_extract_base_id() {
   local agent_py
-  agent_py=$(_sbx_runtime_file agent.py)
+  agent_py=$(_sbx_agent_py)
   if command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
     python3 "$agent_py" --extract-base-id "${1:-}" "${2:-}" "${3:-}" 2>/dev/null || true
   fi

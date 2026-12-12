@@ -3,34 +3,47 @@
 
 from __future__ import annotations
 
-import argparse
-import asyncio
-import base64
 from contextlib import suppress
 import errno
 import fcntl
-import gzip
-import hashlib
-import hmac
-import io
 import json
-import math
 import os
 import re
-import select
 import shlex
-import shutil
 import signal
-import socket
-import ssl
 import stat
-import subprocess
 import sys
-import tarfile
-import tempfile
 import time
-import urllib.parse
-import uuid
+
+_HEAVY_LOADED = False
+
+
+def _load_heavy_imports() -> None:
+    global _HEAVY_LOADED, argparse, asyncio, base64, gzip, hashlib, hmac, io, math, select, shutil, socket, ssl, subprocess, tarfile, tempfile, urllib, uuid
+    if _HEAVY_LOADED:
+        return
+    import argparse as _argparse
+    import asyncio as _asyncio
+    import base64 as _base64
+    import gzip as _gzip
+    import hashlib as _hashlib
+    import hmac as _hmac
+    import io as _io
+    import math as _math
+    import select as _select
+    import shutil as _shutil
+    import socket as _socket
+    import ssl as _ssl
+    import subprocess as _subprocess
+    import tarfile as _tarfile
+    import tempfile as _tempfile
+    import urllib.parse as _urllib_parse  # noqa: F401
+    import uuid as _uuid
+
+    argparse, asyncio, base64, gzip, hashlib, hmac, io, math = _argparse, _asyncio, _base64, _gzip, _hashlib, _hmac, _io, _math
+    select, shutil, socket, ssl, subprocess, tarfile, tempfile = _select, _shutil, _socket, _ssl, _subprocess, _tarfile, _tempfile
+    urllib, uuid = sys.modules["urllib"], _uuid
+    _HEAVY_LOADED = True
 
 CHUNK = 65_536
 HEAD_LIMIT = 131_072
@@ -102,7 +115,12 @@ def _clean_child_env(*extra_drop: str) -> dict[str, str]:
 
 
 def _find_chroot_bin() -> str:
-    return shutil.which("chroot") or ("/usr/sbin/chroot" if os.path.exists("/usr/sbin/chroot") else "chroot")
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d:
+            cand = os.path.join(d, "chroot")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return "/usr/sbin/chroot" if os.path.exists("/usr/sbin/chroot") else "chroot"
 
 
 def _open_fifo_writer_retry(fifo: str, timeout_s: float, *, step: float = 0.01, abort_fn=None) -> int | None:
@@ -126,6 +144,7 @@ def _open_fifo_writer_retry(fifo: str, timeout_s: float, *, step: float = 0.01, 
 
 
 async def _write_fifo_nonblock_retry(path: str, data: bytes, timeout_s: float = 10.0, *, abort_fn=None) -> None:
+    _load_heavy_imports()
     deadline = time.monotonic() + timeout_s
     open_flags = os.O_WRONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     while True:
@@ -155,6 +174,7 @@ async def _write_fifo_nonblock_retry(path: str, data: bytes, timeout_s: float = 
 
 
 def generate_ephemeral_tls_context(tls_dir: str) -> tuple[ssl.SSLContext, str]:
+    _load_heavy_imports()
     os.makedirs(tls_dir, mode=0o700, exist_ok=True)
     key_path, cert_path = os.path.join(tls_dir, "agent.key"), os.path.join(tls_dir, "agent.crt")
     done = subprocess.run(
@@ -183,6 +203,7 @@ def generate_ephemeral_tls_context(tls_dir: str) -> tuple[ssl.SSLContext, str]:
 
 
 async def read_http_head(reader: asyncio.StreamReader, *, timeout: float = 30.0) -> bytes:
+    _load_heavy_imports()
     try:
         head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
     except asyncio.IncompleteReadError as e:
@@ -235,6 +256,7 @@ async def _readline_crlf(reader: asyncio.StreamReader, timeout: float, eof_msg: 
 
 
 async def read_body_bytes(reader: asyncio.StreamReader, headers: list[tuple[str, str]], max_bytes: int, *, timeout: float = 60.0) -> bytes:
+    _load_heavy_imports()
     raw_tes, cl_vals = get_headers(headers, "Transfer-Encoding"), [v.strip() for v in get_headers(headers, "Content-Length")]
     if len(raw_tes) > 1:
         raise ValueError("multiple Transfer-Encoding headers")
@@ -308,6 +330,7 @@ def close_writer(writer: asyncio.StreamWriter | None) -> None:
 
 
 def _write_file_mode(path: str, data: bytes, mode: int, *, mask_perms: bool = False) -> None:
+    _load_heavy_imports()
     if os.path.islink(path):
         raise ValueError(f"refusing to write through symlink: {path}")
     eff_mode = (mode & 0o777) if mask_perms else (mode & 0o7777)
@@ -351,6 +374,7 @@ def safe_join_bundle(base: str, rel: str) -> str:
 
 
 def _decompress_bounded_gzip(raw_bytes: bytes, max_bytes: int = MAX_CLAIM_DECOMPRESSED) -> bytes:
+    _load_heavy_imports()
     out = bytearray()
     with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as gz:
         while chunk := gz.read(min(CHUNK, max_bytes - len(out) + 1)):
@@ -404,6 +428,7 @@ def _unpack_bundle_b64(
     bundle_b64: str, bundle_dir: str, bundle_root_dir: str, cmd: list, boot_flag: str = "",
     *, strict: bool = False, clean_ws: bool | None = None, reject_backslash: bool = False,
 ) -> None:
+    _load_heavy_imports()
     os.makedirs(bundle_dir, exist_ok=True)
     ws = strict if clean_ws is None else clean_ws
     b64_validate = True if reject_backslash else strict
@@ -505,8 +530,9 @@ def _extract_base_id_from_direct(direct_obj: dict | None, snap_key_id: str) -> s
     def _id_from_url(u: str) -> str:
         if not u:
             return ""
-        parsed = urllib.parse.urlsplit(u)
-        if key := (urllib.parse.parse_qs(parsed.query).get("key") or [""])[0]:
+        import urllib.parse as _urllib_parse
+        parsed = _urllib_parse.urlsplit(u)
+        if key := (_urllib_parse.parse_qs(parsed.query).get("key") or [""])[0]:
             m = re.search(r"(?:^|/)([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.rafs)$", key)
             return m.group(1) if m else key
         m = re.search(r"/([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.rafs)$", parsed.path)
@@ -523,6 +549,7 @@ def _extract_base_id_from_direct(direct_obj: dict | None, snap_key_id: str) -> s
 
 
 def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str], dict[str, object]]:
+    _load_heavy_imports()
     if not isinstance(payload, dict):
         raise ValueError("rollback payload must be a JSON object")
     snapshot_id = payload.get("snapshotId")
@@ -625,6 +652,7 @@ def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str
 
 
 def stage_claim_payload(payload: dict, run_dir: str) -> tuple[dict[str, object], dict[str, str]]:
+    _load_heavy_imports()
     os.makedirs(run_dir, exist_ok=True)
     snap_fmt = _normalize_snapshot_format(payload.get("snapshotFormat"), strip=False)
     nitro_fields = [
@@ -661,6 +689,7 @@ def stage_claim_payload(payload: dict, run_dir: str) -> tuple[dict[str, object],
 
 
 def cleanup_staged_claim(staged: dict[str, object] | None) -> None:
+    _load_heavy_imports()
     if not staged:
         return
     for key in ("stage_bundle", "stage_bundle_root"):
@@ -669,6 +698,7 @@ def cleanup_staged_claim(staged: dict[str, object] | None) -> None:
 
 
 def promote_staged_claim(staged: dict[str, object], cached_env: dict[str, str], nitro_dir: str, snapshot_dir: str, run_dir: str) -> dict[str, str]:
+    _load_heavy_imports()
     stage_bundle, stage_bundle_root = str(staged.get("stage_bundle") or ""), str(staged.get("stage_bundle_root") or "")
     try:
         os.makedirs(nitro_dir, exist_ok=True)
@@ -741,6 +771,7 @@ class SbxAgent:
         self, *, token_hash: str, run_dir: str, nitro_dir: str, snapshot_dir: str, root_dir: str,
         pod_name: str, no_chroot: bool = False, cert_sha256: str = "", port: int = 19222,
     ) -> None:
+        _load_heavy_imports()
         self.token_hash, self.run_dir, self.nitro_dir, self.snapshot_dir, self.root_dir = token_hash.lower(), run_dir, nitro_dir, snapshot_dir, root_dir
         self.pod_name, self.no_chroot, self.cert_sha256, self.port = pod_name, no_chroot, cert_sha256, int(port)
         self.claim_lock, self.rollback_lock = asyncio.Lock(), asyncio.Lock()
@@ -1655,6 +1686,7 @@ def _run_stop_guest_pids_cli(root_dir: str, self_pid: int, agent_pid: int, child
 
 
 def _run_stream_claim_cli(claim_fifo: str, stream_fifo: str, failed_file: str) -> None:
+    _load_heavy_imports()
     rfd = os.open(stream_fifo, os.O_RDONLY | os.O_NONBLOCK)
     try:
         _write_fifo_blocking(claim_fifo, b"go\n")
@@ -1755,7 +1787,8 @@ def _run_install_bundle_cli(root_dir: str, src_sbx: str, src_root: str) -> None:
                 fd = os.open(dfile, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, mode)
                 try:
                     with os.fdopen(fd, "wb") as out_f, open(sfile, "rb") as in_f:
-                        shutil.copyfileobj(in_f, out_f, 262144)
+                        while chunk := in_f.read(262144):
+                            out_f.write(chunk)
                 except BaseException:
                     _close_quiet_fd(fd)
                     raise
@@ -1785,6 +1818,7 @@ def _run_rollback_meta_cli(rb_path: str, snaps_dir: str, direct_path: str, meta_
 
 
 def _run_unpack_claim_cli(payload_path: str) -> None:
+    _load_heavy_imports()
     os.umask(0o077)
     run_dir = os.environ.get("SBX_RUN_DIR", "/run")
     nitro_dir = os.environ.get("SBX_NITRO_DIR", os.path.join(run_dir, "sbx-nitro"))
@@ -1796,7 +1830,23 @@ def _run_unpack_claim_cli(payload_path: str) -> None:
     unpack_claim_payload(payload, nitro_dir, snapshot_dir, run_dir)
 
 
+def _precompile_self(run_dir: str) -> None:
+    import py_compile
+    src = __file__
+    if not src.endswith(".py") or not os.path.isfile(src) or not os.path.isdir(run_dir):
+        return
+    dst = os.path.join(run_dir, "agent.pyc")
+    tmp = os.path.join(run_dir, f".agent.{os.getpid()}.pyc.tmp")
+    try:
+        py_compile.compile(src, cfile=tmp, doraise=True)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dst)
+    except Exception:
+        _unlink_quiet(tmp)
+
+
 async def run_agent(args: argparse.Namespace) -> None:
+    _load_heavy_imports()
     os.umask(0o077)
     expected_hash = os.environ.pop("SBX_AGENT_TOKEN_HASH", "").strip()
     if not HEX64_RE.match(expected_hash):
@@ -1827,9 +1877,13 @@ async def run_agent(args: argparse.Namespace) -> None:
         _write_file_mode(args.ready_file, _j(ready_obj).encode("utf-8"), 0o600)
 
     log("ready", f"{listen}:{actual_port}", f"tls={'on' if ssl_ctx else 'off'}", f"pod={pod_name}")
+    precompile_task = asyncio.create_task(asyncio.to_thread(_precompile_self, run_dir))
     try:
         await stop_event.wait()
     finally:
+        if not precompile_task.done():
+            precompile_task.cancel()
+        await asyncio.gather(precompile_task, return_exceptions=True)
         server.close()
         await server.wait_closed()
 
@@ -1867,13 +1921,30 @@ def _run_read_cmd_cli(json_path: str) -> None:
 
 
 def main() -> None:
-    if sys.argv[1:2] == ["--spawn-guest"]:
+    argc = len(sys.argv)
+    cmd = sys.argv[1] if argc > 1 else ""
+    if cmd == "--spawn-guest":
         rest = sys.argv[2:]
         if len(rest) < 4:
             raise SystemExit("sbx-agent: --spawn-guest expects FIFO ROOT ENV_JSON ENV_SH [--] CMD...")
         fifo, root, env_json, env_sh = rest[:4]
         return _run_spawn_guest_cli(fifo, root, env_json, env_sh, rest[5:] if len(rest) > 4 and rest[4] == "--" else rest[4:])
+    if cmd == "--install-bundle" and argc == 5:
+        return _run_install_bundle_cli(sys.argv[2], sys.argv[3], sys.argv[4])
+    if cmd == "--stop-guest-pids" and argc == 6:
+        return _run_stop_guest_pids_cli(sys.argv[2], int(sys.argv[3] or 0), int(sys.argv[4] or 0), int(sys.argv[5] or 0))
+    if cmd == "--mounts-under" and argc == 4:
+        raise SystemExit(_run_mounts_under_cli(sys.argv[2], sys.argv[3]))
+    if cmd == "--rollback-meta" and argc == 6:
+        return _run_rollback_meta_cli(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+    if cmd == "--extract-base-id" and argc in (4, 5):
+        return _run_extract_base_id_cli(sys.argv[2], sys.argv[3], sys.argv[4] if argc == 5 else "")
+    if cmd == "--read-cmd" and argc == 3:
+        return _run_read_cmd_cli(sys.argv[2])
+    if cmd == "--stream-fail" and argc == 4:
+        return _run_stream_fail_cli(sys.argv[2], sys.argv[3])
 
+    _load_heavy_imports()
     parser = argparse.ArgumentParser(description="sbx in-pod direct agent daemon")
     parser.add_argument("--listen", default=None)
     parser.add_argument("--port", type=int, default=None)
