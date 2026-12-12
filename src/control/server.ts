@@ -34,7 +34,7 @@ import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/
 import { account, me } from "../core/shared.ts"
 import { Store, type Sandbox } from "../core/state.ts"
 import type { About, Me } from "./client.ts"
-import { bridgeDirectTunnelLoopback } from "../core/loopback-bridge.ts"
+import { BRIDGE_AUTH_HEADER, bridgeDirectTunnelLoopback } from "../core/loopback-bridge.ts"
 import { onPersonSettingsWritten, readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { onTeamSettingsWritten, readTeamSettings, type TeamSections } from "../core/team-settings.ts"
 import { catalogStateOf, defaultsProfileOf, profileWithTeam, sectionsForClient, tomlRoot } from "../core/toml.ts"
@@ -968,7 +968,7 @@ export const serve = (options: ServeOptions) => {
           token: randomBytes(32).toString("base64url"),
           target: bridge.url,
           targetToken: bridgeSecret,
-          header: "Authorization",
+          header: BRIDGE_AUTH_HEADER,
           metadata,
           close: bridge.close,
           connections: 0,
