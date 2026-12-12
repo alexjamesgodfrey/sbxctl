@@ -19,7 +19,7 @@ import {
   type ActiveProxySession,
   type SharedProxyManager,
 } from "./shared-proxies.ts"
-import { AGENT_NONCE_ANN, parseSnapshotId, SHARED_PROXY_ANN, shortMessage, type NitroConfig, type NitroTransport, type SnapshotManifest } from "./types.ts"
+import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, parseSnapshotId, SHARED_PROXY_ANN, shortMessage, type NitroConfig, type NitroTransport, type SnapshotManifest } from "./types.ts"
 import { fail, type KubeObject } from "./util.ts"
 
 const IMAGE_ANN = "sbxctl.dev/image"
@@ -85,6 +85,7 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
       readonly podIp?: string
       readonly podUid?: string
       readonly agentNonce?: string
+      readonly certSha256?: string
       readonly image?: string
       readonly arch?: string
       readonly baseSnapshotKey?: string
@@ -111,8 +112,9 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
     let runningImage = running.image ?? metaHit?.image
     let runningArch = running.arch ?? metaHit?.arch
     let currentBaseSnapshotKey = running.baseSnapshotKey ?? metaHit?.baseSnapshotKey
+    let certSha256 = running.certSha256 ?? metaHit?.certSha256
 
-    if (!podIp || !agentNonce || !nodeName || !runningImage || sharedProxy === undefined) {
+    if (!podIp || !agentNonce || !nodeName || !runningImage || sharedProxy === undefined || !certSha256) {
       const podObj =
         (sched?.waitForPod ? await sched.waitForPod(clusterKey, running.pod, () => true, 0).catch(() => null) : null) ??
         (await get("pod", running.pod).catch(() => null))
@@ -125,6 +127,8 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
         runningArch ??= podArchOf(podObj)
         currentBaseSnapshotKey ??= typeof podObj.metadata?.annotations?.[BASE_SNAPSHOT_ANN] === "string" && podObj.metadata.annotations[BASE_SNAPSHOT_ANN] ? String(podObj.metadata.annotations[BASE_SNAPSHOT_ANN]) : undefined
         sharedProxy ??= podObj.metadata?.annotations?.[SHARED_PROXY_ANN] === "1"
+        const rawCert = typeof podObj.metadata?.annotations?.[AGENT_CERT_SHA256_ANN] === "string" ? podObj.metadata.annotations[AGENT_CERT_SHA256_ANN].trim().toLowerCase() : ""
+        if (!certSha256 && /^[0-9a-f]{64}$/.test(rawCert)) certSha256 = rawCert
       }
     }
     if (!sharedProxy || !podIp || !agentNonce || !nodeName || !runningImage) return null
@@ -135,7 +139,15 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
     if (edgeSidecar && (!sharedProxyInfo.edgeSvcIp || !sharedProxyInfo.adminKey)) return null
     if (request.spec.egress.length > 0 && (!sharedProxyInfo.egressSvcIp || !sharedProxyInfo.adminKey || !sharedProxyInfo.egressCaCert || !sharedProxyInfo.egressCaHash)) return null
 
-    const agentResolved = await sharedProxies.resolveAgentTarget(running.pod, { pod: running.pod, nodeName, podIp, agentNonce })
+    const agentResolved = await sharedProxies.resolveAgentTarget(running.pod, {
+      pod: running.pod,
+      boot: running.boot,
+      expectedBoot: running.boot,
+      nodeName,
+      podIp,
+      agentNonce,
+      ...(certSha256 ? { certSha256 } : {}),
+    })
     if (!agentResolved) return null
 
     const bucket = await aws.snapshotBucket()
@@ -358,6 +370,7 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
       }
 
       const nextBaseSnapshotKey = manifest.base?.dataKey ?? manifest.dataKey
+      const pinnedCert = streamRes.certSha256 ?? agentResolved.target.certSha256
       sharedProxies.podRuntimeMeta.set(running.pod, {
         ...(metaHit ?? { podName: running.pod, boot: running.boot, sandboxKey: sandboxName }),
         nodeName,
@@ -368,7 +381,7 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
         arch: currentArch,
         ...(nextBaseSnapshotKey ? { baseSnapshotKey: nextBaseSnapshotKey } : {}),
         sharedProxy: true,
-        ...(agentResolved.target.certSha256 ? { certSha256: agentResolved.target.certSha256 } : {}),
+        ...(pinnedCert ? { certSha256: pinnedCert } : {}),
       })
       if (nextBaseSnapshotKey && nextBaseSnapshotKey !== currentBaseSnapshotKey) {
         void k8s.patchAnnotations("pod", running.pod, { [BASE_SNAPSHOT_ANN]: nextBaseSnapshotKey }).catch(() => undefined)

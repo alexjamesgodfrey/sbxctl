@@ -183,6 +183,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
         metadata: { ...meta(name, pod, "sidecar", { "sbxctl.dev/pod": name }), annotations: POD_ANNOTATIONS },
         spec: podSpec(arch, lifetimeSeconds, {
           terminationGracePeriodSeconds: GONE_AT_ONCE,
+          // Custom identityToken sidecars run in ns (isolated from `${ns}-system`'s node-proxy SA); cluster.ts verifies this SA exists in ns.
           ...(side.identityToken ? { serviceAccountName: config.sidecarServiceAccount } : {}),
           containers: [
             {

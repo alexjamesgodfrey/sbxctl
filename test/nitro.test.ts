@@ -27,7 +27,7 @@ import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3Snaps
 import { RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import { BASE_SNAPSHOT_ANN, NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
-import { AGENT_NONCE_ANN, SHARED_PROXY_ANN, defaultNitroTransport, diskSnapshotId, type NitroTransport } from "../src/providers/nitro/types.ts"
+import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, SHARED_PROXY_ANN, defaultNitroTransport, diskSnapshotId, type NitroTransport } from "../src/providers/nitro/types.ts"
 import {
   AgentUnavailableError,
   SharedProxyError,
@@ -307,6 +307,9 @@ describe("a sandbox on the cluster", () => {
     expect(nodeSession.egress.routes["api.github.com"]).toEqual([["Authorization", "Bearer ghp_secret"]])
     expect(made.awaitSidecars).toBeUndefined()
     expect(await run(service.identity("edge"))).toMatchObject({
+      issuer: "https://oidc.eks.us-west-2.amazonaws.com/id/FAKECLUSTER123", audience: "sts.amazonaws.com", subjects: ["system:serviceaccount:sbx-system:sbx-sidecar"],
+    })
+    expect(await run(service.identity("helper"))).toMatchObject({
       issuer: "https://oidc.eks.us-west-2.amazonaws.com/id/FAKECLUSTER123", audience: "sts.amazonaws.com", subjects: ["system:serviceaccount:sbx:sbx-sidecar"],
     })
 
@@ -3877,6 +3880,63 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       await Effect.runPromise(inst.terminate)
     } finally {
       h.cleanup()
+    }
+
+    // Cross-PR #98/#100 identity(): legacy cluster without sbx-system emits ns, and custom identityToken fails fast when ns SA is missing
+    const legacyFake = fakeNitro()
+    legacyFake.objects.delete("namespace//sbx-system")
+    const legacySvc = await makeService(REGION, legacyFake)
+    expect(await run(legacySvc.service.identity("edge"))).toMatchObject({ subjects: ["system:serviceaccount:sbx:sbx-sidecar"] })
+
+    const noNsSaFake = fakeNitro()
+    noNsSaFake.objects.delete("serviceaccount/sbx/sbx-sidecar")
+    const noNsSaSvc = await makeService(REGION, noNsSaFake)
+    await expect(create(noNsSaSvc.service, {
+      name: "sbx-missing-sa",
+      spec: { env: {}, egress: [], sidecars: [{ name: "helper", image: IMAGE, command: ["python3", "/opt/h.py"], identityToken: true, memoryMiB: 256, ports: [8080] }] },
+    })).rejects.toThrow(/requires ServiceAccount "sbx-sidecar" in namespace "sbx".*isolated in "sbx-system"/)
+
+    // Fresh CLI rollbackInPlace: extracts AGENT_CERT_SHA256_ANN into AgentTarget.certSha256 when podRuntimeMeta is empty
+    const hPin = await makePr5Harness({ sharedNamespace: "sbx-system" })
+    try {
+      const snapId = "snap-rb-cert-pin"
+      const expectedCert = "ab".repeat(32)
+      const manifest = { version: 2, id: snapId, kind: "base", image: hPin.imgUri, arch: "arm64", dataKey: "snapshots/rb-pin.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z" }
+      const origFetchPin = hPin.transport.fetch!
+      const seenTargets: AgentTarget[] = []
+      const baseAgent = hPin.transport.agentClient!
+      const wrappedAgent: AgentClient = {
+        ...baseAgent,
+        rollbackStream: async (target, payload, onLine, signal, opts) => {
+          seenTargets.push(target)
+          return baseAgent.rollbackStream(target, payload, onLine, signal, opts)
+        },
+      } as AgentClient
+      const svcCreate = await provideSvc(hPin, {
+        ...hPin.transport,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetchPin(url, init),
+      })
+      const created = await Effect.runPromise(svcCreate.create(pr5Req(hPin, "sbx-rb-pin", "H4sIAAAAAAAA/pin", { image: { snapshot: s3SnapshotId(snapId) } }), { announceBuild: () => {} }))
+      await Effect.runPromise(created.streamBoot!("", () => {}))
+      const freshCliSvc = await provideSvc(hPin, {
+        ...hPin.transport,
+        agentClient: wrappedAgent,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetchPin(url, init),
+      })
+      const foundFresh = await Effect.runPromise(freshCliSvc.find(created.id))
+      expect(foundFresh).not.toBeNull()
+      // Set AGENT_CERT_SHA256_ANN after find() so rollbackInPlace itself must extract it from podObj when meta/running lack it.
+      const podObj = hPin.srv.pods.get("sbx-rb-pin")!
+      podObj.metadata.annotations = { ...(podObj.metadata.annotations ?? {}), [AGENT_CERT_SHA256_ANN]: expectedCert }
+      expect(await Effect.runPromise(foundFresh!.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: { env: {}, sidecars: [], egress: [] }, getCompactBundle: async () => "H4sIAAAAAAAA/rbpin" }))).toEqual({ restored: true })
+      expect(seenTargets.at(-1)?.certSha256).toBe(expectedCert)
+      await Effect.runPromise(created.terminate)
+    } finally {
+      hPin.cleanup()
     }
   })
 })
