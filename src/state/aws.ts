@@ -7,7 +7,7 @@
  *
  * On demand billing: a team's few dozen sandboxes cost nothing to speak of.
  */
-import { AwsExportError, exportAwsCredentials, invalidateAwsCredentials, signAwsRequest } from "../core/aws-sigv4.ts"
+import { AwsExportError, exportAwsCredentials, invalidateAwsCredentials, readAwsCaBundle, signAwsRequest } from "../core/aws-sigv4.ts"
 import type { RunResult } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { signIn as signInHelp } from "../secrets/aws.ts"
@@ -31,7 +31,7 @@ interface Credentials {
 /** Stand-ins for what it does on this machine and at AWS (tests). */
 export interface AwsStateOverrides {
   readonly run?: (command: string, args: ReadonlyArray<string>, options?: { timeoutMs?: number }) => Promise<RunResult>
-  readonly fetch?: (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ status: number; text: () => Promise<string> }>
+  readonly fetch?: (url: string, init: { method: string; headers: Record<string, string>; body: string; tls?: { readonly ca?: string } }) => Promise<{ status: number; text: () => Promise<string> }>
   readonly now?: () => Date
 }
 
@@ -42,6 +42,7 @@ class AwsError extends Error {
   constructor(
     readonly type: string,
     message: string,
+    readonly reasons?: ReadonlyArray<{ readonly Code?: string; readonly Message?: string }>,
   ) {
     super(message)
   }
@@ -101,9 +102,15 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
       body: payload,
       now: now(),
     })
+    const ca = readAwsCaBundle()
     let response: { status: number; text: () => Promise<string> }
     try {
-      response = await send(`https://${host}/`, { method: "POST", headers, body: payload })
+      response = await send(`https://${host}/`, {
+        method: "POST",
+        headers,
+        body: payload,
+        ...(ca ? { tls: { ca } } : {}),
+      })
     } catch (cause) {
       throw new Error(`could not reach DynamoDB in ${region} (${cause instanceof Error ? cause.message : String(cause)})`)
     }
@@ -122,7 +129,7 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
       if (customRun) credentials = undefined
       else invalidateAwsCredentials(options.profile)
     }
-    throw new AwsError(type, message)
+    throw new AwsError(type, message, Array.isArray(parsed.CancellationReasons) ? parsed.CancellationReasons : undefined)
   }
 
   /** What went wrong, and what to do about it, for people. */
@@ -177,6 +184,42 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
         }
       }),
     delete: (key) => use(async () => void (await call("DeleteItem", { TableName: table, Key: itemKey(key) }))),
+    transactWrite: (ops) =>
+      use(async () => {
+        if (!ops.length) return true
+        try {
+          await call("TransactWriteItems", {
+            TransactItems: ops.map((item) =>
+              item.op === "put"
+                ? {
+                    Put: {
+                      TableName: table,
+                      Item: { ...itemKey(item.key), v: { S: item.value } },
+                      ...(item.ifAbsent ? { ConditionExpression: "attribute_not_exists(k)" } : {}),
+                    },
+                  }
+                : {
+                    Delete: {
+                      TableName: table,
+                      Key: itemKey(item.key),
+                      ...(item.ifValueEquals !== undefined
+                        ? { ConditionExpression: "v = :expected", ExpressionAttributeValues: { ":expected": { S: item.ifValueEquals } } }
+                        : {}),
+                    },
+                  },
+            ),
+          })
+          return true
+        } catch (cause) {
+          if (cause instanceof AwsError) {
+            if (cause.type === "ConditionalCheckFailedException") return false
+            if (cause.type === "TransactionCanceledException" && cause.reasons?.some((r) => r.Code === "ConditionalCheckFailed")) {
+              return false
+            }
+          }
+          throw cause
+        }
+      }),
     setup: () =>
       use(async () => {
         const describe = () => call<{ Table: { TableStatus: string; KeySchema: Array<{ AttributeName: string; KeyType: string }> } }>("DescribeTable", { TableName: table })

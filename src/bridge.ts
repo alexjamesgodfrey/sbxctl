@@ -12,6 +12,7 @@ import { format } from "node:util"
 import { Cause, Effect, Exit, Fiber, ManagedRuntime } from "effect"
 import pkg from "../package.json" with { type: "json" }
 import { loadRoot, onProvider, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
+import { runRemote } from "./control/client.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
 import { sq } from "./core/host.ts"
 import { ownCommit } from "./core/pin.ts"
@@ -127,6 +128,9 @@ const classifyError = (cause: unknown): { readonly code: number; readonly kind: 
     lower.includes("has no images") ||
     lower.includes("does not have (\"") ||
     lower.includes("which is off in profile") ||
+    lower.includes("is off in profile") ||
+    lower.includes("is the nitro provider's") ||
+    lower.includes("only supported on providers") ||
     lower.includes("does not have\n") ||
     lower.includes("doesn't offer") ||
     lower.includes("which profile") && lower.includes("does not have")
@@ -221,6 +225,7 @@ export const runBridge = async (): Promise<number> => {
   let cachedRoot: Root | null = null
   const runtimes = new Map<string, ManagedRuntime.ManagedRuntime<SandboxProvider, SbxError>>()
   const activeFibers = new Map<string, Fiber.Fiber<unknown, SbxError>>()
+  const activeAborts = new Map<string, AbortController>()
   const inFlight = new Set<Promise<void>>()
   let shuttingDown = false
   let doneResolve!: (code: number) => void
@@ -321,9 +326,9 @@ export const runBridge = async (): Promise<number> => {
     )
   }
 
-  const resultReport = async (root: Root, name: string, profileName: string) => {
+  const resultReport = async (root: Root, name: string, profileName: string, opts?: { readonly refresh?: boolean }) => {
     const sb = store.get(name)!
-    const urls = await withEngine(root, profileName, (e) => e.urls(name), madeOn(root, name)).catch(() => [])
+    const urls = await withEngine(root, profileName, (e) => e.urls(name, opts), madeOn(root, name)).catch(() => [])
     return { sandbox: sandboxReportOf(root)(sb), urls: formatUrls(urls) }
   }
 
@@ -340,7 +345,8 @@ export const runBridge = async (): Promise<number> => {
     const commands = addedCommands(profile)
     const match = (c: PluginCommand) => c.name === words.join(" ")
     const found = commands.find(match)
-    if (!found) {
+    const forwardReserve = !found && Boolean(profile.control) && words[0] === "reserve" && providersOf(profile).some((d) => d.name === "nitro")
+    if (!found && !forwardReserve) {
       const family = words[0]!
       const off = OPT_IN_COMMANDS[family]
       if (off?.provider && !providersOf(profile).some((d) => d.name === off.provider)) {
@@ -359,25 +365,96 @@ export const runBridge = async (): Promise<number> => {
       }
       throw rpcError(-32004, "unsupported", `unknown or disabled command "${words.join(" ")}" in profile ${profileName}`)
     }
-    if (found.provider && askedProvider !== undefined && askedProvider !== found.provider) {
-      throw rpcError(-32602, "invalid_params", `\`sbx ${found.name}\` is the ${found.provider} provider's: it does not take --provider ${askedProvider}`)
+    const targetCmdProvider = found?.provider ?? (forwardReserve ? "nitro" : undefined)
+    if (targetCmdProvider && askedProvider !== undefined && askedProvider !== targetCmdProvider) {
+      throw rpcError(-32602, "invalid_params", `\`sbx ${found?.name ?? words.join(" ")}\` is the ${targetCmdProvider} provider's: it does not take --provider ${askedProvider}`)
     }
-    // Validate option keys strictly against found.options
-    const allowed = found.options ?? {}
+    // Validate option keys strictly against found.options (or pass through when forwarding uncached reserve to control plane)
     const cleanedValues: Record<string, string | boolean | undefined> = {}
-    for (const [k, v] of Object.entries(values)) {
-      if (v === undefined) continue
-      const spec = allowed[k]
-      if (!spec) {
-        throw rpcError(-32602, "invalid_params", `unknown option --${k} for command "${found.name}"`)
+    if (found) {
+      const allowed = found.options ?? {}
+      for (const [k, v] of Object.entries(values)) {
+        if (v === undefined) continue
+        const spec = allowed[k]
+        if (!spec) {
+          throw rpcError(-32602, "invalid_params", `unknown option --${k} for command "${found.name}"`)
+        }
+        if (spec.type === "string" && typeof v !== "string") {
+          throw rpcError(-32602, "invalid_params", `option --${k} for "${found.name}" must be a string`)
+        }
+        if (spec.type === "boolean" && typeof v !== "boolean") {
+          throw rpcError(-32602, "invalid_params", `option --${k} for "${found.name}" must be a boolean`)
+        }
+        cleanedValues[k] = v
       }
-      if (spec.type === "string" && typeof v !== "string") {
-        throw rpcError(-32602, "invalid_params", `option --${k} for "${found.name}" must be a string`)
+    } else {
+      for (const [k, v] of Object.entries(values)) {
+        if (v !== undefined) cleanedValues[k] = v
       }
-      if (spec.type === "boolean" && typeof v !== "boolean") {
-        throw rpcError(-32602, "invalid_params", `option --${k} for "${found.name}" must be a boolean`)
+    }
+
+    if (profile.control && (found?.remote || forwardReserve)) {
+      const flagArgs = Object.entries(cleanedValues).flatMap(([k, v]) =>
+        v === true ? [`--${k}`] : typeof v === "string" ? [`--${k}`, v] : [],
+      )
+      const argv = [...(askedProvider ? ["--provider", askedProvider] : []), ...words, ...flagArgs, ...positionals]
+      const ac = new AbortController()
+      const key = rpcId !== undefined ? idKey(rpcId) : undefined
+      if (key) activeAborts.set(key, ac)
+      let out = ""
+      let err = ""
+      try {
+        const exitCode = await runRemote(
+          profile.control.url,
+          { profile: profileName, argv },
+          {
+            stdout: (chunk) => {
+              out += chunk
+            },
+            stderr: (chunk) => {
+              err += chunk
+              process.stderr.write(chunk)
+            },
+            signal: ac.signal,
+          },
+        )
+        const trimmedOut = out.trim()
+        if (exitCode !== 0) {
+          const lastErr =
+            err
+              .trim()
+              .split("\n")
+              .reverse()
+              .find((l) => l.trim().length > 0)
+              ?.trim() ?? `command "${words.join(" ")}" failed (exit ${exitCode})`
+          const cleanMsg = lastErr.replace(/^sbx(?:ctl)?:\s*/, "")
+          if (/(?:is off in profile|does not have|comes with|only supported on)/i.test(cleanMsg)) {
+            throw rpcError(-32004, "unsupported", cleanMsg)
+          }
+          throw fail(cleanMsg)
+        }
+        let parsed: unknown = null
+        if (trimmedOut) {
+          try {
+            parsed = JSON.parse(trimmedOut)
+          } catch {
+            parsed = null
+          }
+        }
+        return { exitCode, output: trimmedOut, json: parsed }
+      } catch (cause) {
+        if (ac.signal.aborted || (cause instanceof Error && cause.name === "AbortError")) {
+          throw rpcError(-32000, "cancelled", "request cancelled")
+        }
+        if (cause instanceof BridgeRpcError || cause instanceof SbxError) throw cause
+        throw fail(text(cause), cause)
+      } finally {
+        if (key) activeAborts.delete(key)
       }
-      cleanedValues[k] = v
+    }
+
+    if (!found) {
+      throw rpcError(-32004, "unsupported", `unknown or disabled command "${words.join(" ")}" in profile ${profileName}`)
     }
 
     const bag: string[] = []
@@ -562,6 +639,7 @@ export const runBridge = async (): Promise<number> => {
         const repo = optString(params, "repo")
         const branch = optString(params, "branch")
         const snapshot = optString(params, "snapshot")
+        const reserveKey = optString(params, "reserveKey")
         const waitSetup = optBool(params, "waitSetup") ?? false
         const pair = optBool(params, "pair") ?? false
         const open = optBool(params, "open") ?? false
@@ -577,24 +655,47 @@ export const runBridge = async (): Promise<number> => {
             tags[pk] = pv
           }
         }
-        const providerName = store.get(name) ? (askedProvider ?? madeOn(root, name)) : askedProvider
-        await withEngine(
+        const initialProvider = store.get(name) ? (askedProvider ?? madeOn(root, name)) : askedProvider
+        let needAdoptedUrls = false
+        const upRes = await withEngine(
           root,
           profileName,
           (e) =>
-            e.up(name, {
-              ...(repo ? { repo } : {}),
-              ...(branch ? { branch } : {}),
-              ...(snapshot !== undefined ? { snapshot } : {}),
-              ...(tags && Object.keys(tags).length ? { tags } : {}),
-              ...(waitSetup ? { waitSetup: true } : {}),
-              pair,
-              open,
+            Effect.gen(function* () {
+              yield* e.up(name, {
+                ...(repo ? { repo } : {}),
+                ...(branch ? { branch } : {}),
+                ...(snapshot !== undefined ? { snapshot } : {}),
+                ...(reserveKey !== undefined ? { reserveKey } : {}),
+                ...(tags && Object.keys(tags).length ? { tags } : {}),
+                ...(waitSetup ? { waitSetup: true } : {}),
+                pair,
+                open,
+              })
+              const urls = yield* e.urls(name, { refresh: false }).pipe(
+                Effect.catch(() => {
+                  needAdoptedUrls = true
+                  return Effect.succeed([] as Array<{ name: string; url: string }>)
+                }),
+              )
+              return { sandbox: sandboxReport(store.get(name)!), urls: formatUrls(urls) }
             }),
-          providerName,
+          initialProvider,
           id,
         )
-        return await resultReport(root, name, profileName)
+        const adoptedProvider = madeOn(root, name)
+        const effectiveInitial = initialProvider ?? root.profile(profileName).provider.name
+        if (needAdoptedUrls && adoptedProvider && adoptedProvider !== effectiveInitial) {
+          const urls = await withEngine(
+            root,
+            profileName,
+            (e) => e.urls(name, { refresh: false }).pipe(Effect.catch(() => Effect.succeed([] as Array<{ name: string; url: string }>))),
+            adoptedProvider,
+            id,
+          )
+          return { ...upRes, urls: formatUrls(urls) }
+        }
+        return upRes
       }
       case "sandbox.sleep": {
         const root = await getRoot()
@@ -942,6 +1043,8 @@ export const runBridge = async (): Promise<number> => {
         }
         const ttl = optString(params, "ttl")
         const wait = optBool(params, "wait") ?? false
+        const warm = optBool(params, "warm") ?? false
+        const key = optString(params, "key")
         const noImage = optBool(params, "noImage") ?? false
         const profileName = pickProfile(root, optString(params, "profile"))
         const res = await invokePluginCommand(
@@ -953,6 +1056,8 @@ export const runBridge = async (): Promise<number> => {
             count: String(count),
             ...(ttl !== undefined ? { ttl } : {}),
             ...(wait ? { wait: true } : {}),
+            ...(warm ? { warm: true } : {}),
+            ...(key !== undefined ? { key } : {}),
             ...(noImage ? { "no-image": true } : {}),
             json: true,
           },
@@ -967,7 +1072,16 @@ export const runBridge = async (): Promise<number> => {
       case "reserve.list": {
         const root = await getRoot()
         const profileName = pickProfile(root, optString(params, "profile"))
-        const res = await invokePluginCommand(root, profileName, ["reserve", "ls"], [], { json: true }, undefined, id)
+        const key = optString(params, "key")
+        const res = await invokePluginCommand(
+          root,
+          profileName,
+          ["reserve", "ls"],
+          [],
+          { ...(key !== undefined ? { key } : {}), json: true },
+          undefined,
+          id,
+        )
         if (!res.json || typeof res.json !== "object") {
           throw fail(`reserve ls returned unexpected output: ${res.output || "(empty)"}`)
         }
@@ -977,16 +1091,18 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const ids = optStringArray(params, "ids") ?? []
         const all = optBool(params, "all") ?? false
-        if (all === (ids.length > 0)) {
-          throw rpcError(-32602, "invalid_params", "pass either ids (non-empty) or all=true")
+        const key = optString(params, "key")
+        const modes = Number(all) + Number(key !== undefined) + Number(ids.length > 0)
+        if (modes !== 1) {
+          throw rpcError(-32602, "invalid_params", "pass either ids (non-empty), key, or all=true")
         }
         const profileName = pickProfile(root, optString(params, "profile"))
         const res = await invokePluginCommand(
           root,
           profileName,
           ["reserve", "rm"],
-          all ? [] : ids,
-          { ...(all ? { all: true } : {}), json: true },
+          all || key !== undefined ? [] : ids,
+          { ...(all ? { all: true } : {}), ...(key !== undefined ? { key } : {}), json: true },
           undefined,
           id,
         )
@@ -1010,6 +1126,9 @@ export const runBridge = async (): Promise<number> => {
     } catch {}
     for (const fiber of activeFibers.values()) {
       void Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)
+    }
+    for (const ac of activeAborts.values()) {
+      ac.abort()
     }
     await Promise.allSettled([...inFlight])
     await disposeRuntimes()
@@ -1055,6 +1174,8 @@ export const runBridge = async (): Promise<number> => {
         if (typeof target === "string" || typeof target === "number") {
           const fiber = activeFibers.get(idKey(target))
           if (fiber) void Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)
+          const ac = activeAborts.get(idKey(target))
+          if (ac) ac.abort()
         }
       }
       return

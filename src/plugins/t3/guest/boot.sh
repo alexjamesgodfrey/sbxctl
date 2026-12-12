@@ -80,16 +80,17 @@ if [ -n "${SBX_T3_VERSION:-}" ] && [ ! -e /root/.t3/userdata/statev2.sqlite ] &&
   install -m 600 "/opt/t3/template/statev2-${SBX_T3_VERSION}.sqlite" /root/.t3/userdata/statev2.sqlite
 fi
 [ -f /root/.t3/userdata/settings.json ] || echo '{}' > /root/.t3/userdata/settings.json
-T3_ON=$(printf '%s\n' ${SBX_T3_PROVIDERS:-} | jq -R 'select(length > 0)' | jq -s .)
-T3_MANAGED=$({ cat /var/lib/sbx/t3-providers 2>/dev/null || printf 'claudeAgent\ncodex\n'; } | jq -R 'select(length > 0)' | jq -s .)
-jq --argjson on "$T3_ON" --argjson managed "$T3_MANAGED" '
-  (.providerInstances // {}) as $cur
+T3_MANAGED_RAW=$(cat /var/lib/sbx/t3-providers 2>/dev/null || printf 'claudeAgent\ncodex\n')
+jq --arg on_raw "${SBX_T3_PROVIDERS:-}" --arg managed_raw "$T3_MANAGED_RAW" '
+  ($on_raw | gsub("\t|\n"; " ") | split(" ") | map(select(length > 0))) as $on
+  | ($managed_raw | gsub("\t|\n"; " ") | split(" ") | map(select(length > 0))) as $managed
+  | (.providerInstances // {}) as $cur
   | .providerInstances = ($cur
       + ([($managed - $on)[] | . as $p | {($p): (($cur[$p] // {driver: $p}) + {enabled: false})}] | add // {})
       + ([$on[] | . as $p | {($p): (($cur[$p] // {driver: $p}) + {enabled: true})}] | add // {}))' \
   /root/.t3/userdata/settings.json > /root/.t3/userdata/settings.json.tmp \
   && mv /root/.t3/userdata/settings.json.tmp /root/.t3/userdata/settings.json
-{ jq -r '.[]' <<<"$T3_MANAGED"; jq -r '.[]' <<<"$T3_ON"; } | sort -u > /var/lib/sbx/t3-providers
+{ printf '%s\n' "$T3_MANAGED_RAW"; printf '%s\n' ${SBX_T3_PROVIDERS:-}; } | awk 'NF && !seen[$0]++' | sort > /var/lib/sbx/t3-providers
 echo "[sbx] t3 providers: ${SBX_T3_PROVIDERS:-none}"
 
 export T3CODE_SERVER_BROWSER_SANDBOX=0
@@ -120,15 +121,28 @@ done
 touch /run/sbx/t3-healthy
 # T3 started before the edge CA was settled: restart its server if the CA changed meanwhile.
 [ "$T3_EDGE_LATE" = 1 ] && setsid bash /run/sbx/t3/ca-watch.sh "$T3_CA_SUM" 3>&- </dev/null >>/var/log/sbx-boot.log 2>&1 &
-pair_url=""
-for _ in $(seq 1 50); do
-  pair_url=$(tail -c +"$log_off" /var/log/t3.log 2>/dev/null | sed -n 's/^Pairing URL:[[:space:]]*//p' | tail -n1)
-  [ -n "$pair_url" ] && break
-  sleep 0.01
-done
-if [ -n "$pair_url" ]; then
-  install -m 600 /dev/null /run/sbx/t3-pair-url
-  printf '%s\n' "$pair_url" > /run/sbx/t3-pair-url
-  type secret_event >/dev/null 2>&1 && secret_event "$pair_url"
+if [ "${SBX_T3_WANT_PAIR:-1}" = "1" ] && [ -z "${T3CODE_RELAY_URL:-}" ]; then
+  pair_url=""
+  for _ in $(seq 1 15); do
+    if [ -f /var/log/t3.log ]; then
+      while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+          "Pairing URL:"*)
+            _rest="${_line#Pairing URL:}"
+            pair_url="${_rest#"${_rest%%[![:space:]]*}"}"
+            ;;
+        esac
+      done < <(tail -c +"$log_off" /var/log/t3.log 2>/dev/null)
+    fi
+    [ -n "$pair_url" ] && break
+    sleep 0.02
+  done
+  if [ -n "$pair_url" ]; then
+    type secret_event >/dev/null 2>&1 && secret_event "$pair_url"
+    if [ -z "${SBX_STREAM_FD:-}" ]; then
+      install -m 600 /dev/null /run/sbx/t3-pair-url
+      printf '%s\n' "$pair_url" > /run/sbx/t3-pair-url
+    fi
+  fi
 fi
 event "t3:ready"

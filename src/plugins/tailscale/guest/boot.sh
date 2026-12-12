@@ -7,12 +7,15 @@ fi
 mkdir -p /var/lib/tailscale /var/run/tailscale
 tailscaled --tun=userspace-networking --statedir=/var/lib/tailscale \
   --socket=/var/run/tailscale/tailscaled.sock >/var/log/tailscaled.log 2>&1 &
-for _ in $(seq 1 100); do [ -S /var/run/tailscale/tailscaled.sock ] && break; sleep 0.1; done
+for _ in $(seq 1 500); do [ -S /var/run/tailscale/tailscaled.sock ] && break; sleep 0.02; done
 tailscale up ${TS_AUTHKEY:+--auth-key="$TS_AUTHKEY"} --hostname="$SBX_TS_HOSTNAME" \
   --advertise-tags="$SBX_TS_TAG" --accept-dns=false --timeout=90s || fail "tailscale up"
 unset TS_AUTHKEY
-tailscale status --json | jq -r '.Self.ID' > /var/lib/sbx/ts-node-id
-tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//' > /var/lib/sbx/ts-dns-name
+IFS=$'\t' read -r _ts_id _ts_dns < <(tailscale status --json | jq -r '[.Self.ID // "", (.Self.DNSName // "" | sub("\\.$"; ""))] | @tsv')
+printf '%s\n' "$_ts_id" > /var/lib/sbx/ts-node-id
+printf '%s\n' "$_ts_dns" > /var/lib/sbx/ts-dns-name
+[ -n "$_ts_id" ] && event "ts:node-id:$_ts_id"
+[ -n "$_ts_dns" ] && event "ts:dns:$_ts_dns"
 
 # Tailnet services that plugins need (e.g. the model proxy) appear at their real names inside
 # the sandbox, so TLS verifies normally.

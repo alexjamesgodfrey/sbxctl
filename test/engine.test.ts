@@ -8,10 +8,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mo
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Cause, Clock, Duration, Effect, Exit, Layer } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import type { Engine } from "../src/core/engine.ts"
 import type { CoreSettings, EgressRule, Finding, SandboxInfo, SandboxPlugin, SidecarSpec } from "../src/core/plugin.ts"
-import { SandboxProvider, SbxError, type ProviderInstance } from "../src/core/provider.ts"
+import { SandboxProvider, SbxError, type CreateRequest, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
 import type { Store } from "../src/core/state.ts"
 import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
 
@@ -107,6 +107,11 @@ const making = (plugins: ReadonlyArray<SandboxPlugin>, options: Setup, provider:
   ).pipe(Effect.provide(provider.layer))
 
 /** An engine for a profile with these plugins, and the provider and store behind it. */
+const overrideProvider = (base: FakeProvider, wrap: (svc: SandboxProviderShape) => Partial<SandboxProviderShape>): FakeProvider => ({
+  ...base,
+  layer: Layer.effect(SandboxProvider, Effect.gen(function* () { const svc = yield* SandboxProvider; return { ...svc, ...wrap(svc) } }).pipe(Effect.provide(base.layer))),
+})
+
 const setup = async (plugins: ReadonlyArray<SandboxPlugin> = [], options: Setup = {}): Promise<{ engine: Engine; provider: FakeProvider; store: Store }> => {
   const provider = options.provider ?? fakeProvider()
   const store = options.store ?? new state.Store(":memory:")
@@ -1669,13 +1674,164 @@ describe("snapshot, restore, fork, exec and readLogs", () => {
     expect(provider.deletedSnapshots).toContain("im-1")
   })
 
-  test("restore and up --snapshot refuse single-disk providers cleanly", async () => {
-    const singleDisk = fakeProvider({ name: "nitro" })
-    const { engine } = await setup([], { provider: singleDisk })
-    await run(engine.up("box"))
-    const snap = await run(engine.snapshot("box"))
-    expect(await refused(engine.restore("box", { snapshotId: snap.snapshotId }))).toContain("nitro keeps one disk per sandbox")
-    expect(await refused(engine.up("other", { snapshot: snap.snapshotId }))).toContain("nitro keeps one disk per sandbox")
+  test("restore and up --snapshot refuse exe, legacy Nitro PVC disks, and missing S3 manifests without killing running sandboxes", async () => {
+    // exe stays unconditionally refused
+    const exeProvider = fakeProvider({ name: "exe" })
+    const { engine: exeEngine } = await setup([], { provider: exeProvider })
+    await run(exeEngine.up("box"))
+    const exeSnap = await run(exeEngine.snapshot("box"))
+    expect(await refused(exeEngine.restore("box", { snapshotId: exeSnap.snapshotId }))).toContain("exe keeps one disk per sandbox")
+    expect(await refused(exeEngine.up("other", { snapshot: exeSnap.snapshotId }))).toContain("exe keeps one disk per sandbox")
+    expect(exeProvider.instance("sb-1")!.running).toBe(true)
+
+    // Nitro validateRestoreSnapshot rejects legacy nitro:disk:<pvc> and missing S3 manifests BEFORE stopping the running pod
+    const validS3Snaps = new Set(["nitro:s3:snap-ok"])
+    const base = fakeProvider({ name: "nitro" })
+    for (const s of validS3Snaps) base.snapshots.add(s)
+    const { engine: nitroEngine, store: nitroStore } = await setup([], {
+      provider: overrideProvider(base, () => ({
+        noExitSnapshotOnTerminate: true,
+        validateRestoreSnapshot: (id) =>
+          id.startsWith("nitro:disk:")
+            ? Effect.fail(new SbxError({ message: `${id} is a legacy EBS PVC disk snapshot and cannot be rolled back; only S3-backed snapshots (nitro:s3:...) support restore` }))
+            : validS3Snaps.has(id)
+              ? Effect.void
+              : Effect.fail(new SbxError({ message: `snapshot ${id} not found in s3://test-bucket` })),
+      })),
+    })
+    await run(nitroEngine.up("nb"))
+    const runningId = nitroStore.get("nb")!.instanceId!
+    expect(await refused(nitroEngine.restore("nb", { snapshotId: "nitro:disk:sbx-nb-disk" }))).toContain("legacy EBS PVC disk")
+    expect(await refused(nitroEngine.restore("nb", { snapshotId: "nitro:s3:missing" }))).toContain("not found in s3://")
+    expect(await refused(nitroEngine.up("fork-pvc", { snapshot: "nitro:disk:sbx-nb-disk" }))).toContain("legacy EBS PVC disk")
+    expect(await refused(nitroEngine.up("fork-missing", { snapshot: "nitro:s3:missing" }))).toContain("not found in s3://")
+    expect([base.instance(runningId)!.running, nitroStore.get("nb")!.status, nitroStore.get("fork-pvc"), nitroStore.get("fork-missing")]).toEqual([true, "awake", null, null])
+
+    // Running instance with `destroy` (e.g. legacy single-disk PVC pod) is also refused without terminating it
+    const pvcBase = fakeProvider({ name: "nitro" })
+    const attachDestroy = (inst: ProviderInstance): ProviderInstance => ({ ...inst, destroy: inst.terminate })
+    const { engine: pvcEngine } = await setup([], {
+      provider: overrideProvider(pvcBase, (svc) => ({
+        create: (req, opts) => svc.create(req, opts).pipe(Effect.map(attachDestroy)),
+        find: (id) => svc.find(id).pipe(Effect.map((inst) => (inst ? attachDestroy(inst) : null))),
+      })),
+    })
+    await run(pvcEngine.up("legacy"))
+    expect(await refused(pvcEngine.restore("legacy", { snapshotId: "nitro:s3:snap-ok" }))).toContain("nitro keeps one disk per sandbox")
+    expect(pvcBase.instance("sb-1")!.running).toBe(true)
+  })
+
+  test("Nitro S3 restore: sleeping (--no-wake and wake), up --snapshot, fast in-pod rollback with live events, and fallback on null or error", async () => {
+    const validSnaps = new Set(["nitro:s3:snap-1", "nitro:s3:snap-2", "nitro:s3:snap-3"])
+    let rollbackMode: "ok" | "null" | "error" = "ok"
+    const rollbackCalls: Array<{ snapshotId: string; hasBundle: boolean }> = []
+    const [hookLog, seenBootEvents]: [string[], string[]] = [[], []]
+
+    const base = fakeProvider({ name: "nitro" })
+    for (const s of validSnaps) base.snapshots.add(s)
+    const wrapInstance = (inst: ProviderInstance): ProviderInstance => ({
+      ...inst,
+      rollbackInPlace: (req) =>
+        Effect.tryPromise({
+          try: async () => {
+            if (rollbackMode === "null") { rollbackCalls.push({ snapshotId: req.snapshotId, hasBundle: false }); return null }
+            const bundle = await req.getCompactBundle()
+            rollbackCalls.push({ snapshotId: req.snapshotId, hasBundle: bundle.length > 0 })
+            if (rollbackMode === "error") throw new SbxError({ message: "simulated post-teardown rollback error" })
+            req.onEvent?.("S:restoring"); req.onEvent?.("E:ts:ip=100.64.0.7"); req.onEvent?.("P:https://pair.example/rollback"); req.onEvent?.("S:ready")
+            return { restored: true }
+          },
+          catch: (e) => (e instanceof SbxError ? e : new SbxError({ message: String(e) })),
+        }),
+    })
+
+    const observerPlugin: SandboxPlugin = {
+      id: "observer", kind: "tool",
+      beforeSleep: () => void hookLog.push("beforeSleep"), afterBoot: () => void hookLog.push("afterBoot"),
+      bootEvent: (_c, _i, ev) => void seenBootEvents.push(ev), ready: () => void hookLog.push("ready"),
+    }
+    const { engine, store } = await setup([observerPlugin], {
+      provider: overrideProvider(base, (svc) => ({
+        noExitSnapshotOnTerminate: true,
+        validateRestoreSnapshot: (id) => (validSnaps.has(id) ? Effect.void : Effect.fail(new SbxError({ message: `snapshot ${id} not found` }))),
+        create: (req, opts) => svc.create(req, opts).pipe(Effect.map(wrapInstance)),
+        find: (id) => svc.find(id).pipe(Effect.map((inst) => (inst ? wrapInstance(inst) : null))),
+      })),
+      settings: { keepSnapshots: 5 },
+    })
+
+    // 1. Sleeping Nitro restore (--no-wake and wake)
+    await run(engine.up("api"))
+    await run(engine.sleep("api"))
+    store.update("api", { snapshotId: "nitro:s3:snap-2", snapshotHistory: ["nitro:s3:snap-1"] })
+    const createsBeforeSleepRestore = base.requests.length
+
+    const sleepNoWake = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-1", wake: false }))
+    expect(sleepNoWake).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-1", status: "asleep" })
+    expect(store.get("api")!.snapshotId).toBe("nitro:s3:snap-1")
+    expect(store.get("api")!.snapshotHistory).toEqual(["nitro:s3:snap-2"])
+    expect(base.requests.length).toBe(createsBeforeSleepRestore) // 0 pods created!
+
+    const sleepWake = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-2", wake: true }))
+    expect(sleepWake).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-2", status: "awake" })
+    expect(base.requests.length).toBe(createsBeforeSleepRestore + 1)
+    expect(base.requests.at(-1)!.image).toEqual({ snapshot: "nitro:s3:snap-2" })
+
+    // 2. Running Nitro fast in-pod rollback (0 pod recreation, live events, beforeSleep/afterBoot/ready hooks, clears s3.relayUrl)
+    const activeId = store.get("api")!.instanceId!
+    const createsBeforeInPod = base.requests.length
+    store.plugin("api", "s3").set({ environmentId: "env-rb", relayUrl: "https://relay.example.com" })
+    hookLog.length = 0
+    seenBootEvents.length = 0
+    rollbackMode = "ok"
+
+    const fastRestored = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-1" }))
+    expect(fastRestored).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-1", status: "awake" })
+    expect(base.requests.length).toBe(createsBeforeInPod) // 0 pods created!
+    expect(store.get("api")!.instanceId).toBe(activeId) // Same pod kept!
+    expect(base.instance(activeId)!.running).toBe(true)
+    expect(store.get("api")!.snapshotId).toBe("nitro:s3:snap-1")
+    expect(store.get("api")!.snapshotHistory).toEqual(["nitro:s3:snap-2"])
+    expect(store.get("api")!.plugins.s3?.relayUrl).toBeNull()
+    expect(rollbackCalls.at(-1)).toEqual({ snapshotId: "nitro:s3:snap-1", hasBundle: true })
+    expect(seenBootEvents).toEqual(["ts:ip=100.64.0.7", "t3:pair-url:https://pair.example/rollback"])
+    expect(hookLog).toEqual(["beforeSleep", "afterBoot", "ready"])
+
+    // 3. Running Nitro fallback when rollbackInPlace returns null (e.g. image mismatch / agent unreachable)
+    rollbackMode = "null"
+    const createsBeforeNullFallback = base.requests.length
+    store.plugin("api", "s3").set({ environmentId: "env-rb", relayUrl: "https://relay2.example.com" })
+    const fallbackNull = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-3" }))
+    expect(fallbackNull).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-3", status: "awake" })
+    expect(base.instance(activeId)!.running).toBe(false) // Old pod terminated
+    expect(base.requests.length).toBe(createsBeforeNullFallback + 1) // Fresh pod created
+    expect(base.requests.at(-1)!.image).toEqual({ snapshot: "nitro:s3:snap-3" })
+    expect(store.get("api")!.plugins.s3?.relayUrl).toBeNull()
+    // noExitSnapshotOnTerminate: leftovers is NOT populated on terminate
+    expect(store.get("api")!.plugins.core?.leftovers).toBeUndefined()
+
+    // 4. Running Nitro fallback when rollbackInPlace throws after teardown
+    const secondId = store.get("api")!.instanceId!
+    rollbackMode = "error"
+    const createsBeforeErrFallback = base.requests.length
+    const fallbackErr = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-1" }))
+    expect(fallbackErr).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-1", status: "awake" })
+    expect(base.instance(secondId)!.running).toBe(false)
+    expect(base.requests.length).toBe(createsBeforeErrFallback + 1)
+    expect(base.requests.at(-1)!.image).toEqual({ snapshot: "nitro:s3:snap-1" })
+
+    // 5. Running Nitro restore with wake: false terminates without rollbackInPlace and leaves asleep
+    const thirdId = store.get("api")!.instanceId!
+    const rollbackCountBeforeNoWake = rollbackCalls.length
+    const stopped = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-2", wake: false }))
+    expect(stopped).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-2", status: "asleep" })
+    expect(rollbackCalls.length).toBe(rollbackCountBeforeNoWake)
+    expect(base.instance(thirdId)!.running).toBe(false)
+
+    // 6. Nitro up --snapshot forks cleanly from a validated S3 snapshot
+    await run(engine.up("forked-nitro", { snapshot: "nitro:s3:snap-1" }))
+    expect(store.get("forked-nitro")!.snapshotId).toBe("nitro:s3:snap-1")
+    expect(base.requests.at(-1)!.image).toEqual({ snapshot: "nitro:s3:snap-1" })
   })
 
   test("exec, readLogs, and runSetup return structured results without printing directly", async () => {
@@ -1694,5 +1850,190 @@ describe("snapshot, restore, fork, exec and readLogs", () => {
     expect(printed).toEqual([])
     expect(await run(engine.readLogs("api", 10))).toBe("boot-ok\n")
     expect(await run(engine.runSetup("api"))).toEqual({ code: 0, log: "setup-log" })
+  })
+})
+
+describe("engine pipelining, concurrency, and streaming seams", () => {
+  test("pipelines guestBundle concurrently with provider.create and skips upload when bundleDelivered is true; streamBoot takes priority", async () => {
+    let [guestStarted, createStarted, guestResolved, streamBootCalls] = [0, 0, 0, 0]
+    let deliveredPayload: string | undefined
+    const seenStreamEvents: string[] = []
+    const base = fakeProvider()
+    const wrappedProvider = overrideProvider(base, (svc) => ({
+      create: (req, opts) =>
+        Effect.gen(function* () {
+          createStarted = Date.now()
+          expect(typeof req.getCompactBundle).toBe("function")
+          deliveredPayload = yield* Effect.promise(() => req.getCompactBundle!())
+          const inst = yield* svc.create(req, opts)
+          return { ...inst, bundleDelivered: true }
+        }),
+    }))
+    const slowGuest: SandboxPlugin = {
+      id: "slow-guest", kind: "tool",
+      guest: async () => { guestStarted = Date.now(); await new Promise((r) => setTimeout(r, 80)); guestResolved = Date.now(); return { env: { SLOW_GUEST: "1" } } },
+    }
+    const { engine } = await setup([slowGuest], { provider: wrappedProvider })
+    await run(engine.up("api"))
+    expect(guestStarted).toBeGreaterThan(0)
+    expect(createStarted).toBeGreaterThan(0)
+    expect(createStarted).toBeLessThan(guestResolved)
+    expect(deliveredPayload).toBeTruthy()
+    expect(base.execs.some((e) => e.command === "bash -s" || e.command.includes("boot_from_stdin") || e.command.includes("gzip"))).toBe(false)
+
+    // streamBoot runs before bundleDelivered and bypasses upload/exec polling
+    const sbBase = fakeProvider()
+    let execCalls = 0
+    const { engine: sbEngine } = await setup([], {
+      provider: overrideProvider(sbBase, (svc) => ({
+        create: (req, opts) => svc.create(req, opts).pipe(Effect.map((inst): ProviderInstance => ({
+          ...inst,
+          bundleDelivered: true,
+          exec: () => Effect.sync(() => (execCalls++, { code: 0, stdout: "", stderr: "" })),
+          streamBoot: (_p, onLine) => Effect.sync(() => { streamBootCalls++; onLine("S:booting"); onLine("E:git:ready"); onLine("P:https://pair.example/xyz"); onLine("S:ready"); return { ok: true } }),
+        }))),
+      })),
+    })
+    await run(sbEngine.up("demo", { unattended: true, onBootEvent: (ev) => seenStreamEvents.push(ev) }))
+    expect([streamBootCalls, execCalls, seenStreamEvents]).toEqual([1, 0, ["created", "git:ready", "t3:pair-url:https://pair.example/xyz"]])
+  })
+
+  test("onBootEvent fires even when SBX_SERVED=1 (acting mode)", async () => {
+    const provider = fakeProvider()
+    const events: string[] = []
+    const prevServed = process.env.SBX_SERVED
+    process.env.SBX_SERVED = "1"
+    try {
+      const { engine } = await setup([], { provider })
+      await run(engine.up("api", { onBootEvent: (ev) => void events.push(ev) }))
+      expect(events).toContain("created")
+    } finally {
+      if (prevServed === undefined) delete process.env.SBX_SERVED
+      else process.env.SBX_SERVED = prevServed
+    }
+  })
+
+  test("runs independent plugin hooks in parallel while preserving plugin order, and runs network ready before client ready", async () => {
+    const order: string[] = []
+    let netDone = false
+    const parallelPlugins: SandboxPlugin[] = [
+      {
+        id: "net",
+        kind: "network",
+        guest: async () => {
+          await new Promise((r) => setTimeout(r, 50))
+          return { env: { A: "1" } }
+        },
+        ready: async () => {
+          await new Promise((r) => setTimeout(r, 40))
+          netDone = true
+          order.push("net.ready")
+        },
+      },
+      {
+        id: "c1",
+        kind: "client",
+        guest: async () => {
+          await new Promise((r) => setTimeout(r, 50))
+          return { env: { B: "2" } }
+        },
+        ready: async () => {
+          expect(netDone).toBe(true)
+          await new Promise((r) => setTimeout(r, 40))
+          order.push("c1.ready")
+        },
+        info: async () => {
+          await new Promise((r) => setTimeout(r, 30))
+          return ["info-1"]
+        },
+      },
+      {
+        id: "c2",
+        kind: "client",
+        ready: async () => {
+          expect(netDone).toBe(true)
+          await new Promise((r) => setTimeout(r, 40))
+          order.push("c2.ready")
+        },
+        info: async () => ["info-2"],
+      },
+    ]
+    const t0 = Date.now()
+    const { engine } = await setup(parallelPlugins)
+    await run(engine.up("api"))
+    const elapsed = Date.now() - t0
+    expect(order[0]).toBe("net.ready")
+    expect(order.slice(1).sort()).toEqual(["c1.ready", "c2.ready"])
+    // Parallel execution keeps total well under serial sum.
+    expect(elapsed).toBeLessThan(2000)
+  })
+
+  test("Regression Bug 5 & M2: interrupting OR failing pipelined guestBundle cleans up created instance + new store row, awaits async bootEvent, and clears s3.relayUrl on local restore (M3)", async () => {
+    // Case A: create() resolves first, then fiber is interrupted while guestBundle() is still pending -> orphan instance is destroyed/terminated.
+    const [baseA, baseB, baseC] = [fakeProvider(), fakeProvider(), fakeProvider()]
+    let [createdCount, terminatedCount, terminatedC] = [0, 0, 0]
+    let createResolved!: () => void
+    const createResolvedP = new Promise<void>((r) => (createResolved = r))
+    const trackTerm = (onCreate: () => void, onTerm: () => void) => (svc: SandboxProviderShape): Partial<SandboxProviderShape> => ({
+      create: (req, opts) => svc.create(req, opts).pipe(Effect.map((inst): ProviderInstance => (onCreate(), {
+        ...inst, destroy: undefined, terminate: inst.terminate.pipe(Effect.tap(() => Effect.sync(onTerm))),
+      }))),
+    })
+    const hangingGuest: SandboxPlugin = { id: "hang-guest", kind: "tool", guest: () => Effect.never as any }
+    const { engine: engineA, store: storeA } = await setup([hangingGuest], { provider: overrideProvider(baseA, trackTerm(() => { createdCount++; createResolved() }, () => { terminatedCount++ })) })
+    const fiberA = Effect.runFork(engineA.up("orphan-check"))
+    await createResolvedP
+    await Effect.runPromise(Fiber.interrupt(fiberA))
+    expect([createdCount, terminatedCount, storeA.get("orphan-check")]).toEqual([1, 1, null])
+
+    let bundlePromise: Promise<string> | undefined
+    let awaitingBundle!: () => void
+    const awaitingBundleP = new Promise<void>((r) => (awaitingBundle = r))
+    const { engine: engineB } = await setup([hangingGuest], {
+      provider: overrideProvider(baseB, () => ({
+        create: (req: CreateRequest) => Effect.tryPromise({
+          try: async () => { bundlePromise = req.getCompactBundle?.(); awaitingBundle(); await bundlePromise; throw new Error("should not succeed") },
+          catch: (cause) => new SbxError({ message: String(cause), cause }),
+        }),
+      })),
+    })
+    const fiberB = Effect.runFork(engineB.up("deferred-check"))
+    await awaitingBundleP
+    await Effect.runPromise(Fiber.interrupt(fiberB))
+    expect(bundlePromise).toBeDefined()
+    await expect(bundlePromise!).rejects.toThrow(/cancelled/)
+
+    const failingGuest: SandboxPlugin = { id: "fail-guest", kind: "tool", guest: async () => { await new Promise((r) => setTimeout(r, 30)); throw new Error("guest assembly boom") } }
+    const { engine: engineC, store: storeC } = await setup([failingGuest], { provider: overrideProvider(baseC, trackTerm(() => {}, () => { terminatedC++ })) })
+    expect(await refused(engineC.up("fail-row"))).toContain("guest assembly boom")
+    expect([terminatedC, storeC.get("fail-row")]).toEqual([1, null])
+
+    // Case D (M2): Async bootEvent handler is awaited before afterBoot / ready.
+    const orderD: string[] = []
+    const asyncEvPlugin: SandboxPlugin = {
+      id: "async-ev",
+      kind: "network",
+      bootEvent: async () => {
+        await new Promise((r) => setTimeout(r, 30))
+        orderD.push("bootEvent:done")
+      },
+      afterBoot: () => {
+        orderD.push("afterBoot")
+      },
+      ready: () => {
+        orderD.push("ready")
+      },
+    }
+    const { engine: engineD } = await setup([asyncEvPlugin])
+    await run(engineD.up("ev-order"))
+    expect(orderD).toEqual(["bootEvent:done", "afterBoot", "ready"])
+
+    // Case E (M3): Local engine.restore() clears s3.relayUrl so next admit() re-verifies the restored server's S3 Connect state.
+    const { engine: engineE, store: storeE } = await setup([])
+    await run(engineE.up("s3box"))
+    const snap = await run(engineE.snapshot("s3box"))
+    storeE.plugin("s3box", "s3").set({ environmentId: "env-1", email: "me@example.com", relayUrl: "https://relay.example.com" })
+    await run(engineE.restore("s3box", { snapshotId: snap.snapshotId, wake: false }))
+    expect(storeE.get("s3box")!.plugins.s3).toMatchObject({ environmentId: "env-1", email: "me@example.com", relayUrl: null })
   })
 })

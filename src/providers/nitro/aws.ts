@@ -20,6 +20,7 @@ import {
   invalidateAwsCredentials,
   presignEksToken,
   presignS3GetUrl,
+  readAwsCaBundle,
   readDiskCache,
   rfc3986,
   signAwsRequest,
@@ -297,12 +298,14 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
       ...(opts.headers ? { headers: opts.headers } : {}),
       ...(opts.body !== undefined ? { body: opts.body } : {}),
     })
+    const ca = readAwsCaBundle()
     let res: Awaited<ReturnType<NonNullable<NitroTransport["fetch"]>>>
     try {
       res = await transport.fetch!(signed.url, {
         method: opts.method,
         headers: signed.headers,
         ...(opts.body !== undefined ? { body: opts.body } : {}),
+        ...(ca ? { ca } : {}),
         timeoutMs: opts.timeoutMs ?? 60_000,
       })
     } catch (cause) {

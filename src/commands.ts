@@ -39,9 +39,9 @@ export interface CommandInfo {
 
 /** Where each command runs for a profile with a control plane; one that is not here is `local`. */
 const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
-  up: "both", sleep: "both", rm: "both", ls: "both", "preview ls": "both", "preview rm": "both",
+  up: "both", sleep: "both", rm: "both", ls: "both", restore: "both", "preview ls": "both", "preview rm": "both",
   "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward",
-  inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward", "cron status": "forward",
+  inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward", "cron status": "forward", snapshot: "forward",
 }
 
 /** The options a usage line names: `[--repo URL]` takes a value, `[--pair]` is a switch. */
@@ -65,7 +65,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--reserve-key KEY] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot; --reserve-key targets a keyed nitro reservation) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--until TIME] [--tz ZONE] [--json]", "snapshot and stop; --until: wake again by itself then, once (as `wake --at`; a cron line it has stays)"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "change", "flag", "snapshot NAME [--ls] [--json]", "snapshot a running sandbox without stopping it, or (--ls) list its snapshots"),

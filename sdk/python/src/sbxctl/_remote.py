@@ -39,6 +39,17 @@ T = TypeVar("T")
 
 _PICKLE_PROTOCOL = 4
 
+
+def _effective_reserve_key(fn_key: Optional[str], client: Any) -> Optional[str]:
+    """Resolve reserve_key: explicit function key -> active sbx.run() override -> client default."""
+    if fn_key is not None:
+        return fn_key
+    run_key = getattr(client, "_run_reserve_key", None)
+    if isinstance(run_key, str):
+        return run_key
+    client_key = getattr(client, "reserve_key", None)
+    return client_key if isinstance(client_key, str) else None
+
 _REMOTE_RUNNER = r"""
 import asyncio, base64, importlib, inspect, json, os, pickle, shutil, subprocess, sys, traceback
 
@@ -528,6 +539,7 @@ class RemoteFunction(Generic[T]):
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         on_exit: str = "rm",
@@ -567,6 +579,7 @@ class RemoteFunction(Generic[T]):
         self.repo = repo
         self.branch = branch
         self.snapshot = snapshot
+        self.reserve_key = reserve_key
         self.tags = dict(tags) if tags else None
         self.wait_setup = wait_setup
         self.on_exit = on_exit
@@ -609,6 +622,7 @@ class RemoteFunction(Generic[T]):
             "repo": self.repo,
             "branch": self.branch,
             "snapshot": self.snapshot,
+            "reserve_key": self.reserve_key,
             "tags": self.tags,
             "wait_setup": self.wait_setup,
             "on_exit": self.on_exit,
@@ -671,6 +685,7 @@ class RemoteFunction(Generic[T]):
             if self._own_sync_pool is not None and not self._own_sync_pool.stats().closed:
                 return self._own_sync_pool
             client = self._sync_client()
+            eff_key = _effective_reserve_key(self.reserve_key, client)
             pool = client.pool(
                 size=self.pool_size,
                 max_size=self.pool_max_size,
@@ -679,6 +694,7 @@ class RemoteFunction(Generic[T]):
                 repo=self.repo,
                 branch=self.branch,
                 snapshot=self.snapshot,
+                **({"reserve_key": eff_key} if eff_key is not None else {}),
                 wait_setup=self.wait_setup,
                 on_release=self.on_release,
                 on_exit=self.pool_on_exit,
@@ -786,6 +802,7 @@ class RemoteFunction(Generic[T]):
             with shared_pool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
                 return self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=extra)
 
+        eff_key = _effective_reserve_key(self.reserve_key, client)
         with client.ephemeral(
             profile=self.profile,
             provider=self.provider,
@@ -796,6 +813,7 @@ class RemoteFunction(Generic[T]):
             wait_setup=self.wait_setup,
             mounts=self.mounts,
             on_exit=self.on_exit,
+            **({"reserve_key": eff_key} if eff_key is not None else {}),
         ) as box:
             return self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())
 
@@ -808,6 +826,7 @@ class RemoteFunction(Generic[T]):
                 return self._own_async_pool
             client = self._sync_client()
             aclient = client._ensure_async_delegate()
+            eff_key = _effective_reserve_key(self.reserve_key, client)
             pool = aclient.pool(
                 size=self.pool_size,
                 max_size=self.pool_max_size,
@@ -816,6 +835,7 @@ class RemoteFunction(Generic[T]):
                 repo=self.repo,
                 branch=self.branch,
                 snapshot=self.snapshot,
+                **({"reserve_key": eff_key} if eff_key is not None else {}),
                 wait_setup=self.wait_setup,
                 on_release=self.on_release,
                 on_exit=self.pool_on_exit,
@@ -884,6 +904,7 @@ class RemoteFunction(Generic[T]):
                 extra = self._extra_mounts_for_pool(getattr(shared_apool, "mounts", ()))
                 async with shared_apool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
                     return await self._run_in_async_sandbox(box, args, kwargs, extra_mounts=extra)
+            eff_key = _effective_reserve_key(self.reserve_key, client)
             async with aclient.ephemeral(
                 profile=self.profile,
                 provider=self.provider,
@@ -894,6 +915,7 @@ class RemoteFunction(Generic[T]):
                 wait_setup=self.wait_setup,
                 mounts=self.mounts,
                 on_exit=self.on_exit,
+                **({"reserve_key": eff_key} if eff_key is not None else {}),
             ) as box:
                 return await self._run_in_async_sandbox(box, args, kwargs, extra_mounts=())
 
@@ -1023,6 +1045,7 @@ class AsyncRemoteFunction(Generic[T]):
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         on_exit: str = "rm",
@@ -1062,6 +1085,7 @@ class AsyncRemoteFunction(Generic[T]):
         self.repo = repo
         self.branch = branch
         self.snapshot = snapshot
+        self.reserve_key = reserve_key
         self.tags = dict(tags) if tags else None
         self.wait_setup = wait_setup
         self.on_exit = on_exit
@@ -1102,6 +1126,7 @@ class AsyncRemoteFunction(Generic[T]):
             "repo": self.repo,
             "branch": self.branch,
             "snapshot": self.snapshot,
+            "reserve_key": self.reserve_key,
             "tags": self.tags,
             "wait_setup": self.wait_setup,
             "on_exit": self.on_exit,
@@ -1156,6 +1181,7 @@ class AsyncRemoteFunction(Generic[T]):
             if self._own_pool is not None and not self._own_pool.stats().closed:
                 return self._own_pool
             client = self._async_client()
+            eff_key = _effective_reserve_key(self.reserve_key, client)
             pool = client.pool(
                 size=self.pool_size,
                 max_size=self.pool_max_size,
@@ -1164,6 +1190,7 @@ class AsyncRemoteFunction(Generic[T]):
                 repo=self.repo,
                 branch=self.branch,
                 snapshot=self.snapshot,
+                **({"reserve_key": eff_key} if eff_key is not None else {}),
                 wait_setup=self.wait_setup,
                 on_release=self.on_release,
                 on_exit=self.pool_on_exit,
@@ -1256,6 +1283,7 @@ class AsyncRemoteFunction(Generic[T]):
             async with shared_pool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
                 return await self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=extra)
 
+        eff_key = _effective_reserve_key(self.reserve_key, client)
         async with client.ephemeral(
             profile=self.profile,
             provider=self.provider,
@@ -1266,6 +1294,7 @@ class AsyncRemoteFunction(Generic[T]):
             wait_setup=self.wait_setup,
             mounts=self.mounts,
             on_exit=self.on_exit,
+            **({"reserve_key": eff_key} if eff_key is not None else {}),
         ) as box:
             return await self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())
 

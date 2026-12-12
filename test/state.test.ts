@@ -11,6 +11,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { SecretProvider } from "../src/core/secrets.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
+import { exportAwsCredentials, fetchImdsCredentials } from "../src/core/aws-sigv4.ts"
+import { Store } from "../src/core/state.ts"
 import { awsState } from "../src/state/aws.ts"
 import { cloudflareState } from "../src/state/cloudflare.ts"
 import { fileState } from "../src/state/file.ts"
@@ -55,7 +57,8 @@ const fakeDynamo = (options: { pageSize?: number } = {}) => {
       tables.set(body.TableName, new Map())
       return answer(200, { TableDescription: { TableStatus: "CREATING" } })
     }
-    const table = tables.get(body.TableName)
+    const tableName = body.TableName ?? body.TransactItems?.[0]?.Put?.TableName ?? body.TransactItems?.[0]?.Delete?.TableName
+    const table = tables.get(tableName)
     if (!table) return fail("ResourceNotFoundException", "Requested resource not found")
     switch (action) {
       case "DescribeTable":
@@ -71,6 +74,41 @@ const fakeDynamo = (options: { pageSize?: number } = {}) => {
       case "DeleteItem":
         table.delete(body.Key.k.S)
         return answer(200, {})
+      case "TransactWriteItems": {
+        const reasons: Array<{ Code: string; Message?: string }> = []
+        let cancelled = false
+        for (const item of body.TransactItems as Array<Record<string, any>>) {
+          if (item.Put) {
+            if (item.Put.ConditionExpression === "attribute_not_exists(k)" && table.has(item.Put.Item.k.S)) {
+              cancelled = true
+              reasons.push({ Code: "ConditionalCheckFailed", Message: "The conditional request failed" })
+            } else {
+              reasons.push({ Code: "None" })
+            }
+          } else if (item.Delete) {
+            const expected = item.Delete.ExpressionAttributeValues?.[":expected"]?.S
+            const cur = table.get(item.Delete.Key.k.S)
+            if (item.Delete.ConditionExpression === "v = :expected" && cur !== expected) {
+              cancelled = true
+              reasons.push({ Code: "ConditionalCheckFailed", Message: "The conditional request failed" })
+            } else {
+              reasons.push({ Code: "None" })
+            }
+          }
+        }
+        if (cancelled) {
+          return answer(400, {
+            __type: "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            message: "Transaction cancelled",
+            CancellationReasons: reasons,
+          })
+        }
+        for (const item of body.TransactItems as Array<Record<string, any>>) {
+          if (item.Put) table.set(item.Put.Item.k.S, item.Put.Item.v.S)
+          else if (item.Delete) table.delete(item.Delete.Key.k.S)
+        }
+        return answer(200, {})
+      }
       case "Scan": {
         const keys = [...table.keys()].sort()
         const from = body.ExclusiveStartKey ? keys.indexOf(body.ExclusiveStartKey.k.S) + 1 : 0
@@ -156,6 +194,60 @@ describe("aws: a DynamoDB table", () => {
     now = new Date("2026-12-05T10:59:30Z")
     await state.get("c")
     expect(asked).toBe(2)
+  })
+
+  test("transactWrite sends TransactWriteItems and returns false on ConditionalCheckFailed cancellation", async () => {
+    const dynamo = fakeDynamo()
+    dynamo.tables.set("sbx-state", new Map([["lock/api", '{"id":"l1"}'], ["gone/api", "{}"]]))
+    const state = awsState(
+      { region: "eu-west-1" },
+      { fetch: dynamo.fetch, run: async () => ({ code: 0, stdout: JSON.stringify(signedIn), stderr: "" }) },
+    )
+
+    const ok = await state.transactWrite!([
+      { op: "put", key: "sandbox/api", value: '{"rev":1}' },
+      { op: "delete", key: "gone/api" },
+      { op: "delete", key: "lock/api", ifValueEquals: '{"id":"l1"}' },
+    ])
+    expect(ok).toBe(true)
+    expect(dynamo.tables.get("sbx-state")!.get("sandbox/api")).toBe('{"rev":1}')
+    expect(dynamo.tables.get("sbx-state")!.has("gone/api")).toBe(false)
+    expect(dynamo.tables.get("sbx-state")!.has("lock/api")).toBe(false)
+
+    const call = dynamo.calls.find((c) => c.action === "TransactWriteItems")!
+    expect(call.body.TransactItems).toEqual([
+      { Put: { TableName: "sbx-state", Item: { k: { S: "sandbox/api" }, v: { S: '{"rev":1}' } } } },
+      { Delete: { TableName: "sbx-state", Key: { k: { S: "gone/api" } } } },
+      { Delete: { TableName: "sbx-state", Key: { k: { S: "lock/api" } }, ConditionExpression: "v = :expected", ExpressionAttributeValues: { ":expected": { S: '{"id":"l1"}' } } } },
+    ])
+
+    // Conditional lock mismatch -> returns false cleanly without writing sandbox/api
+    dynamo.tables.get("sbx-state")!.set("lock/api", '{"id":"stolen"}')
+    const conflict = await state.transactWrite!([
+      { op: "put", key: "sandbox/api", value: '{"rev":2}' },
+      { op: "delete", key: "lock/api", ifValueEquals: '{"id":"l1"}' },
+    ])
+    expect(conflict).toBe(false)
+    expect(dynamo.tables.get("sbx-state")!.get("sandbox/api")).toBe('{"rev":1}')
+    expect(dynamo.tables.get("sbx-state")!.get("lock/api")).toBe('{"id":"stolen"}')
+
+    // Non-ConditionalCheckFailed TransactionCanceledException still throws
+    const errState = awsState(
+      { region: "eu-west-1" },
+      {
+        run: async () => ({ code: 0, stdout: JSON.stringify(signedIn), stderr: "" }),
+        fetch: async () => ({
+          status: 400,
+          text: async () =>
+            JSON.stringify({
+              __type: "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+              message: "Transaction cancelled due to conflict",
+              CancellationReasons: [{ Code: "TransactionConflict" }],
+            }),
+        }),
+      },
+    )
+    await expect(errState.transactWrite!([{ op: "put", key: "k", value: "v" }])).rejects.toThrow("TransactionCanceledException")
   })
 })
 
@@ -311,5 +403,154 @@ describe("[state] in config.toml", () => {
       'profile team: shared = true is now said by where the sandboxes are kept. In its place: [profiles.team.state] provider = "aws" (a DynamoDB table, with your AWS sign-in) or "cloudflare" (a D1 database), then `sbx state setup` once',
     )
     await expect(load(`${BASE}[profiles.team.state]\nprovider = "redis"\n`).then((r) => r.profile("team"))).rejects.toThrow('profile team: [state] provider is "aws", "cloudflare" or "file", not "redis"')
+  })
+})
+
+describe("local SQLite Store WAL mode", () => {
+  test("enables WAL+NORMAL, caches reads in RAM with PRAGMA data_version invalidation across Store instances", async () => {
+    const path = join(TMP, "multi-store", "state.db")
+    const [s1, s2] = [new Store(path), new Store(path)]
+    try {
+      expect((s1.db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode.toLowerCase()).toBe("wal")
+      expect((s1.db.query("PRAGMA synchronous").get() as { synchronous: number }).synchronous).toBe(1)
+      expect(s2.all()).toEqual([])
+      s1.create("alpha", "team", null, null, "/work/alpha", { owner: "ada" })
+      s1.plugin("alpha", "ssh").set({ port: 2222 })
+      s1.local("alpha", "client").set({ paired: true })
+
+      expect(s2.get("alpha")).toMatchObject({ name: "alpha", owner: "ada", plugins: { ssh: { port: 2222 } } })
+      expect(s2.local("alpha", "client").get()).toEqual({ paired: true })
+
+      s2.update("alpha", { status: "awake", instanceId: "i-1", snapshotHistory: ["s-0"] })
+      s2.plugin("alpha", "s3").set({ ok: 1 })
+      expect(s1.get("alpha")).toMatchObject({ status: "awake", instanceId: "i-1", snapshotHistory: ["s-0"], plugins: { ssh: { port: 2222 }, s3: { ok: 1 } } })
+
+      s1.delete("alpha")
+      expect(s2.get("alpha")).toBeNull()
+      expect(s2.all()).toEqual([])
+    } finally {
+      s1.close()
+      s2.close()
+    }
+  })
+
+  test("singleWriter mode serves reads from RAM, preserves local_state on put(), and coalesces microtask writes", async () => {
+    const path = join(TMP, "sw-store", "state.db")
+    const [sw, reader] = [new Store(path, { singleWriter: true }), new Store(path)]
+    try {
+      const created = sw.create("zeta", "team", null, null, "/work/z", { owner: "bo" })
+      sw.create("beta", "team", null, null, "/work/b", { owner: "ada" })
+      sw.local("zeta", "client").set({ token: "secret-local" })
+      sw.update("zeta", { status: "awake", instanceId: "i-z", rev: 1 })
+      sw.put({ ...created, status: "awake", instanceId: "i-z2", rev: 2, plugins: { git: { clean: true } } })
+      sw.delete("beta")
+
+      // Immediate in-memory reads return sorted results and preserve local_state across put()
+      expect(sw.all().map((s) => s.name)).toEqual(["zeta"])
+      expect(sw.get("zeta")).toMatchObject({ status: "awake", instanceId: "i-z2", rev: 2, plugins: { git: { clean: true } } })
+      expect(sw.local("zeta", "client").get()).toEqual({ token: "secret-local" })
+      expect(sw.get("beta")).toBeNull()
+
+      // Awaiting a microtask flushes the coalesced batch in one transaction to SQLite
+      await Promise.resolve()
+      expect(reader.all().map((s) => s.name)).toEqual(["zeta"])
+      expect(reader.get("zeta")).toMatchObject({ instanceId: "i-z2", rev: 2, plugins: { git: { clean: true } } })
+      expect(reader.local("zeta", "client").get()).toEqual({ token: "secret-local" })
+
+      // Explicit close() flushes synchronous pending mutations before closing
+      sw.update("zeta", { rev: 3 })
+      sw.close()
+      expect(reader.get("zeta")!.rev).toBe(3)
+    } finally {
+      sw.close()
+      reader.close()
+    }
+  })
+
+  test("non-singleWriter Store leaves cache untouched when SQLite write fails, and singleWriter logs flush errors", async () => {
+    const s = new Store(":memory:")
+    s.create("alpha", "team", null, null, "/work/a", { owner: "ada" })
+    s.db.run(`create trigger fail_upd before update on sandboxes begin select raise(abort, 'disk full'); end;`)
+    s.db.run(`create trigger fail_del before delete on sandboxes begin select raise(abort, 'locked'); end;`)
+    expect(() => s.update("alpha", { status: "awake" })).toThrow("disk full")
+    expect(s.get("alpha")?.status).toBe("new")
+    expect(() => s.plugin("alpha", "p").set({ x: 1 })).toThrow("disk full")
+    expect(s.plugin("alpha", "p").get()).toEqual({})
+    expect(() => s.delete("alpha")).toThrow("locked")
+    expect(s.get("alpha")).not.toBeNull()
+    s.close()
+
+    const sw = new Store(":memory:", { singleWriter: true })
+    sw.db.run(`create trigger fail_sw before insert on sandboxes begin select raise(abort, 'sw err'); end;`)
+    const writes: string[] = []
+    const origWrite = process.stderr.write
+    process.stderr.write = ((chunk: unknown) => {
+      writes.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      sw.create("beta", "team", null, null, "/work/b")
+      await Promise.resolve()
+      expect(writes.some((w) => w.includes("state flush failed") && w.includes("sw err"))).toBe(true)
+    } finally {
+      process.stderr.write = origWrite
+      try { sw.db.run(`drop trigger fail_sw`) } catch {}
+      sw.close()
+    }
+  })
+})
+
+describe("direct EC2 IMDSv2 credential fetch (aws-sigv4.ts)", () => {
+  test("fetches temporary IAM role credentials over IMDSv2 without spawning aws CLI, and skips IMDS for explicit profiles/containers/disabled flag (H2)", async () => {
+    const hits: string[] = []
+    let failImds = false
+    const imds = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: (request) => {
+        const path = new URL(request.url).pathname
+        hits.push(`${request.method} ${path}`)
+        if (failImds) return new Response("unavailable", { status: 503 })
+        if (request.method === "PUT" && path === "/latest/api/token") {
+          expect(request.headers.get("x-aws-ec2-metadata-token-ttl-seconds")).toBe("21600")
+          return new Response("imds-tok-123")
+        }
+        if (request.headers.get("x-aws-ec2-metadata-token") !== "imds-tok-123") return new Response("unauthorized", { status: 401 })
+        if (request.method === "GET" && path === "/latest/meta-data/iam/security-credentials/") return new Response("sbx-control-role\n")
+        if (request.method === "GET" && path === "/latest/meta-data/iam/security-credentials/sbx-control-role") {
+          return new Response(JSON.stringify({ Code: "Success", AccessKeyId: "ASIAIMDS123", SecretAccessKey: "imds-secret", Token: "imds-session", Expiration: "2099-01-01T00:00:00Z" }))
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    const keys = ["AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_EC2_METADATA_DISABLED"] as const
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+    for (const k of keys) delete process.env[k]
+    try {
+      const endpoint = `http://127.0.0.1:${imds.port}`
+      let cliCalls = 0
+      const execFn = async () => (cliCalls++, { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIDCLI", SecretAccessKey: "cli-secret" }), stderr: "" })
+      expect(await exportAwsCredentials(undefined, execFn, { imdsEndpoint: endpoint })).toEqual({
+        AccessKeyId: "ASIAIMDS123", SecretAccessKey: "imds-secret", SessionToken: "imds-session", Expiration: "2099-01-01T00:00:00Z",
+      })
+      expect(cliCalls).toBe(0)
+      expect(hits).toEqual(["PUT /latest/api/token", "GET /latest/meta-data/iam/security-credentials/", "GET /latest/meta-data/iam/security-credentials/sbx-control-role"])
+
+      // H2: AWS_DEFAULT_PROFILE, AWS_CONTAINER_CREDENTIALS_RELATIVE_URI, and case-insensitive AWS_EC2_METADATA_DISABLED bypass IMDS.
+      hits.length = 0
+      for (const [envKey, val] of [["AWS_DEFAULT_PROFILE", "team-prof"], ["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/abc"], ["AWS_EC2_METADATA_DISABLED", "TRUE"]] as const) {
+        process.env[envKey] = val
+        expect((await exportAwsCredentials(undefined, execFn, { imdsEndpoint: endpoint })).AccessKeyId).toBe("AKIDCLI")
+        delete process.env[envKey]
+      }
+      expect([hits, cliCalls]).toEqual([[], 3])
+
+      failImds = true
+      expect(await fetchImdsCredentials({ endpoint })).toBeNull()
+      expect(await exportAwsCredentials(undefined, execFn, { imdsEndpoint: endpoint })).toEqual({ AccessKeyId: "AKIDCLI", SecretAccessKey: "cli-secret" })
+      expect(cliCalls).toBe(4)
+    } finally {
+      for (const k of keys) if (prev[k] !== undefined) process.env[k] = prev[k]; else delete process.env[k]
+      imds.stop(true)
+    }
   })
 })

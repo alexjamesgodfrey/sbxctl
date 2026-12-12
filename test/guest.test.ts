@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution } from "../src/core/plugin.ts"
+import { tailscaleSsh } from "../src/plugins/tailscale-ssh/index.ts"
 import { readUpload } from "./fake-provider.ts"
 
 // core/host.ts reads these when it is first imported: point them at a temp dir before that.
@@ -65,6 +66,34 @@ const apply = (script: string, root: string) => {
   return { code: done.status, stderr: done.stderr, stdout: done.stdout }
 }
 
+const relocateRunner = (
+  script: string,
+  dirs: {
+    readonly runSbx: string
+    readonly varLib: string
+    readonly varLog: string
+    readonly nitroDir: string
+    readonly profileEnv: string
+    readonly etcHosts: string
+  },
+) => {
+  for (const dir of Object.values(dirs)) {
+    if (!dir.startsWith(`${TMP}/`)) throw new Error(`refusing to relocate runner outside temp dir: ${dir}`)
+  }
+  const moved = script
+    .replaceAll("/run/sbx-nitro", dirs.nitroDir)
+    .replaceAll("/run/sbx", dirs.runSbx)
+    .replaceAll("/var/lib/sbx", dirs.varLib)
+    .replaceAll("/var/log", dirs.varLog)
+    .replaceAll("/etc/profile.d/sbx-env.sh", dirs.profileEnv)
+    .replaceAll("/etc/hosts", dirs.etcHosts)
+  for (const hostPath of ["/run/sbx-nitro", "/run/sbx", "/var/lib/sbx", "/var/log", "/etc/profile.d/sbx-env.sh", "/etc/hosts"]) {
+    const leaked = moved.split("\n").filter((line) => !line.trimStart().startsWith("#") && line.includes(hostPath))
+    expect(leaked).toEqual([])
+  }
+  return moved
+}
+
 const mode = (path: string) => (statSync(path).mode & 0o777).toString(8)
 const files = (entries: Record<string, string | [content: string, mode: string]>) =>
   new Map(Object.entries(entries).map(([path, value]) => [path, typeof value === "string" ? { content: value, mode: "600" } : { content: value[0], mode: value[1] }]))
@@ -76,6 +105,54 @@ const sourced = (envFile: string, names: ReadonlyArray<string>) => {
   expect(done.status).toBe(0)
   const values = done.stdout.split("\0").slice(0, -1)
   return Object.fromEntries(names.map((name, i) => [name, values[i]]))
+}
+
+const until = async (check: () => boolean, what: string, ms = 5000) => {
+  const deadline = Date.now() + ms
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+    await new Promise((r) => setTimeout(r, 20))
+  }
+}
+
+const runRelocatedRunner = async (opts: {
+  steps?: Record<string, string>
+  postSteps?: Record<string, string>
+  env?: string
+  binFiles?: Record<string, string>
+  extraFiles?: Record<string, { content: string; mode?: number }>
+  libFiles?: Record<string, string>
+  pathPrefix?: boolean
+  waitFor?: (paths: { runSbx: string; varLib: string; varLog: string; profileEnv: string }) => Promise<void>
+}) => {
+  const root = newRoot()
+  const [runSbx, varLib, varLog, nitroDir, profileEnv, etcHosts, binDir] = [
+    join(root, "run"), join(root, "lib"), join(root, "log"), join(root, "run-nitro"),
+    join(root, "profile-env.sh"), join(root, "hosts"), join(root, "bin"),
+  ]
+  for (const d of [join(runSbx, "boot.d"), join(runSbx, "post.d"), varLib, nitroDir, varLog, binDir]) mkdirSync(d, { recursive: true })
+  const reloc = (s: string) => relocateRunner(s, { runSbx, varLib, varLog, nitroDir, profileEnv, etcHosts })
+  writeFileSync(join(runSbx, "env"), opts.env ?? "SBX_NAME='test'\n")
+  writeFileSync(join(runSbx, "boot.sh"), reloc(readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8")), { mode: 0o700 })
+  for (const [k, s] of Object.entries(opts.steps ?? {})) writeFileSync(join(runSbx, "boot.d", k), reloc(s), { mode: 0o700 })
+  for (const [k, s] of Object.entries(opts.postSteps ?? {})) writeFileSync(join(runSbx, "post.d", k), reloc(s), { mode: 0o700 })
+  for (const [k, s] of Object.entries(opts.binFiles ?? {})) writeFileSync(join(binDir, k), s, { mode: 0o700 })
+  for (const [k, f] of Object.entries(opts.extraFiles ?? {})) writeFileSync(join(root, k), f.content, f.mode ? { mode: f.mode } : undefined)
+  for (const [k, s] of Object.entries(opts.libFiles ?? {})) {
+    mkdirSync(join(varLib, k, ".."), { recursive: true })
+    writeFileSync(join(varLib, k), s, { mode: 0o700 })
+  }
+  const t0 = performance.now()
+  const proc = spawn("bash", [join(runSbx, "boot.sh")], { stdio: "ignore", env: { PATH: `${opts.pathPrefix ? `${binDir}:` : ""}${process.env.PATH ?? ""}` } })
+  try {
+    await (opts.waitFor ?? (({ runSbx: r }) => until(() => {
+      const s = existsSync(join(r, "state")) ? readFileSync(join(r, "state"), "utf8").trim() : ""
+      return s === "ready" || s.startsWith("failed:")
+    }, "runner state")))({ runSbx, varLib, varLog, profileEnv })
+    return { elapsedMs: performance.now() - t0, state: readFileSync(join(runSbx, "state"), "utf8").trim(), runSbx, varLib, varLog, profileEnv, root }
+  } finally {
+    proc.kill("SIGKILL")
+  }
 }
 
 // ---------------------------------------------------------------- assemble
@@ -455,6 +532,7 @@ describe("uploadCompact", () => {
       .replace("rm -rf /run/sbx/* 2>/dev/null || true", `rm -rf '${root}'/* 2>/dev/null || true`)
       .replace("mkdir -p /run/sbx", `mkdir -p '${root}'`)
       .replaceAll("/run/sbx/events", `${root}/events`)
+      .replaceAll("/run/sbx/t3-pair-url", `${root}/t3-pair-url`)
       .replaceAll("/run/sbx/state", `${root}/state`)
     const proc = spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] })
     let stdout = ""
@@ -539,65 +617,19 @@ describe("uploadCompact", () => {
 })
 
 describe("parallel boot steps and background pids in runner.sh", () => {
-  const until = async (check: () => boolean, what: string, ms = 5000) => {
-    const deadline = Date.now() + ms
-    while (!check()) {
-      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
-      await new Promise((r) => setTimeout(r, 20))
-    }
-  }
-
-  const runSandboxRunner = async (steps: Record<string, string>) => {
-    const root = newRoot()
-    const runSbx = join(root, "run")
-    const varLog = join(root, "log")
-    const varLib = join(root, "lib")
-    mkdirSync(join(runSbx, "boot.d"), { recursive: true })
-    mkdirSync(varLog, { recursive: true })
-    mkdirSync(varLib, { recursive: true })
-    const rawRunner = readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8")
-      .replaceAll("/run/sbx", runSbx)
-      .replaceAll("/var/log", varLog)
-      .replaceAll("/var/lib/sbx", varLib)
-    writeFileSync(join(runSbx, "env"), "SBX_NAME='test'\n")
-    writeFileSync(join(runSbx, "boot.sh"), rawRunner, { mode: 0o700 })
-    for (const [name, script] of Object.entries(steps)) {
-      writeFileSync(
-        join(runSbx, "boot.d", name),
-        script.replaceAll("/run/sbx", runSbx).replaceAll("/var/log", varLog).replaceAll("/var/lib/sbx", varLib),
-        { mode: 0o700 },
-      )
-    }
-    const t0 = performance.now()
-    const proc = spawn("bash", [join(runSbx, "boot.sh")], { stdio: "ignore" })
-    try {
-      await until(() => {
-        const s = existsSync(join(runSbx, "state")) ? readFileSync(join(runSbx, "state"), "utf8").trim() : ""
-        return s === "ready" || s.startsWith("failed:")
-      }, "runner state")
-      return {
-        elapsedMs: performance.now() - t0,
-        state: readFileSync(join(runSbx, "state"), "utf8").trim(),
-        runSbx,
-        varLog,
-      }
-    } finally {
-      proc.kill("SIGKILL")
-    }
-  }
-
   test("runs # sbx-parallel: boot steps concurrently and waits for them before later serial steps", async () => {
     const marker = join(TMP, "parallel-marker.txt")
     rmSync(marker, { force: true })
-    const res = await runSandboxRunner({
-      "10-serial.sh": `echo serial >> '${marker}'\n`,
-      "20-par-a.sh": `# sbx-parallel: boot\nsleep 0.3\necho par-a >> '${marker}'\n`,
-      "30-par-b.sh": `# sbx-parallel: boot\nsleep 0.3\necho par-b >> '${marker}'\n`,
-      "90-after.sh": `echo after >> '${marker}'\n`,
+    const res = await runRelocatedRunner({
+      steps: {
+        "10-serial.sh": `echo serial >> '${marker}'\n`,
+        "20-par-a.sh": `# sbx-parallel: boot\nsleep 0.6\necho par-a >> '${marker}'\n`,
+        "30-par-b.sh": `# sbx-parallel: boot\nsleep 0.6\necho par-b >> '${marker}'\n`,
+        "90-after.sh": `echo after >> '${marker}'\n`,
+      },
     })
     expect(res.state).toBe("ready")
-    // Both 300ms steps ran concurrently (< 550ms total rather than >= 600ms).
-    expect(res.elapsedMs).toBeLessThan(550)
+    expect(res.elapsedMs).toBeLessThan(1100)
     const lines = readFileSync(marker, "utf8").trim().split("\n")
     expect(lines[0]).toBe("serial")
     expect(lines.slice(1, 3).sort()).toEqual(["par-a", "par-b"])
@@ -607,8 +639,10 @@ describe("parallel boot steps and background pids in runner.sh", () => {
   test("waits on /run/sbx/bg/*.pid before marking state ready", async () => {
     const bgMarker = join(TMP, "bg-only-marker.txt")
     rmSync(bgMarker, { force: true })
-    const res = await runSandboxRunner({
-      "10-bg.sh": `(sleep 0.25 && echo ok > '${bgMarker}') &\nmkdir -p /run/sbx/bg\necho $! > /run/sbx/bg/test.pid\n`,
+    const res = await runRelocatedRunner({
+      steps: {
+        "10-bg.sh": `(sleep 0.25 && echo ok > '${bgMarker}') &\nmkdir -p /run/sbx/bg\necho $! > /run/sbx/bg/test.pid\n`,
+      },
     })
     expect(res.state).toBe("ready")
     expect(existsSync(bgMarker)).toBe(true)
@@ -618,10 +652,12 @@ describe("parallel boot steps and background pids in runner.sh", () => {
   test("propagates fail from a parallel boot step and skips later steps", async () => {
     const afterMarker = join(TMP, "fail-after.txt")
     rmSync(afterMarker, { force: true })
-    const res = await runSandboxRunner({
-      "20-par-ok.sh": "# sbx-parallel: boot\nsleep 0.1\n",
-      "30-par-bad.sh": '# sbx-parallel: boot\nfail "parallel boom"\n',
-      "90-after.sh": `echo ran > '${afterMarker}'\n`,
+    const res = await runRelocatedRunner({
+      steps: {
+        "20-par-ok.sh": "# sbx-parallel: boot\nsleep 0.1\n",
+        "30-par-bad.sh": '# sbx-parallel: boot\nfail "parallel boom"\n',
+        "90-after.sh": `echo ran > '${afterMarker}'\n`,
+      },
     })
     expect(res.state).toBe("failed: parallel boom")
     expect(existsSync(afterMarker)).toBe(false)
@@ -745,5 +781,72 @@ describe("post-setup.sh (plugins/base/guest/post-setup.sh)", () => {
   test("records '0' when setup scripts succeed and the failing code when one fails", () => {
     expect(runPost({ profileScript: "echo ok\n" })).toEqual({ code: 0, done: "0\n", tmpExists: false })
     expect(runPost({ profileScript: "echo boom >&2\nexit 7\n" })).toEqual({ code: 0, done: "7\n", tmpExists: false })
+  })
+})
+
+describe("runner.sh post.d backgrounding, boot-serial-done & bg waiters", () => {
+  test("backgrounds post.d without blocking state=ready; boot-serial-done only on boot group; tailscale-ssh authkey + SBX_ONE_SHOT isolation", async () => {
+    // 1. boot.d vs agents vs post.d + isolated off.d
+    const [marker, agentsSaw, offMarker] = [join(TMP, "post-order.txt"), join(TMP, "agents-saw.txt"), join(TMP, "off-ran.txt")]
+    for (const p of [marker, agentsSaw, offMarker]) rmSync(p, { force: true })
+    const res1 = await runRelocatedRunner({
+      env: "SBX_FIRST_BOOT=1\n",
+      libFiles: { "off.d/dummy.sh": `echo ran > '${offMarker}'\n` },
+      steps: {
+        "10-fast.sh": "# sbx-parallel: boot\necho boot-ok\n",
+        "20-agent.sh": `# sbx-parallel: agents\nif [ -f "/run/sbx/boot-serial-done" ]; then echo yes > "${agentsSaw}"; else echo no > "${agentsSaw}"; fi\n`,
+      },
+      postSteps: {
+        "05-unshallow.sh": `sleep 0.5\necho unshallow >> '${marker}'\n`,
+        "10-setup.sh": `echo setup >> '${marker}'\n`,
+      },
+      waitFor: async ({ runSbx }) => {
+        await until(() => existsSync(join(runSbx, "state")) && readFileSync(join(runSbx, "state"), "utf8").trim() === "ready", "ready", 3000)
+        await until(() => existsSync(marker) && readFileSync(marker, "utf8").includes("setup"), "setup", 2000)
+      },
+    })
+    expect(res1.state).toBe("ready")
+    expect(readFileSync(offMarker, "utf8").trim()).toBe("ran")
+    expect(readFileSync(res1.profileEnv, "utf8")).toContain(join(res1.varLib, "sbx.env"))
+    expect(readFileSync(agentsSaw, "utf8").trim()).toBe("yes")
+    expect(readFileSync(marker, "utf8").trim()).toBe("setup")
+
+    // 2. tailscale-ssh plugin puts key in /run/sbx/ts2-authkey (not env); runner clears key & SBX_ONE_SHOT after boot.d
+    const tsContrib = (await tailscaleSsh({ name: "corp", tag: "tag:corp", oauthFile: join(TMP, "unused"), ssh: [] }).guest!({
+      planning: true,
+      sandbox: { name: "sbx-1", firstBoot: true },
+      registry: { network: { kind: "tailscale", hostname: (n: string) => n, url: async () => "" } },
+      state: { get: () => ({}), set: () => {} },
+    } as any)) as GuestContribution
+    expect(tsContrib.env).not.toHaveProperty("TS2_AUTHKEY")
+    expect(tsContrib.files).toEqual([{ path: "/run/sbx/ts2-authkey", content: "(minted at boot)", mode: "600" }])
+
+    const [tsArgsOut, siblingEnvOut, postEnvOut] = [join(TMP, "ts-args.txt"), join(TMP, "sibling-env.txt"), join(TMP, "post-env.txt")]
+    for (const p of [tsArgsOut, siblingEnvOut, postEnvOut]) rmSync(p, { force: true })
+    const res2 = await runRelocatedRunner({
+      env: "SBX_FIRST_BOOT=1\nSBX_TS2_NAME='corp'\nSBX_TS2_TAG='tag:corp'\nSBX_TS2_HOSTNAME='sbx-1'\nSBX_TS2_SSH=''\nSBX_ONE_SHOT='SECRET_ONE'\nSECRET_ONE='top-secret-1'\n",
+      pathPrefix: true,
+      binFiles: {
+        tailscaled: "#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do case \"$1\" in --socket=*) mkdir -p \"$(dirname \"${1#--socket=}\")\"; touch \"${1#--socket=}\";; esac; shift; done\nsleep 2\n",
+        tailscale: `#!/usr/bin/env bash\nif [ "$2" = "up" ]; then printf '%s\n' "$@" > '${tsArgsOut}'; elif [ "$2" = "status" ]; then echo '{"Self":{"ID":"node-123"}}'; fi\n`,
+      },
+      extraFiles: { "run/ts2-authkey": { content: "tskey-auth-secret-2", mode: 0o600 } },
+      steps: {
+        "25-tailscale-ssh.sh": readFileSync(join(import.meta.dir, "../src/plugins/tailscale-ssh/guest/boot.sh"), "utf8")
+          .replaceAll("/var/lib/tailscale-$SBX_TS2_NAME", join(TMP, "ts2-state"))
+          .replaceAll("/var/run/tailscale-$SBX_TS2_NAME", join(TMP, "ts2-run"))
+          .replaceAll("/root", TMP)
+          .replaceAll('[ -S "$T2SOCK" ]', '[ -e "$T2SOCK" ]'),
+        "26-sibling-agent.sh": `# sbx-parallel: agents\nenv > '${siblingEnvOut}'\n`,
+      },
+      postSteps: {
+        "10-check.sh": `printf 'SECRET_ONE=%s SBX_ONE_SHOT=%s TS2=%s\n' "\${SECRET_ONE:-}" "\${SBX_ONE_SHOT:-}" "\${_ts2_key:-}" > '${postEnvOut}'\n`,
+      },
+      waitFor: () => until(() => existsSync(postEnvOut) && existsSync(siblingEnvOut) && existsSync(tsArgsOut), "ts2 outputs", 4000),
+    })
+    expect(readFileSync(tsArgsOut, "utf8")).toContain("--auth-key=tskey-auth-secret-2")
+    expect(existsSync(join(res2.runSbx, "ts2-authkey"))).toBe(false)
+    expect(readFileSync(siblingEnvOut, "utf8")).not.toContain("tskey-auth-secret-2")
+    expect(readFileSync(postEnvOut, "utf8").trim()).toBe("SECRET_ONE= SBX_ONE_SHOT= TS2=")
   })
 })

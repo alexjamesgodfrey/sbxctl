@@ -12,6 +12,7 @@ import { readFileSync } from "node:fs"
 import { parse, stringify } from "smol-toml"
 import { personOf } from "../core/auth.ts"
 import { lockedProblems } from "../core/check.ts"
+import { servedAdmin, servedEmail, servedUser } from "../core/served.ts"
 import type { Root } from "../core/config.ts"
 import { PROFILE_RE } from "../core/config.ts"
 import { envOf } from "../core/context.ts"
@@ -91,7 +92,7 @@ interface Asker {
   readonly admin: boolean
 }
 
-const asker = (): Asker => ({ person: envOf("SBX_USER") ?? "", admin: envOf("SBX_PERSON_ADMIN") === "1" })
+const asker = (): Asker => ({ person: servedUser() ?? "", admin: servedAdmin() })
 
 /** Where this control plane keeps what is made on it. */
 const catalogOf = (root: Root): StateProvider => {
@@ -314,7 +315,7 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
   if (taken) throw fail(`${taken.email} is called ${named} in sandboxes already: give ${email} another, --name NAME`)
   // An admin stays one, and someone else stays not one, unless --admin or --not-admin says otherwise.
   const admin = given.admin === undefined ? (before?.admin ?? false) : given.admin
-  if (!admin && before?.admin && email === (envOf("SBX_EMAIL") ?? "").toLowerCase()) throw fail("you can't take back your own admin: another admin does that")
+  if (!admin && before?.admin && email === (servedEmail() ?? "").toLowerCase()) throw fail("you can't take back your own admin: another admin does that")
   now[email] = { admin, ...(person ? { person } : {}), by: who.person, at: before?.at ?? new Date().toISOString() }
   await writeTeam(state, now)
   say(`${email} ${before ? "is now" : "can sign in to the control plane, as"} ${named}${now[email]!.admin ? ", an admin" : ""}`)

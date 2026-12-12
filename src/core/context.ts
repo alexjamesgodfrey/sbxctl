@@ -23,11 +23,38 @@ export interface RequestContext {
   readonly store?: Store
   readonly sessionSearchStore?: (url?: string, stateDir?: string) => SessionSearchStore
   readonly telemetryStore?: (url?: string, retentionHours?: number) => TelemetryStore
+  /** Request-scoped in-process lock map (`scopeHeld()` in `shared.ts`). */
+  readonly scope?: object
+  /** Optional streaming callbacks for `/v1/run` in-process control calls. */
+  readonly onStdout?: (chunk: string) => void
+  readonly onStderr?: (chunk: string) => void
+  readonly onBootEvent?: (event: string) => void
 }
 
 const storage = new AsyncLocalStorage<RequestContext>()
 
 export const currentRequestContext = (): RequestContext | undefined => storage.getStore()
+
+/** Emit a boot timing/status event (`ev:...`) into the active in-process request stream, if any. */
+export const emitControlBootEvent = (event: string): void => {
+  const sink = storage.getStore()?.onBootEvent
+  if (!sink || !event) return
+  try {
+    sink(event)
+  } catch {
+    // Sink failures must never abort a sandbox boot.
+  }
+}
+
+/**
+ * Run `fn` inside an ALS child frame with `quiet: true` so `console.log` and
+ * `process.stdout.write` route to `stderr` across awaits for this request without mutating sibling requests.
+ */
+export const runWithQuietStdout = <A>(fn: () => A): A | undefined => {
+  const ctx = storage.getStore()
+  if (!ctx) return undefined
+  return storage.run({ ...ctx, quiet: true }, fn)
+}
 
 /** Read an environment variable, preferring the active in-process request's overrides. */
 export const envOf = (name: string): string | undefined => {
@@ -82,8 +109,14 @@ const installCapture = () => {
   console.log = (...args: unknown[]) => {
     const ctx = storage.getStore()
     if (ctx) {
-      const target = ctx.quiet ? ctx.stderr : ctx.stdout
-      target.push(`${format(...args)}\n`)
+      const line = `${format(...args)}\n`
+      if (ctx.quiet) {
+        ctx.stderr.push(line)
+        ctx.onStderr?.(line)
+      } else {
+        ctx.stdout.push(line)
+        ctx.onStdout?.(line)
+      }
       return
     }
     origLog(...args)
@@ -92,7 +125,9 @@ const installCapture = () => {
   console.error = (...args: unknown[]) => {
     const ctx = storage.getStore()
     if (ctx) {
-      ctx.stderr.push(`${format(...args)}\n`)
+      const line = `${format(...args)}\n`
+      ctx.stderr.push(line)
+      ctx.onStderr?.(line)
       return
     }
     origError(...args)
@@ -101,7 +136,9 @@ const installCapture = () => {
   console.warn = (...args: unknown[]) => {
     const ctx = storage.getStore()
     if (ctx) {
-      ctx.stderr.push(`${format(...args)}\n`)
+      const line = `${format(...args)}\n`
+      ctx.stderr.push(line)
+      ctx.onStderr?.(line)
       return
     }
     origWarn(...args)
@@ -115,7 +152,14 @@ const installCapture = () => {
     const ctx = storage.getStore()
     if (ctx) {
       const [chunk, encoding, cb] = args
-      ctx.stdout.push(chunkToText(chunk, encoding))
+      const text = chunkToText(chunk, encoding)
+      if (ctx.quiet) {
+        ctx.stderr.push(text)
+        ctx.onStderr?.(text)
+      } else {
+        ctx.stdout.push(text)
+        ctx.onStdout?.(text)
+      }
       const done = typeof encoding === "function" ? encoding : cb
       done?.()
       return true
@@ -131,7 +175,9 @@ const installCapture = () => {
     const ctx = storage.getStore()
     if (ctx) {
       const [chunk, encoding, cb] = args
-      ctx.stderr.push(chunkToText(chunk, encoding))
+      const text = chunkToText(chunk, encoding)
+      ctx.stderr.push(text)
+      ctx.onStderr?.(text)
       const done = typeof encoding === "function" ? encoding : cb
       done?.()
       return true
@@ -153,12 +199,31 @@ const restoreCapture = () => {
   savedStderrWrite = undefined
 }
 
-/** Execute `fn` inside an isolated request context with captured stdout/stderr and scoped env/stdin. */
-export const withRequestContext = async <A>(ctx: RequestContext, fn: () => Promise<A>): Promise<A> => {
+const isPromiseLike = (value: unknown): value is PromiseLike<unknown> =>
+  (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function"
+
+/**
+ * Execute `fn` (sync or async) inside an isolated request context with captured stdout/stderr and
+ * scoped env/stdin. Restores global console/stdio hooks when all concurrent scopes finish.
+ */
+export const runInRequestContext = <A>(ctx: RequestContext, fn: () => A): A => {
   if (activeCount++ === 0) installCapture()
-  try {
-    return await storage.run(ctx, fn)
-  } finally {
+  const release = () => {
     if (--activeCount === 0) restoreCapture()
   }
+  try {
+    const out = storage.run(ctx, fn)
+    if (isPromiseLike(out)) {
+      return Promise.resolve(out).finally(release) as A
+    }
+    release()
+    return out
+  } catch (err) {
+    release()
+    throw err
+  }
 }
+
+/** Execute `fn` inside an isolated request context with captured stdout/stderr and scoped env/stdin. */
+export const withRequestContext = async <A>(ctx: RequestContext, fn: () => Promise<A>): Promise<A> =>
+  await runInRequestContext(ctx, fn)

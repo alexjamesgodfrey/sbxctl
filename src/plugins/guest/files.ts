@@ -5,15 +5,33 @@
  */
 const text = async (load: Promise<unknown>) => ((await load) as { default: string }).default
 
-export const guestFiles = async (): Promise<Record<string, string>> => ({
-  "main.ts": await text(import("../../guest/main.ts", { with: { type: "text" } })),
-  "config.ts": await text(import("../../guest/config.ts", { with: { type: "text" } })),
-  "api.ts": await text(import("../../guest/api.ts", { with: { type: "text" } })),
-  "daemon.ts": await text(import("../../guest/daemon.ts", { with: { type: "text" } })),
-  "s3.ts": await text(import("../../guest/s3.ts", { with: { type: "text" } })),
-  "sessions.ts": await text(import("../../guest/sessions.ts", { with: { type: "text" } })),
-  "mcp.ts": await text(import("../../guest/mcp.ts", { with: { type: "text" } })),
-  "telemetry.ts": await text(import("../../guest/telemetry.ts", { with: { type: "text" } })),
-  "hardware.ts": await text(import("../../guest/hardware.ts", { with: { type: "text" } })),
-  "psp.ts": await text(import("../../guest/psp.ts", { with: { type: "text" } })),
-})
+const FILES: Record<string, string> = await (async () => {
+  const [mainTs, configTs, apiTs, daemonTs, s3Ts, sessionsTs, mcpTs, telemetryTs, hardwareTs, pspTs] = await Promise.all([
+    text(import("../../guest/main.ts", { with: { type: "text" } })),
+    text(import("../../guest/config.ts", { with: { type: "text" } })),
+    text(import("../../guest/api.ts", { with: { type: "text" } })),
+    text(import("../../guest/daemon.ts", { with: { type: "text" } })),
+    text(import("../../guest/s3.ts", { with: { type: "text" } })),
+    text(import("../../guest/sessions.ts", { with: { type: "text" } })),
+    text(import("../../guest/mcp.ts", { with: { type: "text" } })),
+    text(import("../../guest/telemetry.ts", { with: { type: "text" } })),
+    text(import("../../guest/hardware.ts", { with: { type: "text" } })),
+    text(import("../../guest/psp.ts", { with: { type: "text" } })),
+  ])
+  return {
+    "main.ts": mainTs,
+    "config.ts": configTs,
+    "api.ts": apiTs,
+    "daemon.ts": daemonTs,
+    "s3.ts": s3Ts,
+    "sessions.ts": sessionsTs,
+    "mcp.ts": mcpTs,
+    "telemetry.ts": telemetryTs,
+    "hardware.ts": hardwareTs,
+    "psp.ts": pspTs,
+  }
+})()
+
+export const guestFilesSync = (): Record<string, string> => FILES
+
+export const guestFiles = async (): Promise<Record<string, string>> => FILES

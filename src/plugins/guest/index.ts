@@ -18,7 +18,7 @@ import pkg from "../../../package.json" with { type: "json" }
 import { signSandboxToken } from "../../control/sandbox-token.ts"
 import type { SandboxPlugin } from "../../core/plugin.ts"
 import { BUILD_COMMIT } from "../../core/build.ts"
-import { guestFiles } from "./files.ts"
+import { guestFilesSync } from "./files.ts"
 
 const LIB = "/usr/local/lib/sbx"
 
@@ -69,7 +69,7 @@ rm -f /run/sbx/daemon.pid
 export const guest = (): SandboxPlugin => ({
   id: "guest",
   kind: "core",
-  guest: async (ctx) => {
+  guest: (ctx) => {
     const url = ctx.profile.sandboxUrl ?? ""
     const bootId = ctx.planning ? "<boot-id>" : randomBytes(12).toString("hex")
     // Long enough for the longest the provider lets an instance run; a new one at every wake.
@@ -88,7 +88,7 @@ export const guest = (): SandboxPlugin => ({
       workdir: ctx.sandbox.workdir,
       api: url,
     }
-    const files = await guestFiles()
+    const files = guestFilesSync()
     return {
       ...(token ? { secretEnv: { GUEST_TOKEN: token } } : {}),
       files: [
