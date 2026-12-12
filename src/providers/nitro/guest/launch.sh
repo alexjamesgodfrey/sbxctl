@@ -85,6 +85,16 @@ _sbx_runtime_file() {
   printf '%s\n' "${NITRO_DIR}/${name}"
 }
 
+_sbx_agent_py() {
+  local src
+  src=$(_sbx_runtime_file agent.py)
+  if [ -s "${RUN_DIR}/agent.pyc" ] && [ ! "$src" -nt "${RUN_DIR}/agent.pyc" ]; then
+    printf '%s\n' "${RUN_DIR}/agent.pyc"
+    return 0
+  fi
+  printf '%s\n' "$src"
+}
+
 _sbx_copy_runtime_bin() {
   local name="$1" mode="${2:-644}" required="${3:-1}" src="" d
   for d in "$RUNTIME_DIR" "${SBX_STANDBY_BIN_DIR:-/run/sbx-standby-bin}" "$NITRO_DIR" "$_SBX_SCRIPT_DIR"; do
@@ -177,7 +187,7 @@ _sbx_py() {
   local script="$1" p=""
   shift
   command -v python3 >/dev/null 2>&1 || return 127
-  p=$(_sbx_runtime_file "$script")
+  if [ "$script" = "agent.py" ]; then p=$(_sbx_agent_py); else p=$(_sbx_runtime_file "$script"); fi
   [ -f "$p" ] || return 127
   python3 "$p" "$@"
 }
@@ -219,7 +229,7 @@ _sbx_stream_fail() {
     local agent_py
     agent_py=$(_sbx_runtime_file agent.py)
     if [ -f "$agent_py" ] && grep -q -- '--stream-fail' "$agent_py" 2>/dev/null; then
-      python3 "$agent_py" --stream-fail "$fifo" "$msg" >/dev/null 2>&1 || true
+      python3 "$(_sbx_agent_py)" --stream-fail "$fifo" "$msg" >/dev/null 2>&1 || true
       return 0
     fi
   fi
@@ -460,7 +470,7 @@ _sbx_mounts_under() {
     [ "$simple_path" = "1" ] && ! grep -qF "${root_norm}/" /proc/mounts 2>/dev/null && return 0
   fi
   local agent_py
-  agent_py=$(_sbx_runtime_file agent.py)
+  agent_py=$(_sbx_agent_py)
   if command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
     python3 "$agent_py" --mounts-under "$mode" "$root_norm" 2>/dev/null
     return $?
@@ -562,7 +572,7 @@ _sbx_install_bundle() {
     fi
   fi
   local agent_py bundle_rc=0
-  agent_py=$(_sbx_runtime_file agent.py)
+  agent_py=$(_sbx_agent_py)
   if command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
     python3 "$agent_py" --install-bundle "$ROOT" "${RUN_DIR}/sbx-bundle" "${RUN_DIR}/sbx-bundle-root" || bundle_rc=$?
     rm -rf "${RUN_DIR}/sbx-bundle" "${RUN_DIR}/sbx-bundle-root" 2>/dev/null || true
@@ -606,7 +616,7 @@ _sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { (
 _sbx_stop_guest_pids() {
   local main_child="${1:-}" agent_py=""
   [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ] && env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 timeout 5 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || true
-  agent_py=$(_sbx_runtime_file agent.py)
+  agent_py=$(_sbx_agent_py)
   if [ -d /proc ] && command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
     python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
   elif [ -n "$main_child" ]; then
@@ -618,7 +628,7 @@ _sbx_stop_guest_pids() {
 _sbx_spawn_guest() {
   local fifo_arg="" agent_py
   [ -p "${RUN_DIR}/sbx-boot-stream.fifo" ] && fifo_arg="${RUN_DIR}/sbx-boot-stream.fifo"
-  agent_py=$(_sbx_runtime_file agent.py)
+  agent_py=$(_sbx_agent_py)
   if command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
     python3 "$agent_py" --spawn-guest "$fifo_arg" "$ROOT" "${RUN_DIR}/sbx-claim-env.json" "${RUN_DIR}/sbx-claim-env.sh" -- "$@" </dev/null &
     child=$!

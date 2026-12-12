@@ -745,7 +745,7 @@ _sbx_do_rollback() {
   local snap_key_id="" target_base_id="" target_docker_digest="" has_base="0" has_delta="0" has_docker="0"
   local cow_base_id="" cow_kind="" has_cow_meta="0" stage_base_id="" has_rb_base_id="0"
   local agent_py
-  agent_py=$(_sbx_runtime_file agent.py)
+  agent_py=$(_sbx_agent_py)
   if [ -f "${stage_dir}/rollback-meta.json" ] && command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
     eval "$(python3 "$agent_py" --rollback-meta "${stage_dir}/rollback-meta.json" "$DISK/.snapshots" "${stage_dir}/direct-restore.json" "${stage_dir}/restore-meta.json" 2>/dev/null || true)"
   fi
