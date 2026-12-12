@@ -62,7 +62,7 @@ describe("snapshot-daemon.py", () => {
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ metadata: { resourceVersion: "10" }, items: [{ metadata: { name: activeK8sPod.name, uid: activeK8sPod.uid }, status: { podIP: "127.0.0.1", phase: "Running" } }] }))
       })
 
-      let onCommitJson: (() => Promise<number | null>) | null = null
+      let onCommitJson: ((url: string) => Promise<number | null>) | null = null
       const s3ProxyUrl = await new Promise<string>((res) => {
         const srv = scope.trackServer(
           createHttpServer((req, clientRes) => {
@@ -71,7 +71,7 @@ describe("snapshot-daemon.py", () => {
             req.on("end", async () => {
               const body = Buffer.concat(chunks)
               if (req.method === "PUT" && req.url?.endsWith(".json") && onCommitJson) {
-                const st = await onCommitJson()
+                const st = await onCommitJson(req.url)
                 if (st !== null) return void clientRes.writeHead(st).end("injected error")
               }
               const up = httpRequest(`${s3.url}${req.url ?? "/"}`, { method: req.method, headers: req.headers, agent: false }, (upRes) => {
@@ -204,6 +204,30 @@ describe("snapshot-daemon.py", () => {
       expect((await rawHttp({ port: d2.port, path: "/health", headers: { "X-Sbx-Snapshot-Token": tokC } })).status).toBe(200)
       expect((await adminReq(d2.adminPort, hmacKey, "DELETE", "/admin/sessions/pod-c%3Abootc")).status).toBe(200)
       expect((await rawHttp({ port: d2.port, path: "/presign/restore", headers: { "X-Sbx-Snapshot-Token": tokC } })).status).toBe(410)
+
+      // Transient exits/ write failure after manifest commit remains retryable via /commit?exit=1
+      activeK8sPod = { name: "pod-exit", uid: "uid-exit" }
+      const tokExitRetry = randomBytes(32).toString("hex")
+      await registerSnapshotSession(d2.adminPort, hmacKey, {
+        sessionId: "pod-exit:be", podName: "pod-exit", podUid: "uid-exit", podIp: "127.0.0.1", boot: "be", bucket: "test-bucket", region: "us-west-2", token: tokExitRetry, exitId: "exit-retry-be", ttlSeconds: 3600,
+      })
+      expect((await rawHttp({ port: d2.port, method: "PUT", path: "/upload?id=exit-retry-be&compression=gzip", headers: { "X-Sbx-Snapshot-Token": tokExitRetry }, body: "arc-retry" })).status).toBe(200)
+      const jsonPutUrls: string[] = []
+      onCommitJson = async (url) => {
+        jsonPutUrls.push(url)
+        return url.includes("exits/pod-exit/be.json") ? 503 : null
+      }
+      expect((await rawHttp({ port: d2.port, method: "POST", path: "/commit?id=exit-retry-be&exit=1", headers: { "X-Sbx-Snapshot-Token": tokExitRetry } })).status).toBe(502)
+      expect(s3.objects.has("snapshots/exit-retry-be.json")).toBe(true)
+      expect(s3.objects.has("exits/pod-exit/be.json")).toBe(false)
+      onCommitJson = async (url) => {
+        jsonPutUrls.push(url)
+        return null
+      }
+      expect((await rawHttp({ port: d2.port, method: "POST", path: "/commit?id=exit-retry-be&exit=1", headers: { "X-Sbx-Snapshot-Token": tokExitRetry } })).status).toBe(200)
+      onCommitJson = null
+      expect(s3.objects.has("exits/pod-exit/be.json")).toBe(true)
+      expect(jsonPutUrls.filter((u) => u.includes("snapshots/exit-retry-be.json"))).toHaveLength(1)
     },
   )
 
@@ -309,6 +333,36 @@ ds2._flush_blob_once = lambda item: (_ for _ in ()).throw(sd.S3ConflictError(409
 ds2.unpin_cache_blob = lambda key, kind="pending_s3": (unpinned_412.append((key, kind)), True)[1]
 ds2._run_s3_writeback("k-412")
 assert unpinned_412 == [("k-412", "pending_s3")] and "k-412" not in ds2._pending_flushes
+
+# PR #98 follow-up: object_exists skips HEAD 403 refresh & CredentialProvider enforces force_cooldown
+fetches = [0]
+class CooldownCreds(sd.CredentialProvider):
+    def _fetch(self):
+        fetches[0] += 1
+        return f"ak{fetches[0]}", f"sk{fetches[0]}", f"tok{fetches[0]}", time.time() + 3600.0
+cc = CooldownCreds("us-west-2")
+assert cc.get_versioned()[3] == 1 and fetches[0] == 1
+assert cc.get_versioned(force_refresh=True, force_cooldown=60.0)[3] == 1 and fetches[0] == 1
+assert cc.get_versioned(force_refresh=True, force_cooldown=0.0)[3] == 2 and fetches[0] == 2
+head_calls = []
+class Head403Conn:
+    def request(self, m, t, body=None, headers=None): head_calls.append((m, t, headers.get("X-Amz-Security-Token")))
+    def getresponse(self): return FakeResp(403, b"")
+    def close(self): pass
+class Head403S3(sd.S3Client):
+    def __init__(self, creds): super().__init__("bucket", "us-west-2", creds, endpoint="http://127.0.0.1:1")
+    def _get_conn(self, timeout): return Head403Conn(), False
+    def _drop_conn(self): pass
+hs3 = Head403S3(cc)
+assert hs3.object_exists("snapshots/missing.json") is False
+assert len(head_calls) == 1 and fetches[0] == 2
+try: hs3.head_object("snapshots/missing.json"); raise AssertionError("expected 403")
+except sd.S3Error as e: assert e.status == 403
+assert len(head_calls) == 2 and fetches[0] == 2
+cc._last_fetch = time.monotonic() - 120.0
+try: hs3.head_object("snapshots/missing.json"); raise AssertionError("expected 403")
+except sd.S3Error as e: assert e.status == 403
+assert len(head_calls) == 4 and fetches[0] == 3
 
 # Terminating local blob-cache Pod watch & shutdown drain timeout cap
 class CacheH(http.server.BaseHTTPRequestHandler):

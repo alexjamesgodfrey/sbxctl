@@ -71,25 +71,24 @@ impl CertManager {
         if !is_ip && !is_valid_sni_host(&host_lc) {
             return Err(format!("invalid TLS hostname: {host:?}"));
         }
-        let cache_key = (ca_fp.to_string(), host_lc.clone());
-        let key_mutex = {
-            let mut inner = self.inner.lock().unwrap();
-            if let Some(cfg) = touch_and_get_cached(&mut inner, &cache_key) { return Ok(cfg); }
-            inner.inflight.entry(cache_key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
-        };
-
         struct InflightGuard<'a>(&'a Mutex<CertCacheInner>, (String, String), Arc<tokio::sync::Mutex<()>>);
         impl Drop for InflightGuard<'_> {
             fn drop(&mut self) {
-                if Arc::strong_count(&self.2) <= 2 {
-                    if let Ok(mut inner) = self.0.lock() {
+                if let Ok(mut inner) = self.0.lock() {
+                    if inner.inflight.get(&self.1).is_some_and(|cur| Arc::ptr_eq(cur, &self.2) && Arc::strong_count(cur) <= 2) {
                         inner.inflight.remove(&self.1);
                     }
                 }
             }
         }
-        let _inflight_cleanup = InflightGuard(&self.inner, cache_key.clone(), key_mutex.clone());
-        let _inflight_guard = key_mutex.lock().await;
+        let cache_key = (ca_fp.to_string(), host_lc.clone());
+        let inflight_cleanup = {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(cfg) = touch_and_get_cached(&mut inner, &cache_key) { return Ok(cfg); }
+            let key_mutex = inner.inflight.entry(cache_key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone();
+            InflightGuard(&self.inner, cache_key.clone(), key_mutex)
+        };
+        let _inflight_guard = inflight_cleanup.2.lock().await;
         let parsed_ca = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(cfg) = touch_and_get_cached(&mut inner, &cache_key) {
@@ -393,6 +392,32 @@ mod tests {
         let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
         verifier.verify_server_cert(leaf_cert.der(), &[], &ServerName::try_from(host).unwrap(), &[], rustls::pki_types::UnixTime::now())
             .expect("webpki verify leaf signed by OpenSSL SHA-1 CA");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_inflight_guard_cleans_up_on_success_error_and_concurrency() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("sbx-inflight-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (ca_cert_pem, ca_key_pem) = ensure_egress_ca(&dir, None, None).unwrap();
+        let ca_fp = sha256_hex(ca_cert_pem.trim().as_bytes());
+        let cm = CertManager::new(&dir).unwrap();
+
+        assert!(cm.get_server_config(&ca_fp, "bad-pem", "bad-key", "err.example.com").await.is_err());
+        assert!(cm.inner.lock().unwrap().inflight.is_empty(), "inflight leaked after error");
+
+        let cfg = cm.get_server_config(&ca_fp, &ca_cert_pem, &ca_key_pem, "one.example.com").await.unwrap();
+        assert!(cm.inner.lock().unwrap().inflight.is_empty(), "inflight leaked after success");
+        drop(cfg);
+
+        let (r1, r2) = tokio::join!(
+            cm.get_server_config(&ca_fp, &ca_cert_pem, &ca_key_pem, "race.example.com"),
+            cm.get_server_config(&ca_fp, &ca_cert_pem, &ca_key_pem, "race.example.com"),
+        );
+        assert!(Arc::ptr_eq(&r1.unwrap(), &r2.unwrap()));
+        assert!(cm.inner.lock().unwrap().inflight.is_empty(), "inflight leaked after concurrent join");
         let _ = fs::remove_dir_all(&dir);
     }
 }
