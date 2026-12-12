@@ -1,6 +1,6 @@
 /**
- * Reusable fake Kubernetes API + WebSocket server and fixture builders for Nitro scheduler,
- * reservation, Watch/informer, and port-forward tests.
+ * Reusable fake Kubernetes API + WebSocket server, shared REST router, and fixture builders
+ * for Nitro scheduler, reservation, Watch/informer, port-forward, and E2E cluster tests.
  */
 import { spawnSync, type ChildProcess } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -10,11 +10,6 @@ import type { Server as HttpsServer } from "node:https"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Duplex } from "node:stream"
-import launchSh from "../../src/providers/nitro/guest/launch.sh" with { type: "text" }
-import layerPy from "../../src/providers/nitro/guest/layer.py" with { type: "text" }
-import { defaultNitroTransport, RESERVATION_KEY, type NitroTransport } from "../../src/providers/nitro/types.ts"
-import { generateSelfSignedCa } from "../../src/providers/nitro/x509.ts"
-import type { FakeNitro } from "../fake-nitro.ts"
 
 export type CleanupFn = () => Promise<void> | void
 export interface TestScope {
@@ -100,269 +95,148 @@ export async function stopProc(child: ChildProcess): Promise<number | null> {
   child.kill("SIGTERM")
   return await exitP
 }
+import { RUNTIME_CFG_HASH } from "../../src/providers/nitro/pods.ts"
+import type { AgentClient, AgentTunnel, SharedProxyClient } from "../../src/providers/nitro/agent-client.ts"
+import { defaultNitroTransport, RESERVATION_KEY, type NitroTransport } from "../../src/providers/nitro/types.ts"
+import { generateEphemeralCa } from "../../src/providers/nitro/aws.ts"
+import { generateSelfSignedCa } from "../../src/providers/nitro/x509.ts"
+import type { FakeNitro } from "../fake-nitro.ts"
 
 export type KubeObject = Record<string, any>
-
-export const STANDBY_CFG_HASH = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
-
+export const STANDBY_CFG_HASH = RUNTIME_CFG_HASH
 export const imageHash16 = (image: string): string => createHash("sha256").update(image).digest("hex").slice(0, 16)
 
-export const mkNode = (
-  name: string,
-  opts: {
-    readonly cpu?: string
-    readonly memory?: string
-    readonly pods?: string
-    readonly arch?: string
-    readonly zone?: string
-    readonly ready?: boolean
-    readonly unschedulable?: boolean
-    readonly deletionTimestamp?: string
-    readonly taints?: ReadonlyArray<{ readonly key: string; readonly effect: string; readonly value?: string }>
-    readonly images?: ReadonlyArray<string>
-    readonly internalIp?: string
-    readonly labels?: Readonly<Record<string, string>>
-    readonly resourceVersion?: string
-  } = {},
-): KubeObject => ({
+const defined = <T extends Record<string, unknown>>(obj: T): Partial<T> => {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(obj)) if (v !== undefined) out[k] = v
+  return out as Partial<T>
+}
+
+export const KINDS: Record<string, string> = {
+  pod: "pod", pods: "pod", node: "node", nodes: "node",
+  pvc: "pvc", persistentvolumeclaim: "pvc", persistentvolumeclaims: "pvc",
+  service: "service", services: "service", secret: "secret", secrets: "secret",
+  configmap: "configmap", configmaps: "configmap",
+  networkpolicy: "networkpolicy", networkpolicies: "networkpolicy",
+  namespace: "namespace", namespaces: "namespace",
+  "nodepools.karpenter.sh": "nodepool", nodepool: "nodepool", nodepools: "nodepool",
+  runtimeclass: "runtimeclass", runtimeclasses: "runtimeclass",
+  storageclass: "storageclass", storageclasses: "storageclass",
+  serviceaccount: "serviceaccount", serviceaccounts: "serviceaccount",
+  priorityclass: "priorityclass", priorityclasses: "priorityclass",
+}
+export const CLUSTER_WIDE = new Set(["node", "namespace", "runtimeclass", "storageclass", "nodepool", "priorityclass"])
+
+export interface MkNodeOpts {
+  readonly cpu?: string; readonly memory?: string; readonly pods?: string; readonly arch?: string; readonly zone?: string
+  readonly ready?: boolean; readonly unschedulable?: boolean; readonly deletionTimestamp?: string; readonly resourceVersion?: string
+  readonly taints?: ReadonlyArray<{ readonly key: string; readonly effect: string; readonly value?: string }>
+  readonly images?: ReadonlyArray<string>; readonly internalIp?: string; readonly labels?: Readonly<Record<string, string>>
+}
+
+export const mkNode = (name: string, opts: MkNodeOpts = {}): KubeObject => ({
   kind: "Node",
   metadata: {
     name,
-    ...(opts.resourceVersion ? { resourceVersion: opts.resourceVersion } : {}),
-    ...(opts.deletionTimestamp ? { deletionTimestamp: opts.deletionTimestamp } : {}),
-    labels: {
-      "kubernetes.io/arch": opts.arch ?? "arm64",
-      ...(opts.zone ? { "topology.kubernetes.io/zone": opts.zone } : {}),
-      ...(opts.labels ?? {}),
-    },
+    ...defined({ resourceVersion: opts.resourceVersion, deletionTimestamp: opts.deletionTimestamp }),
+    labels: { "kubernetes.io/arch": opts.arch ?? "arm64", ...(opts.zone ? { "topology.kubernetes.io/zone": opts.zone } : {}), ...opts.labels },
   },
-  spec: {
-    ...(opts.unschedulable !== undefined ? { unschedulable: opts.unschedulable } : {}),
-    ...(opts.taints ? { taints: [...opts.taints] } : {}),
-  },
+  spec: defined({ unschedulable: opts.unschedulable, taints: opts.taints ? [...opts.taints] : undefined }),
   status: {
     conditions: [{ type: "Ready", status: opts.ready === false ? "False" : "True" }],
-    allocatable: {
-      cpu: opts.cpu ?? "16",
-      memory: opts.memory ?? "64Gi",
-      pods: opts.pods ?? "110",
-    },
+    allocatable: { cpu: opts.cpu ?? "16", memory: opts.memory ?? "64Gi", pods: opts.pods ?? "110" },
     ...(opts.images ? { images: opts.images.map((img) => ({ names: [img] })) } : {}),
     ...(opts.internalIp ? { addresses: [{ type: "InternalIP", address: opts.internalIp }] } : {}),
   },
 })
 
-export const mkPod = (
-  name: string,
-  opts: {
-    readonly namespace?: string
-    readonly phase?: string
-    readonly nodeName?: string
-    readonly cpu?: string
-    readonly memory?: string
-    readonly initCpu?: string
-    readonly initMemory?: string
-    readonly image?: string
-    readonly labels?: Readonly<Record<string, string>>
-    readonly annotations?: Readonly<Record<string, string>>
-    readonly priorityClassName?: string
-    readonly uid?: string
-    readonly resourceVersion?: string
-    readonly deletionTimestamp?: string
-    readonly creationTimestamp?: string
-    readonly ready?: boolean
-    readonly podIP?: string
-    readonly activeDeadlineSeconds?: number
-  } = {},
-): KubeObject => ({
+export interface MkPodOpts {
+  readonly namespace?: string; readonly phase?: string; readonly nodeName?: string; readonly cpu?: string; readonly memory?: string
+  readonly initCpu?: string; readonly initMemory?: string; readonly image?: string
+  readonly labels?: Readonly<Record<string, string>>; readonly annotations?: Readonly<Record<string, string>>
+  readonly priorityClassName?: string; readonly uid?: string; readonly resourceVersion?: string
+  readonly deletionTimestamp?: string; readonly creationTimestamp?: string; readonly ready?: boolean
+  readonly podIP?: string; readonly activeDeadlineSeconds?: number
+}
+
+export const mkPod = (name: string, opts: MkPodOpts = {}): KubeObject => ({
   kind: "Pod",
   metadata: {
     name,
     namespace: opts.namespace ?? "sbx",
-    ...(opts.uid ? { uid: opts.uid } : {}),
-    ...(opts.resourceVersion ? { resourceVersion: opts.resourceVersion } : {}),
-    ...(opts.deletionTimestamp ? { deletionTimestamp: opts.deletionTimestamp } : {}),
-    ...(opts.creationTimestamp ? { creationTimestamp: opts.creationTimestamp } : {}),
+    ...defined({ uid: opts.uid, resourceVersion: opts.resourceVersion, deletionTimestamp: opts.deletionTimestamp, creationTimestamp: opts.creationTimestamp }),
     ...(opts.labels ? { labels: { ...opts.labels } } : {}),
     ...(opts.annotations ? { annotations: { ...opts.annotations } } : {}),
   },
   spec: {
-    ...(opts.nodeName ? { nodeName: opts.nodeName } : {}),
-    ...(opts.priorityClassName ? { priorityClassName: opts.priorityClassName } : {}),
-    ...(opts.activeDeadlineSeconds !== undefined ? { activeDeadlineSeconds: opts.activeDeadlineSeconds } : {}),
+    ...defined({ nodeName: opts.nodeName, priorityClassName: opts.priorityClassName, activeDeadlineSeconds: opts.activeDeadlineSeconds }),
     ...(opts.initCpu || opts.initMemory
-      ? {
-          initContainers: [
-            {
-              name: "init",
-              image: opts.image ?? "init-img",
-              resources: {
-                requests: {
-                  ...(opts.initCpu ? { cpu: opts.initCpu } : {}),
-                  ...(opts.initMemory ? { memory: opts.initMemory } : {}),
-                },
-              },
-            },
-          ],
-        }
+      ? { initContainers: [{ name: "init", image: opts.image ?? "init-img", resources: { requests: defined({ cpu: opts.initCpu, memory: opts.initMemory }) } }] }
       : {}),
-    containers: [
-      {
-        name: "sandbox",
-        image: opts.image ?? "img:1",
-        resources: {
-          requests: {
-            cpu: opts.cpu ?? "2",
-            memory: opts.memory ?? "4096Mi",
-          },
-        },
-      },
-    ],
+    containers: [{ name: "sandbox", image: opts.image ?? "img:1", resources: { requests: { cpu: opts.cpu ?? "2", memory: opts.memory ?? "4096Mi" } } }],
   },
   status: {
     phase: opts.phase ?? "Running",
-    ...(opts.podIP !== undefined ? { podIP: opts.podIP } : {}),
-    ...(opts.ready
-      ? { containerStatuses: [{ name: "sandbox", ready: true, state: { running: {} } }] }
-      : {}),
+    ...defined({ podIP: opts.podIP }),
+    ...(opts.ready ? { containerStatuses: [{ name: "sandbox", ready: true, state: { running: {} } }] } : {}),
   },
 })
 
-export const mkStandbyPod = (
-  name: string,
-  opts: {
-    readonly app?: string
-    readonly role?: string
-    readonly image?: string
-    readonly imageHash?: string
-    readonly arch?: string
-    readonly cpu?: string | number
-    readonly memoryMiB?: string | number
-    readonly diskGiB?: string | number
-    readonly standbyCfgHash?: string
-    readonly expires?: string
-    readonly key?: string
-    readonly nodeName?: string
-    readonly phase?: string
-    readonly ready?: boolean
-    readonly resourceVersion?: string
-    readonly uid?: string
-    readonly creationTimestamp?: string
-    readonly startTime?: string
-    readonly activeDeadlineSeconds?: number
-    readonly annotations?: Readonly<Record<string, string>>
-    readonly podIP?: string
-  } = {},
-): KubeObject => {
-  const image = opts.image ?? "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-base"
-  const ready = opts.ready ?? opts.phase !== "Pending"
-  return {
-    kind: "Pod",
-    metadata: {
-      name,
-      namespace: "sbx",
-      ...(opts.uid ? { uid: opts.uid } : {}),
-      resourceVersion: opts.resourceVersion ?? "100",
-      creationTimestamp: opts.creationTimestamp ?? "2026-01-01T00:00:00.000Z",
-      labels: {
-        "sbxctl.dev/app": opts.app ?? "sbx",
-        "sbxctl.dev/role": opts.role ?? "standby",
-        "sbxctl.dev/image-hash": opts.imageHash ?? imageHash16(image),
-        "sbxctl.dev/arch": opts.arch ?? "arm64",
-        "sbxctl.dev/cpu": String(opts.cpu ?? 2),
-        "sbxctl.dev/mem": String(opts.memoryMiB ?? 4096),
-        "sbxctl.dev/disk-gib": String(opts.diskGiB ?? 30),
-        "sbxctl.dev/standby-cfg": opts.standbyCfgHash ?? STANDBY_CFG_HASH,
-        ...(opts.key ? { [RESERVATION_KEY]: opts.key } : {}),
-      },
-      annotations: {
-        ...(opts.expires ? { "sbxctl.dev/expires": opts.expires } : {}),
-        ...(opts.annotations ?? {}),
-      },
-    },
-    spec: {
-      ...(opts.nodeName ? { nodeName: opts.nodeName } : {}),
-      ...(opts.activeDeadlineSeconds !== undefined ? { activeDeadlineSeconds: opts.activeDeadlineSeconds } : {}),
-      containers: [
-        {
-          name: "sandbox",
-          image,
-          resources: { requests: { cpu: String(opts.cpu ?? 2), memory: `${opts.memoryMiB ?? 4096}Mi` } },
-        },
-      ],
-    },
-    status: {
-      phase: opts.phase ?? "Running",
-      ...(opts.startTime ? { startTime: opts.startTime } : {}),
-      ...(ready ? { podIP: opts.podIP ?? "10.77.1.10", containerStatuses: [{ name: "sandbox", ready: true, state: { running: {} } }] } : {}),
-    },
-  }
+export interface MkStandbyPodOpts {
+  readonly app?: string; readonly role?: string; readonly image?: string; readonly imageHash?: string; readonly arch?: string
+  readonly cpu?: string | number; readonly memoryMiB?: string | number; readonly diskGiB?: string | number
+  readonly standbyCfgHash?: string; readonly expires?: string; readonly key?: string; readonly nodeName?: string
+  readonly phase?: string; readonly ready?: boolean; readonly resourceVersion?: string; readonly uid?: string
+  readonly creationTimestamp?: string; readonly startTime?: string; readonly activeDeadlineSeconds?: number
+  readonly annotations?: Readonly<Record<string, string>>; readonly podIP?: string
 }
 
-export const mkHoldPod = (
-  name: string,
-  opts: {
-    readonly app?: string
-    readonly arch?: string
-    readonly cpu?: string | number
-    readonly memoryMiB?: string | number
-    readonly reqCpu?: string
-    readonly reqMemory?: string
-    readonly key?: string
-    readonly priorityClassName?: string
-    readonly expires?: string
-    readonly nodeName?: string
-    readonly phase?: string
-    readonly resourceVersion?: string
-    readonly creationTimestamp?: string
-    readonly annotations?: Readonly<Record<string, string>>
-  } = {},
-): KubeObject => ({
-  kind: "Pod",
-  metadata: {
-    name,
-    namespace: "sbx",
-    resourceVersion: opts.resourceVersion ?? "100",
-    creationTimestamp: opts.creationTimestamp ?? "2026-01-01T00:00:00.000Z",
+export const mkStandbyPod = (name: string, opts: MkStandbyPodOpts = {}): KubeObject => {
+  const image = opts.image ?? "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-base"
+  const ready = opts.ready ?? opts.phase !== "Pending"
+  const pod = mkPod(name, {
+    phase: opts.phase, nodeName: opts.nodeName, cpu: String(opts.cpu ?? 2), memory: `${opts.memoryMiB ?? 4096}Mi`, image,
+    uid: opts.uid, resourceVersion: opts.resourceVersion ?? "100", creationTimestamp: opts.creationTimestamp ?? "2026-01-01T00:00:00.000Z",
+    activeDeadlineSeconds: opts.activeDeadlineSeconds, ready, ...(ready ? { podIP: opts.podIP ?? "10.77.1.10" } : {}),
     labels: {
-      "sbxctl.dev/app": opts.app ?? "sbx",
-      "sbxctl.dev/role": "reservation",
-      "sbxctl.dev/arch": opts.arch ?? "arm64",
+      "sbxctl.dev/app": opts.app ?? "sbx", "sbxctl.dev/role": opts.role ?? "standby",
+      "sbxctl.dev/image-hash": opts.imageHash ?? imageHash16(image), "sbxctl.dev/arch": opts.arch ?? "arm64",
+      "sbxctl.dev/cpu": String(opts.cpu ?? 2), "sbxctl.dev/mem": String(opts.memoryMiB ?? 4096),
+      "sbxctl.dev/disk-gib": String(opts.diskGiB ?? 30), "sbxctl.dev/standby-cfg": opts.standbyCfgHash ?? STANDBY_CFG_HASH,
+      ...(opts.key ? { [RESERVATION_KEY]: opts.key } : {}),
+    },
+    annotations: { ...(opts.expires ? { "sbxctl.dev/expires": opts.expires } : {}), ...opts.annotations },
+  })
+  if (opts.startTime) pod.status.startTime = opts.startTime
+  return pod
+}
+
+export interface MkHoldPodOpts {
+  readonly app?: string; readonly arch?: string; readonly cpu?: string | number; readonly memoryMiB?: string | number
+  readonly reqCpu?: string; readonly reqMemory?: string; readonly key?: string; readonly priorityClassName?: string
+  readonly expires?: string; readonly nodeName?: string; readonly phase?: string; readonly resourceVersion?: string
+  readonly creationTimestamp?: string; readonly annotations?: Readonly<Record<string, string>>
+}
+
+export const mkHoldPod = (name: string, opts: MkHoldPodOpts = {}): KubeObject => {
+  const ready = opts.phase !== "Pending"
+  const pod = mkPod(name, {
+    phase: opts.phase, nodeName: opts.nodeName, cpu: opts.reqCpu ?? "2500m", memory: opts.reqMemory ?? "5120Mi",
+    priorityClassName: opts.priorityClassName, resourceVersion: opts.resourceVersion ?? "100",
+    creationTimestamp: opts.creationTimestamp ?? "2026-01-01T00:00:00.000Z", ready,
+    labels: {
+      "sbxctl.dev/app": opts.app ?? "sbx", "sbxctl.dev/role": "reservation", "sbxctl.dev/arch": opts.arch ?? "arm64",
       ...(opts.cpu !== undefined ? { "sbxctl.dev/cpu": String(opts.cpu) } : {}),
       ...(opts.memoryMiB !== undefined ? { "sbxctl.dev/mem": String(opts.memoryMiB) } : {}),
       ...(opts.key ? { [RESERVATION_KEY]: opts.key } : {}),
     },
-    ...(opts.expires || opts.annotations
-      ? {
-          annotations: {
-            ...(opts.expires ? { "sbxctl.dev/expires": opts.expires } : {}),
-            ...(opts.annotations ?? {}),
-          },
-        }
-      : {}),
-  },
-  spec: {
-    nodeSelector: { "kubernetes.io/arch": opts.arch ?? "arm64" },
-    ...(opts.nodeName ? { nodeName: opts.nodeName } : {}),
-    ...(opts.priorityClassName ? { priorityClassName: opts.priorityClassName } : {}),
-    containers: [
-      {
-        name: "hold",
-        image: "img:1",
-        resources: {
-          requests: {
-            cpu: opts.reqCpu ?? "2500m",
-            memory: opts.reqMemory ?? "5120Mi",
-          },
-        },
-      },
-    ],
-  },
-  status: {
-    phase: opts.phase ?? "Running",
-    ...(opts.phase !== "Pending" ? { containerStatuses: [{ name: "hold", ready: true, state: { running: {} } }] } : {}),
-  },
-})
+    ...(opts.expires || opts.annotations ? { annotations: { ...(opts.expires ? { "sbxctl.dev/expires": opts.expires } : {}), ...opts.annotations } } : {}),
+  })
+  pod.spec.nodeSelector = { "kubernetes.io/arch": opts.arch ?? "arm64" }
+  pod.spec.containers[0].name = "hold"
+  if (ready) pod.status.containerStatuses = [{ name: "hold", ready: true, state: { running: {} } }]
+  return pod
+}
 
 const getAtPath = (root: any, pointer: string): { parent: any; key: string; value: unknown } | null => {
   const parts = pointer.split("/").slice(1).map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"))
@@ -372,12 +246,11 @@ const getAtPath = (root: any, pointer: string): { parent: any; key: string; valu
     if (cur == null || typeof cur !== "object") return null
     cur = cur[parts[i]!]
   }
-  if (cur == null || typeof cur !== "object") return null
   const key = parts[parts.length - 1]!
-  return { parent: cur, key, value: cur[key] }
+  return cur != null && typeof cur === "object" ? { parent: cur, key, value: cur[key] } : null
 }
 
-const applyJsonPatch = (
+export const applyJsonPatch = (
   obj: KubeObject,
   ops: ReadonlyArray<{ readonly op: string; readonly path: string; readonly value?: unknown }>,
 ): { readonly ok: true; readonly next: KubeObject } | { readonly ok: false; readonly status: number; readonly reason: string; readonly message: string } => {
@@ -388,12 +261,7 @@ const applyJsonPatch = (
     if (op.op === "test") {
       if (JSON.stringify(loc.value) !== JSON.stringify(op.value)) {
         const isRv = op.path === "/metadata/resourceVersion"
-        return {
-          ok: false,
-          status: isRv ? 409 : 422,
-          reason: isRv ? "Conflict" : "Invalid",
-          message: `json patch test failed at ${op.path}`,
-        }
+        return { ok: false, status: isRv ? 409 : 422, reason: isRv ? "Conflict" : "Invalid", message: `json patch test failed at ${op.path}` }
       }
     } else if (op.op === "replace" || op.op === "add") {
       loc.parent[loc.key] = op.value
@@ -404,15 +272,12 @@ const applyJsonPatch = (
   return { ok: true, next }
 }
 
-const matchesSelector = (obj: KubeObject, labelSelector: string | null, fieldSelector: string | null): boolean => {
+export const matchesSelector = (obj: KubeObject, labelSelector: string | null, fieldSelector: string | null): boolean => {
   if (labelSelector) {
     const labels = (obj.metadata?.labels ?? {}) as Record<string, string>
     for (const part of labelSelector.split(",").map((s) => s.trim()).filter(Boolean)) {
       const eq = part.indexOf("=")
-      if (eq < 0) continue
-      const k = part.slice(0, eq)
-      const v = part.slice(eq + 1)
-      if (labels[k] !== v) return false
+      if (eq >= 0 && labels[part.slice(0, eq)] !== part.slice(eq + 1)) return false
     }
   }
   if (fieldSelector) {
@@ -424,24 +289,10 @@ const matchesSelector = (obj: KubeObject, labelSelector: string | null, fieldSel
   return true
 }
 
-export interface FakeK8sServerOptions {
-  readonly namespace?: string
-  readonly initialNodes?: ReadonlyArray<KubeObject>
-  readonly initialPods?: ReadonlyArray<KubeObject>
-  readonly nodesForbidden?: boolean
-  readonly newPodPhase?: "Running" | "Pending"
-  readonly newPodNodeName?: string
-  readonly validateToken?: (token: string, req: Request) => boolean
-  readonly onWatch?: (kind: "node" | "pod", url: URL, attempt: number, req: Request) => Response | null | Promise<Response | null>
-  readonly onPatchPod?: (name: string, ops: any[], current: KubeObject | undefined) => Response | null | Promise<Response | null>
-  readonly onPostPod?: (obj: KubeObject) => Response | null | Promise<Response | null>
-  readonly onDeletePod?: (name: string, current: KubeObject | undefined) => Response | null | Promise<Response | null>
-  readonly onExec?: (pod: string, container: string, command: ReadonlyArray<string>, stdin: string) => { code: number; stdout?: string; stderr?: string }
-  readonly onPortForwardData?: (ws: any, chunk: Uint8Array, port: number) => void
-  readonly onPortForwardOpen?: (ws: any, pod: string, port: number) => void
-}
+const failJson = (reason: string, status: number, message = reason) =>
+  Response.json({ status: "Failure", reason, message, code: status }, { status })
 
-let cachedLocalTls: { cert: string; key: string; ca: string } | null = null
+let cachedLocalTls: { cert: string; key: string; ca: string } | undefined
 export function getLocalhostTlsPair(): { cert: string; key: string; ca: string } {
   if (cachedLocalTls) return cachedLocalTls
   const dir = mkdtempSync(join(tmpdir(), "sbx-fake-k8s-"))
@@ -464,71 +315,191 @@ export function getLocalhostTlsPair(): { cert: string; key: string; ca: string }
   }
 }
 
+export interface K8sRestStore {
+  readonly defaultNamespace: string
+  readonly nodesForbidden?: () => boolean
+  readonly listNodes: () => KubeObject[]
+  readonly getObj: (plural: string, ns: string, name: string) => KubeObject | undefined
+  readonly listObjs: (plural: string, ns: string) => KubeObject[]
+  readonly putObj: (plural: string, ns: string, name: string, obj: KubeObject) => void
+  readonly delObj: (plural: string, ns: string, name: string) => KubeObject | undefined
+  readonly delMatching: (plural: string, ns: string, pred: (obj: KubeObject) => boolean) => KubeObject[]
+  readonly nextRv: () => string
+  readonly currentRv: () => string
+  readonly nextIpSeq: () => number
+  readonly newPodPhase: () => "Running" | "Pending"
+  readonly newPodNodeName?: (obj: KubeObject) => string
+  readonly makePodStatus?: (phase: string, seqNum: number) => KubeObject
+  readonly makeServiceIp?: (seqNum: number) => string
+  readonly handleWatch: (kind: "node" | "pod" | "other", plural: string, ns: string, url: URL) => Promise<Response> | Response
+  readonly beforePost?: (kind: string, obj: KubeObject) => Response | null | Promise<Response | null>
+  readonly beforeDelete?: (kind: string, name: string, cur: KubeObject | undefined) => Response | null | Promise<Response | null>
+  readonly onPatchPod?: (name: string, ops: any[], cur: KubeObject | undefined) => Response | null | Promise<Response | null>
+  readonly onPodMutated?: (type: "ADDED" | "MODIFIED" | "DELETED", obj: KubeObject) => void
+  readonly count?: (op: "listNodes" | "listPods" | "getPod" | "postPod" | "patchPod" | "deletePod", delta?: number) => void
+}
+
+export async function handleK8sRest(
+  store: K8sRestStore,
+  method: string,
+  url: URL,
+  readBody: () => Promise<string> | string,
+  getHeader: (name: string) => string | null | undefined,
+): Promise<Response> {
+  const parts = url.pathname.split("/").filter(Boolean)
+  if (url.pathname === "/api/v1/nodes") {
+    if (store.nodesForbidden?.()) return failJson("Forbidden", 403, "nodes is forbidden")
+    if (url.searchParams.get("watch") === "true") return store.handleWatch("node", "nodes", "", url)
+    store.count?.("listNodes")
+    return Response.json({ kind: "NodeList", metadata: { resourceVersion: store.currentRv() }, items: store.listNodes() })
+  }
+
+  const isCoreNs = parts[0] === "api" && parts[1] === "v1" && parts[2] === "namespaces" && parts.length >= 5
+  const isCoreRoot = parts[0] === "api" && parts[1] === "v1" && !isCoreNs
+  const isGroupNs = parts[0] === "apis" && parts[3] === "namespaces"
+  const isGroupRoot = parts[0] === "apis" && !isGroupNs
+  if (isCoreRoot && parts[2] === "namespaces" && parts.length === 4 && method === "GET") {
+    const nsObj = store.getObj("namespaces", "", parts[3]!)
+    return nsObj ? Response.json(nsObj) : failJson("NotFound", 404)
+  }
+  if (!isCoreNs && !isCoreRoot && !isGroupNs && !isGroupRoot) return failJson("NotFound", 404)
+
+  const reqNs = isCoreNs ? parts[3]! : isGroupNs ? parts[4]! : ""
+  const plural = (isCoreNs ? parts[4] : isGroupNs ? parts[5] : isCoreRoot ? parts[2] : parts[3]) ?? ""
+  const name = isCoreNs ? parts[5] : isGroupNs ? parts[6] : isCoreRoot ? parts[3] : parts[4]
+  const kind = KINDS[plural.toLowerCase()] ?? plural.toLowerCase()
+  const effNs = CLUSTER_WIDE.has(kind) ? "" : (reqNs || store.defaultNamespace)
+  const ls = url.searchParams.get("labelSelector")
+  const fs = url.searchParams.get("fieldSelector")
+
+  if (method === "GET" && url.searchParams.get("watch") === "true") {
+    return store.handleWatch(kind === "pod" ? "pod" : "other", plural, effNs, url)
+  }
+  if (method === "GET" && !name) {
+    if (kind === "pod") store.count?.("listPods")
+    return Response.json({
+      kind: kind === "pod" ? "PodList" : "List",
+      metadata: { resourceVersion: store.currentRv() },
+      items: store.listObjs(plural, effNs).filter((o) => matchesSelector(o, ls, fs)),
+    })
+  }
+  if (method === "GET" && name) {
+    if (kind === "pod") store.count?.("getPod")
+    const found = store.getObj(plural, effNs, name)
+    return found ? Response.json(found) : failJson("NotFound", 404)
+  }
+  if (method === "POST") {
+    const obj = JSON.parse(await readBody()) as KubeObject
+    if (kind === "pod") store.count?.("postPod")
+    const custom = await store.beforePost?.(kind, obj)
+    if (custom) return custom
+    const objName = String(obj.metadata?.name ?? "")
+    if (store.getObj(plural, effNs, objName)) return failJson("AlreadyExists", 409)
+    obj.metadata = { ...(effNs ? { namespace: effNs } : {}), creationTimestamp: new Date().toISOString(), ...obj.metadata, resourceVersion: store.nextRv() }
+    if (kind === "pod") {
+      const phase = store.newPodPhase() ?? obj.status?.phase ?? "Running"
+      obj.spec ??= {}
+      if (!obj.spec.nodeName && phase === "Running" && store.newPodNodeName) obj.spec.nodeName = store.newPodNodeName(obj)
+      const seqNum = store.nextIpSeq()
+      obj.status = store.makePodStatus?.(phase, seqNum) ?? {
+        phase,
+        ...(phase === "Running" ? { podIP: `10.77.2.${seqNum}`, containerStatuses: [{ name: "sandbox", ready: true, state: { running: {} } }] } : {}),
+      }
+      store.putObj(plural, effNs, objName, obj)
+      store.onPodMutated?.("ADDED", obj)
+    } else {
+      if (kind === "service") obj.spec = { ...(obj.spec ?? {}), clusterIP: store.makeServiceIp?.(store.nextIpSeq()) ?? `172.20.3.${store.nextIpSeq()}` }
+      store.putObj(plural, effNs, objName, obj)
+    }
+    return Response.json(obj, { status: 201 })
+  }
+  if (method === "PUT" && name) {
+    const obj = JSON.parse(await readBody()) as KubeObject
+    obj.metadata = { name, ...(effNs ? { namespace: effNs } : {}), ...obj.metadata, resourceVersion: store.nextRv() }
+    if (kind === "service") obj.spec = { ...(obj.spec ?? {}), clusterIP: store.getObj(plural, effNs, name)?.spec?.clusterIP ?? (store.makeServiceIp?.(store.nextIpSeq()) ?? `172.20.3.${store.nextIpSeq()}`) }
+    store.putObj(plural, effNs, name, obj)
+    return Response.json(obj)
+  }
+  if (method === "PATCH" && name) {
+    if (kind === "pod") store.count?.("patchPod")
+    const cur = store.getObj(plural, effNs, name)
+    const raw = await readBody()
+    if ((getHeader("content-type") ?? "").includes("json-patch+json")) {
+      const ops = JSON.parse(raw) as any[]
+      if (kind === "pod") {
+        const custom = await store.onPatchPod?.(name, ops, cur)
+        if (custom) return custom
+      }
+      if (!cur) return failJson("NotFound", 404)
+      const applied = applyJsonPatch(cur, ops)
+      if (!applied.ok) return failJson(applied.reason, applied.status, applied.message)
+      applied.next.metadata.resourceVersion = store.nextRv()
+      store.putObj(plural, effNs, name, applied.next)
+      if (kind === "pod") store.onPodMutated?.("MODIFIED", applied.next)
+      return Response.json(applied.next)
+    }
+    let patch: KubeObject
+    try { patch = JSON.parse(raw) as KubeObject } catch { patch = cur ?? { metadata: { name, ...(effNs ? { namespace: effNs } : {}) } } }
+    if (kind === "pod" && !cur) return failJson("NotFound", 404)
+    const target = cur ? structuredClone(cur) : { metadata: { name, ...(effNs ? { namespace: effNs } : {}) } }
+    if (patch.metadata?.annotations) target.metadata.annotations = { ...(target.metadata.annotations ?? {}), ...patch.metadata.annotations }
+    if (patch.metadata?.labels) target.metadata.labels = { ...(target.metadata.labels ?? {}), ...patch.metadata.labels }
+    if (patch.spec && kind === "service") target.spec = { ...(target.spec ?? {}), ...patch.spec, clusterIP: target.spec?.clusterIP ?? `172.20.3.${store.nextIpSeq()}` }
+    target.metadata.resourceVersion = store.nextRv()
+    store.putObj(plural, effNs, name, target)
+    if (kind === "pod") store.onPodMutated?.("MODIFIED", target)
+    return Response.json(target)
+  }
+  if (method === "DELETE") {
+    if (!name) {
+      const beforeRv = store.currentRv()
+      const deleted = store.delMatching(plural, effNs, (o) => matchesSelector(o, ls, null))
+      if (kind === "pod" && store.onPodMutated) {
+        for (const p of deleted) store.onPodMutated("DELETED", { ...p, metadata: { ...p.metadata, resourceVersion: store.nextRv() } })
+        store.count?.("deletePod", deleted.length)
+        return Response.json({ kind: "PodList", metadata: { resourceVersion: beforeRv }, items: deleted })
+      }
+      if (kind === "pod") store.count?.("deletePod", deleted.length)
+      return Response.json({ kind: "List", ...(store.onPodMutated ? { metadata: { resourceVersion: beforeRv } } : {}), items: deleted })
+    }
+    if (kind === "pod") store.count?.("deletePod")
+    const cur = store.getObj(plural, effNs, name)
+    const custom = await store.beforeDelete?.(kind, name, cur)
+    if (custom) return custom
+    const removed = store.delObj(plural, effNs, name)
+    if (!removed) return failJson("NotFound", 404)
+    if (kind === "pod") store.onPodMutated?.("DELETED", { ...removed, metadata: { ...removed.metadata, resourceVersion: store.nextRv() } })
+    return Response.json({ kind: "Status", status: "Success", metadata: { resourceVersion: store.currentRv() } })
+  }
+  return Response.json({ kind: "List", items: [] })
+}
+
+export interface FakeK8sServerOptions {
+  readonly namespace?: string; readonly initialNodes?: ReadonlyArray<KubeObject>; readonly initialPods?: ReadonlyArray<KubeObject>
+  readonly nodesForbidden?: boolean; readonly newPodPhase?: "Running" | "Pending"; readonly newPodNodeName?: string
+  readonly validateToken?: (token: string, req: Request) => boolean
+  readonly onWatch?: (kind: "node" | "pod", url: URL, attempt: number, req: Request) => Response | null | Promise<Response | null>
+  readonly onPatchPod?: (name: string, ops: any[], current: KubeObject | undefined) => Response | null | Promise<Response | null>
+  readonly onPostPod?: (obj: KubeObject) => Response | null | Promise<Response | null>
+  readonly onDeletePod?: (name: string, current: KubeObject | undefined) => Response | null | Promise<Response | null>
+  readonly onExec?: (pod: string, container: string, command: ReadonlyArray<string>, stdin: string) => { code: number; stdout?: string; stderr?: string }
+  readonly onPortForwardData?: (ws: any, chunk: Uint8Array, port: number) => void
+  readonly onPortForwardOpen?: (ws: any, pod: string, port: number) => void
+}
+
 export const createFakeK8sServer = (opts: FakeK8sServerOptions = {}) => {
   const ns = opts.namespace ?? "sbx"
-  const dir = mkdtempSync(join(tmpdir(), "sbx-fake-k8s-"))
-  const ca = generateSelfSignedCa("fake-k8s-ca")
-  const reqRes = spawnSync("openssl", [
-    "req",
-    "-new",
-    "-newkey",
-    "ec",
-    "-pkeyopt",
-    "ec_paramgen_curve:prime256v1",
-    "-nodes",
-    "-keyout",
-    join(dir, "srv.key"),
-    "-subj",
-    "/CN=127.0.0.1",
-  ], { encoding: "utf8" })
-  if (reqRes.status !== 0) {
-    rmSync(dir, { recursive: true, force: true })
-    throw new Error(`openssl req failed: ${reqRes.stderr}`)
-  }
-  writeFileSync(join(dir, "ca.crt"), ca.caCert)
-  writeFileSync(join(dir, "ca.key"), ca.caKey)
-  writeFileSync(join(dir, "srv.csr"), reqRes.stdout)
-  writeFileSync(join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1,DNS:localhost\n")
-  const signRes = spawnSync(
-    "openssl",
-    ["x509", "-req", "-in", join(dir, "srv.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir, "ext.cnf")],
-    { encoding: "utf8" },
-  )
-  if (signRes.status !== 0) {
-    rmSync(dir, { recursive: true, force: true })
-    throw new Error(`openssl x509 sign failed: ${signRes.stderr}`)
-  }
-  const tlsKey = readFileSync(join(dir, "srv.key"), "utf8")
-  const tlsCert = signRes.stdout
-
+  const tls = getLocalhostTlsPair()
   const nodes = new Map<string, KubeObject>()
   const pods = new Map<string, KubeObject>()
   const others = new Map<string, KubeObject>()
-  let rv = 100
-  let seq = 1
+  let rv = 100, seq = 1, nodesForbidden = Boolean(opts.nodesForbidden)
   for (const n of opts.initialNodes ?? []) if (n.metadata?.name) nodes.set(String(n.metadata.name), structuredClone(n))
   for (const p of opts.initialPods ?? []) if (p.metadata?.name) pods.set(String(p.metadata.name), structuredClone(p))
 
-  const counts = {
-    listNodes: 0,
-    listPods: 0,
-    watchNodes: 0,
-    watchPods: 0,
-    getPod: 0,
-    postPod: 0,
-    patchPod: 0,
-    deletePod: 0,
-    portForward: 0,
-    exec: 0,
-  }
+  const counts = { listNodes: 0, listPods: 0, watchNodes: 0, watchPods: 0, getPod: 0, postPod: 0, patchPod: 0, deletePod: 0, portForward: 0, exec: 0 }
   const requests: Array<{ method: string; path: string; query: string; auth?: string }> = []
-
-  type Watcher = {
-    readonly kind: "node" | "pod"
-    readonly labelSelector: string | null
-    readonly fieldSelector: string | null
-    readonly controller: ReadableStreamDefaultController<Uint8Array>
-  }
+  type Watcher = { readonly kind: "node" | "pod"; readonly labelSelector: string | null; readonly fieldSelector: string | null; readonly controller: ReadableStreamDefaultController<Uint8Array> }
   const watchers = new Set<Watcher>()
   const podEventLog: Array<{ readonly rv: number; readonly type: "ADDED" | "MODIFIED" | "DELETED"; readonly object: KubeObject }> = []
   const enc = new TextEncoder()
@@ -540,328 +511,122 @@ export const createFakeK8sServer = (opts: FakeK8sServerOptions = {}) => {
     }
     const line = enc.encode(`${JSON.stringify({ type, object })}\n`)
     for (const w of [...watchers]) {
-      if (w.kind !== kind) continue
-      if (type !== "BOOKMARK" && !matchesSelector(object, w.labelSelector, w.fieldSelector)) continue
-      try {
-        w.controller.enqueue(line)
-      } catch {
-        watchers.delete(w)
-      }
+      if (w.kind !== kind || (type !== "BOOKMARK" && !matchesSelector(object, w.labelSelector, w.fieldSelector))) continue
+      try { w.controller.enqueue(line) } catch { watchers.delete(w) }
     }
   }
 
-  let nodesForbidden = Boolean(opts.nodesForbidden)
+  const openWatch = (kind: "node" | "pod", url: URL, req: Request, replay: (w: Watcher) => void) =>
+    new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        const w: Watcher = { kind, labelSelector: url.searchParams.get("labelSelector"), fieldSelector: url.searchParams.get("fieldSelector"), controller }
+        watchers.add(w)
+        replay(w)
+        req.signal.addEventListener("abort", () => watchers.delete(w), { once: true })
+      },
+    }), { status: 200 })
 
-  type WsData =
-    | { readonly mode: "pf"; readonly pod: string; readonly port: number; readonly onOpen?: FakeK8sServerOptions["onPortForwardOpen"] }
+  const otherKey = (plural: string, reqNs: string, name = "") => `${plural}/${reqNs}/${name}`
+  const store: K8sRestStore = {
+    defaultNamespace: ns,
+    nodesForbidden: () => nodesForbidden,
+    listNodes: () => [...nodes.values()],
+    getObj: (p, n, name) => (p === "pods" ? pods.get(name) : others.get(otherKey(p, n, name))),
+    listObjs: (p, n) => p === "pods" ? [...pods.values()] : [...others.entries()].filter(([k]) => k.startsWith(otherKey(p, n))).map(([, v]) => v),
+    putObj: (p, n, name, obj) => { if (p === "pods") pods.set(name, obj); else others.set(otherKey(p, n, name), obj) },
+    delObj: (p, n, name) => { const cur = p === "pods" ? pods.get(name) : others.get(otherKey(p, n, name)); if (cur) { if (p === "pods") pods.delete(name); else others.delete(otherKey(p, n, name)) } return cur },
+    delMatching: (p, n, pred) => {
+      const out: KubeObject[] = []
+      if (p === "pods") { for (const [k, v] of [...pods.entries()]) if (pred(v)) { pods.delete(k); out.push(v) } }
+      else { for (const [k, v] of [...others.entries()]) if (k.startsWith(otherKey(p, n)) && pred(v)) { others.delete(k); out.push(v) } }
+      return out
+    },
+    nextRv: () => String(++rv),
+    currentRv: () => String(rv),
+    nextIpSeq: () => ++seq,
+    newPodPhase: () => opts.newPodPhase ?? "Running",
+    newPodNodeName: (obj) => {
+      const aff = obj.spec?.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution?.[0]?.preference?.matchExpressions?.[0]?.values
+        ?? obj.spec?.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.nodeSelectorTerms?.[0]?.matchExpressions?.[0]?.values
+      return opts.newPodNodeName ?? aff?.[0] ?? [...nodes.keys()][0] ?? "node-1"
+    },
+    beforePost: async (kind, obj) => (kind === "pod" ? (await opts.onPostPod?.(obj)) ?? null : null),
+    beforeDelete: async (kind, name, cur) => (kind === "pod" ? (await opts.onDeletePod?.(name, cur)) ?? null : null),
+    onPatchPod: opts.onPatchPod,
+    onPodMutated: (type, obj) => emitWatchEvent("pod", type, obj),
+    count: (op, delta = 1) => { counts[op] += delta },
+    handleWatch: async (kind, _p, _ns, url) => {
+      const req = currentReq!
+      if (kind === "node") {
+        const custom = await opts.onWatch?.("node", url, ++counts.watchNodes, req)
+        if (custom) return custom
+        return openWatch("node", url, req, (w) => {
+          if (!url.searchParams.get("resourceVersion")) for (const n of nodes.values()) if (matchesSelector(n, w.labelSelector, w.fieldSelector)) w.controller.enqueue(enc.encode(`${JSON.stringify({ type: "ADDED", object: n })}\n`))
+        })
+      }
+      if (kind === "pod") {
+        const custom = await opts.onWatch?.("pod", url, ++counts.watchPods, req)
+        if (custom) return custom
+        return openWatch("pod", url, req, (w) => {
+          const sinceRvRaw = url.searchParams.get("resourceVersion")
+          if (!sinceRvRaw) {
+            for (const p of pods.values()) if (matchesSelector(p, w.labelSelector, w.fieldSelector)) w.controller.enqueue(enc.encode(`${JSON.stringify({ type: "ADDED", object: p })}\n`))
+          } else if (Number.isFinite(Number(sinceRvRaw))) {
+            const sinceRv = Number(sinceRvRaw)
+            for (const ev of podEventLog) if (ev.rv > sinceRv && matchesSelector(ev.object, w.labelSelector, w.fieldSelector)) w.controller.enqueue(enc.encode(`${JSON.stringify({ type: ev.type, object: ev.object })}\n`))
+          }
+        })
+      }
+      return failJson("NotFound", 404)
+    },
+  }
+
+  let currentReq: Request | null = null
+  type WsData = { readonly mode: "pf"; readonly pod: string; readonly port: number; readonly onOpen?: FakeK8sServerOptions["onPortForwardOpen"] }
     | { readonly mode: "exec"; readonly pod: string; readonly container: string; readonly commands: string[]; stdin: string }
 
   const server = Bun.serve<WsData>({
-    hostname: "127.0.0.1",
-    port: 0,
-    idleTimeout: 120,
-    tls: { cert: tlsCert, key: tlsKey },
+    hostname: "127.0.0.1", port: 0, idleTimeout: 120, tls: { cert: tls.cert, key: tls.key },
     async fetch(req, srv) {
       const url = new URL(req.url)
       const auth = req.headers.get("authorization") ?? undefined
       requests.push({ method: req.method, path: url.pathname, query: url.search, ...(auth ? { auth } : {}) })
-
-      if (opts.validateToken) {
-        const token = auth?.startsWith("Bearer ") ? auth.slice(7) : ""
-        if (!opts.validateToken(token, req)) {
-          return Response.json({ status: "Failure", reason: "Unauthorized", code: 401, message: "Unauthorized" }, { status: 401 })
-        }
-      }
-
+      if (opts.validateToken && !opts.validateToken(auth?.startsWith("Bearer ") ? auth.slice(7) : "", req)) return failJson("Unauthorized", 401)
       const parts = url.pathname.split("/").filter(Boolean)
-      // /api/v1/namespaces/:ns/pods/:name/(portforward|exec)
       if (parts[0] === "api" && parts[1] === "v1" && parts[2] === "namespaces" && parts[4] === "pods" && (parts[6] === "portforward" || parts[6] === "exec")) {
         const pod = decodeURIComponent(parts[5]!)
         if (parts[6] === "portforward") {
           counts.portForward++
           const port = Number(url.searchParams.get("ports") ?? "8080")
-          const upgraded = srv.upgrade(req, {
-            headers: { "sec-websocket-protocol": "v4.channel.k8s.io" },
-            data: { mode: "pf", pod, port, ...(opts.onPortForwardOpen ? { onOpen: opts.onPortForwardOpen } : {}) },
-          })
-          return upgraded ? undefined : new Response("upgrade failed", { status: 500 })
+          return srv.upgrade(req, { headers: { "sec-websocket-protocol": "v4.channel.k8s.io" }, data: { mode: "pf", pod, port, ...(opts.onPortForwardOpen ? { onOpen: opts.onPortForwardOpen } : {}) } }) ? undefined : new Response("upgrade failed", { status: 500 })
         }
         counts.exec++
-        const container = url.searchParams.get("container") ?? "sandbox"
-        const commands = url.searchParams.getAll("command")
-        const upgraded = srv.upgrade(req, {
-          headers: { "sec-websocket-protocol": "v5.channel.k8s.io" },
-          data: { mode: "exec", pod, container, commands, stdin: "" },
-        })
-        return upgraded ? undefined : new Response("upgrade failed", { status: 500 })
+        return srv.upgrade(req, { headers: { "sec-websocket-protocol": "v5.channel.k8s.io" }, data: { mode: "exec", pod, container: url.searchParams.get("container") ?? "sandbox", commands: url.searchParams.getAll("command"), stdin: "" } }) ? undefined : new Response("upgrade failed", { status: 500 })
       }
-
-      // /api/v1/nodes
-      if (url.pathname === "/api/v1/nodes") {
-        if (nodesForbidden) {
-          return Response.json({ status: "Failure", reason: "Forbidden", code: 403, message: 'nodes is forbidden' }, { status: 403 })
-        }
-        if (url.searchParams.get("watch") === "true") {
-          const attempt = ++counts.watchNodes
-          if (opts.onWatch) {
-            const custom = await opts.onWatch("node", url, attempt, req)
-            if (custom) return custom
-          }
-          const stream = new ReadableStream<Uint8Array>({
-            start(controller) {
-              const watcher: Watcher = { kind: "node", labelSelector: url.searchParams.get("labelSelector"), fieldSelector: url.searchParams.get("fieldSelector"), controller }
-              watchers.add(watcher)
-              if (!url.searchParams.get("resourceVersion")) {
-                for (const n of nodes.values()) {
-                  if (matchesSelector(n, watcher.labelSelector, watcher.fieldSelector)) {
-                    controller.enqueue(enc.encode(`${JSON.stringify({ type: "ADDED", object: n })}\n`))
-                  }
-                }
-              }
-              req.signal.addEventListener("abort", () => watchers.delete(watcher), { once: true })
-            },
-          })
-          return new Response(stream, { status: 200 })
-        }
-        counts.listNodes++
-        return Response.json({ kind: "NodeList", metadata: { resourceVersion: String(rv) }, items: [...nodes.values()] })
-      }
-
-      // Namespaced or /apis/networking.k8s.io/v1/namespaces/:ns/:plural
-      const isCoreNs = parts[0] === "api" && parts[1] === "v1" && parts[2] === "namespaces"
-      const isNetNs = parts[0] === "apis" && parts[2] === "v1" && parts[3] === "namespaces"
-      if (!isCoreNs && !isNetNs) return Response.json({ status: "Failure", reason: "NotFound" }, { status: 404 })
-      const reqNs = parts[isCoreNs ? 3 : 4] ?? ns
-      const plural = parts[isCoreNs ? 4 : 5] ?? ""
-      const name = parts[isCoreNs ? 5 : 6]
-
-      if (plural === "pods" && req.method === "GET" && url.searchParams.get("watch") === "true") {
-        const attempt = ++counts.watchPods
-        if (opts.onWatch) {
-          const custom = await opts.onWatch("pod", url, attempt, req)
-          if (custom) return custom
-        }
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            const watcher: Watcher = {
-              kind: "pod",
-              labelSelector: url.searchParams.get("labelSelector"),
-              fieldSelector: url.searchParams.get("fieldSelector"),
-              controller,
-            }
-            watchers.add(watcher)
-            const sinceRvRaw = url.searchParams.get("resourceVersion")
-            if (!sinceRvRaw) {
-              for (const p of pods.values()) {
-                if (matchesSelector(p, watcher.labelSelector, watcher.fieldSelector)) {
-                  controller.enqueue(enc.encode(`${JSON.stringify({ type: "ADDED", object: p })}\n`))
-                }
-              }
-            } else {
-              const sinceRv = Number(sinceRvRaw)
-              if (Number.isFinite(sinceRv)) {
-                for (const ev of podEventLog) {
-                  if (ev.rv > sinceRv && matchesSelector(ev.object, watcher.labelSelector, watcher.fieldSelector)) {
-                    controller.enqueue(enc.encode(`${JSON.stringify({ type: ev.type, object: ev.object })}\n`))
-                  }
-                }
-              }
-            }
-            req.signal.addEventListener("abort", () => watchers.delete(watcher), { once: true })
-          },
-        })
-        return new Response(stream, { status: 200 })
-      }
-
-      if (plural === "pods") {
-        if (req.method === "GET" && !name) {
-          counts.listPods++
-          const ls = url.searchParams.get("labelSelector")
-          const fs = url.searchParams.get("fieldSelector")
-          const items = [...pods.values()].filter((p) => matchesSelector(p, ls, fs))
-          return Response.json({ kind: "PodList", metadata: { resourceVersion: String(rv) }, items })
-        }
-        if (req.method === "GET" && name) {
-          counts.getPod++
-          const found = pods.get(name)
-          return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound", code: 404 }, { status: 404 })
-        }
-        if (req.method === "POST") {
-          counts.postPod++
-          const obj = JSON.parse(await req.text()) as KubeObject
-          if (opts.onPostPod) {
-            const custom = await opts.onPostPod(obj)
-            if (custom) return custom
-          }
-          const podName = String(obj.metadata?.name ?? "")
-          if (pods.has(podName)) return Response.json({ status: "Failure", reason: "AlreadyExists", code: 409 }, { status: 409 })
-          obj.metadata ??= {}
-          obj.metadata.namespace ??= reqNs
-          obj.metadata.resourceVersion = String(++rv)
-          obj.metadata.creationTimestamp ??= new Date().toISOString()
-          const phase = opts.newPodPhase ?? obj.status?.phase ?? "Running"
-          obj.spec ??= {}
-          if (!obj.spec.nodeName && phase === "Running") {
-            const affinityNodes: string[] | undefined =
-              obj.spec?.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution?.[0]?.preference?.matchExpressions?.[0]?.values ??
-              obj.spec?.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.nodeSelectorTerms?.[0]?.matchExpressions?.[0]?.values
-            obj.spec.nodeName = opts.newPodNodeName ?? affinityNodes?.[0] ?? [...nodes.keys()][0] ?? "node-1"
-          }
-          obj.status = {
-            phase,
-            ...(phase === "Running"
-              ? { podIP: `10.77.2.${++seq}`, containerStatuses: [{ name: "sandbox", ready: true, state: { running: {} } }] }
-              : {}),
-          }
-          pods.set(podName, obj)
-          emitWatchEvent("pod", "ADDED", obj)
-          return Response.json(obj, { status: 201 })
-        }
-        if (req.method === "PATCH" && name) {
-          counts.patchPod++
-          const cur = pods.get(name)
-          const raw = await req.text()
-          const ct = req.headers.get("content-type") ?? ""
-          if (ct.includes("json-patch+json")) {
-            const ops = JSON.parse(raw) as any[]
-            if (opts.onPatchPod) {
-              const custom = await opts.onPatchPod(name, ops, cur)
-              if (custom) return custom
-            }
-            if (!cur) return Response.json({ status: "Failure", reason: "NotFound", code: 404 }, { status: 404 })
-            const applied = applyJsonPatch(cur, ops)
-            if (!applied.ok) {
-              return Response.json({ status: "Failure", reason: applied.reason, message: applied.message, code: applied.status }, { status: applied.status })
-            }
-            applied.next.metadata.resourceVersion = String(++rv)
-            pods.set(name, applied.next)
-            emitWatchEvent("pod", "MODIFIED", applied.next)
-            return Response.json(applied.next)
-          }
-          if (!cur) return Response.json({ status: "Failure", reason: "NotFound", code: 404 }, { status: 404 })
-          const patch = JSON.parse(raw) as KubeObject
-          if (patch.metadata?.annotations) cur.metadata.annotations = { ...(cur.metadata.annotations ?? {}), ...patch.metadata.annotations }
-          if (patch.metadata?.labels) cur.metadata.labels = { ...(cur.metadata.labels ?? {}), ...patch.metadata.labels }
-          cur.metadata.resourceVersion = String(++rv)
-          pods.set(name, cur)
-          emitWatchEvent("pod", "MODIFIED", cur)
-          return Response.json(cur)
-        }
-        if (req.method === "DELETE") {
-          if (!name) {
-            const beforeRv = rv
-            const ls = url.searchParams.get("labelSelector")
-            const deleted: KubeObject[] = []
-            for (const [k, p] of [...pods.entries()]) {
-              if (matchesSelector(p, ls, null)) {
-                pods.delete(k)
-                const delObj = { ...p, metadata: { ...p.metadata, resourceVersion: String(++rv) } }
-                deleted.push(p)
-                emitWatchEvent("pod", "DELETED", delObj)
-              }
-            }
-            counts.deletePod += deleted.length
-            return Response.json({ kind: "PodList", metadata: { resourceVersion: String(beforeRv) }, items: deleted })
-          }
-          counts.deletePod++
-          const cur = pods.get(name)
-          if (opts.onDeletePod) {
-            const custom = await opts.onDeletePod(name, cur)
-            if (custom) return custom
-          }
-          if (!cur) return Response.json({ status: "Failure", reason: "NotFound", code: 404 }, { status: 404 })
-          pods.delete(name)
-          emitWatchEvent("pod", "DELETED", { ...cur, metadata: { ...cur.metadata, resourceVersion: String(++rv) } })
-          return Response.json({ kind: "Status", status: "Success", metadata: { resourceVersion: String(rv) } })
-        }
-      }
-
-      // Generic Services / Secrets / ConfigMaps / NetworkPolicies
-      const k = `${plural}/${reqNs}/${name ?? ""}`
-      if (req.method === "GET" && name) {
-        const found = others.get(k)
-        return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound", code: 404 }, { status: 404 })
-      }
-      if (req.method === "GET" && !name) {
-        const ls = url.searchParams.get("labelSelector")
-        const prefix = `${plural}/${reqNs}/`
-        const items = [...others.entries()].filter(([ok, v]) => ok.startsWith(prefix) && matchesSelector(v, ls, null)).map(([, v]) => v)
-        return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items })
-      }
-      if (req.method === "POST") {
-        const obj = JSON.parse(await req.text()) as KubeObject
-        const okKey = `${plural}/${reqNs}/${obj.metadata?.name}`
-        if (others.has(okKey)) return Response.json({ status: "Failure", reason: "AlreadyExists", code: 409 }, { status: 409 })
-        obj.metadata.resourceVersion = String(++rv)
-        if (plural === "services") obj.spec.clusterIP = `172.20.3.${++seq}`
-        others.set(okKey, obj)
-        return Response.json(obj, { status: 201 })
-      }
-      if (req.method === "PATCH" && name) {
-        let obj: KubeObject
-        try {
-          obj = JSON.parse(await req.text()) as KubeObject
-        } catch {
-          obj = others.get(k) ?? { metadata: { name, namespace: reqNs } }
-        }
-        obj.metadata ??= { name, namespace: reqNs }
-        obj.metadata.resourceVersion = String(++rv)
-        if (plural === "services") obj.spec = { ...(others.get(k)?.spec ?? {}), ...(obj.spec ?? {}), clusterIP: others.get(k)?.spec?.clusterIP ?? `172.20.3.${++seq}` }
-        others.set(k, obj)
-        return Response.json(obj)
-      }
-      if (req.method === "DELETE") {
-        if (!name) {
-          const ls = url.searchParams.get("labelSelector")
-          const prefix = `${plural}/${reqNs}/`
-          const deleted: KubeObject[] = []
-          for (const [okKey, v] of [...others.entries()]) {
-            if (okKey.startsWith(prefix) && matchesSelector(v, ls, null)) {
-              others.delete(okKey)
-              deleted.push(v)
-            }
-          }
-          return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items: deleted })
-        }
-        others.delete(k)
-        return Response.json({ kind: "Status", status: "Success" })
-      }
-      return Response.json({ kind: "List", items: [] })
+      currentReq = req
+      return handleK8sRest(store, req.method, url, () => req.text(), (h) => req.headers.get(h))
     },
     websocket: {
       open(ws) {
-        if (ws.data.mode === "pf") {
-          const port = ws.data.port
-          const lo = port & 0xff
-          const hi = (port >> 8) & 0xff
-          ws.send(new Uint8Array([0, lo, hi]))
-          ws.send(new Uint8Array([1, lo, hi]))
-          ws.data.onOpen?.(ws, ws.data.pod, port)
-        }
+        if (ws.data.mode !== "pf") return
+        const { port } = ws.data
+        ws.send(new Uint8Array([0, port & 0xff, (port >> 8) & 0xff]))
+        ws.send(new Uint8Array([1, port & 0xff, (port >> 8) & 0xff]))
+        ws.data.onOpen?.(ws, ws.data.pod, port)
       },
       message(ws, message) {
         const raw = typeof message === "string" ? Buffer.from(message, "utf8") : Buffer.from(message)
-        if (raw.length < 1) return
-        const ch = raw[0]!
-        const body = raw.subarray(1)
+        if (!raw.length) return
+        const [ch, body] = [raw[0]!, raw.subarray(1)]
         if (ws.data.mode === "pf") {
-          if (ch === 0) {
-            if (opts.onPortForwardData) opts.onPortForwardData(ws, body, ws.data.port)
-            else ws.send(Uint8Array.from([0, ...body]))
-          }
-          return
-        }
-        if (ch === 0) {
-          ws.data.stdin += body.toString("utf8")
-        } else if (ch === 255 && body[0] === 0) {
+          if (ch === 0) opts.onPortForwardData ? opts.onPortForwardData(ws, body, ws.data.port) : ws.send(Uint8Array.from([0, ...body]))
+        } else if (ch === 0) ws.data.stdin += body.toString("utf8")
+        else if (ch === 255 && body[0] === 0) {
           const res = opts.onExec ? opts.onExec(ws.data.pod, ws.data.container, ws.data.commands, ws.data.stdin) : { code: 0 }
           if (res.stdout) ws.send(Buffer.concat([Buffer.from([1]), Buffer.from(res.stdout, "utf8")]))
           if (res.stderr) ws.send(Buffer.concat([Buffer.from([2]), Buffer.from(res.stderr, "utf8")]))
-          const status =
-            res.code === 0
-              ? { status: "Success" }
-              : { status: "Failure", reason: "NonZeroExitCode", details: { causes: [{ reason: "ExitCode", message: String(res.code) }] } }
-          ws.send(Buffer.concat([Buffer.from([3]), Buffer.from(JSON.stringify(status), "utf8")]))
+          const st = res.code === 0 ? { status: "Success" } : { status: "Failure", reason: "NonZeroExitCode", details: { causes: [{ reason: "ExitCode", message: String(res.code) }] } }
+          ws.send(Buffer.concat([Buffer.from([3]), Buffer.from(JSON.stringify(st), "utf8")]))
           ws.close()
         }
       },
@@ -869,104 +634,274 @@ export const createFakeK8sServer = (opts: FakeK8sServerOptions = {}) => {
   })
 
   return {
-    server,
-    port: server.port,
-    url: `https://127.0.0.1:${server.port}`,
-    caCert: tlsCert,
-    caRootCert: ca.caCert,
-    nodes,
-    pods,
-    others,
-    counts,
-    requests,
-    emitWatchEvent,
-    setNodesForbidden: (v: boolean) => {
-      nodesForbidden = v
-    },
-    stop: () => {
-      for (const w of [...watchers]) {
-        try {
-          w.controller.close()
-        } catch {
-          // ignore
-        }
-      }
-      watchers.clear()
-      server.stop(true)
-      rmSync(dir, { recursive: true, force: true })
-    },
+    server, port: server.port, url: `https://127.0.0.1:${server.port}`, caCert: tls.cert, caRootCert: tls.ca,
+    nodes, pods, others, counts, requests, emitWatchEvent, setNodesForbidden: (v: boolean) => { nodesForbidden = v },
+    stop: () => { for (const w of [...watchers]) try { w.controller.close() } catch {}; watchers.clear(); server.stop(true) },
   }
+}
+
+export interface SeedSharedProxiesOpts {
+  readonly prefix?: string; readonly namespace?: string; readonly app?: string
+  readonly nodeNames?: ReadonlyArray<string>; readonly nodeInternalIp?: string
+  readonly adminKey?: string; readonly snapshotAdminKey?: string; readonly agentMasterKey?: string; readonly blobCacheKey?: string
+  readonly snapshotSvcIp?: string; readonly edgeSvcIp?: string; readonly egressSvcIp?: string; readonly blobCacheSvcIp?: string
+  readonly nodeProxyIpBase?: string; readonly snapshotProxyIpBase?: string; readonly blobCacheIpBase?: string; readonly blobCachePodIp?: string
+  readonly withBlobCache?: boolean
+}
+
+export function seedSharedProxiesOnFakeK8s(
+  target: ReturnType<typeof createFakeK8sServer> | Map<string, KubeObject>,
+  opts: SeedSharedProxiesOpts = {},
+) {
+  const prefix = opts.prefix ?? "sbx", namespace = opts.namespace ?? "sbx", app = opts.app ?? prefix
+  const adminKey = opts.adminKey ?? "test-node-proxy-admin-key-32bytes"
+  const snapshotAdminKey = opts.snapshotAdminKey ?? adminKey
+  const agentMasterKey = opts.agentMasterKey ?? "test-agent-master-key-32bytes-ok"
+  const blobCacheKey = opts.blobCacheKey ?? "test-blob-cache-hmac-key-32bytes"
+  const ca = generateEphemeralCa(`${prefix}-egress-ca`)
+  const [snapshotSvcIp, edgeSvcIp, egressSvcIp, blobCacheSvcIp] = [
+    opts.snapshotSvcIp ?? "172.20.2.10", opts.edgeSvcIp ?? "172.20.2.11", opts.egressSvcIp ?? "172.20.2.12", opts.blobCacheSvcIp ?? "10.96.1.99",
+  ]
+  const isMap = target instanceof Map
+  const getNode = (n: string) => isMap ? target.get(`nodes//${n}`) : target.nodes.get(n)
+  const setNode = (n: string, obj: KubeObject) => isMap ? target.set(`nodes//${n}`, obj) : target.nodes.set(n, obj)
+  const setPod = (n: string, obj: KubeObject) => isMap ? target.set(`pods/${namespace}/${n}`, obj) : target.pods.set(n, obj)
+  const setOther = (plural: string, name: string, obj: KubeObject) => isMap ? target.set(`${plural}/${namespace}/${name}`, obj) : target.others.set(`${plural}/${namespace}/${name}`, obj)
+
+  if (isMap && namespace !== "sbx") target.set(`namespace//${namespace}`, { apiVersion: "v1", kind: "Namespace", metadata: { name: namespace } })
+  const setSec = (name: string, val: string) =>
+    setOther("secrets", `${prefix}-${name}`, { apiVersion: "v1", kind: "Secret", metadata: { name: `${prefix}-${name}`, namespace }, data: { token: Buffer.from(val).toString("base64") } })
+  setSec("node-proxy-auth", adminKey)
+  setSec("snapshot-proxy-auth", snapshotAdminKey)
+  setSec("agent-master", agentMasterKey)
+  if (opts.withBlobCache !== false) setSec("blob-cache-auth", blobCacheKey)
+  setOther("configmaps", `${prefix}-egress-ca-pub`, { apiVersion: "v1", kind: "ConfigMap", metadata: { name: `${prefix}-egress-ca-pub`, namespace }, data: { "ca.crt": ca.caCert, "ca.hash": ca.caHash } })
+
+  const setSvc = (name: string, ip: string, portName: string, port: number, targetPort = port) =>
+    setOther("services", `${prefix}-${name}`, { apiVersion: "v1", kind: "Service", metadata: { name: `${prefix}-${name}`, namespace }, spec: { internalTrafficPolicy: "Local", clusterIP: ip, ports: [{ name: portName, port, targetPort }] } })
+  setSvc("snapshot", snapshotSvcIp, "http", 8080)
+  setSvc("edge", edgeSvcIp, "https", 443, 8443)
+  setSvc("egress", egressSvcIp, "https", 443)
+  setSvc("agent-gateway", "172.20.2.13", "http", 8082)
+  if (opts.withBlobCache !== false) setSvc("blob-cache", blobCacheSvcIp, "http", 8081)
+
+  const nodeNames = opts.nodeNames?.length
+    ? opts.nodeNames
+    : (() => {
+        const found = isMap
+          ? [...target.entries()].filter(([k]) => k.startsWith("nodes//")).map(([, v]) => String(v.metadata.name))
+          : [...target.nodes.keys()]
+        return found.length ? found : ["node-1"]
+      })()
+  let nodeProxyPod: KubeObject | undefined, snapshotProxyPod: KubeObject | undefined, blobCachePod: KubeObject | undefined
+  nodeNames.forEach((nodeName, idx) => {
+    const existing = getNode(nodeName)
+    const nip = opts.nodeInternalIp && idx === 0 ? opts.nodeInternalIp : `10.0.1.${10 + idx}`
+    if (!existing) setNode(nodeName, mkNode(nodeName, { internalIp: nip }))
+    else if (!existing.status?.addresses?.length) existing.status = { ...(existing.status ?? {}), addresses: [{ type: "InternalIP", address: nip }] }
+    const seedDaemon = (role: string, podIp: string) => {
+      const podName = `${prefix}-${role}-${nodeName}`
+      const pod: KubeObject = {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: podName, namespace, uid: `${role}-${nodeName}-uid`, creationTimestamp: "2026-01-01T00:00:00.000Z", labels: { "sbxctl.dev/app": app, "sbxctl.dev/role": role } },
+        spec: { nodeName },
+        status: { phase: "Running", podIP: podIp, conditions: [{ type: "Ready", status: "True" }], containerStatuses: [{ name: role, ready: true, state: { running: {} }, restartCount: 0 }] },
+      }
+      setPod(podName, pod)
+      return pod
+    }
+    const np = seedDaemon("node-proxy", `${opts.nodeProxyIpBase ?? "10.77.8."}${10 + idx}`)
+    const sp = seedDaemon("snapshot-proxy", `${opts.snapshotProxyIpBase ?? "10.77.8."}${110 + idx}`)
+    const bc = opts.withBlobCache !== false ? seedDaemon("blob-cache", (opts.blobCachePodIp && idx === 0) ? opts.blobCachePodIp : `${opts.blobCacheIpBase ?? "10.77.9."}${10 + idx}`) : undefined
+    nodeProxyPod ??= np
+    snapshotProxyPod ??= sp
+    if (bc) blobCachePod ??= bc
+  })
+
+  return {
+    prefix, namespace, adminKey, snapshotAdminKey, agentMasterKey, blobCacheKey,
+    snapshotSvcIp, edgeSvcIp, egressSvcIp, egressCaCert: ca.caCert, egressCaHash: ca.caHash,
+    nodeProxyPod, snapshotProxyPod, blobCachePod,
+  }
+}
+
+export interface StubProxyAndAgentOpts {
+  readonly onExec?: (target: any, req: { cmd: ReadonlyArray<string>; stdin?: string; stdinB64?: string; inSandbox?: boolean }, execOpts?: any) => { code?: number; exitCode?: number; stdout?: string; stderr?: string } | Promise<{ code?: number; exitCode?: number; stdout?: string; stderr?: string }>
+  readonly onClaim?: (target: any, claim: Record<string, any>, onLine?: (l: string) => void) => { status?: number; done?: Promise<void> } | void
+  readonly onClaimWithSession?: (target: any, req: any) => any
+  readonly onClaimStream?: (target: any, claim: Record<string, any>, onLine: (l: string) => void, signal?: AbortSignal) => any
+  readonly onRollbackStream?: (target: any, payload: Record<string, any>, onLine?: (l: string) => void) => any
+  readonly onPutSession?: (target: any, sessionId: string, payload: Record<string, unknown>) => Promise<void> | void
+  readonly onDeleteSession?: (target: any, sessionId: string) => Promise<void> | void
+  readonly onOpenTunnel?: (target: any, port: number) => AgentTunnel
+  readonly disableTunnel?: boolean
+}
+
+const safeClone = <T>(v: T): T => {
+  try {
+    return structuredClone(v)
+  } catch {
+    return typeof v === "object" && v !== null ? ({ ...v, onLine: undefined } as T) : v
+  }
+}
+
+export const makeStubProxyAndAgentClients = (
+  _srv?: unknown,
+  optsOrOnExec: StubProxyAndAgentOpts | StubProxyAndAgentOpts["onExec"] = {},
+) => {
+  const opts: StubProxyAndAgentOpts = typeof optsOrOnExec === "function" ? { onExec: optsOrOnExec } : optsOrOnExec
+  const sessions = new Map<string, { readonly target: any; readonly payload: Record<string, any> }>()
+  const claims: Array<{ readonly podIp: string; readonly claim: Record<string, any> }> = []
+  const proxyCalls: Array<{ op: "put" | "patchPerson" | "bulk" | "delete"; target: any; sessionId?: string; person?: string; body?: any }> = []
+  const agentCalls: Array<{ op: string; target: any; payload?: any; port?: number }> = []
+  const orderEvents: string[] = []
+  const reserved = new Set<string>(), claimed = new Set<string>(), started: string[] = [], aborted: string[] = []
+  const ok = () => ({ status: 200, ok: true, transport: "direct", data: { ok: true }, body: '{"ok":true}', json: { ok: true } })
+
+  const sharedProxyClient = {
+    warmTransport: async () => {},
+    putSession: async (target: any, sessionId: string, payload: Record<string, unknown>) => {
+      await opts.onPutSession?.(target, sessionId, payload)
+      orderEvents.push(`proxy:put:${target.port}`)
+      proxyCalls.push({ op: "put", target, sessionId, body: safeClone(payload) })
+      sessions.set(sessionId, { target, payload })
+      return ok()
+    },
+    patchEdgePerson: async (target: any, sessionId: string, person: string, creds: { token: string; login: string }) => {
+      proxyCalls.push({ op: "patchPerson", target, sessionId, person, body: creds })
+      return ok()
+    },
+    bulkSessions: async (target: any, items: ReadonlyArray<Record<string, unknown>>) => {
+      proxyCalls.push({ op: "bulk", target, body: safeClone(items) })
+      return ok()
+    },
+    deleteSession: async (target: any, sessionId: string) => {
+      await opts.onDeleteSession?.(target, sessionId)
+      orderEvents.push(`proxy:delete:${target.port}`)
+      proxyCalls.push({ op: "delete", target, sessionId })
+      sessions.delete(sessionId)
+      return ok()
+    },
+    health: async () => ({ status: 200, ok: true, json: { ok: true, sessions: sessions.size } }),
+    close: () => {},
+  } as unknown as SharedProxyClient
+
+  const agentClient = {
+    reserveStandby: async (target: any, reserveToken?: string) => {
+      agentCalls.push({ op: "reserveStandby", target, ...(reserveToken ? { payload: { reserveToken } } : {}) })
+      return reserved.has(target.podIp) || claimed.has(target.podIp)
+        ? { status: 409 as const, topology: "direct" as const }
+        : (reserved.add(target.podIp), { status: 200 as const, topology: "direct" as const })
+    },
+    startStandby: async (target: any) => {
+      orderEvents.push("agent:startStandby")
+      agentCalls.push({ op: "startStandby", target })
+      started.push(target.podIp)
+      return { topology: "direct" as const }
+    },
+    abortClaim: async (target: any) => {
+      agentCalls.push({ op: "abortClaim", target })
+      reserved.delete(target.podIp); claimed.delete(target.podIp); aborted.push(target.podIp)
+      return { aborted: true, topology: "direct" as const }
+    },
+    claimWithSession: async (target: any, req: any) => {
+      agentCalls.push({ op: "claimWithSession", target, payload: safeClone(req) })
+      if (opts.onClaimWithSession) return opts.onClaimWithSession(target, req)
+      if (claimed.has(target.podIp) || reserved.has(target.podIp) || opts.onClaim?.(target, req.claim, req.onLine)?.status === 409) {
+        return { status: 409 as const, topology: "direct" as const, done: Promise.resolve() }
+      }
+      claimed.add(target.podIp); claims.push({ podIp: target.podIp, claim: req.claim })
+      if (req.sessionId && req.session) sessions.set(req.sessionId, { target, payload: req.session })
+      req.onLine?.("S:ready")
+      return { status: 200 as const, topology: "direct" as const, done: Promise.resolve(), sessionRegistered: Boolean(req.sessionId && req.session), agentStarted: Boolean(req.autoStart) }
+    },
+    claimStream: async (target: any, claimPayload: Record<string, unknown>, onLine: (line: string) => void, signal?: AbortSignal) => {
+      agentCalls.push({ op: "claimStream", target, payload: safeClone(claimPayload) })
+      if (opts.onClaimStream) return opts.onClaimStream(target, claimPayload, onLine, signal)
+      if (claimPayload.reserveToken) reserved.delete(target.podIp)
+      else if (claimed.has(target.podIp)) return { status: 409 as const, topology: "direct" as const, done: Promise.resolve() }
+      const custom = opts.onClaim?.(target, claimPayload, onLine)
+      if (custom?.status === 409) return { status: 409 as const, topology: "direct" as const, done: Promise.resolve() }
+      claimed.add(target.podIp); claims.push({ podIp: target.podIp, claim: claimPayload })
+      if (!custom?.done) onLine("S:ready")
+      return { status: 200 as const, topology: "direct" as const, done: custom?.done ?? Promise.resolve() }
+    },
+    rollbackStream: async (target: any, payload: Record<string, unknown>, onLine?: (l: string) => void) => {
+      agentCalls.push({ op: "rollbackStream", target, payload: safeClone(payload) })
+      if (opts.onRollbackStream) return opts.onRollbackStream(target, payload, onLine)
+      onLine?.("S:ready")
+      return { status: 200 as const, topology: "direct" as const, done: Promise.resolve() }
+    },
+    exec: async (target: any, req: any, execOpts?: any) => {
+      agentCalls.push({ op: "exec", target, payload: safeClone(req) })
+      const res = opts.onExec ? await opts.onExec(target, req, execOpts) : { code: 0, stdout: "", stderr: "" }
+      if (res.stdout) execOpts?.onStdout?.(res.stdout)
+      if (res.stderr) execOpts?.onStderr?.(res.stderr)
+      return { exitCode: res.exitCode ?? res.code ?? 0, stdout: res.stdout ?? "", stderr: res.stderr ?? "", topology: "direct" as const }
+    },
+    ...(opts.disableTunnel
+      ? {}
+      : {
+          openTunnel: async (target: any, port: number): Promise<AgentTunnel> => {
+            agentCalls.push({ op: "openTunnel", target, port })
+            if (opts.onOpenTunnel) return opts.onOpenTunnel(target, port)
+            let onDataCb: ((c: Uint8Array) => void) | null = null
+            const closeCbs: Array<() => void> = []
+            return {
+              send: (data: Uint8Array) => onDataCb?.(new Uint8Array([...Buffer.from("echo:"), ...data])),
+              onData: (cb: (c: Uint8Array) => void) => { onDataCb = cb },
+              onClose: (cb: () => void) => { closeCbs.push(cb) },
+              close: () => { for (const cb of closeCbs.splice(0)) cb() },
+            }
+          },
+        }),
+    invalidateTunnel: () => {},
+    resetTopology: () => {},
+    close: () => {},
+  } as unknown as AgentClient
+
+  return { sharedProxyClient, agentClient, sessions, claims, started, aborted, proxyCalls, agentCalls, orderEvents }
 }
 
 export const makeK8sTransport = (
   srv: ReturnType<typeof createFakeK8sServer>,
   fake: FakeNitro,
   opts: {
-    readonly eksToken?: () => string
-    readonly execWs?: NitroTransport["execWs"]
-    readonly portForwardWs?: NitroTransport["portForwardWs"]
-    readonly onAwsFetch?: (url: string, init: any) => Promise<any> | any
+    readonly eksToken?: () => string; readonly execWs?: NitroTransport["execWs"]; readonly portForwardWs?: NitroTransport["portForwardWs"]
+    readonly sharedProxyClient?: SharedProxyClient; readonly agentClient?: AgentClient; readonly onAwsFetch?: (url: string, init: any) => Promise<any> | any
   } = {},
-): NitroTransport => ({
-  ...fake.transport,
-  sleep: async () => {},
-  exec: async (cmd, args, options) => {
-    if (cmd === "aws" && args[0] === "configure") {
-      if (opts.eksToken) return { code: 1, stdout: "", stderr: "Unknown options: export-credentials" }
-      return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAFAKE", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
-    }
-    if (cmd === "aws" && args[0] === "eks" && args[1] === "describe-cluster") {
-      return {
-        code: 0,
-        stdout: JSON.stringify({
-          cluster: {
-            status: "ACTIVE",
-            version: "1.37",
-            endpoint: srv.url,
-            certificateAuthority: { data: Buffer.from(srv.caRootCert).toString("base64") },
-          },
-        }),
-        stderr: "",
+): NitroTransport => {
+  const clusterJson = () => JSON.stringify({ cluster: { status: "ACTIVE", version: "1.37", endpoint: srv.url, certificateAuthority: { data: Buffer.from(srv.caRootCert).toString("base64") } } })
+  return {
+    ...fake.transport,
+    sleep: async () => {},
+    ...(opts.sharedProxyClient ? { sharedProxyClient: opts.sharedProxyClient } : {}),
+    ...(opts.agentClient ? { agentClient: opts.agentClient } : {}),
+    exec: async (cmd, args, options) => {
+      if (cmd === "aws" && args[0] === "configure") {
+        return opts.eksToken ? { code: 1, stdout: "", stderr: "Unknown options: export-credentials" } : { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAFAKE", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
       }
-    }
-    if (cmd === "aws" && args[0] === "eks" && args[1] === "get-token" && opts.eksToken) {
-      return { code: 0, stdout: JSON.stringify({ status: { token: opts.eksToken() } }), stderr: "" }
-    }
-    return fake.transport.exec(cmd, args, options)
-  },
-  fetch: async (url, init) => {
-    if (url.startsWith("https://127.0.0.1:")) return defaultNitroTransport.fetch!(url, init)
-    if (opts.onAwsFetch) {
-      const custom = await opts.onAwsFetch(url, init)
-      if (custom) return custom
-    }
-    if (url.startsWith("https://sts.")) {
-      if (url.includes("Action=GetCallerIdentity") || (init?.body && String(init.body).includes("GetCallerIdentity"))) {
-        return { status: 200, headers: new Headers(), text: async () => "<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:user/tester</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>", body: null }
+      if (cmd === "aws" && args[0] === "eks" && args[1] === "describe-cluster") return { code: 0, stdout: clusterJson(), stderr: "" }
+      if (cmd === "aws" && args[0] === "eks" && args[1] === "get-token" && opts.eksToken) return { code: 0, stdout: JSON.stringify({ status: { token: opts.eksToken() } }), stderr: "" }
+      return fake.transport.exec(cmd, args, options)
+    },
+    fetch: async (url, init) => {
+      if (url.startsWith("https://127.0.0.1:")) return defaultNitroTransport.fetch!(url, init)
+      if (opts.onAwsFetch) {
+        const custom = await opts.onAwsFetch(url, init)
+        if (custom) return custom
       }
-      return { status: 200, headers: new Headers(), text: async () => JSON.stringify({ Account: "123456789012", Arn: "arn:aws:iam::123456789012:user/tester" }), body: null }
-    }
-    if (url.startsWith("https://eks.") && url.includes("/clusters/")) {
-      return {
-        status: 200,
-        headers: new Headers(),
-        text: async () =>
-          JSON.stringify({
-            cluster: {
-              status: "ACTIVE",
-              version: "1.37",
-              endpoint: srv.url,
-              certificateAuthority: { data: Buffer.from(srv.caRootCert).toString("base64") },
-            },
-          }),
-        body: null,
+      if (url.startsWith("https://sts.")) {
+        const body = url.includes("Action=GetCallerIdentity") || (init?.body && String(init.body).includes("GetCallerIdentity"))
+          ? "<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:aws:iam::123456789012:user/tester</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>"
+          : JSON.stringify({ Account: "123456789012", Arn: "arn:aws:iam::123456789012:user/tester" })
+        return { status: 200, headers: new Headers(), text: async () => body, body: null }
       }
-    }
-    if (url.startsWith("https://s3.") && url.includes("?location")) {
-      return { status: 200, headers: new Headers(), text: async () => `<LocationConstraint>us-west-2</LocationConstraint>`, body: null }
-    }
-    return { status: 404, headers: new Headers(), text: async () => "{}", body: null }
-  },
-  ...(opts.execWs !== undefined ? { execWs: opts.execWs } : { execWs: defaultNitroTransport.execWs }),
-  ...(opts.portForwardWs !== undefined ? { portForwardWs: opts.portForwardWs } : { portForwardWs: defaultNitroTransport.portForwardWs }),
-})
+      if (url.startsWith("https://eks.") && url.includes("/clusters/")) return { status: 200, headers: new Headers(), text: async () => clusterJson(), body: null }
+      if (url.startsWith("https://s3.") && url.includes("?location")) return { status: 200, headers: new Headers(), text: async () => "<LocationConstraint>us-west-2</LocationConstraint>", body: null }
+      return { status: 404, headers: new Headers(), text: async () => "{}", body: null }
+    },
+    execWs: opts.execWs !== undefined ? opts.execWs : defaultNitroTransport.execWs,
+    portForwardWs: opts.portForwardWs !== undefined ? opts.portForwardWs : defaultNitroTransport.portForwardWs,
+  }
+}

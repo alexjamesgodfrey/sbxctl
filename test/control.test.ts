@@ -58,8 +58,7 @@ const { controlProvider } = await import("../src/control/provider.ts")
 const { makeMirror } = await import("../src/control/mirror.ts")
 const { createInProcessRunner } = await import("../src/control/in-process.ts")
 const { nitro } = await import("../src/providers/nitro/index.ts")
-const AGENT_CONTROL_PORT = 19222
-class AgentPortForbiddenError extends Error { readonly status = 403 }
+const { AGENT_CONTROL_PORT, AgentPortForbiddenError } = await import("../src/providers/nitro/shared-proxies.ts")
 const { ssh } = await import("../src/plugins/ssh/index.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 

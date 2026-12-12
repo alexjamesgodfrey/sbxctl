@@ -8,6 +8,7 @@ import { join } from "node:path"
 import { run, sleep, STATE_DIR, type RunResult } from "../../core/host.ts"
 import { bridgeDirectTunnelLoopback } from "../../core/loopback-bridge.ts"
 import { SbxError, type DirectTunnel } from "../../core/provider.ts"
+import type { AgentClient, SharedProxyClient } from "./agent-client.ts"
 import { combineSignals, toBytes } from "./util.ts"
 
 /**
@@ -176,6 +177,8 @@ export interface NitroTransport {
   readonly fetch?: NitroFetch
   readonly execWs?: NitroExecWs
   readonly portForwardWs?: NitroPortForwardWs
+  readonly sharedProxyClient?: SharedProxyClient
+  readonly agentClient?: AgentClient
 }
 
 const nitroFetch: NitroFetch = (url, init = {}) => {
@@ -592,4 +595,5 @@ export const labelOf = (raw: string) => raw.replace(/[^A-Za-z0-9_.-]+/g, "-").re
 
 export const RESERVATION_KEY = "sbxctl.dev/reservation-key"
 export const AGENT_NONCE_ANN = "sbxctl.dev/agent-nonce"
+export const AGENT_CERT_SHA256_ANN = "sbxctl.dev/agent-cert-sha256"
 export const SHARED_PROXY_ANN = "sbxctl.dev/shared-proxy"

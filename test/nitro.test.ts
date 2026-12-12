@@ -20,14 +20,28 @@ import { base as basePlugin } from "../src/plugins/base/index.ts"
 import { image as imagePlugin } from "../src/plugins/image/index.ts"
 import { secondsLeft } from "../src/plugins/ssh/fast.ts"
 import { ssh } from "../src/plugins/ssh/index.ts"
-import { generateEphemeralCa } from "../src/providers/nitro/aws.ts"
+import { createAwsServices, generateEphemeralCa } from "../src/providers/nitro/aws.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
-import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, type NitroOptions } from "../src/providers/nitro/index.ts"
+import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
+import { RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
-import { defaultNitroTransport, type NitroTransport } from "../src/providers/nitro/types.ts"
+import { BASE_SNAPSHOT_ANN, NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
+import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, SHARED_PROXY_ANN, defaultNitroTransport, diskSnapshotId, type NitroTransport } from "../src/providers/nitro/types.ts"
+import {
+  AgentUnavailableError,
+  SharedProxyError,
+  AgentClient,
+  derivePodAgentToken,
+  type AgentClaimStreamResult,
+  type AgentExecResult,
+  type AgentTarget,
+  type SharedProxyClient,
+  type SharedProxyTarget,
+} from "../src/providers/nitro/agent-client.ts"
 import { fakeNitro, type FakeNitro } from "./fake-nitro.ts"
-import { ensureNodeDaemonBin } from "./helpers/daemon-bin.ts"
+import { STANDBY_CFG_HASH, createFakeK8sServer, makeK8sTransport, makeStubProxyAndAgentClients, mkNode, mkStandbyPod, seedSharedProxiesOnFakeK8s, waitUntil } from "./helpers/nitro-cluster.ts"
+import { stageGuestRuntime } from "./helpers/nitro-guest.ts"
 
 const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
@@ -84,6 +98,13 @@ const makeService = async (options: NitroOptions = REGION, fake: FakeNitro = fak
   return { fake, def, service }
 }
 const create = (service: SandboxProviderShape, over: Partial<CreateRequest> = {}) => run(service.create(request(over), { announceBuild: (m) => void said.push(m) }))
+const seedMap = (objects: Map<string, Record<string, any>>, nodeName: string, extra: Record<string, unknown> = {}) => (
+  seedSharedProxiesOnFakeK8s(objects, {
+    namespace: "sbx-system", nodeNames: [nodeName], snapshotAdminKey: "test-snap-admin-key-32bytes",
+    snapshotSvcIp: "172.20.8.10", edgeSvcIp: "172.20.8.11", egressSvcIp: "172.20.8.12", ...extra,
+  }),
+  makeStubProxyAndAgentClients(undefined, () => { throw new AgentUnavailableError("no direct agent exec in mock") })
+)
 
 // ---------------------------------------------------------------- options & config.toml
 
@@ -216,41 +237,38 @@ describe("a sandbox on the cluster", () => {
     expect(pod.metadata.annotations).toMatchObject(EXPECTED_THROTTLES)
     expect(pod.metadata.annotations["sbxctl.dev/booted"]).toBeTruthy()
     const [container] = pod.spec.containers
-    expect(container.command).toEqual(["bash", "/run/sbx-nitro/launch.sh", "bash", "-c", "echo runner"])
+    expect(container.command).toEqual(["bash", "/run/sbx-runtime/launch.sh", "--cold-agent", "30"])
     expect(container.securityContext).toEqual({ privileged: true })
-    expect(container.resources.limits).toEqual({ cpu: "2", memory: "4096Mi" })
+    expect(container.resources.limits).toEqual({ cpu: "2", memory: "4096Mi", "ephemeral-storage": "32Gi" })
 
-    // Default running disk uses emptyDir + sparse loopback ext4 (zero EBS provisioning wait), plus snapshot sidecar.
+    // Default running disk uses emptyDir + sparse loopback ext4, shared runtime ConfigMap, and shared proxy DaemonSets.
     expect(fake.names("pvc")).toEqual([])
+    expect(fake.names("pod")).toEqual(["sbx-api"])
     const diskVol = pod.spec.volumes.find((v: Record<string, any>) => v.name === "disk")
     expect(diskVol).toEqual({ name: "disk", emptyDir: { sizeLimit: "30Gi" } })
     expect(container.volumeMounts.find((m: Record<string, any>) => m.name === "disk")?.mountPath).toBe("/sbx-disk-backing")
-    expect(fake.the("pod", "sbx-api-snapshot")!.spec.serviceAccountName).toBe("sbx-snapshot")
-    expect(fake.the("pod", "sbx-api-snapshot")!.spec.automountServiceAccountToken).toBe(false)
-    expect(fake.the("pod", "sbx-api-snapshot")!.metadata.annotations).toMatchObject(EXPECTED_THROTTLES)
-    const snapContainer = fake.the("pod", "sbx-api-snapshot")!.spec.containers[0]
-    expect(snapContainer.readinessProbe).toBeUndefined()
-    expect(snapContainer.volumeMounts).toContainEqual({ name: "cache-auth", mountPath: "/etc/sbx-cache", readOnly: true })
-    expect(fake.the("pod", "sbx-api-snapshot")!.spec.volumes).toContainEqual({
-      name: "cache-auth",
-      secret: { secretName: "sbx-blob-cache-auth", optional: true, defaultMode: 0o400 },
-    })
     expect(pod.spec.volumes.some((v: Record<string, any>) => String(v.name).includes("cache") || v.secret?.secretName === "sbx-blob-cache-auth")).toBe(false)
-    const snapToken = fake.the("secret", "sbx-api-snapshot-token")!.stringData.token
-    expect(snapToken).toMatch(/^[0-9a-f]{64}$/)
-    expect(fake.the("configmap", "sbx-api-cfg")!.data["snapshot-url"]).toBe(`http://${fake.the("service", "sbx-api-snapshot")!.spec.clusterIP}:8080`)
-    expect(fake.the("configmap", "sbx-api-cfg")!.data["disk-mode"]).toBe("ephemeral")
-    expect(fake.the("configmap", "sbx-api-cfg")!.data["disk-gib"]).toBe("30")
-    expect(fake.the("configmap", "sbx-api-cfg")!.data["layer.py"]).toContain("plan_snapshot")
-    const launchShText = fake.the("configmap", "sbx-api-cfg")!.data["launch.sh"]
+    expect(fake.the("secret", "sbx-api-snapshot-token")).toBeUndefined()
+    expect(fake.the("configmap", "sbx-api-cfg")).toBeUndefined()
+    const envNames = (container.env as Array<{ name: string; value: string }>).map((e) => e.name).sort()
+    expect(envNames).toEqual(["SBX_AGENT_TOKEN_HASH", "SBX_RUNTIME_DIR"])
+    const rtName = fake.names("configmap").find((n) => n.startsWith("sbx-runtime-"))!
+    expect(rtName).toBeTruthy()
+    expect(fake.the("configmap", rtName)!.data["layer.py"]).toContain("plan_snapshot")
+    const launchShText = fake.the("configmap", rtName)!.data["launch.sh"]
     expect(launchShText).toContain('[ "$disk_mode" != "ephemeral" ] && sync')
     expect(launchShText).toMatch(/_sbx_http_health "\$\{snap_url\}\/health"[\s\S]*stop\.sh/)
-    expect(fake.the("configmap", "sbx-api-cfg")!.data["restore-compression"]).toBe("")
-    expect(JSON.stringify(fake.the("configmap", "sbx-api-cfg")!.data)).not.toContain(snapToken)
-    expect(fake.the("networkpolicy", "sbx-api")!.spec.podSelector.matchExpressions[0].values).toEqual(["sidecar", "egress", "snapshot"])
-    expect(fake.names("namespace")).toEqual(["sbx"])
+    expect(fake.claims.at(-1)!.claim).toMatchObject({
+      diskMode: "ephemeral",
+      diskGib: 30,
+      restoreCompression: "",
+      snapshotUrl: "http://172.20.2.10:8080",
+    })
+    expect(fake.claims.at(-1)!.claim.token).toMatch(/^[0-9a-f]{64}$/)
+    expect(fake.names("namespace")).toEqual(["sbx", "sbx-system"])
     expect(fake.names("storageclass")).toEqual(["sbx"])
-    await run(made.awaitSidecars!)
+    expect(made.awaitSidecars).toBeUndefined()
+    expect(made.bundleDelivered).toBeUndefined()
     expect(made.destroy).toBeUndefined()
 
     const twice = await Effect.runPromiseExit(service.create(request(), { announceBuild: () => {} }))
@@ -267,52 +285,59 @@ describe("a sandbox on the cluster", () => {
       resources: { requests: { storage: "30Gi" } },
     })
     expect(ebsPod.spec.containers[0].volumeMounts.find((m: Record<string, any>) => m.name.startsWith("disk-"))?.mountPath).toBe("/sbx-disk")
-    expect(fake.the("configmap", "sbx-ebs-cfg")!.data["disk-mode"]).toBe("ebs")
+    expect(fake.claims.at(-1)!.claim.diskMode).toBe("ebs")
   })
 
-  test("credentials go to pods next to it, which only it can reach", async () => {
+  test("credentials go to shared node-proxy sessions for edge/egress and projected identity pods for custom sidecars", async () => {
     const { fake, service } = await makeService()
     await run(service.putSecret("sbx-github", { GITHUB_TOKEN: "ghp_secret" }))
     await run(service.putSecret("sbx-edge-ca", { SBX_CA_KEY: "KEY", SBX_CA_CERT: "CERT" }))
     const made = await create(service, { spec: GUARDED })
 
-    // The header rule's token and the proxy's key are in the proxy's Secret. What the sandbox
-    // mounts has the certificate and the addresses, and nothing else.
-    expect(fake.the("secret", "sbx-api-egress")!.stringData["config.json"]).toContain("ghp_secret")
-    const config = fake.the("configmap", "sbx-api-cfg")!
-    expect(config.data["egress-ca.crt"]).toContain("BEGIN CERTIFICATE")
-    expect(JSON.stringify(config.data)).not.toMatch(/PRIVATE KEY|ghp_secret|KEY/)
-    const egress = fake.the("service", "sbx-api-egress")!.spec.clusterIP
-    const edge = fake.the("service", "sbx-api-edge")!.spec.clusterIP
-    expect(config.data.hosts).toBe(`${edge} edge # sbx-nitro\n${egress} api.github.com # sbx-nitro\n`)
-
-    // The sidecar signs in as the service account the setup made, with a token for AWS.
-    const side = fake.the("pod", "sbx-api-edge")!
-    expect(side.spec.serviceAccountName).toBe("sbx-sidecar")
-    expect(side.spec.volumes[0].projected.sources[0].serviceAccountToken.audience).toBe("sts.amazonaws.com")
-    expect(side.spec.activeDeadlineSeconds).toBe(86400 + 600)
-    expect(fake.the("secret", "sbx-api-edge")!.stringData).toEqual({ SBX_CA_KEY: "KEY", SBX_CA_CERT: "CERT" })
+    // Built-in edge & egress are served by the shared node-proxy DaemonSet (zero per-sandbox sidecar Pods/Secrets/NetworkPolicies).
+    expect(fake.names("pod")).toEqual(["sbx-api"])
+    expect(fake.the("pod", "sbx-api-edge")).toBeUndefined()
+    expect(fake.the("pod", "sbx-api-egress")).toBeUndefined()
+    expect(fake.the("networkpolicy", "sbx-api")).toBeUndefined()
+    const claimPayload = fake.claims.at(-1)!.claim
+    expect(claimPayload.egressCaCrt).toContain("BEGIN CERTIFICATE")
+    expect(claimPayload.hosts).toBe("172.20.2.11 edge # sbx-nitro\n172.20.2.12 api.github.com # sbx-nitro\n")
+    const nodeSession = [...fake.sessions.values()].find((s) => Boolean((s.payload as any)?.edge))?.payload as any
+    expect(nodeSession.edge).toMatchObject({ caKeyPem: "KEY", caCertPem: "CERT" })
+    expect(nodeSession.egress.routes["api.github.com"]).toEqual([["Authorization", "Bearer ghp_secret"]])
+    expect(made.awaitSidecars).toBeUndefined()
     expect(await run(service.identity("edge"))).toMatchObject({
+      issuer: "https://oidc.eks.us-west-2.amazonaws.com/id/FAKECLUSTER123", audience: "sts.amazonaws.com", subjects: ["system:serviceaccount:sbx-system:sbx-sidecar"],
+    })
+    expect(await run(service.identity("helper"))).toMatchObject({
       issuer: "https://oidc.eks.us-west-2.amazonaws.com/id/FAKECLUSTER123", audience: "sts.amazonaws.com", subjects: ["system:serviceaccount:sbx:sbx-sidecar"],
     })
 
-    expect(fake.the("networkpolicy", "sbx-api")!.spec).toEqual({
-      podSelector: { matchLabels: { "sbxctl.dev/sandbox": "sbx-api" }, matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sidecar", "egress", "snapshot"] }] },
+    // Custom non-edge companion sidecars still run isolated sidecar pods with projected identity tokens & NetworkPolicies.
+    const CUSTOM_SPEC: SandboxSpec = {
+      env: {},
+      egress: [],
+      sidecars: [{ name: "helper", image: IMAGE, command: ["python3", "/opt/helper.py"], secrets: ["sbx-edge-ca"], identityToken: true, memoryMiB: 512, ports: [8080] }],
+    }
+    const madeCustom = await create(service, { name: "sbx-custom", spec: CUSTOM_SPEC })
+    const customSide = fake.the("pod", "sbx-custom-helper")!
+    expect(customSide.spec.serviceAccountName).toBe("sbx-sidecar")
+    expect(customSide.spec.volumes[0].projected.sources[0].serviceAccountToken.audience).toBe("sts.amazonaws.com")
+    expect(fake.the("secret", "sbx-custom-helper")!.stringData).toEqual({ SBX_CA_KEY: "KEY", SBX_CA_CERT: "CERT" })
+    expect(fake.the("networkpolicy", "sbx-custom")!.spec).toEqual({
+      podSelector: { matchLabels: { "sbxctl.dev/sandbox": "sbx-custom" }, matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sidecar", "egress", "snapshot"] }] },
       policyTypes: ["Ingress"],
-      ingress: [{ from: [{ podSelector: { matchLabels: { "sbxctl.dev/sandbox": "sbx-api", "sbxctl.dev/role": "sandbox" } } }] }],
+      ingress: [{ from: [{ podSelector: { matchLabels: { "sbxctl.dev/sandbox": "sbx-custom", "sbxctl.dev/role": "sandbox" } } }] }],
     })
-    expect(fake.the("pod", "sbx-api")!.metadata.labels["sbxctl.dev/role"]).toBe("sandbox")
-    expect(side.metadata.labels["sbxctl.dev/role"]).toBe("sidecar")
-    expect(side.metadata.annotations["sandbox.amazonaws.com/ingress-bandwidth"]).toBe("2G")
-    expect(fake.the("pod", "sbx-api-egress")!.metadata.annotations["sandbox.amazonaws.com/egress-packets-per-second"]).toBe("200000")
+    expect(fake.the("pod", "sbx-custom")!.metadata.labels["sbxctl.dev/role"]).toBe("sandbox")
+    expect(customSide.metadata.labels["sbxctl.dev/role"]).toBe("sidecar")
+    await run(madeCustom.awaitSidecars!)
 
-    await run(made.awaitSidecars!)
     fake.onExec = (cmd) => ({ code: 0, stdout: `ran:${cmd}`, stderr: "" })
     expect((await run(made.exec("pwd"))).stdout).toBe("ran:pwd")
-    expect((await run(made.sidecarExec("edge", "id"))).stdout).toBe("ran:id")
-    // A command in the sandbox runs in its filesystem on the disk; one in a sidecar, in that pod as it is.
+    expect((await run(madeCustom.sidecarExec("helper", "id"))).stdout).toBe("ran:id")
     expect(fake.execs.at(-2)).toMatchObject({ pod: "sbx-api", command: "pwd", inSandbox: true })
-    expect(fake.execs.at(-1)).toMatchObject({ pod: "sbx-api-edge", container: "sidecar", inSandbox: false })
+    expect(fake.execs.at(-1)).toMatchObject({ pod: "sbx-custom-helper", container: "sidecar", inSandbox: false })
   })
 
   test("ssh reaches it through the cluster's own port-forward, on this machine only", async () => {
@@ -327,40 +352,40 @@ describe("a sandbox on the cluster", () => {
   })
 
   test("a sign-in the cluster no longer accepts is made again, and the call with it", async () => {
-    // A kept token is refused as soon as the AWS session that signed it has ended, which can be
-    // minutes into the ten it is kept for (an image build outlasts it).
     const fake = fakeNitro()
     let ended = false
     const refusal = "error: You must be logged in to the server (Unauthorized)"
-    const transport: NitroTransport = {
-      ...fake.transport,
+    const kubectlWrapped: NitroTransport = {
+      ...fake.kubectlTransport,
       exec: async (cmd, args, options) => {
         if (cmd === "aws" && args.includes("get-token")) ended = false
         if (cmd === "kubectl" && ended) return { code: 1, stdout: "", stderr: refusal }
-        return fake.transport.exec(cmd, args, options)
+        return fake.kubectlTransport.exec(cmd, args, options)
       },
       forward: async (command, args) => {
         if (ended) throw new SbxError({ message: `kubectl port-forward: ${refusal}` })
-        return fake.transport.forward(command, args)
+        return fake.kubectlTransport.forward(command, args)
       },
     }
-    const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith(REGION, { transport }).layer)))
+    const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith(REGION, { transport: fake.transport }).layer)))
     const made = await create(service)
+    const kubectlSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith(REGION, { transport: kubectlWrapped }).layer)))
+    const kubectlMade = (await run(kubectlSvc.find(made.id)))!
     const signIns = () => fake.calls.filter((call) => call.cmd === "aws" && call.args.includes("get-token")).length
     const before = signIns()
 
     ended = true
-    expect((await run(made.exec("pwd"))).code).toBe(0)
+    expect((await run(kubectlMade.exec("pwd"))).code).toBe(0)
     expect(signIns()).toBe(before + 1)
     ended = true
-    expect((await run(made.connectToken(2222, "{}"))).url).toBe("http://127.0.0.1:40001")
+    expect((await run(kubectlMade.connectToken(2222, "{}"))).url).toBe("http://127.0.0.1:40001")
     expect(signIns()).toBe(before + 2)
     // Nothing is asked of AWS again while the cluster takes the token.
-    expect((await run(made.exec("pwd"))).code).toBe(0)
+    expect((await run(kubectlMade.exec("pwd"))).code).toBe(0)
     expect(signIns()).toBe(before + 2)
 
     // A kubeconfig of the person's own is theirs to keep signed in: the refusal is passed on as it is.
-    const theirs = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith({ ...REGION, kubeconfig: "/tmp/my-kube" }, { transport }).layer)))
+    const theirs = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith({ ...REGION, kubeconfig: "/tmp/my-kube" }, { transport: kubectlWrapped }).layer)))
     ended = true
     expect(await refused(theirs.find(made.id))).toContain("You must be logged in to the server")
     expect(signIns()).toBe(before + 2)
@@ -383,7 +408,8 @@ describe("a sandbox on the cluster", () => {
     expect(bucket.has(`snapshots/${snapId}.tar.zst`)).toBe(true)
     await run(made.terminate)
     expect(fake.names("pod")).toEqual([])
-    expect([fake.names("service"), fake.names("secret"), fake.names("networkpolicy"), fake.names("configmap"), fake.names("pvc")]).toEqual([["sbx-blob-cache"], [], [], [], []])
+    expect([fake.names("service"), fake.names("secret"), fake.names("networkpolicy"), fake.names("pvc")]).toEqual([["sbx-blob-cache"], [], [], []])
+    expect(fake.names("configmap").filter((n) => !n.startsWith("sbx-runtime-"))).toEqual([])
     expect(await run(service.find(made.id))).toBeNull()
 
     // Waking builds nothing: the S3 manifest says which image it runs, and for which kind of machine,
@@ -391,11 +417,11 @@ describe("a sandbox on the cluster", () => {
     const elsewhere = (await makeService({ ...REGION, platform: "linux/amd64" }, fake)).service
     const woken = await create(elsewhere, { image: { snapshot }, spec: GUARDED })
     expect(fake.the("pod", "sbx-api")!.spec.nodeSelector).toEqual({ "kubernetes.io/arch": "arm64" })
-    expect(fake.the("pod", "sbx-api-edge")!.spec.nodeSelector).toEqual({ "kubernetes.io/arch": "arm64" })
     expect(fake.dockerBuilds).toHaveLength(1)
     expect(fake.the("pod", "sbx-api")!.spec.containers[0].image).toBe(image)
-    expect(fake.the("configmap", "sbx-api-cfg")!.data["restore-compression"]).toBe("zstd")
-    expect(JSON.parse(fake.the("secret", "sbx-api-snapshot")!.stringData["config.json"]).restore_key).toBe(`snapshots/${snapId}.tar.zst`)
+    const wakeDirect = JSON.parse(String(fake.claims.at(-1)!.claim.directRestoreJson))
+    expect(wakeDirect.base).toMatchObject({ compression: "zstd" })
+    expect(fake.claims.at(-1)!.claim.restoreCompression).toBe("zstd")
     expect(woken.id).not.toBe(made.id)
     expect((await run(service.find(woken.id)))?.id).toBe(woken.id)
     expect(await run(service.find(made.id))).toBeNull()
@@ -462,7 +488,7 @@ describe("a sandbox on the cluster", () => {
     const made = await create(service)
     fake.deleteFails = 'pods "sbx-api" is forbidden: User cannot delete resource'
     expect(await refused(made.terminate)).toContain("stopping sbx-api: pods \"sbx-api\" is forbidden")
-    expect(fake.names("pod")).toEqual(["sbx-api", "sbx-api-snapshot"])
+    expect(fake.names("pod")).toEqual(["sbx-api"])
     fake.deleteFails = undefined
 
     await run(made.terminate)
@@ -526,7 +552,8 @@ describe("sbx doctor on a setup", () => {
       "ok Docker, to build sandbox images on this machine",
       "ok S3 snapshot bucket sbx-snapshots-123456789012-us-west-2",
       "ok node blob cache sbx-blob-cache",
-      "ok locality-aware scheduling: 0 cluster nodes visible",
+      "ok shared node proxies (sbx-snapshot, sbx-edge, sbx-egress, sbx-agent-gateway)",
+      "ok locality-aware scheduling: 1 cluster node visible",
       "ok service account sbx-snapshot",
       "ok pod identity for sbx-snapshot",
     ])
@@ -561,9 +588,18 @@ describe("sbx doctor on a setup", () => {
     expect(missing.findings.find((f) => f.level === "info")?.label).toContain("could not confirm the cluster enforces them")
 
     // Missing optional node blob cache reports info (never blocks doctor).
-    const noCache = await doctor((fake) => void fake.objects.delete("service/sbx/sbx-blob-cache"))
+    const noCache = await doctor((fake) => {
+      fake.objects.delete("service/sbx/sbx-blob-cache")
+      fake.objects.delete("service/sbx-system/sbx-blob-cache")
+    })
     expect(fixes(noCache.findings)).toEqual([])
     expect(noCache.findings.find((f) => f.level === "info")?.label).toContain("node blob cache sbx-blob-cache: not installed")
+
+    // Missing required shared node proxy reports a fix.
+    const noShared = await doctor((fake) => void fake.objects.delete("service/sbx-system/sbx-egress"))
+    expect(fixes(noShared.findings)).toEqual([
+      "shared node proxies (sbx-egress): this cluster does not have the required shared node proxy resources/pods ready (sbx-egress): deploy/update infra/nitro in sbxctl's repository",
+    ])
 
     // Missing snapshot service account reports that directly.
     const noSnapSa = await doctor((fake) => void fake.objects.delete("serviceaccount/sbx/sbx-snapshot"))
@@ -615,8 +651,8 @@ describe("sbx doctor on a setup", () => {
 
 describe("room held ahead of time (sbx reserve)", () => {
   /** The provider of a profile that may hold room for `reserve` sandboxes, its commands, and a way to run one. */
-  const holding = (reserve = 4, fake: FakeNitro = fakeNitro()) => {
-    const def = nitroWith({ ...REGION, reserve }, { transport: fake.transport })
+  const holding = (reserve = 4, fake: FakeNitro = fakeNitro(), transport = fake.transport) => {
+    const def = nitroWith({ ...REGION, reserve }, { transport })
     const printed: string[] = []
     const ctx = { profile: { name: "work", flags: "-p work" }, settings: { cpu: 4, memoryMiB: 8192 }, imageSpec: () => IMAGE, say: (message: string) => void said.push(message) }
     const sbx = async (name: string, values: Record<string, unknown> = {}, positionals: string[] = []) => {
@@ -740,11 +776,12 @@ describe("room held ahead of time (sbx reserve)", () => {
   })
 
   test("--wait waits for the nodes and the image, and says how far it is", async () => {
-    const { fake, sbx } = holding()
+    const fake = fakeNitro()
+    const { sbx } = holding(4, fake, fake.kubectlTransport)
     fake.newPodPhase = "Pending"
     const sleeps: number[] = []
-    const sleep = fake.transport.sleep
-    ;(fake.transport as { sleep: NitroTransport["sleep"] }).sleep = async (ms) => {
+    const sleep = fake.kubectlTransport.sleep
+    ;(fake.kubectlTransport as { sleep: NitroTransport["sleep"] }).sleep = async (ms) => {
       sleeps.push(ms)
       // A node comes for one after the first look, for the other after the second.
       const waiting = fake.names("pod").filter((name) => fake.the("pod", name)!.status.phase === "Pending")
@@ -974,8 +1011,10 @@ describe("the engine on the nitro provider", () => {
     )
     await go(withBake.up("a", { open: false }).pipe(Effect.provide(def.layer)))
     await go(withBake.up("b", { open: false }).pipe(Effect.provide(def.layer)))
-    expect(JSON.parse(fake.the("secret", "sbx-a-snapshot")!.stringData["config.json"]).restore_key).toBe(`snapshots/${bakedSnapId}.tar.zst`)
-    expect(JSON.parse(fake.the("secret", "sbx-b-snapshot")!.stringData["config.json"]).restore_key).toBe(`snapshots/${bakedSnapId}.tar.zst`)
+    expect(fake.claims.slice(-2).map((c) => String(c.claim.directRestoreJson))).toEqual([
+      expect.stringContaining(`snapshots/${bakedSnapId}.tar.zst`),
+      expect.stringContaining(`snapshots/${bakedSnapId}.tar.zst`),
+    ])
     await go(withBake.rm("a", { force: true }).pipe(Effect.provide(def.layer)))
     expect(bucket.has(`snapshots/${bakedSnapId}.json`)).toBe(true)
     await go(withBake.rm("b", { force: true }).pipe(Effect.provide(def.layer)))
@@ -1018,15 +1057,10 @@ describe("the engine on the nitro provider", () => {
     process.env.HOME = dir
     try {
       const fake = fakeNitro()
-      fake.onExec = (cmd) => {
-        if (cmd === "bash -s") {
-          return {
-            code: 0,
-            stdout: "__SBX_UPLOADED__\nE:ssh:ready\nE:t3:pair-url:http://127.0.0.1:37730/pair?token=p1\nS:ready\n",
-            stderr: "",
-          }
-        }
-        return { code: 0, stdout: "", stderr: "" }
+      fake.onClaim = (_claim, onLine) => {
+        onLine("E:ssh:ready")
+        onLine("E:t3:pair-url:http://127.0.0.1:37730/pair?token=p1")
+        onLine("S:ready")
       }
       const events: string[] = []
       const def = nitroWith(REGION, { transport: fake.transport })
@@ -1044,7 +1078,7 @@ describe("the engine on the nitro provider", () => {
       )
       await go(engine.up("api", { open: false }).pipe(Effect.provide(def.layer)))
       expect(events).toEqual(["created", "ssh:ready", "t3:pair-url:http://127.0.0.1:37730/pair?token=p1"])
-      expect(fake.execs.map((e) => e.command)).toEqual(["bash -s"])
+      expect(fake.execs).toEqual([])
       expect(fake.forwards).toEqual([])
       await go(engine.rm("api", { force: true }).pipe(Effect.provide(def.layer)))
     } finally {
@@ -1158,817 +1192,6 @@ describe("layer.py helper", () => {
       expect(existsSync(join(stage, "upper", "var", "lib", "apt", "lists", "Packages"))).toBe(false)
       expect(readFileSync(join(stage, "upper", "root", ".cache", "pip", "wheel.whl"), "utf8")).toContain("www")
     } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-})
-
-// ---------------------------------------------------------------- Python snapshot.py sidecar against mock Pod Identity & S3
-
-describe("snapshot.py sidecar", () => {
-  const SNAPSHOT_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "snapshot.py")
-  const LAYER_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "layer.py")
-  const daemonBin = ensureNodeDaemonBin()
-  const hasPython = Bun.spawnSync(["python3", "--version"]).exitCode === 0
-
-  const startHttp = (handler: (req: IncomingMessage, res: ServerResponse, body: Buffer) => void | boolean) =>
-    new Promise<{ readonly port: number; readonly close: () => Promise<void> }>((resolve) => {
-      const server = createServer((req, res) => {
-        const chunks: Buffer[] = []
-        req.on("data", (c: Buffer) => chunks.push(c))
-        req.on("end", () => {
-          handler(req, res, Buffer.concat(chunks))
-        })
-      })
-      server.listen(0, "127.0.0.1", () => {
-        const addr = server.address() as { port: number }
-        resolve({ port: addr.port, close: () => new Promise<void>((done) => server.close(() => done())) })
-      })
-    })
-
-  const encodeAws = (s: string, slash = true) =>
-    encodeURIComponent(s)
-      .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
-      .replace(/%2F/gi, slash ? "%2F" : "/")
-
-  const signAws = (secretKey: string, dateStamp: string, region: string, sts: string) => {
-    const hmac = (k: string | Buffer, d: string) => createHmac("sha256", k).update(d).digest()
-    return createHmac("sha256", hmac(hmac(hmac(hmac(`AWS4${secretKey}`, dateStamp), region), "s3"), "aws4_request")).update(sts).digest("hex")
-  }
-
-  const verifySigV4 = (req: IncomingMessage, body: Buffer, secretKey: string, region: string, expectedToken?: string) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1")
-    if (url.searchParams.has("X-Amz-Algorithm")) {
-      const alg = url.searchParams.get("X-Amz-Algorithm")
-      const cred = url.searchParams.get("X-Amz-Credential") ?? ""
-      const amzDate = url.searchParams.get("X-Amz-Date") ?? ""
-      const signedHeaders = url.searchParams.get("X-Amz-SignedHeaders") ?? ""
-      const sig = url.searchParams.get("X-Amz-Signature") ?? ""
-      const secTok = url.searchParams.get("X-Amz-Security-Token") ?? ""
-      if (alg !== "AWS4-HMAC-SHA256") return `bad presign algorithm: ${alg}`
-      if (expectedToken && secTok !== expectedToken) return `presign missing/bad security token`
-      const [, dateStamp, sigRegion] = cred.split("/")
-      if (!dateStamp || sigRegion !== region) return `presign region mismatch: ${sigRegion}`
-      const query = [...url.searchParams.entries()]
-        .filter(([k]) => k !== "X-Amz-Signature")
-        .map(([k, v]) => [encodeAws(k), encodeAws(v)] as const)
-        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1].localeCompare(b[1])))
-        .map(([k, v]) => `${k}=${v}`)
-        .join("&")
-      const canonicalHeaders = signedHeaders.split(";").map((h) => `${h}:${String(req.headers[h] ?? "").trim()}\n`).join("")
-      const canonical = [req.method, url.pathname, query, canonicalHeaders, signedHeaders, "UNSIGNED-PAYLOAD"].join("\n")
-      const scope = `${dateStamp}/${region}/s3/aws4_request`
-      const sts = ["AWS4-HMAC-SHA256", amzDate, scope, createHash("sha256").update(canonical).digest("hex")].join("\n")
-      return sig === signAws(secretKey, dateStamp, region, sts) ? null : `presign signature mismatch`
-    }
-
-    const auth = req.headers.authorization ?? ""
-    const m = /^AWS4-HMAC-SHA256 Credential=([^/]+)\/(\d{8})\/([^/]+)\/s3\/aws4_request, SignedHeaders=([^,]+), Signature=([0-9a-f]+)$/.exec(auth)
-    if (!m) return `bad auth header: ${auth}`
-    const [, , dateStamp, sigRegion, signedHeaders, sig] = m
-    if (sigRegion !== region) return `region mismatch: ${sigRegion}`
-    if (expectedToken && req.headers["x-amz-security-token"] !== expectedToken) return `missing security token`
-    const query = [...url.searchParams.entries()]
-      .map(([k, v]) => [encodeAws(k), encodeAws(v)] as const)
-      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1].localeCompare(b[1])))
-      .map(([k, v]) => `${k}=${v}`)
-      .join("&")
-    const canonicalHeaders = signedHeaders!.split(";").map((h) => `${h}:${String(req.headers[h] ?? "").trim()}\n`).join("")
-    const hdrHash = String(req.headers["x-amz-content-sha256"] ?? "")
-    const payloadHash = hdrHash === "UNSIGNED-PAYLOAD" ? "UNSIGNED-PAYLOAD" : createHash("sha256").update(body).digest("hex")
-    const canonical = [req.method, url.pathname, query, canonicalHeaders, signedHeaders, payloadHash].join("\n")
-    const amzDate = String(req.headers["x-amz-date"] ?? "")
-    const scope = `${dateStamp}/${region}/s3/aws4_request`
-    const sts = ["AWS4-HMAC-SHA256", amzDate, scope, createHash("sha256").update(canonical).digest("hex")].join("\n")
-    return sig === signAws(secretKey, dateStamp!, region, sts) ? null : `signature mismatch`
-  }
-
-  const runPy = (args: string[]) =>
-    new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
-      const child = spawn("python3", args, { stdio: ["ignore", "pipe", "pipe"] })
-      let out = ""
-      let errOut = ""
-      child.stdout.on("data", (d) => (out += String(d)))
-      child.stderr.on("data", (d) => (errOut += String(d)))
-      child.once("exit", (code) => resolve({ status: code ?? 1, stdout: out, stderr: errOut }))
-    })
-
-  const runPyWithStdin = (args: string[], input: Buffer) =>
-    new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
-      const child = spawn("python3", args, { stdio: ["pipe", "pipe", "pipe"] })
-      let out = ""
-      let errOut = ""
-      child.stdout.on("data", (d) => (out += String(d)))
-      child.stderr.on("data", (d) => (errOut += String(d)))
-      child.once("exit", (code) => resolve({ status: code ?? 1, stdout: out, stderr: errOut }))
-      child.stdin.end(input)
-    })
-
-  const waitReadyFile = async (readyFile: string, proc?: ReturnType<typeof spawn>, getErr?: () => string) => {
-    for (const deadline = Date.now() + 10_000; Date.now() < deadline; ) {
-      try {
-        const text = await Bun.file(readyFile).text()
-        if (text.trim()) return Number(text.trim())
-      } catch {}
-      if (proc && (proc.exitCode !== null || proc.signalCode !== null)) {
-        const err = getErr?.().trim() ?? ""
-        throw new Error(`process exited (${proc.exitCode ?? proc.signalCode}) before ${readyFile}${err ? `: ${err}` : ""}`)
-      }
-      await Bun.sleep(50)
-    }
-    throw new Error(`timeout waiting for ${readyFile}`)
-  }
-
-  const stopChild = async (proc: ReturnType<typeof spawn> | null) => {
-    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
-    const done = new Promise<void>((r) => proc.once("exit", () => r()))
-    proc.kill("SIGTERM")
-    if (proc.exitCode !== null || proc.signalCode !== null) return
-    await done
-  }
-
-  test.skipIf(!hasPython)("serves /health, enforces token, validates ids, signs single & multipart S3 uploads, restores, and aborts", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "sbx-snap-py-"))
-    const objects = new Map<string, Buffer>()
-    const uploads = new Map<string, { key: string; parts: Map<number, { etag: string; data: Buffer }> }>()
-    const aborted: string[] = []
-    const sigErrors: string[] = []
-    const AK = "AKIAFAKEKEY123"
-    const SK = "secretFakeKey456"
-    const TOK = "sessionToken789"
-    const POD_ID_TOKEN = "pod-identity-bearer-xyz"
-    let podAuthHeader = ""
-    let uploadSeq = 0
-
-    const idSrv = await startHttp((req, res) => {
-      podAuthHeader = String(req.headers.authorization ?? "")
-      res.writeHead(200, { "Content-Type": "application/json" })
-      res.end(JSON.stringify({ AccessKeyId: AK, SecretAccessKey: SK, Token: TOK, Expiration: new Date(Date.now() + 3600_000).toISOString() }))
-    })
-    const s3Srv = await startHttp((req, res, body) => {
-      const sigErr = verifySigV4(req, body, SK, "us-west-2", TOK)
-      if (sigErr) sigErrors.push(`${req.method} ${req.url}: ${sigErr}`)
-      const url = new URL(req.url ?? "/", "http://127.0.0.1")
-      const key = decodeURIComponent(url.pathname.replace(/^\/test-bucket\//, ""))
-      if (req.method === "HEAD") {
-        const val = objects.get(key)
-        if (!val) return void (res.writeHead(404), res.end())
-        res.writeHead(200, { "Content-Length": String(val.length) })
-        res.end()
-        return
-      }
-      if (req.method === "POST" && url.searchParams.has("uploads")) {
-        // Include +, /, ~ to exercise SigV4 encoding of special query characters.
-        const uploadId = `up+load/id~${++uploadSeq}`
-        uploads.set(uploadId, { key, parts: new Map() })
-        res.writeHead(200, { "Content-Type": "application/xml" })
-        res.end(`<InitiateMultipartUploadResult><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`)
-        return
-      }
-      if (req.method === "PUT" && url.searchParams.has("uploadId")) {
-        const up = uploads.get(url.searchParams.get("uploadId")!)
-        if (!up) return void (res.writeHead(404), res.end())
-        const num = Number(url.searchParams.get("partNumber"))
-        const etag = `"etag-${num}"`
-        up.parts.set(num, { etag, data: body })
-        res.writeHead(200, { ETag: etag })
-        res.end()
-        return
-      }
-      if (req.method === "POST" && url.searchParams.has("uploadId")) {
-        const uid = url.searchParams.get("uploadId")!
-        const up = uploads.get(uid)
-        if (!up) return void (res.writeHead(404), res.end())
-        const combined = Buffer.concat([...up.parts.entries()].sort((a, b) => a[0] - b[0]).map(([, p]) => p.data))
-        objects.set(up.key, combined)
-        uploads.delete(uid)
-        res.writeHead(200, { "Content-Type": "application/xml" })
-        res.end(`<CompleteMultipartUploadResult><Key>${up.key}</Key></CompleteMultipartUploadResult>`)
-        return
-      }
-      if (req.method === "DELETE" && url.searchParams.has("uploadId")) {
-        const uid = url.searchParams.get("uploadId")!
-        aborted.push(uid)
-        uploads.delete(uid)
-        res.writeHead(204)
-        res.end()
-        return
-      }
-      if (req.method === "PUT") {
-        if (req.headers["if-none-match"] === "*" && objects.has(key)) {
-          res.writeHead(412)
-          res.end("<Error><Code>PreconditionFailed</Code></Error>")
-          return
-        }
-        objects.set(key, body)
-        res.writeHead(200)
-        res.end()
-        return
-      }
-      if (req.method === "GET") {
-        const val = objects.get(key)
-        if (!val) return void (res.writeHead(404), res.end())
-        const range = req.headers.range
-        if (range) {
-          const rm = /^bytes=(\d+)-(\d*)$/.exec(String(range))
-          if (rm) {
-            const start = Number(rm[1])
-            const end = rm[2] ? Math.min(Number(rm[2]), val.length - 1) : val.length - 1
-            const slice = val.subarray(start, end + 1)
-            res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${val.length}`, "Content-Length": String(slice.length) })
-            res.end(slice)
-            return
-          }
-        }
-        res.writeHead(200, { "Content-Length": String(val.length) })
-        res.end(val)
-        return
-      }
-      res.writeHead(400)
-      res.end()
-    })
-
-    const tokenFile = join(dir, "pod-token")
-    const cfgFile = join(dir, "config.json")
-    const readyFile = join(dir, "ready")
-    const snapToken = "sidecar-secret-token"
-    const layer0Src = join(dir, "l0-src")
-    const layer1Src = join(dir, "l1-src")
-    const dockerSrc = join(dir, "docker-src")
-    mkdirSync(join(layer0Src, "upper"), { recursive: true })
-    mkdirSync(join(layer1Src, "upper"), { recursive: true })
-    mkdirSync(join(dockerSrc, "docker"), { recursive: true })
-    writeFileSync(join(layer0Src, "upper", "from-b0.txt"), "base-hello")
-    writeFileSync(join(layer1Src, "upper", "from-d1.txt"), "delta-world")
-    writeFileSync(join(dockerSrc, "docker", "state.txt"), "docker-data")
-    const makeTgz = (cwd: string, target: string) => {
-      const r = spawnSync("tar", ["-czf", "-", "-C", cwd, target])
-      if (r.status !== 0) throw new Error(`tar failed: ${r.stderr}`)
-      return Buffer.from(r.stdout)
-    }
-    objects.set("snapshots/b0.tar.gz", makeTgz(layer0Src, "upper"))
-    objects.set("snapshots/d1.tar.gz", makeTgz(layer1Src, "upper"))
-    objects.set("snapshots/b0.docker.tar.gz", makeTgz(dockerSrc, "docker"))
-    writeFileSync(tokenFile, POD_ID_TOKEN)
-    writeFileSync(
-      cfgFile,
-      JSON.stringify({
-        listen: "127.0.0.1",
-        port: 0,
-        bucket: "test-bucket",
-        region: "us-west-2",
-        pod: "sbx-api",
-        boot: "a1b2c3d4",
-        image: "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-1",
-        arch: "arm64",
-        sandbox: "api",
-        token: snapToken,
-        exit_id: "sbx-api-a1b2c3d4-exit",
-        restore_base: { id: "b0", data_key: "snapshots/b0.tar.gz", compression: "gzip", size_bytes: objects.get("snapshots/b0.tar.gz")!.length },
-        restore_delta: { id: "d1", data_key: "snapshots/d1.tar.gz", compression: "gzip", size_bytes: objects.get("snapshots/d1.tar.gz")!.length },
-        restore_docker: {
-          key: "snapshots/b0.docker.tar.gz",
-          compression: "gzip",
-          size_bytes: objects.get("snapshots/b0.docker.tar.gz")!.length,
-          owner: "b0",
-          digest: "deadbeef",
-        },
-        part_size_bytes: 1024,
-        s3_endpoint: `http://127.0.0.1:${s3Srv.port}`,
-        ready_file: readyFile,
-      }),
-    )
-
-    const proc = spawn("python3", [SNAPSHOT_PY, cfgFile], {
-      env: {
-        PATH: process.env.PATH ?? "",
-        AWS_CONTAINER_CREDENTIALS_FULL_URI: `http://127.0.0.1:${idSrv.port}/v1/credentials`,
-        AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: tokenFile,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let pyOut = ""
-    let pyErr = ""
-    proc.stdout.on("data", (d) => (pyOut += String(d)))
-    proc.stderr.on("data", (d) => (pyErr += String(d)))
-
-    try {
-      const port = await waitReadyFile(readyFile, proc, () => pyErr)
-      expect(port).toBeGreaterThan(0)
-      const base = `http://127.0.0.1:${port}`
-      const hdr = { "X-Sbx-Snapshot-Token": snapToken }
-
-      // /health returns 200 immediately without waiting on credentials, auth enforced on other endpoints
-      expect(await (await fetch(`${base}/health`)).text()).toBe("ok\n")
-      expect((await fetch(`${base}/restore`)).status).toBe(403)
-      expect((await fetch(`${base}/upload?id=sbx-api-1&compression=zstd`, { method: "PUT", headers: { "X-Sbx-Snapshot-Token": "wrong" }, body: "x" })).status).toBe(403)
-      expect((await fetch(`${base}/upload?id=other-pod-1&compression=zstd`, { method: "PUT", headers: hdr, body: "x" })).status).toBe(400)
-      expect((await fetch(`${base}/upload?id=sbx-api-bad&compression=lz4`, { method: "PUT", headers: hdr, body: "x" })).status).toBe(400)
-
-      // /restore streams base, delta (directly into upper/), and docker archive in parallel via layer.py restore
-      const snapTokenFile = join(dir, "snap-token")
-      const restoreJsonFile = join(dir, "restore.json")
-      const restoredDisk = join(dir, "restored-disk")
-      writeFileSync(snapTokenFile, snapToken)
-      writeFileSync(restoreJsonFile, JSON.stringify({ base: { compression: "gzip" }, delta: { compression: "gzip" }, docker: { compression: "gzip" } }))
-      const restoreRes = await runPy([LAYER_PY, "restore", "--url", base, "--token-file", snapTokenFile, "--disk", restoredDisk, "--restore-json", restoreJsonFile])
-      expect({ status: restoreRes.status, stderr: restoreRes.stderr }).toMatchObject({ status: 0 })
-      expect(restoreRes.stderr).toContain("sbx-timing: phase=restore_part")
-      expect(restoreRes.stderr).toContain("mode=presigned_single")
-      expect(readFileSync(join(restoredDisk, "base", "upper", "from-b0.txt"), "utf8")).toBe("base-hello")
-      expect(readFileSync(join(restoredDisk, "upper", "from-d1.txt"), "utf8")).toBe("delta-world")
-      expect(readFileSync(join(restoredDisk, "docker", "state.txt"), "utf8")).toBe("docker-data")
-      expect((await fetch(`${base}/restore?part=unknown`, { headers: hdr })).status).toBe(400)
-      expect(podAuthHeader).toBe(POD_ID_TOKEN)
-
-      // Single-PUT small base snapshot (< 1024 bytes) + commit -> v2 base manifest
-      const small = Buffer.from("small-tar-zst-payload")
-      expect((await fetch(`${base}/upload?id=sbx-api-small&compression=zstd&part=upper`, { method: "PUT", headers: hdr, body: small })).status).toBe(200)
-      expect(objects.has("snapshots/sbx-api-small.json")).toBe(false)
-      expect((await fetch(`${base}/commit?id=sbx-api-small&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(objects.get("snapshots/sbx-api-small.tar.zst")).toEqual(small)
-      expect(JSON.parse(objects.get("snapshots/sbx-api-small.json")!.toString("utf8"))).toMatchObject({
-        version: 2, kind: "base", id: "sbx-api-small", compression: "zstd", dataKey: "snapshots/sbx-api-small.tar.zst", sizeBytes: small.length, sandbox: "api",
-      })
-      // Duplicate commit refused with 409
-      expect((await fetch(`${base}/commit?id=sbx-api-small`, { method: "POST", headers: hdr })).status).toBe(409)
-
-      // Depth-1 delta upload inheriting docker writes refs/ only to base b0 (never to previous delta d1).
-      expect((await fetch(`${base}/upload?id=sbx-api-delta&compression=zstd&part=upper`, { method: "PUT", headers: hdr, body: Buffer.from("delta-payload") })).status).toBe(200)
-      expect((await fetch(`${base}/commit?id=sbx-api-delta&kind=delta&docker=inherit`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(JSON.parse(objects.get("snapshots/sbx-api-delta.json")!.toString("utf8"))).toMatchObject({
-        version: 2, kind: "delta", base: { id: "b0" }, dockerOwner: "b0", dockerKey: "snapshots/b0.docker.tar.gz", dockerDigest: "deadbeef",
-      })
-      expect(objects.has("refs/b0/sbx-api-delta")).toBe(true)
-      expect(objects.has("refs/d1/sbx-api-delta")).toBe(false)
-
-      // Depth-1 delta with changed docker uploads part=docker and claims docker ownership while referencing base b0.
-      expect((await fetch(`${base}/upload?id=sbx-api-d2&compression=zstd&part=upper`, { method: "PUT", headers: hdr, body: Buffer.from("d2-u") })).status).toBe(200)
-      expect((await fetch(`${base}/upload?id=sbx-api-d2&compression=zstd&part=docker`, { method: "PUT", headers: hdr, body: Buffer.from("d2-docker") })).status).toBe(200)
-      expect((await fetch(`${base}/commit?id=sbx-api-d2&kind=delta&docker=new&docker_digest=cafebabe`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(objects.get("snapshots/sbx-api-d2.docker.tar.zst")?.toString("utf8")).toBe("d2-docker")
-      expect(JSON.parse(objects.get("snapshots/sbx-api-d2.json")!.toString("utf8"))).toMatchObject({
-        version: 2, kind: "delta", base: { id: "b0" }, dockerOwner: "sbx-api-d2", dockerDigest: "cafebabe", dockerKey: "snapshots/sbx-api-d2.docker.tar.zst",
-      })
-      expect(objects.has("refs/b0/sbx-api-d2")).toBe(true)
-
-      // Large multipart snapshot (> 2 * 1024 bytes) via streamed body + commit
-      const large = Buffer.alloc(2500, 0xab)
-      const stream = new ReadableStream({
-        start(controller) {
-          controller.enqueue(large.subarray(0, 900))
-          controller.enqueue(large.subarray(900, 2100))
-          controller.enqueue(large.subarray(2100))
-          controller.close()
-        },
-      })
-      expect((await fetch(`${base}/upload?id=sbx-api-big&compression=gzip`, { method: "PUT", headers: hdr, body: stream, duplex: "half" } as RequestInit)).status).toBe(200)
-      expect((await fetch(`${base}/commit?id=sbx-api-big`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(objects.get("snapshots/sbx-api-big.tar.gz")).toEqual(large)
-      expect(JSON.parse(objects.get("snapshots/sbx-api-big.json")!.toString("utf8")).sizeBytes).toBe(2500)
-
-      // Abort cancels multipart upload without writing manifest
-      expect((await fetch(`${base}/upload?id=sbx-api-abortme&compression=zstd`, { method: "PUT", headers: hdr, body: Buffer.alloc(1500, 0x11) })).status).toBe(200)
-      expect((await fetch(`${base}/abort?id=sbx-api-abortme`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(aborted.length).toBe(1)
-      expect(objects.has("snapshots/sbx-api-abortme.json")).toBe(false)
-
-      // Exit snapshot writes both manifest and exits/<pod>/<boot>.json, and is idempotent on repeat
-      expect((await fetch(`${base}/upload?id=sbx-api-a1b2c3d4-exit&compression=zstd`, { method: "PUT", headers: hdr, body: Buffer.from("exit") })).status).toBe(200)
-      expect((await fetch(`${base}/commit?id=sbx-api-a1b2c3d4-exit&exit=1`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect((await fetch(`${base}/commit?id=sbx-api-a1b2c3d4-exit&exit=1`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(JSON.parse(objects.get("exits/sbx-api/a1b2c3d4.json")!.toString("utf8"))).toMatchObject({ snapshot: "nitro:s3:sbx-api-a1b2c3d4-exit" })
-
-      // Pre-existing S3 manifest cannot be overwritten (If-None-Match: * -> 409)
-      objects.set("snapshots/sbx-api-conflict.json", Buffer.from("{}"))
-      expect((await fetch(`${base}/upload?id=sbx-api-conflict&compression=zstd`, { method: "PUT", headers: hdr, body: Buffer.from("x") })).status).toBe(200)
-      expect((await fetch(`${base}/commit?id=sbx-api-conflict`, { method: "POST", headers: hdr })).status).toBe(409)
-
-      expect(sigErrors).toEqual([])
-      expect(pyOut).toContain("sbx-timing: phase=creds_warmup")
-      expect(pyOut).toContain("ok=1")
-      expect(pyErr).toBe("")
-    } finally {
-      await stopChild(proc)
-      await idSrv.close()
-      await s3Srv.close()
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  test.skipIf(!hasPython || !daemonBin)("presigned direct S3 upload/ranged-restore, chunk stall retry, proxy fallback, and Tier 2 blob-cache", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "sbx-cache-e2e-"))
-    const objects = new Map<string, Buffer>()
-    const uploads = new Map<string, { key: string; parts: Map<number, { etag: string; data: Buffer }> }>()
-    const sigErrors: string[] = []
-    const AK = "AKIAFAKEKEY123"
-    const SK = "secretFakeKey456"
-    const TOK = "sessionToken789"
-    const POD_ID_TOKEN = "pod-identity-bearer-xyz"
-    const CACHE_SECRET = "super-secret-cache-hmac-key"
-    let uploadSeq = 0
-    let s3GetCount = 0
-    let stallRangeStart: number | null = null
-    let stalledOnce = false
-    let blockDirectS3 = false
-    let sawUnsignedPayload = false
-
-    const idSrv = await startHttp((_req, res) => {
-      res.writeHead(200, { "Content-Type": "application/json" })
-      res.end(JSON.stringify({ AccessKeyId: AK, SecretAccessKey: SK, Token: TOK, Expiration: new Date(Date.now() + 3600_000).toISOString() }))
-    })
-    const s3Srv = createServer((req, res) => {
-      const url = new URL(req.url ?? "/", "http://127.0.0.1")
-      if (blockDirectS3 && url.searchParams.has("X-Amz-Algorithm")) {
-        req.socket.destroy()
-        return
-      }
-      const chunks: Buffer[] = []
-      req.on("data", (c: Buffer) => chunks.push(c))
-      req.on("end", () => {
-        const body = Buffer.concat(chunks)
-        if (req.headers["x-amz-content-sha256"] === "UNSIGNED-PAYLOAD") sawUnsignedPayload = true
-        const sigErr = verifySigV4(req, body, SK, "us-west-2", TOK)
-        if (sigErr) sigErrors.push(`${req.method} ${req.url}: ${sigErr}`)
-        const key = decodeURIComponent(url.pathname.replace(/^\/test-bucket\//, ""))
-        if (req.method === "HEAD") {
-          const val = objects.get(key)
-          if (!val) return void (res.writeHead(404), res.end())
-          res.writeHead(200, { "Content-Length": String(val.length) })
-          res.end()
-          return
-        }
-        if (req.method === "POST" && url.searchParams.has("uploads")) {
-          const uploadId = `mp-${++uploadSeq}`
-          uploads.set(uploadId, { key, parts: new Map() })
-          res.writeHead(200, { "Content-Type": "application/xml" })
-          res.end(`<InitiateMultipartUploadResult><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`)
-          return
-        }
-        if (req.method === "PUT" && url.searchParams.has("uploadId")) {
-          const up = uploads.get(url.searchParams.get("uploadId")!)
-          if (!up) return void (res.writeHead(404), res.end())
-          const num = Number(url.searchParams.get("partNumber"))
-          const etag = `"etag-${num}"`
-          up.parts.set(num, { etag, data: body })
-          res.writeHead(200, { ETag: etag })
-          res.end()
-          return
-        }
-        if (req.method === "POST" && url.searchParams.has("uploadId")) {
-          const uid = url.searchParams.get("uploadId")!
-          const up = uploads.get(uid)
-          if (!up) return void (res.writeHead(404), res.end())
-          const combined = Buffer.concat([...up.parts.entries()].sort((a, b) => a[0] - b[0]).map(([, p]) => p.data))
-          objects.set(up.key, combined)
-          uploads.delete(uid)
-          res.writeHead(200, { "Content-Type": "application/xml" })
-          res.end(`<CompleteMultipartUploadResult><Key>${up.key}</Key></CompleteMultipartUploadResult>`)
-          return
-        }
-        if (req.method === "DELETE" && url.searchParams.has("uploadId")) {
-          uploads.delete(url.searchParams.get("uploadId")!)
-          res.writeHead(204)
-          res.end()
-          return
-        }
-        if (req.method === "PUT") {
-          objects.set(key, body)
-          res.writeHead(200)
-          res.end()
-          return
-        }
-        if (req.method === "GET") {
-          s3GetCount += 1
-          const val = objects.get(key)
-          if (!val) return void (res.writeHead(404), res.end())
-          const range = req.headers.range
-          if (range) {
-            const rm = /^bytes=(\d+)-(\d*)$/.exec(String(range))
-            if (rm) {
-              const start = Number(rm[1])
-              const end = rm[2] ? Math.min(Number(rm[2]), val.length - 1) : val.length - 1
-              if (stallRangeStart !== null && start === stallRangeStart && !stalledOnce) {
-                stalledOnce = true
-                // Deliberately hold connection open without sending headers so read_timeout triggers retry.
-                setTimeout(() => { if (!res.writableEnded) res.destroy() }, 1500)
-                return
-              }
-              const slice = val.subarray(start, end + 1)
-              res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${val.length}`, "Content-Length": String(slice.length) })
-              res.end(slice)
-              return
-            }
-          }
-          res.writeHead(200, { "Content-Length": String(val.length) })
-          res.end(val)
-          return
-        }
-        res.writeHead(400)
-        res.end()
-      })
-    })
-    await new Promise<void>((r) => s3Srv.listen(0, "127.0.0.1", r))
-    const s3Port = (s3Srv.address() as { port: number }).port
-
-    // Build a real compressed tar archive (> 20 KiB so multi-batch presigned multipart + ranged GET exercise).
-    const bigSrc = join(dir, "big-src")
-    mkdirSync(join(bigSrc, "upper"), { recursive: true })
-    const pseudoRandom = randomBytes(64 * 1024)
-    writeFileSync(join(bigSrc, "upper", "payload.bin"), pseudoRandom)
-    const zstCheck = spawnSync("zstd", ["--version"])
-    const useZstd = zstCheck.status === 0
-    const comp = useZstd ? "zstd" : "gzip"
-    const ext = useZstd ? "zst" : "gz"
-    const tarR = spawnSync("bash", ["-c", useZstd ? `tar -cf - -C '${bigSrc}' upper | zstd -T0 -1 -c` : `tar -czf - -C '${bigSrc}' upper`])
-    expect(tarR.status).toBe(0)
-    const archiveBytes = Buffer.from(tarR.stdout)
-    expect(archiveBytes.length).toBeGreaterThan(20_000)
-
-    const cacheDir = join(dir, "cache")
-    const cacheCfg = join(dir, "cache-cfg.json")
-    const cacheReady = join(dir, "cache-ready")
-    const cacheKeyFile = join(dir, "cache-key")
-    writeFileSync(cacheKeyFile, CACHE_SECRET)
-    writeFileSync(cacheCfg, JSON.stringify({ listen: "127.0.0.1", port: 0, cache_dir: cacheDir, max_bytes: 2 * 1024 * 1024, hmac_key_file: cacheKeyFile, ready_file: cacheReady, allow_insecure_origin: true, allow_private_origin: true }))
-
-    const cacheProc = spawn(daemonBin!, ["blob-cache", cacheCfg], { stdio: ["ignore", "pipe", "pipe"] })
-    let cacheOut = ""
-    let cacheErr = ""
-    cacheProc.stdout.on("data", (d) => (cacheOut += String(d)))
-    cacheProc.stderr.on("data", (d) => (cacheErr += String(d)))
-
-    let snapProc: ReturnType<typeof spawn> | null = null
-    let snapOut = ""
-    let snapErr = ""
-    try {
-      const cachePort = await waitReadyFile(cacheReady, cacheProc, () => cacheErr)
-      const cacheBase = `http://127.0.0.1:${cachePort}`
-
-      // Standalone blob-cache HMAC auth, key validation, and Range checks
-      expect(await (await fetch(`${cacheBase}/health`)).text()).toBe("ok\n")
-      expect((await fetch(`${cacheBase}/blobs/snapshots/foo.tar.zst`)).status).toBe(403)
-      expect((await fetch(`${cacheBase}/blobs/snapshots/bad..key?exp=9999999999&sig=00`)).status).toBe(400)
-      expect((await fetch(`${cacheBase}/blobs/other/bad.bin?exp=9999999999&sig=00`)).status).toBe(400)
-      const traversalStatus = await new Promise<number>((resolve, reject) => {
-        import("node:http").then(({ request }) => {
-          const r = request({ hostname: "127.0.0.1", port: cachePort, path: "/blobs/../etc/passwd?exp=9999999999&sig=00", method: "GET" }, (resp) => {
-            resp.resume()
-            resolve(resp.statusCode ?? 0)
-          })
-          r.on("error", reject)
-          r.end()
-        })
-      })
-      expect(traversalStatus).toBe(400)
-      expect((await fetch(`${cacheBase}/blobs/snapshots/foo.tar.zst?exp=1&sig=deadbeef`)).status).toBe(403)
-
-      const seedKey = `snapshots/cold-base.tar.${ext}`
-      objects.set(seedKey, archiveBytes)
-
-      const podTokenFile = join(dir, "pod-token")
-      const snapToken = "sidecar-secret-token"
-      const snapTokenFile = join(dir, "snap-token")
-      const snapCfg = join(dir, "snap-cfg.json")
-      const snapReady = join(dir, "snap-ready")
-      writeFileSync(podTokenFile, POD_ID_TOKEN)
-      writeFileSync(snapTokenFile, snapToken)
-      writeFileSync(
-        snapCfg,
-        JSON.stringify({
-          listen: "127.0.0.1",
-          port: 0,
-          bucket: "test-bucket",
-          region: "us-west-2",
-          pod: "sbx-cache",
-          boot: "b00t1234",
-          image: "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-1",
-          arch: "arm64",
-          sandbox: "cache-sbx",
-          token: snapToken,
-          exit_id: "sbx-cache-b00t1234-exit",
-          restore_base: { id: "cold-base", data_key: seedKey, compression: comp, size_bytes: 0 },
-          part_size_bytes: 1024,
-          unsigned_payload: true,
-          cache_url: cacheBase,
-          cache_key_file: cacheKeyFile,
-          s3_endpoint: `http://127.0.0.1:${s3Port}`,
-          ready_file: snapReady,
-        }),
-      )
-
-      const spawnedSnap = spawn("python3", [SNAPSHOT_PY, snapCfg], {
-        env: {
-          PATH: process.env.PATH ?? "",
-          AWS_CONTAINER_CREDENTIALS_FULL_URI: `http://127.0.0.1:${idSrv.port}/v1/credentials`,
-          AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: podTokenFile,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      })
-      snapProc = spawnedSnap
-      spawnedSnap.stdout.on("data", (d) => (snapOut += String(d)))
-      spawnedSnap.stderr.on("data", (d) => (snapErr += String(d)))
-      const snapPort = await waitReadyFile(snapReady, spawnedSnap, () => snapErr)
-      const snapBase = `http://127.0.0.1:${snapPort}`
-      const hdr = { "X-Sbx-Snapshot-Token": snapToken }
-
-      // 1. Cold restore: misses cache -> parallel ranged S3 GET with simulated stall on chunk 1 -> retries=1 -> warms cache!
-      const restoreJson = join(dir, "restore.json")
-      writeFileSync(restoreJson, JSON.stringify({ base: { compression: comp } }))
-      const d1 = join(dir, "disk-1")
-      stallRangeStart = 8192
-      stalledOnce = false
-      const r1 = await runPy([
-        LAYER_PY, "restore", "--url", snapBase, "--token-file", snapTokenFile, "--disk", d1, "--restore-json", restoreJson,
-        "--range-threshold-bytes", "4096", "--range-chunk-bytes", "8192", "--read-timeout", "0.35",
-      ])
-      expect(r1.status).toBe(0)
-      expect(r1.stderr).toContain("mode=presigned_range")
-      expect(r1.stderr).toContain("retries=1")
-      expect(readFileSync(join(d1, "base", "upper", "payload.bin"))).toEqual(pseudoRandom)
-      const getsAfterCold = s3GetCount
-      expect(getsAfterCold).toBeGreaterThanOrEqual(2)
-
-      // Poll GET <cacheUrl> directly until background cache warm completes, then restore once with zero S3 GETs.
-      const presignInfo = await (await fetch(`${snapBase}/presign/restore?part=base`, { headers: hdr })).json() as { cacheUrl: string }
-      let warmed = false
-      for (let attempt = 0; attempt < 40; attempt++) {
-        if ((await fetch(presignInfo.cacheUrl)).status === 200) {
-          warmed = true
-          break
-        }
-        await Bun.sleep(50)
-      }
-      expect(warmed).toBe(true)
-      const getsBeforeHit = s3GetCount
-      const d2 = join(dir, "disk-2")
-      const rHit = await runPy([
-        LAYER_PY, "restore", "--url", snapBase, "--token-file", snapTokenFile, "--disk", d2, "--restore-json", restoreJson,
-        "--range-threshold-bytes", "4096", "--range-chunk-bytes", "8192",
-      ])
-      expect(rHit.status).toBe(0)
-      expect(rHit.stderr).toContain("mode=cache")
-      expect(readFileSync(join(d2, "base", "upper", "payload.bin"))).toEqual(pseudoRandom)
-      expect(s3GetCount).toBe(getsBeforeHit)
-
-      const signCacheGet = (blobKey: string) => {
-        const exp = Math.floor(Date.now() / 1000) + 300
-        const sig = createHmac("sha256", CACHE_SECRET).update(`GET\n${blobKey}\n\n${exp}`).digest("hex")
-        return `${cacheBase}/blobs/${blobKey}?exp=${exp}&sig=${sig}`
-      }
-      const waitCachedBytes = async (blobKey: string, expected: Buffer) => {
-        const getUrl = signCacheGet(blobKey)
-        for (let i = 0; i < 60; i++) {
-          const resp = await fetch(getUrl)
-          if (resp.status === 200) {
-            expect(Buffer.from(await resp.arrayBuffer()).equals(expected)).toBe(true)
-            return
-          }
-          await Bun.sleep(50)
-        }
-        throw new Error(`timeout waiting for cache warm of ${blobKey}`)
-      }
-
-      // 2. /presign/upload/init must not return cacheUrl (no synchronous write-through from sandbox).
-      const initProbe = await (await fetch(
-        `${snapBase}/presign/upload/init?id=sbx-cache-initcheck&compression=${comp}&part=upper&mode=single`,
-        { method: "POST", headers: hdr },
-      )).json() as Record<string, unknown>
-      expect(initProbe.cacheUrl).toBeUndefined()
-      expect((await fetch(`${snapBase}/abort?id=sbx-cache-initcheck&part=upper`, { method: "POST", headers: hdr })).status).toBe(200)
-
-      // Presigned direct multipart upload (> 16 parts) + async POST /warm after commit (no synchronous cache write-through).
-      const up1 = await runPyWithStdin(
-        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-up1", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
-        archiveBytes,
-      )
-      expect(up1.status).toBe(0)
-      expect(up1.stderr).toContain("mode=presigned_multipart")
-      expect(up1.stderr).not.toContain("cache=")
-      expect((await fetch(`${snapBase}/commit?id=sbx-cache-up1&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(objects.get(`snapshots/sbx-cache-up1.tar.${ext}`)).toEqual(archiveBytes)
-      await waitCachedBytes(`snapshots/sbx-cache-up1.tar.${ext}`, archiveBytes)
-
-      // Single-PUT presigned upload + async POST /warm on upper + docker=new after commit.
-      const smallBuf = Buffer.from("tiny-delta-zst")
-      const dockerBuf = Buffer.from("docker-state-blob")
-      const upSingle = await runPyWithStdin(
-        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-small", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
-        smallBuf,
-      )
-      expect(upSingle.status).toBe(0)
-      expect(upSingle.stderr).toContain("mode=presigned_single")
-      expect(upSingle.stderr).not.toContain("cache=")
-      const upDocker = await runPyWithStdin(
-        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-small", "--compression", comp, "--part", "docker", "--part-size-bytes", "1024"],
-        dockerBuf,
-      )
-      expect(upDocker.status).toBe(0)
-      expect((await fetch(`${snapBase}/commit?id=sbx-cache-small&kind=base&docker=new&docker_digest=cafebabe`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(objects.get(`snapshots/sbx-cache-small.tar.${ext}`)).toEqual(smallBuf)
-      expect(objects.get(`snapshots/sbx-cache-small.docker.tar.${ext}`)).toEqual(dockerBuf)
-      await waitCachedBytes(`snapshots/sbx-cache-small.tar.${ext}`, smallBuf)
-      await waitCachedBytes(`snapshots/sbx-cache-small.docker.tar.${ext}`, dockerBuf)
-
-      expect(snapOut).toContain("cache_warm=ok")
-      expect(cacheOut).toContain("phase=cache_warm")
-      expect(cacheOut).not.toContain("phase=cache_put")
-
-      // 3. Proxy fallback: when direct S3 from sandbox fails, upload (single & multipart) and restore seamlessly fall back to sidecar proxy!
-      blockDirectS3 = true
-      const upProxyMp = await runPyWithStdin(
-        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-fallback-mp", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
-        archiveBytes,
-      )
-      expect(upProxyMp.status).toBe(0)
-      expect(upProxyMp.stderr).toContain("mode=proxy")
-      expect(sawUnsignedPayload).toBe(true)
-      expect((await fetch(`${snapBase}/commit?id=sbx-cache-fallback-mp&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(objects.get(`snapshots/sbx-cache-fallback-mp.tar.${ext}`)).toEqual(archiveBytes)
-
-      const upProxySingle = await runPyWithStdin(
-        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-fallback-sm", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
-        smallBuf,
-      )
-      expect(upProxySingle.status).toBe(0)
-      expect(upProxySingle.stderr).toContain("mode=proxy")
-      expect((await fetch(`${snapBase}/commit?id=sbx-cache-fallback-sm&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
-      expect(objects.get(`snapshots/sbx-cache-fallback-sm.tar.${ext}`)).toEqual(smallBuf)
-
-      // Force proxy fallback on restore too (--proxy-only exercises /restore directly against snapshot.py ranged/chunked S3).
-      const dProxy = join(dir, "disk-proxy")
-      const rProxy = await runPy([
-        LAYER_PY, "restore", "--url", snapBase, "--token-file", snapTokenFile, "--disk", dProxy, "--restore-json", restoreJson, "--proxy-only",
-      ])
-      expect(rProxy.status).toBe(0)
-      expect(rProxy.stderr).toContain("mode=proxy")
-      expect(readFileSync(join(dProxy, "base", "upper", "payload.bin"))).toEqual(pseudoRandom)
-
-      expect(sigErrors).toEqual([])
-      expect(cacheErr).toBe("")
-      expect(snapErr).toBe("")
-    } finally {
-      await stopChild(cacheProc)
-      await stopChild(snapProc)
-      await idSrv.close()
-      await new Promise<void>((done) => s3Srv.close(() => done()))
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  test.skipIf(!daemonBin)("sbx-node-daemon blob-cache enforces HMAC, immutability, Range, and LRU eviction", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "sbx-lru-"))
-    const key = "test-hmac-key"
-    const cacheDir = join(dir, "cache")
-    const cfg = join(dir, "cfg.json")
-    const ready = join(dir, "ready")
-    writeFileSync(cfg, JSON.stringify({ listen: "127.0.0.1", port: 0, cache_dir: cacheDir, max_bytes: 20, hmac_key: key, ready_file: ready }))
-    const proc = spawn(daemonBin!, ["blob-cache", cfg], { stdio: ["ignore", "pipe", "pipe"] })
-    let errOut = ""
-    proc.stderr.on("data", (d) => (errOut += String(d)))
-
-    const signUrl = (op: string, blobKey: string, exp: number, origin = "") => {
-      const originHash = origin ? createHash("sha256").update(origin).digest("hex") : ""
-      const sig = createHmac("sha256", key).update(`${op}\n${blobKey}\n${originHash}\n${exp}`).digest("hex")
-      return { exp, sig }
-    }
-
-    try {
-      const port = await waitReadyFile(ready, proc, () => errOut)
-      const base = `http://127.0.0.1:${port}`
-      const future = Math.floor(Date.now() / 1000) + 300
-
-      // Put 12-byte blob k1
-      const s1Put = signUrl("PUT", "snapshots/k1.tar.zst", future)
-      expect((await fetch(`${base}/blobs/snapshots/k1.tar.zst?exp=${s1Put.exp}&sig=${s1Put.sig}`, { method: "PUT", body: "0123456789ab" })).status).toBe(200)
-      // Immutable: second PUT to k1 with different content leaves original bytes intact
-      const put2 = await fetch(`${base}/blobs/snapshots/k1.tar.zst?exp=${s1Put.exp}&sig=${s1Put.sig}`, { method: "PUT", body: "XXXXXXXXXXXX" })
-      expect(await put2.json()).toMatchObject({ cached: true, existed: true })
-      const s1Get = signUrl("GET", "snapshots/k1.tar.zst", future)
-      const rangeResp = await fetch(`${base}/blobs/snapshots/k1.tar.zst?exp=${s1Get.exp}&sig=${s1Get.sig}`, { headers: { Range: "bytes=2-5" } })
-      expect(rangeResp.status).toBe(206)
-      expect(rangeResp.headers.get("content-range")).toBe("bytes 2-5/12")
-      expect(await rangeResp.text()).toBe("2345")
-
-      // Warm auth refuses wrong origin URL signature
-      const sWarmBad = signUrl("WARM", "snapshots/k2.tar.zst", future, "http://evil.invalid/x")
-      expect((await fetch(`${base}/warm/snapshots/k2.tar.zst?exp=${sWarmBad.exp}&sig=${sWarmBad.sig}`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: "http://other.invalid/y" }),
-      })).status).toBe(403)
-
-      // Oversized blob > max_bytes rejected with 413
-      const sBigPut = signUrl("PUT", "snapshots/big.tar.zst", future)
-      expect((await fetch(`${base}/blobs/snapshots/big.tar.zst?exp=${sBigPut.exp}&sig=${sBigPut.sig}`, { method: "PUT", body: "a".repeat(25) })).status).toBe(413)
-
-      // Put 12-byte blob k2 (12 + 12 = 24 > 20 max_bytes -> evicts k1 LRU!)
-      const s2Put = signUrl("PUT", "snapshots/k2.tar.zst", future)
-      expect((await fetch(`${base}/blobs/snapshots/k2.tar.zst?exp=${s2Put.exp}&sig=${s2Put.sig}`, { method: "PUT", body: "abcdefghijkl" })).status).toBe(200)
-      expect((await fetch(`${base}/blobs/snapshots/k1.tar.zst?exp=${s1Get.exp}&sig=${s1Get.sig}`)).status).toBe(404)
-      const s2Get = signUrl("GET", "snapshots/k2.tar.zst", future)
-      expect(await (await fetch(`${base}/blobs/snapshots/k2.tar.zst?exp=${s2Get.exp}&sig=${s2Get.sig}`)).text()).toBe("abcdefghijkl")
-      expect(errOut).toBe("")
-    } finally {
-      await stopChild(proc)
       rmSync(dir, { recursive: true, force: true })
     }
   })
@@ -2190,6 +1413,7 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
     expect(signSrv.status).toBe(0)
 
     const objects = new Map<string, Record<string, any>>()
+    const seededHttp = seedMap(objects, "node-1")
     objects.set("namespace//sbx", { kind: "Namespace", metadata: { name: "sbx" } })
     objects.set("runtimeclass//isolated-sandbox", { kind: "RuntimeClass", metadata: { name: "isolated-sandbox" } })
     objects.set("storageclass//sbx", { kind: "StorageClass", metadata: { name: "sbx" } })
@@ -2221,7 +1445,7 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
       }
     }
     const keyOf = (plural: string, nsName: string, name: string) => {
-      const clusterWide = new Set(["namespace", "runtimeclass", "storageclass", "nodepool", "priorityclass"])
+      const clusterWide = new Set(["namespace", "runtimeclass", "storageclass", "nodepool", "priorityclass", "nodes"])
       return `${plural}/${clusterWide.has(plural) ? "" : nsName}/${name}`
     }
 
@@ -2254,6 +1478,9 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
             nsName = parts[3]!
             plural = parts[4]!
             objName = parts[5]
+          } else if (parts[2]) {
+            plural = parts[2]
+            objName = parts[3]
           }
         } else if (parts[0] === "apis") {
           if (parts[3] === "namespaces") {
@@ -2281,7 +1508,8 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
                       : plural
 
         if (req.method === "GET") {
-          if (plural === "services" && objName) serviceGetCount++
+          const sharedSvcNames = new Set(["sbx-snapshot", "sbx-edge", "sbx-egress", "sbx-blob-cache", "sbx-agent-gateway"])
+          if (plural === "services" && objName && !sharedSvcNames.has(objName)) serviceGetCount++
           if (url.searchParams.get("watch") === "true") {
             const labelSelector = url.searchParams.get("labelSelector")
             const fieldSelector = url.searchParams.get("fieldSelector")
@@ -2411,6 +1639,7 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
       const kubectlCalls: Array<ReadonlyArray<string>> = []
       const transport: NitroTransport = {
         ...fake.transport,
+        execWs: undefined,
         fetch: defaultNitroTransport.fetch,
         exec: async (cmd, args, options) => {
           if (cmd === "kubectl") {
@@ -2436,6 +1665,8 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
       const prevFetch = transport.fetch!
       const wrappedTransport: NitroTransport = {
         ...transport,
+        sharedProxyClient: seededHttp.sharedProxyClient,
+        agentClient: seededHttp.agentClient,
         fetch: async (url, init) => {
           if (url.startsWith("https://127.0.0.1:")) return prevFetch(url, init)
           const target = init?.headers?.["x-amz-target"] ?? ""
@@ -2473,12 +1704,13 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
       expect(elapsedMs).toBeLessThan(1000)
       expect(kubectlCalls).toEqual([])
       expect(serviceGetCount).toBe(0)
-      await run(made.awaitSidecars!)
+      expect(made.awaitSidecars).toBeUndefined()
 
-      const cfg = objects.get("configmaps/sbx/sbx-api-cfg")!
-      expect(cfg.data.hosts).toContain("172.20.99.")
-      expect(cfg.data["snapshot-url"]).toMatch(/^http:\/\/172\.20\.99\.\d+:8080$/)
+      const claimPayload = seededHttp.claims.at(-1)!.claim
+      expect(claimPayload.hosts).toBe("172.20.8.11 edge # sbx-nitro\n172.20.8.12 api.github.com # sbx-nitro\n")
+      expect(claimPayload.snapshotUrl).toBe("http://172.20.8.10:8080")
       expect(objects.get("pods/sbx/sbx-api")!.spec.enableServiceLinks).toBe(false)
+      for (let i = 0; i < 20 && !objects.get("pods/sbx/sbx-api")?.metadata?.annotations?.["sbxctl.dev/booted"]; i++) await Bun.sleep(5)
       expect(objects.get("pods/sbx/sbx-api")!.metadata.annotations["sbxctl.dev/booted"]).toBeTruthy()
 
       const exportsBefore401 = credExports
@@ -2507,8 +1739,8 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
       }, 25)
       const exited = await exitPromise
       expect("snapshot" in exited && exited.snapshot.startsWith("nitro:s3:sbx-api-")).toBe(true)
-      expect([...objects.keys()].filter((k) => k.startsWith("services/"))).toEqual([])
-      expect([...objects.keys()].filter((k) => k.startsWith("pods/"))).toEqual([])
+      expect([...objects.keys()].filter((k) => k.startsWith("services/sbx/"))).toEqual([])
+      expect([...objects.keys()].filter((k) => k.startsWith("pods/sbx/"))).toEqual([])
 
       objects.set("services/sbx/sbx-blob-cache", { kind: "Service", metadata: { name: "sbx-blob-cache", namespace: "sbx" } })
       const findings = await run(service.doctor!)
@@ -2567,40 +1799,6 @@ describe("guest boot speedups and reserve preemption", () => {
       expect(existsSync(join(root, "etc/ssl/certs/sbx-nitro-egress.pem"))).toBe(false)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf2], { encoding: "utf8" }).status).not.toBe(0)
       expect(readFileSync(join(root, "etc/ssl/certs/ca-certificates.crt"), "utf8")).toContain(baseCa.caCert.trim())
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  test("egress.py EgressProxy generates a single multi-SAN EC certificate covering localhost and all routes", () => {
-    const dir = mkdtempSync(join(tmpdir(), "sbx-egress-san-"))
-    try {
-      const ca = generateEphemeralCa("egress-san-test")
-      const py = `
-import importlib.util, glob, json
-spec = importlib.util.spec_from_file_location("egress_mod", ${JSON.stringify(resolve(import.meta.dir, "../src/providers/nitro/guest/egress.py"))})
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-proxy = mod.EgressProxy({
-  "ca_dir": ${JSON.stringify(dir)},
-  "ca_cert": ${JSON.stringify(ca.caCert)},
-  "ca_key": ${JSON.stringify(ca.caKey)},
-  "routes": {"api.github.com": [], "api.anthropic.com": [], "uploads.github.com": [], "127.0.0.1": []},
-})
-crts = glob.glob(${JSON.stringify(join(dir, "certs/*.crt"))})
-print(json.dumps({"certs": crts, "shared": proxy.contexts["api.github.com"] is proxy.base}))
-`
-      const out = spawnSync("python3", ["-c", py], { encoding: "utf8" })
-      expect({ status: out.status, stderr: out.stderr }).toEqual({ status: 0, stderr: "" })
-      const parsed = JSON.parse(out.stdout) as { certs: string[]; shared: boolean }
-      expect(parsed.certs).toHaveLength(1)
-      expect(parsed.shared).toBe(true)
-      const ext = spawnSync("openssl", ["x509", "-in", parsed.certs[0]!, "-noout", "-ext", "subjectAltName"], { encoding: "utf8" })
-      expect(ext.stdout).toContain("DNS:localhost")
-      expect(ext.stdout).toContain("DNS:api.github.com")
-      expect(ext.stdout).toContain("DNS:api.anthropic.com")
-      expect(ext.stdout).toContain("DNS:uploads.github.com")
-      expect(ext.stdout).toContain("IP Address:127.0.0.1")
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -2948,6 +2146,7 @@ describe("direct K8s WebSocket exec, fast sleep, batch ls, and legacy concurrent
     const objects = new Map<string, Record<string, any>>([
       ["persistentvolumeclaims/sbx/sbx-api-disk", { kind: "PersistentVolumeClaim", metadata: { name: "sbx-api-disk", namespace: "sbx", annotations: { "sbxctl.dev/image": "img:1", "sbxctl.dev/arch": "arm64", "sbxctl.dev/booted": "b0" } } }],
     ])
+    const seededDestroy = seedMap(objects, "node-1")
     let svcSeq = 1
     let rv = 1
 
@@ -2958,8 +2157,10 @@ describe("direct K8s WebSocket exec, fast sleep, batch ls, and legacy concurrent
       async fetch(req) {
         const url = new URL(req.url)
         const parts = url.pathname.split("/").filter(Boolean)
-        const plural = parts[4] ?? ""
-        const name = parts[5]
+        const isNs = parts[2] === "namespaces" && parts.length >= 5
+        const nsName = isNs ? parts[3]! : ""
+        const plural = isNs ? (parts[4] ?? "") : (parts[2] ?? "")
+        const name = isNs ? parts[5] : parts[3]
         if (req.method === "GET" && url.searchParams.get("watch") === "true") {
           const stream = new ReadableStream({
             start(controller) {
@@ -2972,21 +2173,29 @@ describe("direct K8s WebSocket exec, fast sleep, batch ls, and legacy concurrent
           })
           return new Response(stream, { status: 200 })
         }
+        if (req.method === "GET" && !name) {
+          const prefix = isNs ? `${plural}/${nsName}/` : `${plural}//`
+          return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items: [...objects.entries()].filter(([k]) => k.startsWith(prefix)).map(([, o]) => o) })
+        }
         if (req.method === "GET" && name) {
-          const found = objects.get(`${plural}/sbx/${name}`)
+          const k = plural === "namespaces" ? `namespace//${name}` : `${plural}/${isNs ? nsName : ""}/${name}`
+          const found = objects.get(k)
           return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound" }, 404)
         }
         if (req.method === "POST") {
           const obj = JSON.parse(await req.text()) as Record<string, any>
           obj.metadata.resourceVersion = String(++rv)
           if (plural === "services") obj.spec.clusterIP = `172.20.1.${++svcSeq}`
-          if (plural === "pods") obj.status = { phase: "Running", podIP: "10.0.0.9", containerStatuses: [{ state: { running: {} } }] }
-          objects.set(`${plural}/sbx/${obj.metadata.name}`, obj)
+          if (plural === "pods") {
+            obj.status = { phase: "Running", podIP: "10.0.0.9", containerStatuses: [{ ready: true, state: { running: {} } }] }
+            obj.spec.nodeName ??= "node-1"
+          }
+          objects.set(`${plural}/${nsName}/${obj.metadata.name}`, obj)
           return Response.json(obj, 201)
         }
         if (req.method === "DELETE") {
           events.push(url.pathname)
-          if (url.pathname.endsWith("/pods")) {
+          if (url.pathname.endsWith("/pods") || url.pathname.endsWith("/pods/sbx-api")) {
             await podDeleteGate
             return Response.json({ kind: "List", items: [] })
           }
@@ -3005,6 +2214,8 @@ describe("direct K8s WebSocket exec, fast sleep, batch ls, and legacy concurrent
       const transport: NitroTransport = {
         ...defaultNitroTransport,
         sleep: async () => {},
+        sharedProxyClient: seededDestroy.sharedProxyClient,
+        agentClient: seededDestroy.agentClient,
         exec: async (cmd) => {
           if (cmd === "aws") return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIA", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
           return { code: 0, stdout: "", stderr: "" }
@@ -3023,7 +2234,7 @@ describe("direct K8s WebSocket exec, fast sleep, batch ls, and legacy concurrent
       const inst = await create(service, { image: { snapshot: "nitro:disk:sbx-api-disk" } })
       await go(inst.destroy!)
       expect(events.some((p) => p.endsWith("/persistentvolumeclaims/sbx-api-disk"))).toBe(true)
-      expect(events.some((p) => p.endsWith("/pods"))).toBe(true)
+      expect(events.some((p) => p.includes("/pods"))).toBe(true)
     } finally {
       server.stop(true)
       rmSync(`${ownPrefix}.kubeconfig`, { force: true })
@@ -3116,7 +2327,7 @@ EOF
       fake.calls.length = 0
 
       await on(engine.sleep("api"))
-      expect(fake.calls.some((c) => c.cmd === "kubectl" && c.args.includes("--stop-first") && c.args.includes("--snapshot"))).toBe(true)
+      expect(fake.execs.some((e) => e.command.startsWith("--snapshot ") && !e.inSandbox)).toBe(true)
       expect(fake.execs.some((e) => e.command.includes("/run/sbx/stop.sh"))).toBe(false)
       expect((store.get("api")!.plugins.core as Record<string, unknown>).leftovers).toBeUndefined()
 
@@ -3150,6 +2361,7 @@ EOF
       status: { phase: "Running" },
     }
     const objects = new Map<string, Record<string, any>>([["pods/sbx/sbx-api", oldPod]])
+    const seededWait = seedMap(objects, "node-1")
     let rv = 10
     let svcSeq = 1
     let watchedDeletion = false
@@ -3161,8 +2373,10 @@ EOF
       async fetch(req) {
         const url = new URL(req.url)
         const parts = url.pathname.split("/").filter(Boolean)
-        const plural = parts[4] ?? ""
-        const name = parts[5]
+        const isNs = parts[2] === "namespaces" && parts.length >= 5
+        const nsName = isNs ? parts[3]! : ""
+        const plural = isNs ? (parts[4] ?? "") : (parts[2] ?? "")
+        const name = isNs ? parts[5] : parts[3]
         if (req.method === "GET" && url.searchParams.get("watch") === "true") {
           const stream = new ReadableStream({
             start(controller) {
@@ -3180,7 +2394,8 @@ EOF
               }
               if (existing) {
                 setTimeout(() => {
-                  existing.status = { phase: "Running", podIP: "10.0.0.9", containerStatuses: [{ state: { running: {} } }] }
+                  existing.status = { phase: "Running", podIP: "10.0.0.9", containerStatuses: [{ ready: true, state: { running: {} } }] }
+                  existing.spec.nodeName ??= "node-1"
                   try {
                     controller.enqueue(enc.encode(JSON.stringify({ type: "MODIFIED", object: existing }) + "\n"))
                   } catch {}
@@ -3191,12 +2406,13 @@ EOF
           return new Response(stream, { status: 200 })
         }
         if (req.method === "GET" && name) {
-          const found = objects.get(`${plural}/sbx/${name}`)
+          const k = plural === "namespaces" ? `namespace//${name}` : `${plural}/${isNs ? nsName : ""}/${name}`
+          const found = objects.get(k)
           return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound" }, 404)
         }
         if (req.method === "POST") {
           const obj = JSON.parse(await req.text()) as Record<string, any>
-          const k = `${plural}/sbx/${obj.metadata.name}`
+          const k = `${plural}/${nsName}/${obj.metadata.name}`
           if (objects.has(k)) return Response.json({ status: "Failure", reason: "AlreadyExists", code: 409 }, 409)
           obj.metadata.resourceVersion = String(++rv)
           if (plural === "services") obj.spec.clusterIP = `172.20.2.${++svcSeq}`
@@ -3205,14 +2421,15 @@ EOF
           return Response.json(obj, 201)
         }
         if (req.method === "PATCH") {
-          const cur = objects.get(`${plural}/sbx/${name}`)
+          const cur = objects.get(`${plural}/${nsName}/${name}`)
           if (!cur) return Response.json({ status: "Failure", reason: "NotFound" }, 404)
           const patch = JSON.parse(await req.text()) as Record<string, any>
           if (patch.metadata?.annotations) cur.metadata.annotations = { ...(cur.metadata.annotations ?? {}), ...patch.metadata.annotations }
           return Response.json(cur)
         }
         if (req.method === "GET" && !name) {
-          const items = [...objects.entries()].filter(([k]) => k.startsWith(`${plural}/sbx/`)).map(([, o]) => o)
+          const prefix = isNs ? `${plural}/${nsName}/` : `${plural}//`
+          const items = [...objects.entries()].filter(([k]) => k.startsWith(prefix)).map(([, o]) => o)
           return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items })
         }
         return Response.json({ kind: "List", items: [] })
@@ -3226,6 +2443,8 @@ EOF
       const transport: NitroTransport = {
         ...fake.transport,
         sleep: async () => {},
+        sharedProxyClient: seededWait.sharedProxyClient,
+        agentClient: seededWait.agentClient,
         exec: async (cmd, args) => {
           if (cmd === "aws" && args[0] === "configure") {
             return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAWD", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
@@ -3407,8 +2626,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
       const standbyDisk = join(dir, "s-disk")
       const standbyRoot = join(dir, "s-root")
       mkdirSync(standbyRun, { recursive: true })
-      mkdirSync(standbyBin, { recursive: true })
-      writeFileSync(join(standbyBin, "launch.sh"), readFileSync(launchPath, "utf8"), { mode: 0o755 })
+      stageGuestRuntime(standbyBin, ["launch.sh"])
       writeFileSync(join(standbyBin, "layer.py"), "# stub layer.py\n")
 
       const t0 = performance.now()
@@ -3661,13 +2879,13 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
     const warmJson = JSON.parse(await ephHarness.runCmd("reserve", { count: "2", ttl: "1h", warm: true, wait: true, json: true }))
     expect(warmJson).toMatchObject({ warm: true, slots: 2, ready: 2, cpu: 2, memoryMiB: 4096 })
 
-    const cmNames = fake.names("configmap").filter((n) => n.startsWith("sbx-standby-cfg-"))
+    const cmNames = fake.names("configmap").filter((n) => n.startsWith("sbx-runtime-"))
     expect(cmNames).toHaveLength(1)
     expect(fake.the("pod", `warm-${warmJson.id}-1`)!.metadata.labels["sbxctl.dev/role"]).toBe("standby")
     expect(fake.the("pod", `warm-${warmJson.id}-1`)!.spec.priorityClassName).toBeUndefined()
     expect(fake.the("pod", `warm-${warmJson.id}-1`)!.spec.containers[0].command).toEqual([
       "bash",
-      "/run/sbx-standby-bin/launch.sh",
+      "/run/sbx-runtime/launch.sh",
       "--standby",
       "3600",
       "30",
@@ -3696,9 +2914,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
     writeFileSync(join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1\n")
     const signed = spawnSync("openssl", ["x509", "-req", "-in", join(dir, "k.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir, "ext.cnf")], { encoding: "utf8" })
 
-    const launchSh = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh"), "utf8")
-    const layerPy = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/layer.py"), "utf8")
-    const standbyCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
+    const standbyCfgHash = STANDBY_CFG_HASH
     const imgUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`
     const imgHash = createHash("sha256").update(imgUri).digest("hex").slice(0, 16)
 
@@ -3722,7 +2938,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
         annotations: { "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString() },
       },
       spec: { activeDeadlineSeconds: 90000, nodeName: "node-a" },
-      status: { phase: "Running", podIP: "10.0.0.21", startTime: ts, containerStatuses: [{ state: { running: {} } }] },
+      status: { phase: "Running", podIP: "10.0.0.21", startTime: ts, containerStatuses: [{ ready: true, state: { running: {} } }] },
     })
 
     const nowMs = Date.now()
@@ -3732,6 +2948,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
       ["pods/sbx/warm-aa-2", mkStandby("warm-aa-2", new Date(nowMs - 1000).toISOString())],
       ["pods/sbx/warm-aa-1", mkStandby("warm-aa-1", new Date(nowMs - 2000).toISOString())],
     ])
+    const seededClaim = seedMap(objects, "node-a", { withBlobCache: false })
     let rv = 20
     let svcSeq = 10
     let patchAttempts = 0
@@ -3745,25 +2962,29 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
       async fetch(req) {
         const url = new URL(req.url)
         const parts = url.pathname.split("/").filter(Boolean)
-        const plural = parts[4] ?? ""
-        const name = parts[5]
+        const isNs = parts[2] === "namespaces" && parts.length >= 5
+        const nsName = isNs ? parts[3]! : ""
+        const plural = isNs ? (parts[4] ?? "") : (parts[2] ?? "")
+        const name = isNs ? parts[5] : parts[3]
         if (req.method === "GET" && url.searchParams.get("watch") === "true") {
           return new Response(new ReadableStream({ start() {} }), { status: 200 })
         }
         if (req.method === "GET" && !name) {
-          const sel = url.searchParams.get("labelSelector")?.split(",").map((s) => s.split("=") as [string, string]) ?? []
+          const sel = url.searchParams.get("labelSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
+          const prefix = isNs ? `${plural}/${nsName}/` : `${plural}//`
           const items = [...objects.entries()]
-            .filter(([k, o]) => k.startsWith(`${plural}/sbx/`) && sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv))
+            .filter(([k, o]) => k.startsWith(prefix) && sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv))
             .map(([, o]) => o)
           return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items })
         }
         if (req.method === "GET" && name) {
-          const found = objects.get(`${plural}/sbx/${name}`)
+          const k = plural === "namespaces" ? `namespace//${name}` : `${plural}/${isNs ? nsName : ""}/${name}`
+          const found = objects.get(k)
           return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound" }, 404)
         }
         if (req.method === "POST") {
           const obj = JSON.parse(await req.text()) as Record<string, any>
-          const k = `${plural}/sbx/${obj.metadata.name}`
+          const k = `${plural}/${nsName}/${obj.metadata.name}`
           obj.metadata.resourceVersion = String(++rv)
           if (plural === "services") obj.spec.clusterIP = `172.20.9.${++svcSeq}`
           if (plural === "pods") obj.status = { phase: "Pending", containerStatuses: [] }
@@ -3775,7 +2996,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
           if (name === "warm-aa-2" && !allowWarm2) {
             return Response.json({ status: "Failure", reason: "Conflict", message: "test mismatch" }, 409)
           }
-          const cur = objects.get(`${plural}/sbx/${name}`)
+          const cur = objects.get(`${plural}/${nsName}/${name}`)
           if (!cur) return Response.json({ status: "Failure", reason: "NotFound" }, 404)
           const ops = JSON.parse(await req.text()) as Array<{ op: string; path: string; value?: any }>
           for (const op of ops) {
@@ -3793,9 +3014,9 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
           return Response.json(cur)
         }
         if (req.method === "DELETE") {
-          const sel = url.searchParams.get("labelSelector")?.split(",").map((s) => s.split("=") as [string, string]) ?? []
+          const sel = url.searchParams.get("labelSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
           for (const [k, o] of [...objects.entries()]) {
-            if (!k.startsWith(`${plural}/sbx/`)) continue
+            if (!k.startsWith(`${plural}/${nsName}/`)) continue
             if (name ? o.metadata.name === name : sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv)) {
               objects.delete(k)
             }
@@ -3814,6 +3035,8 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
       const transport: NitroTransport = {
         ...fake.transport,
         sleep: async () => {},
+        sharedProxyClient: seededClaim.sharedProxyClient,
+        agentClient: seededClaim.agentClient,
         exec: async (cmd, args) => {
           if (cmd === "aws" && args[0] === "configure") {
             return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIACLAIM", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
@@ -3862,20 +3085,12 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
       expect(made.awaitSidecars).toBeUndefined()
       expect(execCalls).toHaveLength(1)
       expect(execCalls[0]!.pod).toBe("warm-aa-1")
-      expect(execCalls[0]!.command).toEqual(["bash", "/run/sbx-standby-bin/launch.sh", "--claim"])
+      expect(execCalls[0]!.command).toEqual(["bash", "/run/sbx-runtime/launch.sh", "--claim"])
       const sent = JSON.parse(execCalls[0]!.stdin!)
       expect(sent.env).toEqual({ GIT_TERMINAL_PROMPT: "0" })
       expect(sent.command).toEqual(["bash", "-c", "echo runner"])
-      expect(sent.snapshotUrl).toMatch(/^http:\/\/172\.20\.9\.\d+:8080$/)
-
-      const snapPodKeys = [...objects.keys()].filter((k) => /^pods\/sbx\/sbx-api-sn-[0-9a-f]{8}$/.test(k))
-      expect(snapPodKeys).toHaveLength(1)
-      expect(objects.get(snapPodKeys[0]!)?.spec?.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution?.[0]?.preference?.matchExpressions?.[0]).toEqual({
-        key: "kubernetes.io/hostname",
-        operator: "In",
-        values: ["node-a"],
-      })
-      expect(JSON.parse(objects.get("secrets/sbx/sbx-api-snapshot")!.stringData["config.json"]).pod).toBe("warm-aa-1")
+      expect(sent.snapshotUrl).toBe("http://172.20.8.10:8080")
+      expect([...seededClaim.sessions.values()].some((s) => s.payload.podName === "warm-aa-1")).toBe(true)
 
       const snapOut = await go(made.snapshot)
       expect(snapOut).toStartWith("nitro:s3:warm-aa-1-")
@@ -3889,7 +3104,6 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
 
       await go(made.terminate)
       expect(objects.has("pods/sbx/warm-aa-1")).toBe(false)
-      expect(objects.has(snapPodKeys[0]!)).toBe(false)
       expect(objects.has("pods/sbx/warm-aa-2")).toBe(true)
 
       // Waking from an S3 snapshot claims warm-aa-2 and populates signed directRestoreJson.
@@ -3909,6 +3123,833 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
       rmSync(`${ownPrefix}.kubeconfig`, { force: true })
       rmSync(`${ownPrefix}.token`, { force: true })
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, and 852c96a", () => {
+  const makePr5Harness = async (opts: { readonly deferPatch?: boolean; readonly podStartsPending?: boolean; readonly sharedNamespace?: string } = {}) => {
+    const fake = fakeNitro()
+    const imgUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`
+    const imgHash = createHash("sha256").update(imgUri).digest("hex").slice(0, 16)
+    fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+
+    const [blobCacheKey, adminKey, snapAdminKey, agentMasterKey] = [randomBytes(32).toString("hex"), randomBytes(32).toString("hex"), randomBytes(32).toString("hex"), randomBytes(32).toString("hex")]
+    const edgeCa = generateEphemeralCa("profile-edge-ca")
+    const secretsByName = new Map<string, Record<string, string>>([
+      ["sbx-edge-ca", { SBX_CA_CERT: edgeCa.caCert, SBX_CA_KEY: edgeCa.caKey }],
+      ["sbx-github-cole", { SBX_GH_TOKEN_COLE: "ghp_cole_initial", SBX_GH_LOGIN_COLE: "cole" }],
+      ["egress-api", { API_KEY: "sk-live-secret" }],
+    ])
+
+    let patchGateResolve: (() => void) | null = null
+    let patchGatePromise: Promise<void> | null = opts.deferPatch ? new Promise<void>((res) => (patchGateResolve = res)) : null
+    let [failPatchNext, returnDeletingOnPatch, failProxyAuthOnce, failDelete401Once] = [false, false, false, false]
+    const ns = opts.sharedNamespace ?? "sbx"
+
+    const srv = createFakeK8sServer({
+      initialNodes: [mkNode("node-w2", { cpu: "64", memory: "128Gi", zone: "us-west-2a", internalIp: "10.0.2.10", images: [imgUri] })],
+      newPodPhase: opts.podStartsPending ? "Pending" : "Running",
+      newPodNodeName: "node-w2",
+      onPatchPod: async (_name, _ops, cur) => {
+        if (patchGatePromise) await patchGatePromise
+        if (failPatchNext) { failPatchNext = false; return Response.json({ status: "Failure", reason: "InternalError", message: "simulated patch failure" }, { status: 500 }) }
+        if (returnDeletingOnPatch && cur) cur.metadata.deletionTimestamp = new Date().toISOString()
+        return null
+      },
+      onDeletePod: (name) => (stubs.orderEvents.push(`k8s:delete:${name}`), null),
+    })
+    const seeded = seedSharedProxiesOnFakeK8s(srv, { namespace: ns, nodeNames: ["node-w2"], adminKey, snapshotAdminKey: snapAdminKey, agentMasterKey, blobCacheKey })
+
+    const claimHandlers: Array<(target: AgentTarget, payload: Record<string, unknown>, onLine: (l: string) => void, signal?: AbortSignal) => Promise<AgentClaimStreamResult>> = []
+    const rollbackHandlers: Array<(target: AgentTarget, payload: Record<string, unknown>, onLine?: (l: string) => void) => Promise<AgentClaimStreamResult>> = []
+    let onAgentExec: ((target: AgentTarget, req: any) => Promise<AgentExecResult>) | null = null
+    const emitReady = async (prefix: string, ip: string, pairPath: string, onLine?: (l: string) => void) => {
+      onLine?.(`S:${prefix}`); onLine?.(`E:ts:ip=${ip}`); onLine?.(`P:https://pair.example/${pairPath}`); onLine?.("S:ready")
+    }
+    const stubs = makeStubProxyAndAgentClients(srv, {
+      onPutSession: async () => { if (failProxyAuthOnce) { failProxyAuthOnce = false; throw new SharedProxyError("unauthorized", 401, "unauthorized", "direct") } },
+      onDeleteSession: async () => { if (failDelete401Once) { failDelete401Once = false; stubs.orderEvents.push("proxy:delete:401"); throw new SharedProxyError("unauthorized", 401, "unauthorized", "direct") } },
+      onClaimStream: async (t, p, onLine, s) => {
+        const custom = claimHandlers.shift()
+        return custom ? custom(t, p, onLine, s) : { status: 200, topology: "direct", done: emitReady("booting", "100.64.0.9", "abc", onLine) }
+      },
+      onRollbackStream: async (t, p, onLine) => {
+        const custom = rollbackHandlers.shift()
+        return custom ? custom(t, p, onLine) : { status: 200, topology: "direct", done: emitReady("restoring", "100.64.0.9", "rb", onLine) }
+      },
+      onExec: async (t, req) => onAgentExec ? onAgentExec(t, req) : { code: 0, stdout: `agent:${req.cmd.join(" ")}`, stderr: "" },
+    })
+    delete (stubs.agentClient as any).claimWithSession
+
+    const wsExecCalls: Array<{ pod: string; command: ReadonlyArray<string>; stdin?: string }> = []
+    const wsPortForwardCalls: number[] = []
+    const clusterName = `pr5-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+    const ownPrefix = join(STATE_DIR, "nitro", `us-west-2-${clusterName}`)
+    const transport = makeK8sTransport(srv, fake, {
+      sharedProxyClient: stubs.sharedProxyClient,
+      agentClient: stubs.agentClient,
+      execWs: async (url, execOpts) => {
+        const u = new URL(url)
+        const command = u.searchParams.getAll("command")
+        wsExecCalls.push({ pod: u.pathname.split("/").filter(Boolean)[5]!, command, ...(execOpts?.stdin !== undefined ? { stdin: execOpts.stdin } : {}) })
+        const out = command.includes("--stream") ? "S:booting\nS:ready\n" : ""
+        if (out) execOpts?.onStdout?.(out)
+        return { code: 0, stdout: out, stderr: "" }
+      },
+      portForwardWs: async () => (wsPortForwardCalls.push(1), { localPort: 45555 }),
+      onAwsFetch: async (url, init) => {
+        if (url.startsWith("https://sts.") || url.startsWith("https://eks.") || (url.startsWith("https://s3.") && url.includes("?location"))) return null
+        if (url.startsWith("https://secretsmanager.")) {
+          const { SecretId } = JSON.parse(String(init?.body ?? "{}")) as { SecretId?: string }
+          const sec = secretsByName.get((SecretId ?? "").replace(/^sbx\/secret\//, ""))
+          return sec
+            ? { status: 200, headers: new Headers(), text: async () => JSON.stringify({ SecretString: JSON.stringify(sec) }), body: null }
+            : { status: 404, headers: new Headers(), text: async () => JSON.stringify({ __type: "ResourceNotFoundException" }), body: null }
+        }
+        return { status: 200, headers: new Headers(), text: async () => "{}", body: null }
+      },
+    })
+
+    const fullEdgeEgressSpec: SandboxSpec = {
+      env: { AWS_ACCESS_KEY_ID: "AKIASBXPLACEHOLDER00", AWS_SECRET_ACCESS_KEY: "placeholder", GIT_TERMINAL_PROMPT: "0" },
+      sidecars: [{
+        name: "edge",
+        image: { base: "debian:bookworm-slim", steps: [{ id: "edge-step", order: 1, commands: ["RUN echo edge"] }] },
+        command: ["python3", "/opt/sbx/edge.py"],
+        env: { SBX_INTERCEPT: "amazonaws.com,github.com", SBX_GITHUB_DOMAINS: "github.com,githubusercontent.com", AWS_REGION: "us-west-2", AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/sbx-edge-role" },
+        secrets: ["sbx-edge-ca", "sbx-github-cole"], identityToken: true, memoryMiB: 512, ports: [443],
+      }],
+      egress: [{ domain: "api.anthropic.com", secret: "egress-api", headers: { "x-api-key": "$API_KEY" } }],
+    }
+
+    return {
+      fake, srv, imgUri, imgHash, runtimeCfgHash: STANDBY_CFG_HASH, transport, clusterName, fullEdgeEgressSpec,
+      shared: {
+        adminKey, agentMasterKey, blobCacheKey, blobCacheIp: srv.pods.get("sbx-blob-cache-node-w2")!.status.podIP as string,
+        egressCaHash: seeded.egressCaHash, edgeSvcIp: seeded.edgeSvcIp, egressSvcIp: seeded.egressSvcIp, snapshotSvcIp: seeded.snapshotSvcIp,
+        nodeProxyPod: srv.pods.get("sbx-node-proxy-node-w2")!, snapshotProxyPod: srv.pods.get("sbx-snapshot-proxy-node-w2")!,
+      },
+      orderEvents: stubs.orderEvents, proxyCalls: stubs.proxyCalls, agentCalls: stubs.agentCalls,
+      claimHandlers, rollbackHandlers, wsExecCalls, wsPortForwardCalls,
+      emitPodWatchEvent: (type: "ADDED" | "MODIFIED" | "DELETED", obj: Record<string, any>) => srv.emitWatchEvent("pod", type, obj),
+      releasePatch: () => { patchGateResolve?.(); patchGatePromise = null },
+      setFailPatchNext: (v: boolean) => { failPatchNext = v },
+      setReturnDeletingOnPatch: (v: boolean) => { returnDeletingOnPatch = v },
+      setFailProxyAuthOnce: (v: boolean) => { failProxyAuthOnce = v },
+      setFailDelete401Once: (v: boolean) => { failDelete401Once = v },
+      setOnAgentExec: (fn: typeof onAgentExec) => { onAgentExec = fn },
+      cleanup: () => {
+        srv.stop(); setInProcessNitroScheduler(null)
+        for (const ext of [".kubeconfig", ".token", ".shared-proxies.json", ".blob-cache.json"]) rmSync(`${ownPrefix}${ext}`, { force: true })
+      },
+    }
+  }
+
+  type Pr5Harness = Awaited<ReturnType<typeof makePr5Harness>>
+  const mkPr5Standby = (h: Pr5Harness, name: string, ip: string, nonce: string, ts = new Date().toISOString()) =>
+    mkStandbyPod(name, {
+      image: h.imgUri, imageHash: h.imgHash, standbyCfgHash: h.runtimeCfgHash, nodeName: "node-w2", podIP: ip, resourceVersion: "50",
+      creationTimestamp: ts, startTime: ts, activeDeadlineSeconds: 90000, expires: new Date(Date.now() + 300_000).toISOString(), annotations: { [AGENT_NONCE_ANN]: nonce },
+    })
+  const pr5Req = (h: Pr5Harness, name: string, bundleB64: string, extra: Partial<CreateRequest> = {}): CreateRequest => ({
+    name, image: { spec: IMAGE }, cpu: 2, memoryMiB: 4096, timeoutSeconds: 3600, command: ["sleep", "infinity"], spec: h.fullEdgeEgressSpec, getCompactBundle: async () => bundleB64, ...extra,
+  })
+  const provideSvc = (h: Pr5Harness, transport = h.transport) =>
+    Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport }).layer)))
+  const slowClaimHandler = async (_t: AgentTarget, _p: Record<string, unknown>, onLine: (l: string) => void, signal?: AbortSignal): Promise<AgentClaimStreamResult> => ({
+    status: 200, topology: "direct", done: (async () => { onLine("S:booting"); await Bun.sleep(40); if (!signal?.aborted) onLine("S:ready") })(),
+  })
+
+  test("refuses create() explicitly when direct k8s or required shared proxies are missing and releases standby lease", async () => {
+    const fakeNoK8s = fakeNitro()
+    const svcNoK8s = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith(REGION, { transport: fakeNoK8s.kubectlTransport }).layer)))
+    await expect(Effect.runPromise(svcNoK8s.create(request(), { announceBuild: () => {} }))).rejects.toThrow(/requires direct EKS HTTPS access/)
+
+    const h = await makePr5Harness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      h.srv.pods.set("warm-leak-guard", mkPr5Standby(h, "warm-leak-guard", "10.77.2.199", "nonce-lg"))
+      h.srv.others.delete("secrets/sbx/sbx-agent-master")
+      const service = await provideSvc(h)
+      await expect(Effect.runPromise(service.create(request(), { announceBuild: () => {} }))).rejects.toThrow(/shared Nitro proxies/)
+      expect(reg.snapshotState(`us-west-2:${h.clusterName}:sbx`)?.standbyLeases).toEqual([])
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("warm-standby + AgentClient: 0 blocking EKS calls, 409 retry, async PATCH off hot path, find/alive while gated, S4 pre-delete, and C2 race", async () => {
+    const h = await makePr5Harness({ deferPatch: true })
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const now = Date.now()
+      h.srv.pods.set("warm-w2-2", mkPr5Standby(h, "warm-w2-2", "10.77.2.202", "nonce-w2-2", new Date(now - 1000).toISOString()))
+      h.srv.pods.set("warm-w2-1", mkPr5Standby(h, "warm-w2-1", "10.77.2.201", "nonce-w2-1", new Date(now - 2000).toISOString()))
+
+      const service = await provideSvc(h)
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName })
+      const awsSvc = createAwsServices(cfg, h.transport)
+      const cluster = createCluster(cfg, awsSvc, createImageBuilder(cfg, awsSvc, h.transport), h.transport)
+      await cluster.loadSharedProxyInfo()
+
+      h.claimHandlers.push(async () => ({ status: 409, topology: "direct" }))
+      h.claimHandlers.push(async (_t, _p, onLine) => ({
+        status: 200,
+        topology: "direct",
+        done: (async () => {
+          onLine("S:booting")
+          onLine("E:ts:ip=100.64.0.7")
+          onLine("P:https://pair.example/xyz")
+          onLine("S:ready")
+        })(),
+      }))
+
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+      reg.updateSnapshot(clusterKey, [...h.srv.nodes.values()], [...h.srv.pods.values()])
+      const reqBefore = h.srv.requests.length
+
+      const created = await Effect.runPromise(service.create(pr5Req(h, "sbx-fast", "H4sIAAAAAAAA/warm-bundle", { command: ["bash", "-c", "echo hi"] }), { announceBuild: () => {} }))
+      expect(created.id).toStartWith("nitro:pod:warm-w2-1:")
+      expect(created.bundleDelivered).toBe(true)
+      expect(h.srv.requests.slice(reqBefore).filter((c) => c.method === "POST")).toEqual([])
+      const claims = h.agentCalls.filter((c) => c.op === "claimStream")
+      expect(claims).toHaveLength(2)
+      expect(claims[1]!.target.podToken).toBe(derivePodAgentToken(h.shared.agentMasterKey, "sbx", "warm-w2-1", "nonce-w2-1").podToken)
+      expect(claims[1]!.payload.env.AWS_ACCESS_KEY_ID).toMatch(/^AKIASBX[A-Z2-7]{13}$/)
+
+      // streamBoot, find(), and alive() succeed while async K8s PATCH is still gated!
+      const seenLines: string[] = []
+      expect((await Effect.runPromise(created.streamBoot!("", (l) => seenLines.push(l)))).ok).toBe(true)
+      expect(seenLines).toEqual(["S:booting", "E:ts:ip=100.64.0.7", "P:https://pair.example/xyz", "S:ready"])
+      expect(await Effect.runPromise(service.find(created.id))).not.toBeNull()
+      expect(await Effect.runPromise(created.alive)).toBe(true)
+
+      h.releasePatch()
+      await waitUntil(() => h.srv.pods.get("warm-w2-1")?.metadata?.labels?.["sbxctl.dev/role"] === "sandbox")
+      expect(h.srv.pods.get("warm-w2-1")!.metadata.labels["sbxctl.dev/sandbox"]).toBe("sbx-fast")
+      expect(h.srv.pods.get("warm-w2-1")!.metadata.annotations[SHARED_PROXY_ANN]).toBe("1")
+
+      // S4: terminate retries 401 and deletes proxy sessions BEFORE single DELETE /pods/warm-w2-1!
+      h.orderEvents.length = 0
+      h.setFailDelete401Once(true)
+      await Effect.runPromise(created.terminate)
+      const k8sDelIdx = h.orderEvents.indexOf("k8s:delete:warm-w2-1")
+      expect(h.orderEvents[0]).toBe("proxy:delete:401")
+      expect(h.orderEvents.slice(0, k8sDelIdx).some((e) => e.startsWith("proxy:delete:8"))).toBe(true)
+      expect(k8sDelIdx).toBeGreaterThan(0)
+
+      // Mid-boot PATCH failure rejects streamBoot & deletes the pod cleanly.
+      h.srv.pods.delete("warm-w2-2")
+      reg.removePod(clusterKey, "warm-w2-2")
+      const w3 = mkPr5Standby(h, "warm-w2-3", "10.77.2.203", "nonce-w2-3")
+      h.srv.pods.set("warm-w2-3", w3)
+      h.emitPodWatchEvent("ADDED", w3)
+      await Bun.sleep(15)
+      h.claimHandlers.push(slowClaimHandler)
+      h.setFailPatchNext(true)
+      const failing = await Effect.runPromise(service.create(pr5Req(h, "sbx-patch-fail", "H4sIAAAAAAAA/fail"), { announceBuild: () => {} }))
+      expect(failing.id).toStartWith("nitro:pod:warm-w2-3:")
+      await expect(Effect.runPromise(failing.streamBoot!("", () => {}))).rejects.toThrow(/updating claimed standby pod/)
+      await waitUntil(() => !h.srv.pods.has("warm-w2-3"))
+      expect(h.srv.pods.has("warm-w2-3")).toBe(false)
+
+      // C2: deleting pod (deletionTimestamp set during claim PATCH) refuses streamBoot and cleans up!
+      const wDel = mkPr5Standby(h, "warm-w2-del", "10.77.2.204", "nonce-w2-del")
+      h.srv.pods.set("warm-w2-del", wDel)
+      h.emitPodWatchEvent("ADDED", wDel)
+      await Bun.sleep(15)
+      h.claimHandlers.push(slowClaimHandler)
+      h.setReturnDeletingOnPatch(true)
+      const deletingInst = await Effect.runPromise(service.create(pr5Req(h, "sbx-c2-del", "H4sIAAAAAAAA/c2"), { announceBuild: () => {} }))
+      await expect(Effect.runPromise(deletingInst.streamBoot!("", () => {}))).rejects.toThrow(/terminating/)
+      await waitUntil(() => !h.srv.pods.has("warm-w2-del"))
+      expect(h.srv.pods.has("warm-w2-del")).toBe(false)
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("cold --cold-agent + #76: single POST, 0 WATCH, ephemeral-storage+2Gi, unpackedBytes in session/directRestore, and exitSnapshot no-PVC guard", async () => {
+    const h = await makePr5Harness({ podStartsPending: true })
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const snapId = "snap-76-unpacked"
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          if (url.includes(`snapshots/${snapId}.json`)) {
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify({ version: 2, kind: "base", id: snapId, image: h.imgUri, arch: "arm64", compression: "zstd", dataKey: "snapshots/snap-76.tar.zst", sizeBytes: 1024, unpackedBytes: 2_147_483_648, createdAt: new Date().toISOString() }), body: null }
+          }
+          return origFetch(url, init)
+        },
+      }
+      const service = await provideSvc(h, transport)
+
+      h.claimHandlers.push(async () => { throw new AgentUnavailableError("agent claim unavailable (HTTP 503): starting") })
+      h.claimHandlers.push(async (_t, _p, onLine) => ({ status: 200, topology: "direct", done: (async () => onLine("S:ready"))() }))
+
+      const createP = Effect.runPromise(service.create(pr5Req(h, "sbx-cold-76", "H4sIAAAAAAAA/cold", { image: { snapshot: s3SnapshotId(snapId) }, command: ["bash", "-c", "echo hi"] }), { announceBuild: () => {} }))
+      await waitUntil(() => h.srv.pods.has("sbx-cold-76"))
+      const coldPod = h.srv.pods.get("sbx-cold-76")!
+      coldPod.spec.nodeName = "node-w2"
+      coldPod.status = { phase: "Running", podIP: "10.77.2.55", containerStatuses: [{ ready: true, state: { running: {} } }] }
+      h.emitPodWatchEvent("MODIFIED", coldPod)
+
+      const created = await createP
+      expect(coldPod.spec.containers[0].resources.requests["ephemeral-storage"]).toBe("32Gi")
+      expect(h.srv.requests.filter((r) => r.path.endsWith("/pods") && r.query.includes("fieldSelector=metadata.name"))).toEqual([])
+      expect(h.proxyCalls.find((c) => c.op === "put" && c.target.port === 8081)!.body.restoreBase.unpackedBytes).toBe(2_147_483_648)
+      const direct = JSON.parse(String(h.agentCalls.filter((c) => c.op === "claimStream").at(-1)!.payload.directRestoreJson))
+      expect(direct.base.unpackedBytes).toBe(2_147_483_648)
+
+      // Second cold create = literally 1 POST /pods!
+      const reqBefore2 = h.srv.requests.length
+      const create2P = Effect.runPromise(service.create(pr5Req(h, "sbx-cold-2", "H4sIAAAAAAAA/cold2"), { announceBuild: () => {} }))
+      await waitUntil(() => h.srv.pods.has("sbx-cold-2"))
+      const cold2 = h.srv.pods.get("sbx-cold-2")!
+      cold2.spec.nodeName = "node-w2"
+      cold2.status = { phase: "Running", podIP: "10.77.2.56", containerStatuses: [{ ready: true, state: { running: {} } }] }
+      h.emitPodWatchEvent("MODIFIED", cold2)
+      const created2 = await create2P
+      expect(h.srv.requests.slice(reqBefore2).filter((c) => c.method === "POST").map((r) => ({ method: r.method, path: r.path, query: r.query }))).toEqual([
+        { method: "POST", path: "/api/v1/namespaces/sbx/pods", query: "" },
+      ])
+
+      // #76: abandoned legacy PVC with matching BOOTED must NOT be returned when shared-proxy exited pod had no PVC mount!
+      const boot = created.id.split(":").pop()!
+      h.srv.others.set("persistentvolumeclaims/sbx/sbx-cold-76-disk", {
+        kind: "PersistentVolumeClaim",
+        metadata: { name: "sbx-cold-76-disk", namespace: "sbx", annotations: { "sbxctl.dev/booted": boot } },
+      })
+      coldPod.status.phase = "Succeeded"
+      expect(await Effect.runPromise(service.exitSnapshot(created.id, { waitSeconds: 1 }))).toEqual({ none: "its pod stopped without leaving a snapshot in S3" })
+      await Effect.runPromise(created2.terminate)
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("direct exec, stopAndSnapshot blob report, admitEdgePerson, openDirectTunnel, DaemonSet restart bulk re-sync, & Topology C fallback", async () => {
+    const h = await makePr5Harness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const service = await provideSvc(h)
+      h.setFailProxyAuthOnce(true)
+      const created = await Effect.runPromise(service.create(pr5Req(h, "sbx-ops", "H4sIAAAAAAAA/ops"), { announceBuild: () => {} }))
+
+      const reqBeforeExec = h.srv.requests.length
+      h.wsExecCalls.length = 0
+      expect((await Effect.runPromise(created.exec("echo hello"))).stdout).toBe("agent:bash -c echo hello")
+      expect((await Effect.runPromise(service.directExec!(created.id, "uname -a")))?.stdout).toBe("agent:bash -c uname -a")
+      expect(h.wsExecCalls).toHaveLength(0)
+      expect(h.srv.requests.slice(reqBeforeExec)).toEqual([])
+
+      h.setOnAgentExec(async () => ({ exitCode: 0, stdout: `${JSON.stringify({ localFlushedKeys: ["snapshots/wt-1.tar.zst"] })}\n`, stderr: "", topology: "direct" as const }))
+      await Effect.runPromise(created.snapshot)
+      expect(reg.findPeerBlobHost(`us-west-2:${h.clusterName}:sbx`, "snapshots/wt-1.tar.zst", "node-other", "sbx")?.podIp).toBe(h.shared.blobCacheIp)
+      h.setOnAgentExec(null)
+
+      await Effect.runPromise(created.admitEdgePerson!("ada", { token: "ghp_ada_token", login: "ada-gh" }))
+      const tun = await created.openDirectTunnel!(22)
+      expect(tun).not.toBeNull()
+      const rx = await new Promise<string>((r) => {
+        tun!.onData((c) => r(Buffer.from(c).toString("utf8")))
+        tun!.send(Buffer.from("ping"))
+      })
+      expect(rx).toBe("echo:ping")
+      tun!.close()
+      expect((await Effect.runPromise(created.connectToken(8080, "meta"))).url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+
+      // DaemonSet restart triggers automatic POST /admin/sessions/bulk re-sync including admitted person `ada`!
+      h.proxyCalls.length = 0
+      const np2 = structuredClone(h.shared.nodeProxyPod)
+      np2.metadata.uid = "uid-np-restarted"
+      np2.status.podIP = "10.77.9.99"
+      h.emitPodWatchEvent("MODIFIED", np2)
+      const sp2 = structuredClone(h.shared.snapshotProxyPod)
+      sp2.status.containerStatuses[0]!.restartCount = 1
+      h.emitPodWatchEvent("MODIFIED", sp2)
+      await waitUntil(() => h.proxyCalls.filter((c) => c.op === "bulk").length >= 2)
+      const bulks = h.proxyCalls.filter((c) => c.op === "bulk")
+      expect(bulks).toHaveLength(2)
+      expect(bulks.find((b) => b.target.port === 8445)!.body[0].edge.github.people.ada).toEqual({ token: "ghp_ada_token", login: "ada-gh" })
+      await Effect.runPromise(created.terminate)
+
+      // Topology C AgentUnavailableError falls back cleanly to K8s WS `--claim --stream`.
+      const tcPod = mkPr5Standby(h, "warm-topoc", "10.77.2.77", "nonce-tc")
+      h.srv.pods.set("warm-topoc", tcPod)
+      h.emitPodWatchEvent("ADDED", tcPod)
+      await Bun.sleep(10)
+      h.claimHandlers.push(async () => { throw new AgentUnavailableError("gateway unreachable") })
+      const tc = await Effect.runPromise(service.create(pr5Req(h, "sbx-topoc", "H4sIAAAAAAAA/tc"), { announceBuild: () => {} }))
+      expect(tc.id).toStartWith("nitro:pod:warm-topoc:")
+      expect(h.wsExecCalls[0]!.command).toEqual(["bash", "/run/sbx-runtime/launch.sh", "--claim", "--stream"])
+      await Effect.runPromise(tc.terminate)
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("Track 2: peerUrl signing in direct-restore.json and prewarmSnapshotBlobs direct -> portForward fallback", async () => {
+    const h = await makePr5Harness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    const pfReceived: Array<{ path: string; body: Record<string, any> }> = []
+    const pfServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        const u = new URL(req.url)
+        pfReceived.push({ path: `${u.pathname}${u.search}`, body: JSON.parse(await req.text()) })
+        return Response.json({ status: "warming" }, { status: 202 })
+      },
+    })
+    let pfOpened = 0
+    let pfClosed = 0
+    try {
+      h.srv.nodes.set("node-peer", mkNode("node-peer", { zone: "us-west-2a", internalIp: "10.0.2.20" }))
+      h.srv.pods.set("sbx-blob-cache-node-peer", {
+        kind: "Pod",
+        metadata: { name: "sbx-blob-cache-node-peer", namespace: "sbx", uid: "uid-bc-peer", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" } },
+        spec: { nodeName: "node-peer" },
+        status: { phase: "Running", podIP: "10.77.19.12", conditions: [{ type: "Ready", status: "True" }], containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }] },
+      })
+      h.srv.pods.set("warm-peer-1", mkPr5Standby(h, "warm-peer-1", "10.77.2.220", "nonce-p1"))
+
+      const snapId = "snap-peer-delta-1"
+      const manifest = {
+        version: 2,
+        kind: "delta",
+        id: snapId,
+        image: h.imgUri,
+        arch: "arm64",
+        compression: "zstd",
+        dataKey: "snapshots/delta-2.tar.zst",
+        sizeBytes: 2048,
+        base: { id: "base-1", dataKey: "snapshots/base-1.tar.zst", compression: "zstd", sizeBytes: 8192 },
+        dockerKey: "snapshots/docker-2.tar.zst",
+        dockerCompression: "zstd",
+        dockerSizeBytes: 4096,
+        createdAt: new Date().toISOString(),
+      }
+      const origFetch = h.transport.fetch!
+      const directWarmUrls: string[] = []
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          if (url.includes(`snapshots/${snapId}.json`)) return { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          if (url.startsWith(`http://${h.shared.blobCacheIp}:8081/warm/`)) throw new Error("ECONNREFUSED")
+          if (url.startsWith("http://10.77.19.12:8081/warm/")) {
+            directWarmUrls.push(url)
+            return { status: 202, headers: new Headers(), text: async () => JSON.stringify({ status: "warming" }), body: null }
+          }
+          if (url.startsWith(`http://127.0.0.1:${pfServer.port}/`)) {
+            const r = await fetch(url, { method: init?.method ?? "POST", headers: init?.headers, body: init?.body })
+            return { status: r.status, headers: r.headers, text: () => r.text(), body: r.body }
+          }
+          return origFetch(url, init)
+        },
+        portForwardWs: async () => {
+          pfOpened++
+          return { localPort: pfServer.port!, close: () => { pfClosed++ } }
+        },
+      }
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+      reg.report(clusterKey, { nodeName: "node-w2", blobs: ["snapshots/base-1.tar.zst"] })
+      reg.report(clusterKey, { nodeName: "node-peer", blobs: ["snapshots/delta-2.tar.zst", "snapshots/docker-2.tar.zst"] })
+
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName })
+      const aws = createAwsServices(cfg, transport)
+      const cluster = createCluster(cfg, aws, createImageBuilder(cfg, aws, transport), transport)
+      const service = await provideSvc(h, transport)
+
+      const inst = await Effect.runPromise(service.create(pr5Req(h, "sbx-peer", "H4sIAAAAAAAA/peer", { image: { snapshot: s3SnapshotId(snapId) } }), { announceBuild: () => {} }))
+      const direct = JSON.parse(String(h.agentCalls.find((c) => c.op === "claimStream")!.payload.directRestoreJson))
+      expect(direct.base.peerUrl).toBeUndefined()
+      expect(String(direct.delta.peerUrl)).toContain("http://10.77.19.12:8081/blobs/snapshots/delta-2.tar.zst")
+      expect(typeof direct.delta.peerSig).toBe("string")
+      expect(String(direct.docker.peerUrl)).toContain("http://10.77.19.12:8081/blobs/snapshots/docker-2.tar.zst")
+      await Effect.runPromise(inst.terminate)
+
+      expect(await cluster.prewarmSnapshotBlobs(["snapshots/eks-pf-base.tar.zst", "snapshots/eks-pf-docker.tar.zst"], { pin: true })).toEqual({ warmed: 4, failed: 0 })
+      expect(directWarmUrls).toHaveLength(2)
+      expect(pfOpened).toBe(1)
+      expect(pfClosed).toBe(1)
+      expect(pfReceived).toHaveLength(2)
+      const u = new URL(pfReceived[0]!.path, "http://127.0.0.1:8081")
+      const oh = createHash("sha256").update(pfReceived[0]!.body.url, "utf8").digest("hex")
+      expect(u.searchParams.get("sig")).toBe(createHmac("sha256", h.shared.blobCacheKey).update(`WARM:pin\nsnapshots/eks-pf-base.tar.zst\n${oh}\n${u.searchParams.get("exp") ?? ""}`, "utf8").digest("hex"))
+    } finally {
+      pfServer.stop(true)
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("validateRestoreSnapshot & rollbackInPlace: 0 EKS on same base, session updates, mismatch/unreachable null, and #84 scale-from-0", async () => {
+    const h = await makePr5Harness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const snapId = "sbx-rb-delta-2"
+      const initSnapId = "sbx-rb-init-1"
+      const crossBaseId = "sbx-rb-base-2"
+      const manifests = new Map<string, any>([
+        [initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, createdAt: "2026-12-09T00:00:00Z" }],
+        [snapId, { version: 2, id: snapId, kind: "delta", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-delta-2.tar.zst", compression: "zstd", sizeBytes: 2048, base: { id: "sbx-rb-base-1", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192 }, createdAt: "2026-12-09T00:00:00Z" }],
+        [crossBaseId, { version: 2, id: crossBaseId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-2.tar.zst", compression: "zstd", sizeBytes: 8192, createdAt: "2026-12-09T00:00:00Z" }],
+        ["snap-wrong-arch", { version: 2, id: "snap-wrong-arch", kind: "base", image: h.imgUri, arch: "amd64", dataKey: "snapshots/amd64.tar.zst", compression: "zstd", sizeBytes: 1024, createdAt: "2026-12-09T00:00:00Z" }],
+      ])
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          const m = /snapshots\/([^/?]+)\.json/.exec(url)
+          if (m && manifests.has(m[1]!)) return { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifests.get(m[1]!)!), body: null }
+          if (m) return { status: 404, headers: new Headers(), text: async () => "", body: null }
+          return origFetch(url, init)
+        },
+      }
+      const service = await provideSvc(h, transport)
+
+      await Effect.runPromise(service.validateRestoreSnapshot!(s3SnapshotId(initSnapId)))
+      manifests.delete(initSnapId)
+      expect(Exit.isFailure(await Effect.runPromiseExit(service.validateRestoreSnapshot!(s3SnapshotId(initSnapId))))).toBe(true)
+      manifests.set(initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, createdAt: "2026-12-09T00:00:00Z" })
+      expect(Exit.isFailure(await Effect.runPromiseExit(service.validateRestoreSnapshot!(diskSnapshotId("sbx-old-disk"))))).toBe(true)
+
+      const inst = await Effect.runPromise(service.create(pr5Req(h, "sbx-rb-fast", "H4sIAAAAAAAA/init", { image: { snapshot: s3SnapshotId(initSnapId) } }), { announceBuild: () => {} }))
+      await Effect.runPromise(inst.streamBoot!("", () => {}))
+      await Effect.runPromise(inst.admitEdgePerson!("bob", { token: "ghp_bob_live", login: "bob-login" }))
+
+      const reqBeforeRb = h.srv.requests.length
+      const proxyBefore = h.proxyCalls.length
+      const events: string[] = []
+      expect(await Effect.runPromise(inst.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: h.fullEdgeEgressSpec, getCompactBundle: async () => "H4sIAAAAAAAA/rb", onEvent: (e) => events.push(e) }))).toEqual({ restored: true })
+      expect(h.srv.requests.slice(reqBeforeRb)).toEqual([])
+      expect(events).toEqual(["S:restoring", "E:ts:ip=100.64.0.9", "P:https://pair.example/rb", "S:ready"])
+      expect((h.proxyCalls.slice(proxyBefore).find((c) => c.op === "put" && c.target.port === 8445)!.body as any).edge.github.people.bob).toEqual({ token: "ghp_bob_live", login: "bob-login" })
+
+      // Arch mismatch returns null cleanly; 409 rollback throws!
+      expect(await Effect.runPromise(inst.rollbackInPlace!({ snapshotId: s3SnapshotId("snap-wrong-arch"), spec: h.fullEdgeEgressSpec, getCompactBundle: async () => "H4sIAAAAAAAA/bad" }))).toBeNull()
+      h.rollbackHandlers.push(async () => ({ status: 409, topology: "direct" }))
+      await expect(Effect.runPromise(inst.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: h.fullEdgeEgressSpec, getCompactBundle: async () => "H4sIAAAAAAAA/409" }))).rejects.toThrow(/409|already/)
+
+      // Cross-base rollback patches BASE_SNAPSHOT_ANN!
+      const reqBeforeCross = h.srv.requests.length
+      await Effect.runPromise(inst.rollbackInPlace!({ snapshotId: s3SnapshotId(crossBaseId), spec: { env: {}, sidecars: [], egress: [] }, getCompactBundle: async () => "H4sIAAAAAAAA/cbase" }))
+      await waitUntil(() => h.srv.requests.slice(reqBeforeCross).some((r) => r.method === "PATCH"), 1000, 5)
+      expect(h.srv.pods.get(inst.id.split(":")[2]!)?.metadata?.annotations?.[BASE_SNAPSHOT_ANN]).toBe("snapshots/rb-base-2.tar.zst")
+      await Effect.runPromise(inst.terminate)
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+
+    // #84: scale-from-0 cluster (0 nodes / 0 DaemonSet pods until sandbox POST) preserves cold-agent mode!
+    const hz = await makePr5Harness({ sharedNamespace: "sbx-system" })
+    try {
+      setInProcessNitroScheduler(null)
+      const [savedNode, savedNp, savedSp] = ["node-w2", "sbx-node-proxy-node-w2", "sbx-snapshot-proxy-node-w2"].map((k) =>
+        structuredClone((k === "node-w2" ? hz.srv.nodes : hz.srv.pods).get(k)!),
+      ) as [any, any, any]
+      hz.srv.nodes.delete("node-w2")
+      hz.srv.pods.delete("sbx-node-proxy-node-w2")
+      hz.srv.pods.delete("sbx-snapshot-proxy-node-w2")
+      hz.srv.others.set("namespaces//sbx-system", { apiVersion: "v1", kind: "Namespace", metadata: { name: "sbx-system" } })
+      const origFetchZ = hz.transport.fetch!
+      const transportZ: NitroTransport = {
+        ...hz.transport,
+        fetch: async (url, init) => {
+          if (init?.method === "POST" && new URL(url).pathname === "/api/v1/namespaces/sbx/pods") {
+            hz.srv.nodes.set("node-w2", savedNode)
+            hz.srv.pods.set("sbx-node-proxy-node-w2", savedNp)
+            hz.srv.pods.set("sbx-snapshot-proxy-node-w2", savedSp)
+          }
+          return origFetchZ(url, init)
+        },
+      }
+      const svcZ = await provideSvc(hz, transportZ)
+      const zeroInst = await Effect.runPromise(svcZ.create(pr5Req(hz, "zero-node", "H4sIAAAAAAAA/z0"), { announceBuild: () => {} }))
+      expect(hz.srv.pods.get("zero-node")?.metadata?.annotations?.[SHARED_PROXY_ANN]).toBe("1")
+      expect(hz.proxyCalls.some((c) => c.op === "put" && c.target.port === 8445 && c.target.namespace === "sbx-system")).toBe(true)
+      await Effect.runPromise(zeroInst.terminate)
+    } finally {
+      hz.cleanup()
+    }
+  })
+
+  test("852c96a: tryClaimStandbyViaAgent claimWithSession fresh autoStart, :8081 failure cleanup, restore autoStart:false, & 404 fallback", async () => {
+    const h = await makePr5Harness({ deferPatch: true })
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const gwRequests: Array<{ path: string; body: any }> = []
+      const gwQueue: Array<(path: string, body: any) => Response> = []
+      const realClient = new AgentClient({
+        gatewayHmacKey: h.shared.agentMasterKey,
+        tcpProbe: async () => true,
+        fetch: async (input, init) => {
+          const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
+          const path = `${u.pathname}${u.search}`
+          const parsedBody = init?.body ? JSON.parse(String(init.body)) : null
+          gwRequests.push({ path, body: parsedBody })
+          return (gwQueue.shift() ?? (() => new Response(JSON.stringify({ ok: true }), { status: 200 })))(path, parsedBody)
+        },
+      })
+
+      let failSnapPutOnce = false
+      const baseProxy = h.transport.sharedProxyClient!
+      const wrappedProxyClient = {
+        ...baseProxy,
+        putSession: async (target: SharedProxyTarget, sessionId: string, payload: Record<string, unknown>) => {
+          if (failSnapPutOnce && target.port === 8081) { failSnapPutOnce = false; throw new SharedProxyError("snap fail", 500, "err", "direct") }
+          return baseProxy.putSession(target, sessionId, payload)
+        },
+      } as SharedProxyClient
+
+      const restoreSnapId = "snap-cs-restore-1"
+      const restoreManifest = { version: 2, kind: "delta", id: restoreSnapId, image: h.imgUri, arch: "arm64", compression: "zstd", dataKey: "snapshots/cs-delta.tar.zst", sizeBytes: 1024, base: { id: "base-cs-1", dataKey: "snapshots/cs-base.tar.zst", compression: "zstd", sizeBytes: 4096 }, createdAt: new Date().toISOString() }
+      const origFetch = h.transport.fetch!
+      const service = await provideSvc(h, {
+        ...h.transport, sharedProxyClient: wrappedProxyClient, agentClient: realClient,
+        fetch: async (url, init) => url.includes(`snapshots/${restoreSnapId}.json`) ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(restoreManifest), body: null } : origFetch(url, init),
+      })
+
+      const addStandby = async (name: string, ip: string, nonce: string) => {
+        const pod = mkPr5Standby(h, name, ip, nonce)
+        h.srv.pods.set(name, pod)
+        h.emitPodWatchEvent("ADDED", pod)
+        await Bun.sleep(10)
+      }
+
+      // 1a. Fresh boot: autoStart: true skips :8445 PUT & /v1/start!
+      h.srv.pods.set("warm-cs-1", mkPr5Standby(h, "warm-cs-1", "10.77.2.230", "nonce-cs-1"))
+      reg.updateSnapshot(`us-west-2:${h.clusterName}:sbx`, [...h.srv.nodes.values()], [...h.srv.pods.values()])
+      gwQueue.push((_p, body) => (expect(body.autoStart).toBe(true), new Response("S:booting\nS:ready\n", { status: 200, headers: { "X-Sbx-Session-Registered": "1", "X-Sbx-Agent-Started": "1" } })))
+      const fresh = await Effect.runPromise(service.create(pr5Req(h, "sbx-cs-fresh", "H4sIAAAAAAAA/cs1"), { announceBuild: () => {} }))
+      expect(gwRequests.map((r) => r.path)).toEqual(["/pods/10.77.2.230/v1/claim-session?stream=1"])
+      expect(h.proxyCalls.some((c) => c.op === "put" && c.target.port === 8445)).toBe(false)
+      const freshBootP = Effect.runPromise(fresh.streamBoot!("", () => {}))
+      h.releasePatch()
+      expect((await freshBootP).ok).toBe(true)
+      h.proxyCalls.length = 0
+      await Effect.runPromise(fresh.terminate)
+      expect(h.proxyCalls.filter((c) => c.op === "delete").map((c) => c.target.port).sort()).toEqual([8081, 8445])
+
+      // 1b. :8081 failure cleans up pod + :8445 session cleanly
+      await addStandby("warm-cs-fail", "10.77.2.231", "nonce-cs-f")
+      failSnapPutOnce = true
+      gwQueue.push(() => new Response("S:ready\n", { status: 200, headers: { "X-Sbx-Session-Registered": "1", "X-Sbx-Agent-Started": "1" } }))
+      const failInst = await Effect.runPromise(service.create(pr5Req(h, "sbx-cs-fail", "H4sIAAAAAAAA/fail"), { announceBuild: () => {} }))
+      await expect(Effect.runPromise(failInst.streamBoot!("", () => {}))).rejects.toThrow(/snap fail/)
+      expect(h.srv.pods.has("warm-cs-fail")).toBe(false)
+      expect(h.proxyCalls.some((c) => c.op === "delete" && c.target.port === 8445)).toBe(true)
+
+      // 2. Restore boot (autoStart: false): registers :8081 AFTER claimWithSession and BEFORE /v1/start!
+      await addStandby("warm-cs-restore", "10.77.2.232", "nonce-cs-r")
+      h.orderEvents.length = 0; gwRequests.length = 0
+      gwQueue.push((_p, body) => (expect(body.autoStart).toBe(false), h.orderEvents.push("gw:claim-session"), new Response("S:ready\n", { status: 200, headers: { "X-Sbx-Session-Registered": "1", "X-Sbx-Agent-Started": "0" } })))
+      gwQueue.push((p) => (expect(p).toBe("/pods/10.77.2.232/v1/start"), h.orderEvents.push("gw:start"), new Response("{}", { status: 200 })))
+      const restored = await Effect.runPromise(service.create(pr5Req(h, "sbx-cs-restore", "H4sIAAAAAAAA/csr", { image: { snapshot: s3SnapshotId(restoreSnapId) } }), { announceBuild: () => {} }))
+      expect((await Effect.runPromise(restored.streamBoot!("", () => {}))).ok).toBe(true)
+      expect(h.orderEvents.slice(0, 3)).toEqual(["gw:claim-session", "proxy:put:8081", "gw:start"])
+      await Effect.runPromise(restored.terminate)
+
+      // 3. 404 fallback + negative cache
+      await addStandby("warm-cs-404a", "10.77.2.233", "nonce-cs-4a")
+      gwRequests.length = 0; h.proxyCalls.length = 0
+      gwQueue.push(() => new Response('{"error":"not found"}', { status: 404 }), () => new Response("S:ready\n", { status: 200 }), () => new Response("{}", { status: 200 }))
+      const fb1 = await Effect.runPromise(service.create(pr5Req(h, "sbx-cs-404a", "H4sIAAAAAAAA/404a"), { announceBuild: () => {} }))
+      expect((await Effect.runPromise(fb1.streamBoot!("", () => {}))).ok).toBe(true)
+      expect(gwRequests.map((r) => r.path)).toEqual(["/pods/10.77.2.233/v1/claim-session?stream=1", "/pods/10.77.2.233/v1/claim?stream=1", "/pods/10.77.2.233/v1/start"])
+      expect(h.proxyCalls.filter((c) => c.op === "put").map((c) => c.target.port).sort()).toEqual([8081, 8445])
+      await Effect.runPromise(fb1.terminate)
+
+      realClient.close()
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("PR #100 fixes: RUNTIME_CFG_HASH covers all 6 scripts, rollbackInPlace CA guard + best-effort deleteSession, doctor 403 vs 404 & proxy checks", async () => {
+    const guestDir = join(import.meta.dir, "..", "src", "providers", "nitro", "guest")
+    const expectedHash = createHash("sha256")
+      .update(
+        ["launch.sh", "launch-disk.sh", "launch-snapshot.sh", "launch-restore.sh", "layer.py", "agent.py"]
+          .map((f) => readFileSync(join(guestDir, f), "utf8"))
+          .join("\0"),
+      )
+      .digest("hex")
+      .slice(0, 12)
+    expect(RUNTIME_CFG_HASH).toBe(expectedHash)
+
+    // doctor: 403 Forbidden on sysNs serviceaccounts emits info + still runs Pod Identity; missing agent-gateway/agent-master/pod readiness emits fix
+    const fake403 = fakeNitro()
+    fake403.objects.delete("serviceaccount/sbx/sbx-sidecar")
+    fake403.objects.delete("serviceaccount/sbx/sbx-snapshot")
+    const origFetch403 = fake403.transport.fetch!
+    const svc403 = await makeService(REGION, {
+      ...fake403,
+      transport: {
+        ...fake403.transport,
+        fetch: async (url, init) => {
+          if (url.includes("/namespaces/sbx-system/serviceaccounts/")) {
+            return { status: 403, headers: new Headers(), text: async () => JSON.stringify({ kind: "Status", code: 403, reason: "Forbidden", message: "forbidden" }), body: null }
+          }
+          return origFetch403(url, init)
+        },
+      },
+    } as FakeNitro)
+    const findings403 = await run(svc403.service.doctor!)
+    expect(findings403.filter((f) => f.level === "fix")).toEqual([])
+    expect(findings403.some((f) => f.level === "info" && f.label.includes("service account sbx-sidecar") && f.label.includes("403 Forbidden"))).toBe(true)
+    expect(findings403.some((f) => f.level === "info" && f.label.includes("service account sbx-snapshot") && f.label.includes("403 Forbidden"))).toBe(true)
+    expect(findings403.some((f) => f.level === "ok" && f.label === "pod identity for sbx-snapshot")).toBe(true)
+
+    const fakeMissingGw = fakeNitro()
+    fakeMissingGw.objects.delete("service/sbx-system/sbx-agent-gateway")
+    fakeMissingGw.objects.delete("secret/sbx-system/sbx-agent-master")
+    fakeMissingGw.objects.get("pod/sbx-system/sbx-node-proxy-node-1")!.status = { phase: "Pending" }
+    const svcMissingGw = await makeService(REGION, fakeMissingGw)
+    const missingFix = (await run(svcMissingGw.service.doctor!)).find((f) => f.level === "fix" && f.label.startsWith("shared node proxies"))
+    expect(missingFix?.label).toContain("sbx-agent-gateway")
+    expect(missingFix?.label).toContain("sbx-agent-master")
+    expect(missingFix?.label).toContain("sbx-node-proxy pod")
+
+    // rollbackInPlace: missing egressCaCert/Hash returns null; stale deleteSession 500 does not fail rollback
+    const h = await makePr5Harness({ sharedNamespace: "sbx-system" })
+    try {
+      const snapId = "snap-rb-pr100"
+      const manifest = { version: 2, id: snapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-pr100.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z" }
+      const origFetch = h.transport.fetch!
+      let failDeleteSessionOnce = false
+      const baseProxy = h.transport.sharedProxyClient!
+      const wrappedProxy: SharedProxyClient = {
+        ...baseProxy,
+        deleteSession: async (target, sid, opts) => {
+          if (failDeleteSessionOnce) {
+            failDeleteSessionOnce = false
+            throw new SharedProxyError("node-proxy 500", 500, "err", "direct")
+          }
+          return baseProxy.deleteSession(target, sid, opts)
+        },
+      } as SharedProxyClient
+      const svc = await provideSvc(h, {
+        ...h.transport,
+        sharedProxyClient: wrappedProxy,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetch(url, init),
+      })
+      const inst = await Effect.runPromise(svc.create(pr5Req(h, "sbx-rb-p100", "H4sIAAAAAAAA/p100", { image: { snapshot: s3SnapshotId(snapId) } }), { announceBuild: () => {} }))
+      await Effect.runPromise(inst.streamBoot!("", () => {}))
+
+      // Stale deleteSession failure does not abort rollback
+      failDeleteSessionOnce = true
+      expect(await Effect.runPromise(inst.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: { env: {}, sidecars: [], egress: [] }, getCompactBundle: async () => "H4sIAAAAAAAA/rb1" }))).toEqual({ restored: true })
+
+      // Missing egressCaCert / egressCaHash causes rollbackInPlace with egress rules to fall back (return null)
+      h.srv.others.delete("configmaps/sbx-system/sbx-egress-ca-pub")
+      // Fresh cluster/service sees empty CA cache
+      const svcNoCa = await provideSvc(h, {
+        ...h.transport,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetch(url, init),
+      })
+      const foundNoCa = await Effect.runPromise(svcNoCa.find(inst.id))
+      expect(foundNoCa).not.toBeNull()
+      expect(await Effect.runPromise(foundNoCa!.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: h.fullEdgeEgressSpec, getCompactBundle: async () => "H4sIAAAAAAAA/rb2" }))).toBeNull()
+      await Effect.runPromise(inst.terminate)
+    } finally {
+      h.cleanup()
+    }
+
+    // Cross-PR #98/#100 identity(): legacy cluster without sbx-system emits ns, and custom identityToken fails fast when ns SA is missing
+    const legacyFake = fakeNitro()
+    legacyFake.objects.delete("namespace//sbx-system")
+    const legacySvc = await makeService(REGION, legacyFake)
+    expect(await run(legacySvc.service.identity("edge"))).toMatchObject({ subjects: ["system:serviceaccount:sbx:sbx-sidecar"] })
+
+    const noNsSaFake = fakeNitro()
+    noNsSaFake.objects.delete("serviceaccount/sbx/sbx-sidecar")
+    const noNsSaSvc = await makeService(REGION, noNsSaFake)
+    await expect(create(noNsSaSvc.service, {
+      name: "sbx-missing-sa",
+      spec: { env: {}, egress: [], sidecars: [{ name: "helper", image: IMAGE, command: ["python3", "/opt/h.py"], identityToken: true, memoryMiB: 256, ports: [8080] }] },
+    })).rejects.toThrow(/requires ServiceAccount "sbx-sidecar" in namespace "sbx".*isolated in "sbx-system"/)
+
+    // Fresh CLI rollbackInPlace: extracts AGENT_CERT_SHA256_ANN into AgentTarget.certSha256 when podRuntimeMeta is empty
+    const hPin = await makePr5Harness({ sharedNamespace: "sbx-system" })
+    try {
+      const snapId = "snap-rb-cert-pin"
+      const expectedCert = "ab".repeat(32)
+      const manifest = { version: 2, id: snapId, kind: "base", image: hPin.imgUri, arch: "arm64", dataKey: "snapshots/rb-pin.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z" }
+      const origFetchPin = hPin.transport.fetch!
+      const seenTargets: AgentTarget[] = []
+      const baseAgent = hPin.transport.agentClient!
+      const wrappedAgent: AgentClient = {
+        ...baseAgent,
+        rollbackStream: async (target, payload, onLine, signal, opts) => {
+          seenTargets.push(target)
+          return baseAgent.rollbackStream(target, payload, onLine, signal, opts)
+        },
+      } as AgentClient
+      const svcCreate = await provideSvc(hPin, {
+        ...hPin.transport,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetchPin(url, init),
+      })
+      const created = await Effect.runPromise(svcCreate.create(pr5Req(hPin, "sbx-rb-pin", "H4sIAAAAAAAA/pin", { image: { snapshot: s3SnapshotId(snapId) } }), { announceBuild: () => {} }))
+      await Effect.runPromise(created.streamBoot!("", () => {}))
+      const freshCliSvc = await provideSvc(hPin, {
+        ...hPin.transport,
+        agentClient: wrappedAgent,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetchPin(url, init),
+      })
+      const foundFresh = await Effect.runPromise(freshCliSvc.find(created.id))
+      expect(foundFresh).not.toBeNull()
+      // Set AGENT_CERT_SHA256_ANN after find() so rollbackInPlace itself must extract it from podObj when meta/running lack it.
+      const podObj = hPin.srv.pods.get("sbx-rb-pin")!
+      podObj.metadata.annotations = { ...(podObj.metadata.annotations ?? {}), [AGENT_CERT_SHA256_ANN]: expectedCert }
+      expect(await Effect.runPromise(foundFresh!.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: { env: {}, sidecars: [], egress: [] }, getCompactBundle: async () => "H4sIAAAAAAAA/rbpin" }))).toEqual({ restored: true })
+      expect(seenTargets.at(-1)?.certSha256).toBe(expectedCert)
+      await Effect.runPromise(created.terminate)
+
+      // Immediate wake (no custom sidecars) skips waiting on a prior Terminating `warm-*` pod and claims fresh standby.
+      const priorTerminating = {
+        ...mkPr5Standby(hPin, "warm-prior-term", "10.77.2.219", "nonce-prior-term"),
+        metadata: {
+          name: "warm-prior-term",
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox", "sbxctl.dev/sandbox": "sbx-wake-fast", "sbxctl.dev/boot": "old1" },
+          deletionTimestamp: new Date().toISOString(),
+        },
+        status: { phase: "Running", podIP: "10.77.2.219" },
+      }
+      hPin.srv.pods.set("warm-prior-term", priorTerminating)
+      hPin.srv.pods.set("warm-wake-next", mkPr5Standby(hPin, "warm-wake-next", "10.77.2.220", "nonce-wake-next"))
+      const reqCountBeforeWake = hPin.srv.requests.length
+      const wokeFast = await Effect.runPromise(svcCreate.create(pr5Req(hPin, "sbx-wake-fast", "H4sIAAAAAAAA/wakefast"), { announceBuild: () => {} }))
+      expect(wokeFast.id).toStartWith("nitro:pod:warm-wake-next:")
+      expect(hPin.srv.requests.slice(reqCountBeforeWake).some((r) => r.query.includes("warm-prior-term"))).toBe(false)
+      await Effect.runPromise(wokeFast.terminate)
+    } finally {
+      hPin.cleanup()
     }
   })
 })
