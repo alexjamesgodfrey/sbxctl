@@ -7,7 +7,7 @@
 import { Database } from "bun:sqlite"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { allEntries, indexKey, part, readIndex, repoKey } from "../src/core/knowledge.ts"
@@ -718,6 +718,64 @@ describe("the harnesses say where their sessions are", () => {
       ["--standalone", "session", "export", "ses_1"],
       ["session", "export", "ses_1"],
     ])
+  })
+
+  test.skipIf(!hasPython)("OpenCode: reads uncheckpointed WAL rows instead of falling back to immutable=1", () => {
+    const root = dir()
+    const workdir = join(root, "work/app")
+    const binDir = join(root, "bin")
+    const dataHome = join(root, "xdg")
+    const dbPath = join(dataHome, "opencode/opencode.db")
+    mkdirSync(workdir, { recursive: true })
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(join(dbPath, ".."), { recursive: true })
+
+    const updatedMs = 1_764_583_200_000
+    const createdMs = 1_764_579_600_000
+    const exportedJson = JSON.stringify({
+      messages: [
+        { type: "user", text: "wal session" },
+        { type: "assistant", content: [{ type: "text", text: "Read from WAL." }] },
+      ],
+    })
+    const fakeBin = join(binDir, "opencode")
+    writeFileSync(
+      fakeBin,
+      [
+        "#!/usr/bin/env python3",
+        "import json, os, sys",
+        "args = [a for a in sys.argv[1:] if a != '--standalone']",
+        "if args[:2] == ['session', 'list']:",
+        `    print(${JSON.stringify(JSON.stringify([{ id: "ses_wal", created: createdMs, updated: updatedMs, directory: workdir }]))})`,
+        "elif args[:2] == ['session', 'export']:",
+        `    sys.stdout.write(${JSON.stringify(exportedJson)})`,
+      ].join("\n") + "\n",
+    )
+    chmodSync(fakeBin, 0o755)
+
+    const db = new Database(dbPath)
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, time_active INTEGER);
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER);
+        INSERT INTO project VALUES ('p_app', '${workdir}', ${updatedMs});
+      `)
+      // Write committed rows that stay in -wal while the Database handle remains open.
+      db.exec(`
+        INSERT INTO session_v2 VALUES ('ses_wal', 'p_app', NULL, '${workdir}', ${createdMs}, ${updatedMs});
+        INSERT INTO session_message VALUES ('msg_wal', 'ses_wal', ${createdMs}, ${updatedMs});
+      `)
+      expect(existsSync(`${dbPath}-wal`)).toBe(true)
+      expect(statSync(`${dbPath}-wal`).size).toBeGreaterThan(0)
+
+      const script = sources(opencode()).script("/run/sbx/sessions.d/opencode.py")
+      const exported = lines(python(script, {}, { PATH: `${binDir}:${process.env.PATH ?? ""}`, SBX_WORKDIR: workdir, XDG_DATA_HOME: dataHome }))
+      expect(exported.map((s) => s.id)).toEqual(["ses_wal"])
+    } finally {
+      db.close()
+    }
   })
 })
 

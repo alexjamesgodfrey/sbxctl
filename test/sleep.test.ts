@@ -7,8 +7,9 @@
  */
 import { Database } from "bun:sqlite"
 import { afterAll, describe, expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, ProfileContext, SandboxContext } from "../src/core/plugin.ts"
@@ -215,17 +216,34 @@ describe.skipIf(!has("timeout", "1", "true"))("the activity report", () => {
 
 // ---------------------------------------------------------------- an agent's probe
 
+const addProc = (root: string, pid: number, args: string[], statState = "S") => {
+  mkdirSync(join(root, "proc", String(pid)), { recursive: true })
+  writeFileSync(join(root, "proc", String(pid), "cmdline"), `${args.join("\0")}\0`)
+  writeFileSync(join(root, "proc", String(pid), "stat"), `${pid} (proc) ${statState} 1 1 1 0`)
+}
+const cleanProbeEnv = (root: string, extra: Record<string, string> = {}) => {
+  const {
+    XDG_DATA_HOME: _xd,
+    XDG_STATE_HOME: _xs,
+    OPENCODE_DATA_DIR: _od,
+    SBX_ACTIVITY_PROC_ROOT: _pr,
+    ...rest
+  } = process.env
+  return { ...rest, SBX_ACTIVITY_PROC_ROOT: join(root, "proc"), ...extra }
+}
+
 // GNU find's -printf, which a sandbox has; a Mac's own find doesn't.
 describe.skipIf(!has("find", "/", "-maxdepth", "0", "-printf", ""))("Codex's probe", () => {
-  const probe = (sessions: Record<string, number>) => {
+  const probe = (sessions: Record<string, number>, procs: Array<{ pid: number; args: string[]; state?: string }> = []) => {
     const root = sandboxRoot()
     for (const [path, at] of Object.entries(sessions)) {
       mkdirSync(join(root, path, ".."), { recursive: true })
       writeFileSync(join(root, path), "")
       utimesSync(join(root, path), at, at)
     }
+    for (const p of procs) addProc(root, p.pid, p.args, p.state)
     const script = readFileSync(join(import.meta.dir, "../src/plugins/codex/guest/activity.sh"), "utf8").replace(/\/(root|home)\//g, (_m, dir) => `${root}/${dir}/`)
-    return spawnSync("bash", ["-c", script], { encoding: "utf8" }).stdout
+    return spawnSync("bash", ["-c", script], { env: cleanProbeEnv(root), encoding: "utf8" }).stdout
   }
 
   test("the newest session counts, the sandbox's own or a person's (an app that runs Codex as them)", () => {
@@ -236,6 +254,14 @@ describe.skipIf(!has("find", "/", "-maxdepth", "0", "-printf", ""))("Codex's pro
     expect(probe({ [own]: 1_700_000_900, [person]: 1_700_000_500 })).toBe("1700000900\n")
     // Only sessions: a person's other files say nothing about Codex.
     expect(probe({ "home/alice/.codex/config.toml": 1_700_000_900, "home/alice/notes.jsonl": 1_700_000_900 })).toBe("")
+  })
+
+  test.skipIf(!has("python3", "--version"))("headless `codex exec` says busy while bare `codex`, help flags, and zombies do not", () => {
+    expect(probe({}, [{ pid: 101, args: ["codex", "--model", "gpt-5", "-c", "k=v", "exec", "fix bug"] }])).toBe("busy\n")
+    expect(probe({}, [{ pid: 102, args: ["codex"] }])).toBe("")
+    expect(probe({}, [{ pid: 103, args: ["codex", "--help"] }])).toBe("")
+    expect(probe({}, [{ pid: 104, args: ["codex", "exec", "--help"] }])).toBe("")
+    expect(probe({}, [{ pid: 105, args: ["codex", "exec", "task"], state: "Z" }])).toBe("")
   })
 })
 
@@ -248,27 +274,57 @@ describe("Claude's probe", () => {
 })
 
 describe.skipIf(!has("find", "/", "-maxdepth", "0", "-printf", ""))("Claude's probe execution", () => {
-  test("finds newest transcript across root and SSH user homes", () => {
+  const probeClaude = (sessions: Record<string, number>, procs: Array<{ pid: number; args: string[]; state?: string }> = []) => {
     const root = sandboxRoot()
-    for (const [path, at] of Object.entries({
-      "root/.claude/projects/p/a.jsonl": 1_700_000_400,
-      "home/alice/.claude/projects/p/b.jsonl": 1_700_000_850,
-    })) {
+    for (const [path, at] of Object.entries(sessions)) {
       mkdirSync(join(root, path, ".."), { recursive: true })
       writeFileSync(join(root, path), "")
       utimesSync(join(root, path), at, at)
     }
+    for (const p of procs) addProc(root, p.pid, p.args, p.state)
     const script = readFileSync(join(import.meta.dir, "../src/plugins/claude/guest/activity.sh"), "utf8").replace(/\/(root|home)\//g, (_m, dir) => `${root}/${dir}/`)
-    expect(spawnSync("bash", ["-c", script], { encoding: "utf8" }).stdout).toBe("1700000850\n")
+    return spawnSync("bash", ["-c", script], { env: cleanProbeEnv(root), encoding: "utf8" }).stdout
+  }
+
+  test("finds newest transcript across root and SSH user homes", () => {
+    expect(
+      probeClaude({
+        "root/.claude/projects/p/a.jsonl": 1_700_000_400,
+        "home/alice/.claude/projects/p/b.jsonl": 1_700_000_850,
+      }),
+    ).toBe("1700000850\n")
+  })
+
+  test.skipIf(!has("python3", "--version"))("headless `claude -p/--print` says busy while bare `claude`, help flags, and zombies do not", () => {
+    expect(probeClaude({}, [{ pid: 201, args: ["claude", "-p", "fix bug"] }])).toBe("busy\n")
+    expect(probeClaude({}, [{ pid: 202, args: ["claude", "--print", "fix bug"] }])).toBe("busy\n")
+    expect(probeClaude({}, [{ pid: 203, args: ["claude"] }])).toBe("")
+    expect(probeClaude({}, [{ pid: 204, args: ["claude", "-p", "--help"] }])).toBe("")
+    expect(probeClaude({}, [{ pid: 205, args: ["claude", "--print"], state: "Z" }])).toBe("")
   })
 })
 
 describe.skipIf(!has("python3", "--version"))("OpenCode's probe", () => {
-  const runProbe = (root: string) => {
+  const runProbe = (root: string, env: Record<string, string> = {}) => {
     const script = readFileSync(join(import.meta.dir, "../src/plugins/opencode/guest/activity.sh"), "utf8").replace(/\/(root|home)\//g, (_m, dir) => `${root}/${dir}/`)
-    const done = spawnSync("bash", ["-c", script], { encoding: "utf8" })
+    const done = spawnSync("bash", ["-c", script], { env: cleanProbeEnv(root, env), encoding: "utf8" })
     expect(done.status).toBe(0)
     return done.stdout
+  }
+  const runProbeAsync = async (root: string, env: Record<string, string> = {}) => {
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/opencode/guest/activity.sh"), "utf8").replace(/\/(root|home)\//g, (_m, dir) => `${root}/${dir}/`)
+    const child = spawn("bash", ["-c", script], { env: cleanProbeEnv(root, env), stdio: ["ignore", "pipe", "pipe"] })
+    let out = ""
+    child.stdout.setEncoding("utf8")
+    child.stdout.on("data", (chunk: string) => {
+      out += chunk
+    })
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject)
+      child.on("close", resolve)
+    })
+    expect(code).toBe(0)
+    return out
   }
 
   test("prints nothing when no database exists or only non-session metadata has been written", () => {
@@ -350,6 +406,151 @@ describe.skipIf(!has("python3", "--version"))("OpenCode's probe", () => {
     db2.close()
 
     expect(runProbe(root)).toBe("1700000850\n")
+  })
+
+  test("checks service*.json /api/session/active with Basic auth, ignores empty/dead/non-loopback, reads channel dbs & OPENCODE_DATA_DIR, and detects headless `opencode run`", async () => {
+    let responseBody = JSON.stringify({ ses_1: { status: "busy" } })
+    const server = createServer((req, res) => {
+      if (req.headers.authorization !== `Basic ${Buffer.from("opencode:secret-pass").toString("base64")}`) {
+        res.statusCode = 401
+        res.end("unauthorized")
+        return
+      }
+      res.setHeader("content-type", "application/json")
+      res.end(responseBody)
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()))
+    const addr = server.address() as { port: number }
+    try {
+      const activeRoot = sandboxRoot()
+      addProc(activeRoot, 301, ["opencode", "serve", "--service"])
+      mkdirSync(join(activeRoot, "root/.local/state/opencode"), { recursive: true })
+      writeFileSync(
+        join(activeRoot, "root/.local/state/opencode/service-beta.json"),
+        JSON.stringify({ url: `http://127.0.0.1:${addr.port}`, pid: 301, password: "secret-pass" }),
+      )
+      expect(await runProbeAsync(activeRoot)).toBe("busy\n")
+
+      // Empty {} or [] means idle server (never keeps sandbox awake)
+      responseBody = "{}"
+      expect(await runProbeAsync(activeRoot)).toBe("")
+      responseBody = "[]"
+      expect(await runProbeAsync(activeRoot)).toBe("")
+
+      // Active response on dead PID or non-loopback URL is ignored
+      responseBody = JSON.stringify([{ id: "ses_2" }])
+      writeFileSync(
+        join(activeRoot, "root/.local/state/opencode/service-beta.json"),
+        JSON.stringify({ url: `http://127.0.0.1:${addr.port}`, pid: 99999, password: "secret-pass" }),
+      )
+      expect(await runProbeAsync(activeRoot)).toBe("")
+      writeFileSync(
+        join(activeRoot, "root/.local/state/opencode/service-beta.json"),
+        JSON.stringify({ url: `http://example.com:${addr.port}`, pid: 301, password: "secret-pass" }),
+      )
+      expect(await runProbeAsync(activeRoot)).toBe("")
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+
+    // Channel DB (opencode-beta.db) and OPENCODE_DATA_DIR are discovered
+    const dbRoot = sandboxRoot()
+    const channelDbPath = join(dbRoot, "root/.local/share/opencode/opencode-beta.db")
+    mkdirSync(join(channelDbPath, ".."), { recursive: true })
+    const cdb = new Database(channelDbPath)
+    cdb.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER); INSERT INTO session_v2 VALUES ('s1', 1700001234000);")
+    cdb.close()
+    expect(runProbe(dbRoot)).toBe("1700001234\n")
+
+    const customDir = join(dbRoot, "custom-opencode")
+    mkdirSync(customDir, { recursive: true })
+    const customDb = new Database(join(customDir, "opencode.db"))
+    customDb.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER); INSERT INTO session_v2 VALUES ('s2', 1700002222000);")
+    customDb.close()
+    expect(runProbe(dbRoot, { OPENCODE_DATA_DIR: customDir })).toBe("1700002222\n")
+
+    // Headless `opencode run` vs idle daemons / bare TUI / help flags
+    const procRun = sandboxRoot()
+    addProc(procRun, 401, ["opencode", "-m", "openai/gpt-5", "run", "ship it"])
+    expect(runProbe(procRun)).toBe("busy\n")
+
+    for (const idleArgs of [["opencode"], ["opencode", "serve", "--service"], ["opencode", "session", "list"], ["opencode", "run", "--help"]]) {
+      const idleRoot = sandboxRoot()
+      addProc(idleRoot, 402, idleArgs)
+      expect(runProbe(idleRoot)).toBe("")
+    }
+  })
+})
+
+describe.skipIf(!has("python3", "--version"))("Antigravity's probe", () => {
+  const runAntigravity = (
+    root: string,
+    opts: { booted?: number; membersMtime?: number; members?: Record<string, unknown>; procs?: Array<{ pid: number; args: string[]; state?: string }> } = {},
+  ) => {
+    if (opts.booted !== undefined) {
+      mkdirSync(join(root, "run/sbx"), { recursive: true })
+      writeFileSync(join(root, "run/sbx/booted"), `${opts.booted}\n`)
+    }
+    if (opts.members !== undefined) {
+      const membersPath = join(root, "root/.t3/userdata/providers/antigravity/p1/antigravity-acp/brain/conv1/.system_generated/swarm/members.json")
+      mkdirSync(join(membersPath, ".."), { recursive: true })
+      writeFileSync(membersPath, JSON.stringify({ members: opts.members }))
+      if (opts.membersMtime !== undefined) utimesSync(membersPath, opts.membersMtime, opts.membersMtime)
+    }
+    for (const p of opts.procs ?? []) addProc(root, p.pid, p.args, p.state)
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/antigravity/guest/activity.sh"), "utf8").replace(/\/(root|home|run\/sbx)\//g, (_m, sub) => `${root}/${sub}/`)
+    return spawnSync("bash", ["-c", script], { env: cleanProbeEnv(root), encoding: "utf8" }).stdout
+  }
+
+  test("active non-parked swarm member with live `agy` process says busy; parked, stopped, stale, or dead says mtime", () => {
+    const busyRoot = sandboxRoot()
+    expect(
+      runAntigravity(busyRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_100,
+        members: { worker1: { phase: "working", desired_state: "running" } },
+        procs: [{ pid: 501, args: ["agy", "acp"] }],
+      }),
+    ).toBe("busy\n")
+
+    for (const member of [
+      { phase: "working", wake_mode: "mentions" },
+      { desired_state: "running", wake_mode: "anything" },
+      { desired_state: "stopped", phase: "working" },
+      { killed: true, phase: "working" },
+      { phase: "waiting" },
+    ]) {
+      const parkedRoot = sandboxRoot()
+      const out = runAntigravity(parkedRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_200,
+        members: { worker1: member },
+        procs: [{ pid: 502, args: ["agy", "acp"] }],
+      })
+      expect(out).not.toBe("busy\n")
+      if (has("find", "/", "-maxdepth", "0", "-printf", "")) expect(out).toBe("1700000200\n")
+    }
+
+    // Stale members.json from before current boot -> not busy
+    const staleRoot = sandboxRoot()
+    expect(
+      runAntigravity(staleRoot, {
+        booted: 1_700_000_500,
+        membersMtime: 1_700_000_100,
+        members: { worker1: { phase: "working" } },
+        procs: [{ pid: 503, args: ["agy", "acp"] }],
+      }),
+    ).not.toBe("busy\n")
+
+    // Dead / missing agy process -> not busy
+    const deadRoot = sandboxRoot()
+    expect(
+      runAntigravity(deadRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_100,
+        members: { worker1: { phase: "working" } },
+      }),
+    ).not.toBe("busy\n")
   })
 })
 

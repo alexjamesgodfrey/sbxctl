@@ -1,7 +1,8 @@
 /** The T3 plugin's probe for whether its threads are in use, and its removal guard. */
+import { Database } from "bun:sqlite"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
@@ -20,13 +21,16 @@ const instance = (threads: unknown[] | null): Instance => ({
 
 // The probe runs inside the sandbox; here it runs under this machine's bash and jq, against a
 // `t3` that prints what the test gives each project.
-const TMP = mkdtempSync(join(tmpdir(), "sbx-t3-test-"))
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-t3-test-")))
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 const hasJq = spawnSync("jq", ["--version"]).status === 0
+const hasPython = spawnSync("python3", ["--version"]).status === 0
 
 describe.skipIf(!hasJq)("the activity probe", () => {
   const probe = (guest(t3()).steps ?? []).find((s) => s.kind === "activity")!
   let run = 0
+  const rewrite = (script: string, dir: string) =>
+    script.replace(/\/(root|home|run\/sbx)\//g, (_m, sub) => `${dir}/${sub}/`)
   /** What the probe prints when `t3 thread list` answers with `projects[<dir>]` (absent: it fails). */
   const probed = (projects: Record<string, unknown[]>, repoDirs = "") => {
     const dir = join(TMP, `run-${++run}`)
@@ -34,8 +38,118 @@ describe.skipIf(!hasJq)("the activity probe", () => {
     for (const [project, threads] of Object.entries(projects)) writeFileSync(join(dir, `${project.replaceAll("/", "_")}.json`), JSON.stringify(threads))
     // t3 thread list --json --project DIR --base-dir /root/.t3
     writeFileSync(join(dir, "bin/t3"), `#!/bin/bash\necho "$5" >> '${dir}/asked'\ncat "${dir}/$(echo "$5" | tr / _).json" 2>/dev/null || { echo "No T3 Code project matches"; exit 1; }\n`, { mode: 0o755 })
-    const done = spawnSync("bash", ["-c", probe.script], { env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, SBX_WORKDIR: "/work/app", SBX_REPO_DIRS: repoDirs }, encoding: "utf8" })
+    const done = spawnSync("bash", ["-c", rewrite(probe.script, dir)], {
+      env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, SBX_WORKDIR: "/work/app", SBX_REPO_DIRS: repoDirs, SBX_ACTIVITY_PROC_ROOT: join(dir, "proc") },
+      encoding: "utf8",
+    })
     return { out: done.stdout.trim(), asked: existsSync(join(dir, "asked")) ? readFileSync(join(dir, "asked"), "utf8").trim().split("\n") : [] }
+  }
+  const createT3Db = (dbPath: string, wal = false) => {
+    mkdirSync(join(dbPath, ".."), { recursive: true })
+    const db = new Database(dbPath)
+    if (wal) db.exec("PRAGMA journal_mode = WAL;")
+    db.exec(`
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        project_id TEXT,
+        title TEXT,
+        default_provider TEXT,
+        runtime_mode TEXT,
+        interaction_mode TEXT,
+        active_provider_thread_id TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        archived_at TEXT,
+        deleted_at TEXT,
+        payload_json TEXT,
+        provider_instance_id TEXT,
+        fork_run_ids_json TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_runs (
+        run_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        ordinal INTEGER,
+        provider TEXT,
+        provider_thread_id TEXT,
+        status TEXT,
+        requested_at TEXT,
+        completed_at TEXT,
+        payload_json TEXT,
+        provider_instance_id TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_subagents (
+        subagent_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        run_id TEXT,
+        parent_node_id TEXT,
+        provider TEXT,
+        provider_thread_id TEXT,
+        child_thread_id TEXT,
+        origin TEXT,
+        status TEXT,
+        started_at TEXT,
+        completed_at TEXT,
+        updated_at TEXT,
+        payload_json TEXT,
+        driver TEXT,
+        provider_instance_id TEXT,
+        completion_delivery_state TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_provider_threads (
+        provider_thread_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        owner_node_id TEXT,
+        provider TEXT,
+        provider_session_id TEXT,
+        status TEXT,
+        first_run_ordinal INTEGER,
+        last_run_ordinal INTEGER,
+        updated_at TEXT,
+        payload_json TEXT
+      );
+      CREATE TABLE workflow_runs (
+        run_id TEXT PRIMARY KEY,
+        workflow TEXT,
+        version INTEGER,
+        engine_tag TEXT,
+        idempotency_key TEXT,
+        title TEXT,
+        status TEXT,
+        detail TEXT,
+        result_json TEXT,
+        pauses TEXT,
+        started_at TEXT,
+        updated_at TEXT,
+        ended_at TEXT,
+        input_json TEXT,
+        parent_run_id TEXT,
+        parent_wait TEXT,
+        held INTEGER,
+        engine_pruned_at TEXT
+      );
+    `)
+    return db
+  }
+  const runSqlite = (dir: string) => {
+    mkdirSync(join(dir, "bin"), { recursive: true })
+    writeFileSync(join(dir, "bin/t3"), `#!/bin/bash\necho called >> '${dir}/cli-called'\nexit 1\n`, { mode: 0o755 })
+    chmodSync(join(dir, "bin/t3"), 0o755)
+    const done = spawnSync("bash", ["-c", rewrite(probe.script, dir)], {
+      env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, SBX_WORKDIR: "/work/app", SBX_REPO_DIRS: "", SBX_ACTIVITY_PROC_ROOT: join(dir, "proc") },
+      encoding: "utf8",
+    })
+    expect(done.status).toBe(0)
+    return { out: done.stdout.trim(), cliCalled: existsSync(join(dir, "cli-called")) }
+  }
+  const markAlive = (dir: string, base: string, pid: number, usePidFile = false) => {
+    mkdirSync(join(dir, "proc", String(pid)), { recursive: true })
+    if (usePidFile) {
+      mkdirSync(join(dir, "run/sbx"), { recursive: true })
+      writeFileSync(join(dir, "run/sbx/t3-serve.pid"), `${pid}\n`)
+    } else {
+      mkdirSync(join(dir, base, "userdata"), { recursive: true })
+      writeFileSync(join(dir, base, "userdata/server-runtime.json"), JSON.stringify({ pid }))
+    }
   }
 
   test("it reports under the plugin's name", () => {
@@ -70,6 +184,175 @@ describe.skipIf(!hasJq)("the activity probe", () => {
   test("no threads, or a server that can't be asked: nothing to say", () => {
     expect(probed({ "/work/app": [] }).out).toBe("")
     expect(probed({}).out).toBe("")
+  })
+
+  test("CLI fallback treats waiting/preparing/starting/queued/blockedOnThreadWait and PR watch as busy", () => {
+    for (const status of ["preparing", "starting", "queued", "waiting", "blockedOnThreadWait"]) {
+      expect(probed({ "/work/app": [{ status, updatedAt: "2026-01-01T00:00:00Z" }] }).out).toBe("busy")
+    }
+    expect(probed({ "/work/app": [{ status: "completed", pullRequests: [{ watching: true }], updatedAt: "2026-01-01T00:00:00Z" }] }).out).toBe("busy")
+    expect(probed({ "/work/app": [{ status: "completed", pullRequests: [{ watching: false }], updatedAt: "2026-01-02T00:00:00Z" }] }).out).toBe(String(Date.parse("2026-01-02T00:00:00Z") / 1000))
+  })
+
+  test.skipIf(!hasPython)("SQLite probe detects active runs (preparing/starting/running/waiting/queued) with live server and ignores queueHeld", () => {
+    for (const status of ["preparing", "starting", "running", "waiting", "queued"]) {
+      const dir = join(TMP, `run-${++run}`)
+      markAlive(dir, "root/.t3", 2001)
+      const db = createT3Db(join(dir, "root/.t3/userdata/statev2.sqlite"))
+      db.exec(`
+        INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at, payload_json) VALUES ('t1', '2026-01-01T00:00:00Z', '{}');
+        INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, payload_json) VALUES ('r1', 't1', 1, '${status}', '2026-01-01T00:00:00Z', '{}');
+      `)
+      db.close()
+      expect(runSqlite(dir)).toEqual({ out: "busy", cliCalled: false })
+    }
+
+    // queueHeld=true does not hold the sandbox busy, and falls back to ISO epoch without spawning t3 CLI.
+    const heldDir = join(TMP, `run-${++run}`)
+    markAlive(heldDir, "root/.t3", 2002)
+    const heldDb = createT3Db(join(heldDir, "root/.t3/userdata/statev2.sqlite"))
+    heldDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at, payload_json) VALUES ('t1', '2026-01-02T00:00:00Z', '{}');
+      INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, payload_json) VALUES ('r1', 't1', 1, 'queued', '2026-01-03T00:00:00Z', '{"queueHeld":true}');
+    `)
+    heldDb.close()
+    expect(runSqlite(heldDir)).toEqual({ out: String(Date.parse("2026-01-03T00:00:00Z") / 1000), cliCalled: false })
+  })
+
+  test.skipIf(!hasPython)("SQLite probe detects active subagents, background tasks, PR watches, and workflow runs", () => {
+    // Subagents (pending, running, waiting)
+    for (const status of ["pending", "running", "waiting"]) {
+      const dir = join(TMP, `run-${++run}`)
+      markAlive(dir, "root/.t3", 2101)
+      const db = createT3Db(join(dir, "root/.t3/userdata/statev2.sqlite"))
+      db.exec(`
+        INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at) VALUES ('t1', '2026-01-01T00:00:00Z');
+        INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, status) VALUES ('sa1', 't1', '${status}');
+      `)
+      db.close()
+      expect(runSqlite(dir)).toEqual({ out: "busy", cliCalled: false })
+    }
+
+    // Pending background tasks: holding vs needsUserAction / non-awaited cron
+    const bgHolding = join(TMP, `run-${++run}`)
+    markAlive(bgHolding, "root/.t3", 2102, true) // /run/sbx/t3-serve.pid fallback
+    const bgDb = createT3Db(join(bgHolding, "root/.t3/userdata/statev2.sqlite"))
+    bgDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at) VALUES ('t1', '2026-01-01T00:00:00Z');
+      INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, payload_json)
+      VALUES ('pt1', 't1', '{"pendingBackgroundTasks":[{"kind":"subagent","needsUserAction":false}]}');
+    `)
+    bgDb.close()
+    expect(runSqlite(bgHolding)).toEqual({ out: "busy", cliCalled: false })
+
+    const bgIgnored = join(TMP, `run-${++run}`)
+    markAlive(bgIgnored, "root/.t3", 2103)
+    const bgIgnoredDb = createT3Db(join(bgIgnored, "root/.t3/userdata/statev2.sqlite"))
+    bgIgnoredDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at) VALUES ('t1', '2026-01-02T00:00:00Z');
+      INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, payload_json)
+      VALUES ('pt1', 't1', '{"pendingBackgroundTasks":[{"kind":"subagent","needsUserAction":true},{"kind":"cron","awaited":false}]}');
+    `)
+    bgIgnoredDb.close()
+    expect(runSqlite(bgIgnored)).toEqual({ out: String(Date.parse("2026-01-02T00:00:00Z") / 1000), cliCalled: false })
+
+    // PR watches: open watch is busy; merged/closed watch is idle
+    const prOpen = join(TMP, `run-${++run}`)
+    markAlive(prOpen, "root/.t3", 2104)
+    const prOpenDb = createT3Db(join(prOpen, "root/.t3/userdata/statev2.sqlite"))
+    prOpenDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at, payload_json)
+      VALUES ('t1', '2026-01-01T00:00:00Z', '{"pullRequests":[{"watch":{"intervalMs":5000},"snapshot":{"state":"open"}}]}');
+    `)
+    prOpenDb.close()
+    expect(runSqlite(prOpen)).toEqual({ out: "busy", cliCalled: false })
+
+    const prMerged = join(TMP, `run-${++run}`)
+    markAlive(prMerged, "root/.t3", 2105)
+    const prMergedDb = createT3Db(join(prMerged, "root/.t3/userdata/statev2.sqlite"))
+    prMergedDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at, payload_json)
+      VALUES ('t1', '2026-01-04T00:00:00Z', '{"pullRequests":[{"watch":{"intervalMs":5000},"snapshot":{"state":"merged"}}]}');
+    `)
+    prMergedDb.close()
+    expect(runSqlite(prMerged)).toEqual({ out: String(Date.parse("2026-01-04T00:00:00Z") / 1000), cliCalled: false })
+
+    // Workflow runs: unended non-held running/waiting is busy; held or ended is idle
+    const wfActive = join(TMP, `run-${++run}`)
+    markAlive(wfActive, "root/.t3", 2106)
+    const wfActiveDb = createT3Db(join(wfActive, "root/.t3/userdata/statev2.sqlite"))
+    wfActiveDb.exec(`
+      INSERT INTO workflow_runs (run_id, workflow, status, held, updated_at, ended_at)
+      VALUES ('wf1', 'demo', 'waiting', 0, '2026-01-01T00:00:00Z', NULL);
+    `)
+    wfActiveDb.close()
+    expect(runSqlite(wfActive)).toEqual({ out: "busy", cliCalled: false })
+
+    const wfHeld = join(TMP, `run-${++run}`)
+    markAlive(wfHeld, "root/.t3", 2107)
+    const wfHeldDb = createT3Db(join(wfHeld, "root/.t3/userdata/statev2.sqlite"))
+    wfHeldDb.exec(`
+      INSERT INTO workflow_runs (run_id, workflow, status, held, updated_at, ended_at)
+      VALUES ('wf1', 'demo', 'running', 1, '2026-01-05T00:00:00Z', NULL);
+    `)
+    wfHeldDb.close()
+    expect(runSqlite(wfHeld)).toEqual({ out: String(Date.parse("2026-01-05T00:00:00Z") / 1000), cliCalled: false })
+  })
+
+  test.skipIf(!hasPython)("SQLite probe handles dead server PID, deleted/archived threads, uncheckpointed WAL without touching mtimes, and /home/*/.t3", () => {
+    // Dead server PID -> stale running row reports epoch instead of busy
+    const deadDir = join(TMP, `run-${++run}`)
+    mkdirSync(join(deadDir, "root/.t3/userdata"), { recursive: true })
+    writeFileSync(join(deadDir, "root/.t3/userdata/server-runtime.json"), JSON.stringify({ pid: 99999 }))
+    const deadDb = createT3Db(join(deadDir, "root/.t3/userdata/statev2.sqlite"))
+    deadDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at) VALUES ('t1', '2026-01-06T00:00:00Z');
+      INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, completed_at) VALUES ('r1', 't1', 1, 'running', '2026-01-07T00:00:00Z');
+    `)
+    deadDb.close()
+    expect(runSqlite(deadDir)).toEqual({ out: String(Date.parse("2026-01-07T00:00:00Z") / 1000), cliCalled: false })
+
+    // Deleted and archived threads do not hold busy
+    const archDir = join(TMP, `run-${++run}`)
+    markAlive(archDir, "root/.t3", 2201)
+    const archDb = createT3Db(join(archDir, "root/.t3/userdata/statev2.sqlite"))
+    archDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at, deleted_at) VALUES ('t_del', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z');
+      INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES ('r_del', 't_del', 1, 'running');
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at, archived_at) VALUES ('t_arch', '2026-01-08T00:00:00Z', '2026-01-08T00:00:00Z');
+      INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES ('r_arch', 't_arch', 1, 'running');
+    `)
+    archDb.close()
+    expect(runSqlite(archDir)).toEqual({ out: String(Date.parse("2026-01-08T00:00:00Z") / 1000), cliCalled: false })
+
+    // Uncheckpointed WAL rows stay visible without mutating .sqlite or .sqlite-wal mtimes
+    const walDir = join(TMP, `run-${++run}`)
+    markAlive(walDir, "root/.t3", 2202)
+    const walDbPath = join(walDir, "root/.t3/userdata/statev2.sqlite")
+    const walDb = createT3Db(walDbPath, true)
+    walDb.exec("INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at, payload_json) VALUES ('t1', '2026-01-01T00:00:00Z', '{}');")
+    walDb.exec("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES ('r1', 't1', 1, 'running');")
+    const oldSec = 1_600_000_000
+    const tracked = [walDbPath, `${walDbPath}-wal`].filter((f) => existsSync(f))
+    for (const f of tracked) utimesSync(f, oldSec, oldSec)
+    const before = tracked.map((f) => statSync(f).mtimeMs)
+    try {
+      expect(runSqlite(walDir)).toEqual({ out: "busy", cliCalled: false })
+      expect(tracked.map((f) => statSync(f).mtimeMs)).toEqual(before)
+    } finally {
+      walDb.close()
+    }
+
+    // Multi-user: /home/alice/.t3 active work is detected too
+    const homeDir = join(TMP, `run-${++run}`)
+    markAlive(homeDir, "home/alice/.t3", 2203)
+    const homeDb = createT3Db(join(homeDir, "home/alice/.t3/userdata/statev2.sqlite"))
+    homeDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at, payload_json) VALUES ('t1', '2026-01-01T00:00:00Z', '{}');
+      INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES ('r1', 't1', 1, 'running');
+    `)
+    homeDb.close()
+    expect(runSqlite(homeDir)).toEqual({ out: "busy", cliCalled: false })
   })
 })
 

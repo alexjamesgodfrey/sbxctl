@@ -15,11 +15,12 @@
 set -uo pipefail
 [ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }
 mkdir -p /run/sbx/sleep
+# Sample activity before `now` so any timestamp emitted during probing cannot outrun `now`.
+sources=$(/run/sbx/activity.sh)
 now=$(date +%s)
 booted=$(cat /run/sbx/booted 2>/dev/null || echo "$now")
 
 # Something that was busy counts as used until the moment it stopped being busy.
-sources=$(/run/sbx/activity.sh)
 verdict=$(
   { printf '%s\n' "$sources"; cat /run/sbx/sleep/was-busy 2>/dev/null; } | awk \
     -v now="$now" -v booted="$booted" -v idle="${SBX_SLEEP_IDLE_SECONDS:-1800}" \

@@ -30,14 +30,39 @@ def opencode_db_path():
     )
 
 
+def has_nonempty_wal(path):
+    wal = f"{path}-wal"
+    try:
+        return os.path.isfile(wal) and os.path.getsize(wal) > 0
+    except OSError:
+        return False
+
+
 def open_ro(path):
+    import time
     quoted = urllib.parse.quote(path, safe="/")
-    for suffix in ("?mode=ro", "?mode=ro&immutable=1"):
+    wal_active = has_nonempty_wal(path)
+    for attempt in range(2):
         conn = None
         try:
-            conn = sqlite3.connect(f"file:{quoted}{suffix}", uri=True, timeout=2.0)
-            if suffix == "?mode=ro":
-                conn.execute("PRAGMA query_only = ON")
+            conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5.0)
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return conn
+        except sqlite3.Error:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            if attempt == 0:
+                time.sleep(0.05)
+
+    # Never open with immutable=1 while an uncheckpointed WAL exists; it hides uncommitted frames.
+    if not wal_active:
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{quoted}?mode=ro&immutable=1", uri=True, timeout=5.0)
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             return conn
         except sqlite3.Error:
