@@ -32,7 +32,7 @@ as a person would ask it, and nothing else. In Claude Code:
 
 Then look at three things: the result (the config file, `bin/sbx ls --json`), the commands it
 ran, and the last part of its report, where it says what was wrong, unclear or missing. That part
-is the point. Fix what it names in `src/skill/guide.md`, `src/skill/config.md` or the command
+is the point. Fix what it names in `src/skill/guide.md`, the topic it belongs to (`src/skill/*.md`) or the command
 itself, make a new world and run the task again with a new agent, until it has nothing left to
 say that matters. Run the tasks on a small model too.
 

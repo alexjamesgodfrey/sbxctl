@@ -586,9 +586,9 @@ export interface CommandContext extends ProfileContext {
    * provider with the capability `images`.
    */
   readonly scratch: (
-    options: { readonly image: ImageSpec; readonly repo?: string; readonly branch?: string },
+    options: { readonly image: ImageSpec; readonly repo?: string; readonly branch?: string; readonly repos?: ReadonlyArray<string> },
     use: (ctx: SandboxContext, instance: Instance) => Promise<void>,
-  ) => Promise<{ readonly snapshot: string; readonly repo: string | null; readonly branch: string | null }>
+  ) => Promise<{ readonly snapshot: string; readonly repo: string | null; readonly branch: string | null; readonly repos: ReadonlyArray<string> }>
 }
 
 /** A subcommand a plugin adds to the CLI, e.g. `sbx aws-setup`. Runs in a profile. */

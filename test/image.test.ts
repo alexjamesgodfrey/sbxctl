@@ -179,6 +179,14 @@ describe("sbx image build", () => {
 })
 
 describe("sbx image bake", () => {
+  test("with several repos: the first is the main one, the others are cloned next to it, and up is told all of them", async () => {
+    const { provider, command } = await setup([image()])
+    const made = JSON.parse(await command("image bake", { repo: ["acme/web", "acme/api#dev"], json: true }))
+    expect(made).toMatchObject({ repo: "https://github.com/acme/web", repos: ["https://github.com/acme/api#dev"] })
+    expect(provider.instances[0]!.files.get("/run/sbx/env")!.content).toContain("SBX_EXTRA_REPOS='https://github.com/acme/api#dev'")
+    expect(said.join("\n")).toContain("`sbx up NAME --repo acme/web --repo acme/api#dev")
+  })
+
   test("uses a sandbox in which only the repos, the setup scripts and the credential plugins run, and removes it", async () => {
     const { engine, provider, store, command } = await setup([image(), noisy("net", "network"), noisy("agent", "harness"), noisy("app", "client"), noisy("editor", "tool"), noisy("token", "credential")])
     const made = JSON.parse(await command("image bake", { repo: "octocat/Hello-World", branch: "main", json: true }))

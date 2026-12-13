@@ -29,16 +29,21 @@ if [ "${SBX_SYNC:-0}" = 1 ] && [ -n "${SBX_BRANCH:-}" ] && [ -d "$SBX_WORKDIR/.g
     || echo "[sbx] warning: could not bring $SBX_WORKDIR to the head of $SBX_BRANCH"
 fi
 mkdir -p "$SBX_WORKDIR"
-# The profile's extra repos, side by side under /work. Not fatal.
-for url in ${SBX_EXTRA_REPOS:-}; do
+# The other repos (the sandbox's own, then the profile's), side by side under /work, each
+# `URL` or `URL#BRANCH`: on that branch, made when the repo does not have it. Not fatal.
+for spec in ${SBX_EXTRA_REPOS:-}; do
+  url=${spec%#*}
+  branch=
+  [ "$url" = "$spec" ] || branch=${spec##*#}
   d="/work/$(basename "${url%.git}")"
   [ "$d" = "$SBX_WORKDIR" ] && continue
   if [ ! -d "$d/.git" ]; then
     wait_edge
-    if git clone --quiet --depth=1 --single-branch --no-tags -- "$url" "$d" 2>&1; then
+    if git clone --quiet --depth=1 --single-branch --no-tags ${branch:+--branch "$branch"} -- "$url" "$d" 2>&1 \
+      || { [ -n "$branch" ] && rm -rf "$d" && git clone --quiet --depth=1 --single-branch --no-tags -- "$url" "$d" 2>&1 && git -C "$d" checkout -q -b "$branch"; }; then
       echo "$d" >> /var/lib/sbx/unshallow-pending
     else
-      echo "[sbx] warning: could not clone $url"
+      echo "[sbx] warning: could not clone $url${branch:+ (branch $branch)}"
     fi
   fi
 done

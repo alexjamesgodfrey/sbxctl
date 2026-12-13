@@ -12,7 +12,7 @@ import { checkConfig, configPaths, lockedProblems, meant, meantSetting } from ".
 import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { currentEnv, currentRequestContext, envOf, readStdinText } from "./core/context.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
-import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
+import { CONFIG_DIR, duration, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
 import { publishedPorts, type Finding, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
 import { gatewayUrls } from "./control/gateway.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
@@ -37,7 +37,7 @@ export interface CliParsed {
   rest: string[]
 }
 
-const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "snapshot", "restore", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag"])
+const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "snapshot", "restore", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag", "repos"])
 
 /**
  * Keep a config file as it was, beside it, before it is changed. Never over a copy that is
@@ -1443,6 +1443,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         }
         sandbox = rest[0] ?? ""
         words = rest.slice(1)
+        // `sbx run NAME --help` asks sbx, not the sandbox; any other dash-word first is not run's.
+        if (words[0] === "--help" || words[0] === "-h") {
+          process.stdout.write(usageText(prog, ["run"]) ?? `${runUsage}\n`)
+          return 0
+        }
+        if (words[0]?.startsWith("-")) {
+          process.stderr.write(`${prog}: ${words[0]} is not an option of run here: its options go before --, and a command that starts with a dash goes after it (${runUsage.replace("usage: ", "")})\n`)
+          return 2
+        }
       }
       if (!sandbox || !words.length) throw fail(runUsage)
       // One word is taken as a shell command line; several are quoted as given.
@@ -1818,7 +1827,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const report = wakeReport(now_)
       const run = await acting(now_.profile, providerFor(sandbox))
       // In this machine's zone, and as a moment anyone can read.
-      const when = (iso: string | null) => (iso ? `${since(Date.parse(iso) / 1000)} your time (${iso})` : "never")
+      const here = Intl.DateTimeFormat().resolvedOptions().timeZone || "this machine's zone"
+      const when = (iso: string | null) => (iso ? `${since(Date.parse(iso) / 1000)} ${here} (${iso})` : "never")
       const line = !report
         ? `${sandbox} has no scheduled wake: it wakes when someone wakes it (\`${prog} up ${sandbox}\` does that now)`
         : `${sandbox} wakes ${[report.cron ? `on "${report.cron}" (${report.tz})` : "", report.at ? `once at ${when(report.at)}` : ""].filter(Boolean).join(", and ")}; next: ${when(report.next)}`
@@ -1915,6 +1925,30 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (changing) say(line)
       if (given.values.json) printJson({ sandbox, tags })
       else if (!changing) console.log(line)
+      return 0
+    }
+    case "repos": {
+      const given = values({ add: { type: "string", multiple: true }, rm: { type: "string", multiple: true }, json: { type: "boolean" } })
+      const [sandbox, extra] = given.positionals
+      if (!sandbox || extra !== undefined) throw fail(`usage: ${prog} repos NAME [--add REPO[#BRANCH]]... [--rm REPO]... [--json]`)
+      const add = given.values.add ?? []
+      const remove = given.values.rm ?? []
+      // One this machine never saw may be a teammate's: read the shared ones first.
+      if (!store.get(sandbox)) await execute(withEngine(root, store, profileName, (e) => e.sync)).catch(() => {})
+      const changing = add.length > 0 || remove.length > 0
+      const done = changing ? await engine((e) => e.repos(sandbox, add, remove), providerFor(sandbox)) : null
+      if (!changing) await engine((e) => e.sync.pipe(Effect.andThen(Effect.sync(() => {}))), providerFor(sandbox))
+      const now_ = store.get(sandbox)
+      if (!now_) throw fail(`no sandbox named ${sandbox}`)
+      const report = sandboxReportOf(root)(now_)
+      const own = reposOf(now_)
+      if (given.values.json) {
+        printJson({ sandbox, repo: report.repo, own, repos: report.repos, ...(done ? { added: done.added, removed: done.removed, cloned: done.cloned } : {}) })
+      } else if (!changing) {
+        console.log(`${sandbox}: ${report.repo ?? "no main repo"} in ${report.workdir}`)
+        for (const spec of report.repos) console.log(`  ${spec}  /work/${repoDirname(spec)}${own.includes(spec) ? "" : "  (the profile's)"}`)
+        if (!report.repos.length) console.log(`  nothing next to it (\`${prog} repos ${sandbox} --add REPO\` adds one)`)
+      }
       return 0
     }
     case "cron": {

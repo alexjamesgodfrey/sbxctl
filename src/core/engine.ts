@@ -14,7 +14,7 @@ import { dirname, join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
 import { envOf } from "./context.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
-import { duration, extraRepos, isRepo, repoDirname, repoUrl, reposOf, say, sq, STATE_DIR, uniqueRepos } from "./host.ts"
+import { duration, extraRepos, isRepo, isRepoSpec, repoClash, repoDirname, repoSpecUrl, repoUrl, reposOf, say, splitRepoSpec, sq, STATE_DIR, uniqueRepos } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
 import type {
@@ -725,8 +725,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ? Effect.fail(fail("sandbox names are lowercase letters, digits and dashes (max 31)"))
         : options.branch !== undefined && !BRANCH_RE.test(options.branch)
           ? Effect.fail(fail(`${JSON.stringify(options.branch)} is not a branch name`))
-          : [options.repo, ...(options.repos ?? [])].some((r) => r !== undefined && !isRepo(r))
-            ? Effect.fail(fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify([options.repo, ...(options.repos ?? [])].find((r) => r !== undefined && !isRepo(r)))}`))
+          : options.repo !== undefined && !isRepo(splitRepoSpec(options.repo).repo)
+            ? Effect.fail(fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`))
+            : options.repo !== undefined && options.repo.includes("#")
+              ? Effect.fail(fail(`the main repo's branch is given with --branch: \`--repo ${splitRepoSpec(options.repo).repo} --branch ${splitRepoSpec(options.repo).branch}\`. #BRANCH is for the repos after it`))
+            : (options.repos ?? []).some((r) => !isRepoSpec(r))
+              ? Effect.fail(fail(`a repo is "owner/name" or a git URL, with #BRANCH for a branch of its own, not ${JSON.stringify((options.repos ?? []).find((r) => !isRepoSpec(r)))}`))
             : options.repos?.length && !options.repo
               ? Effect.fail(fail("the first --repo is the sandbox's main repo, and the others are cloned next to it: give its main repo first"))
             : options.snapshot !== undefined && !options.snapshot.trim()
@@ -863,6 +867,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (!sandbox) {
           const chosen = options.repo ?? settings.repo
           const repo = chosen ? repoUrl(chosen) : null
+          const clash = repoClash(repo, [], options.repos ?? [])
+          if (clash) return yield* fail(`${clash}: each repo of a sandbox has a directory of its own`)
           // Fail before creating anything if a plugin can't do its part (e.g. join its tailnet).
           const part = takesPart(options.scratch?.plugin ?? null)
           yield* each((p) => (part(p) && p.preflight ? lift(p.id, () => p.preflight!(pctx)) : undefined))
@@ -894,12 +900,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (options.tags && Object.keys(options.tags).length) notes(name).set({ tags })
         // More repos for one that exists: kept with the ones it has, cloned from its next boot on.
         sandbox = store.get(name)!
-        const added = (options.repos ?? []).map(repoUrl).filter((url) => !reposOf(sandbox!).includes(url))
+        const added = uniqueRepos(options.repos ?? []).filter((spec) => !reposOf(sandbox!).includes(spec))
         if (added.length) {
+          const clash = repoClash(sandbox.repo, reposOf(sandbox), added)
+          if (clash) return yield* fail(`${clash}: each repo of a sandbox has a directory of its own (\`sbx repos ${name} --rm REPO\` takes one away)`)
           notes(name).set({ repos: uniqueRepos([...reposOf(sandbox), ...added]) })
           sandbox = store.get(name)!
           say(`${name} has ${added.length === 1 ? "a repo" : "repos"} added: ${added.join(", ")}`)
-          if (sandbox.status === "awake") say(`${name} is awake: ${added.length === 1 ? "it is" : "they are"} cloned when it next boots (\`sbx sleep ${name}\`, then \`sbx up ${name}\`)`)
         }
         // A scratch sandbox is nobody's: it is in no one's apps, and no way in is printed.
         const unseen = scratchOf(sandbox) !== null
@@ -916,6 +923,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (already) {
           say(`${name} is already awake`)
           if (unseen) return
+          if (added.length) yield* cloneNow(already, added)
           if (options.waitSetup) yield* waitSetup(name, already)
           // Someone else may have woken it: this machine still needs its way in.
           yield* introduce(sandbox, already, { pair: options.pair ?? false, open: options.open ?? true }, false, sandbox.kind === "preview" && !options.pair)
@@ -1537,8 +1545,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     /** What `up` would create, without creating or minting anything. */
     const plan = (name: string, options: { repo?: string; repos?: ReadonlyArray<string> } = {}): Effect.Effect<Plan, SbxError> =>
       Effect.gen(function* () {
-        const bad = [options.repo, ...(options.repos ?? [])].find((r) => r !== undefined && !isRepo(r))
-        if (bad !== undefined) return yield* fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(bad)}`)
+        if (options.repo !== undefined && !isRepo(options.repo)) return yield* fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`)
+        const bad = (options.repos ?? []).find((r) => !isRepoSpec(r))
+        if (bad !== undefined) return yield* fail(`a repo is "owner/name" or a git URL, with #BRANCH for a branch of its own, not ${JSON.stringify(bad)}`)
         const chosen = options.repo ?? settings.repo
         const repo = chosen ? repoUrl(chosen) : null
         const found = store.get(name)
@@ -1659,6 +1668,84 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     // ------------------------------------------------------------ tags (tags.ts)
 
     /** Set tags on a sandbox and take others away; the rest stay. Resolves to all it has afterwards. */
+    /**
+     * Clone repos into an awake sandbox now, as its boot would have (each `URL` or `URL#BRANCH`,
+     * next to the main one), and say how it went. One already there is left as it is. T3 and the
+     * other plugins see it as a project of the sandbox from its next boot on.
+     */
+    const cloneNow = (instance: ProviderInstance, specs: ReadonlyArray<string>): Effect.Effect<string[], SbxError> =>
+      Effect.gen(function* () {
+        const script = [
+          "cloned=",
+          "for spec in \"$@\"; do",
+          '  url=${spec%#*}; branch=; [ "$url" = "$spec" ] || branch=${spec##*#}',
+          '  d="/work/$(basename "${url%.git}")"',
+          '  if [ -d "$d/.git" ]; then echo "there $d"; continue; fi',
+          '  if git clone --quiet --no-tags ${branch:+--branch "$branch"} -- "$url" "$d" 2>&1 \\',
+          '    || { [ -n "$branch" ] && rm -rf "$d" && git clone --quiet --no-tags -- "$url" "$d" 2>&1 && git -C "$d" checkout -q -b "$branch"; }; then',
+          '    echo "cloned $d"',
+          "  else",
+          '    rm -rf "$d"; echo "failed $url"',
+          "  fi",
+          "done",
+        ].join("\n")
+        const out = yield* instance.exec(`bash -s -- ${specs.map(sq).join(" ")}`, { stdin: script })
+        const lines = out.stdout.split("\n")
+        const cloned = lines.filter((l) => l.startsWith("cloned ")).map((l) => l.slice(7))
+        for (const dir of cloned) say(`cloned into ${dir}`)
+        for (const l of lines.filter((l) => l.startsWith("failed "))) say(`warning: could not clone ${l.slice(7)} (\`sbx logs\` or \`sbx run\` in it says more); it is tried again on every boot`)
+        if (cloned.length) say(`T3 and the panes have ${cloned.length === 1 ? "it" : "them"} from the sandbox's next boot on`)
+        return cloned
+      })
+
+    /**
+     * A sandbox's own repos next to its main one (`sbx repos NAME`): take some away, add some.
+     * Nothing is woken. One taken away is no longer cloned or listed; its checkout in /work stays,
+     * with whatever is in it. One added is cloned at once when the sandbox is awake, else on the
+     * boot that wakes it.
+     */
+    const repos = (name: string, add: ReadonlyArray<string>, remove: ReadonlyArray<string>): Effect.Effect<{ repos: string[]; added: string[]; removed: string[]; cloned: string[] | null }, SbxError> =>
+      sharing
+        .exclusive(
+          name,
+          "changing the repos of",
+          Effect.gen(function* () {
+            const sandbox = yield* need(name)
+            const bad = [...add, ...remove].find((r) => !isRepoSpec(r) && !/^[A-Za-z0-9._-]+$/.test(r))
+            if (bad !== undefined) return yield* fail(`a repo is "owner/name" or a git URL, with #BRANCH for a branch of its own, not ${JSON.stringify(bad)}`)
+            const own = reposOf(sandbox)
+            const removed: string[] = []
+            for (const r of remove) {
+              // Named as it was given, without its branch, or by its directory under /work.
+              const found = own.find((spec) => spec === repoSpecUrl(r) || (isRepoSpec(r) && splitRepoSpec(spec).repo === repoUrl(splitRepoSpec(r).repo)) || repoDirname(spec) === r)
+              if (found) {
+                removed.push(found)
+                continue
+              }
+              const dir = isRepoSpec(r) ? repoDirname(repoSpecUrl(r)) : r
+              if (sandbox.repo && repoDirname(sandbox.workdir) === dir) return yield* fail(`${r} is ${name}'s main repo, which it keeps for good: a sandbox for another one is a new sandbox`)
+              if (settings.repos.some((spec) => repoDirname(repoSpecUrl(spec)) === dir)) return yield* fail(`${r} is among the profile's repos (sandbox.repos), which every sandbox of ${profile.name} has: not one ${name} can drop by itself`)
+              return yield* fail(`${name} has no repo ${r} of its own${own.length ? `; its own are ${own.join(", ")}` : ""}`)
+            }
+            const kept = own.filter((spec) => !removed.includes(spec))
+            const given = uniqueRepos(add).filter((spec) => !kept.includes(spec))
+            const clash = repoClash(sandbox.repo, kept, given)
+            if (clash) return yield* fail(`${clash}: each repo of a sandbox has a directory of its own (\`--rm\` the one there first)`)
+            const next = [...kept, ...given]
+            notes(name).set({ repos: next })
+            if (removed.length) say(`${name} no longer has ${removed.join(", ")}; ${removed.length === 1 ? "its checkout stays" : "their checkouts stay"} in /work, as ${removed.length === 1 ? "it was" : "they were"}`)
+            if (given.length) say(`${name} has ${given.length === 1 ? "a repo" : "repos"} added: ${given.join(", ")}`)
+            let cloned: string[] | null = null
+            if (given.length) {
+              const instance = sandbox.status === "awake" ? yield* running(sandbox) : null
+              if (instance) cloned = yield* cloneNow(instance, given)
+              else say(`${name} is asleep: ${given.length === 1 ? "it is" : "they are"} cloned when it wakes (\`sbx up ${name}\`)`)
+            }
+            return { repos: next, added: given, removed, cloned }
+          }),
+        )
+        .pipe(Effect.map((done) => done ?? { repos: [], added: [], removed: [], cloned: null }))
+
     const tag = (name: string, set: Tags, remove: ReadonlyArray<string>): Effect.Effect<Tags, SbxError> =>
       sharing
         .exclusive(
@@ -1990,6 +2077,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             return yield* Effect.gen(function* () {
               yield* up(name, {
                 ...(options.repo ? { repo: options.repo } : {}),
+                ...(options.repos?.length ? { repos: options.repos } : {}),
                 ...(options.branch ? { branch: options.branch } : {}),
                 scratch: { plugin: plugin.id, image: options.image },
                 pair: false,
@@ -1999,7 +2087,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               const instance = yield* needAwake(sandbox)
               yield* Effect.tryPromise({ try: () => use(wctx(plugin, sandbox), handle(instance)), catch: asSbx(plugin.id) })
               const snapshot = yield* instance.snapshot
-              return { snapshot, repo: sandbox.repo, branch: sandbox.branch }
+              return { snapshot, repo: sandbox.repo, branch: sandbox.branch, repos: extraRepos(sandbox, settings.repos) }
             }).pipe(
               // Whatever happened, the sandbox goes, with what it registered. The snapshot was
               // never recorded as the sandbox's own, so removing the sandbox keeps it.
@@ -2014,7 +2102,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     })
 
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, snapshot, snapshots, restore, setup, runSetup, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, schedule, tag, wakeDue, scheduledRuns, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, snapshot, snapshots, restore, setup, runSetup, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, schedule, tag, repos, wakeDue, scheduledRuns, lastRun,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

@@ -22,7 +22,7 @@ There are two forms, and a machine uses one:
   set` refuses it: edit the code. It is a program the person wrote, so change it only as asked.
 
 A configuration a teammate sent is added to the person's with `sbx config import FILE` (`sbx skill
-show`, "Set up a configuration someone gave the person"): not by hand.
+show profiles`, "Set up a configuration someone gave the person"): not by hand.
 
 A repo can carry a config of its own, `<repo>/.sbxctl/config.toml` (or `config.ts`), with
 `.sbxctl/setup.sh` next to it. It is read only after the person ran `sbx trust` in that repo.
@@ -70,12 +70,13 @@ profile = "acme"
 
 [profiles.work.sandbox]
 repo = "acme/app"                     # the main repo: /work/app, where sandboxes start
-repos = ["acme/api", "acme/shared"]   # cloned next to it in every sandbox: /work/api, /work/shared
+repos = ["acme/api", "acme/shared#dev"]  # next to it in every sandbox: /work/api, /work/shared (on dev)
 memory = 16384
 ```
 
 `repos` is for every sandbox of the profile. For one sandbox, the repos go on the command, not
-into the configuration: `sbx up NAME --repo acme/app --repo acme/api` (`sbx skill show`).
+into the configuration: `sbx up NAME --repo acme/app --repo acme/api`, or `sbx repos NAME --add
+acme/api` (`sbx skill show`, "Several repos in one sandbox").
 
 A setting's value is, in order: the built-in default, then `[defaults.SECTION]`, then
 `[profiles.NAME.SECTION]`. `sbx profile settings NAME --json` shows each setting with the value
@@ -341,7 +342,7 @@ headers = { Authorization = "Bearer $TOKEN" }
 ```
 
 A command the sandbox runs by itself on every wake, which with a schedule (`sbx wake NAME --cron
-...`) is a job (`sbx skill show`, "A sandbox that does a job by itself"):
+...`) is a job (`sbx skill show schedules`, "A sandbox that does a job by itself"):
 
 ```toml
 [profiles.jobs.start]

@@ -47,10 +47,13 @@ if [ "${SBX_CACHE_GIT_MIRRORS:-0}" = 1 ] && [ -n "${SBX_GIT_MIRROR_DIR:-}" ] && 
     return 0
   }
   [ -n "${SBX_REPO:-}" ] && [ -n "${SBX_WORKDIR:-}" ] && _cache_clone "$SBX_REPO" "$SBX_WORKDIR" "${SBX_BRANCH:-}"
-  for _url in ${SBX_EXTRA_REPOS:-}; do
+  for _spec in ${SBX_EXTRA_REPOS:-}; do
+    _url=${_spec%#*}
+    _branch=
+    [ "$_url" = "$_spec" ] || _branch=${_spec##*#}
     _d="/work/$(basename "${_url%.git}")"
-    [ "$_d" = "${SBX_WORKDIR:-}" ] || _cache_clone "$_url" "$_d"
+    [ "$_d" = "${SBX_WORKDIR:-}" ] || _cache_clone "$_url" "$_d" "$_branch"
   done
   unset -f _cache_mirror_of _cache_clone
-  unset _url _d
+  unset _spec _url _branch _d
 fi
