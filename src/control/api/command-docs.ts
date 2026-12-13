@@ -9,7 +9,7 @@
  * closed. A field that is sometimes absent is not required.
  */
 import type { CommandDone } from "./kit.ts"
-import { bool, int, list, num, open, str, type Effect, type JsonSchema } from "./operation.ts"
+import { bool, int, list, num, open, str, type Effect, type JsonSchema, type ListOf } from "./operation.ts"
 
 export interface CommandDoc {
   /** A short title for people: "Create or wake a sandbox". */
@@ -32,6 +32,8 @@ export interface CommandDoc {
   readonly drop?: ReadonlyArray<string>
   /** A failed exit that is still an answer (`secret has` exits 1 when one provider lacks it). */
   readonly tolerate?: (done: CommandDone) => boolean
+  /** It answers a list, which MCP gives in pages (Operation.list). */
+  readonly list?: ListOf
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value))
@@ -350,6 +352,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   },
   ls: {
     title: "List sandboxes",
+    list: { items: "sandboxes", key: ["profile", "name"], text: ["name", "profile", "status", "owner", "repo", "branch", "provider", "kind", "tags"] },
     more: "Every sandbox of every profile; in a shared profile, everyone's (`owner` says whose).",
     params: {
       tag: "only those that have each of these tags: KEY (any value), or KEY=VALUE",
@@ -526,6 +529,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   },
   "preview ls": {
     title: "List previews",
+    list: { items: "previews", key: ["profile", "name"], text: ["name", "profile", "status", "owner", "repo", "branch", "provider", "kind", "tags"] },
     output: open(
       {
         profile: str("the profile"),
@@ -653,6 +657,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
 
   // ---------------------------------------------------------------- profiles
   "profile ls": {
+    list: { items: "profiles", key: ["name"], text: ["name", "provider", "repo"] },
     title: "List profiles",
     output: open(
       {
@@ -807,6 +812,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   },
   "profile history": {
     title: "Changes to a profile's team settings",
+    list: { items: "changes", key: ["at", "setting", "person"], text: ["person", "setting"], order: "given" },
     params: { name: P.profileName },
     output: open(
       {
@@ -851,6 +857,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   },
   "team ls": {
     title: "Who may sign in to the control plane",
+    list: { items: "members", key: ["email"], text: ["email", "name", "from"] },
     output: open(
       {
         members: list(

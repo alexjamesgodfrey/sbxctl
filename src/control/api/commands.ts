@@ -257,6 +257,7 @@ export const commandOperations = (): Operation[] =>
       ...(doc?.idempotent !== undefined ? { idempotent: doc.idempotent } : effect === "read" ? { idempotent: true } : {}),
       ...(doc?.openWorld !== undefined ? { openWorld: doc.openWorld } : {}),
       ...(doc?.long ? { long: true } : {}),
+      ...(doc?.list ? { list: doc.list } : {}),
       // What is about the machine it runs on is not run for someone signed in to a control plane.
       ...(info.control === "local" ? { localOnly: true } : {}),
       run: runCommand(info.name.split(" "), params, json, always, doc?.tolerate),
@@ -318,7 +319,8 @@ export const pluginOperations = (commands: ReadonlyArray<{ readonly plugin: stri
       description: `\`sbx ${command.name}\` (the ${plugin} plugin's): ${command.summary}.`,
       group: plugin,
       input: inputOf(params, true),
-      output: json ? { type: "object" } : PRINTED,
+      output: json ? (command.output ?? { type: "object" }) : PRINTED,
+      ...(json && command.list && command.output ? { list: command.list } : {}),
       effect: /^(ls|list|show|search|status|get|read|find|whoami)$|\b(ls|search|status|show)$/.test(command.name) ? "read" : "change",
       openWorld: true,
       profiles: [...profiles],

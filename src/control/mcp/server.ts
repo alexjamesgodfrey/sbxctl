@@ -8,11 +8,14 @@
  *
  * Two ways to see the API, by the endpoint's `mode`:
  *
- *   /mcp                code mode (the default): `search` finds operations and gives each as a
+ *   /mcp                every operation as a tool of its own (the default), with its input and
+ *                       output schema and what it does to the world. Made for clients that call
+ *                       tools from code as much as for a model reading them (answers.ts): every
+ *                       answer is in its declared shape, lists page the same way everywhere.
+ *   /mcp?mode=code      code mode, opted into: `search` finds operations and gives each as a
  *                       TypeScript signature, `execute` runs a JavaScript program that calls them
- *                       (codemode.ts). The whole API in two tools, about a thousand tokens.
- *   /mcp?mode=tools     every operation as a tool of its own, with its input and output schema
- *                       and what it does to the world: for a client that composes tools itself.
+ *                       (codemode.ts). The whole API in two tools, for a client without code of
+ *                       its own.
  *
  * Who asks is said by the token the client sends (oauth.ts made it), and each call runs as that
  * person, as the same request of the REST API would; on a machine's own control plane (loopback,
@@ -23,6 +26,7 @@ import type { Identity } from "../../core/auth.ts"
 import { OpError, scopeOf, SCOPES, type JsonSchema, type OpContext, type Operation } from "../api/operation.ts"
 import type { Kit } from "../api/kit.ts"
 import { execute, search, signatureOf } from "./codemode.ts"
+import { answerOf, asServed, fit } from "./answers.ts"
 import { CORS } from "./oauth.ts"
 import { validate } from "./schema.ts"
 
@@ -37,8 +41,6 @@ const SERVER_INFO = { name: "sbx", title: "sbx control plane", version: pkg.vers
 /** How long a client may take the list of tools to be current. */
 const LIST_TTL_MS = 60_000
 const HEARTBEAT_MS = 10_000
-/** What a tool's text answer is cut to; the whole of it is in its structured content. */
-const TEXT_LIMIT = 60_000
 const BODY_LIMIT = 4 * 1024 * 1024
 
 export interface McpDeps {
@@ -158,10 +160,17 @@ const EXECUTE_OUTPUT: JsonSchema = {
 }
 
 export const mcp = (deps: McpDeps) => {
+  /** The operations as MCP serves them (a list one in pages), made again when the operations change. */
+  let servedFor: { readonly ops: ReadonlyArray<Operation>; readonly served: ReadonlyArray<Operation> } | undefined
+  const operations = () => {
+    const ops = deps.operations()
+    if (servedFor?.ops !== ops) servedFor = { ops, served: ops.map(asServed) }
+    return servedFor.served
+  }
   /** The tools of a mode, made again only when the operations change. */
   let made: { ops: ReadonlyArray<Operation>; signsIn: boolean; tools: unknown[]; code: unknown[] } | undefined
   const toolsOf = (code: boolean) => {
-    const ops = deps.operations()
+    const ops = operations()
     const signsIn = deps.signsIn()
     if (!made || made.ops !== ops || made.signsIn !== signsIn) {
       const profiles = deps.kit.profiles()
@@ -198,15 +207,20 @@ export const mcp = (deps: McpDeps) => {
     ]
   }
 
+  /** What a client is told of the server, in at most 1,024 characters (what clients keep of it). */
   const instructions = (code: boolean) =>
     [
-      "sbx makes, wakes, puts to sleep and removes cloud dev sandboxes (for coding agents and people), and keeps the profiles they are made in: a provider (Modal, AWS, exe.dev), a repo, settings, who may use them.",
+      "sbx makes, wakes, puts to sleep and removes cloud dev sandboxes, and keeps the profiles they are made in (a provider, a repo, settings, who may use them).",
       code
-        ? "Use `search` to find the operations you need (it gives their TypeScript signatures), then `execute` a short JavaScript program that calls them as `await sbx.<name>({...})` and returns what you want. Start with `sbx.ls({})` for the sandboxes, `sbx.profile_ls({})` for the profiles, `sbx.me({})` for who you are."
-        : "Each operation is a tool. Start with `ls` for the sandboxes, `profile_ls` for the profiles, `me` for who you are.",
-      "Most operations take `profile` (which profile to act in); without it, the default one. A sandbox that is awake is billed: do not wake, make or schedule one unless the person asks, and never remove a sandbox, a profile or someone of the team unless they ask.",
-      "The resource sbx://guide is the guide for agents that use the sbx CLI; most of it holds here too.",
-    ].join("\n\n")
+        ? "Find operations with `search` (TypeScript signatures), then `execute` JavaScript that calls them as `await sbx.<name>({...})`, batching calls and loops in one program."
+        : "Each tool is one sbx command or control-plane route, run as the signed-in person: `sbx profile ls` is profile_ls. Every answer is in the shape its outputSchema says.",
+      "Most take `profile` (without it, the default one).",
+      "Lists come in pages: pass `nextCursor` as `cursor` until null; `limit` and `filter` narrow them.",
+      code ? "" : "In code, batch calls and loop cursors in one script.",
+      "An awake sandbox is billed: make, wake or schedule one only when the person asks, and never remove a sandbox, a profile or a teammate unless they ask.",
+    ]
+      .filter(Boolean)
+      .join(" ")
 
   const capabilities = { tools: { listChanged: false }, resources: { listChanged: false } }
 
@@ -225,12 +239,6 @@ export const mcp = (deps: McpDeps) => {
     return op.run(ctx, input)
   }
 
-  const textOf = (value: unknown) => {
-    const text = JSON.stringify(value)
-    return text.length > TEXT_LIMIT ? `${text.slice(0, TEXT_LIMIT)}\n… (cut at ${TEXT_LIMIT} characters: the whole of it is the structured content)` : text
-  }
-
-  const toolResult = (value: Record<string, unknown>) => ({ content: [{ type: "text", text: textOf(value) }], structuredContent: value, isError: false })
   const toolError = (message: string) => ({ content: [{ type: "text", text: message }], isError: true })
 
   /** A tools/call, to its result. */
@@ -238,7 +246,7 @@ export const mcp = (deps: McpDeps) => {
     const name = String(params.name ?? "")
     const args = (params.arguments ?? {}) as Record<string, unknown>
     if (typeof args !== "object" || args === null || Array.isArray(args)) throw new RpcError(-32602, "arguments is an object")
-    const ops = deps.operations()
+    const ops = operations()
     if (code && name === "search") {
       const problem = validate(SEARCH_INPUT, args, "input")
       if (problem) return toolError(problem)
@@ -260,17 +268,18 @@ export const mcp = (deps: McpDeps) => {
       if (problem) return toolError(problem)
       if (deps.signsIn() && !who.scopes.includes(SCOPES.read)) return deps.insufficient(request, [SCOPES.read], "execute needs sbx:read")
       const done = await execute(String(args.code), ops, (op, input) => runOp(op, input, who, progress, signal, request), { signal })
-      const structured = { ...(done.result !== undefined ? { result: done.result } : {}), logs: done.logs, calls: done.calls, ...(done.error ? { error: done.error } : {}) }
-      const text = done.error
-        ? `${done.error}${done.logs.length ? `\n\nlogged:\n${done.logs.join("\n")}` : ""}`
-        : `${done.result === undefined ? "(returned nothing)" : textOf(done.result)}${done.logs.length ? `\n\nlogged:\n${done.logs.join("\n")}` : ""}`
-      return { content: [{ type: "text", text }], structuredContent: structured, isError: Boolean(done.error) }
+      const whole = { ...(done.result !== undefined ? { result: done.result } : {}), logs: done.logs, calls: done.calls, ...(done.error ? { error: done.error } : {}) }
+      const structured = fit(whole) ?? { logs: done.logs.slice(0, 20), calls: done.calls, error: "the program returned more than one answer holds: return less (a page, a filter, the fields you need)" }
+      const text = structured.error
+        ? `${String(structured.error)}${done.logs.length ? `\n\nlogged:\n${(structured.logs as string[]).join("\n")}` : ""}`
+        : `${structured.result === undefined ? "(returned nothing)" : JSON.stringify(structured.result)}${done.logs.length ? `\n\nlogged:\n${(structured.logs as string[]).join("\n")}` : ""}`
+      return { content: [{ type: "text", text }], structuredContent: structured, isError: Boolean(structured.error) }
     }
     const op = code ? undefined : ops.find((one) => one.name === name)
-    if (!op) throw new RpcError(-32602, `there is no tool ${JSON.stringify(name)}${code ? " (this endpoint has search and execute; /mcp?mode=tools has every operation as a tool)" : ""}`)
+    if (!op) throw new RpcError(-32602, `there is no tool ${JSON.stringify(name)}${code ? " (this endpoint has search and execute; /mcp has every operation as a tool)" : ""}`)
     if (deps.signsIn() && !who.scopes.includes(scopeOf(op))) return deps.insufficient(request, [...new Set([...who.scopes, scopeOf(op)])], `${op.name} needs the scope ${scopeOf(op)}`)
     try {
-      return toolResult((await runOp(op, args, who, progress, signal, request)) as Record<string, unknown>)
+      return { ...answerOf(op, (await runOp(op, args, who, progress, signal, request)) as Record<string, unknown>, deps.say) }
     } catch (cause) {
       return toolError(cause instanceof Error ? cause.message : String(cause))
     }
@@ -278,7 +287,7 @@ export const mcp = (deps: McpDeps) => {
 
   const resourceRead = (uri: string) => {
     if (uri === "sbx://guide") return { contents: [{ uri, mimeType: "text/markdown", text: deps.guide() }] }
-    if (uri === "sbx://operations") return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(deps.operations().map((op) => ({ name: op.name, title: op.title, group: op.group, description: op.description, effect: op.effect, input: op.input, output: op.output, ...(op.http ? { http: op.http } : {}) }))) }] }
+    if (uri === "sbx://operations") return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(operations().map((op) => ({ name: op.name, title: op.title, group: op.group, description: op.description, effect: op.effect, input: op.input, output: op.output, ...(op.http ? { http: op.http } : {}) }))) }] }
     throw new RpcError(-32602, `there is no resource ${uri}`, 200, { uri })
   }
 
@@ -300,7 +309,8 @@ export const mcp = (deps: McpDeps) => {
     modern ? { ...result, resultType: "complete", ...(cacheable ? { ttlMs: LIST_TTL_MS, cacheScope: "private" } : {}), _meta: { ...((result._meta as object) ?? {}), "io.modelcontextprotocol/serverInfo": SERVER_INFO } } : result
 
   const handle = async (request: Request, url: URL): Promise<Response> => {
-    const code = !/^(tools|native|off|false)$/i.test(url.searchParams.get("mode") ?? url.searchParams.get("codemode") ?? "code") && url.searchParams.get("codemode") !== "false"
+    // Every operation as a tool, unless code mode is asked for (`?mode=code`).
+    const code = /^(code|on|true|1)$/i.test(url.searchParams.get("mode") ?? url.searchParams.get("codemode") ?? "")
     // On a machine's own control plane, only that machine: a page elsewhere (DNS rebinding) is refused.
     if (!deps.signsIn()) {
       const host = request.headers.get("host") ?? ""
@@ -371,7 +381,7 @@ export const mcp = (deps: McpDeps) => {
       // A call: answered as JSON when it is quick, or as a stream that shows it working (a wake
       // takes a minute, and what is in front of this ends a connection that says nothing for long).
       const name = String(params.name ?? "")
-      const op = code ? undefined : deps.operations().find((one) => one.name === name)
+      const op = code ? undefined : operations().find((one) => one.name === name)
       // A token without the scope is told so before anything runs (403, so that it asks for it).
       if (op && deps.signsIn() && !who.scopes.includes(scopeOf(op))) return deps.insufficient(request, [...new Set([...who.scopes, scopeOf(op)])], `${op.name} needs the scope ${scopeOf(op)}`)
       const long = (code && name === "execute") || Boolean(op?.long)

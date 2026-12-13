@@ -699,16 +699,26 @@ whole REST API as an OpenAPI 3.1 document.
 
 **As an MCP server.** Everything above is also an MCP server, at `/mcp`: Claude, ChatGPT, Codex
 or any MCP client uses the control plane with nothing of sbx on its machine. Each command, each
-resource of the API and each route of a profile's board is an operation, and the server shows them
-two ways:
+resource of the API and each route of a profile's board is an operation, and each operation is a
+tool of its own (`sbx profile ls` is `profile_ls`), with its input and output schema and what it
+does (read-only, destructive, idempotent).
 
-- `/mcp`, **code mode** (the default, as Cloudflare's own server does it): two tools, about a
-  thousand tokens. `search` finds operations by what they are for and gives each as a TypeScript
-  signature; `execute` runs a short JavaScript program that calls them (`await sbx.up({ name:
-  "api" })`), in QuickJS, with no network, files or timers, so one step can make a sandbox, run
-  something in it and tag it, and only what the program returns comes back to the model.
-- `/mcp?mode=tools`: every operation as a tool of its own, with its input and output schema and
-  what it does (read-only, destructive, idempotent), for a client that composes tools itself.
+The tools are made for a client that calls them from code (Claude Code's code mode, a client that
+types each tool from its schemas, an agent's script) as much as for a model reading them, the same
+way as Spandrel's own MCP server:
+
+- **Every answer is in its tool's declared shape** (`outputSchema`), checked before it is sent. A
+  client that holds the schema fails a call whose answer differs, so one that would is the error
+  `answer_shape` instead, which names the difference and still carries the data.
+- **Lists come in pages, the same way everywhere:** `limit` (50, at most 100), `cursor` and
+  `filter` (every word, ignoring case) in, one page with `nextCursor` (null at the end) out.
+- **An answer past 100,000 characters** has its longest strings cut, each with a mark that says so,
+  and keeps its shape.
+
+`/mcp?mode=code`, asked for, is **code mode** on the server, for a client without code of its own:
+two tools, about a thousand tokens. `search` finds operations and gives each as a TypeScript
+signature; `execute` runs a short JavaScript program that calls them (`await sbx.up({ name: "api"
+})`) in QuickJS, with no network, files or timers.
 
 Each call runs as the person signed in, exactly as the same command or route would. It speaks
 MCP 2026-07-28 (each request stands alone, `server/discover`, the `Mcp-Method` and `Mcp-Name`

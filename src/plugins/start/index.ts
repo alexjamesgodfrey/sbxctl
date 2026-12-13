@@ -228,6 +228,35 @@ export const start = (options: StartOptions): SandboxPlugin => {
     {
       name: "runs ls",
       summary: "how the start command ended each time it ran ([start]), the newest first; --sandbox NAME: only that sandbox's runs",
+      output: {
+        type: "object",
+        properties: {
+          store: { type: "string", description: "where the runs are kept" },
+          runs: {
+            type: "array",
+            description: "the runs, the newest first",
+            items: {
+              type: "object",
+              properties: {
+                run: { type: "string", description: "the run's id (`runs show`)" },
+                sandbox: { type: "string", description: "the sandbox it ran in" },
+                profile: { anyOf: [{ type: "string" }, { type: "null" }], description: "its profile" },
+                repo: { type: "string", description: "the repo" },
+                person: { type: "string", description: "whose sandbox" },
+                exit: { anyOf: [{ type: "integer" }, { type: "null" }], description: "how it ended; null while it runs" },
+                timedOut: { type: "boolean", description: "it ran out of time" },
+                unattended: { type: "boolean", description: "a scheduled run nobody watched" },
+                startedAt: { anyOf: [{ type: "string" }, { type: "null" }], description: "when it started" },
+                endedAt: { type: "string", description: "when it ended" },
+                files: { type: "integer", description: "files it kept" },
+              },
+              required: ["run", "sandbox", "endedAt"],
+            },
+          },
+        },
+        required: ["runs"],
+      },
+      list: { items: "runs", key: ["run"], text: ["sandbox", "repo", "person", "profile"] },
       options: { ...json, sandbox: { type: "string", description: "only this sandbox's runs" } },
       remote: true,
       run: async (ctx, { values }) => {

@@ -57,7 +57,7 @@ export const openapiOf = (ops: ReadonlyArray<Operation>, origin: string, version
   paths["/v1/run"] = { post: { operationId: "run_streamed", summary: "Any command, as it runs", description: "The same, answered as it runs: a line of JSON for each piece it prints ({ out } or { err }) and one for how it ended ({ exit }).", requestBody: { content: { "application/json": { schema: command } } }, responses: { 200: { description: "newline-delimited JSON", content: { "application/x-ndjson": {} } } } } }
   return {
     openapi: "3.1.0",
-    info: { title: "sbx control plane", version, description: `sbx's commands and the control plane's own resources. The same operations are an MCP server at ${origin}/mcp (code mode; ${origin}/mcp?mode=tools for a tool each), signed in to with OAuth (${origin}/.well-known/oauth-authorization-server).` },
+    info: { title: "sbx control plane", version, description: `sbx's commands and the control plane's own resources. The same operations are an MCP server at ${origin}/mcp (a tool each; ${origin}/mcp?mode=code for code mode), signed in to with OAuth (${origin}/.well-known/oauth-authorization-server).` },
     servers: [{ url: origin }],
     components: { securitySchemes: { bearer: { type: "http", scheme: "bearer", description: "a sign-in of the profiles' issuer (`sbx login`), or a token of this server's OAuth" } } },
     security: [{ bearer: [] }],

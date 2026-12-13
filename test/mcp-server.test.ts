@@ -83,16 +83,17 @@ let argv = all[0] === "-p" ? all.slice(2) : all
 if (argv[0] === "--provider") argv = argv.slice(2)
 const stdin = await Bun.stdin.text()
 const said = { argv, user: process.env.SBX_USER ?? null, admin: process.env.SBX_PERSON_ADMIN === "1", stdin }
+const record = (name, status, more = {}) => ({ name, profile: "own", status, kind: "dev", repo: null, branch: null, workdir: "/work/work", owner: "ada", provider: "modal", createdAt: "2026-12-01T00:00:00Z", wokeAt: null, sleptAt: null, wake: null, tags: {}, s3EnvironmentId: null, lastRun: null, ...more })
 if (argv[0] === "_records") console.log(JSON.stringify({ sandboxes: [] }))
 else if (argv[0] === "up") {
   process.stderr.write("sbx: making " + argv[1] + "\\n")
   await Bun.sleep(50)
   process.stderr.write("sbx: " + argv[1] + " ready in 0s\\n")
-  console.log(JSON.stringify({ sandbox: { name: argv[1], status: "awake" }, urls: [], said }))
+  console.log(JSON.stringify({ sandbox: record(argv[1], "awake"), urls: [], said }))
 } else if (argv[0] === "rm" && argv.includes("nope")) {
   process.stderr.write("sbx: there is no sandbox nope\\n")
   process.exit(1)
-} else if (argv[0] === "ls") console.log(JSON.stringify({ sandboxes: [{ name: "api", status: "asleep" }], said }))
+} else if (argv[0] === "ls") console.log(JSON.stringify({ sandboxes: argv.includes("--tag=many") ? ["web", "api", "worker", "search", "docs"].map((name) => record(name, name === "web" ? "awake" : "asleep", { tags: { team: name === "search" ? "search" : "core" } })) : [record("api", "asleep")], said }))
 else console.log(JSON.stringify({ said }))
 `,
 )
@@ -165,16 +166,20 @@ describe("MCP, on a machine's own control plane", () => {
     expect(body.result.protocolVersion).toBe("2025-06-18")
     expect(body.result.serverInfo.name).toBe("sbx")
     expect(body.result.capabilities.tools).toBeDefined()
-    expect(body.result.instructions).toContain("execute")
+    expect(body.result.instructions).toContain("nextCursor")
+    expect(body.result.instructions.length).toBeLessThanOrEqual(1024)
+    const code = await rpc(`${LOCAL}/mcp?mode=code`, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } })
+    expect(code.body.result.instructions).toContain("execute")
+    expect(code.body.result.instructions.length).toBeLessThanOrEqual(1024)
     const older = await rpc(`${LOCAL}/mcp`, "initialize", { protocolVersion: "2024-01-01", capabilities: {}, clientInfo: { name: "t", version: "1" } })
     expect(older.body.result.protocolVersion).toBe("2025-11-25")
   })
 
-  test("code mode is two tools; ?mode=tools is one for each operation, with schemas and what each does", async () => {
-    const code = (await rpc(`${LOCAL}/mcp`, "tools/list")).body.result.tools
+  test("every operation is a tool, with its schemas and what it does; code mode, asked for, is two", async () => {
+    const code = (await rpc(`${LOCAL}/mcp?mode=code`, "tools/list")).body.result.tools
     expect(code.map((tool: { name: string }) => tool.name)).toEqual(["search", "execute"])
     expect(JSON.stringify(code).length).toBeLessThan(12_000)
-    const tools = (await rpc(`${LOCAL}/mcp?mode=tools`, "tools/list")).body.result.tools as Array<Record<string, any>>
+    const tools = (await rpc(`${LOCAL}/mcp`, "tools/list")).body.result.tools as Array<Record<string, any>>
     const names = tools.map((tool) => tool.name)
     for (const name of ["up", "sleep", "rm", "ls", "run", "profile_ls", "profile_add", "me", "about", "config", "telemetry_ls", "dashboard_sandboxes", "board_post", "connect", "secret"]) expect(names).toContain(name)
     for (const tool of tools) {
@@ -190,42 +195,121 @@ describe("MCP, on a machine's own control plane", () => {
   })
 
   test("a tool runs its command, as the machine's person, and answers with its document", async () => {
-    const { body } = await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "ls", arguments: { tag: ["team=search"] } })
+    const { body } = await rpc(`${LOCAL}/mcp`, "tools/call", { name: "ls", arguments: { tag: ["team=search"] } })
     expect(body.result.isError).toBe(false)
-    expect(body.result.structuredContent.sandboxes).toEqual([{ name: "api", status: "asleep" }])
+    expect(body.result.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["api"])
+    expect(body.result.structuredContent.nextCursor).toBeNull()
     expect(body.result.structuredContent.said.argv).toEqual(["ls", "--tag=team=search", "--json"])
     expect(JSON.parse(body.result.content[0].text)).toEqual(body.result.structuredContent)
   })
 
   test("what a tool is given is checked first, and a command that fails is the tool's error", async () => {
-    const bad = (await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "up", arguments: { nme: "x" } })).body.result
+    const bad = (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "up", arguments: { nme: "x" } })).body.result
     expect(bad.isError).toBe(true)
     expect(bad.content[0].text).toContain("input.name: is required")
-    const failed = (await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "rm", arguments: { names: ["nope"] } })).body.result
+    const failed = (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "rm", arguments: { names: ["nope"] } })).body.result
     expect(failed).toMatchObject({ isError: true, content: [{ type: "text", text: "there is no sandbox nope" }] })
-    const unknown = (await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "launch", arguments: {} })).body
+    const unknown = (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "launch", arguments: {} })).body
     expect(unknown.error.code).toBe(-32602)
   })
 
   test("a long one is a stream that shows it working, with the answer last", async () => {
-    const { body, events, headers } = await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "up", arguments: { name: "api" }, _meta: { progressToken: "t1" } })
+    const { body, events, headers } = await rpc(`${LOCAL}/mcp`, "tools/call", { name: "up", arguments: { name: "api" }, _meta: { progressToken: "t1" } })
     expect(headers.get("content-type")).toContain("text/event-stream")
     const progress = events.filter((event) => event.method === "notifications/progress").map((event) => event.params)
     expect(progress.map((one) => one.message)).toEqual(["making api", "api ready in 0s"])
     expect(progress.every((one) => one.progressToken === "t1")).toBe(true)
-    expect(body.result.structuredContent.sandbox).toEqual({ name: "api", status: "awake" })
+    expect(body.result.structuredContent.sandbox).toMatchObject({ name: "api", status: "awake" })
     expect(body.result.structuredContent.said.argv).toEqual(["up", "api", "--no-open", "--json"])
   })
 
+  test("a list comes in pages: limit, cursor and filter in, nextCursor out, the same in code", async () => {
+    const page = async (args: Record<string, unknown>) => (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "ls", arguments: { tag: ["many"], ...args } })).body.result
+    const first = await page({ limit: 2 })
+    // In the order of their keys (profile, name), whatever order the command gave them in.
+    expect(first.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["api", "docs"])
+    expect(first.structuredContent.nextCursor).toStartWith("c2.")
+    const second = await page({ limit: 2, cursor: first.structuredContent.nextCursor })
+    expect(second.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["search", "web"])
+    const last = await page({ limit: 2, cursor: second.structuredContent.nextCursor })
+    expect(last.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["worker"])
+    expect(last.structuredContent.nextCursor).toBeNull()
+    // A filter is every word, ignoring case, in the item's fields (its tags too).
+    const searched = await page({ filter: "SEARCH asleep" })
+    expect(searched.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["search"])
+    // A cursor with another filter, or one made up, is refused.
+    expect((await page({ limit: 2, cursor: first.structuredContent.nextCursor, filter: "core" })).content[0].text).toContain("another filter")
+    expect((await page({ cursor: "c2.bm9wZQ" })).isError).toBe(true)
+    // The tool says it pages, and its schemas have the fields.
+    const tool = ((await rpc(`${LOCAL}/mcp`, "tools/list")).body.result.tools as Array<Record<string, any>>).find((one) => one.name === "ls")!
+    expect(Object.keys(tool.inputSchema.properties)).toEqual(expect.arrayContaining(["limit", "cursor", "filter"]))
+    expect(tool.outputSchema.required).toContain("nextCursor")
+    // Code mode's functions page the same way.
+    const looped = (await rpc(`${LOCAL}/mcp?mode=code`, "tools/call", { name: "execute", arguments: { code: "const names = []; let cursor; do { const p = await sbx.ls({ tag: ['many'], limit: 2, cursor }); names.push(...p.sandboxes.map((s) => s.name)); cursor = p.nextCursor } while (cursor); return names" } })).body.result
+    expect(looped.structuredContent.result).toEqual(["api", "docs", "search", "web", "worker"])
+  })
+
+  test("paging keeps every item reachable: items told apart by every key field, moved between calls, with long keys", async () => {
+    const { pageOf, pageRequest } = await import("../src/control/mcp/answers.ts")
+    const walk = (lists: Array<Array<Record<string, unknown>>>, list: { items: string; key: string[]; text: string[] }, limit: number) => {
+      const seen: string[] = []
+      let cursor: string | undefined
+      for (const items of lists) {
+        const { request } = pageRequest({ limit, ...(cursor ? { cursor } : {}) })
+        const paged = pageOf(items, list, request)
+        if (paged === "stale") throw new Error("stale")
+        seen.push(...(paged.page as Array<Record<string, unknown>>).map((item) => String(item.id ?? item.name)))
+        cursor = paged.nextCursor ?? undefined
+        if (!cursor) break
+      }
+      return { seen, cursor }
+    }
+    // Three sessions of one sandbox with the same (empty) record id, told apart by their session id.
+    const sessions = ["s1", "s2", "s3"].map((sessionId) => ({ id: sessionId, sandbox: "api", source: "psp", sessionId, recordId: "" }))
+    expect(walk([sessions, sessions, sessions], { items: "sessions", key: ["sandbox", "source", "sessionId", "recordId"], text: [] }, 1).seen).toEqual(["s1", "s2", "s3"])
+    // An item whose own position changes between calls (it reported again) is neither lost nor repeated.
+    const before = ["a", "b", "c", "d"].map((name) => ({ name }))
+    const after = ["c", "a", "b", "d"].map((name) => ({ name }))
+    expect(walk([before, after, after], { items: "x", key: ["name"], text: [] }, 2).seen).toEqual(["a", "b", "c", "d"])
+    // Keys of any length make a cursor that is short and is taken back.
+    const long = Array.from({ length: 12 }, (_, i) => ({ name: `${String(i).padStart(2, "0")}-${"x".repeat(300)}` }))
+    const first = walk([long], { items: "x", key: ["name"], text: [] }, 8)
+    expect(first.cursor!.length).toBeLessThan(400)
+    expect(walk([long, long], { items: "x", key: ["name"], text: [] }, 8).seen).toHaveLength(12)
+  })
+
+  test("every tool's schemas compile in the MCP SDK's own validator (Claude Code's), and its answers pass it", async () => {
+    const { AjvJsonSchemaValidator } = await import("@modelcontextprotocol/sdk/validation/ajv")
+    const validator = new AjvJsonSchemaValidator()
+    const tools = (await rpc(`${LOCAL}/mcp`, "tools/list")).body.result.tools as Array<Record<string, any>>
+    for (const tool of tools) {
+      expect(() => validator.getValidator(tool.inputSchema), `${tool.name} input`).not.toThrow()
+      expect(() => validator.getValidator(tool.outputSchema), `${tool.name} output`).not.toThrow()
+    }
+    const ls = tools.find((tool) => tool.name === "ls")!
+    const answer = (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "ls", arguments: { tag: ["many"], limit: 2 } })).body.result.structuredContent
+    expect(validator.getValidator(ls.outputSchema)(answer)).toMatchObject({ valid: true })
+  })
+
+  test("an answer out of its declared shape is an error that says so and carries the data, never a call the client fails", async () => {
+    const shaped = (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "inspect", arguments: { name: "api" } })).body.result
+    expect(shaped.isError).toBe(true)
+    expect(shaped.structuredContent).toBeUndefined()
+    const said = JSON.parse(shaped.content[0].text)
+    expect(said.error).toBe("answer_shape")
+    expect(said.message).toContain("answer.")
+    expect(said.answer.said.argv).toEqual(["inspect", "api", "--json"])
+  })
+
   test("search gives operations as TypeScript, and execute runs a program that calls them", async () => {
-    const found = (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "search", arguments: { query: "make or wake a sandbox", limit: 3 } })).body.result
+    const found = (await rpc(`${LOCAL}/mcp?mode=code`, "tools/call", { name: "search", arguments: { query: "make or wake a sandbox", limit: 3 } })).body.result
     expect(found.structuredContent.operations[0].name).toBe("up")
     expect(found.content[0].text).toContain("function up(input: {")
     expect(found.content[0].text).toContain("name: string")
-    const all = (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "search", arguments: {} })).body.result
+    const all = (await rpc(`${LOCAL}/mcp?mode=code`, "tools/call", { name: "search", arguments: {} })).body.result
     expect(all.structuredContent.total).toBe(all.structuredContent.operations.length)
     const ran = (
-      await rpc(`${LOCAL}/mcp`, "tools/call", {
+      await rpc(`${LOCAL}/mcp?mode=code`, "tools/call", {
         name: "execute",
         arguments: { code: "const [list, who] = await Promise.all([sbx.ls({}), sbx.me({})]); console.log('n', list.sandboxes.length); return { names: list.sandboxes.map((s) => s.name), who: who.person }" },
       })
@@ -237,7 +321,7 @@ describe("MCP, on a machine's own control plane", () => {
   })
 
   test("a program that fails, loops or reaches for what it has not says so", async () => {
-    const call = async (code: string) => (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "execute", arguments: { code } })).body.result
+    const call = async (code: string) => (await rpc(`${LOCAL}/mcp?mode=code`, "tools/call", { name: "execute", arguments: { code } })).body.result
     expect((await call("await sbx.rm({ names: ['nope'] })")).structuredContent.error).toContain("there is no sandbox nope")
     expect((await call("return await sbx.nope({})")).structuredContent.error).toContain("not a function")
     expect((await call("return typeof fetch + typeof require + typeof process")).structuredContent.result).toBe("undefinedundefinedundefined")
@@ -262,10 +346,10 @@ describe("MCP, on a machine's own control plane", () => {
     const list = await rpc(`${LOCAL}/mcp`, "tools/list", { _meta: META }, modern("tools/list"))
     expect(list.body.result.resultType).toBe("complete")
     expect(list.body.result.ttlMs).toBeGreaterThan(0)
-    const call = await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "me", arguments: {}, _meta: META }, modern("tools/call", { "mcp-name": "me" }))
+    const call = await rpc(`${LOCAL}/mcp`, "tools/call", { name: "me", arguments: {}, _meta: META }, modern("tools/call", { "mcp-name": "me" }))
     expect(call.body.result).toMatchObject({ resultType: "complete", isError: false, structuredContent: { signedIn: false } })
     // The name may come Base64-encoded.
-    const encoded = await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "me", arguments: {}, _meta: META }, modern("tools/call", { "mcp-name": `=?base64?${Buffer.from("me").toString("base64")}?=` }))
+    const encoded = await rpc(`${LOCAL}/mcp`, "tools/call", { name: "me", arguments: {}, _meta: META }, modern("tools/call", { "mcp-name": `=?base64?${Buffer.from("me").toString("base64")}?=` }))
     expect(encoded.body.result.isError).toBe(false)
   })
 
@@ -273,7 +357,7 @@ describe("MCP, on a machine's own control plane", () => {
     const mismatch = await rpc(`${LOCAL}/mcp`, "tools/list", { _meta: META }, modern("tools/call"))
     expect(mismatch.status).toBe(400)
     expect(mismatch.body.error.code).toBe(-32020)
-    const noName = await rpc(`${LOCAL}/mcp`, "tools/call", { name: "search", arguments: {}, _meta: META }, modern("tools/call"))
+    const noName = await rpc(`${LOCAL}/mcp`, "tools/call", { name: "me", arguments: {}, _meta: META }, modern("tools/call"))
     expect(noName.body.error.code).toBe(-32020)
     const future = await rpc(`${LOCAL}/mcp`, "tools/list", { _meta: { ...META, "io.modelcontextprotocol/protocolVersion": "2030-01-01" } }, { "mcp-protocol-version": "2030-01-01", "mcp-method": "tools/list" })
     expect(future.status).toBe(400)
@@ -302,7 +386,7 @@ describe("MCP, on a machine's own control plane", () => {
     const legacy = await import("@modelcontextprotocol/sdk/client/index.js")
     const legacyHttp = await import("@modelcontextprotocol/sdk/client/streamableHttp.js")
     const one = new legacy.Client({ name: "sdk1", version: "1" })
-    await one.connect(new legacyHttp.StreamableHTTPClientTransport(new URL(`${LOCAL}/mcp?mode=tools`)))
+    await one.connect(new legacyHttp.StreamableHTTPClientTransport(new URL(`${LOCAL}/mcp`)))
     const listed = await one.listTools()
     expect(listed.tools.length).toBeGreaterThan(50)
     // The client checks what comes back against the tool's output schema.
@@ -313,7 +397,7 @@ describe("MCP, on a machine's own control plane", () => {
 
     const modernSdk = await import("@modelcontextprotocol/client")
     const two = new modernSdk.Client({ name: "sdk2", version: "1" }, { versionNegotiation: { mode: "auto" } } as never)
-    await two.connect(new modernSdk.StreamableHTTPClientTransport(new URL(`${LOCAL}/mcp`)))
+    await two.connect(new modernSdk.StreamableHTTPClientTransport(new URL(`${LOCAL}/mcp?mode=code`)))
     expect((two as unknown as { getNegotiatedProtocolVersion: () => string }).getNegotiatedProtocolVersion()).toBe("2026-07-28")
     const ran = (await two.callTool({ name: "execute", arguments: { code: "return (await sbx.ls({})).sandboxes.length" } })) as { structuredContent: { result: number } }
     expect(ran.structuredContent.result).toBe(1)
@@ -469,25 +553,25 @@ describe("MCP and OAuth, on a team's control plane", () => {
 
   test("with its token, the client acts as the person: their name, their admin-ness, their commands", async () => {
     const auth = { authorization: `Bearer ${access}` }
-    const me = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "me", arguments: {} }, { host: "sbx.test", ...auth })
+    const me = await rpc(`${TEAM}/mcp`, "tools/call", { name: "me", arguments: {} }, { host: "sbx.test", ...auth })
     expect(me.body.result.structuredContent).toEqual({ person: "ada", email: "ada@example.com", admin: true, signedIn: true })
-    const ls = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "ls", arguments: {} }, { host: "sbx.test", ...auth })
+    const ls = await rpc(`${TEAM}/mcp`, "tools/call", { name: "ls", arguments: {} }, { host: "sbx.test", ...auth })
     expect(ls.body.result.structuredContent.said).toMatchObject({ user: "ada", admin: true })
     // What is about the machine it is typed on is no tool here.
-    const tools = (await rpc(`${TEAM}/mcp?mode=tools`, "tools/list", {}, { host: "sbx.test", ...auth })).body.result.tools.map((tool: { name: string }) => tool.name)
+    const tools = (await rpc(`${TEAM}/mcp`, "tools/list", {}, { host: "sbx.test", ...auth })).body.result.tools.map((tool: { name: string }) => tool.name)
     expect(tools).toContain("up")
     expect(tools).not.toContain("config_path")
     expect(tools).not.toContain("login")
-    const listed = (await rpc(`${TEAM}/mcp?mode=tools`, "tools/list", {}, { host: "sbx.test", ...auth })).body.result.tools
+    const listed = (await rpc(`${TEAM}/mcp`, "tools/list", {}, { host: "sbx.test", ...auth })).body.result.tools
     expect(listed.find((tool: { name: string }) => tool.name === "rm")._meta.securitySchemes).toEqual([{ type: "oauth2", scopes: ["sbx:write"] }])
     // Code mode, as them.
-    const ran = await rpc(`${TEAM}/mcp`, "tools/call", { name: "execute", arguments: { code: "return (await sbx.me({})).person" } }, { host: "sbx.test", ...auth })
+    const ran = await rpc(`${TEAM}/mcp?mode=code`, "tools/call", { name: "execute", arguments: { code: "return (await sbx.me({})).person" } }, { host: "sbx.test", ...auth })
     expect(ran.body.result.structuredContent.result).toBe("ada")
     // Addresses it gives are the control plane's own, as the client reached it.
-    const boards = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "board_ls", arguments: {} }, { host: "sbx.test", ...auth })
+    const boards = await rpc(`${TEAM}/mcp`, "tools/call", { name: "board_ls", arguments: {} }, { host: "sbx.test", ...auth })
     expect(boards.body.result.structuredContent.profiles[0].url).toBe(`${ORIGIN}/v1/board/team`)
     // A way in to a sandbox by its name: one there is not is said.
-    const way = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "connect", arguments: { sandbox: "nope", port: 22 } }, { host: "sbx.test", ...auth })
+    const way = await rpc(`${TEAM}/mcp`, "tools/call", { name: "connect", arguments: { sandbox: "nope", port: 22 } }, { host: "sbx.test", ...auth })
     expect(way.body.result).toMatchObject({ isError: true, content: [{ text: "no sandbox of profile team is called nope" }] })
     // A token for another server, or none of this one's, is not taken.
     const elsewhere = await rpc(`${TEAM}/mcp`, "tools/list", {}, { host: "other.test", ...auth })
@@ -516,9 +600,9 @@ describe("MCP and OAuth, on a team's control plane", () => {
     }).then((response) => response.json() as any)) as { access_token: string; scope: string }
     expect(tokens.scope).toBe("sbx:read")
     const auth = { host: "sbx.test", authorization: `Bearer ${tokens.access_token}` }
-    const me = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "me", arguments: {} }, auth)
+    const me = await rpc(`${TEAM}/mcp`, "tools/call", { name: "me", arguments: {} }, auth)
     expect(me.body.result.structuredContent).toMatchObject({ person: "bob", admin: false })
-    const up = await fetch(`${TEAM}/mcp?mode=tools`, { method: "POST", headers: { ...LEGACY_HEADERS, ...auth }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "up", arguments: { name: "x" } } }) })
+    const up = await fetch(`${TEAM}/mcp`, { method: "POST", headers: { ...LEGACY_HEADERS, ...auth }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "up", arguments: { name: "x" } } }) })
     expect(up.status).toBe(403)
     expect(up.headers.get("www-authenticate")).toContain('error="insufficient_scope"')
     expect(up.headers.get("www-authenticate")).toContain("sbx:write")
