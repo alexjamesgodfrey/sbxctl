@@ -248,6 +248,7 @@ export const resourceOperations = (): Operation[] => [
   {
     name: "telemetry_ls",
     title: "The sandboxes' latest telemetry",
+    list: { items: "sandboxes", key: ["sandbox"], text: ["sandbox", "owner", "agentState", "agentApps", "event"] },
     description: "What each of the profile's sandboxes last reported: hardware, and whether an agent is working in it.",
     group: "telemetry",
     input: object({
@@ -265,10 +266,11 @@ export const resourceOperations = (): Operation[] => [
   {
     name: "telemetry_agents",
     title: "The agents' sessions",
+    list: { items: "sessions", key: ["sandbox", "recordId"], text: ["sandbox", "app", "state", "title", "label"] },
     description: "Every coding agent session the profile's sandboxes reported: which app, its state, what it is doing.",
     group: "telemetry",
     input: object({ profile: PROFILE_PARAM, ...TELEMETRY_FILTER, app: str("only this agent (claude, codex, ...)") }),
-    output: open({ profile: str("the profile"), sessions: list(open({ sandbox: str("the sandbox"), app: nullable(str("the agent")), state: str("its state"), title: nullable(str("what it is about")), updatedAt: str("when it last changed") }), "the sessions") }, ["profile", "sessions"]),
+    output: open({ profile: str("the profile"), sessions: list(open({ sandbox: str("the sandbox"), recordId: str("the session's record"), sessionId: str("the agent's own id for it"), app: nullable(str("the agent")), state: str("its state"), title: nullable(str("what it is about")), updatedAt: str("when it last changed") }), "the sessions") }, ["profile", "sessions"]),
     effect: "read",
     idempotent: true,
     http: [{ method: "GET", path: "/v1/telemetry/agents" }],
@@ -310,6 +312,7 @@ export const resourceOperations = (): Operation[] => [
   {
     name: "dashboard_sandboxes",
     title: "Every sandbox you may see, across profiles",
+    list: { items: "sandboxes", key: ["sandbox_id"], text: ["name", "owner", "team", "project", "status", "provider", "repo", "branch", "tags"] },
     description: "The dashboard's view: every sandbox of every profile you may use (an admin: all), merged from where sbx keeps them and the tracking table, with facets and a summary.",
     group: "dashboard",
     input: object({ ...DASHBOARD_FILTERS, groupBy: str("summarize by this field: owner, team, project, provider, type, status") }),

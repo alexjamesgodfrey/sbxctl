@@ -56,7 +56,9 @@ keeps that true is below, and `test/agent-native.test.ts` fails when one of thes
    `server.ts`: `bun run lint` refuses a route written by hand unless it is a way in that carries
    what an operation can't (a WebSocket, a browser's page, the board as it serves itself), named
    in `TRANSPORT_ROUTES` with the reason. An operation's output schema is never closed, and every
-   field of its input says what it is for, since a model reads those to call it.
+   field of its input says what it is for, since a model reads those to call it. One that lists
+   says so (`list`): over MCP it answers in pages, `limit`, `cursor` and `filter` in and `nextCursor`
+   out, as every list there does (`src/control/mcp/answers.ts`).
 9. **Only `sbx skill setup` installs it, and only a person asks for that.** No other command, no
    plugin and no install script writes into a coding agent's configuration; `sbx doctor` reads
    whether the skill is there and says so, no more. The guide tells agents the same.

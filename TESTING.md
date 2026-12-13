@@ -249,15 +249,16 @@ mcp_token=$(curl -s 127.0.0.1:8321/oauth/token -d grant_type=urn:ietf:params:oau
 cat > /tmp/sbx-try/mcp.json <<JSON
 { "mcpServers": { "sbx": { "type": "http", "url": "http://127.0.0.1:8321/mcp", "headers": { "Authorization": "Bearer $mcp_token" } } } }
 JSON
-claude -p "with the sbx tools: make a sandbox box2, run 'id -un' in it, then remove it" --mcp-config /tmp/sbx-try/mcp.json --strict-mcp-config --allowedTools "mcp__sbx__search,mcp__sbx__execute"
+claude -p "with the sbx tools: make a sandbox box2, run 'id -un' in it, then remove it" --mcp-config /tmp/sbx-try/mcp.json --strict-mcp-config --allowedTools "mcp__sbx"
 ```
 
 | Command | Expect |
 | --- | --- |
 | `curl -s 127.0.0.1:8321/.well-known/oauth-protected-resource/mcp` | the resource `http://127.0.0.1:8321/mcp` and its authorization server |
 | `curl -si -X POST 127.0.0.1:8321/mcp -d '{}'` | 401 with `WWW-Authenticate: Bearer resource_metadata=...` |
-| the `claude -p` above | `search`, then one `execute` that makes, runs in and removes `box2`, as `ada` |
-| `npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8321/mcp?mode=tools --method tools/list --header "Authorization: Bearer $mcp_token"` | a tool for each operation, with its schemas |
+| the `claude -p` above | `up`, `run` and `rm` (each a tool), as `ada` |
+| `npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8321/mcp --method tools/list --header "Authorization: Bearer $mcp_token"` | a tool for each operation, with its schemas |
+| the same with `/mcp?mode=code` | code mode, asked for: two tools, `search` and `execute` |
 
 `SBX_CONTROL=off at ada ls` is Ada's profile without its control plane: her own Docker, and none of
 those sandboxes. What this leaves untried is ssh through a control plane, which local Docker has no

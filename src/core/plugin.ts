@@ -598,6 +598,13 @@ export interface PluginCommand {
   /** Options as accepted by node:util parseArgs. */
   readonly options?: Readonly<Record<string, { type: "string" | "boolean"; multiple?: boolean; short?: string; description?: string }>>
   readonly positionals?: string
+  /**
+   * What it prints with --json, as JSON Schema (never closed): what an MCP client is told it
+   * answers (control/api). Without it, any object.
+   */
+  readonly output?: { readonly [key: string]: unknown }
+  /** It prints a list (`items`, an array of its output), which MCP gives in pages (control/mcp/answers.ts). */
+  readonly list?: { readonly items: string; readonly key: ReadonlyArray<string>; readonly text: ReadonlyArray<string> }
   /** Hidden from the command list: run by sbxctl itself (an ssh ProxyCommand, say). */
   readonly internal?: boolean
   /**

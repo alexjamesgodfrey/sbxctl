@@ -129,8 +129,8 @@ Giving a profile a control plane, or taking it away, is the person's decision, a
 `sbx profile set work control.url https://sbx.example.com`, then `sbx login -p work`.
 
 A control plane is also an MCP server, at `https://sbx.example.com/mcp`: the same operations as
-these commands (`search` finds them, `execute` runs a program that calls them as
-`await sbx.up({ name: "api" })`; `/mcp?mode=tools` has a tool for each), signed in to with OAuth in
+these commands, each a tool (`sbx profile ls` is `profile_ls`; lists come in pages with
+`nextCursor`), signed in to with OAuth in
 the person's browser. An agent that has it as an MCP server uses it as it would these commands,
 with the same rules; one that has only this CLI goes on with `sbx`. Adding the server to an agent
 is the person's to do (`claude mcp add --transport http sbx https://sbx.example.com/mcp`), as

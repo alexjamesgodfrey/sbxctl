@@ -11,6 +11,12 @@
  *      digits and underscores, at most 64), a description, an object for its input with each field
  *      described, an object for its output that is never closed (sbx's documents grow), and no
  *      route that another has too.
+ *   4. Lists page one way, for code that loops over them (control/mcp/answers.ts): an operation
+ *      of sbx's own that lists (`ls`, `*_ls`) says so (`list`), the field it lists is an array of
+ *      its output and its key fields are the items' own; and none takes or answers a `cursor` of
+ *      its own. The board's operations page as the board does (`after`, `next`), and a plugin's
+ *      command may page itself (`sessions ls`: `limit`, `offset`) or say it lists (PluginCommand
+ *      `list`, with its `output`).
  */
 import { COMMANDS } from "../../commands.ts"
 import { commandOperations, NOT_OPERATIONS } from "./commands.ts"
@@ -24,7 +30,7 @@ import type { JsonSchema, Operation } from "./operation.ts"
  */
 export const TRANSPORT_ROUTES: Readonly<Record<string, string>> = {
   "/healthz": "a load balancer's check that the process answers",
-  "/mcp": "the MCP server itself (control/mcp/server.ts): every operation, as tools or in code mode",
+  "/mcp": "the MCP server itself (control/mcp/server.ts): every operation as a tool (or, with ?mode=code, in code mode)",
   "/oauth/*": "the OAuth server MCP clients sign people in with (control/mcp/oauth.ts)",
   "/.well-known/oauth-*": "OAuth metadata: where an MCP client finds the OAuth server",
   "/v1/marks.json": "the static icon bundle for clients without dashboard cookies, with public caching and CORS",
@@ -103,6 +109,19 @@ export const lintApi = (ops: ReadonlyArray<Operation>, sources: Readonly<Record<
     walk(op.output, (schema, at) => {
       if (schema.additionalProperties === false) problems.push(`${op.name}: output${at || ""} is closed (additionalProperties: false): sbx's documents grow, so an output is never closed`)
     })
+    // 4. Lists.
+    if (op.group !== "board") {
+      if ((op.name === "ls" || op.name.endsWith("_ls")) && !op.list && !op.profiles) problems.push(`${op.name}: it lists, so it says what (list: { items, key, text }) and MCP gives it in pages`)
+      const outputs = (op.output.properties ?? {}) as Record<string, Record<string, unknown>>
+      if ("cursor" in outputs || "nextCursor" in outputs) problems.push(`${op.name}: its output names a cursor of its own: a list pages with \`list\` (nextCursor is MCP's)`)
+      if ("cursor" in ((op.input.properties ?? {}) as object) && !op.profiles) problems.push(`${op.name}: it takes a cursor of its own: a list pages with \`list\` (cursor is MCP's)`)
+      if (op.list) {
+        const items = outputs[op.list.items]
+        if (items?.type !== "array") problems.push(`${op.name}: list.items "${op.list.items}" is not an array of its output`)
+        const fields = ((items?.items as Record<string, unknown> | undefined)?.properties ?? {}) as Record<string, unknown>
+        for (const key of op.list.key) if (Object.keys(fields).length && !(key in fields)) problems.push(`${op.name}: list.key "${key}" is not a field of its items`)
+      }
+    }
     for (const binding of op.http ?? []) {
       if (!binding.path.startsWith("/v1")) problems.push(`${op.name}: its route ${binding.path} is under /v1`)
       const key = `${binding.method} ${template(binding.path)}`

@@ -86,6 +86,12 @@ export interface Operation<I = Record<string, unknown>, O = unknown> {
   readonly http?: ReadonlyArray<HttpBinding>
   /** Only where nobody signs in (a machine's own control plane): it is about that machine. */
   readonly localOnly?: boolean
+  /**
+   * It answers a list (`items`, a field of its output that is an array): over MCP it takes
+   * `limit`, `cursor` and `filter` and answers one page with `nextCursor` (control/mcp/answers.ts).
+   * `key` names the fields that tell an item from the others; `text`, those a filter looks in.
+   */
+  readonly list?: { readonly items: string; readonly key: ReadonlyArray<string>; readonly text: ReadonlyArray<string> }
   /** Which profiles have it, for one a profile's plugins or providers add; undefined: every one. */
   readonly profiles?: ReadonlyArray<string>
   readonly run: (ctx: OpContext, input: I) => Promise<O>

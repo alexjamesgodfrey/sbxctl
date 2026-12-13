@@ -1,5 +1,6 @@
 /**
- * Code mode: the whole API in two tools, as Cloudflare's own MCP server does it. `search` finds
+ * Code mode, which a client asks for (`/mcp?mode=code`): the whole API in two tools, as Cloudflare's
+ * own MCP server does it, for a client without code of its own. `search` finds
  * operations by what they are for and gives each as a TypeScript signature; `execute` runs a short
  * JavaScript program that calls them as `await sbx.<name>(input)`, so that a model chains several
  * calls, loops and filters in one step, and only what the program returns comes back to it.
