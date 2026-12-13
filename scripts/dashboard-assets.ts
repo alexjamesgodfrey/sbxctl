@@ -1,4 +1,5 @@
 // Refresh the subset shipped with sbx. Runtime installations need no icon or font packages.
+import { marks } from "../src/control/marks.ts"
 import logos from "@iconify-json/logos/icons.json"
 import { join } from "node:path"
 const root = join(import.meta.dir, "../src/control/workspace")
@@ -7,16 +8,22 @@ const icons =
     " ",
   )
 const brands =
-  "aws aws-cloudfront aws-dynamodb aws-ec2 aws-eks aws-elb aws-rds aws-s3 aws-secrets-manager aws-systems-manager claude-icon git-icon github-icon model-context-protocol-icon openai-icon opencode-icon vercel-icon antigravity codex tailscale".split(
+  "aws-cloudfront aws-dynamodb aws-ec2 aws-elb aws-rds aws-s3 aws-secrets-manager aws-systems-manager".split(
     " ",
   )
+for (const { asset } of Object.values(marks)) {
+  if (asset.startsWith("icons/")) icons.push(asset.slice(6, -4))
+  if (asset.startsWith("logos/")) brands.push(asset.slice(6, -4))
+}
 const files: Record<string, string> = {}
-for (const name of icons)
+for (const name of new Set(icons))
   files[`icons/${name}.svg`] = await Bun.file(join(import.meta.dir, "../node_modules/lucide-static/icons", name + ".svg")).text()
-for (const name of brands) {
+for (const name of new Set(brands)) {
   const logo = logos.icons[name as keyof typeof logos.icons] as { body: string; width?: number; height?: number }
+  // The Neovim wordmark includes the square N at the left.
+  const width = name === "neovim" ? 122 : logo.width ?? 256
   files[`logos/${name}.svg`] =
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${logo.width ?? 256} ${logo.height ?? 256}">${logo.body}</svg>`
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${logo.height ?? 256}">${logo.body}</svg>`
 }
 await Bun.write(join(root, "icons.json"), JSON.stringify(files, null, 2) + "\n")
 for (const [to, from] of Object.entries({

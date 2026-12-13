@@ -455,6 +455,7 @@ describe("uploadCompact", () => {
       .replace("rm -rf /run/sbx/* 2>/dev/null || true", `rm -rf '${root}'/* 2>/dev/null || true`)
       .replace("mkdir -p /run/sbx", `mkdir -p '${root}'`)
       .replaceAll("/run/sbx/events", `${root}/events`)
+      .replaceAll("/run/sbx/t3-pair-url", `${root}/t3-pair-url`)
       .replaceAll("/run/sbx/state", `${root}/state`)
     const proc = spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] })
     let stdout = ""

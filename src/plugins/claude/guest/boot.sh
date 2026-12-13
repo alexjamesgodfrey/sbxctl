@@ -1,10 +1,7 @@
 # Claude Code: on PATH, pointed at the model proxy on the tailnet with the token it accepts from
 # sandboxes, and past its first-run prompts for every repo under /work.
 [ -L /opt/sbx/disabled/claude ] && mv /opt/sbx/disabled/claude /usr/bin/claude
-if ! command -v claude >/dev/null 2>&1; then
-  state "installing claude"
-  npm i -g @anthropic-ai/claude-code >/var/log/claude-install.log 2>&1 || echo "[sbx] warning: claude did not install (see /var/log/claude-install.log)"
-fi
+refresh_npm_harness claude @anthropic-ai/claude-code
 if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
   mkdir -p /root/.claude
   [ -f /root/.claude/settings.json ] || echo '{}' > /root/.claude/settings.json

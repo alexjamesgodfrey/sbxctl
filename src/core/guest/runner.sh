@@ -77,7 +77,8 @@ for step in /run/sbx/boot.d/*.sh; do
     if [ -n "$SBX_PAR_GROUP" ] && [ "$SBX_PAR_GROUP" != "$SBX_GRP" ]; then
       wait_parallel
     fi
-    touch /run/sbx/boot-serial-done
+    # SSH account setup reads the harness configs before the main boot group starts.
+    [ "$SBX_GRP" = boot ] && touch /run/sbx/boot-serial-done
     SBX_PAR_GROUP="$SBX_GRP"
     (
       fail() { [ -f /run/sbx/failed ] || echo "$1" > /run/sbx/failed; exit 1; }

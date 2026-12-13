@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Registry, SandboxContext } from "../src/core/plugin.ts"
+import type { GuestContribution, Registry, SandboxContext } from "../src/core/plugin.ts"
 import { SANDBOX_ONLY_KEYS } from "../src/core/repo.ts"
 import { account } from "../src/core/shared.ts"
 import { DEFAULTS, MACHINE_ONLY } from "../src/core/toml.ts"
@@ -82,9 +82,18 @@ describe("opencode", () => {
     expect((await guestConfig(plugin, account())).provider.local).toEqual(local)
   })
 
+  test("uses the latest release for images and boots unless the profile pins one", async () => {
+    for (const [version, release] of [[undefined, "latest/download"], ["2.4.4", "download/v2.4.4"]] as const) {
+      const plugin = version ? opencode({ version }) : opencode()
+      expect(plugin.image!({} as never)[0]!.commands[0]).toContain(`/releases/${release}/`)
+      const guest = await Promise.resolve(plugin.guest!(sandboxCtx(account()))) as GuestContribution
+      expect(guest?.env).toMatchObject({ SBX_OPENCODE_VERSION: version ?? "latest", SBX_OPENCODE_RELEASE: release })
+    }
+  })
+
   test("refuses what it can't use, saying what it wants", () => {
     expect(() => opencode({ model: "kimik3" })).toThrow('model is "provider/model"')
-    expect(() => opencode({ version: "latest" })).toThrow("version is a release")
+    expect(() => opencode({ version: "next" })).toThrow("version is a release")
     expect(() => opencode({ providers: { morph: { ...MORPH, options: {} } } })).toThrow("needs options.baseURL")
     expect(() => opencode({ providers: { "a b": {} } })).toThrow("a provider's name")
   })

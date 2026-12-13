@@ -464,7 +464,7 @@ describe("config.toml", () => {
       const egress = (await Effect.runPromise(engine.plan("x"))).spec.egress.filter((rule) => rule.domain === "api.openai.com")
       return { commands: engine.context.registry.agents.map((a) => a.command), secret: egress[0]?.secret }
     }
-    expect(await agents(BASE)).toEqual({ commands: ["codex -m gpt-6.2-sol", "claude --model claude-opus-5-5"], secret: undefined })
+    expect(await agents(BASE)).toEqual({ commands: ["codex -m gpt-6.3-astra", "claude --model claude-opus-5-5"], secret: undefined })
     expect(await agents(BASE + '[profiles.a.codex]\nmodel = "gpt-new"\nauth = "api-key"\nsecret = "team-openai"\n[profiles.a.claude]\nenabled = false\n')).toEqual({
       commands: ["codex -m gpt-new"],
       secret: "team-openai",
@@ -473,7 +473,7 @@ describe("config.toml", () => {
     // The same four settings of Codex and two of Claude, where they were before.
     const before = '[profiles.a.welcome]\ncodex_model = "gpt-old"\nclaude_model = "claude-old"\n[profiles.a.models]\ncodex_auth = "api-key"\nopenai_secret = "old-openai"\n'
     expect(await agents(BASE + before)).toEqual({ commands: ["codex -m gpt-old", "claude --model claude-old"], secret: "old-openai" })
-    expect((await agents(BASE + "[profiles.a.agents]\nclaude = false\n")).commands).toEqual(["codex -m gpt-6.2-sol"])
+    expect((await agents(BASE + "[profiles.a.agents]\nclaude = false\n")).commands).toEqual(["codex -m gpt-6.3-astra"])
     expect((await agents(BASE + "[profiles.a.agents]\ncodex = false\n")).commands).toEqual(["claude --model claude-opus-5-5"])
     // The other settings of those sections are untouched by the move.
     const mixed = root(BASE + '[profiles.a.welcome]\ncodex_model = "gpt-old"\nprompt = "hi"\n[profiles.a.models]\ncodex_auth = "api-key"\nopenai_base_url = "https://models:8318/v1"\n').profile("a")
@@ -490,11 +490,11 @@ describe("config.toml", () => {
     // A profile's setting wins over [defaults], whichever name each uses.
     expect(await codex(BASE + '[defaults.codex]\nmodel = "from-defaults"\n[profiles.a.welcome]\ncodex_model = "from-profile"\n')).toBe("codex -m from-profile")
     expect(await codex(BASE + '[defaults.welcome]\ncodex_model = "from-defaults"\n[profiles.a.codex]\nmodel = "from-profile"\n')).toBe("codex -m from-profile")
-    expect(await codex(BASE + "[defaults.agents]\ncodex = false\n[profiles.a.codex]\nenabled = true\n")).toBe("codex -m gpt-6.2-sol")
+    expect(await codex(BASE + "[defaults.agents]\ncodex = false\n[profiles.a.codex]\nenabled = true\n")).toBe("codex -m gpt-6.3-astra")
     expect(await codex(BASE + "[defaults.codex]\nenabled = true\n[profiles.a.agents]\ncodex = false\n")).toBe("off")
     // Both in one layer: the section of its own is the one that counts.
     expect(await codex(BASE + '[profiles.a.welcome]\ncodex_model = "old-name"\n[profiles.a.codex]\nmodel = "new-name"\n')).toBe("codex -m new-name")
-    expect(await codex(BASE + "[profiles.a.agents]\ncodex = false\n[profiles.a.codex]\nenabled = true\n")).toBe("codex -m gpt-6.2-sol")
+    expect(await codex(BASE + "[profiles.a.agents]\ncodex = false\n[profiles.a.codex]\nenabled = true\n")).toBe("codex -m gpt-6.3-astra")
   })
 
   test("settings are shown under today's names, wherever they were written", () => {

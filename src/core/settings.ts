@@ -118,7 +118,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "antigravity.enabled": "Google Antigravity in sandboxes: T3 runs it, a terminal has it as `agy`. A person signs in to it themselves, inside the sandbox, and only in a sandbox that is theirs alone",
 
   "opencode.enabled": "OpenCode in sandboxes",
-  "opencode.version": "the OpenCode release sandboxes get (github.com/anomalyco/opencode)",
+  "opencode.version": "the OpenCode release sandboxes get (latest or a version such as 2.4.4)",
   "opencode.model": "OpenCode's default model, \"provider/model\", also for its first-boot pane and thread (yours: only in sandboxes you made)",
   "opencode.providers": "model providers for OpenCode, one table each, [profiles.P.opencode.providers.NAME]: OpenCode's own provider block (npm, name, options.baseURL, models), and secret, the provider secret whose key is added at the egress (`sbx secret opencode NAME`). Yours on a control plane too, each naming a secret of yours, secret = \"p.{person}.NAME\" (only in sandboxes you made)",
 

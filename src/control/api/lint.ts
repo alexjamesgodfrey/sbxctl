@@ -27,6 +27,7 @@ export const TRANSPORT_ROUTES: Readonly<Record<string, string>> = {
   "/mcp": "the MCP server itself (control/mcp/server.ts): every operation, as tools or in code mode",
   "/oauth/*": "the OAuth server MCP clients sign people in with (control/mcp/oauth.ts)",
   "/.well-known/oauth-*": "OAuth metadata: where an MCP client finds the OAuth server",
+  "/v1/marks.json": "the static icon bundle for clients without dashboard cookies, with public caching and CORS",
   "/v1/openapi.json": "the document of the REST API, made from the operations",
   "/v1/auth/start": "a browser's sign-in at the profiles' issuer (the gateway's, the dashboard's, MCP clients')",
   "/v1/auth/callback": "the issuer's answer to that sign-in",

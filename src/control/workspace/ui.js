@@ -1,3 +1,4 @@
+import marks from "./marks.js"
 export const $ = (id) => document.getElementById(id)
 export const esc = (value) =>
   String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])
@@ -26,7 +27,7 @@ export function github(repo) {
   const [source, branch] = String(repo || "").split("#")
   const path = slug(source)
   if (!path || path.split("/").some((s) => /^\.+$/.test(s))) return esc(repo || "No repository")
-  return `<a class="repo" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(path)}">${logo("github-icon")}${esc(path)}${icon("arrow-up-right")}</a>${branch ? `<span class="badge mono">${esc(branch)}</span>` : ""}`
+  return `<a class="repo" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(path)}">${mark("github")}${esc(path)}${icon("arrow-up-right")}</a>${branch ? `<span class="badge mono">${esc(branch)}</span>` : ""}`
 }
 
 export async function api(path, method = "GET", body = {}) {
@@ -88,54 +89,12 @@ export function dialog(name, content, action, submit, danger = false) {
   return form
 }
 
-const brands = {
-  github: "github-icon",
-  git: "git-icon",
-  claude: "claude-icon",
-  codex: "openai-icon",
-  codex_app: "codex",
-  tailscale: "tailscale",
-  extra_tailnet: "tailscale",
-  aws: "aws",
-  s3: "aws-s3",
-  nitro: "aws-eks",
-  board: "vercel-icon",
-  antigravity: "antigravity",
-  opencode: "opencode-icon",
-  mcp: "model-context-protocol-icon",
-}
-const symbols = {
-  sandbox: "box",
-  "": "settings-2",
-  sleep: "moon",
-  schedule: "calendar-clock",
-  start: "play",
-  image: "layers",
-  cache: "hard-drive",
-  preview: "panels-top-left",
-  repo: "git-branch",
-  secrets: "key-round",
-  state: "database",
-  cron: "clock",
-  control: "server",
-  editor: "code-xml",
-  ssh: "square-terminal",
-  welcome: "message-square",
-  coauthors: "users",
-  models: "brain",
-  browse: "globe",
-  auth: "fingerprint",
-  gateway: "network",
-  edge: "shield",
-  egress: "arrow-up-right",
-  knowledge: "book-open",
-  sessions: "messages-square",
-  telemetry: "activity",
-}
+export const markInfo = (key) => Object.hasOwn(marks, key) ? marks[key] : undefined
 export function mark(key) {
-  if (["t3", "rex", "modal", "exe"].includes(key)) return `<img class="logo" alt="" src="${assets}marks/${key}.png">`
-  if (Object.hasOwn(brands, key)) return logo(brands[key])
-  return icon(Object.hasOwn(symbols, key) ? symbols[key] : "settings")
+  const entry = markInfo(key)
+  if (!entry) return icon("settings")
+  if (entry.asset.startsWith("icons/")) return icon(entry.asset.slice(6, -4))
+  return `<img class="logo${entry.mono ? " on-light mono" : entry.lightBackground ? " on-light" : ""}" alt="" src="${assets}${entry.asset}">`
 }
 
 export function skeleton(page) {

@@ -8,6 +8,7 @@
 import type { Finding, SandboxPlugin, SandboxSpec } from "../../core/plugin.ts"
 import { modelsFor } from "../../core/shared.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import npmHarness from "../npm-harness.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import mcp from "./guest/mcp.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -62,7 +63,7 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
       ctx.registry.sessionSources.push({ harness: "claude", command: "python3 /run/sbx/sessions.d/claude.py", restore: "python3 /run/sbx/sessions.d/claude-restore.py" })
       ctx.registry.agents.push({ id: "claude", name: "Claude", command: `claude --model ${model}`, model })
     },
-    image: () => [{ id: "claude", order: 44, commands: ["RUN npm i -g @anthropic-ai/claude-code"] }],
+    image: () => [{ id: "claude", order: 44, commands: ["RUN npm i -g @anthropic-ai/claude-code@latest"] }],
     sandbox: (ctx): Partial<SandboxSpec> => {
       // Claude Code refuses its skip-permissions mode (T3's full-access mode) as root unless
       // told it runs in a sandbox, which it does.
@@ -83,7 +84,7 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
         { path: "/run/sbx/claude/mcp.sh", content: mcp, mode: "700" },
       ],
       steps: [
-        { kind: "boot", order: 25, name: "claude", script: boot },
+        { kind: "boot", order: 25, name: "claude", script: `# sbx-parallel: harnesses\n${npmHarness}\n${boot}` },
         { kind: "off", name: "claude", script: off },
         { kind: "activity", name: "claude", script: activity },
       ],

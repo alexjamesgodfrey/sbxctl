@@ -25,7 +25,7 @@ import { readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { join, resolve } from "node:path"
 import { deviceLogin } from "./dashboard-login.ts"
-import { asset, availableRelease, browserId, browserSessions, dashboardHost, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
+import { asset, markCatalog, availableRelease, browserId, browserSessions, dashboardHost, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
@@ -1724,6 +1724,16 @@ export const serve = (options: ServeOptions) => {
     const url = new URL(request.url)
     const path = url.pathname.replace(/\/+$/, "") || "/"
     if (path === "/healthz" && !gate.claims(hostOf(request))) return new Response("ok\n")
+    if (path === "/v1/marks.json" && request.method === "GET" && !gate.claims(hostOf(request))) {
+      return new Response(await markCatalog(), {
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "public, max-age=3600",
+          "access-control-allow-origin": "*",
+          "x-content-type-options": "nosniff",
+        },
+      })
+    }
     await fresh()
     // A sandbox's address, or the sign-in for one: the gateway's.
     const gated = await gate.handle(request, upgrade)

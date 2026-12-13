@@ -480,7 +480,15 @@ describe("sbx serve --dashboard and /v1/dashboard/* endpoints", () => {
       expect(html).not.toContain("acc-ada")
       expect(dashRes.headers.get("content-security-policy")).toContain("frame-ancestors 'none'")
       const authHeaders = { host: DOMAIN, cookie: sessionCookie }
-      for (const path of ["app.js", "style.css", "icons/workflow.svg", "logos/aws-ec2.svg", "marks/t3.png"]) {
+      const catalog = await fetch(base + "/v1/marks.json", { headers: { host: DOMAIN, origin: "https://app.t3.codes" } })
+      expect(catalog.status).toBe(200)
+      expect(catalog.headers.get("access-control-allow-origin")).toBe("*")
+      const { marks, images } = await catalog.json() as typeof import("../src/control/marks.ts") & { images: Record<string, string> }
+      expect(marks.codex?.agent).toBe(true)
+      expect(marks["codex-app"]).toEqual(marks.codex_app)
+      expect(marks["egress-allow"]).toEqual(marks.egress)
+      for (const mark of Object.values(marks)) expect(images[mark.asset]).toMatch(/^data:image\/(png|svg\+xml);base64,/)
+      for (const path of ["app.js", "marks.js", "style.css", "icons/workflow.svg", "logos/aws-ec2.svg", "marks/t3.png"]) {
         const url = `${base}/dashboard/assets/${path}`
         expect((await fetch(url, { headers: { host: DOMAIN } })).status).toBe(401)
         const asset = await fetch(url, { headers: authHeaders })

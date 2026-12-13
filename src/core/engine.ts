@@ -495,6 +495,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const parts = yield* each((p) => (part(p) && p.guest ? lift(p.id, () => p.guest!(wctx(p, sandbox, flags))) : undefined))
         const core = {
           SBX_NAME: sandbox.name,
+          SBX_FIRST_BOOT: flags.firstBoot ? "1" : "0",
           SBX_PROFILE: profile.name,
           SBX_REPO: sandbox.repo ?? "",
           SBX_BRANCH: sandbox.branch ?? "",

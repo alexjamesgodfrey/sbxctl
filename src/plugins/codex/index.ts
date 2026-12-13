@@ -7,6 +7,7 @@ import { readStdinText } from "../../core/context.ts"
 import { modelsFor } from "../../core/shared.ts"
 import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import npmHarness from "../npm-harness.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import mcp from "./guest/mcp.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -30,10 +31,12 @@ export interface CodexOptions {
  * `codex` then fails with "Missing optional dependency". So the image is only built with a Codex
  * that runs, trying once more before giving up.
  */
-const CODEX_INSTALL = "RUN npm i -g @openai/codex && (codex --version || (sleep 15 && npm i -g --force @openai/codex && codex --version))"
+const CODEX_INSTALL = "RUN npm i -g @openai/codex@latest && (codex --version || (sleep 15 && npm i -g --force @openai/codex@latest && codex --version))"
+
+export const CODEX_MODEL = "gpt-6.3-astra"
 
 export const codex = (options: CodexOptions = {}): SandboxPlugin => {
-  const model = options.model ?? "gpt-6.2-sol"
+  const model = options.model ?? CODEX_MODEL
   const auth = options.auth ?? "proxy"
   if (auth !== "proxy" && auth !== "api-key") throw new Error(`codex: auth is "proxy" or "api-key", not ${JSON.stringify(auth)}`)
   const secret = options.secret ?? "sbx-openai"
@@ -80,7 +83,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
         { path: "/run/sbx/codex/mcp.sh", content: mcp, mode: "700" },
       ],
       steps: [
-        { kind: "boot", order: 26, name: "codex", script: boot },
+        { kind: "boot", order: 26, name: "codex", script: `# sbx-parallel: harnesses\n${npmHarness}\n${boot}` },
         { kind: "off", name: "codex", script: off },
         { kind: "activity", name: "codex", script: activity },
       ],

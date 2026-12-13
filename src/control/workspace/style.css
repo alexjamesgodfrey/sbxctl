@@ -186,7 +186,7 @@ textarea.input {padding:10px;resize:vertical;height:150px;font:0.8125rem/1.5 var
 .repo-row .logo,.row .logo:not(.node .logo),#groups .logo {width:18px;height:18px;flex:none;border-radius:4px}
 .repo-row .logo,.repo .logo {background:white;border-radius:50%}
 #groups .logo {background:none}
-.logo:is([src*="github-icon"],[src*="openai-icon"],[src*="vercel-icon"],[src*="model-context"],[src*="codex."],[src*="opencode-icon"],[src*="/aws."]) {background:white!important;padding:1px}
+.logo.on-light {background:white!important;padding:1px}
 .skeleton {pointer-events:none}
 .sk-title {width:min(65%,405px)}
 .bone,.sk-map,.charts-grid[aria-busy="true"] .chart-svg,.monitor-pending .stat-value,.monitor-pending .stat-note,.monitor-pending #subtitle {
@@ -230,3 +230,17 @@ body:not(:has(.mast))::after {content:"";display:block;margin:32px auto;width:mi
 #upgrade {color:var(--text);font-weight:500;background:var(--surface-2);border:1px solid var(--border);padding:3px 8px;border-radius:var(--radius)}
 #reload {position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:12;padding:10px 12px;max-width:94vw;width:max-content;background:var(--surface);border:1px solid var(--border);box-shadow:var(--shadow);border-radius:calc(var(--radius) * 1.5)}
 #reload i {color:var(--ui-foreground)}
+
+.plugin-list {display:flex;flex-wrap:wrap;gap:8px 16px}
+.plugin-list .row {gap:5px}
+.plugin-stack {display:inline-flex;align-items:center;flex-wrap:wrap}
+.plugin-stack>span {display:inline-flex;position:relative}
+.plugin-stack>span+span {margin-left:-2px}
+.plugin-stack>span:hover {z-index:1}
+.plugin-divider {height:16px;border-left:1px solid var(--border)}
+.row .plugin-stack .logo:not(.node .logo) {width:18px;height:18px;border-radius:2px;padding:0}
+.plugin-stack .logo.mono {background:transparent!important}
+:root[data-theme="dark"] .plugin-stack .logo.mono {filter:invert(1)}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .plugin-stack .logo.mono {filter:invert(1)}
+}

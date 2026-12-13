@@ -23,7 +23,7 @@ import off from "./guest/off.sh" with { type: "text" }
 export const PLACEHOLDER_KEY = "sbx-placeholder"
 /** The key in a provider's secret. */
 export const OPENCODE_KEY = "API_KEY"
-export const OPENCODE_VERSION = "2.4.4"
+export const OPENCODE_VERSION = "latest"
 
 /** One of OpenCode's own provider blocks, as in its opencode.json, plus `secret`. */
 export type OpenCodeProvider = Readonly<Record<string, unknown>> & { readonly secret?: string; readonly options?: Readonly<Record<string, unknown>> }
@@ -43,7 +43,8 @@ const isTable = (v: unknown): v is Record<string, unknown> => typeof v === "obje
 
 export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
   const version = options.version || OPENCODE_VERSION
-  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`opencode: version is a release like "${OPENCODE_VERSION}", not ${JSON.stringify(version)}`)
+  if (version !== "latest" && !/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`opencode: version is a release like "2.4.4" or "latest", not ${JSON.stringify(version)}`)
+  const release = version === "latest" ? "latest/download" : `download/v${version}`
   const model = options.model || undefined
   if (model && !/^[^/\s]+\/\S+$/.test(model)) throw new Error(`opencode: model is "provider/model", like "morph/morph-kimik3", not ${JSON.stringify(model)}`)
   const providers = options.providers ?? {}
@@ -126,7 +127,7 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
         id: "opencode",
         order: 46,
         commands: [
-          `RUN a=$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/') && curl -fsSL https://github.com/anomalyco/opencode/releases/download/v${version}/opencode-linux-$a.tar.gz | tar -xz -C /usr/local/bin opencode && opencode --version`,
+          `RUN a=$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/') && curl -fsSL https://github.com/anomalyco/opencode/releases/${release}/opencode-linux-$a.tar.gz | tar -xz -C /usr/local/bin opencode && opencode --version`,
         ],
       },
     ],
@@ -139,7 +140,7 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
       }
     },
     guest: (ctx) => ({
-      env: { SBX_OPENCODE_VERSION: version },
+      env: { SBX_OPENCODE_VERSION: version, SBX_OPENCODE_RELEASE: release },
       files: [
         { path: "/run/sbx/opencode/config.json", content: JSON.stringify(settings(ctx)) },
         // Your settings and the registry's MCP servers into one account's opencode.json (the boot step and the per-person step run it).

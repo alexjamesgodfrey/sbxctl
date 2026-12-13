@@ -58,3 +58,15 @@ SVG Logos collection. The generic symbols are Lucide icons.
 Run `bun scripts/dashboard-assets.ts` after changing the icon selection or upgrading
 the asset dependencies. Commit the generated files in `src/control/workspace` so a
 source checkout and a standalone executable both use the same assets.
+
+Add a plugin, provider or settings section to `src/control/marks.ts` under its sbx ID.
+The dashboard uses the registry directly. `GET /v1/marks.json` serves the same names,
+agent flags, preview field names and embedded images to other clients without a dashboard session.
+Keep this catalog public and independent of the profiles on the server.
+
+To refresh a client's offline copy from a checkout, run the following after regenerating
+the dashboard assets. The output matches the response from the control plane.
+
+```sh
+bun -e 'import { markCatalog } from "./src/control/workspace.ts"; console.log(await markCatalog())' > sbxctl-marks.json
+```

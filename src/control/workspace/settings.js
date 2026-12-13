@@ -1,5 +1,5 @@
 import { repoFields, bindRepos, extraRepos, checkRepos, repoList } from "./repos.js"
-import { $, api, date, dialog, empty, errorBox, esc, github, heading, icon, mark, skeleton, avatar, title, toast } from "./ui.js"
+import { $, api, date, dialog, empty, errorBox, esc, github, heading, icon, mark, markInfo, skeleton, avatar, title, toast } from "./ui.js"
 
 const groups = [
   ["Runtime", ["sandbox", "", "sleep", "schedule", "start", "image", "cache", "preview", "repo"]],
@@ -9,22 +9,7 @@ const groups = [
   ["Network & access", ["auth", "gateway", "edge", "egress", "tailscale", "extra_tailnet"]],
   ["Data & services", ["knowledge", "sessions", "s3", "board", "telemetry"]],
 ]
-const labels = {
-  "": "General",
-  t3: "T3 Code",
-  codex_app: "Codex app",
-  codex: "Codex CLI",
-  extra_tailnet: "Extra tailnet",
-  aws: "AWS",
-  mcp: "MCP",
-  github: "GitHub",
-  git: "Git",
-  s3: "S3",
-  ssh: "SSH",
-  opencode: "OpenCode",
-  exe: "exe.dev",
-}
-const label = (name) => (Object.hasOwn(labels, name) ? labels[name] : title(name))
+const label = (name) => markInfo(name)?.name ?? title(name)
 const display = (value) => (value === "" ? "Empty" : typeof value === "string" ? value : JSON.stringify(value, null, 2))
 const base = "/v1/profiles"
 const options = (names) => names.map((name) => `<option>${esc(name)}</option>`).join("")
@@ -244,6 +229,19 @@ export async function configuration(el, listing, name, reload, ctx, view) {
         ? `<button class="btn" data-index="${entries.indexOf(entry)}">${icon("pencil")}${label}</button>`
         : ""
     }
+    const plugins = info?.plugins ?? []
+    const agents = plugins.filter((id) => markInfo(id)?.agent)
+    const tools = plugins.filter((id) => !markInfo(id)?.agent)
+    const tooltip = (id) => {
+      const details = (markInfo(id)?.fields ?? []).flatMap((key) => {
+        const v = value(key)
+        return v !== "" && ["string", "number", "boolean"].includes(typeof v) ? [key + " = " + v] : []
+      })
+      return esc([markInfo(id)?.name ?? id, ...details].join("\n"))
+    }
+    const stack = [agents, tools].filter((group) => group.length).map((group) =>
+      `<span class="plugin-stack">${group.map((id) => `<span title="${tooltip(id)}" aria-label="${esc(label(id))}">${mark(id)}</span>`).join("")}</span>`
+    ).join('<span class="plugin-divider"></span>')
     const profileMark = value("provider") || info?.providers?.[0]?.name
     content.innerHTML = `<div class="card summary">
       <div class="row spread"><div class="row">${icon("box")}<h2>${esc(profile)}</h2>
@@ -255,7 +253,7 @@ export async function configuration(el, listing, name, reload, ctx, view) {
         ["Provider", `<span class="row">${mark(profileMark)}${esc(profileMark || info?.provider)}</span>`],
         ["CPU", esc(value("sandbox.cpu")) + " vCPU"],
         ["Memory", esc(value("sandbox.memory")) + " MiB"],
-        ["Plugins", esc(info?.plugins?.length ?? "—")],
+        ["Plugins", `<span class="row">${stack || "0"}</span>`],
         ["Repositories", repoList(repo, extra)],
       ]
         .map(([k, v]) => `<div><small>${k}</small><div>${v}</div></div>`)
@@ -268,13 +266,14 @@ export async function configuration(el, listing, name, reload, ctx, view) {
           ["State", info.state],
           ["Secret store", value("secrets.provider")],
           ["Gateway", value("gateway.domain")],
-          ["Plugins", info.plugins?.join(", ")],
           ["Source", data.source],
           ["Locks", data.locked?.join(", ")],
         ]
           .filter(([, v]) => v)
           .map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`)
-          .join("")}</dl>
+          .join("")}
+          ${plugins.length ? `<dt>Plugins</dt><dd class="plugin-list">${plugins.map((id) =>
+            `<span class="row" title="${tooltip(id)}">${mark(id)}${esc(markInfo(id)?.name ?? id)}</span>`).join("")}</dd>` : ""}</dl>
       </details></div>
 
       <div class="row spread tools"><input class="input" id="find" type="search" placeholder="Search all ${entries.length} settings…" aria-label="Search all settings">

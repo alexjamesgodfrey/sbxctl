@@ -1274,12 +1274,16 @@ unless the profile locks it.
 
 ## Agents
 
+New sandboxes check for the latest releases of their enabled agents, even with a cached image.
+An explicit OpenCode version stays pinned. If an update fails, the sandbox logs a warning and
+keeps the image's copy. Waking a snapshot keeps the installed agents.
+
 Each agent has a section of its own:
 
 ```toml
 [profiles.work.codex]
 enabled = true            # the default
-model = "gpt-6.2-sol"     # for its first-boot pane and thread
+model = "gpt-6.3-astra"     # for its first-boot pane and thread
 auth = "proxy"            # or "api-key"
 secret = "sbx-openai"     # for "api-key": the provider secret that holds the key
 
@@ -1345,7 +1349,7 @@ it would otherwise also offer any it finds credentials for in the sandbox (Bedro
 [profiles.work.opencode]
 enabled = true
 model = "morph/morph-kimik3"        # "provider/model": its default, and its first-boot pane and thread
-version = "2.4.4"                   # the release installed (github.com/anomalyco/opencode)
+version = "latest"                  # or pin a release such as "2.4.4"
 
 [profiles.work.opencode.providers.morph]
 npm = "@ai-sdk/openai-compatible"

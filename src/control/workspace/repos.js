@@ -1,4 +1,4 @@
-import { esc, github, icon, logo, slug } from "./ui.js"
+import { esc, github, icon, mark, slug } from "./ui.js"
 
 // A sandbox clones each repository under /work/<last path component>.
 export function checkRepos(primary, extra) {
@@ -25,7 +25,7 @@ export function checkRepos(primary, extra) {
   }
 }
 
-const repoRow = (repo) => `<div class="repo-row">${logo("github-icon")}
+const repoRow = (repo) => `<div class="repo-row">${mark("github")}
   <input class="input" name="extra" aria-label="Additional repository" placeholder="owner/repository" value="${esc(repo)}">
   <button class="btn btn-ghost" type="button" data-remove-repo aria-label="Remove repository">${icon("x")}</button></div>`
 

@@ -17,6 +17,8 @@ import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from ".
 import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
+import { CODEX_MODEL } from "../plugins/codex/index.ts"
+import { OPENCODE_VERSION } from "../plugins/opencode/index.ts"
 import { GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
 import { antigravity, aws, board, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
 import { DEFAULT_SANDBOX_CAN } from "../control/board-token.ts"
@@ -143,7 +145,7 @@ export const DEFAULTS: Record<string, Section> = {
   // [codex] auth: "proxy" (through your model proxy, like Claude; see [models]) or "api-key"
   // (straight to OpenAI, with the key in the provider secret `secret`, added at the egress:
   // `sbx secret openai`).
-  codex: { enabled: true, model: "gpt-6.2-sol", auth: "proxy", secret: "sbx-openai" },
+  codex: { enabled: true, model: CODEX_MODEL, auth: "proxy", secret: "sbx-openai" },
   // [claude] auth: "proxy" (through your model proxy) or "api-key" (straight to Anthropic, with
   // the key in the provider secret `secret`, added at the egress: `sbx secret anthropic`).
   claude: { enabled: true, model: "claude-opus-5-5", auth: "proxy", secret: "sbx-anthropic" },
@@ -155,7 +157,7 @@ export const DEFAULTS: Record<string, Section> = {
   // provider block, with secret naming the provider secret whose key is added at the egress
   // (`sbx secret opencode NAME`). model: "provider/model". Providers and model are yours: in a
   // shared profile they come from your own config and only reach sandboxes you made.
-  opencode: { enabled: false, version: "2.4.4", model: "", providers: {} },
+  opencode: { enabled: false, version: OPENCODE_VERSION, model: "", providers: {} },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
   // Your model proxy. On the tailnet (tailnet_forwards), the tailnet policy is what lets sandboxes
   // in; elsewhere (a public address), key_secret names the provider secret whose SBX_MODELS_KEY

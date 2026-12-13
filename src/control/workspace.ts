@@ -1,3 +1,4 @@
+import { marks } from "./marks.ts"
 import { accountPhoto, nonce, sessionCookie, type Tokens } from "./dashboard-login.ts"
 import { cookies, SESSION_COOKIE } from "./gateway.ts"
 import { latestVersion } from "../update.ts"
@@ -35,10 +36,28 @@ const files: Record<string, string> = {
 
 export function asset(name: string) {
   const headers = { "cache-control": "private, no-cache", "x-content-type-options": "nosniff", "cross-origin-resource-policy": "same-origin" }
+  if (name === "marks.js")
+    return new Response(`export default ${JSON.stringify(marks)}`, { headers: { ...headers, "content-type": "text/javascript" } })
   if (Object.hasOwn(files, name)) return new Response(Bun.file(files[name]!), { headers })
   if (Object.hasOwn(icons, name))
     return new Response(icons[name as keyof typeof icons], { headers: { ...headers, "content-type": "image/svg+xml" } })
   return new Response(null, { status: 404 })
+}
+
+// The portable catalog embeds each image once. Clients need neither dashboard
+// cookies nor one HTTP request per plugin. Only static, shipped assets go in it.
+let catalog: Promise<string> | undefined
+export function markCatalog() {
+  return catalog ??= (async () => {
+    const images: Record<string, string> = {}
+    for (const path of new Set(Object.values(marks).map((mark) => mark.asset))) {
+      const image = asset(path)
+      if (!image.ok) throw Error(`Missing mark: ${path}`)
+      const type = path.endsWith(".png") ? "image/png" : "image/svg+xml"
+      images[path] = `data:${type};base64,${Buffer.from(await image.arrayBuffer()).toString("base64")}`
+    }
+    return JSON.stringify({ marks, images })
+  })()
 }
 
 function html(body: string, key: string) {

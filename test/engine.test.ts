@@ -375,7 +375,7 @@ describe("up", () => {
 
     // The environment file has core's settings, the plugin's, and its one-shot value.
     expect(instance.files.get("/run/sbx/env")!.mode).toBe("600")
-    for (const line of ["SBX_NAME='api'", "SBX_REPO=''", "SBX_WORKDIR='/work/work'", "SBX_WELCOME='1'", "SBX_WELCOME_PROMPT='hello world'", "SBX_NETWORK='test-net'", "EDITOR='vi'", "JOIN_KEY='one-shot-secret'"]) {
+    for (const line of ["SBX_NAME='api'", "SBX_FIRST_BOOT='1'", "SBX_REPO=''", "SBX_WORKDIR='/work/work'", "SBX_WELCOME='1'", "SBX_WELCOME_PROMPT='hello world'", "SBX_NETWORK='test-net'", "EDITOR='vi'", "JOIN_KEY='one-shot-secret'"]) {
       expect(envFile(provider)).toContain(line)
     }
     // ...which is the only place that value goes: not the instance's own environment or anything else it is created with.
@@ -1075,6 +1075,7 @@ describe("waking", () => {
     expect(instance.request.spec.env).toMatchObject({ WAKES: "yes" })
     expect(said).toContain("waking api")
     expect(said).not.toContain("creating api")
+    expect(envFile(provider)).toContain("SBX_FIRST_BOOT='0'")
     // A fresh bundle goes up on every wake; plugins are told it is not the first boot, and it is not introduced again.
     expect(instance.files.has("/run/sbx/boot.sh")).toBe(true)
     expect(seen).toEqual([

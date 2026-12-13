@@ -49,7 +49,7 @@ describe("the plugin", () => {
     const boot = step("boot")
     expect(boot).toContain("command -v agy")
     expect(boot).toContain("https://antigravity.google/cli/install.sh")
-    expect(boot).toContain('HOME=$h bash -s -- --dir /usr/local/bin')
+    expect(boot).toContain('HOME="$h" timeout 90 bash "$h/install.sh" --dir "$h/bin"')
   })
 
   test("turned off, the CLI is parked, and turning it on again puts it back; nobody's sign-in is touched", () => {
