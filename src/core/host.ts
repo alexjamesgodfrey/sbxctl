@@ -85,8 +85,73 @@ export const repoUrl = (spec: string) => (spec.includes("://") || spec.startsWit
 /** A repo's directory name under /work: the last part of its URL, without `.git`. */
 export const repoDirname = (repo: string | null | undefined) => {
   if (!repo) return "work"
-  const base = repo.replace(/\/+$/, "").split("/").pop()!.split(":").pop()!
+  const base = splitRepoSpec(repo).repo.replace(/\/+$/, "").split("/").pop()!.split(":").pop()!
   return base.endsWith(".git") ? base.slice(0, -4) : base
+}
+
+/** A branch as `--branch` and `REPO#BRANCH` take it: nothing git would read as an option. */
+export const isBranch = (branch: unknown): branch is string => typeof branch === "string" && /^[^-\s#][^\s#]*$/.test(branch)
+
+/** A repo next to the main one, as given: a repo, then `#BRANCH` for the branch it is cloned on. */
+export const splitRepoSpec = (spec: string): { readonly repo: string; readonly branch?: string } => {
+  const at = spec.lastIndexOf("#")
+  return at < 0 ? { repo: spec } : { repo: spec.slice(0, at), branch: spec.slice(at + 1) }
+}
+
+/** `owner/name`, a git URL, either with `#BRANCH`. */
+export const isRepoSpec = (spec: unknown): spec is string => {
+  if (typeof spec !== "string") return false
+  const { repo, branch } = splitRepoSpec(spec)
+  return isRepo(repo) && (branch === undefined || isBranch(branch))
+}
+
+/** A repo spec with its repo as a URL: `https://github.com/acme/api#fix`. */
+export const repoSpecUrl = (spec: string): string => {
+  const { repo, branch } = splitRepoSpec(spec)
+  return branch === undefined ? repoUrl(repo) : `${repoUrl(repo)}#${branch}`
+}
+
+/** Repo specs as URLs, each once, in the order given. */
+export const uniqueRepos = (specs: ReadonlyArray<string>): string[] => [...new Set(specs.map(repoSpecUrl))]
+
+/** The repos a sandbox was given after its main one (`sbx up NAME --repo A --repo B`, `sbx repos
+ * NAME --add`), as URLs with their `#BRANCH`: what its core notes keep as `repos`. */
+export const reposOf = (sandbox: { readonly plugins: Readonly<Record<string, Readonly<Record<string, unknown>> | undefined>> }): string[] => {
+  const kept = sandbox.plugins.core?.repos
+  return Array.isArray(kept) ? kept.filter((r): r is string => isRepoSpec(r)) : []
+}
+
+/** The repos cloned next to a sandbox's main one, as URLs with their `#BRANCH`: its own, then the
+ * profile's. One whose directory under /work is already taken (the main repo's, an earlier
+ * one's) is left out. */
+export const extraRepos = (
+  sandbox: { readonly repo: string | null; readonly workdir: string; readonly plugins: Readonly<Record<string, Readonly<Record<string, unknown>> | undefined>> },
+  profileRepos: ReadonlyArray<string>,
+): string[] => {
+  const taken = new Set(sandbox.repo ? [repoDirname(sandbox.workdir)] : [])
+  const out: string[] = []
+  for (const spec of [...reposOf(sandbox), ...profileRepos.map(repoSpecUrl)]) {
+    if (taken.has(repoDirname(spec))) continue
+    taken.add(repoDirname(spec))
+    out.push(spec)
+  }
+  return out
+}
+
+/**
+ * Why these repos cannot be a sandbox's own, next to its main repo and the ones it has: two in one
+ * directory under /work. Null when they can. One it already has, the same, is not a clash.
+ */
+export const repoClash = (main: string | null, has: ReadonlyArray<string>, given: ReadonlyArray<string>): string | null => {
+  const taken = new Map<string, string>()
+  if (main) taken.set(repoDirname(main), main)
+  for (const spec of has) taken.set(repoDirname(spec), spec)
+  for (const spec of given.map(repoSpecUrl)) {
+    const there = taken.get(repoDirname(spec))
+    if (there !== undefined && there !== spec) return `${spec} would be in /work/${repoDirname(spec)}, where ${there} is`
+    taken.set(repoDirname(spec), spec)
+  }
+  return null
 }
 
 /** A length of time for people: "12s", "4m", "3h 05m". */

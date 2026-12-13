@@ -13,7 +13,8 @@
 import { existsSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
-import { CONFIG_DIR, isRepo } from "./host.ts"
+import { CONFIG_DIR, isRepo, isRepoSpec } from "./host.ts"
+import { PROFILE_NAME_RULE, PROFILE_RE } from "./names.ts"
 import type { CoreSettings, ProfileSchedule, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import type { AuthProvider } from "./auth.ts"
@@ -105,7 +106,7 @@ export interface Root {
   readonly handed?: Readonly<Record<string, string>>
 }
 
-export const PROFILE_RE = /^[a-z][a-z0-9-]{0,19}$/
+export { PROFILE_RE } from "./names.ts"
 const PANE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/
 const PORT_NAME_RE = /^[a-z][a-z0-9-]{0,23}$/
 const GATEWAY_DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/
@@ -266,7 +267,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const refuse = (message: string): never => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }
-  if (!PROFILE_RE.test(name)) refuse("profile names are lowercase letters, digits and dashes (max 20)")
+  if (!PROFILE_RE.test(name)) refuse(`profile names are ${PROFILE_NAME_RULE}`)
   const base = origin.base
   // A base that is used through its control plane: this one builds on its providers as they are.
   const baseProviders = base?.direct?.providers ?? providersOf(base)
@@ -322,8 +323,9 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const repo = pick("repo") ?? from("repo") ?? (origin.repo ? originOf(origin.repo) : undefined)
   const repos = pick("repos") ?? from("repos") ?? []
   if (!Array.isArray(repos)) refuse(`repos must be a list, got ${JSON.stringify(repos)}`)
-  for (const spec of [...(repo === undefined ? [] : [repo]), ...repos]) {
-    if (!isRepo(spec)) refuse(`a repo is "owner/name" or a git URL, not ${JSON.stringify(spec)}`)
+  if (repo !== undefined && !isRepo(repo)) refuse(`a repo is "owner/name" or a git URL, not ${JSON.stringify(repo)}`)
+  for (const spec of repos) {
+    if (!isRepoSpec(spec)) refuse(`a repo in repos is "owner/name" or a git URL, with #BRANCH for a branch of its own, not ${JSON.stringify(spec)}`)
   }
   const baseName = base?.base ?? origin.baseName ?? name
   const kept: StateProvider | undefined = pick("state") ?? base?.state

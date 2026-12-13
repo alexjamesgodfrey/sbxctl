@@ -475,6 +475,28 @@ describe("the clone, with the cache plugin's step before the base plugin's", () 
     expect(readFileSync(join(w.lib, "unshallow-pending"), "utf8")).toBe(`${dir}\n`)
   })
 
+  test("the repos after the main one, each on its branch: one the remote has, one it lacks (made), and its default", () => {
+    const w = world()
+    git(w.seed, "push", "-q", w.remote, "HEAD:refs/heads/dev")
+    const other = join(w.root, "remote", "acme", "other.git")
+    const third = join(w.root, "remote", "acme", "third.git")
+    git(w.root, "clone", "-q", "--bare", w.seed, other)
+    git(w.root, "clone", "-q", "--bare", w.seed, third)
+    const dir = join(w.root, "work", "app")
+    const done = cloneStep(w, dir, { SBX_EXTRA_REPOS: `file://${other}#dev file://${third}#brand-new file://${w.remote}` })
+    expect(done.code).toBe(0)
+    expect(git(join(w.root, "work", "other"), "rev-parse", "--abbrev-ref", "HEAD")).toBe("dev")
+    expect(git(join(w.root, "work", "third"), "rev-parse", "--abbrev-ref", "HEAD")).toBe("brand-new")
+    // One whose directory is the main repo's is the main repo: left alone.
+    expect(git(dir, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main")
+    // With the cache plugin's step first, the same, and nothing breaks without mirrors.
+    const w2 = world()
+    git(w2.root, "clone", "-q", "--bare", w2.seed, join(w2.root, "remote", "acme", "lib.git"))
+    mkdirSync(w2.mirrors)
+    expect(cloneStep(w2, join(w2.root, "work", "app"), { SBX_GIT_MIRROR_DIR: w2.mirrors, SBX_EXTRA_REPOS: `file://${w2.root}/remote/acme/lib.git#topic` }).code).toBe(0)
+    expect(git(join(w2.root, "work", "lib"), "rev-parse", "--abbrev-ref", "HEAD")).toBe("topic")
+  })
+
   test("with a mirror directory that has no mirror of the repo, the same", () => {
     const w = world()
     mkdirSync(w.mirrors)

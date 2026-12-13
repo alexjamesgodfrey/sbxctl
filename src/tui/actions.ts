@@ -3,6 +3,7 @@
  * what to ask first. Running one is always the same thing (spawn that command, show its output),
  * so nothing here runs anything, and a test can read off the exact arguments.
  */
+import { PROFILE_NAME_RULE, PROFILE_RE } from "../core/names.ts"
 import { type Field, NEW_PROVIDERS } from "../core/new-profile.ts"
 import type { Sandbox } from "../core/state.ts"
 import { parseTag, tagKey, tagsLine, tagsOf } from "../core/tags.ts"
@@ -235,11 +236,20 @@ const changeSetting = (profile: ProfileInfo): Action[] => {
   ]
 }
 
-/** Removing one of yours: not a repo's, which only that repo's config can change. */
+/** Renaming or removing one of yours: not a repo's, which only that repo's config can change. */
 const removeProfile = (profile: ProfileInfo): Action[] =>
   "fromRepo" in profile && profile.fromRepo
     ? []
     : [
+        on(profile.name, {
+          id: "rename",
+          key: "R",
+          label: "Rename profile…",
+          effect: `Gives ${profile.name} another name in your config.toml (keeping a copy of the file); your default and the repos you trusted on it follow. Refused while it has sandboxes. What it set up with its provider or cloud accounts keeps its name.`,
+          confirm: { kind: "yes" },
+          asks: [{ label: "New name", hint: `a new profile name: ${PROFILE_NAME_RULE}`, pattern: PROFILE_RE, refuse: (name) => (name === profile.name ? `${name} is its name already.` : undefined) }],
+          command: ([to]) => ["profile", "rename", profile.name, to!],
+        }),
         on(profile.name, {
           id: "remove",
           key: "x",
@@ -321,9 +331,9 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
         given: ([, profile]) => ((profile === undefined ? several : providers(profile).length > 1) ? undefined : ""),
       },
       {
-        label: "Repo",
-        hint: "owner/name or a git URL; empty takes the profile's own repo, or none",
-        pattern: /^\S*$/,
+        label: "Repos",
+        hint: "owner/name or a git URL; empty takes the profile's own repo, or none. More, separated by spaces, are cloned next to the first",
+        pattern: /^.*$/,
         prefill: ([, profile]) => usable.find((p) => p.name === profile)?.defaultRepo ?? "",
       },
       {
@@ -344,7 +354,7 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
       "-p",
       profile!,
       ...(provider ? ["--provider", provider] : []),
-      ...(repo ? ["--repo", repo] : []),
+      ...(repo ?? "").split(/\s+/).filter(Boolean).flatMap((one) => ["--repo", one]),
       ...(branch ? ["--branch", branch] : []),
       ...typedTags(tags ?? "").set.flatMap((one) => ["--tag", one]),
     ],
@@ -385,8 +395,8 @@ export const newProfile = (
       },
       {
         label: "Name",
-        hint: "a new profile name: lowercase letters, digits and dashes, 20 at most",
-        pattern: /^[a-z0-9][a-z0-9-]{0,19}$/,
+        hint: `a new profile name: ${PROFILE_NAME_RULE}`,
+        pattern: PROFILE_RE,
         refuse: (name) => (taken.includes(name) ? `There is a profile called ${name} already: choose another name.` : undefined),
       },
       // Every provider's fields; those of the providers not chosen are not put.

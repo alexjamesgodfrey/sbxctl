@@ -9,21 +9,23 @@ import { Cause, Effect, Exit } from "effect"
 import { COMMANDS, commandLine, helpText, rowsFor, usageText } from "./commands.ts"
 import { NO_PROVIDER, splitCliArgv } from "./cli-parse.ts"
 import { checkConfig, configPaths, lockedProblems, meant, meantSetting } from "./core/check.ts"
+import { PROFILE_NAME_RULE, PROFILE_RE } from "./core/names.ts"
 import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { currentEnv, currentRequestContext, envOf, readStdinText } from "./core/context.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
-import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
+import { CONFIG_DIR, duration, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
 import { publishedPorts, type Finding, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
 import { gatewayUrls } from "./control/gateway.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
-import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
+import { findRepo, forget, linkIn, pinnedBecause, rebaseRepos, trust, trustOf } from "./core/repo.ts"
+import { moveProfileFiles, renamePins } from "./core/rename.ts"
 import { profilesOf, sandboxReport, sandboxReportOf, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { sandboxCaller, served } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, profileWithTeam, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, profileWithTeam, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withRenamedProfile, withSetting } from "./core/toml.ts"
 import { isFinishing, me, releaseHeld, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
@@ -37,7 +39,7 @@ export interface CliParsed {
   rest: string[]
 }
 
-const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "snapshot", "restore", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag"])
+const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "snapshot", "restore", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag", "repos"])
 
 /**
  * Keep a config file as it was, beside it, before it is changed. Never over a copy that is
@@ -290,7 +292,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     const v = given.values as Record<string, string | boolean | undefined>
     const usage = `usage: ${prog} profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--default] [--dry-run] [--json]`
     if (!name || extra !== undefined) throw fail(usage)
-    if (!/^[a-z0-9][a-z0-9-]{0,19}$/.test(name)) throw fail(`"${name}" is not a profile name: lowercase letters, digits and dashes, 20 at most`)
+    if (!PROFILE_RE.test(name)) throw fail(`"${name}" is not a profile name: ${PROFILE_NAME_RULE}`)
     const repo = v.repo as string | undefined
     if (repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(repo) && !/^(https?:\/\/|git@|ssh:\/\/)/.test(repo)) throw fail(`--repo is "owner/name" on GitHub or a git URL, not ${JSON.stringify(repo)}`)
     if (existsSync(join(CONFIG_DIR, "sbxctl.config.ts"))) throw fail(`your configuration is code (${join(CONFIG_DIR, "sbxctl.config.ts")}): add the profile to it there`)
@@ -586,7 +588,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   try {
     root = await resolveRoot()
     // A profile someone made on a control plane since this machine last asked it for its profiles.
-    const asked = parsed.profile ?? (command === "profile" && ["show", "settings", "set", "unset", "history", "default", "rm"].includes(rest[0] ?? "") ? rest.slice(1).find((word) => !word.startsWith("-")) : undefined)
+    const asked = parsed.profile ?? (command === "profile" && ["show", "settings", "set", "unset", "history", "default", "rm", "rename"].includes(rest[0] ?? "") ? rest.slice(1).find((word) => !word.startsWith("-")) : undefined)
     if (!currentRequestContext()?.root && asked && !root.names.includes(asked) && !served()) {
       const { signedInUrls } = await import("./control/client.ts")
       if (signedInUrls().length) root = await loadRoot(process.cwd(), { freshHanded: true })
@@ -755,11 +757,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const tagged = all.some((sandbox) => Object.keys(sandboxReport(sandbox).tags).length > 0)
       const repoWide = Math.max(4, ...all.map((sandbox) => repoOf(sandbox).length))
       const tags = (repo: string, text: string) => (tagged ? `${repo.padEnd(repoWide)}  ${text}`.trimEnd() : repo)
-      console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)}${on("ON")} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} ${tags("REPO", "TAGS")}`)
+      const profileWide = Math.max(12, ...all.map((sandbox) => sandbox.profile.length))
+      console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(profileWide)}${on("ON")} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} ${tags("REPO", "TAGS")}`)
       for (const sandbox of all) {
         const when = sandbox.status === "awake" ? sandbox.wokeAt : (sandbox.sleptAt ?? sandbox.createdAt)
         const report = sandboxReport(sandbox)
-        console.log(`${sandbox.name.padEnd(wide)} ${sandbox.profile.padEnd(12)}${on(report.provider ?? "-")} ${sandbox.status.padEnd(8)} ${since(when).padEnd(12)} ${(sandbox.owner || "-").padEnd(10)} ${tags(repoOf(sandbox), tagsLine(report.tags))}`)
+        console.log(`${sandbox.name.padEnd(wide)} ${sandbox.profile.padEnd(profileWide)}${on(report.provider ?? "-")} ${sandbox.status.padEnd(8)} ${since(when).padEnd(12)} ${(sandbox.owner || "-").padEnd(10)} ${tags(repoOf(sandbox), tagsLine(report.tags))}`)
       }
       return 0
     }
@@ -778,7 +781,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       // A profile a control plane handed this machine: its settings, and this person's own, are
       // the control plane's to show and keep.
       const handedBy = name ? root.handed?.[name] : undefined
-      if (handedBy && (action === "settings" || action === "set" || action === "unset" || action === "history" || action === "rm")) {
+      if (handedBy && (action === "settings" || action === "set" || action === "unset" || action === "history" || action === "rm" || action === "rename")) {
         const { fetchConfig, runRemote } = await import("./control/client.ts")
         const exit = await runRemote(
           handedBy,
@@ -786,7 +789,25 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) },
         )
         // What it hands over has the change in: this machine uses it from the next command on.
-        if (exit === 0 && (action === "set" || action === "unset" || action === "rm")) await fetchConfig(handedBy).catch((cause) => say(`warning: ${text(cause)}`))
+        if (exit === 0 && (action === "set" || action === "unset" || action === "rm" || action === "rename")) await fetchConfig(handedBy).catch((cause) => say(`warning: ${text(cause)}`))
+        // Renamed there: this machine's own mentions of it (the default, its own settings) follow.
+        if (exit === 0 && action === "rename" && asWritten) {
+          const user = await loadUser().catch(() => null)
+          if (user?.path.endsWith(".toml") && existsSync(user.path)) {
+            const before = readFileSync(user.path, "utf8")
+            let after = before
+            try {
+              after = withRenamedProfile(before, name!, asWritten)
+            } catch (cause) {
+              say(`warning: ${user.path} was left as it was: ${text(cause)}`)
+            }
+            if (after !== before) {
+              const copy = keepCopy(user.path, before)
+              writeFileSync(user.path, after, { mode: 0o600 })
+              say(`${user.path} now says ${asWritten} where it said ${name} (the old file is ${copy})`)
+            }
+          }
+        }
         return exit
       }
       if (action === "ls") {
@@ -812,16 +833,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           }
         }
         const wide = Math.max(28, ...root.names.map((profileName) => where(profileName).length))
-        console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(wide)} ${"SANDBOXES".padEnd(11)} PLUGINS`)
+        const nameWide = Math.max(13, ...root.names.map((profileName) => profileName.length))
+        console.log(`${"PROFILE".padEnd(nameWide + 1)} ${"PROVIDER".padEnd(wide)} ${"SANDBOXES".padEnd(11)} PLUGINS`)
         const fromRepos: string[] = []
         for (const profileName of root.names) {
           const mark = profileName === root.defaultProfile ? "*" : " "
           try {
             const p = root.profile(profileName)
-            console.log(`${mark}${profileName.padEnd(13)} ${where(profileName).padEnd(wide)} ${String(counts.get(profileName) ?? 0).padEnd(11)} ${p.plugins.map((x) => x.id).join(", ")}`)
+            console.log(`${mark}${profileName.padEnd(nameWide)} ${where(profileName).padEnd(wide)} ${String(counts.get(profileName) ?? 0).padEnd(11)} ${p.plugins.map((x) => x.id).join(", ")}`)
             if (p.repo) fromRepos.push(`  ${profileName}: from ${p.source}${p.base === p.name ? "" : `, built on ${p.base}`}${p.shared ? ", shared" : ""}`)
           } catch (e) {
-            console.log(`${mark}${profileName.padEnd(13)} ${text(e)}`)
+            console.log(`${mark}${profileName.padEnd(nameWide)} ${text(e)}`)
           }
         }
         console.log(`\n* default profile${root.repo ? " (in this repo)" : ""}`)
@@ -1077,6 +1099,75 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (json) printJson({ defaultProfile: name, changed, file: path, ...(copy ? { copy } : {}) })
         return 0
       }
+      if (action === "rename") {
+        const to = asWritten
+        if (!name || !to || value !== undefined) throw fail(`usage: ${prog} profile rename NAME NEW_NAME [--json]`)
+        if (!PROFILE_RE.test(to)) throw fail(`"${to}" is not a profile name: ${PROFILE_NAME_RULE}`)
+        if (to === name) throw fail(`${name} is called that already`)
+        const sandboxesOf = (profileName: string) => store.all().filter((sandbox) => sandbox.profile === profileName).map((sandbox) => sandbox.name)
+        // On a control plane: one made there.
+        if (served()) {
+          const manage = await import("./control/manage.ts")
+          return manage.renameServed(
+            root,
+            name,
+            to,
+            async () => {
+              await checkProfile(name)
+              return sandboxesOf(name)
+            },
+            json,
+          )
+        }
+        let fromRepo: string | undefined
+        try {
+          fromRepo = root.profile(name).repo
+        } catch {
+          // A profile of yours that doesn't resolve can still be renamed.
+        }
+        if (fromRepo) throw fail(`${name} is the profile of the repo at ${fromRepo}, not one of yours: its name is the repo's (.sbxctl/config.toml)`)
+        const user = await loadUser()
+        if (!user?.names.includes(name)) throw fail(`no profile of yours is called ${name} (see \`${prog} profile ls\`)`)
+        if (!user.path.endsWith(".toml")) throw fail(`${name} is in ${user.path}, which is code: rename it there`)
+        if (root.names.includes(to)) throw fail(`there is a profile called ${to} already: choose another name (\`${prog} profile ls\`)`)
+        // A shared profile: what teammates made since this machine last looked counts too.
+        let shared = false
+        try {
+          shared = root.profile(name).shared
+        } catch {
+          // One that doesn't resolve has no store to read.
+        }
+        if (shared) {
+          await execute(withEngine(root, store, name, (engine) => engine.pull)).catch((cause) => {
+            throw fail(`${name} is shared, and its sandboxes could not be read just now (${text(cause)}), so whether it has any is not known: try again when they can be`)
+          })
+        }
+        let after: string
+        try {
+          after = withRenamedProfile(readFileSync(user.path, "utf8"), name, to)
+        } catch (cause) {
+          throw fail(text(cause))
+        }
+        const left = sandboxesOf(name)
+        if (left.length) {
+          throw fail(`${name} still has sandboxes: ${left.join(", ")}. A sandbox keeps the name of the profile it was made with, so remove them first (\`${prog} rm ${left.join(" ")}\`), or keep the name`)
+        }
+        const pins = renamePins(root.describe?.(name), name)
+        const before = readFileSync(user.path, "utf8")
+        for (const pin of pins) after = withSetting(after, to, pin.setting, JSON.stringify(pin.value))
+        const copy = keepCopy(user.path, before)
+        writeFileSync(user.path, after, { mode: 0o600 })
+        const moved = moveProfileFiles(name, to, profileDir)
+        const repos = rebaseRepos(name, to)
+        const wasDefault = root.defaultProfile === name
+        say(`renamed profile ${name} to ${to} in ${user.path} (the old file is ${copy})${wasDefault ? `; ${to} is the default profile` : ""}`)
+        for (const pin of pins) say(`kept: ${pin.setting} = ${JSON.stringify(pin.value)}, ${pin.why}, made under the old name`)
+        for (const path of moved) say(`moved to ${path}`)
+        for (const repo of repos) say(`the repo at ${repo} builds on ${to} on this machine now (its own config still says ${name})`)
+        say(`kept under the old name ${name}: sessions and history recorded under it, and what it set up with its provider or cloud accounts (secrets, roles)`)
+        if (json) printJson({ renamed: name, to, file: user.path, copy, defaultProfile: wasDefault ? to : root.defaultProfile || null, pinned: Object.fromEntries(pins.map((p) => [p.setting, p.value])), moved, repos })
+        return 0
+      }
       if (action === "rm" && name) {
         // On a control plane: one made there.
         if (served()) {
@@ -1119,7 +1210,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (json) printJson({ removed: name, file: user.path, copy: backup })
         return 0
       }
-      throw fail(`usage: ${prog} profile ls | add NAME | show NAME | settings NAME | set NAME SECTION.KEY VALUE [--team] | unset NAME SECTION.KEY [--team] | history NAME | default NAME | rm NAME`)
+      throw fail(`usage: ${prog} profile ls | add NAME | show NAME | settings NAME | set NAME SECTION.KEY VALUE [--team] | unset NAME SECTION.KEY [--team] | history NAME | default NAME | rename NAME NEW_NAME | rm NAME`)
     }
   }
 
@@ -1307,7 +1398,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, snapshot: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -1317,7 +1408,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       await quietly(v.json, () =>
         engine((e) =>
           e.up(name(), {
-            ...(v.repo ? { repo: v.repo } : {}),
+            // The first --repo is its main repo; each one after it is cloned next to it.
+            ...(v.repo?.length ? { repo: v.repo[0]! } : {}),
+            ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}),
             ...(v.branch ? { branch: v.branch } : {}),
             ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
             ...(v.tag?.length ? { tags } : {}),
@@ -1441,6 +1534,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         }
         sandbox = rest[0] ?? ""
         words = rest.slice(1)
+        // `sbx run NAME --help` asks sbx, not the sandbox; any other dash-word first is not run's.
+        if (words[0] === "--help" || words[0] === "-h") {
+          process.stdout.write(usageText(prog, ["run"]) ?? `${runUsage}\n`)
+          return 0
+        }
+        if (words[0]?.startsWith("-")) {
+          process.stderr.write(`${prog}: ${words[0]} is not an option of run here: its options go before --, and a command that starts with a dash goes after it (${runUsage.replace("usage: ", "")})\n`)
+          return 2
+        }
       }
       if (!sandbox || !words.length) throw fail(runUsage)
       // One word is taken as a shell command line; several are quoted as given.
@@ -1458,13 +1560,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       values({}) // it takes no option: one that is given is refused, not passed over
       return engine((e) => e.setup(name()))
     case "plan": {
-      const v = values({ repo: { type: "string" }, json: { type: "boolean" } }).values
-      const plan = await engine((e) => e.plan(name(), v.repo ? { repo: v.repo } : {}))
+      const v = values({ repo: { type: "string", multiple: true }, json: { type: "boolean" } }).values
+      const plan = await engine((e) => e.plan(name(), { ...(v.repo?.length ? { repo: v.repo[0]! } : {}), ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}) }))
       if (v.json) {
         console.log(JSON.stringify(plan, null, 2))
         return 0
       }
       console.log(`${plan.sandbox} (profile ${plan.profile}, ${plan.provider})`)
+      console.log(`  repos: ${plan.repo ?? "none"}${plan.repos.length ? `, and next to it ${plan.repos.join(", ")}` : ""}`)
       console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}`)
       const layers = plan.image.steps.map((s) => s.id).join(", ")
       console.log(
@@ -1774,11 +1877,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           return 0
         }
         const wide = Math.max(18, ...scheduled.map((s) => s.name.length))
-        console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)} ${"STATUS".padEnd(8)} ${"NEXT".padEnd(12)} SCHEDULE`)
+        const profileWide = Math.max(12, ...scheduled.map((s) => s.profile.length))
+        console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(profileWide)} ${"STATUS".padEnd(8)} ${"NEXT".padEnd(12)} SCHEDULE`)
         for (const s of scheduled) {
           const w = wakeReport(s)!
           const what = [w.cron ? `${w.cron} (${w.tz})` : "", w.at ? `once at ${since(Date.parse(w.at) / 1000)}` : ""].filter(Boolean).join(", ")
-          console.log(`${s.name.padEnd(wide)} ${s.profile.padEnd(12)} ${s.status.padEnd(8)} ${(w.next ? since(Date.parse(w.next) / 1000) : "-").padEnd(12)} ${what}${w.error ? `  (last time: ${w.error})` : ""}`)
+          console.log(`${s.name.padEnd(wide)} ${s.profile.padEnd(profileWide)} ${s.status.padEnd(8)} ${(w.next ? since(Date.parse(w.next) / 1000) : "-").padEnd(12)} ${what}${w.error ? `  (last time: ${w.error})` : ""}`)
         }
         for (const { profile: of, run } of runs) say(run ? `profile ${of}: \`${prog} wake --due\` last ran ${ago(run)}` : unwatched(of))
         return 0
@@ -1815,7 +1919,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const report = wakeReport(now_)
       const run = await acting(now_.profile, providerFor(sandbox))
       // In this machine's zone, and as a moment anyone can read.
-      const when = (iso: string | null) => (iso ? `${since(Date.parse(iso) / 1000)} your time (${iso})` : "never")
+      const here = Intl.DateTimeFormat().resolvedOptions().timeZone || "this machine's zone"
+      const when = (iso: string | null) => (iso ? `${since(Date.parse(iso) / 1000)} ${here} (${iso})` : "never")
       const line = !report
         ? `${sandbox} has no scheduled wake: it wakes when someone wakes it (\`${prog} up ${sandbox}\` does that now)`
         : `${sandbox} wakes ${[report.cron ? `on "${report.cron}" (${report.tz})` : "", report.at ? `once at ${when(report.at)}` : ""].filter(Boolean).join(", and ")}; next: ${when(report.next)}`
@@ -1912,6 +2017,30 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (changing) say(line)
       if (given.values.json) printJson({ sandbox, tags })
       else if (!changing) console.log(line)
+      return 0
+    }
+    case "repos": {
+      const given = values({ add: { type: "string", multiple: true }, rm: { type: "string", multiple: true }, json: { type: "boolean" } })
+      const [sandbox, extra] = given.positionals
+      if (!sandbox || extra !== undefined) throw fail(`usage: ${prog} repos NAME [--add REPO[#BRANCH]]... [--rm REPO]... [--json]`)
+      const add = given.values.add ?? []
+      const remove = given.values.rm ?? []
+      // One this machine never saw may be a teammate's: read the shared ones first.
+      if (!store.get(sandbox)) await execute(withEngine(root, store, profileName, (e) => e.sync)).catch(() => {})
+      const changing = add.length > 0 || remove.length > 0
+      const done = changing ? await engine((e) => e.repos(sandbox, add, remove), providerFor(sandbox)) : null
+      if (!changing) await engine((e) => e.sync.pipe(Effect.andThen(Effect.sync(() => {}))), providerFor(sandbox))
+      const now_ = store.get(sandbox)
+      if (!now_) throw fail(`no sandbox named ${sandbox}`)
+      const report = sandboxReportOf(root)(now_)
+      const own = reposOf(now_)
+      if (given.values.json) {
+        printJson({ sandbox, repo: report.repo, own, repos: report.repos, ...(done ? { added: done.added, removed: done.removed, cloned: done.cloned } : {}) })
+      } else if (!changing) {
+        console.log(`${sandbox}: ${report.repo ?? "no main repo"} in ${report.workdir}`)
+        for (const spec of report.repos) console.log(`  ${spec}  /work/${repoDirname(spec)}${own.includes(spec) ? "" : "  (the profile's)"}`)
+        if (!report.repos.length) console.log(`  nothing next to it (\`${prog} repos ${sandbox} --add REPO\` adds one)`)
+      }
       return 0
     }
     case "cron": {
