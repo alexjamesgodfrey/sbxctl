@@ -662,6 +662,25 @@ control plane always does exactly what that sbx does. [infra/control](infra/cont
 recommended setup on AWS (one small EC2 instance behind CloudFront); nothing in it is about one
 provider, and a profile whose sandboxes run on Modal needs none of the rest of AWS.
 
+**In the browser.** Start the server with `--dashboard` or set `SBX_DASHBOARD=1`. Open
+`/dashboard` on its HTTPS address. Sign in through [the gateway](#the-gateway). On a server
+without a gateway, set `SBX_DASHBOARD_ORIGIN=https://sbx.example.com` to use the issuer's
+device flow on that host. Only use the code your own browser shows you. A local server with
+no sign-in keeps its monitor. A dashboard read token cannot edit profiles or manage the team.
+
+Sandboxes opens first. Infrastructure shows an AWS reference diagram. Configuration shows
+where each value came from and who can edit it. Click your avatar for your overrides.
+Repositories includes additional checkouts and their branches. Team lets an admin grant
+access and copy an invitation. Changes take effect on this control plane immediately.
+Set `SBX_DASHBOARD_LABEL` to distinguish environments. Otherwise the header shows the host.
+
+The dashboard ships with the server. The footer links to the running version. For admins
+the server checks GitHub for a newer release at most once an hour. To update, install the
+release on the server and restart it. On the AWS stack, change `SBX_CONTROL_SBXCTL` to
+a release tag or commit and redeploy. Restarting ends browser sessions and can interrupt
+in-flight commands. Refresh and sign in again. For UI development, see the
+[preview instructions](scripts/dashboard/README.md).
+
 **For programs.** `sbx serve` without `[auth]`, on loopback (the default), is the same thing for
 your own machine: whoever reaches it is you, and every command runs as you would run it. An app
 drives sbx through it without spawning it:

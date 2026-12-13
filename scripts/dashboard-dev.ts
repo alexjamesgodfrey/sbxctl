@@ -1,0 +1,222 @@
+// bun scripts/dashboard-dev.ts https://CONTROL [PUBLIC_ORIGIN]
+// Only the dev dashboard. The tunnel gets no credentials from this machine.
+import { accountPhoto, deviceLogin, nonce, sessionCookie } from "../src/control/dashboard-login.ts"
+export { googlePhoto } from "../src/control/dashboard-login.ts"
+import { join } from "node:path"
+import { asset } from "../src/control/workspace.ts"
+import { parse } from "smol-toml"
+import { about, controlUrl, type About } from "../src/control/client.ts"
+
+type Session = { expires: number; kind: "ready"; headers: Record<string, string>; person: string; email: string | null; picture?: string }
+const assets = join(import.meta.dir, "../src/control/workspace")
+const cookie = "__Host-sbx-dev"
+const json = Response.json
+const fail = (error: string, status = 400) => json({ error }, { status })
+// Never forward an arbitrary request, cookie, origin, redirect or response header.
+export function permitted(path: string, method: string) {
+  if (path === "/v1/profiles" || path === "/v1/team") return ["GET", "POST"].includes(method)
+  if (/^\/v1\/profiles\/[a-z][a-z0-9-]{0,62}$/.test(path)) return ["GET", "PATCH", "DELETE"].includes(method)
+  if (/^\/v1\/profiles\/[a-z][a-z0-9-]{0,62}\/rename$/.test(path)) return method === "POST"
+  if (/^\/v1\/team\/[a-zA-Z0-9._%+@-]+$/.test(path)) return ["PUT", "DELETE"].includes(method)
+  return (
+    method === "GET" &&
+    (/^\/v1\/profiles\/[a-z][a-z0-9-]{0,62}\/history$/.test(path) || path === "/v1/dashboard/history" || path === "/v1/dashboard/sandboxes")
+  )
+}
+
+// In 0.5.38 PATCH serializes a table as [v] instead of an inline TOML value.
+// For compound settings use the same profile set command as the CLI.
+function literal(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(literal).join(", ") + "]"
+  if (value && typeof value === "object") {
+    return (
+      "{ " +
+      Object.entries(value)
+        .map(([k, v]) => JSON.stringify(k) + " = " + literal(v))
+        .join(", ") +
+      " }"
+    )
+  }
+  return JSON.stringify(value)
+}
+
+export function profileEdit(path: string, input: { set?: Record<string, unknown>; team?: boolean; unset?: string[] }) {
+  const entries = Object.entries(input.set ?? {})
+  if (entries.length !== 1 || input.unset?.length) return
+  const [key, value] = entries[0]!
+  if (!value || typeof value !== "object") return
+  if (!/^[a-zA-Z_][\w-]*(?:\.[\w.-]+)?$/.test(key)) throw Error("Invalid setting name.")
+  const profile = path.split("/").at(-1)!
+  const toml = literal(value)
+  parse("v = " + toml)
+  return { profile, argv: ["profile", "set", profile, key, ...(input.team ? ["--team"] : []), "--json", "--", toml] }
+}
+
+// Limit /v1/config to repository names for the profiles this identity can use.
+export function repositoriesOf(config: { profiles: Record<string, { sandbox?: { repo?: string; repos?: string[] } }> }) {
+  return Object.fromEntries(
+    Object.entries(config.profiles).map(([name, { sandbox }]) => [
+      name,
+      {
+        primary: typeof sandbox?.repo === "string" ? sandbox.repo : "",
+        extra: Array.isArray(sandbox?.repos) ? sandbox.repos.filter((repo) => typeof repo === "string") : [],
+      },
+    ]),
+  )
+}
+
+export async function preview(control: string, origin: string) {
+  const info = await about(control)
+  const auth = info.signIn
+  if (auth?.kind !== "oidc") throw Error("Use a control plane with OIDC sign-in.")
+  const login = deviceLogin(cookie)
+  const sessions = new Map<string, Session>()
+  const sweep = setInterval(() => {
+    for (const [key, session] of sessions) if (session.expires <= Date.now()) sessions.delete(key)
+  }, 60_000)
+  sweep.unref()
+  const stop = () => {
+    clearInterval(sweep)
+    sessions.clear()
+  }
+
+  async function handle(req: Request, scriptNonce: string): Promise<Response> {
+    const url = new URL(req.url)
+    const path = url.pathname
+    const method = req.method
+    const id = new Bun.CookieMap(req.headers.get("cookie") ?? "").get(cookie) ?? ""
+    const found = sessions.get(id)
+    const session = found && found.expires > Date.now() ? found : undefined
+    if (req.headers.get("host") !== new URL(origin).host) return fail("Unknown host", 403)
+    if (method === "GET") {
+      if (path === "/" || path === "/dashboard") {
+        if (session?.kind === "ready") {
+          const check = await fetch(control + "/v1/me", { headers: session.headers, redirect: "error", signal: AbortSignal.timeout(20_000) })
+          if (check.ok) return page(await about(control), control, auth!.issuer, session, scriptNonce)
+          if (check.status !== 401 && check.status !== 403) return fail("Unable to verify access. Try again.", 502)
+          sessions.delete(id)
+        }
+        const html = await Bun.file(join(assets, "sign-in.txt")).text()
+        return new Response(
+          html.replace("__NONCE__", scriptNonce).replace("__ISSUER__", () => Bun.escapeHTML(auth!.issuer)),
+          {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          },
+        )
+      }
+      if (path === "/inter.woff2") return asset("inter.woff2")
+      if (session?.kind !== "ready") return fail("Sign in to continue.", 401)
+      if (/\.(js|css|png|svg)$/.test(path)) return asset(path.slice(1))
+    }
+    if (
+      (req.headers.get("sec-fetch-site") ?? "same-origin") !== "same-origin" ||
+      (method !== "GET" && (req.headers.get("origin") !== origin || req.headers.get("content-type") !== "application/json"))
+    ) {
+      return fail("Open the dashboard on its own host.", 403)
+    }
+    if (path === "/sign-out" && method === "POST") {
+      sessions.delete(id)
+      return json({}, { headers: sessionCookie(cookie, "", 0) })
+    }
+    if (method === "POST" && (path === "/sign-in" || path === "/poll")) {
+      if (path === "/sign-in") sessions.delete(id)
+      return login(path, id, auth!, async (result, userinfo_endpoint) => {
+        const headers = {
+          authorization: "Bearer " + (result.id_token ?? result.access_token),
+          ...(result.id_token && result.access_token ? { "x-sbx-access-token": result.access_token } : {}),
+        }
+        const check = await fetch(control + "/v1/me", { headers, redirect: "error", signal: AbortSignal.timeout(20_000) })
+        if (!check.ok) return fail("This account does not have access to the control plane.", 403)
+        const me = (await check.json()) as { person: string; email: string | null }
+        const key = nonce(),
+          ttl = Math.min(3600, result.expires_in || 3600)
+        const picture = await accountPhoto(userinfo_endpoint, result, me.email).catch(() => undefined)
+        sessions.set(key, { kind: "ready", expires: Date.now() + ttl * 1000, headers, person: me.person, email: me.email, picture })
+        return json({ ready: true }, { headers: sessionCookie(cookie, key, ttl) })
+      })
+    }
+    if (session?.kind !== "ready") return fail("Sign in to continue.", 401)
+    if (path === "/repositories" && method === "GET") {
+      const response = await fetch(control + "/v1/config", {
+        headers: session.headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(30_000),
+      })
+      if (!response.ok) return fail("Could not load additional repositories.", response.status)
+      return json(repositoriesOf((await response.json()) as Parameters<typeof repositoriesOf>[0]))
+    }
+    if (!permitted(path, method)) return fail("No such dashboard action.", 404)
+    const body = method === "GET" ? undefined : await req.text()
+    let edit
+    if (method === "PATCH") {
+      try {
+        edit = profileEdit(path, JSON.parse(body!))
+      } catch {
+        return fail("Expected a valid profile setting. Use JSON without null values.")
+      }
+    }
+    const response = await fetch(control + (edit ? "/v1/call" : path + url.search), {
+      method: edit ? "POST" : method,
+      headers: { ...session.headers, "content-type": "application/json" },
+      body: edit ? JSON.stringify(edit) : body,
+      signal: AbortSignal.timeout(60_000),
+      redirect: "error",
+    })
+    if (response.status === 401) sessions.delete(id)
+    if (!response.headers.get("content-type")?.includes("application/json"))
+      return fail(`Control plane returned HTTP ${response.status}.`, 502)
+    if (edit && response.ok) {
+      const done = (await response.json()) as { exit: number; document: unknown; stderr: string }
+      return done.exit === 0 ? json({ changes: [done.document] }) : fail(done.stderr || "The setting was refused.")
+    }
+    return new Response(response.body, { status: response.status, headers: { "content-type": "application/json" } })
+  }
+  return {
+    stop,
+    async fetch(req: Request) {
+      const value = nonce()
+      const response = await handle(req, value).catch(() => fail("Could not reach the control plane or sign-in service. Try again.", 502))
+      response.headers.set("cache-control", "no-store")
+      response.headers.set("referrer-policy", "no-referrer")
+      response.headers.set("x-content-type-options", "nosniff")
+      response.headers.set(
+        "content-security-policy",
+        `default-src 'self'; img-src 'self' https://*.googleusercontent.com; script-src 'self' 'nonce-${value}'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+      )
+      return response
+    },
+  }
+}
+
+async function page(info: About, control: string, issuer: string, session: Session, value: string) {
+  const context = JSON.stringify({
+    control,
+    version: info.version,
+    count: info.profiles.length,
+    apiBase: "/v1/dashboard",
+    workspace: true,
+    preview: true,
+    issuer,
+    signedIn: true,
+    person: session.person,
+    picture: session.picture,
+    email: session.email,
+    expires: session.expires,
+  }).replaceAll("<", "\\u003c")
+  const html = await Bun.file(join(import.meta.dir, "../src/control/dashboard-ui.txt")).text()
+  return new Response(
+    html
+      .replace("__DASHBOARD_CONTEXT__", () => context)
+      .replace('<script type="module">', `<script nonce="${value}" type="module">`)
+      .replace("</head>", '<link rel="stylesheet" href="/style.css"></head>'),
+    { headers: { "content-type": "text/html; charset=utf-8" } },
+  )
+}
+
+if (import.meta.main) {
+  const port = Number(process.env.PORT ?? 8472)
+  const origin = new URL(process.argv[3] ?? `http://127.0.0.1:${port}`).origin
+  const app = await preview(controlUrl(process.argv[2] ?? ""), origin)
+  Bun.serve({ port, hostname: "127.0.0.1", development: false, idleTimeout: 75, maxRequestBodySize: 1024 * 1024, fetch: app.fetch })
+  console.log(origin + "/dashboard")
+}

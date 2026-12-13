@@ -247,7 +247,17 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     ...(options.audience ? { audience: options.audience } : {}),
   })
 
-  return { kind: "auth", name: "oidc", description: `OpenID Connect at ${[issuer, ...issuers.slice(1).map((one) => one.issuer)].join(" and ")}`, signIn, verify }
+  // Only the gateway supplies this client ID, after its own PKCE and nonce checks.
+  const browsers = new Map<string, AuthProvider>()
+  const verifyBrowser: AuthProvider["verifyBrowser"] = (clientId, token, more) => {
+    let browser = browsers.get(clientId)
+    if (!browser) {
+      browser = oidc({ ...options, clientId, audience: undefined })
+      browsers.set(clientId, browser)
+    }
+    return browser.verify(token, more)
+  }
+  return { kind: "auth", name: "oidc", verifyBrowser, description: `OpenID Connect at ${[issuer, ...issuers.slice(1).map((one) => one.issuer)].join(" and ")}`, signIn, verify }
 
   /** One issuer: its keys, and what a token of it says, once its signature is checked. */
   function checker(spec: { readonly issuer: string; readonly clientId?: string | undefined; readonly audience?: string | undefined; readonly require?: Readonly<Record<string, string>> | undefined }) {

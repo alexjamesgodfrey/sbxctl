@@ -52,6 +52,8 @@ export interface AuthProvider {
    * with one.
    */
   readonly verify: (token: string, more?: { readonly accessToken?: string }) => Promise<Identity>
+  /** Recheck a sign-in made by this server's browser client against this profile's policy. */
+  readonly verifyBrowser?: (clientId: string, token: string, more: { readonly accessToken?: string }) => Promise<Identity>
 }
 
 /** A person's name in sbx from their email: what stands before the `@`, made fit for an account. */

@@ -23,8 +23,8 @@ export interface Updated {
 const tag = (version: string) => (version.startsWith("v") ? version : `v${version}`)
 
 /** The latest release's tag, from where GitHub's /releases/latest redirects to. */
-export const latestVersion = async (): Promise<string> => {
-  const response = await fetch(`${RELEASES}/latest`, { redirect: "manual" })
+export const latestVersion = async (signal?: AbortSignal): Promise<string> => {
+  const response = await fetch(`${RELEASES}/latest`, { redirect: "manual", signal })
   const at = response.headers.get("location") ?? ""
   const found = /\/tag\/(v[^/]+)$/.exec(at)?.[1]
   if (!found) throw new Error(`could not tell which release is the latest (${RELEASES}/latest answered ${response.status}): try again, or name one with --version`)
