@@ -881,7 +881,7 @@ describe("concurrent session handOver and resilient sync", () => {
           ...registry(),
           sessionSources: Object.keys(out).map((harness) => ({ harness, command: `export ${harness}` })),
         },
-        sandbox: { name: "api", repo: REPO, branch: "main", workdir: "/work/app", repos: ["app"], firstBoot: false, kind: "dev", owner: "", ...over },
+        sandbox: { name: "api", repo: REPO, branch: "main", workdir: "/work/app", repos: ["app"], extraRepos: [], firstBoot: false, kind: "dev", owner: "", ...over },
         state: { get: () => ({}), set: () => {} },
         local: { get: () => ({}), set: () => {} },
         planning: false,

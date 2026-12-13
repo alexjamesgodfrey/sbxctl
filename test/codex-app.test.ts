@@ -417,7 +417,7 @@ describe("sbx doctor", () => {
       provider: { name: "fake", description: "Fake", app: "sbx", capabilities: new Set(), hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}), identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }) },
       registry: { agents, sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, network: net },
       say: (m) => void said.push(m),
-      sandbox: { name: alias ?? "api", repo: null, branch: null, workdir: "/work/app", repos: ["app"], firstBoot: false, kind: "dev", owner: "" },
+      sandbox: { name: alias ?? "api", repo: null, branch: null, workdir: "/work/app", repos: ["app"], extraRepos: [], firstBoot: false, kind: "dev", owner: "" },
       state: { get: () => ({}), set: () => {} },
       local: { get: () => (alias ? { alias: `sbx-${alias}` } : {}), set: () => {} },
       planning: false,
