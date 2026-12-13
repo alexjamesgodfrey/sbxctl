@@ -27,6 +27,7 @@ import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3Snaps
 import { RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import { BASE_SNAPSHOT_ANN, NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
+import { collectProxyPodsByNode, projectPod } from "../src/providers/nitro/scheduling.ts"
 import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, SHARED_PROXY_ANN, defaultNitroTransport, diskSnapshotId, type NitroTransport } from "../src/providers/nitro/types.ts"
 import {
   AgentUnavailableError,
@@ -3886,6 +3887,65 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     const oneNodeFix = (await run(svcOneNode.service.doctor!)).find((f) => f.level === "fix" && f.label.startsWith("shared node proxies"))
     expect(oneNodeFix?.label).toContain("sbx-node-proxy pod")
     expect(oneNodeFix?.label).toContain("sbx-snapshot-proxy pod")
+
+    // Upgraded cluster: stale sbx/sbx-snapshot (without Pod Identity) coexists with sbx-system/sbx-snapshot (with Pod Identity)
+    const fakeUpgraded = fakeNitro()
+    fakeUpgraded.objects.set("serviceaccount/sbx-system/sbx-snapshot", { kind: "ServiceAccount", metadata: { name: "sbx-snapshot", namespace: "sbx-system" } })
+    fakeUpgraded.podIdentities.delete("sbx/sbx/sbx-snapshot")
+    const svcUpgraded = await makeService(REGION, fakeUpgraded)
+    const upgradedFindings = await run(svcUpgraded.service.doctor!)
+    expect(upgradedFindings.filter((f) => f.level === "fix")).toEqual([])
+    expect(upgradedFindings.some((f) => f.level === "ok" && f.label === "pod identity for sbx-snapshot")).toBe(true)
+
+    // Upgraded cluster under SystemControlRole (403 on sbx-system SAs) + stale sbx/sbx-snapshot still resolves Pod Identity on sbx-system
+    const fakeUpgraded403 = fakeNitro()
+    fakeUpgraded403.objects.set("serviceaccount/sbx-system/sbx-snapshot", { kind: "ServiceAccount", metadata: { name: "sbx-snapshot", namespace: "sbx-system" } })
+    fakeUpgraded403.podIdentities.delete("sbx/sbx/sbx-snapshot")
+    const origUpgradedFetch = fakeUpgraded403.transport.fetch!
+    const svcUpgraded403 = await makeService(REGION, {
+      ...fakeUpgraded403,
+      transport: {
+        ...fakeUpgraded403.transport,
+        fetch: async (url, init) => {
+          if (url.includes("/namespaces/sbx-system/serviceaccounts/")) {
+            return { status: 403, headers: new Headers(), text: async () => JSON.stringify({ kind: "Status", code: 403, reason: "Forbidden", message: "forbidden" }), body: null }
+          }
+          return origUpgradedFetch(url, init)
+        },
+      },
+    } as FakeNitro)
+    const upgraded403Findings = await run(svcUpgraded403.service.doctor!)
+    expect(upgraded403Findings.filter((f) => f.level === "fix")).toEqual([])
+    expect(upgraded403Findings.some((f) => f.level === "info" && f.label.includes("service account sbx-snapshot") && f.label.includes("403 Forbidden"))).toBe(true)
+    expect(upgraded403Findings.some((f) => f.level === "ok" && f.label === "pod identity for sbx-snapshot")).toBe(true)
+
+    // collectProxyPodsByNode prefers sbx-system blob-cache pod over a newer stale sbx blob-cache pod on the same node
+    const sysBlobPod = projectPod({
+      metadata: {
+        name: "sbx-blob-cache-sys",
+        namespace: "sbx-system",
+        uid: "uid-sys",
+        creationTimestamp: "2026-12-13T01:00:00Z",
+        labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" },
+      },
+      spec: { nodeName: "node-1" },
+      status: { podIP: "10.0.1.50", conditions: [{ type: "Ready", status: "True" }] },
+    })
+    const staleLegacyBlobPod = projectPod({
+      metadata: {
+        name: "sbx-blob-cache-old",
+        namespace: "sbx",
+        uid: "uid-old",
+        creationTimestamp: "2026-12-13T02:00:00Z",
+        labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" },
+      },
+      spec: { nodeName: "node-1" },
+      status: { podIP: "10.0.1.99", conditions: [{ type: "Ready", status: "True" }] },
+    })
+    const collectedOrderA = collectProxyPodsByNode([sysBlobPod, staleLegacyBlobPod], new Map(), "sbx")
+    const collectedOrderB = collectProxyPodsByNode([staleLegacyBlobPod, sysBlobPod], new Map(), "sbx")
+    expect(collectedOrderA.blobCacheByNode["node-1"]).toMatchObject({ podName: "sbx-blob-cache-sys", namespace: "sbx-system", podIp: "10.0.1.50" })
+    expect(collectedOrderB.blobCacheByNode["node-1"]).toMatchObject({ podName: "sbx-blob-cache-sys", namespace: "sbx-system", podIp: "10.0.1.50" })
 
     // rollbackInPlace: missing egressCaCert/Hash returns null; stale deleteSession 500 does not fail rollback
     const h = await makePr5Harness({ sharedNamespace: "sbx-system" })

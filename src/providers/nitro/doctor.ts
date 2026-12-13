@@ -138,8 +138,8 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
 
   const blobCache = async (): Promise<Finding> => {
     const hit =
-      (await get("service", `${config.prefix}-blob-cache`).catch(() => null)) ??
-      (sysNsOpt ? await get("service", `${config.prefix}-blob-cache`, sysNsOpt).catch(() => null) : null)
+      (sysNsOpt ? await get("service", `${config.prefix}-blob-cache`, sysNsOpt).catch(() => null) : null) ??
+      (await get("service", `${config.prefix}-blob-cache`).catch(() => null))
     return hit
       ? { level: "ok", label: `node blob cache ${config.prefix}-blob-cache` }
       : { level: "info", label: `node blob cache ${config.prefix}-blob-cache: not installed (optional; snapshots still use S3 directly; infra/nitro adds it)` }
@@ -159,7 +159,7 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
     const [svcHits, secHits, caHit, proxyPods, clusterNodes] = await Promise.all([
       Promise.all(svcNames.map((n) => get("service", n, sysNsOpt).catch(() => null))),
       Promise.all(secNames.map((n) => get("secret", n, sysNsOpt).catch(() => null))),
-      get("configmap", caName).catch(() => null).then((cm) => cm ?? (sysNsOpt ? get("configmap", caName, sysNsOpt).catch(() => null) : null)),
+      (sysNsOpt ? get("configmap", caName, sysNsOpt).catch(() => null) : Promise.resolve(null)).then((cm) => cm ?? get("configmap", caName).catch(() => null)),
       listKind("pod", sysNsOpt ?? ns),
       clusterNodesP,
     ])
@@ -204,29 +204,48 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
 
   const snapshotIdentity = async (): Promise<Finding[]> => {
     let saNs = ns
-    const primary = await probeGetObj("serviceaccount", config.snapshotServiceAccount)
-    let sa = "obj" in primary ? primary.obj : null
+    let sa: KubeObject | null = null
     let sysSaForbidden = false
-    if (!sa && sysNsOpt) {
-      const fb = await probeGetObj("serviceaccount", config.snapshotServiceAccount, { namespace: sysNsOpt, namespaced: false })
-      if ("obj" in fb && fb.obj) {
-        sa = fb.obj
+    if (sysNsOpt) {
+      const sysRes = await probeGetObj("serviceaccount", config.snapshotServiceAccount, { namespace: sysNsOpt, namespaced: false })
+      if ("obj" in sysRes && sysRes.obj) {
+        sa = sysRes.obj
         saNs = sysNsOpt
-      } else if ("forbidden" in fb && fb.forbidden) {
+      } else if ("forbidden" in sysRes && sysRes.forbidden) {
         sysSaForbidden = true
         saNs = sysNsOpt
       }
     }
+    let legacySa: KubeObject | null = null
+    if (!sa) {
+      const legacyRes = await probeGetObj("serviceaccount", config.snapshotServiceAccount)
+      legacySa = "obj" in legacyRes ? legacyRes.obj : null
+      if (legacySa && !sysSaForbidden) {
+        sa = legacySa
+        saNs = ns
+      }
+    }
     if (!sa && !sysSaForbidden) {
       return [{ level: "fix", label: `service account ${config.snapshotServiceAccount}`, fix: setup("snapshot_service_account") }]
+    }
+    let irsa = sa?.metadata?.annotations?.["eks.amazonaws.com/role-arn"] as string | undefined
+    let podId = await aws.hasPodIdentity(config.cluster, saNs, config.snapshotServiceAccount)
+    if (sysSaForbidden && podId !== "ok" && legacySa) {
+      const legacyIrsa = legacySa.metadata?.annotations?.["eks.amazonaws.com/role-arn"] as string | undefined
+      const legacyPodId = await aws.hasPodIdentity(config.cluster, ns, config.snapshotServiceAccount)
+      if (legacyPodId === "ok" || legacyIrsa) {
+        sa = legacySa
+        saNs = ns
+        sysSaForbidden = false
+        irsa = legacyIrsa
+        podId = legacyPodId
+      }
     }
     const out: Finding[] = [
       sa
         ? { level: "ok", label: `service account ${config.snapshotServiceAccount}` }
         : { level: "info", label: `service account ${config.snapshotServiceAccount}: cannot verify in ${sysNsOpt} (403 Forbidden; expected under SystemControlRole)` },
     ]
-    const irsa = sa?.metadata?.annotations?.["eks.amazonaws.com/role-arn"] as string | undefined
-    const podId = await aws.hasPodIdentity(config.cluster, saNs, config.snapshotServiceAccount)
     if (podId === "ok") out.push({ level: "ok", label: `pod identity for ${config.snapshotServiceAccount}` })
     else if (irsa) out.push({ level: "ok", label: `IAM role for ${config.snapshotServiceAccount} (${irsa})` })
     else if (podId === "missing") {

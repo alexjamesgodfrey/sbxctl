@@ -762,6 +762,7 @@ export const collectProxyPodsByNode = (
     "snapshot-proxy": {},
     "blob-cache": {},
   }
+  const sysNs = app ? `${app}-system` : undefined
   const createdAtByKey = new Map<string, number>()
   for (const pod of pods) {
     if (pod.metadata?.deletionTimestamp || isTerminalPod(pod)) continue
@@ -790,11 +791,15 @@ export const collectProxyPodsByNode = (
     const mapKey = `${role}:${nodeName}`
     const existing = target[nodeName]
     const prevCreated = createdAtByKey.get(mapKey) ?? 0
+    const candIsSys = Boolean(sysNs && candidate.namespace === sysNs)
+    const prevIsSys = Boolean(sysNs && existing?.namespace === sysNs)
     if (
       !existing ||
-      (!existing.ready && candidate.ready) ||
-      (existing.ready === candidate.ready && !existing.podIp && Boolean(candidate.podIp)) ||
-      (existing.ready === candidate.ready && createdAtMs > prevCreated)
+      (candIsSys && !prevIsSys) ||
+      (candIsSys === prevIsSys &&
+        ((!existing.ready && candidate.ready) ||
+          (existing.ready === candidate.ready && !existing.podIp && Boolean(candidate.podIp)) ||
+          (existing.ready === candidate.ready && createdAtMs > prevCreated)))
     ) {
       target[nodeName] = candidate
       createdAtByKey.set(mapKey, createdAtMs)
