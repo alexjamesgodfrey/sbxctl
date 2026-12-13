@@ -237,7 +237,7 @@ export const renameServed = async (root: Root, from: string, to: string, sandbox
   for (const { key } of [...people, ...history]) await state.delete(key)
   say(`renamed ${from} to ${to} on the control plane, for everyone who signs in to it: \`sbx profile ls\` on their machines shows the new name`)
   for (const pin of pins) say(`kept: ${pin.setting} = ${JSON.stringify(pin.value)}, ${pin.why}, made under the old name`)
-  say(`not renamed: sessions recorded under ${from}, and a repo's config that extends ${from} (it names the profile it builds on itself)`)
+  say(`kept under the old name ${from}: sessions recorded under it, and a repo's config that extends it (the repo's file names the profile it builds on)`)
   if (json) printJson({ renamed: from, to, by: person, at, pinned: Object.fromEntries(pins.map((p) => [p.setting, p.value])), moved: { teamSettings: team !== null, personSettings: people.length, history: history.length }, kept: "control plane" })
   return 0
 }

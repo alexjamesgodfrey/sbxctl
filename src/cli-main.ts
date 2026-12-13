@@ -1142,7 +1142,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         for (const pin of pins) say(`kept: ${pin.setting} = ${JSON.stringify(pin.value)}, ${pin.why}, made under the old name`)
         for (const path of moved) say(`moved to ${path}`)
         for (const repo of repos) say(`the repo at ${repo} builds on ${to} on this machine now (its own config still says ${name})`)
-        say(`not renamed: sessions and history recorded under ${name}, and anything it set up with its provider or cloud accounts (secrets, roles), which keep their names`)
+        say(`kept under the old name ${name}: sessions and history recorded under it, and what it set up with its provider or cloud accounts (secrets, roles)`)
         if (json) printJson({ renamed: name, to, file: user.path, copy, defaultProfile: wasDefault ? to : root.defaultProfile || null, pinned: Object.fromEntries(pins.map((p) => [p.setting, p.value])), moved, repos })
         return 0
       }
