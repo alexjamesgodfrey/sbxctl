@@ -23,6 +23,7 @@ import type { Cluster } from "./cluster.ts"
 import { imageHash, type ImageBuilder } from "./images.ts"
 import type { WatchEvent } from "./k8s.ts"
 import type { NitroConfig, NitroTransport } from "./types.ts"
+import { fitName } from "../../core/names.ts"
 
 type KubeObject = Record<string, any>
 
@@ -46,7 +47,7 @@ export const HOLD_COMMAND = [
 const fail = (message: string) => new SbxError({ message })
 const lastLine = (text: string) => text.trim().split("\n").pop() ?? ""
 /** A label's value: letters, digits, and - _ . between them. */
-const labelOf = (raw: string) => raw.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 63) || "someone"
+const labelOf = (raw: string) => fitName(raw.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, ""), 63) || "someone"
 
 /** A pod's CPU and memory as the cluster gives them back, which is not always as they were asked for ("9216Mi" comes back as "9Gi"). */
 const cpus = (quantity: string) => (quantity.endsWith("m") ? Number(quantity.slice(0, -1)) / 1000 : Number(quantity)) || 0

@@ -171,8 +171,8 @@ sbx up api-1 -p api --no-open --json
   secret it names is not looked for when the profile is made: `sbx secret has NAME --team -p
   PROFILE` says whether it is there.
 - Its maker and the admins change it later with `sbx profile set` and `unset` (`layer:
-  "profile"`), and remove it with `sbx profile rm`; `sbx profile history NAME --json` has who
-  made and changed it.
+  "profile"`), rename it with `sbx profile rename NAME NEW_NAME` (once it has no sandboxes), and
+  remove it with `sbx profile rm`; `sbx profile history NAME --json` has who made and changed it.
 
 Who may sign in is kept there too: `sbx team ls --json`. Letting someone in (`sbx team add
 EMAIL`), making them an admin (`--admin`) or taking them out (`sbx team rm EMAIL`) is only ever

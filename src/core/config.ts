@@ -14,6 +14,7 @@ import { existsSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { CONFIG_DIR, isRepo, isRepoSpec } from "./host.ts"
+import { PROFILE_NAME_RULE, PROFILE_RE } from "./names.ts"
 import type { CoreSettings, ProfileSchedule, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import type { AuthProvider } from "./auth.ts"
@@ -105,7 +106,7 @@ export interface Root {
   readonly handed?: Readonly<Record<string, string>>
 }
 
-export const PROFILE_RE = /^[a-z][a-z0-9-]{0,19}$/
+export { PROFILE_RE } from "./names.ts"
 const PANE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/
 const PORT_NAME_RE = /^[a-z][a-z0-9-]{0,23}$/
 const GATEWAY_DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/
@@ -266,7 +267,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const refuse = (message: string): never => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }
-  if (!PROFILE_RE.test(name)) refuse("profile names are lowercase letters, digits and dashes (max 20)")
+  if (!PROFILE_RE.test(name)) refuse(`profile names are ${PROFILE_NAME_RULE}`)
   const base = origin.base
   // A base that is used through its control plane: this one builds on its providers as they are.
   const baseProviders = base?.direct?.providers ?? providersOf(base)

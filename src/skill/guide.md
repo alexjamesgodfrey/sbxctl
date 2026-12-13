@@ -174,7 +174,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | --- | --- |
 | `sbx profile ls`, `sbx profile show NAME`, `sbx profile settings NAME` | the profiles; one, resolved; its settings, each with what it is for |
 | `sbx profile set NAME SECTION.KEY VALUE`, `sbx profile unset NAME SECTION.KEY` | change one setting ("Change a setting" below) |
-| `sbx profile add NAME [--control]`, `sbx profile default NAME`, `sbx profile rm NAME`, `sbx profile history NAME` | make a profile (`--control`: on the control plane, for the team), pick the default one, remove one, what changed. Read `sbx skill show profiles` before making one |
+| `sbx profile add NAME [--control]`, `sbx profile default NAME`, `sbx profile rename NAME NEW_NAME`, `sbx profile rm NAME`, `sbx profile history NAME` | make a profile (`--control`: on the control plane, for the team), pick the default one, rename one when the person asks (never on your own), remove one, what changed. Read `sbx skill show profiles` before making one |
 | `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | is the configuration in order; where it is; add a file someone gave (read `sbx skill show profiles` first); the person's AWS sign-in |
 | `sbx doctor` | is the profile ready: credentials, and what each plugin needs |
 | `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |

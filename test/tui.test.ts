@@ -678,7 +678,7 @@ describe("profiles", () => {
     expect(text).toMatch(/d +Doctor/)
   })
 
-  test("one that does not resolve shows its error, and can only be removed", async () => {
+  test("one that does not resolve shows its error, and can only be renamed or removed", async () => {
     const { text, app, ran } = await render("profile-broken", ["d", "z", WAIT])
     expect(text).toMatch(/› lab +✗ profile lab: needs a sandbox provider, e\.g\. provider: modal/)
     expect(text).toContain("✗ does not resolve")
@@ -686,7 +686,7 @@ describe("profiles", () => {
     expect(text).not.toMatch(/d +Doctor/)
     expect(app.state.modal).toBeNull()
     expect(ran).toEqual([])
-    expect(profileActions({ name: "lab", error: BROKEN }).map((a) => a.command([]))).toEqual([["profile", "rm", "lab"]])
+    expect(profileActions({ name: "lab", error: BROKEN }).map((a) => a.command(["lab2"]))).toEqual([["profile", "rename", "lab", "lab2"], ["profile", "rm", "lab"]])
     // A repo's profile is the repo's to change.
     expect(profileActions({ name: "app", provider: "Modal acme/dev", providers: [{ name: "modal", description: "Modal acme/dev" }], plugins: [], defaultRepo: null, fromRepo: "/src/app" }).map((a) => a.id)).toEqual(["doctor", "settings"])
   })
@@ -850,7 +850,7 @@ describe("the frame", () => {
     const actions = [...sandboxes().flatMap(sandboxActions), ...profiles().profiles.flatMap(profileActions), newSandbox(profiles(), [])!]
     const forced = actions.flatMap((action) => (action.forced ? [action.forced] : []))
     // The column of keys, without the words beside it.
-    const listed = text.split("\n").slice(3, 20).map((row) => row.slice(2, 16)).join("\n")
+    const listed = text.split("\n").slice(3, 21).map((row) => row.slice(2, 16)).join("\n")
     const shown = listed.split(/\s+/)
     for (const action of [...actions, ...forced]) expect(shown, action.id).toContain(action.key)
     for (const key of ["enter", "esc", "tab", "/", "?", "q", "i", "o", "r"]) expect(shown, key).toContain(key)

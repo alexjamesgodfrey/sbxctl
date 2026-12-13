@@ -294,6 +294,27 @@ export const trustOf = (source: RepoSource): "trusted" | "new" | "changed" => {
   return "trusted"
 }
 
+/**
+ * After profile `from` of yours is called `to`: each trusted repo whose profiles were built on it
+ * builds on `to` on this machine, as `sbx trust --base` would say, and stays trusted (the profile
+ * whose credentials it uses is the same one). The repo's file itself still names `from`. Returns
+ * the checkouts it changed.
+ */
+export const rebaseRepos = (from: string, to: string): string[] => {
+  const changed: string[] = []
+  const swap = (map: Readonly<Record<string, string>> | undefined) => (map ? Object.fromEntries(Object.entries(map).map(([name, base]) => [name, base === from ? to : base])) : undefined)
+  const repos = knownRepos().map((repo) => {
+    const onIt = Object.entries({ ...repo.approved, ...repo.bases }).filter(([, base]) => base === from).map(([name]) => name)
+    if (!onIt.length) return repo
+    changed.push(repo.root)
+    const bases = { ...swap(repo.bases), ...Object.fromEntries(onIt.map((name) => [name, to])) }
+    const approved = swap(repo.approved)
+    return { ...repo, bases, ...(approved ? { approved } : {}) }
+  })
+  if (changed.length) save(repos)
+  return changed
+}
+
 /** Trust a repo's config as it is now. */
 export const trust = (source: RepoSource, profiles: ReadonlyArray<string>, bases?: Readonly<Record<string, string>>) => {
   const link = linkIn(source)

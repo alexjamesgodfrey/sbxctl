@@ -19,6 +19,7 @@ import { dirname, join } from "node:path"
 import type { CronJob, CronProvider } from "../core/cron-provider.ts"
 import { run } from "../core/host.ts"
 import template from "./modal_app.py" with { type: "text" }
+import { fitName } from "../core/names.ts"
 
 export interface ModalCronOptions {
   /** The profile it wakes sandboxes of: names the app. */
@@ -46,7 +47,8 @@ const modalCommand = async (): Promise<string[] | null> => {
 const lastLines = (text: string, n = 6) => text.trim().split("\n").slice(-n).join("\n")
 
 export const modalCron = (options: ModalCronOptions): CronProvider => {
-  const app = options.app || `sbx-cron-${options.profile}`
+  // Modal takes names shorter than 64 characters.
+  const app = options.app || fitName(`sbx-cron-${options.profile}`, 63)
   const description = `Modal app ${app} (${options.workspace ? `${options.workspace}/` : ""}${options.environment})`
 
   const modal = async (args: ReadonlyArray<string>, more: { cwd?: string; onLine?: (line: string) => void; timeoutMs?: number } = {}) => {
