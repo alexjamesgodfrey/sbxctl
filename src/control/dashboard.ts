@@ -65,6 +65,7 @@ export interface MonitoredSandbox {
   readonly provider_id: string | null
   readonly region: string | null
   readonly repo: string | null
+  readonly repos?: string[]
   readonly branch: string | null
   readonly run_id: string | null
   readonly env_name: string | null
@@ -435,6 +436,7 @@ export const normalizeSandbox = (sb: Sandbox, meta: NormalizeSandboxMeta = {}): 
     provider_id: str(sb.instanceId),
     region: str(meta.defaultRegion),
     repo,
+    ...(Array.isArray(core.repos) ? { repos: core.repos.filter((repo): repo is string => typeof repo === "string") } : {}),
     branch: str(sb.branch),
     run_id: tags.run_id ?? null,
     env_name: tags.env_name ?? null,

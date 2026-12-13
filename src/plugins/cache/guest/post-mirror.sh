@@ -63,7 +63,8 @@ mirror_one() {
 (
   exec >>"$log" 2>&1
   echo "[mirror] $(date -u +%FT%TZ) start"
-  for url in ${SBX_REPO:-} ${SBX_EXTRA_REPOS:-}; do mirror_one "$url"; done
+  # An extra repo may be URL#BRANCH: the mirror is of the repo, every branch.
+  for url in ${SBX_REPO:-} ${SBX_EXTRA_REPOS:-}; do mirror_one "${url%#*}"; done
   sync -f "$SBX_GIT_MIRROR_DIR" 2>/dev/null || sync
   echo "[mirror] $(date -u +%FT%TZ) done"
 ) </dev/null >/dev/null 2>&1 &

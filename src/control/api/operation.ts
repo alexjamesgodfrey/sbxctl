@@ -34,6 +34,8 @@ export interface HttpBinding {
   readonly path: string
   /** The status of an answer that worked (201 for one that made something). */
   readonly status?: number
+  /** A field of the request's body that is an input of another name: { name: "new_name" } for a rename, whose path has the old one. */
+  readonly body?: Readonly<Record<string, string>>
 }
 
 /** What an operation is run with. */

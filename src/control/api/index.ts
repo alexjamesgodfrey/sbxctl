@@ -126,7 +126,11 @@ export const inputOf = async (op: Operation, binding: HttpBinding, params: Recor
         throw new OpError(400, "the request is a JSON object")
       }
       if (typeof body !== "object" || body === null || Array.isArray(body)) throw new OpError(400, "the request is a JSON object")
-      Object.assign(input, body)
+      for (const [key, value] of Object.entries(body)) {
+        const named = binding.body?.[key] ?? key
+        // A field the operation does not take is left out, as before the routes were operations.
+        if (named in properties) input[named] = value
+      }
     }
     // The profile a request names in its query counts too (`?profile=`).
     const profile = url.searchParams.get("profile")

@@ -404,9 +404,9 @@ describe("a new sandbox", () => {
   })
 
   test("starts the repo from the chosen profile's own", async () => {
-    expect((await render("new-repo")).text).toContain("Repo: acme/api█")
+    expect((await render("new-repo")).text).toContain("Repos: acme/api█")
     const other = await render("new-profile", ["up", "return"])
-    expect(other.text).toContain("Repo: █")
+    expect(other.text).toContain("Repos: █")
     // The third is the provider, which a profile with one is not asked about.
     expect(other.app.state.modal?.answers).toEqual(["billing", "personal", ""])
   })
@@ -436,7 +436,7 @@ describe("a new sandbox", () => {
     const back = await render("new-confirm", ["escape", "escape"])
     expect(back.text).toContain("Branch: payments█")
     const repo = await render("new-confirm", ["escape", "escape", "escape"])
-    expect(repo.text).toContain("Repo: acme/api█")
+    expect(repo.text).toContain("Repos: acme/api█")
     const profile = await render("new-confirm", ["escape", "escape", "escape", "escape"])
     expect(profile.text).toContain("› (•) work")
     const name = await render("new-confirm", ["escape", "escape", "escape", "escape", "escape"])
@@ -455,7 +455,12 @@ describe("a new sandbox", () => {
   test("is not offered when no profile resolves", () => {
     expect(newSandbox({ defaultProfile: "lab", profiles: [{ name: "lab", error: BROKEN }] }, [])).toBeUndefined()
     const action = newSandbox(profiles(), ["api"])!
-    expect(action.asks!.map((ask) => ask.label)).toEqual(["Name", "Profile", "Provider", "Repo", "Branch", "Tags"])
+    expect(action.asks!.map((ask) => ask.label)).toEqual(["Name", "Profile", "Provider", "Repos", "Branch", "Tags"])
+  })
+
+  test("several repos, separated by spaces, are one --repo each: the main one first", () => {
+    const action = newSandbox(profiles(), ["api"])!
+    expect(action.command(["multi", "work", "", "acme/web  acme/api acme/shared", "", ""])).toEqual(["up", "multi", "-p", "work", "--repo", "acme/web", "--repo", "acme/api", "--repo", "acme/shared"])
   })
 })
 
@@ -488,7 +493,7 @@ describe("a new sandbox in a profile with several providers", () => {
 
   test("a profile with one is not asked, on the way forward or back", async () => {
     const repo = await named("up", "return")
-    expect(repo.text).toContain("Repo: █")
+    expect(repo.text).toContain("Repos: █")
     expect(repo.text).toContain("3 of 6")
     expect((await named("up", "return", "escape")).text).toContain("› (•) personal")
     expect((await named("up", "return", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "personal"]])
@@ -673,7 +678,7 @@ describe("profiles", () => {
     expect(text).toMatch(/d +Doctor/)
   })
 
-  test("one that does not resolve shows its error, and can only be removed", async () => {
+  test("one that does not resolve shows its error, and can only be renamed or removed", async () => {
     const { text, app, ran } = await render("profile-broken", ["d", "z", WAIT])
     expect(text).toMatch(/› lab +✗ profile lab: needs a sandbox provider, e\.g\. provider: modal/)
     expect(text).toContain("✗ does not resolve")
@@ -681,7 +686,7 @@ describe("profiles", () => {
     expect(text).not.toMatch(/d +Doctor/)
     expect(app.state.modal).toBeNull()
     expect(ran).toEqual([])
-    expect(profileActions({ name: "lab", error: BROKEN }).map((a) => a.command([]))).toEqual([["profile", "rm", "lab"]])
+    expect(profileActions({ name: "lab", error: BROKEN }).map((a) => a.command(["lab2"]))).toEqual([["profile", "rename", "lab", "lab2"], ["profile", "rm", "lab"]])
     // A repo's profile is the repo's to change.
     expect(profileActions({ name: "app", provider: "Modal acme/dev", providers: [{ name: "modal", description: "Modal acme/dev" }], plugins: [], defaultRepo: null, fromRepo: "/src/app" }).map((a) => a.id)).toEqual(["doctor", "settings"])
   })
@@ -845,7 +850,7 @@ describe("the frame", () => {
     const actions = [...sandboxes().flatMap(sandboxActions), ...profiles().profiles.flatMap(profileActions), newSandbox(profiles(), [])!]
     const forced = actions.flatMap((action) => (action.forced ? [action.forced] : []))
     // The column of keys, without the words beside it.
-    const listed = text.split("\n").slice(3, 20).map((row) => row.slice(2, 16)).join("\n")
+    const listed = text.split("\n").slice(3, 21).map((row) => row.slice(2, 16)).join("\n")
     const shown = listed.split(/\s+/)
     for (const action of [...actions, ...forced]) expect(shown, action.id).toContain(action.key)
     for (const key of ["enter", "esc", "tab", "/", "?", "q", "i", "o", "r"]) expect(shown, key).toContain(key)

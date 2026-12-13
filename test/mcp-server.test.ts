@@ -21,8 +21,7 @@ delete process.env.SBX_CONTROL_PUBLIC_URL
 mkdirSync(process.env.SBX_CONFIG_DIR, { recursive: true })
 const { serve } = await import("../src/control/server.ts")
 const { tomlRoot } = await import("../src/core/toml.ts")
-const { STATE_DIR } = await import("../src/core/host.ts")
-const { gatewayKey, sign, SESSION_COOKIE } = await import("../src/control/gateway.ts")
+const { SESSION_COOKIE } = await import("../src/control/gateway.ts")
 const { oauth, privateAddress } = await import("../src/control/mcp/oauth.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
@@ -37,6 +36,7 @@ const pair = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verif
 const jwk = { ...(await subtle.exportKey("jwk", pair.publicKey)), kid: "k1", alg: "EdDSA", use: "sig" }
 const b64 = (data: string | Uint8Array) => Buffer.from(data as Uint8Array).toString("base64url")
 let issuerOrigin = ""
+const codes = new Map<string, { email: string; nonce: string; aud: string }>()
 const issuer = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -45,14 +45,30 @@ const issuer = Bun.serve({
     const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } })
     if (url.pathname === "/.well-known/openid-configuration") return json({ issuer: issuerOrigin, jwks_uri: `${issuerOrigin}/jwks`, authorization_endpoint: `${issuerOrigin}/authorize`, token_endpoint: `${issuerOrigin}/token` })
     if (url.pathname === "/jwks") return json({ keys: [jwk] })
+    // A browser's sign-in, approved at once as the person the test names (`as`).
+    if (url.pathname === "/authorize") {
+      const code = crypto.randomUUID()
+      codes.set(code, { email: url.searchParams.get("as") ?? "", nonce: url.searchParams.get("nonce") ?? "", aud: url.searchParams.get("client_id") ?? "" })
+      const back = new URL(url.searchParams.get("redirect_uri")!)
+      back.searchParams.set("code", code)
+      back.searchParams.set("state", url.searchParams.get("state") ?? "")
+      return new Response(null, { status: 302, headers: { location: back.toString() } })
+    }
+    if (url.pathname === "/token") {
+      return request.text().then(async (raw) => {
+        const kept = codes.get(new URLSearchParams(raw).get("code") ?? "")
+        if (!kept) return json({ error: "invalid_grant" })
+        return json({ id_token: await idToken(kept.email, kept.aud, { nonce: kept.nonce }), access_token: "opaque", expires_in: 3600 })
+      })
+    }
     return new Response("not found", { status: 404 })
   },
 })
 issuerOrigin = `http://127.0.0.1:${issuer.port}`
 afterAll(() => void issuer.stop(true))
-const idToken = async (email: string, aud = "sbx") => {
+const idToken = async (email: string, aud = "sbx", more: Record<string, unknown> = {}) => {
   const now = Math.floor(Date.now() / 1000)
-  const head = `${b64(JSON.stringify({ alg: "EdDSA", kid: "k1" }))}.${b64(JSON.stringify({ iss: issuerOrigin, aud, sub: `user-${email}`, email, email_verified: true, iat: now, exp: now + 600 }))}`
+  const head = `${b64(JSON.stringify({ alg: "EdDSA", kid: "k1" }))}.${b64(JSON.stringify({ iss: issuerOrigin, aud, sub: `user-${email}`, email, email_verified: true, iat: now, exp: now + 600, ...more }))}`
   return `${head}.${b64(new Uint8Array(await subtle.sign({ name: "Ed25519" }, pair.privateKey, new TextEncoder().encode(head))))}`
 }
 
@@ -325,7 +341,23 @@ describe("MCP and OAuth, on a team's control plane", () => {
   const verifier = randomBytes(32).toString("base64url")
   const challenge = createHash("sha256").update(verifier).digest("base64url")
   const REDIRECT = "https://client.example/callback"
-  const session = (email: string, person: string) => `${SESSION_COOKIE}=${sign(gatewayKey(join(STATE_DIR, "gateway.key")), { p: person, e: email, a: false, h: "sbx.test", pr: "team", x: Math.floor(Date.now() / 1000) + 3600 })}`
+  /** A browser's sign-in at the control plane, as it goes: start, the issuer, back. Its session cookie, or the callback's answer when it fails. */
+  const signedIn = new Map<string, string>()
+  const signInAs = async (email: string): Promise<string | Response> => {
+    const start = await at(`/v1/auth/start?to=${encodeURIComponent(`${ORIGIN}/oauth/authorize`)}`)
+    const pending = (start.headers.get("set-cookie") ?? "").split(";")[0]!
+    const atIssuer = new URL(start.headers.get("location")!)
+    atIssuer.searchParams.set("as", email)
+    const back = new URL((await fetch(atIssuer, { redirect: "manual" })).headers.get("location")!)
+    const done = await at(`${back.pathname}${back.search}`, { headers: { cookie: pending } })
+    const cookie = done.headers.getSetCookie().find((one) => one.startsWith(`${SESSION_COOKIE}=`) && !one.startsWith(`${SESSION_COOKIE}=;`))
+    return cookie ? cookie.split(";")[0]! : done
+  }
+  const session = (email: string) => {
+    const cookie = signedIn.get(email)
+    if (!cookie) throw new Error(`${email} has not signed in`)
+    return cookie
+  }
 
   test("without a token, a client is told where to sign in", async () => {
     const response = await at("/mcp", { method: "POST", headers: LEGACY_HEADERS, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })
@@ -386,7 +418,12 @@ describe("MCP and OAuth, on a team's control plane", () => {
   })
 
   test("signed in, they are asked; what they say goes back to the client with the code and iss", async () => {
-    const asked = await at(authorizeUrl(), { headers: { cookie: session("ada@example.com", "ada") } })
+    for (const email of ["ada@example.com", "bob@example.com"]) {
+      const cookie = await signInAs(email)
+      if (typeof cookie !== "string") throw new Error(`${email}'s sign-in failed: ${cookie.status} ${await cookie.text()}`)
+      signedIn.set(email, cookie)
+    }
+    const asked = await at(authorizeUrl(), { headers: { cookie: session("ada@example.com") } })
     expect(asked.status).toBe(200)
     expect(asked.headers.get("x-frame-options")).toBe("DENY")
     const page = await asked.text()
@@ -395,16 +432,16 @@ describe("MCP and OAuth, on a team's control plane", () => {
     expect(page).toContain("client.example")
     const consent = /name="consent" value="([^"]+)"/.exec(page)![1]!
     // From anywhere else, the answer is not theirs.
-    const forged = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com", "ada"), origin: "https://evil.example", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) })
+    const forged = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com"), origin: "https://evil.example", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) })
     expect(forged.status).toBe(403)
     // As someone else, neither.
-    const other = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("bob@example.com", "bob"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) })
+    const other = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("bob@example.com"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) })
     expect(other.status).toBe(400)
-    const denied = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com", "ada"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "deny" }) })
+    const denied = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "deny" }) })
     const deniedTo = new URL(denied.headers.get("location")!)
     expect(deniedTo.searchParams.get("error")).toBe("access_denied")
     expect(deniedTo.searchParams.get("iss")).toBe(ORIGIN)
-    const allowed = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com", "ada"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) })
+    const allowed = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) })
     expect(allowed.status).toBe(302)
     const to = new URL(allowed.headers.get("location")!)
     expect(`${to.origin}${to.pathname}`).toBe(REDIRECT)
@@ -415,9 +452,9 @@ describe("MCP and OAuth, on a team's control plane", () => {
     const wrongVerifier = await at("/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: clientId, client_secret: clientSecret, code_verifier: randomBytes(32).toString("base64url") }) })
     expect((await wrongVerifier.json() as any).error).toBe("invalid_grant")
     // A code is used once, even a failed time: start again.
-    const again = await at(authorizeUrl(), { headers: { cookie: session("ada@example.com", "ada") } })
+    const again = await at(authorizeUrl(), { headers: { cookie: session("ada@example.com") } })
     const consentAgain = /name="consent" value="([^"]+)"/.exec(await again.text())![1]!
-    const code2 = new URL((await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com", "ada"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent: consentAgain, decision: "allow" }) })).headers.get("location")!).searchParams.get("code")!
+    const code2 = new URL((await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent: consentAgain, decision: "allow" }) })).headers.get("location")!).searchParams.get("code")!
     const tokens = await at("/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code: code2, redirect_uri: REDIRECT, client_id: clientId, client_secret: clientSecret, code_verifier: verifier, resource: `${ORIGIN}/mcp` }) })
     expect(tokens.status).toBe(200)
     expect(tokens.headers.get("cache-control")).toBe("no-store")
@@ -489,8 +526,10 @@ describe("MCP and OAuth, on a team's control plane", () => {
     })
     expect(response.status).toBe(400)
     expect((await response.json() as any).error_description).toContain("may not use this profile")
-    const page = await at(authorizeUrl(), { headers: { cookie: session("eve@example.com", "eve") } })
-    expect(page.status).toBe(403)
+    // Nor a browser sign-in: the profile refuses it where it comes back.
+    const refused = await signInAs("eve@example.com")
+    expect(refused).toBeInstanceOf(Response)
+    expect((refused as Response).status).toBe(403)
   })
 
   test("the REST API still takes a sign-in of the issuer", async () => {
@@ -511,7 +550,7 @@ describe("OAuth: a client by its metadata document (CIMD)", () => {
       const kept = new Map<string, string>()
       return { get: async (id) => kept.get(id) ?? null, put: async (id, value) => void kept.set(id, value), delete: async (id) => void kept.delete(id) }
     },
-    session: () => ({ person: "ada", email: "ada@example.com" }),
+    session: async () => ({ subject: "session-ada", person: "ada", email: "ada@example.com", admin: false }),
     signIn: async () => null,
     admit: (who) => ({ subject: who.subject, email: who.email!, person: "ada", admin: false }),
     exchange: async () => {

@@ -11,7 +11,6 @@
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { repoUrl } from "../../core/host.ts"
 import type { Finding, GuestFile, ProfileContext, SandboxInfo, SandboxPlugin } from "../../core/plugin.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import postSetup from "./guest/post-setup.sh" with { type: "text" }
@@ -80,7 +79,7 @@ export const base = (): SandboxPlugin => ({
     const setup = setupFiles(ctx, ctx.sandbox)
     return {
       env: {
-        SBX_EXTRA_REPOS: ctx.settings.repos.map(repoUrl).join(" "),
+        SBX_EXTRA_REPOS: ctx.sandbox.extraRepos.join(" "),
         SBX_REPO_DIRS: ctx.sandbox.repos.map((r) => `/work/${r}`).join(" "),
         SBX_GIT_NAME: ctx.settings.git.name,
         SBX_GIT_EMAIL: ctx.settings.git.email,

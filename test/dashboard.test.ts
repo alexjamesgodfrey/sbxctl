@@ -4,7 +4,7 @@
  * (`/dashboard` UI + browser OIDC sign-in).
  */
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { writeFileSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { oidc } from "../src/auth/oidc.ts"
@@ -23,6 +23,7 @@ import {
 } from "../src/control/dashboard.ts"
 import { CALLBACK_PATH, safeTo, SESSION_COOKIE, SIGN_IN_COOKIE, START_PATH } from "../src/control/gateway.ts"
 import { serve } from "../src/control/server.ts"
+import { tomlRoot } from "../src/core/toml.ts"
 import { rootFromInput } from "../src/core/config.ts"
 import type { Sandbox } from "../src/core/state.ts"
 import { fileState } from "../src/state/file.ts"
@@ -57,10 +58,12 @@ const issuerServer = Bun.serve({
       return json({
         issuer: issuerOrigin,
         jwks_uri: `${issuerOrigin}/jwks`,
+        device_authorization_endpoint: `${issuerOrigin}/device`,
         authorization_endpoint: `${issuerOrigin}/authorize`,
         token_endpoint: `${issuerOrigin}/token`,
       })
     }
+    if (url.pathname === "/device") return json({ device_code: "private", user_code: "123", verification_uri: issuerOrigin, interval: 1 })
     if (url.pathname === "/jwks") return json({ keys: [jwk] })
     if (url.pathname === "/token") {
       const form = new URLSearchParams(await request.text())
@@ -442,8 +445,12 @@ describe("sbx serve --dashboard and /v1/dashboard/* endpoints", () => {
 
       // 5. Browser OIDC flow for https://sbx.example.com/dashboard
       const r1 = await fetch(`${base}/dashboard?range=24h`, { headers: { host: DOMAIN }, redirect: "manual" })
-      expect(r1.status).toBe(302)
-      const startLoc = new URL(r1.headers.get("location")!)
+      expect(r1.status).toBe(200)
+      const locked = await r1.text()
+      expect(locked).toContain(`OpenID Connect</strong><small>${issuerOrigin}</small>`)
+      expect(locked).not.toContain("dashboard-context")
+      expect(locked).not.toContain("ada@example.com")
+      const startLoc = new URL(locked.match(/data-redirect="([^"]+)"/)![1]!)
       expect(startLoc.pathname).toBe(START_PATH)
       expect(startLoc.searchParams.get("to")).toBe(`https://${DOMAIN}/dashboard?range=24h`)
 
@@ -467,7 +474,27 @@ describe("sbx serve --dashboard and /v1/dashboard/* endpoints", () => {
       // Authenticated browser can open /dashboard and call /dashboard/api/sandboxes
       const dashRes = await fetch(`${base}/dashboard`, { headers: { host: DOMAIN, cookie: sessionCookie } })
       expect(dashRes.status).toBe(200)
-      expect(await dashRes.text()).toContain("ada@example.com")
+      const html = await dashRes.text()
+      expect(html).toContain("ada@example.com")
+      expect(html).toContain('"workspace":true')
+      expect(html).not.toContain("acc-ada")
+      expect(dashRes.headers.get("content-security-policy")).toContain("frame-ancestors 'none'")
+      const authHeaders = { host: DOMAIN, cookie: sessionCookie }
+      for (const path of ["app.js", "style.css", "icons/workflow.svg", "logos/aws-ec2.svg", "marks/t3.png"]) {
+        const url = `${base}/dashboard/assets/${path}`
+        expect((await fetch(url, { headers: { host: DOMAIN } })).status).toBe(401)
+        const asset = await fetch(url, { headers: authHeaders })
+        expect(asset.status, path).toBe(200)
+        expect((await asset.arrayBuffer()).byteLength).toBeGreaterThan(20)
+      }
+      const workspace = base + "/dashboard/workspace"
+      expect((await fetch(workspace + "/v1/team", { headers: { Authorization: `Bearer ${READ_TOKEN}` } })).status).toBe(403)
+      expect((await fetch(base + "/v1/team", { headers: authHeaders })).status).toBe(401)
+      expect((await fetch(workspace + "/repositories", { headers: authHeaders })).status).toBe(200)
+      for (const origin of ["", "https://box." + DOMAIN, "http://" + DOMAIN]) {
+        expect((await fetch(workspace + "/v1/team", { method: "POST", headers: { ...authHeaders, origin, "content-type": "application/json" }, body: "{}" })).status).toBe(403)
+      }
+      expect((await fetch(workspace + "/v1/call", { method: "POST", headers: { ...authHeaders, origin: "https://" + DOMAIN, "content-type": "application/json" }, body: "{}" })).status).toBe(404)
 
       const apiWithCookie = await fetch(`${base}/dashboard/api/sandboxes`, {
         headers: { host: DOMAIN, cookie: sessionCookie, "sec-fetch-site": "same-origin" },
@@ -484,8 +511,70 @@ describe("sbx serve --dashboard and /v1/dashboard/* endpoints", () => {
       const signOut = await fetch(`${base}/dashboard/sign-out`, { headers: { host: DOMAIN, cookie: sessionCookie } })
       expect(signOut.status).toBe(200)
       expect(signOut.headers.get("set-cookie")).toContain(`${SESSION_COOKIE}=;`)
+      expect((await fetch(workspace + "/repositories", { headers: authHeaders })).status).toBe(401)
     } finally {
       served.stop()
     }
   })
+})
+
+test("device sign-in for a configured dashboard host applies current per-profile permissions", async () => {
+  const file = join(TMP, "config.toml")
+  writeFileSync(file, `default_profile = "open"
+[defaults]
+provider = "modal"
+[defaults.modal]
+profile = "team"
+[defaults.ssh]
+enabled = true
+[defaults.state]
+provider = "file"
+path = "${join(TMP, "team.db")}"
+[defaults.auth]
+provider = "oidc"
+issuer = "${issuerOrigin}"
+client_id = "sbx-cli"
+allow = ["ada@example.com"]
+admins = ["someone@example.com"]
+[profiles.open.sandbox]
+repo = "org/app"
+repos = ["org/design#next"]
+[profiles.other.auth]
+allow = ["someone@example.com"]
+`)
+  const origin = "https://dev.example.com:8443"
+  const before = process.env.SBX_DASHBOARD_ORIGIN
+  process.env.SBX_DASHBOARD_ORIGIN = origin
+  const served = serve({ root: tomlRoot(file), host: "127.0.0.1", port: 0, dashboard: true, say: () => {}, wakeEveryMs: 0, dashboardSnapshotMs: 0, dashboardDb: ":memory:", trackingReader: null })
+  if (before === undefined) delete process.env.SBX_DASHBOARD_ORIGIN
+  else process.env.SBX_DASHBOARD_ORIGIN = before
+  let cookie = ""
+  const send = (path: string, method = "GET", body = {}) => fetch(`http://127.0.0.1:${served.server.port}/dashboard${path}`, {
+    method, headers: { host: "dev.example.com:8443", origin, "content-type": "application/json", cookie },
+    body: method === "GET" ? undefined : JSON.stringify(body),
+  })
+  try {
+    const start = await send("/sign-in", "POST")
+    cookie = start.headers.get("set-cookie")!.split(";")[0]!
+    expect((await send("/workspace/v1/team")).status).toBe(401)
+    await Bun.sleep(1050)
+    const ready = await send("/poll", "POST")
+    expect(await ready.json()).toEqual({ ready: true })
+    cookie = ready.headers.get("set-cookie")!.split(";")[0]!
+    const dashboard = await (await send("")).text()
+    expect(dashboard).toContain('"admin":false')
+    expect(dashboard).toContain(origin)
+    const otherPort = await fetch(`http://127.0.0.1:${served.server.port}/dashboard/workspace/v1/team`, {
+      headers: { host: "dev.example.com", cookie },
+    })
+    expect(otherPort.status).toBe(401)
+    expect(await (await send("/workspace/repositories")).json()).toEqual({ open: { primary: "org/app", extra: ["org/design#next"] } })
+    expect((await send("/workspace/v1/profiles/other")).status).toBe(401)
+    expect((await send("/workspace/release")).status).toBe(403)
+    expect((await send("/workspace/v1/team", "POST", { email: "friend@example.com" })).status).toBe(403)
+    const saved = await send("/workspace/v1/profiles/open", "PATCH", { set: { "git.name": "Ada" } })
+    expect(await saved.json()).toMatchObject({ changes: [{ setting: "git.name" }] })
+  } finally {
+    served.stop()
+  }
 })

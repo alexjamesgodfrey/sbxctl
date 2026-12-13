@@ -37,7 +37,7 @@ export const NOT_OPERATIONS: Readonly<Record<string, string>> = {
 /** Options whose value is a number, by their input key. */
 const NUMERIC = new Set(["pr", "port", "timeout", "lines"])
 /** Options that are given once for each value. */
-const REPEATED = new Set(["up --tag", "ls --tag", "profile add --set", "tag --rm"])
+const REPEATED = new Set(["up --tag", "up --repo", "plan --repo", "ls --tag", "profile add --set", "tag --rm", "repos --add", "repos --rm"])
 /** Options a command is always run with through here, and so not part of its input: nothing is opened on the server. */
 const ALWAYS = new Set(["--no-open", "--json"])
 
@@ -99,7 +99,8 @@ export const paramsOf = (info: Pick<CommandInfo, "name" | "args">, doc: CommandD
       const description = about[key] ?? (placeholder === undefined ? `${flag}` : `${flag} ${placeholder}`)
       params.push({
         key,
-        schema: repeated ? { type: "array", items: base, description } : { ...base, description },
+        // Given more than once: one value, or a list of them.
+        schema: repeated ? { anyOf: [base, { type: "array", items: base }], description } : { ...base, description },
         required: false,
         positional: false,
         emit: (value, words) => {
@@ -218,7 +219,7 @@ export const failureOf = (words: string, done: CommandDone) => done.stderr.trim(
 const statusOf = (said: string, exit: number) => (exit === 1 || exit === 2 ? (/only an admin|only they|is not yours|may not/.test(said) ? 403 : 400) : 502)
 
 /** Commands about one profile, NAME: run in that profile unless another is named, as its HTTP route does. */
-const IN_NAMED = new Set(["profile settings", "profile set", "profile unset", "profile history", "profile rm", "profile show", "profile default"])
+const IN_NAMED = new Set(["profile settings", "profile set", "profile unset", "profile history", "profile rm", "profile rename", "profile show", "profile default"])
 
 const runCommand = (words: ReadonlyArray<string>, params: ReadonlyArray<Param>, json: boolean, always: ReadonlyArray<string>, tolerate?: (done: CommandDone) => boolean) => async (ctx: OpContext, input: Record<string, unknown>) => {
   const { argv, stdin } = argvOf(words, params, input, json, always)

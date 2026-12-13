@@ -36,9 +36,10 @@ export interface BuiltImage {
   /** What it was built on, and the layers it contains, in order. */
   readonly base: string
   readonly layers: ReadonlyArray<string>
-  /** For a baked image: the repo cloned in it, and the branch. */
+  /** For a baked image: the repo cloned in it, and the branch, and the repos next to it. */
   readonly repo?: string | null
   readonly branch?: string | null
+  readonly repos?: ReadonlyArray<string>
   readonly seconds: number
 }
 
@@ -148,18 +149,19 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
         name: "image bake",
         summary: "an image with the repo cloned and its setup run, for new sandboxes to start from; it makes a sandbox of its own for that, and removes it. Prints the image's id",
         options: {
-          repo: { type: "string", description: "the repo to clone in it, in place of the profile's own; with neither, the image has no repo" },
+          repo: { type: "string", multiple: true, description: "the repo to clone in it, in place of the profile's own; with neither, the image has no repo. Given again: more repos cloned next to it, as `sbx up` takes them (REPO#BRANCH for a branch of its own)" },
           branch: { type: "string", description: "the branch to bake it at" },
           json: { type: "boolean", description: "print what was baked as JSON" },
         },
         run: async (ctx, { values, positionals }) => {
-          if (positionals.length) throw new Error("usage: sbx image bake [--repo URL] [--branch B] [--json]")
+          if (positionals.length) throw new Error("usage: sbx image bake [--repo URL]... [--branch B] [--json]")
+          const given = Array.isArray(values.repo) ? (values.repo as string[]) : typeof values.repo === "string" ? [values.repo] : []
           const t0 = Date.now()
           const spec = whole(ctx.imageSpec())
           ctx.say(`baking an image of profile ${ctx.profile.name} in a sandbox of its own, which is removed afterwards`)
           let setupRan = false
           const taken = await ctx.scratch(
-            { image: spec, ...(typeof values.repo === "string" ? { repo: values.repo } : {}), ...(typeof values.branch === "string" ? { branch: values.branch } : {}) },
+            { image: spec, ...(given.length ? { repo: given[0]! } : {}), ...(given.length > 1 ? { repos: given.slice(1) } : {}), ...(typeof values.branch === "string" ? { branch: values.branch } : {}) },
             async (_sandbox, instance) => {
               // Ready is before the setup scripts, which are the point of baking: wait for them.
               ctx.say("  waiting for the setup scripts")
@@ -196,10 +198,11 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
             layers: layers(spec),
             repo: taken.repo,
             branch: taken.branch,
+            repos: taken.repos,
             seconds: Math.round((Date.now() - t0) / 1000),
           }
-          ctx.say(`baked in ${made.seconds}s: ${made.base} + ${made.layers.join(", ")}${made.repo ? `, with ${made.repo}${made.branch ? ` (${made.branch})` : ""}` : ""}${setupRan ? `${made.repo ? " and" : ", with"} what the setup scripts made` : ""}`)
-          if (typeof values.repo === "string") ctx.say(`it is made for that repo: a sandbox that should start with it there is made with \`sbx up NAME --repo ${values.repo} ${ctx.profile.flags}\``)
+          ctx.say(`baked in ${made.seconds}s: ${made.base} + ${made.layers.join(", ")}${made.repo ? `, with ${made.repo}${made.branch ? ` (${made.branch})` : ""}` : ""}${made.repos?.length ? ` and ${made.repos.join(", ")} next to it` : ""}${setupRan ? `${made.repo ? " and" : ", with"} what the setup scripts made` : ""}`)
+          if (given.length) ctx.say(`it is made for ${given.length === 1 ? "that repo" : "those repos"}: a sandbox that should start with ${given.length === 1 ? "it" : "them"} there is made with \`sbx up NAME ${given.map((r) => `--repo ${r}`).join(" ")} ${ctx.profile.flags}\``)
           report(ctx, made, values.json === true)
         },
       },

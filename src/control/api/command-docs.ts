@@ -8,7 +8,6 @@
  * `required`, and an object may have more than is said (what sbx prints grows), so they are never
  * closed. A field that is sometimes absent is not required.
  */
-import { stringify } from "smol-toml"
 import type { CommandDone } from "./kit.ts"
 import { bool, int, list, num, open, str, type Effect, type JsonSchema } from "./operation.ts"
 
@@ -110,8 +109,12 @@ export const STDIN = {
   },
 } as const
 
-/** A JSON value as TOML, the way `sbx profile set` takes it. */
-export const tomlLiteral = (value: unknown): string => stringify({ v: value }).replace(/^v = /, "").trim()
+/** A JSON value as TOML, the way `sbx profile set` takes it: a table (also one in a list) inline, in one argument. */
+export const tomlLiteral = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(tomlLiteral).join(", ")}]`
+  if (value !== null && typeof value === "object") return `{ ${Object.entries(value).map(([key, one]) => `${JSON.stringify(key)} = ${tomlLiteral(one)}`).join(", ")} }`
+  return JSON.stringify(value)
+}
 
 // ---------------------------------------------------------------- what the documents are made of
 
@@ -172,6 +175,7 @@ const SANDBOX: JsonSchema = open(
     status: str("new: made, never booted; awake: running, and billed; asleep: stopped, with a snapshot to wake from; crashed: its instance stopped without leaving a snapshot", { enum: ["new", "awake", "asleep", "crashed"] }),
     kind: str("preview: made by `preview` for one branch", { enum: ["dev", "preview"] }),
     repo: strOrNull("the repo cloned into it, as a git URL; null for none"),
+    repos: strings("the repos cloned next to its main one, each in /work/<name>: its own (`up --repo`, `repos --add`), then its profile's; as URLs"),
     branch: strOrNull("the branch it was made on, if one was asked for"),
     workdir: str("where its repo is, inside it (/work/<repo>)"),
     owner: str("who made it"),
@@ -283,7 +287,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     more: "Safe on one that is already awake. An awake sandbox is billed: put one woken for a task back to sleep (`sleep`) when done, unless someone else uses it.",
     params: {
       name: P.name,
-      repo: "the repo to clone into a new one: `owner/name` on GitHub, or a git URL; without it the profile's own repo, or none",
+      repo: "the repos to clone into a new one: `owner/name` on GitHub, or a git URL; the first is its main repo, each after it is cloned next to it (REPO#BRANCH for a branch of its own) and kept for every wake; without any, the profile's own repo, or none",
       branch: "the branch to check out in a new one",
       snapshot: "boot a brand-new sandbox from this existing snapshot (where snapshots are separate images)",
       provider: P.provider,
@@ -417,12 +421,14 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   plan: {
     title: "What a sandbox would be made of",
     more: "Creates nothing, and the sandbox need not exist.",
-    params: { name: P.name, repo: P.repo, provider: P.provider },
+    params: { name: P.name, repo: "the repos, as for up: the first its main one", provider: P.provider },
     output: open(
       {
         sandbox: str("the sandbox"),
         profile: str("its profile"),
         provider: str("the provider it would be made on"),
+        repo: strOrNull("its main repo, as a git URL; null for none"),
+        repos: strings("the repos it would clone next to its main one, as URLs"),
         image: open(
           {
             base: str("the image it is built from"),
@@ -568,6 +574,28 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     tolerate: printed,
     openWorld: true,
     long: true,
+  },
+  repos: {
+    title: "The repos next to a sandbox's main one",
+    more: "Adding one clones it at once when the sandbox is awake, else when it wakes; taking one away leaves its checkout in /work. Wakes nothing.",
+    params: {
+      name: P.name,
+      add: "repos to add next to its main one: `owner/name` on GitHub or a git URL, REPO#BRANCH for a branch of its own",
+      rm: "repos of its own to take away (the profile's stay)",
+    },
+    output: open(
+      {
+        sandbox: str("the sandbox"),
+        repo: strOrNull("its main repo, as a git URL; null for none"),
+        own: strings("the repos it was given itself (`up --repo`, `repos --add`)"),
+        repos: strings("every repo next to its main one: its own, then its profile's"),
+        added: strings("what this added"),
+        removed: strings("what this took away"),
+        cloned: strings("what was cloned now (it was awake)"),
+      },
+      ["sandbox", "own", "repos"],
+    ),
+    openWorld: true,
   },
   tag: {
     title: "Read or change a sandbox's tags",
@@ -790,6 +818,26 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       },
       ["profile", "changes"],
     ),
+  },
+  "profile rename": {
+    title: "Rename a profile",
+    more: "Only once it has no sandboxes. Through a control plane: one made there, by whoever made it or an admin; its team's and everyone's settings and its history go with it. Only when the person asks: their scripts and apps name it.",
+    params: { name: "the profile, as it is called now", new_name: "what it is to be called: lowercase letters, digits and dashes" },
+    output: open(
+      {
+        renamed: str("what it was called"),
+        to: str("what it is called now"),
+        file: str("the config.toml it was renamed in (your own profile)"),
+        defaultProfile: strOrNull("the default profile afterwards"),
+        pinned: { type: "object", description: "settings that named it, and what they name now", additionalProperties: true },
+        moved: { type: "object", description: "what went with it", additionalProperties: true },
+        by: str("who renamed it (through a control plane)"),
+        at: str("when (through a control plane)"),
+        kept: str('"control plane", for one renamed there'),
+      },
+      ["renamed", "to"],
+    ),
+    idempotent: false,
   },
   "profile rm": {
     title: "Remove a profile",

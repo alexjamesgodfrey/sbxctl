@@ -239,7 +239,7 @@ Settings that belong to the profile itself rather than to a plugin:
 | Runtime (`"vm"` for a full virtual machine) | `[sandbox] runtime` | `runtime` | the provider's (gVisor on Modal) |
 | Commit author in sandboxes | `[git] name`, `email` | `git` | the broker host's `git config --global` |
 | First-boot welcome (each person's own) | `[welcome] enabled`, `prompt`, `threads` | `welcome` | on, `"hello world"`, threads off |
-| Main repo, and repos cloned next to it | `[sandbox] repo`, `repos` | `repo`, `repos` | none |
+| Main repo, and repos cloned next to it | `[sandbox] repo`, `repos` (for one sandbox: `sbx up NAME --repo MAIN --repo OTHER`) | `repo`, `repos` | none |
 | Repo panes | `[repo.<repo>] panes` | `repoPanes` | none |
 | Image layers of the profile's own (Dockerfile commands) | `[sandbox] image` | `image` | none |
 | [Published ports](#published-ports) | `[sandbox] ports` | `ports` | none |
@@ -662,6 +662,25 @@ control plane always does exactly what that sbx does. [infra/control](infra/cont
 recommended setup on AWS (one small EC2 instance behind CloudFront); nothing in it is about one
 provider, and a profile whose sandboxes run on Modal needs none of the rest of AWS.
 
+**In the browser.** Start the server with `--dashboard` or set `SBX_DASHBOARD=1`. Open
+`/dashboard` on its HTTPS address. Sign in through [the gateway](#the-gateway). On a server
+without a gateway, set `SBX_DASHBOARD_ORIGIN=https://sbx.example.com` to use the issuer's
+device flow on that host. Only use the code your own browser shows you. A local server with
+no sign-in keeps its monitor. A dashboard read token cannot edit profiles or manage the team.
+
+Sandboxes opens first. Infrastructure shows an AWS reference diagram. Configuration shows
+where each value came from and who can edit it. Click your avatar for your overrides.
+Repositories includes additional checkouts and their branches. Team lets an admin grant
+access and copy an invitation. Changes take effect on this control plane immediately.
+Set `SBX_DASHBOARD_LABEL` to distinguish environments. Otherwise the header shows the host.
+
+The dashboard ships with the server. The footer links to the running version. For admins
+the server checks GitHub for a newer release at most once an hour. To update, install the
+release on the server and restart it. On the AWS stack, change `SBX_CONTROL_SBXCTL` to
+a release tag or commit and redeploy. Restarting ends browser sessions and can interrupt
+in-flight commands. Refresh and sign in again. For UI development, see the
+[preview instructions](scripts/dashboard/README.md).
+
 **For programs.** `sbx serve` without `[auth]`, on loopback (the default), is the same thing for
 your own machine: whoever reaches it is you, and every command runs as you would run it. An app
 drives sbx through it without spawning it:
@@ -850,10 +869,11 @@ starts a new one from the latest snapshot.
 
 | command | what happens |
 | --- | --- |
-| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X] [--tag KEY=VALUE] [--wait-setup] [--no-start]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does. `--wait-setup`: wait for setup scripts to finish (and fail if one exits non-zero). `--no-start`: do not run the profile's [start command](#a-start-command) on this boot |
+| `sbx up NAME [-p P] [--repo URL]... [--branch B] [--provider X] [--tag KEY=VALUE] [--wait-setup] [--no-start]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--repo` more than once: the first is the main repo, the others (`REPO#BRANCH` for a branch of their own) are cloned next to it in `/work` and kept on the sandbox for every wake. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does. `--wait-setup`: wait for setup scripts to finish (and fail if one exits non-zero). `--no-start`: do not run the profile's [start command](#a-start-command) on this boot |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME [--until TIME]` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s). `--until`: wake again by itself then, once |
 | `sbx wake NAME [--cron "…"] [--at TIME] [--tz ZONE] [--off] [--json]` | when it [wakes by itself](#scheduled-wakes): on a cron line, once at a time, or (`--off`) never. Without those: its schedule; without NAME: every schedule. `sbx wake --due` wakes what is due now, and is what a cron runs every minute |
+| `sbx repos NAME [--add REPO[#BRANCH]]... [--rm REPO]... [--json]` | the repos next to its main one: without options, list them; `--add` keeps one on it (cloned at once when it is awake, else on its next wake), `--rm` takes one of its own away (no longer cloned; its checkout stays in `/work`). Wakes nothing |
 | `sbx tag NAME [KEY=VALUE...] [--rm KEY] [--json]` | note something on it as tags: any keys, any values (`sbx tag api team=search ticket=ENG-812`). Sets the ones given, takes away each `--rm KEY` and leaves the rest; without either, prints its tags. `sbx ls` shows them, `sbx ls --json` has them as `tags`, and `sbx ls --tag team=search` (or `--tag team`, for any value) lists only the sandboxes that have it. In a [shared profile](#shared-sandboxes) they are kept with the sandbox, for everyone |
 | `sbx cron setup\|status\|rm [--json]` | the profile's [cron provider](#scheduled-wakes): what runs `sbx wake --due` every minute with nobody's machine on |
 | `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
@@ -1236,6 +1256,11 @@ A new sandbox opens ready to use (`[welcome]`, on by default):
   Antigravity gets no thread: nobody has signed in to it yet, and in its Rex pane `agy` asks for that first.
 - **Repos:** `[sandbox] repo` is the main repo when `sbx up NAME` has no `--repo`; `repos` are cloned
   next to it into `/work/<name>`, through the profile's GitHub token, and each becomes a T3 project.
+  `sbx up NAME --repo A --repo B --repo C` gives one sandbox its own: A is its main repo, B and C are
+  cloned next to it (before the profile's `repos`) and kept on it, so later wakes need no `--repo`.
+  `B#BRANCH` (here and in `repos`) clones B on that branch, made when B lacks it. `sbx repos NAME
+  --add R` / `--rm R` adds one (cloned at once when the sandbox is awake) or takes one away (its
+  checkout stays in `/work`), without waking anything.
   A repo is `owner/name` on GitHub or a git URL. `--branch B` checks that branch out, creating it if the
   repo doesn't have it.
 - `IS_SANDBOX=1` lets Claude run T3's full-access mode as root.
@@ -2448,7 +2473,7 @@ sdk/python/             Python SDK (`Sandbox`, `SandboxInstance`, `AsyncSandbox`
 src/core/build.ts       what a release was built from (its commit), and whether this is one
 scripts/build.ts        sbx as one file per platform, for a release
 site/                   sbxctl.dev: index.html, install.sh (served at /install), llms.txt
-src/skill/              what coding agents are told (guide.md, config.md) and `sbx skill` (install.ts)
+src/skill/              what coding agents are told (guide.md, and the topics commands.md, profiles.md, schedules.md, images.md, config.md) and `sbx skill` (install.ts)
 src/index.ts            the public API: what sbxctl.config.ts and plugin packages import from "sbxctl"
 src/core/plugin.ts      the plugin contract: hooks, the sandbox spec, guest steps, the registry
 src/core/provider.ts    the provider contract

@@ -391,7 +391,8 @@ describe("a repo's profile on top of yours", () => {
     userToml()
     for (const [setting, bad] of [['repo = "--upload-pack=touch /tmp/x #://"', "--upload-pack=touch /tmp/x #://"], ['repos = ["acme/ok", "-o/x"]', "-o/x"]] as const) {
       const root = trusted({ "config.toml": REPO_TOML.replace("[profiles.app.sandbox]", `[profiles.app.sandbox]\n${setting}`) })
-      expect(await refusal(async () => (await loadRoot(root)).profile("app"))).toBe(`profile app: a repo is "owner/name" or a git URL, not ${JSON.stringify(bad)}`)
+      const what = setting.startsWith("repos") ? "a repo in repos is \"owner/name\" or a git URL, with #BRANCH for a branch of its own" : "a repo is \"owner/name\" or a git URL"
+      expect(await refusal(async () => (await loadRoot(root)).profile("app"))).toBe(`profile app: ${what}, not ${JSON.stringify(bad)}`)
     }
     const fine = trusted({ "config.toml": REPO_TOML.replace("[profiles.app.sandbox]", '[profiles.app.sandbox]\nrepo = "git@github.com:acme/other.git"\nrepos = ["acme/tools", "https://example.com/x/y.git"]') })
     expect((await loadRoot(fine)).profile("app").settings).toMatchObject({ repo: "git@github.com:acme/other.git", repos: ["acme/tools", "https://example.com/x/y.git"] })

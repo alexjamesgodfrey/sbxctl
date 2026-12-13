@@ -15,6 +15,7 @@ export const COMMAND_ROUTES: Readonly<Record<string, ReadonlyArray<HttpBinding>>
   profile_settings: [{ method: "GET", path: "/v1/profiles/{name}" }],
   profile_rm: [{ method: "DELETE", path: "/v1/profiles/{name}" }],
   profile_history: [{ method: "GET", path: "/v1/profiles/{name}/history" }],
+  profile_rename: [{ method: "POST", path: "/v1/profiles/{name}/rename", body: { name: "new_name" } }],
   team_ls: [{ method: "GET", path: "/v1/team" }],
   team_add: [
     { method: "POST", path: "/v1/team" },

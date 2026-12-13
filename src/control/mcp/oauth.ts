@@ -93,7 +93,7 @@ export interface OAuthDeps {
   readonly key: () => Buffer
   readonly grants: () => GrantStore
   /** The person signed in on this browser, at the control plane's own address (the gateway's session); null when nobody is. */
-  readonly session: (request: Request) => { readonly person: string; readonly email?: string } | null
+  readonly session: (request: Request) => Promise<Identity | null>
   /** Where a browser signs in, to come back to `to`; null when this control plane has no browser sign-in. */
   readonly signIn: (request: Request, to: string) => Promise<Response | null>
   /** Who a person is, by their email, among the profiles' people: throws, saying why, when they may not use it. */
@@ -452,15 +452,21 @@ export const oauth = (deps: OAuthDeps) => {
   }
 
   /** The person, signed in on this browser, as the profiles' people have them; a page that says why not. */
-  const personOf = (request: Request): Identity | Response | null => {
-    const session = deps.session(request)
-    if (!session) return null
+  const personOf = async (request: Request): Promise<Identity | Response | null> => {
+    let signedIn: Identity | null
     try {
-      return deps.admit({ ...(session.email ? { email: session.email } : {}), subject: `session:${session.email ?? session.person}`, person: session.person })
+      signedIn = await deps.session(request)
+    } catch (cause) {
+      return page("You may not use this control plane", `<p>${escapeHtml(cause instanceof Error ? cause.message : String(cause))}</p>`, 403)
+    }
+    if (!signedIn) return null
+    try {
+      return deps.admit({ ...(signedIn.email ? { email: signedIn.email } : {}), subject: signedIn.subject, person: signedIn.person })
     } catch (cause) {
       return page("You may not use this control plane", `<p>${escapeHtml(cause instanceof Error ? cause.message : String(cause))}</p>`, 403)
     }
   }
+
 
   const authorize = async (request: Request, url: URL, origin: string): Promise<Response> => {
     const params = url.searchParams
@@ -478,7 +484,7 @@ export const oauth = (deps: OAuthDeps) => {
     if (!resource) return fail("invalid_target", `this server gives tokens for ${origin}${MCP_PATH} only`)
     const ask: Ask = { clientId: client.id, redirectUri, ...(state !== undefined ? { state } : {}), challenge, scope: scopesOf(params.get("scope")), resource }
 
-    const person = personOf(request)
+    const person = await personOf(request)
     if (person instanceof Response) return person
     if (!person) {
       const signIn = await deps.signIn(request, `${origin}${url.pathname}${url.search}`)
@@ -512,7 +518,7 @@ export const oauth = (deps: OAuthDeps) => {
     const form = new URLSearchParams(await request.text())
     const ask = unsign<Ask & { p: string; x: number }>(form.get("consent"))
     if (!ask || ask.x <= seconds()) return page("This page is too old", "<p>Start again from the app.</p>", 400)
-    const person = personOf(request)
+    const person = await personOf(request)
     if (person instanceof Response) return person
     if (!person || person.person !== ask.p) return page("Signed in as someone else", "<p>Start again from the app.</p>", 400)
     if (form.get("decision") !== "allow") {

@@ -37,10 +37,13 @@ keeps that true is below, and `test/agent-native.test.ts` fails when one of thes
    the same function that command prints (`src/core/report.ts`, `src/core/inspect.ts`).
 5. **A setting gets a line in `src/core/settings.ts`** saying what it is for. That line is what
    `sbx profile settings --json`, `sbx config check` and the guide's reference are made from.
-6. **The guide says it.** `src/skill/guide.md` is what an agent reads first: a new command goes
-   in its table, a new TUI key in the TUI table, a plugin's command in the plugin table.
-   `src/skill/config.md` is the reference for the configuration; its table of settings is
-   generated. Say there what an agent must not do by itself as well as what it can.
+6. **The guide says it.** `src/skill/guide.md` is what an agent reads first, and it is kept short
+   enough to read whole: a new command gets a line in its index, and its every option and its
+   `--json` go in `src/skill/commands.md` (with the TUI's keys and the plugins' commands). A task
+   that is not everyday goes in the topic it belongs to (`profiles.md`, `schedules.md`,
+   `images.md`), which the guide's "Topics" table names. `src/skill/config.md` is the reference
+   for the configuration; its table of settings is generated. Say there what an agent must not do
+   by itself as well as what it can.
 7. **What is installed into agents is only a stub** (`src/skill/install.ts`) that points at
    `sbx skill show`. Keep the guide out of it, so that updating sbxctl updates what agents know.
    When the stub's own text has to change, raise `STUB_VERSION`.

@@ -29,6 +29,8 @@ const SRC = join(import.meta.dir, "..", "src")
 const source = (file: string) => readFileSync(join(SRC, file), "utf8")
 const GUIDE = guide()!
 const CONFIG_GUIDE = guide("config")!
+/** Every option of every command, the plugins' commands, the sandbox's own sbx and the TUI's keys. */
+const COMMANDS_GUIDE = guide("commands")!
 
 /** The longest command name these arguments start with. */
 const commandOf = (args: ReadonlyArray<string>) =>
@@ -101,7 +103,7 @@ describe("the TUI", () => {
   })
 
   test("has every key's command in the guide", () => {
-    const table = GUIDE.slice(GUIDE.indexOf("## What a person does in `sbx tui`"), GUIDE.indexOf("## Common tasks"))
+    const table = COMMANDS_GUIDE.slice(COMMANDS_GUIDE.indexOf("## What a person does in `sbx tui`"))
     for (const action of actions) {
       expect(table, `the guide's TUI table has no row for ${action.key} (${action.label})`).toContain(`\`${action.key}\``)
       const command = commandOf(action.command((action.asks ?? []).map(() => "x")))!
@@ -112,7 +114,9 @@ describe("the TUI", () => {
 
 describe("the guide", () => {
   test("names every command", () => {
+    // The guide's index names each, in a line; `sbx skill show commands` gives every option.
     for (const c of COMMANDS) expect(GUIDE, `the guide does not mention \`sbx ${c.name}\``).toContain(`sbx ${c.name}`)
+    for (const c of COMMANDS) expect(COMMANDS_GUIDE, `\`sbx skill show commands\` does not mention \`sbx ${c.name}\``).toContain(`sbx ${c.name}`)
   })
 
   test("names every command the built-in plugins and providers add", () => {
@@ -149,21 +153,31 @@ describe("the guide", () => {
     expect(provided.length).toBeGreaterThan(0)
     const names = [...new Set([...commands, ...provided].map((c) => c.name))]
     expect(names.length).toBeGreaterThan(10)
-    for (const name of names) expect(GUIDE, `the guide does not mention \`sbx ${name}\``).toContain(`sbx ${name}`)
+    for (const name of names) expect(COMMANDS_GUIDE, `\`sbx skill show commands\` does not mention \`sbx ${name}\``).toContain(`sbx ${name}`)
   })
 
   test("says what `sbx ls --json` holds", () => {
+    // Every field in `sbx skill show commands`; the statuses, and where to find the rest, in the guide.
+    const fields = COMMANDS_GUIDE.slice(COMMANDS_GUIDE.indexOf("## A sandbox as JSON"), COMMANDS_GUIDE.indexOf("## The gateway"))
+    for (const key of Object.keys(sandboxReport(sandboxes()[0]!))) expect(fields, key).toContain(`\`${key}\``)
     const section = GUIDE.slice(GUIDE.indexOf("`sbx ls --json` prints"), GUIDE.indexOf("## Commands"))
-    for (const key of Object.keys(sandboxReport(sandboxes()[0]!))) expect(section, key).toContain(`\`${key}\``)
     for (const status of ["awake", "asleep", "new", "crashed"]) expect(section, status).toContain(`| \`${status}\` |`)
+    expect(section).toContain('`sbx skill show commands`, "A\nsandbox as JSON"')
+  })
+
+  test("is short enough to be read whole in one tool call", () => {
+    // Agents' tools cut a command's output at about 30,000 characters.
+    expect(GUIDE.length).toBeLessThan(29_000)
   })
 
   test("only points at topics that exist, and the installed stub at the guide", () => {
-    for (const text of [GUIDE, CONFIG_GUIDE, STUB]) {
+    for (const text of [...Object.keys(TOPICS).map((topic) => guide(topic)!), STUB]) {
       for (const [, topic] of text.matchAll(/sbx skill show ([a-z]+)/g)) expect(Object.keys(TOPICS), topic).toContain(topic!)
     }
     expect(STUB).toContain("`sbx skill show`")
-    expect(Object.keys(TOPICS)).toEqual(["guide", "config"])
+    expect(Object.keys(TOPICS)).toEqual(["guide", "commands", "profiles", "schedules", "images", "config"])
+    // Each topic is named in the guide, where an agent learns it is there.
+    for (const topic of Object.keys(TOPICS)) if (topic !== "guide") expect(GUIDE, topic).toContain(`| \`${topic}\` |`)
   })
 
   test("has no placeholder left in it", () => {
@@ -438,6 +452,14 @@ describe("the CLI, as an agent runs it", () => {
     expect(JSON.parse(run("ls", "--local", "--json").stdout)).toEqual({ sandboxes: [] })
     // Without --json, as before: what people read is on stdout.
     expect(run("up", "web", "--no-open").stdout).toContain("web: sb-1")
+    // Several repos, and its repos read and changed as JSON.
+    const many = run("up", "multi", "--repo", "acme/web", "--repo", "acme/api#fix", "--no-open", "--json")
+    expect(JSON.parse(many.stdout).sandbox).toMatchObject({ repo: "https://github.com/acme/web", repos: ["https://github.com/acme/api#fix"], workdir: "/work/web" })
+    expect(JSON.parse(run("repos", "multi", "--json").stdout)).toEqual({ sandbox: "multi", repo: "https://github.com/acme/web", own: ["https://github.com/acme/api#fix"], repos: ["https://github.com/acme/api#fix"] })
+    const dropped = run("repos", "multi", "--rm", "api", "--add", "acme/docs", "--json")
+    expect(JSON.parse(dropped.stdout)).toMatchObject({ own: ["https://github.com/acme/docs"], added: ["https://github.com/acme/docs"], removed: ["https://github.com/acme/api#fix"] })
+    const plan = JSON.parse(run("plan", "later", "--repo", "acme/web", "--repo", "acme/api", "--json").stdout)
+    expect([plan.repo, plan.repos]).toEqual(["https://github.com/acme/web", ["https://github.com/acme/api"]])
   })
 
   test("run options (--cwd, --timeout, --stdin) and up --wait-setup work end-to-end through the CLI", () => {
@@ -571,6 +593,10 @@ describe("the CLI, as an agent runs it", () => {
     expect(sbx("run", "x", "--", "ls", "--help").stderr).toContain("no sandbox named x")
     expect(sbx("run", "--help").stdout).toBe("usage: sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...\n  run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)\n")
     expect(sbx("run", "x", "--cwd", "/work", "--help", "--", "ls").stdout).toStartWith("usage: sbx run NAME [--cwd DIR]")
+    // After the sandbox's name without `--`: still sbx's help, and a dash-word that is not run's is refused.
+    expect(sbx("run", "x", "--help").stdout).toStartWith("usage: sbx run NAME [--cwd DIR]")
+    const odd = sbx("run", "x", "-la")
+    expect([odd.code, odd.stderr]).toEqual([2, "sbx: -la is not an option of run here: its options go before --, and a command that starts with a dash goes after it (sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...)\n"])
     // An option it does not have: the command's usage, not advice about dashes.
     expect(sbx("ls", "--jsno").stderr).toBe("sbx: Unknown option '--jsno'\nusage: sbx ls [--tag KEY[=VALUE]] [--local] [--json]\n  all sandboxes, every profile (shared ones: everyone's); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)\n")
   })
