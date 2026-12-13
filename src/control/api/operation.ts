@@ -62,6 +62,19 @@ export class OpError extends Error {
   }
 }
 
+/**
+ * A list an operation answers: `items`, the field of its output that is the list; `key`, the
+ * fields that tell an item from every other (together); `text`, those a filter looks in; `order`
+ * "given" for a list whose order is fixed and means something (a history, the newest first), which
+ * is kept instead of the keys' order.
+ */
+export interface ListOf {
+  readonly items: string
+  readonly key: ReadonlyArray<string>
+  readonly text: ReadonlyArray<string>
+  readonly order?: "given"
+}
+
 export interface Operation<I = Record<string, unknown>, O = unknown> {
   /** snake_case, unique: the MCP tool's name and code mode's `sbx.<name>`. */
   readonly name: string
@@ -91,7 +104,7 @@ export interface Operation<I = Record<string, unknown>, O = unknown> {
    * `limit`, `cursor` and `filter` and answers one page with `nextCursor` (control/mcp/answers.ts).
    * `key` names the fields that tell an item from the others; `text`, those a filter looks in.
    */
-  readonly list?: { readonly items: string; readonly key: ReadonlyArray<string>; readonly text: ReadonlyArray<string> }
+  readonly list?: ListOf
   /** Which profiles have it, for one a profile's plugins or providers add; undefined: every one. */
   readonly profiles?: ReadonlyArray<string>
   readonly run: (ctx: OpContext, input: I) => Promise<O>

@@ -226,26 +226,56 @@ describe("MCP, on a machine's own control plane", () => {
   test("a list comes in pages: limit, cursor and filter in, nextCursor out, the same in code", async () => {
     const page = async (args: Record<string, unknown>) => (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "ls", arguments: { tag: ["many"], ...args } })).body.result
     const first = await page({ limit: 2 })
-    expect(first.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["web", "api"])
-    expect(first.structuredContent.nextCursor).toStartWith("c1.")
+    // In the order of their keys (profile, name), whatever order the command gave them in.
+    expect(first.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["api", "docs"])
+    expect(first.structuredContent.nextCursor).toStartWith("c2.")
     const second = await page({ limit: 2, cursor: first.structuredContent.nextCursor })
-    expect(second.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["worker", "search"])
+    expect(second.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["search", "web"])
     const last = await page({ limit: 2, cursor: second.structuredContent.nextCursor })
-    expect(last.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["docs"])
+    expect(last.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["worker"])
     expect(last.structuredContent.nextCursor).toBeNull()
     // A filter is every word, ignoring case, in the item's fields (its tags too).
     const searched = await page({ filter: "SEARCH asleep" })
     expect(searched.structuredContent.sandboxes.map((one: { name: string }) => one.name)).toEqual(["search"])
     // A cursor with another filter, or one made up, is refused.
     expect((await page({ limit: 2, cursor: first.structuredContent.nextCursor, filter: "core" })).content[0].text).toContain("another filter")
-    expect((await page({ cursor: "c1.bm9wZQ" })).isError).toBe(true)
+    expect((await page({ cursor: "c2.bm9wZQ" })).isError).toBe(true)
     // The tool says it pages, and its schemas have the fields.
     const tool = ((await rpc(`${LOCAL}/mcp`, "tools/list")).body.result.tools as Array<Record<string, any>>).find((one) => one.name === "ls")!
     expect(Object.keys(tool.inputSchema.properties)).toEqual(expect.arrayContaining(["limit", "cursor", "filter"]))
     expect(tool.outputSchema.required).toContain("nextCursor")
     // Code mode's functions page the same way.
     const looped = (await rpc(`${LOCAL}/mcp?mode=code`, "tools/call", { name: "execute", arguments: { code: "const names = []; let cursor; do { const p = await sbx.ls({ tag: ['many'], limit: 2, cursor }); names.push(...p.sandboxes.map((s) => s.name)); cursor = p.nextCursor } while (cursor); return names" } })).body.result
-    expect(looped.structuredContent.result).toEqual(["web", "api", "worker", "search", "docs"])
+    expect(looped.structuredContent.result).toEqual(["api", "docs", "search", "web", "worker"])
+  })
+
+  test("paging keeps every item reachable: items told apart by every key field, moved between calls, with long keys", async () => {
+    const { pageOf, pageRequest } = await import("../src/control/mcp/answers.ts")
+    const walk = (lists: Array<Array<Record<string, unknown>>>, list: { items: string; key: string[]; text: string[] }, limit: number) => {
+      const seen: string[] = []
+      let cursor: string | undefined
+      for (const items of lists) {
+        const { request } = pageRequest({ limit, ...(cursor ? { cursor } : {}) })
+        const paged = pageOf(items, list, request)
+        if (paged === "stale") throw new Error("stale")
+        seen.push(...(paged.page as Array<Record<string, unknown>>).map((item) => String(item.id ?? item.name)))
+        cursor = paged.nextCursor ?? undefined
+        if (!cursor) break
+      }
+      return { seen, cursor }
+    }
+    // Three sessions of one sandbox with the same (empty) record id, told apart by their session id.
+    const sessions = ["s1", "s2", "s3"].map((sessionId) => ({ id: sessionId, sandbox: "api", source: "psp", sessionId, recordId: "" }))
+    expect(walk([sessions, sessions, sessions], { items: "sessions", key: ["sandbox", "source", "sessionId", "recordId"], text: [] }, 1).seen).toEqual(["s1", "s2", "s3"])
+    // An item whose own position changes between calls (it reported again) is neither lost nor repeated.
+    const before = ["a", "b", "c", "d"].map((name) => ({ name }))
+    const after = ["c", "a", "b", "d"].map((name) => ({ name }))
+    expect(walk([before, after, after], { items: "x", key: ["name"], text: [] }, 2).seen).toEqual(["a", "b", "c", "d"])
+    // Keys of any length make a cursor that is short and is taken back.
+    const long = Array.from({ length: 12 }, (_, i) => ({ name: `${String(i).padStart(2, "0")}-${"x".repeat(300)}` }))
+    const first = walk([long], { items: "x", key: ["name"], text: [] }, 8)
+    expect(first.cursor!.length).toBeLessThan(400)
+    expect(walk([long, long], { items: "x", key: ["name"], text: [] }, 8).seen).toHaveLength(12)
   })
 
   test("every tool's schemas compile in the MCP SDK's own validator (Claude Code's), and its answers pass it", async () => {

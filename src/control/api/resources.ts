@@ -266,11 +266,11 @@ export const resourceOperations = (): Operation[] => [
   {
     name: "telemetry_agents",
     title: "The agents' sessions",
-    list: { items: "sessions", key: ["sandbox", "recordId"], text: ["sandbox", "app", "state", "title", "label"] },
+    list: { items: "sessions", key: ["sandbox", "source", "sessionId", "recordId"], text: ["sandbox", "app", "state", "title", "label"] },
     description: "Every coding agent session the profile's sandboxes reported: which app, its state, what it is doing.",
     group: "telemetry",
     input: object({ profile: PROFILE_PARAM, ...TELEMETRY_FILTER, app: str("only this agent (claude, codex, ...)") }),
-    output: open({ profile: str("the profile"), sessions: list(open({ sandbox: str("the sandbox"), recordId: str("the session's record"), sessionId: str("the agent's own id for it"), app: nullable(str("the agent")), state: str("its state"), title: nullable(str("what it is about")), updatedAt: str("when it last changed") }), "the sessions") }, ["profile", "sessions"]),
+    output: open({ profile: str("the profile"), sessions: list(open({ sandbox: str("the sandbox"), source: str("what reported it: rex or psp"), recordId: str("the session's record"), sessionId: str("the agent's own id for it"), app: nullable(str("the agent")), state: str("its state"), title: nullable(str("what it is about")), updatedAt: str("when it last changed") }), "the sessions") }, ["profile", "sessions"]),
     effect: "read",
     idempotent: true,
     http: [{ method: "GET", path: "/v1/telemetry/agents" }],

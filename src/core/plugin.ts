@@ -604,7 +604,7 @@ export interface PluginCommand {
    */
   readonly output?: { readonly [key: string]: unknown }
   /** It prints a list (`items`, an array of its output), which MCP gives in pages (control/mcp/answers.ts). */
-  readonly list?: { readonly items: string; readonly key: ReadonlyArray<string>; readonly text: ReadonlyArray<string> }
+  readonly list?: { readonly items: string; readonly key: ReadonlyArray<string>; readonly text: ReadonlyArray<string>; readonly order?: "given" }
   /** Hidden from the command list: run by sbxctl itself (an ssh ProxyCommand, say). */
   readonly internal?: boolean
   /**

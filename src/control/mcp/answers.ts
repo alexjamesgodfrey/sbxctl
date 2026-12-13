@@ -8,8 +8,10 @@
  *     the error `answer_shape` instead, which names the difference and still carries the data.
  *   - A list comes in pages, the same way everywhere: `limit` (50, at most 100), `cursor` and
  *     `filter` (every word, ignoring case) in, and one page with `nextCursor` (null at the end)
- *     out. A cursor carries the keys of the last items it gave, so items made or removed between
- *     calls are neither repeated nor skipped; one used with another filter is refused.
+ *     out. The items come in the order of their keys (a list whose own order is fixed, such as a
+ *     history, keeps it), and a cursor carries short hashes of the last keys it gave: an item that
+ *     moves or comes and goes between calls is neither repeated nor skips another; one used with
+ *     another filter is refused.
  *   - An answer past 100,000 characters has its longest strings cut, each with a mark that says
  *     so, and keeps its shape; one of too many short items is `answer_too_large`, which says how
  *     to ask for less.
@@ -26,7 +28,7 @@ export const MAX_LIMIT = 100
 export const MAX_ANSWER = 100_000
 const MAX_FILTER = 256
 const MAX_ANCHORS = 8
-const CURSOR = /^c1\.[A-Za-z0-9_-]{1,1400}$/
+const CURSOR = /^c2\.[A-Za-z0-9_-]{1,600}$/
 
 const PAGING_INPUT: Record<string, JsonSchema> = {
   limit: { type: "integer", minimum: 1, maximum: MAX_LIMIT, description: `how many to give (${DEFAULT_LIMIT} when not said, at most ${MAX_LIMIT})` },
@@ -36,12 +38,14 @@ const PAGING_INPUT: Record<string, JsonSchema> = {
 
 const fingerprint = (terms: ReadonlyArray<string>) => createHash("sha256").update(terms.join("\0")).digest("base64url").slice(0, 12)
 
-/** An item's key, as its list says: its fields' values, joined. */
+/** An item's key, as its list says: its fields' values, joined (a missing one is empty). */
 const keyOf = (item: unknown, key: ReadonlyArray<string>): string | undefined => {
   if (!item || typeof item !== "object") return undefined
-  const parts = key.map((field) => (item as Record<string, unknown>)[field])
+  const parts = key.map((field) => (item as Record<string, unknown>)[field] ?? "")
   return parts.every((part) => typeof part === "string" || typeof part === "number") ? parts.join("\0") : undefined
 }
+/** What a cursor keeps of a key: a short hash, so that a cursor stays short whatever the keys are. */
+const anchorOf = (key: string) => createHash("sha256").update(key).digest("base64url").slice(0, 16)
 
 const words = (value: unknown): string[] => {
   if (typeof value === "string") return [value.toLowerCase()]
@@ -59,14 +63,24 @@ export const pageOf = (items: ReadonlyArray<unknown>, list: NonNullable<Operatio
         return request.terms.every((term) => text.includes(term))
       })
     : items
-  let rest = matching
+  // In the order of their keys, which does not change between calls (unless the list's own order is fixed).
+  const ordered = list.order === "given" ? matching : [...matching].sort((a, b) => {
+    const x = keyOf(a, list.key)
+    const y = keyOf(b, list.key)
+    return x === y ? 0 : x === undefined ? 1 : y === undefined ? -1 : x < y ? -1 : 1
+  })
+  let rest = ordered
   if (request.after.length) {
     const seen = new Set(request.after)
-    const at = [...request.after].reverse().map((key) => matching.findIndex((item) => keyOf(item, list.key) === key)).find((index) => index !== -1)
-    if (at === undefined) return "stale" as const
-    rest = matching.slice(at + 1).filter((item) => {
+    const anchored = (item: unknown) => {
       const key = keyOf(item, list.key)
-      return key === undefined || !seen.has(key)
+      return key === undefined ? undefined : anchorOf(key)
+    }
+    const at = [...request.after].reverse().map((anchor) => ordered.findIndex((item) => anchored(item) === anchor)).find((index) => index !== -1)
+    if (at === undefined) return "stale" as const
+    rest = ordered.slice(at + 1).filter((item) => {
+      const anchor = anchored(item)
+      return anchor === undefined || !seen.has(anchor)
     })
   }
   const page = rest.slice(0, request.limit)
@@ -75,9 +89,9 @@ export const pageOf = (items: ReadonlyArray<unknown>, list: NonNullable<Operatio
   const anchors: string[] = []
   for (const key of [...keys].reverse()) {
     if (anchors.length === MAX_ANCHORS) break
-    anchors.unshift(key.slice(0, 200))
+    anchors.unshift(anchorOf(key))
   }
-  const nextCursor = more && anchors.length ? `c1.${Buffer.from(JSON.stringify({ f: fingerprint(request.terms), k: anchors })).toString("base64url")}` : null
+  const nextCursor = more && anchors.length ? `c2.${Buffer.from(JSON.stringify({ f: fingerprint(request.terms), k: anchors })).toString("base64url")}` : null
   return { page, nextCursor }
 }
 
@@ -95,7 +109,7 @@ export const pageRequest = (input: Record<string, unknown>) => {
     } catch {
       throw refuse()
     }
-    if (!Array.isArray(body.k) || !body.k.length || body.k.length > MAX_ANCHORS || body.k.some((key) => typeof key !== "string")) throw refuse()
+    if (!Array.isArray(body.k) || !body.k.length || body.k.length > MAX_ANCHORS || body.k.some((key) => typeof key !== "string" || !/^[A-Za-z0-9_-]{16}$/.test(key))) throw refuse()
     if (body.f !== fingerprint(terms)) throw new OpError(400, "cursor came from a call with another filter: pass the same filter, or start again without a cursor")
     after = body.k as string[]
   }
