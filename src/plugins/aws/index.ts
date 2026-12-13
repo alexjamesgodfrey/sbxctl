@@ -20,6 +20,7 @@ import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 import nss from "./nss_sbx.c" with { type: "text" }
 import { setupRole, staticKeys, type Exec } from "./setup.ts"
+import { fitName } from "../../core/names.ts"
 
 export interface AwsOptions {
   /** An IAM role that trusts the provider's sidecar identity (`sbx aws-setup`). No stored keys. */
@@ -152,7 +153,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             throw new Error(`the ${ctx.provider.name} provider gives sidecars no identity a role could trust; use static keys instead (sbx secret aws)`)
           }
           const given = values["role-name"]
-          const roleName = typeof given === "string" && given ? given : (roleArn?.split("/").pop() ?? `sbx-${ctx.profile.base}`)
+          const roleName = typeof given === "string" && given ? given : (roleArn?.split("/").pop() ?? fitName(`sbx-${ctx.profile.base}`, 64))
           const policyArns = Array.isArray(values["policy-arn"]) ? (values["policy-arn"] as string[]) : []
           const role = await setupRole(ctx, { awsProfile, roleName, policyArns }, exec)
           if (role.roleArn === roleArn) {

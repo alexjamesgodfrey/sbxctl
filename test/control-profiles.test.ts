@@ -170,6 +170,23 @@ describe("a control plane whose file has only [defaults]", () => {
     expect(history.body.changes.map((c: { setting: string }) => c.setting)).toEqual(["sandbox.memory", "sandbox.cpu", "(made)"])
   }, 90_000)
 
+  test("its maker renames it, to a name longer than 20, and its settings and history go with it", async () => {
+    const long = "web-and-infra-for-the-whole-team"
+    expect((await call("POST", "/v1/profiles/api/rename", "bo@example.com", { name: "api2" })).status).toBe(403)
+    expect((await call("POST", "/v1/profiles/web/rename", "bo@example.com", { name: "api" })).body.error).toContain("already")
+    expect((await call("POST", "/v1/profiles/web/rename", "bo@example.com", { name: "Web" })).status).toBe(400)
+    const renamed = await call("POST", "/v1/profiles/web/rename", "bo@example.com", { name: long })
+    expect(renamed.status, JSON.stringify(renamed.body)).toBe(200)
+    expect(renamed.body).toMatchObject({ renamed: "web", to: long, by: "bob", kept: "control plane", moved: { history: 3 } })
+    expect(((await (await fetch(`${AT}/v1`)).json()) as { profiles: string[] }).profiles.sort()).toEqual(["api", long])
+    expect((await call("GET", "/v1/profiles/web", "bo@example.com")).status).toBe(404)
+    const settings = await call("GET", `/v1/profiles/${long}`, "bo@example.com")
+    expect(settings.body.sections.find((s: { name: string }) => s.name === "sandbox").entries.find((e: { key: string }) => e.key === "cpu")).toMatchObject({ value: 2 })
+    const history = await call("GET", `/v1/profiles/${long}/history`, "ada@example.com")
+    expect(history.body.changes.map((c: { setting: string }) => c.setting)).toEqual(["(renamed)", "sandbox.memory", "sandbox.cpu", "(made)"])
+    expect((await call("POST", `/v1/profiles/${long}/rename`, "bo@example.com", { name: "web" })).body).toMatchObject({ renamed: long, to: "web" })
+  }, 90_000)
+
   test("its maker removes it; an admin takes someone out, who then can't sign in", async () => {
     expect((await call("DELETE", "/v1/profiles/api", "bo@example.com")).status).toBe(403)
     expect((await call("DELETE", "/v1/profiles/web", "bo@example.com")).body).toEqual({ removed: "web", kept: "control plane" })
@@ -219,6 +236,11 @@ describe("a machine signed in to the control plane", () => {
     // What is about this machine's credentials, and what is for --control only, is said so.
     expect((await sbx(["profile", "add", "x", "--control", "--ssh-key", "k"])).stderr).toContain("credentials on this machine")
     expect((await sbx(["profile", "add", "x", "--like", "cli"])).stderr).toContain("add --control")
-    expect((await document(sbx(["profile", "rm", "cli", "--json"]))).removed).toBe("cli")
+    // Renamed there, from this machine: its default here follows.
+    expect((await sbx(["profile", "default", "cli"])).code).toBe(0)
+    expect(await document(sbx(["profile", "rename", "cli", "cli-for-everyone-on-the-team", "--json"]))).toMatchObject({ renamed: "cli", to: "cli-for-everyone-on-the-team", kept: "control plane" })
+    expect((await document(sbx(["profile", "ls", "--json"])))).toMatchObject({ defaultProfile: "cli-for-everyone-on-the-team" })
+    expect((await document(sbx(["profile", "show", "cli-for-everyone-on-the-team"]))).settings).toMatchObject({ cpu: 6 })
+    expect((await document(sbx(["profile", "rm", "cli-for-everyone-on-the-team", "--json"]))).removed).toBe("cli-for-everyone-on-the-team")
   }, 120_000)
 })

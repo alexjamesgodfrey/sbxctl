@@ -397,7 +397,9 @@ const PROFILE_COLUMNS = [
 
 const profileList = (state: TuiState): { rows: Row[]; cursor: number } => {
   const profiles = state.profiles?.profiles ?? []
-  const rows = [row(...PROFILE_COLUMNS.map(([title, width]) => segment(pad(title, width), COLORS.dim, true)), segment("PLUGINS", COLORS.dim, true))]
+  // As wide as the longest name with its mark and " · default" (a name may be 63 long).
+  const first = Math.max(PROFILE_COLUMNS[0][1], ...profiles.map((profile) => profile.name.length + 2 + (profile.name === state.profiles?.defaultProfile ? " · default".length : 0) + 1))
+  const rows = [row(...PROFILE_COLUMNS.map(([title, width], at) => segment(pad(title, at === 0 ? first : width), COLORS.dim, true)), segment("PLUGINS", COLORS.dim, true))]
   let cursor = 0
   for (const profile of profiles) {
     const selected = profile.name === state.selected.profile
@@ -406,7 +408,7 @@ const profileList = (state: TuiState): { rows: Row[]; cursor: number } => {
     const name = [
       segment(selected ? "› " : "  ", COLORS.accent, true),
       segment(profile.name, COLORS.text, true),
-      segment(pad(isDefault ? " · default" : "", PROFILE_COLUMNS[0][1] - 2 - profile.name.length), COLORS.accent),
+      segment(pad(isDefault ? " · default" : "", first - 2 - profile.name.length), COLORS.accent),
     ]
     rows.push({
       segments:
@@ -596,6 +598,7 @@ const HELP: [string, string][] = [
   ["i", "read what runs in an awake sandbox"],
   ["d  z", "profile: doctor · sleep idle sandboxes"],
   ["c  e", "profile: its settings and where they come from · change one of yours"],
+  ["R", "profile: rename one of yours"],
   ["o", "the last action's output"],
   ["r", "read everything again"],
   ["?  q", "help · quit (mid-action: ctrl+c twice)"],

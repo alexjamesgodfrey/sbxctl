@@ -36,6 +36,7 @@ import { awsState } from "../state/aws.ts"
 import { cloudflareState } from "../state/cloudflare.ts"
 import { fileState } from "../state/file.ts"
 import { nitro } from "../providers/nitro/index.ts"
+import { PROFILE_NAME_RULE } from "./names.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
@@ -1010,6 +1011,28 @@ export const withoutProfile = (text: string, name: string): string => {
 }
 
 /**
+ * A `config.toml` with profile `from` called `to`, as text: its tables (`[profiles.from]`,
+ * `[profiles.from.section]`), `default_profile` when it names it, and every `extends` that names
+ * it. Comments and everything else stay as written. Throws when the result isn't valid TOML.
+ */
+export const withRenamedProfile = (text: string, from: string, to: string): string => {
+  const header = /^(\s*\[\[?\s*)([^\]]+?)(\s*\]\]?\s*(#.*)?)$/
+  const out = text.split("\n").map((line) => {
+    const found = header.exec(line)
+    if (found) {
+      const parts = found[2]!.split(".")
+      const [first, second] = parts.map((part) => part.trim().replace(/^["']|["']$/g, ""))
+      if (first !== "profiles" || second !== from) return line
+      return `${found[1]}${["profiles", to, ...parts.slice(2).map((part) => part.trim())].join(".")}${found[3]}`
+    }
+    return line.replace(/^(\s*(?:default_profile|extends)\s*=\s*)(["'])([^"']*)\2/, (whole, lead: string, quote: string, value: string) => (value === from ? `${lead}${quote}${to}${quote}` : whole))
+  })
+  const result = out.join("\n")
+  parse(result)
+  return result
+}
+
+/**
  * A `config.toml` with one setting of a profile set to `literal` (a TOML value as written, e.g.
  * `false` or `"spandrel"`), or taken out when it is undefined, as text: everything else stays as
  * written. `key` is "section.key", or "key" for one at the profile's top level. Throws when the
@@ -1102,7 +1125,7 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
   const read_ = read(path)
   const own = Object.keys(read_.profiles ?? {})
   for (const name of own) {
-    if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${path}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })
+    if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${path}: profile name "${name}" must be ${PROFILE_NAME_RULE}` })
   }
   const { file, stored } = withCatalog(read_, catalog)
   const names = [...own, ...stored]
@@ -1243,7 +1266,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
   const file = read(source.file)
   const names = Object.keys(file.profiles ?? {})
   for (const name of names) {
-    if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${source.file}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })
+    if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${source.file}: profile name "${name}" must be ${PROFILE_NAME_RULE}` })
   }
   // The person's, from their own config: what a repo's config has at its top is not read for it.
   const baseYours = yoursOf(user?.toml, user?.path ?? "")
@@ -1414,7 +1437,7 @@ export const withImported = (current: string, given: string, replace = false, re
   if (found) throw new Error(`${found} looks like a credential, which is never kept in the configuration: import a copy without it, and store the credential as \`sbx skill show config\`, "What stays with the person", says`)
   const names = Object.keys(file.profiles)
   for (const name of names) {
-    if (!PROFILE_RE.test(name)) throw new Error(`"${name}" is not a profile name: lowercase letters, digits and dashes, 20 at most`)
+    if (!PROFILE_RE.test(name)) throw new Error(`"${name}" is not a profile name: ${PROFILE_NAME_RULE}`)
     if (!isTable(file.profiles[name])) throw new Error(`profiles.${name} is not a table`)
   }
   let mine: Section
