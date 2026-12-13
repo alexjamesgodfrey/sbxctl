@@ -34,7 +34,7 @@ const context = (o: { name?: string; ports?: Array<{ name: string; port: number 
     },
     registry: o.reg ?? registry(),
     say: (m) => void o.said?.push(m),
-    sandbox: { name: o.name ?? "api", repo: null, branch: null, workdir: "/work/app", repos: ["app"], firstBoot: false, kind: "dev", owner: o.owner ?? "" },
+    sandbox: { name: o.name ?? "api", repo: null, branch: null, workdir: "/work/app", repos: ["app"], extraRepos: [], firstBoot: false, kind: "dev", owner: o.owner ?? "" },
     state: { get: () => ({}), set: () => {} },
     local: { get: () => ({}), set: () => {} },
     planning: false,

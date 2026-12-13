@@ -22,7 +22,7 @@ There are two forms, and a machine uses one:
   set` refuses it: edit the code. It is a program the person wrote, so change it only as asked.
 
 A configuration a teammate sent is added to the person's with `sbx config import FILE` (`sbx skill
-show`, "Set up a configuration someone gave the person"): not by hand.
+show profiles`, "Set up a configuration someone gave the person"): not by hand.
 
 A repo can carry a config of its own, `<repo>/.sbxctl/config.toml` (or `config.ts`), with
 `.sbxctl/setup.sh` next to it. It is read only after the person ran `sbx trust` in that repo.
@@ -69,9 +69,14 @@ enabled = true
 profile = "acme"
 
 [profiles.work.sandbox]
-repo = "acme/app"
+repo = "acme/app"                     # the main repo: /work/app, where sandboxes start
+repos = ["acme/api", "acme/shared#dev"]  # next to it in every sandbox: /work/api, /work/shared (on dev)
 memory = 16384
 ```
+
+`repos` is for every sandbox of the profile. For one sandbox, the repos go on the command, not
+into the configuration: `sbx up NAME --repo acme/app --repo acme/api`, or `sbx repos NAME --add
+acme/api` (`sbx skill show`, "Several repos in one sandbox").
 
 A setting's value is, in order: the built-in default, then `[defaults.SECTION]`, then
 `[profiles.NAME.SECTION]`. `sbx profile settings NAME --json` shows each setting with the value
@@ -218,7 +223,8 @@ settings, never unlock what `[defaults]` locked.
 - On the next command: everything read on the broker host (which profile is the default, `rex.app`,
   `t3.app`, `browse.lend`).
 - On a sandbox's next wake (`sbx sleep NAME`, then `sbx up NAME --no-open`): sizing, ports,
-  panes, the sleep rule, agents, MCP servers, a plugin turned on or off. A plugin turned on
+  panes, the sleep rule, agents, MCP servers, a plugin turned on or off, repos added to
+  `sandbox.repos` (cloned then; one taken out stays where it is). A plugin turned on
   installs what it needs on that wake.
 - For sandboxes made afterwards only: `sandbox.image`, `image.base`, `image.prebuilt`.
 - A profile with no sandboxes yet has nothing to wake: the next `sbx up` makes one as configured.
@@ -337,7 +343,7 @@ headers = { Authorization = "Bearer $TOKEN" }
 ```
 
 A command the sandbox runs by itself on every wake, which with a schedule (`sbx wake NAME --cron
-...`) is a job (`sbx skill show`, "A sandbox that does a job by itself"):
+...`) is a job (`sbx skill show schedules`, "A sandbox that does a job by itself"):
 
 ```toml
 [profiles.jobs.start]

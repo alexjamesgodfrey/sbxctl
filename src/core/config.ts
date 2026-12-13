@@ -13,7 +13,7 @@
 import { existsSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
-import { CONFIG_DIR, isRepo } from "./host.ts"
+import { CONFIG_DIR, isRepo, isRepoSpec } from "./host.ts"
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./names.ts"
 import type { CoreSettings, ProfileSchedule, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
@@ -323,8 +323,9 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const repo = pick("repo") ?? from("repo") ?? (origin.repo ? originOf(origin.repo) : undefined)
   const repos = pick("repos") ?? from("repos") ?? []
   if (!Array.isArray(repos)) refuse(`repos must be a list, got ${JSON.stringify(repos)}`)
-  for (const spec of [...(repo === undefined ? [] : [repo]), ...repos]) {
-    if (!isRepo(spec)) refuse(`a repo is "owner/name" or a git URL, not ${JSON.stringify(spec)}`)
+  if (repo !== undefined && !isRepo(repo)) refuse(`a repo is "owner/name" or a git URL, not ${JSON.stringify(repo)}`)
+  for (const spec of repos) {
+    if (!isRepoSpec(spec)) refuse(`a repo in repos is "owner/name" or a git URL, with #BRANCH for a branch of its own, not ${JSON.stringify(spec)}`)
   }
   const baseName = base?.base ?? origin.baseName ?? name
   const kept: StateProvider | undefined = pick("state") ?? base?.state

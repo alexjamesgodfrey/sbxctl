@@ -65,7 +65,7 @@ const machine = (o: { running?: boolean; platform?: string; opens?: boolean; unk
     },
     registry: { agents: o.agents ?? [CODEX, CLAUDE], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, network },
     say: (message) => void said.push(message),
-    sandbox: { name, repo: null, branch: null, workdir: "/work/scratch", repos, firstBoot: false, kind: "dev", owner: "" },
+    sandbox: { name, repo: null, branch: null, workdir: "/work/scratch", repos, extraRepos: [], firstBoot: false, kind: "dev", owner: "" },
     state: { get: () => ({}), set: () => {} },
     local: { get: () => locals.get(name) ?? {}, set: (patch) => void locals.set(name, { ...locals.get(name), ...patch }) },
     planning: false,

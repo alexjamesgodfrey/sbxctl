@@ -41,7 +41,7 @@ export interface CommandInfo {
 const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   up: "both", sleep: "both", rm: "both", ls: "both", "preview ls": "both", "preview rm": "both",
   "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "profile rename": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward",
-  inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward", "cron status": "forward",
+  inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", repos: "forward", doctor: "forward", "cron status": "forward",
 }
 
 /** The options a usage line names: `[--repo URL]` takes a value, `[--pair]` is a switch. */
@@ -65,7 +65,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot) or wake; the first --repo is its main repo, each one after it (REPO#BRANCH for a branch of its own) is cloned next to it and kept for every wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--until TIME] [--tz ZONE] [--json]", "snapshot and stop; --until: wake again by itself then, once (as `wake --at`; a cron line it has stays)"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "change", "flag", "snapshot NAME [--ls] [--json]", "snapshot a running sandbox without stopping it, or (--ls) list its snapshots"),
@@ -75,7 +75,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
-  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--provider P] [--json]", "what it would be made of"),
+  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--provider P] [--json]", "what it would be made of (--repo as for up)"),
   command("sandboxes", "change", "no", "run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...", "run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),
@@ -83,6 +83,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "preview ls [--json]", "the previews"),
   command("sandboxes", "change", "no", "preview rm NAME... | --closed", "remove previews: the named ones, or those of closed PRs"),
   command("sandboxes", "change", "flag", "wake [NAME] [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--due] [--json]", "when NAME wakes by itself: on a cron line, once at a time, or (--off) never; --cron and --at each change only what they name. With no option: its schedule, or without NAME every schedule. --due wakes what is due now and makes the runs of a profile's [schedule] (what a cron runs every minute)"),
+  command("sandboxes", "change", "flag", "repos NAME [--add REPO] [--rm REPO] [--json]", "the repos next to NAME's main one; --add REPO (REPO#BRANCH for a branch of its own) adds one, cloned at once when it is awake, else when it wakes; --rm REPO takes one of its own away (its checkout stays in /work); each as often as needed; with neither: its repos. Wakes nothing"),
   command("sandboxes", "change", "flag", "tag NAME [KEY=VALUE...] [--rm KEY] [--json]", "note something on NAME as tags: any keys, any values (team=search). Sets the ones given, takes away each --rm KEY, leaves the rest; shared profiles: for everyone. With neither: its tags"),
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
   command("profiles", "change", "flag", "secret set NAME [--team] [--json]", "keep a secret of your own with each of PROFILE's providers (or the one --provider names), for the sandboxes you make (stdin: KEY=VALUE lines); a profile names it \"p.{person}.NAME\". --team: one for everyone, under NAME as it is (through a control plane: admins only)"),

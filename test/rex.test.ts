@@ -414,7 +414,7 @@ const context = (
   },
   registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
   say: (message) => void o.said?.push(message),
-  sandbox: { name: sandbox, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], firstBoot: false, kind: o.kind ?? "dev", owner: "" },
+  sandbox: { name: sandbox, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], extraRepos: [], firstBoot: false, kind: o.kind ?? "dev", owner: "" },
   state: { get: () => ({}), set: () => {} },
   local: { get: () => ({}), set: () => {} },
   planning: false,

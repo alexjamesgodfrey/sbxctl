@@ -17,12 +17,12 @@ import { delimiter, join } from "node:path"
 
 export const SKILL_NAME = "sbxctl"
 /** Goes up when the stub's text changes, which is what makes an installed one "outdated". */
-export const STUB_VERSION = "2"
+export const STUB_VERSION = "3"
 const MARKER = "sbxctl-stub:"
 
 export const STUB = `---
 name: ${SKILL_NAME}
-description: Use the sbx CLI (sbxctl) to create, wake, sleep, inspect and remove cloud dev sandboxes, run commands in them, read their state as JSON, and read or change sbxctl's profiles and configuration. Use it whenever a task mentions sbx, sbxctl, a sandbox or a preview of a branch.
+description: Make and manage cloud dev machines (sandboxes, dev boxes, remote VMs) with the sbx CLI (sbxctl). Create one with one or more repos, wake or sleep it, run commands in it, read its state as JSON, preview a branch, and read or change sbxctl's profiles and configuration. Use it for any task about sbx, sbxctl, a sandbox, or a remote or cloud dev box.
 metadata:
   ${MARKER} "${STUB_VERSION}"
 ---

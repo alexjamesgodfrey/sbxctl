@@ -496,8 +496,11 @@ export interface SandboxInfo {
   readonly repo: string | null
   readonly branch: string | null
   readonly workdir: string
-  /** Directory names under /work of the sandbox's repos: its own first, then the profile's. */
+  /** Directory names under /work of the sandbox's repos: its main one first, then the others. */
   readonly repos: ReadonlyArray<string>
+  /** The repos cloned next to the main one, as URLs: the sandbox's own (`sbx up --repo A --repo
+   * B`), then the profile's `repos`. */
+  readonly extraRepos: ReadonlyArray<string>
   readonly firstBoot: boolean
   /** "preview": made by `sbx preview` for one branch, to look at the running app. */
   readonly kind: "dev" | "preview"
@@ -583,9 +586,9 @@ export interface CommandContext extends ProfileContext {
    * provider with the capability `images`.
    */
   readonly scratch: (
-    options: { readonly image: ImageSpec; readonly repo?: string; readonly branch?: string },
+    options: { readonly image: ImageSpec; readonly repo?: string; readonly branch?: string; readonly repos?: ReadonlyArray<string> },
     use: (ctx: SandboxContext, instance: Instance) => Promise<void>,
-  ) => Promise<{ readonly snapshot: string; readonly repo: string | null; readonly branch: string | null }>
+  ) => Promise<{ readonly snapshot: string; readonly repo: string | null; readonly branch: string | null; readonly repos: ReadonlyArray<string> }>
 }
 
 /** A subcommand a plugin adds to the CLI, e.g. `sbx aws-setup`. Runs in a profile. */

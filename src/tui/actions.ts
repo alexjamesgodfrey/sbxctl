@@ -331,9 +331,9 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
         given: ([, profile]) => ((profile === undefined ? several : providers(profile).length > 1) ? undefined : ""),
       },
       {
-        label: "Repo",
-        hint: "owner/name or a git URL; empty takes the profile's own repo, or none",
-        pattern: /^\S*$/,
+        label: "Repos",
+        hint: "owner/name or a git URL; empty takes the profile's own repo, or none. More, separated by spaces, are cloned next to the first",
+        pattern: /^.*$/,
         prefill: ([, profile]) => usable.find((p) => p.name === profile)?.defaultRepo ?? "",
       },
       {
@@ -354,7 +354,7 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
       "-p",
       profile!,
       ...(provider ? ["--provider", provider] : []),
-      ...(repo ? ["--repo", repo] : []),
+      ...(repo ?? "").split(/\s+/).filter(Boolean).flatMap((one) => ["--repo", one]),
       ...(branch ? ["--branch", branch] : []),
       ...typedTags(tags ?? "").set.flatMap((one) => ["--tag", one]),
     ],

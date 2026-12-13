@@ -5,7 +5,8 @@
  * adds, and nothing leaves the process.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit, Layer } from "effect"
@@ -413,7 +414,7 @@ describe("up", () => {
     await run(engine.up("api"))
 
     expect(story(provider)).toEqual(["create sbx-api", "upload to sb-1", "boot state of sb-1?", "afterBoot", "exec sb-1: echo hi", "ready", "info"])
-    const sandbox: SandboxInfo = { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: true, kind: "dev", owner: me() }
+    const sandbox: SandboxInfo = { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], extraRepos: [], firstBoot: true, kind: "dev", owner: me() }
     expect(seen.afterBoot).toEqual({ sandbox, planning: false, instance: "sb-1", answer: 0 })
     expect(seen.ready).toEqual({ firstBoot: true, instance: "sb-1", options: { pair: true, open: true } })
     // Where the sandbox is comes from the network plugin; here there is none, so its instance is named.
@@ -452,7 +453,7 @@ describe("up", () => {
     await run(engine.up("one", { repo: "acme/api", branch: "feature/x" }))
     expect(store.get("one")).toMatchObject({ repo: "https://github.com/acme/api", branch: "feature/x", workdir: "/work/api" })
     // Its own repo first, then the profile's others, each once.
-    expect(seen.at(-1)).toEqual({ name: "one", repo: "https://github.com/acme/api", branch: "feature/x", workdir: "/work/api", repos: ["api", "web", "tools"], firstBoot: true, kind: "dev", owner: me() })
+    expect(seen.at(-1)).toEqual({ name: "one", repo: "https://github.com/acme/api", branch: "feature/x", workdir: "/work/api", repos: ["api", "web", "tools"], extraRepos: ["https://github.com/acme/web", "https://git.example/tools.git"], firstBoot: true, kind: "dev", owner: me() })
     for (const line of ["SBX_REPO='https://github.com/acme/api'", "SBX_BRANCH='feature/x'", "SBX_WORKDIR='/work/api'"]) expect(envFile(provider, 0)).toContain(line)
 
     await run(engine.up("two"))
@@ -467,10 +468,125 @@ describe("up", () => {
     expect(none.store.get("empty")).toMatchObject({ repo: null, workdir: "/work/work" })
   })
 
+  test("more repos for one sandbox: cloned next to its main one, kept for every wake, the profile's after", async () => {
+    const seen: SandboxInfo[] = []
+    const watcher: SandboxPlugin = { id: "watcher", kind: "tool", sandbox: (ctx) => (seen.push(ctx.sandbox), {}) }
+    const { engine, provider, store } = await setup([watcher], { settings: { repos: ["acme/docs", "acme/web"] } })
+
+    await run(engine.up("multi", { repo: "acme/api", repos: ["acme/web", "git@git.example:team/tools.git", "acme/web"] }))
+    expect(store.get("multi")!.plugins.core?.repos).toEqual(["https://github.com/acme/web", "git@git.example:team/tools.git"])
+    // Its own first, then the profile's; acme/web once.
+    expect(seen.at(-1)!.repos).toEqual(["api", "web", "tools", "docs"])
+    expect(seen.at(-1)!.extraRepos).toEqual(["https://github.com/acme/web", "git@git.example:team/tools.git", "https://github.com/acme/docs"])
+    expect(envFile(provider, 0)).toContain("SBX_EXTRA_REPOS='https://github.com/acme/web git@git.example:team/tools.git https://github.com/acme/docs'")
+
+    // A later wake has them without being told again, and one more is added to the ones it has.
+    await run(engine.sleep("multi"))
+    await run(engine.up("multi", { repo: "acme/api", repos: ["acme/infra"] }))
+    expect(store.get("multi")!.plugins.core?.repos).toEqual(["https://github.com/acme/web", "git@git.example:team/tools.git", "https://github.com/acme/infra"])
+    expect(seen.at(-1)!.repos).toEqual(["api", "web", "tools", "infra", "docs"])
+
+    // More repos need a main one, and each is a repo.
+    expect(await refused(engine.up("nomain", { repos: ["acme/web"] }))).toBe("the first --repo is the sandbox's main repo, and the others are cloned next to it: give its main repo first")
+    expect(await refused(engine.up("bad", { repo: "acme/api", repos: ["--upload-pack=x"] }))).toBe('a repo is "owner/name" or a git URL, with #BRANCH for a branch of its own, not "--upload-pack=x"')
+    expect(store.get("nomain")).toBeNull()
+
+    // plan says the same, creating nothing.
+    const plan = await run(engine.plan("later", { repo: "acme/api", repos: ["acme/web"] }))
+    expect(plan.repo).toBe("https://github.com/acme/api")
+    expect(plan.repos).toEqual(["https://github.com/acme/web", "https://github.com/acme/docs"])
+    expect(store.get("later")).toBeNull()
+  })
+
+  test("a repo after the main one may have a branch of its own; the main one's is --branch, and two repos never share a directory", async () => {
+    const { engine, provider, store } = await setup([], { settings: { repos: ["acme/docs#dev"] } })
+    await run(engine.up("br", { repo: "acme/web", branch: "main", repos: ["acme/api#fix/login"] }))
+    expect(store.get("br")!.plugins.core?.repos).toEqual(["https://github.com/acme/api#fix/login"])
+    expect(envFile(provider, 0)).toContain("SBX_EXTRA_REPOS='https://github.com/acme/api#fix/login https://github.com/acme/docs#dev'")
+    expect(envFile(provider, 0)).toContain("SBX_REPO_DIRS='/work/web /work/api /work/docs'")
+
+    expect(await refused(engine.up("hashed", { repo: "https://github.com/acme/web#fix" }))).toBe("the main repo's branch is given with --branch: `--repo https://github.com/acme/web --branch fix`. #BRANCH is for the repos after it")
+    expect(await refused(engine.up("dash", { repo: "acme/web", repos: ["acme/api#-x"] }))).toBe('a repo is "owner/name" or a git URL, with #BRANCH for a branch of its own, not "acme/api#-x"')
+    expect(await refused(engine.up("two", { repo: "acme/web", repos: ["acme/api", "other/api"] }))).toBe("https://github.com/other/api would be in /work/api, where https://github.com/acme/api is: each repo of a sandbox has a directory of its own")
+    expect(await refused(engine.up("br", { repo: "acme/web", repos: ["acme/api#other"] }))).toBe("https://github.com/acme/api#other would be in /work/api, where https://github.com/acme/api#fix/login is: each repo of a sandbox has a directory of its own (`sbx repos br --rm REPO` takes one away)")
+    expect(store.get("two")).toBeNull()
+  })
+
+  test("sbx repos: added and taken away without waking anything; the main repo and the profile's are not a sandbox's to drop", async () => {
+    const { engine, provider, store } = await setup([], { settings: { repos: ["acme/docs"] } })
+    await run(engine.up("rp", { repo: "acme/web", repos: ["acme/api"] }))
+    await run(engine.sleep("rp"))
+    const execs = provider.execs.length
+
+    const added = await run(engine.repos("rp", ["acme/tools#dev", "acme/infra"], []))
+    expect(added).toEqual({ repos: ["https://github.com/acme/api", "https://github.com/acme/tools#dev", "https://github.com/acme/infra"], added: ["https://github.com/acme/tools#dev", "https://github.com/acme/infra"], removed: [], cloned: null })
+    expect(said).toContain("rp is asleep: they are cloned when it wakes (`sbx up rp`)")
+    expect(provider.execs.length).toBe(execs)
+    expect(store.get("rp")!.status).toBe("asleep")
+
+    // By the repo without its branch, by its directory, as given.
+    const removed = await run(engine.repos("rp", [], ["acme/tools", "infra"]))
+    expect(removed.removed).toEqual(["https://github.com/acme/tools#dev", "https://github.com/acme/infra"])
+    expect(removed.repos).toEqual(["https://github.com/acme/api"])
+    expect(said).toContain("rp no longer has https://github.com/acme/tools#dev, https://github.com/acme/infra; their checkouts stay in /work, as they were")
+
+    expect(await refused(engine.repos("rp", [], ["acme/web"]))).toBe("acme/web is rp's main repo, which it keeps for good: a sandbox for another one is a new sandbox")
+    expect(await refused(engine.repos("rp", [], ["docs"]))).toBe("docs is among the profile's repos (sandbox.repos), which every sandbox of test has: not one rp can drop by itself")
+    expect(await refused(engine.repos("rp", [], ["acme/nope"]))).toBe("rp has no repo acme/nope of its own; its own are https://github.com/acme/api")
+    expect(await refused(engine.repos("rp", ["other/api"], []))).toBe("https://github.com/other/api would be in /work/api, where https://github.com/acme/api is: each repo of a sandbox has a directory of its own (`--rm` the one there first)")
+    expect(await refused(engine.repos("nobody", ["acme/x"], []))).toContain("nobody")
+    // Taken away and given another, in one go.
+    expect((await run(engine.repos("rp", ["other/api"], ["api"]))).repos).toEqual(["https://github.com/other/api"])
+  })
+
+  test("a repo added to an awake sandbox is cloned at once, on its branch, made when the repo lacks it", async () => {
+    // A real remote, and the clone script run for real with /work moved under a temp directory.
+    const root = realpathSync(mkdtempSync(join(TMP, "clone-now-")))
+    const g = (cwd: string, ...args: string[]) => spawnSync("git", ["-c", "user.name=T", "-c", "user.email=t@e", "-c", "init.defaultBranch=main", ...args], { cwd, encoding: "utf8" })
+    mkdirSync(join(root, "seed"))
+    g(join(root, "seed"), "init", "-q")
+    writeFileSync(join(root, "seed", "a.txt"), "a\n")
+    g(join(root, "seed"), "add", ".")
+    g(join(root, "seed"), "commit", "-q", "-m", "one")
+    g(join(root, "seed"), "branch", "dev")
+    g(root, "clone", "-q", "--bare", join(root, "seed"), join(root, "lib.git"))
+    g(root, "clone", "-q", "--bare", join(root, "seed"), join(root, "tools.git"))
+    const provider = fakeProvider({
+      exec: (command, call) => {
+        if (!command.startsWith("bash -s -- ")) return undefined
+        const done = spawnSync("bash", ["-c", `set -- ${command.slice("bash -s -- ".length)}\n${call.stdin!.replaceAll("/work/", `${root}/work/`)}`], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: root, GIT_CONFIG_NOSYSTEM: "1" } })
+        return { code: done.status ?? 1, stdout: done.stdout.replaceAll(`${root}/work/`, "/work/"), stderr: done.stderr }
+      },
+    })
+    mkdirSync(join(root, "work"))
+    const { engine } = await setup([], { provider })
+    await run(engine.up("hot", { repo: "acme/web" }))
+    const done = await run(engine.repos("hot", [`file://${root}/lib.git#dev`, `file://${root}/tools.git#brand-new`, "file:///nowhere/gone.git"], []))
+    expect(done.cloned).toEqual(["/work/lib", "/work/tools"])
+    expect(g(join(root, "work", "lib"), "rev-parse", "--abbrev-ref", "HEAD").stdout.trim()).toBe("dev")
+    expect(g(join(root, "work", "tools"), "rev-parse", "--abbrev-ref", "HEAD").stdout.trim()).toBe("brand-new")
+    expect(existsSync(join(root, "work", "gone"))).toBe(false)
+    expect(said).toContain("cloned into /work/lib")
+    expect(said).toContain("warning: could not clone file:///nowhere/gone.git (`sbx logs` or `sbx run` in it says more); it is tried again on every boot")
+    expect(said).toContain("T3 and the panes have them from the sandbox's next boot on")
+    // `sbx up` on it, awake, with one more: cloned at once too.
+    await run(engine.up("hot", { repo: "acme/web", repos: [`file://${root}/tools.git#brand-new`, `file://${root}/lib.git#dev`] }))
+    expect(said.filter((line) => line.startsWith("cloned into"))).toEqual(["cloned into /work/lib", "cloned into /work/tools"])
+  })
+
+  test("a new sandbox that could not boot is kept as new, with its repos, and says how to finish it", async () => {
+    const broken: SandboxPlugin = { id: "broken", kind: "tool", sandbox: () => { throw new Error("no way") } }
+    const { engine, store } = await setup([broken])
+    await refused(engine.up("half", { repo: "acme/api", repos: ["acme/web"] }))
+    expect(store.get("half")).toMatchObject({ status: "new", repo: "https://github.com/acme/api" })
+    expect(store.get("half")!.plugins.core?.repos).toEqual(["https://github.com/acme/web"])
+    expect(said).toContain("half is kept as new, with its repos: once that is fixed, `sbx up half` boots it")
+  })
+
   test("an existing sandbox keeps its repo; asking for another one is refused", async () => {
     const { engine, provider } = await setup()
     await run(engine.up("api", { repo: "acme/api" }))
-    expect(await refused(engine.up("api", { repo: "acme/other" }))).toBe("api already exists for https://github.com/acme/api; pick another name or `sbx rm api`")
+    expect(await refused(engine.up("api", { repo: "acme/other" }))).toBe("api already exists for https://github.com/acme/api, and keeps it as its main repo. To add acme/other next to it: `sbx up api --repo https://github.com/acme/api --repo acme/other`. For a sandbox of its own, pick another name")
     // The same repo, however it is written, is not "another one".
     await run(engine.up("api", { repo: "https://github.com/acme/api" }))
     expect(provider.requests).toHaveLength(1)

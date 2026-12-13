@@ -2,8 +2,9 @@
  * `sbx skill` and `sbx version`: the guide a coding agent follows to drive sbx, and the commands
  * that install it (install.ts).
  *
- * The guide is two texts: guide.md, what an agent reads first, and config.md, the reference for
- * the configuration, read when a task is about it. The table of settings in config.md is made
+ * The guide is guide.md, what an agent reads first and short enough to read whole, and topics
+ * read when a task is about one: commands.md (every option, every --json), profiles.md,
+ * schedules.md, images.md, and config.md, the reference for the configuration. The table of settings in config.md is made
  * from the settings themselves (core/settings.ts), so it cannot name one that does not exist.
  */
 import { parseArgs } from "node:util"
@@ -11,13 +12,21 @@ import pkg from "../../package.json" with { type: "json" }
 import { ownCommit } from "../core/pin.ts"
 import { settingsReference } from "../core/settings.ts"
 import { MACHINE_ONLY } from "../core/toml.ts"
+import commandsText from "./commands.md" with { type: "text" }
 import configText from "./config.md" with { type: "text" }
 import guideText from "./guide.md" with { type: "text" }
+import imagesText from "./images.md" with { type: "text" }
+import profilesText from "./profiles.md" with { type: "text" }
+import schedulesText from "./schedules.md" with { type: "text" }
 import { AGENTS, here, isAgent, remove, resultText, setup, status, statusText, type AgentId, type Scope } from "./install.ts"
 
 /** What `sbx skill show TOPIC` prints; the guide itself is the one without a name. */
 export const TOPICS: Readonly<Record<string, () => string>> = {
   guide: () => guideText,
+  commands: () => commandsText,
+  profiles: () => profilesText,
+  schedules: () => schedulesText,
+  images: () => imagesText,
   config: () => configText.replace("{{settings}}", settingsReference()).replace("{{machine_only}}", MACHINE_ONLY.map((key) => `\`${key}\``).join(", ")),
 }
 
