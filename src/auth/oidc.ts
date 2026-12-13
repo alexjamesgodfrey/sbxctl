@@ -206,6 +206,29 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     ...(options.also ?? []).map((other) => ({ issuer: issuerUrl(other.issuer), clientId: other.clientId, audience: other.audience, require: other.require, person: other.person })),
   ].map((spec) => ({ ...checker(spec), person: spec.person }))
 
+  /** Who someone with this (verified) email is among the profile's people; throws when they are none of them. */
+  const admitted = (email: string, subject: string): Identity => {
+    const admin = admins.includes(email)
+    if (!admin && !allow.includes(email) && !(domain && email.endsWith(`@${domain}`))) throw new Error(`${email} may not use this profile: whoever runs its control plane adds you to [auth] allow`)
+    // Someone let in by their domain whose name is a program's would be taken for it.
+    if ((options.also ?? []).some((other) => other.person !== undefined && other.person === (people[email] ?? personOf(email)))) {
+      throw new Error(`${email} would be called ${people[email] ?? personOf(email)} in sandboxes, which is a program's name in this profile: whoever runs its control plane names you, [auth.people] "${email}" = "<name>"`)
+    }
+    return { subject, email, person: people[email] ?? personOf(email), admin }
+  }
+
+  /** A sign-in the control plane made itself from one of this issuer's: the person, by email, as the profile has them now. */
+  const admit = (who: { readonly email?: string; readonly subject: string; readonly person?: string }): Identity => {
+    const email = (who.email ?? "").trim().toLowerCase()
+    if (!email) {
+      // A program of an `also` issuer has no email: it is its name, as long as the profile has it.
+      const program = (options.also ?? []).find((other) => other.person !== undefined && other.person === who.person)
+      if (program) return { subject: who.subject, person: program.person!, admin: false }
+      throw new Error("this sign-in names no email, which is how this profile knows its people")
+    }
+    return admitted(email, who.subject)
+  }
+
   /** Who each token was found to be, until it ends: the issuer is not asked about every request. */
   const known = new Map<string, { readonly identity: Identity; readonly until: number }>()
   const verify = async (token: string, more: { readonly accessToken?: string } = {}): Promise<Identity> => {
@@ -226,13 +249,7 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     }
     if (!email) throw new Error("your sign-in names no email, which is how this profile knows its people (sign in again with the scope email: `sbx login`)")
     if (verified === false || verified === "false") throw new Error(`${email} is not verified at ${by.issuer}`)
-    const admin = admins.includes(email)
-    if (!admin && !allow.includes(email) && !(domain && email.endsWith(`@${domain}`))) throw new Error(`${email} may not use this profile: whoever runs its control plane adds you to [auth] allow`)
-    // Someone let in by their domain whose name is a program's would be taken for it.
-    if ((options.also ?? []).some((other) => other.person !== undefined && other.person === (people[email] ?? personOf(email)))) {
-      throw new Error(`${email} would be called ${people[email] ?? personOf(email)} in sandboxes, which is a program's name in this profile: whoever runs its control plane names you, [auth.people] "${email}" = "<name>"`)
-    }
-    const identity: Identity = { subject: `${by.issuer === issuer ? "" : `${by.issuer}#`}${String(claims.sub ?? email)}`, email, person: people[email] ?? personOf(email), admin }
+    const identity = admitted(email, `${by.issuer === issuer ? "" : `${by.issuer}#`}${String(claims.sub ?? email)}`)
     // Not for long, so that someone taken off the issuer is not let in for hours.
     if (known.size > 10_000) known.clear()
     known.set(token, { identity, until: Math.min(Number(claims.exp), now() + 600) })
@@ -247,7 +264,7 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     ...(options.audience ? { audience: options.audience } : {}),
   })
 
-  return { kind: "auth", name: "oidc", description: `OpenID Connect at ${[issuer, ...issuers.slice(1).map((one) => one.issuer)].join(" and ")}`, signIn, verify }
+  return { kind: "auth", name: "oidc", description: `OpenID Connect at ${[issuer, ...issuers.slice(1).map((one) => one.issuer)].join(" and ")}`, signIn, verify, admit }
 
   /** One issuer: its keys, and what a token of it says, once its signature is checked. */
   function checker(spec: { readonly issuer: string; readonly clientId?: string | undefined; readonly audience?: string | undefined; readonly require?: Readonly<Record<string, string>> | undefined }) {

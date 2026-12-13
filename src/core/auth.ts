@@ -52,6 +52,14 @@ export interface AuthProvider {
    * with one.
    */
   readonly verify: (token: string, more?: { readonly accessToken?: string }) => Promise<Identity>
+  /**
+   * Who someone is among the profile's people, by the email a sign-in of this provider gave them
+   * before: for a token the control plane made itself from that sign-in (its OAuth server for MCP
+   * clients, control/mcp/oauth.ts), checked again on each use, so that someone taken off the
+   * profile is taken off there too. Throws, saying why, like `verify`. Without it, a provider's
+   * people can't use the control plane's MCP server.
+   */
+  readonly admit?: (who: { readonly email?: string; readonly subject: string; readonly person?: string }) => Identity
 }
 
 /** A person's name in sbx from their email: what stands before the `@`, made fit for an account. */

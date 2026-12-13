@@ -54,6 +54,12 @@ export interface ProfileConfig {
   /** Its gateway ([gateway]): its sandboxes' published ports served by its control plane, to
    * whoever signs in there and may use the profile. */
   readonly gateway?: Gateway
+  /**
+   * How a person signs in with a browser at its control plane's own address: its [gateway]
+   * domain and client_id, whether or not the gateway serves its sandboxes. For pages of the
+   * control plane itself: the dashboard, and the OAuth server MCP clients sign people in with.
+   */
+  readonly browserSignIn?: Gateway
   /** Its control plane as the config names it, in use or not, and its providers as they are
    * without one: what a profile that builds on this one starts from. */
   readonly direct?: { readonly control?: Control; readonly providers: ReadonlyArray<ProviderDefinition> }
@@ -147,6 +153,8 @@ export interface ProfileInput {
   readonly control?: Control
   /** Serve the sandboxes' published ports at https://<sandbox>.<domain> from the control plane. */
   readonly gateway?: Gateway
+  /** How a browser signs in at the control plane's own address (its dashboard, MCP clients' OAuth); the gateway's when it has one. */
+  readonly browserSignIn?: Gateway
   readonly provider?: ProviderDefinition
   /**
    * More providers a sandbox of this profile can be made on, next to `provider`, which stays the
@@ -342,6 +350,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   if (auth !== undefined && auth?.kind !== "auth") refuse("auth is an auth provider, such as oidc({ issuer, clientId, allow })")
   const gateway: Gateway | undefined = pick("gateway") ?? base?.gateway
   if (gateway !== undefined && (!GATEWAY_DOMAIN_RE.test(gateway.domain) || !gateway.clientId)) refuse(`gateway needs a domain (the control plane's own name, such as "sbx.example.com") and a client_id, got ${JSON.stringify({ domain: gateway.domain, clientId: gateway.clientId })}`)
+  const browserSignIn: Gateway | undefined = gateway ?? pick("browserSignIn") ?? base?.browserSignIn
   return {
     name,
     base: baseName,
@@ -355,6 +364,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     ...(auth ? { auth } : {}),
     ...(control ? { control } : {}),
     ...(gateway ? { gateway } : {}),
+    ...(browserSignIn?.auth ? { browserSignIn } : {}),
     direct: { ...(given?.url ? { control: given } : {}), providers: direct },
     source: origin.source ?? "",
     ...(origin.repo ? { repo: origin.repo } : {}),

@@ -675,7 +675,46 @@ drives sbx through it without spawning it:
 | `POST /v1/connect`, `POST /v1/secret`, `GET /v1/me` | a way in to a port of a running sandbox; keep or look for a provider secret; who you are |
 
 A request to a team's control plane carries the issuer's ID token as `Authorization: Bearer`
-(`SBX_TOKEN` gives `sbx` one in place of `sbx login`, for a script).
+(`SBX_TOKEN` gives `sbx` one in place of `sbx login`, for a script). `GET /v1/openapi.json` is the
+whole REST API as an OpenAPI 3.1 document.
+
+**As an MCP server.** Everything above is also an MCP server, at `/mcp`: Claude, ChatGPT, Codex
+or any MCP client uses the control plane with nothing of sbx on its machine. Each command, each
+resource of the API and each route of a profile's board is an operation, and the server shows them
+two ways:
+
+- `/mcp`, **code mode** (the default, as Cloudflare's own server does it): two tools, about a
+  thousand tokens. `search` finds operations by what they are for and gives each as a TypeScript
+  signature; `execute` runs a short JavaScript program that calls them (`await sbx.up({ name:
+  "api" })`), in QuickJS, with no network, files or timers, so one step can make a sandbox, run
+  something in it and tag it, and only what the program returns comes back to the model.
+- `/mcp?mode=tools`: every operation as a tool of its own, with its input and output schema and
+  what it does (read-only, destructive, idempotent), for a client that composes tools itself.
+
+Each call runs as the person signed in, exactly as the same command or route would. It speaks
+MCP 2026-07-28 (each request stands alone, `server/discover`, the `Mcp-Method` and `Mcp-Name`
+headers) and the earlier versions that start with `initialize`, on the same endpoint, and keeps no
+session: any instance answers any request. A long call (a sandbox woken) is a stream that shows
+what it is doing.
+
+On a team's control plane, an MCP client signs the person in by itself: the control plane is an
+OAuth 2.1 server for its own MCP endpoint (`/.well-known/oauth-protected-resource/mcp`,
+`/.well-known/oauth-authorization-server`). A client says who it is with a Client ID Metadata
+Document or registers (`/oauth/register`); the person signs in in the browser with the profile's
+own `[auth]` provider (through `[gateway] domain` and `client_id`, the same sign-in the gateway and
+the dashboard use, whether or not the gateway is on), is asked whether the app may act for them,
+and the app gets a token for the MCP endpoint alone (an hour), with a refresh token that changes
+each time it is used. Scopes: `sbx:read`, and `sbx:write` for anything that changes something. Who
+may is the profile's people, checked again on every call. A program already signed in to the
+issuer exchanges that sign-in for a token at `/oauth/token` (RFC 8693) without a browser.
+
+```sh
+claude mcp add --transport http sbx https://sbx.example.com/mcp      # Claude Code: it signs you in
+# ChatGPT: Settings → Apps → Create, with https://sbx.example.com/mcp and OAuth
+```
+
+On your own machine, `sbx serve` (loopback, no `[auth]`) is an MCP server for you with no sign-in,
+and only for pages on this machine: `claude mcp add --transport http sbx http://127.0.0.1:8321/mcp`.
 
 **A program as a caller.** A workflow has no email to be let in by. An issuer that signs in
 programs is named as one more issuer, with the name everything it signs for goes by:

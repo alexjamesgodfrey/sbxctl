@@ -21,6 +21,7 @@
  * secret is written or looked for, never read back, and a sidecar is not reachable from here.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto"
+import { readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { join, resolve } from "node:path"
 import { stringify } from "smol-toml"
@@ -44,10 +45,15 @@ import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
 import { boardSettingsOf } from "../plugins/board/index.ts"
-import { gateway, hostOf, page as gatewayPage, type GatewaySocket } from "./gateway.ts"
+import { gateway, gatewayKey, hostOf, page as gatewayPage, type GatewaySocket } from "./gateway.ts"
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
 import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
+import { ALL_SCOPES, inputOf, operations, OpError, routeOf, type Kit, type OpContext, type Operation } from "./api/index.ts"
+import { openapiOf } from "./api/openapi.ts"
+import { mcp } from "./mcp/server.ts"
+import { MCP_PATH, oauth, type GrantStore } from "./mcp/oauth.ts"
+import guideText from "../skill/guide.md" with { type: "text" }
 import {
   computeFacets,
   createTrackingReader,
@@ -177,6 +183,24 @@ class Refused extends Error {
   ) {
     super(message)
   }
+}
+
+/** A list that what a command says on stderr is kept in, and that hands each whole line to `progress` as it comes. */
+const linesTo = (progress?: (line: string) => void): string[] => {
+  const chunks: string[] = []
+  if (!progress) return chunks
+  let partial = ""
+  const push = chunks.push.bind(chunks)
+  chunks.push = (...items: string[]) => {
+    for (const item of items) {
+      partial += item
+      const lines = partial.split("\n")
+      partial = lines.pop() ?? ""
+      for (const line of lines) if (line.trim()) progress(line.replace(/^sbx(ctl)?: /, ""))
+    }
+    return push(...items)
+  }
+  return chunks
 }
 
 const json = (value: unknown, status = 200) => new Response(`${JSON.stringify(value)}\n`, { status, headers: { "content-type": "application/json", "cache-control": "no-store" } })
@@ -719,18 +743,18 @@ export const serve = (options: ServeOptions) => {
   }
 
   /** One command to its end: what it printed, and the document that was, when it printed one. */
-  const finish = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
+  const finish = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, progress?: (line: string) => void) => {
     takes(who, argv)
-    const done = await complete(who, argv, stdin)
+    const done = await complete(who, argv, stdin, {}, progress)
     if (done.exit === 0 && changes(argv)) await reload()
     if (done.exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
     return done
   }
   /** Run one command in-process with isolated env, stdin, stdout/stderr, root, and warm stores. */
-  const completeInProcess = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+  const completeInProcess = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}, progress?: (line: string) => void) => {
     const fullArgv = [...(bare(who.profile) ? [] : ["-p", who.profile.name]), ...argv]
     const stdoutChunks: string[] = []
-    const stderrChunks: string[] = []
+    const stderrChunks = linesTo(progress)
     const exit = await withRequestContext(
       {
         env: requestEnv(who, argv, more),
@@ -756,10 +780,17 @@ export const serve = (options: ServeOptions) => {
   }
 
   /** The same without asking whether a client may send it: for what this process starts itself. */
-  const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
-    if (inProcess) return completeInProcess(who, argv, stdin, more)
+  const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}, progress?: (line: string) => void) => {
+    if (inProcess) return completeInProcess(who, argv, stdin, more, progress)
     const child = start(who, argv, stdin, more)
-    const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), new Response(child.stderr as ReadableStream<Uint8Array>).text(), child.exited])
+    const stderrText = async () => {
+      const chunks = linesTo(progress)
+      const decoder = new TextDecoder()
+      for await (const chunk of child.stderr as unknown as AsyncIterable<Uint8Array>) chunks.push(decoder.decode(chunk, { stream: true }))
+      chunks.push(decoder.decode())
+      return chunks.join("")
+    }
+    const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), stderrText(), child.exited])
     let document: unknown
     try {
       document = JSON.parse(stdout)
@@ -1037,104 +1068,6 @@ export const serve = (options: ServeOptions) => {
   // Profiles made here later are acted on too, from the next minute on.
   const wakes = wakeEvery > 0 && (now.scheduled.length || catalogState) ? setInterval(() => now.scheduled.forEach((profile) => void wakeDue(profile)), wakeEvery) : undefined
 
-  /** A request's JSON body, when it has one; {} when it has none. */
-  const bodyOf = async (request: Request): Promise<Record<string, unknown>> => {
-    const raw = await request.text()
-    if (!raw.trim()) return {}
-    let body: unknown
-    try {
-      body = JSON.parse(raw)
-    } catch {
-      throw new Refused(400, "the request is a JSON object")
-    }
-    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Refused(400, "the request is a JSON object")
-    return body as Record<string, unknown>
-  }
-  /** One command for a resource, answered with the document it printed, or with what it said went wrong. */
-  const command = async (request: Request, profile: string | undefined, argv: string[], stdin?: string) => {
-    const who = await caller(request, profile)
-    const done = await finish(who, argv, stdin)
-    if (done.exit === 0) return { ok: true as const, document: done.document ?? {} }
-    const said = done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx ${argv.slice(0, 2).join(" ")} failed (exit ${done.exit})`
-    return { ok: false as const, status: done.exit === 1 || done.exit === 2 ? (/only an admin|only they|is not yours|may not/.test(said) ? 403 : 400) : 502, error: said }
-  }
-  const answer = (done: Awaited<ReturnType<typeof command>>) => (done.ok ? json(done.document) : json({ error: done.error }, done.status))
-  /** A setting's value as `sbx profile set` takes it: TOML. */
-  const literal = (value: unknown) => {
-    if (value === undefined || value === null) throw new Refused(400, "a setting is set to a value (to take one out: unset)")
-    return stringify({ v: value }).replace(/^v = /, "").trim()
-  }
-  const adminFlag = (value: unknown): string[] => (value === true ? ["--admin"] : value === false ? ["--not-admin"] : [])
-  const flag = (name: string, value: unknown): string[] => (value === undefined || value === null || value === false ? [] : value === true ? [`--${name}`] : [`--${name}`, String(value)])
-
-  /**
-   * The profiles and the team, as resources (a client's machine has these as `sbx profile ...` and
-   * `sbx team ...`, which reach the same commands):
-   *
-   *   GET    /v1/profiles                  profile ls
-   *   POST   /v1/profiles                  profile add: { name, provider?, repo?, like?, settings?, dryRun? }
-   *   GET    /v1/profiles/NAME             profile settings
-   *   PATCH  /v1/profiles/NAME             profile set and unset: { set?: { "section.key": value }, unset?: [...], team? }
-   *   DELETE /v1/profiles/NAME             profile rm
-   *   GET    /v1/profiles/NAME/history     profile history
-   *   GET    /v1/team                      team ls
-   *   POST   /v1/team                      team add: { email, admin?, name? } (admin false: no longer one)
-   *   PUT    /v1/team/EMAIL                the same, for that email
-   *   DELETE /v1/team/EMAIL                team rm
-   */
-  const manage = async (request: Request, path: string, url: URL): Promise<Response | undefined> => {
-    const method = request.method
-    if (path === "/v1/profiles") {
-      if (method === "GET") return answer(await command(request, url.searchParams.get("profile") ?? undefined, ["profile", "ls", "--json"]))
-      if (method !== "POST") return json({ error: `${method} /v1/profiles: GET lists them, POST makes one` }, 405)
-      const body = await bodyOf(request)
-      if (typeof body.name !== "string" || !body.name) throw new Refused(400, 'a profile is made with { "name": NAME, ... }')
-      if (body.settings !== undefined && (typeof body.settings !== "object" || body.settings === null || Array.isArray(body.settings))) throw new Refused(400, '"settings" is its sections, as a config.toml\'s [profiles.NAME] has them: { "sandbox": { "repo": "acme/app" } }')
-      const argv = ["profile", "add", body.name, ...flag("provider", body.provider), ...flag("repo", body.repo), ...flag("like", body.like), ...flag("dry-run", body.dryRun), ...(body.settings ? ["--settings", "-"] : []), "--json"]
-      const done = await command(request, undefined, argv, body.settings ? JSON.stringify(body.settings) : undefined)
-      return done.ok ? json(done.document, 201) : answer(done)
-    }
-    const one = /^\/v1\/profiles\/([a-z][a-z0-9-]{0,19})(\/history)?$/.exec(path)
-    if (one) {
-      const name = one[1]!
-      if (one[2]) return method === "GET" ? answer(await command(request, name, ["profile", "history", name, "--json"])) : json({ error: "GET only" }, 405)
-      if (method === "GET") return answer(await command(request, name, ["profile", "settings", name, "--json"]))
-      if (method === "DELETE") return answer(await command(request, name, ["profile", "rm", name, "--json"]))
-      if (method !== "PATCH") return json({ error: `${method} /v1/profiles/${name}: GET, PATCH or DELETE` }, 405)
-      const body = await bodyOf(request)
-      const set = body.set ?? {}
-      const unset = body.unset ?? []
-      if (typeof set !== "object" || set === null || Array.isArray(set) || !Array.isArray(unset) || unset.some((key) => typeof key !== "string")) throw new Refused(400, '{ "set": { "section.key": value }, "unset": ["section.key"] }')
-      const steps = [...Object.entries(set as Record<string, unknown>).map(([key, value]) => ["profile", "set", name, key, "--", literal(value)]), ...(unset as string[]).map((key) => ["profile", "unset", name, key])]
-      if (!steps.length) throw new Refused(400, "nothing to change: { \"set\": {...} } or { \"unset\": [...] }")
-      // One at a time, in order: what was changed before one is refused stays changed, and is said.
-      const changes: unknown[] = []
-      for (const step of steps) {
-        const argv = [...step.slice(0, step.indexOf("--") < 0 ? step.length : step.indexOf("--")), ...(body.team ? ["--team"] : []), "--json", ...(step.includes("--") ? ["--", step[step.length - 1]!] : [])]
-        const done = await command(request, name, argv)
-        if (!done.ok) return json({ error: done.error, changes }, done.status)
-        changes.push(done.document)
-      }
-      return json({ profile: name, changes })
-    }
-    if (path === "/v1/team") {
-      if (method === "GET") return answer(await command(request, undefined, ["team", "ls", "--json"]))
-      if (method !== "POST") return json({ error: `${method} /v1/team: GET lists who may sign in, POST adds someone` }, 405)
-      const body = await bodyOf(request)
-      if (typeof body.email !== "string") throw new Refused(400, 'someone is added with { "email": EMAIL, "admin"?: true, "name"?: NAME }')
-      return answer(await command(request, undefined, ["team", "add", body.email, ...adminFlag(body.admin), ...flag("name", body.name), "--json"]))
-    }
-    const member = /^\/v1\/team\/([^/]+)$/.exec(path)
-    if (member) {
-      const email = decodeURIComponent(member[1]!)
-      if (method === "DELETE") return answer(await command(request, undefined, ["team", "rm", email, "--json"]))
-      if (method !== "PUT") return json({ error: `${method} /v1/team/${email}: PUT or DELETE` }, 405)
-      const body = await bodyOf(request)
-      return answer(await command(request, undefined, ["team", "add", email, ...adminFlag(body.admin), ...flag("name", body.name), "--json"]))
-    }
-    return undefined
-  }
-
   const gate = gateway({
     profiles: async () => {
       const all: ProfileConfig[] = []
@@ -1158,12 +1091,14 @@ export const serve = (options: ServeOptions) => {
     },
     keyPath: join(STATE_DIR, "gateway.key"),
     dashboard: dashboardEnabled,
+    // The control plane's own pages sign people in with the default profile's browser client (or any profile's).
+    controlSignIn: () => (now.home.browserSignIn ? now.home : [...now.profiles.values()].find((profile) => profile.browserSignIn)),
     say,
   })
 
   type DashboardAccess =
     | { readonly kind: "token" | "local" | "internal"; readonly allProfiles: true; readonly signedIn: false; readonly person?: undefined; readonly email?: undefined }
-    | { readonly kind: "user"; readonly request: Request; readonly who: Caller; readonly allProfiles: boolean; readonly signedIn: boolean; readonly person: string; readonly email: string | null }
+    | { readonly kind: "user"; readonly admits: (name: string) => Promise<boolean>; readonly who: Caller; readonly allProfiles: boolean; readonly signedIn: boolean; readonly person: string; readonly email: string | null }
     | { readonly kind: "browser"; readonly allProfiles: boolean; readonly signedIn: true; readonly person: string; readonly email: string | null }
 
   const dashboardAccess = async (request: Request, isApi: boolean): Promise<DashboardAccess> => {
@@ -1176,7 +1111,7 @@ export const serve = (options: ServeOptions) => {
       const who = await caller(request, undefined)
       return {
         kind: "user",
-        request,
+        admits: (name: string) => admits(request, name),
         who,
         allProfiles: !who.identity || who.identity.admin,
         signedIn: who.identity !== null,
@@ -1222,7 +1157,7 @@ export const serve = (options: ServeOptions) => {
           // Determine which profiles this caller may see.
           const visibleProfiles = new Map<string, ProfileConfig>()
           for (const [name, profile] of now.profiles) {
-            if (!access.allProfiles && access.kind === "user" && name !== access.who.profile.name && !(await admits(access.request, name))) {
+            if (!access.allProfiles && access.kind === "user" && name !== access.who.profile.name && !(await access.admits(name))) {
               continue
             }
             visibleProfiles.set(name, profile)
@@ -1341,58 +1276,341 @@ export const serve = (options: ServeOptions) => {
     }
   }
 
+  // ---------------------------------------------------------------- the API (control/api), and MCP
+
+  /**
+   * Who asked, for a profile: a REST request's sign-in, which the profile checks; or the person an
+   * MCP token names, whom the profile lets in by their email (its people and team as they are now).
+   */
+  const askerOf = (ctx: OpContext, profile: string | undefined): Promise<Caller> => (ctx.asked.identity === undefined ? caller(ctx.asked.request!, profile) : callerByIdentity(ctx.asked.identity, profile))
+  const callerByIdentity = async (identity: Identity | null, name: string | undefined): Promise<Caller> => {
+    const profile = name ? now.profiles.get(name) : now.home
+    if (!profile) throw new Refused(404, `this control plane has no profile called ${name}: ${now.profiles.size ? `it serves ${[...now.profiles.keys()].join(", ")}` : "it has none yet (`sbx profile add NAME --control`)"}`)
+    if (!profile.auth || identity === null) return { profile, identity: null, person: {} }
+    if (!profile.auth.admit) throw new Refused(403, `profile ${profile.name}'s auth provider can't say who someone is without their own sign-in, so it is not used through MCP`)
+    let admitted: Identity
+    try {
+      admitted = profile.auth.admit({ ...(identity.email ? { email: identity.email } : {}), subject: identity.subject, person: identity.person })
+    } catch (cause) {
+      throw new Refused(403, `you may not use profile ${profile.name}: ${text(cause)}`)
+    }
+    if (bare(profile)) return { profile, identity: admitted, person: {} }
+    const [settings, team] = await Promise.all([settingsOf(profile, admitted.person), teamOf(profile)])
+    return { profile: withTeamOf(profile, team), identity: admitted, person: {}, settings, team }
+  }
+  /** Whether whoever asked may use a profile (the profile's own word). */
+  const mayUse = async (ctx: OpContext, name: string): Promise<boolean> => {
+    if (ctx.asked.identity === undefined) return admits(ctx.asked.request!, name)
+    const identity = ctx.asked.identity
+    const profile = now.profiles.get(name)
+    if (!profile?.auth || identity === null) return true
+    try {
+      return Boolean(profile.auth.admit?.({ ...(identity.email ? { email: identity.email } : {}), subject: identity.subject, person: identity.person }))
+    } catch {
+      return false
+    }
+  }
+  /** What the dashboard shows whoever asked. */
+  const dashboardAccessOf = async (ctx: OpContext): Promise<DashboardAccess> => {
+    if (ctx.asked.identity === undefined) return dashboardAccess(ctx.asked.request!, true)
+    if (ctx.asked.identity === null) return { kind: "local", allProfiles: true, signedIn: false }
+    const who = await callerByIdentity(ctx.asked.identity, undefined)
+    const identity = who.identity ?? ctx.asked.identity
+    return { kind: "user", admits: (name) => mayUse(ctx, name), who, allProfiles: identity.admin, signedIn: true, person: identity.person, email: identity.email ?? null }
+  }
+  const positive = (value: unknown, name: string): number | undefined => {
+    if (value === undefined || value === null || value === "") return undefined
+    const number = Number(value)
+    if (!Number.isFinite(number) || number < 1) throw new Refused(400, `${name} must be a positive number`)
+    return number
+  }
+  const SANDBOX_NAME = /^[a-z0-9][a-z0-9-]{0,30}$/
+  const telemetrySandbox = (sandbox: string) => {
+    if (!SANDBOX_NAME.test(sandbox)) throw new Refused(400, `${JSON.stringify(sandbox)} is not a sandbox's name`)
+    return sandbox
+  }
+  const about = (): About => ({ name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn })
+
+  const kit: Kit = {
+    profiles: () => [...now.profiles.keys()],
+    signsIn: () => now.signIn !== null,
+    command: async (ctx, profile, argv, stdin) => finish(await askerOf(ctx, profile), argv, stdin, ctx.progress),
+    me: async (ctx, profile) => {
+      const who = await askerOf(ctx, profile)
+      return { person: who.identity?.person ?? me(), email: who.identity?.email ?? null, admin: who.identity?.admin ?? true, signedIn: who.identity !== null } satisfies Me
+    },
+    about: () => about() as unknown as Record<string, unknown>,
+    // The profiles as a person's machine uses them, with their own settings in: what lets a
+    // machine with nothing but a sign-in use them (`sbx login`). Only for a configuration that is
+    // data: code runs where it is read, and is not handed out.
+    config: async (ctx, profile) => {
+      const who = await askerOf(ctx, profile)
+      const { root, profiles, defaultProfile = "" } = now
+      if (!root.toml) throw new OpError(404, "this control plane's configuration is code, which it does not hand out: a machine uses its profiles with a config of its own ([control] url)")
+      const all: Record<string, unknown> = {}
+      for (const name of profiles.keys()) {
+        // Only what they may use: a profile that would refuse them is not theirs to be handed.
+        if (who.identity && name !== who.profile.name && !(await mayUse(ctx, name))) continue
+        const settings = who.identity ? (name === who.profile.name ? who.settings : await settingsOf(profiles.get(name)!, who.identity.person)) : undefined
+        const team = who.identity ? (name === who.profile.name ? who.team : await teamOf(profiles.get(name)!)) : undefined
+        all[name] = sectionsForClient(root.toml, name, settings, team)
+      }
+      return { defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, person: who.identity?.person ?? me() }
+    },
+    commands: async (ctx, profile) => {
+      const who = await askerOf(ctx, profile)
+      const added = who.profile.plugins.flatMap((plugin) => (plugin.commands ?? []).filter((one) => !one.internal).map((one) => ({ name: one.name, args: one.positionals ?? "", summary: one.summary, plugin: plugin.id, options: Object.keys(one.options ?? {}).map((o) => `--${o}`), control: one.remote ? "forward" : "local" })))
+      return { commands: COMMANDS, profile: who.profile.name, pluginCommands: added }
+    },
+    secret: async (ctx, profile, body) => secret(await askerOf(ctx, profile), body),
+    connect: async (ctx, profile, body) => connect(await askerOf(ctx, profile), body),
+    telemetry: {
+      list: async (ctx, profile, filter) => {
+        const who = await askerOf(ctx, profile)
+        const staleSeconds = positive(filter.staleSeconds, "staleSeconds")
+        const active = filter.active === true || filter.active === "true" || filter.active === "1" ? true : filter.active === false || filter.active === "false" || filter.active === "0" ? false : undefined
+        const store = getTelemetryStore()
+        const sandboxes = await store.listLatest({
+          profile: who.profile.name,
+          ...(filter.sandbox ? { sandbox: String(filter.sandbox) } : {}),
+          ...(filter.state ? { state: String(filter.state) } : {}),
+          ...(active !== undefined ? { active } : {}),
+          ...(staleSeconds !== undefined ? { staleSeconds } : {}),
+        })
+        return { profile: who.profile.name, dialect: store.dialect, database: store.description, sandboxes }
+      },
+      agents: async (ctx, profile, filter) => {
+        const who = await askerOf(ctx, profile)
+        const sessions = await getTelemetryStore().listAgentSessions({
+          profile: who.profile.name,
+          ...(filter.sandbox ? { sandbox: String(filter.sandbox) } : {}),
+          ...(filter.state ? { state: String(filter.state) } : {}),
+          ...(filter.app ? { app: String(filter.app) } : {}),
+        })
+        return { profile: who.profile.name, sessions }
+      },
+      sandbox: async (ctx, profile, sandbox, options) => {
+        const who = await askerOf(ctx, profile)
+        telemetrySandbox(sandbox)
+        const historyLimit = options.history === undefined || options.history === null || options.history === "" ? 0 : Number(options.history)
+        if (!Number.isInteger(historyLimit) || historyLimit < 0 || historyLimit > 1000) throw new Refused(400, "history must be an integer between 0 and 1000")
+        let since: string | undefined
+        if (options.since) {
+          const parsed = Date.parse(String(options.since))
+          if (!Number.isFinite(parsed)) throw new Refused(400, "since must be an ISO 8601 timestamp")
+          since = new Date(parsed).toISOString()
+        }
+        const staleSeconds = positive(options.staleSeconds, "staleSeconds")
+        const data = await getTelemetryStore().getSandbox(who.profile.name, sandbox, { historyLimit, since, staleSeconds })
+        if (!data.latest) throw new OpError(404, `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}`)
+        return { profile: who.profile.name, sandbox, ...data }
+      },
+      remove: async (ctx, profile, sandbox) => {
+        const who = await askerOf(ctx, profile)
+        telemetrySandbox(sandbox)
+        const store = getTelemetryStore()
+        const existing = await store.getSandbox(who.profile.name, sandbox)
+        if (who.identity && !who.identity.admin && existing.latest && existing.latest.owner && account(existing.latest.owner) !== account(who.identity.person)) {
+          throw new Refused(403, `only an admin or ${existing.latest.owner} may delete telemetry for ${sandbox}`)
+        }
+        if (!existing.latest) throw new OpError(404, `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}`)
+        await store.deleteSandbox(who.profile.name, sandbox)
+        return { deleted: true, profile: who.profile.name, sandbox }
+      },
+    },
+    dashboard: {
+      sandboxes: async (ctx, search) => {
+        const access = await dashboardAccessOf(ctx)
+        const filters = filtersFromSearch(search)
+        const loaded = await loadDashboardData(access, filters)
+        if (!hasNarrowingFilter(filters) && access.allProfiles) {
+          try {
+            getDashboardHistory().maybeRecordLiveSnapshot(loaded)
+          } catch {
+            // Best-effort live snapshot recording.
+          }
+        }
+        const sandboxes = filterSandboxes(loaded.sandboxes, filters)
+        const groupParam = search.get("groupBy")
+        const groupBy = GROUP_FIELDS.includes(groupParam as GroupByField) ? (groupParam as GroupByField) : undefined
+        return {
+          fetchedAt: new Date().toISOString(),
+          region: trackingReader?.region ?? (process.env.AWS_REGION?.trim() || DEFAULT_TRACKING_REGION),
+          sources: loaded.sources,
+          sandboxes,
+          facets: computeFacets(loaded.sandboxes),
+          summary: summarizeSandboxes(sandboxes, groupBy),
+        }
+      },
+      sandbox: async (ctx, id) => {
+        if (!id) throw new Refused(400, "missing sandbox identifier")
+        const access = await dashboardAccessOf(ctx)
+        const loaded = await loadDashboardData(access)
+        const sandbox = loaded.sandboxes.find((item) => item.sandbox_id === id) ?? loaded.sandboxes.find((item) => item.name === id)
+        if (!sandbox) throw new OpError(404, `Sandbox "${id}" was not found.`)
+        return { sandbox }
+      },
+      history: async (ctx, search) => {
+        const access = await dashboardAccessOf(ctx)
+        return (await getDashboardHistory().loadHistory({
+          range: search.get("range"),
+          seriesBy: search.get("seriesBy"),
+          basis: search.get("basis"),
+          filters: filtersFromSearch(search),
+          loadSandboxes: () => loadDashboardData(access),
+          allowRecord: access.allProfiles,
+        })) as unknown as Record<string, unknown>
+      },
+    },
+    board: async (ctx, profile, method, path, query, body) => {
+      const name = profile ?? now.defaultProfile
+      if (!name || !now.profiles.has(name)) throw new Refused(404, `this control plane has no profile called ${name}: it serves ${[...now.profiles.keys()].join(", ")}`)
+      const who = await askerOf(ctx, name)
+      const search = new URLSearchParams()
+      for (const [key, value] of Object.entries(query)) {
+        if (value === undefined || value === null) continue
+        for (const one of Array.isArray(value) ? value : [value]) search.append(key, typeof one === "object" ? JSON.stringify(one) : String(one))
+      }
+      const request = new Request(`http://127.0.0.1/v1/board/${encodeURIComponent(name)}${path}${search.size ? `?${search}` : ""}`, {
+        method,
+        headers: { accept: "application/json", ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      })
+      const answer = await getBoardHost().handleRequest(name, request, { kind: "user", person: who.identity?.person ?? me(), admin: who.identity?.admin ?? true })
+      const raw = await answer.text()
+      let parsed: unknown = raw
+      try {
+        parsed = raw ? JSON.parse(raw) : {}
+      } catch {
+        parsed = raw
+      }
+      return { status: answer.status, body: parsed }
+    },
+    boards: async (ctx, profile, origin) => {
+      const who = await askerOf(ctx, profile)
+      const base = process.env.SBX_CONTROL_PUBLIC_URL?.trim().replace(/\/+$/, "") || origin || (ctx.asked.request ? new URL(ctx.asked.request.url).origin : "")
+      const visible: Array<{ profile: string; url: string }> = []
+      for (const name of now.profiles.keys()) {
+        if (who.identity && name !== who.profile.name && !(await mayUse(ctx, name))) continue
+        visible.push({ profile: name, url: `${base}/v1/board/${name}` })
+      }
+      return { profiles: visible }
+    },
+  }
+
+  /** The board's OpenAPI document, read once from a board of its own in memory (it is the same for every profile). */
+  let boardDocument: unknown
+  void createBoardHost({ memory: true })
+    .handleRequest("_", new Request("http://127.0.0.1/v1/board/_/openapi.json"), { kind: "public" })
+    .then((answer) => answer.json())
+    .then((document) => {
+      boardDocument = document
+      madeOps = undefined
+    })
+    .catch((cause) => say(`the board's operations are not served over MCP: its OpenAPI document was not read: ${text(cause)}`))
+
+  /** Every operation, for what is served now: made again when that changes. */
+  let madeOps: { readonly for: Serving; readonly ops: ReadonlyArray<Operation> } | undefined
+  const ops = (): ReadonlyArray<Operation> => {
+    if (madeOps?.for === now) return madeOps.ops
+    const pluginCommands = [...now.profiles.values()].flatMap((profile) => [
+      ...profile.plugins.flatMap((plugin) => (plugin.commands ?? []).map((command) => ({ plugin: plugin.id, command, profiles: [profile.name] }))),
+      ...providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile).flatMap((provider) => (provider.commands ?? []).map((command) => ({ plugin: provider.name, command, profiles: [profile.name] }))),
+    ])
+    const list = operations({ signsIn: now.signIn !== null, pluginCommands, ...(boardDocument ? { boards: { profiles: [...now.profiles.keys()], openapi: boardDocument } } : {}) })
+    madeOps = { for: now, ops: list }
+    return list
+  }
+
+  /** This control plane's address as whoever asked reached it: the issuer and resource of its OAuth. */
+  const originOf = (request: Request) => {
+    const set = process.env.SBX_CONTROL_PUBLIC_URL?.trim().replace(/\/+$/, "")
+    if (set) return set
+    const host = (request.headers.get("host") ?? new URL(request.url).host).toLowerCase()
+    return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host) ? `http://${host}` : `https://${host}`
+  }
+
+  /** Where the grants of MCP clients' refresh tokens are kept: with the profiles, or (with nowhere for them) on this machine. */
+  const grantsPath = join(STATE_DIR, "mcp-grants.json")
+  const grantStore = (): GrantStore => {
+    const state = catalogState ?? now.home.state
+    if (state) return { get: (id) => state.get(`mcp/grant/${id}`), put: async (id, value) => void (await state.put(`mcp/grant/${id}`, value)), delete: (id) => state.delete(`mcp/grant/${id}`) }
+    const read = (): Record<string, string> => {
+      try {
+        return JSON.parse(readFileSync(grantsPath, "utf8")) as Record<string, string>
+      } catch {
+        return {}
+      }
+    }
+    const write = (all: Record<string, string>) => writeFileSync(grantsPath, JSON.stringify(all), { mode: 0o600 })
+    return {
+      get: async (id) => read()[id] ?? null,
+      put: async (id, value) => write({ ...read(), [id]: value }),
+      delete: async (id) => {
+        const all = read()
+        delete all[id]
+        write(all)
+      },
+    }
+  }
+  let mcpKey: Buffer | undefined
+  const auth = oauth({
+    key: () => (mcpKey ??= gatewayKey(join(STATE_DIR, "mcp.key"))),
+    grants: grantStore,
+    session: (request) => {
+      const session = gate.dashboardSession(request)
+      return session ? { person: session.p, ...(session.e ? { email: session.e } : {}) } : null
+    },
+    signIn: (request, to) => gate.controlSignIn(request, to),
+    admit: (who) => {
+      const signIn = now.home.auth
+      if (!signIn?.admit) throw new Error("this control plane's sign-in can't say who someone is without their own sign-in")
+      return signIn.admit(who)
+    },
+    exchange: async (token, accessToken) => {
+      const signIn = now.home.auth
+      if (!signIn) throw new Error("nobody signs in to this control plane")
+      return signIn.verify(token, accessToken ? { accessToken } : {})
+    },
+    say,
+  })
+  const mcpServer = mcp({
+    operations: ops,
+    kit,
+    signsIn: () => now.signIn !== null,
+    authenticate: async (request) => {
+      if (now.signIn === null) return { identity: null, scopes: ALL_SCOPES }
+      const origin = originOf(request)
+      const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
+      if (!token) return auth.unauthorized(origin)
+      const claims = auth.verify(token, `${origin}${MCP_PATH}`)
+      if (!claims) return auth.unauthorized(origin, { code: "invalid_token", description: "this token is not one this server made for its MCP endpoint, or it is over: sign in again" })
+      return { identity: { subject: claims.sub, ...(claims.email ? { email: claims.email } : {}), person: claims.person, admin: false }, scopes: claims.scope.split(" ") }
+    },
+    insufficient: (request, scopes, description) => auth.insufficient(originOf(request), scopes, description),
+    guide: () => guideText,
+    say,
+  })
+
+  /** The dashboard's API for a browser signed in on the control plane's host: the same operations. */
   const handleDashboardApi = async (request: Request, subPath: string, url: URL): Promise<Response | undefined> => {
     if (request.method !== "GET") return undefined
-    if (subPath === "/sandboxes") {
-      const access = await dashboardAccess(request, true)
-      const filters = filtersFromSearch(url.searchParams)
-      const loaded = await loadDashboardData(access, filters)
-      if (!hasNarrowingFilter(filters) && access.allProfiles) {
+    const ctx: OpContext = { kit, asked: { request } }
+    try {
+      if (subPath === "/sandboxes") return json(await kit.dashboard.sandboxes(ctx, url.searchParams))
+      if (subPath === "/history") return json(await kit.dashboard.history(ctx, url.searchParams))
+      if (subPath.startsWith("/sandboxes/")) {
+        let id: string
         try {
-          getDashboardHistory().maybeRecordLiveSnapshot(loaded)
+          id = decodeURIComponent(subPath.slice("/sandboxes/".length))
         } catch {
-          // Best-effort live snapshot recording.
+          throw new Refused(400, "invalid sandbox identifier")
         }
+        return json(await kit.dashboard.sandbox(ctx, id))
       }
-      const sandboxes = filterSandboxes(loaded.sandboxes, filters)
-      const groupParam = url.searchParams.get("groupBy")
-      const groupBy = GROUP_FIELDS.includes(groupParam as GroupByField) ? (groupParam as GroupByField) : undefined
-      return json({
-        fetchedAt: new Date().toISOString(),
-        region: trackingReader?.region ?? (process.env.AWS_REGION?.trim() || DEFAULT_TRACKING_REGION),
-        sources: loaded.sources,
-        sandboxes,
-        facets: computeFacets(loaded.sandboxes),
-        summary: summarizeSandboxes(sandboxes, groupBy),
-      })
-    }
-    if (subPath === "/history") {
-      const access = await dashboardAccess(request, true)
-      const filters = filtersFromSearch(url.searchParams)
-      const payload = await getDashboardHistory().loadHistory({
-        range: url.searchParams.get("range"),
-        seriesBy: url.searchParams.get("seriesBy"),
-        basis: url.searchParams.get("basis"),
-        filters,
-        loadSandboxes: () => loadDashboardData(access),
-        allowRecord: access.allProfiles,
-      })
-      return json(payload)
-    }
-    if (subPath.startsWith("/sandboxes/")) {
-      const access = await dashboardAccess(request, true)
-      const rawId = subPath.slice("/sandboxes/".length)
-      let id: string
-      try {
-        id = decodeURIComponent(rawId)
-      } catch {
-        throw new Refused(400, "invalid sandbox identifier")
-      }
-      if (!id) throw new Refused(400, "missing sandbox identifier")
-      const loaded = await loadDashboardData(access)
-      const sandbox = loaded.sandboxes.find((item) => item.sandbox_id === id) ?? loaded.sandboxes.find((item) => item.name === id)
-      if (!sandbox) return json({ error: `Sandbox "${id}" was not found.` }, 404)
-      return json({ sandbox })
+    } catch (cause) {
+      if (cause instanceof OpError) return json(cause.body ?? { error: cause.message }, cause.status)
+      throw cause
     }
     return undefined
   }
@@ -1413,6 +1631,14 @@ export const serve = (options: ServeOptions) => {
       : undefined
   dashboardSnapshots?.unref?.()
 
+  /**
+   * A request. What is not an operation of the API (control/api, whose routes and MCP tools are
+   * made from one list) is one of these ways in, each carrying what an operation can't: the
+   * gateway's sandbox addresses and sign-in, the MCP endpoint and its OAuth server, the dashboard's
+   * pages, a sandbox's own reports and calls, a WebSocket carried to a sandbox's port, a profile's
+   * board as the board itself serves it, and any command by its words (/v1/call, /v1/run).
+   * `bun run lint` holds the routes here to that list (scripts/lint.ts, TRANSPORT_ROUTES).
+   */
   const handle = async (request: Request, upgrade: (data: SocketData, headers?: Record<string, string>) => boolean): Promise<Response | undefined> => {
     const url = new URL(request.url)
     const path = url.pathname.replace(/\/+$/, "") || "/"
@@ -1421,11 +1647,13 @@ export const serve = (options: ServeOptions) => {
     // A sandbox's address, or the sign-in for one: the gateway's.
     const gated = await gate.handle(request, upgrade)
     if (gated !== "not-mine") return gated
-    if (path === "/v1/dashboard" || path.startsWith("/v1/dashboard/")) {
-      const sub = path.slice("/v1/dashboard".length)
-      const answered = await handleDashboardApi(request, sub, url)
-      if (answered) return answered
+    // The MCP server, and (where people sign in) the OAuth server its clients sign them in with.
+    if (path === MCP_PATH) return mcpServer.handle(request, url)
+    if (now.signIn !== null) {
+      const authorized = await auth.handle(request, url, originOf(request))
+      if (authorized) return authorized
     }
+    if (path === "/v1/openapi.json" && request.method === "GET") return json(openapiOf(ops(), originOf(request), pkg.version))
     if (dashboardEnabled && (path === "/dashboard" || path.startsWith("/dashboard/"))) {
       if (path === "/dashboard/sign-out" && request.method === "GET") {
         return gate.dashboardSignOut(request)
@@ -1462,9 +1690,6 @@ export const serve = (options: ServeOptions) => {
         return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } })
       }
     }
-    if (path === "/v1" && request.method === "GET") {
-      return json({ name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn } satisfies About)
-    }
     const carried = /^\/v1\/carry\/([A-Za-z0-9_-]+)$/.exec(path)
     if (carried) {
       const carry = carries.get(carried[1]!)
@@ -1473,44 +1698,52 @@ export const serve = (options: ServeOptions) => {
       if (!carry || given.length !== wanted.length || !timingSafeEqual(given, wanted)) return json({ error: "there is no such way in (it was not used in time, or its sandbox went away): ask for it again" }, 404)
       return upgrade({ id: carried[1]! }) ? undefined : json({ error: "this is a WebSocket" }, 426)
     }
-    if (path === "/v1/me" && request.method === "GET") {
-      const who = await caller(request, url.searchParams.get("profile"))
-      return json({ person: who.identity?.person ?? me(), email: who.identity?.email ?? null, admin: who.identity?.admin ?? true, signedIn: who.identity !== null } satisfies Me)
-    }
-    // The profiles as a person's machine uses them, with their own settings in: what lets a
-    // machine with nothing but a sign-in use them (`sbx login`). Only for a configuration that is
-    // data: code runs where it is read, and is not handed out.
-    if (path === "/v1/config" && request.method === "GET") {
-      const who = await caller(request, url.searchParams.get("profile"))
-      const { root, profiles, defaultProfile = "" } = now
-      if (!root.toml) return json({ error: "this control plane's configuration is code, which it does not hand out: a machine uses its profiles with a config of its own ([control] url)" }, 404)
-      const all: Record<string, unknown> = {}
-      for (const name of profiles.keys()) {
-        // Only what they may use: a profile that would refuse them is not theirs to be handed.
-        if (who.identity && name !== who.profile.name && !(await admits(request, name))) continue
-        const settings = who.identity ? (name === who.profile.name ? who.settings : await settingsOf(profiles.get(name)!, who.identity.person)) : undefined
-        const team = who.identity ? (name === who.profile.name ? who.team : await teamOf(profiles.get(name)!)) : undefined
-        all[name] = sectionsForClient(root.toml, name, settings, team)
+    // What a sandbox reports of itself, with its own token.
+    if (path === "/v1/telemetry/report" && request.method === "POST") {
+      const header = request.headers.get("authorization") ?? ""
+      const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1]
+      if (!token) throw new Refused(401, "missing telemetry bearer token")
+      const claims = verifySandboxToken(token, getSigningKey())
+      if (!claims) throw new Refused(401, "invalid or expired telemetry bearer token")
+      if (!now.profiles.has(claims.profile)) {
+        throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
       }
-      return json({ defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, person: who.identity?.person ?? me() })
-    }
-    if (path === "/v1/commands" && request.method === "GET") {
-      const who = await caller(request, url.searchParams.get("profile"))
-      const added = who.profile.plugins.flatMap((plugin) => (plugin.commands ?? []).filter((one) => !one.internal).map((one) => ({ name: one.name, args: one.positionals ?? "", summary: one.summary, plugin: plugin.id, options: Object.keys(one.options ?? {}).map((o) => `--${o}`), control: one.remote ? "forward" : "local" })))
-      return json({ commands: COMMANDS, profile: who.profile.name, pluginCommands: added })
-    }
-    // The profiles and the team, as resources: each is the sbx command that does it.
-    const managed = await manage(request, path, url)
-    if (managed) return managed
-    if (path === "/v1/board" && request.method === "GET") {
-      const who = await caller(request, url.searchParams.get("profile"))
-      const origin = process.env.SBX_CONTROL_PUBLIC_URL?.trim().replace(/\/+$/, "") || url.origin
-      const visible: Array<{ profile: string; url: string }> = []
-      for (const name of now.profiles.keys()) {
-        if (who.identity && name !== who.profile.name && !(await admits(request, name))) continue
-        visible.push({ profile: name, url: `${origin}/v1/board/${name}` })
+      const contentLen = Number(request.headers.get("content-length") ?? 0)
+      if (Number.isFinite(contentLen) && contentLen > MAX_TELEMETRY_BYTES) {
+        return json({ error: `telemetry report exceeds ${MAX_TELEMETRY_BYTES} bytes` }, 413)
       }
-      return json({ profiles: visible })
+      const rawBuf = new Uint8Array(await request.arrayBuffer())
+      if (rawBuf.byteLength > MAX_TELEMETRY_BYTES) {
+        return json({ error: `telemetry report exceeds ${MAX_TELEMETRY_BYTES} bytes` }, 413)
+      }
+      let rawBody: unknown
+      try {
+        rawBody = JSON.parse(Buffer.from(rawBuf).toString("utf8"))
+      } catch {
+        return json({ error: "telemetry report must be valid JSON" }, 400)
+      }
+      let validated: ReturnType<typeof validateTelemetryPayload>
+      try {
+        validated = validateTelemetryPayload(rawBody)
+      } catch (cause) {
+        return json({ error: text(cause) }, 400)
+      }
+      const receivedAt = new Date()
+      await getTelemetryStore().ingest(claims, validated, receivedAt)
+      return json({ ok: true, profile: claims.profile, sandbox: claims.sandbox, receivedAt: receivedAt.toISOString() })
+    }
+    // An operation of the API, at its route.
+    const routed = routeOf(ops(), request.method, path)
+    if (routed && "allowed" in routed) return json({ error: `${request.method} ${path}: ${[...new Set(routed.allowed)].join(" or ")} only` }, 405)
+    if (routed) {
+      try {
+        const input = await inputOf(routed.op, routed.binding, routed.params, request, url)
+        const result = await routed.op.run({ kit, asked: { request } }, input)
+        return json(result, routed.binding.status ?? 200)
+      } catch (cause) {
+        if (cause instanceof OpError) return json(cause.body ?? { error: cause.message }, cause.status)
+        throw cause
+      }
     }
     const boardMatch = /^\/v1\/board\/([^/]+)(\/.*)?$/.exec(path)
     if (boardMatch) {
@@ -1554,116 +1787,6 @@ export const serve = (options: ServeOptions) => {
         admin: who.identity?.admin ?? true,
       })
     }
-    if (path === "/v1/telemetry" && request.method === "GET") {
-      const who = await caller(request, url.searchParams.get("profile"))
-      const staleParam = url.searchParams.get("staleSeconds")
-      let staleSeconds: number | undefined
-      if (staleParam !== null && staleParam !== "") {
-        staleSeconds = Number(staleParam)
-        if (!Number.isFinite(staleSeconds) || staleSeconds < 1) throw new Refused(400, "staleSeconds must be a positive number")
-      }
-      const activeParam = url.searchParams.get("active")
-      const active = activeParam === "true" || activeParam === "1" ? true : activeParam === "false" || activeParam === "0" ? false : undefined
-      const store = getTelemetryStore()
-      const sandboxes = await store.listLatest({
-        profile: who.profile.name,
-        ...(url.searchParams.get("sandbox") ? { sandbox: url.searchParams.get("sandbox")! } : {}),
-        ...(url.searchParams.get("state") ? { state: url.searchParams.get("state")! } : {}),
-        ...(active !== undefined ? { active } : {}),
-        ...(staleSeconds !== undefined ? { staleSeconds } : {}),
-      })
-      return json({ profile: who.profile.name, dialect: store.dialect, database: store.description, sandboxes })
-    }
-    if (path === "/v1/telemetry/agents" && request.method === "GET") {
-      const who = await caller(request, url.searchParams.get("profile"))
-      const sessions = await getTelemetryStore().listAgentSessions({
-        profile: who.profile.name,
-        ...(url.searchParams.get("sandbox") ? { sandbox: url.searchParams.get("sandbox")! } : {}),
-        ...(url.searchParams.get("state") ? { state: url.searchParams.get("state")! } : {}),
-        ...(url.searchParams.get("app") ? { app: url.searchParams.get("app")! } : {}),
-      })
-      return json({ profile: who.profile.name, sessions })
-    }
-    const telemetrySandboxMatch = /^\/v1\/telemetry\/([a-z0-9][a-z0-9-]{0,30})$/.exec(path)
-    if (telemetrySandboxMatch && request.method === "GET") {
-      const sandbox = telemetrySandboxMatch[1]!
-      const who = await caller(request, url.searchParams.get("profile"))
-      const historyParam = url.searchParams.get("history")
-      let historyLimit = 0
-      if (historyParam !== null && historyParam !== "") {
-        historyLimit = Number(historyParam)
-        if (!Number.isInteger(historyLimit) || historyLimit < 0 || historyLimit > 1000) {
-          throw new Refused(400, "history must be an integer between 0 and 1000")
-        }
-      }
-      const sinceParam = url.searchParams.get("since")
-      let since: string | undefined
-      if (sinceParam) {
-        const parsed = Date.parse(sinceParam)
-        if (!Number.isFinite(parsed)) throw new Refused(400, "since must be an ISO 8601 timestamp")
-        since = new Date(parsed).toISOString()
-      }
-      const staleParam = url.searchParams.get("staleSeconds")
-      let staleSeconds: number | undefined
-      if (staleParam !== null && staleParam !== "") {
-        staleSeconds = Number(staleParam)
-        if (!Number.isFinite(staleSeconds) || staleSeconds < 1) throw new Refused(400, "staleSeconds must be a positive number")
-      }
-      const data = await getTelemetryStore().getSandbox(who.profile.name, sandbox, { historyLimit, since, staleSeconds })
-      if (!data.latest) return json({ error: `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}` }, 404)
-      return json({ profile: who.profile.name, sandbox, ...data })
-    }
-    if (telemetrySandboxMatch && request.method === "DELETE") {
-      const sandbox = telemetrySandboxMatch[1]!
-      const who = await caller(request, url.searchParams.get("profile"))
-      const store = getTelemetryStore()
-      const existing = await store.getSandbox(who.profile.name, sandbox)
-      if (
-        who.identity &&
-        !who.identity.admin &&
-        existing.latest &&
-        existing.latest.owner &&
-        account(existing.latest.owner) !== account(who.identity.person)
-      ) {
-        throw new Refused(403, `only an admin or ${existing.latest.owner} may delete telemetry for ${sandbox}`)
-      }
-      if (!existing.latest) return json({ error: `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}` }, 404)
-      await store.deleteSandbox(who.profile.name, sandbox)
-      return json({ deleted: true, profile: who.profile.name, sandbox })
-    }
-    if (path === "/v1/telemetry/report" && request.method === "POST") {
-      const header = request.headers.get("authorization") ?? ""
-      const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1]
-      if (!token) throw new Refused(401, "missing telemetry bearer token")
-      const claims = verifySandboxToken(token, getSigningKey())
-      if (!claims) throw new Refused(401, "invalid or expired telemetry bearer token")
-      if (!now.profiles.has(claims.profile)) {
-        throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
-      }
-      const contentLen = Number(request.headers.get("content-length") ?? 0)
-      if (Number.isFinite(contentLen) && contentLen > MAX_TELEMETRY_BYTES) {
-        return json({ error: `telemetry report exceeds ${MAX_TELEMETRY_BYTES} bytes` }, 413)
-      }
-      const rawBuf = new Uint8Array(await request.arrayBuffer())
-      if (rawBuf.byteLength > MAX_TELEMETRY_BYTES) {
-        return json({ error: `telemetry report exceeds ${MAX_TELEMETRY_BYTES} bytes` }, 413)
-      }
-      let rawBody: unknown
-      try {
-        rawBody = JSON.parse(Buffer.from(rawBuf).toString("utf8"))
-      } catch {
-        return json({ error: "telemetry report must be valid JSON" }, 400)
-      }
-      let validated: ReturnType<typeof validateTelemetryPayload>
-      try {
-        validated = validateTelemetryPayload(rawBody)
-      } catch (cause) {
-        return json({ error: text(cause) }, 400)
-      }
-      const receivedAt = new Date()
-      await getTelemetryStore().ingest(claims, validated, receivedAt)
-      return json({ ok: true, profile: claims.profile, sandbox: claims.sandbox, receivedAt: receivedAt.toISOString() })
-    }
     if (request.method !== "POST") return json({ error: `there is nothing at ${request.method} ${path}: see GET /v1` }, 404)
     let body: Record<string, unknown>
     try {
@@ -1706,8 +1829,6 @@ export const serve = (options: ServeOptions) => {
     const who = await caller(request, body.profile)
     if (path === "/v1/run") return run(who, argv(), stdin, request.signal)
     if (path === "/v1/call") return json(await finish(who, argv(), stdin))
-    if (path === "/v1/connect") return json(await connect(who, body))
-    if (path === "/v1/secret") return json(await secret(who, body))
     return json({ error: `there is nothing at POST ${path}: see GET /v1` }, 404)
   }
 

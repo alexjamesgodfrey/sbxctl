@@ -1,0 +1,1108 @@
+/**
+ * What each command of the table is as an operation, beyond its usage line: what each of its
+ * parameters means, what its `--json` document is (as JSON Schema), and what it does to the world.
+ * Keyed by the command's name in src/commands.ts. The lint (scripts/lint.ts) refuses a command that
+ * is an operation (api/commands.ts) and has no `output` here.
+ *
+ * The output schemas say what a program can count on: the fields that are always there are
+ * `required`, and an object may have more than is said (what sbx prints grows), so they are never
+ * closed. A field that is sometimes absent is not required.
+ */
+import { stringify } from "smol-toml"
+import type { CommandDone } from "./kit.ts"
+import { bool, int, list, num, open, str, type Effect, type JsonSchema } from "./operation.ts"
+
+export interface CommandDoc {
+  /** A short title for people: "Create or wake a sandbox". */
+  readonly title?: string
+  /** More for a model choosing it: when to use it, what not to do with it. */
+  readonly more?: string
+  /** What each parameter means, by its input key (`name`, `waitSetup`). */
+  readonly params?: Readonly<Record<string, string>>
+  /** Its --json document. */
+  readonly output: JsonSchema
+  /** `destroy` for one that removes or overwrites what can't be had back. */
+  readonly effect?: Effect
+  readonly idempotent?: boolean
+  readonly openWorld?: boolean
+  /** It may take minutes. */
+  readonly long?: boolean
+  /** Parameters that go on stdin, or that replace one the usage line has (FILE as its content). */
+  readonly stdin?: Readonly<Record<string, { readonly schema: JsonSchema; readonly required?: boolean; readonly emit: (value: unknown, words: string[], stdin: { text?: string }) => void }>>
+  /** Parameters of the usage line that are not input here. */
+  readonly drop?: ReadonlyArray<string>
+  /** A failed exit that is still an answer (`secret has` exits 1 when one provider lacks it). */
+  readonly tolerate?: (done: CommandDone) => boolean
+}
+
+const text = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value))
+
+/**
+ * Parameters that go on stdin or are not words as they are: shared by the commands that have them.
+ * `emit` adds the command line's words for a value, and sets what goes on stdin.
+ */
+export const STDIN = {
+  /** `secret set NAME`: KEY=VALUE lines on stdin. */
+  values: {
+    schema: { type: "object", additionalProperties: { type: "string" }, minProperties: 1, description: "the secret's values, NAME: value (each NAME an environment variable's name, as the sandbox gets it)" },
+    required: true,
+    emit: (value: unknown, _words: string[], stdin: { text?: string }) => {
+      stdin.text = Object.entries((value ?? {}) as Record<string, unknown>)
+        .map(([key, one]) => `${key}=${text(one)}`)
+        .join("\n")
+    },
+  },
+  /** `profile add --settings -`: the sections as JSON on stdin. */
+  settings: {
+    schema: { type: "object", description: 'its settings, as sections: { "sandbox": { "repo": "acme/app" }, "sleep": { "idle_minutes": 60 } } (as a config.toml\'s [profiles.NAME] has them)' },
+    emit: (value: unknown, words: string[], stdin: { text?: string }) => {
+      words.push("--settings", "-")
+      stdin.text = JSON.stringify(value)
+    },
+  },
+  /** `config import -`: the file's content on stdin. */
+  content: {
+    schema: { type: "string", description: "the configuration to import: a config.toml's text (TOML)" },
+    required: true,
+    emit: (value: unknown, words: string[], stdin: { text?: string }) => {
+      words.push("-")
+      stdin.text = text(value)
+    },
+  },
+  /** `run --stdin`: what the command reads. */
+  stdin: {
+    schema: { type: "string", description: "what the command reads on its standard input" },
+    emit: (value: unknown, words: string[], stdin: { text?: string }) => {
+      words.push("--stdin")
+      stdin.text = text(value)
+    },
+  },
+  /** `login --token-stdin`: a token instead of a sign-in in a browser. */
+  token: {
+    schema: { type: "string", description: "a token to sign in with, instead of signing in in a browser" },
+    emit: (value: unknown, words: string[], stdin: { text?: string }) => {
+      words.push("--token-stdin")
+      stdin.text = text(value)
+    },
+  },
+  /** `team add --admin | --not-admin`. */
+  admin: {
+    schema: { type: "boolean", description: "true: make them an admin; false: no longer one; leave it out to keep what they are" },
+    emit: (value: unknown, words: string[]) => {
+      if (value === true) words.push("--admin")
+      else if (value === false) words.push("--not-admin")
+    },
+  },
+  /** `--provider P` where the usage line does not say it (`secret set`, which takes it all the same). */
+  provider: {
+    schema: { type: "string", description: "only this one of the profile's providers (without it: each of them)" },
+    emit: (value: unknown, words: string[]) => {
+      words.push(`--provider=${text(value)}`)
+    },
+  },
+  /** `profile set NAME KEY -- VALUE`: any JSON value, written as TOML. */
+  value: {
+    schema: { description: 'the value: a string, number, boolean, list or table, as JSON ("modal", 60, true, ["a"], { "x": 1 })' },
+    required: true,
+    emit: (value: unknown, words: string[]) => {
+      words.push("--", tomlLiteral(value))
+    },
+  },
+} as const
+
+/** A JSON value as TOML, the way `sbx profile set` takes it. */
+export const tomlLiteral = (value: unknown): string => stringify({ v: value }).replace(/^v = /, "").trim()
+
+// ---------------------------------------------------------------- what the documents are made of
+
+/** A value, or null. */
+const orNull = (schema: JsonSchema, description?: string): JsonSchema => ({ ...(description ? { description } : {}), anyOf: [schema, { type: "null" }] })
+const strOrNull = (description: string): JsonSchema => orNull({ type: "string" }, description)
+const strings = (description: string): JsonSchema => list({ type: "string" }, description)
+/** A moment, as ISO 8601 (`2026-12-08T16:00:00.000Z`). */
+const time = (description: string): JsonSchema => str(description, { format: "date-time" })
+const timeOrNull = (description: string): JsonSchema => orNull({ type: "string", format: "date-time" }, description)
+/** Any JSON value. */
+const anything = (description: string): JsonSchema => ({ description })
+/** A table of anything: settings, sections. */
+const table = (description: string): JsonSchema => ({ type: "object", description })
+/** An object schema made by `open`, with more properties. */
+const more = (schema: JsonSchema, properties: Record<string, JsonSchema>, required: ReadonlyArray<string> = [], description?: string): JsonSchema =>
+  open({ ...(schema.properties as Record<string, JsonSchema>), ...properties }, [...((schema.required as ReadonlyArray<string> | undefined) ?? []), ...required], description)
+/** A table of texts: tags, an environment. */
+const texts = (description: string): JsonSchema => ({ type: "object", additionalProperties: { type: "string" }, description })
+
+/** When a sandbox wakes by itself (`sbx wake`), as report.ts's wakeReport has it. */
+const WAKE: JsonSchema = open(
+  {
+    cron: strOrNull("its cron line, five fields; null without one"),
+    tz: strOrNull("the IANA time zone the cron line is read in; null without a cron line"),
+    at: timeOrNull("a single time it wakes at; null without one"),
+    next: timeOrNull("the next time it wakes; null when none is to come"),
+    last: timeOrNull("the last time a scheduled wake of it was acted on"),
+    error: strOrNull("what went wrong that time, if anything"),
+    by: str("who set the schedule"),
+  },
+  ["cron", "tz", "at", "next", "last", "error", "by"],
+  "when it wakes by itself (`wake`)",
+)
+
+/** How its start command ended the last time it ran ([start]). */
+const LAST_RUN: JsonSchema = open(
+  {
+    run: str("the run's id"),
+    exit: int("its exit status: 0 is success, 124 with timedOut that it ran into its time limit"),
+    startedAt: time("when it started"),
+    endedAt: time("when it ended"),
+    timedOut: bool("it ran into its time limit"),
+    unattended: bool("the wake was a schedule's, with nobody watching"),
+    stored: strOrNull("where what it left was stored, if anywhere"),
+  },
+  ["run", "exit", "startedAt", "endedAt", "timedOut", "unattended", "stored"],
+)
+
+/** A name and an address. */
+const NAMED_URL: JsonSchema = open({ name: str("what it is: a port's name, t3, rex ..."), url: str("its address") }, ["name", "url"])
+
+/** A sandbox as `sbx ls --json` prints it (report.ts, SandboxReport). */
+const SANDBOX: JsonSchema = open(
+  {
+    name: str("its name"),
+    profile: str("the profile it belongs to"),
+    status: str("new: made, never booted; awake: running, and billed; asleep: stopped, with a snapshot to wake from; crashed: its instance stopped without leaving a snapshot", { enum: ["new", "awake", "asleep", "crashed"] }),
+    kind: str("preview: made by `preview` for one branch", { enum: ["dev", "preview"] }),
+    repo: strOrNull("the repo cloned into it, as a git URL; null for none"),
+    branch: strOrNull("the branch it was made on, if one was asked for"),
+    workdir: str("where its repo is, inside it (/work/<repo>)"),
+    owner: str("who made it"),
+    provider: strOrNull("the sandbox provider it was made on and stays on (a `name` of its profile's providers); null for one made before sbx noted it, which is on its profile's own"),
+    createdAt: time("when it was made"),
+    wokeAt: timeOrNull("when it last woke"),
+    sleptAt: timeOrNull("when it last went to sleep"),
+    wake: orNull(WAKE, "when it wakes by itself; null: only when someone wakes it"),
+    tags: texts("what people and agents noted on it (`tag`), KEY: VALUE"),
+    s3EnvironmentId: strOrNull("its environment in its maker's S3 Connect account ([s3]), once linked"),
+    gateway: list(NAMED_URL, "its published ports at the profile's gateway ([gateway]), which wake it when opened; absent without one"),
+    lastRun: orNull(LAST_RUN, "how its start command ended the last time it ran ([start]); null: no start command, or no run of it has ended yet"),
+  },
+  ["name", "profile", "status", "kind", "repo", "branch", "workdir", "owner", "provider", "createdAt", "wokeAt", "sleptAt", "wake", "tags", "s3EnvironmentId", "lastRun"],
+  "a sandbox",
+)
+
+/** Where a sandbox is reached: an address, or null with `note` where a network has words in its place. */
+const URLS: JsonSchema = list(
+  open(
+    {
+      name: str("what it is: t3, rex, a published port's name ..."),
+      url: strOrNull("its address; null where there is none yet, with `note` saying why"),
+      note: str("in place of an address: what there is instead (a port not forwarded to this machine yet)"),
+    },
+    ["name", "url"],
+  ),
+  "where it and its published ports are reached",
+)
+
+/** `doctor`'s findings. */
+const FINDING: JsonSchema = open(
+  { level: str("ok: in order; fix: needs doing before it is ready; info: a note", { enum: ["ok", "fix", "info"] }), label: str("what was checked, and what was found"), fix: str("for `fix`: what to do about it") },
+  ["level", "label"],
+)
+
+/** What `wake --due` did about one sandbox. */
+const OUTCOME: JsonSchema = open(
+  {
+    sandbox: str("the sandbox, or `(provider)` / `(PROFILE schedule)` for what could not be reached"),
+    outcome: str("woken: it was asleep and is up; awake: it was up already; skipped: missed by too long; busy: someone else is changing it; failed (see error); made: a new sandbox for a run of the profile's [schedule]; removed: a run that was over", { enum: ["woken", "awake", "skipped", "busy", "failed", "made", "removed"] }),
+    error: str("for failed: why"),
+  },
+  ["sandbox", "outcome"],
+)
+
+/** The last run of `wake --due` for a profile. */
+const LAST_WAKE_RUN: JsonSchema = orNull(open({ at: time("when it ran"), by: str("who ran it"), host: str("the machine it ran on") }, ["at", "by", "host"]), "the last time `wake --due` ran for the profile; null: never")
+
+/** A configuration file in effect (check.ts, ConfigFile). */
+const CONFIG_FILE: JsonSchema = open(
+  {
+    path: str("the file"),
+    kind: str("toml: a config.toml; ts: configuration as code", { enum: ["toml", "ts"] }),
+    whose: str("yours, or the repo's own (.sbxctl/)", { enum: ["yours", "repo"] }),
+    trust: str("a repo's: whether this machine was told to use it (`trust`): trusted, new (never) or changed since", { enum: ["trusted", "new", "changed"] }),
+  },
+  ["path", "kind", "whose"],
+)
+
+/** What `profile set` and `profile unset` did. */
+const SETTING_CHANGE: JsonSchema = open(
+  {
+    profile: str("the profile"),
+    setting: str("the setting, SECTION.KEY, by today's name"),
+    value: anything("what it is now; null once unset"),
+    changed: bool("false: it was that already"),
+    file: str("the config file it was written to (a profile of this machine's own)"),
+    copy: str("the file as it was before, kept beside it"),
+    kept: str("`control plane`: kept there, not in a file"),
+    layer: str("on a control plane: team (for everyone), profile (one made there); absent: the person's own", { enum: ["team", "profile"] }),
+  },
+  ["profile", "setting", "value", "changed"],
+)
+
+/** One provider's answer about a secret. */
+const perProvider = (key: string, description: string): JsonSchema => list(open({ provider: str("the provider's name"), [key]: bool(description) }, ["provider", key]), "each of the profile's providers it was asked of")
+
+/** The exit of a command that prints no JSON and whose failure is answered as an error. */
+const DONE = "always 0: when it fails, the answer is an error instead"
+/** What a command that prints no JSON answers with (api/commands.ts, resultOf). */
+const PRINTED = (exit: string, output: string): JsonSchema => open({ exit: int(exit), output: str(output) }, ["exit", "output"])
+
+// ---------------------------------------------------------------- what is said of more than one
+
+const P = {
+  name: "the sandbox's name",
+  provider: "which of the profile's sandbox providers (`profile_ls` gives each profile's `providers`), for a sandbox that does not exist yet; never for one that exists, which stays where it was made",
+  repo: "the repo: `owner/name` on GitHub, or a git URL; without it, the profile's own",
+  waitSetup: "wait for the setup scripts to finish; fails if one exits non-zero",
+  profileName: "the profile's name",
+  key: "the setting, SECTION.KEY (`sandbox.cpu`, `sleep.idle_minutes`); `profile_settings` lists them",
+  team: "the team's, for everyone, instead of your own (through a control plane: admins only)",
+  secretName: "the secret's name: letters, digits, dashes and underscores",
+  url: "a control plane's address, instead of the profile's own ([control] url)",
+  tz: "the IANA time zone TIME is read in (`America/Los_Angeles`); without it, this machine's",
+  time: "`2026-12-08T08:00` (in `tz`), `2026-12-08T16:00Z`, or from now: `+90m`, `+2h`, `+3d`",
+} as const
+
+/** A failed exit that still printed its document: an answer that is not "yes" (doctor not ready, config not ok, a secret missing). */
+const printed = (done: CommandDone) => done.document !== null && done.document !== undefined
+/** `run`: a non-zero exit that is the command's own, not sbx failing (whose last line is `sbx: why`). */
+const commandsOwn = (done: CommandDone) => !/^sbx(ctl)?: /.test(done.stderr.trim().split("\n").filter(Boolean).pop() ?? "")
+
+export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
+  // ---------------------------------------------------------------- sandboxes
+  up: {
+    title: "Create or wake a sandbox",
+    more: "Safe on one that is already awake. An awake sandbox is billed: put one woken for a task back to sleep (`sleep`) when done, unless someone else uses it.",
+    params: {
+      name: P.name,
+      repo: "the repo to clone into a new one: `owner/name` on GitHub, or a git URL; without it the profile's own repo, or none",
+      branch: "the branch to check out in a new one",
+      snapshot: "boot a brand-new sandbox from this existing snapshot (where snapshots are separate images)",
+      provider: P.provider,
+      tag: "tags to set on it, each KEY=VALUE, as `tag` sets them (new or not)",
+      waitSetup: P.waitSetup,
+      noStart: "in a profile with a start command ([start]), do not run it on this boot",
+      pair: "add it to this machine's apps again (T3, Rex): only when the person asks",
+    },
+    output: open({ sandbox: SANDBOX, urls: URLS }, ["sandbox", "urls"], "the sandbox once it is ready, and where it is reached"),
+    idempotent: true,
+    openWorld: true,
+    long: true,
+  },
+  sleep: {
+    title: "Put a sandbox to sleep",
+    more: "Snapshots it and stops it; processes do not survive. `until` makes it wake by itself, which is billed: only when the person asks. In a shared profile, do not sleep someone else's sandbox unless asked.",
+    params: { name: P.name, until: `wake again by itself then, once: ${P.time}`, tz: P.tz },
+    output: open({ sandbox: SANDBOX }, ["sandbox"], "the sandbox, asleep"),
+    idempotent: true,
+    openWorld: true,
+    long: true,
+  },
+  rm: {
+    title: "Remove sandboxes for good",
+    more: "Permanent: the sandbox, its snapshots and any uncommitted work in it are gone, and nothing brings them back. Ask the person first; never set `force` unless they said to. In a shared profile, never someone else's unless asked.",
+    params: {
+      names: "the sandboxes to remove, by name",
+      force: "remove it even while T3 lists unarchived threads in it: only when the person said so",
+      keepSnapshot: "keep its last snapshot at the provider",
+    },
+    output: open({ removed: strings("the sandboxes removed") }, ["removed"]),
+    effect: "destroy",
+    openWorld: true,
+    long: true,
+  },
+  snapshot: {
+    title: "Snapshot a sandbox, or list its snapshots",
+    params: { name: P.name, ls: "list its current snapshot and its history instead of taking one" },
+    output: open(
+      {
+        sandbox: str("the sandbox"),
+        snapshotId: str("the snapshot just taken (without `ls`)"),
+        current: strOrNull("with `ls`: the snapshot it wakes from; null for none"),
+        history: strings("its earlier snapshots"),
+      },
+      ["sandbox", "history"],
+      "without `ls`: { sandbox, snapshotId, history }; with it: { sandbox, current, history }",
+    ),
+    openWorld: true,
+    long: true,
+  },
+  restore: {
+    title: "Roll a sandbox back to a snapshot",
+    more: "Discards everything changed in it since that snapshot, running or not: ask the person first. Only where snapshots are separate images (Modal, Docker); exe.dev and Nitro refuse.",
+    params: { name: P.name, snapshot: "the snapshot to roll back to; without it, its current one", noWake: "leave it asleep afterwards", waitSetup: P.waitSetup },
+    output: open({ sandbox: SANDBOX, snapshotId: str("the snapshot it was rolled back to"), urls: URLS }, ["sandbox", "snapshotId", "urls"], "the sandbox afterwards; `urls` is empty when it was not woken"),
+    effect: "destroy",
+    openWorld: true,
+    long: true,
+  },
+  ls: {
+    title: "List sandboxes",
+    more: "Every sandbox of every profile; in a shared profile, everyone's (`owner` says whose).",
+    params: {
+      tag: "only those that have each of these tags: KEY (any value), or KEY=VALUE",
+      local: "do not ask the providers first: what this machine last saw",
+    },
+    output: open(
+      {
+        sandboxes: list(SANDBOX, "the sandboxes"),
+        unread: list(open({ profile: str("the profile"), why: str("why it could not be read") }, ["profile", "why"]), "profiles whose sandboxes could not be read just now: theirs are what this machine last saw"),
+      },
+      ["sandboxes"],
+    ),
+    openWorld: true,
+  },
+  inspect: {
+    title: "What runs in a sandbox",
+    params: { name: P.name },
+    output: open(
+      {
+        sandbox: str("the sandbox"),
+        boot: strOrNull("the boot's state: booting, ready, or `failed: why`; null when not known"),
+        setup: orNull(open({ exitCode: int("its exit status: 0 is success"), at: str("when it ran") }, ["exitCode", "at"]), "the last run of the setup scripts; null: not run yet"),
+        threads: orNull(list(open({ title: str("its title"), status: str("its status"), updatedAt: strOrNull("when it last changed"), archived: bool("it was archived") }, ["title", "status", "updatedAt", "archived"]), "T3's threads"), "T3's threads; null: T3 did not answer"),
+        containers: orNull(list(open({ name: str("its name"), image: str("its image"), status: str("docker's status line") }, ["name", "image", "status"]), "Docker's containers"), "Docker's containers; null: no Docker in it"),
+      },
+      ["sandbox", "boot", "setup", "threads", "containers"],
+      "what runs in an awake sandbox",
+    ),
+    openWorld: true,
+  },
+  activity: {
+    title: "What is in use in a sandbox",
+    params: { name: P.name },
+    output: open(
+      {
+        sandbox: str("the sandbox"),
+        wokeAt: timeOrNull("when it woke"),
+        probed: bool("false: what is in use could not be read in it"),
+        sources: list(open({ name: str("what is used: a terminal, an agent ..."), use: str("`busy` (in use now), or when it was last used (ISO 8601)") }, ["name", "use"]), "what is in use, the most recent first"),
+        verdict: orNull(
+          open(
+            {
+              state: str("busy: in use; idle: unused, not for long enough yet; sleep: going to sleep; lifetime: close to the provider's lifetime limit", { enum: ["busy", "idle", "sleep", "lifetime"] }),
+              seconds: num("for idle and sleep: how long unused; for lifetime: how long awake"),
+              source: str("what is in use, or was used last"),
+              idleSeconds: num("how long unused before it sleeps"),
+            },
+            ["state", "seconds", "source", "idleSeconds"],
+          ),
+          "whether it would sleep now; null: idle sleep is off (no sleep plugin)",
+        ),
+      },
+      ["sandbox", "wokeAt", "probed", "sources", "verdict"],
+    ),
+    openWorld: true,
+  },
+  url: {
+    title: "Where a sandbox is reached",
+    params: { name: P.name },
+    output: open({ sandbox: str("the sandbox"), urls: URLS, gateway: list(NAMED_URL, "with the profile's [gateway]: its ports at the control plane's addresses, which work while it sleeps (opening one wakes it)") }, ["sandbox", "urls"]),
+    openWorld: true,
+  },
+  logs: {
+    title: "A sandbox's logs",
+    params: { name: P.name, lines: "how many lines of each log, from the end (default 60)" },
+    output: PRINTED(DONE, "the end of its boot, T3 and network logs, as text"),
+    openWorld: true,
+  },
+  plan: {
+    title: "What a sandbox would be made of",
+    more: "Creates nothing, and the sandbox need not exist.",
+    params: { name: P.name, repo: P.repo, provider: P.provider },
+    output: open(
+      {
+        sandbox: str("the sandbox"),
+        profile: str("its profile"),
+        provider: str("the provider it would be made on"),
+        image: open(
+          {
+            base: str("the image it is built from"),
+            steps: list(open({ id: str("the layer's id"), commands: strings("what it runs") }, ["id", "commands"]), "the layers put on top of it"),
+            prebuilt: str("an image the provider already has, which it starts from instead; `steps` are then the layers it lacks"),
+          },
+          ["base", "steps"],
+        ),
+        resources: open(
+          { cpu: num("CPUs"), memoryMiB: num("memory, MiB"), timeoutHours: num("how long it may run at most"), lifetimeLimit: bool("false: the provider has no limit, and timeoutHours applies to nothing"), region: str("where it runs") },
+          ["cpu", "memoryMiB", "timeoutHours", "lifetimeLimit"],
+        ),
+        spec: open(
+          {
+            env: texts("its environment"),
+            egress: list(open({ domain: str("the domain"), headers: texts("the headers added to what it sends there"), secret: str("the provider secret they come from") }, ["domain", "headers"]), "headers added on the way out"),
+            sidecars: list(
+              open(
+                { name: str("its name"), image: table("its image"), command: strings("what it runs"), env: texts("its environment"), secrets: strings("provider secrets only it is given"), identityToken: bool("it has an identity of its own"), memoryMiB: num("its memory, MiB"), ports: list({ type: "integer" }, "the ports the sandbox reaches it on") },
+                ["name", "command", "memoryMiB"],
+              ),
+              "what runs beside it",
+            ),
+            volumes: list(open({ name: str("the volume"), mountPath: str("where it is"), readOnly: bool("read-only"), subPath: str("only this directory of it") }, ["name", "mountPath"]), "volumes mounted in it"),
+            runtime: str("its runtime", { enum: ["gvisor", "vm"] }),
+            ports: list({ type: "integer" }, "ports published as tunnels"),
+            inboundCidrs: strings("where it may be reached from"),
+            outbound: open({ only: bool("it reaches only these and the egress domains"), allow: strings("where it may connect") }, ["allow"]),
+          },
+          ["env", "egress", "sidecars"],
+          "what its instance is made with, on every wake",
+        ),
+        guest: open({ env: texts("its environment inside"), oneShot: strings("values minted at each boot"), files: strings("the files put in it") }, ["env", "oneShot", "files"], "what is put inside it"),
+      },
+      ["sandbox", "profile", "provider", "image", "resources", "spec", "guest"],
+    ),
+    openWorld: true,
+  },
+  run: {
+    title: "Run a command in a sandbox",
+    more: "Runs as root, and wakes the sandbox if it sleeps. The answer's `exit` is the command's own exit status. It gives up after 600 seconds unless `timeout` says otherwise: start long jobs in the background there.",
+    params: {
+      name: P.name,
+      cwd: "the directory to start in; without it, the repo's (/work/<repo>)",
+      timeout: "seconds before giving up (default 600)",
+      command: "the command: one string is run by the sandbox's shell (`bash -lc`), a list is the program and its arguments",
+    },
+    output: PRINTED("the command's own exit status", "what it printed on stdout"),
+    stdin: { stdin: STDIN.stdin },
+    tolerate: commandsOwn,
+    openWorld: true,
+    long: true,
+  },
+  setup: {
+    title: "Re-run a sandbox's setup scripts",
+    more: "Uploads the setup scripts as they are now and runs them in the awake sandbox; fails when one exits non-zero.",
+    params: { name: P.name },
+    output: PRINTED(DONE, "what the setup scripts printed"),
+    openWorld: true,
+    long: true,
+  },
+  pair: {
+    title: "Add a sandbox to this machine's apps",
+    more: "For the person, when they ask: it adds the sandbox to T3 Code, Rex and the Codex app on the machine sbx runs on.",
+    params: { name: P.name },
+    output: PRINTED(DONE, "what it printed"),
+    idempotent: true,
+    openWorld: true,
+  },
+  preview: {
+    title: "A sandbox for one branch",
+    more: "Made from what was pushed, at the branch's head; one that exists is brought up to date. `comment` writes on the pull request on GitHub: only when the person asks.",
+    params: {
+      branch: "the branch; without it, the one checked out where sbx runs",
+      name: "the preview's name; without it, made from the branch (and PR)",
+      pr: "the pull request it is for; without it, the branch's open one on GitHub",
+      provider: P.provider,
+      pair: "add it to this machine's apps: only when the person asks",
+      comment: "write (or update) a comment on the pull request with its links",
+    },
+    output: open(
+      {
+        sandbox: SANDBOX,
+        urls: URLS,
+        branch: str("the branch"),
+        head: str("the commit it is at"),
+        pr: orNull({ type: "integer" }, "its pull request's number; null for none"),
+        wakeUrl: str("a link that wakes it, where the profile has one (preview.wake_url)"),
+      },
+      ["sandbox", "urls", "branch", "head", "pr"],
+    ),
+    idempotent: true,
+    openWorld: true,
+    long: true,
+  },
+  "preview ls": {
+    title: "List previews",
+    output: open(
+      {
+        profile: str("the profile"),
+        previews: list(more(SANDBOX, { pr: orNull({ type: "integer" }, "its pull request's number; null for none") }, ["pr"], "a preview"), "the previews: each a sandbox, with `pr`"),
+      },
+      ["profile", "previews"],
+    ),
+    openWorld: true,
+  },
+  "preview rm": {
+    title: "Remove previews",
+    more: "Removes them for good (a preview is made again from its branch at any time).",
+    params: { names: "the previews to remove, by name", closed: "instead: every preview whose pull request was merged or closed" },
+    output: PRINTED(DONE, "what it printed"),
+    effect: "destroy",
+    openWorld: true,
+    long: true,
+  },
+  wake: {
+    title: "When a sandbox wakes by itself",
+    more: "With no option it only reads: one sandbox's schedule, or every schedule. A schedule wakes the sandbox with nobody watching and every wake is billed: set one (`cron`, `at`) only when the person asks, and say what you set. `due` is what a cron runs every minute: not for a task. To wake a sandbox now, `up`.",
+    params: {
+      name: "the sandbox; without it (and without `due`), every schedule",
+      cron: 'a cron line, five fields ("0 8 * * 1-5"), read in `tz` (UTC without it); keeps a single time still to come',
+      at: `once, at TIME: ${P.time}; keeps its cron line`,
+      tz: "the IANA time zone `cron` or `at` is read in (`America/Los_Angeles`)",
+      off: "take its schedule away",
+      due: "wake whichever of the profile's sandboxes are due now, and make the runs of its [schedule]",
+    },
+    output: open(
+      {
+        sandbox: str("with NAME: the sandbox"),
+        wake: orNull(WAKE, "with NAME: its schedule; null for none"),
+        acting: bool("with NAME: whether anything runs `wake --due` for its profile; false: the schedule is kept but not acted on"),
+        wakes: list(
+          more(WAKE, { sandbox: str("the sandbox"), profile: str("its profile"), status: str("new, awake, asleep or crashed", { enum: ["new", "awake", "asleep", "crashed"] }) }, ["sandbox", "profile", "status"], "a sandbox's schedule"),
+          "without NAME: every sandbox with a schedule",
+        ),
+        profiles: list(open({ profile: str("the profile"), acting: bool("something runs `wake --due` for it"), lastRun: LAST_WAKE_RUN }, ["profile", "acting", "lastRun"]), "without NAME: each profile with a schedule"),
+        profile: str("with `due`: the profile"),
+        outcomes: list(OUTCOME, "with `due`: what it did about each sandbox that was due"),
+      },
+      [],
+      "with NAME: { sandbox, wake, acting }; without: { wakes, profiles }; with `due`: { profile, outcomes } (exit 1 when one failed, with the document)",
+    ),
+    tolerate: printed,
+    openWorld: true,
+    long: true,
+  },
+  tag: {
+    title: "Read or change a sandbox's tags",
+    more: "Sets the tags given, takes away each in `rm`, and leaves the rest; with neither, only reads. Works on a sleeping sandbox and wakes nothing. In a shared profile the tags are everyone's: change the ones the person asked for, or your own, and use keys other sandboxes already have (`ls`).",
+    params: { name: P.name, set: "tags to set, KEY: VALUE (a key has no spaces and no `=`; a value is one line, and may be empty)", rm: "tags to take away, by key" },
+    output: open({ sandbox: str("the sandbox"), tags: texts("all its tags afterwards, KEY: VALUE") }, ["sandbox", "tags"]),
+    idempotent: true,
+  },
+
+  // ---------------------------------------------------------------- secrets
+  "secret set": {
+    title: "Keep a secret with the providers",
+    more: "Kept with each of the profile's providers, for the sandboxes you make; a profile names your own one `p.{person}.NAME`. The values are the person's: pass what they gave for it, never make one up or repeat one back. `team` is an admin's.",
+    params: { name: P.secretName, team: P.team },
+    output: open(
+      {
+        profile: str("the profile"),
+        name: str("the name asked for"),
+        team: bool("it is the team's"),
+        secret: str("the name it is kept under (`p.<person>.NAME` for your own)"),
+        keys: strings("the keys of its values (never the values)"),
+        providers: strings("the providers it was kept with"),
+      },
+      ["profile", "name", "team", "secret", "keys", "providers"],
+    ),
+    stdin: { values: STDIN.values, provider: STDIN.provider },
+    idempotent: true,
+    openWorld: true,
+  },
+  "secret rm": {
+    title: "Take a secret away",
+    more: "Only when the person asks: it can't be undone from here. A sandbox already running keeps what it was given. Not kept is not an error: `removed` false.",
+    params: { name: P.secretName, team: P.team },
+    output: open(
+      { profile: str("the profile"), name: str("the name asked for"), team: bool("it is the team's"), secret: str("the name it was kept under"), removed: bool("it was kept with at least one provider, and is gone"), providers: perProvider("removed", "it was kept there, and is gone") },
+      ["profile", "name", "team", "secret", "removed", "providers"],
+    ),
+    stdin: { provider: STDIN.provider },
+    effect: "destroy",
+    idempotent: true,
+    openWorld: true,
+  },
+  "secret has": {
+    title: "Whether a secret is kept",
+    more: "A secret is never printed. `has` false (one provider lacks it) is an answer, not a failure.",
+    params: { name: P.secretName, team: P.team },
+    output: open(
+      { profile: str("the profile"), name: str("the name asked for"), team: bool("it is the team's"), secret: str("the name it is kept under"), has: bool("kept with every provider of the profile"), providers: perProvider("has", "kept there") },
+      ["profile", "name", "team", "secret", "has", "providers"],
+    ),
+    stdin: { provider: STDIN.provider },
+    tolerate: printed,
+    openWorld: true,
+  },
+
+  // ---------------------------------------------------------------- profiles
+  "profile ls": {
+    title: "List profiles",
+    output: open(
+      {
+        defaultProfile: strOrNull("the profile commands use without one; null for none"),
+        profiles: list(
+          open(
+            {
+              name: str("its name"),
+              provider: str("where a new sandbox of it runs, for people (`Modal acme/dev`)"),
+              providers: list(open({ name: str("what `provider` takes"), description: str("for people") }, ["name", "description"]), "every provider a sandbox of it can be made on, its own first"),
+              plugins: strings("its plugins"),
+              defaultRepo: strOrNull("the repo `up` uses without one"),
+              fromRepo: str("the repo whose config defines it, when it is not yours"),
+              state: str("for a shared profile: where its sandboxes are kept for everyone"),
+              error: str("for one that does not resolve: why (the rest is then absent)"),
+              sandboxes: int("how many sandboxes it has here"),
+            },
+            ["name", "sandboxes"],
+          ),
+          "the profiles",
+        ),
+        untrusted: str("a repo config here that this machine was not told to trust"),
+      },
+      ["defaultProfile", "profiles"],
+    ),
+  },
+  "profile add": {
+    title: "Make a profile",
+    more: "Refuses a name that is taken. On this machine: written to the person's config.toml, and `notes` says what they still have to make. With `control`: made on the control plane, for everyone there, on its credentials. `dryRun` says what it would do.",
+    params: {
+      name: "the new profile's name: lowercase letters, digits and dashes, 20 at most",
+      provider: "where its sandboxes run (modal when none is given)",
+      modalProfile: "modal: the Modal profile to use (modal.profile); without it, the active one in ~/.modal.toml",
+      environment: "modal: the Modal environment (modal.environment; default main)",
+      sshKey: "exe: the ssh key file (exe.ssh_key)",
+      region: "nitro: the AWS region (nitro.region; default us-west-2)",
+      awsProfile: "nitro: the aws CLI profile to sign in with (nitro.aws_profile)",
+      repo: "its repo: `owner/name` on GitHub, or a git URL",
+      control: "make it on the control plane this machine is signed in to, for everyone there",
+      like: "with `control`: start from another of its profiles' settings",
+      set: "with `control`: settings, each SECTION.KEY=VALUE (a TOML value)",
+      default: "make it the default profile",
+      dryRun: "say what it would do, and change nothing",
+    },
+    output: open(
+      {
+        profile: str("its name"),
+        dryRun: bool("nothing was changed"),
+        provider: str("on this machine: its provider (modal, exe or nitro)"),
+        settings: table("on this machine: what was written for its provider"),
+        network: str("on this machine: how it is reached (ssh)"),
+        repo: strOrNull("on this machine: its repo"),
+        defaultProfile: str("on this machine: the default profile afterwards"),
+        notes: strings("on this machine: what the person still has to make (theirs to make)"),
+        file: str("on this machine: the config file written"),
+        copy: str("on this machine: the file as it was before, kept beside it"),
+        made: bool("on a control plane: it was made"),
+        by: str("on a control plane: who made it"),
+        at: time("on a control plane: when"),
+        sections: table("on a control plane: its settings, as sections"),
+        kept: str("on a control plane: `control plane`"),
+      },
+      ["profile", "dryRun"],
+      "on this machine: { profile, provider, settings, network, repo, defaultProfile, notes, file, dryRun, copy }; on a control plane: { profile, made, dryRun, by, at, sections, kept }",
+    ),
+    stdin: { settings: STDIN.settings },
+  },
+  "profile show": {
+    title: "One profile, resolved",
+    params: { name: P.profileName },
+    output: open(
+      {
+        profile: str("its name"),
+        source: str("the config that defines it"),
+        builtOn: str("the profile of yours it builds on, for a repo's"),
+        shared: bool("it has a state provider: its sandboxes are everyone's"),
+        state: str("where its sandboxes are kept for everyone"),
+        dir: str("its own files on the machine sbx runs on"),
+        provider: str("where its sandboxes run, for people"),
+        credentials: str("where the provider's credentials come from"),
+        providers: list(open({ name: str("what `provider` takes"), description: str("for people") }, ["name", "description"]), "with several providers: each"),
+        plugins: strings("its plugins, as `id (kind)`"),
+        settings: table("every setting, with the defaults filled in"),
+        locked: strings("settings personal ones may not overwrite"),
+        ignoredOfYours: strings("your own settings that are left out here"),
+      },
+      ["profile", "source", "shared", "dir", "provider", "plugins", "settings"],
+    ),
+  },
+  "profile settings": {
+    title: "A profile's settings",
+    more: "Each setting's value, where it comes from, whether it is yours to change (`changeable`) and what it is for (`about`).",
+    params: { name: P.profileName },
+    output: open(
+      {
+        profile: str("the profile"),
+        source: str("the config that defines it"),
+        repo: str("the repo whose config it is, for a repo's"),
+        shared: bool("its sandboxes are everyone's"),
+        ignored: strings("your own settings that are left out here"),
+        locked: strings("settings personal ones may not overwrite"),
+        admin: bool("on a control plane: whether you are an admin there"),
+        sections: list(
+          open(
+            {
+              name: str("the section; empty for the profile's top level"),
+              entries: list(
+                open(
+                  {
+                    setting: str("its name as `profile_set` takes it, SECTION.KEY"),
+                    key: str("its key in the section"),
+                    value: anything("its value"),
+                    from: str("where the value comes from"),
+                    changeable: bool("yours to change with `profile_set`"),
+                    locked: bool("locked by the config"),
+                    about: str("what it is for"),
+                    unknown: bool("written in a config, and not a setting sbx knows: ignored"),
+                    scope: strOrNull("on a control plane: where your change would be kept (yours, team, profile); null: not yours to change"),
+                  },
+                  ["setting", "key", "value", "from", "changeable"],
+                ),
+                "its settings",
+              ),
+            },
+            ["name", "entries"],
+          ),
+          "the settings, by section",
+        ),
+      },
+      ["profile", "source", "shared", "ignored", "sections"],
+    ),
+  },
+  "profile default": {
+    title: "Make a profile the default",
+    params: { name: P.profileName },
+    output: open({ defaultProfile: str("the default profile now"), changed: bool("false: it was already"), file: str("the config file"), copy: str("the file as it was before, kept beside it") }, ["defaultProfile", "changed", "file"]),
+    idempotent: true,
+  },
+  "profile set": {
+    title: "Change a setting",
+    more: "For a profile from a control plane it is kept there: the person's own, or (an admin's change to a setting that is not theirs alone, or `team`) the team's for everyone. A change for the team is the person's to ask for: say who it touches.",
+    params: { name: P.profileName, key: P.key, team: "make it the team's, for everyone, also for a setting that is otherwise each person's own (an admin's)" },
+    output: SETTING_CHANGE,
+    stdin: { value: STDIN.value },
+    idempotent: true,
+  },
+  "profile unset": {
+    title: "Take a setting out again",
+    params: { name: P.profileName, key: P.key, team: "take the team's value out (an admin's): the config file's counts again" },
+    output: SETTING_CHANGE,
+    idempotent: true,
+  },
+  "profile history": {
+    title: "Changes to a profile's team settings",
+    params: { name: P.profileName },
+    output: open(
+      {
+        profile: str("the profile"),
+        changes: list(
+          open({ person: str("who made it"), setting: str("the setting; `(made)` for a profile's making, `(removed)` for its removal"), before: anything("its value before"), after: anything("its value after"), at: time("when") }, ["person", "setting", "before", "after", "at"]),
+          "the changes, the newest first",
+        ),
+      },
+      ["profile", "changes"],
+    ),
+  },
+  "profile rm": {
+    title: "Remove a profile",
+    more: "Ask the person first. Refused while it has sandboxes. On a control plane, only one made there, by its maker or an admin.",
+    params: { name: P.profileName },
+    output: open(
+      { removed: str("the profile removed"), file: str("on this machine: the config file it was taken out of"), copy: str("on this machine: the file as it was before"), kept: str("on a control plane: `control plane`") },
+      ["removed"],
+    ),
+    effect: "destroy",
+  },
+  "team ls": {
+    title: "Who may sign in to the control plane",
+    output: open(
+      {
+        members: list(
+          open(
+            {
+              email: str("the email they sign in with"),
+              name: strOrNull("what they are called in sandboxes"),
+              admin: bool("an admin"),
+              from: str("what says so: the control plane's config file, or the control plane (`team_add`)", { enum: ["config file", "control plane"] }),
+              by: str("for the control plane's: who let them in"),
+              at: time("for the control plane's: when"),
+            },
+            ["email", "name", "admin", "from"],
+          ),
+          "the people",
+        ),
+        allowDomain: strOrNull("a domain whose people are all let in; null for none"),
+        programs: list(open({ name: str("its name"), issuer: str("who vouches for it") }, ["name", "issuer"]), "programs that may call it"),
+        you: str("who you are there"),
+        admin: bool("whether you are an admin"),
+      },
+      ["members", "allowDomain", "programs", "you", "admin"],
+    ),
+  },
+  "team add": {
+    title: "Let someone sign in to the control plane",
+    more: "An admin's, and only when the person asks: it lets someone use the team's accounts.",
+    params: { email: "the email they sign in with", name: "what they are called in sandboxes, where the start of their email is not it" },
+    output: open(
+      { email: str("their email"), name: str("what they are called in sandboxes"), admin: bool("an admin"), added: bool("false: they were there, and were changed"), kept: str("`control plane`") },
+      ["email", "name", "admin", "added"],
+    ),
+    stdin: { admin: STDIN.admin },
+    drop: ["notAdmin"],
+    idempotent: true,
+  },
+  "team rm": {
+    title: "No longer let someone sign in",
+    more: "An admin's; ask first. Their sandboxes stay. Only those `team_add` let in: the config file's own are the file's.",
+    params: { email: "their email" },
+    output: open({ removed: str("their email"), kept: str("`control plane`") }, ["removed"]),
+    effect: "destroy",
+  },
+  doctor: {
+    title: "Check that a profile is ready",
+    more: "Not ready is an answer (`ready` false, with what to fix), not a failure.",
+    params: { provider: "check on this provider of the profile alone" },
+    output: open(
+      {
+        profile: str("the profile"),
+        provider: str("its provider, for people"),
+        ready: bool("nothing to fix"),
+        findings: list(FINDING, "what was checked"),
+        otherProviders: list(
+          open({ name: str("what `provider` takes"), provider: str("for people"), ready: bool("ready on it"), findings: list(FINDING, "only those that differ from the profile's own") }, ["name", "provider", "ready", "findings"]),
+          "a profile with several providers: each other one",
+        ),
+        ignoredOfYours: strings("your own settings that are left out here"),
+      },
+      ["profile", "provider", "ready", "findings"],
+    ),
+    tolerate: printed,
+    openWorld: true,
+    long: true,
+  },
+
+  // ---------------------------------------------------------------- the configuration
+  "config path": {
+    title: "Where the configuration and the state are",
+    output: open(
+      {
+        configDir: str("where your configuration is looked for"),
+        configToml: str("your config.toml, there or not"),
+        files: list(CONFIG_FILE, "the configuration files in effect"),
+        stateDir: str("where the sandboxes' state is"),
+        profilesDir: str("where each profile's own files are (PROFILE/)"),
+      },
+      ["configDir", "configToml", "files", "stateDir", "profilesDir"],
+    ),
+  },
+  "config check": {
+    title: "Check the configuration",
+    more: "Touches nothing. `ok` false is an answer, with the problems, not a failure.",
+    output: open(
+      {
+        ok: bool("nothing in `problems`"),
+        files: list(CONFIG_FILE, "the configuration files in effect"),
+        defaultProfile: strOrNull("the default profile"),
+        profiles: list(open({ name: str("its name"), ok: bool("it resolves"), error: str("why not") }, ["name", "ok"]), "each profile"),
+        problems: list(
+          open(
+            { level: str("error: nothing can be made from it; warning: it is read, but not as written", { enum: ["error", "warning"] }), file: str("the file"), profile: str("the profile"), setting: str("the setting"), message: str("what is wrong") },
+            ["level", "message"],
+          ),
+          "what is wrong",
+        ),
+      },
+      ["ok", "files", "defaultProfile", "profiles", "problems"],
+    ),
+    tolerate: printed,
+  },
+  "config aws-profile": {
+    title: "Your AWS sign-in for every profile",
+    more: "Without `name` (and `unset`) it only reads. A name the aws CLI here does not have is written all the same, with `found` false: making it is the person's.",
+    params: { name: "the aws CLI profile sbx signs in to AWS as", unset: "take it out: the aws CLI's default sign-in again" },
+    output: open(
+      {
+        awsProfile: strOrNull("the aws CLI profile in use for every profile (afterwards); null: the aws CLI's default"),
+        file: str("your config.toml"),
+        awsProfiles: strings("reading: the aws CLI profiles on this machine"),
+        changed: bool("changing: whether the file changed"),
+        copy: str("changing: the file as it was before"),
+        found: bool("with `name`: the aws CLI here has it"),
+        own: list(open({ profile: str("the profile"), setting: str("the setting"), value: str("the sign-in it names") }, ["profile", "setting", "value"]), "profiles that name a sign-in of their own, and keep it"),
+      },
+      ["awsProfile", "file"],
+      "reading: { awsProfile, file, awsProfiles, own }; changing: { awsProfile, changed, file, copy, found, own }",
+    ),
+    idempotent: true,
+  },
+  "config import": {
+    title: "Add the profiles of a configuration",
+    more: "Adds the profiles of a config.toml someone gave the person to theirs; a name that is taken is refused unless `replace`. `dryRun` first says what would change.",
+    params: { repo: "the configuration is that repo's own (.sbxctl/config.toml): `owner/name` on GitHub, or a git URL", replace: "replace your profiles of the same names", dryRun: "say what it would do, and change nothing" },
+    output: open(
+      {
+        profiles: strings("the profiles added"),
+        replaced: strings("yours they replaced"),
+        defaultProfile: strOrNull("the default profile afterwards"),
+        repo: strOrNull("the repo it is the config of"),
+        dropped: strings("what was left out"),
+        notes: strings("notes"),
+        file: str("your config.toml"),
+        dryRun: bool("nothing was changed"),
+        copy: str("the file as it was before"),
+      },
+      ["profiles", "replaced", "defaultProfile", "repo", "dropped", "notes", "file", "dryRun"],
+    ),
+    stdin: { content: STDIN.content },
+    drop: ["file"],
+  },
+  "state setup": {
+    title: "Make a shared profile's store",
+    more: "Makes a table or database in the team's account: only when the person asks.",
+    output: open({ profile: str("the profile"), state: str("its state provider"), made: bool("false: it was there already") }, ["profile", "state", "made"]),
+    idempotent: true,
+    openWorld: true,
+    long: true,
+  },
+  "cron setup": {
+    title: "Set up what acts on schedules",
+    more: "Deploys into the team's cloud account (a function that runs `wake --due` every minute): only when the person asks.",
+    output: open(
+      {
+        profile: str("the profile"),
+        cron: str("its cron provider"),
+        runs: str("what it runs"),
+        identity: open({ role: str("the AWS role it signs in as"), issuer: str("the issuer the role has to trust"), audience: str("the audience"), subject: str("the subject") }, ["role", "issuer", "audience", "subject"], "how it signs in to AWS, where it does"),
+      },
+      ["profile", "cron", "runs"],
+    ),
+    idempotent: true,
+    openWorld: true,
+    long: true,
+  },
+  "cron status": {
+    title: "Whether anything acts on schedules",
+    output: open(
+      {
+        profile: str("the profile"),
+        cron: strOrNull("its cron provider, or its control plane; null for none"),
+        deployed: orNull({ type: "boolean" }, "whether the cron provider's function is deployed; null: none, or not known"),
+        problem: str("why it could not be asked"),
+        acting: bool("`wake --due` ran for it in the last 5 minutes"),
+        lastRun: LAST_WAKE_RUN,
+        recent: list(more(OUTCOME, { at: time("when") }, ["at"]), "the last few things it did, the newest first"),
+        scheduled: int("how many of its sandboxes have a schedule"),
+      },
+      ["profile", "cron", "deployed", "acting", "lastRun", "recent", "scheduled"],
+    ),
+    openWorld: true,
+  },
+  "cron rm": {
+    title: "Take away what acts on schedules",
+    more: "Schedules stay, and nothing acts on them. Only when the person asks.",
+    output: open({ profile: str("the profile"), cron: str("its cron provider"), removed: bool("false: there was nothing to take away") }, ["profile", "cron", "removed"]),
+    effect: "destroy",
+    idempotent: true,
+    openWorld: true,
+  },
+
+  // ---------------------------------------------------------------- sign-in
+  login: {
+    title: "Sign in to a control plane",
+    more: "A sign-in is the person's: never run it unless they asked, and never ask for or handle their token. It waits until someone signs in in a browser.",
+    params: { url: P.url },
+    output: open(
+      {
+        url: str("the control plane"),
+        person: str("who it takes you to be"),
+        email: strOrNull("your email there"),
+        admin: bool("an admin there"),
+        signedIn: bool("false: it asks for no sign-in (it runs on this machine)"),
+        profiles: strings("its profiles, usable from this machine from now on"),
+      },
+      ["url", "person", "email", "admin", "signedIn", "profiles"],
+    ),
+    stdin: { token: STDIN.token },
+    drop: ["tokenStdin"],
+    openWorld: true,
+    long: true,
+  },
+  logout: {
+    title: "Forget this machine's sign-in",
+    more: "The person's decision: signing in again needs them.",
+    params: { url: P.url },
+    output: open({ url: str("the control plane"), signedOut: bool("false: this machine was not signed in to it") }, ["url", "signedOut"]),
+    idempotent: true,
+  },
+  whoami: {
+    title: "Who the control plane takes you to be",
+    params: { url: P.url },
+    output: open(
+      {
+        url: str("the control plane"),
+        person: str("who it takes you to be"),
+        email: strOrNull("your email there"),
+        admin: bool("an admin there"),
+        signedIn: bool("false: it asks for no sign-in (it runs on this machine)"),
+        kept: orNull(
+          open({ person: str("who"), email: str("email"), expiresAt: int("when the token ends, seconds since 1970"), renews: bool("it renews by itself") }, ["renews"]),
+          "this machine's sign-in to it; null: none",
+        ),
+      },
+      ["url", "person", "email", "admin", "signedIn", "kept"],
+    ),
+    openWorld: true,
+  },
+
+  // ---------------------------------------------------------------- for coding agents
+  "skill show": {
+    title: "The guide for coding agents",
+    params: { topic: "a topic: config, the reference for the configuration; without it, the guide" },
+    output: PRINTED(DONE, "the guide, as Markdown"),
+  },
+  "skill status": {
+    title: "Whether agents have the skill",
+    params: { project: "the repo's own copies, instead of the user's" },
+    output: open(
+      {
+        scope: str("whose: the user's, or the repo's", { enum: ["user", "project"] }),
+        agents: list(
+          open(
+            {
+              id: str("the agent's id"),
+              name: str("its name"),
+              detected: bool("it is on this machine"),
+              path: str("where its copy of the skill is"),
+              state: str("current: installed and up to date; outdated; missing; foreign: one sbx did not install; unreadable", { enum: ["current", "outdated", "missing", "foreign", "unreadable"] }),
+            },
+            ["id", "name", "detected", "path", "state"],
+          ),
+          "each agent",
+        ),
+      },
+      ["scope", "agents"],
+    ),
+  },
+  commands: {
+    title: "Every command",
+    output: open(
+      {
+        commands: list(
+          open(
+            {
+              name: str("as typed after `sbx`"),
+              args: str("its arguments, as the help shows them"),
+              summary: str("what it does"),
+              group: str("where the help lists it"),
+              effect: str("read, change, interactive or serve", { enum: ["read", "change", "interactive", "serve"] }),
+              json: str("flag: --json prints JSON; always; no", { enum: ["flag", "always", "no"] }),
+              control: str("where it runs for a profile with a control plane", { enum: ["forward", "both", "local"] }),
+              options: list(open({ name: str("the option"), value: strOrNull("what it takes; null for a switch") }, ["name", "value"]), "its options"),
+            },
+            ["name", "args", "summary", "group", "effect", "json", "control", "options"],
+          ),
+          "sbx's own commands",
+        ),
+        profile: strOrNull("the profile whose plugins' commands are listed; null when the configuration did not load"),
+        pluginCommands: list(
+          open({ name: str("as typed after `sbx`"), args: str("its arguments"), summary: str("what it does"), plugin: str("whose"), options: strings("its options") }, ["name", "args", "summary", "plugin", "options"]),
+          "the commands the profile's plugins and providers add",
+        ),
+        note: str("why the plugins' commands are not listed"),
+      },
+      ["commands", "profile", "pluginCommands"],
+    ),
+  },
+  version: {
+    title: "Which sbxctl this is",
+    output: open({ name: str("the package"), version: str("its version"), commit: strOrNull("the commit it was built from, where known"), pinned: bool("a repo's pin made another sbxctl run this one") }, ["name", "version", "commit", "pinned"]),
+  },
+}
