@@ -1,5 +1,5 @@
 import { accountPhoto, nonce, sessionCookie, type Tokens } from "./dashboard-login.ts"
-import { cookies, hostOf, SESSION_COOKIE } from "./gateway.ts"
+import { cookies, SESSION_COOKIE } from "./gateway.ts"
 import { latestVersion } from "../update.ts"
 import pkg from "../../package.json" with { type: "json" }
 import dashboard from "./dashboard-ui.txt" with { type: "text" }
@@ -81,6 +81,8 @@ export function workspacePage(context: Record<string, unknown>) {
 }
 
 export type BrowserLogin = { host: string; token: string; accessToken?: string; clientId?: string; picture?: string; expires: number }
+// Gateway routing uses the DNS name. A browser origin also includes a nonstandard port.
+export const dashboardHost = (request: Request) => (request.headers.get("host") ?? new URL(request.url).host).toLowerCase().replace(/:443$/, "")
 export const browserId = (request: Request) => cookies(request.headers.get("cookie")).get(SESSION_COOKIE) ?? ""
 
 /** Keep credentials off the page and out of the cookie. Only dashboard routes associate a
@@ -103,7 +105,7 @@ export function browserSessions() {
     },
     read(request: Request, api: boolean) {
       const session = logins.get(browserId(request))
-      if (!session || session.host !== hostOf(request) || session.expires <= Date.now()) return
+      if (!session || session.host !== dashboardHost(request) || session.expires <= Date.now()) return
       const origin = request.headers.get("origin")
       const site = request.headers.get("sec-fetch-site")
       if (api && ((origin && origin !== "https://" + session.host) || (site && site !== "same-origin"))) return

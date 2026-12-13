@@ -24,7 +24,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto"
 import { hostname } from "node:os"
 import { join, resolve } from "node:path"
 import { deviceLogin } from "./dashboard-login.ts"
-import { asset, availableRelease, browserId, browserSessions, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
+import { asset, availableRelease, browserId, browserSessions, dashboardHost, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
@@ -1494,7 +1494,7 @@ export const serve = (options: ServeOptions) => {
       if (answered) return answered
     }
     if (dashboardEnabled && (path === "/dashboard" || path.startsWith("/dashboard/"))) {
-      const origin = "https://" + hostOf(request)
+      const origin = "https://" + dashboardHost(request)
       const device = deviceOrigin === origin && now.signIn?.kind === "oidc" ? now.signIn : null
       if (request.method !== "GET" && (request.headers.get("origin") !== origin ||
           (request.headers.get("sec-fetch-site") ?? "same-origin") !== "same-origin" ||
@@ -1505,7 +1505,7 @@ export const serve = (options: ServeOptions) => {
           if (tokens.access_token) headers.set("x-sbx-access-token", tokens.access_token)
           const who = await caller(new Request(request.url, { headers }), undefined)
           if (!who.identity) throw new Refused(403, "Sign-in required.")
-          const cookie = await sessions.create(hostOf(request), tokens, endpoint, who.identity.email ?? null)
+          const cookie = await sessions.create(dashboardHost(request), tokens, endpoint, who.identity.email ?? null)
           return Response.json({ ready: true }, { headers: { "set-cookie": cookie, "cache-control": "no-store" } })
         })
       }
@@ -1532,7 +1532,7 @@ export const serve = (options: ServeOptions) => {
           access = await dashboardAccess(request, false)
         } catch (cause) {
           if (cause instanceof Refused && cause.status === 401) {
-            const redirect = await gate.dashboardSignIn(request)
+            const redirect = dashboardHost(request) === hostOf(request) ? await gate.dashboardSignIn(request) : null
             if (redirect && now.signIn) return identityPage(now.signIn.issuer, redirect.headers.get("location")!)
             if (device) return identityPage(device.issuer)
             return gatewayPage(

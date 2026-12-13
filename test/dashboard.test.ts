@@ -542,7 +542,7 @@ repos = ["org/design#next"]
 [profiles.other.auth]
 allow = ["someone@example.com"]
 `)
-  const origin = "https://dev.example.com"
+  const origin = "https://dev.example.com:8443"
   const before = process.env.SBX_DASHBOARD_ORIGIN
   process.env.SBX_DASHBOARD_ORIGIN = origin
   const served = serve({ root: tomlRoot(file), host: "127.0.0.1", port: 0, dashboard: true, say: () => {}, wakeEveryMs: 0, dashboardSnapshotMs: 0, dashboardDb: ":memory:", trackingReader: null })
@@ -550,7 +550,7 @@ allow = ["someone@example.com"]
   else process.env.SBX_DASHBOARD_ORIGIN = before
   let cookie = ""
   const send = (path: string, method = "GET", body = {}) => fetch(`http://127.0.0.1:${served.server.port}/dashboard${path}`, {
-    method, headers: { host: "dev.example.com", origin, "content-type": "application/json", cookie },
+    method, headers: { host: "dev.example.com:8443", origin, "content-type": "application/json", cookie },
     body: method === "GET" ? undefined : JSON.stringify(body),
   })
   try {
@@ -561,7 +561,13 @@ allow = ["someone@example.com"]
     const ready = await send("/poll", "POST")
     expect(await ready.json()).toEqual({ ready: true })
     cookie = ready.headers.get("set-cookie")!.split(";")[0]!
-    expect(await (await send("")).text()).toContain('"admin":false')
+    const dashboard = await (await send("")).text()
+    expect(dashboard).toContain('"admin":false')
+    expect(dashboard).toContain(origin)
+    const otherPort = await fetch(`http://127.0.0.1:${served.server.port}/dashboard/workspace/v1/team`, {
+      headers: { host: "dev.example.com", cookie },
+    })
+    expect(otherPort.status).toBe(401)
     expect(await (await send("/workspace/repositories")).json()).toEqual({ open: { primary: "org/app", extra: ["org/design#next"] } })
     expect((await send("/workspace/v1/profiles/other")).status).toBe(401)
     expect((await send("/workspace/release")).status).toBe(403)
