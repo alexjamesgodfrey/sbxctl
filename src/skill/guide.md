@@ -305,9 +305,15 @@ away.
 
 ### When `sbx up` fails
 
-When `sbx up` fails after it said `created sandbox NAME`, the sandbox is there as `new`, with
-the repos it was given. Fix what the error names (often the person's to fix), then run `sbx up
-NAME --no-open` again: it finishes that sandbox. Do not make another under a new name.
+Look at its `status` in `sbx ls --json`. Do not make another under a new name.
+
+- `new`: it failed before anything ran (a sign-in, a provider not set up); sbx said it is kept
+  as new. Once what the error names is fixed (often the person's to fix), `sbx up NAME
+  --no-open` boots it, with the repos it was given.
+- `awake`: its boot failed and the instance was left running for you to look into (`boot
+  failed; ... left running`), and it is billed. `sbx up` again does not boot it anew. Read
+  `sbx logs NAME`, then `sbx sleep NAME` and, once the cause is fixed, `sbx up NAME --no-open`;
+  or tell the person, who may rather `sbx rm` it.
 
 ### See what is going on in one
 
