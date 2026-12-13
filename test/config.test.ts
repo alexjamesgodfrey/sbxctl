@@ -239,10 +239,14 @@ describe("config.toml", () => {
   })
 
   test("profile names are lowercase letters, digits and dashes", () => {
-    for (const name of ["Bad_Name", "9lives", "-dash", "a".repeat(21)]) {
-      expect(refusal(() => root(`[profiles.${name}.modal]\nprofile = "m"\n`))).toContain(`profile name "${name}" must be lowercase letters, digits, dashes (max 20)`)
+    for (const name of ["Bad_Name", "9lives", "-dash", "a".repeat(64)]) {
+      expect(refusal(() => root(`[profiles.${name}.modal]\nprofile = "m"\n`))).toContain(`profile name "${name}" must be lowercase letters, digits and dashes, starting with a letter, 63 at most`)
     }
     expect(root(`[profiles.team-2.modal]\nprofile = "m"\n[defaults.tailscale]\nenabled = true\ntailnet = "example.ts.net"\n`).profile("team-2").name).toBe("team-2")
+    // Longer than the 20 it once was: up to one DNS label.
+    const long = "sbxctl-and-infra-spandrel"
+    expect(root(`[profiles.${long}.modal]\nprofile = "m"\n[defaults.tailscale]\nenabled = true\ntailnet = "example.ts.net"\n`).profile(long).name).toBe(long)
+    expect(root(`[profiles.${"a".repeat(63)}.modal]\nprofile = "m"\n[defaults.tailscale]\nenabled = true\ntailnet = "example.ts.net"\n`).names).toEqual(["a".repeat(63)])
   })
 
   test("exactly one network, switched on by its section", () => {
@@ -622,7 +626,7 @@ describe("config as code", () => {
     const r = rootFromInput("x", defineConfig({ profiles: { work: { provider }, orphan: {}, Bad_Name: { provider } } }))
     expect(refusal(() => r.profile("nope"))).toBe('unknown profile "nope" (configured: work, orphan, Bad_Name; see `sbx profile ls`)')
     expect(refusal(() => r.profile("orphan"))).toStartWith("profile orphan: needs a sandbox provider")
-    expect(refusal(() => r.profile("Bad_Name"))).toBe("profile Bad_Name: profile names are lowercase letters, digits and dashes (max 20)")
+    expect(refusal(() => r.profile("Bad_Name"))).toBe("profile Bad_Name: profile names are lowercase letters, digits and dashes, starting with a letter, 63 at most")
     expect(refusal(() => rootFromInput("x", { profiles: {} }).profile("work"))).toContain("configured: none")
   })
 

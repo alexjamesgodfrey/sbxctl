@@ -86,7 +86,8 @@ person's own config only: in a repo's `.sbxctl/config.toml` it does nothing, and
 says so. It gives no profile a provider: a profile is on AWS Nitro when its own `[nitro]` says
 so.
 
-A profile's name is lowercase letters, digits and dashes, 20 at most. A profile needs two
+A profile's name is lowercase letters, digits and dashes, starting with a letter, 63 at most;
+`sbx profile rename NAME NEW_NAME` changes it while it has no sandboxes. A profile needs two
 things, and `config check` says which is missing:
 
 1. **A provider.** `[profiles.NAME.modal] profile = "..."` (a profile in `~/.modal.toml`),

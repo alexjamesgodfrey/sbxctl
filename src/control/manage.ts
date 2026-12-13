@@ -13,7 +13,7 @@ import { parse, stringify } from "smol-toml"
 import { personOf } from "../core/auth.ts"
 import { lockedProblems } from "../core/check.ts"
 import type { Root } from "../core/config.ts"
-import { PROFILE_RE } from "../core/config.ts"
+import { PROFILE_NAME_RULE, PROFILE_RE } from "../core/names.ts"
 import { envOf } from "../core/context.ts"
 import { say } from "../core/host.ts"
 import { fail } from "../core/provider.ts"
@@ -35,7 +35,8 @@ import {
   type ProfileSections,
   type TeamMember,
 } from "../core/stored-profiles.ts"
-import { teamKey, withTeamValue } from "../core/team-settings.ts"
+import { renamePins } from "../core/rename.ts"
+import { teamKey, teamLogPrefix, withTeamValue } from "../core/team-settings.ts"
 import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileWithTeam, todaysName } from "../core/toml.ts"
 
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
@@ -147,7 +148,7 @@ export const addServed = async (root: Root, given: AddGiven): Promise<number> =>
   const who = asker()
   const state = catalogOf(root)
   const { name } = given
-  if (!PROFILE_RE.test(name) || name === DEFAULTS_PROFILE) throw fail(`"${name}" is not a name a profile can have here: lowercase letters, digits and dashes, starting with a letter, 20 at most${name === DEFAULTS_PROFILE ? ` (and not "${DEFAULTS_PROFILE}")` : ""}`)
+  if (!PROFILE_RE.test(name) || name === DEFAULTS_PROFILE) throw fail(`"${name}" is not a name a profile can have here: ${PROFILE_NAME_RULE}${name === DEFAULTS_PROFILE ? ` (and not "${DEFAULTS_PROFILE}")` : ""}`)
   if (root.names.includes(name)) throw fail(`there is a profile called ${name} already: choose another name (\`sbx profile ls\`), or change it with \`sbx profile set ${name} SECTION.KEY VALUE\``)
   let sections: ProfileSections = {}
   if (given.like !== undefined) {
@@ -199,6 +200,45 @@ export const rmServed = async (root: Root, name: string, sandboxes: () => Promis
   await logProfileChange(state, name, { person: asker().person, setting: "(removed)", before: null, after: null })
   say(`removed ${name} from the control plane: nobody can use it any more`)
   if (json) printJson({ removed: name, kept: "control plane" })
+  return 0
+}
+
+/**
+ * `profile rename` as a control plane runs it: one made there, by its maker or an admin, once it
+ * has no sandboxes. What is kept for it here moves with it: the team's settings, each person's
+ * own, and its history. Settings whose default is made from its name are pinned to the old one.
+ */
+export const renameServed = async (root: Root, from: string, to: string, sandboxes: () => Promise<ReadonlyArray<string>>, json: boolean): Promise<number> => {
+  const state = catalogOf(root)
+  const stored = await madeHere(root, state, from, "renames")
+  if (!PROFILE_RE.test(to) || to === DEFAULTS_PROFILE) throw fail(`"${to}" is not a name a profile can have here: ${PROFILE_NAME_RULE}${to === DEFAULTS_PROFILE ? ` (and not "${DEFAULTS_PROFILE}")` : ""}`)
+  if (root.names.includes(to)) throw fail(`there is a profile called ${to} already: choose another name (\`sbx profile ls\`)`)
+  const left = await sandboxes()
+  if (left.length) throw fail(`${from} still has sandboxes: ${left.join(", ")}. A sandbox keeps the name of the profile it was made with, so remove them first (\`sbx rm ${left.join(" ")} -p ${from}\`), or keep the name`)
+  const pins = renamePins(root.describe?.(from), from)
+  const sections = structuredClone(stored.sections)
+  for (const pin of pins) {
+    const [section, key] = pin.setting.split(".") as [string, string]
+    sections[section] = { ...(isTable(sections[section]) ? sections[section] : {}), [key]: pin.value }
+  }
+  const person = asker().person
+  const at = new Date().toISOString()
+  if (!(await writeStoredProfile(state, to, { ...stored, sections, changedAt: at }, { create: true }))) throw fail(`someone made a profile called ${to} just now: choose another name`)
+  // What is kept under its name: copied to the new one first, then taken away from the old.
+  const team = await state.get(teamKey(from))
+  if (team !== null) await state.put(teamKey(to), team)
+  const people = await state.list(`settings/${from}/`)
+  for (const { key, value } of people) await state.put(`settings/${to}/${key.slice(`settings/${from}/`.length)}`, value)
+  const history = await state.list(teamLogPrefix(from))
+  for (const { key, value } of history) await state.put(`${teamLogPrefix(to)}${key.slice(teamLogPrefix(from).length)}`, value)
+  await logProfileChange(state, to, { person, setting: "(renamed)", before: from, after: to })
+  await deleteStoredProfile(state, from)
+  if (team !== null) await state.delete(teamKey(from))
+  for (const { key } of [...people, ...history]) await state.delete(key)
+  say(`renamed ${from} to ${to} on the control plane, for everyone who signs in to it: \`sbx profile ls\` on their machines shows the new name`)
+  for (const pin of pins) say(`kept: ${pin.setting} = ${JSON.stringify(pin.value)}, ${pin.why}, made under the old name`)
+  say(`kept under the old name ${from}: sessions recorded under it, and a repo's config that extends it (the repo's file names the profile it builds on)`)
+  if (json) printJson({ renamed: from, to, by: person, at, pinned: Object.fromEntries(pins.map((p) => [p.setting, p.value])), moved: { teamSettings: team !== null, personSettings: people.length, history: history.length }, kept: "control plane" })
   return 0
 }
 

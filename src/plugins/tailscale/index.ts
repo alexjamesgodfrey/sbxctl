@@ -8,6 +8,7 @@
  */
 import { join } from "node:path"
 import { CONFIG_DIR, run, sleep } from "../../core/host.ts"
+import { fitName } from "../../core/names.ts"
 import { publishedPorts, type Finding, type Instance, type ProfileContext, type SandboxPlugin } from "../../core/plugin.ts"
 import { checkCanMint, credentials, deleteDevice, mintAuthKey, type TailnetAccess } from "./api.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
@@ -33,7 +34,8 @@ export const tailscale = (options: TailscaleOptions): SandboxPlugin => {
     tag: options.tag || `tag:${ctx.profile.base}-sandbox`,
     oauthFile: options.oauthFile || join(CONFIG_DIR, "tailscale-oauth.json"),
   })
-  const hostnameOf = (ctx: ProfileContext) => (sandbox: string) => `${options.hostnamePrefix ?? `${ctx.profile.base}-`}${sandbox}`
+  // One DNS label: a long profile name and a long sandbox name are fitted into 63 characters.
+  const hostnameOf = (ctx: ProfileContext) => (sandbox: string) => fitName(`${options.hostnamePrefix ?? `${ctx.profile.base}-`}${sandbox}`, 63)
   return {
     id: "tailscale",
     kind: "network",

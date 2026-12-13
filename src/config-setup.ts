@@ -11,6 +11,7 @@ import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { parse } from "smol-toml"
 import { CONFIG_DIR } from "./core/host.ts"
+import { PROFILE_RE } from "./core/names.ts"
 import { awsProfiles, modalProfiles, NEW_PROVIDERS } from "./core/new-profile.ts"
 import { selfCommand } from "./core/self.ts"
 import { layered, renamed } from "./core/toml.ts"
@@ -223,9 +224,9 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
     const taken = isTable(mine().profiles) ? Object.keys(mine().profiles) : []
     let name = ""
     for (;;) {
-      name = await ask("Its name (lowercase letters, digits and dashes):")
+      name = await ask("Its name (lowercase letters, digits and dashes, starting with a letter):")
       if (taken.includes(name)) out(`You have ${name} already.`)
-      else if (/^[a-z0-9][a-z0-9-]{0,19}$/.test(name)) break
+      else if (PROFILE_RE.test(name)) break
     }
     const args = ["profile", "add", name, "--provider", provider.id]
     for (const field of provider.fields) {

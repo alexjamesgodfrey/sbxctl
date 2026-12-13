@@ -72,6 +72,10 @@ import {
   type TrackingReader,
 } from "./dashboard.ts"
 import dashboardHtml from "./dashboard-ui.txt" with { type: "text" }
+import { PROFILE_NAME_PATTERN } from "../core/names.ts"
+
+/** /v1/profiles/NAME, /v1/profiles/NAME/history and /v1/profiles/NAME/rename. */
+const PROFILE_PATH = new RegExp(`^/v1/profiles/(${PROFILE_NAME_PATTERN})(/history|/rename)?$`)
 
 /** What a WebSocket this process carries keeps: a way in of a client's, or the gateway's. */
 type Carried = { readonly id: string; upstream?: WebSocket; waiting?: Array<string | Uint8Array | ArrayBuffer> }
@@ -123,7 +127,7 @@ export interface ServeOptions {
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
-const CHANGES_CATALOG = /^(profile (add|rm|set|unset)|team (add|rm))$/
+const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|team (add|rm))$/
 const CHANGES_SANDBOXES = /^(up|sleep|rm|wake)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
@@ -1077,6 +1081,7 @@ export const serve = (options: ServeOptions) => {
    *   PATCH  /v1/profiles/NAME             profile set and unset: { set?: { "section.key": value }, unset?: [...], team? }
    *   DELETE /v1/profiles/NAME             profile rm
    *   GET    /v1/profiles/NAME/history     profile history
+   *   POST   /v1/profiles/NAME/rename      profile rename: { name: NEW_NAME }
    *   GET    /v1/team                      team ls
    *   POST   /v1/team                      team add: { email, admin?, name? } (admin false: no longer one)
    *   PUT    /v1/team/EMAIL                the same, for that email
@@ -1094,10 +1099,16 @@ export const serve = (options: ServeOptions) => {
       const done = await command(request, undefined, argv, body.settings ? JSON.stringify(body.settings) : undefined)
       return done.ok ? json(done.document, 201) : answer(done)
     }
-    const one = /^\/v1\/profiles\/([a-z][a-z0-9-]{0,19})(\/history)?$/.exec(path)
+    const one = PROFILE_PATH.exec(path)
     if (one) {
       const name = one[1]!
-      if (one[2]) return method === "GET" ? answer(await command(request, name, ["profile", "history", name, "--json"])) : json({ error: "GET only" }, 405)
+      if (one[2] === "/history") return method === "GET" ? answer(await command(request, name, ["profile", "history", name, "--json"])) : json({ error: "GET only" }, 405)
+      if (one[2] === "/rename") {
+        if (method !== "POST") return json({ error: "POST only, with { \"name\": NEW_NAME }" }, 405)
+        const body = await bodyOf(request)
+        if (typeof body.name !== "string" || !body.name) throw new Refused(400, 'a profile is renamed with { "name": NEW_NAME }')
+        return answer(await command(request, name, ["profile", "rename", name, body.name, "--json"]))
+      }
       if (method === "GET") return answer(await command(request, name, ["profile", "settings", name, "--json"]))
       if (method === "DELETE") return answer(await command(request, name, ["profile", "rm", name, "--json"]))
       if (method !== "PATCH") return json({ error: `${method} /v1/profiles/${name}: GET, PATCH or DELETE` }, 405)
