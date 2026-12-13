@@ -6,32 +6,52 @@
 <title>Sign in · sbx</title>
 <style>
 @font-face {font-family:Inter;src:url("/inter.woff2") format("woff2");font-weight:100 900;font-display:swap}
-:root {color-scheme:light;--bg:#fafafa;--surface:#fff;--line:#e4e4e7;--ink:#18181b;--muted:#666672;--accent:#0f766e;--danger:#b91c1c}
-@media (prefers-color-scheme:dark) {
-  :root {color-scheme:dark;--bg:#0b0c0e;--surface:#131519;--line:#262a33;--ink:#f4f4f5;--muted:#a1a1aa;--accent:#2dd4bf;--danger:#f87171}
+:root {
+  color-scheme: light dark;
+  --ui-font-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --ui-font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --ui-heading: italic 400 1.75rem/2rem "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --ui-radius: 0.375rem;
+  --bg: light-dark(#ffffff, #0a0a0a);
+  --surface: light-dark(#ffffff, #0a0a0a);
+  --muted-bg: light-dark(#f7f3ea, #1c1915);
+  --line: light-dark(#e8e1d3, #2f2a23);
+  --input: light-dark(#d5ccba, #474035);
+  --ink: light-dark(#28241e, #f4efe6);
+  --muted: light-dark(#6e665a, #a89f90);
+  --primary: light-dark(#28241e, #fffaf0);
+  --primary-fg: light-dark(#fffaf0, #28241e);
+  --danger: light-dark(#c92a2a, #f26d6d);
+  --ring: light-dark(#e6dfd0, #3d372e);
+  --ring-border: light-dark(#7a7163, #958b7b);
 }
 * {box-sizing:border-box}
-body {margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;font:14px/1.5 Inter,system-ui,sans-serif;color:var(--ink);
-  background:radial-gradient(var(--line) .85px,transparent 1px) center/16px 16px,var(--bg)}
-main {width:min(410px,100%);min-width:0;padding:28px;background:var(--surface);border:1px solid var(--line);border-radius:14px;box-shadow:0 4px 18px #00000008}
+body {
+  margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;
+  font:0.875rem/1.5 var(--ui-font-sans);color:var(--ink);-webkit-font-smoothing:antialiased;
+  background:radial-gradient(var(--input) .85px,transparent 1px) center/16px 16px,var(--bg);
+}
+main {width:min(410px,100%);min-width:0;padding:28px;background:var(--surface);border:1px solid var(--line);border-radius:calc(var(--ui-radius) * 1.5)}
 header,section,button,a {display:flex;align-items:center;gap:10px}
 header {font-weight:600}
-header strong {font-size:21px;letter-spacing:-1px}
-header span {font-size:20px;font-weight:300;color:var(--line)}
-svg {width:26px;height:26px;stroke:var(--accent);stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none}
-h1 {font-size:23px;letter-spacing:-.035em;margin:30px 0 5px;font-weight:650}
-p,small {font-size:13px;color:var(--muted);margin:0;overflow-wrap:anywhere}
-section {margin:22px 0;padding:15px 13px;gap:12px;background:var(--bg);border:1px solid var(--line);border-radius:9px}
+header strong {font-size:1.25rem;letter-spacing:-.04em}
+header span {font-size:20px;font-weight:300;color:var(--input)}
+svg {width:24px;height:24px;stroke:var(--ink);stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none}
+h1 {font:var(--ui-heading);letter-spacing:-.02em;margin:28px 0 6px;color:var(--ink)}
+p,small {font-size:0.8125rem;color:var(--muted);margin:0;overflow-wrap:anywhere}
+section {margin:22px 0;padding:14px 13px;gap:12px;background:var(--muted-bg);border:1px solid var(--line);border-radius:var(--ui-radius)}
 section div {min-width:0}
-section small {display:block;font-size:12px;margin-top:2px}
-button,a {justify-content:center;text-decoration:none;width:100%;cursor:pointer;font:550 14px Inter,system-ui,sans-serif;background:#0f766e;color:white;border:0;padding:12px;border-radius:8px}
-button:hover,a:hover {background:#115e59}
-button:disabled {opacity:.65;cursor:wait}
-button svg {width:17px;height:17px;stroke:currentColor}
+section small {display:block;font-size:0.75rem;margin-top:2px}
+button,a {justify-content:center;text-decoration:none;width:100%;cursor:pointer;font:500 0.875rem var(--ui-font-sans);background:var(--primary);color:var(--primary-fg);border:1px solid var(--primary);padding:10px 14px;border-radius:var(--ui-radius);transition:opacity .12s ease}
+button:hover,a:hover {opacity:.88}
+button:focus-visible,a:focus-visible {border-color:var(--ring-border);outline:3px solid var(--ring)}
+button:disabled {opacity:.6;cursor:wait}
+button svg {width:16px;height:16px;stroke:currentColor}
 [hidden],#error:empty {display:none}
 #error {color:var(--danger);margin-bottom:14px}
-output {display:block;text-align:center;font:600 22px monospace;letter-spacing:3px;margin:17px 0}
-#reset {color:var(--muted);background:transparent;font-size:13px;margin-top:6px}
+output {display:block;text-align:center;font:600 22px var(--ui-font-mono);letter-spacing:3px;margin:17px 0}
+#reset {color:var(--muted);background:transparent;border-color:transparent;font-size:0.8125rem;margin-top:6px}
+#reset:hover {opacity:1;color:var(--ink);background:var(--muted-bg)}
 @media(max-width:430px){main {padding:21px} body {padding:12px}}
 </style>
 </head>
@@ -58,6 +78,8 @@ output {display:block;text-align:center;font:600 22px monospace;letter-spacing:3
   <noscript>Enable JavaScript to sign in.</noscript>
 </main>
 <script nonce="__NONCE__">
+const savedTheme = localStorage.getItem("sbx-dashboard-theme")
+if (savedTheme === "dark" || savedTheme === "light") document.documentElement.style.colorScheme = savedTheme
 const $ = id => document.getElementById(id)
 async function post(path) {
   const response = await fetch(($("login").dataset.native ? "/dashboard" : "") + path, { method:"POST", headers:{"content-type":"application/json"}, body:"{}" })
