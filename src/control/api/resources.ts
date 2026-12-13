@@ -226,17 +226,18 @@ export const resourceOperations = (): Operation[] => [
     name: "connect",
     title: "A way in to a sandbox's port",
     description:
-      "A way in to a port of a running sandbox, for a program to connect to: where the provider has a proxy of its own, its URL with a token (send it as `header`, Authorization by default); where the way in lives with this control plane, a WebSocket path here (`carry`) and its token. `instance` is the sandbox's instanceId (`ls`).",
+      "A way in to a port of a running sandbox, for a program to connect to: where the provider has a proxy of its own, its URL with a token (send it as `header`, Authorization by default); where the way in lives with this control plane, a WebSocket path here (`carry`) and its token. Name the sandbox (`sandbox`), or its instance (`instance`).",
     group: "sandboxes",
     input: object(
       {
         profile: PROFILE_PARAM,
-        instance: str("the sandbox's instanceId, as `ls` gives it"),
+        sandbox: str("the sandbox, by name: it has to be awake"),
+        instance: str("or its instance's id, as the provider has it"),
         port: int("the port in the sandbox", { minimum: 1, maximum: 65535 }),
         provider: str("which of the profile's providers it runs on (without it, its first)"),
         metadata: str("JSON the sandbox is told about who connects: { \"from\": \"...\" }"),
       },
-      ["instance", "port"],
+      ["port"],
     ),
     output: open({ url: str("where to connect"), token: str("the token to send"), header: str("the header to send it in"), carry: str("a WebSocket path on this control plane, for a way in it carries") }, ["token"]),
     effect: "change",

@@ -483,6 +483,12 @@ describe("MCP and OAuth, on a team's control plane", () => {
     // Code mode, as them.
     const ran = await rpc(`${TEAM}/mcp`, "tools/call", { name: "execute", arguments: { code: "return (await sbx.me({})).person" } }, { host: "sbx.test", ...auth })
     expect(ran.body.result.structuredContent.result).toBe("ada")
+    // Addresses it gives are the control plane's own, as the client reached it.
+    const boards = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "board_ls", arguments: {} }, { host: "sbx.test", ...auth })
+    expect(boards.body.result.structuredContent.profiles[0].url).toBe(`${ORIGIN}/v1/board/team`)
+    // A way in to a sandbox by its name: one there is not is said.
+    const way = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "connect", arguments: { sandbox: "nope", port: 22 } }, { host: "sbx.test", ...auth })
+    expect(way.body.result).toMatchObject({ isError: true, content: [{ text: "no sandbox of profile team is called nope" }] })
     // A token for another server, or none of this one's, is not taken.
     const elsewhere = await rpc(`${TEAM}/mcp`, "tools/list", {}, { host: "other.test", ...auth })
     expect(elsewhere.status).toBe(401)
