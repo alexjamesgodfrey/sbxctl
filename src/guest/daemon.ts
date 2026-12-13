@@ -11,6 +11,7 @@
  */
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
+import { startBoardWatcher, type BoardPart } from "./board.ts"
 import { paths, readConfig, readPart } from "./config.ts"
 import { reachable } from "./api.ts"
 import { sessionsPush, type SessionsPart } from "./sessions.ts"
@@ -31,6 +32,7 @@ export const daemon = async (options: { readonly once?: boolean } = {}): Promise
   }
   const telemetryPart = readPart<TelemetryPart>("telemetry")
   const sessionsPart = readPart<SessionsPart>("sessions")
+  const boardPart = readPart<BoardPart>("board")
   const pushEvery = sessionsPart && sessionsPart.pushSeconds > 0 && reachable(config).ok ? sessionsPart.pushSeconds : 0
 
   const push = async (why: string) => {
@@ -49,7 +51,7 @@ export const daemon = async (options: { readonly once?: boolean } = {}): Promise
     return 0
   }
 
-  if (!telemetryPart && !pushEvery) {
+  if (!telemetryPart && !pushEvery && !boardPart) {
     log(`sbx daemon ${config.version} for ${config.sandbox}: nothing to do${sessionsPart && !reachable(config).ok ? ` (sessions: ${(reachable(config) as { why: string }).why})` : ""}`)
     return 0
   }
@@ -65,8 +67,9 @@ export const daemon = async (options: { readonly once?: boolean } = {}): Promise
   })
   mkdirSync(dirname(where.pid), { recursive: true })
   writeFileSync(where.pid, `${process.pid}\n`)
-  log(`sbx daemon ${config.version} for ${config.sandbox}: ${[telemetryPart && `telemetry every ${telemetryPart.intervalSeconds}s`, pushEvery && `sessions every ${pushEvery}s`].filter(Boolean).join(", ")}`)
+  log(`sbx daemon ${config.version} for ${config.sandbox}: ${[telemetryPart && `telemetry every ${telemetryPart.intervalSeconds}s`, pushEvery && `sessions every ${pushEvery}s`, boardPart && `board watcher (${boardPart.steerTarget ?? "latest"})`].filter(Boolean).join(", ")}`)
   const telemetry = telemetryPart ? startTelemetry(config, telemetryPart, log) : undefined
+  const boardWatcher = boardPart ? startBoardWatcher(config, boardPart, log) : undefined
 
   let pushing: Promise<void> | undefined
   const timer = pushEvery
@@ -76,7 +79,7 @@ export const daemon = async (options: { readonly once?: boolean } = {}): Promise
     : setInterval(() => {}, 1 << 30)
   stop = async () => {
     clearInterval(timer)
-    const last = Promise.all([telemetry?.stop(), pushEvery ? (pushing ?? push("before sleep")) : undefined])
+    const last = Promise.all([telemetry?.stop(), boardWatcher?.stop(), pushEvery ? (pushing ?? push("before sleep")) : undefined])
     await Promise.race([last, Bun.sleep(FINAL_PUSH_MS)])
     rmSync(where.pid, { force: true })
   }

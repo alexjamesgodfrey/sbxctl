@@ -218,6 +218,57 @@ const matchesMember = (sandboxName: string, member: string): boolean => {
   return sandboxName.toLowerCase() === want || sanitizeBoardProfile(sandboxName).toLowerCase() === want
 }
 
+const formatMemberMention = (member: string): string =>
+  /^[a-z0-9][a-z0-9._-]*$/i.test(member) ? `@${member}` : `@[${member}]`
+
+const parseOptionalLabels = (raw: unknown): Record<string, string> | undefined | Response => {
+  if (raw === undefined) return undefined
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return boardError(400, "invalid_request", "labels must be an object of string key/value pairs")
+  }
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== "string") return boardError(400, "invalid_request", `label ${JSON.stringify(k)} must be a string`)
+    out[k] = v
+  }
+  return out
+}
+
+const textMentionsMember = (text: string, member: string): boolean => {
+  const prose = text.replace(FENCED_CODE_RE, " ").replace(INLINE_CODE_RE, " ")
+  const want = member.toLowerCase()
+  const wantSan = sanitizeBoardProfile(member).toLowerCase()
+  const matchesToken = (tok: string): boolean => {
+    const clean = tok.trim().toLowerCase()
+    if (!clean) return false
+    const lastPart = clean.includes("/") ? clean.slice(clean.lastIndexOf("/") + 1) : clean
+    const plusPart = clean.includes("+") ? clean.slice(clean.lastIndexOf("+") + 1) : clean
+    return (
+      lastPart === want ||
+      lastPart === wantSan ||
+      sanitizeBoardProfile(lastPart).toLowerCase() === wantSan ||
+      plusPart === want ||
+      plusPart === wantSan
+    )
+  }
+  for (const m of prose.matchAll(BRACKET_MENTION_RE)) {
+    if (m[1] && matchesToken(m[1])) return true
+  }
+  for (const m of prose.matchAll(SANDBOX_MENTION_RE)) {
+    if (m[1] && matchesToken(m[1])) return true
+  }
+  return false
+}
+
+const buildInviteText = (path: string, invited: ReadonlyArray<string>, rawText: string): string => {
+  const trimmed = rawText.trim()
+  if (!invited.length) return trimmed
+  if (!trimmed) return `Added ${invited.map(formatMemberMention).join(" ")} to #${path}`
+  const missing = invited.filter((m) => !textMentionsMember(trimmed, m))
+  if (!missing.length) return trimmed
+  return `${trimmed}\n\n(${missing.map(formatMemberMention).join(" ")})`
+}
+
 const callerKey = (auth: AuthedAuth): string =>
   auth.kind === "sandbox" ? `sandbox:${auth.claims.sandbox.toLowerCase()}` : `user:${safePrincipalId(auth.person)}`
 
@@ -447,6 +498,30 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         headers.set("x-board-profile", pinnedSandboxProfile(auth.claims.sandbox, headers.get("x-board-profile")))
       }
 
+      const postChannelMessage = async (
+        channelPath: string,
+        messageText: string,
+        labels: Record<string, string> | undefined,
+      ): Promise<{ readonly ok: true; readonly message?: Record<string, unknown> } | { readonly ok: false; readonly response: Response }> => {
+        const internalBase = `http://127.0.0.1/v1/board/${encodeURIComponent(profileName)}`
+        const postBody = JSON.stringify({ channel: channelPath, text: messageText, ...(labels && Object.keys(labels).length ? { labels } : {}) })
+        const postRes = await forwardBoard(entry, `${internalBase}/messages`, "POST", headers, principal, postBody)
+        if (!postRes.ok) return { ok: false, response: postRes }
+        let postJson: Record<string, unknown> = {}
+        try {
+          postJson = (await postRes.json()) as Record<string, unknown>
+        } catch {
+          return { ok: true }
+        }
+        if (options.onMessagesPosted) {
+          const messages = extractPostedMessages(postJson)
+          const senderSandbox = auth.kind === "sandbox" ? auth.claims.sandbox : undefined
+          if (messages.length > 0) options.onMessagesPosted(profileName, { messages, senderSandbox })
+        }
+        const msg = typeof postJson.message === "object" && postJson.message !== null ? (postJson.message as Record<string, unknown>) : undefined
+        return { ok: true, ...(msg ? { message: msg } : {}) }
+      }
+
       if (sub === "/scopes" && request.method === "GET") {
         return jsonResponse({ scopes: [...entry.scopes.values()].filter((r) => canAccessScope(r, auth, sandboxes)) })
       }
@@ -459,6 +534,9 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         const [hasSet, hasAdd, hasRemove] = [body.members !== undefined, body.add !== undefined, body.remove !== undefined]
         if (!hasSet && !hasAdd && !hasRemove) return boardError(400, "invalid_request", "provide members, add, or remove to update channel members")
         if (hasSet && (hasAdd || hasRemove)) return boardError(400, "invalid_request", "pass either members or add/remove, not both")
+        if (body.text !== undefined && typeof body.text !== "string") return boardError(400, "invalid_request", "text must be a string")
+        const labels = parseOptionalLabels(body.labels)
+        if (labels instanceof Response) return labels
 
         const nextSet = hasSet ? parseMembers(body.members, "members") : undefined
         if (nextSet instanceof Response) return nextSet
@@ -467,19 +545,41 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         const toRemove = hasRemove ? parseMembers(body.remove, "remove") : undefined
         if (toRemove instanceof Response) return toRemove
 
-        return withScopeLock(entry, async () => {
+        const updatedRes = await withScopeLock(entry, async () => {
           const rule = checkEditableScope(entry, path, auth, sandboxes)
           if (rule instanceof Response) return rule
+          const prevMembers = rule.members
           const removeSet = new Set((toRemove ?? []).map((m) => m.toLowerCase()))
-          const nextMembers = nextSet ? [...nextSet] : [...rule.members.filter((m) => !removeSet.has(m.toLowerCase())), ...(toAdd ?? [])]
+          const nextMembers = nextSet ? [...nextSet] : [...prevMembers.filter((m) => !removeSet.has(m.toLowerCase())), ...(toAdd ?? [])]
           if (auth.kind === "sandbox" && !nextMembers.some((m) => matchesMember(auth.claims.sandbox, m))) {
             nextMembers.unshift(auth.claims.sandbox)
           }
           const updated: ChannelScopeRule = { ...rule, members: dedupeMembers(nextMembers) }
+          const newlyAdded = updated.members.filter(
+            (m) =>
+              !prevMembers.some((prev) => matchesMember(prev, m)) &&
+              !(auth.kind === "sandbox" && matchesMember(auth.claims.sandbox, m)),
+          )
           entry.scopes.set(path, updated)
           saveScopes(entry.scopesPath, entry.scopes)
-          return jsonResponse({ scope: updated })
+          return { updated, newlyAdded }
         })
+        if (updatedRes instanceof Response) return updatedRes
+
+        const rawText = typeof body.text === "string" ? body.text.trim() : ""
+        let inviteMessage: Record<string, unknown> | undefined
+        if (updatedRes.newlyAdded.length > 0 || rawText) {
+          const inviteText = buildInviteText(path, updatedRes.newlyAdded, rawText)
+          if (inviteText) {
+            const eventLabels = updatedRes.newlyAdded.length > 0
+              ? { ...(labels ?? {}), "sbx.event": "member_added" }
+              : labels
+            const posted = await postChannelMessage(path, inviteText, eventLabels)
+            if (posted.ok) inviteMessage = posted.message
+            else if (rawText) return posted.response
+          }
+        }
+        return jsonResponse({ scope: updatedRes.updated, ...(inviteMessage ? { message: inviteMessage } : {}) })
       }
 
       if (sub === "/scopes" && request.method === "DELETE") {
@@ -503,8 +603,31 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
       if (sub === "/channels" && request.method === "POST") {
         const body = await readJsonBody(request)
         if (body instanceof Response) return body
+        if (body.text !== undefined && typeof body.text !== "string") return boardError(400, "invalid_request", "text must be a string")
+        const rawText = typeof body.text === "string" ? body.text.trim() : ""
+        const labels = parseOptionalLabels(body.labels)
+        if (labels instanceof Response) return labels
+
         if (body.members === undefined) {
-          return forwardBoard(entry, request.url, "POST", headers, principal, JSON.stringify(body))
+          const forwardPayload: Record<string, unknown> = { ...body }
+          delete forwardPayload.text
+          delete forwardPayload.labels
+          const createRes = await forwardBoard(entry, request.url, "POST", headers, principal, JSON.stringify(forwardPayload))
+          if (!rawText || !createRes.ok) return createRes
+          const createText = await createRes.text()
+          let createJson: Record<string, unknown> = {}
+          try {
+            createJson = createText ? (JSON.parse(createText) as Record<string, unknown>) : {}
+          } catch {
+            return new Response(createText, { status: createRes.status, headers: createRes.headers })
+          }
+          const createdPath = typeof (createJson.channel as { path?: unknown } | undefined)?.path === "string"
+            ? (createJson.channel as { path: string }).path
+            : typeof body.path === "string" ? normalizeScopePath(body.path) : null
+          if (!createdPath) return jsonResponse(createJson, createRes.status)
+          const posted = await postChannelMessage(createdPath, rawText, labels)
+          if (!posted.ok) return posted.response
+          return jsonResponse({ ...createJson, ...(posted.message ? { message: posted.message } : {}) }, createRes.status)
         }
         const rawMembers = parseMembers(body.members, "members")
         if (rawMembers instanceof Response) return rawMembers
@@ -518,7 +641,7 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
           return boardError(403, "forbidden", `this token lacks read+post permission on ${path}`)
         }
 
-        return withScopeLock(entry, async () => {
+        const createdRes = await withScopeLock(entry, async () => {
           for (const ex of entry.scopes.values()) {
             if (path === ex.path || path.startsWith(`${ex.path}/`) || ex.path.startsWith(`${path}/`)) {
               return boardError(409, "scope_conflict", `channel scope overlaps existing scope ${ex.path}`)
@@ -563,8 +686,24 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
           const rule: ChannelScopeRule = { path, pattern: `${path}/`, createdBy: callerKey(auth), members, createdAt: new Date().toISOString() }
           entry.scopes.set(path, rule)
           saveScopes(entry.scopesPath, entry.scopes)
-          return jsonResponse({ ...createJson, scope: rule }, createRes.status)
+          return { createJson, status: createRes.status, rule }
         })
+        if (createdRes instanceof Response) return createdRes
+
+        const invited = createdRes.rule.members.filter((m) => !(auth.kind === "sandbox" && matchesMember(auth.claims.sandbox, m)))
+        let inviteMessage: Record<string, unknown> | undefined
+        if (invited.length > 0 || rawText) {
+          const inviteText = buildInviteText(path, invited, rawText)
+          if (inviteText) {
+            const eventLabels = invited.length > 0
+              ? { ...(labels ?? {}), "sbx.event": rawText ? "channel_invite" : "member_added" }
+              : labels
+            const posted = await postChannelMessage(path, inviteText, eventLabels)
+            if (posted.ok) inviteMessage = posted.message
+            else if (rawText) return posted.response
+          }
+        }
+        return jsonResponse({ ...createdRes.createJson, scope: createdRes.rule, ...(inviteMessage ? { message: inviteMessage } : {}) }, createdRes.status)
       }
 
       const response = await forwardBoard(entry, request, request.method, headers, principal)

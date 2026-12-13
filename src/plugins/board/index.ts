@@ -13,6 +13,8 @@ import offSh from "./guest/off.sh" with { type: "text" }
 import personSh from "./guest/person.sh" with { type: "text" }
 import vbWrapSh from "./guest/vb-wrap.sh" with { type: "text" }
 
+export type BoardSteerTarget = "latest" | "new"
+
 export interface BoardOptions {
   readonly url?: string
   readonly secret?: string
@@ -21,6 +23,8 @@ export interface BoardOptions {
   readonly mcp?: boolean
   readonly cli?: boolean
   readonly wakeOnInbox?: boolean
+  readonly steerOnInbox?: boolean
+  readonly steerTarget?: BoardSteerTarget
 }
 
 const boardPluginSettings = new WeakMap<SandboxPlugin, { readonly can: string; readonly wakeOnInbox: boolean }>()
@@ -81,6 +85,11 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
   const useMcp = options.mcp ?? true
   const useCli = options.cli ?? true
   const wakeOnInbox = options.wakeOnInbox ?? true
+  const steerOnInbox = options.steerOnInbox ?? true
+  const steerTarget: BoardSteerTarget = options.steerTarget ?? "latest"
+  if (steerTarget !== "latest" && steerTarget !== "new") {
+    throw new Error(`board: steerTarget must be "latest" or "new", not ${JSON.stringify(options.steerTarget)}`)
+  }
 
   const effectiveUrl = (ctx: ProfileContext): string => {
     if (configuredUrl) return configuredUrl
@@ -221,12 +230,20 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
     guest: (ctx) => {
       const url = effectiveUrl(ctx)
       const boardProfile = sanitizeBoardProfile(ctx.sandbox.name)
+      const guestPart = steerOnInbox && url
+        ? [{
+            path: "/run/sbx/guest.d/board.json",
+            content: `${JSON.stringify({ url, profile: boardProfile, tokenFile: configuredUrl ? "none" : "/run/sbx/token", steerTarget, workdir: ctx.sandbox.workdir }, null, 2)}\n`,
+            mode: "644",
+          }]
+        : []
       return {
         env: { SBX_BOARD_URL: url, ...(url ? { BOARD_URL: url } : {}), ...(configuredUrl ? { SBX_BOARD_TOKEN_FILE: "none" } : {}), SBX_BOARD_PROFILE: boardProfile, BOARD_PROFILE: boardProfile, SBX_BOARD_CHANNELS: channels.join(",") },
         files: [
           { path: "/run/sbx/board/mcp.py", content: mcpPy, mode: "755" },
           { path: "/run/sbx/board/vb-wrap.sh", content: vbWrapSh, mode: "755" },
           { path: "/run/sbx/person.d/board.sh", content: personSh, mode: "644" },
+          ...guestPart,
         ],
         steps: [{ kind: "boot", order: 16, name: "board", script: bootSh }, { kind: "off", name: "board", script: offSh }],
       }
@@ -265,21 +282,23 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
           channel: { type: "string", description: "scoped channel PATH to update or unscope" },
           "add-member": { type: "string", multiple: true, description: "add sandbox member to --channel (repeatable)" },
           "remove-member": { type: "string", multiple: true, description: "remove sandbox member from --channel (repeatable)" },
+          text: { type: "string", description: "opening message for --create or invite note when adding members" },
           unscope: { type: "boolean", description: "remove membership restrictions from --channel" },
           ...jsonOpt,
         },
         run: async (ctx, { values }) => {
           const [scopesMode, unscopeMode, hasMembers] = [values.scopes === true, values.unscope === true, typeof values.members === "string"]
-          const [createPath, channelPath] = [cleanPath(values.create), cleanPath(values.channel)]
+          const [createPath, channelPath, inviteText] = [cleanPath(values.create), cleanPath(values.channel), trimStr(values.text)]
           const [addMembers, removeMembers] = [splitMembers(values["add-member"]), splitMembers(values["remove-member"])]
 
           if ((addMembers.length || removeMembers.length || unscopeMode) && !channelPath) throw new Error("--add-member, --remove-member, and --unscope require --channel PATH")
           if (hasMembers && !createPath && !channelPath) throw new Error("--members requires --create PATH or --channel PATH")
+          if (inviteText && !createPath && !channelPath) throw new Error("--text requires --create PATH or --channel PATH")
           if (createPath && channelPath) throw new Error("use either --create or --channel, not both")
-          if (scopesMode && (createPath || channelPath || hasMembers || addMembers.length || removeMembers.length || unscopeMode)) {
-            throw new Error("--scopes cannot be combined with --create, --channel, or member flags")
+          if (scopesMode && (createPath || channelPath || hasMembers || addMembers.length || removeMembers.length || unscopeMode || inviteText)) {
+            throw new Error("--scopes cannot be combined with --create, --channel, --text, or member flags")
           }
-          if (unscopeMode && (hasMembers || addMembers.length || removeMembers.length)) throw new Error("--unscope cannot be combined with member flags")
+          if (unscopeMode && (hasMembers || addMembers.length || removeMembers.length || inviteText)) throw new Error("--unscope cannot be combined with member flags or --text")
           if (channelPath && !unscopeMode && !hasMembers && !addMembers.length && !removeMembers.length) {
             throw new Error("--channel PATH requires --add-member, --remove-member, --members, or --unscope")
           }
@@ -291,7 +310,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
           }
           if (createPath) {
             const members = hasMembers ? splitMembers(values.members) : undefined
-            const res = (await withBoard(ctx, (c) => c("/channels", { method: "POST", body: { path: createPath, ...(members !== undefined ? { members } : {}) } }))) as { scope?: { members?: string[] } }
+            const res = (await withBoard(ctx, (c) => c("/channels", { method: "POST", body: { path: createPath, ...(members !== undefined ? { members } : {}), ...(inviteText ? { text: inviteText } : {}) } }))) as { scope?: { members?: string[] } }
             return render(values, res, () => console.log(`created channel ${createPath}${res.scope ? ` (scoped to: ${res.scope.members?.join(", ") || "creator"})` : ""}`))
           }
           if (channelPath && unscopeMode) {
@@ -299,7 +318,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
             return render(values, res, () => console.log(`unscoped ${channelPath}`))
           }
           if (channelPath) {
-            const body = { path: channelPath, ...(hasMembers ? { members: splitMembers(values.members) } : {}), ...(addMembers.length ? { add: addMembers } : {}), ...(removeMembers.length ? { remove: removeMembers } : {}) }
+            const body = { path: channelPath, ...(hasMembers ? { members: splitMembers(values.members) } : {}), ...(addMembers.length ? { add: addMembers } : {}), ...(removeMembers.length ? { remove: removeMembers } : {}), ...(inviteText ? { text: inviteText } : {}) }
             const res = (await withBoard(ctx, (c) => c("/scopes", { method: "PATCH", body }))) as { scope?: { members?: string[] } }
             return render(values, res, () => console.log(`updated ${channelPath}: members ${res.scope?.members?.join(", ") || "(none)"}`))
           }
