@@ -60,13 +60,14 @@ output {display:block;text-align:center;font:600 22px monospace;letter-spacing:3
 <script nonce="__NONCE__">
 const $ = id => document.getElementById(id)
 async function post(path) {
-  const response = await fetch(path, { method:"POST", headers:{"content-type":"application/json"}, body:"{}" })
+  const response = await fetch(($("login").dataset.native ? "/dashboard" : "") + path, { method:"POST", headers:{"content-type":"application/json"}, body:"{}" })
   const result = await response.json()
   if (!response.ok) throw Error(response.status === 401 ? "Sign-in expired. Try again." : result.error)
   return result
 }
 $("reset").onclick = () => location.reload()
 $("login").onclick = async () => {
+  if ($("login").dataset.redirect) return location.assign($("login").dataset.redirect)
   $("login").disabled = true
   $("error").textContent = ""
   try {

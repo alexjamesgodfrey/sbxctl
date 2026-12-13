@@ -8,7 +8,9 @@ export async function team(el, ctx, refresh) {
     heading(
       "Team",
       `${members.length} listed members · ${admins} admins · ${programs.length} service accounts`,
-      admin ? `<button class="btn primary" id="invite">${icon("user-round-plus")} Invite member</button>` : '<span class="badge">View only</span>',
+      admin
+        ? `<button class="btn primary" id="invite">${icon("user-round-plus")} Invite member</button>`
+        : '<span class="badge">View only</span>',
     ) +
     `<div class="card">
     <div class="row spread inset">

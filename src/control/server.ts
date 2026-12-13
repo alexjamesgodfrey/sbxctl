@@ -23,7 +23,8 @@
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { hostname } from "node:os"
 import { join, resolve } from "node:path"
-import { stringify } from "smol-toml"
+import { deviceLogin } from "./dashboard-login.ts"
+import { asset, availableRelease, browserId, browserSessions, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
@@ -44,7 +45,7 @@ import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
 import { boardSettingsOf } from "../plugins/board/index.ts"
-import { gateway, hostOf, page as gatewayPage, type GatewaySocket } from "./gateway.ts"
+import { gateway, hostOf, SESSION_COOKIE, page as gatewayPage, type GatewaySocket } from "./gateway.ts"
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
 import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
@@ -406,6 +407,10 @@ export const serve = (options: ServeOptions) => {
 
   // Dashboard UI + optional DynamoDB tracking table + 15-minute SQLite history store.
   const dashboardEnabled = Boolean(options.dashboard || /^(1|true|yes)$/i.test(process.env.SBX_DASHBOARD?.trim() ?? ""))
+  const sessions = browserSessions()
+  const login = deviceLogin(SESSION_COOKIE)
+  const deviceOrigin = process.env.SBX_DASHBOARD_ORIGIN?.trim()
+  const browser = new WeakMap<Request, BrowserLogin>()
   const trackingTableName = (options.trackingTable ?? process.env.SBX_TRACKING_TABLE ?? "").trim()
   const trackingRegion = (options.trackingRegion ?? process.env.SBX_TRACKING_REGION ?? process.env.AWS_REGION ?? DEFAULT_TRACKING_REGION).trim()
   const trackingReader: TrackingReader | null =
@@ -465,7 +470,7 @@ export const serve = (options: ServeOptions) => {
     try {
       return await callerAt(request, home)
     } catch (first) {
-      if (!(first instanceof Refused) || first.status !== 401 || !request.headers.get("authorization")) throw first
+      if (!(first instanceof Refused) || first.status !== 401 || (!request.headers.get("authorization") && !browser.has(request))) throw first
       for (const name of profiles.keys()) {
         if (name === defaultProfile) continue
         try {
@@ -478,9 +483,21 @@ export const serve = (options: ServeOptions) => {
     }
   }
 
+  const verifyLogin = (profile: ProfileConfig, session: BrowserLogin) => {
+    const auth = profile.auth
+    if (!auth) throw new Refused(403, "This profile has no sign-in.")
+    const more = { accessToken: session.accessToken }
+    if (!session.clientId) return auth.verify(session.token, more)
+    if (auth.verifyBrowser) return auth.verifyBrowser(session.clientId, session.token, more)
+    if (profile.gateway?.clientId === session.clientId && profile.gateway.auth) return profile.gateway.auth.verify(session.token, more)
+    throw new Refused(403, "This profile does not accept browser sign-in.")
+  }
+
   /** Whether a profile lets in whoever sent the request (the profile's own word, not the default's). */
   const admits = async (request: Request, name: string): Promise<boolean> => {
     const profile = now.profiles.get(name)
+    const session = browser.get(request)
+    if (session) return profile?.auth ? verifyLogin(profile, session).then(() => true, () => false) : false
     if (!profile?.auth) return true
     const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
     if (!token) return false
@@ -504,7 +521,8 @@ export const serve = (options: ServeOptions) => {
 
   const callerAt = async (request: Request, profile: ProfileConfig): Promise<Caller> => {
     let person: PersonInfo = {}
-    const sent = request.headers.get("x-sbx-person")
+    const session = browser.get(request)
+    const sent = session ? null : request.headers.get("x-sbx-person")
     if (sent) {
       try {
         person = checkedPerson(JSON.parse(Buffer.from(sent, "base64").toString("utf8")))
@@ -512,13 +530,14 @@ export const serve = (options: ServeOptions) => {
         throw new Refused(400, "x-sbx-person is not what a person's machine sends (base64 of a JSON object)")
       }
     }
+    if (!profile.auth && session) throw new Refused(403, "This profile has no sign-in.")
     if (!profile.auth) return { profile, identity: null, person }
     const header = request.headers.get("authorization") ?? ""
     const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1]
-    if (!token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
+    if (!session && !token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
     try {
       const accessToken = request.headers.get("x-sbx-access-token")?.trim()
-      const identity = await profile.auth.verify(token, accessToken ? { accessToken } : {})
+      const identity = session ? await verifyLogin(profile, session) : await profile.auth.verify(token!, accessToken ? { accessToken } : {})
       if (bare(profile)) return { profile, identity, person }
       // Theirs, and the team's as admins changed them here: read for each request.
       const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
@@ -1064,9 +1083,12 @@ export const serve = (options: ServeOptions) => {
   }
   const answer = (done: Awaited<ReturnType<typeof command>>) => (done.ok ? json(done.document) : json({ error: done.error }, done.status))
   /** A setting's value as `sbx profile set` takes it: TOML. */
-  const literal = (value: unknown) => {
+  const literal = (value: unknown): string => {
     if (value === undefined || value === null) throw new Refused(400, "a setting is set to a value (to take one out: unset)")
-    return stringify({ v: value }).replace(/^v = /, "").trim()
+    // A table (also one in an array) must stay inline in a single profile set argument.
+    if (Array.isArray(value)) return "[" + value.map(literal).join(", ") + "]"
+    if (typeof value === "object") return "{ " + Object.entries(value).map(([k, v]) => JSON.stringify(k) + " = " + literal(v)).join(", ") + " }"
+    return JSON.stringify(value)
   }
   const adminFlag = (value: unknown): string[] => (value === true ? ["--admin"] : value === false ? ["--not-admin"] : [])
   const flag = (name: string, value: unknown): string[] => (value === undefined || value === null || value === false ? [] : value === true ? [`--${name}`] : [`--${name}`, String(value)])
@@ -1090,10 +1112,18 @@ export const serve = (options: ServeOptions) => {
   const manage = async (request: Request, path: string, url: URL): Promise<Response | undefined> => {
     const method = request.method
     if (path === "/v1/profiles") {
-      if (method === "GET") return answer(await command(request, url.searchParams.get("profile") ?? undefined, ["profile", "ls", "--json"]))
+      if (method === "GET") {
+        const done = await command(request, url.searchParams.get("profile") ?? undefined, ["profile", "ls", "--json"])
+        if (!done.ok || !browser.has(request)) return answer(done)
+        const listing = done.document as { profiles: { name: string }[]; defaultProfile: string }
+        const profiles = []
+        for (const row of listing.profiles) if (await admits(request, row.name)) profiles.push(row)
+        return json({ profiles, defaultProfile: profiles.some(p => p.name === listing.defaultProfile) ? listing.defaultProfile : profiles[0]?.name })
+      }
       if (method !== "POST") return json({ error: `${method} /v1/profiles: GET lists them, POST makes one` }, 405)
       const body = await bodyOf(request)
       if (typeof body.name !== "string" || !body.name) throw new Refused(400, 'a profile is made with { "name": NAME, ... }')
+      if (browser.has(request) && body.like && (typeof body.like !== "string" || !await admits(request, body.like))) throw new Refused(403, "This profile cannot be copied.")
       if (body.settings !== undefined && (typeof body.settings !== "object" || body.settings === null || Array.isArray(body.settings))) throw new Refused(400, '"settings" is its sections, as a config.toml\'s [profiles.NAME] has them: { "sandbox": { "repo": "acme/app" } }')
       const argv = ["profile", "add", body.name, ...flag("provider", body.provider), ...flag("repo", body.repo), ...flag("like", body.like), ...flag("dry-run", body.dryRun), ...(body.settings ? ["--settings", "-"] : []), "--json"]
       const done = await command(request, undefined, argv, body.settings ? JSON.stringify(body.settings) : undefined)
@@ -1169,13 +1199,14 @@ export const serve = (options: ServeOptions) => {
     },
     keyPath: join(STATE_DIR, "gateway.key"),
     dashboard: dashboardEnabled,
+    dashboardCookie: sessions.create,
     say,
   })
 
   type DashboardAccess =
     | { readonly kind: "token" | "local" | "internal"; readonly allProfiles: true; readonly signedIn: false; readonly person?: undefined; readonly email?: undefined }
     | { readonly kind: "user"; readonly request: Request; readonly who: Caller; readonly allProfiles: boolean; readonly signedIn: boolean; readonly person: string; readonly email: string | null }
-    | { readonly kind: "browser"; readonly allProfiles: boolean; readonly signedIn: true; readonly person: string; readonly email: string | null }
+    | { readonly kind: "browser"; readonly request: Request; readonly who: Caller; readonly session: BrowserLogin; readonly allProfiles: boolean; readonly signedIn: true; readonly person: string; readonly email: string | null }
 
   const dashboardAccess = async (request: Request, isApi: boolean): Promise<DashboardAccess> => {
     const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""
@@ -1189,15 +1220,19 @@ export const serve = (options: ServeOptions) => {
         kind: "user",
         request,
         who,
-        allProfiles: !who.identity || who.identity.admin,
+        allProfiles: !who.identity || (await Promise.all([...now.profiles.keys()].map(name => admits(request, name)))).every(Boolean),
         signedIn: who.identity !== null,
         person: who.identity?.person ?? me(),
         email: who.identity?.email ?? null,
       }
     }
-    const session = gate.dashboardSession(request, { api: isApi })
+    const session = dashboardEnabled && sessions.read(request, isApi)
     if (session) {
-      return { kind: "browser", allProfiles: true, signedIn: true, person: session.p, email: session.e ?? null }
+      browser.set(request, session)
+      const who = await caller(request, undefined)
+      const identity = who.identity!
+      const visible = await Promise.all([...now.profiles.keys()].map(name => admits(request, name)))
+      return { kind: "browser", request, who, session, allProfiles: visible.every(Boolean), signedIn: true, person: identity.person, email: identity.email ?? null }
     }
     if (local && !now.home.auth) {
       return { kind: "local", allProfiles: true, signedIn: false }
@@ -1207,7 +1242,7 @@ export const serve = (options: ServeOptions) => {
 
   const loadDashboardData = async (access: DashboardAccess, filters: SandboxFilters = {}): Promise<LoadedSandboxData> => {
     const sourceValues = parseFilterValues(filters.source)
-    const wantTracking = sourceValues.length === 0 || sourceValues.includes("sbx-tracking")
+    const wantTracking = access.allProfiles && (sourceValues.length === 0 || sourceValues.includes("sbx-tracking"))
     const wantState = sourceValues.length === 0 || sourceValues.includes("sbx-state")
 
     const trackingPromise =
@@ -1233,7 +1268,7 @@ export const serve = (options: ServeOptions) => {
           // Determine which profiles this caller may see.
           const visibleProfiles = new Map<string, ProfileConfig>()
           for (const [name, profile] of now.profiles) {
-            if (!access.allProfiles && access.kind === "user" && name !== access.who.profile.name && !(await admits(access.request, name))) {
+            if (!access.allProfiles && name !== access.who.profile.name && !(await admits(access.request, name))) {
               continue
             }
             visibleProfiles.set(name, profile)
@@ -1352,6 +1387,27 @@ export const serve = (options: ServeOptions) => {
     }
   }
 
+  const workspaceApi = async (request: Request, path: string, url: URL): Promise<Response> => {
+    const access = await dashboardAccess(request, true)
+    if (access.kind !== "browser") throw new Refused(403, "Sign in through the dashboard.")
+    if (path === "/release" && request.method === "GET") {
+      if (!access.who.identity?.admin) throw new Refused(403, "Only an admin can check for releases.")
+      return json({ available: await availableRelease() })
+    }
+    if (path === "/repositories" && request.method === "GET") {
+      const result: Record<string, unknown> = {}
+      await Promise.all([...now.profiles].map(async ([name, profile]) => {
+        if (!await admits(request, name)) return
+        const who = name === access.who.profile.name ? access.who : await callerAt(request, profile)
+        const config = now.root.toml ? sectionsForClient(now.root.toml, name, who.settings, who.team).sandbox : undefined
+        result[name] = { primary: config?.repo ?? profile.settings.repo ?? "", extra: config?.repos ?? profile.settings.repos ?? [] }
+      }))
+      return json(result)
+    }
+    // Only the profile and team resources, never the general command, secret or run endpoints.
+    return (await manage(request, path, url)) ?? json({ error: "Unknown dashboard action." }, 404)
+  }
+
   const handleDashboardApi = async (request: Request, subPath: string, url: URL): Promise<Response | undefined> => {
     if (request.method !== "GET") return undefined
     if (subPath === "/sandboxes") {
@@ -1383,7 +1439,7 @@ export const serve = (options: ServeOptions) => {
       const payload = await getDashboardHistory().loadHistory({
         range: url.searchParams.get("range"),
         seriesBy: url.searchParams.get("seriesBy"),
-        basis: url.searchParams.get("basis"),
+        basis: access.allProfiles ? url.searchParams.get("basis") : "reconstructed",
         filters,
         loadSandboxes: () => loadDashboardData(access),
         allowRecord: access.allProfiles,
@@ -1438,7 +1494,30 @@ export const serve = (options: ServeOptions) => {
       if (answered) return answered
     }
     if (dashboardEnabled && (path === "/dashboard" || path.startsWith("/dashboard/"))) {
-      if (path === "/dashboard/sign-out" && request.method === "GET") {
+      const origin = "https://" + hostOf(request)
+      const device = deviceOrigin === origin && now.signIn?.kind === "oidc" ? now.signIn : null
+      if (request.method !== "GET" && (request.headers.get("origin") !== origin ||
+          (request.headers.get("sec-fetch-site") ?? "same-origin") !== "same-origin" ||
+          request.headers.get("content-type") !== "application/json")) throw new Refused(403, "Open the dashboard on its own host.")
+      if (device && request.method === "POST" && (path === "/dashboard/sign-in" || path === "/dashboard/poll")) {
+        return login(path.slice("/dashboard".length), browserId(request), device, async (tokens, endpoint) => {
+          const headers = new Headers({ authorization: "Bearer " + (tokens.id_token || tokens.access_token) })
+          if (tokens.access_token) headers.set("x-sbx-access-token", tokens.access_token)
+          const who = await caller(new Request(request.url, { headers }), undefined)
+          if (!who.identity) throw new Refused(403, "Sign-in required.")
+          const cookie = await sessions.create(hostOf(request), tokens, endpoint, who.identity.email ?? null)
+          return Response.json({ ready: true }, { headers: { "set-cookie": cookie, "cache-control": "no-store" } })
+        })
+      }
+      if (path.startsWith("/dashboard/assets/") && request.method === "GET") {
+        const name = path.slice("/dashboard/assets/".length)
+        if (name !== "inter.woff2" && !sessions.read(request, true)) throw new Refused(401, "Sign in to continue.")
+        return asset(name)
+      }
+      if (path.startsWith("/dashboard/workspace/")) return workspaceApi(request, path.slice("/dashboard/workspace".length), url)
+      if (path === "/dashboard/sign-out" && (request.method === "GET" || request.method === "POST")) {
+        sessions.end(request)
+        if (request.method === "POST") return Response.json({}, { headers: { "set-cookie": gate.dashboardSignOut(request).headers.get("set-cookie")! } })
         return gate.dashboardSignOut(request)
       }
       if (path.startsWith("/dashboard/api/")) {
@@ -1454,7 +1533,8 @@ export const serve = (options: ServeOptions) => {
         } catch (cause) {
           if (cause instanceof Refused && cause.status === 401) {
             const redirect = await gate.dashboardSignIn(request)
-            if (redirect) return redirect
+            if (redirect && now.signIn) return identityPage(now.signIn.issuer, redirect.headers.get("location")!)
+            if (device) return identityPage(device.issuer)
             return gatewayPage(
               "Sign in required",
               "<p>This dashboard requires authentication. Configure <code>[gateway] domain</code> and <code>client_id</code> on the control plane for browser sign-in, or query <code>/v1/dashboard/sandboxes</code> with <code>Authorization: Bearer</code>.</p>",
@@ -1463,6 +1543,11 @@ export const serve = (options: ServeOptions) => {
           }
           throw cause
         }
+        if (access.kind === "browser") return workspacePage({
+          control: origin, issuer: now.signIn!.issuer, person: access.person, email: access.email,
+          admin: access.who.identity!.admin, expires: access.session.expires, picture: access.session.picture,
+          environment: process.env.SBX_DASHBOARD_LABEL?.trim() || hostOf(request),
+        })
         const ctxJson = JSON.stringify({
           signedIn: access.signedIn,
           person: access.person ?? null,
@@ -1791,6 +1876,7 @@ export const serve = (options: ServeOptions) => {
       clearInterval(dashboardSnapshots)
       carries.forEach((_carry, id) => dropCarry(id))
       gate.stop()
+      sessions.stop()
       dashboardHistory?.close()
       dashboardHistory = undefined
       for (const store of telemetryStores.values()) void store.close().catch(() => {})

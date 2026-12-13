@@ -5,10 +5,13 @@ export function checkRepos(primary, extra) {
   const seen = new Set()
   const directories = new Set()
   for (const repo of [primary, ...extra].filter(Boolean)) {
-    const name = slug(repo)
-    if (!name && !/^(?:https?:\/\/[^/@\s]+\/|git@[^:\s]+:|ssh:\/\/(?:git@)?[^/@\s]+\/)\S+$/.test(repo))
+    const [source, branch, more] = repo.split("#")
+    if (branch !== undefined && (repo === primary || !/^[^-\s#][^\s#]*$/.test(branch) || more !== undefined))
+      throw Error("Use #branch only on additional repositories, with no spaces.")
+    const name = slug(source)
+    if (!name && !/^(?:https?:\/\/[^/@\s]+\/|git@[^:\s]+:|ssh:\/\/(?:git@)?[^/@\s]+\/)\S+$/.test(source))
       throw Error("Use owner/repository or a Git URL without credentials.")
-    const key = name?.toLowerCase() || repo
+    const key = name?.toLowerCase() || source
     const dir = key
       .replace(/\/+$/, "")
       .split("/")
@@ -30,7 +33,7 @@ export function repoFields(repos) {
   return `<div class="repo-fields"><div class="row spread"><strong>Additional repositories</strong>
     <button type="button" data-add-repo class="btn">${icon("plus")} Add repository</button></div>
     <div data-rows>${repos.map(repoRow).join("")}</div>
-    <small>Each repository opens as a separate project in T3 Code.</small></div>`
+    <small>Use owner/repo#branch to pin a branch. Each repository opens as a separate project in T3 Code.</small></div>`
 }
 
 export function bindRepos(form) {

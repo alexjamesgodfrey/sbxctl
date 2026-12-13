@@ -404,7 +404,7 @@ const filterItems = (items, ignoreField = null) => {
       if (vals.length && !vals.includes(fieldVal(item, key))) return false
     }
     if (needle) {
-      const hay = [item.sandbox_id, item.name, item.type, item.owner, item.team, item.project, item.status, item.provider || "", item.repo || "", item.branch || "", item.run_id || "", item.env_name || "", ...Object.entries(item.tags || {}).flatMap(([k, v]) => [k, v, `${k}=${v}`])].join(" ").toLowerCase()
+      const hay = [item.sandbox_id, item.name, item.type, item.owner, item.team, item.project, item.status, item.provider || "", item.repo || "", ...(item.repos || []), item.branch || "", item.run_id || "", item.env_name || "", ...Object.entries(item.tags || {}).flatMap(([k, v]) => [k, v, `${k}=${v}`])].join(" ").toLowerCase()
       if (!hay.includes(needle)) return false
     }
     return true
@@ -790,6 +790,7 @@ function openModal(item) {
       <dt>Owner / Team</dt><dd>${esc(item.owner)} · ${esc(item.team)}</dd>
       <dt>Project</dt><dd>${esc(item.project)}</dd>
       <dt>Provider</dt><dd>${esc(item.provider || "—")}${item.provider_id ? ` <span class="mono">(${esc(item.provider_id)})</span>` : ""}</dd>
+      ${item.repos?.length ? `<dt>Additional repos</dt><dd>${item.repos.map(repoLink).join("<br>")}</dd>` : ""}
       <dt>Repo / Branch</dt><dd>${repoLink(item.repo)}${item.branch ? ` @ <span class="mono">${esc(item.branch)}</span>` : ""}</dd>
       <dt>Resources</dt><dd>${esc(resText)}</dd>
       <dt>Created</dt><dd>${esc(item.created_at)}</dd>
@@ -952,7 +953,7 @@ $("csv-btn").addEventListener("click", () => {
 })
 
 if (ctx.workspace) {
-  const { start, github } = await import("/app.js")
+  const { start, github } = await import(ctx.preview ? "/app.js" : "/dashboard/assets/app.js")
   repoLink = github
   start({ ctx, state, loadAll })
 } else loadAll()

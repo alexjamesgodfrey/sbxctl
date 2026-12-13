@@ -280,6 +280,7 @@ export interface GatewayDeps {
   readonly say: (line: string) => void
   /** Allow browser sign-in to redirect back to `/dashboard` on the control plane's own host. */
   readonly dashboard?: boolean
+  readonly dashboardCookie?: (host: string, tokens: { id_token?: string; access_token?: string }, userinfo: string | undefined, email: string | null, clientId: string) => Promise<string>
   /** Stand-ins (tests). */
   readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>
   readonly now?: () => number
@@ -450,7 +451,8 @@ export const gateway = (deps: GatewayDeps) => {
       deps.say(`gateway: ${identity.email ?? identity.person} signed in for ${to.hostname}/dashboard`)
       const headers = new Headers({ location: `${to.pathname}${to.search}`, "cache-control": "no-store" })
       headers.append("set-cookie", clear)
-      headers.append("set-cookie", setCookie(SESSION_COOKIE, sign(keyOf(), session), SESSION_SECONDS))
+      if (!deps.dashboardCookie) return again("Dashboard sign-in is unavailable.", 403)
+      headers.append("set-cookie", await deps.dashboardCookie(to.hostname, tokens, found.userinfo_endpoint, identity.email ?? null, profile.gateway!.clientId))
       return new Response(null, { status: 302, headers })
     }
     const code = randomBytes(24).toString("base64url")
@@ -726,20 +728,6 @@ export const gateway = (deps: GatewayDeps) => {
   /** Whether a host is a sandbox's, as far as the gateway last knew: without waiting for anything. */
   const claims = (host: string) => domains.some((domain) => host.endsWith(`.${domain}`))
 
-  /** Verify a browser session cookie on the control plane host itself (for `/dashboard` and its API). */
-  const dashboardSession = (request: Request, options?: { readonly api?: boolean }): Session | null => {
-    const host = hostOf(request)
-    const session = sessionOf(keyOf(), cookies(request.headers.get("cookie")).get(SESSION_COOKIE), host, nowSeconds())
-    if (!session) return null
-    if (options?.api) {
-      const origin = request.headers.get("origin")
-      if (origin !== null && origin !== `https://${host}` && origin !== `http://${host}`) return null
-      const site = request.headers.get("sec-fetch-site")
-      if (site === "same-site" || site === "cross-site") return null
-    }
-    return session
-  }
-
   /** Redirect a browser on the control plane host to sign in via OIDC for `/dashboard`, when `[gateway]` is configured. */
   const dashboardSignIn = async (request: Request): Promise<Response | null> => {
     const host = hostOf(request)
@@ -759,5 +747,5 @@ export const gateway = (deps: GatewayDeps) => {
     return new Response(page("Signed out", `<p>This browser is signed out of ${escape(host)}/dashboard. <a href="/dashboard">Sign in again</a>.</p>`).body, { headers })
   }
 
-  return { handle, socket, claims, dashboardSession, dashboardSignIn, dashboardSignOut, stop: () => (clearInterval(sweep), [...ways.keys()].forEach(dropWay)) }
+  return { handle, socket, claims, dashboardSignIn, dashboardSignOut, stop: () => (clearInterval(sweep), [...ways.keys()].forEach(dropWay)) }
 }

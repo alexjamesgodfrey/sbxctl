@@ -1,4 +1,4 @@
-@font-face {font-family:Inter;src:url("/inter.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face {font-family:Inter;src:url("./inter.woff2") format("woff2");font-weight:100 900;font-display:swap}
 body { font-size:14px; --lift:0 1px 3px #00000009,0 4px 9px #00000005; }
 [hidden]{display:none!important}
 h1,h2,h3,p {margin:0}
@@ -108,7 +108,7 @@ dialog .callout {margin:0}
  #description {padding:13px;align-items:flex-start}
  #description .subtitle {font-size:12px}
 }
-@media(max-width:480px){ .dev {display:none} .map-head .badge {display:none} }
+@media(max-width:480px){ .dev {max-width:115px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .map-head .badge {display:none} }
 
 .inset,.summary,.field,.change {padding:16px 20px}
 .avatar {display:grid;place-items:center;height:33px;width:33px;font-weight:600;font-size:12px;border-radius:50%;background:var(--accent-soft);color:var(--accent)}
@@ -220,3 +220,10 @@ body:not(:has(.mast))::after {content:"";display:block;margin:32px auto;width:mi
   .brand i {width:21px}
   .extras .btn {font-size:12px;padding:6px 8px}
 }
+
+.release-line {border-top:1px solid var(--border);padding:17px 0 25px;color:var(--muted);font-size:12px}
+.release-line a {color:inherit}
+.release-line i {width:14px;height:14px}
+#upgrade {color:var(--accent);font-weight:600;background:var(--accent-soft);padding:4px 8px;border-radius:6px}
+#reload {position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:12;padding:10px 12px;max-width:94vw;width:max-content;background:var(--surface);border:1px solid var(--border);box-shadow:var(--shadow);border-radius:12px}
+#reload i {color:var(--accent)}

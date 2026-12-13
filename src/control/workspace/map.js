@@ -120,11 +120,13 @@ export function overview(ctx, profiles) {
     heading(
       "Infrastructure",
       "AWS reference architecture · Select a service to inspect its role.",
-      `<a href="${esc(ctx.control)}/dashboard" class="btn" target="_blank" rel="noreferrer">${icon("external-link")} Open original</a>`,
+      ctx.preview
+        ? `<a href="${esc(ctx.control)}/dashboard" class="btn" target="_blank" rel="noreferrer">${icon("external-link")} Open original</a>`
+        : "",
     ) +
     `<section class="card architecture">
     <div class="row spread map-head"><div class="row"><span class="status"></span><strong>${esc(host)}</strong><span class="badge mono">v${esc(ctx.version)}</span></div>
-    <div class="row"><span class="muted tight">${ctx.count} profiles</span><button class="btn" id="expand" aria-label="Expand diagram">${icon("maximize")}</button></div></div>
+    <div class="row"><span class="muted tight">${profiles.length} profiles</span><button class="btn" id="expand" aria-label="Expand diagram">${icon("maximize")}</button></div></div>
     <div class="map-scroll"><div id="map"><div class="zone">Private network</div>
       <svg id="wires" aria-hidden="true"></svg>
       ${nodes.map(([id, x, y, img, name, desc]) => `<button class="node" aria-pressed="${id === "host"}" id="node-${id}" style="left:${x}%;top:${y}px">${nodeIcon(img)}<span><strong>${name}</strong><small>${desc}</small>${id === "auth" ? `<small class="issuer">${esc(ctx.issuer)}</small>` : ""}</span></button>`).join("")}

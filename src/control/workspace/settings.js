@@ -33,7 +33,7 @@ const sections = (data) => data.sections.flatMap((section) => section.entries.ma
 function create(names) {
   const form = dialog(
     "Create profile",
-    `<label>Profile name<input class="input" name="name" pattern="[a-z][a-z0-9\\-]{0,19}" required placeholder="web"></label>
+    `<label>Profile name<input class="input" name="name" pattern="[a-z][a-z0-9\\-]{0,62}" required placeholder="web"></label>
     <label>Start from<select class="select" name="like"><option value="">Team defaults</option>${options(names)}</select></label>
     <label>Provider<select class="select" name="provider"><option value="">Inherit</option>${options(["modal", "nitro", "exe"])}</select></label>
     <label>Primary repository (optional)<input class="input" name="repo" placeholder="owner/repo"></label>
@@ -240,7 +240,9 @@ export async function configuration(el, listing, name, reload, ctx, view) {
     const allowed = entries.filter((e) => e.scope === "yours")
     const editRepo = (key, label) => {
       const entry = entries.find((e) => e.setting === key)
-      return entry?.changeable && entry.scope ? `<button class="btn" data-index="${entries.indexOf(entry)}">${icon("pencil")}${label}</button>` : ""
+      return entry?.changeable && entry.scope
+        ? `<button class="btn" data-index="${entries.indexOf(entry)}">${icon("pencil")}${label}</button>`
+        : ""
     }
     const profileMark = value("provider") || info?.providers?.[0]?.name
     content.innerHTML = `<div class="card summary">
@@ -248,7 +250,7 @@ export async function configuration(el, listing, name, reload, ctx, view) {
       ${profile === listing.defaultProfile ? '<span class="badge">Default</span>' : ""}
       <span class="muted">${made ? "Created by " + esc(made) : "Config file"}</span></div>
       <div class="row"><button class="btn" id="changes">${icon("history")} History</button>
-      ${made && (data.admin || entries.some((e) => e.scope === "profile")) ? `<button class="btn btn-ghost" id="delete">${icon("trash-2")} Remove</button>` : ""}</div></div>
+      ${made && (data.admin || entries.some((e) => e.scope === "profile")) ? `<button class="btn" id="rename">Rename</button><button class="btn btn-ghost" id="delete">${icon("trash-2")} Remove</button>` : ""}</div></div>
       <div class="specs">${[
         ["Provider", `<span class="row">${mark(profileMark)}${esc(profileMark || info?.provider)}</span>`],
         ["CPU", esc(value("sandbox.cpu")) + " vCPU"],
@@ -297,6 +299,20 @@ export async function configuration(el, listing, name, reload, ctx, view) {
       dialog(profile + " · Shared history", '<div id="log"></div>')
       history($("log"), path)
     }
+    if ($("rename"))
+      $("rename").onclick = () =>
+        dialog(
+          "Rename profile",
+          `<label>New name<input class="input" required pattern="[a-z][a-z0-9\\-]{0,62}" name="name" value="${esc(profile)}"></label>
+        <p class="callout warn">Renames ${esc(profile)} for everyone. The profile must have no sandboxes. Update references in scripts and local configuration.</p>`,
+          "Rename profile",
+          async (input) => {
+            const name = input.get("name")
+            await api(path + "/rename", "POST", { name })
+            toast("Profile renamed")
+            location.hash = "config/" + name
+          },
+        )
     if ($("delete"))
       $("delete").onclick = () =>
         dialog(
@@ -350,7 +366,9 @@ export async function configuration(el, listing, name, reload, ctx, view) {
           quickSettings(entries)
         return
       }
-      const ignored = data.ignored?.length ? `<div class="callout warn">Ignored personal settings · ${esc(data.ignored.join(", "))}</div>` : ""
+      const ignored = data.ignored?.length
+        ? `<div class="callout warn">Ignored personal settings · ${esc(data.ignored.join(", "))}</div>`
+        : ""
       const intro =
         mine || filter === "personal"
           ? `<div class="row spread inset override-head"><div class="row">${avatar(ctx.person || ctx.email, ctx.picture)}

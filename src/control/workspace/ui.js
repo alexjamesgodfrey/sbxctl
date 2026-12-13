@@ -1,8 +1,9 @@
 export const $ = (id) => document.getElementById(id)
 export const esc = (value) =>
   String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])
-export const icon = (name) => `<i aria-hidden="true" style="--icon:url('/icons/${name}.svg')"></i>`
-export const logo = (name) => `<img class="logo" alt="" src="/logos/${name}.svg">`
+const assets = new URL(".", import.meta.url).pathname
+export const icon = (name) => `<i aria-hidden="true" style="--icon:url('${assets}icons/${name}.svg')"></i>`
+export const logo = (name) => `<img class="logo" alt="" src="${assets}logos/${name}.svg">`
 export const date = (at) => (at ? new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "—")
 export const empty = (text) => `<div class="empty">${esc(text)}</div>`
 export const errorBox = (e) => `<div class="callout error" role="alert">${esc(e.message)}</div>`
@@ -22,12 +23,18 @@ export function slug(repo) {
 }
 
 export function github(repo) {
-  const path = slug(repo)
+  const [source, branch] = String(repo || "").split("#")
+  const path = slug(source)
   if (!path || path.split("/").some((s) => /^\.+$/.test(s))) return esc(repo || "No repository")
-  return `<a class="repo" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(path)}">${logo("github-icon")}${esc(path)}${icon("arrow-up-right")}</a>`
+  return `<a class="repo" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(path)}">${logo("github-icon")}${esc(path)}${icon("arrow-up-right")}</a>${branch ? `<span class="badge mono">${esc(branch)}</span>` : ""}`
 }
 
 export async function api(path, method = "GET", body = {}) {
+  if (assets === "/dashboard/assets/") {
+    if (path === "/sign-out") path = "/dashboard/sign-out"
+    else if (path.startsWith("/v1/dashboard/")) path = path.replace("/v1/dashboard/", "/dashboard/api/")
+    else path = "/dashboard/workspace" + path
+  }
   const r = await fetch(
     path,
     method === "GET"
@@ -126,7 +133,7 @@ const symbols = {
   telemetry: "activity",
 }
 export function mark(key) {
-  if (["t3", "rex", "modal", "exe"].includes(key)) return `<img class="logo" alt="" src="/marks/${key}.png">`
+  if (["t3", "rex", "modal", "exe"].includes(key)) return `<img class="logo" alt="" src="${assets}marks/${key}.png">`
   if (Object.hasOwn(brands, key)) return logo(brands[key])
   return icon(Object.hasOwn(symbols, key) ? symbols[key] : "settings")
 }
