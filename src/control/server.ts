@@ -1410,7 +1410,17 @@ export const serve = (options: ServeOptions) => {
       return { commands: COMMANDS, profile: who.profile.name, pluginCommands: added }
     },
     secret: async (ctx, profile, body) => secret(await askerOf(ctx, profile), body),
-    connect: async (ctx, profile, body) => connect(await askerOf(ctx, profile), body),
+    connect: async (ctx, profile, body) => {
+      const who = await askerOf(ctx, profile)
+      if (body.instance === undefined && typeof body.sandbox === "string") {
+        // A sandbox by its name: its instance, as the profile keeps it.
+        const found = (await sandboxesOf(who.profile, 0)).find((one) => one.name === body.sandbox) as { instanceId?: string | null; status?: string } | undefined
+        if (!found) throw new Refused(404, `no sandbox of profile ${who.profile.name} is called ${body.sandbox}`)
+        if (!found.instanceId || found.status !== "awake") throw new Refused(400, `${body.sandbox} is not awake: wake it first (up)`)
+        return connect(who, { ...body, instance: found.instanceId })
+      }
+      return connect(who, body)
+    },
     telemetry: {
       list: async (ctx, profile, filter) => {
         const who = await askerOf(ctx, profile)
@@ -1536,7 +1546,7 @@ export const serve = (options: ServeOptions) => {
     },
     boards: async (ctx, profile, origin) => {
       const who = await askerOf(ctx, profile)
-      const base = process.env.SBX_CONTROL_PUBLIC_URL?.trim().replace(/\/+$/, "") || origin || (ctx.asked.request ? new URL(ctx.asked.request.url).origin : "")
+      const base = origin || (ctx.asked.request ? originOf(ctx.asked.request) : "")
       const visible: Array<{ profile: string; url: string }> = []
       for (const name of now.profiles.keys()) {
         if (who.identity && name !== who.profile.name && !(await mayUse(ctx, name))) continue

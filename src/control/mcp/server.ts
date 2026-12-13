@@ -216,11 +216,12 @@ export const mcp = (deps: McpDeps) => {
   ]
 
   /** One operation, run as `who` asked: its result, or an Error that says why not. */
-  const runOp = async (op: Operation, input: Record<string, unknown>, who: { identity: Identity | null; scopes: ReadonlyArray<string> }, progress: ((message: string) => void) | undefined, signal: AbortSignal | undefined) => {
+  const runOp = async (op: Operation, input: Record<string, unknown>, who: { identity: Identity | null; scopes: ReadonlyArray<string> }, progress: ((message: string) => void) | undefined, signal: AbortSignal | undefined, request: Request) => {
     if (deps.signsIn() && !who.scopes.includes(scopeOf(op))) throw new OpError(403, `${op.name} needs the scope ${scopeOf(op)}, which this connection was not given: connect again and allow it`)
     const problem = validate(op.input, input, "input")
     if (problem) throw new OpError(400, problem)
-    const ctx: OpContext = { kit: deps.kit, asked: { identity: who.identity }, ...(progress ? { progress } : {}), ...(signal ? { signal } : {}) }
+    // Who asked is the token's person; the request is only for where it came in (its address).
+    const ctx: OpContext = { kit: deps.kit, asked: { identity: who.identity, request }, ...(progress ? { progress } : {}), ...(signal ? { signal } : {}) }
     return op.run(ctx, input)
   }
 
@@ -258,7 +259,7 @@ export const mcp = (deps: McpDeps) => {
       const problem = validate(EXECUTE_INPUT, args, "input")
       if (problem) return toolError(problem)
       if (deps.signsIn() && !who.scopes.includes(SCOPES.read)) return deps.insufficient(request, [SCOPES.read], "execute needs sbx:read")
-      const done = await execute(String(args.code), ops, (op, input) => runOp(op, input, who, progress, signal), { signal })
+      const done = await execute(String(args.code), ops, (op, input) => runOp(op, input, who, progress, signal, request), { signal })
       const structured = { ...(done.result !== undefined ? { result: done.result } : {}), logs: done.logs, calls: done.calls, ...(done.error ? { error: done.error } : {}) }
       const text = done.error
         ? `${done.error}${done.logs.length ? `\n\nlogged:\n${done.logs.join("\n")}` : ""}`
@@ -269,7 +270,7 @@ export const mcp = (deps: McpDeps) => {
     if (!op) throw new RpcError(-32602, `there is no tool ${JSON.stringify(name)}${code ? " (this endpoint has search and execute; /mcp?mode=tools has every operation as a tool)" : ""}`)
     if (deps.signsIn() && !who.scopes.includes(scopeOf(op))) return deps.insufficient(request, [...new Set([...who.scopes, scopeOf(op)])], `${op.name} needs the scope ${scopeOf(op)}`)
     try {
-      return toolResult((await runOp(op, args, who, progress, signal)) as Record<string, unknown>)
+      return toolResult((await runOp(op, args, who, progress, signal, request)) as Record<string, unknown>)
     } catch (cause) {
       return toolError(cause instanceof Error ? cause.message : String(cause))
     }
