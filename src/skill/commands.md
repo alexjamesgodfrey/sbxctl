@@ -149,6 +149,15 @@ provider; the provider's identity headers do not reach it. Port 9933 in the sand
 no app may publish it. A gateway error page that says the app is not running means nothing listens on
 that port in the sandbox: start the app, don't change the gateway.
 
+With `gateway.hosts = "subdomain"` a port is at `https://<port>.<sandbox>.<domain>` instead, and a port
+with `wildcard = true` also at `<label>.<port>.<sandbox>.<domain>` (one label, no more). A profile with
+`gateway.public = true` exposes its sandboxes' ports to the internet with no sign-in: only for apps that
+authenticate on their own. There `X-Sbx-User` names nobody (`{"person": null, "email": null, "public":
+true}`), the app gets the public `Host`, `Origin` and `Authorization` and `X-Forwarded-*`, the first
+visit wakes a sleeping sandbox as its maker (a program gets 503 with `Retry-After`), and errors say
+nothing of what went wrong inside (the control plane's log does). Never turn `public` on unless an
+admin asks for it.
+
 ## Inside a sandbox
 
 When you are an agent inside a sandbox (`/run/sbx/guest.json` is there), the `sbx` on your PATH is

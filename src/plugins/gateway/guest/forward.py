@@ -11,7 +11,12 @@ were opened there. Anything else in the provider's network can reach this port t
   no other loopback port is reached. Requests on one connection go to one app connection, in
   order; one for another port waits for the earlier answers, then goes on a new one;
 - the app is shown Host 127.0.0.1:<port> and none of the provider's identity headers, which name
-  the account that owns the sandbox, not the visitor. X-Sbx-User, set by the gateway, says who.
+  the account that owns the sandbox, not the visitor. X-Sbx-User, set by the gateway, says who;
+- a public request (a public profile's: X-Sbx-Host, set by the gateway) is shown as it was opened
+  instead: Host is the public host, Authorization the client's (X-Sbx-Authorization, since the
+  provider's way in may take Authorization for itself), and X-Forwarded-Host, -Proto (https),
+  -Port (443) and -For (X-Sbx-Forwarded-For, the client's address) are the gateway's, never what
+  came with the request.
 
 Only what the client sends is read (the request head, and the body to find where it ends); the
 app's answers are passed back as they come. A WebSocket's upgrade is passed on, then both ways as
@@ -30,6 +35,9 @@ REMOVED = {
     b"host",
     b"x-sbx-gateway",
     b"x-sbx-port",
+    b"x-sbx-host",
+    b"x-sbx-authorization",
+    b"x-sbx-forwarded-for",
     b"authorization",
     b"x-exedev-authorization",
     b"x-verified-user-data",
@@ -37,6 +45,24 @@ REMOVED = {
     b"x-exedev-userid",
     b"x-exedev-token-ctx",
 }
+
+
+def outgoing(headers, local):
+    """The header lines the app is sent, Host first."""
+    kept = [(lower, name, value) for lower, name, value in headers if lower not in REMOVED]
+    public = one(headers, b"x-sbx-host")
+    if public is None:
+        return [b"Host: 127.0.0.1:%d" % local, *(b"%s: %s" % (name, value) for _, name, value in kept)]
+    lines = [b"Host: " + public]
+    lines += [b"%s: %s" % (name, value) for lower, name, value in kept if not lower.startswith(b"x-forwarded-") and lower not in (b"forwarded", b"x-real-ip")]
+    authorization = one(headers, b"x-sbx-authorization")
+    if authorization is not None:
+        lines.append(b"Authorization: " + authorization)
+    lines += [b"X-Forwarded-Host: " + public, b"X-Forwarded-Proto: https", b"X-Forwarded-Port: 443"]
+    client = one(headers, b"x-sbx-forwarded-for")
+    if client is not None:
+        lines.append(b"X-Forwarded-For: " + client)
+    return lines
 
 
 def published():
@@ -207,8 +233,7 @@ async def handle(reader, writer):
                 except OSError:
                     return await answer(writer, 502, f"nothing listens on port {port.decode()} in the sandbox (127.0.0.1:{PORTS[port]})", ["X-Sbx-Gateway-Error: app-down"])
                 app = (port, app_writer, asyncio.ensure_future(pipe(app_reader, writer, lambda: not holding)))
-            kept = [b"%s: %s" % (name, value) for lower, name, value in headers if lower not in REMOVED]
-            app[1].write(b"\r\n".join([line, b"Host: 127.0.0.1:%d" % PORTS[port], *kept]) + b"\r\n\r\n")
+            app[1].write(b"\r\n".join([line, *outgoing(headers, PORTS[port])]) + b"\r\n\r\n")
             if one(headers, b"upgrade") is not None:
                 await app[1].drain()
                 await pipe(reader, app[1])

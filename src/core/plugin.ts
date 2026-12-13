@@ -244,6 +244,9 @@ export interface PublishedPort {
    * repo directory the first time a browser opens this port through it. The last http(s) address
    * it prints is where that browser is sent, on the gateway's own address: a pairing link, say. */
   readonly enter?: string
+  /** With the gateway's subdomain hosts ([gateway] hosts = "subdomain"): any one more label in
+   * front of the port's host (`<label>.<port>.<sandbox>.<domain>`) reaches this port too. */
+  readonly wildcard?: boolean
 }
 
 /**

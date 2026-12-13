@@ -28,8 +28,12 @@ import {
   gateway,
   gatewayKey,
   gatewayUrls,
+  hostCandidates,
+  hostLabels,
   hostTarget,
   labelCandidates,
+  PUBLIC_USER,
+  publicUpstreamHeaders,
   rewriteLocation,
   safeTo,
   sessionOf,
@@ -252,6 +256,77 @@ describe("what the gateway decides by itself", () => {
     expect(forwardSecret({ gateway: { secret: "short" } })).toBeUndefined()
     expect(forwardSecret({})).toBeUndefined()
   })
+
+  test("subdomain hosts: <port>.<sandbox>, and one label more only in front of a wildcard port", () => {
+    const PREVIEW = "preview.example.com"
+    expect(hostLabels(`auth.pr-12.${PREVIEW}`, PREVIEW)).toEqual({ labels: ["auth", "pr-12"] })
+    expect(hostLabels(`team--page.pages.pr-12.${PREVIEW}`, PREVIEW)).toEqual({ labels: ["team--page", "pages", "pr-12"] })
+    expect(hostLabels(`a..b.${PREVIEW}`, PREVIEW)).toBeNull()
+    expect(hostLabels(`-a.b.${PREVIEW}`, PREVIEW)).toBeNull()
+    expect(hostLabels(`a_b.pr-1.${PREVIEW}`, PREVIEW)).toBeNull()
+    // The flat form takes one label only, as before.
+    expect(hostTarget(`auth.pr-12.${PREVIEW}`, PREVIEW)).toBeNull()
+    expect(hostCandidates(["auth", "pr-12"], "subdomain")).toEqual([{ sandbox: "pr-12", port: "auth" }])
+    expect(hostCandidates(["t--p", "pages", "pr-12"], "subdomain")).toEqual([{ sandbox: "pr-12", port: "pages", sub: "t--p" }])
+    expect(hostCandidates(["pr-12"], "subdomain")).toEqual([])
+    expect(hostCandidates(["a", "b", "pages", "pr-12"], "subdomain")).toEqual([])
+    expect(hostCandidates(["app--docs"], undefined)).toEqual(labelCandidates("app--docs"))
+    expect(hostCandidates(["auth", "pr-12"], "flat")).toEqual([])
+    const ports: PublishedPort[] = [{ name: "auth", port: 3000 }, { name: "pages", port: 3005, wildcard: true }]
+    expect(gatewayUrls({ domain: PREVIEW, hosts: "subdomain" }, "pr-12", ports)).toEqual([
+      { name: "auth", url: `https://auth.pr-12.${PREVIEW}` },
+      { name: "pages", url: `https://pages.pr-12.${PREVIEW}` },
+    ])
+    // A sign-in may send a browser on to a subdomain host too.
+    expect(safeTo(`https://auth.pr-12.${DOMAIN}/x`, DOMAIN)?.hostname).toBe(`auth.pr-12.${DOMAIN}`)
+  })
+
+  test("a public request goes on as the client sent it, with the public host, and nothing of the gateway's", () => {
+    const host = "auth.pr-12.preview.example.com"
+    const sent = publicUpstreamHeaders(
+      new Headers({
+        host,
+        origin: "https://platform.pr-12.preview.example.com",
+        referer: "https://platform.pr-12.preview.example.com/login",
+        authorization: "Bearer the-clients",
+        cookie: "__Host-sbx-session=x; better-auth.session_token=s",
+        "x-sbx-user": '{"person":"root"}',
+        "x-sbx-host": "evil.example",
+        "x-sbx-authorization": "Bearer forged",
+        "x-sbx-forwarded-for": "6.6.6.6",
+        "x-sbx-gateway": "guessed",
+        "x-forwarded-for": "1.2.3.4",
+        "x-forwarded-host": "evil",
+        forwarded: "for=1.2.3.4",
+        "x-verified-user-data": "{}",
+        "sec-fetch-site": "cross-site",
+        accept: "application/json",
+      }),
+      host,
+      "203.0.113.9",
+    )
+    expect(sent.get("host")).toBeNull()
+    expect(sent.get("authorization")).toBeNull()
+    expect(sent.get("x-sbx-authorization")).toBe("Bearer the-clients")
+    expect(sent.get("x-sbx-host")).toBe(host)
+    expect(sent.get("x-sbx-forwarded-for")).toBe("203.0.113.9")
+    expect(sent.get("origin")).toBe("https://platform.pr-12.preview.example.com")
+    expect(sent.get("referer")).toBe("https://platform.pr-12.preview.example.com/login")
+    expect(sent.get("cookie")).toBe("better-auth.session_token=s")
+    expect(sent.get("sec-fetch-site")).toBe("cross-site")
+    for (const gone of ["x-sbx-user", "x-sbx-gateway", "x-forwarded-for", "x-forwarded-host", "forwarded", "x-verified-user-data"]) expect(sent.get(gone)).toBeNull()
+    const bare = publicUpstreamHeaders(new Headers({ "x-sbx-forwarded-for": "6.6.6.6", "x-sbx-authorization": "Bearer forged" }), host)
+    expect(bare.get("x-sbx-forwarded-for")).toBeNull()
+    expect(bare.get("x-sbx-authorization")).toBeNull()
+    expect(JSON.parse(PUBLIC_USER)).toEqual({ person: null, email: null, public: true })
+  })
+
+  test("a public app's redirects go back as they are, and its cookies never keep a Domain", () => {
+    const own = "https://auth.pr-12.preview.example.com"
+    const back = downstreamHeaders(new Headers([["location", "http://127.0.0.1:3000/x"], ["set-cookie", "s=1; Domain=.preview.example.com; Path=/; Secure"], ["set-cookie", "t=2; domain=example.com"]]), own, [])
+    expect(back.get("location")).toBe("http://127.0.0.1:3000/x")
+    expect(back.getSetCookie()).toEqual(["s=1; Path=/; Secure", "t=2"])
+  })
 })
 
 describe("[gateway] in config.toml", () => {
@@ -277,6 +352,20 @@ describe("[gateway] in config.toml", () => {
     expect(on.settings.ports[0]?.enter).toBe("echo http://127.0.0.1:5733/pair")
     expect(() => root(`${base}[profiles.team.gateway]\nenabled = true\n`).profile("team")).toThrow(/domain/)
     expect(() => root(`${base}[profiles.team.gateway]\nenabled = true\ndomain = "sbx.example.com"\nclient_id = "c"\n[profiles.team.sandbox]\nports = [{ name = "web", port = 9933 }]\n`).profile("team")).toThrow(/9933/)
+  })
+
+  test("public and subdomain hosts are off unless a profile says so; a public one needs no client and runs no enter", () => {
+    const plain = root(`${base}[profiles.team.gateway]\nenabled = true\ndomain = "sbx.example.com"\nclient_id = "c"\n`).profile("team")
+    expect(plain.gateway?.public).toBeUndefined()
+    expect(plain.gateway?.hosts).toBeUndefined()
+    const open = root(`${base}[profiles.team.gateway]\nenabled = true\ndomain = "preview.example.com"\npublic = true\nhosts = "subdomain"\n[profiles.team.sandbox]\nports = [{ name = "auth", port = 3000 }, { name = "pages", port = 3005, wildcard = true }]\n`).profile("team")
+    expect(open.gateway).toMatchObject({ domain: "preview.example.com", public: true, hosts: "subdomain", clientId: "" })
+    expect(open.gateway?.auth).toBeUndefined()
+    expect(open.settings.ports).toEqual([{ name: "auth", port: 3000 }, { name: "pages", port: 3005, wildcard: true }])
+    expect(() => root(`${base}[profiles.team.gateway]\nenabled = true\ndomain = "p.example.com"\npublic = true\n[profiles.team.sandbox]\nports = [{ name = "web", port = 3000, enter = "echo x" }]\n`).profile("team")).toThrow(/enter/)
+    expect(() => root(`${base}[profiles.team.gateway]\nenabled = true\ndomain = "p.example.com"\nclient_id = "c"\nhosts = "deep"\n`).profile("team")).toThrow(/hosts/)
+    expect(() => root(`${base}[profiles.team.gateway]\nenabled = true\ndomain = "p.example.com"\npublic = "yes"\n`).profile("team")).toThrow(/public/)
+    expect(() => root(`${base}[profiles.team.gateway]\nenabled = true\npublic = true\n`).profile("team")).toThrow(/domain/)
   })
 
   test("a profile with no control plane takes it without a domain, and does nothing with it", () => {
@@ -305,17 +394,26 @@ interface WorldOptions {
   probe?: () => Response
   /** What comes back for the app's request. */
   app?: () => Response
+  /** [gateway] public, hosts = "subdomain", and the sandbox's name, maker and ports. */
+  public?: boolean
+  hosts?: "subdomain"
+  name?: string
+  owner?: string | null
+  ports?: PublishedPort[]
 }
 
 const world = (options: WorldOptions = {}) => {
   const port: PublishedPort = { name: "web", port: 5733, ...(options.enter ? { enter: options.enter } : {}) }
   const profile = {
     name: "team",
-    settings: { ports: [port], preview: {} },
+    auth: { kind: "auth" },
+    settings: { ports: options.ports ?? [port], preview: {} },
     gateway: {
       domain: DOMAIN,
-      clientId: "sbx-control",
-      auth: {
+      clientId: options.public ? "" : "sbx-control",
+      ...(options.public ? { public: true } : {}),
+      ...(options.hosts ? { hosts: options.hosts } : {}),
+      ...(options.public ? {} : { auth: {
         kind: "auth",
         name: "oidc",
         description: "",
@@ -324,10 +422,10 @@ const world = (options: WorldOptions = {}) => {
           if (!token.startsWith("e30.")) throw new Error("not signed by the issuer")
           return ada
         },
-      },
+      } }),
     },
   } as unknown as ProfileConfig
-  let sandbox = { name: "app", profile: "team", status: options.status ?? "awake", instanceId: "i-1", createdAt: 1, workdir: "/work/app", kind: "dev", plugins: { core: { provider: "modal" }, gateway: { secret: SECRET } } } as unknown as Sandbox
+  let sandbox = { name: options.name ?? "app", ...(options.owner === null ? {} : { owner: options.owner ?? "ada" }), profile: "team", status: options.status ?? "awake", instanceId: "i-1", createdAt: 1, workdir: "/work/app", kind: "dev", plugins: { core: { provider: "modal" }, gateway: { secret: SECRET } } } as unknown as Sandbox
   const ran: string[][] = []
   const ways: number[] = []
   const upstream: Array<{ url: string; headers: Headers; method: string; body?: unknown }> = []
@@ -370,12 +468,12 @@ const world = (options: WorldOptions = {}) => {
     fetch: fetches,
   }
   const gate = gateway(deps)
-  const ask = (url: string, init: { cookie?: string; accept?: string; origin?: string; method?: string; headers?: Record<string, string>; body?: string } = {}) => {
+  const ask = (url: string, init: { cookie?: string; accept?: string; origin?: string; method?: string; headers?: Record<string, string>; body?: string; client?: string } = {}) => {
     const parsed = new URL(url)
     const headers = new Headers({ host: parsed.host, accept: init.accept ?? "text/html", ...init.headers })
     if (init.cookie) headers.set("cookie", init.cookie)
     if (init.origin) headers.set("origin", init.origin)
-    return gate.handle(new Request(url, { headers, method: init.method ?? "GET", ...(init.body !== undefined ? { body: init.body } : {}) }), () => false)
+    return gate.handle(new Request(url, { headers, method: init.method ?? "GET", ...(init.body !== undefined ? { body: init.body } : {}) }), () => false, init.client)
   }
   const signIn = async (host = `app.${DOMAIN}`): Promise<string> => {
     const first = (await ask(`https://${host}/some/page?x=1`)) as Response
@@ -535,6 +633,97 @@ describe("a request's whole way through the gateway", () => {
   })
 })
 
+describe("a public profile's sandboxes, through the gateway", () => {
+  const PR = `pr-12.${DOMAIN}`
+  const ports: PublishedPort[] = [{ name: "auth", port: 3000 }, { name: "pages", port: 3005, wildcard: true }]
+  const open = (more: WorldOptions = {}) => world({ public: true, hosts: "subdomain", name: "pr-12", ports, ...more })
+
+  test("anyone reaches a port with no sign-in, as the request was opened, and is given no cookie of the gateway's", async () => {
+    const { ask, upstream, ran } = open({ app: () => new Response("ok", { headers: [["location", "https://auth.pr-12.sbx.example.com/next"], ["set-cookie", "s=1; Domain=.sbx.example.com; Path=/"]] as [string, string][] }) })
+    const answer = (await ask(`https://auth.${PR}/api/session?x=1`, {
+      accept: "application/json",
+      origin: `https://platform.${PR}`,
+      client: "203.0.113.9",
+      headers: { authorization: "Bearer the-clients", "sec-fetch-site": "same-site", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", "x-sbx-user": "forged", "x-sbx-host": "evil" },
+    })) as Response
+    expect(answer.status).toBe(200)
+    expect(answer.headers.get("location")).toBe("https://auth.pr-12.sbx.example.com/next")
+    expect(answer.headers.getSetCookie()).toEqual(["s=1; Path=/"])
+    const sent = upstream[0]!.headers
+    expect(upstream[0]!.url).toBe("https://way-in.example/api/session?x=1")
+    expect(sent.get("authorization")).toBe("Bearer modal-token")
+    expect(sent.get("x-sbx-authorization")).toBe("Bearer the-clients")
+    expect(sent.get("x-sbx-host")).toBe(`auth.${PR}`)
+    expect(sent.get("x-sbx-forwarded-for")).toBe("203.0.113.9")
+    expect(sent.get("x-sbx-port")).toBe("3000")
+    expect(sent.get("x-sbx-user")).toBe(PUBLIC_USER)
+    expect(sent.get("origin")).toBe(`https://platform.${PR}`)
+    expect(ran).toEqual([])
+  })
+
+  test("a wildcard port takes one label more; other ports, deeper hosts and unknown ports are not served", async () => {
+    const { ask, upstream } = open()
+    expect(((await ask(`https://team--page.pages.${PR}/`)) as Response).status).toBe(200)
+    expect(upstream[0]!.headers.get("x-sbx-port")).toBe("3005")
+    expect(upstream[0]!.headers.get("x-sbx-host")).toBe(`team--page.pages.${PR}`)
+    for (const host of [`x.auth.${PR}`, `a.b.pages.${PR}`, `nope.${PR}`, PR, `auth.pr-13.${DOMAIN}`]) {
+      const answer = (await ask(`https://${host}/`, { accept: "application/json" })) as Response
+      expect([host, answer.status]).toEqual([host, 404])
+    }
+    expect(upstream.length).toBe(1)
+  })
+
+  test("the gateway's own paths are not served, and a sandbox nobody made is not reached", async () => {
+    const { ask, upstream } = open()
+    expect(((await ask(`https://auth.${PR}/__sbx/signed-in?code=x`)) as Response).status).toBe(404)
+    const unowned = open({ owner: null })
+    expect(((await unowned.ask(`https://auth.${PR}/`)) as Response).status).toBe(404)
+    expect(upstream.length + unowned.upstream.length).toBe(0)
+  })
+
+  test("a sleeping sandbox is woken by the first visit, once, as its maker", async () => {
+    const { ask, ran } = open({ status: "asleep", owner: "CI Bot" })
+    const browser = (await ask(`https://auth.${PR}/`)) as Response
+    expect(browser.status).toBe(202)
+    expect(await browser.text()).toContain("Waking pr-12")
+    expect(ran).toEqual([["ci-bot", "up", "pr-12", "--no-open", "--json"]])
+  })
+
+  test("a program is told to come back while it wakes, and the wake is not started twice", async () => {
+    const { ask, ran } = open({ status: "asleep" })
+    const first = (await ask(`https://auth.${PR}/api`, { accept: "application/json" })) as Response
+    expect(first.status).toBe(503)
+    expect(first.headers.get("retry-after")).toBe("5")
+    await ask(`https://pages.${PR}/`, { accept: "application/json" })
+    expect(ran.filter((argv) => argv[1] === "up").length).toBe(1)
+  })
+
+  test("an app's own 401 goes back to the visitor, once the way in is seen to still reach the forwarder", async () => {
+    const { ask, probes, ways } = open({ app: () => Response.json({ error: "sign in" }, { status: 401 }) })
+    const answer = (await ask(`https://auth.${PR}/api/me`, { accept: "application/json" })) as Response
+    expect(answer.status).toBe(401)
+    expect(await answer.json()).toEqual({ error: "sign in" })
+    expect(ways.length).toBe(1)
+    expect(probes.length).toBe(2)
+  })
+
+  test("what went wrong inside is not told to the visitor", async () => {
+    const { ask } = open({ noWay: "provider secret arn:aws:secret:xyz" })
+    const answer = (await ask(`https://auth.${PR}/`)) as Response
+    expect(answer.status).toBe(502)
+    expect(await answer.text()).not.toContain("arn:aws")
+  })
+
+  test("a profile that is not public is as it was: a sign-in first", async () => {
+    const { ask, upstream } = world({ hosts: "subdomain", name: "pr-12", ports })
+    expect(((await ask(`https://auth.${PR}/`, { accept: "application/json" })) as Response).status).toBe(401)
+    const page = (await ask(`https://auth.${PR}/`)) as Response
+    expect(page.status).toBe(302)
+    expect(new URL(page.headers.get("location")!).searchParams.get("to")).toBe(`https://auth.${PR}/`)
+    expect(upstream.length).toBe(0)
+  })
+})
+
 // ---------------------------------------------------------------- the forwarder in the sandbox
 
 const hasPython = spawnSync("python3", ["--version"]).status === 0
@@ -558,10 +747,10 @@ describe.skipIf(!hasPython)("the forwarder in the sandbox (python3 forward.py)",
     app = Bun.serve({
       port: 0,
       fetch: async (request, server) => {
-        if (request.headers.get("upgrade") === "websocket") return server.upgrade(request, { data: undefined }) ? undefined : new Response("no", { status: 400 })
+        if (request.headers.get("upgrade") === "websocket") return server.upgrade(request, { data: request.headers.get("host") }) ? undefined : new Response("no", { status: 400 })
         return Response.json({ method: request.method, path: new URL(request.url).pathname, headers: Object.fromEntries(request.headers), body: await request.text() })
       },
-      websocket: { message: (socket, message) => void socket.send(`echo:${message}`) },
+      websocket: { message: (socket, message) => void socket.send(message === "host" ? `host:${socket.data}` : `echo:${message}`) },
     })
     forwarder = spawn("python3", [FORWARD], { env: { ...process.env, SBX_GATEWAY_LISTEN: "0", SBX_GATEWAY_SECRET: KEY, SBX_GATEWAY_PORTS: `5733:${app.port} 6000:${freePort()}` }, stdio: ["ignore", "pipe", "inherit"] })
     at = await new Promise<number>((done, fail) => {
@@ -607,6 +796,36 @@ describe.skipIf(!hasPython)("the forwarder in the sandbox (python3 forward.py)",
     expect(seen.headers["x-sbx-user"]).toBe('{"person":"ada"}')
     expect(seen.headers["x-kept"]).toBe("yes")
     for (const gone of ["x-sbx-gateway", "x-sbx-port", "authorization", "x-exedev-authorization", "x-exedev-email", "x-exedev-userid", "x-exedev-token-ctx", "x-verified-user-data"]) expect(seen.headers[gone]).toBeUndefined()
+  })
+
+  test("a public request is shown its public Host, the client's Authorization and the gateway's X-Forwarded-*", async () => {
+    const answer = await send(
+      "/pub",
+      gatewayHeaders({ "x-sbx-host": "auth.pr-12.preview.example.com", "x-sbx-authorization": "Bearer the-clients", "x-sbx-forwarded-for": "203.0.113.9", authorization: "Bearer modal", "x-forwarded-for": "10.0.0.1", "x-forwarded-proto": "http", forwarded: "for=10.0.0.1", origin: "https://platform.pr-12.preview.example.com" }),
+    )
+    const seen = (await answer.json()) as { headers: Record<string, string> }
+    expect(seen.headers.host).toBe("auth.pr-12.preview.example.com")
+    expect(seen.headers.authorization).toBe("Bearer the-clients")
+    expect(seen.headers.origin).toBe("https://platform.pr-12.preview.example.com")
+    expect(seen.headers["x-forwarded-host"]).toBe("auth.pr-12.preview.example.com")
+    expect(seen.headers["x-forwarded-proto"]).toBe("https")
+    expect(seen.headers["x-forwarded-port"]).toBe("443")
+    expect(seen.headers["x-forwarded-for"]).toBe("203.0.113.9")
+    for (const gone of ["forwarded", "x-sbx-host", "x-sbx-authorization", "x-sbx-forwarded-for", "x-sbx-gateway"]) expect(seen.headers[gone]).toBeUndefined()
+    const anonymous = (await (await send("/pub", gatewayHeaders({ "x-sbx-host": "auth.pr-12.preview.example.com", authorization: "Bearer modal" }))).json()) as { headers: Record<string, string> }
+    expect(anonymous.headers.authorization).toBeUndefined()
+    expect(anonymous.headers["x-forwarded-for"]).toBeUndefined()
+  })
+
+  test("a public WebSocket is passed on with the same headers", async () => {
+    const socket = new WebSocket(`ws://127.0.0.1:${at}/ws`, { headers: gatewayHeaders({ "x-sbx-host": "pages.pr-12.preview.example.com" }) } as unknown as string[])
+    const echoed = await new Promise<string>((done, fail) => {
+      socket.onopen = () => socket.send("host")
+      socket.onmessage = (event) => done(String(event.data))
+      socket.onerror = () => fail(new Error("the WebSocket did not open"))
+    })
+    socket.close()
+    expect(echoed).toBe("host:pages.pr-12.preview.example.com")
   })
 
   test("bodies by length and chunked, and several requests on one connection, in order", async () => {

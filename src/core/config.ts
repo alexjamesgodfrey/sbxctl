@@ -144,8 +144,13 @@ const GATEWAY_DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[
 export interface Gateway {
   /** The control plane's own name: sandboxes are at https://<sandbox>.<domain>. */
   readonly domain: string
-  /** The OpenID client a browser signs in with, at the profile's issuer. */
+  /** The OpenID client a browser signs in with, at the profile's issuer. "" for a public one. */
   readonly clientId: string
+  /** Serve to anyone on the internet, with no sign-in: for apps that authenticate on their own. */
+  readonly public?: boolean
+  /** "subdomain": a port is at https://<port>.<sandbox>.<domain>; otherwise (flat) at
+   * https://<sandbox>.<domain> and https://<sandbox>--<port>.<domain>. */
+  readonly hosts?: "flat" | "subdomain"
   /** Who may open them: the profile's people, by a token made out to `clientId`. Only where
    * the profile's [auth] is (its control plane). */
   readonly auth?: AuthProvider
@@ -344,7 +349,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       }
     }
     if (new Set(ports.map((p) => p.name)).size !== ports.length || new Set(ports.map((p) => p.port)).size !== ports.length) refuse(`two ${what}ports have the same name or number`)
-    return ports.map((p) => ({ name: p.name, port: p.port, ...(p.serve === false ? { serve: false } : {}), ...(Number.isInteger(p.local) ? { local: p.local! } : {}), ...(typeof p.enter === "string" && p.enter.trim() ? { enter: p.enter } : {}) }))
+    return ports.map((p) => ({ name: p.name, port: p.port, ...(p.serve === false ? { serve: false } : {}), ...(Number.isInteger(p.local) ? { local: p.local! } : {}), ...(typeof p.enter === "string" && p.enter.trim() ? { enter: p.enter } : {}), ...(p.wildcard === true ? { wildcard: true } : {}) }))
   }
 
   const git = { ...defaults.git, ...input.git }
@@ -374,7 +379,9 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const auth: AuthProvider | undefined = pick("auth") ?? base?.auth
   if (auth !== undefined && auth?.kind !== "auth") refuse("auth is an auth provider, such as oidc({ issuer, clientId, allow })")
   const gateway: Gateway | undefined = pick("gateway") ?? base?.gateway
-  if (gateway !== undefined && (!GATEWAY_DOMAIN_RE.test(gateway.domain) || !gateway.clientId)) refuse(`gateway needs a domain (the control plane's own name, such as "sbx.example.com") and a client_id, got ${JSON.stringify({ domain: gateway.domain, clientId: gateway.clientId })}`)
+  if (gateway !== undefined && gateway.public !== undefined && typeof gateway.public !== "boolean") refuse(`gateway public is true or false, got ${JSON.stringify(gateway.public)}`)
+  if (gateway !== undefined && gateway.hosts !== undefined && gateway.hosts !== "flat" && gateway.hosts !== "subdomain") refuse(`gateway hosts is "flat" or "subdomain", got ${JSON.stringify(gateway.hosts)}`)
+  if (gateway !== undefined && (!GATEWAY_DOMAIN_RE.test(gateway.domain) || (!gateway.clientId && gateway.public !== true))) refuse(`gateway needs a domain (the control plane's own name, such as "sbx.example.com") and a client_id, got ${JSON.stringify({ domain: gateway.domain, clientId: gateway.clientId })}`)
   const browserSignIn: Gateway | undefined = gateway ?? pick("browserSignIn") ?? base?.browserSignIn
   return {
     name,

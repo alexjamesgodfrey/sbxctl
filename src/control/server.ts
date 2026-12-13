@@ -1730,7 +1730,7 @@ export const serve = (options: ServeOptions) => {
    * board as the board itself serves it, and any command by its words (/v1/call, /v1/run).
    * `bun run lint` holds the routes here to that list (scripts/lint.ts, TRANSPORT_ROUTES).
    */
-  const handle = async (request: Request, upgrade: (data: SocketData, headers?: Record<string, string>) => boolean): Promise<Response | undefined> => {
+  const handle = async (request: Request, upgrade: (data: SocketData, headers?: Record<string, string>) => boolean, client?: string): Promise<Response | undefined> => {
     const url = new URL(request.url)
     const path = url.pathname.replace(/\/+$/, "") || "/"
     if (path === "/healthz" && !gate.claims(hostOf(request))) return new Response("ok\n")
@@ -1746,7 +1746,7 @@ export const serve = (options: ServeOptions) => {
     }
     await fresh()
     // A sandbox's address, or the sign-in for one: the gateway's.
-    const gated = await gate.handle(request, upgrade)
+    const gated = await gate.handle(request, upgrade, client)
     if (gated !== "not-mine") return gated
     // The MCP server, and (where people sign in) the OAuth server its clients sign them in with.
     if (path === MCP_PATH) return mcpServer.handle(request, url)
@@ -1968,7 +1968,7 @@ export const serve = (options: ServeOptions) => {
     idleTimeout: 255,
     fetch: async (request, bun) => {
       try {
-        return (await handle(request, (data, headers) => bun.upgrade(request, { data, ...(headers ? { headers } : {}) }))) as Response
+        return (await handle(request, (data, headers) => bun.upgrade(request, { data, ...(headers ? { headers } : {}) }), bun.requestIP(request)?.address)) as Response
       } catch (cause) {
         if (cause instanceof Refused) return json({ error: cause.message }, cause.status)
         return json({ error: text(cause) }, 500)
