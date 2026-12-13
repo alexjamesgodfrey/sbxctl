@@ -65,6 +65,12 @@ describe("renaming a profile in config.toml", () => {
     expect(Object.keys((parse(out) as { profiles: object }).profiles)).toEqual(["a-much-longer-name-than-twenty", "keep", "older", "app"])
     expect(withRenamedProfile(CONFIG, "keep", "kept")).toContain('default_profile = "old"')
   })
+
+  test("one written as an inline table or with dotted keys is refused, not passed over", () => {
+    expect(() => withRenamedProfile('profiles = { work = { modal = { profile = "m" } } }\n', "work", "new")).toThrow("not written as [profiles.work] tables")
+    expect(() => withRenamedProfile('[profiles]\nwork.modal.profile = "m"\n', "work", "new")).toThrow("not written as [profiles.work] tables")
+    expect(withRenamedProfile('[profiles.keep.modal]\nprofile = "m"\n', "absent", "new")).toBe('[profiles.keep.modal]\nprofile = "m"\n')
+  })
 })
 
 describe("a profile's name, and names made from it", () => {
@@ -202,6 +208,14 @@ describe("`sbx profile rename`, as a person runs it", () => {
     expect(sbx("profile", "rename", "work", "Work").stderr).toContain('"Work" is not a profile name: lowercase letters, digits and dashes, starting with a letter, 63 at most')
     expect(sbx("profile", "rename", "work", "other").stderr).toContain("there is a profile called other already")
     expect(sbx("profile", "rename", "work", "x", "--nope").code).toBe(2)
+    // A shared profile whose sandboxes can't be read: whether a teammate made one is not known.
+    const before = readFileSync(join(config, "config.toml"), "utf8")
+    writeFileSync(join(config, "config.toml"), `${before}\n[profiles.other.state]\nprovider = "file"\npath = "/dev/null/no/state.db"\n`)
+    const shared = sbx("profile", "rename", "other", "other2")
+    expect(shared.code).toBe(1)
+    expect(shared.stderr).toContain("other is shared, and its sandboxes could not be read just now")
+    expect(readFileSync(join(config, "config.toml"), "utf8")).toContain("[profiles.other.modal]")
+    writeFileSync(join(config, "config.toml"), before)
   })
 
   test("renames it, to a name longer than 20: the default, its folder and the repos built on it follow, and its tailnet tag stays", () => {

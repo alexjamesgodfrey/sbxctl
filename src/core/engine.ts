@@ -1973,7 +1973,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     })
 
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, snapshot, snapshots, restore, setup, runSetup, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, schedule, tag, wakeDue, scheduledRuns, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, snapshot, snapshots, restore, setup, runSetup, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, pull: sharing.pull, schedule, tag, wakeDue, scheduledRuns, lastRun,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

@@ -1028,7 +1028,11 @@ export const withRenamedProfile = (text: string, from: string, to: string): stri
     return line.replace(/^(\s*(?:default_profile|extends)\s*=\s*)(["'])([^"']*)\2/, (whole, lead: string, quote: string, value: string) => (value === from ? `${lead}${quote}${to}${quote}` : whole))
   })
   const result = out.join("\n")
-  parse(result)
+  // A profile written as an inline table or with dotted keys has no [profiles.NAME] header to change.
+  const profiles = (parse(result) as { profiles?: Record<string, unknown> }).profiles ?? {}
+  if (from in profiles || (from in ((parse(text) as { profiles?: Record<string, unknown> }).profiles ?? {}) && !(to in profiles))) {
+    throw new Error(`${from} is not written as [profiles.${from}] tables (an inline table or dotted keys), which rename does not change: write it as [profiles.${from}.SECTION] tables, or rename it in the file`)
+  }
   return result
 }
 

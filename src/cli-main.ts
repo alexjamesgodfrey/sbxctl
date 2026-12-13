@@ -795,7 +795,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           const user = await loadUser().catch(() => null)
           if (user?.path.endsWith(".toml") && existsSync(user.path)) {
             const before = readFileSync(user.path, "utf8")
-            const after = withRenamedProfile(before, name!, asWritten)
+            let after = before
+            try {
+              after = withRenamedProfile(before, name!, asWritten)
+            } catch (cause) {
+              say(`warning: ${user.path} was left as it was: ${text(cause)}`)
+            }
             if (after !== before) {
               const copy = keepCopy(user.path, before)
               writeFileSync(user.path, after, { mode: 0o600 })
@@ -1125,13 +1130,30 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (!user?.names.includes(name)) throw fail(`no profile of yours is called ${name} (see \`${prog} profile ls\`)`)
         if (!user.path.endsWith(".toml")) throw fail(`${name} is in ${user.path}, which is code: rename it there`)
         if (root.names.includes(to)) throw fail(`there is a profile called ${to} already: choose another name (\`${prog} profile ls\`)`)
+        // A shared profile: what teammates made since this machine last looked counts too.
+        let shared = false
+        try {
+          shared = root.profile(name).shared
+        } catch {
+          // One that doesn't resolve has no store to read.
+        }
+        if (shared) {
+          await execute(withEngine(root, store, name, (engine) => engine.pull)).catch((cause) => {
+            throw fail(`${name} is shared, and its sandboxes could not be read just now (${text(cause)}), so whether it has any is not known: try again when they can be`)
+          })
+        }
+        let after: string
+        try {
+          after = withRenamedProfile(readFileSync(user.path, "utf8"), name, to)
+        } catch (cause) {
+          throw fail(text(cause))
+        }
         const left = sandboxesOf(name)
         if (left.length) {
           throw fail(`${name} still has sandboxes: ${left.join(", ")}. A sandbox keeps the name of the profile it was made with, so remove them first (\`${prog} rm ${left.join(" ")}\`), or keep the name`)
         }
         const pins = renamePins(root.describe?.(name), name)
         const before = readFileSync(user.path, "utf8")
-        let after = withRenamedProfile(before, name, to)
         for (const pin of pins) after = withSetting(after, to, pin.setting, JSON.stringify(pin.value))
         const copy = keepCopy(user.path, before)
         writeFileSync(user.path, after, { mode: 0o600 })
