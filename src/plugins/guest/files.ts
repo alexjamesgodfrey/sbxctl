@@ -16,4 +16,5 @@ export const guestFiles = async (): Promise<Record<string, string>> => ({
   "telemetry.ts": await text(import("../../guest/telemetry.ts", { with: { type: "text" } })),
   "hardware.ts": await text(import("../../guest/hardware.ts", { with: { type: "text" } })),
   "psp.ts": await text(import("../../guest/psp.ts", { with: { type: "text" } })),
+  "board.ts": await text(import("../../guest/board.ts", { with: { type: "text" } })),
 })

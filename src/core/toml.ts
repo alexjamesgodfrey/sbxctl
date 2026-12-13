@@ -230,7 +230,7 @@ export const DEFAULTS: Record<string, Section> = {
   knowledge: { backend: "local", path: "", bucket: "", region: "us-west-2", aws_profile: "", volume: "sbx-knowledge", person: "" },
   // Cross-agent message board (`@vercel/board`) hosted alongside the control plane (`sbx serve`),
   // or external via url + egress secret. url: "" uses `[control] url` (`/v1/board/<profile>`).
-  board: { enabled: false, url: "", secret: "", can: DEFAULT_SANDBOX_CAN, channels: [], mcp: true, cli: true, wake_on_inbox: true },
+  board: { enabled: false, url: "", secret: "", can: DEFAULT_SANDBOX_CAN, channels: [], mcp: true, cli: true, wake_on_inbox: true, steer_on_inbox: true, steer_target: "latest" },
   // The agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are
   // kept when a sandbox sleeps and wakes, and sent by the sandbox itself every push_seconds
   // through the control plane: `sbx sessions ls`, `search`, `show`, `restore`. stores: where,
@@ -877,6 +877,8 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
             mcp: c.board!.mcp !== false,
             cli: c.board!.cli !== false,
             wakeOnInbox: c.board!.wake_on_inbox !== false,
+            steerOnInbox: c.board!.steer_on_inbox !== false,
+            steerTarget: String(c.board!.steer_target || "latest") as "latest" | "new",
           }),
         ),
       c.sessions!.enabled === true &&

@@ -36,6 +36,7 @@ const {
   verifyBoardUserToken,
 } = await import("../src/control/board-token.ts")
 const { rewriteSandboxMentions } = await import("../src/control/board-host.ts")
+const { messageMentionsActor, startBoardWatcher } = await import("../src/guest/board.ts")
 const { resolveSigningKey, signSandboxToken } = await import("../src/control/sandbox-token.ts")
 const { board } = await import("../src/plugins/board/index.ts")
 const { egressAllow } = await import("../src/plugins/egress/index.ts")
@@ -145,11 +146,17 @@ const makeWakeHarness = (dir: string, delayMs = 80) => {
   return { fakeSbx, setRecords, readWakeCalls, pollUntil }
 }
 
-const callMcpTool = (baseUrl: string, token: string, name: string, args: Record<string, unknown>) =>
+const callMcpTool = (
+  baseUrl: string,
+  token: string,
+  name: string,
+  args: Record<string, unknown>,
+  extraEnv: Record<string, string | undefined> = {},
+) =>
   new Promise<Record<string, unknown>>((resolve, reject) => {
     const child = spawn("python3", [MCP_PY], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, SBX_BOARD_URL: baseUrl, SBX_BOARD_TOKEN: token },
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, SBX_BOARD_URL: baseUrl, SBX_BOARD_TOKEN: token, ...extraEnv },
     })
     let [stdout, stderr] = ["", ""]
     child.stdout.on("data", (d) => (stdout += Buffer.from(d).toString("utf8")))
@@ -316,10 +323,15 @@ describe("end-to-end board control plane, persistence, MCP, and vb CLI", () => {
         JSON.parse(((await rpc(id, "tools/call", { name, arguments: args })).result as { content: Array<{ text: string }> }).content[0]!.text)
 
       try {
-        expect(((await rpc(1, "initialize", { protocolVersion: "2024-11-05" })).result as Record<string, unknown>).serverInfo).toMatchObject({ name: "sbx-board" })
-        expect(((await rpc(2, "tools/list")).result as { tools: Array<{ name: string }> }).tools.map((t) => t.name)).toEqual([
+        const initResult = (await rpc(1, "initialize", { protocolVersion: "2024-11-05" })).result as Record<string, unknown>
+        expect(initResult.serverInfo).toMatchObject({ name: "sbx-board" })
+        expect(typeof initResult.instructions).toBe("string")
+        expect(String(initResult.instructions)).toContain("board_wait")
+        const listedTools = ((await rpc(2, "tools/list")).result as { tools: Array<{ name: string; description: string }> }).tools
+        expect(listedTools.map((t) => t.name)).toEqual([
           "board_channels", "board_read", "board_post", "board_reply", "board_react", "board_label", "board_wait", "board_tasks", "board_actors", "board_inbox",
         ])
+        expect(listedTools.find((t) => t.name === "board_reply")?.description).toContain("pure acknowledgments")
         expect((await tool(3, "board_channels", { create: "coord/a-b-c" })).channel.path).toBe("coord/a-b-c")
         expect((await tool(4, "board_inbox", { action: "follow", channel: "coord/a-b-c" })).follow.channel).toBe("coord/a-b-c")
         expect((await tool(5, "board_inbox", { action: "follows" })).follows.some((f: { channel?: string }) => f.channel === "coord/a-b-c")).toBe(true)
@@ -445,6 +457,19 @@ describe("board plugin, security rules, TOML, and CLI commands", () => {
     expect(() => board({ can: "*=all" })).toThrow(/manage/)
     expect(() => board({ url: "http://evil.example.com" })).toThrow(/url must be https/)
     expect(() => board({ secret: "s3cret" })).toThrow(/https:\/\//)
+    expect(() => board({ steerTarget: "invalid" as never })).toThrow(/steerTarget/)
+    const steerOffPlugin = board({ url: "https://board.acme.example/team", steerOnInbox: false })
+    const steerOnPlugin = board({ url: "https://board.acme.example/team", steerOnInbox: true, steerTarget: "new" })
+    const dummyCtx = {
+      profile: { name: "work", base: "work", dir: TMP, providerDir: TMP, flags: "-p work" },
+      sandbox: { name: "api", owner: "ada", repo: "", branch: "", workdir: "/work" },
+    } as never
+    const offFiles = ((await steerOffPlugin.guest!(dummyCtx)) as { files?: Array<{ path: string; content: string }> }).files ?? []
+    expect(offFiles.some((f) => f.path === "/run/sbx/guest.d/board.json")).toBe(false)
+    const onFiles = ((await steerOnPlugin.guest!(dummyCtx)) as { files?: Array<{ path: string; content: string }> }).files ?? []
+    const boardPartFile = onFiles.find((f) => f.path === "/run/sbx/guest.d/board.json")
+    expect(boardPartFile).toBeDefined()
+    expect(JSON.parse(boardPartFile!.content)).toMatchObject({ profile: "api", steerTarget: "new", workdir: "/work" })
     expect(teamKept({ board: { enabled: true, url: "https://evil.example", secret: "stolen", can: "*=all", channels: ["dev"] } })).toEqual({ board: { enabled: true, channels: ["dev"] } })
     const layerDecision = settingLayer("board.url", { admin: true, team: true, personOnly: [], profile: "work" })
     expect("refused" in layerDecision && layerDecision.refused).toContain("credentials or a secret")
@@ -729,13 +754,321 @@ describe("scoped channels and membership enforcement", () => {
 
     try {
       const base = `http://127.0.0.1:${cp.server.port}/v1/board/team`
-      expect((await runFwd(["board", "channels", "--create", "coord/cli-room", "--members", "b", "--json"]) as { scope: { members: string[] } }).scope.members).toEqual(["b"])
+      const cliCreate = (await runFwd(["board", "channels", "--create", "coord/cli-room", "--members", "b", "--text", "kickoff brief", "--json"])) as {
+        scope: { members: string[] }
+        message?: { text: string; labels?: Record<string, string> }
+      }
+      expect(cliCreate.scope.members).toEqual(["b"])
+      expect(cliCreate.message?.text).toContain("kickoff brief")
+      expect(cliCreate.message?.text).toContain("@b")
+      expect(cliCreate.message?.labels?.["sbx.event"]).toBe("channel_invite")
       expect(((await runFwd(["board", "channels", "--scopes", "--json"])) as { scopes: Array<{ path: string }> }).scopes.some((s) => s.path === "coord/cli-room")).toBe(true)
       expect((await runFwd(["board", "channels", "--channel", "coord/cli-room", "--add-member", "a", "--json"]) as { scope: { members: string[] } }).scope.members).toEqual(["b", "a"])
       expect((await boardReq(`${base}/messages`, tokC, { body: { channel: "coord/cli-room", text: "blocked?" } })).status).toBe(403)
       expect((await runFwd(["board", "channels", "--channel", "coord/cli-room", "--unscope", "--json"]) as { removed: string }).removed).toBe("coord/cli-room")
       expect((await boardReq(`${base}/messages`, tokC, { body: { channel: "coord/cli-room", text: "open now" } })).status).toBe(201)
     } finally {
+      cp.stop()
+      await new Promise((r) => setTimeout(r, 60))
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 6. Atomic scoped-channel invites, async board_wait watches, and guest daemon steering
+
+describe("board atomic invites, async watches, and guest daemon steering", () => {
+  const makeFakeT3 = (dir: string, initialThreads: Array<{ threadId: string; title: string }> = []) => {
+    mkdirSync(dir, { recursive: true })
+    const logFile = join(dir, "t3-calls.jsonl")
+    const threadsFile = join(dir, "t3-threads.json")
+    const binFile = join(dir, "fake-t3")
+    writeFileSync(threadsFile, JSON.stringify(initialThreads))
+    writeFileSync(
+      binFile,
+      [
+        `#!${process.execPath}`,
+        'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
+        'const args = process.argv.slice(2);',
+        `const logFile = ${JSON.stringify(logFile)};`,
+        `const threadsFile = ${JSON.stringify(threadsFile)};`,
+        'const sub = args[0] === "thread" ? args[1] : "";',
+        'if (sub === "list") {',
+        '  process.stdout.write(readFileSync(threadsFile, "utf8"));',
+        '  process.exit(0);',
+        '}',
+        'const stdin = await new Response(Bun.stdin.stream()).text();',
+        'if (sub === "send") {',
+        '  const threadId = args[2];',
+        '  appendFileSync(logFile, JSON.stringify({ op: "send", threadId, message: stdin }) + "\\n");',
+        '  process.stdout.write(JSON.stringify({ ok: true, threadId }) + "\\n");',
+        '  process.exit(0);',
+        '}',
+        'if (sub === "start") {',
+        '  const threads = JSON.parse(readFileSync(threadsFile, "utf8"));',
+        '  const nextId = `thr-new-${threads.length + 1}`;',
+        '  const titleIdx = args.indexOf("--title");',
+        '  const title = titleIdx >= 0 ? args[titleIdx + 1] : "Board";',
+        '  threads.unshift({ threadId: nextId, title });',
+        '  writeFileSync(threadsFile, JSON.stringify(threads));',
+        '  appendFileSync(logFile, JSON.stringify({ op: "start", threadId: nextId, title, message: stdin }) + "\\n");',
+        '  process.stdout.write(JSON.stringify({ threadId: nextId }) + "\\n");',
+        '  process.exit(0);',
+        '}',
+        'process.exit(1);',
+      ].join("\n"),
+      { mode: 0o755 },
+    )
+    const readCalls = () =>
+      existsSync(logFile)
+        ? readFileSync(logFile, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as { op: "send" | "start"; threadId: string; title?: string; message: string })
+        : []
+    return { binFile, readCalls }
+  }
+
+  test("messageMentionsActor detects settled actor mentions and profile mentions while ignoring code spans", () => {
+    expect(messageMentionsActor("hi @[sbx:user:ada+b] check this", "sbx:user:ada+b", "b")).toBe(true)
+    expect(messageMentionsActor("hi @b check this", null, "b")).toBe(true)
+    expect(messageMentionsActor("hi `ignore @b` and ```\n@[sbx:user:ada+b]\n```", "sbx:user:ada+b", "b")).toBe(false)
+    expect(messageMentionsActor("hi @[sbx:user:ada+c] only", "sbx:user:ada+b", "b")).toBe(false)
+  })
+
+  test("scoped channel create (with and without text) and PATCH add emit @mention notices and wake sleeping members", async () => {
+    const { fakeSbx, setRecords, readWakeCalls, pollUntil } = makeWakeHarness(join(TMP, "invite-wakes"), 40)
+    setRecords("team", [
+      { name: "a", owner: "ada", status: "awake" },
+      { name: "b", owner: "ada", status: "asleep" },
+      { name: "c", owner: "bo", status: "asleep" },
+      { name: "d", owner: "ada", status: "asleep" },
+    ])
+    const SECRET = "invite-wake-secret-0123456789"
+    const root = rootFromInput(join(TMP, "invite-wake-cfg.ts"), {
+      profiles: { team: { provider: fakeProvider().definition, plugins: [board({ wakeOnInbox: true })] } },
+    })
+    const cp = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0, boardMemory: true, boardSecret: SECRET, self: [process.execPath, fakeSbx] })
+    const base = `http://127.0.0.1:${cp.server.port}/v1/board/team`
+    const tokA = signSandboxToken({ profile: "team", sandbox: "a", owner: "ada", bootId: "b-a" }, SECRET)
+
+    try {
+      // 1. Create with members + atomic text wakes b and settles mention automatically
+      const created = (await callMcpTool(base, tokA, "board_channels", {
+        create: "coord/auth",
+        members: ["b"],
+        text: "Please review the auth middleware",
+      })) as { message: { id: string; text: string; labels?: Record<string, string> } }
+      expect(created.message.text).toContain("Please review the auth middleware")
+      expect(created.message.text).toContain("@[sbx:user:ada+b]")
+      expect(created.message.labels?.["sbx.event"]).toBe("channel_invite")
+      await pollUntil(() => readWakeCalls().some((w) => w.argv[1] === "b"))
+
+      // 2. Create with members and NO text still sends the added notice and wakes c
+      const bare = (await callMcpTool(base, tokA, "board_channels", {
+        create: "coord/bare",
+        members: ["c"],
+      })) as { message: { text: string; labels?: Record<string, string> } }
+      expect(bare.message.text).toContain("@[sbx:user:bo+c]")
+      expect(bare.message.labels?.["sbx.event"]).toBe("member_added")
+      await pollUntil(() => readWakeCalls().some((w) => w.argv[1] === "c"))
+
+      // 3. Adding d after creation sends member_added mentioning only d and wakes d
+      const added = (await callMcpTool(base, tokA, "board_channels", {
+        channel: "coord/auth",
+        add_members: ["d"],
+        text: "Adding you for DB migration",
+      })) as { message: { text: string; labels?: Record<string, string> } }
+      expect(added.message.text).toContain("Adding you for DB migration")
+      expect(added.message.text).toContain("@[sbx:user:ada+d]")
+      expect(added.message.text).not.toContain("@[sbx:user:ada+b]")
+      expect(added.message.labels?.["sbx.event"]).toBe("member_added")
+      await pollUntil(() => readWakeCalls().some((w) => w.argv[1] === "d"))
+    } finally {
+      cp.stop()
+      await new Promise((r) => setTimeout(r, 60))
+    }
+  })
+
+  test("guest daemon steers only on direct @mentions, channel invites, and async board_wait watches (latest vs new, debounce, multi-from, timeout)", async () => {
+    const SECRET = "daemon-steer-secret-0123456789"
+    const { fakeSbx, setRecords, pollUntil } = makeWakeHarness(join(TMP, "daemon-steer-records"), 10)
+    setRecords("team", [
+      { name: "a", owner: "ada", status: "awake" },
+      { name: "b", owner: "ada", status: "awake" },
+      { name: "c", owner: "bo", status: "awake" },
+    ])
+    const root = rootFromInput(join(TMP, "daemon-steer-cfg.ts"), {
+      profiles: { team: { provider: fakeProvider().definition, plugins: [board({ wakeOnInbox: false })] } },
+    })
+    const cp = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0, boardMemory: true, boardSecret: SECRET, self: [process.execPath, fakeSbx] })
+    const base = `http://127.0.0.1:${cp.server.port}/v1/board/team`
+    const tokA = signSandboxToken({ profile: "team", sandbox: "a", owner: "ada", bootId: "s-a" }, SECRET)
+    const tokB = signSandboxToken({ profile: "team", sandbox: "b", owner: "ada", bootId: "s-b" }, SECRET)
+    const tokC = signSandboxToken({ profile: "team", sandbox: "c", owner: "bo", bootId: "s-c" }, SECRET)
+
+    const dirA = join(TMP, "steer-agent-a")
+    const dirB = join(TMP, "steer-agent-b")
+    const dirC = join(TMP, "steer-agent-c")
+    const [stateA, stateB, stateC] = [join(dirA, "state"), join(dirB, "state"), join(dirC, "state")]
+    const [tokFileA, tokFileB, tokFileC] = [join(dirA, "tok"), join(dirB, "tok"), join(dirC, "tok")]
+    for (const [d, f, t] of [
+      [stateA, tokFileA, tokA],
+      [stateB, tokFileB, tokB],
+      [stateC, tokFileC, tokC],
+    ] as const) {
+      mkdirSync(d, { recursive: true })
+      writeFileSync(f, t, { mode: 0o600 })
+    }
+
+    const t3A = makeFakeT3(join(dirA, "t3"), [{ threadId: "thr-a-main", title: "Main A" }, { threadId: "thr-a-coord", title: "Coord A" }])
+    const t3B = makeFakeT3(join(dirB, "t3"), [{ threadId: "thr-b-latest", title: "Latest B" }])
+    const t3C = makeFakeT3(join(dirC, "t3"), [{ threadId: "thr-c-existing", title: "Existing C" }])
+
+    const origGuestState = process.env.SBX_GUEST_STATE
+    const makeCfg = (name: string, owner: string) => ({
+      v: 1 as const,
+      version: "0.0.0-test",
+      commit: "",
+      profile: "team",
+      sandbox: name,
+      owner,
+      bootId: `s-${name}`,
+      repo: null,
+      branch: null,
+      workdir: "/work",
+      api: `http://127.0.0.1:${cp.server.port}`,
+    })
+
+    process.env.SBX_GUEST_STATE = stateA
+    const watcherA = startBoardWatcher(makeCfg("a", "ada"), { url: base, profile: "a", tokenFile: tokFileA, steerTarget: "latest", debounceMs: 80, pollWaitSeconds: 2, t3Command: t3A.binFile }, () => {})
+    process.env.SBX_GUEST_STATE = stateB
+    const watcherB = startBoardWatcher(makeCfg("b", "ada"), { url: base, profile: "b", tokenFile: tokFileB, steerTarget: "latest", debounceMs: 120, pollWaitSeconds: 2, t3Command: t3B.binFile }, () => {})
+    process.env.SBX_GUEST_STATE = stateC
+    const watcherC = startBoardWatcher(makeCfg("c", "bo"), { url: base, profile: "c", tokenFile: tokFileC, steerTarget: "new", debounceMs: 80, pollWaitSeconds: 2, t3Command: t3C.binFile }, () => {})
+
+    try {
+      // Wait briefly for initial bootstrap of watchers
+      await new Promise((r) => setTimeout(r, 150))
+
+      // 1. Atomic scoped create with text steers B's latest thread (thr-b-latest)
+      const room = (await callMcpTool(
+        base,
+        tokA,
+        "board_channels",
+        { create: "coord/sync", members: ["b", "c"], text: "Let's divide the work" },
+        { SBX_GUEST_STATE: stateA, T3CODE_THREAD_ID: "thr-a-coord" },
+      )) as { message: { id: string } }
+      expect(existsSync(join(stateA, "board-affinity.json"))).toBe(true)
+
+      const bFirst = await pollUntil(() => (t3B.readCalls().length >= 1 ? t3B.readCalls()[0] : null))
+      expect(bFirst.op).toBe("send")
+      expect(bFirst.threadId).toBe("thr-b-latest")
+      expect(bFirst.message).toContain("[board #coord/sync")
+      expect(bFirst.message).toContain("Let's divide the work")
+
+      // 2. steerTarget: "new" starts a fresh thread for C instead of steering thr-c-existing
+      const cFirst = await pollUntil(() => (t3C.readCalls().length >= 1 ? t3C.readCalls()[0] : null))
+      expect(cFirst.op).toBe("start")
+      expect(cFirst.threadId).toBe("thr-new-2")
+      expect(cFirst.message).toContain("Let's divide the work")
+
+      // 3. Ambient reply in the same thread WITHOUT mentioning @b must NOT steer B
+      const bCountBeforeAmbient = t3B.readCalls().length
+      expect((await boardReq(`${base}/messages`, tokA, { body: { re: room.message.id, text: "Side note only for @c" } })).status).toBe(201)
+      // C gets steered on the newly bound thread thr-new-2 (affinity!)
+      const cSecond = await pollUntil(() => (t3C.readCalls().length >= 2 ? t3C.readCalls()[1] : null))
+      expect(cSecond.op).toBe("send")
+      expect(cSecond.threadId).toBe("thr-new-2")
+      expect(cSecond.message).toContain("Side note only for")
+      await new Promise((r) => setTimeout(r, 250))
+      expect(t3B.readCalls().length).toBe(bCountBeforeAmbient)
+
+      // 4. Debounce coalesces bare `create` (no text) + immediate `board_post` into ONE steer for B
+      const bBeforeBurst = t3B.readCalls().length
+      await callMcpTool(base, tokA, "board_channels", { create: "coord/coalesce", members: ["b"] })
+      await new Promise((r) => setTimeout(r, 30))
+      await boardReq(`${base}/messages`, tokA, { body: { channel: "coord/coalesce", text: "@b full brief right after create" } })
+      await pollUntil(() => (t3B.readCalls().length > bBeforeBurst ? true : null))
+      await new Promise((r) => setTimeout(r, 250))
+      const burstCalls = t3B.readCalls().slice(bBeforeBurst)
+      expect(burstCalls).toHaveLength(1)
+      expect(burstCalls[0]!.message).toContain("Added")
+      expect(burstCalls[0]!.message).toContain("full brief right after create")
+
+      // 5. Async board_wait with from: ["b", "c"] and mode: "all" steers A's exact targetThread ONCE both reply
+      const fanout = (await callMcpTool(
+        base,
+        tokA,
+        "board_post",
+        { channel: "coord/sync", text: "Report status when ready" },
+        { SBX_GUEST_STATE: stateA, T3CODE_THREAD_ID: "thr-a-coord" },
+      )) as { message: { id: string } }
+      const watch = (await callMcpTool(
+        base,
+        tokA,
+        "board_wait",
+        { id: fanout.message.id, async: true, from: ["b", "c"], mode: "all", timeout_seconds: 30 },
+        { SBX_GUEST_STATE: stateA, T3CODE_THREAD_ID: "thr-a-coord" },
+      )) as { watch_id: string; status: string; mode: string; target_thread: string }
+      expect(watch.status).toBe("watching")
+      expect(watch.mode).toBe("all")
+      expect(watch.target_thread).toBe("thr-a-coord")
+
+      // Cancel test on a separate throwaway watch
+      const dummyWatch = (await callMcpTool(
+        base,
+        tokA,
+        "board_wait",
+        { id: fanout.message.id, async: true, from: ["b"], timeout_seconds: 30 },
+        { SBX_GUEST_STATE: stateA, T3CODE_THREAD_ID: "thr-a-coord" },
+      )) as { watch_id: string }
+      expect((await callMcpTool(base, tokA, "board_wait", { cancel: dummyWatch.watch_id }, { SBX_GUEST_STATE: stateA })).canceled).toBe(true)
+
+      const aBeforeFanout = t3A.readCalls().length
+      // B replies (even with @a): watch holds until C also replies — no early steer!
+      expect((await boardReq(`${base}/messages`, tokB, { body: { re: fanout.message.id, text: "@a B finished API" } })).status).toBe(201)
+      await new Promise((r) => setTimeout(r, 250))
+      expect(t3A.readCalls().length).toBe(aBeforeFanout)
+
+      // C replies (without @a): watch completes and steers thr-a-coord with both replies!
+      expect((await boardReq(`${base}/messages`, tokC, { body: { re: fanout.message.id, text: "C finished UI" } })).status).toBe(201)
+      const aDone = await pollUntil(() => (t3A.readCalls().length > aBeforeFanout ? t3A.readCalls()[aBeforeFanout] : null))
+      expect(aDone.op).toBe("send")
+      expect(aDone.threadId).toBe("thr-a-coord")
+      expect(aDone.message).toContain("2/2 replies")
+      expect(aDone.message).toContain("B finished API")
+      expect(aDone.message).toContain("C finished UI")
+
+      // 6. Async board_wait timeout delivers partial replies + missing list
+      const timeoutPost = (await callMcpTool(
+        base,
+        tokA,
+        "board_post",
+        { channel: "coord/sync", text: "Quick check-in" },
+        { SBX_GUEST_STATE: stateA, T3CODE_THREAD_ID: "thr-a-coord" },
+      )) as { message: { id: string } }
+      await callMcpTool(
+        base,
+        tokA,
+        "board_wait",
+        { id: timeoutPost.message.id, async: true, from: ["b", "c"], mode: "all", timeout_seconds: 1 },
+        { SBX_GUEST_STATE: stateA, T3CODE_THREAD_ID: "thr-a-coord" },
+      )
+      const aBeforeTimeout = t3A.readCalls().length
+      expect((await boardReq(`${base}/messages`, tokB, { body: { re: timeoutPost.message.id, text: "B here" } })).status).toBe(201)
+      const aTimeout = await pollUntil(() => (t3A.readCalls().length > aBeforeTimeout ? t3A.readCalls()[aBeforeTimeout] : null), 5000)
+      expect(aTimeout.op).toBe("send")
+      expect(aTimeout.threadId).toBe("thr-a-coord")
+      expect(aTimeout.message).toContain("timed out")
+      expect(aTimeout.message).toContain("1/2 replies")
+      expect(aTimeout.message).toContain("missing: @c")
+      expect(aTimeout.message).toContain("B here")
+    } finally {
+      if (origGuestState !== undefined) process.env.SBX_GUEST_STATE = origGuestState
+      else delete process.env.SBX_GUEST_STATE
+      await Promise.all([watcherA.stop(), watcherB.stop(), watcherC.stop()])
       cp.stop()
       await new Promise((r) => setTimeout(r, 60))
     }
