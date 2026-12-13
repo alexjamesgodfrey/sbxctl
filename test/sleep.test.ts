@@ -216,10 +216,10 @@ describe.skipIf(!has("timeout", "1", "true"))("the activity report", () => {
 
 // ---------------------------------------------------------------- an agent's probe
 
-const addProc = (root: string, pid: number, args: string[], statState = "S") => {
+const addProc = (root: string, pid: number, args: string[], statState = "S", ppid = 1, ttyNr = 0) => {
   mkdirSync(join(root, "proc", String(pid)), { recursive: true })
   writeFileSync(join(root, "proc", String(pid), "cmdline"), `${args.join("\0")}\0`)
-  writeFileSync(join(root, "proc", String(pid), "stat"), `${pid} (proc) ${statState} 1 1 1 0`)
+  writeFileSync(join(root, "proc", String(pid), "stat"), `${pid} (proc) ${statState} ${ppid} 1 1 ${ttyNr}`)
 }
 const cleanProbeEnv = (root: string, extra: Record<string, string> = {}) => {
   const {
@@ -431,11 +431,19 @@ describe.skipIf(!has("python3", "--version"))("OpenCode's probe", () => {
       )
       expect(await runProbeAsync(activeRoot)).toBe("busy\n")
 
-      // Empty {} or [] means idle server (never keeps sandbox awake)
+      // Empty {} / [] / {"data": {}} / {"data": []} means idle server (never keeps sandbox awake)
       responseBody = "{}"
       expect(await runProbeAsync(activeRoot)).toBe("")
       responseBody = "[]"
       expect(await runProbeAsync(activeRoot)).toBe("")
+      responseBody = JSON.stringify({ data: {} })
+      expect(await runProbeAsync(activeRoot)).toBe("")
+      responseBody = JSON.stringify({ data: [] })
+      expect(await runProbeAsync(activeRoot)).toBe("")
+
+      // OpenCode 2 wrapped {"data": {...}} non-empty means busy
+      responseBody = JSON.stringify({ data: { ses_1: { type: "running" } } })
+      expect(await runProbeAsync(activeRoot)).toBe("busy\n")
 
       // Active response on dead PID or non-loopback URL is ignored
       responseBody = JSON.stringify([{ id: "ses_2" }])
@@ -485,19 +493,70 @@ describe.skipIf(!has("python3", "--version"))("OpenCode's probe", () => {
 describe.skipIf(!has("python3", "--version"))("Antigravity's probe", () => {
   const runAntigravity = (
     root: string,
-    opts: { booted?: number; membersMtime?: number; members?: Record<string, unknown>; procs?: Array<{ pid: number; args: string[]; state?: string }> } = {},
+    opts: {
+      booted?: number
+      rootId?: string
+      membersMtime?: number
+      members?: Record<string, unknown>
+      subagents?: Record<string, { record: Record<string, unknown>; mtime?: number }>
+      parentMessages?: Record<string, unknown>
+      childMessages?: Record<string, Record<string, unknown>>
+      tasks?: Record<string, number>
+      conversationSteps?: Array<{ idx: number; payload: string }>
+      procs?: Array<{ pid: number; args: string[]; state?: string; ppid?: number; ttyNr?: number }>
+    } = {},
   ) => {
+    const rootId = opts.rootId ?? "conv1"
+    const acpRoot = join(root, "root/.t3/userdata/providers/antigravity/p1/antigravity-acp")
+    const brainRoot = join(acpRoot, "brain")
     if (opts.booted !== undefined) {
       mkdirSync(join(root, "run/sbx"), { recursive: true })
       writeFileSync(join(root, "run/sbx/booted"), `${opts.booted}\n`)
     }
     if (opts.members !== undefined) {
-      const membersPath = join(root, "root/.t3/userdata/providers/antigravity/p1/antigravity-acp/brain/conv1/.system_generated/swarm/members.json")
+      const membersPath = join(brainRoot, rootId, ".system_generated/swarm/members.json")
       mkdirSync(join(membersPath, ".."), { recursive: true })
       writeFileSync(membersPath, JSON.stringify({ members: opts.members }))
       if (opts.membersMtime !== undefined) utimesSync(membersPath, opts.membersMtime, opts.membersMtime)
     }
-    for (const p of opts.procs ?? []) addProc(root, p.pid, p.args, p.state)
+    for (const [childId, entry] of Object.entries(opts.subagents ?? {})) {
+      const subPath = join(brainRoot, rootId, ".system_generated/subagents", `${childId}.json`)
+      mkdirSync(join(subPath, ".."), { recursive: true })
+      writeFileSync(subPath, JSON.stringify(entry.record))
+      if (entry.mtime !== undefined) utimesSync(subPath, entry.mtime, entry.mtime)
+    }
+    for (const [name, msg] of Object.entries(opts.parentMessages ?? {})) {
+      const msgPath = join(brainRoot, rootId, ".system_generated/messages", `${name}.json`)
+      mkdirSync(join(msgPath, ".."), { recursive: true })
+      writeFileSync(msgPath, JSON.stringify(msg))
+      if (opts.membersMtime !== undefined) utimesSync(msgPath, opts.membersMtime, opts.membersMtime)
+    }
+    for (const [childId, msgs] of Object.entries(opts.childMessages ?? {})) {
+      for (const [name, msg] of Object.entries(msgs)) {
+        const msgPath = join(brainRoot, childId, ".system_generated/messages", `${name}.json`)
+        mkdirSync(join(msgPath, ".."), { recursive: true })
+        writeFileSync(msgPath, JSON.stringify(msg))
+        if (opts.membersMtime !== undefined) utimesSync(msgPath, opts.membersMtime, opts.membersMtime)
+      }
+    }
+    for (const [taskName, mtime] of Object.entries(opts.tasks ?? {})) {
+      const taskPath = join(brainRoot, rootId, ".system_generated/tasks", taskName)
+      mkdirSync(join(taskPath, ".."), { recursive: true })
+      writeFileSync(taskPath, "task log\n")
+      utimesSync(taskPath, mtime, mtime)
+    }
+    if (opts.conversationSteps !== undefined) {
+      const dbPath = join(acpRoot, "conversations", `${rootId}.db`)
+      mkdirSync(join(dbPath, ".."), { recursive: true })
+      const db = new Database(dbPath)
+      db.exec("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_payload BLOB)")
+      const stmt = db.prepare("INSERT INTO steps (idx, step_payload) VALUES (?, ?)")
+      for (const step of opts.conversationSteps) stmt.run(step.idx, Buffer.from(step.payload))
+      db.close()
+      const dbMtime = opts.membersMtime ?? 1_700_000_000
+      utimesSync(dbPath, dbMtime, dbMtime)
+    }
+    for (const p of opts.procs ?? []) addProc(root, p.pid, p.args, p.state, p.ppid, p.ttyNr)
     const script = readFileSync(join(import.meta.dir, "../src/plugins/antigravity/guest/activity.sh"), "utf8").replace(/\/(root|home|run\/sbx)\//g, (_m, sub) => `${root}/${sub}/`)
     return spawnSync("bash", ["-c", script], { env: cleanProbeEnv(root), encoding: "utf8" }).stdout
   }
@@ -513,10 +572,27 @@ describe.skipIf(!has("python3", "--version"))("Antigravity's probe", () => {
       }),
     ).toBe("busy\n")
 
+    // Real agy uppercase RUNNING/working swarm member alongside coordinator(mentions) -> busy
+    const upperBusyRoot = sandboxRoot()
+    expect(
+      runAntigravity(upperBusyRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_100,
+        members: {
+          coordinator: { conversation_id: "conv1", role: "coordinator", wake_mode: "mentions" },
+          worker1: { conversation_id: "w1", role: "worker", phase: "RUNNING", wake_mode: "working" },
+        },
+        procs: [{ pid: 501, args: ["agy", "acp"] }],
+      }),
+    ).toBe("busy\n")
+
     for (const member of [
       { phase: "working", wake_mode: "mentions" },
+      { phase: "RUNNING", wake_mode: "mentions" },
       { desired_state: "running", wake_mode: "anything" },
       { desired_state: "stopped", phase: "working" },
+      { desired_state: "STOPPED", phase: "RUNNING" },
+      { phase: "KILLED" },
       { killed: true, phase: "working" },
       { phase: "waiting" },
     ]) {
@@ -549,6 +625,161 @@ describe.skipIf(!has("python3", "--version"))("Antigravity's probe", () => {
         booted: 1_700_000_000,
         membersMtime: 1_700_000_100,
         members: { worker1: { phase: "working" } },
+      }),
+    ).not.toBe("busy\n")
+  })
+
+  test("tracks detached subagents via SUBAGENT_STATE_ALIVE + parent/child inboxes without letting parked swarm workers leak", () => {
+    // Unreported SUBAGENT_STATE_ALIVE child -> busy
+    const unreportedRoot = sandboxRoot()
+    expect(
+      runAntigravity(unreportedRoot, {
+        booted: 1_700_000_000,
+        subagents: { child1: { record: { conversationId: "child1", state: "SUBAGENT_STATE_ALIVE" }, mtime: 1_700_000_100 } },
+        procs: [{ pid: 511, args: ["agy", "acp"] }],
+      }),
+    ).toBe("busy\n")
+
+    // Reported directly in parent inbox -> not busy
+    const reportedRoot = sandboxRoot()
+    expect(
+      runAntigravity(reportedRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_100,
+        subagents: { child1: { record: { conversationId: "child1", state: "SUBAGENT_STATE_ALIVE" }, mtime: 1_700_000_100 } },
+        parentMessages: {
+          m1: { sender: "child1", timestamp: "2026-01-01T00:05:00.000Z" },
+        },
+        procs: [{ pid: 512, args: ["agy", "acp"] }],
+      }),
+    ).not.toBe("busy\n")
+
+    // Reported via system "has gone idle" notice (sourceMetadata.conversationId) -> not busy
+    const idleNoticeRoot = sandboxRoot()
+    expect(
+      runAntigravity(idleNoticeRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_100,
+        subagents: { child1: { record: { conversationId: "child1", state: "SUBAGENT_STATE_ALIVE" }, mtime: 1_700_000_100 } },
+        parentMessages: {
+          m1: { sender: "system", sourceMetadata: { conversationId: "child1" }, timestamp: "2026-01-01T00:05:00Z" },
+        },
+        procs: [{ pid: 513, args: ["agy", "acp"] }],
+      }),
+    ).not.toBe("busy\n")
+
+    // Re-instructed in child inbox after parent report -> busy again
+    const reinstrRoot = sandboxRoot()
+    expect(
+      runAntigravity(reinstrRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_100,
+        subagents: { child1: { record: { conversationId: "child1", state: "SUBAGENT_STATE_ALIVE" }, mtime: 1_700_000_100 } },
+        parentMessages: {
+          m1: { sender: "child1", timestamp: "2026-01-01T00:05:00Z" },
+        },
+        childMessages: {
+          child1: { m2: { sender: "conv1", timestamp: "2026-01-01T00:06:00Z" } },
+        },
+        procs: [{ pid: 514, args: ["agy", "acp"] }],
+      }),
+    ).toBe("busy\n")
+
+    // Parked swarm worker in members.json whose subagents/<childId>.json still says SUBAGENT_STATE_ALIVE -> NOT busy
+    const parkedSwarmRoot = sandboxRoot()
+    expect(
+      runAntigravity(parkedSwarmRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_150,
+        members: { worker1: { conversation_id: "w1", role: "worker", phase: "RUNNING", wake_mode: "mentions" } },
+        subagents: { w1: { record: { conversationId: "w1", state: "SUBAGENT_STATE_ALIVE" }, mtime: 1_700_000_150 } },
+        procs: [{ pid: 515, args: ["agy", "acp"] }],
+      }),
+    ).not.toBe("busy\n")
+  })
+
+  test("detects active non-daemon background run_command tasks via task logs and PTY children without false positives", () => {
+    // Active non-daemon task-630.log + live agy PTY child -> busy
+    const activeRoot = sandboxRoot()
+    expect(
+      runAntigravity(activeRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_050,
+        tasks: { "task-630.log": 1_700_000_100 },
+        conversationSteps: [{ idx: 630, payload: '{"CommandLine":"bun test","IsDaemon":false}' }],
+        procs: [
+          { pid: 521, args: ["agy", "acp"] },
+          { pid: 621, args: ["python3", "/run/sbx/board/mcp.py"], ppid: 521, ttyNr: 0 },
+          { pid: 622, args: ["bash", "-c", "bun test"], ppid: 521, ttyNr: 34816 },
+        ],
+      }),
+    ).toBe("busy\n")
+
+    // Only idle MCP children (ttyNr = 0) -> NOT busy (e.g. killed/cancelled task)
+    const mcpOnlyRoot = sandboxRoot()
+    const mcpOnlyOut = runAntigravity(mcpOnlyRoot, {
+      booted: 1_700_000_000,
+      membersMtime: 1_700_000_050,
+      tasks: { "task-630.log": 1_700_000_100 },
+      conversationSteps: [{ idx: 630, payload: '{"CommandLine":"bun test","IsDaemon":false}' }],
+      procs: [
+        { pid: 522, args: ["agy", "acp"] },
+        { pid: 623, args: ["python3", "/run/sbx/board/mcp.py"], ppid: 522, ttyNr: 0 },
+      ],
+    })
+    expect(mcpOnlyOut).not.toBe("busy\n")
+    if (has("find", "/", "-maxdepth", "0", "-printf", "")) expect(mcpOnlyOut).toBe("1700000100\n")
+
+    // Completed task-630 (sender "<rootId>/task-630" in messages/) -> NOT busy even with a live PTY child
+    const completedRoot = sandboxRoot()
+    expect(
+      runAntigravity(completedRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_050,
+        tasks: { "task-630.log": 1_700_000_100 },
+        parentMessages: {
+          m1: { sender: "conv1/task-630", timestamp: new Date(1_700_000_110 * 1000).toISOString() },
+        },
+        procs: [
+          { pid: 523, args: ["agy", "acp"] },
+          { pid: 624, args: ["bash", "-c", "sleep 1"], ppid: 523, ttyNr: 34816 },
+        ],
+      }),
+    ).not.toBe("busy\n")
+
+    // Daemon task-631 (step payload has "IsDaemon":true) -> NOT busy even with live PTY child
+    const daemonRoot = sandboxRoot()
+    expect(
+      runAntigravity(daemonRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_050,
+        tasks: { "task-631.log": 1_700_000_100 },
+        conversationSteps: [{ idx: 631, payload: '{"CommandLine":"vite dev","IsDaemon":true}' }],
+        procs: [
+          { pid: 524, args: ["agy", "acp"] },
+          { pid: 625, args: ["bash", "-c", "vite dev"], ppid: 524, ttyNr: 34816 },
+        ],
+      }),
+    ).not.toBe("busy\n")
+
+    // Task predating or equal to system server-restart stop notice -> NOT busy
+    const restartedRoot = sandboxRoot()
+    expect(
+      runAntigravity(restartedRoot, {
+        booted: 1_700_000_000,
+        membersMtime: 1_700_000_050,
+        tasks: { "task-632.log": 1_700_000_100 },
+        parentMessages: {
+          m1: {
+            sender: "system",
+            content: "[Notice] All your subagents and background tasks have been stopped due to server restart.",
+            timestamp: new Date(1_700_000_200 * 1000).toISOString(),
+          },
+        },
+        procs: [
+          { pid: 525, args: ["agy", "acp"] },
+          { pid: 626, args: ["bash", "-c", "other"], ppid: 525, ttyNr: 34816 },
+        ],
       }),
     ).not.toBe("busy\n")
   })

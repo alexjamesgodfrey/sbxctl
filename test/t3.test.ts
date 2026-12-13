@@ -127,8 +127,60 @@ describe.skipIf(!hasJq)("the activity probe", () => {
         held INTEGER,
         engine_pruned_at TEXT
       );
+      CREATE TABLE orchestration_v2_projection_turn_items (
+        turn_item_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        run_id TEXT,
+        node_id TEXT,
+        provider_thread_id TEXT,
+        provider_turn_id TEXT,
+        parent_item_id TEXT,
+        ordinal INTEGER,
+        type TEXT,
+        status TEXT,
+        updated_at TEXT,
+        payload_json TEXT,
+        inline_work_output INTEGER
+      );
+      CREATE TABLE orchestration_v2_projection_provider_turns (
+        provider_turn_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        provider_thread_id TEXT,
+        node_id TEXT,
+        run_attempt_id TEXT,
+        ordinal INTEGER,
+        status TEXT,
+        started_at TEXT,
+        completed_at TEXT,
+        payload_json TEXT
+      );
+      CREATE TABLE scheduled_tasks (
+        task_id TEXT PRIMARY KEY,
+        title TEXT,
+        prompt TEXT,
+        enabled INTEGER,
+        schedule_json TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        last_run_status TEXT
+      );
+      CREATE TABLE projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        updated_at TEXT,
+        deleted_at TEXT
+      );
+      CREATE TABLE projection_thread_sessions (
+        session_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        status TEXT
+      );
     `)
     return db
+  }
+  const addT3Proc = (dir: string, pid: number, args: string[], statState = "S") => {
+    mkdirSync(join(dir, "proc", String(pid)), { recursive: true })
+    writeFileSync(join(dir, "proc", String(pid), "cmdline"), `${args.join("\0")}\0`)
+    writeFileSync(join(dir, "proc", String(pid), "stat"), `${pid} (t3) ${statState} 1 1 1 0`)
   }
   const runSqlite = (dir: string) => {
     mkdirSync(join(dir, "bin"), { recursive: true })
@@ -353,6 +405,95 @@ describe.skipIf(!hasJq)("the activity probe", () => {
     `)
     homeDb.close()
     expect(runSqlite(homeDir)).toEqual({ out: "busy", cliCalled: false })
+  })
+
+  test.skipIf(!hasPython)("SQLite probe detects active turn_items, scheduled_tasks, legacy sessions, missing-thread runs, and custom --base-dir servers", () => {
+    // Active turn items: subagent, non-persistent/non-daemon dynamic_tool, completionWake/awaited command_execution -> busy;
+    // persistent/daemon dynamic_tool, unawaited command_execution, and rolled_back run item -> idle.
+    for (const [tiType, status, payload, runStatus, expected] of [
+      ["subagent", "running", "{}", "completed", "busy"],
+      ["dynamic_tool", "waiting", '{"input":{"persistent":false}}', "completed", "busy"],
+      ["dynamic_tool", "running", '{"input":{"DurationSeconds":300}}', "completed", "busy"],
+      ["command_execution", "running", '{"completionWake":"always"}', "completed", "busy"],
+      ["command_execution", "running", '{"awaited":true}', "completed", "busy"],
+      ["dynamic_tool", "running", '{"input":{"persistent":true}}', "completed", String(Date.parse("2026-01-09T00:00:00Z") / 1000)],
+      ["dynamic_tool", "running", '{"input":{"IsDaemon":true}}', "completed", String(Date.parse("2026-01-09T00:00:00Z") / 1000)],
+      ["command_execution", "running", '{"awaited":false}', "completed", String(Date.parse("2026-01-09T00:00:00Z") / 1000)],
+      ["command_execution", "running", "{}", "completed", String(Date.parse("2026-01-09T00:00:00Z") / 1000)],
+      ["subagent", "running", "{}", "rolled_back", String(Date.parse("2026-01-09T00:00:00Z") / 1000)],
+    ] as const) {
+      const dir = join(TMP, `run-${++run}`)
+      markAlive(dir, "root/.t3", 2301)
+      const db = createT3Db(join(dir, "root/.t3/userdata/statev2.sqlite"))
+      db.exec(`
+        INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at) VALUES ('t1', '2026-01-01T00:00:00Z');
+        INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, completed_at) VALUES ('r1', 't1', 1, '${runStatus}', '2026-01-02T00:00:00Z');
+        INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, type, status, updated_at, payload_json)
+        VALUES ('ti1', 't1', 'r1', '${tiType}', '${status}', '2026-01-09T00:00:00.250Z', '${payload}');
+      `)
+      db.close()
+      expect(runSqlite(dir)).toEqual({ out: expected, cliCalled: false })
+    }
+
+    // Scheduled tasks
+    const schedBusy = join(TMP, `run-${++run}`)
+    markAlive(schedBusy, "root/.t3", 2302)
+    const schedBusyDb = createT3Db(join(schedBusy, "root/.t3/userdata/statev2.sqlite"))
+    schedBusyDb.exec(`INSERT INTO scheduled_tasks (task_id, last_run_status, updated_at) VALUES ('st1', 'running', '2026-01-01T00:00:00Z');`)
+    schedBusyDb.close()
+    expect(runSqlite(schedBusy)).toEqual({ out: "busy", cliCalled: false })
+
+    const schedIdle = join(TMP, `run-${++run}`)
+    markAlive(schedIdle, "root/.t3", 2303)
+    const schedIdleDb = createT3Db(join(schedIdle, "root/.t3/userdata/statev2.sqlite"))
+    schedIdleDb.exec(`
+      INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, started_at, completed_at) VALUES ('pturn1', '2026-01-01T00:00:00Z', '2026-01-10T00:00:00Z');
+      INSERT INTO scheduled_tasks (task_id, last_run_status, updated_at) VALUES ('st1', 'succeeded', '2026-01-01T00:00:00Z');
+    `)
+    schedIdleDb.close()
+    expect(runSqlite(schedIdle)).toEqual({ out: String(Date.parse("2026-01-10T00:00:00Z") / 1000), cliCalled: false })
+
+    // Legacy v1 projection_thread_sessions
+    const legBusy = join(TMP, `run-${++run}`)
+    markAlive(legBusy, "root/.t3", 2304)
+    const legBusyDb = createT3Db(join(legBusy, "root/.t3/userdata/statev2.sqlite"))
+    legBusyDb.exec(`
+      INSERT INTO projection_threads (thread_id, updated_at, deleted_at) VALUES ('lt1', '2026-01-01T00:00:00Z', NULL);
+      INSERT INTO projection_thread_sessions (session_id, thread_id, status) VALUES ('ls1', 'lt1', 'running');
+    `)
+    legBusyDb.close()
+    expect(runSqlite(legBusy)).toEqual({ out: "busy", cliCalled: false })
+
+    const legDeleted = join(TMP, `run-${++run}`)
+    markAlive(legDeleted, "root/.t3", 2305)
+    const legDeletedDb = createT3Db(join(legDeleted, "root/.t3/userdata/statev2.sqlite"))
+    legDeletedDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at) VALUES ('t1', '2026-01-11T00:00:00Z');
+      INSERT INTO projection_threads (thread_id, updated_at, deleted_at) VALUES ('lt1', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+      INSERT INTO projection_thread_sessions (session_id, thread_id, status) VALUES ('ls1', 'lt1', 'running');
+    `)
+    legDeletedDb.close()
+    expect(runSqlite(legDeleted)).toEqual({ out: String(Date.parse("2026-01-11T00:00:00Z") / 1000), cliCalled: false })
+
+    // Custom --base-dir discovered purely via SBX_ACTIVITY_PROC_ROOT (no server-runtime.json, no t3-serve.pid)
+    const customDir = join(TMP, `run-${++run}`)
+    const customBase = join(customDir, "custom-t3-base")
+    addT3Proc(customDir, 2306, ["/opt/t3/t3", "serve", "--host", "127.0.0.1", "--base-dir", customBase])
+    const customDb = createT3Db(join(customBase, "userdata/statev2.sqlite"))
+    customDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads (thread_id, updated_at) VALUES ('t1', '2026-01-01T00:00:00Z');
+      INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES ('r1', 't1', 1, 'running');
+    `)
+    customDb.close()
+    expect(runSqlite(customDir)).toEqual({ out: "busy", cliCalled: false })
+
+    // Active run with missing thread row (LEFT JOIN -> busy)
+    const orphanDir = join(TMP, `run-${++run}`)
+    markAlive(orphanDir, "root/.t3", 2307)
+    const orphanDb = createT3Db(join(orphanDir, "root/.t3/userdata/statev2.sqlite"))
+    orphanDb.exec(`INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES ('r1', 'missing-thread', 1, 'running');`)
+    orphanDb.close()
+    expect(runSqlite(orphanDir)).toEqual({ out: "busy", cliCalled: false })
   })
 })
 

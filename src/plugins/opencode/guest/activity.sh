@@ -112,7 +112,12 @@ def check_service_files():
                     payload = json.loads(resp.read().decode("utf-8", errors="replace"))
             except Exception:
                 continue
-            if isinstance(payload, (dict, list)) and len(payload) > 0:
+            active = (
+                payload["data"]
+                if isinstance(payload, dict) and "data" in payload and isinstance(payload["data"], (dict, list))
+                else payload
+            )
+            if isinstance(active, (dict, list)) and len(active) > 0:
                 return True
     return False
 
