@@ -134,6 +134,7 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
   const sysNsObj = await get("namespace", systemNs).catch(() => null)
   const sysNsOpt = sysNsObj?.metadata?.name === systemNs ? systemNs : undefined
   const bucketName = await aws.snapshotBucket()
+  const clusterNodesP = listKind("node")
 
   const blobCache = async (): Promise<Finding> => {
     const hit =
@@ -155,27 +156,38 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
       const cs = (p.status?.containerStatuses ?? []) as ReadonlyArray<KubeObject>
       return cs.length > 0 && cs.every((c) => Boolean(c.ready))
     }
-    const [svcHits, secHits, caHit, proxyPods] = await Promise.all([
+    const [svcHits, secHits, caHit, proxyPods, clusterNodes] = await Promise.all([
       Promise.all(svcNames.map((n) => get("service", n, sysNsOpt).catch(() => null))),
       Promise.all(secNames.map((n) => get("secret", n, sysNsOpt).catch(() => null))),
       get("configmap", caName).catch(() => null).then((cm) => cm ?? (sysNsOpt ? get("configmap", caName, sysNsOpt).catch(() => null) : null)),
       listKind("pod", sysNsOpt ?? ns),
+      clusterNodesP,
     ])
     const missing = [
       ...svcNames.filter((_, i) => !svcHits[i]),
       ...secNames.filter((_, i) => !secHits[i]),
       ...(caHit ? [] : [caName]),
     ]
+    const sandboxNodes = clusterNodes?.filter(
+      (n) => n.metadata?.labels?.["sbxctl.dev/app"] === config.app && n.metadata?.labels?.["eks.amazonaws.com/nitro-sandbox"] === "true",
+    )
+    const scaleToZero = sandboxNodes !== undefined && sandboxNodes.length === 0
+    let scaledToZeroProxy = false
     if (proxyPods !== null) {
       for (const role of ["node-proxy", "snapshot-proxy"] as const) {
-        const ready = proxyPods.some(
-          (p) => p.metadata?.labels?.["sbxctl.dev/app"] === config.app && p.metadata?.labels?.["sbxctl.dev/role"] === role && isPodReady(p),
+        const rolePods = proxyPods.filter(
+          (p) => p.metadata?.labels?.["sbxctl.dev/app"] === config.app && p.metadata?.labels?.["sbxctl.dev/role"] === role,
         )
-        if (!ready) missing.push(`${config.prefix}-${role} pod`)
+        const ready = rolePods.some(isPodReady)
+        if (!ready) {
+          if (scaleToZero && rolePods.length === 0) scaledToZeroProxy = true
+          else missing.push(`${config.prefix}-${role} pod`)
+        }
       }
     }
+    const suffix = scaledToZeroProxy ? "; 0 sandbox nodes up — DaemonSets start when a node launches" : ""
     return missing.length === 0
-      ? { level: "ok", label: `shared node proxies (${svcNames.join(", ")})` }
+      ? { level: "ok", label: `shared node proxies (${svcNames.join(", ")}${suffix})` }
       : {
           level: "fix",
           label: `shared node proxies (${missing.join(", ")})`,
@@ -184,7 +196,7 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
   }
 
   const nodeLocality = async (): Promise<Finding> => {
-    const items = await listKind("node")
+    const items = await clusterNodesP
     return items
       ? { level: "ok", label: `locality-aware scheduling: ${items.length} cluster node${items.length === 1 ? "" : "s"} visible` }
       : { level: "info", label: "locality-aware scheduling: cannot list cluster nodes (re-apply infra/nitro for nodes get/list; sandboxes still schedule normally)" }

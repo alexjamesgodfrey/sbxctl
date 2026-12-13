@@ -3863,6 +3863,30 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     expect(missingFix?.label).toContain("sbx-agent-master")
     expect(missingFix?.label).toContain("sbx-node-proxy pod")
 
+    // Scale-to-zero: 0 matching sandbox nodes (and 0 proxy pods) passes doctor; 1 sandbox node with missing pods still reports fix
+    const fakeScaledToZero = fakeNitro()
+    fakeScaledToZero.objects.delete("node//node-1")
+    fakeScaledToZero.objects.delete("pod/sbx-system/sbx-node-proxy-node-1")
+    fakeScaledToZero.objects.delete("pod/sbx-system/sbx-snapshot-proxy-node-1")
+    const svcScaledToZero = await makeService(REGION, fakeScaledToZero)
+    const scaledFindings = await run(svcScaledToZero.service.doctor!)
+    expect(scaledFindings.filter((f) => f.level === "fix")).toEqual([])
+    expect(scaledFindings.find((f) => f.label.startsWith("shared node proxies"))?.label).toBe(
+      "shared node proxies (sbx-snapshot, sbx-edge, sbx-egress, sbx-agent-gateway; 0 sandbox nodes up — DaemonSets start when a node launches)",
+    )
+
+    const fakeOneSandboxNodeMissingPod = fakeNitro()
+    fakeOneSandboxNodeMissingPod.objects.set(
+      "node//node-1",
+      mkNode("node-1", { internalIp: "10.0.1.10", labels: { "sbxctl.dev/app": "sbx", "eks.amazonaws.com/nitro-sandbox": "true" } }),
+    )
+    fakeOneSandboxNodeMissingPod.objects.delete("pod/sbx-system/sbx-node-proxy-node-1")
+    fakeOneSandboxNodeMissingPod.objects.delete("pod/sbx-system/sbx-snapshot-proxy-node-1")
+    const svcOneNode = await makeService(REGION, fakeOneSandboxNodeMissingPod)
+    const oneNodeFix = (await run(svcOneNode.service.doctor!)).find((f) => f.level === "fix" && f.label.startsWith("shared node proxies"))
+    expect(oneNodeFix?.label).toContain("sbx-node-proxy pod")
+    expect(oneNodeFix?.label).toContain("sbx-snapshot-proxy pod")
+
     // rollbackInPlace: missing egressCaCert/Hash returns null; stale deleteSession 500 does not fail rollback
     const h = await makePr5Harness({ sharedNamespace: "sbx-system" })
     try {
