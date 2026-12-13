@@ -47,7 +47,17 @@ keeps that true is below, and `test/agent-native.test.ts` fails when one of thes
 7. **What is installed into agents is only a stub** (`src/skill/install.ts`) that points at
    `sbx skill show`. Keep the guide out of it, so that updating sbxctl updates what agents know.
    When the stub's own text has to change, raise `STUB_VERSION`.
-8. **Only `sbx skill setup` installs it, and only a person asks for that.** No other command, no
+8. **What `sbx serve` answers is one list of operations** (`src/control/api`). Each operation is
+   an HTTP route (when it has one of its own), an MCP tool and a code-mode function at once (`/mcp`,
+   `src/control/mcp`), made from its name, its input and output JSON Schema and what it does to
+   the world (read, change, destroy). A command in the table is one by itself (say what its
+   `--json` prints in `src/control/api/command-docs.ts`), and so is a plugin's command with
+   `remote: true`. A new route of the control plane is a new operation, never a `path ===` in
+   `server.ts`: `bun run lint` refuses a route written by hand unless it is a way in that carries
+   what an operation can't (a WebSocket, a browser's page, the board as it serves itself), named
+   in `TRANSPORT_ROUTES` with the reason. An operation's output schema is never closed, and every
+   field of its input says what it is for, since a model reads those to call it.
+9. **Only `sbx skill setup` installs it, and only a person asks for that.** No other command, no
    plugin and no install script writes into a coding agent's configuration; `sbx doctor` reads
    whether the skill is there and says so, no more. The guide tells agents the same.
 

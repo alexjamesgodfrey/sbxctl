@@ -239,6 +239,26 @@ at plane serve &                                       # the control plane, on 1
 | the same with `email=ada@example.com&aud=other` | `that token is for other, not for this profile's client (sbx)` |
 | `at bo rm box --force`, then `at ada ls` | gone for both |
 
+The same control plane is an MCP server. A token for it, without a browser, is Ada's sign-in
+exchanged at its OAuth server (the browser's sign-in needs `[gateway] domain` and https, which a
+loopback port has not):
+
+```sh
+mcp_token=$(curl -s 127.0.0.1:8321/oauth/token -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  -d subject_token_type=urn:ietf:params:oauth:token-type:id_token --data-urlencode "subject_token=$(curl -s '127.0.0.1:8399/mint?email=ada@example.com')" | jq -r .access_token)
+cat > /tmp/sbx-try/mcp.json <<JSON
+{ "mcpServers": { "sbx": { "type": "http", "url": "http://127.0.0.1:8321/mcp", "headers": { "Authorization": "Bearer $mcp_token" } } } }
+JSON
+claude -p "with the sbx tools: make a sandbox box2, run 'id -un' in it, then remove it" --mcp-config /tmp/sbx-try/mcp.json --strict-mcp-config --allowedTools "mcp__sbx__search,mcp__sbx__execute"
+```
+
+| Command | Expect |
+| --- | --- |
+| `curl -s 127.0.0.1:8321/.well-known/oauth-protected-resource/mcp` | the resource `http://127.0.0.1:8321/mcp` and its authorization server |
+| `curl -si -X POST 127.0.0.1:8321/mcp -d '{}'` | 401 with `WWW-Authenticate: Bearer resource_metadata=...` |
+| the `claude -p` above | `search`, then one `execute` that makes, runs in and removes `box2`, as `ada` |
+| `npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8321/mcp?mode=tools --method tools/list --header "Authorization: Bearer $mcp_token"` | a tool for each operation, with its schemas |
+
 `SBX_CONTROL=off at ada ls` is Ada's profile without its control plane: her own Docker, and none of
 those sandboxes. What this leaves untried is ssh through a control plane, which local Docker has no
 way in for: [On Modal](#on-modal), step 8, with `[control] url` in the team's profile.

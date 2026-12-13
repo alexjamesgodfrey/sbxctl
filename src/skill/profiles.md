@@ -128,6 +128,14 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
 Giving a profile a control plane, or taking it away, is the person's decision, and theirs to do:
 `sbx profile set work control.url https://sbx.example.com`, then `sbx login -p work`.
 
+A control plane is also an MCP server, at `https://sbx.example.com/mcp`: the same operations as
+these commands (`search` finds them, `execute` runs a program that calls them as
+`await sbx.up({ name: "api" })`; `/mcp?mode=tools` has a tool for each), signed in to with OAuth in
+the person's browser. An agent that has it as an MCP server uses it as it would these commands,
+with the same rules; one that has only this CLI goes on with `sbx`. Adding the server to an agent
+is the person's to do (`claude mcp add --transport http sbx https://sbx.example.com/mcp`), as
+installing this guide is.
+
 A control plane whose configuration is data (a `config.toml`) also hands its profiles to whoever
 signs in: after the person's `sbx login https://sbx.example.com`, its profiles are in
 `sbx profile ls --json` with no config file on this machine. For such a profile:

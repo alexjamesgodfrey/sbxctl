@@ -778,6 +778,12 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           return { domain, clientId, ...(au.provider === "oidc" ? { auth: oidc(oidcOptions(clientId)) } : {}) }
         })
       : undefined
+  // The same client signs people in at the control plane's own address (its dashboard, MCP
+  // clients' OAuth) whether or not the gateway serves this profile's sandboxes.
+  const browserDomain = String(gw.domain ?? "").trim().toLowerCase().replace(/\.$/, "")
+  const browserClient = String(gw.client_id ?? "").trim()
+  const browserSignIn: Gateway | undefined =
+    gateway ?? (au.provider === "oidc" && browserDomain && browserClient ? checked("[gateway]", () => ({ domain: browserDomain, clientId: browserClient, auth: oidc(oidcOptions(browserClient)) })) : undefined)
 
   const build = {
     modal: () =>
@@ -968,6 +974,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
     ...(gateway ? { gateway } : {}),
+    ...(browserSignIn ? { browserSignIn } : {}),
     ...(ctl.url ? { control: { url: ctl.url } } : {}),
   }
 }

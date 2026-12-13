@@ -1,0 +1,582 @@
+/**
+ * The control plane's MCP server (src/control/mcp) and the OAuth server its clients sign people in
+ * with, against the real `sbx serve` on a loopback port: both eras of MCP (an `initialize` and a
+ * request that carries its version), code mode and a tool for each operation, the official SDK's
+ * clients of both eras, and a person signing an app in (registration, their browser's sign-in,
+ * their consent, PKCE, refresh tokens that change, a token exchanged for one).
+ *
+ * What the server starts for a command is a stand-in for `sbx` that says what it was asked and as
+ * whom; the issuer people sign in at is a stand-in in this process. Nothing leaves the machine.
+ */
+import { afterAll, describe, expect, test } from "bun:test"
+import { createHash, randomBytes } from "node:crypto"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-mcp-server-test-")))
+process.env.SBX_CONFIG_DIR = join(TMP, "config")
+process.env.SBX_STATE_DIR = join(TMP, "state")
+delete process.env.SBX_CONTROL_PUBLIC_URL
+mkdirSync(process.env.SBX_CONFIG_DIR, { recursive: true })
+const { serve } = await import("../src/control/server.ts")
+const { tomlRoot } = await import("../src/core/toml.ts")
+const { SESSION_COOKIE } = await import("../src/control/gateway.ts")
+const { oauth, privateAddress } = await import("../src/control/mcp/oauth.ts")
+afterAll(() => rmSync(TMP, { recursive: true, force: true }))
+
+// ---------------------------------------------------------------- an issuer, in this process
+
+const subtle = crypto.subtle as unknown as {
+  generateKey: (algorithm: unknown, extractable: boolean, usages: string[]) => Promise<{ publicKey: unknown; privateKey: unknown }>
+  exportKey: (format: "jwk", key: unknown) => Promise<Record<string, unknown>>
+  sign: (algorithm: unknown, key: unknown, data: Uint8Array) => Promise<ArrayBuffer>
+}
+const pair = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])
+const jwk = { ...(await subtle.exportKey("jwk", pair.publicKey)), kid: "k1", alg: "EdDSA", use: "sig" }
+const b64 = (data: string | Uint8Array) => Buffer.from(data as Uint8Array).toString("base64url")
+let issuerOrigin = ""
+const codes = new Map<string, { email: string; nonce: string; aud: string }>()
+const issuer = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: (request) => {
+    const url = new URL(request.url)
+    const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } })
+    if (url.pathname === "/.well-known/openid-configuration") return json({ issuer: issuerOrigin, jwks_uri: `${issuerOrigin}/jwks`, authorization_endpoint: `${issuerOrigin}/authorize`, token_endpoint: `${issuerOrigin}/token` })
+    if (url.pathname === "/jwks") return json({ keys: [jwk] })
+    // A browser's sign-in, approved at once as the person the test names (`as`).
+    if (url.pathname === "/authorize") {
+      const code = crypto.randomUUID()
+      codes.set(code, { email: url.searchParams.get("as") ?? "", nonce: url.searchParams.get("nonce") ?? "", aud: url.searchParams.get("client_id") ?? "" })
+      const back = new URL(url.searchParams.get("redirect_uri")!)
+      back.searchParams.set("code", code)
+      back.searchParams.set("state", url.searchParams.get("state") ?? "")
+      return new Response(null, { status: 302, headers: { location: back.toString() } })
+    }
+    if (url.pathname === "/token") {
+      return request.text().then(async (raw) => {
+        const kept = codes.get(new URLSearchParams(raw).get("code") ?? "")
+        if (!kept) return json({ error: "invalid_grant" })
+        return json({ id_token: await idToken(kept.email, kept.aud, { nonce: kept.nonce }), access_token: "opaque", expires_in: 3600 })
+      })
+    }
+    return new Response("not found", { status: 404 })
+  },
+})
+issuerOrigin = `http://127.0.0.1:${issuer.port}`
+afterAll(() => void issuer.stop(true))
+const idToken = async (email: string, aud = "sbx", more: Record<string, unknown> = {}) => {
+  const now = Math.floor(Date.now() / 1000)
+  const head = `${b64(JSON.stringify({ alg: "EdDSA", kid: "k1" }))}.${b64(JSON.stringify({ iss: issuerOrigin, aud, sub: `user-${email}`, email, email_verified: true, iat: now, exp: now + 600, ...more }))}`
+  return `${head}.${b64(new Uint8Array(await subtle.sign({ name: "Ed25519" }, pair.privateKey, new TextEncoder().encode(head))))}`
+}
+
+// ---------------------------------------------------------------- a stand-in for sbx
+
+const STUB = join(TMP, "stub.ts")
+writeFileSync(
+  STUB,
+  `
+const all = process.argv.slice(2)
+let argv = all[0] === "-p" ? all.slice(2) : all
+if (argv[0] === "--provider") argv = argv.slice(2)
+const stdin = await Bun.stdin.text()
+const said = { argv, user: process.env.SBX_USER ?? null, admin: process.env.SBX_PERSON_ADMIN === "1", stdin }
+if (argv[0] === "_records") console.log(JSON.stringify({ sandboxes: [] }))
+else if (argv[0] === "up") {
+  process.stderr.write("sbx: making " + argv[1] + "\\n")
+  await Bun.sleep(50)
+  process.stderr.write("sbx: " + argv[1] + " ready in 0s\\n")
+  console.log(JSON.stringify({ sandbox: { name: argv[1], status: "awake" }, urls: [], said }))
+} else if (argv[0] === "rm" && argv.includes("nope")) {
+  process.stderr.write("sbx: there is no sandbox nope\\n")
+  process.exit(1)
+} else if (argv[0] === "ls") console.log(JSON.stringify({ sandboxes: [{ name: "api", status: "asleep" }], said }))
+else console.log(JSON.stringify({ said }))
+`,
+)
+const SELF = [process.execPath, STUB]
+
+// ---------------------------------------------------------------- the servers
+
+/** A machine's own control plane: loopback, nobody signs in. */
+const localConfig = join(TMP, "local.toml")
+writeFileSync(localConfig, ['default_profile = "own"', "[profiles.own]", 'provider = "modal"', "[profiles.own.modal]", 'profile = "x"', "[profiles.own.ssh]", "enabled = true"].join("\n"))
+const local = serve({ root: tomlRoot(localConfig), host: "127.0.0.1", port: 0, say: () => {}, self: SELF, wakeEveryMs: 0 })
+afterAll(() => local.stop())
+const LOCAL = `http://127.0.0.1:${local.server.port}`
+
+/** A team's: people sign in at the issuer; its browser sign-in is at sbx.test. */
+const teamConfig = join(TMP, "team.toml")
+writeFileSync(
+  teamConfig,
+  [
+    'default_profile = "team"',
+    "[profiles.team]",
+    'provider = "modal"',
+    "[profiles.team.modal]",
+    'profile = "x"',
+    "[profiles.team.ssh]",
+    "enabled = true",
+    "[profiles.team.auth]",
+    'provider = "oidc"',
+    `issuer = "${issuerOrigin}"`,
+    'client_id = "sbx"',
+    'allow = ["ada@example.com", "bob@example.com"]',
+    'admins = ["ada@example.com"]',
+    "[profiles.team.gateway]",
+    'domain = "sbx.test"',
+    'client_id = "sbx-browser"',
+  ].join("\n"),
+)
+const said: string[] = []
+const team = serve({ root: tomlRoot(teamConfig), host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: SELF, wakeEveryMs: 0 })
+afterAll(() => team.stop())
+const TEAM = `http://127.0.0.1:${team.server.port}`
+/** As a browser or client reaches it: at its own name, over https (CloudFront, in front of it). */
+const ORIGIN = "https://sbx.test"
+const at = (path: string, init: RequestInit = {}) => fetch(`${TEAM}${path}`, { redirect: "manual", ...init, headers: { host: "sbx.test", ...(init.headers as Record<string, string>) } })
+
+// ---------------------------------------------------------------- talking MCP
+
+const LEGACY_HEADERS = { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18" }
+let ids = 0
+/** One JSON-RPC request, answered as JSON or as a stream (whose last message is the answer). */
+const rpc = async (url: string, method: string, params: Record<string, unknown> = {}, headers: Record<string, string> = {}): Promise<{ status: number; body: Record<string, any>; events: Array<Record<string, any>>; headers: Headers }> => {
+  const response = await fetch(url, { method: "POST", headers: { ...LEGACY_HEADERS, ...headers }, body: JSON.stringify({ jsonrpc: "2.0", id: ++ids, method, params }) })
+  const text = await response.text()
+  if ((response.headers.get("content-type") ?? "").includes("text/event-stream")) {
+    const events = text
+      .split("\n\n")
+      .map((block) => block.split("\n").find((line) => line.startsWith("data: ")))
+      .filter((line): line is string => Boolean(line))
+      .map((line) => JSON.parse(line.slice(6)))
+    return { status: response.status, body: events.at(-1) ?? {}, events, headers: response.headers }
+  }
+  return { status: response.status, body: text ? JSON.parse(text) : {}, events: [], headers: response.headers }
+}
+const modern = (method: string, extra: Record<string, string> = {}) => ({ "mcp-protocol-version": "2026-07-28", "mcp-method": method, ...extra })
+const META = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" } }
+
+describe("MCP, on a machine's own control plane", () => {
+  test("legacy: initialize names a version it has, and the server who it is", async () => {
+    const { body } = await rpc(`${LOCAL}/mcp`, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } })
+    expect(body.result.protocolVersion).toBe("2025-06-18")
+    expect(body.result.serverInfo.name).toBe("sbx")
+    expect(body.result.capabilities.tools).toBeDefined()
+    expect(body.result.instructions).toContain("execute")
+    const older = await rpc(`${LOCAL}/mcp`, "initialize", { protocolVersion: "2024-01-01", capabilities: {}, clientInfo: { name: "t", version: "1" } })
+    expect(older.body.result.protocolVersion).toBe("2025-11-25")
+  })
+
+  test("code mode is two tools; ?mode=tools is one for each operation, with schemas and what each does", async () => {
+    const code = (await rpc(`${LOCAL}/mcp`, "tools/list")).body.result.tools
+    expect(code.map((tool: { name: string }) => tool.name)).toEqual(["search", "execute"])
+    expect(JSON.stringify(code).length).toBeLessThan(12_000)
+    const tools = (await rpc(`${LOCAL}/mcp?mode=tools`, "tools/list")).body.result.tools as Array<Record<string, any>>
+    const names = tools.map((tool) => tool.name)
+    for (const name of ["up", "sleep", "rm", "ls", "run", "profile_ls", "profile_add", "me", "about", "config", "telemetry_ls", "dashboard_sandboxes", "board_post", "connect", "secret"]) expect(names).toContain(name)
+    for (const tool of tools) {
+      expect(tool.inputSchema.type).toBe("object")
+      expect(tool.outputSchema.type).toBe("object")
+      expect(typeof tool.annotations.readOnlyHint).toBe("boolean")
+    }
+    const rm = tools.find((tool) => tool.name === "rm")!
+    expect(rm.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true })
+    expect(tools.find((tool) => tool.name === "ls")!.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+    // No sign-in here: no scheme to name.
+    expect(rm._meta).toBeUndefined()
+  })
+
+  test("a tool runs its command, as the machine's person, and answers with its document", async () => {
+    const { body } = await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "ls", arguments: { tag: ["team=search"] } })
+    expect(body.result.isError).toBe(false)
+    expect(body.result.structuredContent.sandboxes).toEqual([{ name: "api", status: "asleep" }])
+    expect(body.result.structuredContent.said.argv).toEqual(["ls", "--tag=team=search", "--json"])
+    expect(JSON.parse(body.result.content[0].text)).toEqual(body.result.structuredContent)
+  })
+
+  test("what a tool is given is checked first, and a command that fails is the tool's error", async () => {
+    const bad = (await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "up", arguments: { nme: "x" } })).body.result
+    expect(bad.isError).toBe(true)
+    expect(bad.content[0].text).toContain("input.name: is required")
+    const failed = (await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "rm", arguments: { names: ["nope"] } })).body.result
+    expect(failed).toMatchObject({ isError: true, content: [{ type: "text", text: "there is no sandbox nope" }] })
+    const unknown = (await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "launch", arguments: {} })).body
+    expect(unknown.error.code).toBe(-32602)
+  })
+
+  test("a long one is a stream that shows it working, with the answer last", async () => {
+    const { body, events, headers } = await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "up", arguments: { name: "api" }, _meta: { progressToken: "t1" } })
+    expect(headers.get("content-type")).toContain("text/event-stream")
+    const progress = events.filter((event) => event.method === "notifications/progress").map((event) => event.params)
+    expect(progress.map((one) => one.message)).toEqual(["making api", "api ready in 0s"])
+    expect(progress.every((one) => one.progressToken === "t1")).toBe(true)
+    expect(body.result.structuredContent.sandbox).toEqual({ name: "api", status: "awake" })
+    expect(body.result.structuredContent.said.argv).toEqual(["up", "api", "--no-open", "--json"])
+  })
+
+  test("search gives operations as TypeScript, and execute runs a program that calls them", async () => {
+    const found = (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "search", arguments: { query: "make or wake a sandbox", limit: 3 } })).body.result
+    expect(found.structuredContent.operations[0].name).toBe("up")
+    expect(found.content[0].text).toContain("function up(input: {")
+    expect(found.content[0].text).toContain("name: string")
+    const all = (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "search", arguments: {} })).body.result
+    expect(all.structuredContent.total).toBe(all.structuredContent.operations.length)
+    const ran = (
+      await rpc(`${LOCAL}/mcp`, "tools/call", {
+        name: "execute",
+        arguments: { code: "const [list, who] = await Promise.all([sbx.ls({}), sbx.me({})]); console.log('n', list.sandboxes.length); return { names: list.sandboxes.map((s) => s.name), who: who.person }" },
+      })
+    ).body.result
+    expect(ran.isError).toBe(false)
+    expect(ran.structuredContent.result.names).toEqual(["api"])
+    expect(ran.structuredContent.logs).toEqual(["n 1"])
+    expect(ran.structuredContent.calls.map((call: { name: string }) => call.name).sort()).toEqual(["ls", "me"])
+  })
+
+  test("a program that fails, loops or reaches for what it has not says so", async () => {
+    const call = async (code: string) => (await rpc(`${LOCAL}/mcp`, "tools/call", { name: "execute", arguments: { code } })).body.result
+    expect((await call("await sbx.rm({ names: ['nope'] })")).structuredContent.error).toContain("there is no sandbox nope")
+    expect((await call("return await sbx.nope({})")).structuredContent.error).toContain("not a function")
+    expect((await call("return typeof fetch + typeof require + typeof process")).structuredContent.result).toBe("undefinedundefinedundefined")
+    expect((await call("return await sbx.up({})")).structuredContent.error).toContain("input.name: is required")
+    const caught = await call("try { await sbx.rm({ names: ['nope'] }) } catch (e) { return 'caught: ' + e.message }")
+    expect(caught.structuredContent.result).toBe("caught: there is no sandbox nope")
+  }, 20_000)
+
+  test("resources: the guide, and every operation with its schemas", async () => {
+    const list = (await rpc(`${LOCAL}/mcp`, "resources/list")).body.result.resources
+    expect(list.map((one: { uri: string }) => one.uri)).toEqual(["sbx://guide", "sbx://operations"])
+    const guide = (await rpc(`${LOCAL}/mcp`, "resources/read", { uri: "sbx://guide" })).body.result.contents[0]
+    expect(guide.text).toContain("sbx")
+    const ops = JSON.parse((await rpc(`${LOCAL}/mcp`, "resources/read", { uri: "sbx://operations" })).body.result.contents[0].text)
+    expect(ops.find((op: { name: string }) => op.name === "profile_ls").http).toEqual([{ method: "GET", path: "/v1/profiles" }])
+  })
+
+  test("modern: every request says its version in _meta and in the headers, and is answered as complete", async () => {
+    const discover = await rpc(`${LOCAL}/mcp`, "server/discover", { _meta: META }, modern("server/discover"))
+    expect(discover.body.result).toMatchObject({ resultType: "complete", supportedVersions: ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"], cacheScope: "private" })
+    expect(discover.body.result._meta["io.modelcontextprotocol/serverInfo"].name).toBe("sbx")
+    const list = await rpc(`${LOCAL}/mcp`, "tools/list", { _meta: META }, modern("tools/list"))
+    expect(list.body.result.resultType).toBe("complete")
+    expect(list.body.result.ttlMs).toBeGreaterThan(0)
+    const call = await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "me", arguments: {}, _meta: META }, modern("tools/call", { "mcp-name": "me" }))
+    expect(call.body.result).toMatchObject({ resultType: "complete", isError: false, structuredContent: { signedIn: false } })
+    // The name may come Base64-encoded.
+    const encoded = await rpc(`${LOCAL}/mcp?mode=tools`, "tools/call", { name: "me", arguments: {}, _meta: META }, modern("tools/call", { "mcp-name": `=?base64?${Buffer.from("me").toString("base64")}?=` }))
+    expect(encoded.body.result.isError).toBe(false)
+  })
+
+  test("modern: headers that do not say what the body does, and versions it does not speak, are refused as the spec says", async () => {
+    const mismatch = await rpc(`${LOCAL}/mcp`, "tools/list", { _meta: META }, modern("tools/call"))
+    expect(mismatch.status).toBe(400)
+    expect(mismatch.body.error.code).toBe(-32020)
+    const noName = await rpc(`${LOCAL}/mcp`, "tools/call", { name: "search", arguments: {}, _meta: META }, modern("tools/call"))
+    expect(noName.body.error.code).toBe(-32020)
+    const future = await rpc(`${LOCAL}/mcp`, "tools/list", { _meta: { ...META, "io.modelcontextprotocol/protocolVersion": "2030-01-01" } }, { "mcp-protocol-version": "2030-01-01", "mcp-method": "tools/list" })
+    expect(future.status).toBe(400)
+    expect(future.body.error).toMatchObject({ code: -32022, data: { requested: "2030-01-01" } })
+    const unknown = await rpc(`${LOCAL}/mcp`, "nope/nope", { _meta: META }, modern("nope/nope"))
+    expect(unknown.status).toBe(404)
+    expect(unknown.body.error.code).toBe(-32601)
+    const noMeta = await rpc(`${LOCAL}/mcp`, "tools/list", {}, { "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list" })
+    expect(noMeta.status).toBe(400)
+  })
+
+  test("a page elsewhere can't use it (DNS rebinding), and GET has no stream", async () => {
+    const elsewhere = await fetch(`${LOCAL}/mcp`, { method: "POST", headers: { ...LEGACY_HEADERS, origin: "https://evil.example" }, body: "{}" })
+    expect(elsewhere.status).toBe(403)
+    const rebound = await fetch(`${LOCAL}/mcp`, { method: "POST", headers: { ...LEGACY_HEADERS, host: "evil.example" }, body: "{}" })
+    expect(rebound.status).toBe(403)
+    const page = await fetch(`${LOCAL}/mcp`, { method: "POST", headers: { ...LEGACY_HEADERS, origin: "http://localhost:3000" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) })
+    expect(page.status).toBe(200)
+    expect(page.headers.get("access-control-allow-origin")).toBe("http://localhost:3000")
+    expect((await fetch(`${LOCAL}/mcp`)).status).toBe(405)
+    // A notification is taken, with nothing to say.
+    expect((await fetch(`${LOCAL}/mcp`, { method: "POST", headers: LEGACY_HEADERS, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) })).status).toBe(202)
+  })
+
+  test("the official SDK's clients, of both eras", async () => {
+    const legacy = await import("@modelcontextprotocol/sdk/client/index.js")
+    const legacyHttp = await import("@modelcontextprotocol/sdk/client/streamableHttp.js")
+    const one = new legacy.Client({ name: "sdk1", version: "1" })
+    await one.connect(new legacyHttp.StreamableHTTPClientTransport(new URL(`${LOCAL}/mcp?mode=tools`)))
+    const listed = await one.listTools()
+    expect(listed.tools.length).toBeGreaterThan(50)
+    // The client checks what comes back against the tool's output schema.
+    const me = await one.callTool({ name: "me", arguments: {} })
+    expect(me.isError).toBe(false)
+    expect(me.structuredContent).toMatchObject({ signedIn: false })
+    await one.close()
+
+    const modernSdk = await import("@modelcontextprotocol/client")
+    const two = new modernSdk.Client({ name: "sdk2", version: "1" }, { versionNegotiation: { mode: "auto" } } as never)
+    await two.connect(new modernSdk.StreamableHTTPClientTransport(new URL(`${LOCAL}/mcp`)))
+    expect((two as unknown as { getNegotiatedProtocolVersion: () => string }).getNegotiatedProtocolVersion()).toBe("2026-07-28")
+    const ran = (await two.callTool({ name: "execute", arguments: { code: "return (await sbx.ls({})).sandboxes.length" } })) as { structuredContent: { result: number } }
+    expect(ran.structuredContent.result).toBe(1)
+    await two.close()
+  }, 20_000)
+})
+
+describe("REST: the same operations, at their routes", () => {
+  test("a route is its operation, and what a route does not take is said", async () => {
+    const about = (await (await fetch(`${LOCAL}/v1`)).json() as any) as Record<string, unknown>
+    expect(about).toMatchObject({ name: "sbxctl", profiles: ["own"], defaultProfile: "own" })
+    const profiles = await fetch(`${LOCAL}/v1/profiles`)
+    expect(((await profiles.json() as any) as { said: { argv: string[] } }).said.argv).toEqual(["profile", "ls", "--json"])
+    const wrong = await fetch(`${LOCAL}/v1/profiles`, { method: "PUT" })
+    expect(wrong.status).toBe(405)
+    expect(((await wrong.json() as any) as { error: string }).error).toContain("GET or POST only")
+    const document = (await (await fetch(`${LOCAL}/v1/openapi.json`)).json()) as any
+    expect(document.openapi).toBe("3.1.0")
+    expect(document.paths["/v1/profiles/{name}"].patch.operationId).toBe("profile_update")
+    expect(document.paths["/v1/team/{email}"].put["x-mcp-tool"]).toBe("team_add")
+  })
+})
+
+describe("MCP and OAuth, on a team's control plane", () => {
+  const verifier = randomBytes(32).toString("base64url")
+  const challenge = createHash("sha256").update(verifier).digest("base64url")
+  const REDIRECT = "https://client.example/callback"
+  /** A browser's sign-in at the control plane, as it goes: start, the issuer, back. Its session cookie, or the callback's answer when it fails. */
+  const signedIn = new Map<string, string>()
+  const signInAs = async (email: string): Promise<string | Response> => {
+    const start = await at(`/v1/auth/start?to=${encodeURIComponent(`${ORIGIN}/oauth/authorize`)}`)
+    const pending = (start.headers.get("set-cookie") ?? "").split(";")[0]!
+    const atIssuer = new URL(start.headers.get("location")!)
+    atIssuer.searchParams.set("as", email)
+    const back = new URL((await fetch(atIssuer, { redirect: "manual" })).headers.get("location")!)
+    const done = await at(`${back.pathname}${back.search}`, { headers: { cookie: pending } })
+    const cookie = done.headers.getSetCookie().find((one) => one.startsWith(`${SESSION_COOKIE}=`) && !one.startsWith(`${SESSION_COOKIE}=;`))
+    return cookie ? cookie.split(";")[0]! : done
+  }
+  const session = (email: string) => {
+    const cookie = signedIn.get(email)
+    if (!cookie) throw new Error(`${email} has not signed in`)
+    return cookie
+  }
+
+  test("without a token, a client is told where to sign in", async () => {
+    const response = await at("/mcp", { method: "POST", headers: LEGACY_HEADERS, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })
+    expect(response.status).toBe(401)
+    const challengeHeader = response.headers.get("www-authenticate")!
+    expect(challengeHeader).toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"`)
+    expect(challengeHeader).toContain('scope="sbx:read sbx:write"')
+    const resource = await (await at("/.well-known/oauth-protected-resource/mcp")).json()
+    expect(resource).toMatchObject({ resource: `${ORIGIN}/mcp`, authorization_servers: [ORIGIN], scopes_supported: ["sbx:read", "sbx:write"] })
+    const server = await (await at("/.well-known/oauth-authorization-server")).json()
+    expect(server).toMatchObject({
+      issuer: ORIGIN,
+      authorization_endpoint: `${ORIGIN}/oauth/authorize`,
+      token_endpoint: `${ORIGIN}/oauth/token`,
+      registration_endpoint: `${ORIGIN}/oauth/register`,
+      code_challenge_methods_supported: ["S256"],
+      client_id_metadata_document_supported: true,
+      authorization_response_iss_parameter_supported: true,
+    })
+  })
+
+  let clientId = ""
+  let clientSecret = ""
+  let refresh = ""
+  let access = ""
+
+  test("a client registers (RFC 7591), and what it may not register is refused", async () => {
+    const made = await at("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Test App", redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post", application_type: "web" }) })
+    expect(made.status).toBe(201)
+    const client = (await made.json()) as any
+    expect(client.client_id).toStartWith("sbxc_")
+    expect(client.client_secret).toBeString()
+    clientId = client.client_id
+    clientSecret = client.client_secret
+    const httpWeb = await at("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["http://client.example/cb"], application_type: "web" }) })
+    expect((await httpWeb.json() as any).error).toBe("invalid_redirect_uri")
+    const native = await at("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["http://127.0.0.1:33418/callback", "com.example.app:/cb"], application_type: "native", token_endpoint_auth_method: "none" }) })
+    expect(native.status).toBe(201)
+    expect((await native.json() as any).client_secret).toBeUndefined()
+  })
+
+  const authorizeUrl = (more: Record<string, string> = {}) =>
+    `/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256", state: "st-1", scope: "sbx:read sbx:write", resource: `${ORIGIN}/mcp`, ...more })}`
+
+  test("a person who is not signed in in the browser is sent to sign in, and back", async () => {
+    const response = await at(authorizeUrl())
+    expect(response.status).toBe(302)
+    const location = new URL(response.headers.get("location")!)
+    expect(`${location.origin}${location.pathname}`).toBe(`${ORIGIN}/v1/auth/start`)
+    expect(location.searchParams.get("to")).toBe(`${ORIGIN}${authorizeUrl()}`)
+    // The sign-in itself goes to the issuer, with the browser client, and comes back to the control plane.
+    const start = await at(`${location.pathname}${location.search}`)
+    expect(start.status).toBe(302)
+    const atIssuer = new URL(start.headers.get("location")!)
+    expect(atIssuer.origin).toBe(issuerOrigin)
+    expect(atIssuer.searchParams.get("client_id")).toBe("sbx-browser")
+    expect(atIssuer.searchParams.get("redirect_uri")).toBe(`${ORIGIN}/v1/auth/callback`)
+  })
+
+  test("signed in, they are asked; what they say goes back to the client with the code and iss", async () => {
+    for (const email of ["ada@example.com", "bob@example.com"]) {
+      const cookie = await signInAs(email)
+      if (typeof cookie !== "string") throw new Error(`${email}'s sign-in failed: ${cookie.status} ${await cookie.text()}`)
+      signedIn.set(email, cookie)
+    }
+    const asked = await at(authorizeUrl(), { headers: { cookie: session("ada@example.com") } })
+    expect(asked.status).toBe(200)
+    expect(asked.headers.get("x-frame-options")).toBe("DENY")
+    const page = await asked.text()
+    expect(page).toContain("Let Test App use sbx?")
+    expect(page).toContain("ada@example.com")
+    expect(page).toContain("client.example")
+    const consent = /name="consent" value="([^"]+)"/.exec(page)![1]!
+    // From anywhere else, the answer is not theirs.
+    const forged = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com"), origin: "https://evil.example", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) })
+    expect(forged.status).toBe(403)
+    // As someone else, neither.
+    const other = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("bob@example.com"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) })
+    expect(other.status).toBe(400)
+    const denied = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "deny" }) })
+    const deniedTo = new URL(denied.headers.get("location")!)
+    expect(deniedTo.searchParams.get("error")).toBe("access_denied")
+    expect(deniedTo.searchParams.get("iss")).toBe(ORIGIN)
+    const allowed = await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) })
+    expect(allowed.status).toBe(302)
+    const to = new URL(allowed.headers.get("location")!)
+    expect(`${to.origin}${to.pathname}`).toBe(REDIRECT)
+    expect(to.searchParams.get("state")).toBe("st-1")
+    expect(to.searchParams.get("iss")).toBe(ORIGIN)
+    const code = to.searchParams.get("code")!
+    // The code, with the verifier (PKCE) and the client's secret: tokens.
+    const wrongVerifier = await at("/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: clientId, client_secret: clientSecret, code_verifier: randomBytes(32).toString("base64url") }) })
+    expect((await wrongVerifier.json() as any).error).toBe("invalid_grant")
+    // A code is used once, even a failed time: start again.
+    const again = await at(authorizeUrl(), { headers: { cookie: session("ada@example.com") } })
+    const consentAgain = /name="consent" value="([^"]+)"/.exec(await again.text())![1]!
+    const code2 = new URL((await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com"), origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent: consentAgain, decision: "allow" }) })).headers.get("location")!).searchParams.get("code")!
+    const tokens = await at("/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code: code2, redirect_uri: REDIRECT, client_id: clientId, client_secret: clientSecret, code_verifier: verifier, resource: `${ORIGIN}/mcp` }) })
+    expect(tokens.status).toBe(200)
+    expect(tokens.headers.get("cache-control")).toBe("no-store")
+    const made = (await tokens.json()) as any
+    expect(made).toMatchObject({ token_type: "Bearer", expires_in: 3600, scope: "sbx:read sbx:write" })
+    access = made.access_token
+    refresh = made.refresh_token
+    expect(refresh).toStartWith("sbxr1.")
+    const reused = await at("/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code: code2, redirect_uri: REDIRECT, client_id: clientId, client_secret: clientSecret, code_verifier: verifier }) })
+    expect((await reused.json() as any).error).toBe("invalid_grant")
+  })
+
+  test("with its token, the client acts as the person: their name, their admin-ness, their commands", async () => {
+    const auth = { authorization: `Bearer ${access}` }
+    const me = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "me", arguments: {} }, { host: "sbx.test", ...auth })
+    expect(me.body.result.structuredContent).toEqual({ person: "ada", email: "ada@example.com", admin: true, signedIn: true })
+    const ls = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "ls", arguments: {} }, { host: "sbx.test", ...auth })
+    expect(ls.body.result.structuredContent.said).toMatchObject({ user: "ada", admin: true })
+    // What is about the machine it is typed on is no tool here.
+    const tools = (await rpc(`${TEAM}/mcp?mode=tools`, "tools/list", {}, { host: "sbx.test", ...auth })).body.result.tools.map((tool: { name: string }) => tool.name)
+    expect(tools).toContain("up")
+    expect(tools).not.toContain("config_path")
+    expect(tools).not.toContain("login")
+    const listed = (await rpc(`${TEAM}/mcp?mode=tools`, "tools/list", {}, { host: "sbx.test", ...auth })).body.result.tools
+    expect(listed.find((tool: { name: string }) => tool.name === "rm")._meta.securitySchemes).toEqual([{ type: "oauth2", scopes: ["sbx:write"] }])
+    // Code mode, as them.
+    const ran = await rpc(`${TEAM}/mcp`, "tools/call", { name: "execute", arguments: { code: "return (await sbx.me({})).person" } }, { host: "sbx.test", ...auth })
+    expect(ran.body.result.structuredContent.result).toBe("ada")
+    // A token for another server, or none of this one's, is not taken.
+    const elsewhere = await rpc(`${TEAM}/mcp`, "tools/list", {}, { host: "other.test", ...auth })
+    expect(elsewhere.status).toBe(401)
+    expect((await rpc(`${TEAM}/mcp`, "tools/list", {}, { host: "sbx.test", authorization: `Bearer ${await idToken("ada@example.com")}` })).status).toBe(401)
+  })
+
+  test("refresh tokens change each time they are used; an old one used again ends the grant", async () => {
+    const use = async (token: string) => (await at("/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: token, client_id: clientId, client_secret: clientSecret }) })).json() as any
+    const first = await use(refresh)
+    expect(first.refresh_token).not.toBe(refresh)
+    expect(first.access_token).toBeString()
+    const second = await use(first.refresh_token)
+    expect(second.refresh_token).toBeString()
+    // The very first one, used again after it was replaced twice: someone else has it.
+    expect((await use(refresh)).error).toBe("invalid_grant")
+    expect((await use(second.refresh_token)).error).toBe("invalid_grant")
+    expect(said.some((line) => line.includes("was used again"))).toBe(true)
+  })
+
+  test("a token that may only read is told to ask for more when it changes something", async () => {
+    const tokens = (await at("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: await idToken("bob@example.com"), subject_token_type: "urn:ietf:params:oauth:token-type:id_token", scope: "sbx:read", resource: `${ORIGIN}/mcp` }),
+    }).then((response) => response.json() as any)) as { access_token: string; scope: string }
+    expect(tokens.scope).toBe("sbx:read")
+    const auth = { host: "sbx.test", authorization: `Bearer ${tokens.access_token}` }
+    const me = await rpc(`${TEAM}/mcp?mode=tools`, "tools/call", { name: "me", arguments: {} }, auth)
+    expect(me.body.result.structuredContent).toMatchObject({ person: "bob", admin: false })
+    const up = await fetch(`${TEAM}/mcp?mode=tools`, { method: "POST", headers: { ...LEGACY_HEADERS, ...auth }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "up", arguments: { name: "x" } } }) })
+    expect(up.status).toBe(403)
+    expect(up.headers.get("www-authenticate")).toContain('error="insufficient_scope"')
+    expect(up.headers.get("www-authenticate")).toContain("sbx:write")
+  })
+
+  test("someone the profile does not let in gets no token", async () => {
+    const response = await at("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: await idToken("eve@example.com"), subject_token_type: "urn:ietf:params:oauth:token-type:id_token" }),
+    })
+    expect(response.status).toBe(400)
+    expect((await response.json() as any).error_description).toContain("may not use this profile")
+    // Nor a browser sign-in: the profile refuses it where it comes back.
+    const refused = await signInAs("eve@example.com")
+    expect(refused).toBeInstanceOf(Response)
+    expect((refused as Response).status).toBe(403)
+  })
+
+  test("the REST API still takes a sign-in of the issuer", async () => {
+    const response = await at("/v1/me", { headers: { authorization: `Bearer ${await idToken("ada@example.com")}` } })
+    expect(await response.json() as any).toMatchObject({ person: "ada", admin: true, signedIn: true })
+  })
+})
+
+describe("OAuth: a client by its metadata document (CIMD)", () => {
+  const key = randomBytes(32)
+  const documents: Record<string, unknown> = {
+    "https://app.example/oauth/client.json": { client_id: "https://app.example/oauth/client.json", client_name: "App", redirect_uris: ["https://app.example/cb"], token_endpoint_auth_method: "none" },
+    "https://liar.example/client.json": { client_id: "https://other.example/client.json", client_name: "Liar", redirect_uris: ["https://liar.example/cb"] },
+  }
+  const server = oauth({
+    key: () => key,
+    grants: () => {
+      const kept = new Map<string, string>()
+      return { get: async (id) => kept.get(id) ?? null, put: async (id, value) => void kept.set(id, value), delete: async (id) => void kept.delete(id) }
+    },
+    session: async () => ({ subject: "session-ada", person: "ada", email: "ada@example.com", admin: false }),
+    signIn: async () => null,
+    admit: (who) => ({ subject: who.subject, email: who.email!, person: "ada", admin: false }),
+    exchange: async () => {
+      throw new Error("no")
+    },
+    say: () => {},
+    fetch: async (url) => new Response(JSON.stringify(documents[url] ?? {}), { status: documents[url] ? 200 : 404, headers: { "content-type": "application/json" } }),
+    resolve: async (host) => (host === "internal.example" ? ["10.0.0.5"] : ["93.184.216.34"]),
+  })
+  const origin = "https://sbx.test"
+  const authorize = (clientId: string, redirect: string) =>
+    server.handle(new Request(`${origin}/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirect, code_challenge: "a".repeat(43), code_challenge_method: "S256" })}`), new URL(`${origin}/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirect, code_challenge: "a".repeat(43), code_challenge_method: "S256" })}`), origin)
+
+  test("a document is read, and its client asked about by its name and host", async () => {
+    const page = await authorize("https://app.example/oauth/client.json", "https://app.example/cb")
+    expect(page!.status).toBe(200)
+    expect(await page!.text()).toContain("app.example")
+  })
+
+  test("a document that names another client, a redirect it did not list, or an address inside is refused", async () => {
+    expect((await authorize("https://liar.example/client.json", "https://liar.example/cb"))!.status).toBe(400)
+    expect((await authorize("https://app.example/oauth/client.json", "https://evil.example/cb"))!.status).toBe(400)
+    expect((await authorize("https://internal.example/client.json", "https://internal.example/cb"))!.status).toBe(400)
+    expect(privateAddress("169.254.169.254")).toBe(true)
+    expect(privateAddress("10.1.2.3")).toBe(true)
+    expect(privateAddress("::ffff:127.0.0.1")).toBe(true)
+    expect(privateAddress("93.184.216.34")).toBe(false)
+  })
+})
