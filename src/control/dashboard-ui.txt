@@ -182,7 +182,7 @@ pre.json { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--
   <header class="top">
     <div class="title-block">
       <h1>Sandbox monitor</h1>
-      <div class="subtitle" id="subtitle">Loading control plane data…</div>
+      <div class="subtitle" id="subtitle"></div>
     </div>
     <div class="actions">
       <span class="user-chip hidden" id="user-chip"></span>
@@ -370,7 +370,7 @@ const syncUrl = () => {
   if (state.range !== "7d") next.set("range", state.range)
   if (state.groupBy !== "project") next.set("groupBy", state.groupBy)
   const qs = next.toString()
-  history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname)
+  history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash)
 }
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])
@@ -463,9 +463,11 @@ const buildHistoryQuery = () => {
   return `${ctx.apiBase}/history?${q.toString()}`
 }
 
+const chartGrid = document.querySelector(".charts-grid")
 let historyReqId = 0
 async function loadHistory() {
   const id = ++historyReqId
+  chartGrid.setAttribute("aria-busy", "true")
   try {
     const h = await fetchJson(buildHistoryQuery())
     if (id !== historyReqId) return
@@ -476,10 +478,16 @@ async function loadHistory() {
     if (id !== historyReqId) return
     state.error = err.message
     renderAlerts()
+  } finally {
+    if (id === historyReqId) chartGrid.removeAttribute("aria-busy")
   }
 }
 
 async function loadAll() {
+  const id = ++historyReqId
+  const monitor = $("stats").closest(".wrap")
+  monitor.classList.add("monitor-pending")
+  chartGrid.setAttribute("aria-busy", "true")
   $("refresh-btn").disabled = true
   state.error = null
   try {
@@ -488,12 +496,14 @@ async function loadAll() {
       fetchJson(buildHistoryQuery()),
     ])
     state.rawSandboxes = sandboxes
-    state.history = history
+    if (id === historyReqId) state.history = history
     renderAll()
   } catch (err) {
     state.error = err.message
     renderAlerts()
   } finally {
+    monitor.classList.remove("monitor-pending")
+    if (id === historyReqId) chartGrid.removeAttribute("aria-busy")
     $("refresh-btn").disabled = false
   }
 }
@@ -763,6 +773,7 @@ function renderNotes() {
   $("footer-notes").innerHTML = lines.map((l) => `<div>${esc(l)}</div>`).join("")
 }
 
+let repoLink = (repo) => esc(repo || "—")
 function openModal(item) {
   const r = item.resources
   const resText = r ? `${r.cpu ?? "—"} vCPU · ${r.memory_mb ? fmtGib(r.memory_mb) : "—"} · ${r.gpu_count ?? (r.gpu ? 1 : 0)} GPU${r.gpu ? ` (${r.gpu})` : ""}` : "Not reported"
@@ -779,7 +790,7 @@ function openModal(item) {
       <dt>Owner / Team</dt><dd>${esc(item.owner)} · ${esc(item.team)}</dd>
       <dt>Project</dt><dd>${esc(item.project)}</dd>
       <dt>Provider</dt><dd>${esc(item.provider || "—")}${item.provider_id ? ` <span class="mono">(${esc(item.provider_id)})</span>` : ""}</dd>
-      <dt>Repo / Branch</dt><dd>${esc(item.repo || "—")}${item.branch ? ` @ <span class="mono">${esc(item.branch)}</span>` : ""}</dd>
+      <dt>Repo / Branch</dt><dd>${repoLink(item.repo)}${item.branch ? ` @ <span class="mono">${esc(item.branch)}</span>` : ""}</dd>
       <dt>Resources</dt><dd>${esc(resText)}</dd>
       <dt>Created</dt><dd>${esc(item.created_at)}</dd>
       <dt>Woke / Slept</dt><dd>${esc(item.woke_at || "—")} / ${esc(item.slept_at || "—")}</dd>
@@ -940,7 +951,11 @@ $("csv-btn").addEventListener("click", () => {
   a.click()
 })
 
-loadAll()
+if (ctx.workspace) {
+  const { start, github } = await import("/app.js")
+  repoLink = github
+  start({ ctx, state, loadAll })
+} else loadAll()
 </script>
 </body>
 </html>

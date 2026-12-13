@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in · sbx</title>
+<style>
+@font-face {font-family:Inter;src:url("/inter.woff2") format("woff2");font-weight:100 900;font-display:swap}
+:root {color-scheme:light;--bg:#fafafa;--surface:#fff;--line:#e4e4e7;--ink:#18181b;--muted:#666672;--accent:#0f766e;--danger:#b91c1c}
+@media (prefers-color-scheme:dark) {
+  :root {color-scheme:dark;--bg:#0b0c0e;--surface:#131519;--line:#262a33;--ink:#f4f4f5;--muted:#a1a1aa;--accent:#2dd4bf;--danger:#f87171}
+}
+* {box-sizing:border-box}
+body {margin:0;min-height:100dvh;display:grid;place-items:center;padding:20px;font:14px/1.5 Inter,system-ui,sans-serif;color:var(--ink);
+  background:radial-gradient(var(--line) .85px,transparent 1px) center/16px 16px,var(--bg)}
+main {width:min(410px,100%);min-width:0;padding:28px;background:var(--surface);border:1px solid var(--line);border-radius:14px;box-shadow:0 4px 18px #00000008}
+header,section,button,a {display:flex;align-items:center;gap:10px}
+header {font-weight:600}
+header strong {font-size:21px;letter-spacing:-1px}
+header span {font-size:20px;font-weight:300;color:var(--line)}
+svg {width:26px;height:26px;stroke:var(--accent);stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none}
+h1 {font-size:23px;letter-spacing:-.035em;margin:30px 0 5px;font-weight:650}
+p,small {font-size:13px;color:var(--muted);margin:0;overflow-wrap:anywhere}
+section {margin:22px 0;padding:15px 13px;gap:12px;background:var(--bg);border:1px solid var(--line);border-radius:9px}
+section div {min-width:0}
+section small {display:block;font-size:12px;margin-top:2px}
+button,a {justify-content:center;text-decoration:none;width:100%;cursor:pointer;font:550 14px Inter,system-ui,sans-serif;background:#0f766e;color:white;border:0;padding:12px;border-radius:8px}
+button:hover,a:hover {background:#115e59}
+button:disabled {opacity:.65;cursor:wait}
+button svg {width:17px;height:17px;stroke:currentColor}
+[hidden],#error:empty {display:none}
+#error {color:var(--danger);margin-bottom:14px}
+output {display:block;text-align:center;font:600 22px monospace;letter-spacing:3px;margin:17px 0}
+#reset {color:var(--muted);background:transparent;font-size:13px;margin-top:6px}
+@media(max-width:430px){main {padding:21px} body {padding:12px}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 7v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></svg>
+    <strong>sbx</strong><span>/</span>Control plane
+  </header>
+  <h1>Sign in to your dashboard</h1>
+  <p>Use your team account to continue.</p>
+  <section aria-label="Identity provider">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12a10 10 0 0 1 18-6M22 12v3M5 18c1-2 1-4 1-6a6 6 0 1 1 12 0c0 3 0 5 1 7M8 21c2-4 2-6 2-9a2 2 0 0 1 4 0c0 4 0 6-2 10M16 18l.5 3"/></svg>
+    <div><strong>OpenID Connect</strong><small>__ISSUER__</small></div>
+  </section>
+  <p id="error" role="alert"></p>
+  <button id="login">Sign in with SSO <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+  <div id="pending" hidden aria-live="polite">
+    <p>Approve the matching code for the sbx CLI in the new tab, then return here.</p>
+    <output id="code"></output>
+    <a id="verify" target="_blank" rel="noopener noreferrer">Continue to sign in ↗</a>
+    <button id="reset">Start over</button>
+  </div>
+  <noscript>Enable JavaScript to sign in.</noscript>
+</main>
+<script nonce="__NONCE__">
+const $ = id => document.getElementById(id)
+async function post(path) {
+  const response = await fetch(path, { method:"POST", headers:{"content-type":"application/json"}, body:"{}" })
+  const result = await response.json()
+  if (!response.ok) throw Error(response.status === 401 ? "Sign-in expired. Try again." : result.error)
+  return result
+}
+$("reset").onclick = () => location.reload()
+$("login").onclick = async () => {
+  $("login").disabled = true
+  $("error").textContent = ""
+  try {
+    let device = await post("/sign-in")
+    $("verify").href = device.url
+    $("code").textContent = device.code || ""
+    $("login").hidden = true
+    $("pending").hidden = false
+    $("verify").focus()
+    while (!device.ready) {
+      await new Promise(resolve => setTimeout(resolve,device.interval * 1000))
+      device = await post("/poll")
+    }
+    location.reload()
+  } catch (error) {
+    $("pending").hidden = true
+    $("login").hidden = false
+    $("login").disabled = false
+    $("error").textContent = error.message || "Sign-in failed. Try again."
+  }
+}
+</script>
+</body>
+</html>
