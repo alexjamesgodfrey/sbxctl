@@ -128,6 +128,7 @@ export default Alchemy.Stack(
   "sbx-nitro",
   { providers: Layer.mergeAll(AWS.providers(), Kubernetes.providers(), EgressCaProvider()), state: AWS.state({ name: "sbx" }) },
   Effect.gen(function* () {
+    const { accountId, region } = yield* AWS.AWSEnvironment.current
     const app = yield* APP
     const clusterName = yield* CLUSTER
     const users = (yield* USERS).split(",").map((arn: string) => arn.trim()).filter(Boolean)
@@ -858,7 +859,6 @@ export default Alchemy.Stack(
 
     // ---------------------------------------------------------------- in the account
 
-    const { accountId, region } = yield* AWS.AWSEnvironment.current
     const arn = (service: string, resource: string) => `arn:aws:${service}:${region}:${accountId}:${resource}`
     const snapshotBucketName = overrideBucket || `${prefix}-snapshots-${accountId}-${region}`
     const snapshotBucketArn = `arn:aws:s3:::${snapshotBucketName}`
