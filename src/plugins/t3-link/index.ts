@@ -102,6 +102,9 @@ const LINKS_OUTPUT = {
   },
 }
 
+/** A list of links pages over MCP by the sandbox each is to (control/mcp/answers.ts). */
+const LINKS_LIST = { items: "links", key: ["sandbox"], text: ["sandbox", "status", "environmentId"] } as const
+
 export const t3Link = (options: T3LinkOptions = {}, overrides: T3LinkOverrides = {}): SandboxPlugin => {
   const access: Access = options.access ?? "full-access"
   const desktop = options.desktop ?? true
@@ -294,6 +297,7 @@ export const t3Link = (options: T3LinkOptions = {}, overrides: T3LinkOverrides =
           remote: true,
           options: { json: { type: "boolean", description: "print the links as JSON" } },
           output: LINKS_OUTPUT,
+        list: LINKS_LIST,
           run: async (ctx, { values, positionals }) => {
             const [from] = positionals
             if (!from || positionals.length > 1) throw new Error(usage("ls FROM [--json]"))
@@ -449,6 +453,7 @@ export const t3Link = (options: T3LinkOptions = {}, overrides: T3LinkOverrides =
         summary: "the links T3 Code on this machine has to the profile's sandboxes, and whether each answers; a sandbox removed elsewhere is \"gone\" (`sbx t3-link rm NAME`)",
         options: { json: { type: "boolean", description: "print the links as JSON" } },
         output: LINKS_OUTPUT,
+        list: LINKS_LIST,
         run: async (ctx, { values }) => {
           const linker = here(ctx)
           const all = linker.present() ? ((await linksOf(linker)) ?? []) : []

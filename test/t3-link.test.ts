@@ -308,6 +308,8 @@ describe("links between two sandboxes", () => {
     expect(names(t3Link({}))).not.toContain("t3-link sandbox add")
     expect(names(profile().plugin)).toEqual(["t3-link sandbox add", "t3-link sandbox rm", "t3-link sandbox ls", "t3-link ticket"])
     for (const c of profile().plugin.commands!) expect(c.remote).toBe(true)
+    // A list over MCP comes in pages, by the sandbox each link is to.
+    expect(profile().plugin.commands!.find((c) => c.name === "t3-link sandbox ls")!.list).toMatchObject({ items: "links", key: ["sandbox"] })
   })
 
   test("doctor says when sandboxes have no address another one reaches", async () => {
