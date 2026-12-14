@@ -167,6 +167,34 @@ export class ActualCleanup {
     this.sandboxes.delete(name)
   }
 
+  async releaseReserveKey(key: string, opts: { readonly allowDuringDispose?: boolean } = {}): Promise<boolean> {
+    if (!this.reserveKeys.has(key)) return true
+    if (this.ctx.dryRun) {
+      this.reserveKeys.delete(key)
+      return true
+    }
+    if (this.disposing && !opts.allowDuringDispose) return false
+    this.ctx.log(`[actual] releasing warm reservation key=${key}...`)
+    try {
+      const res = await runSbx(this.ctx, ["reserve", "rm", "--key", key, "--json"], {
+        timeoutMs: 150_000,
+        ...(opts.allowDuringDispose ? { allowDuringDispose: true } : {}),
+      })
+      if (res.code === 0 || isNotFoundMessage(`${res.stderr}\n${res.stdout}`)) {
+        this.reserveKeys.delete(key)
+        return true
+      }
+      this.ctx.log(
+        `[actual] warning: failed to release reserve key=${key} (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
+      )
+    } catch (err) {
+      this.ctx.log(
+        `[actual] warning: failed to release reserve key=${key}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    return false
+  }
+
   trackReserveKey(key: string): void {
     this.reserveKeys.add(key)
   }
@@ -249,25 +277,8 @@ export class ActualCleanup {
         if (this.reserveKeys.size > 0) {
           const failedKeys: string[] = []
           for (const key of [...this.reserveKeys]) {
-            this.ctx.log(`[actual] releasing warm reservation key=${key}...`)
-            try {
-              const res = await runSbx(this.ctx, ["reserve", "rm", "--key", key, "--json"], {
-                timeoutMs: 60_000,
-                allowDuringDispose: true,
-              })
-              if (res.code === 0 || isNotFoundMessage(`${res.stderr}\n${res.stdout}`)) {
-                this.reserveKeys.delete(key)
-              } else {
-                failedKeys.push(key)
-                this.ctx.log(
-                  `[actual] warning: failed to release reserve key=${key} (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
-                )
-              }
-            } catch (err) {
+            if (!(await this.releaseReserveKey(key, { allowDuringDispose: true }))) {
               failedKeys.push(key)
-              this.ctx.log(
-                `[actual] warning: failed to release reserve key=${key}: ${err instanceof Error ? err.message : String(err)}`,
-              )
             }
           }
           if (failedKeys.length > 0) {
@@ -288,6 +299,32 @@ export class ActualCleanup {
     })()
 
     return this.disposePromise
+  }
+}
+
+/**
+ * Track a warm reservation key for a suite and release it immediately once the suite
+ * finishes (unless --keep-on-fail preserves failed suite state), so unused slots do not
+ * carry over into subsequent suites.
+ */
+export async function runWithWarmReservation(
+  ctx: ActualRunContext,
+  cleanup: ActualCleanup,
+  reserveKey: string,
+  fn: () => Promise<ReadonlyArray<BenchmarkCaseResult>>,
+): Promise<ReadonlyArray<BenchmarkCaseResult>> {
+  if (ctx.warm) cleanup.trackReserveKey(reserveKey)
+  let results: ReadonlyArray<BenchmarkCaseResult> | undefined
+  try {
+    results = await fn()
+    return results
+  } finally {
+    if (ctx.warm) {
+      const suiteFailed = results === undefined || results.some((r) => !r.passed)
+      if (!(ctx.keepOnFail && suiteFailed)) {
+        await cleanup.releaseReserveKey(reserveKey)
+      }
+    }
   }
 }
 
@@ -375,7 +412,7 @@ export async function runSbx(
   if (ctx.serverUrl) {
     const baseUrl = ctx.serverUrl.replace(/\/+$/, "")
     if (ctx.dryRun) {
-      ctx.log(`[dry-run] POST ${baseUrl}/v1/call profile=${ctx.profile} argv=${JSON.stringify([...args])}`)
+      ctx.log(`[dry-run] POST ${baseUrl}/v1/run profile=${ctx.profile} argv=${JSON.stringify([...args])}`)
       return { code: 0, stdout: "{}", stderr: "", durationMs: 0 }
     }
     const t0 = performance.now()
@@ -389,7 +426,9 @@ export async function runSbx(
     const token = process.env.SBX_TOKEN?.trim()
     const execP = (async (): Promise<SbxExecResult> => {
       try {
-        const res = await fetch(`${baseUrl}/v1/call`, {
+        // Stream over /v1/run NDJSON rather than /v1/call so long-running commands receive 10s
+        // server heartbeats instead of hitting Bun's ~300s fetch/idle headers timeout.
+        const res = await fetch(`${baseUrl}/v1/run`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -398,20 +437,15 @@ export async function runSbx(
           body: JSON.stringify({ profile: ctx.profile, argv: [...args] }),
           signal: ac.signal,
         })
-        const text = await res.text()
-        const durationMs = performance.now() - t0
-        let parsed: { exit?: unknown; stdout?: unknown; stderr?: unknown; document?: unknown; error?: unknown } = {}
-        try {
-          parsed = text ? (JSON.parse(text) as typeof parsed) : {}
-        } catch {
-          return {
-            code: res.ok ? 0 : 1,
-            stdout: res.ok ? text : "",
-            stderr: res.ok ? "" : text,
-            durationMs,
-          }
-        }
         if (!res.ok) {
+          const text = await res.text()
+          const durationMs = performance.now() - t0
+          let parsed: { exit?: unknown; stdout?: unknown; stderr?: unknown; error?: unknown } = {}
+          try {
+            parsed = text ? (JSON.parse(text) as typeof parsed) : {}
+          } catch {
+            return { code: 1, stdout: "", stderr: text, durationMs }
+          }
           return {
             code: typeof parsed.exit === "number" ? parsed.exit : 1,
             stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
@@ -424,18 +458,60 @@ export async function runSbx(
             durationMs,
           }
         }
-        const stdout =
-          typeof parsed.stdout === "string"
-            ? parsed.stdout
-            : parsed.document !== undefined && parsed.document !== null
-              ? JSON.stringify(parsed.document)
-              : ""
-        return {
-          code: typeof parsed.exit === "number" ? parsed.exit : 0,
-          stdout,
-          stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
-          durationMs,
+
+        let stdout = ""
+        let stderr = ""
+        let streamError: string | undefined
+        let exit: number | undefined
+        const takeLine = (line: string) => {
+          const trimmed = line.trim()
+          if (!trimmed) return
+          let ev: { out?: unknown; err?: unknown; error?: unknown; exit?: unknown }
+          try {
+            ev = JSON.parse(trimmed) as typeof ev
+          } catch {
+            return
+          }
+          if (typeof ev.out === "string") stdout += ev.out
+          if (typeof ev.err === "string") stderr += ev.err
+          if (typeof ev.error === "string") streamError = ev.error
+          if (typeof ev.exit === "number") exit = ev.exit
         }
+
+        if (res.body) {
+          const decoder = new TextDecoder()
+          let pending = ""
+          for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+            pending += decoder.decode(chunk, { stream: true })
+            let at: number
+            while ((at = pending.indexOf("\n")) >= 0) {
+              takeLine(pending.slice(0, at))
+              pending = pending.slice(at + 1)
+            }
+          }
+          for (const line of `${pending}${decoder.decode()}`.split("\n")) takeLine(line)
+        } else {
+          for (const line of (await res.text()).split("\n")) takeLine(line)
+        }
+
+        const durationMs = performance.now() - t0
+        if (streamError !== undefined) {
+          return {
+            code: exit ?? 1,
+            stdout,
+            stderr: stderr ? `${stderr}\n${streamError}` : streamError,
+            durationMs,
+          }
+        }
+        if (exit === undefined) {
+          return {
+            code: 1,
+            stdout,
+            stderr: stderr || "stream ended without exit code",
+            durationMs,
+          }
+        }
+        return { code: exit, stdout, stderr, durationMs }
       } catch (err) {
         if (ac.signal.aborted && opts.timeoutMs && String(ac.signal.reason ?? "").includes("timed out")) {
           throw new Error(`sbx ${args.join(" ")} timed out after ${opts.timeoutMs}ms`)

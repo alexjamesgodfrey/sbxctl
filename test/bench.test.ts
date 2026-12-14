@@ -45,13 +45,37 @@ const makeTrackedCleanup = (extra: Partial<ActualRunContext> = {}) => {
   return { ctx, logs, cleanup: new ActualCleanup(ctx) }
 }
 
-const startMockBenchServer = (onCall: (body: { profile?: string; argv?: string[] }, req: Request) => Response) =>
+type MockRunReply =
+  | Response
+  | { readonly exit?: number; readonly stdout?: string; readonly stderr?: string; readonly error?: string; readonly heartbeats?: number }
+
+const ndjsonResponse = (reply: Exclude<MockRunReply, Response>): Response => {
+  const enc = new TextEncoder()
+  const lines: string[] = []
+  for (let i = 0; i < (reply.heartbeats ?? 1); i++) lines.push("{}\n")
+  if (reply.stdout) lines.push(`${JSON.stringify({ out: reply.stdout })}\n`)
+  if (reply.stderr) lines.push(`${JSON.stringify({ err: reply.stderr })}\n`)
+  if (reply.error !== undefined) lines.push(`${JSON.stringify({ error: reply.error })}\n`)
+  if (reply.exit !== undefined || reply.error === undefined) lines.push(`${JSON.stringify({ exit: reply.exit ?? 0 })}\n`)
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const l of lines) controller.enqueue(enc.encode(l))
+      controller.close()
+    },
+  })
+  return new Response(body, { status: 200, headers: { "content-type": "application/x-ndjson" } })
+}
+
+const startMockBenchServer = (onRun: (body: { profile?: string; argv?: string[] }, req: Request) => MockRunReply) =>
   Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const { pathname } = new URL(req.url)
       if (pathname === "/healthz") return new Response("ok\n")
-      if (pathname === "/v1/call" && req.method === "POST") return onCall((await req.json()) as { profile?: string; argv?: string[] }, req)
+      if (pathname === "/v1/run" && req.method === "POST") {
+        const reply = onRun((await req.json()) as { profile?: string; argv?: string[] }, req)
+        return reply instanceof Response ? reply : ndjsonResponse(reply)
+      }
       return new Response("not found", { status: 404 })
     },
   })
@@ -178,7 +202,7 @@ echo "{}"
     }
   })
 
-  test("actual harness --serve / --server-url / --warmup CLI validation, /v1/call routing, warmupCluster, and cleanup ordering", async () => {
+  test("actual harness --serve / --server-url / --warmup CLI validation, /v1/run routing, warmupCluster, and cleanup ordering", async () => {
     expect(runBench(["actual", "--profile", "p", "--serve", "--server-url", "http://127.0.0.1:9999"]).status).toBe(2)
     expect(runBench(["actual", "--profile", "p", "--warmup", "--no-warmup"]).status).toBe(2)
 
@@ -196,7 +220,20 @@ echo "{}"
       seenBodies.push(body)
       const argv = body.argv ?? []
       events.push(`call:${argv[0] ?? ""}`)
-      return argv.includes("-p") ? new Response(JSON.stringify({ error: "unexpected -p flag" }), { status: 400 }) : Response.json({ exit: 0, stdout: "{}", stderr: "", document: {} })
+      if (argv[0] === "ls") {
+        // Verify chunked NDJSON with multiple {} heartbeats + out + err frames
+        const enc = new TextEncoder()
+        const bodyStream = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode("{}\n{}\n{\"out\":\"{\\\"sandboxes\\\""))
+            c.enqueue(enc.encode(":[]}\"}\n{}\n{\"err\":\"warn\"}\n{\"exit\":0}\n"))
+            c.close()
+          },
+        })
+        return new Response(bodyStream, { status: 200, headers: { "content-type": "application/x-ndjson" } })
+      }
+      if (argv[0] === "stream-err") return { error: "control stream failed", stderr: "detail" }
+      return argv.includes("-p") ? new Response(JSON.stringify({ error: "unexpected -p flag" }), { status: 400 }) : { exit: 0, stdout: "{}", stderr: "", heartbeats: 2 }
     })
 
     const dir = mkdtempSync(join(tmpdir(), "sbx-bench-serve-"))
@@ -223,7 +260,13 @@ process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
 
       expect(await warmupCluster(httpCtx, cleanup)).toBeGreaterThanOrEqual(0)
       expect(seenBodies.map((b) => [b.profile, (b.argv as string[])[0]])).toEqual([["benchp", "up"], ["benchp", "run"], ["benchp", "rm"]])
-      expect((await runSbx(httpCtx, ["ls", "--json"])).code).toBe(0)
+      const lsRes = await runSbx(httpCtx, ["ls", "--json"])
+      expect(lsRes.code).toBe(0)
+      expect(lsRes.stdout).toBe('{"sandboxes":[]}')
+      expect(lsRes.stderr).toBe("warn")
+      const errRes = await runSbx(httpCtx, ["stream-err"])
+      expect(errRes.code).toBe(1)
+      expect(errRes.stderr).toContain("control stream failed")
 
       cleanup.trackSandbox("sbx-after")
       await cleanup.dispose(false)
@@ -241,18 +284,21 @@ process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
     const srv = startMockBenchServer((body) => {
       const argv = body.argv ?? []
       seen.push({ argv })
-      if (argv[0] === "reserve" && argv[1] === "rm") return Response.json({ exit: 1, stdout: "", stderr: 'sbx: profile benchp holds no reservation with key "bench-w1-lc" (it holds none)\n' })
+      if (argv[0] === "reserve" && argv[1] === "rm") return { exit: 1, stdout: "", stderr: 'sbx: profile benchp holds no reservation with key "bench-w1-lc" (it holds none)\n' }
       if (argv[0] === "run") {
         const cmdStr = argv.slice(argv.indexOf("--") + 1).join(" ")
-        return Response.json({ exit: 0, stdout: cmdStr.includes("echo ok") ? "ok\n" : cmdStr.includes("sbx-bench-marker") ? "bench-ok\n" : cmdStr.includes("sbx-bench-state") ? "initial-state\n" : "", stderr: "" })
+        return { exit: 0, stdout: cmdStr.includes("echo ok") ? "ok\n" : cmdStr.includes("sbx-bench-marker") ? "bench-ok\n" : cmdStr.includes("sbx-bench-state") ? "initial-state\n" : "", stderr: "" }
       }
-      return Response.json({ exit: 0, stdout: argv[0] === "snapshot" ? JSON.stringify({ snapshotId: "nitro:s3:snap-w1" }) : "{}", stderr: "" })
+      return { exit: 0, stdout: argv[0] === "snapshot" ? JSON.stringify({ snapshotId: "nitro:s3:snap-w1" }) : "{}", stderr: "" }
     })
 
     try {
       const lc = makeTrackedCleanup({ profile: "benchp", serverUrl: `http://127.0.0.1:${srv.port}`, concurrency: 1, iterations: 2, warm: true, keepOnFail: false, runId: "w1" })
       const lcResults = await lifecycleSuite.run(lc.ctx, lc.cleanup)
+      // Releases warm reservation before suite returns so subsequent suites don't inherit held slots.
+      expect(seen.filter((c) => c.argv[0] === "reserve" && c.argv[1] === "rm")).toHaveLength(1)
       await lc.cleanup.dispose(false)
+      expect(seen.filter((c) => c.argv[0] === "reserve" && c.argv[1] === "rm")).toHaveLength(1)
       expect(lcResults.every((r) => r.passed)).toBe(true)
       expect(lcResults.find((r) => r.id === "actual.cold-tti")?.metrics).toMatchObject({ warm: true })
       expect(lcResults.find((r) => r.id === "actual.sleep-and-wake")?.metrics).toMatchObject({ warm: true })
@@ -265,7 +311,9 @@ process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
       seen.length = 0
       const sr = makeTrackedCleanup({ profile: "benchp", serverUrl: `http://127.0.0.1:${srv.port}`, concurrency: 1, iterations: 1, warm: true, keepOnFail: false, runId: "w2" })
       const srResults = await snapshotRestoreSuite.run(sr.ctx, sr.cleanup)
+      expect(seen.filter((c) => c.argv[0] === "reserve" && c.argv[1] === "rm")).toHaveLength(1)
       await sr.cleanup.dispose(false)
+      expect(seen.filter((c) => c.argv[0] === "reserve" && c.argv[1] === "rm")).toHaveLength(1)
       expect(srResults.every((r) => r.passed)).toBe(true)
       expect(srResults.find((r) => r.id === "actual.live-snapshot")?.metrics).toMatchObject({ warm: true, snapshotId: "nitro:s3:snap-w1" })
       expect(srResults.find((r) => r.id === "actual.fork-from-snapshot")?.metrics).toMatchObject({ warm: true })
@@ -309,10 +357,10 @@ process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
         runCount++
         if (runCount === 2) queueMicrotask(() => srv.stop(true))
         if (runCount >= 2) return Response.error()
-        return Response.json({ exit: 0, stdout: "", stderr: "" })
+        return { exit: 0, stdout: "", stderr: "" }
       }
-      if (argv[0] === "reserve") return Response.json({ exit: 1, stdout: "", stderr: "reserve capacity exceeded" })
-      return Response.json({ exit: 0, stdout: "{}", stderr: "" })
+      if (argv[0] === "reserve") return { exit: 1, stdout: "", stderr: "reserve capacity exceeded" }
+      return { exit: 0, stdout: "{}", stderr: "" }
     })
     try {
       const lc = makeTrackedCleanup({ profile: "p", serverUrl: `http://127.0.0.1:${srv.port}`, iterations: 1, execCount: 1, keepOnFail: false, runId: "err1" })
@@ -322,18 +370,30 @@ process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
       await lc.cleanup.dispose(true)
       expect(seenAuth.every((h) => h === "Bearer bench-secret-tok")).toBe(true)
 
+      const bsSeen: string[][] = []
       const srv2 = startMockBenchServer((body) => {
         const argv = body.argv ?? []
-        if (argv[0] === "reserve") return Response.json({ exit: 1, stdout: "", stderr: "reserve capacity exceeded" })
-        return Response.json({ exit: 0, stdout: "{}", stderr: "" })
+        bsSeen.push(argv)
+        if (argv[0] === "reserve" && argv[1] !== "rm") return { exit: 1, stdout: "", stderr: "reserve capacity exceeded" }
+        return { exit: 0, stdout: "{}", stderr: "" }
       })
       try {
+        // When keepOnFail=false, suite failure releases reserveKey immediately.
         const bs = makeTrackedCleanup({ profile: "p", serverUrl: `http://127.0.0.1:${srv2.port}`, concurrency: 2, warm: true, keepOnFail: false, runId: "err2" })
         const bsRes = await burstSuite.run(bs.ctx, bs.cleanup)
         expect(bsRes).toHaveLength(1)
         expect(bsRes[0]!.passed).toBe(false)
         expect(bsRes[0]!.error).toContain("reserve capacity exceeded")
+        expect(bsSeen.some((a) => a[0] === "reserve" && a[1] === "rm")).toBe(true)
         await bs.cleanup.dispose(true)
+
+        // When keepOnFail=true, suite failure preserves reserveKey for inspection.
+        bsSeen.length = 0
+        const bsKeep = makeTrackedCleanup({ profile: "p", serverUrl: `http://127.0.0.1:${srv2.port}`, concurrency: 2, warm: true, keepOnFail: true, runId: "err3" })
+        const bsKeepRes = await burstSuite.run(bsKeep.ctx, bsKeep.cleanup)
+        expect(bsKeepRes[0]!.passed).toBe(false)
+        expect(bsSeen.some((a) => a[0] === "reserve" && a[1] === "rm")).toBe(false)
+        await bsKeep.cleanup.dispose(true)
       } finally {
         srv2.stop(true)
       }
