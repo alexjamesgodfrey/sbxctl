@@ -169,6 +169,17 @@ const LAST_RUN: JsonSchema = open(
 /** A name and an address. */
 const NAMED_URL: JsonSchema = open({ name: str("what it is: a port's name, t3, rex ..."), url: str("its address") }, ["name", "url"])
 
+/** A top-level T3 thread's status captured right before sleep. */
+const SLEEP_THREAD: JsonSchema = open(
+  {
+    threadId: str("the thread's id"),
+    status: str("its status when the sandbox slept", { enum: ["completed", "paused", "failed", "limited", "approval", "input", "ready"] }),
+    updatedAt: time("when it last changed"),
+    completedAt: timeOrNull("when its latest terminal run finished, when applicable"),
+  },
+  ["threadId", "status", "updatedAt"],
+)
+
 /** A sandbox as `sbx ls --json` prints it (report.ts, SandboxReport). */
 const SANDBOX: JsonSchema = open(
   {
@@ -190,6 +201,7 @@ const SANDBOX: JsonSchema = open(
     s3EnvironmentId: strOrNull("its environment in its maker's S3 Connect account ([s3]), once linked"),
     gateway: list(NAMED_URL, "its published ports at the profile's gateway ([gateway]), which wake it when opened; absent without one"),
     lastRun: orNull(LAST_RUN, "how its start command ended the last time it ran ([start]); null: no start command, or no run of it has ended yet"),
+    sleepThreads: list(SLEEP_THREAD, "top-level T3 threads and their status captured right before the sandbox slept; absent while awake"),
   },
   ["name", "profile", "status", "kind", "repo", "branch", "workdir", "owner", "provider", "createdAt", "wokeAt", "sleptAt", "wake", "tags", "s3EnvironmentId", "lastRun"],
   "a sandbox",

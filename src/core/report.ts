@@ -4,6 +4,7 @@
  * and what an agent reads from the CLI are the same thing.
  */
 import { gatewayUrls } from "../control/gateway.ts"
+import { parseSleepThreads, type SleepThreadSnapshot } from "../plugins/t3/index.ts"
 import { providersOf, type ProfileConfig, type Root } from "./config.ts"
 import { extraRepos } from "./host.ts"
 import { publishedPorts } from "./plugin.ts"
@@ -103,6 +104,8 @@ export interface SandboxReport {
    * `timedOut` that it ran into its time limit; `unattended`: the wake was a schedule's. null:
    * the profile has no start command, or no run of it has ended and been looked at yet. */
   lastRun: { run: string; exit: number; startedAt: string; endedAt: string; timedOut: boolean; unattended: boolean; stored: string | null } | null
+  /** Top-level T3 threads and their status captured right before the sandbox slept; absent while awake. */
+  sleepThreads?: SleepThreadSnapshot[]
 }
 
 export interface WakeReport {
@@ -139,6 +142,7 @@ const lastRunReport = (sandbox: Sandbox): SandboxReport["lastRun"] => {
 
 export const sandboxReport = (sandbox: Sandbox, profile?: Pick<ProfileConfig, "gateway" | "settings">): SandboxReport => {
   const gateway = profile?.gateway ? gatewayUrls(profile.gateway, sandbox.name, publishedPorts(profile.settings, sandbox.kind)) : []
+  const sleepThreads = sandbox.status === "asleep" ? parseSleepThreads(sandbox.plugins.t3?.sleepThreads) : []
   return {
     name: sandbox.name,
     profile: sandbox.profile,
@@ -158,6 +162,7 @@ export const sandboxReport = (sandbox: Sandbox, profile?: Pick<ProfileConfig, "g
     s3EnvironmentId: typeof sandbox.plugins.s3?.environmentId === "string" ? sandbox.plugins.s3.environmentId : null,
     ...(gateway.length ? { gateway } : {}),
     lastRun: lastRunReport(sandbox),
+    ...(sleepThreads.length ? { sleepThreads } : {}),
   }
 }
 

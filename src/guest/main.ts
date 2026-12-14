@@ -24,6 +24,7 @@ import { daemon } from "./daemon.ts"
 import { mcp } from "./mcp.ts"
 import { s3Link } from "./s3.ts"
 import { FILTERS, sessionsList, sessionsPush, sessionsReceive, sessionsSearch, sessionsShow, type Filter } from "./sessions.ts"
+import { reportT3SleepStatus } from "./t3.ts"
 import { pspCommand, statusCommand } from "./telemetry.ts"
 
 export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
@@ -251,6 +252,14 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
       return 0
     }
     throw new Usage(`sbx s3 has no command ${JSON.stringify(second ?? "")}: link`)
+  }
+  if (first === "t3") {
+    if (second === "report-sleep-status") {
+      strict(argv.slice(2), {})
+      await reportT3SleepStatus()
+      return 0
+    }
+    throw new Usage(`sbx t3 has no command ${JSON.stringify(second ?? "")}`)
   }
   throw new Usage(`no command ${JSON.stringify(first)} in the sandbox's sbx: ${GUEST_COMMANDS.map(([c]) => c.split(" ").slice(0, c.startsWith("sessions") || c.startsWith("s3 ") ? 2 : 1).join(" ")).join(", ")}`)
 }

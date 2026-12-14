@@ -7,14 +7,16 @@ import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { envOf, readStdinText } from "../../core/context.ts"
 import { expandHome, run, say, sleep, sq, STATE_DIR } from "../../core/host.ts"
-import type { ExecResult, ImageStep, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import type { ExecResult, ImageStep, Instance, PluginState, SandboxContext, SandboxInfo, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import caWatch from "./guest/ca-watch.sh" with { type: "text" }
 import postProject from "./guest/post-project.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
 import sessions from "./guest/sessions.py" with { type: "text" }
+import sleepStatus from "./guest/sleep-status.py" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
 import confirmSource from "./t3confirm.swift" with { type: "text" }
 
@@ -47,6 +49,59 @@ const T3_PROVIDERS: Readonly<Record<string, string>> = { claude: "claudeAgent", 
 
 const BASE = "--base-dir /root/.t3"
 const PORT = 3773
+const MAX_SLEEP_THREADS = 64
+const MAX_SLEEP_STATUS_CHARS = 65_536
+const SLEEP_THREAD_STATUSES = new Set(["completed", "paused", "failed", "limited", "approval", "input", "ready"] as const)
+
+export type SleepThreadStatus = "completed" | "paused" | "failed" | "limited" | "approval" | "input" | "ready"
+
+export interface SleepThreadSnapshot {
+  readonly threadId: string
+  readonly status: SleepThreadStatus
+  readonly updatedAt: string
+  readonly completedAt?: string | null
+}
+
+const isIsoTime = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0 && value.length <= 64 && Number.isFinite(Date.parse(value.trim()))
+
+/** Validate pre-sleep thread snapshots captured inside a sandbox before storing or serving them. */
+export const parseSleepThreads = (raw: unknown): SleepThreadSnapshot[] => {
+  if (!Array.isArray(raw)) return []
+  const out: SleepThreadSnapshot[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= MAX_SLEEP_THREADS) break
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue
+    const o = item as Record<string, unknown>
+    const threadId = typeof o.threadId === "string" ? o.threadId.trim() : ""
+    if (!threadId || threadId.length > 256 || seen.has(threadId)) continue
+    const status = typeof o.status === "string" && SLEEP_THREAD_STATUSES.has(o.status as SleepThreadStatus) ? (o.status as SleepThreadStatus) : null
+    if (!status || !isIsoTime(o.updatedAt)) continue
+    const completedAt = isIsoTime(o.completedAt) ? o.completedAt.trim() : o.completedAt === null ? null : undefined
+    seen.add(threadId)
+    out.push({
+      threadId,
+      status,
+      updatedAt: o.updatedAt.trim(),
+      ...(completedAt !== undefined ? { completedAt } : {}),
+    })
+  }
+  return out
+}
+
+const sandboxCaller = (): { profile: string; sandbox: string; owner: string } | null => {
+  const raw = envOf("SBX_SANDBOX_CALLER")
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as { profile?: unknown; sandbox?: unknown; owner?: unknown }
+    return typeof parsed.profile === "string" && typeof parsed.sandbox === "string"
+      ? { profile: parsed.profile, sandbox: parsed.sandbox, owner: typeof parsed.owner === "string" ? parsed.owner : "" }
+      : null
+  } catch {
+    return null
+  }
+}
 
 /** The version of the T3 desktop app on this machine; "" where there is none (a CI runner). */
 const desktopVersion = () => {
@@ -307,6 +362,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       files: [
         { path: "/run/sbx/t3/agents.json", content: JSON.stringify(welcomed(ctx)) },
         { path: "/run/sbx/sessions.d/t3.py", content: sessions },
+        { path: "/run/sbx/t3/sleep-status.py", content: sleepStatus, mode: "755" },
         { path: "/run/sbx/t3/ca-watch.sh", content: caWatch, mode: "700" },
       ],
       steps: [
@@ -346,7 +402,19 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       await pair(ctx, instance, open)
     },
     // Transcripts are copied to the broker host, so they survive `sbx rm`.
+    // Top-level thread states are also captured before T3 shuts down so clients see accurate status while asleep.
     beforeSleep: async (ctx, instance) => {
+      const sleepSnap = await instance.exec("python3 /run/sbx/t3/sleep-status.py 2>/dev/null && touch /run/sbx/t3-sleep-status-saved", { timeoutSeconds: 15 }).catch(() => null)
+      if (sleepSnap && sleepSnap.code === 0) {
+        try {
+          const parsed = JSON.parse(sleepSnap.stdout) as unknown
+          if (Array.isArray(parsed)) {
+            ctx.state.set({ sleepThreads: parseSleepThreads(parsed), sleepCapturedAt: new Date().toISOString() })
+          }
+        } catch {
+          // Leave existing state untouched if output wasn't valid JSON.
+        }
+      }
       const r = await instance.exec(`t3 thread list --json --project ${sq(ctx.sandbox.workdir)} ${BASE}`, { timeoutSeconds: 60 })
       if (r.code !== 0) return
       let list: Thread[]
@@ -393,6 +461,52 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       const hint = ctx.local.get().paired === true ? ` In T3: Settings → Connections → remove ${label} (T3 can't do this for you).` : ""
       ctx.say(`transcripts kept in ${join(STATE_DIR, "archive", ctx.sandbox.name)}.${hint}`)
     },
+    commands: [
+      {
+        name: "t3 _sleep-status",
+        summary: "record pre-sleep top-level thread states pushed from the calling sandbox",
+        internal: true,
+        remote: true,
+        sandbox: true,
+        options: { json: { type: "boolean" } },
+        run: async (ctx) => {
+          const caller = sandboxCaller()
+          if (!caller || caller.profile !== ctx.profile.name) {
+            throw new Error("t3 _sleep-status is only for a sandbox calling its control plane")
+          }
+          if (!ctx.updateState) throw new Error("t3: this command context cannot update shared sandbox state")
+          const raw = await readStdinText()
+          if (raw.length > MAX_SLEEP_STATUS_CHARS) throw new Error(`t3: request exceeds ${MAX_SLEEP_STATUS_CHARS} characters`)
+          let body: { threads?: unknown }
+          try {
+            const parsed = JSON.parse(raw) as unknown
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object")
+            body = parsed as { threads?: unknown }
+          } catch {
+            throw new Error("t3: stdin must be a JSON object: { threads }")
+          }
+          if (!Array.isArray(body.threads)) throw new Error("t3: threads must be an array")
+          const sleepThreads = parseSleepThreads(body.threads)
+          let busy = false
+          for (let attempt = 1; ; attempt++) {
+            try {
+              await ctx.updateState(caller.sandbox, "recording pre-sleep thread status", (_sandbox: SandboxInfo & { readonly status: string }, state: PluginState) => {
+                state.set({ sleepThreads, sleepCapturedAt: new Date().toISOString() })
+              })
+              break
+            } catch (cause) {
+              if (!/is busy/i.test(String(cause))) throw cause
+              if (attempt >= 3) {
+                busy = true
+                break
+              }
+              await sleep(250)
+            }
+          }
+          console.log(JSON.stringify({ ok: true, count: sleepThreads.length, ...(busy ? { skipped: "busy" } : {}) }))
+        },
+      },
+    ],
   }
 }
 

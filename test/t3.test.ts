@@ -5,8 +5,12 @@ import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
-import { autoVersion, buildT3ImageStep, DEFAULT_RELEASE_BASE_URL, t3 } from "../src/plugins/t3/index.ts"
+import type { CommandContext, GuestContribution, Instance, PluginState, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
+import { withRequestContext } from "../src/core/context.ts"
+import { sandboxReport } from "../src/core/report.ts"
+import type { Sandbox } from "../src/core/state.ts"
+import { reportT3SleepStatus } from "../src/guest/t3.ts"
+import { autoVersion, buildT3ImageStep, DEFAULT_RELEASE_BASE_URL, parseSleepThreads, t3 } from "../src/plugins/t3/index.ts"
 
 const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
 
@@ -762,5 +766,287 @@ describe("T3 and the edge CA", () => {
       expect(await watcher.exited).toBe(0)
       expect(alive(server.pid)).toBe(true)
     } finally { server.kill() }
+  })
+})
+
+describe.skipIf(!hasPython)("pre-sleep T3 thread status snapshot", () => {
+  const SCRIPT = join(import.meta.dir, "../src/plugins/t3/guest/sleep-status.py")
+
+  const createSchema = (dbPath: string) => {
+    const db = new Database(dbPath)
+    db.exec(`
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        project_id TEXT,
+        title TEXT,
+        default_provider TEXT,
+        runtime_mode TEXT,
+        interaction_mode TEXT,
+        active_provider_thread_id TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        archived_at TEXT,
+        deleted_at TEXT,
+        payload_json TEXT,
+        provider_instance_id TEXT,
+        fork_run_ids_json TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_runs (
+        run_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        ordinal INTEGER,
+        provider TEXT,
+        provider_thread_id TEXT,
+        status TEXT,
+        requested_at TEXT,
+        completed_at TEXT,
+        payload_json TEXT,
+        provider_instance_id TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_runtime_requests (
+        runtime_request_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        node_id TEXT,
+        provider_turn_id TEXT,
+        kind TEXT,
+        status TEXT,
+        created_at TEXT,
+        resolved_at TEXT,
+        payload_json TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_provider_threads (
+        provider_thread_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        owner_node_id TEXT,
+        provider TEXT,
+        provider_session_id TEXT,
+        status TEXT,
+        first_run_ordinal INTEGER,
+        last_run_ordinal INTEGER,
+        updated_at TEXT,
+        payload_json TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_subagents (
+        subagent_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        run_id TEXT,
+        parent_node_id TEXT,
+        provider TEXT,
+        provider_thread_id TEXT,
+        child_thread_id TEXT,
+        origin TEXT,
+        status TEXT,
+        started_at TEXT,
+        completed_at TEXT,
+        updated_at TEXT,
+        payload_json TEXT,
+        driver TEXT,
+        provider_instance_id TEXT,
+        completion_delivery_state TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_turn_items (
+        turn_item_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        run_id TEXT,
+        node_id TEXT,
+        provider_thread_id TEXT,
+        provider_turn_id TEXT,
+        parent_item_id TEXT,
+        ordinal INTEGER,
+        type TEXT,
+        status TEXT,
+        updated_at TEXT,
+        payload_json TEXT,
+        inline_work_output INTEGER
+      );
+    `)
+    return db
+  }
+
+  test("sleep-status.py classifies completed, paused, approval, input, failed, limited, and excludes archived/subagent threads", () => {
+    const dbPath = join(TMP, "sleep-status.sqlite")
+    const db = createSchema(dbPath)
+    try {
+      db.exec(`
+        -- 1. Completed thread
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, payload_json)
+        VALUES ('th-done', '2026-12-13T08:00:00Z', '2026-12-13T09:05:00Z', '{"lineage":{"relationshipToParent":null,"sideChat":false}}');
+        INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, completed_at)
+        VALUES ('r-done', 'th-done', 1, 'completed', '2026-12-13T09:04:00Z');
+
+        -- 2. Running mid-turn -> paused
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, payload_json)
+        VALUES ('th-running', '2026-12-13T08:00:00Z', '2026-12-13T09:04:00Z', '{"lineage":{}}');
+        INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status)
+        VALUES ('r-run', 'th-running', 1, 'running');
+
+        -- 3. Completed run with awaited background work -> paused
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, payload_json)
+        VALUES ('th-bg', '2026-12-13T08:00:00Z', '2026-12-13T09:03:00Z', '{"lineage":{}}');
+        INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, completed_at)
+        VALUES ('r-bg', 'th-bg', 1, 'completed', '2026-12-13T09:02:00Z');
+        INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, payload_json)
+        VALUES ('pt-bg', 'th-bg', '{"pendingBackgroundTasks":[{"kind":"command","awaited":true}]}');
+
+        -- 4. Pending user_input runtime request -> input
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, payload_json)
+        VALUES ('th-input', '2026-12-13T08:00:00Z', '2026-12-13T09:02:00Z', '{}');
+        INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status)
+        VALUES ('rq-1', 'th-input', 'user_input', 'pending');
+
+        -- 5. Pending approval request + ignored auth_refresh -> approval
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, payload_json)
+        VALUES ('th-approval', '2026-12-13T08:00:00Z', '2026-12-13T09:01:00Z', '{}');
+        INSERT INTO orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, kind, status)
+        VALUES ('rq-2', 'th-approval', 'exec_approval', 'pending'), ('rq-3', 'th-approval', 'auth_refresh', 'pending');
+
+        -- 6. Failed run without usage_limit -> failed
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, payload_json)
+        VALUES ('th-failed', '2026-12-13T08:00:00Z', '2026-12-13T09:00:00Z', '{}');
+        INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, completed_at)
+        VALUES ('r-fail', 'th-failed', 1, 'failed', '2026-12-13T08:59:00Z');
+
+        -- 7. Failed run with usage_limit error -> limited
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, payload_json)
+        VALUES ('th-limited', '2026-12-13T08:00:00Z', '2026-12-13T08:58:00Z', '{}');
+        INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, completed_at)
+        VALUES ('r-lim', 'th-limited', 1, 'failed', '2026-12-13T08:57:00Z');
+        INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, type, status, payload_json)
+        VALUES ('ti-lim', 'th-limited', 'r-lim', 'error', 'failed', '{"failure":{"class":"usage_limit"}}');
+
+        -- Excluded: archived, deleted, subagent, sideChat
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, archived_at, payload_json)
+        VALUES ('th-arch', '2026-12-13T08:00:00Z', '2026-12-13T09:10:00Z', '2026-12-13T09:10:00Z', '{}');
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, deleted_at, payload_json)
+        VALUES ('th-del', '2026-12-13T08:00:00Z', '2026-12-13T09:10:00Z', '2026-12-13T09:10:00Z', '{}');
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, payload_json)
+        VALUES ('th-sub', '2026-12-13T08:00:00Z', '2026-12-13T09:10:00Z', '{"lineage":{"relationshipToParent":"subagent"}}');
+        INSERT INTO orchestration_v2_projection_threads (thread_id, created_at, updated_at, payload_json)
+        VALUES ('th-side', '2026-12-13T08:00:00Z', '2026-12-13T09:10:00Z', '{"lineage":{"sideChat":true}}');
+      `)
+    } finally {
+      db.close()
+    }
+
+    const res = spawnSync("python3", [SCRIPT, dbPath], { encoding: "utf8" })
+    expect(res.status).toBe(0)
+    expect(JSON.parse(res.stdout)).toEqual([
+      { threadId: "th-done", status: "completed", updatedAt: "2026-12-13T09:05:00Z", completedAt: "2026-12-13T09:04:00Z" },
+      { threadId: "th-running", status: "paused", updatedAt: "2026-12-13T09:04:00Z" },
+      { threadId: "th-bg", status: "paused", updatedAt: "2026-12-13T09:03:00Z" },
+      { threadId: "th-input", status: "input", updatedAt: "2026-12-13T09:02:00Z" },
+      { threadId: "th-approval", status: "approval", updatedAt: "2026-12-13T09:01:00Z" },
+      { threadId: "th-failed", status: "failed", updatedAt: "2026-12-13T09:00:00Z", completedAt: "2026-12-13T08:59:00Z" },
+      { threadId: "th-limited", status: "limited", updatedAt: "2026-12-13T08:58:00Z", completedAt: "2026-12-13T08:57:00Z" },
+    ])
+
+    // Missing DB degrades to [] with exit 0.
+    const missing = spawnSync("python3", [SCRIPT, join(TMP, "does-not-exist.sqlite")], { encoding: "utf8" })
+    expect(missing.status).toBe(0)
+    expect(JSON.parse(missing.stdout)).toEqual([])
+  })
+
+  test("t3 _sleep-status, beforeSleep, reportT3SleepStatus, and sandboxReport handle sleepThreads", async () => {
+    expect(
+      parseSleepThreads([
+        { threadId: "t1", status: "paused", updatedAt: "2026-12-13T09:00:00Z" },
+        { threadId: "t1", status: "completed", updatedAt: "2026-12-13T09:01:00Z" },
+        { threadId: "bad", status: "bogus", updatedAt: "2026-12-13T09:00:00Z" },
+        { threadId: "bad-time", status: "completed", updatedAt: "not-a-date" },
+      ]),
+    ).toEqual([{ threadId: "t1", status: "paused", updatedAt: "2026-12-13T09:00:00Z" }])
+
+    const state: Record<string, unknown> = {}
+    const stateBox: PluginState = { get: () => state, set: (patch) => Object.assign(state, patch) }
+    const plugin = t3()
+    const sleepCmd = plugin.commands!.find((c) => c.name === "t3 _sleep-status")!
+    const stdout: string[] = []
+    await withRequestContext(
+      {
+        env: { SBX_SANDBOX_CALLER: JSON.stringify({ profile: "dev", sandbox: "api", owner: "cole" }) },
+        stdin: JSON.stringify({
+          threads: [{ threadId: "t1", status: "completed", updatedAt: "2026-12-13T09:05:00Z", completedAt: "2026-12-13T09:04:00Z" }],
+        }),
+        stdout,
+        stderr: [],
+      },
+      () =>
+        Promise.resolve(
+          sleepCmd.run(
+            {
+              profile: { name: "dev" },
+              say: () => {},
+              updateState: async (_name: string, _what: string, fn: (sb: any, s: PluginState) => any) =>
+                await fn({ name: "api", status: "awake" }, stateBox),
+            } as unknown as CommandContext,
+            { values: { json: true }, positionals: [] },
+          ),
+        ),
+    )
+    expect(JSON.parse(stdout.join(""))).toEqual({ ok: true, count: 1 })
+    expect(state.sleepThreads).toEqual([
+      { threadId: "t1", status: "completed", updatedAt: "2026-12-13T09:05:00Z", completedAt: "2026-12-13T09:04:00Z" },
+    ])
+
+    // beforeSleep captures sleepThreads even if `t3 thread list` fails.
+    const beforeState: Record<string, unknown> = {}
+    await plugin.beforeSleep!(
+      {
+        sandbox: { name: "api", workdir: "/work/app" },
+        state: { get: () => beforeState, set: (patch: Record<string, unknown>) => Object.assign(beforeState, patch) },
+      } as unknown as SandboxContext,
+      {
+        id: "sb-1",
+        exec: async (command: string) => {
+          if (command.includes("sleep-status.py")) {
+            return { code: 0, stdout: '[{"threadId":"t2","status":"paused","updatedAt":"2026-12-13T09:10:00Z"}]', stderr: "" }
+          }
+          return { code: 1, stdout: "", stderr: "t3 down" }
+        },
+      } as unknown as Instance,
+    )
+    expect(beforeState.sleepThreads).toEqual([{ threadId: "t2", status: "paused", updatedAt: "2026-12-13T09:10:00Z" }])
+
+    // reportT3SleepStatus posts captured threads to control plane when reachable.
+    const posted: Array<{ command: string; stdin?: string }> = []
+    await reportT3SleepStatus({
+      config: () => ({ v: 1, version: "0.5.47", commit: "", profile: "dev", sandbox: "api", owner: "cole", bootId: "b1", repo: null, branch: null, workdir: "/work/app", api: "https://sbx.example.com" }),
+      exists: () => true,
+      runScript: () => ({ ok: true, stdout: '[{"threadId":"t3","status":"completed","updatedAt":"2026-12-13T09:12:00Z"}]' }),
+      ask: (async (_cfg: unknown, command: string, _args: ReadonlyArray<string>, _opts?: Record<string, unknown>, stdin?: string) => {
+        posted.push({ command, ...(stdin !== undefined ? { stdin } : {}) })
+        return { ok: true }
+      }) as typeof import("../src/guest/api.ts").ask,
+    })
+    expect(posted).toEqual([
+      {
+        command: "t3 _sleep-status",
+        stdin: JSON.stringify({ threads: [{ threadId: "t3", status: "completed", updatedAt: "2026-12-13T09:12:00Z" }] }),
+      },
+    ])
+
+    // sandboxReport emits sleepThreads ONLY while status === "asleep".
+    const baseSandbox: Sandbox = {
+      name: "api",
+      profile: "dev",
+      repo: null,
+      branch: null,
+      workdir: "/work/app",
+      status: "awake",
+      instanceId: "i-1",
+      snapshotId: null,
+      snapshotHistory: [],
+      createdAt: 1000,
+      wokeAt: 1000,
+      sleptAt: null,
+      plugins: { t3: { sleepThreads: beforeState.sleepThreads } },
+      kind: "dev",
+      owner: "cole",
+      rev: 1,
+    }
+    expect(sandboxReport(baseSandbox).sleepThreads).toBeUndefined()
+    expect(sandboxReport({ ...baseSandbox, status: "asleep", sleptAt: 2000 }).sleepThreads).toEqual([
+      { threadId: "t2", status: "paused", updatedAt: "2026-12-13T09:10:00Z" },
+    ])
   })
 })

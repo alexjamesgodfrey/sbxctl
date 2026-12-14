@@ -114,6 +114,7 @@ case "$1" in
   state) path=/api/connect/link-state; method=GET ;;
   proof) path=/api/connect/link-proof; method=POST ;;
   config) path=/api/connect/relay-config; method=POST ;;
+  preferences) path=/api/connect/preferences; method=POST ;;
 esac
 body=""
 if [ "$method" != GET ]; then
@@ -144,7 +145,7 @@ if [ "$from_cache" = 1 ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then
   code=\${out##*$'\\n'}
   resp=\${out%$'\\n'*}
 fi
-[ "$1" = config ] && rm -f "$cache"
+[ "$1" = preferences ] && rm -f "$cache"
 printf '%s' "$resp"
 case "$code" in 2??) exit 0 ;; *) exit 22 ;; esac`
 
@@ -174,7 +175,7 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     return secretPromise
   }
 
-  const ask = async (instance: Instance, action: "state" | "proof" | "config", body?: unknown) => {
+  const ask = async (instance: Instance, action: "state" | "proof" | "config" | "preferences", body?: unknown) => {
     const done = await instance.exec(`bash -c ${shellQuote(ASK)} ask ${action}`, { ...(body === undefined ? {} : { stdin: JSON.stringify(body) }), timeoutSeconds: 120 })
     if (done.code !== 0) throw new Error(`the sandbox's T3 server did not answer ${action}: ${`${done.stdout} ${done.stderr}`.trim().slice(-300)}`)
     return JSON.parse(done.stdout) as Record<string, unknown>
@@ -264,7 +265,12 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     const email = emailOf(ctx) || (ctx.state.get() as Noted).email
     if (!email) return ctx.say(`s3: no S3 Connect account for ${account()}: [s3] accounts or a sign-in to the control plane names one`)
     const state = await ask(instance, "state")
-    if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
+    if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) {
+      if (state.publishAgentActivity !== true) {
+        await ask(instance, "preferences", { publishAgentActivity: true }).catch(() => {})
+      }
+      return
+    }
     const { challenge } = await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", FLAGS)
     const proof = await ask(instance, "proof", {
       challenge,
@@ -291,6 +297,7 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
       cloudMintPublicKey: made.cloudMintPublicKey,
       endpointRuntime: made.endpointRuntime,
     })
+    await ask(instance, "preferences", { publishAgentActivity: true }).catch(() => {})
     ctx.say(`${ctx.sandbox.name} is in ${email}'s S3 Connect`)
     if (stale.length) {
       const left: Array<{ environmentId: string; email: string }> = []
