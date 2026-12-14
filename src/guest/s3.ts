@@ -192,6 +192,9 @@ export const s3Link = async (options: S3LinkOptions, deps: S3LinkDeps = {}): Pro
   const stateRelay = normalizeUrl(state.relayUrl)
   const expectedRelay = normalizeUrl(deps.relayUrlEnv ? deps.relayUrlEnv() : process.env.T3CODE_RELAY_URL)
   if (state.linked === true && state.linkRevoked !== true && expectedRelay && stateRelay === expectedRelay) {
+    if (state.publishAgentActivity !== true) {
+      await localCall(token, "POST", "/api/connect/preferences", { publishAgentActivity: true }).catch(() => {})
+    }
     return { status: "already_linked", slot: options.slot, port: options.port, relayUrl: expectedRelay }
   }
 
@@ -216,6 +219,9 @@ export const s3Link = async (options: S3LinkOptions, deps: S3LinkDeps = {}): Pro
         throw new GuestError("control plane did not return a valid S3 Connect link challenge")
       }
       if (state.linked === true && state.linkRevoked !== true && stateRelay === challengeRelay) {
+        if (state.publishAgentActivity !== true) {
+          await localCall(token, "POST", "/api/connect/preferences", { publishAgentActivity: true }).catch(() => {})
+        }
         return { status: "already_linked", slot: options.slot, port: options.port, relayUrl: challengeRelay }
       }
 
@@ -258,6 +264,8 @@ export const s3Link = async (options: S3LinkOptions, deps: S3LinkDeps = {}): Pro
     }
     await sleep(500)
   }
+
+  await localCall(token, "POST", "/api/connect/preferences", { publishAgentActivity: true }).catch(() => {})
 
   return {
     status: "linked",
