@@ -2,6 +2,7 @@
 import { Database } from "bun:sqlite"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
+import { parseEnv } from "node:util"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -597,7 +598,21 @@ describe("[t3] app = false", () => {
     expect(autoVersion("0.1.9-preview.20261111.4511", DEFAULT_RELEASE_BASE_URL)).toBe("0.1.9-preview.20261111.4511")
     expect(autoVersion("0.1.15-s3.4", DEFAULT_RELEASE_BASE_URL)).toBe("")
     expect(autoVersion("0.1.15-s3.4", "https://releases.example.com/fork")).toBe("0.1.15-s3.4")
+    expect(autoVersion("0.1.16-s3.8", "https://downloads.bpafreereceipts.com/desktop", { fromS3: true })).toBe("0.1.16-s3.8")
+    expect(autoVersion("0.1.16", "https://downloads.bpafreereceipts.com/desktop", { fromS3: true })).toBe("")
+    expect(autoVersion("0.1.15-nightly.20261207.5864", "https://downloads.bpafreereceipts.com/desktop", { fromS3: true })).toBe("")
     expect(t3({}, { desktopVersion: () => "0.1.15-s3.4" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && t3 --version"])
+
+    // Unpinned image on a custom release feed resolves version from latest-linux*.yml with zero single quotes.
+    const customFeedStep = buildT3ImageStep({ version: "", stripClient: false, releaseBaseUrl: "https://downloads.bpafreereceipts.com/desktop" })
+    const customFeedMatch = /^RUN bash -euo pipefail -c '([^']*)'$/.exec(customFeedStep.commands[0]!)
+    expect(customFeedMatch).not.toBeNull()
+    expect(spawnSync("bash", ["-n"], { input: customFeedMatch![1]!, encoding: "utf8" }).status).toBe(0)
+    expect(customFeedMatch![1]!).toContain("latest-linux.yml")
+    expect(customFeedMatch![1]!).toContain("latest-linux-arm64.yml")
+    expect(customFeedMatch![1]!).toContain("SHA256SUMS")
+    expect(customFeedMatch![1]!).toContain("/opt/t3/release-base-url")
+    expect(customFeedMatch![1]!).not.toContain("npm i -g t3")
 
     expect(() => t3({ version: "bad version" })).toThrow(/invalid version/)
     expect(() => t3({ releaseBaseUrl: "https://bad url" })).toThrow(/invalid releaseBaseUrl/)
@@ -608,9 +623,15 @@ describe("[t3] app = false", () => {
     expect(match).not.toBeNull()
     const inner = match![1]!
     expect(spawnSync("bash", ["-n"], { input: inner, encoding: "utf8" }).status).toBe(0)
-    for (const script of ["boot.sh", "post-project.sh", "stop.sh", "activity.sh"]) {
+    for (const script of ["boot.sh", "post-project.sh", "stop.sh", "ca-watch.sh", "activity.sh"]) {
       expect(spawnSync("bash", ["-n", join(import.meta.dir, `../src/plugins/t3/guest/${script}`)], { encoding: "utf8" }).status).toBe(0)
     }
+    const bootScript = readFileSync(join(import.meta.dir, "../src/plugins/t3/guest/boot.sh"), "utf8")
+    const stopScript = readFileSync(join(import.meta.dir, "../src/plugins/t3/guest/stop.sh"), "utf8")
+    expect(bootScript).toContain("__service-launcher")
+    expect(bootScript).toContain("/root/.t3/service.env")
+    expect(bootScript).toContain("/root/.t3/runtime/service-state.json")
+    expect(stopScript).toContain("t3 __service-launcher")
     const wrapperLine = inner.split("; ").find((part) => part.includes("> /usr/local/bin/t3"))!
     const wrapperOut = join(TMP, "wrapper-t3")
     const ran = spawnSync("sh", ["-c", `bash -euo pipefail -c '${wrapperLine.replace("/usr/local/bin/t3", wrapperOut)}'`], { encoding: "utf8" })
@@ -762,5 +783,63 @@ describe("T3 and the edge CA", () => {
       expect(await watcher.exited).toBe(0)
       expect(alive(server.pid)).toBe(true)
     } finally { server.kill() }
+  })
+})
+
+describe.skipIf(!hasPython || !hasJq)("T3 service-launcher boot helpers", () => {
+  const GUEST = join(import.meta.dir, "../src/plugins/t3/guest")
+  const BOOT = readFileSync(join(GUEST, "boot.sh"), "utf8")
+  const helperFns = BOOT.slice(BOOT.indexOf("t3_wait_edge() {"), BOOT.indexOf("\nT3_DEFAULT_BASE="))
+
+  test("t3_ver_newer compares semver within the same release track and never across tracks", () => {
+    const checkNewer = (a: string, b: string) =>
+      spawnSync("bash", ["-c", `${helperFns}\nt3_ver_newer "$1" "$2"`, "_", a, b], { encoding: "utf8" }).status === 0
+
+    expect(checkNewer("0.1.16-s3.10", "0.1.16-s3.8")).toBe(true)
+    expect(checkNewer("0.1.17-s3.1", "0.1.16-s3.99")).toBe(true)
+    expect(checkNewer("0.1.16-s3.8", "0.1.16-s3.8")).toBe(false)
+    expect(checkNewer("0.1.16-s3.8", "0.1.16-s3.10")).toBe(false)
+    expect(checkNewer("0.1.15-nightly.20261207.5864", "0.1.16-s3.8")).toBe(false)
+    expect(checkNewer("0.1.16-s3.8", "0.1.15-nightly.20261207.5864")).toBe(false)
+    expect(checkNewer("0.1.17", "0.1.16")).toBe(true)
+  })
+
+  test("t3_write_service_env preserves user variables and emits valid service.env lines", () => {
+    const dir = join(TMP, "service-env-test")
+    mkdirSync(join(dir, "t3"), { recursive: true })
+    writeFileSync(join(dir, "t3/service.env"), "# keep comment\nCUSTOM_FOO=bar\nT3CODE_HOST=0.0.0.0\nT3CODE_RELEASE_BASE_URL=https://stale\n")
+    const moved = helperFns.replaceAll("/root/.t3", join(dir, "t3"))
+    const res = spawnSync(
+      "bash",
+      [
+        "-c",
+        `${moved}
+T3_HOST=127.0.0.1
+T3_TAILSCALE_SERVE=true
+T3CODE_SERVER_BROWSER_SANDBOX=0
+T3CODE_ENVIRONMENT_LABEL='sbx "dev"'
+T3CODE_RELAY_URL='https://relay.example.com'
+T3_CUSTOM_FEED=1
+T3_BASE='https://downloads.bpafreereceipts.com/desktop'
+t3_write_service_env`,
+      ],
+      { encoding: "utf8" },
+    )
+    expect(res.status).toBe(0)
+    const content = readFileSync(join(dir, "t3/service.env"), "utf8")
+    expect(content).toContain("# keep comment\nCUSTOM_FOO=bar\n")
+    expect(content).not.toContain("T3CODE_HOST=0.0.0.0")
+    expect(content).not.toContain("https://stale")
+    expect(parseEnv(content)).toMatchObject({
+      CUSTOM_FOO: "bar",
+      T3CODE_HOST: "127.0.0.1",
+      T3CODE_PORT: "3773",
+      T3CODE_NO_BROWSER: "true",
+      T3CODE_TAILSCALE_SERVE: "true",
+      T3CODE_SERVER_BROWSER_SANDBOX: "0",
+      T3CODE_ENVIRONMENT_LABEL: 'sbx "dev"',
+      T3CODE_RELAY_URL: "https://relay.example.com",
+      T3CODE_RELEASE_BASE_URL: "https://downloads.bpafreereceipts.com/desktop",
+    })
   })
 })

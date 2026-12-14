@@ -10,12 +10,13 @@ import { join } from "node:path"
 import * as Effect from "effect/Effect"
 import { withRequestContext } from "../src/core/context.ts"
 import { makeEngine } from "../src/core/engine.ts"
-import type { CommandContext, Instance, PluginState, Registry, SandboxContext } from "../src/core/plugin.ts"
+import type { CommandContext, GuestContribution, Instance, PluginState, Registry, SandboxContext } from "../src/core/plugin.ts"
 import { account } from "../src/core/shared.ts"
 import { Store } from "../src/core/state.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
 import { s3Link, tokenCandidates, type TokenCommand } from "../src/guest/s3.ts"
-import { s3Connect, validateLoopbackProof } from "../src/plugins/s3/index.ts"
+import { DEFAULT_S3_RELEASE_BASE_URL, s3Connect, validateLoopbackProof } from "../src/plugins/s3/index.ts"
+import { DEFAULT_RELEASE_BASE_URL, t3 } from "../src/plugins/t3/index.ts"
 import { fakeProvider } from "./fake-provider.ts"
 
 const makeProof = (port: number, overrides: Record<string, unknown> = {}) => {
@@ -586,5 +587,73 @@ describe("the S3 Connect plugin", () => {
     } finally {
       server.stop(true)
     }
+  })
+
+  test("points t3 at S3 Code's release feed via registry and falls back safely on explicit upstream pins", () => {
+    const baseRegistry = (): Registry => ({
+      agents: [],
+      sessionSources: [],
+      mcpServers: [],
+      lends: [],
+      forwards: [],
+      clientPorts: [],
+      edge: { domains: [], hosts: [], secrets: [] },
+    })
+
+    // Control plane (no desktop version): resolves latest S3 release from latest-linux*.yml instead of npm i -g t3.
+    const reg1 = baseRegistry()
+    const s3Plugin = s3Connect({ relayUrl: RELAY })
+    const t3Unpinned = t3({}, { desktopVersion: () => "" })
+    t3Unpinned.register!({ registry: reg1 } as never)
+    s3Plugin.register!({ registry: reg1 } as never)
+    expect(reg1.t3ReleaseBaseUrl).toBe(DEFAULT_S3_RELEASE_BASE_URL)
+    const imgCmd = t3Unpinned.image!({ registry: reg1 } as never)[0]!.commands[0]!
+    expect(imgCmd).toContain(DEFAULT_S3_RELEASE_BASE_URL)
+    expect(imgCmd).toContain("latest-linux.yml")
+    expect(imgCmd).toContain("SHA256SUMS")
+    expect(imgCmd).not.toContain("npm i -g t3")
+    expect(t3Unpinned.sandbox!({ registry: reg1 } as never)).toEqual({
+      env: { T3CODE_SERVER_BROWSER_SANDBOX: "0", T3CODE_RELEASE_BASE_URL: DEFAULT_S3_RELEASE_BASE_URL },
+    })
+    const guest1 = t3Unpinned.guest!({ registry: reg1, sandbox: { name: "api" } } as never) as GuestContribution
+    expect(guest1.env?.SBX_T3_VERSION).toBe("")
+    expect(guest1.env?.SBX_T3_RELEASE_BASE_URL).toBe(DEFAULT_S3_RELEASE_BASE_URL)
+
+    // Matching S3 desktop version is pinned directly against the S3 feed.
+    const reg2 = baseRegistry()
+    const t3S3Desktop = t3({}, { desktopVersion: () => "0.1.16-s3.8" })
+    t3S3Desktop.register!({ registry: reg2 } as never)
+    s3Plugin.register!({ registry: reg2 } as never)
+    const guest2 = t3S3Desktop.guest!({ registry: reg2, sandbox: { name: "api" } } as never) as GuestContribution
+    expect(guest2.env?.SBX_T3_VERSION).toBe("0.1.16-s3.8")
+    expect(guest2.env?.SBX_T3_RELEASE_BASE_URL).toBe(DEFAULT_S3_RELEASE_BASE_URL)
+    expect(t3S3Desktop.image!({ registry: reg2 } as never)[0]!.commands[0]!).toContain("/v0.1.16-s3.8/SHA256SUMS")
+
+    // Upstream desktop version alongside [s3] is ignored so S3 feed resolves latest S3 Code instead.
+    const reg3 = baseRegistry()
+    const t3UpstreamDesktop = t3({}, { desktopVersion: () => "0.1.15-nightly.20261207.5864" })
+    t3UpstreamDesktop.register!({ registry: reg3 } as never)
+    s3Plugin.register!({ registry: reg3 } as never)
+    const guest3 = t3UpstreamDesktop.guest!({ registry: reg3, sandbox: { name: "api" } } as never) as GuestContribution
+    expect(guest3.env?.SBX_T3_VERSION).toBe("")
+    expect(guest3.env?.SBX_T3_RELEASE_BASE_URL).toBe(DEFAULT_S3_RELEASE_BASE_URL)
+
+    // Explicit upstream sandbox.t3_version pin uses upstream release base URL instead of 404ing S3 feed.
+    const reg4 = baseRegistry()
+    const t3PinnedUpstream = t3({ version: "0.1.15-nightly.20261207.5864" })
+    t3PinnedUpstream.register!({ registry: reg4 } as never)
+    s3Plugin.register!({ registry: reg4 } as never)
+    expect(t3PinnedUpstream.image!({ registry: reg4 } as never)[0]!.commands[0]!).toContain(DEFAULT_RELEASE_BASE_URL)
+    expect(t3PinnedUpstream.sandbox!({ registry: reg4 } as never)).toEqual({ env: { T3CODE_SERVER_BROWSER_SANDBOX: "0" } })
+    const guest4 = t3PinnedUpstream.guest!({ registry: reg4, sandbox: { name: "api" } } as never) as GuestContribution
+    expect(guest4.env?.SBX_T3_VERSION).toBe("0.1.15-nightly.20261207.5864")
+    expect(guest4.env?.SBX_T3_RELEASE_BASE_URL).toBeUndefined()
+
+    // Custom releaseBaseUrl overrides the default S3 feed and invalid URLs throw.
+    const reg5 = baseRegistry()
+    t3Unpinned.register!({ registry: reg5 } as never)
+    s3Connect({ relayUrl: RELAY, releaseBaseUrl: "https://mirror.example/s3/" }).register!({ registry: reg5 } as never)
+    expect(reg5.t3ReleaseBaseUrl).toBe("https://mirror.example/s3")
+    expect(() => s3Connect({ relayUrl: RELAY, releaseBaseUrl: "http://insecure.example/s3" })).toThrow(/release_base_url/)
   })
 })

@@ -29,7 +29,11 @@ export interface S3ConnectOptions {
   readonly account?: string
   /** The team secret of the provider holding the relay's link secret, as S3_LINK_SECRET. */
   readonly secret?: string
+  /** Override base URL for the S3 Code release feed used by sandboxes. */
+  readonly releaseBaseUrl?: string
 }
+
+export const DEFAULT_S3_RELEASE_BASE_URL = "https://downloads.bpafreereceipts.com/desktop"
 
 /** Stand-ins for the network (tests). */
 export interface S3ConnectOverrides {
@@ -151,6 +155,10 @@ case "$code" in 2??) exit 0 ;; *) exit 22 ;; esac`
 export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrides = {}): SandboxPlugin => {
   const relay = String(options.relayUrl ?? "").replace(/\/+$/, "")
   if (!/^https:\/\/[^\s/]+$/.test(relay)) throw new Error(`s3: relay_url is the relay's https address, not ${JSON.stringify(options.relayUrl)}`)
+  const releaseBaseUrl = String(options.releaseBaseUrl ?? DEFAULT_S3_RELEASE_BASE_URL).trim().replace(/\/+$/, "")
+  if (!/^https:\/\/[^\s'"]+$/.test(releaseBaseUrl)) {
+    throw new Error(`s3: release_base_url is the release feed's https address, not ${JSON.stringify(options.releaseBaseUrl)}`)
+  }
   const secretName = options.secret ?? "s3-connect"
   const get = overrides.fetch ?? fetch
   let secretPromise: Promise<string> | undefined
@@ -306,6 +314,7 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     kind: "client",
     register: (ctx) => {
       if (!ctx.registry.clientPorts.some((port) => port.name === "t3")) throw new Error("s3: needs the T3 server in sandboxes: [t3] enabled = true")
+      ctx.registry.t3ReleaseBaseUrl = releaseBaseUrl
       // The tunnel S3 Connect gives the sandbox's T3 server: an address any machine reaches it at
       // (plugins/t3-link links T3 servers through it). Its name comes once the tunnel connects,
       // seconds after the link.

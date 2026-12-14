@@ -316,6 +316,8 @@ export interface Registry {
    * control plane can hand them to others.
    */
   clientAddresses?: Array<{ readonly name: string; readonly url: (sandbox: string, instance: Instance) => Promise<string | undefined> }>
+  /** Standalone release feed for the T3 plugin (set by plugins/s3 so sandboxes run S3 Code builds). */
+  t3ReleaseBaseUrl?: string
   network?: NetworkInfo
   /** Where agents reach their models when a proxy holds the keys (see plugins/models). */
   /** `owner`: whose settings these are (an account name); agents use them only in sandboxes that
