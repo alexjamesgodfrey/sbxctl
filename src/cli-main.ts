@@ -2,7 +2,7 @@
  * Full CLI execution path, loaded on demand by `cli.ts` when fast-path commands don't apply.
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { parse } from "smol-toml"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
@@ -25,7 +25,8 @@ import { sandboxCaller, served } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, profileWithTeam, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withRenamedProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, profileWithTeam, todaysName, tomlPluginPolicyFor, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
+import { assertPluginAllowed, DEFAULT_PLUGIN_POLICY, defaultPluginName, instantiatePreloadedPlugin, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, pluginPolicyProblems, pluginPolicyViolation, preloadExternalPlugin, readCachedMeta, readCachedSubpathVersion, remoteCacheDir, type ExternalPluginSpec } from "./core/external-plugins.ts"
 import { isFinishing, me, releaseHeld, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
@@ -189,13 +190,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     const pinned = pinnedBecause(source)
     // Read it as trusted, to say what is being agreed to; nothing is remembered if that fails.
     process.env.SBX_TRUST = "1"
-    const repo = await loadRepo(source, await loadUser())
+    const repo = await loadRepo(source, await loadUser({ preload: "none" }), { preload: "all" })
     delete process.env.SBX_TRUST
     const only = repo.names.length === 1 ? repo.names[0]! : undefined
     const given = v.base?.includes("=") ? Object.fromEntries(v.base.split(",").map((pair) => pair.split("=") as [string, string])) : v.base && only ? { [only]: v.base } : undefined
     if (v.base && !given) throw fail(`this config has several profiles (${repo.names.join(", ")}): say which builds on what, --base ${repo.names[0]}=PROFILE`)
     trust(source, repo.names, given)
-    const after = await loadRepo(source, await loadUser())
+    const after = await loadRepo(source, await loadUser({ preload: "none" }), { preload: "all" })
     console.log(`trusted ${source.file}`)
     for (const profileName of after.names) {
       try {
@@ -468,6 +469,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     try {
       const loaded = await resolveRoot()
       const profileName = parsed.profile ?? loaded.defaultProfile
+      await loaded.preloadProfile?.(profileName)
       from = {
         profile: profileName,
         commands: addedCommands(loaded.profile(profileName))
@@ -537,6 +539,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const loaded = await loadRoot()
       const profileName = parsed.profile ?? loaded.defaultProfile
       if (!profileName) throw fail(`no profile given and no default profile: \`${prog} ${command} URL\`, with the address of a control plane`)
+      await loaded.preloadProfile?.(profileName)
       const control = loaded.profile(profileName).direct?.control
       if (!control) throw fail(`profile ${profileName} has no control plane ([control] url): it is used with its provider's own credentials, and there is nothing to sign in to. For another one: \`${prog} ${command} URL\``)
       url = control.url
@@ -676,6 +679,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const port = Number(v.port ?? 8321)
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
       const { serve } = await import("./control/server.ts")
+      await Promise.all([root.preloadDefaults?.(), ...root.names.map((n) => root.preloadProfile?.(n))])
       try {
         serve({
           root,
@@ -696,6 +700,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
     case "doorman": {
       const v = values({ port: { type: "string" } }).values
+      await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
       const { doorman } = await import("./core/doorman.ts")
       const profileOf = async (name: string) => {
         // One this machine never saw may be a teammate's: read the registries, then look again.
@@ -734,6 +739,22 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       // For someone signed in to a control plane: the profile they asked about, and no other of this machine's.
       const only = served() ? (parsed.profile ?? root.defaultProfile) : undefined
       const shown = (sandbox: Sandbox) => has(sandbox) && (only === undefined || sandbox.profile === only)
+      const needed = new Set<string>(only !== undefined ? [only] : store.all().map((s) => s.profile))
+      if (!v.local && only === undefined) {
+        for (const n of root.names) {
+          if (root.handed?.[n]) {
+            needed.add(n)
+            continue
+          }
+          try {
+            const d = root.describe?.(n)
+            if (!d || d.shared) needed.add(n)
+          } catch {
+            needed.add(n)
+          }
+        }
+      }
+      await Promise.all([...needed].map((n) => root.preloadProfile?.(n)))
       if (!v.local) await (only === undefined ? checkAll() : checkProfile(only))
       if (v.json) {
         // A profile that could not be read is said in the document too: its sandboxes here are
@@ -812,6 +833,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return exit
       }
       if (action === "ls") {
+        await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
         const counts = new Map<string, number>()
         for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
         if (json) {
@@ -853,7 +875,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return 0
       }
       if (action === "show" && (name ?? parsed.profile)) {
-        const p = root.profile((name ?? parsed.profile)!)
+        const target = (name ?? parsed.profile)!
+        await root.preloadProfile?.(target)
+        const p = root.profile(target)
         console.log(
           JSON.stringify(
             {
@@ -932,6 +956,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       }
       if (action === "history" && name) {
         if (!root.names.includes(name)) throw fail(`no profile called ${name} (see \`${prog} profile ls\`)`)
+        await root.preloadProfile?.(name)
         const state = root.profile(name).state
         if (!state) throw fail(`${name} keeps nothing for its team (it has no [state]): it has no team settings, and no history of them`)
         const changes = await readTeamLog(state, name)
@@ -961,8 +986,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         // A name sbx does not know would be written and then ignored: a typo that does nothing.
         // Taking one out is how such a typo is mended, so `unset` takes any name.
         // A repo's own table is named after the repo: `repo.app '{ panes = [...] }'`.
+        // An external plugin is named after the plugin: `plugins.dotfiles '{ source = "..." }'`.
         const repoTable = /^repo\.[\w.-]+$/.test(key)
-        if (action === "set" && !SETTABLE.includes(key) && !repoTable) {
+        const pluginTable = /^plugins\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(key)
+        if (action === "set" && !SETTABLE.includes(key) && !repoTable && !pluginTable) {
           const nested = /^(preview\.repo|mcp\.servers)\./.test(key)
             ? ` ${key.split(".").slice(0, 2).join(".")} is a table of tables: write [profiles.${name}.${key.split(".").slice(0, 3).join(".")}] in the file itself${key.startsWith("mcp.servers.") ? `, or set the whole table: ${prog} profile set ${name} mcp.servers '{ ${key.split(".")[2]} = { url = "https://..." } }'` : ""}.`
             : ""
@@ -991,10 +1018,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             const problems = lockedProblems((parse(`v = ${literal}`) as { v: unknown }).v, `profiles.${name}`)
             if (problems.length) throw fail(problems[0]!.message)
           }
+          if (key.startsWith("plugin_policy.")) {
+            const subKey = key.slice("plugin_policy.".length)
+            const problems = pluginPolicyProblems({ [subKey]: (parse(`v = ${literal}`) as { v: unknown }).v }, `profiles.${name}`)
+            if (problems.length) throw fail(problems[0]!.message)
+          }
         }
         if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
         const admin = envOf("SBX_PERSON_ADMIN") === "1"
         const personAllowed = PERSON_ONLY.filter((k) => !isLocked(k, locked))
+        if (served()) await root.preloadProfile?.(name)
         // Allow clearing a stale personal setting on a control plane even after it became locked.
         if (served() && action === "unset" && !given.values.team && !admin && !personAllowed.includes(key) && PERSON_ONLY.includes(key)) {
           const state = root.profile(name).state
@@ -1105,6 +1138,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (!name || !to || value !== undefined) throw fail(`usage: ${prog} profile rename NAME NEW_NAME [--json]`)
         if (!PROFILE_RE.test(to)) throw fail(`"${to}" is not a profile name: ${PROFILE_NAME_RULE}`)
         if (to === name) throw fail(`${name} is called that already`)
+        await root.preloadProfile?.(name)
         const sandboxesOf = (profileName: string) => store.all().filter((sandbox) => sandbox.profile === profileName).map((sandbox) => sandbox.name)
         // On a control plane: one made there.
         if (served()) {
@@ -1170,6 +1204,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return 0
       }
       if (action === "rm" && name) {
+        await root.preloadProfile?.(name)
         // On a control plane: one made there.
         if (served()) {
           const manage = await import("./control/manage.ts")
@@ -1213,9 +1248,406 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       }
       throw fail(`usage: ${prog} profile ls | add NAME | show NAME | settings NAME | set NAME SECTION.KEY VALUE [--team] | unset NAME SECTION.KEY [--team] | history NAME | default NAME | rename NAME NEW_NAME | rm NAME`)
     }
+
+    case "plugin": {
+      const [action, ...subRest] = rest
+      if (action === "ls") {
+        const given = parseArgs({ args: subRest, options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
+        if (given.positionals.length) throw fail(`usage: ${prog} plugin ls [--json]`)
+        const json = given.values.json
+        const profileName = parsed.profile ?? root.defaultProfile
+        if (!profileName) throw fail("no profile given and no default profile in the configuration (see `sbx profile ls`)")
+        if (!root.names.includes(profileName)) throw fail(`unknown profile "${profileName}" (see \`${prog} profile ls\`)`)
+        const entries = root.externalPlugins?.(profileName) ?? []
+        const policy = root.pluginPolicy?.(profileName) ?? DEFAULT_PLUGIN_POLICY
+
+        const items: Array<Record<string, unknown>> = []
+        for (const { name, raw, from, baseDir } of entries) {
+          let spec: ExternalPluginSpec | null = null
+          let parseError: string | undefined
+          try {
+            spec = parseExternalPluginEntry(name, raw, (m) => {
+              throw new Error(m)
+            })
+          } catch (cause) {
+            parseError = text(cause)
+          }
+          if (parseError) {
+            items.push({ name, source: "", sourceKind: "unknown", enabled: policy.enabled, from, pluginId: null, kind: null, error: parseError })
+            continue
+          }
+          if (!spec) {
+            const rawSource = typeof raw === "object" && raw !== null && typeof (raw as Record<string, unknown>).source === "string" ? ((raw as Record<string, unknown>).source as string) : ""
+            let sourceKind = "unknown"
+            if (rawSource) {
+              try {
+                sourceKind = parsePluginSource(rawSource, baseDir).kind
+              } catch {}
+            }
+            items.push({ name, source: rawSource, sourceKind, enabled: false, from, pluginId: null, kind: null })
+            continue
+          }
+          let parsedSource: ReturnType<typeof parsePluginSource>
+          try {
+            parsedSource = parsePluginSource(spec.source, baseDir, spec.path)
+          } catch (cause) {
+            items.push({ name, source: spec.source, sourceKind: "unknown", enabled: policy.enabled, from, pluginId: null, kind: null, error: text(cause) })
+            continue
+          }
+          if (!policy.enabled) {
+            items.push({
+              name,
+              source: spec.source,
+              sourceKind: parsedSource.kind,
+              enabled: false,
+              disabledByPolicy: true,
+              from,
+              pluginId: null,
+              kind: null,
+            })
+            continue
+          }
+          const violation = pluginPolicyViolation(policy, name, spec, parsedSource)
+          if (violation) {
+            items.push({
+              name,
+              source: spec.source,
+              sourceKind: parsedSource.kind,
+              enabled: true,
+              blockedByPolicy: true,
+              from,
+              pluginId: null,
+              kind: null,
+              error: violation,
+            })
+            continue
+          }
+          const cached = readCachedMeta(parsedSource)
+          try {
+            // `plugin ls` is read-only (`effect: "read"`): inspect local and already-cached remote
+            // plugins without fetching from the network or running `bun install`.
+            const meta = await preloadExternalPlugin(spec, baseDir, { name, policy, cachedOnly: true })
+            if (!meta) {
+              items.push({
+                name,
+                source: spec.source,
+                sourceKind: parsedSource.kind,
+                enabled: true,
+                cached: false,
+                from,
+                pluginId: null,
+                kind: null,
+                ...(spec.path ? { path: spec.path } : {}),
+                ...(spec.export ? { export: spec.export } : {}),
+              })
+              continue
+            }
+            const plugin = instantiatePreloadedPlugin(name, spec, baseDir, { policy })
+            if (!plugin) throw new Error(`plugin ${name} (${spec.source}) could not be instantiated`)
+            items.push({
+              name,
+              source: spec.source,
+              sourceKind: parsedSource.kind,
+              enabled: true,
+              ...(meta.kind !== "local" ? { cached: true } : {}),
+              from,
+              pluginId: plugin.id,
+              kind: plugin.kind,
+              entry: meta.entry,
+              ...(spec.path ? { path: spec.path } : {}),
+              ...(spec.export ? { export: spec.export } : {}),
+              ...(meta.commit ? { commit: meta.commit } : {}),
+              ...(meta.ref ? { ref: meta.ref } : {}),
+              ...(meta.version ? { version: meta.version } : {}),
+              ...(meta.description ? { description: meta.description } : {}),
+              ...(meta.kind !== "local" ? { cacheDir: meta.cacheDir } : {}),
+            })
+          } catch (cause) {
+            items.push({
+              name,
+              source: spec.source,
+              sourceKind: parsedSource.kind,
+              enabled: true,
+              from,
+              pluginId: null,
+              kind: null,
+              ...(cached?.commit ? { commit: cached.commit } : {}),
+              ...(cached?.version ? { version: cached.version } : {}),
+              ...(cached?.description ? { description: cached.description } : {}),
+              error: text(cause),
+            })
+          }
+        }
+        const policyOut = { enabled: policy.enabled, allowDomains: policy.allowDomains, allowPlugins: policy.allowPlugins }
+        if (json) {
+          printJson({ profile: profileName, pluginPolicy: policyOut, plugins: items })
+          return 0
+        }
+        if (!policy.enabled) {
+          console.log(`external plugins are disabled for profile ${profileName} ([plugin_policy] enabled = false)`)
+        }
+        if (!items.length) {
+          if (policy.enabled) console.log(`no external plugins configured for profile ${profileName}`)
+          return 0
+        }
+        for (const item of items) {
+          const status = item.error
+            ? `error: ${item.error}`
+            : item.disabledByPolicy
+              ? "disabled (by plugin_policy)"
+              : item.enabled === false
+                ? "disabled"
+                : item.cached === false
+                  ? "not cached yet"
+                  : `${item.pluginId} (${item.kind})`
+          const detail = [item.commit ? String(item.commit).slice(0, 12) : undefined, item.version ? `v${item.version}` : undefined, item.from ? `from ${item.from}` : undefined].filter(Boolean).join(", ")
+          console.log(`  ${String(item.name).padEnd(18)} ${String(item.sourceKind).padEnd(8)} ${status}${detail ? `  [${detail}]` : ""}`)
+          if (item.description) console.log(`    ${item.description}`)
+          if (item.source) console.log(`    source: ${item.source}`)
+        }
+        return 0
+      }
+
+      if (action === "add") {
+        const given = parseArgs({
+          args: subRest,
+          options: {
+            name: { type: "string" },
+            path: { type: "string" },
+            export: { type: "string" },
+            options: { type: "string" },
+            defaults: { type: "boolean" },
+            "dry-run": { type: "boolean" },
+            json: { type: "boolean" },
+          },
+          allowPositionals: true,
+          strict: true,
+        })
+        const sourceInput = given.positionals[0]
+        if (!sourceInput || given.positionals.length > 1) {
+          throw fail(`usage: ${prog} plugin add SOURCE [--name NAME] [--path SUBDIR] [--export NAME] [--options TOML] [--defaults] [--dry-run] [--json]`)
+        }
+        const json = given.values.json
+        const dryRun = given.values["dry-run"] ?? false
+        const toDefaults = given.values.defaults ?? false
+        const user = await loadUser({ preload: "none" })
+        if (user && !user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): add plugins there`)
+        const configPath = user?.path ?? join(CONFIG_DIR, "config.toml")
+        const configDir = dirname(configPath)
+        const profileName = toDefaults ? null : (parsed.profile ?? root.defaultProfile)
+        if (!toDefaults) {
+          if (!profileName) throw fail("no profile given and no default profile in the configuration (pass -p PROFILE or --defaults)")
+          if (!user?.names.includes(profileName)) throw fail(`no profile of yours is called ${profileName} (see \`${prog} profile ls\`; or pass --defaults)`)
+        }
+
+        // Parse `--options` as JSON or TOML inline table.
+        let pluginOptions: Record<string, unknown> | undefined
+        if (given.values.options !== undefined) {
+          const rawOpts = given.values.options.trim()
+          let parsedOpts: unknown
+          try {
+            parsedOpts = JSON.parse(rawOpts)
+          } catch {
+            try {
+              parsedOpts = (parse(`v = ${rawOpts}`) as { v: unknown }).v
+            } catch (cause) {
+              throw fail(`--options must be a TOML table (e.g. '{ repo = "you/dotfiles" }') or JSON object: ${text(cause).split("\n")[0]}`)
+            }
+          }
+          if (!parsedOpts || typeof parsedOpts !== "object" || Array.isArray(parsedOpts)) {
+            throw fail(`--options must be a table/object, got ${JSON.stringify(parsedOpts)}`)
+          }
+          pluginOptions = parsedOpts as Record<string, unknown>
+        }
+
+        // Resolve local relative source paths (including `file:./...` and `file:sub`) against cwd so config.toml finds them from any directory.
+        const parsedFromCwd = parsePluginSource(sourceInput, process.cwd(), given.values.path)
+        let storedSource = sourceInput.trim()
+        const isRelativeLocal =
+          storedSource.startsWith("./") ||
+          storedSource.startsWith("../") ||
+          storedSource === "." ||
+          storedSource === ".." ||
+          (storedSource.startsWith("file:") && !storedSource.startsWith("file://") && !storedSource.startsWith("file:/") && !storedSource.startsWith("file:~"))
+        if (parsedFromCwd.kind === "local" && isRelativeLocal) {
+          const relToConfig = relative(configDir, parsedFromCwd.path)
+          storedSource = !relToConfig.startsWith("..") && !isAbsolute(relToConfig) ? `./${relToConfig}` : parsedFromCwd.path
+        }
+
+        const declName = (given.values.name ?? defaultPluginName(sourceInput, given.values.path)).trim()
+        if (!PLUGIN_DECL_NAME_RE.test(declName)) {
+          throw fail(`plugin name "${declName}" must be letters, digits, dots, dashes or underscores, starting with a letter or digit`)
+        }
+        const entry: ExternalPluginSpec = {
+          source: storedSource,
+          ...(given.values.path ? { path: given.values.path } : {}),
+          ...(given.values.export ? { export: given.values.export } : {}),
+          ...(pluginOptions && Object.keys(pluginOptions).length ? { options: pluginOptions } : {}),
+        }
+        const policy = toDefaults
+          ? tomlPluginPolicyFor(user?.toml ?? {})
+          : (root.pluginPolicy?.(profileName!) ?? DEFAULT_PLUGIN_POLICY)
+        assertPluginAllowed(policy, declName, entry, parsePluginSource(entry.source, configDir, entry.path))
+
+        if (dryRun) {
+          // Validate that options can be serialized as TOML even on --dry-run.
+          withPlugin("", toDefaults ? "defaults" : { profile: profileName! }, declName, entry)
+          const out = {
+            name: declName,
+            profile: profileName,
+            defaults: toDefaults,
+            source: storedSource,
+            sourceKind: parsedFromCwd.kind,
+            ...(entry.path ? { path: entry.path } : {}),
+            ...(entry.export ? { export: entry.export } : {}),
+            ...(entry.options ? { options: entry.options } : {}),
+            file: configPath,
+            dryRun: true,
+          }
+          if (json) printJson(out)
+          else say(`would add plugin ${declName} (${storedSource}) to ${toDefaults ? "[defaults]" : `profile ${profileName}`} in ${configPath}`)
+          return 0
+        }
+
+        // Install and validate the plugin (including policy & sbx-plugin.toml manifest) before changing config.toml.
+        const { plugin, meta } = await loadExternalPlugin(declName, entry, configDir, { policy, say })
+        const before = existsSync(configPath) ? readFileSync(configPath, "utf8") : ""
+        const after = withPlugin(before, toDefaults ? "defaults" : { profile: profileName! }, declName, entry)
+        mkdirSync(configDir, { recursive: true })
+        const copy = before ? keepCopy(configPath, before) : undefined
+        writeFileSync(configPath, after, { mode: 0o600 })
+        say(`added plugin ${declName} (${plugin.id}, ${plugin.kind}, v${meta.manifest.version}) to ${toDefaults ? "[defaults]" : `profile ${profileName}`} in ${configPath}`)
+        if (json) {
+          printJson({
+            name: declName,
+            profile: profileName,
+            defaults: toDefaults,
+            source: storedSource,
+            sourceKind: parsedFromCwd.kind,
+            pluginId: plugin.id,
+            pluginKind: plugin.kind,
+            entry: meta.entry,
+            ...(meta.commit ? { commit: meta.commit } : {}),
+            ...(meta.ref ? { ref: meta.ref } : {}),
+            ...(meta.version ? { version: meta.version } : {}),
+            ...(meta.description ? { description: meta.description } : {}),
+            ...(entry.path ? { path: entry.path } : {}),
+            ...(entry.export ? { export: entry.export } : {}),
+            ...(entry.options ? { options: entry.options } : {}),
+            file: configPath,
+            ...(copy ? { copy } : {}),
+            dryRun: false,
+          })
+        }
+        return 0
+      }
+
+      if (action === "update") {
+        const given = parseArgs({ args: subRest, options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
+        if (given.positionals.length > 1) throw fail(`usage: ${prog} plugin update [NAME] [--json]`)
+        const onlyName = given.positionals[0]
+        const json = given.values.json
+        const profileName = parsed.profile ?? root.defaultProfile
+        if (!profileName) throw fail("no profile given and no default profile in the configuration (see `sbx profile ls`)")
+        if (!root.names.includes(profileName)) throw fail(`unknown profile "${profileName}" (see \`${prog} profile ls\`)`)
+        const entries = root.externalPlugins?.(profileName) ?? []
+        const policy = root.pluginPolicy?.(profileName) ?? DEFAULT_PLUGIN_POLICY
+        if (!policy.enabled) {
+          throw fail(`external plugins are disabled for profile ${profileName} ([plugin_policy] enabled = false)`)
+        }
+        const allNames = entries.map((e) => e.name)
+        if (onlyName && !allNames.includes(onlyName)) {
+          throw fail(`profile ${profileName} has no external plugin called "${onlyName}" (configured: ${allNames.join(", ") || "none"})`)
+        }
+        const targets = onlyName ? entries.filter((e) => e.name === onlyName) : entries
+        // Parse, policy-check, and snapshot every target's pre-update commit/digest/subpath-version
+        // BEFORE refreshing any shared monorepo cache directory.
+        const prepared = targets.map(({ name: pluginName, raw, baseDir }) => {
+          const spec = parseExternalPluginEntry(pluginName, raw, (m) => {
+            throw fail(m)
+          })
+          if (!spec) return { pluginName, baseDir, spec: null as ExternalPluginSpec | null }
+          const parsedSource = parsePluginSource(spec.source, baseDir, spec.path)
+          assertPluginAllowed(policy, pluginName, spec, parsedSource)
+          const beforeMeta = readCachedMeta(parsedSource)
+          const beforeVersion = readCachedSubpathVersion(parsedSource)
+          return { pluginName, baseDir, spec, parsedSource, beforeMeta, beforeVersion }
+        })
+        const refreshedDirs = new Set<string>()
+        const results: Array<Record<string, unknown>> = []
+        for (const item of prepared) {
+          if (!item.spec || !item.parsedSource) {
+            results.push({ name: item.pluginName, source: "", sourceKind: "unknown", updated: false, skipped: true, reason: "disabled" })
+            continue
+          }
+          const { pluginName, baseDir, spec, parsedSource, beforeMeta, beforeVersion } = item
+          if (parsedSource.kind === "local") {
+            results.push({ name: pluginName, source: spec.source, sourceKind: "local", updated: false, skipped: true, reason: "local path is always loaded directly from disk" })
+            continue
+          }
+          const cacheKey = remoteCacheDir(parsedSource)
+          const shouldRefresh = !cacheKey || !refreshedDirs.has(cacheKey)
+          const { plugin, meta } = await loadExternalPlugin(pluginName, spec, baseDir, { policy, refresh: shouldRefresh, say })
+          if (cacheKey) refreshedDirs.add(cacheKey)
+          const versionAfter = meta.manifest.version
+          const changed =
+            !beforeMeta ||
+            beforeMeta.commit !== meta.commit ||
+            beforeMeta.digest !== meta.digest ||
+            beforeVersion !== versionAfter
+          results.push({
+            name: pluginName,
+            source: spec.source,
+            sourceKind: parsedSource.kind,
+            pluginId: plugin.id,
+            updated: true,
+            changed,
+            ...(beforeMeta?.commit ? { commitBefore: beforeMeta.commit } : {}),
+            ...(meta.commit ? { commitAfter: meta.commit } : {}),
+            ...(beforeVersion ? { versionBefore: beforeVersion } : {}),
+            ...(versionAfter ? { versionAfter } : {}),
+          })
+          say(`updated plugin ${pluginName} (${plugin.id})${meta.commit ? ` at ${meta.commit.slice(0, 12)}` : versionAfter ? ` v${versionAfter}` : ""}`)
+        }
+        if (json) {
+          printJson({ profile: profileName, updated: results })
+          return 0
+        }
+        if (!results.length) console.log(`no external plugins configured for profile ${profileName}`)
+        return 0
+      }
+
+      if (action === "rm") {
+        const given = parseArgs({ args: subRest, options: { defaults: { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: true, strict: true })
+        const pluginName = given.positionals[0]
+        if (!pluginName || given.positionals.length > 1) throw fail(`usage: ${prog} plugin rm NAME [--defaults] [--json]`)
+        const json = given.values.json
+        const fromDefaults = given.values.defaults ?? false
+        const user = await loadUser({ preload: "none" })
+        if (!user) throw fail(`no configuration in ${CONFIG_DIR}`)
+        if (!user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): remove plugins there`)
+        const profileName = fromDefaults ? null : (parsed.profile ?? root.defaultProfile)
+        if (!fromDefaults && !profileName) throw fail("no profile given and no default profile in the configuration (pass -p PROFILE or --defaults)")
+        const before = readFileSync(user.path, "utf8")
+        const after = withoutPlugin(before, fromDefaults ? "defaults" : { profile: profileName! }, pluginName)
+        if (after === before) {
+          const inDefaults = !fromDefaults && user.toml?.defaults?.plugins && pluginName in (user.toml.defaults.plugins as Record<string, unknown>)
+          const hint = inDefaults ? ` (it is declared in [defaults.plugins]: pass --defaults to remove it for every profile, or set [profiles.${profileName}.plugins.${pluginName}] enabled = false)` : ""
+          throw fail(`no external plugin called "${pluginName}" in ${fromDefaults ? "[defaults.plugins]" : `profile ${profileName}`}${hint}`)
+        }
+        const copy = keepCopy(user.path, before)
+        writeFileSync(user.path, after, { mode: 0o600 })
+        say(`removed plugin ${pluginName} from ${fromDefaults ? "[defaults]" : `profile ${profileName}`} in ${user.path}`)
+        if (json) printJson({ name: pluginName, profile: profileName, defaults: fromDefaults, removed: true, file: user.path, copy })
+        return 0
+      }
+
+      throw fail(`usage: ${prog} plugin add SOURCE [--name NAME] [--path SUBDIR] [--export NAME] [--options TOML] [--defaults] [--dry-run] [--json] | ls [--json] | update [NAME] [--json] | rm NAME [--defaults] [--json]`)
+    }
   }
 
   const profileName = pickProfile(root, store, parsed)
+  await root.preloadProfile?.(profileName)
   const name = () => {
     const first = firstPositional(rest)
     if (!first) throw fail(`usage: ${prog} ${command} NAME`)
@@ -1861,6 +2293,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       // Every sandbox with a schedule, of every profile.
       if (sandbox === undefined) {
         if (setting || v.off || v.tz) throw fail(usage)
+        await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
         await syncShared()
         const scheduled = store.all().filter((s) => wakeReport(s) !== null)
         const profiles = [...new Set(scheduled.map((s) => s.profile))]

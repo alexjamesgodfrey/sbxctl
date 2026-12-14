@@ -11,6 +11,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { parse } from "smol-toml"
 import { loadRoot } from "./config.ts"
+import { PLUGIN_DECL_KEYS, PLUGIN_DECL_NAME_RE, pluginPolicyProblems } from "./external-plugins.ts"
 import { CONFIG_DIR, STATE_DIR } from "./host.ts"
 import { findRepo, trustOf, type RepoSource } from "./repo.ts"
 import { FILE_KEYS, isSetting, PROFILE_KEYS, SETTABLE } from "./settings.ts"
@@ -167,6 +168,11 @@ export const lockedPatternProblem = (raw: string): string | undefined => {
     if (/^[\w.-]+$/.test(key)) return undefined
     return `"${raw}" in locked is not a valid repo name`
   }
+  if (section === "plugins") {
+    if (!key) return `write "plugins.*" to lock every external plugin, or "plugins.<name>" for one plugin`
+    if (PLUGIN_DECL_NAME_RE.test(key)) return undefined
+    return `"${raw}" in locked is not a valid plugin name`
+  }
   if (isSetting(section, key)) return undefined
   if (canonical.startsWith("mcp.servers.")) return `write "mcp.servers" to lock [mcp.servers], or "mcp.*" for all of [mcp]`
   if (canonical.startsWith("opencode.providers.")) return `write "opencode.providers" to lock [opencode.providers], or "opencode.*" for all of [opencode]`
@@ -218,6 +224,33 @@ const unknownIn = (table: Table, at: string, add: (setting: string, message: str
     }
     if (section === "repo") {
       repos(value, "repo")
+      continue
+    }
+    if (section === "plugin_policy") {
+      for (const problem of pluginPolicyProblems(value, at)) add(problem.setting, problem.message, problem.level)
+      continue
+    }
+    if (section === "plugins") {
+      for (const [pluginName, cfg] of Object.entries(value)) {
+        if (!PLUGIN_DECL_NAME_RE.test(pluginName)) {
+          add(`plugins.${pluginName}`, `[${at}.plugins.${pluginName}] is not a valid plugin name (letters, digits, dots, dashes and underscores)`, "error")
+          continue
+        }
+        if (typeof cfg === "string" || cfg === false) continue
+        if (!isTable(cfg)) {
+          add(`plugins.${pluginName}`, `[${at}.plugins.${pluginName}] must be a table with source = "...", a source string, or false`, "error")
+          continue
+        }
+        for (const key of Object.keys(cfg)) {
+          if (!(PLUGIN_DECL_KEYS as ReadonlyArray<string>).includes(key)) {
+            add(
+              `plugins.${pluginName}.${key}`,
+              `[${at}.plugins.${pluginName}] has unknown key ${key} (allowed: ${PLUGIN_DECL_KEYS.join(", ")}).${meant(key, PLUGIN_DECL_KEYS)}`,
+              "error",
+            )
+          }
+        }
+      }
       continue
     }
     // Each server's own keys are checked when the profile is resolved (plugins/mcp).
@@ -276,10 +309,13 @@ export const checkConfig = async (cwd: string = process.cwd()): Promise<ConfigRe
   // A file that does not parse was already said; loading it would only say so again, less well.
   if (!problems.some((p) => p.level === "error")) {
     try {
-      const root = await loadRoot(cwd)
+      // Never fetch remote plugins or write cache files during `config check`: validate syntax,
+      // local plugins, and already-cached remote plugins only.
+      const root = await loadRoot(cwd, { preload: "cached" })
       defaultProfile = root.defaultProfile || null
       for (const name of root.names) {
         try {
+          await root.preloadProfile?.(name, { cachedOnly: true })
           root.profile(name)
           profiles.push({ name, ok: true })
         } catch (cause) {

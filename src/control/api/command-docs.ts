@@ -855,6 +855,61 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     ),
     effect: "destroy",
   },
+  "plugin ls": {
+    title: "List external plugins",
+    list: { items: "plugins", key: ["name"], text: ["name", "source", "pluginId", "kind"] },
+    output: open(
+      {
+        profile: str("the profile"),
+        pluginPolicy: open(
+          {
+            enabled: bool("whether external plugins are enabled for this profile"),
+            allowDomains: strings("allowed host patterns (\"*\", \"local\", \"npm\", \"github.com\", \"*.acme.com\")"),
+            allowPlugins: list(
+              open(
+                {
+                  name: str("allowlisted plugin declaration name"),
+                  source: str("exact allowlisted source link"),
+                  path: str("optional subpath inside the source package"),
+                },
+                ["name", "source"],
+              ),
+              "optional exact list of allowed plugins (empty means no per-plugin restriction)",
+            ),
+          },
+          ["enabled", "allowDomains", "allowPlugins"],
+        ),
+        plugins: list(
+          open(
+            {
+              name: str("its declaration name in [plugins.NAME]"),
+              source: str("its declared source link"),
+              sourceKind: str("local, git, npm, tarball or unknown"),
+              enabled: bool("whether it is enabled for this profile"),
+              cached: bool("for remote plugins: whether the package is already cached on disk"),
+              disabledByPolicy: bool("true when disabled by [plugin_policy] enabled = false"),
+              blockedByPolicy: bool("true when blocked by [plugin_policy] allow_domains or allow_plugins"),
+              from: str("which config layer declared it"),
+              pluginId: strOrNull("the resolved SandboxPlugin id; null when disabled or failed"),
+              kind: strOrNull("the resolved SandboxPlugin kind; null when disabled or failed"),
+              entry: str("resolved entry file on disk"),
+              path: str("configured subpath inside the package"),
+              export: str("configured export name"),
+              commit: str("for git: cached commit SHA"),
+              ref: str("for git: configured ref"),
+              version: str("package version from sbx-plugin.toml, where known"),
+              description: str("package description from sbx-plugin.toml, where known"),
+              cacheDir: str("for remote plugins: cache directory on disk"),
+              error: str("why it failed to load, if it did"),
+            },
+            ["name", "source", "sourceKind", "enabled", "from", "pluginId", "kind"],
+          ),
+          "the external plugins declared for the profile",
+        ),
+      },
+      ["profile", "pluginPolicy", "plugins"],
+    ),
+  },
   "team ls": {
     title: "Who may sign in to the control plane",
     list: { items: "members", key: ["email"], text: ["email", "name", "from"] },

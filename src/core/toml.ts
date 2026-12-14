@@ -10,7 +10,18 @@
  * where <base> is the profile of yours that the repo's profile `extends`.
  */
 import { readFileSync } from "node:fs"
+import { dirname } from "node:path"
 import { checkZone, parseCron } from "./wake.ts"
+import {
+  DEFAULT_PLUGIN_POLICY,
+  instantiatePreloadedPlugin,
+  parsePluginPolicy,
+  PLUGIN_DECL_KEYS,
+  PLUGIN_DECL_NAME_RE,
+  preloadExternalPlugin,
+  type ExternalPluginSpec,
+  type PluginPolicy,
+} from "./external-plugins.ts"
 import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
@@ -39,7 +50,7 @@ import { cloudflareState } from "../state/cloudflare.ts"
 import { fileState } from "../state/file.ts"
 import { nitro } from "../providers/nitro/index.ts"
 import { PROFILE_NAME_RULE } from "./names.ts"
-import { missingBase, PROFILE_RE, resolveProfile, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
+import { missingBase, PROFILE_RE, resolveProfile, type ExternalPluginEntry, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
 import type { SecretProvider } from "./secrets.ts"
@@ -273,6 +284,14 @@ export const DEFAULTS: Record<string, Section> = {
   // In-sandbox telemetry daemon: tracks hardware usage and Program Status Protocol (OSC 7501)
   // agent status, reporting to the control plane database.
   telemetry: { enabled: false, interval_seconds: 15, retention_hours: 168 },
+  // External plugins loaded from a source link (git URL, GitHub owner/repo, npm package, tarball
+  // URL, or local directory): [plugins.NAME] source = "...", enabled = true, path = "", export = "", options = {}.
+  plugins: {},
+  // Policy for external plugins ([plugins.*]), lockable via `locked = ["plugin_policy.*"]`.
+  // enabled = false disables all external plugins; allow_domains restricts sources ("*" allows all;
+  // otherwise host patterns like "github.com" / "*.acme.com", "local", and "npm"; [] blocks all);
+  // allow_plugins (when non-empty) restricts loading to exact { name, source, path? } entries.
+  plugin_policy: { enabled: true, allow_domains: ["*"], allow_plugins: [] },
 }
 
 const isTable = (v: unknown): v is Section => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -315,6 +334,15 @@ export const renamed = (layer: Section): Section => {
     if (!Object.keys(out[from]).length) delete out[from]
     if (out[to] === undefined) out[to] = {}
     if (isTable(out[to]) && out[to][key] === undefined) out[to][key] = value
+  }
+  // Normalize plugin shorthand (`name = "SOURCE"` -> `{ source: "SOURCE", enabled: true }`,
+  // `name = false` -> `{ enabled: false }`) so [defaults.plugins.NAME] and [profiles.P.plugins.NAME]
+  // merge key-by-key cleanly and a profile string shorthand re-enables a disabled default.
+  if (isTable(out.plugins)) {
+    for (const [name, value] of Object.entries(out.plugins)) {
+      if (typeof value === "string") out.plugins[name] = { source: value, enabled: true }
+      else if (value === false) out.plugins[name] = { enabled: false }
+    }
   }
   return out
 }
@@ -402,6 +430,12 @@ export interface Yours {
   readonly personal?: boolean
   /** A person's own MCP servers in a shared profile, kept apart from the team's (`ownServers`). */
   readonly mcpServers?: Section
+  /** Directory of the config file being resolved (for relative local plugin paths). */
+  readonly configDir?: string
+  /** Per-plugin base directory override (when a repo profile inherits plugins from the user's config). */
+  readonly pluginBaseDirs?: Readonly<Record<string, string>>
+  /** True during `sbx config check`: allow uncached remote plugins without network fetch. */
+  readonly allowUncachedPlugins?: boolean
 }
 
 /** The settings of a profile that name an AWS sign-in on this machine: `aws_profile` is each one's default. */
@@ -959,6 +993,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
             retentionHours: c.telemetry!.retention_hours,
           }),
         ),
+      ...resolveExternalPlugins(c.plugins, parsePluginPolicy(c.plugin_policy, refuse), yours, refuse),
     ],
     cpu: sandbox.cpu,
     memoryMiB: sandbox.memory,
@@ -1136,17 +1171,270 @@ export const withCatalog = (file: Section, catalog: Catalog | undefined): { file
   return { file: { ...file, defaults, profiles }, stored }
 }
 
+const yoursWithDir = (file: Section | undefined, path: string): Yours => ({
+  ...yoursOf(file, path),
+  ...(path ? { configDir: dirname(path) } : {}),
+})
+
+/** Parse and validate one `[plugins.<name>]` entry; null when `enabled = false`. */
+export const parseExternalPluginEntry = (
+  pluginName: string,
+  raw: unknown,
+  refuse: (message: string) => never,
+): ExternalPluginSpec | null => {
+  if (!PLUGIN_DECL_NAME_RE.test(pluginName)) {
+    refuse(`[plugins.${pluginName}] name must be letters, digits, dots, dashes or underscores, starting with a letter or digit`)
+  }
+  const entry = typeof raw === "string" ? { source: raw } : raw === false ? { enabled: false } : raw
+  if (!isTable(entry)) {
+    refuse(`[plugins.${pluginName}] must be a table with source = "...", a source string, or false, not ${JSON.stringify(raw)}`)
+  }
+  for (const key of Object.keys(entry)) {
+    if (!(PLUGIN_DECL_KEYS as ReadonlyArray<string>).includes(key)) {
+      refuse(`[plugins.${pluginName}] has unknown key ${JSON.stringify(key)} (allowed: ${PLUGIN_DECL_KEYS.join(", ")})`)
+    }
+  }
+  if (entry.enabled !== undefined && typeof entry.enabled !== "boolean") {
+    refuse(`[plugins.${pluginName}] enabled must be true or false, not ${JSON.stringify(entry.enabled)}`)
+  }
+  if (entry.enabled === false) return null
+  if (typeof entry.source !== "string" || !entry.source.trim()) {
+    refuse(`[plugins.${pluginName}] needs source = "<git URL, owner/repo, npm package, URL, or local path>"`)
+  }
+  if (entry.path !== undefined && typeof entry.path !== "string") {
+    refuse(`[plugins.${pluginName}] path must be a relative path string, not ${JSON.stringify(entry.path)}`)
+  }
+  if (entry.export !== undefined && typeof entry.export !== "string") {
+    refuse(`[plugins.${pluginName}] export must be an export name string, not ${JSON.stringify(entry.export)}`)
+  }
+  if (entry.options !== undefined && !isTable(entry.options)) {
+    refuse(`[plugins.${pluginName}] options must be a table, not ${JSON.stringify(entry.options)}`)
+  }
+  return {
+    source: entry.source.trim(),
+    ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
+    ...(entry.path ? { path: entry.path } : {}),
+    ...(entry.export ? { export: entry.export } : {}),
+    ...(entry.options ? { options: entry.options } : {}),
+  }
+}
+
+const resolveExternalPlugins = (pluginsSection: unknown, policy: PluginPolicy, yours: Yours, refuse: (message: string) => never) => {
+  if (!policy.enabled) return []
+  if (pluginsSection === undefined) return []
+  if (!isTable(pluginsSection)) refuse(`[plugins] must be a table of plugins: [plugins.NAME]`)
+  const defaultDir = yours.configDir ?? process.cwd()
+  const out = []
+  for (const [pluginName, raw] of Object.entries(pluginsSection)) {
+    const spec = parseExternalPluginEntry(pluginName, raw, refuse)
+    if (!spec) continue
+    const baseDir = yours.pluginBaseDirs?.[pluginName] ?? defaultDir
+    try {
+      const instantiated = instantiatePreloadedPlugin(pluginName, spec, baseDir, {
+        allowUncached: yours.allowUncachedPlugins,
+        policy,
+      })
+      if (instantiated) out.push(instantiated)
+    } catch (cause) {
+      refuse(`[plugins.${pluginName}] ${cause instanceof Error ? cause.message : String(cause)}`)
+    }
+  }
+  return out
+}
+
+/** Resolve merged `[plugin_policy]` for one profile (or `[defaults]` when `profileName` is omitted) in a user `config.toml`. */
+export const tomlPluginPolicyFor = (file: Section, profileName?: string): PluginPolicy => {
+  const sections = profileName
+    ? layered(file, profileName)
+    : (merge(DEFAULTS, renamed(file.defaults ?? {})) as Record<string, Section>)
+  return parsePluginPolicy(sections.plugin_policy, (message) => {
+    throw new SbxError({ message: `${profileName ? `profile ${profileName}` : "[defaults]"}: ${message}` })
+  })
+}
+
+/** Resolve merged `[plugin_policy]` for one profile in a repo `config.toml` (respecting `locked` and layering). */
+const repoPluginPolicyFor = (
+  file: Section,
+  source: RepoSource,
+  user: Root | null,
+  bases: Readonly<Record<string, string>>,
+  profileName: string,
+): PluginPolicy => {
+  const own: Section = file.profiles?.[profileName] ?? {}
+  const locked = checkedLocked(() => {
+    throw new SbxError({ message: `profile ${profileName} (${source.file}): invalid locked` })
+  }, mergeLocked(file.defaults?.locked, own.locked))
+  const shared = sharedIn(own, file.defaults)
+  const yoursAll: Section = user?.toml?.profiles?.[profileName] ?? {}
+  const { kept } = filterPersonal(yoursAll, { ...(shared ? { allowed: MACHINE_ONLY } : {}), locked, keepExtends: true })
+  const mine: Section = shared ? ownServers(kept).kept : kept
+  const baseName: string | undefined = bases[profileName] ?? mine.extends ?? own.extends
+  const layers: Section[] = [DEFAULTS]
+  if (baseName && user?.toml?.profiles?.[baseName]) {
+    layers.push(withoutLocked(user.toml.defaults), withoutLocked(user.toml.profiles[baseName]))
+  }
+  layers.push(file.defaults ?? {}, own, mine)
+  const merged = layers.reduce(merge) as Record<string, Section>
+  return parsePluginPolicy(merged.plugin_policy, (message) => {
+    throw new SbxError({ message: `profile ${profileName} (${source.file}): ${message}` })
+  })
+}
+
+/** Collect merged external plugin entries (with owning layer and `baseDir`) for one profile in a user `config.toml`. */
+const tomlExternalPluginsFor = (file: Section, path: string, profileName: string): ExternalPluginEntry[] => {
+  const dir = dirname(path)
+  const defaults = renamed(file.defaults ?? {})
+  const own = renamed(file.profiles?.[profileName] ?? {})
+  const defaultPlugins = isTable(defaults.plugins) ? defaults.plugins : {}
+  const ownPlugins = isTable(own.plugins) ? own.plugins : {}
+  const merged = merge(defaultPlugins, ownPlugins)
+  return Object.entries(merged).map(([name, raw]) => ({
+    name,
+    raw,
+    from: name in ownPlugins ? "yours" : "your defaults",
+    baseDir: dir,
+  }))
+}
+
+/** Collect merged external plugin entries (with owning layer and per-plugin `baseDir`) for one profile in a repo `config.toml`. */
+const repoExternalPluginsFor = (
+  file: Section,
+  source: RepoSource,
+  user: Root | null,
+  bases: Readonly<Record<string, string>>,
+  profileName: string,
+): ExternalPluginEntry[] => {
+  const own: Section = file.profiles?.[profileName] ?? {}
+  const locked = checkedLocked(() => {
+    throw new SbxError({ message: `profile ${profileName} (${source.file}): invalid locked` })
+  }, mergeLocked(file.defaults?.locked, own.locked))
+  const shared = sharedIn(own, file.defaults)
+  const yoursAll: Section = user?.toml?.profiles?.[profileName] ?? {}
+  const { kept } = filterPersonal(yoursAll, { ...(shared ? { allowed: MACHINE_ONLY } : {}), locked, keepExtends: true })
+  const mine: Section = shared ? ownServers(kept).kept : kept
+  const baseName: string | undefined = bases[profileName] ?? mine.extends ?? own.extends
+  const repoDir = dirname(source.file)
+  const userDir = user?.path ? dirname(user.path) : repoDir
+
+  const layerSpecs: Array<{ from: string; data: Section; dir: string }> = []
+  if (baseName && user?.toml?.profiles?.[baseName]) {
+    layerSpecs.push(
+      { from: "your defaults", data: withoutLocked(user.toml.defaults), dir: userDir },
+      { from: `your ${baseName}`, data: withoutLocked(user.toml.profiles[baseName]), dir: userDir },
+    )
+  }
+  layerSpecs.push(
+    { from: "repo defaults", data: file.defaults ?? {}, dir: repoDir },
+    { from: "repo", data: own, dir: repoDir },
+    { from: "yours", data: mine, dir: userDir },
+  )
+
+  let mergedPlugins: Section = {}
+  const baseDirs: Record<string, string> = {}
+  const froms: Record<string, string> = {}
+  for (const layer of layerSpecs) {
+    const norm = renamed(layer.data)
+    if (!isTable(norm.plugins)) continue
+    mergedPlugins = merge(mergedPlugins, norm.plugins)
+    for (const [pluginName, val] of Object.entries(norm.plugins)) {
+      froms[pluginName] = layer.from
+      if (typeof val === "string" || (isTable(val) && typeof val.source === "string")) baseDirs[pluginName] = layer.dir
+    }
+  }
+  return Object.entries(mergedPlugins).map(([name, raw]) => ({
+    name,
+    raw,
+    from: froms[name] ?? "repo",
+    baseDir: baseDirs[name] ?? repoDir,
+  }))
+}
+
+/** Preload external plugins for a list of merged entries under `policy` (best-effort per plugin: errors surface when that profile resolves). */
+const preloadEntries = async (entries: ReadonlyArray<ExternalPluginEntry>, policy: PluginPolicy, cachedOnly = false): Promise<void> => {
+  if (!policy.enabled) return
+  const specs: Array<{ readonly name: string; readonly spec: ExternalPluginSpec; readonly baseDir: string }> = []
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    let spec: ExternalPluginSpec | null = null
+    try {
+      spec = parseExternalPluginEntry(entry.name, entry.raw, (m) => {
+        throw new Error(m)
+      })
+    } catch {
+      continue
+    }
+    if (!spec) continue
+    const dedupe = `${entry.name}\0${entry.baseDir}\0${spec.source}\0${spec.path ?? ""}`
+    if (seen.has(dedupe)) continue
+    seen.add(dedupe)
+    specs.push({ name: entry.name, spec, baseDir: entry.baseDir })
+  }
+  if (!specs.length) return
+  await Promise.allSettled(specs.map(({ name, spec, baseDir }) => preloadExternalPlugin(spec, baseDir, { name, policy, cachedOnly })))
+}
+
+/** Preload external plugins referenced by `path` (one profile when `profile` is given, else all profiles). */
+export const preloadTomlPlugins = async (path: string, options: { readonly profile?: string; readonly cachedOnly?: boolean } = {}): Promise<void> => {
+  let file: Section
+  try {
+    file = read(path)
+  } catch {
+    return
+  }
+  const targets = options.profile ? [options.profile] : Object.keys(file.profiles ?? {})
+  if (!targets.length && isTable(file.defaults?.plugins)) {
+    try {
+      const policy = tomlPluginPolicyFor(file)
+      await preloadEntries(tomlExternalPluginsFor(file, path, DEFAULTS_PROFILE), policy, options.cachedOnly ?? false)
+    } catch {}
+  }
+  for (const name of targets) {
+    let policy = DEFAULT_PLUGIN_POLICY
+    try {
+      policy = tomlPluginPolicyFor(file, name)
+    } catch {
+      continue
+    }
+    await preloadEntries(tomlExternalPluginsFor(file, path, name), policy, options.cachedOnly ?? false)
+  }
+}
+
+/** Preload external plugins referenced by a repo's `config.toml` after merging any extended user profile layers. */
+export const preloadRepoTomlPlugins = async (
+  source: RepoSource,
+  user: Root | null,
+  options: { readonly profile?: string; readonly bases?: Readonly<Record<string, string>>; readonly cachedOnly?: boolean } = {},
+): Promise<void> => {
+  let file: Section
+  try {
+    file = read(source.file)
+  } catch {
+    return
+  }
+  const bases = options.bases ?? {}
+  const targets = options.profile ? [options.profile] : Object.keys(file.profiles ?? {})
+  for (const name of targets) {
+    try {
+      const policy = repoPluginPolicyFor(file, source, user, bases, name)
+      const entries = repoExternalPluginsFor(file, source, user, bases, name)
+      await preloadEntries(entries, policy, options.cachedOnly ?? false)
+    } catch {
+      // Malformed profile/locked/policy: surfaces cleanly when the profile resolves.
+    }
+  }
+}
+
 /** Where a control plane whose configuration is this file keeps the profiles and people made on it: its [defaults]' state provider. */
 export const catalogStateOf = (file: Section, path: string): StateProvider | undefined => defaultsProfileOf(file, path).state
 
 /** The file's [defaults] resolved as a profile of their own: what a control plane with no profile yet signs people in with. */
 export const defaultsProfileOf = (file: Section, path: string) =>
-  resolveProfile(DEFAULTS_PROFILE, profileInput(DEFAULTS_PROFILE, layered({ ...file, profiles: {} }, DEFAULTS_PROFILE), yoursOf(file, path)), {}, { source: path })
+  resolveProfile(DEFAULTS_PROFILE, profileInput(DEFAULTS_PROFILE, layered({ ...file, profiles: {} }, DEFAULTS_PROFILE), yoursWithDir(file, path)), {}, { source: path })
 
 /** Where `sbx profile settings` says the settings of a profile made on its control plane come from. */
 export const STORED_LAYER = "profile (control plane)"
 
-export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCatalog()): Root => {
+export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCatalog(), options: { readonly allowUncachedPlugins?: boolean } = {}): Root => {
   const read_ = read(path)
   const own = Object.keys(read_.profiles ?? {})
   for (const name of own) {
@@ -1154,13 +1442,28 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
   }
   const { file, stored } = withCatalog(read_, catalog)
   const names = [...own, ...stored]
-  const yours = yoursOf(file, path)
+  const yours: Yours = { ...yoursWithDir(file, path), ...(options.allowUncachedPlugins ? { allowUncachedPlugins: true } : {}) }
   const sourceOf = (name: string) => (stored.includes(name) ? `${path} (made on its control plane by ${catalog!.profiles[name]!.by})` : path)
   return {
     path,
     defaultProfile: file.default_profile || names[0] || "",
     names,
     toml: file,
+    preloadProfile: async (name, opts) => {
+      if (!names.includes(name)) return
+      try {
+        const policy = tomlPluginPolicyFor(file, name)
+        await preloadEntries(tomlExternalPluginsFor(file, path, name), policy, opts?.cachedOnly ?? false)
+      } catch {}
+    },
+    preloadDefaults: async (opts) => {
+      try {
+        const policy = tomlPluginPolicyFor(file)
+        await preloadEntries(tomlExternalPluginsFor(file, path, DEFAULTS_PROFILE), policy, opts?.cachedOnly ?? false)
+      } catch {}
+    },
+    externalPlugins: (name) => (names.includes(name) ? tomlExternalPluginsFor(file, path, name) : []),
+    pluginPolicy: (name) => (names.includes(name) ? tomlPluginPolicyFor(file, name) : DEFAULT_PLUGIN_POLICY),
     profile: (name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
       // On a control plane: the team's settings it keeps over the file's, then the person's own
@@ -1223,7 +1526,7 @@ export const withTeam = (file: Section, name: string, team: TeamSections | undef
 
 /** A profile of a config.toml as it is with `team`'s settings: for a control plane, for what it runs and to check a change. */
 export const profileWithTeam = (file: Section, name: string, team: TeamSections, path: string) =>
-  resolveProfile(name, profileInput(name, withTeam(file, name, team, path), yoursOf(file, path)), {}, { source: path })
+  resolveProfile(name, profileInput(name, withTeam(file, name, team, path), yoursWithDir(file, path)), {}, { source: path })
 
 /** A person's own settings for a profile, as the control plane that runs this command read them. */
 const personLayer = (name: string, locked: ReadonlyArray<string> = []): { kept: Section; ignored: string[] } | undefined => {
@@ -1274,6 +1577,7 @@ export const sectionsForClient = (file: Section, name: string, person: Section |
   delete sections.auth
   delete sections.state
   delete sections.cron
+  delete sections.plugins
   return sections
 }
 
@@ -1287,7 +1591,12 @@ const withoutLocked = (table: Section | undefined): Section => {
  * A repo's `.sbxctl/config.toml`, on top of your own configuration (see the layering above).
  * `user` is null on a machine without one, where a repo's profile has to stand by itself.
  */
-export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Readonly<Record<string, string>> = {}): Root => {
+export const repoTomlRoot = (
+  source: RepoSource,
+  user: Root | null,
+  bases: Readonly<Record<string, string>> = {},
+  options: { readonly allowUncachedPlugins?: boolean } = {},
+): Root => {
   const file = read(source.file)
   const names = Object.keys(file.profiles ?? {})
   for (const name of names) {
@@ -1295,13 +1604,32 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
   }
   // The person's, from their own config: what a repo's config has at its top is not read for it.
   const baseYours = yoursOf(user?.toml, user?.path ?? "")
-  const yours: Yours = baseYours.awsProfile ? { ...baseYours, personal: true } : {}
+  const yours: Yours = {
+    ...(baseYours.awsProfile ? { ...baseYours, personal: true } : {}),
+    ...(options.allowUncachedPlugins ? { allowUncachedPlugins: true } : {}),
+  }
   return {
     path: source.file,
     // Only ever one of its own: naming one of yours would move your commands to other accounts.
     defaultProfile: names.includes(file.default_profile) ? file.default_profile : (names[0] ?? ""),
     names,
     repo: source,
+    preloadProfile: async (name, opts) => {
+      if (!names.includes(name)) return
+      try {
+        const policy = repoPluginPolicyFor(file, source, user, bases, name)
+        await preloadEntries(repoExternalPluginsFor(file, source, user, bases, name), policy, opts?.cachedOnly ?? false)
+      } catch {}
+    },
+    externalPlugins: (name) => {
+      if (!names.includes(name)) return []
+      try {
+        return repoExternalPluginsFor(file, source, user, bases, name)
+      } catch {
+        return []
+      }
+    },
+    pluginPolicy: (name) => (names.includes(name) ? repoPluginPolicyFor(file, source, user, bases, name) : DEFAULT_PLUGIN_POLICY),
     profile: (name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (${source.file} has: ${names.join(", ") || "none"})` })
       const refuse = (message: string): never => {
@@ -1341,9 +1669,26 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
       const sections = layers.reduce(merge) as Record<string, Section>
       if (locked.length) sections.locked = locked as unknown as Section
       else delete sections.locked
+      // Track which config directory each plugin's `source` came from, so relative local paths resolve against their owning file.
+      const pluginBaseDirs: Record<string, string> = {}
+      const repoDir = dirname(source.file)
+      const userDir = user?.path ? dirname(user.path) : repoDir
+      const tagDir = (layer: Section | undefined, dir: string) => {
+        if (!isTable(layer?.plugins)) return
+        for (const [pluginName, val] of Object.entries(layer.plugins)) {
+          if (typeof val === "string" || (isTable(val) && typeof val.source === "string")) pluginBaseDirs[pluginName] = dir
+        }
+      }
+      if (baseName !== undefined) {
+        tagDir(user!.toml!.defaults, userDir)
+        tagDir(user!.toml!.profiles?.[baseName], userDir)
+      }
+      tagDir(file.defaults, repoDir)
+      tagDir(own, repoDir)
+      tagDir(mine, userDir)
       return resolveProfile(
         name,
-        profileInput(name, sections, yourServers.servers ? { ...yours, mcpServers: yourServers.servers } : yours),
+        profileInput(name, sections, { ...yours, configDir: repoDir, pluginBaseDirs, ...(yourServers.servers ? { mcpServers: yourServers.servers } : {}) }),
         {},
         { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}), ...(locked.length ? { locked } : {}) },
       )
@@ -1483,6 +1828,22 @@ export const withImported = (current: string, given: string, replace = false, re
       const locked = mergeLocked(file.defaults.locked, own.locked)
       if (locked !== undefined) folded.locked = locked
     }
+    // Never silently import external plugins: they execute third-party code on this machine (and
+    // relative local paths break after copying to ~/.config/sbx/config.toml). List them in
+    // `dropped` so the person can review and install any they want explicitly with `sbx plugin add`.
+    if (isTable(folded.plugins)) {
+      for (const [pluginName, cfg] of Object.entries(folded.plugins)) {
+        const src = typeof cfg === "string" ? cfg : isTable(cfg) && typeof cfg.source === "string" ? cfg.source : undefined
+        if (src) {
+          dropped.push(
+            `[profiles.${name}.plugins.${pluginName}] (${src}): external plugins run code on this machine and are not imported automatically. Review it first, then run \`sbx plugin add -p ${name} ${src}\``,
+          )
+        } else {
+          dropped.push(`[profiles.${name}.plugins.${pluginName}]: external plugin entries are not imported automatically`)
+        }
+      }
+      delete folded.plugins
+    }
     let profile: Section
     const base = folded.extends
     if (base !== undefined) {
@@ -1568,4 +1929,180 @@ const withTop = (text: string, key: string, value: string | undefined): string =
   const out = lines.join("\n")
   parse(out)
   return out.endsWith("\n") ? out : `${out}\n`
+}
+
+const formatTomlSegment = (segment: string) => (/^[A-Za-z0-9_-]+$/.test(segment) ? segment : JSON.stringify(segment))
+
+const formatTomlValue = (value: unknown): string => {
+  if (value === null || value === undefined) {
+    throw new SbxError({ message: "TOML does not support null values in plugin options" })
+  }
+  if (Array.isArray(value)) return `[${value.map(formatTomlValue).join(", ")}]`
+  if (isTable(value)) return `{ ${Object.entries(value).map(([k, v]) => `${formatTomlSegment(k)} = ${formatTomlValue(v)}`).join(", ")} }`
+  return JSON.stringify(value)
+}
+
+/** Quote-aware split of a TOML dotted key/table path (handles `"acme.dotfiles"` and `'acme.dotfiles'`). */
+const splitTomlPath = (raw: string): string[] => {
+  const parts: string[] = []
+  let i = 0
+  const s = raw.trim()
+  while (i < s.length) {
+    while (i < s.length && (s[i] === " " || s[i] === "\t")) i++
+    if (i >= s.length) break
+    const ch = s[i]!
+    if (ch === '"' || ch === "'") {
+      const quote = ch
+      i++
+      let val = ""
+      while (i < s.length && s[i] !== quote) {
+        if (quote === '"' && s[i] === "\\" && i + 1 < s.length) {
+          i++
+          const esc = s[i]!
+          val += esc === "n" ? "\n" : esc === "t" ? "\t" : esc === "r" ? "\r" : esc
+        } else {
+          val += s[i]
+        }
+        i++
+      }
+      if (i < s.length && s[i] === quote) i++
+      parts.push(val)
+      while (i < s.length && (s[i] === " " || s[i] === "\t")) i++
+      if (s[i] === ".") i++
+    } else {
+      let start = i
+      while (i < s.length && s[i] !== ".") i++
+      parts.push(s.slice(start, i).trim())
+      if (s[i] === ".") i++
+    }
+  }
+  return parts
+}
+
+/** Extract the key path on the left-hand side of a TOML assignment line, or null if not an assignment. */
+const tomlLineKeyPath = (line: string): string[] | null => {
+  const trimmed = line.trim()
+  if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("[")) return null
+  let quote: string | null = null
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!
+    if (quote) {
+      if (quote === '"' && ch === "\\") i++
+      else if (ch === quote) quote = null
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === "=") {
+      return splitTomlPath(trimmed.slice(0, i))
+    } else if (ch === "#") {
+      return null
+    }
+  }
+  return null
+}
+
+/**
+ * A `config.toml` without external plugin `name` under `target` (`{ profile }` or `"defaults"`),
+ * preserving comments and formatting. Removes `[...plugins.NAME]` (and subtables like
+ * `[...plugins.NAME.options]`), inline `NAME = ...`, and dotted `NAME.key = ...` inside `[...plugins]`.
+ */
+export const withoutPlugin = (text: string, target: { readonly profile: string } | "defaults", name: string): string => {
+  const prefix = target === "defaults" ? ["defaults", "plugins"] : ["profiles", target.profile, "plugins"]
+  const headerRe = /^\s*(\[\[?)\s*(.+?)\s*\]\]?\s*(#.*)?$/
+  const samePrefix = (parts: string[], want: string[]) => parts.length >= want.length && want.every((w, i) => parts[i] === w)
+  const isTargetPluginTable = (parts: string[]) => samePrefix(parts, [...prefix, name])
+  const isPluginsParentTable = (parts: string[]) => parts.length === prefix.length && samePrefix(parts, prefix)
+
+  // First drop `[...plugins.NAME]` and `[...plugins.NAME.*]` tables.
+  const lines = text.split("\n")
+  const out: string[] = []
+  let dropping = false
+  let pending: string[] = []
+  for (const line of lines) {
+    const found = headerRe.exec(line)
+    if (found) {
+      const parts = splitTomlPath(found[2]!)
+      const drop = isTargetPluginTable(parts)
+      if (!drop) out.push(...pending)
+      pending = []
+      dropping = drop
+    }
+    if (dropping) {
+      if (/^\s*(#.*)?$/.test(line)) pending.push(line)
+      else pending = []
+      continue
+    }
+    out.push(line)
+  }
+
+  // Next drop any inline `NAME = ...` or dotted `NAME.key = ...` inside `[...plugins]` (and remove `[...plugins]` if left empty).
+  for (let i = 0; i < out.length; i++) {
+    const found = headerRe.exec(out[i]!)
+    if (!found || found[1] === "[[") continue
+    if (!isPluginsParentTable(splitTomlPath(found[2]!))) continue
+    let end = out.length
+    for (let j = i + 1; j < out.length; j++) {
+      if (headerRe.test(out[j]!)) {
+        end = j
+        break
+      }
+    }
+    let ownEnd = end
+    while (ownEnd - 1 > i && /^\s*#/.test(out[ownEnd - 1]!)) ownEnd--
+    for (let j = ownEnd - 1; j > i; j--) {
+      const lhs = tomlLineKeyPath(out[j]!)
+      if (lhs && lhs[0] === name) {
+        out.splice(j, 1)
+        ownEnd--
+      }
+    }
+    if (out.slice(i + 1, ownEnd).every((l) => !l.trim() || /^\s*#/.test(l))) {
+      out.splice(i, ownEnd - i)
+      i--
+    }
+  }
+
+  const result = `${out.join("\n").replace(/\n{3,}/g, "\n\n").replace(/^\n+/, "").replace(/\n*$/, "")}${out.some((l) => l.trim()) ? "\n" : ""}`
+  parse(result)
+  return result
+}
+
+/**
+ * A `config.toml` with external plugin `name` set under `target` (`{ profile }` or `"defaults"`),
+ * preserving comments and formatting. Throws if the result is not valid TOML.
+ */
+export const withPlugin = (
+  text: string,
+  target: { readonly profile: string } | "defaults",
+  name: string,
+  entry: ExternalPluginSpec,
+): string => {
+  const cleaned = withoutPlugin(text, target, name)
+  const prefix = target === "defaults" ? ["defaults", "plugins", name] : ["profiles", target.profile, "plugins", name]
+  const tableHeader = `[${prefix.map(formatTomlSegment).join(".")}]`
+  const block: string[] = [tableHeader, `source = ${JSON.stringify(entry.source)}`]
+  if (entry.enabled === false) block.push("enabled = false")
+  if (entry.path) block.push(`path = ${JSON.stringify(entry.path)}`)
+  if (entry.export) block.push(`export = ${JSON.stringify(entry.export)}`)
+  if (entry.options && Object.keys(entry.options).length > 0) {
+    block.push(`options = ${formatTomlValue(entry.options)}`)
+  }
+
+  const headerRe = /^\s*(\[\[?)\s*(.+?)\s*\]\]?\s*(#.*)?$/
+  const lines = cleaned ? cleaned.split("\n") : []
+  const headers = lines.flatMap((line, i) => {
+    const found = headerRe.exec(line)
+    return found ? [{ i, path: splitTomlPath(found[2]!) }] : []
+  })
+  const ours = headers.filter((h) => (target === "defaults" ? h.path[0] === "defaults" : h.path[0] === "profiles" && h.path[1] === target.profile))
+  const lastOurs = ours.at(-1)
+  const next = lastOurs ? headers[headers.indexOf(lastOurs) + 1]?.i : undefined
+  let insertAt = next ?? lines.length
+  while (next !== undefined && insertAt - 1 > lastOurs!.i && /^\s*#/.test(lines[insertAt - 1]!)) insertAt--
+  let before = insertAt
+  while (before > 0 && !lines[before - 1]!.trim()) before--
+  lines.splice(before, insertAt - before, ...(before > 0 ? [""] : []), ...block, ...(insertAt < lines.length ? [""] : []))
+
+  const result = `${lines.join("\n").replace(/\n{3,}/g, "\n\n").replace(/^\n+/, "").replace(/\n*$/, "")}\n`
+  parse(result)
+  return result
 }

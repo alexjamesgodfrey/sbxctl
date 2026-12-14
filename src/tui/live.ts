@@ -14,7 +14,7 @@ export const loadSandboxes = async (): Promise<Sandbox[]> => (store ??= new Stor
 
 export { profilesOf }
 
-export const loadProfiles = async (): Promise<Profiles> => profilesOf(await loadRoot())
+export const loadProfiles = async (): Promise<Profiles> => profilesOf(await loadRoot(undefined, { preload: "all" }))
 
 /** Plain text, and the CLI calling itself `sbx`, as the commands shown here do. */
 const CLI_ENV = { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1", SBXCTL_PROG: "sbx" }

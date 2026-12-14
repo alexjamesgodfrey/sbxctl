@@ -15,10 +15,9 @@ otherwise), `files` (the configuration files in effect here, each `whose`: `your
 
 There are two forms, and a machine uses one:
 
-- **`config.toml`**: settings as data. This is the form to write, and the one `sbx profile set`
+- **`config.toml`**: settings as data, plus external plugins loaded from source links (`[profiles.NAME.plugins.*]` or `sbx plugin add`). This is the form to write, and the one `sbx profile set`
   changes.
-- **`sbxctl.config.ts`**: configuration as code, for plugins of the person's own, another
-  provider, or local Docker. When it exists it is used and `config.toml` is ignored. `sbx profile
+- **`sbxctl.config.ts`**: configuration as code, for custom providers, local Docker, or programmatic config. When it exists it is used and `config.toml` is ignored. `sbx profile
   set` refuses it: edit the code. It is a program the person wrote, so change it only as asked.
 
 A configuration a teammate sent is added to the person's with `sbx config import FILE` (`sbx skill
@@ -322,6 +321,30 @@ channels = ["dev", "handoff"]
 wake_on_inbox = true
 ```
 
+External plugin packages from a source link (like Python packages, without switching to `sbxctl.config.ts` or editing sbxctl's code). Every external plugin package must ship an `sbx-plugin.toml` manifest (`id`, `version`, `description`, `entry`, optional `export`, `sbxctl`, `homepage`, `author`). Sources can be a git URL (`https://github.com/org/repo#v1`, `git+https://...@ref#subdirectory=sub`, `github:org/repo`, `org/repo#ref`, or a GitHub `/tree/` link), an npm package (`npm:sbxctl-plugin-foo@^1`, `@scope/pkg`), a `.tar.gz`/`.tgz` tarball URL, or a local directory (`./plugins/dotfiles`). Remote packages are cached under `<stateDir>/plugins` (`SBX_PLUGINS_DIR` overrides) and `import ... from "sbxctl"` resolves to the running sbxctl. Governed by lockable `[plugin_policy]` (`enabled`, `allow_domains`, `allow_plugins`). Also `sbx plugin add|ls|update|rm`:
+
+```toml
+[defaults]
+locked = ["plugin_policy.*"]
+
+[defaults.plugin_policy]
+enabled = true                                  # false disables all external plugins
+allow_domains = ["*"]                           # or e.g. ["github.com", "*.acme.com", "local", "npm"]; [] blocks all
+allow_plugins = []                              # optional: [{ name = "dotfiles", source = "https://github.com/you/sbxctl-plugin-dotfiles#v1.0.0" }]
+
+[profiles.work.plugins.dotfiles]
+source = "https://github.com/you/sbxctl-plugin-dotfiles#v1.0.0"
+# optional: enabled = false (turns off one from [defaults.plugins]), path = "subdir", export = "dotfiles"
+
+[profiles.work.plugins.dotfiles.options]
+repo = "you/dotfiles"
+install = "install.sh"
+
+# Shorthand when no options are needed:
+[defaults.plugins]
+motd = "https://github.com/acme/sbx-plugin-motd#v1"
+```
+
 To hold a profile's sandboxes to a list of destinations, for ones that run with nobody watching.
 They then reach these, the hosts their credentials are for (GitHub, a model's key, each
 `egress.header`), and nothing else, so list what the work needs (package registries too). A
@@ -472,6 +495,7 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   and `[defaults.state]` (where all of it is kept); a profile in the file wins over one of the
   same name made there.
 - **Trust.** `sbx trust`, for a repo's config.
+- **External plugins and `[plugin_policy]`.** `[plugins.*]` and `sbx plugin add` / `sbx plugin update` fetch and run third-party TypeScript/JavaScript plugin packages (each required to ship `sbx-plugin.toml`) on this machine: install, add, or update an external plugin only when the person asks, and never from a source they did not name. `[plugin_policy]` (`enabled`, `allow_domains`, `allow_plugins`) controls whether external plugins are allowed and which hosts or exact `{ name, source }` plugins are permitted — and can be locked with `locked = ["plugin_policy.*"]`; never loosen `[plugin_policy]` unless the person asks. In a repo's `.sbxctl/config.toml`, `[plugins.*]` and `[plugin_policy]` pin trust to the config (and any repo-local plugin files). On a control plane, both `[plugins.*]` and `[plugin_policy]` are config-file-only and never changeable over a remote sign-in.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
   machine: change them when asked.
 - **Their welcome.** `welcome.enabled`, `welcome.prompt` and `welcome.threads` are each person's

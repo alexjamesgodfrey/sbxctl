@@ -1,0 +1,5 @@
+id = "dotfiles"
+version = "0.1.0"
+description = "Clone a dotfiles repository into each sandbox and run its install script on boot"
+entry = "index.ts"
+export = "dotfiles"

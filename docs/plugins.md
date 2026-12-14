@@ -871,7 +871,85 @@ if the install script is slow and nothing needs it before the sandbox is ready.
 
 ## Using a plugin
 
-Plugins are used from `sbxctl.config.ts` (`config.toml` only knows the built-in ones):
+External plugins can be used directly from `config.toml` via a source link (like Python packages) **or** from `sbxctl.config.ts`.
+
+### From `config.toml` (no code config needed)
+
+Add a plugin by its source link with `sbx plugin add`:
+
+```sh
+sbx plugin add https://github.com/you/sbxctl-plugin-dotfiles#v1 --options '{ repo = "you/dotfiles", install = "install.sh" }'
+sbx plugin add ./examples/plugin-dotfiles --options '{ repo = "you/dotfiles" }'
+sbx plugin ls
+sbx plugin update
+sbx plugin rm dotfiles
+```
+
+Or declare it directly in `config.toml` under `[profiles.<name>.plugins.<plugin>]` (or `[defaults.plugins.<plugin>]` for every profile):
+
+```toml
+[profiles.work.plugins.dotfiles]
+source = "https://github.com/you/sbxctl-plugin-dotfiles#v1.0.0"
+# optional:
+# enabled = true                # false disables one inherited from [defaults.plugins]
+# path = "packages/dotfiles"    # subdirectory or entry file inside the source package
+# export = "dotfiles"           # named export to call (auto-detected if omitted)
+
+[profiles.work.plugins.dotfiles.options]
+repo = "you/dotfiles"
+install = "install.sh"
+
+# Shorthand when no options are needed (and `motd = false` in a profile turns it off):
+[defaults.plugins]
+motd = "https://github.com/acme/sbx-plugin-motd#v1"
+```
+
+Supported `source` link formats:
+
+- **Git repository**: `https://github.com/org/repo`, `https://github.com/org/repo#v1`, Python-style `git+https://github.com/org/repo.git@v1#subdirectory=plugins/foo`, GitHub browser links (`https://github.com/org/repo/tree/main/plugins/foo`), `github:org/repo#ref`, `org/repo#ref`, `git@github.com:org/repo.git`
+- **npm package**: `npm:sbxctl-plugin-mytool@^1.0.0`, `@acme/sbx-plugin`, or bare package name `sbxctl-plugin-mytool`
+- **Tarball URL**: `https://example.com/my-plugin.tar.gz` or `.tgz`
+- **Local directory**: `./plugins/dotfiles`, `../my-plugin`, `/abs/path/to/plugin`, `~/plugins/foo`, `file:///abs/path` (loaded directly from disk, like an editable install)
+
+#### Required `sbx-plugin.toml` manifest
+
+Every external plugin package (git repo/subdirectory, npm package, tarball, or local directory) must ship an `sbx-plugin.toml` manifest at its package root (see [examples/plugin-dotfiles/sbx-plugin.toml](../examples/plugin-dotfiles/sbx-plugin.toml)):
+
+```toml
+# Required:
+id = "dotfiles"                  # must match the returned SandboxPlugin.id
+version = "0.1.0"                # semver version
+description = "Clone a dotfiles repository into each sandbox and run its install script on boot"
+entry = "index.ts"               # relative path to the module inside the plugin directory
+
+# Optional:
+export = "dotfiles"              # named export to call (default: auto-detected)
+sbxctl = ">=0.5.0"               # semver range checked against the running sbxctl version
+homepage = "https://github.com/you/sbxctl-plugin-dotfiles"
+author = "You"
+```
+
+Remote packages are cached under `<stateDir>/plugins` (`SBX_PLUGINS_DIR` overrides), with their own `package.json` dependencies installed automatically if present. Exports are resolved from `[plugins.NAME] export`, then `sbx-plugin.toml` `export`, then auto-detected (`default`, `<id>`, `<name>`, camelCase, `plugin`, or the sole exported factory/`SandboxPlugin`).
+
+#### Policy and locking (`[plugin_policy]`)
+
+Teams and profile authors can disable external plugins altogether or restrict where they may come from using `[plugin_policy]` — and lock those fields with `locked` so personal settings cannot loosen them:
+
+```toml
+[defaults]
+locked = ["plugin_policy.*"]
+
+[defaults.plugin_policy]
+enabled = true                                    # false disables all external plugins without fetching or running them
+allow_domains = ["github.com", "*.acme.com"]      # ["*"] (default) allows all; add "local" for local dirs, "npm" for npm; [] blocks all
+allow_plugins = [                                 # optional: when non-empty, ONLY these exact { name, source } entries are allowed
+  { name = "dotfiles", source = "https://github.com/acme/sbx-dotfiles#v1.0.0" },
+]
+```
+
+On a control plane, `[plugin_policy]` (like `[plugins]`) is config-file-only and cannot be changed from a remote sign-in. In a repo's `.sbxctl/config.toml`, setting `[plugin_policy]` pins trust to the exact config.
+
+### From `sbxctl.config.ts`
 
 ```ts
 import { defineConfig, dockerLocal } from "sbxctl"
@@ -887,7 +965,7 @@ export default defineConfig({
 
 - **A local file** is imported by its path relative to the config. It needs no `package.json`.
 - **An npm package** is installed next to the config: `cd ~/.config/sbx && bun add sbxctl-plugin-mytool`.
-- Either way, `import … from "sbxctl"` inside the plugin resolves to the sbxctl that is running, so a
+- Either way (in `config.toml` or `sbxctl.config.ts`), `import … from "sbxctl"` inside the plugin resolves to the sbxctl that is running, so a
   plugin package must not list `sbxctl` in its `dependencies`. Bun runs TypeScript directly, so a package
   can ship its `.ts` source.
 - Falsy entries in `plugins` are skipped, so `condition && mytool()` works.

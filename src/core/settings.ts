@@ -257,6 +257,12 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "telemetry.enabled": "run a telemetry daemon inside each sandbox that reports hardware usage (CPU, memory, disk, power, network) and live agent session status (Program Status Protocol / OSC 7501) to the control plane",
   "telemetry.interval_seconds": "how often the in-sandbox telemetry daemon samples and reports (minimum 5)",
   "telemetry.retention_hours": "hours to retain historical telemetry samples in the control plane database (0 keeps forever)",
+
+  "plugins.<name>": "an external plugin package loaded from a source link (git URL, GitHub owner/repo, npm package, tarball URL, or local directory shipping sbx-plugin.toml): [profiles.P.plugins.NAME] with source (and optional enabled, path, export, options), or shorthand NAME = \"SOURCE\" / false. Manage with `sbx plugin add|ls|update|rm`",
+
+  "plugin_policy.enabled": "whether external plugins ([plugins.*]) are enabled for this profile; false disables every external plugin without fetching or running them. Lockable via `locked = [\"plugin_policy.enabled\"]` or `locked = [\"plugin_policy.*\"]`",
+  "plugin_policy.allow_domains": "which sources external plugins may be loaded from: [\"*\"] (the default) allows everything; otherwise host patterns (\"github.com\", \"*.acme.com\", matching git and tarball hosts), \"local\" (local directories), and \"npm\" (npm packages). [] blocks all external plugins. Lockable via `locked = [\"plugin_policy.allow_domains\"]`",
+  "plugin_policy.allow_plugins": "optional exact allowlist of specific external plugins: [{ name = \"dotfiles\", source = \"https://github.com/org/repo#v1\" }] (with optional path). Empty [] imposes no per-plugin restriction; non-empty allows ONLY the listed name + exact source entries (in addition to allow_domains). Lockable via `locked = [\"plugin_policy.allow_plugins\"]`",
 }
 
 /** At a profile's top level, next to its sections. */
@@ -280,7 +286,7 @@ export const FILE_KEYS: Readonly<Record<string, string>> = {
  * Settings that exist without a default in DEFAULTS: tables keyed by a name of your choosing, and
  * one that is only read when it is there.
  */
-export const BEYOND_DEFAULTS: ReadonlyArray<string> = ["repo.<repo>.panes", "preview.repo.<repo>.panes", "preview.ports"]
+export const BEYOND_DEFAULTS: ReadonlyArray<string> = ["repo.<repo>.panes", "preview.repo.<repo>.panes", "preview.ports", "plugins.<name>"]
 
 /** The settings `sbx profile set` can name: "section.key", or a key of the profile's top level. */
 export const SETTABLE: ReadonlyArray<string> = [...Object.keys(ABOUT).filter((key) => !key.includes("<")), ...Object.keys(PROFILE_KEYS)]
@@ -293,7 +299,7 @@ export const isSetting = (section: string, key: string): boolean =>
   section === ""
     ? key in PROFILE_KEYS
     : // Tables keyed by a name of your choosing: their own keys are looked at where they are read.
-      (section === "repo" && key !== "") || (section === "preview" && key === "repo") || todaysName(`${section}.${key}`) in ABOUT
+      ((section === "repo" || section === "plugins") && key !== "") || (section === "preview" && key === "repo") || todaysName(`${section}.${key}`) in ABOUT
 
 /** Every "section.key" that DEFAULTS has: what ABOUT has to cover. */
 export const defaultKeys = (): string[] =>

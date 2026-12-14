@@ -32,6 +32,9 @@ export const NOT_OPERATIONS: Readonly<Record<string, string>> = {
   "skill setup": "writes into a coding agent's own configuration, which only a person asks for (AGENTS.md, rule 9)",
   "skill remove": "the same, taken out again: a person's to do",
   trust: "trusts a repo's code on the machine it runs on, which only a person decides",
+  "plugin add": "installs and runs third-party plugin code on this machine, which only a person decides",
+  "plugin update": "re-fetches and runs updated third-party plugin code on this machine, which only a person decides",
+  "plugin rm": "changes external plugin code on this machine, which only a person decides",
 }
 
 /** Options whose value is a number, by their input key. */
