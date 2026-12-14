@@ -116,6 +116,7 @@ The built-in ones:
 | lazyvim | tool | LazyVim: Neovim with your config, and lazygit (`lg`); the editor pane of the first-boot layout | `[editor] lazyvim` (on) | `lazyvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on) | `rex()` | |
+| t3-link | client | [linked environments](#linked-environments): T3 Code on your machine (S3 Code) is linked to each sandbox's T3 server, so its agents can work there, and sandboxes to each other on request | `[t3_link] enabled = true`, `access`, `sandboxes` | `t3Link({ access })` | the t3 plugin; S3 Code on your machine |
 | codex-app | client | each sandbox as a remote connection in [the Codex desktop app](#the-codex-app) on your machine, its repos as project folders; nothing of it is in the sandbox | `[codex_app] enabled = true` | `codexApp()` | the ssh network, and the codex plugin |
 | start | core | [a command the sandbox runs by itself](#a-start-command) on every wake, how it ended, and what it left: with a wake schedule, a job | `[start] command`, `timeout_minutes` | `start({ command, timeoutMinutes, store })` | |
 | sleep | core | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
@@ -381,6 +382,7 @@ everyone's, and whoever wakes one makes it from their configuration. Those setti
 | `rex.app` (`false`: leave Rex.app alone; sandboxes still run their Rex server), `rex.cli`, `rex.icon`, `rex.app_relaunch` | Rex.app here |
 | `t3.app` (`false`: leave T3 Code alone, no pairing; sandboxes still run their T3 server), `t3.auto_pair`, `t3.auto_confirm` | T3 Code here |
 | `codex_app.enabled` (`true`: sandboxes are added to [the Codex app](#the-codex-app)) | the Codex app here |
+| `t3_link.enabled`, `t3_link.access` (`true`: T3 Code here is [linked to each sandbox](#linked-environments), at that access) | T3 Code here |
 | `git.name`, `git.email` | your commit author |
 
 Anything else of yours for a shared profile is ignored, and `sbx doctor` and `sbx profile show` say
@@ -1866,6 +1868,59 @@ new T3 server each time: it is linked again on each wake, and the link the last 
 taken away. One sandbox is in one account: S3 Code's server keeps a single account it is linked
 to, so a teammate sees someone else's sandbox in the list of the control plane's sandboxes, not
 among their own environments.
+
+## Linked environments
+
+`[t3_link] enabled = true` links T3 Code on your machine to each sandbox's T3 server, so that the agents
+in T3 Code there can work in the sandbox: list its threads and start them, send to them, delegate a task
+to it (`delegate_task` with the sandbox's environment), move a thread to it. It needs S3 Code (T3 Code's
+fork with linked environments) on your machine and in the sandbox, and the t3 plugin. A link goes one
+way: the sandbox's agents get nothing of your machine. It is yours to turn on, for your machine, also in
+a shared profile (`sbx profile set app t3_link.enabled true`); `t3_link.access` is what your agents may
+do there, T3's modes from `"read-only"` to `"full-access"` (the default).
+
+`sbx up NAME` links it. A link is made in two halves:
+
+- **A ticket**, minted in the sandbox by whatever reaches into it: the sandbox's T3 environment id, the
+  addresses any machine reaches its T3 server at, and a pairing code good for one use within five
+  minutes. `sbx t3-link ticket NAME --json` prints one. It runs where the profile's credentials are: for
+  a profile with a [control plane](#a-control-plane) that is the control plane, where it is an operation
+  of its API and its MCP server too. The addresses are S3 Connect's tunnel first (`[s3]`), so the link
+  works wherever you are, then the network's own address where the network publishes the sandbox (a
+  tailnet). Neither is needed: with the ssh network the ticket may have none.
+- **The linking**, done by the T3 server that keeps the link: `t3 environment link` against its own
+  data. On your machine sbx adds its ssh forward to the ticket's addresses (it only works while sbx
+  forwards), and T3 keeps them all, using one that answers each time.
+
+T3 Code does not need sbx to link a sandbox: S3 Code, which makes and wakes sandboxes through a control
+plane with nothing of sbx on your machine, asks the control plane for a ticket and links the sandbox
+itself. That is also how a link from one sandbox to another is made: the other sandbox's T3 server is
+the one that takes the ticket.
+
+A link lasts 30 days from its last use. `sbx up` leaves one that answers as it is, and makes it again when
+it stopped answering, is near its end, or the sandbox has a new T3 server (`[sandbox] fresh` makes one
+each wake). `--no-open` leaves T3 Code alone. `sbx rm` unlinks it on the machine that removes the
+sandbox. `sbx t3-link ls` lists this machine's links to a profile's sandboxes and whether each answers;
+one removed from another machine shows as `gone`, and `sbx t3-link rm NAME` takes it away. `sbx t3-link
+add NAME [--access MODE]` links one by hand. A link shows in the sandbox's T3 under Settings → Sharing &
+access → Authorized clients, where it can be revoked.
+
+### Between sandboxes
+
+`[t3_link] sandboxes = true` (the team's setting, off by default) lets the profile's sandboxes be linked
+to each other, on request: `sbx t3-link sandbox add FROM NAME [--access MODE]` lets the agents in FROM
+work in NAME, as yours do from your machine. An agent in one sandbox can then hand tasks to others and
+follow them, with no machine of yours on. It is the same two halves: a ticket minted in NAME, taken by
+FROM's T3 server. Both have to be awake (nothing is woken), and NAME needs an address FROM reaches: S3
+Connect (`[s3]`) or a tailnet. It runs where the profile's credentials are, so on a control plane it is
+an operation of its API and its MCP server. The link is noted with FROM: `sbx t3-link sandbox ls FROM`
+lists FROM's links and whether each answers, and `sbx t3-link sandbox rm FROM NAME` takes one away, also
+to a NAME removed since (it shows as `gone`; the link would otherwise stop answering and lapse after 30
+days). Removing FROM takes its links with it. `t3_link.sandboxes` without `t3_link.enabled` links
+nothing to your own machine.
+
+The sandbox's T3 server is told to accept links (`linkedEnvironmentsEnabled`, which servers older than S3
+0.1.16 need) when a ticket is minted. One too old to keep a linked agent's limits is refused, saying so.
 
 ## Rex
 

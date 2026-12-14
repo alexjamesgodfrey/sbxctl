@@ -483,6 +483,7 @@ and read in any later hook:
 | `agents` | claude, codex, antigravity, opencode | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
 | `network` | tailscale, ssh | t3 (the environment's label, the pairing link), rex, tailscale-ssh, codex-app. `{ kind, hostname(sandbox), url(sandbox, instance), portUrl(sandbox, instance, port), ssh?, clientUrl? }`. `ssh` is `{ host(sandbox), user, noWakeHost?(sandbox) }`: the name a person's ssh knows the sandbox by, and a second one whose connection never wakes it (a sleeping sandbox answers "asleep" and the connection fails), for an app that connects again by itself. The ssh network makes that one the first time it is asked for, so ask only when you use it. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.sandbox.kind)` is the list for a sandbox. |
 | `clientPorts` | t3, rex | ssh: each `{ name, port }` inside the sandbox is forwarded to a port of its own on each person's machine, found with `network.clientUrl(sandbox, name)` |
+| `clientAddresses` | s3 | t3-link: each `{ name, url(sandbox, instance) }` is where any machine reaches one of the `clientPorts` besides the network (S3 Connect's tunnel to T3's server), in the order to try; `url` gives `undefined` while there is none. Unlike `network.clientUrl` it is no one machine's own, so a control plane can hand it out |
 | `edge` | github (per person) | aws: more `domains` for the edge sidecar to route and mint certificates for, `hosts` for `/etc/hosts`, and `secrets` (callbacks that name provider secrets the sidecar should have) |
 | `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
@@ -714,6 +715,7 @@ commands: [
   profiles that have the plugin.
 - `name` may be several words. The built-in commands win over a plugin's of the same name, and between
   plugins the longest match wins.
+- `positionals` is the usage line of its arguments (`NAME`, `[REPO]`, `FILES...`); `positionalsAbout` says what each is, by that name, for an MCP client of a control plane.
 - `options` are those of `node:util`'s `parseArgs` (`type: "string" | "boolean"`, `short`, `multiple`);
   an option that isn't declared is an error. `run` gets `{ values, positionals }`.
 - Return a number to set the exit status; throw to fail with a message.

@@ -309,6 +309,13 @@ export interface Registry {
   /** Ports inside the sandbox that clients on people's machines use (T3's server, Rex's): a
    * network that doesn't publish the sandbox itself brings these to each machine. */
   clientPorts: Array<{ readonly name: string; readonly port: number }>
+  /**
+   * Where any machine reaches one of the `clientPorts`, besides the network: S3 Connect's tunnel
+   * to T3's server, say. In the order to try them; `url` is undefined while there is none.
+   * Unlike the network's addresses these are not this machine's own (an ssh forward), so a
+   * control plane can hand them to others.
+   */
+  clientAddresses?: Array<{ readonly name: string; readonly url: (sandbox: string, instance: Instance) => Promise<string | undefined> }>
   network?: NetworkInfo
   /** Where agents reach their models when a proxy holds the keys (see plugins/models). */
   /** `owner`: whose settings these are (an account name); agents use them only in sandboxes that
@@ -598,6 +605,8 @@ export interface PluginCommand {
   /** Options as accepted by node:util parseArgs. */
   readonly options?: Readonly<Record<string, { type: "string" | "boolean"; multiple?: boolean; short?: string; description?: string }>>
   readonly positionals?: string
+  /** What each positional is, by its name in `positionals` (`NAME`): what an MCP client is told of it. */
+  readonly positionalsAbout?: Readonly<Record<string, string>>
   /**
    * What it prints with --json, as JSON Schema (never closed): what an MCP client is told it
    * answers (control/api). Without it, any object.
