@@ -22,7 +22,7 @@ import type { CronProvider } from "./cron-provider.ts"
 import { controlOff, served } from "./served.ts"
 import { controlProvider, type Control } from "../control/provider.ts"
 import type { StateProvider } from "./state-provider.ts"
-import { ensureSelfPlugin } from "./external-plugins.ts"
+import { DEFAULT_PLUGIN_POLICY, ensureSelfPlugin, type PluginPolicy } from "./external-plugins.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
 
 export interface ProfileConfig {
@@ -119,6 +119,8 @@ export interface Root {
   readonly preloadProfile?: (name: string, options?: { readonly cachedOnly?: boolean }) => Promise<void>
   /** Merged external plugin declarations for `name` (with per-plugin `baseDir` and layer `from`). */
   readonly externalPlugins?: (name: string) => ReadonlyArray<ExternalPluginEntry>
+  /** Resolved `[plugin_policy]` for `name` (respecting `locked` and layering). */
+  readonly pluginPolicy?: (name: string) => PluginPolicy
   /** A `config.toml` as parsed, for a repo's `config.toml` to build on. */
   readonly toml?: Section
   /** The repo config in effect in this directory. */
@@ -564,6 +566,7 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
       await owner?.preloadProfile?.(name, opts)
     },
     externalPlugins: (name) => ownerRootOf(name)?.externalPlugins?.(name) ?? [],
+    pluginPolicy: (name) => ownerRootOf(name)?.pluginPolicy?.(name) ?? DEFAULT_PLUGIN_POLICY,
     describe: (name) => {
       if (fromControl(name)) throw new SbxError({ message: `${name} comes from the control plane at ${fromControl(name)!.url}, which says what its settings are: \`sbx profile settings ${name}\`` })
       const from = here?.names.includes(name) ? here : elsewhere.get(name)

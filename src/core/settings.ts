@@ -254,7 +254,11 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "telemetry.interval_seconds": "how often the in-sandbox telemetry daemon samples and reports (minimum 5)",
   "telemetry.retention_hours": "hours to retain historical telemetry samples in the control plane database (0 keeps forever)",
 
-  "plugins.<name>": "an external plugin loaded from a source link (git URL, GitHub owner/repo, npm package, direct file/tarball URL, or local path): [profiles.P.plugins.NAME] with source (and optional enabled, path, export, options), or shorthand NAME = \"SOURCE\" / false. Manage with `sbx plugin add|ls|update|rm`",
+  "plugins.<name>": "an external plugin package loaded from a source link (git URL, GitHub owner/repo, npm package, tarball URL, or local directory shipping sbx-plugin.toml): [profiles.P.plugins.NAME] with source (and optional enabled, path, export, options), or shorthand NAME = \"SOURCE\" / false. Manage with `sbx plugin add|ls|update|rm`",
+
+  "plugin_policy.enabled": "whether external plugins ([plugins.*]) are enabled for this profile; false disables every external plugin without fetching or running them. Lockable via `locked = [\"plugin_policy.enabled\"]` or `locked = [\"plugin_policy.*\"]`",
+  "plugin_policy.allow_domains": "which sources external plugins may be loaded from: [\"*\"] (the default) allows everything; otherwise host patterns (\"github.com\", \"*.acme.com\", matching git and tarball hosts), \"local\" (local directories), and \"npm\" (npm packages). [] blocks all external plugins. Lockable via `locked = [\"plugin_policy.allow_domains\"]`",
+  "plugin_policy.allow_plugins": "optional exact allowlist of specific external plugins: [{ name = \"dotfiles\", source = \"https://github.com/org/repo#v1\" }] (with optional path). Empty [] imposes no per-plugin restriction; non-empty allows ONLY the listed name + exact source entries (in addition to allow_domains). Lockable via `locked = [\"plugin_policy.allow_plugins\"]`",
 }
 
 /** At a profile's top level, next to its sections. */

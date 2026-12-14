@@ -11,7 +11,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { parse } from "smol-toml"
 import { loadRoot } from "./config.ts"
-import { PLUGIN_DECL_KEYS, PLUGIN_DECL_NAME_RE } from "./external-plugins.ts"
+import { PLUGIN_DECL_KEYS, PLUGIN_DECL_NAME_RE, pluginPolicyProblems } from "./external-plugins.ts"
 import { CONFIG_DIR, STATE_DIR } from "./host.ts"
 import { findRepo, trustOf, type RepoSource } from "./repo.ts"
 import { FILE_KEYS, isSetting, PROFILE_KEYS, SETTABLE } from "./settings.ts"
@@ -224,6 +224,10 @@ const unknownIn = (table: Table, at: string, add: (setting: string, message: str
     }
     if (section === "repo") {
       repos(value, "repo")
+      continue
+    }
+    if (section === "plugin_policy") {
+      for (const problem of pluginPolicyProblems(value, at)) add(problem.setting, problem.message, problem.level)
       continue
     }
     if (section === "plugins") {

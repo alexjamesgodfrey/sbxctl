@@ -2,35 +2,54 @@
  * External plugins loaded from a source link — like Python packages (`pip` / `uv`) for sbxctl.
  *
  * A profile in `config.toml` declares external plugins under `[profiles.<name>.plugins.<plugin>]`
- * (or `[defaults.plugins.<plugin>]`), pointing at a source link:
+ * (or `[defaults.plugins.<plugin>]`), pointing at a package source link:
  *
  *   - git repository: `https://github.com/org/repo`, `https://github.com/org/repo#v1`,
  *     `git+https://github.com/org/repo.git@v1#subdirectory=plugins/foo`, `github:org/repo#ref`,
  *     `org/repo#ref`, `git@github.com:org/repo.git`, `https://github.com/org/repo/tree/main/sub`
  *   - npm package: `npm:sbxctl-plugin-foo@^1.0.0`, `@acme/sbx-plugin`, `sbxctl-plugin-foo`
- *   - direct URL: `https://example.com/my-plugin.ts`, `https://example.com/my-plugin.tar.gz`
- *   - local path: `./plugins/dotfiles`, `../my-plugin/index.ts`, `/abs/path`, `~/plugins/foo`, `file:///...`
+ *   - tarball URL: `https://example.com/my-plugin.tar.gz`, `https://example.com/my-plugin.tgz`
+ *   - local directory: `./plugins/dotfiles`, `../my-plugin`, `/abs/path`, `~/plugins/foo`, `file:///...`
+ *
+ * Every external plugin package MUST ship an `sbx-plugin.toml` manifest at its package root
+ * declaring `id`, `version`, `description`, and `entry` (plus optional `export`, `sbxctl`,
+ * `homepage`, `author`). The loaded `SandboxPlugin.id` must match `manifest.id`.
+ *
+ * Loading is governed by `[plugin_policy]` (lockable via `locked = ["plugin_policy.*"]`):
+ *   - `enabled`: `false` disables all external plugins (default: `true`)
+ *   - `allow_domains`: `["*"]` allows all sources (default); otherwise host patterns (`"github.com"`,
+ *     `"*.acme.com"`), `"local"`, and `"npm"` (`[]` blocks all)
+ *   - `allow_plugins`: when non-empty, restricts loading to exact `{ name, source, path? }` entries
  *
  * Remote sources are fetched once into `<stateDir>/plugins/<hash>` (or `SBX_PLUGINS_DIR`), with
- * their own `package.json` dependencies installed if any. Local paths are imported directly from
- * disk (editable). `import ... from "sbxctl"` inside any external plugin resolves to the running
- * sbxctl via `ensureSelfPlugin()`.
+ * their own `package.json` dependencies installed if any. Local directories are imported directly
+ * from disk (editable). `import ... from "sbxctl"` inside any external plugin resolves to the
+ * running sbxctl via `ensureSelfPlugin()`.
  */
 import { createHash, randomBytes } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { parse } from "smol-toml"
+import pkg from "../../package.json" with { type: "json" }
 import { COMPILED } from "./build.ts"
 import { expandHome, say, STATE_DIR } from "./host.ts"
 import type { PluginKind, SandboxPlugin } from "./plugin.ts"
 import { SbxError } from "./provider.ts"
 
+export const SBXCTL_VERSION: string = pkg.version
 export const PLUGIN_DECL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 export const PLUGIN_DECL_KEYS = ["source", "enabled", "path", "export", "options"] as const
+export const PLUGIN_MANIFEST_FILE = "sbx-plugin.toml"
+export const PLUGIN_MANIFEST_KEYS = ["id", "version", "description", "entry", "export", "sbxctl", "homepage", "author"] as const
+export const PLUGIN_POLICY_KEYS = ["enabled", "allow_domains", "allow_plugins"] as const
+const ALLOW_PLUGIN_ENTRY_KEYS = ["name", "source", "path"] as const
+
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+const HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
 const PLUGIN_KINDS: ReadonlySet<string> = new Set<PluginKind>(["network", "credential", "harness", "client", "tool", "core"])
 const MODULE_EXTS = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs"]
-const ENTRY_CANDIDATES = ["index.ts", "src/index.ts", "plugin.ts", "index.js", "src/index.js", "index.mjs"]
 const GIT_HOSTS = new Set(["github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "sr.ht"])
 
 /** One `[plugins.<name>]` declaration as read from `config.toml` (after shorthand normalization). */
@@ -42,10 +61,41 @@ export interface ExternalPluginSpec {
   readonly options?: Readonly<Record<string, unknown>>
 }
 
+/** Required `sbx-plugin.toml` manifest shipped at the root of every external plugin package. */
+export interface PluginManifest {
+  readonly id: string
+  readonly version: string
+  readonly description: string
+  readonly entry: string
+  readonly export?: string
+  readonly sbxctl?: string
+  readonly homepage?: string
+  readonly author?: string
+}
+
+/** One entry in `[plugin_policy]` `allow_plugins`. */
+export interface AllowPluginRule {
+  readonly name: string
+  readonly source: string
+  readonly path?: string
+}
+
+/** Profile-level `[plugin_policy]` settings (lockable via `locked = ["plugin_policy.*"]`). */
+export interface PluginPolicy {
+  readonly enabled: boolean
+  readonly allowDomains: ReadonlyArray<string>
+  readonly allowPlugins: ReadonlyArray<AllowPluginRule>
+}
+
+export const DEFAULT_PLUGIN_POLICY: PluginPolicy = {
+  enabled: true,
+  allowDomains: ["*"],
+  allowPlugins: [],
+}
+
 export type ParsedPluginSource =
   | { readonly kind: "local"; readonly raw: string; readonly path: string; readonly subpath?: string }
   | { readonly kind: "git"; readonly raw: string; readonly url: string; readonly ref?: string; readonly subpath?: string }
-  | { readonly kind: "url"; readonly raw: string; readonly url: string; readonly ext: string }
   | { readonly kind: "tarball"; readonly raw: string; readonly url: string; readonly subpath?: string }
   | { readonly kind: "npm"; readonly raw: string; readonly pkg: string; readonly version: string; readonly subpath?: string }
 
@@ -55,10 +105,12 @@ export interface InstalledPluginMeta {
   readonly source: string
   readonly cacheDir: string
   readonly entry: string
+  readonly manifest: PluginManifest
   readonly commit?: string
   readonly ref?: string
   readonly version?: string
-  /** SHA-256 content digest for `url` and `tarball` sources (used to detect updates). */
+  readonly description?: string
+  /** SHA-256 content digest for `tarball` sources (used to detect updates). */
   readonly digest?: string
   /** Subpaths whose package.json dependencies have been installed in this cache directory. */
   readonly installedSubpaths?: ReadonlyArray<string>
@@ -117,6 +169,221 @@ export const ensureSelfPlugin = () => {
     },
   })
   selfRegistered = true
+}
+
+// ---------------------------------------------------------------- plugin policy validation & matching
+
+const isPlainTable = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v)
+
+/** Validate one entry of `plugin_policy.allow_domains`; returns an error message when invalid. */
+export const checkAllowDomainPattern = (raw: string): string | undefined => {
+  const pattern = raw.trim().toLowerCase()
+  if (!pattern) return 'allow_domains cannot contain an empty string (use "*", "local", "npm", "github.com", or "*.example.com")'
+  if (pattern === "*" || pattern === "local" || pattern === "npm") return undefined
+  if (pattern.startsWith("*.")) {
+    const rest = pattern.slice(2)
+    if (!rest || !HOST_RE.test(rest)) {
+      return `invalid domain pattern ${JSON.stringify(raw)} in plugin_policy.allow_domains (write "*.example.com", without scheme, port, or path)`
+    }
+    return undefined
+  }
+  if (!HOST_RE.test(pattern)) {
+    return `invalid domain pattern ${JSON.stringify(raw)} in plugin_policy.allow_domains (write "*", "local", "npm", a hostname like "github.com", or "*.example.com")`
+  }
+  return undefined
+}
+
+/** Validate a `[plugin_policy]` table, returning problem messages for `sbx config check`. */
+export const pluginPolicyProblems = (raw: unknown, at: string): Array<{ readonly setting: string; readonly level: "error" | "warning"; readonly message: string }> => {
+  if (raw === undefined) return []
+  if (!isPlainTable(raw)) {
+    return [{ setting: "plugin_policy", level: "error", message: `${at}: [plugin_policy] must be a table, not ${JSON.stringify(raw)}` }]
+  }
+  const problems: Array<{ readonly setting: string; readonly level: "error" | "warning"; readonly message: string }> = []
+  for (const key of Object.keys(raw)) {
+    if (!(PLUGIN_POLICY_KEYS as ReadonlyArray<string>).includes(key)) {
+      problems.push({
+        setting: `plugin_policy.${key}`,
+        level: "error",
+        message: `[${at}.plugin_policy] has unknown key "${key}" (valid keys: ${PLUGIN_POLICY_KEYS.join(", ")})`,
+      })
+    }
+  }
+  if ("enabled" in raw && typeof raw.enabled !== "boolean") {
+    problems.push({
+      setting: "plugin_policy.enabled",
+      level: "error",
+      message: `${at}: plugin_policy.enabled must be true or false, not ${JSON.stringify(raw.enabled)}`,
+    })
+  }
+  if ("allow_domains" in raw) {
+    if (!Array.isArray(raw.allow_domains) || raw.allow_domains.some((v) => typeof v !== "string")) {
+      problems.push({
+        setting: "plugin_policy.allow_domains",
+        level: "error",
+        message: `${at}: plugin_policy.allow_domains must be a list of domain patterns (such as ["*"] or ["github.com", "*.acme.com", "local"]), not ${JSON.stringify(raw.allow_domains)}`,
+      })
+    } else {
+      for (const item of raw.allow_domains) {
+        const problem = checkAllowDomainPattern(item)
+        if (problem) problems.push({ setting: "plugin_policy.allow_domains", level: "error", message: `${at}: ${problem}` })
+      }
+    }
+  }
+  if ("allow_plugins" in raw) {
+    if (!Array.isArray(raw.allow_plugins)) {
+      problems.push({
+        setting: "plugin_policy.allow_plugins",
+        level: "error",
+        message: `${at}: plugin_policy.allow_plugins must be a list of { name, source } tables, not ${JSON.stringify(raw.allow_plugins)}`,
+      })
+    } else {
+      for (let i = 0; i < raw.allow_plugins.length; i++) {
+        const item = raw.allow_plugins[i]
+        if (!isPlainTable(item)) {
+          problems.push({
+            setting: "plugin_policy.allow_plugins",
+            level: "error",
+            message: `${at}: plugin_policy.allow_plugins[${i}] must be a table { name = "...", source = "..." }`,
+          })
+          continue
+        }
+        for (const key of Object.keys(item)) {
+          if (!(ALLOW_PLUGIN_ENTRY_KEYS as ReadonlyArray<string>).includes(key)) {
+            problems.push({
+              setting: "plugin_policy.allow_plugins",
+              level: "error",
+              message: `${at}: plugin_policy.allow_plugins[${i}] has unknown key "${key}" (valid keys: ${ALLOW_PLUGIN_ENTRY_KEYS.join(", ")})`,
+            })
+          }
+        }
+        if (typeof item.name !== "string" || !PLUGIN_DECL_NAME_RE.test(item.name.trim())) {
+          problems.push({
+            setting: "plugin_policy.allow_plugins",
+            level: "error",
+            message: `${at}: plugin_policy.allow_plugins[${i}].name must be a valid plugin name, not ${JSON.stringify(item.name)}`,
+          })
+        }
+        if (typeof item.source !== "string" || !item.source.trim()) {
+          problems.push({
+            setting: "plugin_policy.allow_plugins",
+            level: "error",
+            message: `${at}: plugin_policy.allow_plugins[${i}].source must be a non-empty source string`,
+          })
+        }
+        if ("path" in item && (typeof item.path !== "string" || !item.path.trim())) {
+          problems.push({
+            setting: "plugin_policy.allow_plugins",
+            level: "error",
+            message: `${at}: plugin_policy.allow_plugins[${i}].path must be a non-empty string`,
+          })
+        }
+      }
+    }
+  }
+  return problems
+}
+
+/** Parse and validate a `[plugin_policy]` section (with defaults filled in). */
+export const parsePluginPolicy = (raw: unknown, refuse: (message: string) => never): PluginPolicy => {
+  if (raw === undefined) return DEFAULT_PLUGIN_POLICY
+  const problems = pluginPolicyProblems(raw, "plugin_policy")
+  if (problems.length) refuse(problems[0]!.message.replace(/^plugin_policy:\s*/, ""))
+  const table = raw as Record<string, unknown>
+  const enabled = typeof table.enabled === "boolean" ? table.enabled : DEFAULT_PLUGIN_POLICY.enabled
+  const allowDomains = Array.isArray(table.allow_domains)
+    ? [...new Set((table.allow_domains as string[]).map((s) => s.trim().toLowerCase()))]
+    : [...DEFAULT_PLUGIN_POLICY.allowDomains]
+  const allowPlugins: AllowPluginRule[] = Array.isArray(table.allow_plugins)
+    ? (table.allow_plugins as Array<Record<string, unknown>>).map((item) => ({
+        name: String(item.name).trim(),
+        source: String(item.source).trim(),
+        ...(typeof item.path === "string" && item.path.trim() ? { path: item.path.trim() } : {}),
+      }))
+    : []
+  return { enabled, allowDomains, allowPlugins }
+}
+
+/** Whether `host` (lowercase hostname) matches one pattern in `allow_domains`. */
+const hostMatchesPattern = (host: string, pattern: string): boolean => {
+  const h = host.toLowerCase()
+  const p = pattern.toLowerCase()
+  if (p === "*") return true
+  if (p === "local" || p === "npm") return false
+  if (p.startsWith("*.")) {
+    const suffix = p.slice(1) // ".example.com"
+    return h.endsWith(suffix) && h.length > suffix.length
+  }
+  return h === p
+}
+
+/** Extract the policy target ("local", "npm", or remote hostname) of a parsed source. */
+export const sourcePolicyTarget = (parsed: ParsedPluginSource): { readonly kind: "local" } | { readonly kind: "npm" } | { readonly kind: "host"; readonly host: string } => {
+  if (parsed.kind === "local") return { kind: "local" }
+  if (parsed.kind === "npm") return { kind: "npm" }
+  if (parsed.kind === "tarball") {
+    return { kind: "host", host: new URL(parsed.url).hostname.toLowerCase().replace(/^\[|\]$/g, "") }
+  }
+  // git
+  if (parsed.url.startsWith("file://")) return { kind: "local" }
+  if (parsed.url.includes("://")) {
+    return { kind: "host", host: new URL(parsed.url).hostname.toLowerCase().replace(/^\[|\]$/g, "") }
+  }
+  const scp = /^(?:[^@:/]+@)?([^:/]+):/.exec(parsed.url)
+  if (scp?.[1]) return { kind: "host", host: scp[1].toLowerCase() }
+  return { kind: "local" }
+}
+
+/**
+ * Check whether an external plugin is allowed under `policy`.
+ * Returns a human-readable refusal reason if blocked, or `undefined` if allowed.
+ */
+export const pluginPolicyViolation = (
+  policy: PluginPolicy,
+  declName: string,
+  spec: Pick<ExternalPluginSpec, "source" | "path">,
+  parsed: ParsedPluginSource,
+): string | undefined => {
+  if (!policy.enabled) {
+    return `external plugins are disabled by [plugin_policy] (enabled = false)`
+  }
+  if (!policy.allowDomains.includes("*")) {
+    const target = sourcePolicyTarget(parsed)
+    if (target.kind === "local") {
+      if (!policy.allowDomains.includes("local")) {
+        return `plugin "${declName}" (${spec.source}) is a local path, which is not allowed by plugin_policy.allow_domains (${JSON.stringify(policy.allowDomains)}; add "local" or "*")`
+      }
+    } else if (target.kind === "npm") {
+      if (!policy.allowDomains.includes("npm")) {
+        return `plugin "${declName}" (${spec.source}) is an npm package, which is not allowed by plugin_policy.allow_domains (${JSON.stringify(policy.allowDomains)}; add "npm" or "*")`
+      }
+    } else if (!policy.allowDomains.some((pat) => hostMatchesPattern(target.host, pat))) {
+      return `plugin "${declName}" (${spec.source}) uses host "${target.host}", which is not allowed by plugin_policy.allow_domains (${JSON.stringify(policy.allowDomains)})`
+    }
+  }
+  if (policy.allowPlugins.length > 0) {
+    const wantSource = spec.source.trim()
+    const wantPath = spec.path?.trim() ?? ""
+    const matched = policy.allowPlugins.some(
+      (rule) => rule.name === declName && rule.source === wantSource && (rule.path ?? "") === wantPath,
+    )
+    if (!matched) {
+      return `plugin "${declName}" (${spec.source}${wantPath ? `, path "${wantPath}"` : ""}) is not in plugin_policy.allow_plugins`
+    }
+  }
+  return undefined
+}
+
+/** Throw `SbxError` if the plugin violates `policy`. */
+export const assertPluginAllowed = (
+  policy: PluginPolicy | undefined,
+  declName: string,
+  spec: Pick<ExternalPluginSpec, "source" | "path">,
+  parsed: ParsedPluginSource,
+) => {
+  if (!policy) return
+  const reason = pluginPolicyViolation(policy, declName, spec, parsed)
+  if (reason) throw new SbxError({ message: reason })
 }
 
 // ---------------------------------------------------------------- paths & containment guards
@@ -218,27 +485,27 @@ const parseNpmSpec = (raw: string, spec: string): ParsedPluginSource => {
   const hashAt = spec.indexOf("#")
   const main = hashAt < 0 ? spec : spec.slice(0, hashAt)
   const subpath = hashAt < 0 ? undefined : safeSubpath(spec.slice(hashAt + 1), "plugin source")
-  let pkg = main
+  let pkgName = main
   let version = "latest"
   if (main.startsWith("@")) {
     const slash = main.indexOf("/")
     if (slash < 2 || slash === main.length - 1) throw new SbxError({ message: `invalid npm plugin package: ${JSON.stringify(raw)}` })
     const verAt = main.indexOf("@", slash + 1)
     if (verAt > slash + 1) {
-      pkg = main.slice(0, verAt)
+      pkgName = main.slice(0, verAt)
       version = main.slice(verAt + 1) || "latest"
     }
   } else {
     const verAt = main.indexOf("@")
     if (verAt > 0) {
-      pkg = main.slice(0, verAt)
+      pkgName = main.slice(0, verAt)
       version = main.slice(verAt + 1) || "latest"
     }
   }
-  if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i.test(pkg)) {
+  if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i.test(pkgName)) {
     throw new SbxError({ message: `invalid npm plugin package name: ${JSON.stringify(raw)}` })
   }
-  return { kind: "npm", raw, pkg, version, ...(subpath ? { subpath } : {}) }
+  return { kind: "npm", raw, pkg: pkgName, version, ...(subpath ? { subpath } : {}) }
 }
 
 /**
@@ -248,7 +515,7 @@ const parseNpmSpec = (raw: string, spec: string): ParsedPluginSource => {
 export const parsePluginSource = (rawInput: string, baseDir: string = process.cwd(), extraPath?: string): ParsedPluginSource => {
   const raw = rawInput.trim()
   if (isUnsafeSource(raw)) {
-    throw new SbxError({ message: `plugin source must be a git URL, owner/repo, npm package, URL, or local path, not ${JSON.stringify(rawInput)}` })
+    throw new SbxError({ message: `plugin source must be a git URL, owner/repo, npm package, tarball URL, or local directory, not ${JSON.stringify(rawInput)}` })
   }
   const extra = safeSubpath(extraPath, "plugin path")
 
@@ -312,7 +579,7 @@ export const parsePluginSource = (rawInput: string, baseDir: string = process.cw
     return { kind: "git", raw, url, ...(frag.ref ? { ref: frag.ref } : {}), ...(subpath ? { subpath } : {}) }
   }
 
-  // HTTP(S) URLs: GitHub tree/blob links, tarballs, direct module files, or git repos
+  // HTTP(S) URLs: GitHub tree/blob links, tarballs, or git repos
   if (raw.startsWith("https://") || raw.startsWith("http://")) {
     let u: URL
     try {
@@ -321,7 +588,7 @@ export const parsePluginSource = (rawInput: string, baseDir: string = process.cw
       throw new SbxError({ message: `invalid URL for plugin source: ${JSON.stringify(raw)}` })
     }
     const pathname = u.pathname
-    // GitHub browser link: https://github.com/owner/repo/tree/<ref>/<subpath> or /blob/<ref>/<file>
+    // GitHub browser link: https://github.com/owner/repo/tree/<ref>/<subpath> or /blob/<ref>/.../sbx-plugin.toml
     if (u.hostname === "github.com") {
       const gh = /^\/([^/]+)\/([^/]+)\/(tree|blob)\/([^/]+)(?:\/(.+))?$/.exec(pathname)
       if (gh) {
@@ -339,14 +606,16 @@ export const parsePluginSource = (rawInput: string, baseDir: string = process.cw
       const subpath = combineSubpath(frag.subpath, extra)
       return { kind: "tarball", raw, url, ...(subpath ? { subpath } : {}) }
     }
-    // Direct module file URL (.ts / .js / .mjs) — EXCEPT two-segment repo roots on git hosts
-    // such as `https://github.com/org/foo.js`, which are git repositories.
+    // Direct single-file module URLs (.ts / .js / .mjs) are refused because every external plugin
+    // must ship an `sbx-plugin.toml` manifest alongside its code (except two-segment git repo roots
+    // on git hosts such as `https://github.com/org/foo.js`, which are git repositories).
     const pathSegments = pathname.split("/").filter(Boolean)
     const isGitHostRepoRoot = GIT_HOSTS.has(u.hostname.toLowerCase()) && pathSegments.length === 2
     const ext = extname(pathname).toLowerCase()
     if (!isGitHostRepoRoot && MODULE_EXTS.includes(ext)) {
-      if (extra) throw new SbxError({ message: `plugin source ${JSON.stringify(raw)} is a single file and does not take path = ${JSON.stringify(extra)}` })
-      return { kind: "url", raw, url: raw, ext }
+      throw new SbxError({
+        message: `plugin source ${JSON.stringify(raw)} is a single module file: external plugins must be a package (git repo, .tar.gz/.tgz tarball, npm package, or local directory) shipping ${PLUGIN_MANIFEST_FILE}`,
+      })
     }
     // Otherwise: git repository URL
     const hashAt = raw.indexOf("#")
@@ -400,11 +669,13 @@ export const defaultPluginName = (source: string, extraPath?: string): string =>
   let candidate = ""
   if (parsed.kind === "local") {
     const target = parsed.subpath ? join(parsed.path, parsed.subpath) : parsed.path
-    candidate = basename(target, extname(target))
+    const base = basename(target)
+    candidate = base === PLUGIN_MANIFEST_FILE ? basename(dirname(target)) : basename(target, extname(target))
     if (candidate === "index" || candidate === "plugin") candidate = basename(dirname(target))
   } else if (parsed.kind === "git") {
     if (parsed.subpath) {
-      candidate = basename(parsed.subpath, extname(parsed.subpath))
+      const base = basename(parsed.subpath)
+      candidate = base === PLUGIN_MANIFEST_FILE ? basename(dirname(parsed.subpath)) : basename(parsed.subpath, extname(parsed.subpath))
       if (candidate === "index" || candidate === "plugin") candidate = basename(dirname(parsed.subpath))
     } else {
       const last = parsed.url.replace(/\/+$/, "").split("/").pop()?.split(":").pop() ?? "plugin"
@@ -412,15 +683,191 @@ export const defaultPluginName = (source: string, extraPath?: string): string =>
     }
   } else if (parsed.kind === "npm") {
     candidate = parsed.pkg.includes("/") ? parsed.pkg.split("/").pop()! : parsed.pkg
-  } else if (parsed.kind === "url") {
-    candidate = basename(new URL(parsed.url).pathname, parsed.ext)
   } else if (parsed.kind === "tarball") {
     candidate = basename(new URL(parsed.url).pathname).replace(/\.(tar\.gz|tgz)$/, "")
   }
   return sanitizeSlug(candidate)
 }
 
-// ---------------------------------------------------------------- cache key & entry resolution
+// ---------------------------------------------------------------- manifest & entry resolution
+
+/** Read and strictly validate `sbx-plugin.toml` inside `pkgDir` (which must be inside `realRoot`). */
+export const readPluginManifest = (pkgDir: string, realRoot: string, label = pkgDir): PluginManifest => {
+  const manifestPath = join(pkgDir, PLUGIN_MANIFEST_FILE)
+  if (!existsSync(manifestPath)) {
+    throw new SbxError({
+      message: `${label}: missing required ${PLUGIN_MANIFEST_FILE} manifest in ${pkgDir} (every external plugin must ship ${PLUGIN_MANIFEST_FILE} with id, version, description, and entry)`,
+    })
+  }
+  if (!isInsideRealDir(realRoot, manifestPath) || !statSync(manifestPath).isFile()) {
+    throw new SbxError({
+      message: `${label}: ${PLUGIN_MANIFEST_FILE} must be a regular file inside the plugin package directory`,
+    })
+  }
+  let raw: unknown
+  try {
+    raw = parse(readFileSync(manifestPath, "utf8"))
+  } catch (cause) {
+    throw new SbxError({
+      message: `${label}: invalid ${PLUGIN_MANIFEST_FILE}: ${cause instanceof Error ? cause.message : String(cause)}`,
+    })
+  }
+  if (!isPlainTable(raw)) {
+    throw new SbxError({ message: `${label}: ${PLUGIN_MANIFEST_FILE} must be a TOML table` })
+  }
+  for (const key of Object.keys(raw)) {
+    if (!(PLUGIN_MANIFEST_KEYS as ReadonlyArray<string>).includes(key)) {
+      throw new SbxError({
+        message: `${label}: ${PLUGIN_MANIFEST_FILE} has unknown key "${key}" (valid keys: ${PLUGIN_MANIFEST_KEYS.join(", ")})`,
+      })
+    }
+  }
+  const id = typeof raw.id === "string" ? raw.id.trim() : ""
+  if (!id || !PLUGIN_DECL_NAME_RE.test(id)) {
+    throw new SbxError({
+      message: `${label}: ${PLUGIN_MANIFEST_FILE} requires id (letters, digits, dots, dashes or underscores, starting with a letter or digit)`,
+    })
+  }
+  const version = typeof raw.version === "string" ? raw.version.trim() : ""
+  if (!version || !SEMVER_RE.test(version)) {
+    throw new SbxError({
+      message: `${label}: ${PLUGIN_MANIFEST_FILE} requires a semver version (e.g. "0.1.0"), got ${JSON.stringify(raw.version)}`,
+    })
+  }
+  const description = typeof raw.description === "string" ? raw.description.trim() : ""
+  if (!description) {
+    throw new SbxError({
+      message: `${label}: ${PLUGIN_MANIFEST_FILE} requires a non-empty description string`,
+    })
+  }
+  const entry = typeof raw.entry === "string" ? raw.entry.trim() : ""
+  if (!entry || isAbsolute(entry) || entry.includes("\0")) {
+    throw new SbxError({
+      message: `${label}: ${PLUGIN_MANIFEST_FILE} requires a relative entry path (e.g. "index.ts"), got ${JSON.stringify(raw.entry)}`,
+    })
+  }
+  let exportName: string | undefined
+  if ("export" in raw) {
+    if (typeof raw.export !== "string" || !raw.export.trim()) {
+      throw new SbxError({ message: `${label}: ${PLUGIN_MANIFEST_FILE} export must be a non-empty string` })
+    }
+    exportName = raw.export.trim()
+  }
+  let sbxctlRange: string | undefined
+  if ("sbxctl" in raw) {
+    if (typeof raw.sbxctl !== "string" || !raw.sbxctl.trim()) {
+      throw new SbxError({ message: `${label}: ${PLUGIN_MANIFEST_FILE} sbxctl must be a semver range string (e.g. ">=0.5.0")` })
+    }
+    sbxctlRange = raw.sbxctl.trim()
+    let compatible = false
+    try {
+      compatible = Bun.semver.satisfies(SBXCTL_VERSION, sbxctlRange)
+    } catch {
+      throw new SbxError({ message: `${label}: ${PLUGIN_MANIFEST_FILE} has invalid sbxctl version range ${JSON.stringify(sbxctlRange)}` })
+    }
+    if (!compatible) {
+      throw new SbxError({
+        message: `${label}: plugin "${id}" requires sbxctl ${sbxctlRange}, but this is sbxctl ${SBXCTL_VERSION}`,
+      })
+    }
+  }
+  let homepage: string | undefined
+  if ("homepage" in raw) {
+    if (typeof raw.homepage !== "string" || !/^https?:\/\//i.test(raw.homepage.trim())) {
+      throw new SbxError({ message: `${label}: ${PLUGIN_MANIFEST_FILE} homepage must be an http:// or https:// URL` })
+    }
+    homepage = raw.homepage.trim()
+  }
+  let author: string | undefined
+  if ("author" in raw) {
+    if (typeof raw.author !== "string" || !raw.author.trim()) {
+      throw new SbxError({ message: `${label}: ${PLUGIN_MANIFEST_FILE} author must be a non-empty string` })
+    }
+    author = raw.author.trim()
+  }
+  return {
+    id,
+    version,
+    description,
+    entry,
+    ...(exportName ? { export: exportName } : {}),
+    ...(sbxctlRange ? { sbxctl: sbxctlRange } : {}),
+    ...(homepage ? { homepage } : {}),
+    ...(author ? { author } : {}),
+  }
+}
+
+/**
+ * Resolve a plugin package directory, its required `sbx-plugin.toml` manifest, and its entry file,
+ * guarding against path traversal and symlink escapes.
+ */
+export const resolvePluginPackage = (
+  rootDir: string,
+  subpath?: string,
+  label = rootDir,
+): { readonly pkgDir: string; readonly entry: string; readonly manifest: PluginManifest } => {
+  const absRoot = resolve(rootDir)
+  if (!existsSync(absRoot)) throw new SbxError({ message: `${label}: not found (${absRoot})` })
+  const realRoot = realpathSync(absRoot)
+
+  const target = subpath ? resolve(absRoot, subpath) : absRoot
+  if (subpath) {
+    const lexRel = relative(absRoot, target)
+    if (lexRel.startsWith("..") || isAbsolute(lexRel)) {
+      throw new SbxError({ message: `${label}: path "${subpath}" escapes the plugin package directory` })
+    }
+  }
+  if (!existsSync(target)) {
+    throw new SbxError({ message: `${label}: not found (${target})` })
+  }
+  if (!isInsideRealDir(realRoot, target)) {
+    throw new SbxError({ message: `${label}: path "${subpath ?? "."}" escapes the plugin package directory via symlink` })
+  }
+
+  let pkgDir: string
+  if (statSync(target).isFile()) {
+    if (basename(target) === PLUGIN_MANIFEST_FILE) {
+      pkgDir = dirname(realpathSync(target))
+    } else {
+      throw new SbxError({
+        message: `${label}: external plugins must be a directory containing ${PLUGIN_MANIFEST_FILE} (point at the plugin directory instead of ${basename(target)})`,
+      })
+    }
+  } else {
+    pkgDir = realpathSync(target)
+  }
+
+  const manifest = readPluginManifest(pkgDir, realRoot, label)
+  const fullEntry = resolve(pkgDir, manifest.entry)
+  const lexEntryRel = relative(pkgDir, fullEntry)
+  if (lexEntryRel.startsWith("..") || isAbsolute(lexEntryRel)) {
+    throw new SbxError({
+      message: `${label}: ${PLUGIN_MANIFEST_FILE} entry (${JSON.stringify(manifest.entry)}) escapes the plugin package directory`,
+    })
+  }
+  if (!existsSync(fullEntry)) {
+    throw new SbxError({
+      message: `${label}: ${PLUGIN_MANIFEST_FILE} entry ${JSON.stringify(manifest.entry)} not found in ${pkgDir}`,
+    })
+  }
+  if (!isInsideRealDir(pkgDir, fullEntry)) {
+    throw new SbxError({
+      message: `${label}: ${PLUGIN_MANIFEST_FILE} entry (${JSON.stringify(manifest.entry)}) escapes the plugin package directory via symlink`,
+    })
+  }
+  if (!statSync(fullEntry).isFile()) {
+    throw new SbxError({
+      message: `${label}: ${PLUGIN_MANIFEST_FILE} entry (${JSON.stringify(manifest.entry)}) must be a file`,
+    })
+  }
+  return { pkgDir, entry: realpathSync(fullEntry), manifest }
+}
+
+/** Resolve the entry TypeScript/JavaScript file inside a plugin directory (via `sbx-plugin.toml`). */
+export const resolveEntryFile = (rootDir: string, subpath?: string, label = rootDir): string =>
+  resolvePluginPackage(rootDir, subpath, label).entry
+
+// ---------------------------------------------------------------- cache keys & disk metadata
 
 /** Stable cache key for one resolved plugin source (used in memory). */
 export const sourceCacheKey = (parsed: ParsedPluginSource): string => {
@@ -429,8 +876,6 @@ export const sourceCacheKey = (parsed: ParsedPluginSource): string => {
       return `local:${resolve(parsed.path)}${parsed.subpath ? `#${parsed.subpath}` : ""}`
     case "git":
       return `git:${parsed.url}#${parsed.ref ?? ""}${parsed.subpath ? `::${parsed.subpath}` : ""}`
-    case "url":
-      return `url:${parsed.url}`
     case "tarball":
       return `tarball:${parsed.url}${parsed.subpath ? `::${parsed.subpath}` : ""}`
     case "npm":
@@ -449,9 +894,6 @@ const diskCacheDir = (parsed: Exclude<ParsedPluginSource, { kind: "local" }>): s
   } else if (parsed.kind === "npm") {
     identity = `npm:${parsed.pkg}@${parsed.version}`
     slugBase = parsed.pkg.includes("/") ? parsed.pkg.split("/").pop()! : parsed.pkg
-  } else if (parsed.kind === "url") {
-    identity = `url:${parsed.url}`
-    slugBase = basename(new URL(parsed.url).pathname, parsed.ext)
   } else {
     identity = `tarball:${parsed.url}`
     slugBase = basename(new URL(parsed.url).pathname).replace(/\.(tar\.gz|tgz)$/, "")
@@ -475,86 +917,6 @@ export const readCachedMeta = (parsed: ParsedPluginSource): InstalledPluginMeta 
   }
 }
 
-/** Resolve the entry TypeScript/JavaScript file inside a plugin directory (or return a direct file), guarding against path & symlink escapes. */
-export const resolveEntryFile = (rootDir: string, subpath?: string, label = rootDir): string => {
-  const absRoot = resolve(rootDir)
-  if (!existsSync(absRoot)) throw new SbxError({ message: `${label}: not found (${absRoot})` })
-  const realRoot = realpathSync(absRoot)
-
-  const target = subpath ? resolve(absRoot, subpath) : absRoot
-  if (subpath) {
-    const lexRel = relative(absRoot, target)
-    if (lexRel.startsWith("..") || isAbsolute(lexRel)) {
-      throw new SbxError({ message: `${label}: path "${subpath}" escapes the plugin package directory` })
-    }
-  }
-  if (!existsSync(target)) {
-    throw new SbxError({ message: `${label}: not found (${target})` })
-  }
-  if (!isInsideRealDir(realRoot, target)) {
-    throw new SbxError({ message: `${label}: path "${subpath ?? "."}" escapes the plugin package directory via symlink` })
-  }
-  if (statSync(target).isFile()) return realpathSync(target)
-
-  const checkedCandidate = (relPath: string, sourceField: string): string | undefined => {
-    const full = resolve(target, relPath)
-    const lexRel = relative(absRoot, full)
-    if (lexRel.startsWith("..") || isAbsolute(lexRel)) {
-      throw new SbxError({ message: `${label}: package.json ${sourceField} (${JSON.stringify(relPath)}) escapes the plugin package directory` })
-    }
-    if (!existsSync(full)) return undefined
-    if (!isInsideRealDir(realRoot, full)) {
-      throw new SbxError({ message: `${label}: package.json ${sourceField} (${JSON.stringify(relPath)}) escapes the plugin package directory via symlink` })
-    }
-    return statSync(full).isFile() ? realpathSync(full) : undefined
-  }
-
-  // Check package.json in the directory.
-  const pkgFile = join(target, "package.json")
-  if (existsSync(pkgFile)) {
-    let pkg: Record<string, any>
-    try {
-      pkg = JSON.parse(readFileSync(pkgFile, "utf8")) as Record<string, any>
-    } catch (cause) {
-      throw new SbxError({ message: `${label}: invalid package.json: ${cause instanceof Error ? cause.message : String(cause)}` })
-    }
-    const pick = (candidate: unknown): string | undefined => {
-      if (typeof candidate === "string") return candidate
-      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
-        const obj = candidate as Record<string, unknown>
-        for (const cond of ["bun", "import", "default", "module", "require"]) {
-          const found = pick(obj[cond])
-          if (found) return found
-        }
-      }
-      return undefined
-    }
-    const declared: Array<[string, string | undefined]> = [
-      ["sbxctl.plugin", pick(pkg.sbxctl?.plugin)],
-      ["exports", typeof pkg.exports === "string" ? pkg.exports : pick(pkg.exports?.["."])],
-      ["module", pick(pkg.module)],
-      ["main", pick(pkg.main)],
-    ]
-    for (const [field, relPath] of declared) {
-      if (!relPath) continue
-      const found = checkedCandidate(relPath, field)
-      if (found) return found
-    }
-  }
-
-  for (const candidate of ENTRY_CANDIDATES) {
-    const full = join(target, candidate)
-    if (!existsSync(full)) continue
-    if (!isInsideRealDir(realRoot, full)) {
-      throw new SbxError({ message: `${label}: entry file ${candidate} escapes the plugin package directory via symlink` })
-    }
-    if (statSync(full).isFile()) return realpathSync(full)
-  }
-  throw new SbxError({
-    message: `${label}: could not find an entry file in ${target} (checked package.json and ${ENTRY_CANDIDATES.join(", ")})`,
-  })
-}
-
 // ---------------------------------------------------------------- package installation
 
 const bunExecutable = (why: string): string => {
@@ -572,18 +934,18 @@ const bunExecutable = (why: string): string => {
 const installPackageDeps = (pkgDir: string, label: string) => {
   const pkgFile = join(pkgDir, "package.json")
   if (!existsSync(pkgFile)) return
-  let pkg: Record<string, any>
+  let pkgJson: Record<string, any>
   try {
-    pkg = JSON.parse(readFileSync(pkgFile, "utf8")) as Record<string, any>
+    pkgJson = JSON.parse(readFileSync(pkgFile, "utf8")) as Record<string, any>
   } catch {
     return
   }
-  const deps = pkg.dependencies && typeof pkg.dependencies === "object" ? { ...(pkg.dependencies as Record<string, unknown>) } : {}
+  const deps = pkgJson.dependencies && typeof pkgJson.dependencies === "object" ? { ...(pkgJson.dependencies as Record<string, unknown>) } : {}
   const hasSbxctl = "sbxctl" in deps
   delete deps.sbxctl
   if (Object.keys(deps).length === 0) return
   if (hasSbxctl) {
-    writeFileSync(pkgFile, JSON.stringify({ ...pkg, dependencies: deps }, null, 2) + "\n")
+    writeFileSync(pkgFile, JSON.stringify({ ...pkgJson, dependencies: deps }, null, 2) + "\n")
   }
   const bun = bunExecutable(`plugin ${label}`)
   const r = spawnSync(bun, ["install", "--production", "--no-save", "--silent"], { cwd: pkgDir, encoding: "utf8" })
@@ -635,25 +997,24 @@ const commitStaging = (staging: string, dest: string) => {
   renameSync(staging, dest)
 }
 
-/** Fetch/install a plugin source into the cache (if remote) and return its metadata + entry file. */
+/** Fetch/install a plugin source into the cache (if remote) and return its metadata + manifest + entry file. */
 export const installPluginPackage = async (
   parsed: ParsedPluginSource,
-  options: { readonly refresh?: boolean; readonly say?: (message: string) => void } = {},
+  options: { readonly refresh?: boolean; readonly say?: (message: string) => void; readonly allowDomains?: ReadonlyArray<string> } = {},
 ): Promise<InstalledPluginMeta> => {
   const log = options.say ?? say
 
   if (parsed.kind === "local") {
-    const entry = resolveEntryFile(parsed.path, parsed.subpath, parsed.raw)
-    let version: string | undefined
-    const pkgDir = statSync(parsed.path).isDirectory() ? parsed.path : dirname(parsed.path)
-    const pkgFile = join(pkgDir, "package.json")
-    if (existsSync(pkgFile)) {
-      try {
-        const pkg = JSON.parse(readFileSync(pkgFile, "utf8")) as { version?: unknown }
-        if (typeof pkg.version === "string") version = pkg.version
-      } catch {}
+    const { entry, manifest } = resolvePluginPackage(parsed.path, parsed.subpath, parsed.raw)
+    return {
+      kind: "local",
+      source: parsed.raw,
+      cacheDir: parsed.path,
+      entry,
+      manifest,
+      version: manifest.version,
+      description: manifest.description,
     }
-    return { kind: "local", source: parsed.raw, cacheDir: parsed.path, entry, ...(version ? { version } : {}) }
   }
 
   const dest = diskCacheDir(parsed)
@@ -664,7 +1025,7 @@ export const installPluginPackage = async (
         const existing = JSON.parse(readFileSync(metaPath, "utf8")) as InstalledPluginMeta
         const packageRoot = parsed.kind === "npm" ? join(dest, "node_modules", parsed.pkg) : dest
         // For monorepo/shared cache hits on a new subpath, ensure that subpath's dependencies are installed too.
-        const subKey = parsed.kind === "url" ? "" : (parsed.subpath ?? "")
+        const subKey = parsed.subpath ?? ""
         if ((parsed.kind === "git" || parsed.kind === "tarball") && subKey && !(existing.installedSubpaths ?? []).includes(subKey)) {
           installPackageDepsForSubpath(dest, subKey, parsed.raw)
           const updatedMeta: InstalledPluginMeta = {
@@ -673,10 +1034,19 @@ export const installPluginPackage = async (
           }
           writeFileSync(metaPath, JSON.stringify(updatedMeta, null, 2) + "\n")
         }
-        const entry = parsed.kind === "url" ? existing.entry : resolveEntryFile(packageRoot, parsed.subpath, parsed.raw)
-        if (existsSync(entry)) return { ...existing, entry }
-      } catch {
-        // Cache metadata corrupt; re-fetch cleanly.
+        const { entry, manifest } = resolvePluginPackage(packageRoot, parsed.subpath, parsed.raw)
+        if (existsSync(entry)) {
+          return {
+            ...existing,
+            entry,
+            manifest,
+            version: manifest.version,
+            description: manifest.description,
+          }
+        }
+      } catch (cause) {
+        // If the cached package itself has a manifest error (missing/invalid sbx-plugin.toml), surface it instead of re-fetching blindly.
+        if (cause instanceof SbxError && existsSync(dest)) throw cause
       }
     }
 
@@ -706,14 +1076,18 @@ export const installPluginPackage = async (
         }
         const head = runGit("-C", staging, "rev-parse", "HEAD")
         const commit = head.status === 0 ? head.stdout.trim() : undefined
+        // Validate manifest BEFORE installing dependencies so non-plugin repos fail fast without running `bun install`.
+        const { entry: stagingEntry, manifest } = resolvePluginPackage(staging, parsed.subpath, parsed.raw)
         installPackageDepsForSubpath(staging, parsed.subpath, parsed.raw)
-        const stagingEntry = resolveEntryFile(staging, parsed.subpath, parsed.raw)
         const entryRel = relative(realpathSync(staging), stagingEntry)
         const meta: InstalledPluginMeta = {
           kind: "git",
           source: parsed.raw,
           cacheDir: dest,
           entry: join(dest, entryRel),
+          manifest,
+          version: manifest.version,
+          description: manifest.description,
           ...(commit ? { commit } : {}),
           ...(parsed.ref ? { ref: parsed.ref } : {}),
           installedSubpaths: [parsed.subpath ?? ""],
@@ -724,30 +1098,17 @@ export const installPluginPackage = async (
         return meta
       }
 
-      if (parsed.kind === "url") {
-        log(`downloading plugin ${parsed.raw}`)
-        const res = await fetch(parsed.url)
-        if (!res.ok) throw new SbxError({ message: `could not download plugin ${parsed.raw}: HTTP ${res.status} ${res.statusText}` })
-        const content = await res.text()
-        const digest = createHash("sha256").update(content).digest("hex")
-        const fileName = `plugin${parsed.ext}`
-        writeFileSync(join(staging, fileName), content)
-        const meta: InstalledPluginMeta = {
-          kind: "url",
-          source: parsed.raw,
-          cacheDir: dest,
-          entry: join(dest, fileName),
-          digest,
-          installedAt: new Date().toISOString(),
-        }
-        writeFileSync(join(staging, META_FILE), JSON.stringify(meta, null, 2) + "\n")
-        commitStaging(staging, dest)
-        return meta
-      }
-
       if (parsed.kind === "tarball") {
         log(`downloading plugin ${parsed.raw}`)
         const res = await fetch(parsed.url)
+        if (options.allowDomains && !options.allowDomains.includes("*") && res.url) {
+          const finalHost = new URL(res.url).hostname.toLowerCase().replace(/^\[|\]$/g, "")
+          if (!options.allowDomains.some((pat) => hostMatchesPattern(finalHost, pat))) {
+            throw new SbxError({
+              message: `plugin ${parsed.raw} redirected to host "${finalHost}", which is not allowed by plugin_policy.allow_domains (${JSON.stringify(options.allowDomains)})`,
+            })
+          }
+        }
         if (!res.ok) throw new SbxError({ message: `could not download plugin ${parsed.raw}: HTTP ${res.status} ${res.statusText}` })
         const rawBytes = Buffer.from(await res.arrayBuffer())
         const digest = createHash("sha256").update(rawBytes).digest("hex")
@@ -784,14 +1145,17 @@ export const installPluginPackage = async (
         for (const name of readdirSync(contentRoot)) {
           renameSync(join(contentRoot, name), join(staging, name))
         }
+        const { entry: stagingEntry, manifest } = resolvePluginPackage(staging, parsed.subpath, parsed.raw)
         installPackageDepsForSubpath(staging, parsed.subpath, parsed.raw)
-        const stagingEntry = resolveEntryFile(staging, parsed.subpath, parsed.raw)
         const entryRel = relative(realpathSync(staging), stagingEntry)
         const meta: InstalledPluginMeta = {
           kind: "tarball",
           source: parsed.raw,
           cacheDir: dest,
           entry: join(dest, entryRel),
+          manifest,
+          version: manifest.version,
+          description: manifest.description,
           digest,
           installedSubpaths: [parsed.subpath ?? ""],
           installedAt: new Date().toISOString(),
@@ -814,22 +1178,16 @@ export const installPluginPackage = async (
         throw new SbxError({ message: `could not install npm plugin ${parsed.raw}: ${detail}` })
       }
       const pkgDir = join(staging, "node_modules", parsed.pkg)
-      let version: string | undefined
-      const pkgJson = join(pkgDir, "package.json")
-      if (existsSync(pkgJson)) {
-        try {
-          const parsedPkg = JSON.parse(readFileSync(pkgJson, "utf8")) as { version?: unknown }
-          if (typeof parsedPkg.version === "string") version = parsedPkg.version
-        } catch {}
-      }
-      const stagingEntry = resolveEntryFile(pkgDir, parsed.subpath, parsed.raw)
+      const { entry: stagingEntry, manifest } = resolvePluginPackage(pkgDir, parsed.subpath, parsed.raw)
       const entryRel = relative(realpathSync(staging), stagingEntry)
       const meta: InstalledPluginMeta = {
         kind: "npm",
         source: parsed.raw,
         cacheDir: dest,
         entry: join(dest, entryRel),
-        ...(version ? { version } : {}),
+        manifest,
+        version: manifest.version,
+        description: manifest.description,
         installedAt: new Date().toISOString(),
       }
       writeFileSync(join(staging, META_FILE), JSON.stringify(meta, null, 2) + "\n")
@@ -859,26 +1217,34 @@ export const isSandboxPlugin = (value: unknown): value is SandboxPlugin =>
 
 const isCandidate = (value: unknown): boolean => typeof value === "function" || isSandboxPlugin(value)
 
-/** Resolve the export to use from an imported plugin module, then instantiate a `SandboxPlugin`. */
+/** Resolve the export to use from an imported plugin module, instantiate a `SandboxPlugin`, and verify `plugin.id === manifest.id`. */
 export const resolvePluginFromModule = (
   mod: Record<string, unknown>,
   name: string,
   spec: ExternalPluginSpec,
+  manifest?: PluginManifest,
 ): SandboxPlugin => {
   let candidate: unknown
   let exportUsed = ""
+  const explicitExport = spec.export ?? manifest?.export
 
-  if (spec.export) {
-    if (!(spec.export in mod)) {
+  if (explicitExport) {
+    if (!(explicitExport in mod)) {
       const available = Object.keys(mod).filter((k) => k !== "__esModule")
       throw new SbxError({
-        message: `plugin ${name} (${spec.source}): has no export "${spec.export}" (available: ${available.join(", ") || "none"})`,
+        message: `plugin ${name} (${spec.source}): has no export "${explicitExport}" (available: ${available.join(", ") || "none"})`,
       })
     }
-    candidate = mod[spec.export]
-    exportUsed = spec.export
+    candidate = mod[explicitExport]
+    exportUsed = explicitExport
   } else {
-    const preferred = ["default", name, camelCase(name), "plugin"]
+    const preferred = [
+      "default",
+      ...(manifest ? [manifest.id, camelCase(manifest.id)] : []),
+      name,
+      camelCase(name),
+      "plugin",
+    ]
     for (const key of preferred) {
       if (key in mod && isCandidate(mod[key])) {
         candidate = mod[key]
@@ -893,7 +1259,7 @@ export const resolvePluginFromModule = (
         candidate = candidates[0]![1]
       } else if (candidates.length > 1) {
         throw new SbxError({
-          message: `plugin ${name} (${spec.source}) exports several plugin candidates (${candidates.map(([k]) => k).join(", ")}): set export = "<name>" in [plugins.${name}]`,
+          message: `plugin ${name} (${spec.source}) exports several plugin candidates (${candidates.map(([k]) => k).join(", ")}): set export = "<name>" in ${PLUGIN_MANIFEST_FILE} or [plugins.${name}]`,
         })
       } else {
         const available = Object.keys(mod).filter((k) => k !== "__esModule")
@@ -931,6 +1297,11 @@ export const resolvePluginFromModule = (
       message: `plugin ${name} (${spec.source}, export "${exportUsed}") did not return a valid SandboxPlugin (needs non-empty string id and kind in ${[...PLUGIN_KINDS].join(", ")})`,
     })
   }
+  if (manifest && plugin.id !== manifest.id) {
+    throw new SbxError({
+      message: `plugin ${name} (${spec.source}): ${PLUGIN_MANIFEST_FILE} declares id "${manifest.id}", but the loaded plugin returned id "${plugin.id}"`,
+    })
+  }
   return plugin
 }
 
@@ -938,15 +1309,27 @@ export const resolvePluginFromModule = (
  * Install (if needed) and import one external plugin module, storing the result in the in-memory
  * preload cache so synchronous `profileInput()` can instantiate it.
  *
+ * Policy checks (when `policy` is provided) run BEFORE any cache lookup, disk read, or network
+ * request, so disallowed plugins are never fetched and never pollute the cache for other profiles.
+ *
  * With `cachedOnly: true` (used by `sbx config check`), remote packages that are not already
- * cached on disk are NOT fetched or written — only their source syntax is validated.
+ * cached on disk are NOT fetched or written — only their source syntax and policy are validated.
  */
 export const preloadExternalPlugin = async (
   spec: Pick<ExternalPluginSpec, "source" | "path">,
   baseDir: string,
-  options: { readonly refresh?: boolean; readonly cachedOnly?: boolean; readonly say?: (message: string) => void } = {},
+  options: {
+    readonly name?: string
+    readonly policy?: PluginPolicy
+    readonly refresh?: boolean
+    readonly cachedOnly?: boolean
+    readonly say?: (message: string) => void
+  } = {},
 ): Promise<InstalledPluginMeta | null> => {
   const parsed = parsePluginSource(spec.source, baseDir, spec.path)
+  if (options.policy) {
+    assertPluginAllowed(options.policy, options.name ?? defaultPluginName(spec.source, spec.path), spec, parsed)
+  }
   const key = sourceCacheKey(parsed)
   if (!options.refresh) {
     const existing = loadedCache.get(key)
@@ -961,22 +1344,30 @@ export const preloadExternalPlugin = async (
     const cachedMeta = readCachedMeta(parsed)
     const dest = diskCacheDir(parsed)
     const packageRoot = parsed.kind === "npm" ? join(dest, "node_modules", parsed.pkg) : dest
-    let entry: string | undefined
-    if (cachedMeta) {
+    let resolvedPkg: { readonly entry: string; readonly manifest: PluginManifest } | undefined
+    if (cachedMeta && existsSync(packageRoot)) {
       try {
-        entry = parsed.kind === "url" ? cachedMeta.entry : resolveEntryFile(packageRoot, parsed.subpath, parsed.raw)
-      } catch {
-        entry = undefined
+        resolvedPkg = resolvePluginPackage(packageRoot, parsed.subpath, parsed.raw)
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        loadedCache.set(key, { state: "failed", error: message })
+        throw cause instanceof SbxError ? cause : new SbxError({ message, cause })
       }
     }
-    if (!cachedMeta || !entry || !existsSync(entry)) {
+    if (!cachedMeta || !resolvedPkg || !existsSync(resolvedPkg.entry)) {
       loadedCache.set(key, { state: "uncached", parsed })
       return null
     }
     try {
       ensureSelfPlugin()
-      const mod = (await import(pathToFileURL(entry).href)) as Record<string, unknown>
-      const meta: InstalledPluginMeta = { ...cachedMeta, entry }
+      const mod = (await import(pathToFileURL(resolvedPkg.entry).href)) as Record<string, unknown>
+      const meta: InstalledPluginMeta = {
+        ...cachedMeta,
+        entry: resolvedPkg.entry,
+        manifest: resolvedPkg.manifest,
+        version: resolvedPkg.manifest.version,
+        description: resolvedPkg.manifest.description,
+      }
       loadedCache.set(key, { state: "loaded", module: mod, meta })
       return meta
     } catch (cause) {
@@ -988,7 +1379,11 @@ export const preloadExternalPlugin = async (
 
   try {
     ensureSelfPlugin()
-    const meta = await installPluginPackage(parsed, options)
+    const meta = await installPluginPackage(parsed, {
+      refresh: options.refresh,
+      say: options.say,
+      allowDomains: options.policy?.allowDomains,
+    })
     // Clear Bun's module cache for the plugin directory when explicitly refreshed or for local edits.
     if (options.refresh || parsed.kind === "local") {
       const rootPrefix = `${resolve(meta.cacheDir)}/`
@@ -1015,9 +1410,12 @@ export const instantiatePreloadedPlugin = (
   name: string,
   spec: ExternalPluginSpec,
   baseDir: string,
-  options: { readonly allowUncached?: boolean } = {},
+  options: { readonly allowUncached?: boolean; readonly policy?: PluginPolicy } = {},
 ): SandboxPlugin | null => {
   const parsed = parsePluginSource(spec.source, baseDir, spec.path)
+  if (options.policy) {
+    assertPluginAllowed(options.policy, name, spec, parsed)
+  }
   const key = sourceCacheKey(parsed)
   const cached = loadedCache.get(key)
   if (!cached) {
@@ -1033,7 +1431,7 @@ export const instantiatePreloadedPlugin = (
     })
   }
   if (cached.state === "failed") throw new SbxError({ message: cached.error })
-  return resolvePluginFromModule(cached.module, name, spec)
+  return resolvePluginFromModule(cached.module, name, spec, cached.meta.manifest)
 }
 
 /**
@@ -1043,11 +1441,11 @@ export const loadExternalPlugin = async (
   name: string,
   spec: ExternalPluginSpec,
   baseDir: string,
-  options: { readonly refresh?: boolean; readonly say?: (message: string) => void } = {},
+  options: { readonly policy?: PluginPolicy; readonly refresh?: boolean; readonly say?: (message: string) => void } = {},
 ): Promise<{ readonly plugin: SandboxPlugin; readonly meta: InstalledPluginMeta }> => {
-  const meta = await preloadExternalPlugin(spec, baseDir, options)
+  const meta = await preloadExternalPlugin(spec, baseDir, { ...options, name })
   if (!meta) throw new SbxError({ message: `plugin ${name} (${spec.source}) could not be loaded` })
-  const plugin = instantiatePreloadedPlugin(name, spec, baseDir)
+  const plugin = instantiatePreloadedPlugin(name, spec, baseDir, { policy: options.policy })
   if (!plugin) throw new SbxError({ message: `plugin ${name} (${spec.source}) could not be instantiated` })
   return { plugin, meta }
 }
@@ -1058,8 +1456,6 @@ export const clearExternalPluginCache = () => {
 }
 
 // ---------------------------------------------------------------- local paths for repo trust (linkIn & contentHash)
-
-const isPlainTable = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v)
 
 const normalizePluginLayer = (plugins: unknown): Record<string, Record<string, unknown>> => {
   if (!isPlainTable(plugins)) return {}
@@ -1115,7 +1511,6 @@ const localPluginTargetsInToml = (parsed: Record<string, any>, baseDir: string, 
 export const localPluginSymlinkInToml = (parsed: Record<string, any>, baseDir: string, repoRoot: string): string | null => {
   const walk = (at: string): string | null => {
     if (!existsSync(at)) {
-      // A broken symlink has existsSync(at) === false, so check lstatSync too.
       try {
         if (lstatSync(at).isSymbolicLink()) return at
       } catch {}

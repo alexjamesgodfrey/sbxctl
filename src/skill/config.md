@@ -321,9 +321,17 @@ channels = ["dev", "handoff"]
 wake_on_inbox = true
 ```
 
-External plugins from a source link (like Python packages, without switching to `sbxctl.config.ts` or editing sbxctl's code). Sources can be a git URL (`https://github.com/org/repo#v1`, `git+https://...@ref#subdirectory=sub`, `github:org/repo`, `org/repo#ref`, or a GitHub `/tree/` link), an npm package (`npm:sbxctl-plugin-foo@^1`, `@scope/pkg`), a direct `.ts`/`.js` or `.tar.gz` URL, or a local path (`./plugins/dotfiles`). Remote sources are cached under `<stateDir>/plugins` (`SBX_PLUGINS_DIR` overrides) and `import ... from "sbxctl"` resolves to the running sbxctl. Also `sbx plugin add|ls|update|rm`:
+External plugin packages from a source link (like Python packages, without switching to `sbxctl.config.ts` or editing sbxctl's code). Every external plugin package must ship an `sbx-plugin.toml` manifest (`id`, `version`, `description`, `entry`, optional `export`, `sbxctl`, `homepage`, `author`). Sources can be a git URL (`https://github.com/org/repo#v1`, `git+https://...@ref#subdirectory=sub`, `github:org/repo`, `org/repo#ref`, or a GitHub `/tree/` link), an npm package (`npm:sbxctl-plugin-foo@^1`, `@scope/pkg`), a `.tar.gz`/`.tgz` tarball URL, or a local directory (`./plugins/dotfiles`). Remote packages are cached under `<stateDir>/plugins` (`SBX_PLUGINS_DIR` overrides) and `import ... from "sbxctl"` resolves to the running sbxctl. Governed by lockable `[plugin_policy]` (`enabled`, `allow_domains`, `allow_plugins`). Also `sbx plugin add|ls|update|rm`:
 
 ```toml
+[defaults]
+locked = ["plugin_policy.*"]
+
+[defaults.plugin_policy]
+enabled = true                                  # false disables all external plugins
+allow_domains = ["*"]                           # or e.g. ["github.com", "*.acme.com", "local", "npm"]; [] blocks all
+allow_plugins = []                              # optional: [{ name = "dotfiles", source = "https://github.com/you/sbxctl-plugin-dotfiles#v1.0.0" }]
+
 [profiles.work.plugins.dotfiles]
 source = "https://github.com/you/sbxctl-plugin-dotfiles#v1.0.0"
 # optional: enabled = false (turns off one from [defaults.plugins]), path = "subdir", export = "dotfiles"
@@ -487,7 +495,7 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   and `[defaults.state]` (where all of it is kept); a profile in the file wins over one of the
   same name made there.
 - **Trust.** `sbx trust`, for a repo's config.
-- **External plugins.** `[plugins.*]` and `sbx plugin add` / `sbx plugin update` fetch and run third-party TypeScript/JavaScript code on this machine: install, add, or update an external plugin only when the person asks, and never from a source they did not name. In a repo's `.sbxctl/config.toml`, `[plugins.*]` pins trust to the config (and any repo-local plugin files). On a control plane, `[plugins.*]` is config-file-only and never changeable over a remote sign-in.
+- **External plugins and `[plugin_policy]`.** `[plugins.*]` and `sbx plugin add` / `sbx plugin update` fetch and run third-party TypeScript/JavaScript plugin packages (each required to ship `sbx-plugin.toml`) on this machine: install, add, or update an external plugin only when the person asks, and never from a source they did not name. `[plugin_policy]` (`enabled`, `allow_domains`, `allow_plugins`) controls whether external plugins are allowed and which hosts or exact `{ name, source }` plugins are permitted — and can be locked with `locked = ["plugin_policy.*"]`; never loosen `[plugin_policy]` unless the person asks. In a repo's `.sbxctl/config.toml`, `[plugins.*]` and `[plugin_policy]` pin trust to the config (and any repo-local plugin files). On a control plane, both `[plugins.*]` and `[plugin_policy]` are config-file-only and never changeable over a remote sign-in.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
   machine: change them when asked.
 - **Their welcome.** `welcome.enabled`, `welcome.prompt` and `welcome.threads` are each person's

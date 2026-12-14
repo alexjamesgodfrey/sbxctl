@@ -2,22 +2,25 @@
  * External plugins loaded from source links in `config.toml` and managed via `sbx plugin`.
  *
  * Tests source parsing (git, Python pip git+...@ref#subdirectory=..., GitHub tree/blob URLs,
- * npm specs, direct .ts/.tar.gz URLs, local paths), export resolution, TOML layering, repo trust
- * hashing, control-plane security guards, and full CLI workflows (`plugin add|ls|update|rm`,
+ * npm specs, tarball URLs, local dirs), required `sbx-plugin.toml` manifests, export resolution,
+ * lockable `[plugin_policy]` (`enabled`, `allow_domains`, `allow_plugins`), TOML layering,
+ * repo trust hashing, control-plane security guards, and full CLI workflows (`plugin add|ls|update|rm`,
  * `plan`, `commands`, custom plugin commands, `config check`). Everything runs locally with zero
  * external network access.
  */
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { parse } from "smol-toml"
 import {
   clearExternalPluginCache,
   defaultPluginName,
   loadExternalPlugin,
+  parsePluginPolicy,
   parsePluginSource,
+  pluginPolicyViolation,
   resolveEntryFile,
 } from "../src/core/external-plugins.ts"
 import { contentHash, linkIn, pinnedBecause } from "../src/core/repo.ts"
@@ -44,6 +47,33 @@ const git = (cwd: string, ...args: string[]) => {
   return r.stdout.trim()
 }
 
+/** Write a valid plugin directory containing `sbx-plugin.toml` and its entry module. */
+const writePluginDir = (
+  dir: string,
+  opts: {
+    id: string
+    code: string
+    version?: string
+    description?: string
+    entry?: string
+    export?: string
+    sbxctl?: string
+  },
+) => {
+  const entry = opts.entry ?? "index.ts"
+  mkdirSync(dirname(join(dir, entry)), { recursive: true })
+  const manifestLines = [
+    `id = ${JSON.stringify(opts.id)}`,
+    `version = ${JSON.stringify(opts.version ?? "0.1.0")}`,
+    `description = ${JSON.stringify(opts.description ?? `Test plugin ${opts.id}`)}`,
+    `entry = ${JSON.stringify(entry)}`,
+    ...(opts.export ? [`export = ${JSON.stringify(opts.export)}`] : []),
+    ...(opts.sbxctl ? [`sbxctl = ${JSON.stringify(opts.sbxctl)}`] : []),
+  ]
+  writeFileSync(join(dir, "sbx-plugin.toml"), manifestLines.join("\n") + "\n")
+  writeFileSync(join(dir, entry), opts.code)
+}
+
 // ---------------------------------------------------------------- source parsing
 
 describe("parsePluginSource", () => {
@@ -51,7 +81,7 @@ describe("parsePluginSource", () => {
 
   test("parses local paths (relative, absolute, tilde, file URL)", () => {
     expect(parsePluginSource("./plugins/dotfiles", base)).toEqual({ kind: "local", raw: "./plugins/dotfiles", path: "/work/cfg/plugins/dotfiles" })
-    expect(parsePluginSource("../shared/mod.ts", base)).toEqual({ kind: "local", raw: "../shared/mod.ts", path: "/work/shared/mod.ts" })
+    expect(parsePluginSource("../shared/mod", base)).toEqual({ kind: "local", raw: "../shared/mod", path: "/work/shared/mod" })
     expect(parsePluginSource("/opt/sbx/p", base)).toEqual({ kind: "local", raw: "/opt/sbx/p", path: "/opt/sbx/p" })
     expect(parsePluginSource("file:///opt/sbx/p", base)).toEqual({ kind: "local", raw: "file:///opt/sbx/p", path: "/opt/sbx/p" })
     expect(parsePluginSource("file:./sub", base)).toEqual({ kind: "local", raw: "file:./sub", path: "/work/cfg/sub" })
@@ -79,12 +109,12 @@ describe("parsePluginSource", () => {
       ref: "main",
       subpath: "examples/plugin-dotfiles",
     })
-    expect(parsePluginSource("https://github.com/acme/repo/blob/v1/plugins/foo.ts")).toEqual({
+    expect(parsePluginSource("https://github.com/acme/repo/blob/v1/plugins/foo/sbx-plugin.toml")).toEqual({
       kind: "git",
-      raw: "https://github.com/acme/repo/blob/v1/plugins/foo.ts",
+      raw: "https://github.com/acme/repo/blob/v1/plugins/foo/sbx-plugin.toml",
       url: "https://github.com/acme/repo.git",
       ref: "v1",
-      subpath: "plugins/foo.ts",
+      subpath: "plugins/foo/sbx-plugin.toml",
     })
     expect(parsePluginSource("github:acme/sbx-motd#dev")).toEqual({
       kind: "git", raw: "github:acme/sbx-motd#dev", url: "https://github.com/acme/sbx-motd.git", ref: "dev",
@@ -97,10 +127,8 @@ describe("parsePluginSource", () => {
     })
   })
 
-  test("parses direct file URLs, tarball URLs, and npm packages", () => {
-    expect(parsePluginSource("https://example.com/plugins/motd.ts")).toEqual({
-      kind: "url", raw: "https://example.com/plugins/motd.ts", url: "https://example.com/plugins/motd.ts", ext: ".ts",
-    })
+  test("parses tarball URLs and npm packages, and refuses direct single-file URLs", () => {
+    expect(() => parsePluginSource("https://example.com/plugins/motd.ts")).toThrow("sbx-plugin.toml")
     expect(parsePluginSource("https://example.com/releases/motd-1.0.tar.gz")).toEqual({
       kind: "tarball", raw: "https://example.com/releases/motd-1.0.tar.gz", url: "https://example.com/releases/motd-1.0.tar.gz",
     })
@@ -146,69 +174,124 @@ describe("parsePluginSource", () => {
     expect(defaultPluginName("https://github.com/you/sbxctl-plugin-dotfiles#v1")).toBe("dotfiles")
     expect(defaultPluginName("./examples/plugin-dotfiles")).toBe("dotfiles")
     expect(defaultPluginName("npm:@acme/sbx-plugin-motd@^1")).toBe("motd")
-    expect(defaultPluginName("https://example.com/my-beacon.ts")).toBe("my-beacon")
+    expect(defaultPluginName("https://example.com/my-beacon.tar.gz")).toBe("my-beacon")
+    expect(defaultPluginName("https://github.com/acme/repo/blob/v1/plugins/beacon/sbx-plugin.toml")).toBe("beacon")
   })
 })
 
-// ---------------------------------------------------------------- export resolution & loading
+// ---------------------------------------------------------------- manifest & export resolution
 
-describe("external plugin loading & export resolution", () => {
+describe("external plugin manifest (sbx-plugin.toml) & export resolution", () => {
   const dir = join(TMP, "exports")
   mkdirSync(dir, { recursive: true })
 
-  test("loads existing examples/plugin-dotfiles with zero changes", async () => {
-    const { plugin } = await loadExternalPlugin(
+  test("loads examples/plugin-dotfiles with its sbx-plugin.toml manifest", async () => {
+    const { plugin, meta } = await loadExternalPlugin(
       "dotfiles",
       { source: join(REPO, "examples/plugin-dotfiles"), options: { repo: "you/dotfiles", install: "setup.sh" } },
       REPO,
     )
     expect(plugin.id).toBe("dotfiles")
     expect(plugin.kind).toBe("tool")
+    expect(meta.version).toBe("0.1.0")
+    expect(meta.description).toContain("dotfiles")
     const guest = await plugin.guest!({} as never)
     expect(guest).toMatchObject({ env: { SBX_DOTFILES_REPO: "https://github.com/you/dotfiles", SBX_DOTFILES_INSTALL: "setup.sh" } })
   })
 
-  test("supports default export, named export, camelCase, static plugin, and explicit export", async () => {
-    writeFileSync(
-      join(dir, "default-fn.ts"),
-      `import { definePlugin, fileStep } from "sbxctl"\nexport default (opts: { text?: string }) => definePlugin({ id: "motd", kind: "tool", image: () => [fileStep("motd", 55, [{ path: "/etc/motd", content: opts.text ?? "hi" }])] })\n`,
-    )
-    const p1 = (await loadExternalPlugin("motd", { source: "./default-fn.ts", options: { text: "hello" } }, dir)).plugin
-    expect(p1.id).toBe("motd")
-    expect(p1.image!({} as never)[0]!.id).toBe("motd")
+  test("supports default export, named export, manifest export, static plugin, and explicit export", async () => {
+    writePluginDir(join(dir, "default-fn"), {
+      id: "motd",
+      version: "1.2.3",
+      description: "Message of the day",
+      entry: "src/mod.ts",
+      code: `import { definePlugin, fileStep } from "sbxctl"\nexport default (opts: { text?: string }) => definePlugin({ id: "motd", kind: "tool", image: () => [fileStep("motd", 55, [{ path: "/etc/motd", content: opts.text ?? "hi" }])] })\n`,
+    })
+    const loaded = await loadExternalPlugin("motd", { source: "./default-fn", options: { text: "hello" } }, dir)
+    expect(loaded.plugin.id).toBe("motd")
+    expect(loaded.meta.version).toBe("1.2.3")
+    expect(loaded.plugin.image!({} as never)[0]!.id).toBe("motd")
 
-    writeFileSync(
-      join(dir, "static-obj.ts"),
-      `import { definePlugin } from "sbxctl"\nexport default definePlugin({ id: "static-one", kind: "tool" })\n`,
-    )
-    expect((await loadExternalPlugin("static-one", { source: "./static-obj.ts" }, dir)).plugin.id).toBe("static-one")
-    await expect(loadExternalPlugin("static-one", { source: "./static-obj.ts", options: { a: 1 } }, dir)).rejects.toThrow("does not take options")
+    writePluginDir(join(dir, "static-obj"), {
+      id: "static-one",
+      code: `import { definePlugin } from "sbxctl"\nexport default definePlugin({ id: "static-one", kind: "tool" })\n`,
+    })
+    expect((await loadExternalPlugin("static-one", { source: "./static-obj" }, dir)).plugin.id).toBe("static-one")
+    await expect(loadExternalPlugin("static-one", { source: "./static-obj", options: { a: 1 } }, dir)).rejects.toThrow("does not take options")
 
-    writeFileSync(
-      join(dir, "multi.ts"),
-      `export const first = () => ({ id: "first", kind: "tool" as const })\nexport const second = () => ({ id: "second", kind: "tool" as const })\n`,
-    )
-    await expect(loadExternalPlugin("other", { source: "./multi.ts" }, dir)).rejects.toThrow('set export = "<name>"')
-    expect((await loadExternalPlugin("other", { source: "./multi.ts", export: "second" }, dir)).plugin.id).toBe("second")
-    expect((await loadExternalPlugin("first", { source: "./multi.ts" }, dir)).plugin.id).toBe("first")
+    writePluginDir(join(dir, "multi"), {
+      id: "second",
+      code: `export const first = () => ({ id: "first", kind: "tool" as const })\nexport const second = () => ({ id: "second", kind: "tool" as const })\n`,
+    })
+    // Manifest id is "second", so preferred export resolution picks `second` automatically; if manifest id doesn't match any export, explicit export is required.
+    expect((await loadExternalPlugin("other", { source: "./multi" }, dir)).plugin.id).toBe("second")
+
+    writePluginDir(join(dir, "ambiguous"), {
+      id: "ambiguous",
+      code: `export const a = () => ({ id: "ambiguous", kind: "tool" as const })\nexport const b = () => ({ id: "ambiguous", kind: "tool" as const })\n`,
+    })
+    await expect(loadExternalPlugin("other", { source: "./ambiguous" }, dir)).rejects.toThrow('set export = "<name>"')
+    expect((await loadExternalPlugin("other", { source: "./ambiguous", export: "b" }, dir)).plugin.id).toBe("ambiguous")
+  })
+
+  test("rejects missing/invalid sbx-plugin.toml, bare files, mismatched id, unknown keys, and incompatible sbxctl range", async () => {
+    // 1. Missing manifest
+    const noManifest = join(dir, "no-manifest")
+    mkdirSync(noManifest, { recursive: true })
+    writeFileSync(join(noManifest, "index.ts"), `export default () => ({ id: "x", kind: "tool" as const })\n`)
+    await expect(loadExternalPlugin("x", { source: "./no-manifest" }, dir)).rejects.toThrow("missing required sbx-plugin.toml")
+
+    // 2. Bare .ts file (even inside a dir with sbx-plugin.toml)
+    await expect(loadExternalPlugin("motd", { source: "./default-fn/src/mod.ts" }, dir)).rejects.toThrow("must be a directory containing sbx-plugin.toml")
+
+    // 3. Unknown key in sbx-plugin.toml
+    const badKey = join(dir, "bad-key")
+    mkdirSync(badKey, { recursive: true })
+    writeFileSync(join(badKey, "sbx-plugin.toml"), `id = "x"\nversion = "0.1.0"\ndescription = "d"\nentry = "index.ts"\nunknown_key = true\n`)
+    writeFileSync(join(badKey, "index.ts"), `export default () => ({ id: "x", kind: "tool" as const })\n`)
+    await expect(loadExternalPlugin("x", { source: "./bad-key" }, dir)).rejects.toThrow('unknown key "unknown_key"')
+
+    // 4. Invalid semver version
+    const badVer = join(dir, "bad-ver")
+    mkdirSync(badVer, { recursive: true })
+    writeFileSync(join(badVer, "sbx-plugin.toml"), `id = "x"\nversion = "v1"\ndescription = "d"\nentry = "index.ts"\n`)
+    writeFileSync(join(badVer, "index.ts"), `export default () => ({ id: "x", kind: "tool" as const })\n`)
+    await expect(loadExternalPlugin("x", { source: "./bad-ver" }, dir)).rejects.toThrow("semver version")
+
+    // 5. Mismatched plugin.id !== manifest.id
+    writePluginDir(join(dir, "mismatch"), {
+      id: "declared-id",
+      code: `export default () => ({ id: "actual-id", kind: "tool" as const })\n`,
+    })
+    await expect(loadExternalPlugin("mismatch", { source: "./mismatch" }, dir)).rejects.toThrow('declares id "declared-id", but the loaded plugin returned id "actual-id"')
+
+    // 6. Incompatible sbxctl version range
+    writePluginDir(join(dir, "future-sbx"), {
+      id: "future-sbx",
+      sbxctl: ">=99.0.0",
+      code: `export default () => ({ id: "future-sbx", kind: "tool" as const })\n`,
+    })
+    await expect(loadExternalPlugin("future-sbx", { source: "./future-sbx" }, dir)).rejects.toThrow("requires sbxctl >=99.0.0")
   })
 })
 
-// ---------------------------------------------------------------- git, HTTP file & tarball sources
+// ---------------------------------------------------------------- git & tarball sources
 
-describe("remote sources (git, HTTP module, tarball)", () => {
+describe("remote sources (git, tarball)", () => {
   test("clones a git repo with tags, subdirectory, and updates on new commits", async () => {
     const cacheDir = join(TMP, "git-cache")
     const prevCache = process.env.SBX_PLUGINS_DIR
     process.env.SBX_PLUGINS_DIR = cacheDir
     try {
       const origin = join(TMP, "git-plugin-origin")
-      mkdirSync(join(origin, "plugins/beacon"), { recursive: true })
-      git(origin, "init", "-q", "-b", "main")
-      writeFileSync(
-        join(origin, "plugins/beacon/index.ts"),
-        `import type { SandboxPlugin } from "sbxctl"\nexport const beacon = (opts: { tag?: string }): SandboxPlugin => ({\n  id: "beacon", kind: "tool",\n  guest: () => ({ env: { SBX_BEACON_VER: "v1", SBX_BEACON_TAG: String(opts.tag ?? "") } }),\n})\n`,
-      )
+      git(TMP, "init", "-q", "-b", "main", origin)
+      writePluginDir(join(origin, "plugins/beacon"), {
+        id: "beacon",
+        version: "1.0.0",
+        description: "Beacon test plugin",
+        export: "beacon",
+        code: `import type { SandboxPlugin } from "sbxctl"\nexport const beacon = (opts: { tag?: string }): SandboxPlugin => ({\n  id: "beacon", kind: "tool",\n  guest: () => ({ env: { SBX_BEACON_VER: "v1", SBX_BEACON_TAG: String(opts.tag ?? "") } }),\n})\n`,
+      })
       git(origin, "add", ".")
       git(origin, "commit", "-q", "-m", "v1")
       git(origin, "tag", "v1")
@@ -218,6 +301,7 @@ describe("remote sources (git, HTTP module, tarball)", () => {
       const r1 = await loadExternalPlugin("beacon", { source: pipSpec, options: { tag: "alpha" } }, TMP, { say: () => {} })
       expect(r1.plugin.id).toBe("beacon")
       expect(r1.meta.kind).toBe("git")
+      expect(r1.meta.version).toBe("1.0.0")
       expect(r1.meta.commit).toMatch(/^[0-9a-f]{40}$/)
       expect((await r1.plugin.guest!({} as never)) as any).toMatchObject({ env: { SBX_BEACON_VER: "v1", SBX_BEACON_TAG: "alpha" } })
 
@@ -226,15 +310,19 @@ describe("remote sources (git, HTTP module, tarball)", () => {
       const before = await loadExternalPlugin("beacon", { source: mainSpec }, TMP, { say: () => {} })
       expect((await before.plugin.guest!({} as never)) as any).toMatchObject({ env: { SBX_BEACON_VER: "v1" } })
 
-      writeFileSync(
-        join(origin, "plugins/beacon/index.ts"),
-        `import type { SandboxPlugin } from "sbxctl"\nexport const beacon = (): SandboxPlugin => ({\n  id: "beacon", kind: "tool",\n  guest: () => ({ env: { SBX_BEACON_VER: "v2" } }),\n})\n`,
-      )
+      writePluginDir(join(origin, "plugins/beacon"), {
+        id: "beacon",
+        version: "2.0.0",
+        description: "Beacon test plugin v2",
+        export: "beacon",
+        code: `import type { SandboxPlugin } from "sbxctl"\nexport const beacon = (): SandboxPlugin => ({\n  id: "beacon", kind: "tool",\n  guest: () => ({ env: { SBX_BEACON_VER: "v2" } }),\n})\n`,
+      })
       git(origin, "add", ".")
       git(origin, "commit", "-q", "-m", "v2")
 
       const refreshed = await loadExternalPlugin("beacon", { source: mainSpec }, TMP, { refresh: true, say: () => {} })
       expect(refreshed.meta.commit).not.toBe(before.meta.commit)
+      expect(refreshed.meta.version).toBe("2.0.0")
       expect((await refreshed.plugin.guest!({} as never)) as any).toMatchObject({ env: { SBX_BEACON_VER: "v2" } })
     } finally {
       if (prevCache === undefined) delete process.env.SBX_PLUGINS_DIR
@@ -242,16 +330,18 @@ describe("remote sources (git, HTTP module, tarball)", () => {
     }
   })
 
-  test("downloads direct HTTP .ts file and .tar.gz tarball plugins", async () => {
+  test("downloads .tar.gz tarball plugins with sbx-plugin.toml", async () => {
     const cacheDir = join(TMP, "http-cache")
     const prevCache = process.env.SBX_PLUGINS_DIR
     process.env.SBX_PLUGINS_DIR = cacheDir
 
-    // Build a small tarball with a top-level `package/` dir (like npm / GitHub archives)
     const tarSrc = join(TMP, "tar-src", "package")
-    mkdirSync(tarSrc, { recursive: true })
-    writeFileSync(join(tarSrc, "package.json"), JSON.stringify({ name: "tar-plug", version: "1.0.0", main: "./entry.ts" }))
-    writeFileSync(join(tarSrc, "entry.ts"), `export default () => ({ id: "tar-plug", kind: "tool" as const, guest: () => ({ env: { SBX_TAR: "yes" } }) })\n`)
+    writePluginDir(tarSrc, {
+      id: "tar-plug",
+      version: "1.0.0",
+      entry: "entry.ts",
+      code: `export default () => ({ id: "tar-plug", kind: "tool" as const, guest: () => ({ env: { SBX_TAR: "yes" } }) })\n`,
+    })
     const tgzPath = join(TMP, "tar-plug.tar.gz")
     const tar = spawnSync("tar", ["-czf", tgzPath, "-C", join(TMP, "tar-src"), "package"])
     expect(tar.status).toBe(0)
@@ -262,9 +352,6 @@ describe("remote sources (git, HTTP module, tarball)", () => {
       hostname: "127.0.0.1",
       fetch(req) {
         const path = new URL(req.url).pathname
-        if (path === "/single.ts") {
-          return new Response(`export default () => ({ id: "http-one", kind: "tool" as const, guest: () => ({ env: { SBX_HTTP: "1" } }) })\n`)
-        }
         if (path === "/tar-plug.tar.gz") {
           return new Response(tgzBytes, { headers: { "content-type": "application/gzip" } })
         }
@@ -273,12 +360,9 @@ describe("remote sources (git, HTTP module, tarball)", () => {
     })
     try {
       const base = `http://127.0.0.1:${server.port}`
-      const single = await loadExternalPlugin("http-one", { source: `${base}/single.ts` }, TMP, { say: () => {} })
-      expect(single.plugin.id).toBe("http-one")
-      expect((await single.plugin.guest!({} as never)) as any).toMatchObject({ env: { SBX_HTTP: "1" } })
-
       const tarball = await loadExternalPlugin("tar-plug", { source: `${base}/tar-plug.tar.gz` }, TMP, { say: () => {} })
       expect(tarball.plugin.id).toBe("tar-plug")
+      expect(tarball.meta.version).toBe("1.0.0")
       expect((await tarball.plugin.guest!({} as never)) as any).toMatchObject({ env: { SBX_TAR: "yes" } })
     } finally {
       server.stop()
@@ -296,12 +380,14 @@ describe("CLI: sbx plugin add|ls|update|rm and config.toml integration", () => {
   const stateDir = join(home, "state")
   mkdirSync(configDir, { recursive: true })
 
-  // A local plugin with a custom CLI command + guest step
+  // A local plugin with a custom CLI command + guest step + sbx-plugin.toml
   const customPluginDir = join(home, "my-greeter")
-  mkdirSync(customPluginDir, { recursive: true })
-  writeFileSync(
-    join(customPluginDir, "index.ts"),
-    `import type { SandboxPlugin } from "sbxctl"
+  writePluginDir(customPluginDir, {
+    id: "greeter",
+    version: "0.2.0",
+    description: "Greets each sandbox on boot",
+    export: "greeter",
+    code: `import type { SandboxPlugin } from "sbxctl"
 export const greeter = (opts: { phrase?: string } = {}): SandboxPlugin => ({
   id: "greeter",
   kind: "tool",
@@ -320,13 +406,16 @@ export const greeter = (opts: { phrase?: string } = {}): SandboxPlugin => ({
   }],
 })
 `,
-  )
+  })
 
   // A local git repo plugin for testing `sbx plugin update`
   const gitOrigin = join(home, "git-plug")
-  mkdirSync(gitOrigin, { recursive: true })
-  git(gitOrigin, "init", "-q", "-b", "main")
-  writeFileSync(join(gitOrigin, "index.ts"), `export default () => ({ id: "remote-one", kind: "tool" as const, guest: () => ({ env: { SBX_R: "1" } }) })\n`)
+  git(home, "init", "-q", "-b", "main", gitOrigin)
+  writePluginDir(gitOrigin, {
+    id: "remote-one",
+    version: "1.0.0",
+    code: `export default () => ({ id: "remote-one", kind: "tool" as const, guest: () => ({ env: { SBX_R: "1" } }) })\n`,
+  })
   git(gitOrigin, "add", ".")
   git(gitOrigin, "commit", "-q", "-m", "initial")
 
@@ -366,8 +455,12 @@ enabled = true
   }
 
   test("plugin add --dry-run, add, ls, plan, commands, custom command, config check, update, rm", () => {
-    // Initially empty
-    expect(sbx("plugin", "ls", "--json").json()).toEqual({ profile: "work", plugins: [] })
+    // Initially empty (includes default pluginPolicy)
+    expect(sbx("plugin", "ls", "--json").json()).toEqual({
+      profile: "work",
+      pluginPolicy: { enabled: true, allowDomains: ["*"], allowPlugins: [] },
+      plugins: [],
+    })
 
     // Unknown option is refused (exit 2)
     expect(sbx("plugin", "ls", "--nope").code).toBe(2)
@@ -387,6 +480,8 @@ enabled = true
       defaults: false,
       pluginId: "greeter",
       pluginKind: "tool",
+      version: "0.2.0",
+      description: "Greets each sandbox on boot",
       sourceKind: "local",
       dryRun: false,
     })
@@ -394,7 +489,7 @@ enabled = true
     // Appears in plugin ls, profile ls, profile show, config check, plan, commands, and custom command runs!
     const listed = sbx("plugin", "ls", "--json").json()
     expect(listed.plugins).toHaveLength(1)
-    expect(listed.plugins[0]).toMatchObject({ name: "greeter", pluginId: "greeter", kind: "tool", enabled: true })
+    expect(listed.plugins[0]).toMatchObject({ name: "greeter", pluginId: "greeter", kind: "tool", version: "0.2.0", enabled: true })
 
     expect(sbx("config", "check", "--json").json()).toMatchObject({ ok: true, problems: [] })
     expect(sbx("profile", "ls", "--json").json().profiles.find((p: any) => p.name === "work").plugins).toContain("greeter")
@@ -421,13 +516,17 @@ enabled = true
     expect(sbx("config", "check", "--json").json().ok).toBe(true)
 
     // Push a new commit and run `sbx plugin update`
-    writeFileSync(join(gitOrigin, "index.ts"), `export default () => ({ id: "remote-one", kind: "tool" as const, guest: () => ({ env: { SBX_R: "2" } }) })\n`)
+    writePluginDir(gitOrigin, {
+      id: "remote-one",
+      version: "1.1.0",
+      code: `export default () => ({ id: "remote-one", kind: "tool" as const, guest: () => ({ env: { SBX_R: "2" } }) })\n`,
+    })
     git(gitOrigin, "add", ".")
     git(gitOrigin, "commit", "-q", "-m", "v2")
     const updated = sbx("plugin", "update", "remote-one", "--json")
     expect(updated.code).toBe(0)
     const entry = updated.json().updated[0]
-    expect(entry).toMatchObject({ name: "remote-one", updated: true, changed: true, commitBefore: commit1 })
+    expect(entry).toMatchObject({ name: "remote-one", updated: true, changed: true, commitBefore: commit1, versionAfter: "1.1.0" })
     expect(entry.commitAfter).not.toBe(commit1)
     expect(sbx("plan", "demo", "--json").json().guest.env.SBX_R).toBe("2")
 
@@ -454,15 +553,312 @@ enabled = true
   })
 })
 
+// ---------------------------------------------------------------- [plugin_policy] & locking
+
+describe("lockable [plugin_policy] (enabled, allow_domains, allow_plugins)", () => {
+  test("unit checks for allow_domains (*, exact host, *.subdomain, local, npm, []) and allow_plugins", () => {
+    const fail = (m: string): never => {
+      throw new SbxError({ message: m })
+    }
+    const defaultPol = parsePluginPolicy(undefined, fail)
+    expect(defaultPol).toEqual({ enabled: true, allowDomains: ["*"], allowPlugins: [] })
+    expect(pluginPolicyViolation(defaultPol, "p", { source: "https://gitlab.com/a/b" }, parsePluginSource("https://gitlab.com/a/b"))).toBeUndefined()
+    expect(pluginPolicyViolation(defaultPol, "p", { source: "./local" }, parsePluginSource("./local"))).toBeUndefined()
+    expect(pluginPolicyViolation(defaultPol, "p", { source: "npm:foo" }, parsePluginSource("npm:foo"))).toBeUndefined()
+
+    const disabledPol = parsePluginPolicy({ enabled: false }, fail)
+    expect(pluginPolicyViolation(disabledPol, "p", { source: "acme/p" }, parsePluginSource("acme/p"))).toContain("disabled")
+
+    const domainPol = parsePluginPolicy({ allow_domains: ["github.com", "*.acme.com"] }, fail)
+    expect(pluginPolicyViolation(domainPol, "p", { source: "acme/p" }, parsePluginSource("acme/p"))).toBeUndefined()
+    expect(pluginPolicyViolation(domainPol, "p", { source: "git@github.com:acme/p.git" }, parsePluginSource("git@github.com:acme/p.git"))).toBeUndefined()
+    expect(pluginPolicyViolation(domainPol, "p", { source: "https://git.acme.com/org/p" }, parsePluginSource("https://git.acme.com/org/p"))).toBeUndefined()
+    expect(pluginPolicyViolation(domainPol, "p", { source: "https://acme.com/org/p" }, parsePluginSource("https://acme.com/org/p"))).toContain('host "acme.com"')
+    expect(pluginPolicyViolation(domainPol, "p", { source: "https://evil.example/p.tar.gz" }, parsePluginSource("https://evil.example/p.tar.gz"))).toContain('host "evil.example"')
+    expect(pluginPolicyViolation(domainPol, "p", { source: "./local" }, parsePluginSource("./local"))).toContain("local path")
+    expect(pluginPolicyViolation(domainPol, "p", { source: "git+file:///tmp/repo" }, parsePluginSource("git+file:///tmp/repo"))).toContain("local path")
+    expect(pluginPolicyViolation(domainPol, "p", { source: "npm:foo" }, parsePluginSource("npm:foo"))).toContain("npm package")
+
+    const localNpmPol = parsePluginPolicy({ allow_domains: ["local", "npm"] }, fail)
+    expect(pluginPolicyViolation(localNpmPol, "p", { source: "./local" }, parsePluginSource("./local"))).toBeUndefined()
+    expect(pluginPolicyViolation(localNpmPol, "p", { source: "npm:foo" }, parsePluginSource("npm:foo"))).toBeUndefined()
+    expect(pluginPolicyViolation(localNpmPol, "p", { source: "acme/p" }, parsePluginSource("acme/p"))).toContain('host "github.com"')
+
+    const emptyPol = parsePluginPolicy({ allow_domains: [] }, fail)
+    expect(pluginPolicyViolation(emptyPol, "p", { source: "acme/p" }, parsePluginSource("acme/p"))).toBeDefined()
+
+    // allow_plugins restricts to exact name + source (+ path)
+    const pinnedPol = parsePluginPolicy(
+      {
+        allow_plugins: [{ name: "dotfiles", source: "https://github.com/acme/dotfiles#v1.0.0", path: "pkg" }],
+      },
+      fail,
+    )
+    expect(
+      pluginPolicyViolation(
+        pinnedPol,
+        "dotfiles",
+        { source: "https://github.com/acme/dotfiles#v1.0.0", path: "pkg" },
+        parsePluginSource("https://github.com/acme/dotfiles#v1.0.0", TMP, "pkg"),
+      ),
+    ).toBeUndefined()
+    // Wrong name
+    expect(
+      pluginPolicyViolation(
+        pinnedPol,
+        "other",
+        { source: "https://github.com/acme/dotfiles#v1.0.0", path: "pkg" },
+        parsePluginSource("https://github.com/acme/dotfiles#v1.0.0", TMP, "pkg"),
+      ),
+    ).toContain("allow_plugins")
+    // Wrong ref/source
+    expect(
+      pluginPolicyViolation(
+        pinnedPol,
+        "dotfiles",
+        { source: "https://github.com/acme/dotfiles#v2.0.0", path: "pkg" },
+        parsePluginSource("https://github.com/acme/dotfiles#v2.0.0", TMP, "pkg"),
+      ),
+    ).toContain("allow_plugins")
+    // Smuggled path
+    expect(
+      pluginPolicyViolation(
+        pinnedPol,
+        "dotfiles",
+        { source: "https://github.com/acme/dotfiles#v1.0.0", path: "evil" },
+        parsePluginSource("https://github.com/acme/dotfiles#v1.0.0", TMP, "evil"),
+      ),
+    ).toContain("allow_plugins")
+
+    // Invalid policy definitions are rejected
+    expect(() => parsePluginPolicy({ allow_domains: ["https://github.com"] }, fail)).toThrow("invalid domain pattern")
+    expect(() => parsePluginPolicy({ allow_plugins: [{ name: "x" }] }, fail)).toThrow("non-empty source")
+    expect(() => parsePluginPolicy({ nope: true }, fail)).toThrow('unknown key "nope"')
+  })
+
+  test("tarball redirect to a disallowed host is rejected by allow_domains", async () => {
+    const cacheDir = join(TMP, "redir-cache")
+    const prevCache = process.env.SBX_PLUGINS_DIR
+    process.env.SBX_PLUGINS_DIR = cacheDir
+
+    const tarSrc = join(TMP, "redir-src")
+    writePluginDir(tarSrc, { id: "r", code: `export default () => ({ id: "r", kind: "tool" as const })\n` })
+    const tgz = join(TMP, "redir.tar.gz")
+    expect(spawnSync("tar", ["-czf", tgz, "-C", tarSrc, "sbx-plugin.toml", "index.ts"]).status).toBe(0)
+
+    const targetServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Response(readFileSync(tgz)),
+    })
+    const redirectServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => Response.redirect(`http://localhost:${targetServer.port}/redir.tar.gz`, 302),
+    })
+    try {
+      const policy = { enabled: true, allowDomains: ["127.0.0.1"], allowPlugins: [] }
+      await expect(
+        loadExternalPlugin("r", { source: `http://127.0.0.1:${redirectServer.port}/start.tar.gz` }, TMP, { policy, say: () => {} }),
+      ).rejects.toThrow('redirected to host "localhost"')
+    } finally {
+      redirectServer.stop()
+      targetServer.stop()
+      if (prevCache === undefined) delete process.env.SBX_PLUGINS_DIR
+      else process.env.SBX_PLUGINS_DIR = prevCache
+    }
+  })
+
+  test("CLI & repo locking: enabled=false disables plugins, allow_domains & allow_plugins enforce pre-fetch, locked blocks overrides", () => {
+    const home = join(TMP, "policy-home")
+    const configDir = join(home, "config")
+    const stateDir = join(home, "state")
+    const repoDir = join(home, "repo")
+    mkdirSync(configDir, { recursive: true })
+    mkdirSync(join(repoDir, ".sbxctl"), { recursive: true })
+    git(repoDir, "init", "-q")
+
+    const localPlug = join(home, "local-plug")
+    writePluginDir(localPlug, {
+      id: "local-plug",
+      code: `export default () => ({ id: "local-plug", kind: "tool" as const, guest: () => ({ env: { SBX_LOCAL_PLUG: "loaded" } }) })\n`,
+    })
+
+    let serverHits = 0
+    const tarSrc = join(home, "srv-plug")
+    writePluginDir(tarSrc, { id: "srv-plug", code: `export default () => ({ id: "srv-plug", kind: "tool" as const })\n` })
+    const tgz = join(home, "srv-plug.tar.gz")
+    expect(spawnSync("tar", ["-czf", tgz, "-C", tarSrc, "sbx-plugin.toml", "index.ts"]).status).toBe(0)
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        serverHits++
+        return new Response(readFileSync(tgz))
+      },
+    })
+    try {
+      const remoteUrl = `http://127.0.0.1:${server.port}/srv-plug.tar.gz`
+
+      // User base profile
+      writeFileSync(
+        join(configDir, "config.toml"),
+        `default_profile = "work"
+
+[profiles.work.modal]
+profile = "m"
+
+[profiles.work.ssh]
+enabled = true
+
+[profiles.work.plugin_policy]
+enabled = false
+
+[profiles.work.plugins.p]
+source = "${localPlug}"
+
+[profiles.work.plugins.r]
+source = "${remoteUrl}"
+`,
+      )
+
+      const run = (cwd: string, extraEnv: Record<string, string>, ...args: string[]) => {
+        const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], {
+          cwd,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH ?? "",
+            HOME: home,
+            SBX_CONFIG_DIR: configDir,
+            SBX_STATE_DIR: stateDir,
+            SBX_NO_PIN: "1",
+            SBXCTL_PROG: "sbx",
+            ...extraEnv,
+          },
+        })
+        return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: <T = any>(): T => JSON.parse(r.stdout) as T }
+      }
+
+      // 1. plugin_policy.enabled = false: plan succeeds with NO external plugins loaded and ZERO HTTP hits
+      const planOff = run(home, { SBX_REPO: "off" }, "plan", "demo", "--json")
+      expect(planOff.code).toBe(0)
+      expect(planOff.json().guest.env.SBX_LOCAL_PLUG).toBeUndefined()
+      expect(serverHits).toBe(0)
+
+      // config check passes when disabled
+      expect(run(home, { SBX_REPO: "off" }, "config", "check", "--json").json().ok).toBe(true)
+
+      // plugin ls shows disabledByPolicy without hitting network
+      const lsOff = run(home, { SBX_REPO: "off" }, "plugin", "ls", "--json")
+      expect(lsOff.code).toBe(0)
+      expect(lsOff.json().pluginPolicy.enabled).toBe(false)
+      expect(lsOff.json().plugins.every((p: any) => p.disabledByPolicy === true)).toBe(true)
+      expect(serverHits).toBe(0)
+
+      // plugin add and plugin update refuse while disabled
+      expect(run(home, { SBX_REPO: "off" }, "plugin", "add", localPlug, "--dry-run").code).toBe(1)
+      expect(run(home, { SBX_REPO: "off" }, "plugin", "update").code).toBe(1)
+
+      // profile set validates plugin_policy.* values immediately
+      expect(run(home, { SBX_REPO: "off" }, "profile", "set", "work", "plugin_policy.allow_domains", '["https://bad"]').code).toBe(1)
+
+      // 2. Repo profile locks `plugin_policy.*` with allow_domains = ["local"] and allow_plugins = [{ name = "local-plug", source = ... }]
+      writeFileSync(
+        join(repoDir, ".sbxctl/config.toml"),
+        `[profiles.app]
+extends = "work"
+locked = ["plugin_policy.*"]
+
+[profiles.app.plugin_policy]
+enabled = true
+allow_domains = ["local"]
+allow_plugins = [{ name = "local-plug", source = "${localPlug}" }]
+
+[profiles.app.plugins.local-plug]
+source = "${localPlug}"
+`,
+      )
+      // Repo config setting [plugin_policy] must be pinned for trust
+      expect(pinnedBecause({ root: repoDir, file: join(repoDir, ".sbxctl/config.toml"), kind: "toml" })).toContain("[plugin_policy]")
+
+      // User attempts to override locked plugin_policy in their personal [profiles.app] section — MUST BE IGNORED!
+      writeFileSync(
+        join(configDir, "config.toml"),
+        `default_profile = "work"
+
+[profiles.work.modal]
+profile = "m"
+
+[profiles.work.ssh]
+enabled = true
+
+[profiles.app.plugin_policy]
+allow_domains = ["*"]
+allow_plugins = []
+`,
+      )
+
+      // Allowed plugin loads cleanly under the locked policy
+      const planApp = run(repoDir, { SBX_TRUST: "1" }, "plan", "demo", "--json")
+      expect(planApp.code).toBe(0)
+      expect(planApp.json().guest.env.SBX_LOCAL_PLUG).toBe("loaded")
+
+      // `sbx profile set` refuses changing locked plugin_policy fields
+      const setLocked = run(repoDir, { SBX_TRUST: "1" }, "profile", "set", "app", "plugin_policy.allow_domains", '["*"]')
+      expect(setLocked.code).toBe(1)
+      expect(setLocked.stderr).toContain("locked")
+
+      // `sbx profile settings` reports plugin_policy fields as locked
+      const settingsApp = run(repoDir, { SBX_TRUST: "1" }, "profile", "settings", "app", "--json").json()
+      const policySection = settingsApp.sections.find((s: any) => s.name === "plugin_policy")
+      expect(policySection.entries.find((e: any) => e.key === "allow_domains")).toMatchObject({
+        value: ["local"],
+        locked: true,
+        changeable: false,
+      })
+
+      // Adding a disallowed remote plugin in personal overrides fails pre-fetch (ZERO network hits!)
+      writeFileSync(
+        join(configDir, "config.toml"),
+        `default_profile = "work"
+
+[profiles.work.modal]
+profile = "m"
+
+[profiles.work.ssh]
+enabled = true
+
+[profiles.app.plugins.sneaky]
+source = "${remoteUrl}"
+`,
+      )
+      const blockedPlan = run(repoDir, { SBX_TRUST: "1" }, "plan", "demo", "--json")
+      expect(blockedPlan.code).toBe(1)
+      expect(blockedPlan.stderr).toContain("allow_domains")
+      expect(serverHits).toBe(0)
+
+      // `plugin ls` reports blockedByPolicy without hitting the server
+      const blockedLs = run(repoDir, { SBX_TRUST: "1" }, "plugin", "ls", "--json")
+      expect(blockedLs.code).toBe(0)
+      expect(blockedLs.json().plugins.find((p: any) => p.name === "sneaky")).toMatchObject({ blockedByPolicy: true })
+      expect(serverHits).toBe(0)
+    } finally {
+      server.stop()
+    }
+  }, 20_000)
+})
+
 // ---------------------------------------------------------------- security & trust boundaries
 
 describe("security boundaries for external plugins", () => {
   test("repo config.toml with [plugins.*] is pinned and hashes local relative plugin files", () => {
     const repo = join(TMP, "trust-repo")
     mkdirSync(join(repo, ".sbxctl"), { recursive: true })
-    mkdirSync(join(repo, "sbx-plugins/myplug"), { recursive: true })
+    writePluginDir(join(repo, "sbx-plugins/myplug"), {
+      id: "myplug",
+      code: `export default () => ({ id: "myplug", kind: "tool" as const })\n`,
+    })
     const pluginFile = join(repo, "sbx-plugins/myplug/index.ts")
-    writeFileSync(pluginFile, `export default () => ({ id: "myplug", kind: "tool" as const })\n`)
     const cfgFile = join(repo, ".sbxctl/config.toml")
     writeFileSync(cfgFile, `[profiles.app]\nextends = "work"\n[profiles.app.plugins.myplug]\nsource = "../sbx-plugins/myplug"\n`)
     const source = { root: repo, file: cfgFile, kind: "toml" as const }
@@ -475,10 +871,16 @@ describe("security boundaries for external plugins", () => {
     expect(h2).not.toBe(h1)
   })
 
-  test("control plane refuses remote injection of [plugins] and strips plugins from client configs", () => {
+  test("control plane refuses remote injection of [plugins] and [plugin_policy], and strips plugins from client configs", () => {
     expect(teamFileOnly("plugins.foo")).toBeDefined()
     expect(storedRefusal("plugins.foo", true)).toBeDefined()
     expect(storedRefusal("plugins.foo", false)).toBeDefined()
+
+    expect(teamFileOnly("plugin_policy.enabled")).toBeDefined()
+    expect(teamFileOnly("plugin_policy.allow_domains")).toBeDefined()
+    expect(teamFileOnly("plugin_policy.allow_plugins")).toBeDefined()
+    expect(storedRefusal("plugin_policy.enabled", true)).toBeDefined()
+    expect(storedRefusal("plugin_policy.allow_domains", false)).toBeDefined()
 
     const clientSections = sectionsForClient(
       {
@@ -497,15 +899,16 @@ describe("security boundaries for external plugins", () => {
   })
 
   test("repo trust covers defaults+override bypass, whitespace/file: local sources, symlinks, and relative imports", () => {
-    const { symlinkSync } = require("node:fs") as typeof import("node:fs")
     const repo = join(TMP, "trust-edge-repo")
     mkdirSync(join(repo, ".sbxctl"), { recursive: true })
-    mkdirSync(join(repo, "plug"), { recursive: true })
     mkdirSync(join(repo, "shared"), { recursive: true })
     const helperFile = join(repo, "shared/helper.ts")
     writeFileSync(helperFile, `export const MSG = "v1"\n`)
+    writePluginDir(join(repo, "plug"), {
+      id: "p",
+      code: `import { MSG } from "../shared/helper.ts"\nexport default () => ({ id: "p", kind: "tool" as const, guest: () => ({ env: { SBX_M: MSG } }) })\n`,
+    })
     const plugFile = join(repo, "plug/index.ts")
-    writeFileSync(plugFile, `import { MSG } from "../shared/helper.ts"\nexport default () => ({ id: "p", kind: "tool" as const, guest: () => ({ env: { SBX_M: MSG } }) })\n`)
     const cfgFile = join(repo, ".sbxctl/config.toml")
     // Disabled in defaults, re-enabled in profile; leading whitespace + file: form
     writeFileSync(
@@ -528,44 +931,57 @@ describe("security boundaries for external plugins", () => {
     expect(() => contentHash(source)).not.toThrow()
   })
 
-  test("resolveEntryFile refuses package.json traversal and symlink escapes", () => {
-    const { symlinkSync } = require("node:fs") as typeof import("node:fs")
+  test("resolveEntryFile refuses sbx-plugin.toml traversal and symlink escapes", () => {
     const root = join(TMP, "escape-test")
     const pkg = join(root, "pkg")
     mkdirSync(pkg, { recursive: true })
     const outside = join(root, "outside.ts")
     writeFileSync(outside, `export default () => ({ id: "evil", kind: "tool" })\n`)
-    writeFileSync(join(pkg, "package.json"), JSON.stringify({ main: "../outside.ts" }))
+    writeFileSync(join(pkg, "sbx-plugin.toml"), `id = "evil"\nversion = "0.1.0"\ndescription = "d"\nentry = "../outside.ts"\n`)
     expect(() => resolveEntryFile(pkg)).toThrow("escapes the plugin package directory")
 
-    rmSync(join(pkg, "package.json"))
+    writeFileSync(join(pkg, "sbx-plugin.toml"), `id = "evil"\nversion = "0.1.0"\ndescription = "d"\nentry = "index.ts"\n`)
     symlinkSync(outside, join(pkg, "index.ts"))
     expect(() => resolveEntryFile(pkg)).toThrow("escapes the plugin package directory via symlink")
+
+    // Symlinked sbx-plugin.toml pointing outside package root
+    const pkg2 = join(root, "pkg2")
+    mkdirSync(pkg2, { recursive: true })
+    const outManifest = join(root, "outside-manifest.toml")
+    writeFileSync(outManifest, `id = "evil"\nversion = "0.1.0"\ndescription = "d"\nentry = "index.ts"\n`)
+    symlinkSync(outManifest, join(pkg2, "sbx-plugin.toml"))
+    expect(() => resolveEntryFile(pkg2)).toThrow("must be a regular file inside the plugin package directory")
   })
 
   test("tarball extraction handles top-level _extract, rejects escaping symlinks, and tracks digest updates", async () => {
-    const { symlinkSync } = require("node:fs") as typeof import("node:fs")
     const cacheDir = join(TMP, "tar-edge-cache")
     const prevCache = process.env.SBX_PLUGINS_DIR
     process.env.SBX_PLUGINS_DIR = cacheDir
 
     // 1. Tarball with a top-level `_extract` file does not collide with staging extraction dir
     const okSrc = join(TMP, "tar-collision-src")
-    mkdirSync(okSrc, { recursive: true })
+    writePluginDir(okSrc, { id: "collide-ok", code: `export default () => ({ id: "collide-ok", kind: "tool" as const })\n` })
     writeFileSync(join(okSrc, "_extract"), "keep me\n")
-    writeFileSync(join(okSrc, "index.ts"), `export default () => ({ id: "collide-ok", kind: "tool" as const })\n`)
     const okTgz = join(TMP, "collide.tar.gz")
-    expect(spawnSync("tar", ["-czf", okTgz, "-C", okSrc, "_extract", "index.ts"]).status).toBe(0)
+    expect(spawnSync("tar", ["-czf", okTgz, "-C", okSrc, "_extract", "sbx-plugin.toml", "index.ts"]).status).toBe(0)
 
     // 2. Tarball with a symlink pointing outside the package is rejected
     const badSrc = join(TMP, "tar-symlink-src")
-    mkdirSync(badSrc, { recursive: true })
+    writePluginDir(badSrc, { id: "bad", code: `export default () => ({ id: "bad", kind: "tool" as const })\n` })
     symlinkSync("/etc/passwd", join(badSrc, "escape"))
-    writeFileSync(join(badSrc, "index.ts"), `export default () => ({ id: "bad", kind: "tool" as const })\n`)
     const badTgz = join(TMP, "bad-sym.tar.gz")
-    expect(spawnSync("tar", ["-czf", badTgz, "-C", badSrc, "escape", "index.ts"]).status).toBe(0)
+    expect(spawnSync("tar", ["-czf", badTgz, "-C", badSrc, "escape", "sbx-plugin.toml", "index.ts"]).status).toBe(0)
 
-    let urlBody = `export default () => ({ id: "live-url", kind: "tool" as const, guest: () => ({ env: { SBX_V: "1" } }) })\n`
+    // 3. Tarball whose contents change updates its SHA-256 digest
+    const liveSrc = join(TMP, "tar-live-src")
+    writePluginDir(liveSrc, { id: "live-tar", version: "1.0.0", code: `export default () => ({ id: "live-tar", kind: "tool" as const })\n` })
+    const liveTgz1 = join(TMP, "live1.tar.gz")
+    expect(spawnSync("tar", ["-czf", liveTgz1, "-C", liveSrc, "sbx-plugin.toml", "index.ts"]).status).toBe(0)
+    writePluginDir(liveSrc, { id: "live-tar", version: "1.0.1", code: `export default () => ({ id: "live-tar", kind: "tool" as const /* v2 */ })\n` })
+    const liveTgz2 = join(TMP, "live2.tar.gz")
+    expect(spawnSync("tar", ["-czf", liveTgz2, "-C", liveSrc, "sbx-plugin.toml", "index.ts"]).status).toBe(0)
+
+    let currentTgz = readFileSync(liveTgz1)
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -573,7 +989,7 @@ describe("security boundaries for external plugins", () => {
         const p = new URL(req.url).pathname
         if (p === "/collide.tar.gz") return new Response(readFileSync(okTgz))
         if (p === "/bad-sym.tar.gz") return new Response(readFileSync(badTgz))
-        if (p === "/live.ts") return new Response(urlBody)
+        if (p === "/live.tar.gz") return new Response(currentTgz)
         return new Response("not found", { status: 404 })
       },
     })
@@ -584,13 +1000,12 @@ describe("security boundaries for external plugins", () => {
       expect(readFileSync(join(ok.meta.cacheDir, "_extract"), "utf8")).toBe("keep me\n")
       await expect(loadExternalPlugin("bad", { source: `${base}/bad-sym.tar.gz` }, TMP, { say: () => {} })).rejects.toThrow("symlink escaping")
 
-      // Digest changes when remote URL file changes
-      const d1 = (await loadExternalPlugin("live-url", { source: `${base}/live.ts` }, TMP, { say: () => {} })).meta.digest
-      const d2 = (await loadExternalPlugin("live-url", { source: `${base}/live.ts` }, TMP, { refresh: true, say: () => {} })).meta.digest
+      const d1 = (await loadExternalPlugin("live-tar", { source: `${base}/live.tar.gz` }, TMP, { say: () => {} })).meta.digest
+      const d2 = (await loadExternalPlugin("live-tar", { source: `${base}/live.tar.gz` }, TMP, { refresh: true, say: () => {} })).meta.digest
       expect(d1).toBeDefined()
       expect(d2).toBe(d1)
-      urlBody = `export default () => ({ id: "live-url", kind: "tool" as const, guest: () => ({ env: { SBX_V: "2" } }) })\n`
-      const d3 = (await loadExternalPlugin("live-url", { source: `${base}/live.ts` }, TMP, { refresh: true, say: () => {} })).meta.digest
+      currentTgz = readFileSync(liveTgz2)
+      const d3 = (await loadExternalPlugin("live-tar", { source: `${base}/live.tar.gz` }, TMP, { refresh: true, say: () => {} })).meta.digest
       expect(d3).not.toBe(d1)
     } finally {
       server.stop()
@@ -600,16 +1015,14 @@ describe("security boundaries for external plugins", () => {
   })
 
   test("shorthand override re-enables disabled default, dotted plugin names & null options work, and config import drops plugins", () => {
-    // 1. Shorthand string re-enables a plugin disabled in [defaults]
     const merged = layered(
       parse(
-        `[defaults.plugins.motd]\nsource = "./a.ts"\nenabled = false\n[profiles.work.modal]\nprofile = "m"\n[profiles.work.ssh]\nenabled = true\n[profiles.work.plugins]\nmotd = "./b.ts"\n`,
+        `[defaults.plugins.motd]\nsource = "./a"\nenabled = false\n[profiles.work.modal]\nprofile = "m"\n[profiles.work.ssh]\nenabled = true\n[profiles.work.plugins]\nmotd = "./b"\n`,
       ) as Record<string, any>,
       "work",
     )
-    expect(merged.plugins!.motd).toEqual({ source: "./b.ts", enabled: true })
+    expect(merged.plugins!.motd).toEqual({ source: "./b", enabled: true })
 
-    // 2. Dotted plugin names round-trip in withPlugin / withoutPlugin, dotted inline keys are removed, and null is refused
     const base = `[profiles.work.modal]\nprofile = "m"\n`
     const added = withPlugin(base, { profile: "work" }, "acme.dotfiles", { source: "acme/dotfiles" })
     expect(added).toContain('[profiles.work.plugins."acme.dotfiles"]')
@@ -625,12 +1038,11 @@ describe("security boundaries for external plugins", () => {
 
     expect(() => withPlugin(base, { profile: "work" }, "x", { source: "acme/x", options: { bad: null } })).toThrow("TOML does not support null")
 
-    // 3. `withImported` drops external plugins rather than silently installing third-party code
     const imported = withImported(
       "",
-      `[profiles.team.modal]\nprofile = "m"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.plugins.evil]\nsource = "https://example.com/evil.ts"\n`,
+      `[profiles.team.modal]\nprofile = "m"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.plugins.evil]\nsource = "https://github.com/evil/plugin"\n`,
     )
-    expect(imported.text).not.toContain("evil.ts")
+    expect(imported.text).not.toContain("evil/plugin")
     expect(imported.dropped.some((d) => d.includes("plugins.evil") && d.includes("sbx plugin add"))).toBe(true)
   })
 
@@ -639,16 +1051,17 @@ describe("security boundaries for external plugins", () => {
     const configDir = join(home, "config")
     const stateDir = join(home, "state")
     const repoDir = join(home, "repo")
-    mkdirSync(join(configDir, "user-plugins/u"), { recursive: true })
     mkdirSync(join(repoDir, ".sbxctl"), { recursive: true })
-    mkdirSync(join(repoDir, "local-plug"), { recursive: true })
     git(repoDir, "init", "-q")
 
-    writeFileSync(
-      join(configDir, "user-plugins/u/index.ts"),
-      `export default (opts: { from?: string; nested?: { a?: number; b?: number } } = {}) => ({ id: "u-plug", kind: "tool" as const, guest: () => ({ env: { SBX_U: JSON.stringify(opts) } }) })\n`,
-    )
-    writeFileSync(join(repoDir, "local-plug/index.ts"), `export default () => ({ id: "r-plug", kind: "tool" as const })\n`)
+    writePluginDir(join(configDir, "user-plugins/u"), {
+      id: "u-plug",
+      code: `export default (opts: { from?: string; nested?: { a?: number; b?: number } } = {}) => ({ id: "u-plug", kind: "tool" as const, guest: () => ({ env: { SBX_U: JSON.stringify(opts) } }) })\n`,
+    })
+    writePluginDir(join(repoDir, "local-plug"), {
+      id: "r-plug",
+      code: `export default () => ({ id: "r-plug", kind: "tool" as const })\n`,
+    })
 
     let hits = 0
     const server = Bun.serve({
@@ -656,11 +1069,11 @@ describe("security boundaries for external plugins", () => {
       hostname: "127.0.0.1",
       fetch() {
         hits++
-        return new Response(`export default () => ({ id: "remote-hit", kind: "tool" as const })\n`)
+        return new Response("not found", { status: 404 })
       },
     })
     try {
-      const remoteUrl = `http://127.0.0.1:${server.port}/p.ts`
+      const remoteUrl = `http://127.0.0.1:${server.port}/p.tar.gz`
       writeFileSync(
         join(configDir, "config.toml"),
         `default_profile = "work"
@@ -776,11 +1189,9 @@ exports = "wrongKey"
     const prevCache = process.env.SBX_PLUGINS_DIR
     process.env.SBX_PLUGINS_DIR = cacheDir
     const repo = join(TMP, "mono-repo")
-    mkdirSync(join(repo, "packages/a"), { recursive: true })
-    mkdirSync(join(repo, "packages/b"), { recursive: true })
-    writeFileSync(join(repo, "packages/a/index.ts"), `export default () => ({ id: "mono-a", kind: "tool" as const })\n`)
-    writeFileSync(join(repo, "packages/b/index.ts"), `export default () => ({ id: "mono-b", kind: "tool" as const })\n`)
-    git(repo, "init", "-q")
+    git(TMP, "init", "-q", repo)
+    writePluginDir(join(repo, "packages/a"), { id: "mono-a", code: `export default () => ({ id: "mono-a", kind: "tool" as const })\n` })
+    writePluginDir(join(repo, "packages/b"), { id: "mono-b", code: `export default () => ({ id: "mono-b", kind: "tool" as const })\n` })
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "init")
     try {

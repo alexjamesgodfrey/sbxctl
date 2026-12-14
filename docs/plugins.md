@@ -906,10 +906,46 @@ Supported `source` link formats:
 
 - **Git repository**: `https://github.com/org/repo`, `https://github.com/org/repo#v1`, Python-style `git+https://github.com/org/repo.git@v1#subdirectory=plugins/foo`, GitHub browser links (`https://github.com/org/repo/tree/main/plugins/foo`), `github:org/repo#ref`, `org/repo#ref`, `git@github.com:org/repo.git`
 - **npm package**: `npm:sbxctl-plugin-mytool@^1.0.0`, `@acme/sbx-plugin`, or bare package name `sbxctl-plugin-mytool`
-- **Direct URL**: a single module (`https://example.com/my-plugin.ts`) or tarball (`https://example.com/my-plugin.tar.gz`)
-- **Local path**: `./plugins/dotfiles`, `../my-plugin`, `/abs/path/to/plugin.ts`, `~/plugins/foo`, `file:///abs/path` (loaded directly from disk, like an editable install)
+- **Tarball URL**: `https://example.com/my-plugin.tar.gz` or `.tgz`
+- **Local directory**: `./plugins/dotfiles`, `../my-plugin`, `/abs/path/to/plugin`, `~/plugins/foo`, `file:///abs/path` (loaded directly from disk, like an editable install)
 
-Remote sources are cached under `<stateDir>/plugins` (`SBX_PLUGINS_DIR` overrides), with their own `package.json` dependencies installed automatically if present. Entry points are resolved from `package.json` (`sbxctl.plugin`, `exports["."]`, `module`, `main`) or `index.ts` / `src/index.ts` / `plugin.ts` / `index.js`. Exports are auto-detected (`default`, `<name>`, camelCase `<name>`, `plugin`, or the sole exported factory/`SandboxPlugin`), or chosen explicitly with `export = "..."`.
+#### Required `sbx-plugin.toml` manifest
+
+Every external plugin package (git repo/subdirectory, npm package, tarball, or local directory) must ship an `sbx-plugin.toml` manifest at its package root (see [examples/plugin-dotfiles/sbx-plugin.toml](../examples/plugin-dotfiles/sbx-plugin.toml)):
+
+```toml
+# Required:
+id = "dotfiles"                  # must match the returned SandboxPlugin.id
+version = "0.1.0"                # semver version
+description = "Clone a dotfiles repository into each sandbox and run its install script on boot"
+entry = "index.ts"               # relative path to the module inside the plugin directory
+
+# Optional:
+export = "dotfiles"              # named export to call (default: auto-detected)
+sbxctl = ">=0.5.0"               # semver range checked against the running sbxctl version
+homepage = "https://github.com/you/sbxctl-plugin-dotfiles"
+author = "You"
+```
+
+Remote packages are cached under `<stateDir>/plugins` (`SBX_PLUGINS_DIR` overrides), with their own `package.json` dependencies installed automatically if present. Exports are resolved from `[plugins.NAME] export`, then `sbx-plugin.toml` `export`, then auto-detected (`default`, `<id>`, `<name>`, camelCase, `plugin`, or the sole exported factory/`SandboxPlugin`).
+
+#### Policy and locking (`[plugin_policy]`)
+
+Teams and profile authors can disable external plugins altogether or restrict where they may come from using `[plugin_policy]` — and lock those fields with `locked` so personal settings cannot loosen them:
+
+```toml
+[defaults]
+locked = ["plugin_policy.*"]
+
+[defaults.plugin_policy]
+enabled = true                                    # false disables all external plugins without fetching or running them
+allow_domains = ["github.com", "*.acme.com"]      # ["*"] (default) allows all; add "local" for local dirs, "npm" for npm; [] blocks all
+allow_plugins = [                                 # optional: when non-empty, ONLY these exact { name, source } entries are allowed
+  { name = "dotfiles", source = "https://github.com/acme/sbx-dotfiles#v1.0.0" },
+]
+```
+
+On a control plane, `[plugin_policy]` (like `[plugins]`) is config-file-only and cannot be changed from a remote sign-in. In a repo's `.sbxctl/config.toml`, setting `[plugin_policy]` pins trust to the exact config.
 
 ### From `sbxctl.config.ts`
 

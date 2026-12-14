@@ -25,8 +25,8 @@ import { sandboxCaller, served } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, profileWithTeam, todaysName, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
-import { defaultPluginName, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, readCachedMeta, type ExternalPluginSpec } from "./core/external-plugins.ts"
+import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, profileWithTeam, todaysName, tomlPluginPolicyFor, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
+import { assertPluginAllowed, DEFAULT_PLUGIN_POLICY, defaultPluginName, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, pluginPolicyProblems, pluginPolicyViolation, readCachedMeta, type ExternalPluginSpec } from "./core/external-plugins.ts"
 import { isFinishing, me, releaseHeld, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
@@ -1010,6 +1010,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             const problems = lockedProblems((parse(`v = ${literal}`) as { v: unknown }).v, `profiles.${name}`)
             if (problems.length) throw fail(problems[0]!.message)
           }
+          if (key.startsWith("plugin_policy.")) {
+            const subKey = key.slice("plugin_policy.".length)
+            const problems = pluginPolicyProblems({ [subKey]: (parse(`v = ${literal}`) as { v: unknown }).v }, `profiles.${name}`)
+            if (problems.length) throw fail(problems[0]!.message)
+          }
         }
         if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
         const admin = envOf("SBX_PERSON_ADMIN") === "1"
@@ -1243,6 +1248,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (!profileName) throw fail("no profile given and no default profile in the configuration (see `sbx profile ls`)")
         if (!root.names.includes(profileName)) throw fail(`unknown profile "${profileName}" (see \`${prog} profile ls\`)`)
         const entries = root.externalPlugins?.(profileName) ?? []
+        const policy = root.pluginPolicy?.(profileName) ?? DEFAULT_PLUGIN_POLICY
 
         const items: Array<Record<string, unknown>> = []
         for (const { name, raw, from, baseDir } of entries) {
@@ -1256,7 +1262,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             parseError = text(cause)
           }
           if (parseError) {
-            items.push({ name, source: "", sourceKind: "unknown", enabled: true, from, pluginId: null, kind: null, error: parseError })
+            items.push({ name, source: "", sourceKind: "unknown", enabled: policy.enabled, from, pluginId: null, kind: null, error: parseError })
             continue
           }
           if (!spec) {
@@ -1274,12 +1280,40 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           try {
             parsedSource = parsePluginSource(spec.source, baseDir, spec.path)
           } catch (cause) {
-            items.push({ name, source: spec.source, sourceKind: "unknown", enabled: true, from, pluginId: null, kind: null, error: text(cause) })
+            items.push({ name, source: spec.source, sourceKind: "unknown", enabled: policy.enabled, from, pluginId: null, kind: null, error: text(cause) })
+            continue
+          }
+          if (!policy.enabled) {
+            items.push({
+              name,
+              source: spec.source,
+              sourceKind: parsedSource.kind,
+              enabled: false,
+              disabledByPolicy: true,
+              from,
+              pluginId: null,
+              kind: null,
+            })
+            continue
+          }
+          const violation = pluginPolicyViolation(policy, name, spec, parsedSource)
+          if (violation) {
+            items.push({
+              name,
+              source: spec.source,
+              sourceKind: parsedSource.kind,
+              enabled: true,
+              blockedByPolicy: true,
+              from,
+              pluginId: null,
+              kind: null,
+              error: violation,
+            })
             continue
           }
           const cached = readCachedMeta(parsedSource)
           try {
-            const { plugin, meta } = await loadExternalPlugin(name, spec, baseDir)
+            const { plugin, meta } = await loadExternalPlugin(name, spec, baseDir, { policy })
             items.push({
               name,
               source: spec.source,
@@ -1294,6 +1328,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
               ...(meta.commit ? { commit: meta.commit } : {}),
               ...(meta.ref ? { ref: meta.ref } : {}),
               ...(meta.version ? { version: meta.version } : {}),
+              ...(meta.description ? { description: meta.description } : {}),
               ...(meta.kind !== "local" ? { cacheDir: meta.cacheDir } : {}),
             })
           } catch (cause) {
@@ -1307,22 +1342,34 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
               kind: null,
               ...(cached?.commit ? { commit: cached.commit } : {}),
               ...(cached?.version ? { version: cached.version } : {}),
+              ...(cached?.description ? { description: cached.description } : {}),
               error: text(cause),
             })
           }
         }
+        const policyOut = { enabled: policy.enabled, allowDomains: policy.allowDomains, allowPlugins: policy.allowPlugins }
         if (json) {
-          printJson({ profile: profileName, plugins: items })
+          printJson({ profile: profileName, pluginPolicy: policyOut, plugins: items })
           return 0
         }
+        if (!policy.enabled) {
+          console.log(`external plugins are disabled for profile ${profileName} ([plugin_policy] enabled = false)`)
+        }
         if (!items.length) {
-          console.log(`no external plugins configured for profile ${profileName}`)
+          if (policy.enabled) console.log(`no external plugins configured for profile ${profileName}`)
           return 0
         }
         for (const item of items) {
-          const status = item.error ? `error: ${item.error}` : item.enabled === false ? "disabled" : `${item.pluginId} (${item.kind})`
+          const status = item.error
+            ? `error: ${item.error}`
+            : item.disabledByPolicy
+              ? "disabled (by plugin_policy)"
+              : item.enabled === false
+                ? "disabled"
+                : `${item.pluginId} (${item.kind})`
           const detail = [item.commit ? String(item.commit).slice(0, 12) : undefined, item.version ? `v${item.version}` : undefined, item.from ? `from ${item.from}` : undefined].filter(Boolean).join(", ")
           console.log(`  ${String(item.name).padEnd(18)} ${String(item.sourceKind).padEnd(8)} ${status}${detail ? `  [${detail}]` : ""}`)
+          if (item.description) console.log(`    ${item.description}`)
           if (item.source) console.log(`    source: ${item.source}`)
         }
         return 0
@@ -1404,6 +1451,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           ...(given.values.export ? { export: given.values.export } : {}),
           ...(pluginOptions && Object.keys(pluginOptions).length ? { options: pluginOptions } : {}),
         }
+        const policy = toDefaults
+          ? tomlPluginPolicyFor(user?.toml ?? {})
+          : (root.pluginPolicy?.(profileName!) ?? DEFAULT_PLUGIN_POLICY)
+        assertPluginAllowed(policy, declName, entry, parsePluginSource(entry.source, configDir, entry.path))
 
         if (dryRun) {
           // Validate that options can be serialized as TOML even on --dry-run.
@@ -1425,14 +1476,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           return 0
         }
 
-        // Install and validate the plugin before changing config.toml.
-        const { plugin, meta } = await loadExternalPlugin(declName, entry, configDir, { say })
+        // Install and validate the plugin (including policy & sbx-plugin.toml manifest) before changing config.toml.
+        const { plugin, meta } = await loadExternalPlugin(declName, entry, configDir, { policy, say })
         const before = existsSync(configPath) ? readFileSync(configPath, "utf8") : ""
         const after = withPlugin(before, toDefaults ? "defaults" : { profile: profileName! }, declName, entry)
         mkdirSync(configDir, { recursive: true })
         const copy = before ? keepCopy(configPath, before) : undefined
         writeFileSync(configPath, after, { mode: 0o600 })
-        say(`added plugin ${declName} (${plugin.id}, ${plugin.kind}) to ${toDefaults ? "[defaults]" : `profile ${profileName}`} in ${configPath}`)
+        say(`added plugin ${declName} (${plugin.id}, ${plugin.kind}, v${meta.manifest.version}) to ${toDefaults ? "[defaults]" : `profile ${profileName}`} in ${configPath}`)
         if (json) {
           printJson({
             name: declName,
@@ -1446,6 +1497,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             ...(meta.commit ? { commit: meta.commit } : {}),
             ...(meta.ref ? { ref: meta.ref } : {}),
             ...(meta.version ? { version: meta.version } : {}),
+            ...(meta.description ? { description: meta.description } : {}),
             ...(entry.path ? { path: entry.path } : {}),
             ...(entry.export ? { export: entry.export } : {}),
             ...(entry.options ? { options: entry.options } : {}),
@@ -1466,6 +1518,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (!profileName) throw fail("no profile given and no default profile in the configuration (see `sbx profile ls`)")
         if (!root.names.includes(profileName)) throw fail(`unknown profile "${profileName}" (see \`${prog} profile ls\`)`)
         const entries = root.externalPlugins?.(profileName) ?? []
+        const policy = root.pluginPolicy?.(profileName) ?? DEFAULT_PLUGIN_POLICY
+        if (!policy.enabled) {
+          throw fail(`external plugins are disabled for profile ${profileName} ([plugin_policy] enabled = false)`)
+        }
         const allNames = entries.map((e) => e.name)
         if (onlyName && !allNames.includes(onlyName)) {
           throw fail(`profile ${profileName} has no external plugin called "${onlyName}" (configured: ${allNames.join(", ") || "none"})`)
@@ -1481,12 +1537,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             continue
           }
           const parsedSource = parsePluginSource(spec.source, baseDir, spec.path)
+          assertPluginAllowed(policy, pluginName, spec, parsedSource)
           if (parsedSource.kind === "local") {
             results.push({ name: pluginName, source: spec.source, sourceKind: "local", updated: false, skipped: true, reason: "local path is always loaded directly from disk" })
             continue
           }
           const beforeMeta = readCachedMeta(parsedSource)
-          const { plugin, meta } = await loadExternalPlugin(pluginName, spec, baseDir, { refresh: true, say })
+          const { plugin, meta } = await loadExternalPlugin(pluginName, spec, baseDir, { policy, refresh: true, say })
           const changed =
             !beforeMeta ||
             beforeMeta.commit !== meta.commit ||

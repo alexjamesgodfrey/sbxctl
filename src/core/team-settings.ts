@@ -37,6 +37,7 @@ const FILE_ONLY_SECTIONS = new Set([
   "knowledge", // where a team's knowledge is kept, and the sign-in that reaches it
   "control", // where people's machines send their commands
   "plugins", // external plugin code that runs on the host
+  "plugin_policy", // which external plugins and domains are allowed to run on the host
 ])
 const FILE_ONLY_KEYS = new Set([
   // Credentials the control plane uses to reach the team's accounts.

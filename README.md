@@ -130,8 +130,8 @@ Config lives in `~/.config/sbx/`, in one of two forms. If `sbxctl.config.ts` exi
 `config.toml` is ignored.
 
 - **`config.toml`**: the built-in plugins declared as data ([examples/config.toml](examples/config.toml)),
-  plus external plugins loaded from source links (`[profiles.P.plugins.NAME]` or `sbx plugin add SOURCE`;
-  git URLs, GitHub `owner/repo`, npm packages, URLs, or local paths — see [docs/plugins.md](docs/plugins.md#using-a-plugin)).
+  plus external plugin packages loaded from source links (`[profiles.P.plugins.NAME]` or `sbx plugin add SOURCE`,
+  governed by lockable `[plugin_policy]`; git URLs, GitHub `owner/repo`, npm packages, tarball URLs, or local directories shipping `sbx-plugin.toml` — see [docs/plugins.md](docs/plugins.md#using-a-plugin)).
   Every section and its default is in [src/core/toml.ts](src/core/toml.ts). Layering: built-in defaults ←
   `[defaults.*]` ← `[profiles.P.*]`. The provider is Modal, exe.dev or AWS Nitro (see [Providers](#providers)).
 - **`sbxctl.config.ts`**: config as code ([examples/sbxctl.config.ts](examples/sbxctl.config.ts)), which

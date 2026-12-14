@@ -861,13 +861,33 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     output: open(
       {
         profile: str("the profile"),
+        pluginPolicy: open(
+          {
+            enabled: bool("whether external plugins are enabled for this profile"),
+            allowDomains: strings("allowed host patterns (\"*\", \"local\", \"npm\", \"github.com\", \"*.acme.com\")"),
+            allowPlugins: list(
+              open(
+                {
+                  name: str("allowlisted plugin declaration name"),
+                  source: str("exact allowlisted source link"),
+                  path: str("optional subpath inside the source package"),
+                },
+                ["name", "source"],
+              ),
+              "optional exact list of allowed plugins (empty means no per-plugin restriction)",
+            ),
+          },
+          ["enabled", "allowDomains", "allowPlugins"],
+        ),
         plugins: list(
           open(
             {
               name: str("its declaration name in [plugins.NAME]"),
               source: str("its declared source link"),
-              sourceKind: str("local, git, npm, url, tarball or unknown"),
+              sourceKind: str("local, git, npm, tarball or unknown"),
               enabled: bool("whether it is enabled for this profile"),
+              disabledByPolicy: bool("true when disabled by [plugin_policy] enabled = false"),
+              blockedByPolicy: bool("true when blocked by [plugin_policy] allow_domains or allow_plugins"),
               from: str("which config layer declared it"),
               pluginId: strOrNull("the resolved SandboxPlugin id; null when disabled or failed"),
               kind: strOrNull("the resolved SandboxPlugin kind; null when disabled or failed"),
@@ -876,7 +896,8 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
               export: str("configured export name"),
               commit: str("for git: cached commit SHA"),
               ref: str("for git: configured ref"),
-              version: str("package version, where known"),
+              version: str("package version from sbx-plugin.toml, where known"),
+              description: str("package description from sbx-plugin.toml, where known"),
               cacheDir: str("for remote plugins: cache directory on disk"),
               error: str("why it failed to load, if it did"),
             },
@@ -885,7 +906,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
           "the external plugins declared for the profile",
         ),
       },
-      ["profile", "plugins"],
+      ["profile", "pluginPolicy", "plugins"],
     ),
   },
   "team ls": {
