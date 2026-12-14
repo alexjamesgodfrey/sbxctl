@@ -239,7 +239,11 @@ const unknownIn = (table: Table, at: string, add: (setting: string, message: str
         }
         for (const key of Object.keys(cfg)) {
           if (!(PLUGIN_DECL_KEYS as ReadonlyArray<string>).includes(key)) {
-            add(`plugins.${pluginName}.${key}`, `[${at}.plugins.${pluginName}] has ${key}, which is not a setting sbx knows, so it is ignored.${meant(key, PLUGIN_DECL_KEYS)}`)
+            add(
+              `plugins.${pluginName}.${key}`,
+              `[${at}.plugins.${pluginName}] has unknown key ${key} (allowed: ${PLUGIN_DECL_KEYS.join(", ")}).${meant(key, PLUGIN_DECL_KEYS)}`,
+              "error",
+            )
           }
         }
       }
@@ -301,10 +305,13 @@ export const checkConfig = async (cwd: string = process.cwd()): Promise<ConfigRe
   // A file that does not parse was already said; loading it would only say so again, less well.
   if (!problems.some((p) => p.level === "error")) {
     try {
-      const root = await loadRoot(cwd)
+      // Never fetch remote plugins or write cache files during `config check`: validate syntax,
+      // local plugins, and already-cached remote plugins only.
+      const root = await loadRoot(cwd, { preload: "cached" })
       defaultProfile = root.defaultProfile || null
       for (const name of root.names) {
         try {
+          await root.preloadProfile?.(name, { cachedOnly: true })
           root.profile(name)
           profiles.push({ name, ok: true })
         } catch (cause) {

@@ -344,11 +344,6 @@ enabled = true
     [["profile", "add", "other", "--provider", "exe", "--ssh-key", join(dir, "no-such-key"), "--dry-run", "--json"]],
     [["profile", "rm", "spare", "--json"]],
     [["plugin", "ls", "--json"]],
-    [["plugin", "add", join(REPO, "examples/plugin-dotfiles"), "--options", '{ repo = "you/dotfiles" }', "--dry-run", "--json"]],
-    [["plugin", "add", join(REPO, "examples/plugin-dotfiles"), "--options", '{ repo = "you/dotfiles" }', "--json"]],
-    [["plugin", "ls", "--json"]],
-    [["plugin", "update", "--json"]],
-    [["plugin", "rm", "dotfiles", "--json"]],
     [["logout", "http://127.0.0.1:9", "--json"]],
     [["commands", "--json"]],
     [["version", "--json"]],
@@ -444,7 +439,7 @@ test("covers what it set out to", () => {
   for (const name of [
     "up", "sleep", "rm", "snapshot", "restore", "ls", "inspect", "activity", "url", "logs", "plan", "run", "wake", "tag",
     "secret set", "secret rm", "secret has", "profile ls", "profile add", "profile show", "profile settings", "profile default", "profile set", "profile unset", "profile history", "profile rm",
-    "plugin add", "plugin ls", "plugin update", "plugin rm",
+    "plugin ls",
     "doctor", "config path", "config check", "config aws-profile", "config import", "state setup", "cron status", "logout", "whoami", "skill show", "skill status", "commands", "version", "preview ls",
     "team ls", "team add", "team rm",
   ]) {

@@ -231,7 +231,7 @@ export const runBridge = async (): Promise<number> => {
   const idKey = (id: RpcId) => `${typeof id}:${String(id)}`
 
   const getRoot = async (): Promise<Root> => {
-    if (!cachedRoot) cachedRoot = await loadRoot()
+    if (!cachedRoot) cachedRoot = await loadRoot(undefined, { preload: "all" })
     return cachedRoot
   }
 

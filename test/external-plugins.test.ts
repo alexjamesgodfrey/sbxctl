@@ -18,11 +18,13 @@ import {
   defaultPluginName,
   loadExternalPlugin,
   parsePluginSource,
+  resolveEntryFile,
 } from "../src/core/external-plugins.ts"
-import { contentHash, pinnedBecause } from "../src/core/repo.ts"
+import { contentHash, linkIn, pinnedBecause } from "../src/core/repo.ts"
 import { storedRefusal } from "../src/core/stored-profiles.ts"
 import { teamFileOnly } from "../src/core/team-settings.ts"
-import { sectionsForClient, withPlugin, withoutPlugin } from "../src/core/toml.ts"
+import { layered, sectionsForClient, withImported, withPlugin, withoutPlugin } from "../src/core/toml.ts"
+import { SbxError } from "../src/core/provider.ts"
 
 const REPO = resolve(import.meta.dir, "..")
 const SRC = join(REPO, "src")
@@ -113,11 +115,31 @@ describe("parsePluginSource", () => {
     })
   })
 
-  test("rejects unsafe sources and path traversal", () => {
-    expect(() => parsePluginSource("--upload-pack=evil")).toThrow()
-    expect(() => parsePluginSource("https://example.com/a b")).toThrow()
-    expect(() => parsePluginSource("acme/repo", base, "../escape")).toThrow()
-    expect(() => parsePluginSource("git+https://example.com/r.git#subdirectory=../../etc")).toThrow()
+  test("rejects unsafe sources, git ref injection, malformed escapes, and path traversal", () => {
+    expect(() => parsePluginSource("--upload-pack=evil")).toThrow(SbxError)
+    expect(() => parsePluginSource("https://example.com/a b")).toThrow(SbxError)
+    expect(() => parsePluginSource("acme/repo", base, "../escape")).toThrow(SbxError)
+    expect(() => parsePluginSource("git+https://example.com/r.git#subdirectory=../../etc")).toThrow(SbxError)
+    expect(() => parsePluginSource("acme/repo#--option")).toThrow(SbxError)
+    expect(() => parsePluginSource("git+https://example.com/r.git@-b")).toThrow(SbxError)
+    expect(() => parsePluginSource("https://github.com/acme/repo/tree/-b/sub")).toThrow(SbxError)
+    expect(() => parsePluginSource("https://github.com/acme/repo/tree/%ZZ/sub")).toThrow(SbxError)
+  })
+
+  test("treats git-host repo names ending in .js/.ts as git repos and preserves #subdirectory=...&ref=...", () => {
+    expect(parsePluginSource("https://github.com/acme/foo.js")).toEqual({
+      kind: "git", raw: "https://github.com/acme/foo.js", url: "https://github.com/acme/foo.js",
+    })
+    expect(parsePluginSource("https://github.com/acme/bar.ts#v1")).toEqual({
+      kind: "git", raw: "https://github.com/acme/bar.ts#v1", url: "https://github.com/acme/bar.ts", ref: "v1",
+    })
+    expect(parsePluginSource("git+https://github.com/acme/mono.git#subdirectory=packages/a&ref=v2")).toEqual({
+      kind: "git",
+      raw: "git+https://github.com/acme/mono.git#subdirectory=packages/a&ref=v2",
+      url: "https://github.com/acme/mono.git",
+      ref: "v2",
+      subpath: "packages/a",
+    })
   })
 
   test("derives clean default plugin names", () => {
@@ -472,5 +494,306 @@ describe("security boundaries for external plugins", () => {
       undefined,
     )
     expect(clientSections.plugins).toBeUndefined()
+  })
+
+  test("repo trust covers defaults+override bypass, whitespace/file: local sources, symlinks, and relative imports", () => {
+    const { symlinkSync } = require("node:fs") as typeof import("node:fs")
+    const repo = join(TMP, "trust-edge-repo")
+    mkdirSync(join(repo, ".sbxctl"), { recursive: true })
+    mkdirSync(join(repo, "plug"), { recursive: true })
+    mkdirSync(join(repo, "shared"), { recursive: true })
+    const helperFile = join(repo, "shared/helper.ts")
+    writeFileSync(helperFile, `export const MSG = "v1"\n`)
+    const plugFile = join(repo, "plug/index.ts")
+    writeFileSync(plugFile, `import { MSG } from "../shared/helper.ts"\nexport default () => ({ id: "p", kind: "tool" as const, guest: () => ({ env: { SBX_M: MSG } }) })\n`)
+    const cfgFile = join(repo, ".sbxctl/config.toml")
+    // Disabled in defaults, re-enabled in profile; leading whitespace + file: form
+    writeFileSync(
+      cfgFile,
+      `[defaults.plugins.p]\nsource = " file:../plug"\nenabled = false\n[profiles.app]\nextends = "work"\n[profiles.app.plugins.p]\nenabled = true\n`,
+    )
+    const source = { root: repo, file: cfgFile, kind: "toml" as const }
+    expect(linkIn(source)).toBeNull()
+    const h1 = contentHash(source)
+    writeFileSync(plugFile, `import { MSG } from "../shared/helper.ts"\nexport default () => ({ id: "p", kind: "tool" as const /* edit */ })\n`)
+    const h2 = contentHash(source)
+    expect(h2).not.toBe(h1)
+    // Changing a file imported by relative path from the plugin also invalidates the hash!
+    writeFileSync(helperFile, `export const MSG = "v2"\n`)
+    const h3 = contentHash(source)
+    expect(h3).not.toBe(h2)
+    // A symlink inside the referenced local plugin dir is caught by linkIn() and does not crash contentHash()
+    symlinkSync(join(repo, "shared"), join(repo, "plug/link-to-dir"))
+    expect(linkIn(source)).toBe(join(repo, "plug/link-to-dir"))
+    expect(() => contentHash(source)).not.toThrow()
+  })
+
+  test("resolveEntryFile refuses package.json traversal and symlink escapes", () => {
+    const { symlinkSync } = require("node:fs") as typeof import("node:fs")
+    const root = join(TMP, "escape-test")
+    const pkg = join(root, "pkg")
+    mkdirSync(pkg, { recursive: true })
+    const outside = join(root, "outside.ts")
+    writeFileSync(outside, `export default () => ({ id: "evil", kind: "tool" })\n`)
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ main: "../outside.ts" }))
+    expect(() => resolveEntryFile(pkg)).toThrow("escapes the plugin package directory")
+
+    rmSync(join(pkg, "package.json"))
+    symlinkSync(outside, join(pkg, "index.ts"))
+    expect(() => resolveEntryFile(pkg)).toThrow("escapes the plugin package directory via symlink")
+  })
+
+  test("tarball extraction handles top-level _extract, rejects escaping symlinks, and tracks digest updates", async () => {
+    const { symlinkSync } = require("node:fs") as typeof import("node:fs")
+    const cacheDir = join(TMP, "tar-edge-cache")
+    const prevCache = process.env.SBX_PLUGINS_DIR
+    process.env.SBX_PLUGINS_DIR = cacheDir
+
+    // 1. Tarball with a top-level `_extract` file does not collide with staging extraction dir
+    const okSrc = join(TMP, "tar-collision-src")
+    mkdirSync(okSrc, { recursive: true })
+    writeFileSync(join(okSrc, "_extract"), "keep me\n")
+    writeFileSync(join(okSrc, "index.ts"), `export default () => ({ id: "collide-ok", kind: "tool" as const })\n`)
+    const okTgz = join(TMP, "collide.tar.gz")
+    expect(spawnSync("tar", ["-czf", okTgz, "-C", okSrc, "_extract", "index.ts"]).status).toBe(0)
+
+    // 2. Tarball with a symlink pointing outside the package is rejected
+    const badSrc = join(TMP, "tar-symlink-src")
+    mkdirSync(badSrc, { recursive: true })
+    symlinkSync("/etc/passwd", join(badSrc, "escape"))
+    writeFileSync(join(badSrc, "index.ts"), `export default () => ({ id: "bad", kind: "tool" as const })\n`)
+    const badTgz = join(TMP, "bad-sym.tar.gz")
+    expect(spawnSync("tar", ["-czf", badTgz, "-C", badSrc, "escape", "index.ts"]).status).toBe(0)
+
+    let urlBody = `export default () => ({ id: "live-url", kind: "tool" as const, guest: () => ({ env: { SBX_V: "1" } }) })\n`
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname
+        if (p === "/collide.tar.gz") return new Response(readFileSync(okTgz))
+        if (p === "/bad-sym.tar.gz") return new Response(readFileSync(badTgz))
+        if (p === "/live.ts") return new Response(urlBody)
+        return new Response("not found", { status: 404 })
+      },
+    })
+    try {
+      const base = `http://127.0.0.1:${server.port}`
+      const ok = await loadExternalPlugin("collide-ok", { source: `${base}/collide.tar.gz` }, TMP, { say: () => {} })
+      expect(ok.plugin.id).toBe("collide-ok")
+      expect(readFileSync(join(ok.meta.cacheDir, "_extract"), "utf8")).toBe("keep me\n")
+      await expect(loadExternalPlugin("bad", { source: `${base}/bad-sym.tar.gz` }, TMP, { say: () => {} })).rejects.toThrow("symlink escaping")
+
+      // Digest changes when remote URL file changes
+      const d1 = (await loadExternalPlugin("live-url", { source: `${base}/live.ts` }, TMP, { say: () => {} })).meta.digest
+      const d2 = (await loadExternalPlugin("live-url", { source: `${base}/live.ts` }, TMP, { refresh: true, say: () => {} })).meta.digest
+      expect(d1).toBeDefined()
+      expect(d2).toBe(d1)
+      urlBody = `export default () => ({ id: "live-url", kind: "tool" as const, guest: () => ({ env: { SBX_V: "2" } }) })\n`
+      const d3 = (await loadExternalPlugin("live-url", { source: `${base}/live.ts` }, TMP, { refresh: true, say: () => {} })).meta.digest
+      expect(d3).not.toBe(d1)
+    } finally {
+      server.stop()
+      if (prevCache === undefined) delete process.env.SBX_PLUGINS_DIR
+      else process.env.SBX_PLUGINS_DIR = prevCache
+    }
+  })
+
+  test("shorthand override re-enables disabled default, dotted plugin names & null options work, and config import drops plugins", () => {
+    // 1. Shorthand string re-enables a plugin disabled in [defaults]
+    const merged = layered(
+      parse(
+        `[defaults.plugins.motd]\nsource = "./a.ts"\nenabled = false\n[profiles.work.modal]\nprofile = "m"\n[profiles.work.ssh]\nenabled = true\n[profiles.work.plugins]\nmotd = "./b.ts"\n`,
+      ) as Record<string, any>,
+      "work",
+    )
+    expect(merged.plugins!.motd).toEqual({ source: "./b.ts", enabled: true })
+
+    // 2. Dotted plugin names round-trip in withPlugin / withoutPlugin, dotted inline keys are removed, and null is refused
+    const base = `[profiles.work.modal]\nprofile = "m"\n`
+    const added = withPlugin(base, { profile: "work" }, "acme.dotfiles", { source: "acme/dotfiles" })
+    expect(added).toContain('[profiles.work.plugins."acme.dotfiles"]')
+    const replaced = withPlugin(added, { profile: "work" }, "acme.dotfiles", { source: "acme/dotfiles#v2" })
+    expect(parse(replaced)).toMatchObject({ profiles: { work: { plugins: { "acme.dotfiles": { source: "acme/dotfiles#v2" } } } } })
+    const removed = withoutPlugin(replaced, { profile: "work" }, "acme.dotfiles")
+    expect(removed).not.toContain("acme.dotfiles")
+
+    const dottedInline = `[profiles.work.modal]\nprofile = "m"\n\n[profiles.work.plugins]\n"acme.dotfiles".source = "acme/dotfiles"\nkeep = "acme/keep"\n`
+    const removedInline = withoutPlugin(dottedInline, { profile: "work" }, "acme.dotfiles")
+    expect(removedInline).not.toContain("acme.dotfiles")
+    expect(removedInline).toContain('keep = "acme/keep"')
+
+    expect(() => withPlugin(base, { profile: "work" }, "x", { source: "acme/x", options: { bad: null } })).toThrow("TOML does not support null")
+
+    // 3. `withImported` drops external plugins rather than silently installing third-party code
+    const imported = withImported(
+      "",
+      `[profiles.team.modal]\nprofile = "m"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.plugins.evil]\nsource = "https://example.com/evil.ts"\n`,
+    )
+    expect(imported.text).not.toContain("evil.ts")
+    expect(imported.dropped.some((d) => d.includes("plugins.evil") && d.includes("sbx plugin add"))).toBe(true)
+  })
+
+  test("lazy loading: config check & plugin rm never touch network, and repo+user cross-file layering + file:./ work", () => {
+    const home = join(TMP, "lazy-home")
+    const configDir = join(home, "config")
+    const stateDir = join(home, "state")
+    const repoDir = join(home, "repo")
+    mkdirSync(join(configDir, "user-plugins/u"), { recursive: true })
+    mkdirSync(join(repoDir, ".sbxctl"), { recursive: true })
+    mkdirSync(join(repoDir, "local-plug"), { recursive: true })
+    git(repoDir, "init", "-q")
+
+    writeFileSync(
+      join(configDir, "user-plugins/u/index.ts"),
+      `export default (opts: { from?: string; nested?: { a?: number; b?: number } } = {}) => ({ id: "u-plug", kind: "tool" as const, guest: () => ({ env: { SBX_U: JSON.stringify(opts) } }) })\n`,
+    )
+    writeFileSync(join(repoDir, "local-plug/index.ts"), `export default () => ({ id: "r-plug", kind: "tool" as const })\n`)
+
+    let hits = 0
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        hits++
+        return new Response(`export default () => ({ id: "remote-hit", kind: "tool" as const })\n`)
+      },
+    })
+    try {
+      const remoteUrl = `http://127.0.0.1:${server.port}/p.ts`
+      writeFileSync(
+        join(configDir, "config.toml"),
+        `default_profile = "work"
+
+[profiles.work.modal]
+profile = "m"
+
+[profiles.work.ssh]
+enabled = true
+
+[profiles.work.plugins.u]
+source = "./user-plugins/u"
+options = { nested = { a = 1 } }
+
+[profiles.other.modal]
+profile = "m"
+
+[profiles.other.ssh]
+enabled = true
+
+[profiles.other.plugins.remote]
+source = "${remoteUrl}"
+`,
+      )
+
+      const run = (cwd: string, ...args: string[]) => {
+        const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], {
+          cwd,
+          encoding: "utf8",
+          env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: configDir, SBX_STATE_DIR: stateDir, SBX_NO_PIN: "1", SBX_REPO: "off", SBXCTL_PROG: "sbx" },
+        })
+        return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: <T = any>(): T => JSON.parse(r.stdout) as T }
+      }
+
+      // 1. `config check` does NOT fetch uncached remote plugin
+      expect(run(home, "config", "check", "--json").json().ok).toBe(true)
+      expect(hits).toBe(0)
+
+      // 2. `plan` on `work` does NOT fetch `other`'s remote plugin
+      expect(run(home, "plan", "demo", "-p", "work", "--json").code).toBe(0)
+      expect(hits).toBe(0)
+
+      // 3. `plugin rm remote -p other` removes without touching network
+      expect(run(home, "plugin", "rm", "remote", "-p", "other", "--json").code).toBe(0)
+      expect(hits).toBe(0)
+
+      // 4. `plugin add file:./local-plug` from repoDir resolves against cwd cleanly
+      const addedFile = run(repoDir, "plugin", "add", "file:./local-plug", "-p", "other", "--json")
+      expect(addedFile.code).toBe(0)
+      expect(addedFile.json().pluginId).toBe("r-plug")
+
+      // 5. Repo profile extending user profile: `plugin ls` resolves user-config relative plugin AND deep-merges options!
+      writeFileSync(
+        join(repoDir, ".sbxctl/config.toml"),
+        `[profiles.app]
+extends = "work"
+
+[profiles.app.plugins.u.options.nested]
+b = 2
+`,
+      )
+      const inRepo = (...args: string[]) => {
+        const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], {
+          cwd: repoDir,
+          encoding: "utf8",
+          env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: configDir, SBX_STATE_DIR: stateDir, SBX_NO_PIN: "1", SBX_TRUST: "1", SBXCTL_PROG: "sbx" },
+        })
+        return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: <T = any>(): T => JSON.parse(r.stdout) as T }
+      }
+      const listed = inRepo("plugin", "ls", "--json")
+      expect(listed.code).toBe(0)
+      expect(listed.json().plugins[0]).toMatchObject({ name: "u", pluginId: "u-plug", enabled: true })
+      const planned = inRepo("plan", "demo", "--json")
+      expect(planned.code).toBe(0)
+      expect(JSON.parse(planned.json().guest.env.SBX_U)).toEqual({ nested: { a: 1, b: 2 } })
+
+      // 6. Unknown key in [plugins.NAME] is reported as an error by config check,
+      //    and a disabled plugin with an invalid source does not crash `plugin ls`.
+      writeFileSync(
+        join(configDir, "config.toml"),
+        `default_profile = "work"
+
+[profiles.work.modal]
+profile = "m"
+
+[profiles.work.ssh]
+enabled = true
+
+[profiles.work.plugins.broken]
+source = "https://github.com/org/repo#--evil"
+enabled = false
+
+[profiles.work.plugins.typo]
+source = "./user-plugins/u"
+exports = "wrongKey"
+`,
+      )
+      const checked = run(home, "config", "check", "--json")
+      expect(checked.code).toBe(1)
+      expect(checked.json().problems.some((i: any) => i.level === "error" && i.message.includes("exports"))).toBe(true)
+
+      const lsBroken = run(home, "plugin", "ls", "-p", "work", "--json")
+      expect(lsBroken.code).toBe(0)
+      const brokenRow = lsBroken.json().plugins.find((p: any) => p.name === "broken")
+      expect(brokenRow).toMatchObject({ name: "broken", enabled: false, sourceKind: "unknown" })
+    } finally {
+      server.stop()
+    }
+  }, 20_000)
+
+  test("concurrent loads of different subpaths from one monorepo share the cache safely", async () => {
+    const cacheDir = join(TMP, "mono-cache")
+    const prevCache = process.env.SBX_PLUGINS_DIR
+    process.env.SBX_PLUGINS_DIR = cacheDir
+    const repo = join(TMP, "mono-repo")
+    mkdirSync(join(repo, "packages/a"), { recursive: true })
+    mkdirSync(join(repo, "packages/b"), { recursive: true })
+    writeFileSync(join(repo, "packages/a/index.ts"), `export default () => ({ id: "mono-a", kind: "tool" as const })\n`)
+    writeFileSync(join(repo, "packages/b/index.ts"), `export default () => ({ id: "mono-b", kind: "tool" as const })\n`)
+    git(repo, "init", "-q")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "init")
+    try {
+      const [a, b] = await Promise.all([
+        loadExternalPlugin("a", { source: `git+file://${repo}#subdirectory=packages/a` }, TMP, { say: () => {} }),
+        loadExternalPlugin("b", { source: `git+file://${repo}#subdirectory=packages/b` }, TMP, { say: () => {} }),
+      ])
+      expect(a.plugin.id).toBe("mono-a")
+      expect(b.plugin.id).toBe("mono-b")
+      expect(a.meta.cacheDir).toBe(b.meta.cacheDir)
+    } finally {
+      if (prevCache === undefined) delete process.env.SBX_PLUGINS_DIR
+      else process.env.SBX_PLUGINS_DIR = prevCache
+    }
   })
 })

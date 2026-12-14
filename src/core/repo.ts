@@ -24,7 +24,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
-import { localPluginPathsInToml } from "./external-plugins.ts"
+import { localPluginPathsInToml, localPluginSymlinkInToml } from "./external-plugins.ts"
 import { STATE_DIR } from "./host.ts"
 
 export const REPO_DIR = ".sbxctl"
@@ -177,7 +177,16 @@ export const linkIn = (source: RepoSource): string | null => {
     }
     return null
   }
-  return walk(dir)
+  const found = walk(dir)
+  if (found) return found
+  if (source.kind === "toml") {
+    let parsed: Record<string, any> | null = null
+    try {
+      parsed = parse(readFileSync(source.file, "utf8")) as Record<string, any>
+    } catch {}
+    if (parsed) return localPluginSymlinkInToml(parsed, dirname(source.file), source.root)
+  }
+  return null
 }
 
 const IMPORT_ENDINGS = ["", ".ts", ".tsx", ".mts", ".js", ".mjs", "/index.ts", "/index.js"]
@@ -234,12 +243,23 @@ export const contentHash = (source: RepoSource): string => {
       if (!path.startsWith(`${dir}/`)) add(`import:${path.slice(source.root.length + 1)}`, path.replace(/\?$/, ""))
     }
   } else {
+    let parsed: Record<string, any> | null = null
     try {
-      const parsed = parse(readFileSync(source.file, "utf8")) as Record<string, any>
-      for (const path of localPluginPathsInToml(parsed, dirname(source.file), source.root)) {
-        if (!path.startsWith(`${dir}/`)) add(`plugin:${path.slice(source.root.length + 1)}`, path)
-      }
+      parsed = parse(readFileSync(source.file, "utf8")) as Record<string, any>
     } catch {}
+    if (parsed) {
+      const localFiles = localPluginPathsInToml(parsed, dirname(source.file), source.root)
+      const allPluginFiles = new Set<string>(localFiles)
+      for (const path of localFiles.filter((p) => /\.(ts|tsx|mts|js|mjs)$/.test(p) && existsSync(p)).flatMap(importedBy)) {
+        const clean = path.replace(/\?$/, "")
+        if (clean.startsWith(`${source.root}/`)) allPluginFiles.add(clean)
+      }
+      for (const path of [...allPluginFiles].sort()) {
+        if (path.startsWith(`${dir}/`)) continue
+        if (existsSync(path) && !lstatSync(path).isFile()) continue
+        add(`plugin:${path.slice(source.root.length + 1)}`, path)
+      }
+    }
   }
   return hash.digest("hex")
 }

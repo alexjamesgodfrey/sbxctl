@@ -95,12 +95,30 @@ export interface ProfileSettings {
 /** A TOML document as parsed. */
 type Section = Record<string, any>
 
+/** One resolved external plugin entry for a profile, with its owning layer and base directory. */
+export interface ExternalPluginEntry {
+  readonly name: string
+  readonly raw: unknown
+  readonly from: string
+  readonly baseDir: string
+}
+
+/** Options controlling whether external plugins are preloaded when reading configuration. */
+export interface LoadOptions {
+  /** `"none"` (default): preload lazily via `root.preloadProfile(name)`; `"cached"`: load only local + already-cached remote plugins (no network/writes); `"all"`: preload every profile's plugins. */
+  readonly preload?: "none" | "cached" | "all"
+}
+
 export interface Root {
   readonly path: string
   readonly defaultProfile: string
   readonly names: ReadonlyArray<string>
   /** One profile, resolved. Throws an SbxError saying what is missing. */
   readonly profile: (name: string) => ProfileConfig
+  /** Preload external plugins declared for `name` (no-op for config-as-code or profiles without external plugins). */
+  readonly preloadProfile?: (name: string, options?: { readonly cachedOnly?: boolean }) => Promise<void>
+  /** Merged external plugin declarations for `name` (with per-plugin `baseDir` and layer `from`). */
+  readonly externalPlugins?: (name: string) => ReadonlyArray<ExternalPluginEntry>
   /** A `config.toml` as parsed, for a repo's `config.toml` to build on. */
   readonly toml?: Section
   /** The repo config in effect in this directory. */
@@ -449,33 +467,36 @@ const importConfig = async (file: string): Promise<ConfigInput> => {
 }
 
 /** Your own configuration: `sbxctl.config.ts` if there is one, else `config.toml`; null without either. */
-export const loadUser = async (): Promise<Root | null> => {
+export const loadUser = async (options: LoadOptions = {}): Promise<Root | null> => {
   const code = join(CONFIG_DIR, "sbxctl.config.ts")
   if (existsSync(code)) return rootFromInput(code, await importConfig(code))
   const toml = join(CONFIG_DIR, "config.toml")
   if (!existsSync(toml)) return null
   const { preloadTomlPlugins, tomlRoot } = await import("./toml.ts")
-  await preloadTomlPlugins(toml)
-  return tomlRoot(toml)
+  const mode = options.preload ?? "none"
+  if (mode !== "none") await preloadTomlPlugins(toml, { cachedOnly: mode === "cached" })
+  return tomlRoot(toml, undefined, { allowUncachedPlugins: mode === "cached" })
 }
 
 /** A repo's config, on top of yours. Call only for a config that is trusted (repo.ts). */
-export const loadRepo = async (source: RepoSource, user: Root | null): Promise<Root> => {
+export const loadRepo = async (source: RepoSource, user: Root | null, options: LoadOptions = {}): Promise<Root> => {
   const bases = knownAs(source.root)?.bases ?? {}
   if (source.kind === "ts") return rootFromInput(source.file, await importConfig(source.file), { user, repo: source, bases })
   const { preloadRepoTomlPlugins, repoTomlRoot } = await import("./toml.ts")
-  await preloadRepoTomlPlugins(source, user)
-  return repoTomlRoot(source, user, bases)
+  const mode = options.preload ?? "none"
+  if (mode !== "none") await preloadRepoTomlPlugins(source, user, { bases, cachedOnly: mode === "cached" })
+  return repoTomlRoot(source, user, bases, { allowUncachedPlugins: mode === "cached" })
 }
 
 /**
  * Load the configuration: yours, the repo's config in this directory (if you trust it), and the
  * configs of the other repos you trust, so that their profiles work from anywhere.
  */
-export const loadRoot = async (cwd: string = process.cwd(), options: { readonly freshHanded?: boolean } = {}): Promise<Root> => {
-  const user = await loadUser()
+export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions & { readonly freshHanded?: boolean } = {}): Promise<Root> => {
+  const mode = options.preload ?? "none"
+  const user = await loadUser({ preload: mode })
   const found = findRepo(cwd)
-  const here = found && trustOf(found) === "trusted" ? await loadRepo(found, user) : null
+  const here = found && trustOf(found) === "trusted" ? await loadRepo(found, user, { preload: mode }) : null
   const untrusted = found && !here ? found : undefined
   if (here) touch(found!, here.names)
   // Profiles of the control planes this machine signed in to: theirs, used through them.
@@ -506,7 +527,7 @@ export const loadRoot = async (cwd: string = process.cwd(), options: { readonly 
         continue
       }
       try {
-        elsewhere.set(name, await loadRepo(source, user))
+        elsewhere.set(name, await loadRepo(source, user, { preload: mode }))
       } catch (cause) {
         elsewhere.set(name, cause instanceof SbxError ? cause : new SbxError({ message: `${source.file}: ${cause instanceof Error ? cause.message : String(cause)}`, cause }))
       }
@@ -515,6 +536,14 @@ export const loadRoot = async (cwd: string = process.cwd(), options: { readonly 
 
   const names = [...new Set([...(here?.names ?? []), ...handed.keys(), ...(user?.names ?? []), ...elsewhere.keys()])]
   const fromControl = (name: string) => (here?.names.includes(name) ? undefined : handed.get(name))
+  const ownerRootOf = (name: string): Root | undefined => {
+    if (here?.names.includes(name)) return here
+    if (fromControl(name)) return undefined
+    const other = elsewhere.get(name)
+    if (other && !(other instanceof SbxError)) return other
+    if (user?.names.includes(name)) return user
+    return undefined
+  }
   return {
     path: here?.path ?? user?.path ?? [...handed.values()][0]!.url,
     // In a repo, its profile is the one you mean.
@@ -530,6 +559,11 @@ export const loadRoot = async (cwd: string = process.cwd(), options: { readonly 
       if (user?.names.includes(name)) return user.profile(name)
       throw unknown(name, names)
     },
+    preloadProfile: async (name, opts) => {
+      const owner = ownerRootOf(name)
+      await owner?.preloadProfile?.(name, opts)
+    },
+    externalPlugins: (name) => ownerRootOf(name)?.externalPlugins?.(name) ?? [],
     describe: (name) => {
       if (fromControl(name)) throw new SbxError({ message: `${name} comes from the control plane at ${fromControl(name)!.url}, which says what its settings are: \`sbx profile settings ${name}\`` })
       const from = here?.names.includes(name) ? here : elsewhere.get(name)

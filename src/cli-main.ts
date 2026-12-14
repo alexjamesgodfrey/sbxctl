@@ -189,13 +189,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     const pinned = pinnedBecause(source)
     // Read it as trusted, to say what is being agreed to; nothing is remembered if that fails.
     process.env.SBX_TRUST = "1"
-    const repo = await loadRepo(source, await loadUser())
+    const repo = await loadRepo(source, await loadUser({ preload: "none" }), { preload: "all" })
     delete process.env.SBX_TRUST
     const only = repo.names.length === 1 ? repo.names[0]! : undefined
     const given = v.base?.includes("=") ? Object.fromEntries(v.base.split(",").map((pair) => pair.split("=") as [string, string])) : v.base && only ? { [only]: v.base } : undefined
     if (v.base && !given) throw fail(`this config has several profiles (${repo.names.join(", ")}): say which builds on what, --base ${repo.names[0]}=PROFILE`)
     trust(source, repo.names, given)
-    const after = await loadRepo(source, await loadUser())
+    const after = await loadRepo(source, await loadUser({ preload: "none" }), { preload: "all" })
     console.log(`trusted ${source.file}`)
     for (const profileName of after.names) {
       try {
@@ -468,6 +468,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     try {
       const loaded = await resolveRoot()
       const profileName = parsed.profile ?? loaded.defaultProfile
+      await loaded.preloadProfile?.(profileName)
       from = {
         profile: profileName,
         commands: addedCommands(loaded.profile(profileName))
@@ -537,6 +538,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const loaded = await loadRoot()
       const profileName = parsed.profile ?? loaded.defaultProfile
       if (!profileName) throw fail(`no profile given and no default profile: \`${prog} ${command} URL\`, with the address of a control plane`)
+      await loaded.preloadProfile?.(profileName)
       const control = loaded.profile(profileName).direct?.control
       if (!control) throw fail(`profile ${profileName} has no control plane ([control] url): it is used with its provider's own credentials, and there is nothing to sign in to. For another one: \`${prog} ${command} URL\``)
       url = control.url
@@ -676,6 +678,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const port = Number(v.port ?? 8321)
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
       const { serve } = await import("./control/server.ts")
+      await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
       try {
         serve({
           root,
@@ -696,6 +699,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
     case "doorman": {
       const v = values({ port: { type: "string" } }).values
+      await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
       const { doorman } = await import("./core/doorman.ts")
       const profileOf = async (name: string) => {
         // One this machine never saw may be a teammate's: read the registries, then look again.
@@ -734,6 +738,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       // For someone signed in to a control plane: the profile they asked about, and no other of this machine's.
       const only = served() ? (parsed.profile ?? root.defaultProfile) : undefined
       const shown = (sandbox: Sandbox) => has(sandbox) && (only === undefined || sandbox.profile === only)
+      const needed = new Set<string>(only !== undefined ? [only] : store.all().map((s) => s.profile))
+      if (!v.local && only === undefined) {
+        for (const n of root.names) {
+          if (root.handed?.[n] || root.toml?.profiles?.[n]?.state?.provider || root.toml?.defaults?.state?.provider || root.repo?.file) {
+            needed.add(n)
+          }
+        }
+      }
+      await Promise.all([...needed].map((n) => root.preloadProfile?.(n)))
       if (!v.local) await (only === undefined ? checkAll() : checkProfile(only))
       if (v.json) {
         // A profile that could not be read is said in the document too: its sandboxes here are
@@ -812,6 +825,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return exit
       }
       if (action === "ls") {
+        await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
         const counts = new Map<string, number>()
         for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
         if (json) {
@@ -853,7 +867,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return 0
       }
       if (action === "show" && (name ?? parsed.profile)) {
-        const p = root.profile((name ?? parsed.profile)!)
+        const target = (name ?? parsed.profile)!
+        await root.preloadProfile?.(target)
+        const p = root.profile(target)
         console.log(
           JSON.stringify(
             {
@@ -932,6 +948,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       }
       if (action === "history" && name) {
         if (!root.names.includes(name)) throw fail(`no profile called ${name} (see \`${prog} profile ls\`)`)
+        await root.preloadProfile?.(name)
         const state = root.profile(name).state
         if (!state) throw fail(`${name} keeps nothing for its team (it has no [state]): it has no team settings, and no history of them`)
         const changes = await readTeamLog(state, name)
@@ -1225,29 +1242,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         const profileName = parsed.profile ?? root.defaultProfile
         if (!profileName) throw fail("no profile given and no default profile in the configuration (see `sbx profile ls`)")
         if (!root.names.includes(profileName)) throw fail(`unknown profile "${profileName}" (see \`${prog} profile ls\`)`)
-        const baseDir = root.path.endsWith(".toml") ? dirname(root.path) : CONFIG_DIR
-        const defaultsPlugins = (root.toml?.defaults?.plugins ?? {}) as Record<string, unknown>
-        const profilePlugins = (root.toml?.profiles?.[profileName]?.plugins ?? {}) as Record<string, unknown>
-        const names = [...new Set([...Object.keys(defaultsPlugins), ...Object.keys(profilePlugins)])]
-        // Also collect plugins from `describe` if available (covers repo profiles extending user profiles).
-        const described = (() => {
-          try {
-            return root.describe?.(profileName)
-          } catch {
-            return undefined
-          }
-        })()
-        const describedSection = described?.sections.find((s) => s.name === "plugins")
-        const entries: Array<{ name: string; raw: unknown; from: string }> = describedSection
-          ? describedSection.entries.map((e) => ({ name: e.key, raw: e.value, from: e.from }))
-          : names.map((n) => ({
-              name: n,
-              raw: n in profilePlugins ? (typeof defaultsPlugins[n] === "object" && typeof profilePlugins[n] === "object" ? { ...(defaultsPlugins[n] as object), ...(profilePlugins[n] as object) } : profilePlugins[n]) : defaultsPlugins[n],
-              from: n in profilePlugins ? "yours" : "your defaults",
-            }))
+        const entries = root.externalPlugins?.(profileName) ?? []
 
         const items: Array<Record<string, unknown>> = []
-        for (const { name, raw, from } of entries) {
+        for (const { name, raw, from, baseDir } of entries) {
           let spec: ExternalPluginSpec | null = null
           let parseError: string | undefined
           try {
@@ -1263,10 +1261,22 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           }
           if (!spec) {
             const rawSource = typeof raw === "object" && raw !== null && typeof (raw as Record<string, unknown>).source === "string" ? ((raw as Record<string, unknown>).source as string) : ""
-            items.push({ name, source: rawSource, sourceKind: rawSource ? parsePluginSource(rawSource, baseDir).kind : "unknown", enabled: false, from, pluginId: null, kind: null })
+            let sourceKind = "unknown"
+            if (rawSource) {
+              try {
+                sourceKind = parsePluginSource(rawSource, baseDir).kind
+              } catch {}
+            }
+            items.push({ name, source: rawSource, sourceKind, enabled: false, from, pluginId: null, kind: null })
             continue
           }
-          const parsedSource = parsePluginSource(spec.source, baseDir, spec.path)
+          let parsedSource: ReturnType<typeof parsePluginSource>
+          try {
+            parsedSource = parsePluginSource(spec.source, baseDir, spec.path)
+          } catch (cause) {
+            items.push({ name, source: spec.source, sourceKind: "unknown", enabled: true, from, pluginId: null, kind: null, error: text(cause) })
+            continue
+          }
           const cached = readCachedMeta(parsedSource)
           try {
             const { plugin, meta } = await loadExternalPlugin(name, spec, baseDir)
@@ -1340,7 +1350,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         const json = given.values.json
         const dryRun = given.values["dry-run"] ?? false
         const toDefaults = given.values.defaults ?? false
-        const user = await loadUser()
+        const user = await loadUser({ preload: "none" })
         if (user && !user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): add plugins there`)
         const configPath = user?.path ?? join(CONFIG_DIR, "config.toml")
         const configDir = dirname(configPath)
@@ -1370,10 +1380,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           pluginOptions = parsedOpts as Record<string, unknown>
         }
 
-        // Resolve local relative source paths against cwd so config.toml finds them from any directory.
+        // Resolve local relative source paths (including `file:./...` and `file:sub`) against cwd so config.toml finds them from any directory.
         const parsedFromCwd = parsePluginSource(sourceInput, process.cwd(), given.values.path)
         let storedSource = sourceInput.trim()
-        if (parsedFromCwd.kind === "local" && (storedSource.startsWith("./") || storedSource.startsWith("../") || storedSource === "." || storedSource === "..")) {
+        const isRelativeLocal =
+          storedSource.startsWith("./") ||
+          storedSource.startsWith("../") ||
+          storedSource === "." ||
+          storedSource === ".." ||
+          (storedSource.startsWith("file:") && !storedSource.startsWith("file://") && !storedSource.startsWith("file:/") && !storedSource.startsWith("file:~"))
+        if (parsedFromCwd.kind === "local" && isRelativeLocal) {
           const relToConfig = relative(configDir, parsedFromCwd.path)
           storedSource = !relToConfig.startsWith("..") && !isAbsolute(relToConfig) ? `./${relToConfig}` : parsedFromCwd.path
         }
@@ -1390,6 +1406,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         }
 
         if (dryRun) {
+          // Validate that options can be serialized as TOML even on --dry-run.
+          withPlugin("", toDefaults ? "defaults" : { profile: profileName! }, declName, entry)
           const out = {
             name: declName,
             profile: profileName,
@@ -1447,22 +1465,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         const profileName = parsed.profile ?? root.defaultProfile
         if (!profileName) throw fail("no profile given and no default profile in the configuration (see `sbx profile ls`)")
         if (!root.names.includes(profileName)) throw fail(`unknown profile "${profileName}" (see \`${prog} profile ls\`)`)
-        const baseDir = root.path.endsWith(".toml") ? dirname(root.path) : CONFIG_DIR
-        const defaultsPlugins = (root.toml?.defaults?.plugins ?? {}) as Record<string, unknown>
-        const profilePlugins = (root.toml?.profiles?.[profileName]?.plugins ?? {}) as Record<string, unknown>
-        const allNames = [...new Set([...Object.keys(defaultsPlugins), ...Object.keys(profilePlugins)])]
-        const targets = onlyName ? [onlyName] : allNames
+        const entries = root.externalPlugins?.(profileName) ?? []
+        const allNames = entries.map((e) => e.name)
         if (onlyName && !allNames.includes(onlyName)) {
           throw fail(`profile ${profileName} has no external plugin called "${onlyName}" (configured: ${allNames.join(", ") || "none"})`)
         }
+        const targets = onlyName ? entries.filter((e) => e.name === onlyName) : entries
         const results: Array<Record<string, unknown>> = []
-        for (const pluginName of targets) {
-          const raw =
-            pluginName in profilePlugins
-              ? typeof defaultsPlugins[pluginName] === "object" && typeof profilePlugins[pluginName] === "object"
-                ? { ...(defaultsPlugins[pluginName] as object), ...(profilePlugins[pluginName] as object) }
-                : profilePlugins[pluginName]
-              : defaultsPlugins[pluginName]
+        for (const { name: pluginName, raw, baseDir } of targets) {
           const spec = parseExternalPluginEntry(pluginName, raw, (m) => {
             throw fail(m)
           })
@@ -1477,7 +1487,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           }
           const beforeMeta = readCachedMeta(parsedSource)
           const { plugin, meta } = await loadExternalPlugin(pluginName, spec, baseDir, { refresh: true, say })
-          const changed = beforeMeta?.commit !== meta.commit || beforeMeta?.version !== meta.version || !beforeMeta
+          const changed =
+            !beforeMeta ||
+            beforeMeta.commit !== meta.commit ||
+            beforeMeta.version !== meta.version ||
+            beforeMeta.digest !== meta.digest
           results.push({
             name: pluginName,
             source: spec.source,
@@ -1506,7 +1520,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (!pluginName || given.positionals.length > 1) throw fail(`usage: ${prog} plugin rm NAME [--defaults] [--json]`)
         const json = given.values.json
         const fromDefaults = given.values.defaults ?? false
-        const user = await loadUser()
+        const user = await loadUser({ preload: "none" })
         if (!user) throw fail(`no configuration in ${CONFIG_DIR}`)
         if (!user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): remove plugins there`)
         const profileName = fromDefaults ? null : (parsed.profile ?? root.defaultProfile)
@@ -1530,6 +1544,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   }
 
   const profileName = pickProfile(root, store, parsed)
+  await root.preloadProfile?.(profileName)
   const name = () => {
     const first = firstPositional(rest)
     if (!first) throw fail(`usage: ${prog} ${command} NAME`)
