@@ -190,8 +190,11 @@ export const DEFAULTS: Record<string, Section> = {
   // and may use the profile. domain: the control plane's own name, with *.<domain> pointing at it
   // too. client_id: the OpenID client at [auth] issuer a browser signs in with (a public client;
   // its redirect address is https://<domain>/v1/auth/callback). Off: published ports are only
-  // reached the network's way ([ssh], [tailscale]).
-  gateway: { enabled: false, domain: "", client_id: "" },
+  // reached the network's way ([ssh], [tailscale]). hosts = "subdomain": a port is at
+  // https://<port>.<sandbox>.<domain> instead, and a port with wildcard = true also at
+  // <label>.<port>.<sandbox>.<domain>. public = true: anyone on the internet opens them, with no
+  // sign-in and no client_id, for apps that authenticate on their own.
+  gateway: { enabled: false, domain: "", client_id: "", public: false, hosts: "flat" },
   // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
   // wake_url: where `sbx doorman` runs, for links that wake a sleeping preview.
@@ -814,11 +817,24 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           const clientId = String(gw.client_id ?? "").trim()
           const taken = [...(Array.isArray(c.sandbox!.ports) ? c.sandbox!.ports : []), ...(Array.isArray(c.preview!.ports) ? c.preview!.ports : [])].find((p: { port?: unknown }) => p?.port === GATEWAY_FORWARD_PORT)
           if (taken) throw new Error(`port ${GATEWAY_FORWARD_PORT} is the gateway's own in the sandbox, so no app may publish it: ${JSON.stringify(taken)}`)
-          if (!domain || !clientId) {
-            if (!gatewayServed) return undefined
-            throw new Error('needs domain, the control plane\'s own name ("sbx.example.com"), and client_id, the OpenID client a browser signs in with')
+          if (gw.public !== undefined && typeof gw.public !== "boolean") throw new Error(`public is true or false, got ${JSON.stringify(gw.public)}`)
+          if (gw.hosts !== undefined && gw.hosts !== "flat" && gw.hosts !== "subdomain") throw new Error(`hosts is "flat" or "subdomain", got ${JSON.stringify(gw.hosts)}`)
+          const open = gw.public === true
+          if (open) {
+            const entered = [...(Array.isArray(c.sandbox!.ports) ? c.sandbox!.ports : []), ...(Array.isArray(c.preview!.ports) ? c.preview!.ports : [])].find((p: { enter?: unknown }) => p?.enter)
+            if (entered) throw new Error(`a public gateway runs no enter command (nobody signs in to run it as): ${JSON.stringify(entered)}`)
           }
-          return { domain, clientId, ...(au.provider === "oidc" ? { auth: oidc(oidcOptions(clientId)) } : {}) }
+          if (!domain || (!clientId && !open)) {
+            if (!gatewayServed) return undefined
+            throw new Error(open ? 'needs domain, the control plane\'s own name ("sbx.example.com")' : 'needs domain, the control plane\'s own name ("sbx.example.com"), and client_id, the OpenID client a browser signs in with')
+          }
+          return {
+            domain,
+            clientId,
+            ...(open ? { public: true } : {}),
+            ...(gw.hosts === "subdomain" ? { hosts: "subdomain" as const } : {}),
+            ...(au.provider === "oidc" && clientId ? { auth: oidc(oidcOptions(clientId)) } : {}),
+          }
         })
       : undefined
   // The same client signs people in at the control plane's own address (its dashboard, MCP

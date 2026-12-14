@@ -282,6 +282,24 @@ client_id = "sbx-control"
 ports = [{ name = "web", port = 3000, enter = "./print-login-link.sh" }]
 ```
 
+A profile whose apps authenticate on their own (previews of a web app, say) may serve them to anyone
+on the internet with no sign-in, at `https://<port>.<sandbox>.<domain>`; `wildcard` lets one more
+label in front reach that port (`<team>--<page>.pages.pr-12.preview.example.com`). This exposes every
+sandbox's ports in the profile to the internet: only an admin sets it, and only when asked. Give it a
+domain of its own, with DNS and a certificate for `*.*.<domain>` (and `*.*.*.<domain>` for wildcard
+ports). It needs no `client_id`, and no port may have `enter`:
+
+```toml
+[profiles.previews.gateway]
+enabled = true
+domain = "preview.example.com"
+public = true
+hosts = "subdomain"
+
+[profiles.previews.sandbox]
+ports = [{ name = "auth", port = 3000 }, { name = "pages", port = 3005, wildcard = true }]
+```
+
 MCP servers for the agents in sandboxes:
 
 ```toml

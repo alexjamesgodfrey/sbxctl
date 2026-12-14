@@ -364,7 +364,8 @@ is not forwarded to this machine yet, and `sbx up NAME --no-open` brings the for
 A profile with the gateway on (`gateway.enabled`) also has each port at an address of its control
 plane's, listed under `gateway` in `sbx url NAME --json`: on any device, and while the sandbox
 sleeps. Never turn it on, or add `enter` to a port, unless the person asks: it shares every
-sandbox's ports with all of the profile's people. More: `sbx skill show commands`, "The gateway".
+sandbox's ports with all of the profile's people (`gateway.public`: with everyone; only if an
+admin asks). More: `sbx skill show commands`, "The gateway".
 
 ### A preview of a branch
 
