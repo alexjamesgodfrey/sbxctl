@@ -209,8 +209,9 @@ export const DEFAULTS: Record<string, Section> = {
   // Linked environments: T3 Code on your machine (S3 Code) is linked to each sandbox's T3 server,
   // so its agents can work there; needs [t3]. access: what they may do there, T3's modes
   // ("full-access", "auto", "auto-accept-edits", "approval-required", "read-only"). Yours, per
-  // machine: the link is in your T3 Code.
-  t3_link: { enabled: false, access: "full-access" },
+  // machine: the link is in your T3 Code. sandboxes: links between two of the profile's
+  // sandboxes, made on request (`sbx t3-link sandbox add FROM NAME`); the team's.
+  t3_link: { enabled: false, access: "full-access", sandboxes: false },
   // header: tokens for other services, added outside the sandbox. allow: hold sandboxes to a list
   // of destinations, domains ("*.example.com": its subdomains) and CIDRs; with it they reach
   // these, the hosts their credentials are for, and nothing else. false: no list, anywhere.
@@ -948,7 +949,8 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           })
         }),
       // After [s3]: its tunnel is the address a link tries first.
-      c.t3_link!.enabled === true && checked("[t3_link]", () => t3Link({ access: String(c.t3_link!.access) as never })),
+      (c.t3_link!.enabled === true || c.t3_link!.sandboxes === true) &&
+        checked("[t3_link]", () => t3Link({ access: String(c.t3_link!.access) as never, desktop: c.t3_link!.enabled === true, sandboxes: c.t3_link!.sandboxes === true })),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
       c.telemetry!.enabled === true &&
         checked("[telemetry]", () =>

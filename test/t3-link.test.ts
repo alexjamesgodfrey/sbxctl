@@ -245,6 +245,129 @@ describe("another sandbox as the linker", () => {
     const other = { exec: async (c: string) => (commands.push(c), c.includes("'list'") ? { code: 0, stdout: `[{"environmentId":"env-9","urls":["${S3}"],"access":"auto","expiresAt":"x","status":"reachable","label":"sbx-api"}]`, stderr: "" } : { code: 0, stdout: "Linked sbx-api (env-9)", stderr: "" }) } as unknown as Instance
     const made = await link(sandboxLinker("worker", other), { sandbox: "api", profile: "team", environmentId: "env-9", label: "sbx-api", urls: [S3], pairingCode: "C0DE", expiresAt: "", access: "full-access" }, "auto")
     expect(made.environmentId).toBe("env-9")
-    expect(commands[0]).toBe(`t3 'environment' 'link' '${S3}' '--pairing-code' 'C0DE' '--access' 'auto' --base-dir /root/.t3`)
+    expect(commands[0]).toContain(".linkedEnvironmentsEnabled = true")
+    expect(commands[0]).toEndWith(`t3 'environment' 'link' '${S3}' '--pairing-code' 'C0DE' '--access' 'auto' --base-dir /root/.t3`)
+  })
+})
+
+describe("links between two sandboxes", () => {
+  /** A profile of sandboxes, each with its own T3 server: `api` is linked to, `boss` links. */
+  const profile = (o: { sandboxes?: boolean; s3?: boolean; awake?: string[]; access?: "read-only" } = {}) => {
+    const answering = new Set([S3])
+    const target = sandbox(() => "env-api")
+    const boss = fakeT3(answering, () => "env-api")
+    const execs: string[] = []
+    const bossInstance = {
+      id: "i-boss",
+      exec: async (command: string) => {
+        execs.push(command)
+        return boss.linker.t3([...command.slice(command.lastIndexOf("t3 '")).matchAll(/'([^']*)'/g)].map((m) => m[1]!))
+      },
+    } as unknown as Instance
+    const states = new Map<string, Record<string, unknown>>([["boss", {}], ["api", {}]])
+    const awake = new Set(o.awake ?? ["boss", "api"])
+    const said: string[] = []
+    const registry: Registry = {
+      agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }],
+      clientAddresses: o.s3 === false ? [] : [{ name: "t3", url: async () => S3 }],
+      edge: { domains: [], hosts: [], secrets: [] }, network: sshNetwork,
+    }
+    const sctx = (name: string) =>
+      ({
+        profile: { name: "team", base: "team", dir: TMP, providerDir: TMP, flags: "-p team" },
+        registry,
+        say: (m: string) => void said.push(m),
+        sandbox: { name },
+        state: { get: () => states.get(name) ?? {}, set: (patch: Record<string, unknown>) => void states.set(name, { ...states.get(name), ...patch }) },
+        local: { get: () => ({}), set: () => {} },
+      }) as unknown as SandboxContext
+    const ctx = {
+      ...sctx("boss"),
+      open: async (name: string) => (awake.has(name) && states.has(name) ? { ctx: sctx(name), instance: name === "boss" ? bossInstance : target.instance } : null),
+      sandboxState: async (name: string) => (states.has(name) ? { sandbox: { name, status: awake.has(name) ? "awake" : "asleep" }, state: states.get(name)! } : null),
+      updateState: async (name: string, _what: string, fn: (s: unknown, state: { get: () => Record<string, unknown>; set: (p: Record<string, unknown>) => void }) => unknown) =>
+        fn({}, { get: () => states.get(name) ?? {}, set: (patch) => void states.set(name, { ...states.get(name), ...patch }) }),
+    } as unknown as CommandContext
+    const plugin = t3Link({ sandboxes: o.sandboxes ?? true, desktop: false, ...(o.access ? { access: o.access } : {}) }, { linker: fakeT3(new Set(), () => "x").linker, recordPath: join(TMP, "unused.json") })
+    const run = async (name: string, positionals: string[], values: Record<string, unknown> = {}) => {
+      const out: string[] = []
+      const log = console.log
+      console.log = (s: string) => void out.push(s)
+      try {
+        await plugin.commands!.find((c) => c.name === `t3-link sandbox ${name}`)!.run(ctx, { values: { json: true, ...values }, positionals })
+      } finally {
+        console.log = log
+      }
+      return JSON.parse(out.join(""))
+    }
+    return { plugin, run, boss, execs, states, target, said, awake }
+  }
+
+  test("off unless t3_link.sandboxes: no commands for it, and without t3_link.enabled none about this machine", () => {
+    const names = (p: ReturnType<typeof t3Link>) => p.commands!.map((c) => c.name)
+    expect(names(t3Link({}))).not.toContain("t3-link sandbox add")
+    expect(names(profile().plugin)).toEqual(["t3-link sandbox add", "t3-link sandbox rm", "t3-link sandbox ls", "t3-link ticket"])
+    for (const c of profile().plugin.commands!) expect(c.remote).toBe(true)
+  })
+
+  test("doctor says when sandboxes have no address another one reaches", async () => {
+    const ctx = (clientAddresses: Registry["clientAddresses"]) => ({ registry: { clientAddresses, network: sshNetwork } }) as never
+    const doctor = t3Link({ sandboxes: true, desktop: false }).doctor!
+    expect(((await doctor(ctx([]))) as unknown as Array<{ level: string }>)[0]!.level).toBe("fix")
+    expect(((await doctor(ctx([{ name: "t3", url: async () => S3 }]))) as unknown as Array<{ level: string }>)[0]!.level).toBe("ok")
+  })
+
+  test("links FROM's T3 server to NAME's over S3 Connect, at full access, and notes it with FROM", async () => {
+    const p = profile()
+    const made = await p.run("add", ["boss", "api"])
+    expect(made).toMatchObject({ from: "boss", sandbox: "api", environmentId: "env-api", access: "full-access", urls: [S3] })
+    expect(p.boss.links.get("env-api")!.urls).toEqual([S3])
+    expect(p.states.get("boss")!.to).toMatchObject({ api: { environmentId: "env-api", access: "full-access" } })
+    // FROM's T3 server is told to take part in links before it links.
+    expect(p.execs.find((c) => c.includes("'link'"))).toContain(".linkedEnvironmentsEnabled = true")
+    expect(p.target.minted.length).toBe(1)
+  })
+
+  test("--access chooses what FROM's agents may do there", async () => {
+    const p = profile()
+    expect((await p.run("add", ["boss", "api"], { access: "read-only" })).access).toBe("read-only")
+    await expect(p.run("add", ["boss", "api"], { access: "root" })).rejects.toThrow("--access")
+  })
+
+  test("both have to be awake, nothing is woken, and a sandbox is not linked to itself", async () => {
+    await expect(profile({ awake: ["boss"] }).run("add", ["boss", "api"])).rejects.toThrow("api is asleep")
+    await expect(profile({ awake: ["api"] }).run("add", ["boss", "api"])).rejects.toThrow("boss is asleep")
+    await expect(profile().run("add", ["api", "api"])).rejects.toThrow("itself")
+  })
+
+  test("without an address another sandbox reaches (S3 Connect, a tailnet) it says so and links nothing", async () => {
+    const p = profile({ s3: false })
+    await expect(p.run("add", ["boss", "api"])).rejects.toThrow("[s3]")
+    expect(p.boss.links.size).toBe(0)
+  })
+
+  test("ls shows each link and whether it answers; rm takes it away there and from the note", async () => {
+    const p = profile()
+    await p.run("add", ["boss", "api"])
+    expect((await p.run("ls", ["boss"])).links).toEqual([expect.objectContaining({ sandbox: "api", status: "reachable", access: "full-access" })])
+    expect(await p.run("rm", ["boss", "api"])).toEqual({ from: "boss", sandbox: "api", environmentId: "env-api", unlinked: true })
+    expect(p.boss.links.size).toBe(0)
+    expect(p.states.get("boss")!.to).toEqual({})
+  })
+
+  test("a NAME removed since shows as gone, and rm still takes its link away", async () => {
+    const p = profile()
+    await p.run("add", ["boss", "api"])
+    p.states.delete("api")
+    expect((await p.run("ls", ["boss"])).links[0].status).toBe("gone")
+    expect((await p.run("rm", ["boss", "api"])).unlinked).toBe(true)
+    expect(p.boss.links.size).toBe(0)
+  })
+
+  test("ls of a FROM that sleeps says what sbx noted, without waking it", async () => {
+    const p = profile()
+    await p.run("add", ["boss", "api"])
+    p.awake.delete("boss")
+    expect((await p.run("ls", ["boss"])).links[0]).toMatchObject({ sandbox: "api", status: "unknown (boss is asleep)", access: "full-access" })
   })
 })

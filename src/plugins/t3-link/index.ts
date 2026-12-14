@@ -20,12 +20,21 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { run, STATE_DIR } from "../../core/host.ts"
-import type { CommandContext, Finding, Instance, ProfileContext, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
-import { ACCESS, type Access, isAccess, link, type Link, type Linker, linksOf, localLinker, TICKET_SCRIPT, type Ticket, unlink } from "./link.ts"
+import type { CommandContext, Finding, Instance, PluginCommand, ProfileContext, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import { ACCESS, type Access, isAccess, link, type Link, type Linker, linksOf, localLinker, sandboxLinker, TICKET_SCRIPT, type Ticket, unlink } from "./link.ts"
 
 export interface T3LinkOptions {
   /** What this machine's agents may do in a linked sandbox. Default "full-access". */
   readonly access?: Access
+  /** Link T3 Code on this machine to each sandbox at `sbx up`. Default true. */
+  readonly desktop?: boolean
+  /** Links between two of the profile's sandboxes (`sbx t3-link sandbox add FROM NAME`). Default false. */
+  readonly sandboxes?: boolean
+}
+
+/** What a sandbox's T3 server is linked to, noted with it (its plugin state, shared): by sandbox name. */
+interface SandboxLinks {
+  readonly to?: Readonly<Record<string, { readonly environmentId: string; readonly access: string; readonly linkedAt: string }>>
 }
 
 /** Stand-ins for this machine (tests). */
@@ -95,6 +104,8 @@ const LINKS_OUTPUT = {
 
 export const t3Link = (options: T3LinkOptions = {}, overrides: T3LinkOverrides = {}): SandboxPlugin => {
   const access: Access = options.access ?? "full-access"
+  const desktop = options.desktop ?? true
+  const sandboxes = options.sandboxes ?? false
   if (!isAccess(access)) throw new Error(`t3_link: access is one of ${ACCESS.join(", ")}, not ${JSON.stringify(options.access)}`)
   const recordPath = overrides.recordPath ?? join(STATE_DIR, "t3-link", "links.json")
   const answersAs = overrides.answersAs ?? curlAnswersAs
@@ -194,6 +205,125 @@ export const t3Link = (options: T3LinkOptions = {}, overrides: T3LinkOverrides =
     return linker
   }
 
+  /** Both sandboxes awake: the one that keeps the link and the one it is to. */
+  const both = async (ctx: CommandContext, from: string, name: string) => {
+    if (from === name) throw new Error("a sandbox is not linked to itself")
+    const [a, b] = await Promise.all([ctx.open(from), ctx.open(name)])
+    for (const [n, o] of [[from, a], [name, b]] as const) {
+      if (!o) throw new Error(`${n} is asleep or not in ${ctx.profile.name}: \`sbx up ${n} --no-open\` first`)
+    }
+    return { from: a!, to: b! }
+  }
+  const noteLinks = async (ctx: CommandContext, from: string, change: (to: NonNullable<SandboxLinks["to"]>) => NonNullable<SandboxLinks["to"]>) => {
+    if (!ctx.updateState) throw new Error("t3-link: this command cannot keep what it linked")
+    await ctx.updateState(from, "noting T3 links", (_sandbox, state) => {
+      state.set({ to: change((state.get() as SandboxLinks).to ?? {}) })
+    })
+  }
+  const usage = (words: string) => `usage: sbx t3-link sandbox ${words}`
+  const sandboxCommands: PluginCommand[] = !sandboxes
+    ? [
+        // Not "unknown": say what turns it on.
+        {
+          name: "t3-link sandbox",
+          summary: "links between sandboxes, which are off in this profile",
+          internal: true,
+          run: (ctx) => {
+            throw new Error(`links between sandboxes are off in ${ctx.profile.name}: \`sbx profile set ${ctx.profile.name} t3_link.sandboxes true\` turns them on, for the whole team, which is the person's decision`)
+          },
+        },
+      ]
+    : [
+        {
+          name: "t3-link sandbox add",
+          summary:
+            "link sandbox FROM's T3 server to sandbox NAME's, so the agents in FROM can work in NAME: list, start and message its threads, delegate tasks to it. One way; both must be awake. --access for what they may do there, default t3_link.access",
+          positionals: "FROM NAME",
+          positionalsAbout: { FROM: "the sandbox whose agents get to work in NAME", NAME: "the sandbox they work in" },
+          remote: true,
+          options: {
+            access: { type: "string", description: `what FROM's agents may do in NAME: ${ACCESS.join(", ")}` },
+            json: { type: "boolean", description: "print the link as JSON" },
+          },
+          output: { type: "object", properties: { from: { type: "string" }, sandbox: { type: "string" }, environmentId: { type: "string" }, access: { type: "string" }, urls: { type: "array", items: { type: "string" } }, expiresAt: { type: "string" } } },
+          run: async (ctx, { values, positionals }) => {
+            const [from, name] = positionals
+            if (!from || !name || positionals.length > 2) throw new Error(usage("add FROM NAME [--access ACCESS] [--json]"))
+            const chosen = values.access === undefined ? access : values.access
+            if (!isAccess(chosen)) throw new Error(`--access is one of ${ACCESS.join(", ")}, not ${JSON.stringify(values.access)}`)
+            const opened = await both(ctx, from, name)
+            const ticket = await mint(ctx, name, opened.to.instance)
+            if (!ticket.urls.length) throw new Error(`${name} has no address another sandbox reaches: it needs [s3] (S3 Connect) or a tailnet`)
+            const linker = sandboxLinker(from, opened.from.instance)
+            // A T3 server of NAME's that is gone (a new one each wake): its link goes.
+            const before = ((opened.from.ctx.state.get() as SandboxLinks).to ?? {})[name]
+            if (before && before.environmentId !== ticket.environmentId) await unlink(linker, before.environmentId).catch(() => {})
+            const made = await link(linker, ticket, chosen)
+            await noteLinks(ctx, from, (to) => ({ ...to, [name]: { environmentId: made.environmentId, access: made.access, linkedAt: new Date(now()).toISOString() } }))
+            const out = { from, sandbox: name, environmentId: made.environmentId, access: made.access, urls: made.urls, expiresAt: made.expiresAt }
+            if (values.json) return void console.log(JSON.stringify(out, null, 2))
+            ctx.say(`linked ${from}'s T3 server to ${name} (${made.access}): agents in ${from} can work there (environment ${made.environmentId})`)
+          },
+        },
+        {
+          name: "t3-link sandbox rm",
+          summary: "unlink sandbox FROM's T3 server from sandbox NAME, also one that was removed since; FROM must be awake",
+          positionals: "FROM NAME",
+          positionalsAbout: { FROM: "the sandbox whose link goes", NAME: "the sandbox it was linked to" },
+          remote: true,
+          options: { json: { type: "boolean", description: "print what was unlinked as JSON" } },
+          output: { type: "object", properties: { from: { type: "string" }, sandbox: { type: "string" }, environmentId: { type: ["string", "null"] }, unlinked: { type: "boolean" } } },
+          run: async (ctx, { values, positionals }) => {
+            const [from, name] = positionals
+            if (!from || !name || positionals.length > 2) throw new Error(usage("rm FROM NAME [--json]"))
+            const opened = await ctx.open(from)
+            if (!opened) throw new Error(`${from} is asleep or not in ${ctx.profile.name}: \`sbx up ${from} --no-open\` first`)
+            const noted = ((opened.ctx.state.get() as SandboxLinks).to ?? {})[name]
+            if (noted) await unlink(sandboxLinker(from, opened.instance), noted.environmentId)
+            await noteLinks(ctx, from, ({ [name]: _gone, ...rest }) => rest)
+            if (values.json) return void console.log(JSON.stringify({ from, sandbox: name, environmentId: noted?.environmentId ?? null, unlinked: noted !== undefined }))
+            if (!noted) throw new Error(`${from} has no link to ${name} that sbx made (\`sbx t3-link sandbox ls ${from}\`)`)
+            ctx.say(`${from}'s T3 server is no longer linked to ${name}`)
+          },
+        },
+        {
+          name: "t3-link sandbox ls",
+          summary: "the sandboxes FROM's T3 server is linked to, and whether each answers (only while FROM is awake; \"gone\": removed since, `sbx t3-link sandbox rm FROM NAME`)",
+          positionals: "FROM",
+          positionalsAbout: { FROM: "the sandbox whose links to list" },
+          remote: true,
+          options: { json: { type: "boolean", description: "print the links as JSON" } },
+          output: LINKS_OUTPUT,
+          run: async (ctx, { values, positionals }) => {
+            const [from] = positionals
+            if (!from || positionals.length > 1) throw new Error(usage("ls FROM [--json]"))
+            const found = await ctx.sandboxState?.(from)
+            if (!found) throw new Error(`no sandbox named ${from} in ${ctx.profile.name}`)
+            const opened = found.sandbox.status === "awake" ? await ctx.open(from) : null
+            const live = opened ? ((await linksOf(sandboxLinker(from, opened.instance))) ?? []) : null
+            const noted = (found.state as SandboxLinks).to ?? {}
+            const links = await Promise.all(
+              Object.entries(noted).map(async ([name, n]) => {
+                const there = live?.find((l) => l.environmentId === n.environmentId)
+                const exists = (await ctx.sandboxState?.(name)) !== null
+                return {
+                  sandbox: name,
+                  profile: ctx.profile.name,
+                  environmentId: n.environmentId,
+                  status: !exists ? "gone" : live === null ? `unknown (${from} is ${found.sandbox.status})` : (there?.status ?? "missing"),
+                  access: there?.access ?? n.access,
+                  urls: there?.urls ?? [],
+                  expiresAt: there?.expiresAt ?? null,
+                }
+              }),
+            )
+            if (values.json) return void console.log(JSON.stringify({ links }, null, 2))
+            if (!links.length) return void ctx.say(`${from}'s T3 server has no links to sandboxes that sbx made`)
+            for (const l of links) console.log(`${l.sandbox.padEnd(28)} ${l.status.padEnd(12)} ${(l.access ?? "-").padEnd(18)} ${l.urls.join(" ")}`)
+          },
+        },
+      ]
+
   return {
     id: "t3-link",
     kind: "client",
@@ -201,14 +331,22 @@ export const t3Link = (options: T3LinkOptions = {}, overrides: T3LinkOverrides =
       if (!ctx.registry.clientPorts.some((port) => port.name === "t3")) throw new Error("t3_link: needs the T3 server in sandboxes: [t3] enabled = true")
     },
     doctor: async (ctx): Promise<Finding[]> => {
+      // A link between sandboxes goes through an address both reach: S3 Connect's, or a tailnet's.
+      const reachable = (ctx.registry.clientAddresses ?? []).some((a) => a.name === "t3") || (ctx.registry.network !== undefined && !ctx.registry.network.clientUrl)
+      const between: Finding[] = !sandboxes
+        ? []
+        : reachable
+          ? [{ level: "ok", label: "T3 links: sandboxes can be linked to each other (`sbx t3-link sandbox add FROM NAME`)" }]
+          : [{ level: "fix", label: "T3 links: t3_link.sandboxes is on, but a sandbox has no address another one reaches", fix: "[s3] enabled = true (S3 Connect), or the tailscale network" }]
+      if (!desktop) return between
       const linker = await usable(ctx)
-      if (typeof linker === "string") return [{ level: "info", label: `T3 links: ${linker}, so sandboxes are not linked here` }]
-      return [{ level: "ok", label: `T3 links: T3 Code on this machine is linked to each sandbox at \`sbx up\` (${access})` }]
+      if (typeof linker === "string") return [{ level: "info", label: `T3 links: ${linker}, so sandboxes are not linked here` }, ...between]
+      return [{ level: "ok", label: `T3 links: T3 Code on this machine is linked to each sandbox at \`sbx up\` (${access})` }, ...between]
     },
     // Only where the sandbox is introduced to this machine's apps: S3 Code, which wakes sandboxes
     // with --no-open (and through a control plane runs nothing here), links them itself.
     ready: async (ctx, instance, { open }) => {
-      if (!open) return
+      if (!open || !desktop) return
       const linker = await usable(ctx)
       if (typeof linker === "string") {
         if (!saidNoApp) ctx.say(`t3-link: ${linker}; ${ctx.sandbox.name} is not linked`)
@@ -226,7 +364,11 @@ export const t3Link = (options: T3LinkOptions = {}, overrides: T3LinkOverrides =
     },
     info: (ctx) => {
       const noted = readRecord()[key(ctx.profile.name, ctx.sandbox.name)]
-      return noted ? [`T3 link: T3 Code here is linked to it (environment ${noted.environmentId})`] : []
+      const to = Object.keys((ctx.state.get() as SandboxLinks).to ?? {})
+      return [
+        ...(noted ? [`T3 link: T3 Code here is linked to it (environment ${noted.environmentId})`] : []),
+        ...(to.length ? [`T3 links: its T3 server is linked to ${to.join(", ")}`] : []),
+      ]
     },
     removed: (ctx) => {
       if (readRecord()[key(ctx.profile.name, ctx.sandbox.name)]) removed.push({ profile: ctx.profile.name, sandbox: ctx.sandbox.name })
@@ -243,7 +385,8 @@ export const t3Link = (options: T3LinkOptions = {}, overrides: T3LinkOverrides =
       if (done.length) ctx.say(`T3 Code here is no longer linked to ${done.join(", ")}`)
       if (failed.length) ctx.say(`could not unlink in T3 Code here: ${failed.join("; ")} (Settings → Environments → Linked environments → Forget)`)
     },
-    commands: [
+    commands: ([
+      ...sandboxCommands,
       {
         name: "t3-link ticket",
         summary:
@@ -330,7 +473,8 @@ export const t3Link = (options: T3LinkOptions = {}, overrides: T3LinkOverrides =
           for (const l of links) console.log(`${l.sandbox.padEnd(28)} ${l.status.padEnd(12)} ${(l.access ?? "-").padEnd(18)} ${l.urls.join(" ")}`)
         },
       },
-    ],
+      // `add`, `rm` and `ls` are about T3 Code on this machine: only where it is linked (t3_link.enabled).
+    ] satisfies PluginCommand[]).filter((command) => desktop || command.name.startsWith("t3-link sandbox ") || command.name === "t3-link ticket"),
   }
 }
 

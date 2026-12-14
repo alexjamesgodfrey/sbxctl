@@ -829,12 +829,24 @@ describe("linked environments", () => {
   const solo = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
 
   test("[t3_link] enabled = true: off unless turned on, after [s3], at full access unless you say otherwise", async () => {
-    expect(DEFAULTS.t3_link).toEqual({ enabled: false, access: "full-access" })
+    expect(DEFAULTS.t3_link).toEqual({ enabled: false, access: "full-access", sandboxes: false })
     expect(ids(root(solo).profile("solo"))).not.toContain("t3-link")
     const on = root(solo + "[profiles.solo.t3_link]\nenabled = true\n").profile("solo")
     expect(on.plugins.find((p) => p.id === "t3-link")).toMatchObject({ kind: "client" })
     expect(ids(on).indexOf("t3-link")).toBeGreaterThan(ids(on).indexOf("t3"))
     expect(() => root(solo + '[profiles.solo.t3_link]\nenabled = true\naccess = "everything"\n').profile("solo")).toThrow("access")
+  })
+
+  test("t3_link.sandboxes alone: links between sandboxes, and nothing of this machine's T3 Code", () => {
+    const on = root(solo + "[profiles.solo.t3_link]\nsandboxes = true\n").profile("solo")
+    const names = on.plugins.find((p) => p.id === "t3-link")!.commands!.map((c) => c.name)
+    expect(names).toContain("t3-link sandbox add")
+    expect(names).not.toContain("t3-link add")
+  })
+
+  test("whether sandboxes are linked to each other is the team's, not yours", async () => {
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY).not.toContain("t3_link.sandboxes")
   })
 
   test("whether and how your T3 Code is linked is your own setting, also in a shared profile", async () => {

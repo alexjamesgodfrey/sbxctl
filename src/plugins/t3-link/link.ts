@@ -68,14 +68,22 @@ export const LINK_SCOPES = ["orchestration:read", "orchestration:operate", "sett
  * 0.1.16 refuses links unless its settings say so; later ones ignore the key), then prints the
  * environment's id and label and a pairing code. $1: the pairing code's label.
  */
-export const TICKET_SCRIPT = `set -euo pipefail
-s=/root/.t3/userdata/settings.json
+/** Run in a sandbox, as root: its T3 server takes part in links, either end (a server older than
+ * S3 0.1.16 refuses them unless its settings say so; later ones ignore the key). Read live. */
+export const ACCEPT_LINKS = `s=/root/.t3/userdata/settings.json
 mkdir -p /root/.t3/userdata
 [ -f "$s" ] || echo '{}' > "$s"
 if [ "$(jq -r '.linkedEnvironmentsEnabled // false' "$s")" != true ]; then
   jq '.linkedEnvironmentsEnabled = true' "$s" > "$s.sbx-link" && mv "$s.sbx-link" "$s"
 fi
-id=$(cat /root/.t3/userdata/environment-id 2>/dev/null || true)
+`
+
+/** The CLI names the link after its own environment, which it knows only from the server: the
+ * session in the linked sandbox reads "T3 Code · sbx-boss", not the machine's "modal". */
+const NAMED = `export T3CODE_ENVIRONMENT_LABEL="$(curl -fsS --max-time 5 http://127.0.0.1:3773/.well-known/t3/environment 2>/dev/null | jq -r '.label // empty')"`
+
+export const TICKET_SCRIPT = `set -euo pipefail
+${ACCEPT_LINKS}id=$(cat /root/.t3/userdata/environment-id 2>/dev/null || true)
 desc=$(curl -fsS --max-time 10 http://127.0.0.1:3773/.well-known/t3/environment 2>/dev/null) || { echo "its T3 server does not answer" >&2; exit 3; }
 [ -n "$id" ] && [ "$(jq -r .environmentId <<<"$desc")" = "$id" ] || { echo "its T3 server answers as another environment than /root/.t3 holds" >&2; exit 3; }
 [ "$(jq -r '(.capabilities.linkFence == true) and (.capabilities.mcpModeLimitHeader == true)' <<<"$desc")" = true ] || { echo "its T3 server ($(jq -r .serverVersion <<<"$desc")) is too old to be linked: sandbox.t3_version to an S3 Code server of 0.1.15 or later" >&2; exit 4; }
@@ -98,7 +106,9 @@ export const localLinker = (options: { readonly bin?: string; readonly ownUrls?:
 /** A sandbox's T3 server, as the linker: for links from one sandbox to another. */
 export const sandboxLinker = (sandbox: string, instance: Instance): Linker => ({
   name: `${sandbox}'s T3 server`,
-  t3: (args) => instance.exec(`t3 ${args.map(sq).join(" ")} --base-dir /root/.t3`, { timeoutSeconds: 120 }),
+  // Linking needs it to take part in links as much as being linked does.
+  t3: (args) =>
+    instance.exec(`${args[1] === "link" ? `${ACCEPT_LINKS}\n${NAMED}\n` : ""}t3 ${args.map(sq).join(" ")} --base-dir /root/.t3`, { timeoutSeconds: 120 }),
 })
 
 /** Why a `t3` call failed, in its own words (it prints "ERROR" and the message on stderr). */
