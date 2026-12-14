@@ -26,7 +26,7 @@ import { readPersonSettings, writePersonSetting } from "./core/person-settings.t
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
 import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, profileWithTeam, todaysName, tomlPluginPolicyFor, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
-import { assertPluginAllowed, DEFAULT_PLUGIN_POLICY, defaultPluginName, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, pluginPolicyProblems, pluginPolicyViolation, readCachedMeta, type ExternalPluginSpec } from "./core/external-plugins.ts"
+import { assertPluginAllowed, DEFAULT_PLUGIN_POLICY, defaultPluginName, instantiatePreloadedPlugin, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, pluginPolicyProblems, pluginPolicyViolation, preloadExternalPlugin, readCachedMeta, readCachedSubpathVersion, remoteCacheDir, type ExternalPluginSpec } from "./core/external-plugins.ts"
 import { isFinishing, me, releaseHeld, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
@@ -678,7 +678,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const port = Number(v.port ?? 8321)
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
       const { serve } = await import("./control/server.ts")
-      await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
+      await Promise.all([root.preloadDefaults?.(), ...root.names.map((n) => root.preloadProfile?.(n))])
       try {
         serve({
           root,
@@ -741,7 +741,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const needed = new Set<string>(only !== undefined ? [only] : store.all().map((s) => s.profile))
       if (!v.local && only === undefined) {
         for (const n of root.names) {
-          if (root.handed?.[n] || root.toml?.profiles?.[n]?.state?.provider || root.toml?.defaults?.state?.provider || root.repo?.file) {
+          if (root.handed?.[n]) {
+            needed.add(n)
+            continue
+          }
+          try {
+            const d = root.describe?.(n)
+            if (!d || d.shared) needed.add(n)
+          } catch {
             needed.add(n)
           }
         }
@@ -1019,6 +1026,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
         const admin = envOf("SBX_PERSON_ADMIN") === "1"
         const personAllowed = PERSON_ONLY.filter((k) => !isLocked(k, locked))
+        if (served()) await root.preloadProfile?.(name)
         // Allow clearing a stale personal setting on a control plane even after it became locked.
         if (served() && action === "unset" && !given.values.team && !admin && !personAllowed.includes(key) && PERSON_ONLY.includes(key)) {
           const state = root.profile(name).state
@@ -1129,6 +1137,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (!name || !to || value !== undefined) throw fail(`usage: ${prog} profile rename NAME NEW_NAME [--json]`)
         if (!PROFILE_RE.test(to)) throw fail(`"${to}" is not a profile name: ${PROFILE_NAME_RULE}`)
         if (to === name) throw fail(`${name} is called that already`)
+        await root.preloadProfile?.(name)
         const sandboxesOf = (profileName: string) => store.all().filter((sandbox) => sandbox.profile === profileName).map((sandbox) => sandbox.name)
         // On a control plane: one made there.
         if (served()) {
@@ -1194,6 +1203,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return 0
       }
       if (action === "rm" && name) {
+        await root.preloadProfile?.(name)
         // On a control plane: one made there.
         if (served()) {
           const manage = await import("./control/manage.ts")
@@ -1313,12 +1323,32 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           }
           const cached = readCachedMeta(parsedSource)
           try {
-            const { plugin, meta } = await loadExternalPlugin(name, spec, baseDir, { policy })
+            // `plugin ls` is read-only (`effect: "read"`): inspect local and already-cached remote
+            // plugins without fetching from the network or running `bun install`.
+            const meta = await preloadExternalPlugin(spec, baseDir, { name, policy, cachedOnly: true })
+            if (!meta) {
+              items.push({
+                name,
+                source: spec.source,
+                sourceKind: parsedSource.kind,
+                enabled: true,
+                cached: false,
+                from,
+                pluginId: null,
+                kind: null,
+                ...(spec.path ? { path: spec.path } : {}),
+                ...(spec.export ? { export: spec.export } : {}),
+              })
+              continue
+            }
+            const plugin = instantiatePreloadedPlugin(name, spec, baseDir, { policy })
+            if (!plugin) throw new Error(`plugin ${name} (${spec.source}) could not be instantiated`)
             items.push({
               name,
               source: spec.source,
               sourceKind: parsedSource.kind,
               enabled: true,
+              ...(meta.kind !== "local" ? { cached: true } : {}),
               from,
               pluginId: plugin.id,
               kind: plugin.kind,
@@ -1366,7 +1396,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
               ? "disabled (by plugin_policy)"
               : item.enabled === false
                 ? "disabled"
-                : `${item.pluginId} (${item.kind})`
+                : item.cached === false
+                  ? "not cached yet"
+                  : `${item.pluginId} (${item.kind})`
           const detail = [item.commit ? String(item.commit).slice(0, 12) : undefined, item.version ? `v${item.version}` : undefined, item.from ? `from ${item.from}` : undefined].filter(Boolean).join(", ")
           console.log(`  ${String(item.name).padEnd(18)} ${String(item.sourceKind).padEnd(8)} ${status}${detail ? `  [${detail}]` : ""}`)
           if (item.description) console.log(`    ${item.description}`)
@@ -1527,28 +1559,41 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           throw fail(`profile ${profileName} has no external plugin called "${onlyName}" (configured: ${allNames.join(", ") || "none"})`)
         }
         const targets = onlyName ? entries.filter((e) => e.name === onlyName) : entries
-        const results: Array<Record<string, unknown>> = []
-        for (const { name: pluginName, raw, baseDir } of targets) {
+        // Parse, policy-check, and snapshot every target's pre-update commit/digest/subpath-version
+        // BEFORE refreshing any shared monorepo cache directory.
+        const prepared = targets.map(({ name: pluginName, raw, baseDir }) => {
           const spec = parseExternalPluginEntry(pluginName, raw, (m) => {
             throw fail(m)
           })
-          if (!spec) {
-            results.push({ name: pluginName, source: "", sourceKind: "unknown", updated: false, skipped: true, reason: "disabled" })
-            continue
-          }
+          if (!spec) return { pluginName, baseDir, spec: null as ExternalPluginSpec | null }
           const parsedSource = parsePluginSource(spec.source, baseDir, spec.path)
           assertPluginAllowed(policy, pluginName, spec, parsedSource)
+          const beforeMeta = readCachedMeta(parsedSource)
+          const beforeVersion = readCachedSubpathVersion(parsedSource)
+          return { pluginName, baseDir, spec, parsedSource, beforeMeta, beforeVersion }
+        })
+        const refreshedDirs = new Set<string>()
+        const results: Array<Record<string, unknown>> = []
+        for (const item of prepared) {
+          if (!item.spec || !item.parsedSource) {
+            results.push({ name: item.pluginName, source: "", sourceKind: "unknown", updated: false, skipped: true, reason: "disabled" })
+            continue
+          }
+          const { pluginName, baseDir, spec, parsedSource, beforeMeta, beforeVersion } = item
           if (parsedSource.kind === "local") {
             results.push({ name: pluginName, source: spec.source, sourceKind: "local", updated: false, skipped: true, reason: "local path is always loaded directly from disk" })
             continue
           }
-          const beforeMeta = readCachedMeta(parsedSource)
-          const { plugin, meta } = await loadExternalPlugin(pluginName, spec, baseDir, { policy, refresh: true, say })
+          const cacheKey = remoteCacheDir(parsedSource)
+          const shouldRefresh = !cacheKey || !refreshedDirs.has(cacheKey)
+          const { plugin, meta } = await loadExternalPlugin(pluginName, spec, baseDir, { policy, refresh: shouldRefresh, say })
+          if (cacheKey) refreshedDirs.add(cacheKey)
+          const versionAfter = meta.manifest.version
           const changed =
             !beforeMeta ||
             beforeMeta.commit !== meta.commit ||
-            beforeMeta.version !== meta.version ||
-            beforeMeta.digest !== meta.digest
+            beforeMeta.digest !== meta.digest ||
+            beforeVersion !== versionAfter
           results.push({
             name: pluginName,
             source: spec.source,
@@ -1558,10 +1603,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             changed,
             ...(beforeMeta?.commit ? { commitBefore: beforeMeta.commit } : {}),
             ...(meta.commit ? { commitAfter: meta.commit } : {}),
-            ...(beforeMeta?.version ? { versionBefore: beforeMeta.version } : {}),
-            ...(meta.version ? { versionAfter: meta.version } : {}),
+            ...(beforeVersion ? { versionBefore: beforeVersion } : {}),
+            ...(versionAfter ? { versionAfter } : {}),
           })
-          say(`updated plugin ${pluginName} (${plugin.id})${meta.commit ? ` at ${meta.commit.slice(0, 12)}` : meta.version ? ` v${meta.version}` : ""}`)
+          say(`updated plugin ${pluginName} (${plugin.id})${meta.commit ? ` at ${meta.commit.slice(0, 12)}` : versionAfter ? ` v${versionAfter}` : ""}`)
         }
         if (json) {
           printJson({ profile: profileName, updated: results })
@@ -2247,6 +2292,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       // Every sandbox with a schedule, of every profile.
       if (sandbox === undefined) {
         if (setting || v.off || v.tz) throw fail(usage)
+        await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
         await syncShared()
         const scheduled = store.all().filter((s) => wakeReport(s) !== null)
         const profiles = [...new Set(scheduled.map((s) => s.profile))]

@@ -374,6 +374,7 @@ export const controlPlaneFor = async (root: Root | null, named: string | undefin
     const handed = root.handed?.[name]
     if (handed) return handed
     try {
+      await root.preloadProfile?.(name)
       const url = root.profile(name).direct?.control?.url
       if (url) return url
     } catch {

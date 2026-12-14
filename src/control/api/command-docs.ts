@@ -886,6 +886,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
               source: str("its declared source link"),
               sourceKind: str("local, git, npm, tarball or unknown"),
               enabled: bool("whether it is enabled for this profile"),
+              cached: bool("for remote plugins: whether the package is already cached on disk"),
               disabledByPolicy: bool("true when disabled by [plugin_policy] enabled = false"),
               blockedByPolicy: bool("true when blocked by [plugin_policy] allow_domains or allow_plugins"),
               from: str("which config layer declared it"),

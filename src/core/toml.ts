@@ -1372,6 +1372,12 @@ export const preloadTomlPlugins = async (path: string, options: { readonly profi
     return
   }
   const targets = options.profile ? [options.profile] : Object.keys(file.profiles ?? {})
+  if (!targets.length && isTable(file.defaults?.plugins)) {
+    try {
+      const policy = tomlPluginPolicyFor(file)
+      await preloadEntries(tomlExternalPluginsFor(file, path, DEFAULTS_PROFILE), policy, options.cachedOnly ?? false)
+    } catch {}
+  }
   for (const name of targets) {
     let policy = DEFAULT_PLUGIN_POLICY
     try {
@@ -1438,6 +1444,12 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
       try {
         const policy = tomlPluginPolicyFor(file, name)
         await preloadEntries(tomlExternalPluginsFor(file, path, name), policy, opts?.cachedOnly ?? false)
+      } catch {}
+    },
+    preloadDefaults: async (opts) => {
+      try {
+        const policy = tomlPluginPolicyFor(file)
+        await preloadEntries(tomlExternalPluginsFor(file, path, DEFAULTS_PROFILE), policy, opts?.cachedOnly ?? false)
       } catch {}
     },
     externalPlugins: (name) => (names.includes(name) ? tomlExternalPluginsFor(file, path, name) : []),

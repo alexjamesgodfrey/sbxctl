@@ -47,7 +47,28 @@ export const PLUGIN_POLICY_KEYS = ["enabled", "allow_domains", "allow_plugins"] 
 const ALLOW_PLUGIN_ENTRY_KEYS = ["name", "source", "path"] as const
 
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+const SEMVER_PARTIAL_RE = /^v?\d+(?:\.(?:\d+|x|X|\*)(?:\.(?:\d+|x|X|\*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)?)?$/
+const SEMVER_COMPARATOR_RE = /^(?:>=|<=|>|<|=|\^|~)?(?:v?\d+(?:\.(?:\d+|x|X|\*)(?:\.(?:\d+|x|X|\*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)?)?|\*|x|X)$/
 const HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
+
+/** Validate a semver range string strictly (since `Bun.semver.satisfies` returns `true` for invalid ranges). */
+export const isValidSemverRange = (range: string): boolean => {
+  const trimmed = range.trim()
+  if (!trimmed) return false
+  for (const rawClause of trimmed.split("||")) {
+    const clause = rawClause.trim()
+    if (!clause) return false
+    const hyphen = clause.split(/\s+-\s+/)
+    if (hyphen.length === 2) {
+      if (!SEMVER_PARTIAL_RE.test(hyphen[0]!.trim()) || !SEMVER_PARTIAL_RE.test(hyphen[1]!.trim())) return false
+      continue
+    }
+    if (hyphen.length > 2) return false
+    const tokens = clause.replace(/(>=|<=|>|<|=|\^|~)\s+/g, "$1").split(/\s+/)
+    if (!tokens.length || tokens.some((tok) => !SEMVER_COMPARATOR_RE.test(tok))) return false
+  }
+  return true
+}
 const PLUGIN_KINDS: ReadonlySet<string> = new Set<PluginKind>(["network", "credential", "harness", "client", "tool", "core"])
 const MODULE_EXTS = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs"]
 const GIT_HOSTS = new Set(["github.com", "gitlab.com", "bitbucket.org", "codeberg.org", "sr.ht"])
@@ -112,6 +133,8 @@ export interface InstalledPluginMeta {
   readonly description?: string
   /** SHA-256 content digest for `tarball` sources (used to detect updates). */
   readonly digest?: string
+  /** Hosts contacted while fetching this package (including redirects), checked against `allow_domains` on cache hit. */
+  readonly fetchedHosts?: ReadonlyArray<string>
   /** Subpaths whose package.json dependencies have been installed in this cache directory. */
   readonly installedSubpaths?: ReadonlyArray<string>
   readonly installedAt?: string
@@ -317,21 +340,45 @@ const hostMatchesPattern = (host: string, pattern: string): boolean => {
   return h === p
 }
 
+const parseUrlHost = (urlStr: string): string => {
+  try {
+    return new URL(urlStr).hostname.toLowerCase().replace(/^\[|\]$/g, "")
+  } catch {
+    throw new SbxError({ message: `invalid plugin source URL: ${JSON.stringify(urlStr)}` })
+  }
+}
+
 /** Extract the policy target ("local", "npm", or remote hostname) of a parsed source. */
 export const sourcePolicyTarget = (parsed: ParsedPluginSource): { readonly kind: "local" } | { readonly kind: "npm" } | { readonly kind: "host"; readonly host: string } => {
   if (parsed.kind === "local") return { kind: "local" }
   if (parsed.kind === "npm") return { kind: "npm" }
   if (parsed.kind === "tarball") {
-    return { kind: "host", host: new URL(parsed.url).hostname.toLowerCase().replace(/^\[|\]$/g, "") }
+    return { kind: "host", host: parseUrlHost(parsed.url) }
   }
   // git
   if (parsed.url.startsWith("file://")) return { kind: "local" }
   if (parsed.url.includes("://")) {
-    return { kind: "host", host: new URL(parsed.url).hostname.toLowerCase().replace(/^\[|\]$/g, "") }
+    return { kind: "host", host: parseUrlHost(parsed.url) }
   }
   const scp = /^(?:[^@:/]+@)?([^:/]+):/.exec(parsed.url)
   if (scp?.[1]) return { kind: "host", host: scp[1].toLowerCase() }
   return { kind: "local" }
+}
+
+/** Ensure every host visited when caching a remote plugin is permitted under `allowDomains`. */
+const assertCachedHostsAllowed = (
+  meta: Pick<InstalledPluginMeta, "fetchedHosts"> | null | undefined,
+  label: string,
+  allowDomains?: ReadonlyArray<string>,
+) => {
+  if (!allowDomains || allowDomains.includes("*") || !meta?.fetchedHosts?.length) return
+  for (const host of meta.fetchedHosts) {
+    if (!allowDomains.some((pat) => hostMatchesPattern(host, pat))) {
+      throw new PluginPolicyError({
+        message: `cached plugin ${label} was fetched via host "${host}", which is not allowed by plugin_policy.allow_domains (${JSON.stringify(allowDomains)})`,
+      })
+    }
+  }
 }
 
 /**
@@ -374,7 +421,10 @@ export const pluginPolicyViolation = (
   return undefined
 }
 
-/** Throw `SbxError` if the plugin violates `policy`. */
+/** Thrown when a plugin violates `[plugin_policy]` (never stored in the shared `loadedCache` so other profiles with looser policy aren't poisoned). */
+class PluginPolicyError extends SbxError {}
+
+/** Throw `PluginPolicyError` if the plugin violates `policy`. */
 export const assertPluginAllowed = (
   policy: PluginPolicy | undefined,
   declName: string,
@@ -383,7 +433,7 @@ export const assertPluginAllowed = (
 ) => {
   if (!policy) return
   const reason = pluginPolicyViolation(policy, declName, spec, parsed)
-  if (reason) throw new SbxError({ message: reason })
+  if (reason) throw new PluginPolicyError({ message: reason })
 }
 
 // ---------------------------------------------------------------- paths & containment guards
@@ -477,6 +527,13 @@ const parsePipGit = (raw: string): ParsedPluginSource => {
     ref = atRef ?? ref
   }
   if (!url || url.startsWith("-")) throw new SbxError({ message: `invalid git plugin source: ${JSON.stringify(raw)}` })
+  if (url.includes("://") && !url.startsWith("file://")) {
+    try {
+      new URL(url)
+    } catch {
+      throw new SbxError({ message: `invalid git plugin source URL: ${JSON.stringify(raw)}` })
+    }
+  }
   return { kind: "git", raw, url, ...(ref ? { ref } : {}), ...(parsedFrag.subpath ? { subpath: parsedFrag.subpath } : {}) }
 }
 
@@ -759,6 +816,9 @@ export const readPluginManifest = (pkgDir: string, realRoot: string, label = pkg
       throw new SbxError({ message: `${label}: ${PLUGIN_MANIFEST_FILE} sbxctl must be a semver range string (e.g. ">=0.5.0")` })
     }
     sbxctlRange = raw.sbxctl.trim()
+    if (!isValidSemverRange(sbxctlRange)) {
+      throw new SbxError({ message: `${label}: ${PLUGIN_MANIFEST_FILE} has invalid sbxctl version range ${JSON.stringify(sbxctlRange)}` })
+    }
     let compatible = false
     try {
       compatible = Bun.semver.satisfies(SBXCTL_VERSION, sbxctlRange)
@@ -917,6 +977,23 @@ export const readCachedMeta = (parsed: ParsedPluginSource): InstalledPluginMeta 
   }
 }
 
+/** Disk cache directory for a remote plugin source (null for local sources); shared across subpaths of one monorepo. */
+export const remoteCacheDir = (parsed: ParsedPluginSource): string | null =>
+  parsed.kind === "local" ? null : diskCacheDir(parsed)
+
+/** Read the cached `sbx-plugin.toml` manifest version for a specific subpath of a cached remote plugin. */
+export const readCachedSubpathVersion = (parsed: ParsedPluginSource): string | undefined => {
+  if (parsed.kind === "local") return undefined
+  const dest = diskCacheDir(parsed)
+  const packageRoot = parsed.kind === "npm" ? join(dest, "node_modules", parsed.pkg) : dest
+  if (!existsSync(packageRoot)) return undefined
+  try {
+    return resolvePluginPackage(packageRoot, parsed.subpath, parsed.raw).manifest.version
+  } catch {
+    return undefined
+  }
+}
+
 // ---------------------------------------------------------------- package installation
 
 const bunExecutable = (why: string): string => {
@@ -991,6 +1068,57 @@ const assertExtractedTreeSafe = (rootDir: string, label: string) => {
   walk(realRoot)
 }
 
+/** Download a tarball with manual redirect handling so every redirect hop is checked against `allowDomains` BEFORE contacting it. */
+const fetchTarballWithPolicy = async (
+  startUrl: string,
+  label: string,
+  allowDomains?: ReadonlyArray<string>,
+): Promise<{ readonly bytes: Buffer; readonly fetchedHosts: ReadonlyArray<string> }> => {
+  const checkHost = (u: URL, redirected: boolean): string => {
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      throw new PluginPolicyError({ message: `plugin ${label}: unsupported redirect protocol ${JSON.stringify(u.protocol)}` })
+    }
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "")
+    if (allowDomains && !allowDomains.includes("*") && !allowDomains.some((pat) => hostMatchesPattern(host, pat))) {
+      throw new PluginPolicyError({
+        message: redirected
+          ? `plugin ${label} redirected to host "${host}", which is not allowed by plugin_policy.allow_domains (${JSON.stringify(allowDomains)})`
+          : `plugin ${label} uses host "${host}", which is not allowed by plugin_policy.allow_domains (${JSON.stringify(allowDomains)})`,
+      })
+    }
+    return host
+  }
+  let current: URL
+  try {
+    current = new URL(startUrl)
+  } catch {
+    throw new SbxError({ message: `invalid plugin tarball URL: ${JSON.stringify(startUrl)}` })
+  }
+  const visitedHosts: string[] = [checkHost(current, false)]
+  const MAX_REDIRECTS = 10
+  for (let hops = 0; hops <= MAX_REDIRECTS; hops++) {
+    const res = await fetch(current.toString(), { redirect: "manual" })
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location")
+      if (!loc) throw new SbxError({ message: `could not download plugin ${label}: HTTP ${res.status} without Location header` })
+      if (hops === MAX_REDIRECTS) throw new SbxError({ message: `could not download plugin ${label}: too many redirects` })
+      let next: URL
+      try {
+        next = new URL(loc, current)
+      } catch {
+        throw new SbxError({ message: `could not download plugin ${label}: invalid redirect URL ${JSON.stringify(loc)}` })
+      }
+      const nextHost = checkHost(next, true)
+      if (!visitedHosts.includes(nextHost)) visitedHosts.push(nextHost)
+      current = next
+      continue
+    }
+    if (!res.ok) throw new SbxError({ message: `could not download plugin ${label}: HTTP ${res.status} ${res.statusText}` })
+    return { bytes: Buffer.from(await res.arrayBuffer()), fetchedHosts: visitedHosts }
+  }
+  throw new SbxError({ message: `could not download plugin ${label}: too many redirects` })
+}
+
 const commitStaging = (staging: string, dest: string) => {
   rmSync(dest, { recursive: true, force: true })
   mkdirSync(dirname(dest), { recursive: true })
@@ -1020,33 +1148,39 @@ export const installPluginPackage = async (
   const dest = diskCacheDir(parsed)
   return withDestLock(dest, async () => {
     const metaPath = join(dest, META_FILE)
-    if (!options.refresh && existsSync(metaPath)) {
+    let previousSubpaths: ReadonlyArray<string> = []
+    if (existsSync(metaPath)) {
       try {
-        const existing = JSON.parse(readFileSync(metaPath, "utf8")) as InstalledPluginMeta
-        const packageRoot = parsed.kind === "npm" ? join(dest, "node_modules", parsed.pkg) : dest
-        // For monorepo/shared cache hits on a new subpath, ensure that subpath's dependencies are installed too.
-        const subKey = parsed.subpath ?? ""
-        if ((parsed.kind === "git" || parsed.kind === "tarball") && subKey && !(existing.installedSubpaths ?? []).includes(subKey)) {
-          installPackageDepsForSubpath(dest, subKey, parsed.raw)
-          const updatedMeta: InstalledPluginMeta = {
-            ...existing,
-            installedSubpaths: [...new Set([...(existing.installedSubpaths ?? []), subKey])],
+        const prev = JSON.parse(readFileSync(metaPath, "utf8")) as InstalledPluginMeta
+        previousSubpaths = prev.installedSubpaths ?? []
+        if (!options.refresh) {
+          assertCachedHostsAllowed(prev, parsed.raw, options.allowDomains)
+          const packageRoot = parsed.kind === "npm" ? join(dest, "node_modules", parsed.pkg) : dest
+          // For monorepo/shared cache hits on a new subpath, ensure that subpath's dependencies are installed too.
+          const subKey = parsed.subpath ?? ""
+          if ((parsed.kind === "git" || parsed.kind === "tarball") && subKey && !previousSubpaths.includes(subKey)) {
+            installPackageDepsForSubpath(dest, subKey, parsed.raw)
+            const updatedMeta: InstalledPluginMeta = {
+              ...prev,
+              installedSubpaths: [...new Set([...previousSubpaths, subKey])],
+            }
+            writeFileSync(metaPath, JSON.stringify(updatedMeta, null, 2) + "\n")
           }
-          writeFileSync(metaPath, JSON.stringify(updatedMeta, null, 2) + "\n")
-        }
-        const { entry, manifest } = resolvePluginPackage(packageRoot, parsed.subpath, parsed.raw)
-        if (existsSync(entry)) {
-          return {
-            ...existing,
-            entry,
-            manifest,
-            version: manifest.version,
-            description: manifest.description,
+          const { entry, manifest } = resolvePluginPackage(packageRoot, parsed.subpath, parsed.raw)
+          if (existsSync(entry)) {
+            return {
+              ...prev,
+              entry,
+              manifest,
+              version: manifest.version,
+              description: manifest.description,
+            }
           }
         }
       } catch (cause) {
+        if (cause instanceof PluginPolicyError) throw cause
         // If the cached package itself has a manifest error (missing/invalid sbx-plugin.toml), surface it instead of re-fetching blindly.
-        if (cause instanceof SbxError && existsSync(dest)) throw cause
+        if (!options.refresh && cause instanceof SbxError && existsSync(dest)) throw cause
       }
     }
 
@@ -1056,12 +1190,37 @@ export const installPluginPackage = async (
     const extractDir = `${dest}.extract-${token}`
     mkdirSync(staging, { recursive: true })
 
+    /** Install deps for the requested subpath plus any previously installed sibling subpaths that still exist in staging. */
+    const installAllSubpathDeps = (): string[] => {
+      const currentSub = parsed.subpath ?? ""
+      installPackageDepsForSubpath(staging, parsed.subpath, parsed.raw)
+      const kept = new Set<string>([currentSub])
+      for (const prevSub of previousSubpaths) {
+        if (!prevSub || prevSub === currentSub) continue
+        try {
+          installPackageDepsForSubpath(staging, prevSub, parsed.raw)
+          kept.add(prevSub)
+        } catch {
+          // Sibling subpath may have been removed upstream; drop it from installedSubpaths.
+        }
+      }
+      return [...kept]
+    }
+
     try {
       if (parsed.kind === "git") {
         log(`fetching plugin ${parsed.raw}`)
         const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" }
         const runGit = (...args: string[]) => spawnSync("git", args, { encoding: "utf8", env: gitEnv })
-        const cloned = runGit("clone", "--quiet", "--", parsed.url, staging)
+        const restrictRedirects = Boolean(options.allowDomains && !options.allowDomains.includes("*"))
+        const cloned = runGit(
+          "clone",
+          "--quiet",
+          ...(restrictRedirects ? ["-c", "http.followRedirects=false"] : []),
+          "--",
+          parsed.url,
+          staging,
+        )
         if (cloned.status !== 0) {
           const detail = (cloned.stderr || cloned.stdout || "").trim().split("\n").pop() ?? `exit ${cloned.status}`
           throw new SbxError({ message: `could not clone plugin ${parsed.raw}: ${detail}` })
@@ -1078,8 +1237,9 @@ export const installPluginPackage = async (
         const commit = head.status === 0 ? head.stdout.trim() : undefined
         // Validate manifest BEFORE installing dependencies so non-plugin repos fail fast without running `bun install`.
         const { entry: stagingEntry, manifest } = resolvePluginPackage(staging, parsed.subpath, parsed.raw)
-        installPackageDepsForSubpath(staging, parsed.subpath, parsed.raw)
+        const installedSubpaths = installAllSubpathDeps()
         const entryRel = relative(realpathSync(staging), stagingEntry)
+        const target = sourcePolicyTarget(parsed)
         const meta: InstalledPluginMeta = {
           kind: "git",
           source: parsed.raw,
@@ -1090,7 +1250,8 @@ export const installPluginPackage = async (
           description: manifest.description,
           ...(commit ? { commit } : {}),
           ...(parsed.ref ? { ref: parsed.ref } : {}),
-          installedSubpaths: [parsed.subpath ?? ""],
+          ...(target.kind === "host" ? { fetchedHosts: [target.host] } : {}),
+          installedSubpaths,
           installedAt: new Date().toISOString(),
         }
         writeFileSync(join(staging, META_FILE), JSON.stringify(meta, null, 2) + "\n")
@@ -1100,23 +1261,13 @@ export const installPluginPackage = async (
 
       if (parsed.kind === "tarball") {
         log(`downloading plugin ${parsed.raw}`)
-        const res = await fetch(parsed.url)
-        if (options.allowDomains && !options.allowDomains.includes("*") && res.url) {
-          const finalHost = new URL(res.url).hostname.toLowerCase().replace(/^\[|\]$/g, "")
-          if (!options.allowDomains.some((pat) => hostMatchesPattern(finalHost, pat))) {
-            throw new SbxError({
-              message: `plugin ${parsed.raw} redirected to host "${finalHost}", which is not allowed by plugin_policy.allow_domains (${JSON.stringify(options.allowDomains)})`,
-            })
-          }
-        }
-        if (!res.ok) throw new SbxError({ message: `could not download plugin ${parsed.raw}: HTTP ${res.status} ${res.statusText}` })
-        const rawBytes = Buffer.from(await res.arrayBuffer())
+        const { bytes: rawBytes, fetchedHosts } = await fetchTarballWithPolicy(parsed.url, parsed.raw, options.allowDomains)
         const digest = createHash("sha256").update(rawBytes).digest("hex")
         mkdirSync(extractDir, { recursive: true })
         const archive = `${extractDir}.tgz`
         writeFileSync(archive, rawBytes)
         try {
-          // Inspect archive members before extracting to refuse absolute or `..` paths.
+          // Inspect archive members BEFORE extracting: refuse absolute paths, `..` traversal, symlinks, hardlinks, and device nodes.
           const list = spawnSync("tar", ["-tzf", archive], { encoding: "utf8" })
           if (list.status !== 0) {
             const detail = (list.stderr || list.stdout || "").trim().split("\n").pop() ?? `exit ${list.status}`
@@ -1125,6 +1276,23 @@ export const installPluginPackage = async (
           for (const member of list.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
             if (member.startsWith("/") || member.split("/").includes("..")) {
               throw new SbxError({ message: `plugin archive ${parsed.raw} contains unsafe path ${JSON.stringify(member)}` })
+            }
+          }
+          const verbose = spawnSync("tar", ["-tvzf", archive], { encoding: "utf8" })
+          if (verbose.status !== 0) {
+            const detail = (verbose.stderr || verbose.stdout || "").trim().split("\n").pop() ?? `exit ${verbose.status}`
+            throw new SbxError({ message: `could not inspect plugin archive ${parsed.raw}: ${detail}` })
+          }
+          for (const line of verbose.stdout.split("\n")) {
+            if (!line.trim()) continue
+            const typeChar = line[0]
+            if (typeChar === "l" || typeChar === "h") {
+              throw new SbxError({
+                message: `plugin archive ${parsed.raw} contains ${typeChar === "l" ? "symlink" : "hardlink"} entry (${line.trim()}), which is refused`,
+              })
+            }
+            if (typeChar !== "-" && typeChar !== "d") {
+              throw new SbxError({ message: `plugin archive ${parsed.raw} contains unsupported archive entry (${line.trim()})` })
             }
           }
           const tar = spawnSync("tar", ["-xzf", archive, "-C", extractDir], { encoding: "utf8" })
@@ -1146,7 +1314,7 @@ export const installPluginPackage = async (
           renameSync(join(contentRoot, name), join(staging, name))
         }
         const { entry: stagingEntry, manifest } = resolvePluginPackage(staging, parsed.subpath, parsed.raw)
-        installPackageDepsForSubpath(staging, parsed.subpath, parsed.raw)
+        const installedSubpaths = installAllSubpathDeps()
         const entryRel = relative(realpathSync(staging), stagingEntry)
         const meta: InstalledPluginMeta = {
           kind: "tarball",
@@ -1157,7 +1325,8 @@ export const installPluginPackage = async (
           version: manifest.version,
           description: manifest.description,
           digest,
-          installedSubpaths: [parsed.subpath ?? ""],
+          fetchedHosts,
+          installedSubpaths,
           installedAt: new Date().toISOString(),
         }
         writeFileSync(join(staging, META_FILE), JSON.stringify(meta, null, 2) + "\n")
@@ -1334,7 +1503,10 @@ export const preloadExternalPlugin = async (
   if (!options.refresh) {
     const existing = loadedCache.get(key)
     if (existing) {
-      if (existing.state === "loaded") return existing.meta
+      if (existing.state === "loaded") {
+        assertCachedHostsAllowed(existing.meta, parsed.raw, options.policy?.allowDomains)
+        return existing.meta
+      }
       if (existing.state === "failed") throw new SbxError({ message: existing.error })
       if (existing.state === "uncached" && options.cachedOnly) return null
     }
@@ -1342,6 +1514,7 @@ export const preloadExternalPlugin = async (
 
   if (options.cachedOnly && parsed.kind !== "local") {
     const cachedMeta = readCachedMeta(parsed)
+    if (cachedMeta) assertCachedHostsAllowed(cachedMeta, parsed.raw, options.policy?.allowDomains)
     const dest = diskCacheDir(parsed)
     const packageRoot = parsed.kind === "npm" ? join(dest, "node_modules", parsed.pkg) : dest
     let resolvedPkg: { readonly entry: string; readonly manifest: PluginManifest } | undefined
@@ -1397,7 +1570,7 @@ export const preloadExternalPlugin = async (
     return meta
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause)
-    loadedCache.set(key, { state: "failed", error: message })
+    if (!(cause instanceof PluginPolicyError)) loadedCache.set(key, { state: "failed", error: message })
     throw cause instanceof SbxError ? cause : new SbxError({ message, cause })
   }
 }
@@ -1431,6 +1604,7 @@ export const instantiatePreloadedPlugin = (
     })
   }
   if (cached.state === "failed") throw new SbxError({ message: cached.error })
+  assertCachedHostsAllowed(cached.meta, parsed.raw, options.policy?.allowDomains)
   return resolvePluginFromModule(cached.module, name, spec, cached.meta.manifest)
 }
 
@@ -1496,7 +1670,8 @@ const localPluginTargetsInToml = (parsed: Record<string, any>, baseDir: string, 
         continue
       }
       if (spec.kind !== "local") continue
-      const target = spec.subpath ? resolve(spec.path, spec.subpath) : resolve(spec.path)
+      let target = spec.subpath ? resolve(spec.path, spec.subpath) : resolve(spec.path)
+      if (basename(target) === PLUGIN_MANIFEST_FILE) target = dirname(target)
       const rel = relative(repoRoot, target)
       if (!rel.startsWith("..") && !isAbsolute(rel)) targets.add(target)
     }

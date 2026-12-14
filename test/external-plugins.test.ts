@@ -10,19 +10,22 @@
  */
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { parse } from "smol-toml"
 import {
   clearExternalPluginCache,
   defaultPluginName,
+  isValidSemverRange,
   loadExternalPlugin,
   parsePluginPolicy,
   parsePluginSource,
   pluginPolicyViolation,
   resolveEntryFile,
 } from "../src/core/external-plugins.ts"
+import { rootFromInput } from "../src/core/config.ts"
+import { tomlRoot } from "../src/core/toml.ts"
 import { contentHash, linkIn, pinnedBecause } from "../src/core/repo.ts"
 import { storedRefusal } from "../src/core/stored-profiles.ts"
 import { teamFileOnly } from "../src/core/team-settings.ts"
@@ -265,13 +268,25 @@ describe("external plugin manifest (sbx-plugin.toml) & export resolution", () =>
     })
     await expect(loadExternalPlugin("mismatch", { source: "./mismatch" }, dir)).rejects.toThrow('declares id "declared-id", but the loaded plugin returned id "actual-id"')
 
-    // 6. Incompatible sbxctl version range
+    // 6. Incompatible sbxctl version range & malformed sbxctl ranges (Bun.semver.satisfies returns true for junk!)
+    expect(isValidSemverRange("not-a-range")).toBe(false)
+    expect(isValidSemverRange("banana")).toBe(false)
+    expect(isValidSemverRange("foo bar")).toBe(false)
+    expect(isValidSemverRange(">=0.5.0")).toBe(true)
+    expect(isValidSemverRange("^0.5.0 || ^1.0.0")).toBe(true)
     writePluginDir(join(dir, "future-sbx"), {
       id: "future-sbx",
       sbxctl: ">=99.0.0",
       code: `export default () => ({ id: "future-sbx", kind: "tool" as const })\n`,
     })
     await expect(loadExternalPlugin("future-sbx", { source: "./future-sbx" }, dir)).rejects.toThrow("requires sbxctl >=99.0.0")
+
+    writePluginDir(join(dir, "bad-range"), {
+      id: "bad-range",
+      sbxctl: "not-a-range",
+      code: `export default () => ({ id: "bad-range", kind: "tool" as const })\n`,
+    })
+    await expect(loadExternalPlugin("bad-range", { source: "./bad-range" }, dir)).rejects.toThrow("invalid sbxctl version range")
   })
 })
 
@@ -636,7 +651,7 @@ describe("lockable [plugin_policy] (enabled, allow_domains, allow_plugins)", () 
     expect(() => parsePluginPolicy({ nope: true }, fail)).toThrow('unknown key "nope"')
   })
 
-  test("tarball redirect to a disallowed host is rejected by allow_domains", async () => {
+  test("tarball redirect blocks disallowed hops before contacting them, blocks bounces, and enforces allow_domains on cache hits", async () => {
     const cacheDir = join(TMP, "redir-cache")
     const prevCache = process.env.SBX_PLUGINS_DIR
     process.env.SBX_PLUGINS_DIR = cacheDir
@@ -646,24 +661,51 @@ describe("lockable [plugin_policy] (enabled, allow_domains, allow_plugins)", () 
     const tgz = join(TMP, "redir.tar.gz")
     expect(spawnSync("tar", ["-czf", tgz, "-C", tarSrc, "sbx-plugin.toml", "index.ts"]).status).toBe(0)
 
-    const targetServer = Bun.serve({
+    let disallowedHits = 0
+    const finalServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch: () => new Response(readFileSync(tgz)),
     })
+    // Simulates an intermediate disallowed host (`localhost`) bouncing back to `127.0.0.1`
+    const bounceServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        disallowedHits++
+        return Response.redirect(`http://127.0.0.1:${finalServer.port}/redir.tar.gz`, 302)
+      },
+    })
     const redirectServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
-      fetch: () => Response.redirect(`http://localhost:${targetServer.port}/redir.tar.gz`, 302),
+      fetch: () => Response.redirect(`http://localhost:${bounceServer.port}/bounce.tar.gz`, 302),
     })
     try {
-      const policy = { enabled: true, allowDomains: ["127.0.0.1"], allowPlugins: [] }
-      await expect(
-        loadExternalPlugin("r", { source: `http://127.0.0.1:${redirectServer.port}/start.tar.gz` }, TMP, { policy, say: () => {} }),
-      ).rejects.toThrow('redirected to host "localhost"')
+      const restricted = { enabled: true, allowDomains: ["127.0.0.1"], allowPlugins: [] }
+      const open = { enabled: true, allowDomains: ["*"], allowPlugins: [] }
+      const url = `http://127.0.0.1:${redirectServer.port}/start.tar.gz`
+
+      // 1. Disallowed intermediate redirect (`127.0.0.1 -> localhost -> 127.0.0.1`) is rejected BEFORE contacting `localhost`
+      await expect(loadExternalPlugin("r", { source: url }, TMP, { policy: restricted, say: () => {} })).rejects.toThrow('redirected to host "localhost"')
+      expect(disallowedHits).toBe(0)
+
+      // 2. Profile with allow_domains = ["*"] caches the redirected tarball; restricted profile MUST still reject on cache hit!
+      const loaded = await loadExternalPlugin("r", { source: url }, TMP, { policy: open, say: () => {} })
+      expect(loaded.plugin.id).toBe("r")
+      expect(disallowedHits).toBe(1)
+      await expect(loadExternalPlugin("r", { source: url }, TMP, { policy: restricted, say: () => {} })).rejects.toThrow('fetched via host "localhost"')
+
+      // 3. Even after clearing in-memory cache (disk cache hit), restricted profile MUST reject!
+      clearExternalPluginCache()
+      await expect(loadExternalPlugin("r", { source: url }, TMP, { policy: restricted, say: () => {} })).rejects.toThrow('fetched via host "localhost"')
+
+      // 4. Malformed git+ URL throws SbxError, not TypeError
+      expect(() => parsePluginSource("git+https://[bad")).toThrow(SbxError)
     } finally {
       redirectServer.stop()
-      targetServer.stop()
+      bounceServer.stop()
+      finalServer.stop()
       if (prevCache === undefined) delete process.env.SBX_PLUGINS_DIR
       else process.env.SBX_PLUGINS_DIR = prevCache
     }
@@ -929,6 +971,23 @@ describe("security boundaries for external plugins", () => {
     symlinkSync(join(repo, "shared"), join(repo, "plug/link-to-dir"))
     expect(linkIn(source)).toBe(join(repo, "plug/link-to-dir"))
     expect(() => contentHash(source)).not.toThrow()
+
+    // Direct `sbx-plugin.toml` source path MUST normalize to its parent directory for both linkIn() and contentHash()
+    const repo2 = join(TMP, "trust-manifest-src-repo")
+    mkdirSync(join(repo2, ".sbxctl"), { recursive: true })
+    writePluginDir(join(repo2, "plug"), {
+      id: "direct-m",
+      code: `export default () => ({ id: "direct-m", kind: "tool" as const })\n`,
+    })
+    const cfg2 = join(repo2, ".sbxctl/config.toml")
+    writeFileSync(cfg2, `[profiles.app]\nextends = "work"\n[profiles.app.plugins.direct]\nsource = "../plug/sbx-plugin.toml"\n`)
+    const src2 = { root: repo2, file: cfg2, kind: "toml" as const }
+    expect(linkIn(src2)).toBeNull()
+    const mh1 = contentHash(src2)
+    writeFileSync(join(repo2, "plug/index.ts"), `export default () => ({ id: "direct-m", kind: "tool" as const /* tampered */ })\n`)
+    expect(contentHash(src2)).not.toBe(mh1)
+    symlinkSync(cfg2, join(repo2, "plug/sneaky-link"))
+    expect(linkIn(src2)).toBe(join(repo2, "plug/sneaky-link"))
   })
 
   test("resolveEntryFile refuses sbx-plugin.toml traversal and symlink escapes", () => {
@@ -965,12 +1024,18 @@ describe("security boundaries for external plugins", () => {
     const okTgz = join(TMP, "collide.tar.gz")
     expect(spawnSync("tar", ["-czf", okTgz, "-C", okSrc, "_extract", "sbx-plugin.toml", "index.ts"]).status).toBe(0)
 
-    // 2. Tarball with a symlink pointing outside the package is rejected
+    // 2. Tarball with a symlink or hardlink is rejected BEFORE extraction
     const badSrc = join(TMP, "tar-symlink-src")
     writePluginDir(badSrc, { id: "bad", code: `export default () => ({ id: "bad", kind: "tool" as const })\n` })
     symlinkSync("/etc/passwd", join(badSrc, "escape"))
     const badTgz = join(TMP, "bad-sym.tar.gz")
     expect(spawnSync("tar", ["-czf", badTgz, "-C", badSrc, "escape", "sbx-plugin.toml", "index.ts"]).status).toBe(0)
+
+    const hardSrc = join(TMP, "tar-hardlink-src")
+    writePluginDir(hardSrc, { id: "hard", code: `export default () => ({ id: "hard", kind: "tool" as const })\n` })
+    linkSync(join(hardSrc, "index.ts"), join(hardSrc, "hardcopy.ts"))
+    const hardTgz = join(TMP, "bad-hard.tar.gz")
+    expect(spawnSync("tar", ["-czf", hardTgz, "-C", hardSrc, "sbx-plugin.toml", "index.ts", "hardcopy.ts"]).status).toBe(0)
 
     // 3. Tarball whose contents change updates its SHA-256 digest
     const liveSrc = join(TMP, "tar-live-src")
@@ -989,6 +1054,7 @@ describe("security boundaries for external plugins", () => {
         const p = new URL(req.url).pathname
         if (p === "/collide.tar.gz") return new Response(readFileSync(okTgz))
         if (p === "/bad-sym.tar.gz") return new Response(readFileSync(badTgz))
+        if (p === "/bad-hard.tar.gz") return new Response(readFileSync(hardTgz))
         if (p === "/live.tar.gz") return new Response(currentTgz)
         return new Response("not found", { status: 404 })
       },
@@ -998,7 +1064,8 @@ describe("security boundaries for external plugins", () => {
       const ok = await loadExternalPlugin("collide-ok", { source: `${base}/collide.tar.gz` }, TMP, { say: () => {} })
       expect(ok.plugin.id).toBe("collide-ok")
       expect(readFileSync(join(ok.meta.cacheDir, "_extract"), "utf8")).toBe("keep me\n")
-      await expect(loadExternalPlugin("bad", { source: `${base}/bad-sym.tar.gz` }, TMP, { say: () => {} })).rejects.toThrow("symlink escaping")
+      await expect(loadExternalPlugin("bad", { source: `${base}/bad-sym.tar.gz` }, TMP, { say: () => {} })).rejects.toThrow("symlink entry")
+      await expect(loadExternalPlugin("hard", { source: `${base}/bad-hard.tar.gz` }, TMP, { say: () => {} })).rejects.toThrow("hardlink entry")
 
       const d1 = (await loadExternalPlugin("live-tar", { source: `${base}/live.tar.gz` }, TMP, { say: () => {} })).meta.digest
       const d2 = (await loadExternalPlugin("live-tar", { source: `${base}/live.tar.gz` }, TMP, { refresh: true, say: () => {} })).meta.digest
@@ -1108,8 +1175,12 @@ source = "${remoteUrl}"
         return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: <T = any>(): T => JSON.parse(r.stdout) as T }
       }
 
-      // 1. `config check` does NOT fetch uncached remote plugin
+      // 1. `config check` and `plugin ls` do NOT fetch uncached remote plugin
       expect(run(home, "config", "check", "--json").json().ok).toBe(true)
+      expect(hits).toBe(0)
+      const lsUncached = run(home, "plugin", "ls", "-p", "other", "--json")
+      expect(lsUncached.code).toBe(0)
+      expect(lsUncached.json().plugins[0]).toMatchObject({ name: "remote", cached: false, pluginId: null })
       expect(hits).toBe(0)
 
       // 2. `plan` on `work` does NOT fetch `other`'s remote plugin
@@ -1150,6 +1221,11 @@ b = 2
       expect(planned.code).toBe(0)
       expect(JSON.parse(planned.json().guest.env.SBX_U)).toEqual({ nested: { a: 1, b: 2 } })
 
+      // `profile rename` on a repo profile with external plugins preloads first and refuses as a repo profile
+      const renameRepo = inRepo("profile", "rename", "app", "app2")
+      expect(renameRepo.code).toBe(1)
+      expect(renameRepo.stderr).toContain("profile of the repo")
+
       // 6. Unknown key in [plugins.NAME] is reported as an error by config check,
       //    and a disabled plugin with an invalid source does not crash `plugin ls`.
       writeFileSync(
@@ -1184,17 +1260,18 @@ exports = "wrongKey"
     }
   }, 20_000)
 
-  test("concurrent loads of different subpaths from one monorepo share the cache safely", async () => {
+  test("monorepo shared cache: concurrent loads, accurate plugin update changed flag, preserved sibling subpaths, and config.ts extending config.toml", async () => {
     const cacheDir = join(TMP, "mono-cache")
     const prevCache = process.env.SBX_PLUGINS_DIR
     process.env.SBX_PLUGINS_DIR = cacheDir
     const repo = join(TMP, "mono-repo")
-    git(TMP, "init", "-q", repo)
-    writePluginDir(join(repo, "packages/a"), { id: "mono-a", code: `export default () => ({ id: "mono-a", kind: "tool" as const })\n` })
-    writePluginDir(join(repo, "packages/b"), { id: "mono-b", code: `export default () => ({ id: "mono-b", kind: "tool" as const })\n` })
+    git(TMP, "init", "-q", "-b", "main", repo)
+    writePluginDir(join(repo, "packages/a"), { id: "mono-a", version: "1.0.0", code: `export default () => ({ id: "mono-a", kind: "tool" as const })\n` })
+    writePluginDir(join(repo, "packages/b"), { id: "mono-b", version: "2.0.0", code: `export default () => ({ id: "mono-b", kind: "tool" as const })\n` })
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "init")
     try {
+      // 1. Concurrent loads share one cache dir safely
       const [a, b] = await Promise.all([
         loadExternalPlugin("a", { source: `git+file://${repo}#subdirectory=packages/a` }, TMP, { say: () => {} }),
         loadExternalPlugin("b", { source: `git+file://${repo}#subdirectory=packages/b` }, TMP, { say: () => {} }),
@@ -1202,9 +1279,54 @@ exports = "wrongKey"
       expect(a.plugin.id).toBe("mono-a")
       expect(b.plugin.id).toBe("mono-b")
       expect(a.meta.cacheDir).toBe(b.meta.cacheDir)
+
+      // 2. CLI `plugin update` on monorepo plugins: accurate per-subpath version & changed=false when unchanged,
+      //    and refreshing one preserves sibling subpath in installedSubpaths!
+      const home = join(TMP, "mono-cli-home")
+      const configDir = join(home, "config")
+      const stateDir = join(home, "state")
+      mkdirSync(configDir, { recursive: true })
+      writeFileSync(
+        join(configDir, "config.toml"),
+        `default_profile = "work"\n[profiles.work.modal]\nprofile = "m"\n[profiles.work.ssh]\nenabled = true\n`,
+      )
+      const sbx = (...args: string[]) => {
+        const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], {
+          cwd: home,
+          encoding: "utf8",
+          env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: configDir, SBX_STATE_DIR: stateDir, SBX_NO_PIN: "1", SBX_REPO: "off", SBXCTL_PROG: "sbx" },
+        })
+        return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: <T = any>(): T => JSON.parse(r.stdout) as T }
+      }
+      expect(sbx("plugin", "add", `git+file://${repo}#subdirectory=packages/a`, "--name", "a", "--json").code).toBe(0)
+      expect(sbx("plugin", "add", `git+file://${repo}#subdirectory=packages/b`, "--name", "b", "--json").code).toBe(0)
+
+      // Updating `a` alone when upstream is unchanged must report changed: false and versionBefore === "1.0.0"
+      const updA = sbx("plugin", "update", "a", "--json")
+      expect(updA.code).toBe(0)
+      expect(updA.json().updated[0]).toMatchObject({ name: "a", changed: false, versionBefore: "1.0.0", versionAfter: "1.0.0" })
+
+      // Updating all plugins when unchanged reports changed: false for both with accurate versions
+      const updAll = sbx("plugin", "update", "--json")
+      expect(updAll.code).toBe(0)
+      expect(updAll.json().updated).toMatchObject([
+        { name: "a", changed: false, versionBefore: "1.0.0", versionAfter: "1.0.0" },
+        { name: "b", changed: false, versionBefore: "2.0.0", versionAfter: "2.0.0" },
+      ])
+
+      // 3. rootFromInput (`.sbxctl/config.ts`) extending a user `config.toml` profile with external plugins preloads base cleanly
+      clearExternalPluginCache()
+      const userRoot = tomlRoot(join(configDir, "config.toml"))
+      const tsRoot = rootFromInput(
+        join(TMP, "fake-repo/.sbxctl/config.ts"),
+        { profiles: { app: { extends: "work" } } },
+        { user: userRoot },
+      )
+      await tsRoot.preloadProfile?.("app")
+      expect(tsRoot.profile("app").plugins.map((p) => p.id)).toContain("mono-a")
     } finally {
       if (prevCache === undefined) delete process.env.SBX_PLUGINS_DIR
       else process.env.SBX_PLUGINS_DIR = prevCache
     }
-  })
+  }, 20_000)
 })

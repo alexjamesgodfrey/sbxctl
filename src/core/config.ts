@@ -117,6 +117,8 @@ export interface Root {
   readonly profile: (name: string) => ProfileConfig
   /** Preload external plugins declared for `name` (no-op for config-as-code or profiles without external plugins). */
   readonly preloadProfile?: (name: string, options?: { readonly cachedOnly?: boolean }) => Promise<void>
+  /** Preload external plugins declared in `[defaults.plugins.*]` (for control planes with no `[profiles.*]` yet). */
+  readonly preloadDefaults?: (options?: { readonly cachedOnly?: boolean }) => Promise<void>
   /** Merged external plugin declarations for `name` (with per-plugin `baseDir` and layer `from`). */
   readonly externalPlugins?: (name: string) => ReadonlyArray<ExternalPluginEntry>
   /** Resolved `[plugin_policy]` for `name` (respecting `locked` and layering). */
@@ -445,10 +447,18 @@ export const rootFromInput = (path: string, input: ConfigInput, context: { user?
     const base = input.profiles[baseName] ? profile(baseName, [...seen, name]) : (context.user ?? missingBase(name, baseName, path)).profile(baseName)
     return resolveProfile(name, own, input.defaults, { ...origin, base })
   }
+  const preloadProfile = async (name: string, opts?: { readonly cachedOnly?: boolean }, seen: ReadonlyArray<string> = []): Promise<void> => {
+    const own = input.profiles[name]
+    if (!own || seen.includes(name)) return
+    const baseName = context.bases?.[name] ?? own.extends ?? input.defaults?.extends
+    if (!baseName) return
+    if (input.profiles[baseName]) await preloadProfile(baseName, opts, [...seen, name])
+    else await context.user?.preloadProfile?.(baseName, opts)
+  }
   // A repo's default is only ever one of its own profiles: naming one of yours would move your
   // commands to other accounts.
   const defaultProfile = input.defaultProfile !== undefined && (!context.repo || names.includes(input.defaultProfile)) ? input.defaultProfile : (names[0] ?? "")
-  return { path, defaultProfile, names, profile: (name) => profile(name), ...(context.repo ? { repo: context.repo } : {}) }
+  return { path, defaultProfile, names, profile: (name) => profile(name), preloadProfile: (name, opts) => preloadProfile(name, opts), ...(context.repo ? { repo: context.repo } : {}) }
 }
 
 export const missingBase = (name: string, base: string, source: string): never => {
@@ -564,6 +574,10 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
     preloadProfile: async (name, opts) => {
       const owner = ownerRootOf(name)
       await owner?.preloadProfile?.(name, opts)
+    },
+    preloadDefaults: async (opts) => {
+      await user?.preloadDefaults?.(opts)
+      await here?.preloadDefaults?.(opts)
     },
     externalPlugins: (name) => ownerRootOf(name)?.externalPlugins?.(name) ?? [],
     pluginPolicy: (name) => ownerRootOf(name)?.pluginPolicy?.(name) ?? DEFAULT_PLUGIN_POLICY,
