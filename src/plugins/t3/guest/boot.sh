@@ -11,60 +11,226 @@ t3_wait_edge() {
   local n=$(( ${1:-60} * 20 ))
   while [ -f /run/sbx/aws-edge-wait ]; do [ "$n" -gt 0 ] || return 1; n=$((n - 1)); sleep 0.05; done
 }
-T3_BIN=""
-if [ -n "${SBX_T3_VERSION:-}" ]; then
-  T3_OPT="/opt/t3/runtime/versions/${SBX_T3_VERSION}"
-  T3_RT="/root/.t3/runtime/versions/${SBX_T3_VERSION}"
-  if [ -f "$T3_OPT/.install-complete" ] && [ "$(cat "$T3_OPT/.install-complete" 2>/dev/null)" = "$SBX_T3_VERSION" ] && [ -x "$T3_OPT/t3" ]; then
-    T3_BIN="$T3_OPT/t3"
-  elif [ -f "$T3_RT/.install-complete" ] && [ "$(cat "$T3_RT/.install-complete" 2>/dev/null)" = "$SBX_T3_VERSION" ] && [ -x "$T3_RT/t3" ]; then
-    T3_BIN="$T3_RT/t3"
-  elif [ "$(t3 --version 2>/dev/null | awk '{print $2}')" = "v${SBX_T3_VERSION}" ]; then
-    T3_BIN="t3"
-  else
-    state "installing t3 ${SBX_T3_VERSION}"
-    t3_wait_edge || true
-    if (
-      set -euo pipefail
-      arch=$(uname -m)
-      case "$arch" in
-        x86_64|amd64) plat=linux-x64 ;;
-        aarch64|arm64) plat=linux-arm64 ;;
-        *) exit 1 ;;
-      esac
-      tmp=$(mktemp -d)
-      trap 'rm -rf "$tmp"' EXIT
-      base="${SBX_T3_RELEASE_BASE_URL:-https://github.com/pingdotgg/t3code/releases/download}"
-      base="${base%/}"
-      tar="t3-${SBX_T3_VERSION}-${plat}.tar.gz"
-      curl -fsSL --connect-timeout 20 --max-time 120 "${base}/v${SBX_T3_VERSION}/SHA256SUMS" -o "$tmp/SHA256SUMS"
-      expected=$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${tar}$" "$tmp/SHA256SUMS" | head -n1 | tr -s '[:space:]' ' ' | cut -d' ' -f1 || true)
-      [ -n "$expected" ]
-      curl -fsSL --connect-timeout 20 --max-time 300 "${base}/v${SBX_T3_VERSION}/$tar" -o "$tmp/$tar"
-      printf '%s  %s\n' "$expected" "$tmp/$tar" | sha256sum -c -
-      rm -rf "$T3_OPT"; mkdir -p "$T3_OPT"
-      tar -xzf "$tmp/$tar" -C "$T3_OPT" --strip-components=1 --no-same-owner
-      if [ "${SBX_T3_STRIP_CLIENT:-0}" = "1" ]; then
-        rm -rf "$T3_OPT/client"; mkdir -p "$T3_OPT/client"
-        printf '<!doctype html><title>t3</title>\n' > "$T3_OPT/client/index.html"
-      fi
-      printf '%s\n' "$SBX_T3_VERSION" > "$T3_OPT/.install-complete"
-      "$T3_OPT/t3" --version >/dev/null
-      printf '%s\n' '#!/bin/sh' "exec /opt/t3/runtime/versions/${SBX_T3_VERSION}/t3 \"\$@\"" > /usr/local/bin/t3
-      chmod 755 /usr/local/bin/t3
-      mkdir -p /opt/t3/template "$tmp/tpl"
-      T3CODE_NO_BROWSER=1 "$T3_OPT/t3" auth session list --base-dir "$tmp/tpl" >/dev/null
-      command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$tmp/tpl/userdata/statev2.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
-      cp "$tmp/tpl/userdata/statev2.sqlite" "/opt/t3/template/statev2-${SBX_T3_VERSION}.sqlite"
-      chmod 644 "/opt/t3/template/statev2-${SBX_T3_VERSION}.sqlite"
-      chmod -R a+rX /opt/t3
-    ) >/var/log/t3-install.log 2>&1 && [ -x "$T3_OPT/t3" ]; then
-      T3_BIN="$T3_OPT/t3"
-    else
-      npm i -g "t3@${SBX_T3_VERSION}" >>/var/log/t3-install.log 2>&1 || fail "t3 install"
-      t3 --version >/dev/null 2>&1 || true
-      [ -x "$T3_RT/t3" ] && T3_BIN="$T3_RT/t3"
+t3_runtime_ok() {
+  [ -f "$1/.install-complete" ] && [ "$(cat "$1/.install-complete" 2>/dev/null)" = "$2" ] && [ -x "$1/t3" ]
+}
+t3_ver_newer() {
+  [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$1" "$2" <<'PY' 2>/dev/null
+import sys
+def parse(v):
+    v = v.split("+", 1)[0]
+    core, sep, pre = v.partition("-")
+    nums = [int(x) for x in core.split(".")]
+    if len(nums) != 3:
+        raise ValueError
+    parts = pre.split(".") if sep else []
+    track = parts[0] if parts and parts[0] in ("s3", "nightly", "preview", "alpha", "beta", "rc") else ("stable" if not parts else "other")
+    if track == "other":
+        raise ValueError
+    key = (tuple(nums), 1 if not parts else 0, [(0, int(p)) if p.isdigit() else (1, p) for p in parts])
+    return track, key
+ta, ka = parse(sys.argv[1])
+tb, kb = parse(sys.argv[2])
+sys.exit(0 if ta == tb and ka > kb else 1)
+PY
+}
+t3_write_wrapper() {
+  local fallback="${1//\'/\'\\\'\'}" tmp="/usr/local/bin/.t3.tmp.$$"
+  cat > "$tmp" <<EOF
+#!/bin/sh
+_t3_v=""
+if [ -r /root/.t3/runtime/service-state.json ]; then
+  _t3_v=\$(sed -n 's/.*"activeVersion"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' /root/.t3/runtime/service-state.json 2>/dev/null | head -n1)
+fi
+if [ -n "\$_t3_v" ] && [ -x "/root/.t3/runtime/versions/\$_t3_v/t3" ]; then
+  exec "/root/.t3/runtime/versions/\$_t3_v/t3" "\$@"
+fi
+exec '$fallback' "\$@"
+EOF
+  chmod 755 "$tmp" && mv "$tmp" /usr/local/bin/t3
+}
+t3_install_standalone() {
+  local ver="$1" base="${2%/}" T3_OPT="/opt/t3/runtime/versions/${1}"
+  t3_wait_edge || true
+  (
+    set -euo pipefail
+    arch=$(uname -m)
+    case "$arch" in
+      x86_64|amd64) plat=linux-x64 ;;
+      aarch64|arm64) plat=linux-arm64 ;;
+      *) exit 1 ;;
+    esac
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    tar="t3-${ver}-${plat}.tar.gz"
+    curl -fsSL --connect-timeout 20 --max-time 120 "${base}/v${ver}/SHA256SUMS" -o "$tmp/SHA256SUMS"
+    expected=$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${tar}$" "$tmp/SHA256SUMS" | head -n1 | tr -s '[:space:]' ' ' | cut -d' ' -f1 || true)
+    [ -n "$expected" ]
+    curl -fsSL --connect-timeout 20 --max-time 300 "${base}/v${ver}/$tar" -o "$tmp/$tar"
+    printf '%s  %s\n' "$expected" "$tmp/$tar" | sha256sum -c -
+    rm -rf "$T3_OPT"; mkdir -p "$T3_OPT"
+    tar -xzf "$tmp/$tar" -C "$T3_OPT" --strip-components=1 --no-same-owner
+    if [ "${SBX_T3_STRIP_CLIENT:-0}" = "1" ]; then
+      rm -rf "$T3_OPT/client"; mkdir -p "$T3_OPT/client"
+      printf '<!doctype html><title>t3</title>\n' > "$T3_OPT/client/index.html"
     fi
+    printf '%s\n' "$ver" > "$T3_OPT/.install-complete"
+    "$T3_OPT/t3" --version >/dev/null
+    mkdir -p /opt/t3/template "$tmp/tpl"
+    T3CODE_NO_BROWSER=1 "$T3_OPT/t3" auth session list --base-dir "$tmp/tpl" >/dev/null
+    command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$tmp/tpl/userdata/statev2.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
+    cp "$tmp/tpl/userdata/statev2.sqlite" "/opt/t3/template/statev2-${ver}.sqlite"
+    chmod 644 "/opt/t3/template/statev2-${ver}.sqlite"
+    if [ "${T3_CUSTOM_FEED:-0}" = "1" ]; then
+      printf '%s\n' "$base" > /opt/t3/release-base-url
+    else
+      rm -f /opt/t3/release-base-url
+    fi
+    chmod -R a+rX /opt/t3
+  )
+}
+t3_resolve_feed_version() {
+  local base="${1%/}" arch manifest ver
+  arch=$(uname -m)
+  case "$arch" in
+    x86_64|amd64) manifest=latest-linux.yml ;;
+    aarch64|arm64) manifest=latest-linux-arm64.yml ;;
+    *) return 1 ;;
+  esac
+  t3_wait_edge || true
+  ver=$(curl -fsSL --connect-timeout 20 --max-time 60 "${base}/${manifest}" | sed -n 's/^version:[[:space:]]*//p' | head -n1 | tr -d "'\r\"" | awk '{print $1}' || true)
+  [[ "$ver" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  printf '%s' "$ver"
+}
+t3_env_line() {
+  local k="$1" v="${2//$'\r'/}"
+  v="${v//$'\n'/ }"
+  case "$v" in
+    *"'"*) printf '%s="%s"\n' "$k" "${v//\"/}" ;;
+    *) printf "%s='%s'\n" "$k" "$v" ;;
+  esac
+}
+t3_write_service_env() {
+  local env_file="/root/.t3/service.env" tmp="/root/.t3/.service.env.tmp.$$"
+  mkdir -p /root/.t3
+  {
+    if [ -f "$env_file" ]; then
+      grep -Ev '^[[:space:]]*(export[[:space:]]+)?(T3CODE_HOST|T3CODE_PORT|T3CODE_NO_BROWSER|T3CODE_TAILSCALE_SERVE|T3CODE_SERVER_BROWSER_SANDBOX|T3CODE_ENVIRONMENT_LABEL|T3CODE_RELAY_URL|T3CODE_RELEASE_BASE_URL)=' "$env_file" || true
+    fi
+    t3_env_line T3CODE_HOST "${T3_HOST:-127.0.0.1}"
+    t3_env_line T3CODE_PORT "3773"
+    t3_env_line T3CODE_NO_BROWSER "true"
+    t3_env_line T3CODE_TAILSCALE_SERVE "$T3_TAILSCALE_SERVE"
+    t3_env_line T3CODE_SERVER_BROWSER_SANDBOX "${T3CODE_SERVER_BROWSER_SANDBOX:-0}"
+    t3_env_line T3CODE_ENVIRONMENT_LABEL "$T3CODE_ENVIRONMENT_LABEL"
+    if [ -n "${T3CODE_RELAY_URL:-}" ]; then
+      t3_env_line T3CODE_RELAY_URL "$T3CODE_RELAY_URL"
+    fi
+    if [ "$T3_CUSTOM_FEED" = "1" ]; then
+      t3_env_line T3CODE_RELEASE_BASE_URL "$T3_BASE"
+    fi
+  } > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$env_file"
+}
+
+T3_DEFAULT_BASE="https://github.com/pingdotgg/t3code/releases/download"
+T3_BASE="${SBX_T3_RELEASE_BASE_URL:-$T3_DEFAULT_BASE}"
+T3_BASE="${T3_BASE%/}"
+T3_CUSTOM_FEED=0
+[ -n "${SBX_T3_RELEASE_BASE_URL:-}" ] && [ "$T3_BASE" != "$T3_DEFAULT_BASE" ] && T3_CUSTOM_FEED=1
+
+T3_STATE_FILE="/root/.t3/runtime/service-state.json"
+T3_STATE_VER=""
+T3_STATE_STATUS=""
+if [ -f "$T3_STATE_FILE" ]; then
+  T3_STATE_VER=$(jq -r '.activeVersion // empty' "$T3_STATE_FILE" 2>/dev/null || true)
+  T3_STATE_STATUS=$(jq -r '.update.status // empty' "$T3_STATE_FILE" 2>/dev/null || true)
+fi
+
+T3_TARGET_VER=""
+T3_KEEP_STATE=0
+if [ "$T3_STATE_STATUS" = "pending" ] && [ -n "$T3_STATE_VER" ] && t3_runtime_ok "/root/.t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER"; then
+  T3_TARGET_VER="$T3_STATE_VER"
+  T3_KEEP_STATE=1
+elif [ -n "${SBX_T3_VERSION:-}" ]; then
+  if [ -n "$T3_STATE_VER" ] && t3_runtime_ok "/root/.t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER" && t3_ver_newer "$T3_STATE_VER" "$SBX_T3_VERSION"; then
+    T3_TARGET_VER="$T3_STATE_VER"
+    T3_KEEP_STATE=1
+  else
+    T3_TARGET_VER="$SBX_T3_VERSION"
+  fi
+elif [ "$T3_CUSTOM_FEED" = "1" ]; then
+  T3_CUR_VER=""
+  if [ -n "$T3_STATE_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER"; }; then
+    T3_CUR_VER="$T3_STATE_VER"
+  elif command -v t3 >/dev/null 2>&1; then
+    T3_CUR_VER=$(t3 --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//' || true)
+  fi
+  T3_RECORDED_BASE=$(cat /root/.t3/runtime/release-base-url 2>/dev/null || cat /opt/t3/release-base-url 2>/dev/null || true)
+  if [ -n "$T3_CUR_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER"; } && {
+    [ "$T3_RECORDED_BASE" = "$T3_BASE" ] || { [ "$T3_BASE" = "https://downloads.bpafreereceipts.com/desktop" ] && [[ "$T3_CUR_VER" == *-s3.* ]]; }
+  }; then
+    T3_TARGET_VER="$T3_CUR_VER"
+    [ -n "$T3_STATE_VER" ] && [ "$T3_STATE_VER" = "$T3_TARGET_VER" ] && T3_KEEP_STATE=1
+  else
+    state "resolving t3 version"
+    T3_TARGET_VER=$(t3_resolve_feed_version "$T3_BASE") || fail "t3 version"
+  fi
+else
+  if [ -n "$T3_STATE_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER"; }; then
+    T3_TARGET_VER="$T3_STATE_VER"
+    T3_KEEP_STATE=1
+  elif command -v t3 >/dev/null 2>&1; then
+    T3_CUR_VER=$(t3 --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//' || true)
+    if [ -n "$T3_CUR_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER"; }; then
+      T3_TARGET_VER="$T3_CUR_VER"
+    fi
+  fi
+fi
+
+T3_BIN=""
+T3_USE_LAUNCHER=0
+if [ -n "$T3_TARGET_VER" ]; then
+  T3_OPT="/opt/t3/runtime/versions/${T3_TARGET_VER}"
+  T3_RT="/root/.t3/runtime/versions/${T3_TARGET_VER}"
+  if ! t3_runtime_ok "$T3_RT" "$T3_TARGET_VER" && ! t3_runtime_ok "$T3_OPT" "$T3_TARGET_VER"; then
+    state "installing t3 ${T3_TARGET_VER}"
+    if ! t3_install_standalone "$T3_TARGET_VER" "$T3_BASE" >/var/log/t3-install.log 2>&1; then
+      [ "$T3_CUSTOM_FEED" = "1" ] && fail "t3 install"
+      npm i -g "t3@${T3_TARGET_VER}" >>/var/log/t3-install.log 2>&1 || fail "t3 install"
+      t3 --version >/dev/null 2>&1 || true
+    fi
+  fi
+  if ! t3_runtime_ok "$T3_RT" "$T3_TARGET_VER" && t3_runtime_ok "$T3_OPT" "$T3_TARGET_VER"; then
+    mkdir -p /root/.t3/runtime/versions
+    rm -rf "$T3_RT"
+    ln -s "$T3_OPT" "$T3_RT"
+  fi
+  if t3_runtime_ok "$T3_RT" "$T3_TARGET_VER"; then
+    T3_USE_LAUNCHER=1
+    T3_BIN="$T3_RT/t3"
+    T3_WRAPPER_FALLBACK="$T3_BIN"
+    [ -x "$T3_OPT/t3" ] && T3_WRAPPER_FALLBACK="$T3_OPT/t3"
+    t3_write_wrapper "$T3_WRAPPER_FALLBACK"
+    mkdir -p /root/.t3/runtime
+    if [ "$T3_CUSTOM_FEED" = "1" ]; then
+      printf '%s\n' "$T3_BASE" > /root/.t3/runtime/release-base-url
+    else
+      rm -f /root/.t3/runtime/release-base-url
+    fi
+    if [ "$T3_KEEP_STATE" != "1" ] && [ "$T3_STATE_VER" != "$T3_TARGET_VER" ]; then
+      T3_PROTO=$(jq -r 'if (.protocol == 3 or .protocol == 4) then .protocol else 3 end' "$T3_STATE_FILE" 2>/dev/null || echo 3)
+      [ -n "$T3_PROTO" ] || T3_PROTO=3
+      T3_STATE_TMP="${T3_STATE_FILE}.tmp.$$"
+      printf '{\n  "protocol": %s,\n  "activeVersion": "%s"\n}\n' "$T3_PROTO" "$T3_TARGET_VER" > "$T3_STATE_TMP"
+      chmod 600 "$T3_STATE_TMP"
+      mv "$T3_STATE_TMP" "$T3_STATE_FILE"
+    fi
+  elif [ -x "$T3_OPT/t3" ]; then
+    T3_BIN="$T3_OPT/t3"
   fi
 elif ! command -v t3 >/dev/null 2>&1; then
   state "installing t3"
@@ -76,8 +242,8 @@ fi
 # A provider per enabled agent. Providers this did enable on an earlier boot and whose agent is
 # gone are disabled; providers you added yourself are left alone.
 mkdir -p /root/.t3/userdata
-if [ -n "${SBX_T3_VERSION:-}" ] && [ ! -e /root/.t3/userdata/statev2.sqlite ] && [ -f "/opt/t3/template/statev2-${SBX_T3_VERSION}.sqlite" ]; then
-  install -m 600 "/opt/t3/template/statev2-${SBX_T3_VERSION}.sqlite" /root/.t3/userdata/statev2.sqlite
+if [ -n "${T3_TARGET_VER:-}" ] && [ ! -e /root/.t3/userdata/statev2.sqlite ] && [ -f "/opt/t3/template/statev2-${T3_TARGET_VER}.sqlite" ]; then
+  install -m 600 "/opt/t3/template/statev2-${T3_TARGET_VER}.sqlite" /root/.t3/userdata/statev2.sqlite
 fi
 [ -f /root/.t3/userdata/settings.json ] || echo '{}' > /root/.t3/userdata/settings.json
 T3_ON=$(printf '%s\n' ${SBX_T3_PROVIDERS:-} | jq -R 'select(length > 0)' | jq -s .)
@@ -95,8 +261,10 @@ echo "[sbx] t3 providers: ${SBX_T3_PROVIDERS:-none}"
 export T3CODE_SERVER_BROWSER_SANDBOX=0
 # Name the environment after the sandbox in T3 (otherwise every one is "modal").
 export T3CODE_ENVIRONMENT_LABEL="${SBX_T3_LABEL:-$SBX_NAME}"
-T3_HOST=127.0.0.1; T3_EXTRA=()
-[ "${SBX_NETWORK:-}" = tailscale ] && T3_EXTRA+=(--tailscale-serve)
+T3_HOST=127.0.0.1; T3_EXTRA=(); T3_TAILSCALE_SERVE=false
+[ "${SBX_NETWORK:-}" = tailscale ] && { T3_EXTRA+=(--tailscale-serve); T3_TAILSCALE_SERVE=true; }
+[ "$T3_CUSTOM_FEED" = "1" ] && export T3CODE_RELEASE_BASE_URL="$T3_BASE"
+[ "$T3_USE_LAUNCHER" = "1" ] && t3_write_service_env
 rm -f /run/sbx/t3-healthy /run/sbx/t3-failed /run/sbx/t3-serve.pid
 mkdir -p /work
 log_off=$(( $( [ -f /var/log/t3.log ] && wc -c < /var/log/t3.log || echo 0 ) + 1 ))
@@ -107,7 +275,11 @@ if ! t3_wait_edge 60; then
 fi
 T3_CA_SUM=$(cksum < /etc/ssl/certs/ca-certificates.crt 2>/dev/null || true)
 state starting-t3
-setsid bash -c 'cd /work 2>/dev/null || cd /root; host="$1"; shift; while [ ! -e /run/sbx/stopping ]; do "$1" serve --host "$host" --port 3773 --base-dir /root/.t3 --no-browser "${@:2}" >>/var/log/t3.log 2>&1 & echo $! > /run/sbx/t3-serve.pid; wait $!; [ -e /run/sbx/stopping ] && break; [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }; echo "[sbx] t3 exited; restarting"; sleep 2; done' _ "$T3_HOST" "$T3_BIN" "${T3_EXTRA[@]}" 3>&- </dev/null >/dev/null 2>&1 &
+if [ "$T3_USE_LAUNCHER" = "1" ]; then
+  setsid bash -c 'cd /work 2>/dev/null || cd /root; fallback="$1"; while [ ! -e /run/sbx/stopping ]; do ver=$(jq -r ".activeVersion // empty" /root/.t3/runtime/service-state.json 2>/dev/null || true); bin="$fallback"; [ -n "$ver" ] && [ -x "/root/.t3/runtime/versions/$ver/t3" ] && bin="/root/.t3/runtime/versions/$ver/t3"; T3CODE_HOME=/root/.t3 "$bin" __service-launcher >>/var/log/t3.log 2>&1 & echo $! > /run/sbx/t3-serve.pid; wait $!; [ -e /run/sbx/stopping ] && break; [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }; echo "[sbx] t3 exited; restarting"; sleep 2; done' _ "$T3_BIN" 3>&- </dev/null >/dev/null 2>&1 &
+else
+  setsid bash -c 'cd /work 2>/dev/null || cd /root; host="$1"; shift; while [ ! -e /run/sbx/stopping ]; do "$1" serve --host "$host" --port 3773 --base-dir /root/.t3 --no-browser "${@:2}" >>/var/log/t3.log 2>&1 & echo $! > /run/sbx/t3-serve.pid; wait $!; [ -e /run/sbx/stopping ] && break; [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }; echo "[sbx] t3 exited; restarting"; sleep 2; done' _ "$T3_HOST" "$T3_BIN" "${T3_EXTRA[@]}" 3>&- </dev/null >/dev/null 2>&1 &
+fi
 for _ in $(seq 1 1500); do (exec 4<>/dev/tcp/127.0.0.1/3773) 2>/dev/null && break; [ -e /run/sbx/t3-failed ] && break; sleep 0.02; done
 T3_CODE=""
 for _ in $(seq 1 300); do

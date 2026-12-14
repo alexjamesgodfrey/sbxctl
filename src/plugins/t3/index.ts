@@ -67,16 +67,31 @@ export const normalizeVersion = (raw: string): string => {
 
 /** A version upstream releases: x.y.z, or with its nightly, preview, alpha, beta or rc tag. */
 const UPSTREAM_VERSION = /^\d+\.\d+\.\d+(-(nightly|preview|alpha|beta|rc)([.-][0-9A-Za-z.-]+)?)?$/
+/** A version from S3 Code's release feed (e.g. 0.1.16-s3.8). */
+const S3_VERSION = /^\d+\.\d+\.\d+-s3\.[0-9A-Za-z.-]+$/
 
 /**
  * "auto": the desktop app's version, where the releases are upstream's and have it. A fork's
  * (0.1.15-s3.4) is not among them, and would fail the image's download: the latest release then.
  */
-export const autoVersion = (desktop: string, releaseBaseUrl: string): string => {
+export const autoVersion = (
+  desktop: string,
+  releaseBaseUrl: string,
+  options?: { readonly fromS3?: boolean },
+): string => {
   const found = normalizeVersion(desktop)
-  if (!found || releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL || UPSTREAM_VERSION.test(found)) return found
-  say(`t3: the T3 app here is ${found}, which T3 Code's releases don't have (a fork's?), so sandboxes get the latest release; set sandbox.t3_version to pin one`)
-  return ""
+  if (!found) return ""
+  if (releaseBaseUrl === DEFAULT_RELEASE_BASE_URL) {
+    if (UPSTREAM_VERSION.test(found)) return found
+    say(`t3: the T3 app here is ${found}, which T3 Code's releases don't have (a fork's?), so sandboxes get the latest release; set sandbox.t3_version to pin one`)
+    return ""
+  }
+  if (options?.fromS3) {
+    if (S3_VERSION.test(found)) return found
+    say(`t3: the T3 app here is ${found}, which S3 Code's releases don't have, so sandboxes get the latest S3 Code release; set sandbox.t3_version to pin one`)
+    return ""
+  }
+  return found
 }
 
 export const normalizeReleaseBaseUrl = (raw: string): string => {
@@ -88,7 +103,8 @@ export const normalizeReleaseBaseUrl = (raw: string): string => {
 }
 
 /** Build the Docker layer that installs the standalone T3 release runtime, /usr/local/bin/t3
- * wrapper, and pre-migrated SQLite template. Falls back to npm when no version is pinned. */
+ * wrapper, and pre-migrated SQLite template. Resolves latest-linux*.yml on custom feeds or falls
+ * back to npm when unpinned on upstream. */
 export const buildT3ImageStep = (options: {
   readonly version: string
   readonly stripClient: boolean
@@ -96,35 +112,42 @@ export const buildT3ImageStep = (options: {
 }): ImageStep => {
   const ver = normalizeVersion(options.version)
   const base = normalizeReleaseBaseUrl(options.releaseBaseUrl)
-  if (!ver) {
+  if (!ver && base === DEFAULT_RELEASE_BASE_URL) {
     return { id: "t3", order: 40, commands: ["RUN npm i -g t3 && t3 --version"] }
   }
-  const tarName = `t3-${ver}-\${plat}.tar.gz`
+  const verExpr = ver || "${ver}"
   const stripClientCmd = options.stripClient
     ? 'rm -rf "$dest/client"; mkdir -p "$dest/client"; printf "<!doctype html><title>t3</title>\\n" > "$dest/client/index.html"; '
     : ""
+  const resolveVerCmd = ver
+    ? ""
+    : `ver=$(curl -fsSL "${base}/\${manifest}" | sed -n "s/^version:[[:space:]]*//p" | head -n1 | tr -d "\\047\\"\\r" | awk "{print \\$1}"); ` +
+      `[[ "$ver" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "could not resolve t3 version from ${base}/\${manifest}: $ver" >&2; exit 1; }; `
+  const feedMarkerCmd = base !== DEFAULT_RELEASE_BASE_URL ? `printf "%s\\n" "${base}" > /opt/t3/release-base-url; ` : ""
   const script =
-    'arch=$(uname -m); case "$arch" in x86_64|amd64) plat=linux-x64 ;; aarch64|arm64) plat=linux-arm64 ;; *) echo "unsupported arch: $arch" >&2; exit 1 ;; esac; ' +
+    'arch=$(uname -m); case "$arch" in x86_64|amd64) plat=linux-x64; manifest=latest-linux.yml ;; aarch64|arm64) plat=linux-arm64; manifest=latest-linux-arm64.yml ;; *) echo "unsupported arch: $arch" >&2; exit 1 ;; esac; ' +
+    resolveVerCmd +
     'tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; ' +
-    `tar="${tarName}"; ` +
-    `curl -fsSL "${base}/v${ver}/SHA256SUMS" -o "$tmp/SHA256SUMS"; ` +
+    `tar="t3-${verExpr}-\${plat}.tar.gz"; ` +
+    `curl -fsSL "${base}/v${verExpr}/SHA256SUMS" -o "$tmp/SHA256SUMS"; ` +
     'expected=$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\\*?${tar}$" "$tmp/SHA256SUMS" | head -n1 | tr -s "[:space:]" " " | cut -d" " -f1 || true); ' +
     '[ -n "$expected" ] || { echo "checksum missing for $tar" >&2; exit 1; }; ' +
-    `curl -fsSL "${base}/v${ver}/$tar" -o "$tmp/$tar"; ` +
+    `curl -fsSL "${base}/v${verExpr}/$tar" -o "$tmp/$tar"; ` +
     'printf "%s  %s\\n" "$expected" "$tmp/$tar" | sha256sum -c -; ' +
-    `dest="/opt/t3/runtime/versions/${ver}"; ` +
+    `dest="/opt/t3/runtime/versions/${verExpr}"; ` +
     'rm -rf "$dest"; mkdir -p "$dest"; ' +
     'tar -xzf "$tmp/$tar" -C "$dest" --strip-components=1 --no-same-owner; ' +
     stripClientCmd +
-    `printf "%s\\n" "${ver}" > "$dest/.install-complete"; ` +
+    `printf "%s\\n" "${verExpr}" > "$dest/.install-complete"; ` +
     '"$dest/t3" --version; ' +
-    `printf "%s\\n" "#!/bin/sh" "exec /opt/t3/runtime/versions/${ver}/t3 \\"\\$@\\"" > /usr/local/bin/t3; ` +
+    `printf "%s\\n" "#!/bin/sh" "exec /opt/t3/runtime/versions/${verExpr}/t3 \\"\\$@\\"" > /usr/local/bin/t3; ` +
     "chmod 755 /usr/local/bin/t3; " +
     'mkdir -p /opt/t3/template "$tmp/tpl"; ' +
     'T3CODE_NO_BROWSER=1 "$dest/t3" auth session list --base-dir "$tmp/tpl" >/dev/null; ' +
     'command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$tmp/tpl/userdata/statev2.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true; ' +
-    `cp "$tmp/tpl/userdata/statev2.sqlite" "/opt/t3/template/statev2-${ver}.sqlite"; ` +
-    `chmod 644 "/opt/t3/template/statev2-${ver}.sqlite"; ` +
+    `cp "$tmp/tpl/userdata/statev2.sqlite" "/opt/t3/template/statev2-${verExpr}.sqlite"; ` +
+    `chmod 644 "/opt/t3/template/statev2-${verExpr}.sqlite"; ` +
+    feedMarkerCmd +
     "chmod -R a+rX /opt/t3"
 
   return {
@@ -134,10 +157,16 @@ export const buildT3ImageStep = (options: {
   }
 }
 
-const t3Exec = (ver: string) =>
-  ver
-    ? `T3_CMD=${sq(`/opt/t3/runtime/versions/${ver}/t3`)}; [ -x "$T3_CMD" ] || T3_CMD=${sq(`/root/.t3/runtime/versions/${ver}/t3`)}; [ -x "$T3_CMD" ] || T3_CMD=t3; "$T3_CMD"`
-    : "t3"
+const t3Exec = (ver: string) => {
+  const fallback = ver
+    ? `[ -x "$T3_CMD" ] || T3_CMD=${sq(`/opt/t3/runtime/versions/${ver}/t3`)}; [ -x "$T3_CMD" ] || T3_CMD=${sq(`/root/.t3/runtime/versions/${ver}/t3`)}; `
+    : ""
+  return (
+    `_t3_v=$(sed -n 's/.*"activeVersion"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' /root/.t3/runtime/service-state.json 2>/dev/null | head -n1); ` +
+    `T3_CMD=""; [ -n "$_t3_v" ] && [ -x "/root/.t3/runtime/versions/$_t3_v/t3" ] && T3_CMD="/root/.t3/runtime/versions/$_t3_v/t3"; ` +
+    `${fallback}[ -x "$T3_CMD" ] || T3_CMD=t3; "$T3_CMD"`
+  )
+}
 
 /** Stand-ins for what the plugin asks this machine (tests). */
 export interface T3Overrides {
@@ -186,14 +215,41 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
   const autoPair = options.autoPair ?? true
   const autoConfirm = options.autoConfirm ?? true
   const stripClient = options.stripClient ?? false
-  const releaseBaseUrl = normalizeReleaseBaseUrl(
-    options.releaseBaseUrl ?? process.env.T3CODE_RELEASE_BASE_URL ?? DEFAULT_RELEASE_BASE_URL,
-  )
+  const explicitReleaseBaseUrl =
+    options.releaseBaseUrl !== undefined
+      ? normalizeReleaseBaseUrl(options.releaseBaseUrl)
+      : process.env.T3CODE_RELEASE_BASE_URL?.trim()
+        ? normalizeReleaseBaseUrl(process.env.T3CODE_RELEASE_BASE_URL)
+        : undefined
   if (options.version !== undefined && options.version !== "auto") {
     normalizeVersion(options.version)
   }
-  let version: string | undefined
-  // "auto" with no desktop app to go by is "": the sandbox then keeps the version it has.
+  let detectedDesktop: string | undefined
+  let warnedUpstreamPin = false
+  const resolveRelease = (ctx?: { readonly registry?: { readonly t3ReleaseBaseUrl?: string } }) => {
+    const registryBase = ctx?.registry?.t3ReleaseBaseUrl?.trim()
+    if (options.version !== undefined && options.version !== "auto") {
+      const ver = normalizeVersion(options.version)
+      if (!explicitReleaseBaseUrl && registryBase && UPSTREAM_VERSION.test(ver)) {
+        if (!warnedUpstreamPin) {
+          warnedUpstreamPin = true
+          say(`t3: sandbox.t3_version is pinned to upstream ${ver} while [s3] is enabled; using T3 Code's releases for ${ver} (set sandbox.t3_version = "auto" for S3 Code builds)`)
+        }
+        return { version: ver, releaseBaseUrl: DEFAULT_RELEASE_BASE_URL }
+      }
+      return {
+        version: ver,
+        releaseBaseUrl: normalizeReleaseBaseUrl(explicitReleaseBaseUrl ?? registryBase ?? DEFAULT_RELEASE_BASE_URL),
+      }
+    }
+    const fromS3 = !explicitReleaseBaseUrl && Boolean(registryBase)
+    const releaseBaseUrl = normalizeReleaseBaseUrl(explicitReleaseBaseUrl ?? registryBase ?? DEFAULT_RELEASE_BASE_URL)
+    detectedDesktop ??= (overrides.desktopVersion ?? desktopVersion)()
+    return {
+      version: autoVersion(detectedDesktop, releaseBaseUrl, { fromS3 }),
+      releaseBaseUrl,
+    }
+  }
   const providers = { ...T3_PROVIDERS, ...options.providers }
   /** The agents T3 has a provider for. One it doesn't know gets no provider and no first-boot
    * thread here; it is still an agent everywhere else. */
@@ -202,7 +258,6 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
    * to gets none: nobody has yet, so the thread would only fail. */
   const welcomed = (ctx: SandboxContext) =>
     known(ctx).flatMap((a) => (a.signIn ? [] : [{ name: a.name, provider: providers[a.id]!, ...(a.model ? { model: a.model } : {}) }]))
-  const pinned = () => (version ??= (options.version ?? "auto") === "auto" ? autoVersion((overrides.desktopVersion ?? desktopVersion)(), releaseBaseUrl) : normalizeVersion(options.version!))
 
   const earlyPair = new Map<string, Promise<ExecResult>>()
   const startupUrlsByReg = new WeakMap<object, Map<string, string>>()
@@ -212,11 +267,11 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     return m
   }
 
-  const pairCommand = (name: string, tailscale: boolean) =>
-    `${t3Exec(pinned())} pair ${tailscale ? "--tailscale" : ""} --ttl 15m --label ${sq(`sbx ${name}`)} ${BASE} 2>&1`
+  const pairCommand = (ctx: SandboxContext, name: string, tailscale: boolean) =>
+    `${t3Exec(resolveRelease(ctx).version)} pair ${tailscale ? "--tailscale" : ""} --ttl 15m --label ${sq(`sbx ${name}`)} ${BASE} 2>&1`
 
-  const desktopSessions = async (instance: Instance) =>
-    Number((await instance.exec(`${t3Exec(pinned())} auth session list ${BASE} 2>/dev/null | grep -c '| desktop |'`, { timeoutSeconds: 30 })).stdout.trim() || 0)
+  const desktopSessions = async (ctx: SandboxContext, instance: Instance) =>
+    Number((await instance.exec(`${t3Exec(resolveRelease(ctx).version)} auth session list ${BASE} 2>/dev/null | grep -c '| desktop |'`, { timeoutSeconds: 30 })).stdout.trim() || 0)
 
   /** Mint a pairing link and, on a Mac running T3 Code, open it so T3 adds the environment. */
   const pair = async (ctx: SandboxContext, instance: Instance, open: boolean, retry = true): Promise<void> => {
@@ -224,7 +279,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     const network = ctx.registry.network
     const label = network?.hostname(name) ?? name
     const watchConfirm = open && autoPair && process.platform === "darwin" && autoConfirm
-    const before = watchConfirm && !ctx.sandbox.firstBoot ? await desktopSessions(instance) : 0
+    const before = watchConfirm && !ctx.sandbox.firstBoot ? await desktopSessions(ctx, instance) : 0
     const startupUrls = startupUrlsFor(ctx)
     const cachedUrl = retry ? startupUrls.get(name) : undefined
     if (cachedUrl) startupUrls.delete(name)
@@ -234,7 +289,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     } else {
       const pending = retry ? earlyPair.get(name) : undefined
       if (pending) earlyPair.delete(name)
-      const r = pending ? await pending : await instance.exec(pairCommand(name, network?.kind === "tailscale"))
+      const r = pending ? await pending : await instance.exec(pairCommand(ctx, name, network?.kind === "tailscale"))
       const found = /^Pairing URL:\s*(\S+)/m.exec(r.stdout)
       if (r.code !== 0 || !found) return ctx.say(`pairing failed:\n${r.stdout}${r.stderr}`)
       pairingUrl = found[1]!
@@ -254,7 +309,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
         if (result === "clicked") {
           // Confirming only starts T3's pairing; make sure it actually connected.
           for (let i = 0; i < 60; i++) {
-            if ((await desktopSessions(instance)) > before) return ctx.say(`added ${label} to T3 Code (confirmed its prompt for ${origin})`)
+            if ((await desktopSessions(ctx, instance)) > before) return ctx.say(`added ${label} to T3 Code (confirmed its prompt for ${origin})`)
             await sleep(500)
           }
           if (retry) {
@@ -292,31 +347,45 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       ctx.registry.clientPorts.push({ name: "t3", port: PORT })
       ctx.registry.sessionSources.push({ harness: "t3", command: "python3 /run/sbx/sessions.d/t3.py" })
     },
-    image: () => [buildT3ImageStep({ version: pinned(), stripClient, releaseBaseUrl })],
-    sandbox: () => ({ env: { T3CODE_SERVER_BROWSER_SANDBOX: "0" } }),
-    guest: (ctx) => ({
-      env: {
-        SBX_T3_VERSION: pinned(),
-        SBX_T3_PROVIDERS: [...new Set(known(ctx).map((a) => providers[a.id]!))].join(" "),
-        SBX_T3_LABEL: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
-        SBX_WELCOME_THREADS: (options.welcomeThreads ?? false) ? "1" : "0",
-        SBX_T3_STRIP_CLIENT: stripClient ? "1" : "0",
-        ...(releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL ? { SBX_T3_RELEASE_BASE_URL: releaseBaseUrl } : {}),
-      },
-      // For the first-boot threads: [{ name, provider, model? }].
-      files: [
-        { path: "/run/sbx/t3/agents.json", content: JSON.stringify(welcomed(ctx)) },
-        { path: "/run/sbx/sessions.d/t3.py", content: sessions },
-        { path: "/run/sbx/t3/ca-watch.sh", content: caWatch, mode: "700" },
-      ],
-      steps: [
-        { kind: "boot", order: 80, name: "t3", script: boot },
-        { kind: "stop", order: 10, name: "t3", script: stop },
-        { kind: "post", order: 5, name: "t3-project", script: postProject },
-        { kind: "post", order: 25, name: "t3-welcome", script: postWelcome },
-        { kind: "activity", name: "t3", script: activity },
-      ],
-    }),
+    image: (ctx) => {
+      const { version, releaseBaseUrl } = resolveRelease(ctx)
+      return [buildT3ImageStep({ version, stripClient, releaseBaseUrl })]
+    },
+    sandbox: (ctx) => {
+      const { releaseBaseUrl } = resolveRelease(ctx)
+      return {
+        env: {
+          T3CODE_SERVER_BROWSER_SANDBOX: "0",
+          ...(releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL ? { T3CODE_RELEASE_BASE_URL: releaseBaseUrl } : {}),
+        },
+      }
+    },
+    guest: (ctx) => {
+      const { version, releaseBaseUrl } = resolveRelease(ctx)
+      return {
+        env: {
+          SBX_T3_VERSION: version,
+          SBX_T3_PROVIDERS: [...new Set(known(ctx).map((a) => providers[a.id]!))].join(" "),
+          SBX_T3_LABEL: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
+          SBX_WELCOME_THREADS: (options.welcomeThreads ?? false) ? "1" : "0",
+          SBX_T3_STRIP_CLIENT: stripClient ? "1" : "0",
+          ...(releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL ? { SBX_T3_RELEASE_BASE_URL: releaseBaseUrl } : {}),
+        },
+        // For the first-boot threads: [{ name, provider, model? }].
+        files: [
+          { path: "/run/sbx/t3/agents.json", content: JSON.stringify(welcomed(ctx)) },
+          { path: "/run/sbx/sessions.d/t3.py", content: sessions },
+          { path: "/run/sbx/t3/ca-watch.sh", content: caWatch, mode: "700" },
+        ],
+        steps: [
+          { kind: "boot", order: 80, name: "t3", script: boot },
+          { kind: "stop", order: 10, name: "t3", script: stop },
+          { kind: "post", order: 5, name: "t3-project", script: postProject },
+          { kind: "post", order: 25, name: "t3-welcome", script: postWelcome },
+          { kind: "activity", name: "t3", script: activity },
+        ],
+      }
+    },
     bootEvent: (ctx, instance, event, { pair: wanted, open }) => {
       if (options.app === false) return
       if (event.startsWith("t3:pair-url:")) {
@@ -333,7 +402,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       if (!earlyPair.has(ctx.sandbox.name)) {
         earlyPair.set(
           ctx.sandbox.name,
-          instance.exec(pairCommand(ctx.sandbox.name, false)).catch((e) => ({ code: 1, stdout: "", stderr: String(e) })),
+          instance.exec(pairCommand(ctx, ctx.sandbox.name, false)).catch((e) => ({ code: 1, stdout: "", stderr: String(e) })),
         )
       }
     },
