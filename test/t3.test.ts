@@ -1007,10 +1007,28 @@ describe.skipIf(!hasPython)("pre-sleep T3 thread status snapshot", () => {
     )
     expect(beforeState.sleepThreads).toEqual([{ threadId: "t2", status: "paused", updatedAt: "2026-12-13T09:10:00Z" }])
 
-    // reportT3SleepStatus posts captured threads to control plane when reachable.
+    // reportT3SleepStatus posts captured threads to control plane when reachable, and skips when unreachable.
     const posted: Array<{ command: string; stdin?: string }> = []
+    let scriptRan = 0
     await reportT3SleepStatus({
       config: () => ({ v: 1, version: "0.5.47", commit: "", profile: "dev", sandbox: "api", owner: "cole", bootId: "b1", repo: null, branch: null, workdir: "/work/app", api: "https://sbx.example.com" }),
+      reachable: () => ({ ok: false, why: "no token" }),
+      exists: () => true,
+      runScript: () => {
+        scriptRan += 1
+        return { ok: true, stdout: "[]" }
+      },
+      ask: (async () => {
+        posted.push({ command: "unexpected" })
+        return { ok: true }
+      }) as typeof import("../src/guest/api.ts").ask,
+    })
+    expect(scriptRan).toBe(0)
+    expect(posted).toEqual([])
+
+    await reportT3SleepStatus({
+      config: () => ({ v: 1, version: "0.5.47", commit: "", profile: "dev", sandbox: "api", owner: "cole", bootId: "b1", repo: null, branch: null, workdir: "/work/app", api: "https://sbx.example.com" }),
+      reachable: () => ({ ok: true, token: "test-token" }),
       exists: () => true,
       runScript: () => ({ ok: true, stdout: '[{"threadId":"t3","status":"completed","updatedAt":"2026-12-13T09:12:00Z"}]' }),
       ask: (async (_cfg: unknown, command: string, _args: ReadonlyArray<string>, _opts?: Record<string, unknown>, stdin?: string) => {

@@ -13,6 +13,7 @@ const DEFAULT_DB = "/root/.t3/userdata/statev2.sqlite"
 
 export interface ReportT3SleepStatusDeps {
   readonly config?: () => GuestConfig
+  readonly reachable?: typeof reachable
   readonly ask?: typeof ask
   readonly exists?: (path: string) => boolean
   readonly runScript?: (scriptPath: string) => { readonly ok: boolean; readonly stdout: string }
@@ -23,7 +24,7 @@ export interface ReportT3SleepStatusDeps {
 export const reportT3SleepStatus = async (deps: ReportT3SleepStatusDeps = {}): Promise<void> => {
   try {
     const config = (deps.config ?? readConfig)()
-    if (!reachable(config).ok) return
+    if (!(deps.reachable ?? reachable)(config).ok) return
     const exists = deps.exists ?? existsSync
     const scriptPath = deps.scriptPath ?? DEFAULT_SCRIPT
     const dbPath = deps.dbPath ?? DEFAULT_DB
