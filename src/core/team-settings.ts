@@ -36,6 +36,7 @@ const FILE_ONLY_SECTIONS = new Set([
   "cron", // what wakes sandboxes on their schedules, with its own role and secrets
   "knowledge", // where a team's knowledge is kept, and the sign-in that reaches it
   "control", // where people's machines send their commands
+  "plugins", // external plugin code that runs on the host
 ])
 const FILE_ONLY_KEYS = new Set([
   // Credentials the control plane uses to reach the team's accounts.

@@ -129,11 +129,13 @@ is used; see [Providers](#providers). `sbx profile ls` shows each profile's plug
 Config lives in `~/.config/sbx/`, in one of two forms. If `sbxctl.config.ts` exists it is used and
 `config.toml` is ignored.
 
-- **`config.toml`**: the built-in plugins, declared as data ([examples/config.toml](examples/config.toml)).
+- **`config.toml`**: the built-in plugins declared as data ([examples/config.toml](examples/config.toml)),
+  plus external plugins loaded from source links (`[profiles.P.plugins.NAME]` or `sbx plugin add SOURCE`;
+  git URLs, GitHub `owner/repo`, npm packages, URLs, or local paths — see [docs/plugins.md](docs/plugins.md#using-a-plugin)).
   Every section and its default is in [src/core/toml.ts](src/core/toml.ts). Layering: built-in defaults ←
-  `[defaults.*]` ← `[profiles.P.*]`. The provider is Modal or exe.dev (see [Providers](#providers)).
+  `[defaults.*]` ← `[profiles.P.*]`. The provider is Modal, exe.dev or AWS Nitro (see [Providers](#providers)).
 - **`sbxctl.config.ts`**: config as code ([examples/sbxctl.config.ts](examples/sbxctl.config.ts)), which
-  you need for plugins of your own or another provider. It needs no `package.json`:
+  you need for custom providers, local Docker, or programmatic config. It needs no `package.json`:
   `import … from "sbxctl"` resolves to the sbxctl that is running. A profile has exactly the plugins you
   list; nothing is on by default. `defaults` is shared: a profile's own settings win, and its plugins are
   added after the shared ones. A plugin can be in a profile once.

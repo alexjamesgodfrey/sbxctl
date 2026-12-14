@@ -15,10 +15,9 @@ otherwise), `files` (the configuration files in effect here, each `whose`: `your
 
 There are two forms, and a machine uses one:
 
-- **`config.toml`**: settings as data. This is the form to write, and the one `sbx profile set`
+- **`config.toml`**: settings as data, plus external plugins loaded from source links (`[profiles.NAME.plugins.*]` or `sbx plugin add`). This is the form to write, and the one `sbx profile set`
   changes.
-- **`sbxctl.config.ts`**: configuration as code, for plugins of the person's own, another
-  provider, or local Docker. When it exists it is used and `config.toml` is ignored. `sbx profile
+- **`sbxctl.config.ts`**: configuration as code, for custom providers, local Docker, or programmatic config. When it exists it is used and `config.toml` is ignored. `sbx profile
   set` refuses it: edit the code. It is a program the person wrote, so change it only as asked.
 
 A configuration a teammate sent is added to the person's with `sbx config import FILE` (`sbx skill
@@ -322,6 +321,22 @@ channels = ["dev", "handoff"]
 wake_on_inbox = true
 ```
 
+External plugins from a source link (like Python packages, without switching to `sbxctl.config.ts` or editing sbxctl's code). Sources can be a git URL (`https://github.com/org/repo#v1`, `git+https://...@ref#subdirectory=sub`, `github:org/repo`, `org/repo#ref`, or a GitHub `/tree/` link), an npm package (`npm:sbxctl-plugin-foo@^1`, `@scope/pkg`), a direct `.ts`/`.js` or `.tar.gz` URL, or a local path (`./plugins/dotfiles`). Remote sources are cached under `<stateDir>/plugins` (`SBX_PLUGINS_DIR` overrides) and `import ... from "sbxctl"` resolves to the running sbxctl. Also `sbx plugin add|ls|update|rm`:
+
+```toml
+[profiles.work.plugins.dotfiles]
+source = "https://github.com/you/sbxctl-plugin-dotfiles#v1.0.0"
+# optional: enabled = false (turns off one from [defaults.plugins]), path = "subdir", export = "dotfiles"
+
+[profiles.work.plugins.dotfiles.options]
+repo = "you/dotfiles"
+install = "install.sh"
+
+# Shorthand when no options are needed:
+[defaults.plugins]
+motd = "https://github.com/acme/sbx-plugin-motd#v1"
+```
+
 To hold a profile's sandboxes to a list of destinations, for ones that run with nobody watching.
 They then reach these, the hosts their credentials are for (GitHub, a model's key, each
 `egress.header`), and nothing else, so list what the work needs (package registries too). A
@@ -472,6 +487,7 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   and `[defaults.state]` (where all of it is kept); a profile in the file wins over one of the
   same name made there.
 - **Trust.** `sbx trust`, for a repo's config.
+- **External plugins.** `[plugins.*]` and `sbx plugin add` / `sbx plugin update` fetch and run third-party TypeScript/JavaScript code on this machine: install, add, or update an external plugin only when the person asks, and never from a source they did not name. In a repo's `.sbxctl/config.toml`, `[plugins.*]` pins trust to the config (and any repo-local plugin files). On a control plane, `[plugins.*]` is config-file-only and never changeable over a remote sign-in.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
   machine: change them when asked.
 - **Their welcome.** `welcome.enabled`, `welcome.prompt` and `welcome.threads` are each person's

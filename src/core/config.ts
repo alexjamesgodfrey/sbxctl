@@ -22,6 +22,7 @@ import type { CronProvider } from "./cron-provider.ts"
 import { controlOff, served } from "./served.ts"
 import { controlProvider, type Control } from "../control/provider.ts"
 import type { StateProvider } from "./state-provider.ts"
+import { ensureSelfPlugin } from "./external-plugins.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
 
 export interface ProfileConfig {
@@ -440,17 +441,8 @@ export const missingBase = (name: string, base: string, source: string): never =
 
 /** `import ... from "sbxctl"` in a config (and in plugin packages it imports) resolves to this
  * running sbxctl, so a config needs no package.json and everything shares one copy. */
-let registered = false
 const importConfig = async (file: string): Promise<ConfigInput> => {
-  if (!registered) {
-    Bun.plugin({
-      name: "sbxctl-self",
-      setup(build) {
-        build.module("sbxctl", async () => ({ exports: await import("../index.ts"), loader: "object" }))
-      },
-    })
-    registered = true
-  }
+  ensureSelfPlugin()
   const module = (await import(file)) as { default?: ConfigInput }
   if (!module.default?.profiles) throw new SbxError({ message: `${file}: export default defineConfig({ profiles: {...} })` })
   return module.default
@@ -462,7 +454,8 @@ export const loadUser = async (): Promise<Root | null> => {
   if (existsSync(code)) return rootFromInput(code, await importConfig(code))
   const toml = join(CONFIG_DIR, "config.toml")
   if (!existsSync(toml)) return null
-  const { tomlRoot } = await import("./toml.ts")
+  const { preloadTomlPlugins, tomlRoot } = await import("./toml.ts")
+  await preloadTomlPlugins(toml)
   return tomlRoot(toml)
 }
 
@@ -470,7 +463,8 @@ export const loadUser = async (): Promise<Root | null> => {
 export const loadRepo = async (source: RepoSource, user: Root | null): Promise<Root> => {
   const bases = knownAs(source.root)?.bases ?? {}
   if (source.kind === "ts") return rootFromInput(source.file, await importConfig(source.file), { user, repo: source, bases })
-  const { repoTomlRoot } = await import("./toml.ts")
+  const { preloadRepoTomlPlugins, repoTomlRoot } = await import("./toml.ts")
+  await preloadRepoTomlPlugins(source, user)
   return repoTomlRoot(source, user, bases)
 }
 

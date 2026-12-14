@@ -40,6 +40,7 @@ export const NO_PROVIDER = new Set([
   "commands",
   "ls",
   "profile",
+  "plugin",
   "doorman",
   "serve",
   "login",

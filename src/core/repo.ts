@@ -24,6 +24,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
+import { localPluginPathsInToml } from "./external-plugins.ts"
 import { STATE_DIR } from "./host.ts"
 
 export const REPO_DIR = ".sbxctl"
@@ -232,6 +233,13 @@ export const contentHash = (source: RepoSource): string => {
     for (const path of inside.filter((p) => /\.(ts|tsx|mts|js|mjs)$/.test(p)).flatMap(importedBy)) {
       if (!path.startsWith(`${dir}/`)) add(`import:${path.slice(source.root.length + 1)}`, path.replace(/\?$/, ""))
     }
+  } else {
+    try {
+      const parsed = parse(readFileSync(source.file, "utf8")) as Record<string, any>
+      for (const path of localPluginPathsInToml(parsed, dirname(source.file), source.root)) {
+        if (!path.startsWith(`${dir}/`)) add(`plugin:${path.slice(source.root.length + 1)}`, path)
+      }
+    } catch {}
   }
   return hash.digest("hex")
 }

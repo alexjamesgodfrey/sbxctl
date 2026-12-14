@@ -11,6 +11,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { parse } from "smol-toml"
 import { loadRoot } from "./config.ts"
+import { PLUGIN_DECL_KEYS, PLUGIN_DECL_NAME_RE } from "./external-plugins.ts"
 import { CONFIG_DIR, STATE_DIR } from "./host.ts"
 import { findRepo, trustOf, type RepoSource } from "./repo.ts"
 import { FILE_KEYS, isSetting, PROFILE_KEYS, SETTABLE } from "./settings.ts"
@@ -167,6 +168,11 @@ export const lockedPatternProblem = (raw: string): string | undefined => {
     if (/^[\w.-]+$/.test(key)) return undefined
     return `"${raw}" in locked is not a valid repo name`
   }
+  if (section === "plugins") {
+    if (!key) return `write "plugins.*" to lock every external plugin, or "plugins.<name>" for one plugin`
+    if (PLUGIN_DECL_NAME_RE.test(key)) return undefined
+    return `"${raw}" in locked is not a valid plugin name`
+  }
   if (isSetting(section, key)) return undefined
   if (canonical.startsWith("mcp.servers.")) return `write "mcp.servers" to lock [mcp.servers], or "mcp.*" for all of [mcp]`
   if (canonical.startsWith("opencode.providers.")) return `write "opencode.providers" to lock [opencode.providers], or "opencode.*" for all of [opencode]`
@@ -218,6 +224,25 @@ const unknownIn = (table: Table, at: string, add: (setting: string, message: str
     }
     if (section === "repo") {
       repos(value, "repo")
+      continue
+    }
+    if (section === "plugins") {
+      for (const [pluginName, cfg] of Object.entries(value)) {
+        if (!PLUGIN_DECL_NAME_RE.test(pluginName)) {
+          add(`plugins.${pluginName}`, `[${at}.plugins.${pluginName}] is not a valid plugin name (letters, digits, dots, dashes and underscores)`, "error")
+          continue
+        }
+        if (typeof cfg === "string" || cfg === false) continue
+        if (!isTable(cfg)) {
+          add(`plugins.${pluginName}`, `[${at}.plugins.${pluginName}] must be a table with source = "...", a source string, or false`, "error")
+          continue
+        }
+        for (const key of Object.keys(cfg)) {
+          if (!(PLUGIN_DECL_KEYS as ReadonlyArray<string>).includes(key)) {
+            add(`plugins.${pluginName}.${key}`, `[${at}.plugins.${pluginName}] has ${key}, which is not a setting sbx knows, so it is ignored.${meant(key, PLUGIN_DECL_KEYS)}`)
+          }
+        }
+      }
       continue
     }
     // Each server's own keys are checked when the profile is resolved (plugins/mcp).
