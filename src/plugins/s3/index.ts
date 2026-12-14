@@ -306,6 +306,22 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     kind: "client",
     register: (ctx) => {
       if (!ctx.registry.clientPorts.some((port) => port.name === "t3")) throw new Error("s3: needs the T3 server in sandboxes: [t3] enabled = true")
+      // The tunnel S3 Connect gives the sandbox's T3 server: an address any machine reaches it at
+      // (plugins/t3-link links T3 servers through it). Its name comes once the tunnel connects,
+      // seconds after the link.
+      ;(ctx.registry.clientAddresses ??= []).push({
+        name: "t3",
+        url: async (_sandbox, instance) => {
+          for (let attempt = 0; attempt < 15; attempt++) {
+            const state = await ask(instance, "state").catch(() => null)
+            if (!state || state.linked !== true || state.linkRevoked === true || state.relayUrl !== relay || state.managedTunnelActive !== true) return undefined
+            const host = typeof state.tunnelHostname === "string" ? state.tunnelHostname.trim() : ""
+            if (/^[a-z0-9.-]+$/i.test(host)) return `https://${host}`
+            await pause(2_000)
+          }
+          return undefined
+        },
+      })
     },
     image: () => [
       {

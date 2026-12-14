@@ -62,7 +62,7 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
 3. **Pass `--no-open` to `sbx up`, `sbx pair` and `sbx preview`** unless the person asked to have
    the sandbox in their apps. Without it sbx opens a pairing prompt in T3 Code on the person's
    machine, quits and relaunches Rex.app there, and, where `[codex_app]` is on, adds the sandbox
-   to the Codex desktop app.
+   to the Codex desktop app, and where `[t3_link]` is on, links T3 Code there to it.
 4. **An awake sandbox costs money.** When you wake a sandbox for a task and nobody else is using
    it, put it back to sleep when you are done. A sandbox also sleeps by itself when it is idle (30
    minutes by default).
@@ -166,6 +166,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx tag NAME [KEY=VALUE...] [--rm KEY]` | notes on it, as tags |
 | `sbx setup NAME` | run the setup scripts again |
 | `sbx pair NAME` | add it to the person's apps again, when they ask |
+| `sbx t3-link ls`, `sbx t3-link add NAME [--access MODE]`, `sbx t3-link rm NAME` | the agents in the person's T3 Code (S3 Code) working in sandboxes: a link per sandbox, made by `sbx up` once `t3_link.enabled` is on (`t3_link.access`: what they may do there). Exist only while it is on |
 | `sbx snapshot NAME`, `sbx restore NAME [SNAPSHOT]` | snapshot it while it runs; roll it back |
 | `sbx preview [BRANCH]`, `sbx preview ls`, `sbx preview rm NAME` | a sandbox for one branch, to look at the app |
 | `sbx wake NAME --cron "..."`, `sbx wake` | when it wakes by itself (`sbx skill show schedules`) |

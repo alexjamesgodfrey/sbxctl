@@ -284,9 +284,10 @@ export const pluginOperations = (commands: ReadonlyArray<{ readonly plugin: stri
         const optional = token.startsWith("[")
         const many = token.includes("...")
         const key = many ? plural(positionalKey(token)) : positionalKey(token)
+        const about = command.positionalsAbout?.[token.replace(/[[\].]/g, "")] ?? key
         return {
           key,
-          schema: many ? { type: "array", items: { type: "string" }, description: key } : { type: "string", description: key },
+          schema: many ? { type: "array", items: { type: "string" }, description: about } : { type: "string", description: about },
           required: !optional,
           positional: true,
           emit: (value, words) => words.push(...listOf(value).map(text)),

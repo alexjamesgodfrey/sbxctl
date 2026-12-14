@@ -20,7 +20,7 @@ import { parse, stringify } from "smol-toml"
 import { CODEX_MODEL } from "../plugins/codex/index.ts"
 import { OPENCODE_VERSION } from "../plugins/opencode/index.ts"
 import { GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
-import { antigravity, aws, board, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
+import { antigravity, aws, board, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, t3Link, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
 import { DEFAULT_SANDBOX_CAN } from "../control/board-token.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
@@ -206,6 +206,11 @@ export const DEFAULTS: Record<string, Section> = {
   // project folders; needs [ssh] and [codex]. Yours to choose, per machine: nothing of it is in a
   // sandbox.
   codex_app: { enabled: false },
+  // Linked environments: T3 Code on your machine (S3 Code) is linked to each sandbox's T3 server,
+  // so its agents can work there; needs [t3]. access: what they may do there, T3's modes
+  // ("full-access", "auto", "auto-accept-edits", "approval-required", "read-only"). Yours, per
+  // machine: the link is in your T3 Code.
+  t3_link: { enabled: false, access: "full-access" },
   // header: tokens for other services, added outside the sandbox. allow: hold sandboxes to a list
   // of destinations, domains ("*.example.com": its subdomains) and CIDRs; with it they reach
   // these, the hosts their credentials are for, and nothing else. false: no list, anywhere.
@@ -337,6 +342,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
   "codex_app.enabled",
+  "t3_link.enabled", "t3_link.access",
   "browse.lend", "browse.context",
   "git.name", "git.email",
   "s3.account",
@@ -941,6 +947,8 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
             ...(c.s3!.account ? { account: String(c.s3!.account) } : {}),
           })
         }),
+      // After [s3]: its tunnel is the address a link tries first.
+      c.t3_link!.enabled === true && checked("[t3_link]", () => t3Link({ access: String(c.t3_link!.access) as never })),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
       c.telemetry!.enabled === true &&
         checked("[telemetry]", () =>

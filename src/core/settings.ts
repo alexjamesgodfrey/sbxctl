@@ -188,6 +188,9 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "rex.app_relaunch": "quit and relaunch Rex.app when its host list changes, which is how it learns of a sandbox (yours, per machine)",
   "rex.app": "false: leave Rex.app on this machine alone; sandboxes keep their Rex server (yours, per machine)",
 
+  "t3_link.enabled": "linked environments: T3 Code on this machine (S3 Code) is linked to each sandbox's T3 server at `sbx up`, so its agents can list, start and message threads there and delegate tasks to it; S3 Code links the sandboxes it opens through a control plane itself. Needs [t3] (yours, per machine)",
+  "t3_link.access": "what this machine's agents may do in a linked sandbox: \"read-only\" (read its threads, start and change nothing), or the most a thread they start there may do, T3's modes \"approval-required\", \"auto-accept-edits\", \"auto\" and \"full-access\" (the default). A sandbox linked before a change is linked again at its next `sbx up` (yours, per machine)",
+
   "codex_app.enabled": "the Codex desktop app on this machine gets each sandbox as a remote connection, its repos as project folders; needs [ssh] and [codex] (yours, per machine)",
 
   "knowledge.backend": "where the profile keeps what should outlast its sandboxes, by repo and by person: \"local\" (a directory on this machine), \"s3\" (a bucket a team shares) or \"modal\" (a Modal Volume v2 in the profile's Modal workspace)",
