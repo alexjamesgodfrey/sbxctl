@@ -433,7 +433,6 @@ export const createK8sClient = (options: K8sClientOptions) => {
       return items.length
     }
     let deletedCount: number | undefined
-    let deletedInitial: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string } | undefined
     if (NO_DELETE_COLLECTION.has(spec.plural)) {
       deletedCount = await fallbackIndividual()
     } else {
@@ -445,19 +444,18 @@ export const createK8sClient = (options: K8sClientOptions) => {
         throw await parseStatusError(res, `deleting ${kind} matching ${labelSelector}`)
       } else {
         try {
-          const parsed = JSON.parse(await res.text().catch(() => "")) as { items?: KubeObject[]; metadata?: { resourceVersion?: string } }
-          if (Array.isArray(parsed.items)) {
-            deletedCount = parsed.items.length
-            if (parsed.metadata?.resourceVersion) deletedInitial = { items: parsed.items, resourceVersion: String(parsed.metadata.resourceVersion) }
-          }
+          const parsed = JSON.parse(await res.text().catch(() => "")) as { items?: KubeObject[] }
+          if (Array.isArray(parsed.items)) deletedCount = parsed.items.length
         } catch {}
       }
     }
     if (!opts.wait || deletedCount === 0) return
+    // Do not seed watch() from DELETECOLLECTION's response: synchronously-deleted objects
+    // (such as Pending pods) are already gone at that RV and never emit DELETED events afterward.
     const remaining = new Set<string>()
     const gone = await watch(
       kind,
-      { labelSelector, ...(opts.namespace ? { namespace: opts.namespace } : {}), ...(deletedInitial ? { initial: deletedInitial } : {}) },
+      { labelSelector, ...(opts.namespace ? { namespace: opts.namespace } : {}) },
       (ev) => {
         if (ev.type === "INITIAL") {
           remaining.clear()

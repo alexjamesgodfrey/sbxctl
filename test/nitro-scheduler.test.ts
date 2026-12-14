@@ -337,6 +337,76 @@ describe("NitroSchedulerRegistry: informer, Peak-50 RV/tombstones/leases, evicti
     reg.stopInformer("c1")
   })
 
+  test("deleteBySelector performs a fresh post-delete list and completes immediately for synchronously deleted Pending pods", async () => {
+    const dir = mkTmpDir("sbx-k8s-del-")
+    const seen: string[] = []
+    let mode: "sync" | "terminating" = "sync"
+
+    const k8s = createK8sClient({
+      cluster: "del-test",
+      namespace: "sbx",
+      ownKubeconfig: join(dir, "kc"),
+      tokenFile: join(dir, "tok"),
+      tokenKeptMs: 600_000,
+      aws: {
+        describeCluster: async () => ({
+          endpoint: "https://k8s.example.test",
+          certificateAuthority: { data: Buffer.from("ca").toString("base64") },
+        }),
+        eksToken: async () => "tok",
+      } as any,
+      fetch: async (url, init) => {
+        const method = init?.method ?? "GET"
+        const u = new URL(url)
+        seen.push(`${method} ${u.pathname}${u.search}`)
+        if (method === "DELETE") {
+          const items =
+            mode === "sync"
+              ? [{ metadata: { name: "warm-r1-1" } }, { metadata: { name: "warm-r1-2" } }]
+              : [{ metadata: { name: "warm-r2-1", deletionTimestamp: "2026-01-01T00:00:00Z" } }]
+          return {
+            status: 200,
+            headers: new Headers(),
+            text: async () => JSON.stringify({ kind: "PodList", metadata: { resourceVersion: mode === "sync" ? "50" : "59" }, items }),
+            body: null,
+          }
+        }
+        if (method === "GET" && u.searchParams.get("watch") !== "true") {
+          const items = mode === "sync" ? [] : [{ metadata: { name: "warm-r2-1", deletionTimestamp: "2026-01-01T00:00:00Z" } }]
+          return {
+            status: 200,
+            headers: new Headers(),
+            text: async () => JSON.stringify({ kind: "PodList", metadata: { resourceVersion: mode === "sync" ? "51" : "60" }, items }),
+            body: null,
+          }
+        }
+        const enc = new TextEncoder()
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(enc.encode(`${JSON.stringify({ type: "DELETED", object: { metadata: { name: "warm-r2-1", resourceVersion: "61" } } })}\n`))
+            controller.close()
+          },
+        })
+        return { status: 200, headers: new Headers(), text: async () => "", body }
+      },
+    })
+
+    // Case A: Pending pods synchronously removed at DELETE RV=50 must resolve via fresh GET list without opening a watch.
+    await k8s.deleteBySelector("pod", "sbxctl.dev/reservation=r1", { wait: true, timeoutMs: 2_000 })
+    expect(seen).toHaveLength(2)
+    expect(seen[0]).toStartWith("DELETE /api/v1/namespaces/sbx/pods?labelSelector=")
+    expect(seen[1]).toStartWith("GET /api/v1/namespaces/sbx/pods?labelSelector=")
+    expect(seen.some((req) => req.includes("watch=true"))).toBe(false)
+
+    // Case B: Terminating pods returned by the post-delete list watch from the fresh list RV=60 until DELETED.
+    seen.length = 0
+    mode = "terminating"
+    await k8s.deleteBySelector("pod", "sbxctl.dev/reservation=r2", { wait: true, timeoutMs: 2_000 })
+    expect(seen).toHaveLength(3)
+    expect(seen[2]).toContain("watch=true")
+    expect(seen[2]).toContain("resourceVersion=60")
+  })
+
   test("Peak-50 Fix #1: rejects stale BigInt RVs (even across UID changes), guards phase regressions, enforces delete tombstones, and reconciles snapshots", async () => {
     const reg = track(new NitroSchedulerRegistry())
     const key = "us-west-2:c:sbx"
