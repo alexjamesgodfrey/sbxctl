@@ -166,9 +166,11 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "preview.wake_url": "where `sbx doorman` runs, for links that wake a sleeping preview",
   "preview.repo.<repo>.panes": "panes of a preview, in place of the repo's own",
 
-  "welcome.enabled": "the first-boot welcome: a Rex session laid out for the sandbox, and a prompt sent to each agent",
+  "welcome.enabled": "the first-boot welcome: run the welcome script on first boot (a Rex layout starter, a trusted repo's .sbxctl/welcome.sh, or your custom welcome.script)",
   "welcome.prompt": "what each agent is sent on first boot",
   "welcome.threads": "a first T3 thread per agent, titled \"Hello from <agent>\" (off by default)",
+  "welcome.starter": "built-in first-boot welcome layout starter: \"default\", \"editor-focus\", \"agent-shell\", \"agents-only\", \"multi-window\", \"workbench\" or \"clean-shell\" (`sbx welcome starters` lists them; yours)",
+  "welcome.script": "a custom first-boot welcome shell script (overrides welcome.starter and a repo's .sbxctl/welcome.sh; set cleanly from a file or stdin with `sbx welcome set`; yours)",
 
   "github.enabled": "GitHub access: a token added to requests outside the sandbox (`sbx secret github`)",
   "github.secret": "the provider secret holding the token",

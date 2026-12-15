@@ -246,8 +246,8 @@ export const renameServed = async (root: Root, from: string, to: string, sandbox
 /** Whether `profile set` of this setting changes a profile made here as it was made (and not the team's settings, or the person's own). */
 export const isStoredSet = (root: Root, name: string): boolean => (root.toml?.profiles?.[name] !== undefined && !(name in (ownFile(root).profiles ?? {})))
 
-/** `profile set` and `unset` of a profile made here, by its maker or an admin: the profile itself changes. */
-export const setStoredServed = async (root: Root, name: string, key: string, value: unknown, json: boolean): Promise<number> => {
+/** Update one setting of a stored profile on the control plane; returns whether it changed. */
+export const writeStoredSetting = async (root: Root, name: string, key: string, value: unknown): Promise<{ readonly changed: boolean }> => {
   const state = catalogOf(root)
   const who = asker()
   const existing = await readStoredProfile(state, name)
@@ -268,15 +268,22 @@ export const setStoredServed = async (root: Root, name: string, key: string, val
     if (problems.length) throw fail(problems[0]!.message)
   }
   const before = key.includes(".") ? (stored.sections[key.split(".")[0]!] as Record<string, unknown> | undefined)?.[key.slice(key.indexOf(".") + 1)] : stored.sections[key]
-  if (JSON.stringify(before) === JSON.stringify(value)) {
-    say(`${key} of ${name} was already ${value === undefined ? "unset" : stringify({ v: value }).replace(/^v = /, "").trim()}`)
-    if (json) printJson({ profile: name, setting: key, value: value ?? null, changed: false, kept: "control plane", layer: "profile" })
-    return 0
-  }
+  if (JSON.stringify(before) === JSON.stringify(value)) return { changed: false }
   const sections = withTeamValue(stored.sections, key, value)
   checkSections(root, name, sections)
   await writeStoredProfile(state, name, { ...stored, sections, changedAt: new Date().toISOString() })
   await logProfileChange(state, name, { person: who.person, setting: key, before: before ?? null, after: value ?? null })
+  return { changed: true }
+}
+
+/** `profile set` and `unset` of a profile made here, by its maker or an admin: the profile itself changes. */
+export const setStoredServed = async (root: Root, name: string, key: string, value: unknown, json: boolean): Promise<number> => {
+  const { changed } = await writeStoredSetting(root, name, key, value)
+  if (!changed) {
+    say(`${key} of ${name} was already ${value === undefined ? "unset" : stringify({ v: value }).replace(/^v = /, "").trim()}`)
+    if (json) printJson({ profile: name, setting: key, value: value ?? null, changed: false, kept: "control plane", layer: "profile" })
+    return 0
+  }
   say(value === undefined ? `${name}: ${key} unset (the profile's, for everyone, kept by the control plane)` : `${name}: ${key} = ${stringify({ v: value }).replace(/^v = /, "").trim()} (the profile's, for everyone, kept by the control plane)`)
   if (json) printJson({ profile: name, setting: key, value: value ?? null, changed: true, kept: "control plane", layer: "profile" })
   return 0

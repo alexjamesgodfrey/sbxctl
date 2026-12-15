@@ -50,8 +50,8 @@ const main = async (argv: string[]): Promise<number> => {
       return 0
     }
   }
-  // `profile add --provider P`: which provider the new profile's sandboxes run on.
-  if (parsed.provider !== undefined && NO_PROVIDER.has(command) && !(command === "profile" && rest[0] === "add")) {
+  // `profile add --provider P` and `welcome run NAME --provider P` target a provider; other subcommands do not.
+  if (parsed.provider !== undefined && NO_PROVIDER.has(command) && !(command === "profile" && rest[0] === "add") && !(command === "welcome" && rest[0] === "run")) {
     process.stderr.write(`${PROG}: ${command} takes no --provider: that is for a command that runs on one of a profile's sandbox providers (up, plan, preview, doctor, and a plugin's own such as init)\n`)
     return 2
   }

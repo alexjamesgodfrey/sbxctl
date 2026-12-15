@@ -101,6 +101,14 @@ export const STDIN = {
       words.push(`--provider=${text(value)}`)
     },
   },
+  /** `welcome set --stdin`: custom welcome shell script on stdin. */
+  welcomeScript: {
+    schema: { type: "string", description: "custom first-boot welcome shell script text (mutually exclusive with starter)" },
+    emit: (value: unknown, words: string[], stdin: { text?: string }) => {
+      words.push("--stdin")
+      stdin.text = text(value)
+    },
+  },
   /** `profile set NAME KEY -- VALUE`: any JSON value, written as TOML. */
   value: {
     schema: { description: 'the value: a string, number, boolean, list or table, as JSON ("modal", 60, true, ["a"], { "x": 1 })' },
@@ -1192,6 +1200,112 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       ["url", "person", "email", "admin", "signedIn", "kept"],
     ),
     openWorld: true,
+  },
+
+  // ---------------------------------------------------------------- welcome
+  "welcome starters": {
+    title: "Built-in welcome starters",
+    more: "Lists the built-in first-boot welcome layout starters, with their descriptions, diagrams and shell scripts.",
+    output: open(
+      {
+        starters: list(
+          open(
+            {
+              name: str("the starter name, passed to `welcome set --starter` or `welcome.starter`"),
+              summary: str("one-line description of the layout"),
+              layout: str("ASCII diagram of the panes or windows"),
+              script: str("the starter's full bash script"),
+            },
+            ["name", "summary", "layout", "script"],
+          ),
+          "built-in welcome starters",
+        ),
+      },
+      ["starters"],
+    ),
+    list: { items: "starters", key: ["name"], text: ["name", "summary"] },
+  },
+  "welcome show": {
+    title: "Show a starter or active welcome script",
+    params: { starter: "optional built-in starter name to inspect; omit to show the profile's active welcome script" },
+    output: open(
+      {
+        profile: str("the profile (absent when inspecting a named built-in starter)"),
+        enabled: bool("whether welcome.enabled is true for the profile"),
+        prompt: str("the profile's welcome.prompt"),
+        threads: bool("whether welcome.threads is enabled"),
+        source: str("where the script comes from: script (welcome.script), file (<profileDir>/welcome.sh), starter (welcome.starter), or built-in", { enum: ["script", "file", "starter", "built-in"] }),
+        starter: str("the starter name"),
+        summary: str("description (present when inspecting a named built-in starter)"),
+        layout: str("ASCII diagram (present when inspecting a named built-in starter)"),
+        file: str("local profile welcome.sh path when source is file"),
+        overridesRepo: bool("whether this host setting overrides a trusted repo's .sbxctl/welcome.sh"),
+        script: str("the full shell script text"),
+      },
+      ["source", "starter", "script"],
+    ),
+  },
+  "welcome set": {
+    title: "Set the profile's welcome starter or custom script",
+    more: "Pass either `starter` (a built-in starter name) or `script` (custom shell script text), not both. Changes the caller's own setting unless `team` is true (admins on a control plane).",
+    params: {
+      starter: "built-in starter name (see `welcome starters`); clears any personal custom script",
+      team: "on a control plane, as an admin: set the team's default for everyone instead of your own",
+    },
+    stdin: { script: STDIN.welcomeScript },
+    drop: ["file", "stdin"],
+    output: open(
+      {
+        profile: str("the profile"),
+        mode: str("whether a starter or custom script was set", { enum: ["starter", "script"] }),
+        starter: str("the profile's starter name"),
+        bytes: int("UTF-8 byte length when mode is script"),
+        changed: bool("false: it was already set to the same value"),
+        file: str("the config file written to (local profile)"),
+        copy: str("backup copy of the config file before editing"),
+        kept: str("`control plane`: kept on the control plane instead of a local file"),
+        layer: str("on a control plane: team or profile; absent for personal settings", { enum: ["team", "profile"] }),
+      },
+      ["profile", "mode", "starter", "changed"],
+    ),
+  },
+  "welcome unset": {
+    title: "Clear custom welcome script and starter",
+    params: { team: "on a control plane, as an admin: unset the team's welcome settings instead of your own" },
+    output: open(
+      {
+        profile: str("the profile"),
+        unset: strings("the settings cleared (welcome.script, welcome.starter)"),
+        changed: bool("false: neither setting was set"),
+        file: str("the config file written to (local profile)"),
+        copy: str("backup copy of the config file before editing"),
+        kept: str("`control plane`: kept on the control plane"),
+        layer: str("on a control plane: team or profile; absent for personal settings", { enum: ["team", "profile"] }),
+      },
+      ["profile", "unset", "changed"],
+    ),
+    idempotent: true,
+  },
+  "welcome run": {
+    title: "Run the welcome script in a running sandbox",
+    more: "Uploads the current welcome script and plugin helpers (/run/sbx/welcome.d/*) to an awake sandbox and runs them immediately.",
+    params: {
+      name: "the awake sandbox's name",
+      reset: "true: kill the sandbox's existing Rex session and clear welcome markers before running",
+    },
+    output: open(
+      {
+        sandbox: str("the sandbox"),
+        profile: str("the profile"),
+        code: int("the welcome script's exit status (0 on success)"),
+        source: str("which source ran: script, file, or starter", { enum: ["script", "file", "starter"] }),
+        starter: str("the profile's starter name"),
+        reset: bool("whether --reset was used"),
+        log: str("the log output captured from this welcome run"),
+      },
+      ["sandbox", "profile", "code", "source", "starter", "reset", "log"],
+    ),
+    long: true,
   },
 
   // ---------------------------------------------------------------- for coding agents

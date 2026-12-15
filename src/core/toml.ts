@@ -31,6 +31,7 @@ import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Cata
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
 import { CODEX_MODEL } from "../plugins/codex/index.ts"
+import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcome/starters.ts"
 import { OPENCODE_VERSION } from "../plugins/opencode/index.ts"
 import { GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
 import { antigravity, aws, board, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, t3Link, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
@@ -209,7 +210,7 @@ export const DEFAULTS: Record<string, Section> = {
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
   // wake_url: where `sbx doorman` runs, for links that wake a sleeping preview.
   preview: { idle_minutes: 0, repo: {}, wake_url: "" },
-  welcome: { enabled: true, prompt: "hello world", threads: false },
+  welcome: { enabled: true, prompt: "hello world", threads: false, starter: "default", script: "" },
   // per_person: each person acts on GitHub as themselves (their `gh auth token`), swapped in at
   // the edge (needs [aws]); otherwise everyone acts with the token in secret.
   github: { enabled: false, secret: "sbx-github", per_person: false },
@@ -390,7 +391,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "git.name", "git.email",
   "s3.account",
   "aws.bedrock",
-  "welcome.enabled", "welcome.prompt", "welcome.threads",
+  "welcome.enabled", "welcome.prompt", "welcome.threads", "welcome.starter", "welcome.script",
   "knowledge.path", "knowledge.aws_profile", "knowledge.person",
 ]
 
@@ -1070,7 +1071,12 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     maxDepth: sandbox.max_depth as number,
     maxChildren: sandbox.max_children as number,
     git: c.git as { name: string; email: string },
-    welcome: { enabled: c.welcome!.enabled, prompt: c.welcome!.prompt },
+    welcome: {
+      enabled: c.welcome!.enabled,
+      prompt: c.welcome!.prompt,
+      starter: checked("[welcome]", () => validateWelcomeStarter(c.welcome!.starter ?? "default")),
+      script: checked("[welcome]", () => validateWelcomeScript(c.welcome!.script ?? "")),
+    },
     ...(sandbox.repo ? { repo: sandbox.repo } : {}),
     ...(sandbox.repo_setup === true ? { repoSetup: true } : {}),
     ...(ctl.sandbox_url ? { sandboxControlUrl: String(ctl.sandbox_url) } : {}),
@@ -1192,10 +1198,24 @@ export const withSetting = (text: string, profile: string, key: string, literal:
       return i
     }
     if (existing >= 0) {
-      // An inline comment on the line stays with it.
-      const comment = /(\s+#[^"'\n]*)$/.exec(lines[existing]!)?.[1] ?? ""
-      if (line === undefined) lines.splice(existing, 1)
-      else lines[existing] = `${line}${comment}`
+      // Handle multi-line TOML strings ("""...""" or '''...''') if hand-edited in the file.
+      let existingEnd = existing
+      const rhs = lines[existing]!.slice(lines[existing]!.indexOf("=") + 1).trimStart()
+      for (const quote of ['"""', "'''"] as const) {
+        if (rhs.startsWith(quote) && !rhs.slice(3).includes(quote)) {
+          for (let j = existing + 1; j < end; j++) {
+            if (lines[j]!.includes(quote)) {
+              existingEnd = j
+              break
+            }
+          }
+          break
+        }
+      }
+      // An inline comment on the line stays with it (only for single-line values).
+      const comment = existingEnd === existing ? (/(\s+#[^"'\n]*)$/.exec(lines[existing]!)?.[1] ?? "") : ""
+      if (line === undefined) lines.splice(existing, existingEnd - existing + 1)
+      else lines.splice(existing, existingEnd - existing + 1, `${line}${comment}`)
     } else if (line !== undefined) {
       let last = start
       for (let i = start + 1; i < ownEnd(start, end); i++) if (lines[i]!.trim() && !/^\s*#/.test(lines[i]!)) last = i

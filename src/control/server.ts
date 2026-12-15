@@ -146,7 +146,7 @@ export interface ServeOptions {
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
-const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|team (add|rm))$/
+const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|rm))$/
 const CHANGES_SANDBOXES = /^(up|sleep|rm|wake)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
@@ -212,7 +212,7 @@ const leadingCommand = (body: Record<string, unknown>): string => {
 const mutatesSettings = (argv: ReadonlyArray<string>): boolean => {
   const start = argv[0] === "--provider" ? 2 : argv[0]?.startsWith("--provider=") ? 1 : 0
   const words = argv.slice(start).filter((w) => !w.startsWith("-"))
-  return words[0] === "profile" && (words[1] === "set" || words[1] === "unset")
+  return (words[0] === "profile" || words[0] === "welcome") && (words[1] === "set" || words[1] === "unset")
 }
 
 class Refused extends Error {
@@ -280,7 +280,8 @@ const row = (argv: ReadonlyArray<string>): CommandInfo | undefined => {
 }
 
 export const serve = (options: ServeOptions) => {
-  const { root, say } = options
+  let root = options.root
+  const { say } = options
   const self = options.self ?? selfCommand()
   const useInProcess = options.inProcess ?? (options.self === undefined || (options.self.length >= 2 && resolve(options.self.at(-1)!) === OWN_CLI))
   const nitroScheduler = new NitroSchedulerRegistry()
@@ -409,6 +410,20 @@ export const serve = (options: ServeOptions) => {
   }
   const fresh = () => (catalogState && Date.now() - loadedAt > freshMs ? reload() : loading)
   const changes = (argv: ReadonlyArray<string>) => CHANGES_CATALOG.test(argv.filter((word) => !word.startsWith("-")).slice(0, 2).join(" "))
+  /** Reload catalog (or single-user local config.toml when no auth/catalog is configured) after a mutating command. */
+  const reloadAfterChange = (who: Caller): Promise<void> => {
+    if (catalogState) return reload()
+    if (!who.identity && tomlPath && existsSync(tomlPath)) {
+      try {
+        root = tomlRoot(tomlPath)
+        now = build(undefined)
+        inProcess?.invalidateAll()
+      } catch (cause) {
+        say(`could not reload ${tomlPath}: ${text(cause)}`)
+      }
+    }
+    return Promise.resolve()
+  }
   void reload()
 
   // Telemetry & session search stores + HMAC signing key: pooled warmly in-process.
@@ -909,7 +924,7 @@ export const serve = (options: ServeOptions) => {
               signal: ac.signal,
             })
             .then(async (exit) => {
-              if (exit === 0 && changes(argv)) await reload()
+              if (exit === 0 && changes(argv)) await reloadAfterChange(who)
               if (exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
               send({ exit })
             })
@@ -965,7 +980,7 @@ export const serve = (options: ServeOptions) => {
           // What it changed is served before it is said to be done: the next request has it.
           .then(async ([, , exit]) => {
             if (exit === 0 && invalidateAfter) invalidateAfterSubprocess(who.profile.name, who.identity?.person, argv)
-            if (exit === 0 && changes(argv)) await reload()
+            if (exit === 0 && changes(argv)) await reloadAfterChange(who)
             if (exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
             send({ exit })
           })
@@ -998,7 +1013,7 @@ export const serve = (options: ServeOptions) => {
     takes(who, argv)
     const effOpts = typeof opts === "function" ? opts : opts?.signal && FINISHES_ALONE.test(wordsOf(argv)[0] ?? "") ? { ...(opts.progress ? { progress: opts.progress } : {}) } : opts
     const done = await complete(who, argv, stdin, {}, effOpts)
-    if (done.exit === 0 && changes(argv)) await reload()
+    if (done.exit === 0 && changes(argv)) await reloadAfterChange(who)
     if (done.exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
     return done
   }

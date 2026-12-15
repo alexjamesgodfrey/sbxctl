@@ -51,4 +51,5 @@ export const NO_PROVIDER = new Set([
   "update",
   "bridge",
   "team",
+  "welcome",
 ])

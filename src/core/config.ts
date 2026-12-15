@@ -16,6 +16,7 @@ import { CONFIG_DIR, gitGlobal, isRepo, isRepoSpec } from "./host.ts"
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./names.ts"
 import { envOf } from "./context.ts"
 import type { CoreSettings, ProfileSchedule, PublishedPort, SandboxPlugin } from "./plugin.ts"
+import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcome/starters.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import type { AuthProvider, DelegatorConfig } from "./auth.ts"
 import type { CronProvider } from "./cron-provider.ts"
@@ -212,7 +213,7 @@ export interface ProfileInput {
   readonly maxChildren?: number
   /** Commit author inside sandboxes. Default: this host's `git config --global`. */
   readonly git?: { readonly name?: string; readonly email?: string }
-  readonly welcome?: { readonly enabled?: boolean; readonly prompt?: string }
+  readonly welcome?: { readonly enabled?: boolean; readonly prompt?: string; readonly starter?: string; readonly script?: string }
   /** Main repo for `sbx up NAME` without --repo: "owner/name" or a git URL. In a repo's config
    * the default is that repo. */
   readonly repo?: string
@@ -460,7 +461,24 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
         name: git.name && git.name !== "auto" ? git.name : (from("git")?.name ?? gitGlobal("name")),
         email: git.email && git.email !== "auto" ? git.email : (from("git")?.email ?? gitGlobal("email")),
       },
-      welcome: { enabled: welcome.enabled ?? from("welcome")?.enabled ?? true, prompt: welcome.prompt ?? from("welcome")?.prompt ?? "hello world" },
+      welcome: {
+        enabled: welcome.enabled ?? from("welcome")?.enabled ?? true,
+        prompt: welcome.prompt ?? from("welcome")?.prompt ?? "hello world",
+        starter: (() => {
+          try {
+            return validateWelcomeStarter(welcome.starter ?? from("welcome")?.starter ?? "default")
+          } catch (cause) {
+            refuse(cause instanceof Error ? cause.message : String(cause))
+          }
+        })(),
+        script: (() => {
+          try {
+            return validateWelcomeScript(welcome.script ?? from("welcome")?.script ?? "")
+          } catch (cause) {
+            refuse(cause instanceof Error ? cause.message : String(cause))
+          }
+        })(),
+      },
       ...(repo ? { repo } : {}),
       ...(repo && (pick("repoSetup") ?? from("repoSetup")) === true ? { repoSetup: true } : {}),
       ...((pick("sandboxControlUrl") ?? from("sandboxControlUrl")) ? { sandboxControlUrl: (pick("sandboxControlUrl") ?? from("sandboxControlUrl"))! } : {}),

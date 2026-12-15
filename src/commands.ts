@@ -42,6 +42,7 @@ const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   up: "both", sleep: "both", rm: "both", ls: "both", restore: "both", "preview ls": "both", "preview rm": "both",
   spawn: "forward", children: "forward",
   "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "profile rename": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward",
+  "welcome show": "forward", "welcome set": "forward", "welcome unset": "forward", "welcome run": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", repos: "forward", doctor: "forward", "cron status": "forward", snapshot: "forward",
 }
 
@@ -107,6 +108,11 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "flag", "plugin ls [--json]", "list external plugins declared for PROFILE, with their source, version/commit and resolved plugin id"),
   command("profiles", "change", "flag", "plugin update [NAME] [--json]", "re-fetch and update cached external plugin packages for PROFILE (one by NAME, or all)"),
   command("profiles", "change", "flag", "plugin rm NAME [--defaults] [--json]", "remove an external plugin from PROFILE (or [defaults] with --defaults) in your config.toml"),
+  command("profiles", "read", "flag", "welcome starters [--json]", "list built-in first-boot welcome layout starters, with descriptions and diagrams"),
+  command("profiles", "read", "flag", "welcome show [STARTER] [--json]", "print a built-in starter script (when STARTER is named), or the profile's active welcome script"),
+  command("profiles", "change", "flag", "welcome set [--starter NAME] [--file FILE] [--stdin] [--team] [--json]", "set the profile's first-boot welcome script to a built-in starter, a file, or stdin (yours; --team for admins on a control plane)"),
+  command("profiles", "change", "flag", "welcome unset [--team] [--json]", "clear your custom welcome script and starter, reverting to default (or a trusted repo's .sbxctl/welcome.sh)"),
+  command("sandboxes", "change", "flag", "welcome run NAME [--reset] [--json]", "upload and run the current welcome script on a running sandbox (--reset kills its Rex session first)"),
   command("profiles", "read", "flag", "team ls [--json]", "through a control plane: who may sign in to it, who of them is an admin, and what each is called in sandboxes"),
   command("profiles", "change", "flag", "team add EMAIL [--admin] [--not-admin] [--name NAME] [--json]", "through a control plane, as an admin: let someone sign in to it, or change them: --admin makes them an admin and --not-admin no longer one, --name is what they are called in sandboxes"),
   command("profiles", "change", "flag", "team rm EMAIL [--json]", "through a control plane, as an admin: no longer let someone sign in to it (only those added with `team add`; its config file's are the file's)"),
