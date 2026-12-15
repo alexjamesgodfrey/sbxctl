@@ -194,7 +194,23 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
     return { level: "info", label: `node blob cache ${missingName}: not installed (optional; snapshots still use S3 directly; infra/nitro adds it)` }
   }
 
-  const sharedProxiesFinding = async (): Promise<Finding> => {
+  const snapshotPodHasAwsCreds = (pod: KubeObject): boolean | null => {
+    const containers = pod.spec?.containers
+    if (!Array.isArray(containers) || containers.length === 0) return null
+    const credEnvNames = new Set(["AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ACCESS_KEY_ID"])
+    for (const c of containers as ReadonlyArray<KubeObject>) {
+      if (Array.isArray(c?.env) && (c.env as ReadonlyArray<KubeObject>).some((e) => typeof e?.name === "string" && credEnvNames.has(e.name))) {
+        return true
+      }
+    }
+    const volumes = pod.spec?.volumes
+    if (Array.isArray(volumes) && (volumes as ReadonlyArray<KubeObject>).some((v) => v?.name === "eks-pod-identity-token")) {
+      return true
+    }
+    return false
+  }
+
+  const sharedProxiesFinding = async (): Promise<Finding[]> => {
     const isPodReady = (p: KubeObject): boolean => {
       if (p.status?.phase !== "Running") return false
       const conds = (p.status?.conditions ?? []) as ReadonlyArray<KubeObject>
@@ -223,6 +239,7 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
     )
     const scaleToZero = sandboxNodes !== undefined && sandboxNodes.length === 0
     let scaledToZeroProxy = false
+    const uninjectedSnapshotPods: string[] = []
     if (proxyPods !== null) {
       for (const role of ["node-proxy", "snapshot-proxy"] as const) {
         const byDaemonApp = proxyPods.filter(
@@ -237,16 +254,34 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
           if (scaleToZero && rolePods.length === 0) scaledToZeroProxy = true
           else missing.push(`${daemonPrefix}-${role} pod`)
         }
+        if (role === "snapshot-proxy") {
+          for (const p of rolePods) {
+            if (!p.metadata?.deletionTimestamp && p.status?.phase === "Running" && snapshotPodHasAwsCreds(p) === false) {
+              const podName = p.metadata?.name
+              if (typeof podName === "string" && podName) uninjectedSnapshotPods.push(podName)
+            }
+          }
+        }
       }
     }
     const suffix = scaledToZeroProxy ? "; 0 sandbox nodes up — DaemonSets start when a node launches" : ""
-    return missing.length === 0
-      ? { level: "ok", label: `shared node proxies (${svcNames.join(", ")}${suffix})` }
-      : {
-          level: "fix",
-          label: `shared node proxies (${missing.join(", ")})`,
-          fix: `this cluster does not have the required shared node proxy resources/pods ready (${missing.join(", ")}): deploy/update infra/nitro in sbxctl's repository`,
-        }
+    const out: Finding[] = [
+      missing.length === 0
+        ? { level: "ok", label: `shared node proxies (${svcNames.join(", ")}${suffix})` }
+        : {
+            level: "fix",
+            label: `shared node proxies (${missing.join(", ")})`,
+            fix: `this cluster does not have the required shared node proxy resources/pods ready (${missing.join(", ")}): deploy/update infra/nitro in sbxctl's repository`,
+          },
+    ]
+    if (uninjectedSnapshotPods.length > 0) {
+      out.push({
+        level: "fix",
+        label: `snapshot-proxy pod credentials (${uninjectedSnapshotPods.join(", ")})`,
+        fix: `pod ${uninjectedSnapshotPods.join(", ")} in ${sysNsOpt ?? ns} started without EKS Pod Identity credentials injected (likely booted before SnapshotPodIdentity existed); delete the pod so the DaemonSet recreates it with credentials`,
+      })
+    }
+    return out
   }
 
   const nodeLocality = async (): Promise<Finding> => {
@@ -348,6 +383,6 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
     nodeLocality(),
   ])
   if (nsFinding.level !== "ok") return [...findings, nsFinding]
-  findings.push(nsFinding, ...reserveFindings, ...restFindings, ...snapIdFindings)
+  findings.push(nsFinding, ...reserveFindings, ...restFindings.flat(), ...snapIdFindings)
   return findings
 }

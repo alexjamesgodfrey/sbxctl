@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { ActualCleanup, isNotFoundMessage, runSbx, startBenchServer, stopChild, warmupCluster, type ActualRunContext } from "../bench/actual/harness.ts"
 import { burstSuite } from "../bench/actual/burst.ts"
+import { integrationSuite } from "../bench/actual/integration.ts"
 import { lifecycleSuite } from "../bench/actual/lifecycle.ts"
 import { snapshotRestoreSuite } from "../bench/actual/snapshot-restore.ts"
 import { compareReports, formatComparisonTable, formatReportTable, summarizeLatencies } from "../bench/lib/stats.ts"
@@ -66,7 +67,10 @@ const ndjsonResponse = (reply: Exclude<MockRunReply, Response>): Response => {
   return new Response(body, { status: 200, headers: { "content-type": "application/x-ndjson" } })
 }
 
-const startMockBenchServer = (onRun: (body: { profile?: string; argv?: string[] }, req: Request) => MockRunReply) =>
+const startMockBenchServer = (
+  onRun: (body: { profile?: string; argv?: string[] }, req: Request) => MockRunReply,
+  onConnect?: (body: Record<string, unknown>, req: Request) => Response | Promise<Response>,
+) =>
   Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
@@ -75,6 +79,9 @@ const startMockBenchServer = (onRun: (body: { profile?: string; argv?: string[] 
       if (pathname === "/v1/run" && req.method === "POST") {
         const reply = onRun((await req.json()) as { profile?: string; argv?: string[] }, req)
         return reply instanceof Response ? reply : ndjsonResponse(reply)
+      }
+      if (pathname === "/v1/connect" && req.method === "POST" && onConnect) {
+        return await onConnect((await req.json()) as Record<string, unknown>, req)
       }
       return new Response("not found", { status: 404 })
     },
@@ -115,9 +122,14 @@ describe("bench harness", () => {
 
     const actList = runBench(["actual", "--list", "--json"])
     expect(actList.status).toBe(0)
-    const actJson = JSON.parse(actList.stdout) as { mode: string; suites: Array<{ name: string }> }
+    const actJson = JSON.parse(actList.stdout) as { mode: string; suites: Array<{ name: string; default: boolean }> }
     expect(actJson.mode).toBe("actual")
-    expect(actJson.suites.map((s) => s.name)).toEqual(["lifecycle", "burst", "snapshot-restore"])
+    expect(actJson.suites.map((s) => [s.name, s.default])).toEqual([
+      ["lifecycle", true],
+      ["burst", true],
+      ["snapshot-restore", true],
+      ["integration", false],
+    ])
 
     expect(runBench(["actual", "--nonexistent"]).status).toBe(2)
     expect(runBench(["loopback"]).status).toBe(2)
@@ -127,7 +139,27 @@ describe("bench harness", () => {
     expect(dryRun.status).toBe(0)
     const dryJson = JSON.parse(dryRun.stdout) as BenchmarkReport
     expect(dryJson.mode).toBe("actual")
+    expect(dryJson.options.suites).toEqual(["lifecycle", "burst", "snapshot-restore"])
     expect(dryJson.cases.every((c) => c.passed)).toBe(true)
+
+    const dryInteg = runBench(["actual", "--profile", "dummy", "--suite", "integration", "--dry-run", "--json"])
+    expect(dryInteg.status).toBe(0)
+    const dryIntegJson = JSON.parse(dryInteg.stdout) as BenchmarkReport
+    expect(dryIntegJson.cases).toHaveLength(6)
+    expect(dryIntegJson.cases.every((c) => c.passed)).toBe(true)
+    expect(dryIntegJson.cases.find((c) => c.id === "actual.integration.preview-profile")?.metrics).toEqual({ skipped: true })
+
+    const dryIntegPrev = runBench([
+      "actual", "--profile", "dummy", "--preview-profile", "previews", "--suite", "integration", "--dry-run", "--json",
+    ])
+    expect(dryIntegPrev.status).toBe(0)
+    const dryIntegPrevJson = JSON.parse(dryIntegPrev.stdout) as BenchmarkReport
+    expect(dryIntegPrevJson.options.previewProfile).toBe("previews")
+    expect(dryIntegPrevJson.cases.find((c) => c.id === "actual.integration.preview-profile")?.metrics).toEqual({ dryRun: true })
+
+    const dryAll = runBench(["actual", "--profile", "dummy", "--suite", "all", "--dry-run", "--json"])
+    expect(dryAll.status).toBe(0)
+    expect((JSON.parse(dryAll.stdout) as BenchmarkReport).options.suites).toEqual(["lifecycle", "burst", "snapshot-restore", "integration"])
 
     const dir = mkdtempSync(join(tmpdir(), "sbx-bench-cmp-"))
     try {
@@ -401,6 +433,274 @@ process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
       if (prevTok === undefined) delete process.env.SBX_TOKEN
       else process.env.SBX_TOKEN = prevTok
       srv.stop(true)
+    }
+  })
+
+  test("compareReports gates integration cases on pass/fail without tripping perf thresholds on wall jitter", () => {
+    const base = mkReport([
+      { id: "actual.integration.doctor", suite: "integration", mode: "actual", description: "doc", wallMs: 200, passed: true },
+      { id: "actual.integration.boot-and-dns", suite: "integration", mode: "actual", description: "boot", wallMs: 1000, passed: true },
+      { id: "actual.cold-tti", suite: "lifecycle", mode: "actual", description: "tti", wallMs: 200, latency: summarizeLatencies([100], 1), passed: true },
+    ])
+    const cand = mkReport([
+      { id: "actual.integration.doctor", suite: "integration", mode: "actual", description: "doc", wallMs: 400, passed: true },
+      { id: "actual.integration.boot-and-dns", suite: "integration", mode: "actual", description: "boot", wallMs: 500, passed: false, error: "dns timeout" },
+      { id: "actual.cold-tti", suite: "lifecycle", mode: "actual", description: "tti", wallMs: 200, latency: summarizeLatencies([150], 1), passed: true },
+    ])
+    const cmp = compareReports(base, cand, 15)
+    expect(cmp.rows.find((r) => r.id === "actual.integration.doctor")?.status).toBe("same")
+    expect(cmp.rows.find((r) => r.id === "actual.cold-tti")?.status).toBe("slower")
+    expect(cmp.regressions.map((r) => r.id)).toEqual(["actual.integration.boot-and-dns", "actual.cold-tti"])
+  })
+
+  test("integrationSuite verifies Nitro + Modal happy paths, catches doctor/IMDS/sleep failures, and cleans up multi-profile", async () => {
+    const markers = new Map<string, string>()
+    const connectCalls: Array<{ profile?: string; sandbox?: string; port?: number }> = []
+    const rmCalls: Array<{ profile?: string; name?: string }> = []
+    const doctorCalls: string[] = []
+    let activeNonce = ""
+
+    const pingSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (req.headers.get("authorization") !== "Bearer modal-tok") return new Response("unauthorized", { status: 401 })
+        return new Response(`ok:${activeNonce}`, { status: 200 })
+      },
+    })
+    try {
+      // 1. Nitro happy path with --preview-profile previews
+      const nitroSrv = startMockBenchServer(
+        (body) => {
+          const argv = body.argv ?? []
+          const profile = body.profile ?? ""
+          if (argv[0] === "doctor") {
+            doctorCalls.push(profile)
+            return { stdout: JSON.stringify({ provider: "AWS Nitro", ready: true, findings: [{ level: "ok", label: "shared proxies" }] }) }
+          }
+          if (argv[0] === "up" || argv[0] === "sleep") return { stdout: "{}" }
+          if (argv[0] === "rm") {
+            rmCalls.push({ profile, name: argv[1] })
+            return { stdout: "{}" }
+          }
+          if (argv[0] === "run") {
+            const name = argv[1]!
+            const idxDash = argv.indexOf("--")
+            const sub = idxDash >= 0 ? argv.slice(idxDash + 1) : []
+            if (sub[0] === "python3" && sub[1] === "-c") {
+              const code = sub[2] ?? ""
+              if (code.includes("getaddrinfo(\"example.com\"")) {
+                return { stdout: JSON.stringify({ dnsMs: 35, httpsStatus: 200, httpsMs: 110, addrCount: 2 }) }
+              }
+              if (code.includes("imds_role_status")) {
+                return { stdout: JSON.stringify({ imdsTokenStatus: 200, imdsRoleStatus: 404, nitroDaemonProbes: true, probedTargets: ["10.0.0.1:8082"], openTargets: [] }) }
+              }
+              if (code.includes("/tmp/sbx-it-http.port")) {
+                activeNonce = sub[3] ?? ""
+                return { stdout: JSON.stringify({ port: 18080 }) }
+              }
+            }
+            if (sub[0] === "sh" && sub[1] === "-lc") {
+              const cmd = sub[2] ?? ""
+              const m = /^printf %s "([^"]+)" >/.exec(cmd)
+              if (m) {
+                markers.set(`${profile}/${name}`, m[1]!)
+                return { stdout: "" }
+              }
+              if (cmd.startsWith("cat ")) return { stdout: markers.get(`${profile}/${name}`) ?? "" }
+              return { stdout: "" }
+            }
+          }
+          return { exit: 1, stderr: `unexpected: ${JSON.stringify(argv)}` }
+        },
+        (body) => {
+          connectCalls.push({ profile: String(body.profile ?? ""), sandbox: String(body.sandbox ?? ""), port: Number(body.port) })
+          if (Number(body.port) === 19222) return new Response("forbidden", { status: 403 })
+          return Response.json({ carry: "/v1/carry/abc", token: "tok" })
+        },
+      )
+      try {
+        const it = makeTrackedCleanup({ profile: "p", previewProfile: "previews", serverUrl: `http://127.0.0.1:${nitroSrv.port}`, runId: "it1", keepOnFail: false })
+        const res = await integrationSuite.run(it.ctx, it.cleanup)
+        expect(res).toHaveLength(6)
+        expect(res.every((c) => c.passed)).toBe(true)
+        expect(doctorCalls).toEqual(["p", "previews", "previews"])
+        expect(connectCalls.map((c) => [c.profile, c.port])).toEqual([["p", 19222], ["p", 18080], ["previews", 19222], ["previews", 18080]])
+        expect(rmCalls).toEqual([{ profile: "p", name: "bench-it1-it-std" }, { profile: "previews", name: "bench-it1-it-prev" }])
+        await it.cleanup.dispose(false)
+      } finally {
+        nitroSrv.stop(true)
+      }
+
+      // 2. Modal happy path (uses direct URL tunnel + bearer auth, skips Nitro 19222 / daemon probes)
+      connectCalls.length = 0
+      const modalSrv = startMockBenchServer(
+        (body) => {
+          const argv = body.argv ?? []
+          if (argv[0] === "doctor") return { stdout: JSON.stringify({ provider: "Modal acme/sbx-ci-integration", ready: true, findings: [{ level: "ok", label: "modal" }] }) }
+          if (argv[0] === "up" || argv[0] === "sleep" || argv[0] === "rm") return { stdout: "{}" }
+          if (argv[0] === "run") {
+            const idxDash = argv.indexOf("--")
+            const sub = idxDash >= 0 ? argv.slice(idxDash + 1) : []
+            if (sub[0] === "python3" && sub[1] === "-c") {
+              const code = sub[2] ?? ""
+              if (code.includes("getaddrinfo(\"example.com\"")) return { stdout: JSON.stringify({ dnsMs: 18, httpsStatus: 200, httpsMs: 90, addrCount: 2 }) }
+              if (code.includes("imds_role_status")) {
+                expect(sub[3]).toBe("modal")
+                return { stdout: JSON.stringify({ imdsTokenStatus: null, imdsRoleStatus: null, nitroDaemonProbes: false, probedTargets: [], openTargets: [] }) }
+              }
+              if (code.includes("/tmp/sbx-it-http.port")) {
+                activeNonce = sub[3] ?? ""
+                return { stdout: JSON.stringify({ port: 18081 }) }
+              }
+            }
+            if (sub[0] === "sh" && sub[1] === "-lc") {
+              const cmd = sub[2] ?? ""
+              const m = /^printf %s "([^"]+)" >/.exec(cmd)
+              if (m) {
+                markers.set("modal-ci", m[1]!)
+                return { stdout: "" }
+              }
+              if (cmd.startsWith("cat ")) return { stdout: markers.get("modal-ci") ?? "" }
+              return { stdout: "" }
+            }
+          }
+          return { exit: 1, stderr: `unexpected: ${JSON.stringify(argv)}` }
+        },
+        (body) => {
+          connectCalls.push({ profile: String(body.profile ?? ""), sandbox: String(body.sandbox ?? ""), port: Number(body.port) })
+          return Response.json({ url: `http://127.0.0.1:${pingSrv.port}`, token: "modal-tok" })
+        },
+      )
+      try {
+        const mIt = makeTrackedCleanup({ profile: "modal-ci", serverUrl: `http://127.0.0.1:${modalSrv.port}`, runId: "m1", keepOnFail: false })
+        const res = await integrationSuite.run(mIt.ctx, mIt.cleanup)
+        expect(res.every((c) => c.passed)).toBe(true)
+        expect(res.find((c) => c.id === "actual.integration.isolation")?.metrics?.nitroDaemonProbes).toBe(false)
+        expect(connectCalls).toEqual([{ profile: "modal-ci", sandbox: "bench-m1-it-std", port: 18081 }])
+        expect(res.find((c) => c.id === "actual.integration.preview-profile")?.metrics).toEqual({ skipped: true })
+        await mIt.cleanup.dispose(false)
+      } finally {
+        modalSrv.stop(true)
+      }
+
+      // 3. Failure detection (doctor Pod Identity fix, IMDS 200 leak, sleep failure + multi-profile cleanup)
+      rmCalls.length = 0
+      let failDocCalls = 0
+      const failSrv = startMockBenchServer(
+        (body) => {
+          const argv = body.argv ?? []
+          if (argv[0] === "doctor") {
+            failDocCalls++
+            if (failDocCalls === 1) {
+              return {
+                exit: 1,
+                stdout: JSON.stringify({
+                  provider: "AWS Nitro",
+                  ready: false,
+                  findings: [{ level: "fix", label: "snapshot-proxy pod credentials (sbx-snapshot-proxy-abc)" }],
+                }),
+              }
+            }
+            return { stdout: JSON.stringify({ provider: "AWS Nitro", ready: true, findings: [{ level: "ok", label: "ok" }] }) }
+          }
+          if (argv[0] === "up") return { stdout: "{}" }
+          if (argv[0] === "sleep") return { exit: 1, stderr: "snapshot commit failed" }
+          if (argv[0] === "rm") {
+            rmCalls.push({ profile: body.profile, name: argv[1] })
+            return { stdout: "{}" }
+          }
+          if (argv[0] === "run") {
+            const idxDash = argv.indexOf("--")
+            const sub = idxDash >= 0 ? argv.slice(idxDash + 1) : []
+            if (sub[0] === "python3" && sub[1] === "-c") {
+              const code = sub[2] ?? ""
+              if (code.includes("getaddrinfo(\"example.com\"")) return { stdout: JSON.stringify({ dnsMs: 25, httpsStatus: 200, httpsMs: 80, addrCount: 1 }) }
+              if (code.includes("imds_role_status")) {
+                return { stdout: JSON.stringify({ imdsTokenStatus: 200, imdsRoleStatus: 200, nitroDaemonProbes: true, probedTargets: [], openTargets: [] }) }
+              }
+              if (code.includes("/tmp/sbx-it-http.port")) return { stdout: JSON.stringify({ port: 18082 }) }
+            }
+            return { stdout: "" }
+          }
+          return { stdout: "{}" }
+        },
+        (body) => {
+          if (Number(body.port) === 19222) return new Response("forbidden", { status: 403 })
+          return Response.json({ carry: "/v1/carry/xyz", token: "tok" })
+        },
+      )
+      try {
+        const fIt = makeTrackedCleanup({ profile: "p", previewProfile: "previews", serverUrl: `http://127.0.0.1:${failSrv.port}`, runId: "f1", keepOnFail: false })
+        const res = await integrationSuite.run(fIt.ctx, fIt.cleanup)
+        expect(res.find((c) => c.id === "actual.integration.doctor")?.passed).toBe(false)
+        expect(res.find((c) => c.id === "actual.integration.doctor")?.error).toContain("snapshot-proxy pod credentials")
+        expect(res.find((c) => c.id === "actual.integration.isolation")?.passed).toBe(false)
+        expect(res.find((c) => c.id === "actual.integration.isolation")?.error).toContain("IMDS IAM credentials")
+        expect(res.find((c) => c.id === "actual.integration.sleep-wake")?.passed).toBe(false)
+        expect(res.find((c) => c.id === "actual.integration.sleep-wake")?.error).toContain("snapshot commit failed")
+        expect(res.find((c) => c.id === "actual.integration.preview-profile")?.passed).toBe(false)
+        await fIt.cleanup.dispose(true)
+        expect(rmCalls).toEqual([
+          { profile: "p", name: "bench-f1-it-std" },
+          { profile: "previews", name: "bench-f1-it-prev" },
+        ])
+      } finally {
+        failSrv.stop(true)
+      }
+    } finally {
+      pingSrv.stop(true)
+    }
+  })
+
+  test("CI Modal ephemeral config.toml template passes `sbx config check`", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-modal-ci-cfg-"))
+    try {
+      const cfgDir = join(dir, "config")
+      const stateDir = join(dir, "state")
+      const modalToml = join(dir, ".modal.toml")
+      spawnSync("mkdir", ["-p", cfgDir, stateDir])
+      writeFileSync(modalToml, `[ci]\ntoken_id = "ak-test"\ntoken_secret = "as-test"\nactive = true\n`, { mode: 0o600 })
+      writeFileSync(
+        join(cfgDir, "config.toml"),
+        `[profiles.modal-ci.modal]
+profile = "ci"
+app = "sbx-ci-integration"
+
+[profiles.modal-ci.ssh]
+enabled = true
+
+[profiles.modal-ci.claude]
+enabled = false
+
+[profiles.modal-ci.codex]
+enabled = false
+
+[profiles.modal-ci.antigravity]
+enabled = false
+
+[profiles.modal-ci.t3]
+enabled = false
+
+[profiles.modal-ci.rex]
+enabled = false
+
+[profiles.modal-ci.editor]
+lazyvim = false
+
+[profiles.modal-ci.sleep]
+enabled = false
+`,
+      )
+      const res = spawnSync("bun", [join(REPO_ROOT, "src/cli.ts"), "config", "check", "--json"], {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH ?? "", HOME: dir, TMPDIR: dir, SBX_CONFIG_DIR: cfgDir, SBX_STATE_DIR: stateDir },
+      })
+      expect(res.status).toBe(0)
+      expect(JSON.parse(res.stdout)).toMatchObject({ ok: true })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

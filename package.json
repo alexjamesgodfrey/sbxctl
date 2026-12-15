@@ -20,7 +20,8 @@
     "lint": "bun scripts/lint.ts && tsc --noEmit",
     "bench": "bun bench/run.ts",
     "bench:actual": "bun bench/run.ts actual",
-    "bench:compare": "bun bench/run.ts compare"
+    "bench:compare": "bun bench/run.ts compare",
+    "verify:integration": "bun bench/run.ts actual --suite integration"
   },
   "dependencies": {
     "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",

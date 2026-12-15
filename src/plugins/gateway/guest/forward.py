@@ -34,6 +34,7 @@ PROBE = b"/__sbx/forwarder"
 REMOVED = {
     b"host",
     b"x-sbx-gateway",
+    b"x-sbx-bridge-auth",
     b"x-sbx-port",
     b"x-sbx-host",
     b"x-sbx-authorization",

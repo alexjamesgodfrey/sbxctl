@@ -187,10 +187,11 @@ export const compareReports = (
         ? pctDelta(base.throughput.value, cand.throughput.value)
         : undefined
 
+    const functionalOnly = base.suite === "integration" || cand.suite === "integration"
     let status: ComparisonRow["status"]
     if (!base.passed && cand.passed) {
       status = "fixed"
-    } else if (!bothPassed) {
+    } else if (!bothPassed || functionalOnly) {
       status = "same"
     } else {
       // Primary comparison metric: p50 when present and max >= 2ms (below 2ms, jitter dominates), else wallMs.

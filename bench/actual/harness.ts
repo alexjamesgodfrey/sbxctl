@@ -69,6 +69,7 @@ async function pickFreePort(): Promise<number> {
 
 export interface ActualRunContext {
   readonly profile: string
+  readonly previewProfile?: string
   readonly sbxCmd: ReadonlyArray<string>
   readonly serve?: boolean
   readonly serverUrl?: string
@@ -89,6 +90,7 @@ export interface ActualSuite {
   readonly name: string
   readonly description: string
   readonly cases: ReadonlyArray<string>
+  readonly default?: boolean
   readonly run: (ctx: ActualRunContext, cleanup: ActualCleanup) => Promise<ReadonlyArray<BenchmarkCaseResult>>
 }
 
@@ -106,7 +108,7 @@ export const isNotFoundMessage = (out: string): boolean =>
 /** Tracks created sandboxes, active child processes, and warm reservations for guaranteed teardown. */
 export class ActualCleanup {
   private readonly ctx: ActualRunContext
-  private readonly sandboxes = new Set<string>()
+  private readonly sandboxes = new Map<string, { readonly name: string; readonly profile: string }>()
   private readonly reserveKeys = new Set<string>()
   private readonly activeChildren = new Set<ChildProcess>()
   private readonly activeAborts = new Set<AbortController>()
@@ -159,12 +161,20 @@ export class ActualCleanup {
     this.serverStop = stop
   }
 
-  trackSandbox(name: string): void {
-    this.sandboxes.add(name)
+  private sandboxKey(name: string, profile: string): string {
+    return `${profile}\0${name}`
   }
 
-  untrackSandbox(name: string): void {
-    this.sandboxes.delete(name)
+  private formatSandboxLabel(entry: { readonly name: string; readonly profile: string }): string {
+    return entry.profile === this.ctx.profile ? entry.name : `${entry.profile}/${entry.name}`
+  }
+
+  trackSandbox(name: string, profile = this.ctx.profile): void {
+    this.sandboxes.set(this.sandboxKey(name, profile), { name, profile })
+  }
+
+  untrackSandbox(name: string, profile = this.ctx.profile): void {
+    this.sandboxes.delete(this.sandboxKey(name, profile))
   }
 
   async releaseReserveKey(key: string, opts: { readonly allowDuringDispose?: boolean } = {}): Promise<boolean> {
@@ -230,40 +240,43 @@ export class ActualCleanup {
         if (this.ctx.dryRun) return
         if (!opts.fromSignal && hadFailure && this.ctx.keepOnFail) {
           if (this.sandboxes.size || this.reserveKeys.size) {
+            const labels = [...this.sandboxes.values()].map((e) => this.formatSandboxLabel(e))
             this.ctx.log(
-              `[actual] --keep-on-fail set; preserving sandboxes=[${[...this.sandboxes].join(", ")}] reserveKeys=[${[...this.reserveKeys].join(", ")}]`,
+              `[actual] --keep-on-fail set; preserving sandboxes=[${labels.join(", ")}] reserveKeys=[${[...this.reserveKeys].join(", ")}]`,
             )
           }
           return
         }
 
         if (this.sandboxes.size > 0) {
-          const names = [...this.sandboxes]
-          this.ctx.log(`[actual] cleaning up ${names.length} sandbox(es)...`)
+          const entries = [...this.sandboxes.entries()]
+          this.ctx.log(`[actual] cleaning up ${entries.length} sandbox(es)...`)
           const failedNames: string[] = []
           let nextIdx = 0
-          const workers = Math.min(4, names.length)
+          const workers = Math.min(4, entries.length)
           await Promise.all(
             Array.from({ length: workers }, async () => {
-              while (nextIdx < names.length) {
-                const name = names[nextIdx++]!
+              while (nextIdx < entries.length) {
+                const [key, entry] = entries[nextIdx++]!
+                const label = this.formatSandboxLabel(entry)
                 try {
-                  const res = await runSbx(this.ctx, ["rm", name, "--force", "--json"], {
+                  const res = await runSbx(this.ctx, ["rm", entry.name, "--force", "--json"], {
                     timeoutMs: 120_000,
                     allowDuringDispose: true,
+                    profile: entry.profile,
                   })
                   if (res.code === 0 || isNotFoundMessage(`${res.stderr}\n${res.stdout}`)) {
-                    this.sandboxes.delete(name)
+                    this.sandboxes.delete(key)
                   } else {
-                    failedNames.push(name)
+                    failedNames.push(label)
                     this.ctx.log(
-                      `[actual] warning: failed to remove sandbox ${name} (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
+                      `[actual] warning: failed to remove sandbox ${label} (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
                     )
                   }
                 } catch (err) {
-                  failedNames.push(name)
+                  failedNames.push(label)
                   this.ctx.log(
-                    `[actual] warning: failed to remove sandbox ${name}: ${err instanceof Error ? err.message : String(err)}`,
+                    `[actual] warning: failed to remove sandbox ${label}: ${err instanceof Error ? err.message : String(err)}`,
                   )
                 }
               }
@@ -403,8 +416,9 @@ export async function warmupCluster(ctx: ActualRunContext, cleanup: ActualCleanu
 export async function runSbx(
   ctx: ActualRunContext,
   args: ReadonlyArray<string>,
-  opts: { readonly includeProfile?: boolean; readonly timeoutMs?: number; readonly allowDuringDispose?: boolean } = {},
+  opts: { readonly includeProfile?: boolean; readonly profile?: string; readonly timeoutMs?: number; readonly allowDuringDispose?: boolean } = {},
 ): Promise<SbxExecResult> {
+  const targetProfile = opts.profile ?? ctx.profile
   const cleanup = cleanupByCtx.get(ctx)
   if (cleanup?.isDisposing && !opts.allowDuringDispose) {
     throw new Error(`aborted \`sbx ${args.join(" ")}\`: cleanup in progress`)
@@ -412,7 +426,7 @@ export async function runSbx(
   if (ctx.serverUrl) {
     const baseUrl = ctx.serverUrl.replace(/\/+$/, "")
     if (ctx.dryRun) {
-      ctx.log(`[dry-run] POST ${baseUrl}/v1/run profile=${ctx.profile} argv=${JSON.stringify([...args])}`)
+      ctx.log(`[dry-run] POST ${baseUrl}/v1/run profile=${targetProfile} argv=${JSON.stringify([...args])}`)
       return { code: 0, stdout: "{}", stderr: "", durationMs: 0 }
     }
     const t0 = performance.now()
@@ -434,7 +448,7 @@ export async function runSbx(
             "content-type": "application/json",
             ...(token ? { authorization: `Bearer ${token}` } : {}),
           },
-          body: JSON.stringify({ profile: ctx.profile, argv: [...args] }),
+          body: JSON.stringify({ profile: targetProfile, argv: [...args] }),
           signal: ac.signal,
         })
         if (!res.ok) {
@@ -527,7 +541,7 @@ export async function runSbx(
   }
   const [bin, ...prefixArgs] = ctx.sbxCmd
   if (!bin) throw new Error("empty --sbx command")
-  const fullArgs = [...prefixArgs, ...(opts.includeProfile === false ? [] : ["-p", ctx.profile]), ...args]
+  const fullArgs = [...prefixArgs, ...(opts.includeProfile === false ? [] : ["-p", targetProfile]), ...args]
   if (ctx.dryRun) {
     ctx.log(`[dry-run] ${bin} ${fullArgs.join(" ")}`)
     return { code: 0, stdout: "{}", stderr: "", durationMs: 0 }
@@ -584,7 +598,7 @@ export async function runSbx(
 export async function runSbxJson<T = Record<string, unknown>>(
   ctx: ActualRunContext,
   args: ReadonlyArray<string>,
-  opts: { readonly includeProfile?: boolean; readonly timeoutMs?: number } = {},
+  opts: { readonly includeProfile?: boolean; readonly profile?: string; readonly timeoutMs?: number } = {},
 ): Promise<{ readonly data: T; readonly result: SbxExecResult }> {
   const result = await runSbx(ctx, args, opts)
   if (result.code !== 0) {

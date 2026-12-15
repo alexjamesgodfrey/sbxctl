@@ -1408,7 +1408,21 @@ export const serve = (options: ServeOptions) => {
     sandboxes: async (profile) => (await ask<{ sandboxes: Sandbox[] }>({ profile, identity: null, person: {} }, ["_records"])).sandboxes,
     runAs: async (profile, identity, argv) => complete(await callerFor(profile, identity), argv, undefined),
     wayIn: async (profile, identity, request) => {
-      const { made, child } = await wayIn(await callerFor(profile, identity), { provider: request.provider, instance: request.instance, port: request.port, from: "gateway" })
+      const who = await callerFor(profile, identity)
+      if (inProcess) {
+        const direct = await inProcess.openDirectTunnel(who, request.instance, request.port, request.provider).catch((cause) => {
+          if ((cause as { status?: unknown } | null | undefined)?.status === 403) {
+            throw new Refused(403, text(cause))
+          }
+          throw cause
+        })
+        if (direct) {
+          const bridgeSecret = randomBytes(24).toString("base64url")
+          const bridge = await bridgeDirectTunnelLoopback(direct.first, direct.openTunnel, { secret: bridgeSecret })
+          return { url: bridge.url, token: bridgeSecret, header: BRIDGE_AUTH_HEADER, close: bridge.close }
+        }
+      }
+      const { made, child } = await wayIn(who, { provider: request.provider, instance: request.instance, port: request.port, from: "gateway" })
       return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(made.held ? { held: true, close: () => child.kill() } : {}) }
     },
     keyPath: join(STATE_DIR, "gateway.key"),

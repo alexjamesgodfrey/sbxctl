@@ -164,6 +164,15 @@ class CredentialProvider:
         self._last_fetch: float = 0.0
         self._generation = 0
 
+    def has_source(self) -> bool:
+        if os.environ.get("AWS_CONTAINER_CREDENTIALS_FULL_URI", "").strip():
+            return True
+        if os.environ.get("AWS_WEB_IDENTITY_TOKEN_FILE", "").strip() and os.environ.get("AWS_ROLE_ARN", "").strip():
+            return True
+        if os.environ.get("AWS_ACCESS_KEY_ID", "").strip() and os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip():
+            return True
+        return False
+
     def warm(self, attempts: int = 4) -> tuple[bool, int, str]:
         t0, last_err = time.monotonic(), ""
         for i in range(attempts):
@@ -1662,7 +1671,11 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             path, qs = self._query()
-            if path in ("/livez", "/readyz"):
+            if path == "/livez":
+                return self._send_bytes(200, "text/plain; charset=utf-8", b"ok\n")
+            if path == "/readyz":
+                if not daemon.creds.has_source():
+                    return self._fail(503, "no AWS credentials configured (Pod Identity, IRSA, or env)")
                 return self._send_bytes(200, "text/plain; charset=utf-8", b"ok\n")
             if path == "/health":
                 if _qp(qs, "probe") == "1" or (self.headers.get("User-Agent") or "").lower().startswith("kube-probe/"):
@@ -2419,7 +2432,7 @@ def make_admin_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
 
             path = urllib.parse.urlsplit(self.path).path
             if method == "GET" and path == "/admin/health":
-                return self._send_json(200, {"ok": True, "bootId": daemon.boot_id, "sessions": daemon.active_count()})
+                return self._send_json(200, {"ok": True, "bootId": daemon.boot_id, "sessions": daemon.active_count(), "hasCredentialsSource": daemon.creds.has_source()})
             if method == "GET" and path == "/admin/pending-uploads":
                 pending = daemon.pending_uploads_snapshot()
                 return self._send_json(200, {"pending": pending, "count": len(pending)})
