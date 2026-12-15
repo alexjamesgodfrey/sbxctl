@@ -109,7 +109,8 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
 
 - `sbx ls --json` has `unread` for the profile while this machine is not signed in: its list, and
   the profile's `sandboxes` count in `sbx profile ls --json`, are then only what this machine last
-  saw. Say that, not "there are none".
+  saw. Say that, not "there are none". A count that is `null` means this machine has never read
+  them (just after `sbx login`, say): `sbx ls -p NAME --json` reads them.
 - When a command fails with `not signed in to the control plane ...` or `your sign-in has expired`,
   the person runs `sbx login -p work` themselves: say so and stop. `... may not use this profile`
   means whoever runs the control plane has to add them: say that.

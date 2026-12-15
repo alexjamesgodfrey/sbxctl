@@ -58,6 +58,9 @@ create table if not exists sandboxes (
   local_state text not null default '{}'
 )`
 
+/** When this machine last read each shared profile's sandboxes from where they are kept for everyone. */
+const SYNCED = `create table if not exists synced (profile text primary key, at real not null)`
+
 const COLUMNS: Record<string, string> = {
   status: "status", instanceId: "instance_id", snapshotId: "snapshot_id", snapshotHistory: "snapshot_history",
   wokeAt: "woke_at", sleptAt: "slept_at", branch: "branch", rev: "rev",
@@ -111,6 +114,7 @@ export class Store {
       this.db.run("PRAGMA synchronous = NORMAL")
     }
     this.db.run(SCHEMA)
+    this.db.run(SYNCED)
     this.stmtDataVersion = this.db.query("PRAGMA data_version")
     this.stmtAll = this.db.query("select * from sandboxes order by name")
     this.stmtUpsert = this.db.query(
@@ -237,6 +241,19 @@ export class Store {
     this.ensureFresh()
     const entry = this.cache.get(name)
     return entry ? cloneSandbox(entry.sandbox) : null
+  }
+
+  /** A shared profile's sandboxes (kept by its state provider or its control plane) were read just now. */
+  markSynced(profile: string): void {
+    if (this.closed) return
+    this.db.run("insert into synced(profile, at) values (?, ?) on conflict(profile) do update set at = excluded.at", [profile, Date.now() / 1000])
+  }
+
+  /** When this machine last read a shared profile's sandboxes (seconds), or null: never. */
+  syncedAt(profile: string): number | null {
+    if (this.closed) return null
+    const row = this.db.query("select at from synced where profile = ?").get(profile) as { at?: number } | null
+    return typeof row?.at === "number" ? row.at : null
   }
 
   all(): Sandbox[] {

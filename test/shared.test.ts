@@ -512,6 +512,21 @@ describe("the registry", () => {
     expect(bob.store.get("api")).toMatchObject({ owner: "alice", status: "awake" })
   })
 
+  test("this machine notes when it last read them, and only when it did", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    expect(bob.store.syncedAt("team")).toBeNull()
+    provider.failing.registry = "no network"
+    await bob.does((e) => e.sync)
+    expect(bob.store.syncedAt("team")).toBeNull()
+    provider.failing.registry = undefined
+    await bob.does((e) => e.sync)
+    expect(bob.store.syncedAt("team")).toBeGreaterThan(0)
+    expect(bob.store.syncedAt("other")).toBeNull()
+  })
+
   test("when it can't be reached, listing goes by what this machine last saw, and changing things waits", async () => {
     const provider = account()
     const alice = await person("alice", provider)
