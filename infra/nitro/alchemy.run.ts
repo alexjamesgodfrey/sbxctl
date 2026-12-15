@@ -161,7 +161,8 @@ export default Alchemy.Stack(
 
     // ---------------------------------------------------------------- the cluster
 
-    const network = yield* AWS.EC2.Network("Network", { cidrBlock: "10.77.0.0/16", availabilityZones: 2, nat: "single", gatewayEndpoints: ["s3"] })
+    const VPC_CIDR = "10.77.0.0/16"
+    const network = yield* AWS.EC2.Network("Network", { cidrBlock: VPC_CIDR, availabilityZones: 2, nat: "single", gatewayEndpoints: ["s3"] })
 
     // Auto Mode: nodes come and go with the sandboxes, and `runtimeClassName: isolated-sandbox`
     // works with no AMI or node group of ours. The API endpoint is public, behind IAM: it is what
@@ -665,8 +666,14 @@ export default Alchemy.Stack(
         ],
         egress: [
           {
-            // Allow DNS (UDP/TCP 53) to cluster CoreDNS (which runs as a node-level systemd service
-            // on EKS Auto Mode rather than `k8s-app: kube-dns` pods in `kube-system`) and external resolvers.
+            // Auto Mode answers the cluster's DNS address (172.20.0.10) on each node, in the VPC.
+            // Use explicit longer-prefix CIDRs rather than an omitted `to:` (0.0.0.0/0): aws-network-policy-agent
+            // merges rules keyed on 0.0.0.0/0 and lets the general internet rule's `except` block drop DNS.
+            to: [
+              { ipBlock: { cidr: VPC_CIDR } },
+              { ipBlock: { cidr: "172.20.0.10/32" } },
+              { ipBlock: { cidr: "169.254.169.253/32" } },
+            ],
             ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }],
           },
           {

@@ -174,7 +174,8 @@ describe("infra/nitro/alchemy.run.ts & infra/control/alchemy.run.ts wiring regre
       "node-proxy-auth", "snapshot-proxy-auth", "agent-master", "egress-ca", "egress-ca-pub", "agent-gateway",
       "sandbox-isolation", '"sbx_daemon_lib.py"', "runAsNonRoot: true", 'updateStrategy: { type: "OnDelete" }',
       'internalTrafficPolicy: "Local"', 'values: ["sandbox", "standby"]', 'values: ["sandbox", "standby", "snapshot"]',
-      'policyTypes: ["Ingress", "Egress"]', '{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }',
+      'policyTypes: ["Ingress", "Egress"]', 'const VPC_CIDR = "10.77.0.0/16"', '"172.20.0.10/32"', '"169.254.169.253/32"',
+      '{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }',
       "vpcId: network.vpcId", "privateSubnetIds: network.privateSubnetIds",
       "clusterSecurityGroupId: cluster.resourcesVpcConfig.clusterSecurityGroupId",
     ]) {
