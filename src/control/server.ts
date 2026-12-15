@@ -52,11 +52,11 @@ import { gateway, gatewayKey, hostOf, SESSION_COOKIE, page as gatewayPage, type 
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
 import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
-import { ALL_SCOPES, inputOf, operations, OpError, routeOf, type Kit, type OpContext, type Operation } from "./api/index.ts"
+import { ALL_SCOPES, inputOf, operations, OpError, routeOf, SCOPES, type Kit, type OpContext, type Operation } from "./api/index.ts"
 import { openapiOf } from "./api/openapi.ts"
 import { profileRuns } from "./profile-runs.ts"
 import { mcp } from "./mcp/server.ts"
-import { MCP_PATH, oauth, type GrantStore } from "./mcp/oauth.ts"
+import { MCP_PATH, oauth, runResourceOf, type GrantStore } from "./mcp/oauth.ts"
 import guideText from "../skill/guide.md" with { type: "text" }
 import {
   computeFacets,
@@ -1729,10 +1729,29 @@ export const serve = (options: ServeOptions) => {
   const kit: Kit = {
     profileRuns: async (ctx, action, input) => {
       if (typeof input.profile !== "string" || !now.profiles.has(input.profile)) throw new Refused(404, "No such profile.")
-      const serviceKey = ctx.asked.identity === undefined && /^Bearer\s+(sbxrun_\S+)$/i.exec(ctx.asked.request?.headers.get("authorization") ?? "")?.[1]
-      const who = serviceKey ? await runQueue().service(input.profile, serviceKey) : actor(await askerOf(ctx, input.profile))
-      if (ctx.asked.identity && !who.endpoint && (action === "list" || action === "read")) throw new Refused(403, "This profile no longer serves runs.")
-      return runQueue().request(who, input.profile, action, input, ctx.asked.identity !== undefined)
+      const bearer = ctx.asked.identity === undefined ? /^Bearer\s+(\S+)$/i.exec(ctx.asked.request?.headers.get("authorization") ?? "")?.[1] : undefined
+      const serviceKey = bearer?.startsWith("sbxrun_") ? bearer : undefined
+      const runClaims = !serviceKey && bearer && ctx.asked.request && now.signIn !== null
+        ? auth.verify(bearer, runResourceOf(originOf(ctx.asked.request), input.profile))
+        : null
+      if (runClaims) {
+        if (runClaims.runProfile !== input.profile || !runClaims.scope.split(" ").includes(SCOPES.read) || !(await auth.granted(runClaims))) {
+          throw new Refused(401, "This token is not valid for this profile's runs, or it is over: sign in again.")
+        }
+        if (action !== "list" && action !== "read" && action !== "access") {
+          throw new Refused(403, "This token can only read runs of its authorized profile.")
+        }
+      }
+      const who = serviceKey
+        ? await runQueue().service(input.profile, serviceKey)
+        : runClaims
+          ? actor(await callerByIdentity({ subject: runClaims.sub, ...(runClaims.email ? { email: runClaims.email } : {}), person: runClaims.person, admin: false }, input.profile))
+          : actor(await askerOf(ctx, input.profile))
+      const scoped = ctx.asked.identity !== undefined || Boolean(runClaims)
+      if ((ctx.asked.identity || runClaims) && !who.endpoint && (action === "list" || action === "read" || action === "access")) {
+        throw new Refused(403, "This profile no longer serves runs.")
+      }
+      return runQueue().request(who, input.profile, action, input, scoped)
     },
     profiles: () => [...now.profiles.keys()],
     signsIn: () => now.signIn !== null,

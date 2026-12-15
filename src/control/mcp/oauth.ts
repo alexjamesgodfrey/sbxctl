@@ -37,6 +37,8 @@ const ID_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:id_token"
 const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"
 
 export const MCP_PATH = "/mcp"
+/** REST resource URI for read-only access to one profile's runs (RFC 8707). */
+export const runResourceOf = (origin: string, profile: string) => `${origin}/v1/profiles/${encodeURIComponent(profile)}/runs`
 
 /** Who an access token is for, once it checks out. */
 export interface TokenClaims {
@@ -85,6 +87,7 @@ interface Client {
   /** none: a public client (PKCE is what protects it); else how it proves itself at the token endpoint. */
   readonly auth: "none" | "client_secret_post" | "client_secret_basic"
   readonly type: "web" | "native"
+  readonly refresh: boolean
   readonly uri?: string
   /** Where its id came from: registered here, or a document at a URL. */
   readonly from: "registered" | "document"
@@ -242,7 +245,8 @@ export const oauth = (deps: OAuthDeps) => {
   // ---------------------------------------------------------------- clients
 
   /** A client registered here is its own id: what it registered, signed. */
-  const registeredId = (client: Omit<Client, "id" | "from">) => `sbxc_${sign({ n: client.name, r: client.redirectUris, a: client.auth, t: client.type, ...(client.uri ? { u: client.uri } : {}) })}`
+  const registeredId = (client: Omit<Client, "id" | "from">) =>
+    `sbxc_${sign({ n: client.name, r: client.redirectUris, a: client.auth, t: client.type, ...(client.uri ? { u: client.uri } : {}), ...(!client.refresh ? { g: 0 } : {}) })}`
   const secretOf = (clientId: string) => b64(mac(`client-secret\0${clientId}`))
 
   const documents = new Map<string, { readonly client: Client; readonly until: number }>()
@@ -252,9 +256,9 @@ export const oauth = (deps: OAuthDeps) => {
   /** A client by its id: one registered here, or the metadata document at its URL. */
   const clientOf = async (id: string): Promise<Client | string> => {
     if (id.startsWith("sbxc_")) {
-      const made = unsign<{ n: string; r: string[]; a: Client["auth"]; t: Client["type"]; u?: string }>(id.slice(5))
+      const made = unsign<{ n: string; r: string[]; a: Client["auth"]; t: Client["type"]; u?: string; g?: number }>(id.slice(5))
       if (!made) return "this client_id was not registered here"
-      return { id, name: made.n, redirectUris: made.r, auth: made.a, type: made.t, ...(made.u ? { uri: made.u } : {}), from: "registered" }
+      return { id, name: made.n, redirectUris: made.r, auth: made.a, type: made.t, refresh: made.g !== 0, ...(made.u ? { uri: made.u } : {}), from: "registered" }
     }
     if (!id.startsWith("https://")) return "client_id is one this server registered, or the https URL of a client metadata document"
     const kept = documents.get(id)
@@ -294,6 +298,10 @@ export const oauth = (deps: OAuthDeps) => {
       const problem = redirectProblem(uri, uris.every((one) => loopback(new URL(one))) ? "native" : type)
       if (problem) return problem
     }
+    const grants = document.grant_types === undefined ? ["authorization_code", "refresh_token"] : Array.isArray(document.grant_types) ? (document.grant_types as unknown[]).map(String) : null
+    if (!grants || grants.some((grant) => !["authorization_code", "refresh_token"].includes(grant)) || !grants.includes("authorization_code")) {
+      return "the client's metadata document has unsupported grant_types"
+    }
     const client: Client = {
       id,
       name: typeof document.client_name === "string" && document.client_name.trim() ? document.client_name.trim().slice(0, 100) : url.host,
@@ -301,6 +309,7 @@ export const oauth = (deps: OAuthDeps) => {
       // A document's client proves itself with PKCE (this server takes no private_key_jwt).
       auth: "none",
       type,
+      refresh: grants.includes("refresh_token"),
       ...(typeof document.client_uri === "string" ? { uri: document.client_uri } : {}),
       from: "document",
     }
@@ -391,10 +400,10 @@ export const oauth = (deps: OAuthDeps) => {
     const method = body.token_endpoint_auth_method ?? "client_secret_basic"
     if (method !== "none" && method !== "client_secret_post" && method !== "client_secret_basic") return oauthError("invalid_client_metadata", `token_endpoint_auth_method ${JSON.stringify(method)} is not one this server takes: none, client_secret_post or client_secret_basic`)
     const grants = Array.isArray(body.grant_types) ? (body.grant_types as unknown[]).map(String) : ["authorization_code", "refresh_token"]
-    if (grants.some((grant) => !["authorization_code", "refresh_token"].includes(grant))) return oauthError("invalid_client_metadata", "grant_types are authorization_code and refresh_token")
+    if (grants.some((grant) => !["authorization_code", "refresh_token"].includes(grant)) || !grants.includes("authorization_code")) return oauthError("invalid_client_metadata", "grant_types are authorization_code and optionally refresh_token")
     const name = typeof body.client_name === "string" && body.client_name.trim() ? body.client_name.trim().slice(0, 100) : "An MCP client"
     const uri = typeof body.client_uri === "string" && /^https:\/\//.test(body.client_uri) ? body.client_uri.slice(0, 500) : undefined
-    const client = { name, redirectUris: uris as string[], auth: method as Client["auth"], type, ...(uri ? { uri } : {}) }
+    const client = { name, redirectUris: uris as string[], auth: method as Client["auth"], type, refresh: grants.includes("refresh_token"), ...(uri ? { uri } : {}) }
     const id = registeredId(client)
     deps.say(`mcp: registered client "${name}" (${type}, redirects to ${[...new Set((uris as string[]).map((one) => new URL(one).host || one))].join(", ")})`)
     return json(
@@ -442,14 +451,19 @@ export const oauth = (deps: OAuthDeps) => {
     return (known.length ? [...new Set(known)] : [...ALL_SCOPES]).join(" ")
   }
 
-  /** The resource a request names, made this server's MCP endpoint; an error for anything else. */
-  const resourceOf = (named: string | null, origin: string): string | null => {
+  /** The resource a request names: this server's MCP endpoint, or (with run_profile) that profile's runs REST endpoint. */
+  const resourceOf = (named: string | null, origin: string, runProfile?: string): string | null => {
     const own = `${origin}${MCP_PATH}`
     if (!named) return own
     try {
       const url = new URL(named)
       const canonical = `${url.protocol}//${url.host}`.toLowerCase() + url.pathname.replace(/\/+$/, "")
-      return canonical === own.toLowerCase() || canonical === origin.toLowerCase() ? own : null
+      if (canonical === own.toLowerCase() || canonical === origin.toLowerCase()) return own
+      if (runProfile) {
+        const runs = runResourceOf(origin, runProfile)
+        if (canonical === runs.toLowerCase()) return runs
+      }
+      return null
     } catch {
       return null
     }
@@ -485,10 +499,10 @@ export const oauth = (deps: OAuthDeps) => {
     if (params.get("response_type") !== "code") return fail("unsupported_response_type", "response_type is code")
     const challenge = params.get("code_challenge") ?? ""
     if (!/^[A-Za-z0-9_-]{43}$/.test(challenge) || (params.get("code_challenge_method") ?? "plain") !== "S256") return fail("invalid_request", "PKCE with S256 is required: code_challenge and code_challenge_method=S256")
-    const resource = resourceOf(params.get("resource"), origin)
-    if (!resource) return fail("invalid_target", `this server gives tokens for ${origin}${MCP_PATH} only`)
     const target = params.get("run_profile")
     if (target !== null && (!target || !scopesOf(params.get("scope")).split(" ").includes(SCOPES.read))) return fail("invalid_scope", "Request read access for one run profile.")
+    const resource = resourceOf(params.get("resource"), origin, target ?? undefined)
+    if (!resource) return fail("invalid_target", target ? `this server gives tokens for ${origin}${MCP_PATH} or ${runResourceOf(origin, target)} only` : `this server gives tokens for ${origin}${MCP_PATH} only`)
     const ask: Ask = { clientId: client.id, redirectUri, ...(state !== undefined ? { state } : {}), challenge, ...(target ? { scope: SCOPES.read, runProfile: target } : { scope: scopesOf(params.get("scope")) }), resource }
 
     const person = await personOf(request)
@@ -549,9 +563,9 @@ export const oauth = (deps: OAuthDeps) => {
 
   // ---------------------------------------------------------------- tokens
 
-  const tokens = async (identity: Identity, client: Pick<Client, "id" | "name">, scope: string, resource: string, origin: string, refresh: boolean, grantId?: string, runProfile?: string) => {
+  const tokens = async (identity: Identity, client: Pick<Client, "id" | "name">, scope: string, resource: string, origin: string, refresh: boolean, grantId?: string, runProfile?: string, exchanged = false) => {
     const claims = { iss: origin, aud: resource, sub: identity.subject, ...(identity.email ? { email: identity.email } : {}), person: identity.person, scope, client_id: client.id, ...(runProfile ? { runProfile } : {}) }
-    if (!refresh) return { access_token: accessToken(claims), token_type: "Bearer", expires_in: ACCESS_SECONDS, scope, issued_token_type: ACCESS_TOKEN_TYPE }
+    if (!refresh) return { access_token: accessToken(claims), token_type: "Bearer", expires_in: ACCESS_SECONDS, scope, ...(exchanged ? { issued_token_type: ACCESS_TOKEN_TYPE } : {}) }
     const secret = b64(randomBytes(32))
     const id = grantId ?? b64(randomBytes(12))
     const at = now()
@@ -591,8 +605,9 @@ export const oauth = (deps: OAuthDeps) => {
       const subject = form.get("subject_token") ?? ""
       const subjectType = form.get("subject_token_type")
       if (!subject || (subjectType !== ID_TOKEN_TYPE && subjectType !== "urn:ietf:params:oauth:token-type:jwt")) return oauthError("invalid_request", `subject_token is an ID token of the profiles' issuer, subject_token_type ${ID_TOKEN_TYPE}`)
-      const resource = resourceOf(form.get("resource") ?? form.get("audience"), origin)
-      if (!resource) return oauthError("invalid_target", `this server gives tokens for ${origin}${MCP_PATH} only`)
+      const profile = form.get("run_profile")
+      const resource = resourceOf(form.get("resource") ?? form.get("audience"), origin, profile ?? undefined)
+      if (!resource) return oauthError("invalid_target", profile ? `this server gives tokens for ${origin}${MCP_PATH} or ${runResourceOf(origin, profile)} only` : `this server gives tokens for ${origin}${MCP_PATH} only`)
       let identity: Identity
       try {
         const accessFrom = form.get("access_token") ?? request.headers.get("x-sbx-access-token") ?? undefined
@@ -601,9 +616,8 @@ export const oauth = (deps: OAuthDeps) => {
       } catch (cause) {
         return oauthError("invalid_grant", cause instanceof Error ? cause.message : String(cause))
       }
-      const profile = form.get("run_profile")
       if (profile !== null && (!profile || !await canReadRuns(identity, profile))) return oauthError("invalid_scope", "This profile does not accept runs for this person.")
-      return json(await tokens(identity, { id: form.get("client_id") || "token-exchange", name: "a program" }, profile ? SCOPES.read : scopesOf(form.get("scope")), resource, origin, false, undefined, profile ?? undefined))
+      return json(await tokens(identity, { id: form.get("client_id") || "token-exchange", name: "a program" }, profile ? SCOPES.read : scopesOf(form.get("scope")), resource, origin, false, undefined, profile ?? undefined, true))
     }
 
     if (grantType === "authorization_code") {
@@ -620,13 +634,14 @@ export const oauth = (deps: OAuthDeps) => {
       const verifier = form.get("code_verifier") ?? ""
       if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !equal(sha256(verifier), kept.ask.challenge)) return oauthError("invalid_grant", "code_verifier does not match the code_challenge")
       const resource = form.get("resource")
-      if (resource !== null && resourceOf(resource, origin) !== kept.ask.resource) return oauthError("invalid_target", "resource is not the one the code was asked for")
-      return json(await tokens(kept.identity, client, kept.ask.scope, kept.ask.resource, origin, true, undefined, kept.ask.runProfile))
+      if (resource !== null && resourceOf(resource, origin, kept.ask.runProfile) !== kept.ask.resource) return oauthError("invalid_target", "resource is not the one the code was asked for")
+      return json(await tokens(kept.identity, client, kept.ask.scope, kept.ask.resource, origin, client.refresh, undefined, kept.ask.runProfile, false))
     }
 
     if (grantType === "refresh_token") {
       const client = await authenticated(request, form)
       if (client instanceof Response) return client
+      if (!client.refresh) return oauthError("unauthorized_client", "this client is not configured for refresh_token")
       const [prefix, id, secret] = (form.get("refresh_token") ?? "").split(".")
       if (prefix !== "sbxr1" || !id || !secret) return oauthError("invalid_grant", "that is not a refresh token of this server's")
       const grant = await readGrant(id)

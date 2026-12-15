@@ -619,6 +619,9 @@ describe("MCP and OAuth, on a team's control plane", () => {
     expect((await api(bob, route)).status).toBe(404)
     expect((await api(bob, route + "/cancel", "POST")).status).toBe(404)
     expect((await api(admin, route)).status).toBe(200)
+    expect(await (await api(admin, "/runs/access")).json()).toEqual({ profile: "team", person: "ada", admin: true, canSubmit: true })
+    expect(await (await api(bob, "/runs/access")).json()).toEqual({ profile: "team", person: "bob", admin: false, canSubmit: true })
+    expect(await (await api(key, "/runs/access")).json()).toMatchObject({ profile: "team", admin: false, canSubmit: true })
     expect(await (await api(key, route + "/cancel", "POST")).json()).toMatchObject({ status: "cancelled" })
     const grant = await at("/oauth/token", {
       method: "POST",
@@ -627,6 +630,42 @@ describe("MCP and OAuth, on a team's control plane", () => {
     const { access_token } = await grant.json() as { access_token: string }
     const read = await rpc(`${TEAM}/mcp`, "tools/call", { name: "profile_run", arguments: { profile: "team", id: run.id } }, { host: "sbx.test", authorization: "Bearer " + access_token })
     expect(read.body.result).toMatchObject({ isError: false, structuredContent: { id: run.id, profile: "team", outputs: {} } })
+    // REST run_profile OAuth: a short-lived web client without refresh_token gets direct REST access to runs/access, runs, and runs/{id} only.
+    const restResource = `${ORIGIN}/v1/profiles/team/runs`
+    const noRefreshReg = await (await at("/oauth/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_name: "Inbox App", redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", application_type: "web", grant_types: ["authorization_code"] }),
+    })).json() as { client_id: string }
+    // Requesting the REST runs resource without run_profile or with a mismatched run_profile is refused.
+    const missingProfile = await at(`/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: noRefreshReg.client_id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256", scope: "sbx:read", resource: restResource })}`, { headers: { cookie: session("ada@example.com") } })
+    expect(new URL(missingProfile.headers.get("location")!).searchParams.get("error")).toBe("invalid_target")
+    const restAuthorize = await at(`/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: noRefreshReg.client_id, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256", scope: "sbx:read", run_profile: "team", resource: restResource })}`, { headers: { cookie: session("ada@example.com") } })
+    const restConsent = /name="consent" value="([^"]+)"/.exec(await restAuthorize.text())![1]!
+    const restCode = new URL((await at("/oauth/authorize", { method: "POST", headers: { cookie: session("ada@example.com"), origin: ORIGIN }, body: new URLSearchParams({ consent: restConsent, decision: "allow" }) })).headers.get("location")!).searchParams.get("code")!
+    const restTokens = await (await at("/oauth/token", {
+      method: "POST",
+      body: new URLSearchParams({ grant_type: "authorization_code", client_id: noRefreshReg.client_id, redirect_uri: REDIRECT, code: restCode, code_verifier: verifier, resource: restResource }),
+    })).json() as { access_token: string; refresh_token?: string; scope: string; issued_token_type?: string }
+    expect(restTokens.scope).toBe("sbx:read")
+    expect(restTokens.refresh_token).toBeUndefined()
+    expect(restTokens.issued_token_type).toBeUndefined()
+    expect(await (await api(restTokens.access_token, "/runs/access")).json()).toEqual({ profile: "team", person: "ada", admin: true, canSubmit: true })
+    expect(await (await api(restTokens.access_token, "/runs")).json()).toMatchObject({ runs: [{ id: run.id }] })
+    expect(await (await api(restTokens.access_token, route)).json()).toMatchObject({ id: run.id, profile: "team", outputs: {} })
+    // Confined strictly to read-only run endpoints on that profile; rejected on writes, keys, /mcp, and /v1/me.
+    expect((await api(restTokens.access_token, "/runs", "POST", data)).status).toBe(403)
+    expect((await api(restTokens.access_token, route + "/cancel", "POST")).status).toBe(403)
+    expect((await api(restTokens.access_token, "/run-keys")).status).toBe(403)
+    expect((await at("/mcp", { method: "POST", headers: { ...LEGACY_HEADERS, authorization: "Bearer " + restTokens.access_token }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })).status).toBe(401)
+    expect((await at("/v1/me", { headers: { authorization: "Bearer " + restTokens.access_token } })).status).toBe(401)
+    // Non-admin REST run_profile token sees admin: false and cannot read service-key runs.
+    const bobRest = await (await at("/oauth/token", {
+      method: "POST",
+      body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: bob, subject_token_type: "urn:ietf:params:oauth:token-type:id_token", scope: "sbx:read", run_profile: "team", resource: restResource }),
+    })).json() as { access_token: string }
+    expect(await (await api(bobRest.access_token, "/runs/access")).json()).toEqual({ profile: "team", person: "bob", admin: false, canSubmit: true })
+    expect((await api(bobRest.access_token, route)).status).toBe(404)
     expect((await api(admin, "/run-keys/app", "DELETE")).ok).toBe(true)
     expect((await api(key, route)).status).toBe(401)
     expect((await api(key, "/runs", "POST", data)).status).toBe(401)
@@ -711,16 +750,16 @@ describe("MCP and OAuth, on a team's control plane", () => {
 
 describe("OAuth: a client by its metadata document (CIMD)", () => {
   const key = randomBytes(32)
+  const keptGrants = new Map<string, string>()
   const documents: Record<string, unknown> = {
     "https://app.example/oauth/client.json": { client_id: "https://app.example/oauth/client.json", client_name: "App", redirect_uris: ["https://app.example/cb"], token_endpoint_auth_method: "none" },
+    "https://short.example/oauth/client.json": { client_id: "https://short.example/oauth/client.json", client_name: "Short", redirect_uris: ["https://short.example/cb"], token_endpoint_auth_method: "none", grant_types: ["authorization_code"] },
+    "https://badgrants.example/oauth/client.json": { client_id: "https://badgrants.example/oauth/client.json", client_name: "Bad", redirect_uris: ["https://badgrants.example/cb"], grant_types: ["refresh_token"] },
     "https://liar.example/client.json": { client_id: "https://other.example/client.json", client_name: "Liar", redirect_uris: ["https://liar.example/cb"] },
   }
   const server = oauth({
     key: () => key,
-    grants: () => {
-      const kept = new Map<string, string>()
-      return { get: async (id) => kept.get(id) ?? null, put: async (id, value) => void kept.set(id, value), delete: async (id) => void kept.delete(id) }
-    },
+    grants: () => ({ get: async (id) => keptGrants.get(id) ?? null, put: async (id, value) => void keptGrants.set(id, value), delete: async (id) => void keptGrants.delete(id) }),
     session: async () => ({ subject: "session-ada", person: "ada", email: "ada@example.com", admin: false }),
     signIn: async () => null,
     admit: (who) => ({ subject: who.subject, email: who.email!, person: "ada", admin: false }),
@@ -732,8 +771,10 @@ describe("OAuth: a client by its metadata document (CIMD)", () => {
     resolve: async (host) => (host === "internal.example" ? ["10.0.0.5"] : ["93.184.216.34"]),
   })
   const origin = "https://sbx.test"
-  const authorize = (clientId: string, redirect: string) =>
-    server.handle(new Request(`${origin}/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirect, code_challenge: "a".repeat(43), code_challenge_method: "S256" })}`), new URL(`${origin}/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirect, code_challenge: "a".repeat(43), code_challenge_method: "S256" })}`), origin)
+  const authorize = (clientId: string, redirect: string, extra: Record<string, string> = {}) => {
+    const query = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirect, code_challenge: "a".repeat(43), code_challenge_method: "S256", ...extra })
+    return server.handle(new Request(`${origin}/oauth/authorize?${query}`), new URL(`${origin}/oauth/authorize?${query}`), origin)
+  }
 
   test("a document is read, and its client asked about by its name and host", async () => {
     const page = await authorize("https://app.example/oauth/client.json", "https://app.example/cb")
@@ -741,9 +782,42 @@ describe("OAuth: a client by its metadata document (CIMD)", () => {
     expect(await page!.text()).toContain("app.example")
   })
 
-  test("a document that names another client, a redirect it did not list, or an address inside is refused", async () => {
+  test("a CIMD client with grant_types: [authorization_code] issues no refresh token or persisted grant", async () => {
+    const verifier = "b".repeat(43)
+    const challenge = createHash("sha256").update(verifier).digest("base64url")
+    const page = await authorize("https://short.example/oauth/client.json", "https://short.example/cb", { code_challenge: challenge })
+    expect(page!.status).toBe(200)
+    const consent = /name="consent" value="([^"]+)"/.exec(await page!.text())![1]!
+    const approve = await server.handle(
+      new Request(`${origin}/oauth/authorize`, { method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ consent, decision: "allow" }) }),
+      new URL(`${origin}/oauth/authorize`),
+      origin,
+    )
+    const code = new URL(approve!.headers.get("location")!).searchParams.get("code")!
+    keptGrants.clear()
+    const issued = await server.handle(
+      new Request(`${origin}/oauth/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", client_id: "https://short.example/oauth/client.json", redirect_uri: "https://short.example/cb", code, code_verifier: verifier }) }),
+      new URL(`${origin}/oauth/token`),
+      origin,
+    )
+    expect(issued!.status).toBe(200)
+    const body = await issued!.json() as { access_token: string; refresh_token?: string }
+    expect(body.access_token).toBeString()
+    expect(body.refresh_token).toBeUndefined()
+    expect(keptGrants.size).toBe(0)
+    const rejectedRefresh = await server.handle(
+      new Request(`${origin}/oauth/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "refresh_token", client_id: "https://short.example/oauth/client.json", refresh_token: "sbxr1.x.y" }) }),
+      new URL(`${origin}/oauth/token`),
+      origin,
+    )
+    expect(rejectedRefresh!.status).toBe(400)
+    expect((await rejectedRefresh!.json() as { error: string }).error).toBe("unauthorized_client")
+  })
+
+  test("a document that names another client, a redirect it did not list, unsupported grant_types, or an address inside is refused", async () => {
     expect((await authorize("https://liar.example/client.json", "https://liar.example/cb"))!.status).toBe(400)
     expect((await authorize("https://app.example/oauth/client.json", "https://evil.example/cb"))!.status).toBe(400)
+    expect((await authorize("https://badgrants.example/oauth/client.json", "https://badgrants.example/cb"))!.status).toBe(400)
     expect((await authorize("https://internal.example/client.json", "https://internal.example/cb"))!.status).toBe(400)
     expect(privateAddress("169.254.169.254")).toBe(true)
     expect(privateAddress("10.1.2.3")).toBe(true)
