@@ -217,6 +217,7 @@ export interface ProfileInput {
   readonly fresh?: boolean
   /** A new sandbox for each run of the start command, on a cron line ([schedule]). */
   readonly schedule?: ProfileSchedule
+  readonly endpoint?: CoreSettings["endpoint"]
   /** Repos cloned next to it into /work. */
   readonly repos?: ReadonlyArray<string>
   /** Per repo (its directory name under /work): terminals started on every boot. */
@@ -419,6 +420,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       ...(repo && (pick("repoSetup") ?? from("repoSetup")) === true ? { repoSetup: true } : {}),
       ...((pick("sandboxControlUrl") ?? from("sandboxControlUrl")) ? { sandboxControlUrl: (pick("sandboxControlUrl") ?? from("sandboxControlUrl"))! } : {}),
       ...((pick("fresh") ?? from("fresh")) === true ? { fresh: true } : {}),
+      ...(input.endpoint ? { endpoint: input.endpoint } : {}),
       ...((pick("schedule") ?? from("schedule")) ? { schedule: (pick("schedule") ?? from("schedule"))! } : {}),
       repos,
       repoPanes,

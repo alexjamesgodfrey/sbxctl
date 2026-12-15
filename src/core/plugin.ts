@@ -397,7 +397,21 @@ export interface ProfileSchedule {
   readonly keepFailed: boolean
 }
 
+/** One fixed command for authenticated submissions, each in a new sandbox. */
+export interface RunEndpoint {
+  readonly dailyLimit?: number
+  readonly inputType?: "json" | "object" | "string"
+  readonly maxInputBytes?: number
+  readonly command: string
+  readonly concurrency: number
+  readonly retentionDays: number
+  readonly timeoutMinutes: number
+  readonly outputs: ReadonlyArray<string>
+  readonly submitters: ReadonlyArray<string>
+}
+
 export interface CoreSettings {
+  readonly endpoint?: RunEndpoint
   readonly cpu: number
   readonly memoryMiB: number
   readonly timeoutHours: number

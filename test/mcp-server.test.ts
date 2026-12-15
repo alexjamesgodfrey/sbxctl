@@ -126,13 +126,16 @@ writeFileSync(
     'client_id = "sbx"',
     'allow = ["ada@example.com", "bob@example.com"]',
     'admins = ["ada@example.com"]',
+    "[profiles.team.endpoint]",
+    "enabled = true",
+    'command = "true"',
     "[profiles.team.gateway]",
     'domain = "sbx.test"',
     'client_id = "sbx-browser"',
   ].join("\n"),
 )
 const said: string[] = []
-const team = serve({ root: tomlRoot(teamConfig), host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: SELF, wakeEveryMs: 0 })
+const team = serve({ runsDb: ":memory:", root: tomlRoot(teamConfig), host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: SELF, wakeEveryMs: 0 })
 afterAll(() => team.stop())
 const TEAM = `http://127.0.0.1:${team.server.port}`
 /** As a browser or client reaches it: at its own name, over https (CloudFront, in front of it). */
@@ -549,6 +552,73 @@ describe("MCP and OAuth, on a team's control plane", () => {
     expect(refresh).toStartWith("sbxr1.")
     const reused = await at("/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code: code2, redirect_uri: REDIRECT, client_id: clientId, client_secret: clientSecret, code_verifier: verifier }) })
     expect((await reused.json() as any).error).toBe("invalid_grant")
+  })
+
+  test("profile-only consent survives refresh and confines tool, resource and code-mode access", async () => {
+    const headers = { cookie: session("ada@example.com"), origin: ORIGIN }
+    const page = await (await at(authorizeUrl(), { headers })).text()
+    expect(page).toContain("Only read runs · team")
+    const consent = /name="consent" value="([^"]+)"/.exec(page)![1]!
+    const approve = (profile: string) => at("/oauth/authorize", { method: "POST", headers, body: new URLSearchParams({ consent, decision: "allow", run_profile: profile }) })
+    expect((await approve("unknown")).status).toBe(403)
+    const code = new URL((await approve("team")).headers.get("location")!).searchParams.get("code")!
+    const token = async (params: Record<string, string>) => await (await at("/oauth/token", { method: "POST", body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, ...params }) })).json() as { access_token: string; refresh_token: string; scope: string }
+    const first = await token({ grant_type: "authorization_code", code, code_verifier: verifier })
+    expect(first.scope).toBe("sbx:read")
+    const refreshed = await token({ grant_type: "refresh_token", refresh_token: first.refresh_token, scope: "sbx:write" })
+    for (const grant of [first, refreshed]) {
+      expect(grant.scope).toBe("sbx:read")
+      const auth = { authorization: `Bearer ${grant.access_token}`, host: "sbx.test" }
+      const url = `${TEAM}/mcp`
+      const tools = (await rpc(url, "tools/list", {}, auth)).body.result.tools
+      expect(tools.map((t: { name: string }) => t.name).sort()).toEqual(["profile_run", "profile_runs"])
+      const call = async (name: string, args: Record<string, unknown>, mode = "") => (await rpc(url + mode, "tools/call", { name, arguments: args }, auth)).body
+      expect((await call("profile_runs", { profile: "team" })).result.structuredContent.runs).toEqual([])
+      expect((await call("profile_runs", { profile: "elsewhere" })).result.isError).toBe(true)
+      for (const name of ["ls", "me", "profile_run_submit", "profile_run_cancel", "call", "secret"]) expect((await call(name, {})).error).toBeDefined()
+      const resource = (await rpc(url, "resources/read", { uri: "sbx://operations" }, auth)).body.result
+      expect(JSON.parse(resource.contents[0].text)).toHaveLength(2)
+      expect((await rpc(url, "resources/read", { uri: "sbx://guide" }, auth)).body.error).toBeDefined()
+      expect((await call("search", {}, "?mode=code")).result.structuredContent.total).toBe(2)
+      const executed = await call("execute", { code: 'return typeof sbx.up' }, "?mode=code")
+      expect(executed.result.structuredContent.result).toBe("undefined")
+    }
+    const revoked = await at("/oauth/revoke", { method: "POST", body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, token: refreshed.refresh_token }) })
+    expect(revoked.ok).toBe(true)
+    expect((await at("/mcp", { method: "POST", headers: { ...LEGACY_HEADERS, authorization: "Bearer " + refreshed.access_token }, body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }) })).status).toBe(401)
+  })
+
+  test("a profile run service can submit, retry, inspect and cancel only its own jobs until revoked", async () => {
+    const admin = await idToken("ada@example.com")
+    const bob = await idToken("bob@example.com")
+    const base = "/v1/profiles/team"
+    const api = (access: string, path: string, method = "GET", body?: unknown) => at(base + path, {
+      method, headers: { authorization: "Bearer " + access, "content-type": "application/json" },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    })
+    const key = "sbxrun_" + randomBytes(32).toString("base64url")
+    const input = { sha256: createHash("sha256").update(key).digest("hex") }
+    expect((await api(bob, "/run-keys/app", "PUT", input)).status).toBe(403)
+    expect((await api(admin, "/run-keys/app", "PUT", input)).status).toBe(200)
+    expect(await (await api(admin, "/run-keys")).json()).toEqual({ keys: [{ name: "app" }] })
+    expect((await api(key, "")).ok).toBe(false)
+    expect((await api(key, "/run-keys/app", "DELETE")).status).toBe(403)
+    const data = { key: "one", input: { task: "one", order: 1 } }
+    const response = await api(key, "/runs", "POST", data)
+    expect(response.status).toBe(202)
+    const run = await response.json() as { id: string; statusUrl: string }
+    expect(run.statusUrl).toBe(base + "/runs/" + run.id)
+    const route = "/runs/" + run.id
+    expect(await (await api(key, "/runs", "POST", { ...data, input: { order: 1, task: "one" } })).json()).toMatchObject({ id: run.id })
+    expect((await api(key, "/runs", "POST", { ...data, input: true })).status).toBe(409)
+    expect(await (await api(key, "/runs?after=0")).json()).toMatchObject({ runs: [{ id: run.id }] })
+    expect((await api(bob, route)).status).toBe(404)
+    expect((await api(bob, route + "/cancel", "POST")).status).toBe(404)
+    expect((await api(admin, route)).status).toBe(200)
+    expect(await (await api(key, route + "/cancel", "POST")).json()).toMatchObject({ status: "cancelled" })
+    expect((await api(admin, "/run-keys/app", "DELETE")).ok).toBe(true)
+    expect((await api(key, route)).status).toBe(401)
+    expect((await api(key, "/runs", "POST", data)).status).toBe(401)
   })
 
   test("with its token, the client acts as the person: their name, their admin-ness, their commands", async () => {

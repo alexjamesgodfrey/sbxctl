@@ -1178,6 +1178,59 @@ and while the last run is still awake the next one is skipped. Whatever acts on 
 schedules does this ([`sbx wake --due`](#scheduled-wakes)), so it needs a control plane or `sbx cron
 setup`, and it runs as `owner`.
 
+### A sandbox for each request
+
+A profile can accept jobs even with no sandboxes awake. The control plane keeps the queue and
+the results on its own disk. One controller owns that disk. Mount `SBX_STATE_DIR` on persistent
+storage and back it up with its credentials. Use an authenticated control plane for shared jobs.
+
+```toml
+[profiles.reports.endpoint]
+enabled = true
+command = 'cd /work/reports && ./report "$SBX_INPUT" > "$SBX_OUT/report.txt"'
+input_type = "object"
+outputs = ["report.txt"]
+submitters = ["sam"]
+concurrency = 2
+daily_limit = 20
+timeout_minutes = 10
+retention_days = 7
+```
+
+Send `POST /v1/profiles/reports/runs` with the usual sign-in and JSON such as
+`{"key":"report-42","input":{"month":"April"}}`. The answer (202) has `id`, `sandbox` and a
+relative `statusUrl`. Retry with the same key and input if the reply was lost. Keys are per
+caller and profile for the retention period. Changing the input under a key gives 409.
+Use a new key only for a new job. The queue holds up to 100 waiting requests per profile.
+
+The command reads a private JSON file, never an argument or a tag. `SBX_RUN_ID` identifies
+the job. The sandbox's ordinary start command is skipped. The controller keeps only the named
+UTF-8 files (96 KiB total) after success, discards the input at completion and removes the sandbox.
+An interrupted job fails without replay when the controller restarts. It retries cleanup.
+The profile's permissions apply to its jobs. Disable unnecessary plugins, credentials and
+network access. Treat the submitted data and the returned files as untrusted.
+
+Read `GET /v1/profiles/reports/runs?after=0` and keep the last `sequence` as a cursor.
+Read a single `statusUrl` for its `outputs` or POST to `statusUrl/cancel` to stop the job.
+People see their own runs and admins see everyone's. Over MCP, choose **Only read runs · reports**
+at consent to grant only `profile_runs` and `profile_run` for this profile. The restriction
+stays on refresh. Revoking the grant stops that connection.
+
+A service can use just these four HTTP routes. Generate `sbxrun_` followed by 32 cryptographically
+random bytes in unpadded base64url. Keep that whole string in the service's secret store and send
+it as a bearer token. A signed-in profile admin registers **only its SHA-256 hex digest** with
+`PUT /v1/profiles/reports/run-keys/worker` and `{"sha256":"…"}`. The fixed job runs as that
+admin with the profile's settings. Each key sees and can cancel only the runs it submitted.
+List names with `GET /v1/profiles/reports/run-keys`. DELETE the named key to revoke it,
+including pending launches. Never use a service key in a public client.
+
+Optionally set `SBX_RUN_WEBHOOKS_FILE` on the controller to a private JSON file mapping each
+profile to `{"url":"https://example.org/done","key":"…"}`. Use a separate random signing key.
+The HTTPS POST body contains only `profile`, `id`, `status` and `sequence`. Verify
+`x-sbx-signature` as the hex HMAC-SHA256 of `x-sbx-timestamp` (Unix seconds), a dot and the
+raw body. Reject stale timestamps and deduplicate by profile and sequence. Failed deliveries
+retry until retention expires. Read back the run with your own credential.
+
 ### Terminal UI
 
 `sbx tui` opens a terminal UI over the same commands. Every action runs the `sbx` command you could

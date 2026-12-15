@@ -21,7 +21,7 @@
  * secret is written or looked for, never read back, and a sidecar is not reachable from here.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto"
-import { readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { join, resolve } from "node:path"
 import { deviceLogin } from "./dashboard-login.ts"
@@ -52,6 +52,7 @@ import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, ty
 import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
 import { ALL_SCOPES, inputOf, operations, OpError, routeOf, type Kit, type OpContext, type Operation } from "./api/index.ts"
 import { openapiOf } from "./api/openapi.ts"
+import { profileRuns } from "./profile-runs.ts"
 import { mcp } from "./mcp/server.ts"
 import { MCP_PATH, oauth, type GrantStore } from "./mcp/oauth.ts"
 import guideText from "../skill/guide.md" with { type: "text" }
@@ -121,6 +122,8 @@ export interface ServeOptions {
   readonly dashboard?: boolean
   /** SQLite path for dashboard history snapshots (`SBX_DASHBOARD_DB` or `<STATE_DIR>/dashboard.db`; `:memory:` in tests). */
   readonly dashboardDb?: string
+  /** Defaults to profile-runs.sqlite on the controller's data disk. */
+  readonly runsDb?: string
   /** Read-only bearer token accepted exclusively on `GET /v1/dashboard/*` (overrides `SBX_DASHBOARD_TOKEN`). */
   readonly dashboardToken?: string
   /** Optional DynamoDB tracking table name (e.g. `sbx-tracking`) to merge with control-plane sandboxes (`SBX_TRACKING_TABLE`). */
@@ -1360,7 +1363,33 @@ export const serve = (options: ServeOptions) => {
   }
   const about = (): About => ({ name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn })
 
+  const actor = (who: Caller) => ({
+    identity: who.identity,
+    endpoint: who.profile.settings.endpoint,
+    version: JSON.stringify([now.root.toml?.defaults, now.root.toml?.profiles?.[who.profile.name], who.team, who.settings]),
+    execute: (args: string[], stdin?: string) => complete(who, args, stdin).finally(() => invalidateSandboxCache(who.profile.name)),
+  })
+  const runsPath = options.runsDb ?? join(STATE_DIR, "profile-runs.sqlite")
+  let runs: ReturnType<typeof profileRuns> | undefined
+  const runQueue = () => runs ??= profileRuns({
+    path: runsPath,
+    webhookFile: process.env.SBX_RUN_WEBHOOKS_FILE,
+    say,
+    resolve: async (name, identity) => {
+      await fresh()
+      if (Boolean(identity) !== Boolean(now.profiles.get(name)?.auth)) throw new Refused(403, "Profile authentication changed.")
+      return actor(await callerByIdentity(identity, name))
+    },
+  })
+  if (existsSync(runsPath)) runQueue()
   const kit: Kit = {
+    profileRuns: async (ctx, action, input) => {
+      if (typeof input.profile !== "string" || !now.profiles.has(input.profile)) throw new Refused(404, "No such profile.")
+      const serviceKey = ctx.asked.identity === undefined && /^Bearer\s+(sbxrun_\S+)$/i.exec(ctx.asked.request?.headers.get("authorization") ?? "")?.[1]
+      const who = serviceKey ? await runQueue().service(input.profile, serviceKey) : actor(await askerOf(ctx, input.profile))
+      if (ctx.asked.identity && !who.endpoint && (action === "list" || action === "read")) throw new Refused(403, "This profile no longer serves runs.")
+      return runQueue().request(who, input.profile, action, input)
+    },
     profiles: () => [...now.profiles.keys()],
     signsIn: () => now.signIn !== null,
     command: async (ctx, profile, argv, stdin) => {
@@ -1612,7 +1641,16 @@ export const serve = (options: ServeOptions) => {
     }
   }
   let mcpKey: Buffer | undefined
+  const runProfiles = async (identity: Identity) => {
+    const names = [...now.profiles.keys()]
+    const allowed = await Promise.all(names.map(async (name) => {
+      try { return Boolean((await callerByIdentity(identity, name)).profile.settings.endpoint) }
+      catch { return false }
+    }))
+    return names.filter((_, i) => allowed[i])
+  }
   const auth = oauth({
+    runProfiles,
     key: () => (mcpKey ??= gatewayKey(join(STATE_DIR, "mcp.key"))),
     grants: grantStore,
     // The person signed in on this browser at the control plane's own address (the dashboard's
@@ -1644,8 +1682,8 @@ export const serve = (options: ServeOptions) => {
       const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
       if (!token) return auth.unauthorized(origin)
       const claims = auth.verify(token, `${origin}${MCP_PATH}`)
-      if (!claims) return auth.unauthorized(origin, { code: "invalid_token", description: "this token is not one this server made for its MCP endpoint, or it is over: sign in again" })
-      return { identity: { subject: claims.sub, ...(claims.email ? { email: claims.email } : {}), person: claims.person, admin: false }, scopes: claims.scope.split(" ") }
+      if (!claims || (claims.runProfile && !await auth.granted(claims))) return auth.unauthorized(origin, { code: "invalid_token", description: "this token is not one this server made for its MCP endpoint, or it is over: sign in again" })
+      return { identity: { subject: claims.sub, ...(claims.email ? { email: claims.email } : {}), person: claims.person, admin: false }, scopes: claims.scope.split(" "), ...(claims.runProfile ? { runProfile: claims.runProfile } : {}) }
     },
     insufficient: (request, scopes, description) => auth.insufficient(originOf(request), scopes, description),
     guide: () => guideText,
@@ -1672,7 +1710,7 @@ export const serve = (options: ServeOptions) => {
       return json(result)
     }
     // Only the profile and team resources, never the general command, secret or run endpoints.
-    const routed = routeOf(ops().filter((op) => (op.http ?? []).some((binding) => /^\/v1\/(profiles|team)(\/|$)/.test(binding.path))), request.method, sub)
+    const routed = routeOf(ops().filter((op) => !op.name.startsWith("profile_run") && (op.http ?? []).some((binding) => /^\/v1\/(profiles|team)(\/|$)/.test(binding.path))), request.method, sub)
     if (!routed) return json({ error: "Unknown dashboard action." }, 404)
     if ("allowed" in routed) return json({ error: `${request.method} ${sub}: ${[...new Set(routed.allowed)].join(" or ")} only` }, 405)
     try {
@@ -2028,6 +2066,7 @@ export const serve = (options: ServeOptions) => {
     stop: () => {
       stopped = true
       clearInterval(wakes)
+      runs?.stop()
       clearInterval(dashboardSnapshots)
       carries.forEach((_carry, id) => dropCarry(id))
       gate.stop()

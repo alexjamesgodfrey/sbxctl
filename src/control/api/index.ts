@@ -10,6 +10,7 @@
  * plane, on loopback), the commands that are about that machine.
  */
 import type { PluginCommand } from "../../core/plugin.ts"
+import { profileRunOperations } from "./profile-runs.ts"
 import { boardOperations } from "./board.ts"
 import { commandOperations, NOT_OPERATIONS, pluginOperations } from "./commands.ts"
 import { OpError, type HttpBinding, type JsonSchema, type Operation } from "./operation.ts"
@@ -36,6 +37,7 @@ export const operations = (served: Served): Operation[] => {
   }
   // The control plane's own first: one of a command's name (`commands`) is that command, as the API has it.
   for (const op of resourceOperations()) add(op)
+  for (const op of profileRunOperations()) add(op)
   for (const op of commandOperations()) add(COMMAND_ROUTES[op.name] ? { ...op, http: COMMAND_ROUTES[op.name] } : op)
   // A board's own operations before a plugin's command of the same name, which does the same through it.
   if (served.boards?.profiles.length) for (const op of boardOperations(served.boards.openapi as never, served.boards.profiles)) add(op)

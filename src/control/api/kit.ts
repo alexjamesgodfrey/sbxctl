@@ -20,6 +20,7 @@ export interface CommandDone {
 }
 
 export interface Kit {
+  readonly profileRuns: (ctx: OpContext, action: import("../profile-runs.ts").RunAction, input: Record<string, unknown>) => Promise<unknown>
   /** Every profile this control plane serves, the default first. */
   readonly profiles: () => ReadonlyArray<string>
   /** Whether anyone signs in here (a control plane for a team), or it is a machine's own on loopback. */

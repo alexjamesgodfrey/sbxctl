@@ -46,6 +46,7 @@ export interface TokenClaims {
   readonly email?: string
   readonly person: string
   readonly scope: string
+  readonly runProfile?: string
   readonly client_id: string
   readonly grant?: string
   readonly iat: number
@@ -61,6 +62,7 @@ interface Grant {
   readonly clientId: string
   readonly clientName: string
   readonly scope: string
+  readonly runProfile?: string
   readonly resource: string
   readonly created: number
   used: number
@@ -89,6 +91,7 @@ interface Client {
 }
 
 export interface OAuthDeps {
+  readonly runProfiles?: (identity: Identity) => Promise<ReadonlyArray<string>>
   /** The key everything here is signed with (made once, kept on this machine). */
   readonly key: () => Buffer
   readonly grants: () => GrantStore
@@ -135,7 +138,7 @@ const page = (title: string, body: string, status = 200) =>
   new Response(
     `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title>` +
       `<style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:12vh auto;padding:0 1rem}h1{font-size:1.25rem}code{font-size:.9em}` +
-      `.who{opacity:.75}form{display:flex;gap:.75rem;margin-top:1.5rem}button{font:inherit;padding:.5rem 1.25rem;border-radius:.5rem;border:1px solid #8886;cursor:pointer}button[value=allow]{background:#2563eb;color:#fff;border-color:#2563eb}ul{padding-left:1.25rem}</style>` +
+      `.who{opacity:.75}form{display:flex;flex-wrap:wrap;gap:.75rem;margin-top:1.5rem}label,small{width:100%}select{font:inherit;display:block;padding:.5rem;margin-top:.35rem;width:100%}button{font:inherit;padding:.5rem 1.25rem;border-radius:.5rem;border:1px solid #8886;cursor:pointer}button[value=allow]{background:#2563eb;color:#fff;border-color:#2563eb}ul{padding-left:1.25rem}</style>` +
       `<h1>${escapeHtml(title)}</h1>${body}`,
     {
       status,
@@ -419,6 +422,7 @@ export const oauth = (deps: OAuthDeps) => {
     readonly redirectUri: string
     readonly state?: string
     readonly challenge: string
+    readonly runProfile?: string
     readonly scope: string
     readonly resource: string
   }
@@ -468,6 +472,7 @@ export const oauth = (deps: OAuthDeps) => {
   }
 
 
+  const canReadRuns = async (person: Identity, profile: string) => Boolean((await deps.runProfiles?.(person))?.includes(profile))
   const authorize = async (request: Request, url: URL, origin: string): Promise<Response> => {
     const params = url.searchParams
     const clientId = params.get("client_id") ?? ""
@@ -498,6 +503,8 @@ export const oauth = (deps: OAuthDeps) => {
     })()
     const scopes = ask.scope.split(" ")
     const localOnly = loopback(new URL(redirectUri))
+    const profiles = scopes.includes(SCOPES.read) ? await deps.runProfiles?.(person) : undefined
+    const access = profiles?.length ? `<label>Access<select name="run_profile"><option value="">All requested permissions</option>${profiles.map((name) => `<option value="${escapeHtml(name)}">Only read runs · ${escapeHtml(name)}</option>`).join("")}</select></label><small>When limited to one profile, this app can only read its run history and selected result files. It cannot run commands or change anything.</small>` : ""
     return page(
       `Let ${client.name} use sbx?`,
       `<p class="who">Signed in as <b>${escapeHtml(person.email ?? person.person)}</b> on ${escapeHtml(new URL(origin).host)}.</p>` +
@@ -505,7 +512,7 @@ export const oauth = (deps: OAuthDeps) => {
         (scopes.includes(SCOPES.read) ? "<li>see your profiles, sandboxes, boards and the team</li>" : "") +
         (scopes.includes(SCOPES.write) ? "<li>make, wake, run commands in, put to sleep and remove sandboxes, and change profiles and settings, as you may</li>" : "") +
         `</ul><p>You will be sent back to <code>${escapeHtml(redirectHost)}</code>.${localOnly ? " That is a program on your own computer: allow it only if you just started it." : ""}</p>` +
-        `<form method="post" action="/oauth/authorize"><input type="hidden" name="consent" value="${escapeHtml(consent)}"><button type="submit" name="decision" value="allow">Allow</button><button type="submit" name="decision" value="deny">Deny</button></form>`,
+        `<form method="post" action="/oauth/authorize"><input type="hidden" name="consent" value="${escapeHtml(consent)}">${access}<button type="submit" name="decision" value="allow">Allow</button><button type="submit" name="decision" value="deny">Deny</button></form>`,
     )
   }
 
@@ -525,10 +532,13 @@ export const oauth = (deps: OAuthDeps) => {
       deps.say(`mcp: ${person.email ?? person.person} did not let a client in`)
       return back(ask, origin, { error: "access_denied", error_description: "the person did not allow it" })
     }
+    const profile = form.get("run_profile")
+    if (profile && (!ask.scope.split(" ").includes(SCOPES.read) || !await canReadRuns(person, profile))) return page("Profile unavailable", "<p>Choose a profile with an enabled run endpoint.</p>", 403)
+    const approved = profile ? { ...ask, scope: SCOPES.read, runProfile: profile } : ask
     const code = b64(randomBytes(32))
     for (const [one, kept] of codes) if (kept.until < now()) codes.delete(one)
-    codes.set(code, { ask, identity: person, until: now() + CODE_MS })
-    deps.say(`mcp: ${person.email ?? person.person} let ${ask.clientId.startsWith("https://") ? new URL(ask.clientId).host : "a registered client"} in (${ask.scope})`)
+    codes.set(code, { ask: approved, identity: person, until: now() + CODE_MS })
+    deps.say(`mcp: ${person.email ?? person.person} let ${ask.clientId.startsWith("https://") ? new URL(ask.clientId).host : "a registered client"} in (${approved.scope}${profile ? " runs of " + profile : ""})`)
     return back(ask, origin, { code })
   }
 
@@ -536,8 +546,8 @@ export const oauth = (deps: OAuthDeps) => {
 
   // ---------------------------------------------------------------- tokens
 
-  const tokens = async (identity: Identity, client: Pick<Client, "id" | "name">, scope: string, resource: string, origin: string, refresh: boolean, grantId?: string) => {
-    const claims = { iss: origin, aud: resource, sub: identity.subject, ...(identity.email ? { email: identity.email } : {}), person: identity.person, scope, client_id: client.id }
+  const tokens = async (identity: Identity, client: Pick<Client, "id" | "name">, scope: string, resource: string, origin: string, refresh: boolean, grantId?: string, runProfile?: string) => {
+    const claims = { iss: origin, aud: resource, sub: identity.subject, ...(identity.email ? { email: identity.email } : {}), person: identity.person, scope, client_id: client.id, ...(runProfile ? { runProfile } : {}) }
     if (!refresh) return { access_token: accessToken(claims), token_type: "Bearer", expires_in: ACCESS_SECONDS, scope, issued_token_type: ACCESS_TOKEN_TYPE }
     const secret = b64(randomBytes(32))
     const id = grantId ?? b64(randomBytes(12))
@@ -545,7 +555,7 @@ export const oauth = (deps: OAuthDeps) => {
     const kept = grantId ? ((await readGrant(id)) ?? null) : null
     const grant: Grant = kept
       ? { ...kept, used: at, hash: sha256(secret), previous: { hash: kept.hash, until: at + REUSE_GRACE_MS } }
-      : { id, sub: identity.subject, ...(identity.email ? { email: identity.email } : {}), person: identity.person, clientId: client.id, clientName: client.name, scope, resource, created: at, used: at, hash: sha256(secret) }
+      : { id, sub: identity.subject, ...(identity.email ? { email: identity.email } : {}), person: identity.person, clientId: client.id, clientName: client.name, scope, ...(runProfile ? { runProfile } : {}), resource, created: at, used: at, hash: sha256(secret) }
     await deps.grants().put(id, JSON.stringify(grant))
     return { access_token: accessToken({ ...claims, grant: id }), token_type: "Bearer", expires_in: ACCESS_SECONDS, refresh_token: `sbxr1.${id}.${secret}`, scope }
   }
@@ -588,7 +598,9 @@ export const oauth = (deps: OAuthDeps) => {
       } catch (cause) {
         return oauthError("invalid_grant", cause instanceof Error ? cause.message : String(cause))
       }
-      return json(await tokens(identity, { id: form.get("client_id") || "token-exchange", name: "a program" }, scopesOf(form.get("scope")), resource, origin, false))
+      const profile = form.get("run_profile")
+      if (profile !== null && (!profile || !await canReadRuns(identity, profile))) return oauthError("invalid_scope", "This profile does not accept runs for this person.")
+      return json(await tokens(identity, { id: form.get("client_id") || "token-exchange", name: "a program" }, profile ? SCOPES.read : scopesOf(form.get("scope")), resource, origin, false, undefined, profile ?? undefined))
     }
 
     if (grantType === "authorization_code") {
@@ -606,7 +618,7 @@ export const oauth = (deps: OAuthDeps) => {
       if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || !equal(sha256(verifier), kept.ask.challenge)) return oauthError("invalid_grant", "code_verifier does not match the code_challenge")
       const resource = form.get("resource")
       if (resource !== null && resourceOf(resource, origin) !== kept.ask.resource) return oauthError("invalid_target", "resource is not the one the code was asked for")
-      return json(await tokens(kept.identity, client, kept.ask.scope, kept.ask.resource, origin, true))
+      return json(await tokens(kept.identity, client, kept.ask.scope, kept.ask.resource, origin, true, undefined, kept.ask.runProfile))
     }
 
     if (grantType === "refresh_token") {
@@ -639,7 +651,8 @@ export const oauth = (deps: OAuthDeps) => {
       // Fewer scopes may be asked for, never more.
       const asked = form.get("scope")
       const scope = asked ? asked.split(/\s+/).filter((one) => grant.scope.split(" ").includes(one)).join(" ") || grant.scope : grant.scope
-      return json(await tokens(identity, client, scope, grant.resource, origin, true, id))
+      if (grant.runProfile && !await canReadRuns(identity, grant.runProfile)) return oauthError("invalid_grant", "This profile is no longer available.")
+      return json(await tokens(identity, client, scope, grant.resource, origin, true, id, grant.runProfile))
     }
 
     return oauthError("unsupported_grant_type", "grant_type is authorization_code, refresh_token or token exchange")
@@ -674,5 +687,10 @@ export const oauth = (deps: OAuthDeps) => {
     return json({ error: `there is nothing at ${method} ${path}` }, 404)
   }
 
-  return { handle, verify, unauthorized, insufficient, metadata, protectedResource }
+  const granted = async (claims: TokenClaims) => {
+    if (!claims.grant) return true
+    const grant = await readGrant(claims.grant)
+    return grant?.runProfile === claims.runProfile && grant?.sub === claims.sub && grant?.clientId === claims.client_id
+  }
+  return { handle, verify, granted, unauthorized, insufficient, metadata, protectedResource }
 }
