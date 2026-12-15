@@ -262,6 +262,12 @@ export function makeLaunchShimBin(dir: string, opts: LaunchShimOpts = {}): strin
       ? '#!/usr/bin/env bash\nshift\nexec "$@"\n'
       : `#!/usr/bin/env bash\nset -u\nroot="$1"; shift\n[ -n "\${SBX_TEST_CHROOT_LOG:-}" ] && printf '%s\\n' "$*" >> "$SBX_TEST_CHROOT_LOG"\nargs=()\nfor a in "$@"; do case "$a" in /run/sbx/*) args+=("\${root}\${a}") ;; *) args+=("$a") ;; esac; done\nexec "\${args[@]}"\n`,
   )
+  writeBin(
+    "nsenter",
+    opts.simpleChroot
+      ? '#!/usr/bin/env bash\nwhile [ "$#" -gt 0 ]; do case "$1" in --) shift; break ;; *) shift ;; esac; done\nexec "$@"\n'
+      : `#!/usr/bin/env bash\nset -u\nroot="\${SBX_ROOT_DIR:-/sbx-root}"\nwhile [ "$#" -gt 0 ]; do case "$1" in --) shift; break ;; *) shift ;; esac; done\n[ -n "\${SBX_TEST_CHROOT_LOG:-}" ] && printf '%s\\n' "$*" >> "$SBX_TEST_CHROOT_LOG"\nargs=()\nfor a in "$@"; do case "$a" in /run/sbx/*) args+=("\${root}\${a}") ;; *) args+=("$a") ;; esac; done\nexec "\${args[@]}"\n`,
+  )
   if (opts.withXfs) {
     writeBin("mkfs.xfs", `#!/usr/bin/env bash\n${log}\nexit 0\n`)
     const realCp = String(spawnSync("which", ["cp"]).stdout).trim()
@@ -344,7 +350,7 @@ export async function startAgentFixture(
   dir: string,
   extraEnv: Record<string, string> = {},
   token = "super-secret-rollback-token",
-  opts: { tls?: boolean; withFifos?: boolean; pythonCmd?: ReadonlyArray<string> } = {},
+  opts: { tls?: boolean; withFifos?: boolean; pythonCmd?: ReadonlyArray<string>; noChroot?: boolean } = {},
 ) {
   const [runDir, nitroDir, snapDir, rootDir] = [join(dir, "run"), join(dir, "nitro"), join(dir, "snap"), join(dir, "root")] as const
   for (const d of [runDir, nitroDir, snapDir, rootDir]) mkdirSync(d, { recursive: true })
@@ -354,7 +360,7 @@ export async function startAgentFixture(
   }
   const readyJson = join(dir, "agent-ready.json")
   const cmd = opts.pythonCmd ?? ["python3"]
-  const args = [...cmd.slice(1), AGENT_PY, "--listen", "127.0.0.1", "--port", "0", ...(opts.tls ? [] : ["--insecure-test"]), "--no-chroot", "--ready-file", readyJson]
+  const args = [...cmd.slice(1), AGENT_PY, "--listen", "127.0.0.1", "--port", "0", ...(opts.tls ? [] : ["--insecure-test"]), ...(opts.noChroot === false ? [] : ["--no-chroot"]), "--ready-file", readyJson]
   const proc = scope.trackChild(
     spawn(cmd[0]!, args, {
       env: {

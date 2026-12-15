@@ -114,13 +114,34 @@ def _clean_child_env(*extra_drop: str) -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("SBX_AGENT_") and k not in drop}
 
 
-def _find_chroot_bin() -> str:
+def _find_bin(name: str, fallbacks: tuple[str, ...]) -> str:
     for d in os.environ.get("PATH", "").split(os.pathsep):
         if d:
-            cand = os.path.join(d, "chroot")
+            cand = os.path.join(d, name)
             if os.path.isfile(cand) and os.access(cand, os.X_OK):
                 return cand
-    return "/usr/sbin/chroot" if os.path.exists("/usr/sbin/chroot") else "chroot"
+    for cand in fallbacks:
+        if os.path.exists(cand):
+            return cand
+    return name
+
+
+def _find_chroot_bin() -> str:
+    return _find_bin("chroot", ("/usr/sbin/chroot", "/sbin/chroot"))
+
+
+def _find_nsenter_bin() -> str:
+    return _find_bin("nsenter", ("/usr/bin/nsenter", "/bin/nsenter"))
+
+
+def _enter_sandbox_argv(run_dir: str, root_dir: str, cmd: list[str]) -> tuple[str, list[str]]:
+    root_ns = os.path.join(run_dir, "sbx-ns", "mnt")
+    chrooted = os.path.join(run_dir, "sbx-root-chroot")
+    if not os.path.exists(chrooted) and os.path.exists(root_ns):
+        nsenter_bin = _find_nsenter_bin()
+        return nsenter_bin, [nsenter_bin, f"--mount={root_ns}", "--", *cmd]
+    chroot_bin = _find_chroot_bin()
+    return chroot_bin, [chroot_bin, root_dir, *cmd]
 
 
 def _open_fifo_writer_retry(fifo: str, timeout_s: float, *, step: float = 0.01, abort_fn=None) -> int | None:
@@ -1328,13 +1349,13 @@ class SbxAgent:
                     return False
                 await asyncio.sleep(0.01)
 
-        chroot_bin = _find_chroot_bin()
         child_env = _clean_child_env()
         child_env.update(self._effective_claim_env())
         child_env.update({k: str(v) for k, v in req_env.items() if isinstance(k, str) and k and not k.startswith("SBX_AGENT_")})
 
         if use_chroot:
-            argv = [chroot_bin, self.root_dir, "sh", "-c", 'cd -- "$1" && shift && exec "$@"', "--", cwd, *cmd] if cwd else [chroot_bin, self.root_dir, *cmd]
+            inner = ["sh", "-c", 'cd -- "$1" && shift && exec "$@"', "--", cwd, *cmd] if cwd else list(cmd)
+            _, argv = _enter_sandbox_argv(self.run_dir, self.root_dir, inner)
             proc_cwd = None
         else:
             argv, proc_cwd = list(cmd), cwd or None
@@ -1618,15 +1639,35 @@ def _proc_stat_after_comm(proc_dir: str, pid: int) -> list[str]:
     return raw[rparen + 2 :].split() if rparen > 0 else []
 
 
-def find_guest_targets(root_real: str, exclude: set[int], child_pid: int = 0, proc_dir: str = "/proc") -> set[int]:
+def _ns_id(path: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def find_guest_targets(
+    root_real: str,
+    exclude: set[int],
+    child_pid: int = 0,
+    proc_dir: str = "/proc",
+    root_ns_path: str | None = None,
+) -> set[int]:
     targets: set[int] = set()
     ppid_children: dict[int, list[int]] = {}
+    root_ns_id = _ns_id(root_ns_path) if root_ns_path else None
+    pod_ns_id = _ns_id(f"{proc_dir}/self/ns/mnt") if root_ns_id is not None else None
+    check_mnt_ns = root_ns_id is not None and root_ns_id != pod_ns_id
     for name in os.listdir(proc_dir):
         if not name.isdigit() or (pid := int(name)) in exclude:
             continue
         with suppress(OSError, ValueError):
             if len(rest := _proc_stat_after_comm(proc_dir, pid)) >= 2:
                 ppid_children.setdefault(int(rest[1]), []).append(pid)
+        if check_mnt_ns and _ns_id(f"{proc_dir}/{pid}/ns/mnt") == root_ns_id:
+            targets.add(pid)
+            continue
         for attr in ("root", "cwd", "exe"):
             with suppress(OSError):
                 link_path = f"{proc_dir}/{pid}/{attr}"
@@ -1652,6 +1693,7 @@ def find_guest_targets(root_real: str, exclude: set[int], child_pid: int = 0, pr
 
 def _run_stop_guest_pids_cli(root_dir: str, self_pid: int, agent_pid: int, child_pid: int) -> None:
     root_real, exclude = os.path.realpath(root_dir), {1, self_pid, agent_pid, os.getpid()}
+    root_ns_path = os.path.join(os.environ.get("SBX_RUN_DIR") or "/run", "sbx-ns", "mnt")
 
     def alive(pids: set[int]) -> set[int]:
         out: set[int] = set()
@@ -1662,7 +1704,7 @@ def _run_stop_guest_pids_cli(root_dir: str, self_pid: int, agent_pid: int, child
                     out.add(p)
         return out
 
-    if not (pids := find_guest_targets(root_real, exclude, child_pid=child_pid)):
+    if not (pids := find_guest_targets(root_real, exclude, child_pid=child_pid, root_ns_path=root_ns_path)):
         return
     for p in pids:
         with suppress(OSError):
@@ -1670,14 +1712,14 @@ def _run_stop_guest_pids_cli(root_dir: str, self_pid: int, agent_pid: int, child
 
     deadline, tries = time.monotonic() + 2.0, 0
     while time.monotonic() < deadline:
-        if not alive(pids | find_guest_targets(root_real, exclude, child_pid=child_pid)):
+        if not alive(pids | find_guest_targets(root_real, exclude, child_pid=child_pid, root_ns_path=root_ns_path)):
             return
         time.sleep(0.01 if tries < 10 else 0.05)
         tries += 1
 
     k_deadline = time.monotonic() + 1.0
     while time.monotonic() < k_deadline:
-        if not (still := alive(find_guest_targets(root_real, exclude, child_pid=child_pid) | pids)):
+        if not (still := alive(find_guest_targets(root_real, exclude, child_pid=child_pid, root_ns_path=root_ns_path) | pids)):
             return
         for p in still:
             with suppress(OSError):
@@ -1727,7 +1769,8 @@ def _run_stream_claim_cli(claim_fifo: str, stream_fifo: str, failed_file: str) -
 def _run_spawn_guest_cli(fifo: str, root: str, env_json: str, env_sh: str, cmd: list[str]) -> None:
     if not cmd:
         raise SystemExit("sbx-agent --spawn-guest: missing command")
-    chroot_bin = _find_chroot_bin()
+    run_dir = os.environ.get("SBX_RUN_DIR") or (os.path.dirname(env_json) if env_json else "") or "/run"
+    enter_bin, enter_argv = _enter_sandbox_argv(run_dir, root, cmd)
     keep = _clean_child_env("SBX_DISK_BACKING_DIR", "SBX_PROC_FILESYSTEMS", "SBX_STANDBY_BIN_DIR", "SBX_TEST_DISK_FREE_PCT")
     os.environ.clear()
     os.environ.update(keep)
@@ -1743,7 +1786,7 @@ def _run_spawn_guest_cli(fifo: str, root: str, env_json: str, env_sh: str, cmd: 
         else:
             os.environ.pop("SBX_STREAM_FD", None)
             _unlink_quiet(fifo)
-    os.execvp(chroot_bin, [chroot_bin, root, *cmd])
+    os.execvp(enter_bin, enter_argv)
 
 
 def _run_install_bundle_cli(root_dir: str, src_sbx: str, src_root: str) -> None:

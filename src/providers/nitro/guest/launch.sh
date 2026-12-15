@@ -25,6 +25,23 @@ LAZY_CTRL_SOCK="${RUN_DIR}/sbx-nfs.sock"
 # In the pod's own /run, which is not the sandbox's (never bind-mounted into $ROOT).
 READY="${RUN_DIR}/sbx-root-ready"
 FAILED="${RUN_DIR}/sbx-root-failed"
+# The sandbox's own mount namespace, whose root is $ROOT (pivot_root, not chroot: a chrooted
+# process may not make a user namespace, and runc under one can't give `docker exec` the
+# container's root). Kept by a bind mount of its file, which every way in enters.
+NS_DIR="${RUN_DIR}/sbx-ns"
+ROOT_NS="${NS_DIR}/mnt"
+# Written when the image can't make that namespace (no unshare, nsenter or pivot_root): chroot then.
+CHROOTED="${RUN_DIR}/sbx-root-chroot"
+
+# What a command is run under to run it in the sandbox's filesystem: ${ENTER[@]} COMMAND...
+_sbx_enter() {
+  if [ -e "$CHROOTED" ]; then
+    ENTER=(chroot "$ROOT")
+  else
+    ENTER=(nsenter --mount="$ROOT_NS" --)
+  fi
+}
+
 DISK_FS=""
 UPPER_PARENT=""
 UPPER_DIR=""
@@ -64,17 +81,10 @@ if [ "${1:-}" = "--in" ]; then
     [ "$tries" -gt 60000 ] && { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 70; }
     sleep 0.01
   done
-  _sbx_root="$ROOT"
-  _sbx_chroot=$(command -v chroot 2>/dev/null || true)
-  if [ -z "$_sbx_chroot" ]; then
-    for _c in /usr/sbin/chroot /sbin/chroot /usr/bin/chroot /bin/chroot; do
-      [ -x "$_c" ] && { _sbx_chroot="$_c"; break; }
-    done
-  fi
-  [ -n "$_sbx_chroot" ] || _sbx_chroot="chroot"
+  _sbx_enter
   if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then set -a; . "${RUN_DIR}/sbx-claim-env.sh"; set +a; fi
   unset SBX_AGENT_TOKEN_HASH
-  exec "$_sbx_chroot" "$_sbx_root" "$@"
+  exec "${ENTER[@]}" "$@"
 fi
 
 _sbx_runtime_file() {
@@ -344,8 +354,6 @@ _sbx_find_bin() {
   return 1
 }
 
-CHROOT_BIN=$(_sbx_find_bin chroot || echo chroot)
-
 _sbx_bg_prefix_init() {
   _sbx_bg_cmd=()
   command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1 && _sbx_bg_cmd+=(ionice -c3)
@@ -448,6 +456,96 @@ _sbx_mount_root() {
   mount -t tmpfs -o mode=755 tmpfs "$ROOT/run" || return 1
   for file in hosts resolv.conf hostname; do [ -e "/etc/$file" ] && { mount --bind "/etc/$file" "$ROOT/etc/$file" || return 1; }; done
   mkdir -p "$ROOT/var/lib/docker" && mount --bind "$DOCKER_DIR" "$ROOT/var/lib/docker" || return 1
+  _sbx_setup_root_ns
+}
+
+# The sandbox's mount namespace: a copy of this one, $ROOT made its root and the pod's own
+# filesystem detached from it. What the pod's side needs ($DISK, $ROOT/run) stays where it is here.
+_sbx_make_root_ns() {
+  local tool holder made="$ROOT/run/.sbx-root-made" tries attempt why="" extra_path="" found=""
+  for tool in unshare nsenter pivot_root umount sleep; do
+    found=$(_sbx_find_bin "$tool" 2>/dev/null || true)
+    [ -n "$found" ] || { echo "no $tool"; return 1; }
+    case ":${PATH:-}:$extra_path:" in *":${found%/*}:"*) ;; *) extra_path="${extra_path:+$extra_path:}${found%/*}" ;; esac
+  done
+  mkdir -p "$NS_DIR" || return 1
+  mount -t tmpfs -o mode=700,size=64k tmpfs "$NS_DIR" && mount --make-private "$NS_DIR" && : > "$ROOT_NS" || return 1
+  # Its file is bound here from a process held in it (unshare --mount=FILE races one that ends at
+  # once). Linux 6.18 refuses to bind some new namespaces as if they were older than this one
+  # (EINVAL), whichever way it is asked; another one made after is taken.
+  for attempt in $(seq 1 20); do
+    rm -f "$made"
+    mkdir -p "$ROOT/run/.sbx-old-root" || return 1
+    PATH="${PATH:-}${extra_path:+:$extra_path}" unshare --mount --propagation private -- bash -c '
+      cd "$1" && pivot_root . run/.sbx-old-root && cd / && umount -l /run/.sbx-old-root && rmdir /run/.sbx-old-root \
+        && : > /run/.sbx-root-made && exec sleep 600
+    ' sbx-root "$ROOT" >/dev/null 2>&1 &
+    holder=$!
+    tries=0
+    until [ -e "$made" ]; do
+      tries=$((tries + 1))
+      if ! kill -0 "$holder" 2>/dev/null || [ "$tries" -gt 3000 ]; then
+        kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+        rm -f "$made"; rmdir "$ROOT/run/.sbx-old-root" 2>/dev/null
+        echo "the namespace was not made"; return 1
+      fi
+      sleep 0.01
+    done
+    why=$(mount --bind "/proc/$holder/ns/mnt" "$ROOT_NS" 2>&1) && why=""
+    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    rm -f "$made"
+    if [ -z "$why" ]; then
+      [ "$attempt" -gt 1 ] && echo "attempts=$attempt"
+      return 0
+    fi
+  done
+  echo "attempts=$attempt $why"
+  return 1
+}
+
+_sbx_umount_root_ns() {
+  local strict="${1:-0}"
+  if [ -e "$ROOT_NS" ] || _sbx_is_path_mounted "$ROOT_NS"; then
+    if [ "$strict" = "1" ]; then
+      umount "$ROOT_NS" 2>/dev/null || true
+      ! _sbx_is_path_mounted "$ROOT_NS" || return 1
+    else
+      umount "$ROOT_NS" 2>/dev/null || umount -l "$ROOT_NS" 2>/dev/null || true
+    fi
+  fi
+  if [ -d "$NS_DIR" ] && _sbx_is_path_mounted "$NS_DIR"; then
+    if [ "$strict" = "1" ]; then
+      umount "$NS_DIR" 2>/dev/null || true
+      ! _sbx_is_path_mounted "$NS_DIR" || return 1
+    else
+      umount "$NS_DIR" 2>/dev/null || umount -l "$NS_DIR" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$ROOT_NS" "$CHROOTED" 2>/dev/null || true
+  return 0
+}
+
+_sbx_setup_root_ns() {
+  local t_ns why="" threads
+  _sbx_umount_root_ns 0
+  t_ns=$(_sbx_now_ms)
+  if ! why=$(_sbx_make_root_ns); then
+    _sbx_umount_root_ns 0
+    : > "$CHROOTED"
+    _sbx_timing "phase=root_ns mode=chroot reason=$(printf '%s' "$why" | tr -s ' \n' '_' | cut -c1-160)"
+  else
+    _sbx_timing "phase=root_ns mode=pivot_root ms=$(( $(_sbx_now_ms) - t_ns )) $(printf '%s' "$why" | tr -s ' \n' '_')"
+  fi
+
+  # Containers in the sandbox (bubblewrap, rootless Docker, browsers' sandboxes) need user
+  # namespaces. The kernel is this sandbox's own, in its own microVM; some leave them at 0.
+  if [ -w /proc/sys/user/max_user_namespaces ] && [ "$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo 1)" = "0" ]; then
+    threads=$(cat /proc/sys/kernel/threads-max 2>/dev/null || echo 0)
+    [ "$threads" -gt 2048 ] 2>/dev/null || threads=2048
+    echo $((threads / 2)) > /proc/sys/user/max_user_namespaces 2>/dev/null || true
+  fi
+  [ -w /proc/sys/kernel/unprivileged_userns_clone ] && { echo 1 > /proc/sys/kernel/unprivileged_userns_clone; } 2>/dev/null || true
+  return 0
 }
 
 _sbx_umount_std_mounts() {
@@ -484,6 +582,7 @@ _sbx_mounts_under() {
 
 _sbx_umount_root() {
   local attempt=0
+  _sbx_umount_root_ns 0
   _sbx_umount_std_mounts 1
   while [ "$attempt" -lt 20 ]; do
     if umount "$ROOT" 2>/dev/null || ! _sbx_is_path_mounted "$ROOT"; then return 0; fi
@@ -502,6 +601,7 @@ _sbx_is_root_mounted() {
 
 _sbx_umount_root_strict() {
   local mp
+  _sbx_umount_root_ns 1 || return 1
   # Unmount nested mounts under $ROOT/ deepest-first (NO lazy umount!).
   while IFS= read -r -d '' mp; do
     [ -n "$mp" ] && umount "$mp" 2>/dev/null || true
@@ -519,10 +619,12 @@ _sbx_sync_ca_and_hosts() {
     if [ "$ca_rc" -eq 1 ] && _sbx_ca_paths_safe "$ROOT"; then
       if [ -s "${NITRO_DIR}/egress-ca.crt" ]; then
         mkdir -p "${trusted%/*}" && cp "${NITRO_DIR}/egress-ca.crt" "$trusted"
-        env -u SBX_AGENT_TOKEN_HASH chroot "$ROOT" update-ca-certificates >/dev/null 2>&1 || true
+        _sbx_enter
+        env -u SBX_AGENT_TOKEN_HASH "${ENTER[@]}" update-ca-certificates >/dev/null 2>&1 || true
       elif [ -e "$trusted" ]; then
         rm -f "$trusted"
-        env -u SBX_AGENT_TOKEN_HASH chroot "$ROOT" update-ca-certificates --fresh >/dev/null 2>&1 || true
+        _sbx_enter
+        env -u SBX_AGENT_TOKEN_HASH "${ENTER[@]}" update-ca-certificates --fresh >/dev/null 2>&1 || true
       fi
     fi
   fi
@@ -615,10 +717,13 @@ _sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { (
 
 _sbx_stop_guest_pids() {
   local main_child="${1:-}" agent_py=""
-  [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ] && env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 timeout 5 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || true
+  if [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ]; then
+    _sbx_enter
+    env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 timeout 5 "${ENTER[@]}" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || true
+  fi
   agent_py=$(_sbx_agent_py)
   if [ -d /proc ] && command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
-    python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
+    SBX_RUN_DIR="$RUN_DIR" python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
   elif [ -n "$main_child" ]; then
     _sbx_kill_grace "$main_child" 40 0.05
   fi
@@ -635,11 +740,10 @@ _sbx_spawn_guest() {
   else
     (
       { exec 8>&-; } 2>/dev/null || true
-      _sbx_root="$ROOT"
-      _sbx_chroot="${CHROOT_BIN:-$(_sbx_find_bin chroot || echo chroot)}"
+      _sbx_enter
       if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then set -a; . "${RUN_DIR}/sbx-claim-env.sh"; set +a; fi
       unset SBX_AGENT_TOKEN_HASH SBX_STREAM_FD
-      exec "$_sbx_chroot" "$_sbx_root" "$@"
+      exec "${ENTER[@]}" "$@"
     ) &
     child=$!
   fi
@@ -650,6 +754,8 @@ _sbx_cleanup_daemons() {
   if [ -s "$LAZY_PIDS_FILE" ] || [ -s "$LAZY_DAEMON_PID_FILE" ]; then
     _sbx_umount_root || true
     _sbx_umount_lazy_mounts 0 >/dev/null 2>&1 || true
+  else
+    _sbx_umount_root_ns 0 || true
   fi
 }
 
@@ -668,7 +774,8 @@ case "${1:-}" in
     _sbx_lock_acquire 60 || { echo "sbx: timed out waiting for disk lock" >&2; exit 1; }
     [ -e "$READY" ] || { _sbx_lock_release; echo "sbx: this sandbox's filesystem is not mounted" >&2; exit 1; }
     if [ "$stop_first" = "1" ] && [ -x "$ROOT/run/sbx/stop.sh" ]; then
-      env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 180 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
+      _sbx_enter
+      env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 180 "${ENTER[@]}" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
     fi
     if ! _sbx_upload_snapshot "$snap_id" 0 "$stop_first"; then _sbx_lock_release; exit 1; fi
     if [ "$stop_first" = "1" ]; then
@@ -846,7 +953,8 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
       snap_token=$(cat "${SNAPSHOT_DIR}/token" 2>/dev/null || true)
       if [ -n "$snap_url" ] && _sbx_http_health "${snap_url}/health" "$snap_token"; then
         if [ -x "$ROOT/run/sbx/stop.sh" ] && [ ! -e "$ROOT/run/sbx/stopped" ]; then
-          env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 60 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
+          _sbx_enter
+          env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 60 "${ENTER[@]}" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
           rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
           [ "$disk_mode" != "ephemeral" ] && sync
         fi

@@ -1,11 +1,12 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer as createTcpServer, type Socket } from "node:net"
 import { join } from "node:path"
 import { encodeCompactPayload, waitThenBoot } from "../src/core/guest.ts"
 import {
+  AGENT_PY,
   COMP,
   GUEST_DIR,
   LAUNCH_SH,
@@ -387,6 +388,83 @@ sleep 0.2
       // 4. _find_chroot_bin resolves absolute path before user env overrides PATH
       const pyBin = await runPyModule(`import agent, os\nc = agent._find_chroot_bin()\nassert c == "chroot" or os.path.isabs(c)`)
       expect(pyBin.status, pyBin.stderr).toBe(0)
+    },
+  )
+
+  test.skipIf(!hasPython)(
+    "PR #117: agent.py --spawn-guest and /v1/exec enter sbx-ns/mnt via nsenter (with chroot fallback), and find_guest_targets matches ns/mnt inodes",
+    async () => {
+      const dir = scope.mkTmpDir("sbx-agent-ns-")
+      const runDir = join(dir, "run")
+      const binDir = join(dir, "bin")
+      const rootDir = join(dir, "root")
+      mkdirSync(join(runDir, "sbx-ns"), { recursive: true })
+      mkdirSync(binDir, { recursive: true })
+      mkdirSync(rootDir, { recursive: true })
+      for (const tool of ["nsenter", "chroot"]) {
+        writeFileSync(join(binDir, tool), `#!/bin/sh\nprintf '%s|' ${tool} "$@"\nprintf '%s' "\${CLAIM_VAR:-}"\n`)
+        chmodSync(join(binDir, tool), 0o755)
+      }
+      const nsFile = join(runDir, "sbx-ns", "mnt")
+      writeFileSync(nsFile, "")
+      writeFileSync(join(runDir, "sbx-claim-env.json"), JSON.stringify({ CLAIM_VAR: "ok" }))
+      writeFileSync(join(runDir, "sbx-claim-env.sh"), "export CLAIM_VAR=ok\n")
+      const env = { ...(process.env as Record<string, string>), PATH: `${binDir}:${process.env.PATH ?? ""}`, SBX_RUN_DIR: runDir }
+
+      // 1. --spawn-guest enters via nsenter when sbx-ns/mnt exists, falls back to chroot when sbx-root-chroot exists
+      const spawnNs = await runCmd("python3", [AGENT_PY, "--spawn-guest", "", rootDir, join(runDir, "sbx-claim-env.json"), join(runDir, "sbx-claim-env.sh"), "--", "bash", "-c", "echo hi"], { env })
+      expect(spawnNs.status, spawnNs.stderr).toBe(0)
+      expect(spawnNs.stdout).toBe(`nsenter|--mount=${nsFile}|--|bash|-c|echo hi|ok`)
+
+      writeFileSync(join(runDir, "sbx-root-chroot"), "")
+      const spawnChroot = await runCmd("python3", [AGENT_PY, "--spawn-guest", "", rootDir, join(runDir, "sbx-claim-env.json"), join(runDir, "sbx-claim-env.sh"), "--", "bash", "-c", "echo hi"], { env })
+      expect(spawnChroot.status, spawnChroot.stderr).toBe(0)
+      expect(spawnChroot.stdout).toBe(`chroot|${rootDir}|bash|-c|echo hi|ok`)
+
+      // 2. /v1/exec (inSandbox=true) uses nsenter when sbx-ns/mnt exists, falls back to chroot when sbx-root-chroot exists
+      const agentDir = scope.mkTmpDir("sbx-agent-exec-ns-")
+      const { runDir: exRun, rootDir: exRoot, base, token } = await startAgentFixture(scope, agentDir, { PATH: `${binDir}:${process.env.PATH ?? ""}` }, undefined, { noChroot: false })
+      writeFileSync(join(exRun, "sbx-root-ready"), "")
+      mkdirSync(join(exRun, "sbx-ns"), { recursive: true })
+      const exNs = join(exRun, "sbx-ns", "mnt")
+      writeFileSync(exNs, "")
+      const execCall = async () => {
+        const res = await fetch(`${base}/v1/exec`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ cmd: ["id"], inSandbox: true }),
+        })
+        expect(res.status).toBe(200)
+        return (await res.text())
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as { t: string; d?: string })
+          .filter((f) => f.t === "o")
+          .map((f) => Buffer.from(f.d ?? "", "base64").toString("utf8"))
+          .join("")
+      }
+      expect(await execCall()).toBe(`nsenter|--mount=${exNs}|--|id|`)
+      writeFileSync(join(exRun, "sbx-root-chroot"), "")
+      expect(await execCall()).toBe(`chroot|${exRoot}|id|`)
+
+      // 3. find_guest_targets matches reparented daemon processes sharing the sandbox's ns/mnt inode
+      const fakeProc = join(dir, "proc")
+      const podNs = join(dir, "pod-ns")
+      mkdirSync(join(fakeProc, "self", "ns"), { recursive: true })
+      mkdirSync(join(fakeProc, "300", "ns"), { recursive: true })
+      mkdirSync(join(fakeProc, "400", "ns"), { recursive: true })
+      writeFileSync(podNs, "pod")
+      linkSync(podNs, join(fakeProc, "self", "ns", "mnt"))
+      linkSync(nsFile, join(fakeProc, "300", "ns", "mnt"))
+      linkSync(podNs, join(fakeProc, "400", "ns", "mnt"))
+      writeFileSync(join(fakeProc, "300", "stat"), "300 (t3) S 1 300 300 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1\n")
+      writeFileSync(join(fakeProc, "400", "stat"), "400 (sbx-nfs) S 1 400 400 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1\n")
+      const nsTargets = await runPyModule(
+        `import agent, os, sys
+assert agent.find_guest_targets(os.path.realpath(sys.argv[1]), {1}, child_pid=0, proc_dir=sys.argv[2], root_ns_path=sys.argv[3]) == {300}`,
+        { args: [rootDir, fakeProc, nsFile] },
+      )
+      expect(nsTargets.status, nsTargets.stderr).toBe(0)
     },
   )
 })
