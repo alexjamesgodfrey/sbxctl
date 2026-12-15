@@ -190,7 +190,7 @@ export const profileRuns = (options: Options) => {
   }
 
   const remove = async (run: Run, actor: Actor) => {
-    const result = await actor.execute(["rm", run.sandbox, "--force", "--json"])
+    const result = await actor.execute(["rm", run.sandbox, "--tree", "--force", "--json"])
     if (!closed) {
       const ok = !result.exit || result.stderr.includes(`no sandbox named ${run.sandbox}`)
       db.run("UPDATE runs SET cleanup=? WHERE id=?", [ok ? 0 : now() + 60_000, run.id])

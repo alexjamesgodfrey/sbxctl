@@ -86,7 +86,10 @@ test("restart never re-executes an interrupted task and still removes its sandbo
       starting.resolve()
       await release.promise
     }
-    if (args[0] === "rm") removed.resolve()
+    if (args[0] === "rm") {
+      expect(args).toEqual(["rm", expect.stringMatching(/^run-/), "--tree", "--force", "--json"])
+      removed.resolve()
+    }
     return done
   } }
   const path = join(dir, "restart.db")
