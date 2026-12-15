@@ -64,7 +64,7 @@ const MONITORED = open(
     name: str("its name"),
     type: str("dev, preview, ..."),
     owner: str("who made it"),
-    team: str("its team tag"),
+    team: nullable(str("its team, from the team tag, [sandbox] team, or SBX_DASHBOARD_TEAM")),
     project: str("its project or repo"),
     status: str("awake, asleep, ..."),
     active: bool("whether it is running now"),

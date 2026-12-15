@@ -695,6 +695,9 @@ where each value came from and who can edit it. Click your avatar for your overr
 Repositories includes additional checkouts and their branches. Team lets an admin grant
 access and copy an invitation. Changes take effect on this control plane immediately.
 Set `SBX_DASHBOARD_LABEL` to distinguish environments. Otherwise the header shows the host.
+Set `[sandbox] team` (in `[defaults.sandbox]` or per profile) or `SBX_DASHBOARD_TEAM` to assign a
+default team on the dashboard (`sbx tag NAME team=...` overrides per sandbox); team charts and
+filters stay hidden when no sandboxes have a team.
 
 The dashboard ships with the server. The footer links to the running version. For admins
 the server checks GitHub for a newer release at most once an hour. To update, install the

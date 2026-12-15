@@ -40,6 +40,7 @@ export type HistoryRange = "24h" | "7d" | "30d" | "90d"
 export type HistorySeriesBy = "team" | "project" | "owner" | "type" | "stateGroup" | "provider"
 export type HistoryBasis = "auto" | "recorded" | "reconstructed"
 
+export const UNASSIGNED_TEAM = "unassigned"
 export const GROUP_FIELDS: readonly GroupByField[] = ["owner", "team", "project", "type", "provider", "status"]
 export const HISTORY_DIMENSIONS: readonly HistorySeriesBy[] = ["team", "project", "owner", "provider", "stateGroup", "type"]
 
@@ -55,7 +56,7 @@ export interface MonitoredSandbox {
   readonly name: string
   readonly type: string
   readonly owner: string
-  readonly team: string
+  readonly team: string | null
   readonly project: string
   readonly status: string
   readonly stateGroup: SandboxStateGroup
@@ -326,7 +327,7 @@ export const normalizeTrackingItem = (raw: Record<string, unknown>): MonitoredSa
     name: str(raw.name) ?? sandboxId,
     type: str(raw.type) ?? "dev",
     owner: str(raw.owner) ?? "unknown",
-    team: str(raw.team) ?? "unknown",
+    team: str(raw.team),
     project: str(raw.project) ?? repoShortName(repo) ?? "unknown",
     status,
     stateGroup,
@@ -426,7 +427,7 @@ export const normalizeSandbox = (sb: Sandbox, meta: NormalizeSandboxMeta = {}): 
     name: sb.name,
     type: tags.type ?? "dev",
     owner: str(sb.owner) ?? str(meta.publishedBy) ?? "unknown",
-    team: tags.team ?? meta.defaultTeam ?? "unknown",
+    team: str(tags.team) ?? str(meta.defaultTeam),
     project: tags.project ?? profile ?? repoShortName(repo) ?? "unknown",
     status,
     stateGroup,
@@ -456,22 +457,28 @@ export const mergeSandboxes = (
   trackingItems: readonly MonitoredSandbox[],
   stateItems: readonly MonitoredSandbox[],
 ): MonitoredSandbox[] => {
-  const seenIds = new Set<string>()
-  const seenDevNames = new Set<string>()
+  const indexById = new Map<string, number>()
+  const indexByDevName = new Map<string, number>()
   const merged: MonitoredSandbox[] = []
 
   // Keep sbx-tracking prioritized over sbx-state when deduplicating dev sandboxes.
   for (const item of trackingItems) {
-    if (seenIds.has(item.sandbox_id)) continue
-    seenIds.add(item.sandbox_id)
-    if (item.type === "dev") seenDevNames.add(item.name)
+    if (indexById.has(item.sandbox_id)) continue
+    const idx = merged.length
+    indexById.set(item.sandbox_id, idx)
+    if (item.type === "dev") indexByDevName.set(item.name, idx)
     merged.push(item)
   }
 
   for (const item of stateItems) {
-    if (seenIds.has(item.sandbox_id)) continue
-    if (item.type === "dev" && seenDevNames.has(item.name)) continue
-    seenIds.add(item.sandbox_id)
+    const dupIdx = indexById.get(item.sandbox_id) ?? (item.type === "dev" ? indexByDevName.get(item.name) : undefined)
+    if (dupIdx !== undefined) {
+      if (merged[dupIdx]!.team === null && item.team !== null) {
+        merged[dupIdx] = { ...merged[dupIdx]!, team: item.team }
+      }
+      continue
+    }
+    indexById.set(item.sandbox_id, merged.length)
     merged.push(item)
   }
 
@@ -527,7 +534,7 @@ export const filterSandboxes = (items: readonly MonitoredSandbox[], filters: San
   return items.filter((item) => {
     if (typeValues.length > 0 && !typeValues.includes(item.type)) return false
     if (ownerValues.length > 0 && !ownerValues.includes(item.owner)) return false
-    if (teamValues.length > 0 && !teamValues.includes(item.team)) return false
+    if (teamValues.length > 0 && !teamValues.includes(item.team ?? UNASSIGNED_TEAM)) return false
     if (projectValues.length > 0 && !projectValues.includes(item.project)) return false
     if (statusValues.length > 0 && !statusValues.includes(item.status)) return false
     if (providerValues.length > 0 && !providerValues.includes(item.provider ?? "unspecified")) return false
@@ -539,7 +546,7 @@ export const filterSandboxes = (items: readonly MonitoredSandbox[], filters: San
         item.name,
         item.type,
         item.owner,
-        item.team,
+        item.team ?? "",
         item.project,
         item.status,
         item.provider ?? "",
@@ -607,7 +614,7 @@ export const summarizeSandboxes = (items: readonly MonitoredSandbox[], groupBy?:
     else other += 1
 
     owners.add(item.owner)
-    teams.add(item.team)
+    if (item.team) teams.add(item.team)
     projects.add(item.project)
 
     if (item.active && item.resources) {
@@ -618,7 +625,7 @@ export const summarizeSandboxes = (items: readonly MonitoredSandbox[], groupBy?:
     }
 
     if (groupBy) {
-      const key = groupBy === "provider" ? (item.provider ?? "unknown") : item[groupBy]
+      const key = groupBy === "provider" ? (item.provider ?? "unknown") : groupBy === "team" ? (item.team ?? UNASSIGNED_TEAM) : item[groupBy]
       const current = grouped.get(key) ?? {
         key,
         total: 0,
@@ -727,11 +734,14 @@ const singleGsiFilter = (filters: SandboxFilters): { indexName: string; attr: st
   const candidates = keys
     .map((key) => {
       const vals = parseFilterValues(filters[key])
-      return vals.length === 1 ? { ...GSI_BY_FILTER[key], value: vals[0]! } : null
+      return vals.length === 1 ? { ...GSI_BY_FILTER[key], key, value: vals[0]! } : null
     })
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
   const anyMulti = keys.some((key) => parseFilterValues(filters[key]).length > 1)
-  return !anyMulti && candidates.length === 1 ? candidates[0]! : null
+  if (anyMulti || candidates.length !== 1) return null
+  const chosen = candidates[0]!
+  if (chosen.key === "team" && chosen.value === UNASSIGNED_TEAM) return null
+  return { indexName: chosen.indexName, attr: chosen.attr, value: chosen.value }
 }
 
 export interface TrackingReaderOptions {
@@ -870,10 +880,21 @@ const sandboxResourceValues = (item: MonitoredSandbox): { cpu: number; memoryMb:
   }
 }
 
-const dimensionValue = (cell: RawDimensionCell, seriesBy: HistorySeriesBy): string =>
-  seriesBy === "stateGroup" ? cell.stateGroup : cell[seriesBy] || "unspecified"
+const dimensionValue = (cell: RawDimensionCell, seriesBy: HistorySeriesBy): string => {
+  if (seriesBy === "stateGroup") return cell.stateGroup
+  if (seriesBy === "team") return cell.team || UNASSIGNED_TEAM
+  return cell[seriesBy] || "unspecified"
+}
 
-const buildBreakdown = (timestamps: readonly number[], rawCells: readonly RawDimensionCell[], seriesBy: HistorySeriesBy): HistoryBreakdown => {
+const buildBreakdown = (
+  timestamps: readonly number[],
+  rawCells: readonly RawDimensionCell[],
+  seriesBy: HistorySeriesBy,
+  hideTeam = false,
+): HistoryBreakdown => {
+  if (seriesBy === "team" && hideTeam) {
+    return { seriesKeys: [], series: [] }
+  }
   const seriesTotals = new Map<string, number>()
   for (const cell of rawCells) {
     const key = dimensionValue(cell, seriesBy)
@@ -927,7 +948,7 @@ const buildBreakdown = (timestamps: readonly number[], rawCells: readonly RawDim
   return { seriesKeys, series: denseSeries }
 }
 
-const buildAllBreakdowns = (timestamps: readonly number[], rawCells: readonly RawDimensionCell[]) => {
+const buildAllBreakdowns = (timestamps: readonly number[], rawCells: readonly RawDimensionCell[], hideTeam = false) => {
   const pointMap = new Map<number, HistoryPoint>()
   for (const ts of timestamps) {
     pointMap.set(ts, {
@@ -966,7 +987,7 @@ const buildAllBreakdowns = (timestamps: readonly number[], rawCells: readonly Ra
   }
 
   const breakdowns = Object.fromEntries(
-    HISTORY_DIMENSIONS.map((dim) => [dim, buildBreakdown(timestamps, rawCells, dim)]),
+    HISTORY_DIMENSIONS.map((dim) => [dim, buildBreakdown(timestamps, rawCells, dim, hideTeam)]),
   ) as Record<HistorySeriesBy, HistoryBreakdown>
 
   return {
@@ -1003,7 +1024,7 @@ export const reconstructHistoryFromSandboxes = (
   const staticFiltered = sandboxes.filter((item) => {
     if (typeValues.length > 0 && !typeValues.includes(item.type)) return false
     if (ownerValues.length > 0 && !ownerValues.includes(item.owner)) return false
-    if (teamValues.length > 0 && !teamValues.includes(item.team)) return false
+    if (teamValues.length > 0 && !teamValues.includes(item.team ?? UNASSIGNED_TEAM)) return false
     if (projectValues.length > 0 && !projectValues.includes(item.project)) return false
     if (statusValues.length > 0 && !statusValues.includes(item.status)) return false
     if (providerValues.length > 0 && !providerValues.includes(item.provider ?? "unspecified")) return false
@@ -1014,7 +1035,7 @@ export const reconstructHistoryFromSandboxes = (
         item.name,
         item.type,
         item.owner,
-        item.team,
+        item.team ?? "",
         item.project,
         item.status,
         item.provider ?? "",
@@ -1072,7 +1093,8 @@ export const reconstructHistoryFromSandboxes = (
 
       if (stateValues.length > 0 && !stateValues.includes(stateAtT)) continue
 
-      const accKey = [entry.item.type, stateAtT, entry.item.owner, entry.item.team, entry.item.project, entry.provider].join("\0")
+      const team = entry.item.team ?? ""
+      const accKey = [entry.item.type, stateAtT, entry.item.owner, team, entry.item.project, entry.provider].join("\0")
       const existing = bucketAcc.get(accKey)
       if (existing) {
         existing.total += 1
@@ -1085,7 +1107,7 @@ export const reconstructHistoryFromSandboxes = (
           type: entry.item.type,
           stateGroup: stateAtT,
           owner: entry.item.owner,
-          team: entry.item.team,
+          team,
           project: entry.item.project,
           provider: entry.provider,
           total: 1,
@@ -1098,7 +1120,8 @@ export const reconstructHistoryFromSandboxes = (
     for (const cell of bucketAcc.values()) rawCells.push(cell)
   }
 
-  const all = buildAllBreakdowns(timestamps, rawCells)
+  const anyTeams = sandboxes.some((item) => Boolean(item.team)) || teamValues.length > 0
+  const all = buildAllBreakdowns(timestamps, rawCells, !anyTeams)
   const activeBreakdown = all.breakdowns[options.seriesBy]
 
   return {
@@ -1210,7 +1233,8 @@ export class DashboardHistoryStore {
       totalMemoryMb += res.memoryMb
       totalGpuCount += res.gpuCount
       const provider = item.provider ?? "unspecified"
-      const key = [item.type, item.stateGroup, item.owner, item.team, item.project, provider, item.source].join("\0")
+      const team = item.team ?? ""
+      const key = [item.type, item.stateGroup, item.owner, team, item.project, provider, item.source].join("\0")
       const existing = sliceMap.get(key)
       if (existing) {
         existing.sandboxes += 1
@@ -1222,7 +1246,7 @@ export class DashboardHistoryStore {
           type: item.type,
           stateGroup: item.stateGroup,
           owner: item.owner,
-          team: item.team,
+          team,
           project: item.project,
           provider,
           source: item.source,
@@ -1362,7 +1386,8 @@ export class DashboardHistoryStore {
 
     addIn("s.type", parseFilterValues(filters.type))
     addIn("s.state_group", parseFilterValues(filters.state).map((v) => v.toLowerCase()))
-    addIn("s.team", parseFilterValues(filters.team))
+    const teamVals = parseFilterValues(filters.team)
+    addIn("s.team", teamVals.includes(UNASSIGNED_TEAM) ? [...new Set([...teamVals, ""])] : teamVals)
     addIn("s.project", parseFilterValues(filters.project))
     addIn("s.owner", parseFilterValues(filters.owner))
     addIn("s.provider", parseFilterValues(filters.provider))
@@ -1375,9 +1400,12 @@ export class DashboardHistoryStore {
         `WITH picked AS (
            SELECT MAX(ts) AS ts FROM snapshots WHERE ts >= ? AND ts <= ? GROUP BY (ts / ?)
          )
-         SELECT ts FROM picked ORDER BY ts ASC`,
+         SELECT p.ts AS ts, COALESCE(s.distinct_teams, 0) AS distinct_teams
+         FROM picked p
+         LEFT JOIN snapshots s ON s.ts = p.ts
+         ORDER BY p.ts ASC`,
       )
-      .all(sinceTs, untilTs, bucketMs) as Array<{ ts: number }>
+      .all(sinceTs, untilTs, bucketMs) as Array<{ ts: number; distinct_teams: number }>
 
     const sliceRows = this.db
       .query(
@@ -1415,7 +1443,7 @@ export class DashboardHistoryStore {
       type: r.type ?? "unknown",
       stateGroup: (r.state_group === "active" || r.state_group === "asleep" ? r.state_group : "ended") as SandboxStateGroup,
       owner: r.owner ?? "unknown",
-      team: r.team ?? "unknown",
+      team: r.team ?? "",
       project: r.project ?? "unknown",
       provider: r.provider ?? "unspecified",
       total: Number(r.sandboxes ?? 0),
@@ -1424,7 +1452,8 @@ export class DashboardHistoryStore {
       gpuCount: Number(r.gpu_count ?? 0),
     }))
 
-    const all = buildAllBreakdowns(pickedTimestamps, rawCells)
+    const anyTeams = pickedRows.some((r) => Number(r.distinct_teams) > 0) || teamVals.length > 0
+    const all = buildAllBreakdowns(pickedTimestamps, rawCells, !anyTeams)
     const activeBreakdown = all.breakdowns[options.seriesBy]
 
     return {

@@ -486,6 +486,7 @@ section.section { display: flex; flex-direction: column; gap: 1rem; }
 .section-meta { font-size: 0.75rem; color: var(--ui-muted-foreground); }
 
 .charts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.charts-grid.no-team #card-total { grid-column: 1 / -1; }
 @media (max-width: 960px) { .charts-grid { grid-template-columns: 1fr; } }
 
 .card {
@@ -753,7 +754,7 @@ pre.json {
         <div class="stat"><div class="stat-label">Active</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
         <div class="stat"><div class="stat-label">Active GPUs</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
         <div class="stat"><div class="stat-label">Active vCPU</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
-        <div class="stat"><div class="stat-label">People &amp; teams</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
+        <div class="stat"><div class="stat-label">People</div><div class="stat-value">—</div><div class="stat-note">&nbsp;</div></div>
       </div>
 
       <div class="toolbar">
@@ -804,8 +805,8 @@ pre.json {
             <h2>Allocation over time</h2>
           </div>
         </div>
-        <div class="charts-grid">
-          <div class="card">
+        <div class="charts-grid no-team">
+          <div class="card" id="card-total">
             <div class="card-header">
               <div>
                 <h3 class="card-title">Total over time</h3>
@@ -817,7 +818,7 @@ pre.json {
               <svg class="chart-svg" id="chart-total"></svg>
             </div>
           </div>
-          <div class="card">
+          <div class="card hidden" id="card-team">
             <div class="card-header">
               <div>
                 <h3 class="card-title">By team over time</h3>
@@ -866,7 +867,7 @@ pre.json {
             <label for="groupby-select">Group by</label>
             <select class="select" id="groupby-select">
               <option value="project">Project</option>
-              <option value="team">Team</option>
+              <option value="team" hidden disabled>Team</option>
               <option value="owner">Owner</option>
               <option value="provider">Provider</option>
               <option value="type">Type</option>
@@ -922,6 +923,7 @@ const FILTER_FIELDS = [
 ]
 const CHART_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `var(--chart-${n})`)
 const $ = (id) => document.getElementById(id)
+const hasTeams = () => (state.rawSandboxes?.sandboxes || []).some((s) => Boolean(s.team && s.team.trim()))
 
 let ctx = { signedIn: false, person: null, email: null, apiBase: "/dashboard/api" }
 try {
@@ -1026,6 +1028,7 @@ const metricUnitShort = (m) => ({ count: "sandboxes", active: "active", cpu: "vC
 const fieldVal = (item, field) => {
   if (field === "state") return item.stateGroup
   if (field === "provider") return item.provider || "unspecified"
+  if (field === "team") return item.team || "unassigned"
   return item[field] || "unknown"
 }
 const stateBadgeTone = (g) => (g === "active" ? "good" : g === "asleep" ? "warning" : "neutral")
@@ -1053,7 +1056,7 @@ const filterItems = (items, ignoreField = null) => {
         item.name,
         item.type,
         item.owner,
-        item.team,
+        item.team || "",
         item.project,
         item.status,
         item.provider || "",
@@ -1081,11 +1084,11 @@ const summarize = (items, groupBy) => {
     if (!item.resources) missing++
     if (item.type === "dev") dev++
     else if (item.type === "rl") rl++
-    owners.add(item.owner); teams.add(item.team); projects.add(item.project)
+    owners.add(item.owner); if (item.team) teams.add(item.team); projects.add(item.project)
     const r = item.resources
     const ic = r?.cpu || 0, im = r?.memory_mb || 0, ig = r?.gpu_count ?? (r?.gpu ? 1 : 0)
     if (item.active && r) { cpu += ic; mem += im; gpu += ig }
-    const k = groupBy === "provider" ? (item.provider || "unspecified") : item[groupBy]
+    const k = groupBy === "provider" ? (item.provider || "unspecified") : groupBy === "team" ? (item.team || "unassigned") : item[groupBy]
     let g = groups.get(k)
     if (!g) {
       g = { key: k, total: 0, active: 0, asleep: 0, ended: 0, missing: 0, reported: 0, activeCpu: 0, totalCpu: 0, totalMem: 0, activeGpu: 0 }
@@ -1117,7 +1120,7 @@ async function fetchJson(path) {
 }
 
 const buildHistoryUrl = () => {
-  const q = new URLSearchParams({ range: state.range, basis: state.basis, seriesBy: "team" })
+  const q = new URLSearchParams({ range: state.range, basis: state.basis, seriesBy: hasTeams() ? "team" : "project" })
   for (const { key } of FILTER_FIELDS) if (state.filters[key].length) q.set(key, state.filters[key].join(","))
   if (state.q.trim()) q.set("q", state.q.trim())
   return `${ctx.apiBase}/history?${q.toString()}`
@@ -1197,7 +1200,8 @@ function renderPopover() {
   if (!state.popoverOpen) return
   const all = state.rawSandboxes?.sandboxes || []
   const q = state.popoverQuery.trim().toLowerCase()
-  const activeMeta = state.popoverField ? FILTER_FIELDS.find((f) => f.key === state.popoverField) : null
+  const visibleFields = FILTER_FIELDS.filter((f) => f.key !== "team" || hasTeams() || state.filters.team.length > 0)
+  const activeMeta = state.popoverField ? visibleFields.find((f) => f.key === state.popoverField) : null
 
   const facetOptions = (field) => {
     const scoped = filterItems(all, field)
@@ -1215,15 +1219,15 @@ function renderPopover() {
   let bodyHtml = ""
   if (!state.popoverField && !q) {
     bodyHtml = `<div class="filter-group-label">Filter by</div>` +
-      FILTER_FIELDS.map(({ key, label }) => {
+      visibleFields.map(({ key, label }) => {
         const opts = facetOptions(key)
         const sel = state.filters[key].length
         return `<button type="button" class="filter-item" data-pick-field="${key}"><span class="filter-item-label">${esc(label)}</span>${sel ? `<span class="filter-count filter-count-active">${sel}</span>` : ""}<span class="filter-count">${opts.length}</span><span style="color:var(--ui-muted-foreground)">›</span></button>`
       }).join("")
   } else if (!state.popoverField) {
-    const dims = FILTER_FIELDS.filter((f) => f.label.toLowerCase().includes(q) || f.key.includes(q))
+    const dims = visibleFields.filter((f) => f.label.toLowerCase().includes(q) || f.key.includes(q))
     const vals = []
-    for (const f of FILTER_FIELDS) {
+    for (const f of visibleFields) {
       for (const opt of facetOptions(f.key)) {
         if (opt.value.toLowerCase().includes(q)) vals.push({ field: f, opt })
       }
@@ -1368,12 +1372,14 @@ function renderTotalChart(h) {
     ? `Total and active ${metricLower} over ${state.range}.`
     : `${metricAxisLabel(state.metric)} over ${state.range}.`
 
+  const wide = chartGrid.classList.contains("no-team") && matchMedia("(min-width: 961px)").matches
+  const W = wide ? 1120 : 560, H = 280, pad = { l: 46, r: 14, t: 28, b: 44 }
   const pts = h?.points || []
   const vals = pts.map((p) => ({ ts: p.ts, ...metricValPoint(p, state.metric) }))
   const hasAny = vals.some((v) => v.total > 0 || v.active > 0)
   if (!pts.length || !hasAny) {
     legend.innerHTML = ""
-    svg.setAttribute("viewBox", "0 0 560 280")
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`)
     svg.innerHTML = `<text x="50%" y="50%" text-anchor="middle" fill="var(--ui-muted-foreground)" font-size="13">No ${esc(metricLower)} in ${esc(state.range)}</text>`
     return
   }
@@ -1386,7 +1392,6 @@ function renderTotalChart(h) {
 
   legend.innerHTML = series.map((s) => `<span class="plot-swatch"><span class="plot-swatch-box" style="background:${s.color}"></span>${esc(s.name)}</span>`).join("")
 
-  const W = 560, H = 280, pad = { l: 46, r: 14, t: 28, b: 44 }
   const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b
   const integer = state.metric === "count" || state.metric === "active"
   const rawMax = Math.max(...vals.flatMap((v) => series.map((s) => s.get(v))))
@@ -1572,7 +1577,7 @@ function renderFractionChart(svgId, legendId, descId, h, dim) {
 function renderCharts() {
   if (!state.history) return
   renderTotalChart(state.history)
-  renderFractionChart("chart-team", "legend-team", "desc-team", state.history, "team")
+  if (hasTeams()) renderFractionChart("chart-team", "legend-team", "desc-team", state.history, "team")
   renderFractionChart("chart-project", "legend-project", "desc-project", state.history, "project")
   renderFractionChart("chart-owner", "legend-owner", "desc-owner", state.history, "owner")
 }
@@ -1627,7 +1632,7 @@ function openModal(s) {
     </div>
     <dl class="kv">
       <div><dt>Owner</dt><dd style="font-weight:500">${esc(s.owner)}</dd></div>
-      <div><dt>Team / Project</dt><dd style="font-weight:500">${esc(s.team)} / ${esc(s.project)}</dd></div>
+      ${s.team ? `<div><dt>Team / Project</dt><dd style="font-weight:500">${esc(s.team)} / ${esc(s.project)}</dd></div>` : `<div><dt>Project</dt><dd style="font-weight:500">${esc(s.project)}</dd></div>`}
       <div><dt>Provider</dt><dd>${esc(s.provider || "—")}${s.provider_id ? ` <span class="mono">(${esc(s.provider_id)})</span>` : ""}</dd></div>
       <div><dt>Resources</dt><dd>${esc(resText)}</dd></div>
       ${s.repo || s.branch ? `<div><dt>Repository</dt><dd>${repoLink(s.repo)}${s.branch ? ` @ <span class="mono">${esc(s.branch)}</span>` : ""}</dd></div>` : ""}
@@ -1690,7 +1695,7 @@ function renderSummaryTable(groups) {
 function renderInventoryTable(filtered) {
   const needle = state.invSearch.trim().toLowerCase()
   const rows = needle
-    ? filtered.filter((s) => [s.sandbox_id, s.name, s.owner, s.team, s.project, s.status, s.provider || "", s.repo || "", ...(s.repos || []), s.branch || ""].join(" ").toLowerCase().includes(needle))
+    ? filtered.filter((s) => [s.sandbox_id, s.name, s.owner, s.team || "", s.project, s.status, s.provider || "", s.repo || "", ...(s.repos || []), s.branch || ""].join(" ").toLowerCase().includes(needle))
     : filtered
   $("inventory-count").textContent = `Individual sandboxes (${fmtNum(filtered.length)})`
   $("inv-count").textContent = needle ? `${fmtNum(rows.length)} of ${fmtNum(filtered.length)}` : `${fmtNum(rows.length)} total`
@@ -1750,6 +1755,20 @@ function renderInventoryTable(filtered) {
 function renderAll() {
   renderAlerts()
   renderPills()
+  const teamsPresent = hasTeams()
+  $("card-team").classList.toggle("hidden", !teamsPresent)
+  chartGrid.classList.toggle("no-team", !teamsPresent)
+  const teamOpt = $("groupby-select").querySelector('option[value="team"]')
+  if (teamOpt) {
+    teamOpt.hidden = !teamsPresent
+    teamOpt.disabled = !teamsPresent
+  }
+  if (state.rawSandboxes && !teamsPresent && state.groupBy === "team") {
+    state.groupBy = "project"
+    syncUrl()
+  }
+  if (teamsPresent || state.groupBy !== "team") $("groupby-select").value = state.groupBy
+  if (state.rawSandboxes && !teamsPresent && state.popoverField === "team") state.popoverField = null
   renderPopover()
   if (!state.rawSandboxes) return
   const { sources, fetchedAt, sandboxes: all } = state.rawSandboxes
@@ -1768,7 +1787,9 @@ function renderAll() {
     { label: "Active", val: fmtNum(sum.active), note: `${fmtNum(sum.asleep)} asleep · ${fmtNum(sum.ended)} ended` },
     { label: "Active GPUs", val: fmtNum(sum.gpu), note: "Running / live sandboxes" },
     { label: "Active vCPU", val: fmtNum(sum.cpu), note: `${fmtGiB(sum.mem)} RAM` },
-    { label: "People & teams", val: `${fmtNum(sum.owners)} / ${fmtNum(sum.teams)}`, note: `${fmtNum(sum.projects)} projects` },
+    teamsPresent
+      ? { label: "People & teams", val: `${fmtNum(sum.owners)} / ${fmtNum(sum.teams)}`, note: `${fmtNum(sum.projects)} ${sum.projects === 1 ? "project" : "projects"}` }
+      : { label: "People", val: fmtNum(sum.owners), note: `${fmtNum(sum.projects)} ${sum.projects === 1 ? "project" : "projects"}` },
   ].map((s) => `<div class="stat"><div class="stat-label">${esc(s.label)}</div><div class="stat-value">${esc(s.val)}</div><div class="stat-note">${esc(s.note)}</div></div>`).join("")
 
   renderSummaryTable(sum.groups)
@@ -1799,6 +1820,7 @@ $("inv-search").addEventListener("input", (e) => { state.invSearch = e.target.va
 $("metric-select").addEventListener("change", (e) => { state.metric = e.target.value; syncUrl(); renderCharts() })
 $("basis-select").addEventListener("change", (e) => { state.basis = e.target.value; syncUrl(); loadHistory() })
 $("groupby-select").addEventListener("change", (e) => { state.groupBy = e.target.value; state.summaryPage = 0; syncUrl(); renderAll() })
+matchMedia("(min-width: 961px)").addEventListener("change", () => renderCharts())
 $("range-seg").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-range]")
   if (!btn) return
@@ -1865,7 +1887,7 @@ $("csv-btn").addEventListener("click", () => {
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
   }
   const csv = [cols.join(","), ...items.map((s) => [
-    s.sandbox_id, s.name, s.type, s.status, s.stateGroup, s.owner, s.team, s.project, s.provider ?? "", s.source,
+    s.sandbox_id, s.name, s.type, s.status, s.stateGroup, s.owner, s.team ?? "", s.project, s.provider ?? "", s.source,
     s.resources?.cpu ?? "", s.resources?.memory_mb ?? "", s.resources?.gpu ?? "", s.resources?.gpu_count ?? "",
     s.repo ?? "", s.branch ?? "", s.created_at, lastActivityIso(s), s.ended_at ?? "",
   ].map(cell).join(","))].join("\n")

@@ -18,11 +18,13 @@ import {
   normalizeTrackingItem,
   reconstructHistoryFromSandboxes,
   summarizeSandboxes,
+  UNASSIGNED_TEAM,
   type MonitoredSandbox,
   type TrackingReader,
 } from "../src/control/dashboard.ts"
 import { CALLBACK_PATH, safeTo, SESSION_COOKIE, SIGN_IN_COOKIE, START_PATH } from "../src/control/gateway.ts"
 import { serve } from "../src/control/server.ts"
+import { writeTeamSetting } from "../src/core/team-settings.ts"
 import { preloadTomlPlugins, tomlRoot } from "../src/core/toml.ts"
 import { rootFromInput } from "../src/core/config.ts"
 import type { Sandbox } from "../src/core/state.ts"
@@ -211,6 +213,9 @@ describe("dashboard normalization, merging, and tracking reader", () => {
 
     await reader.read({})
     expect(calls[1]!.target).toBe("DynamoDB_20120810.Scan")
+
+    await reader.read({ source: "sbx-tracking", team: UNASSIGNED_TEAM })
+    expect(calls[2]!.target).toBe("DynamoDB_20120810.Scan")
   })
 
   test("DashboardHistoryStore records 15-minute snapshots, queries recorded history, and reconstructs lifecycle fallback", async () => {
@@ -250,6 +255,82 @@ describe("dashboard normalization, merging, and tracking reader", () => {
     const directRecon = reconstructHistoryFromSandboxes(items, { range: "24h", seriesBy: "owner", nowMs })
     expect(directRecon.breakdowns.owner.seriesKeys).toEqual(["cole"])
     store.close()
+  })
+
+  test("untagged sandboxes produce null team, empty team facets/breakdowns, and unassigned grouping when mixed", async () => {
+    const untaggedState = normalizeSandbox(sampleSandbox({ name: "plain", plugins: { core: { provider: "modal" } } }))
+    expect(untaggedState.team).toBeNull()
+
+    const untaggedTracking = normalizeTrackingItem({
+      sandbox_id: "dev:plain",
+      name: "plain",
+      type: "dev",
+      owner: "ada",
+      project: "work",
+      status: "running",
+      created_at: "2026-12-08T04:15:00.000Z",
+    })!
+    expect(untaggedTracking.team).toBeNull()
+
+    // mergeSandboxes inherits team from sbx-state when tracking item has team: null
+    const stateWithTeam = normalizeSandbox(sampleSandbox({ name: "plain" }), { defaultTeam: "infra" })
+    const mergedWithFallback = mergeSandboxes([untaggedTracking], [stateWithTeam])
+    expect(mergedWithFallback).toHaveLength(1)
+    expect(mergedWithFallback[0]!.team).toBe("infra")
+
+    // Purely untagged fleet: no teams, empty breakdown
+    const onlyUntagged = [untaggedState]
+    expect(computeFacets(onlyUntagged).teams).toEqual([])
+    const untaggedSummary = summarizeSandboxes(onlyUntagged, "team")
+    expect(untaggedSummary.distinctTeams).toBe(0)
+    expect(untaggedSummary.groups?.map((g) => g.key)).toEqual([UNASSIGNED_TEAM])
+
+    const nowMs = Date.parse("2026-12-11T12:00:00.000Z")
+    const emptyRecon = reconstructHistoryFromSandboxes(onlyUntagged, { range: "24h", seriesBy: "team", nowMs })
+    expect(emptyRecon.breakdowns.team.seriesKeys).toEqual([])
+    expect(emptyRecon.breakdowns.team.series).toEqual([])
+
+    const emptyStore = new DashboardHistoryStore(":memory:")
+    const emptyLoaded = {
+      sandboxes: onlyUntagged,
+      sources: { tracking: { ok: true, count: 0, truncated: false }, state: { ok: true, count: 1, truncated: false } },
+    }
+    emptyStore.recordSnapshot(emptyLoaded, { ts: nowMs - 30 * 60_000, triggerKind: "cron" })
+    emptyStore.recordSnapshot(emptyLoaded, { ts: nowMs, triggerKind: "cron" })
+    const emptyRec = emptyStore.queryRecordedHistory({ range: "24h", seriesBy: "team", nowMs })
+    expect(emptyRec.breakdowns.team.seriesKeys).toEqual([])
+    emptyStore.close()
+
+    // Mixed fleet: tagged + untagged -> "unassigned" bucket and team=unassigned filter
+    const tagged = normalizeSandbox(sampleSandbox({ name: "tagged" }))
+    const mixed = [tagged, untaggedState]
+    expect(computeFacets(mixed).teams).toEqual(["infra"])
+    const mixedSummary = summarizeSandboxes(mixed, "team")
+    expect(mixedSummary.distinctTeams).toBe(1)
+    expect(mixedSummary.groups?.map((g) => g.key).sort()).toEqual(["infra", UNASSIGNED_TEAM])
+    expect(filterSandboxes(mixed, { team: UNASSIGNED_TEAM }).map((s) => s.name)).toEqual(["plain"])
+
+    const mixedRecon = reconstructHistoryFromSandboxes(mixed, { range: "24h", seriesBy: "team", nowMs })
+    expect(mixedRecon.breakdowns.team.seriesKeys.sort()).toEqual(["infra", UNASSIGNED_TEAM])
+
+    const mixedStore = new DashboardHistoryStore(":memory:")
+    const mixedLoaded = {
+      sandboxes: mixed,
+      sources: { tracking: { ok: true, count: 0, truncated: false }, state: { ok: true, count: 2, truncated: false } },
+    }
+    mixedStore.recordSnapshot(mixedLoaded, { ts: nowMs - 30 * 60_000, triggerKind: "cron" })
+    mixedStore.recordSnapshot(mixedLoaded, { ts: nowMs, triggerKind: "cron" })
+    const mixedRec = mixedStore.queryRecordedHistory({ range: "24h", seriesBy: "team", nowMs })
+    expect(mixedRec.breakdowns.team.seriesKeys.sort()).toEqual(["infra", UNASSIGNED_TEAM])
+    const filteredRec = mixedStore.queryRecordedHistory({
+      range: "24h",
+      seriesBy: "team",
+      filters: { team: UNASSIGNED_TEAM },
+      nowMs,
+    })
+    expect(filteredRec.breakdowns.team.seriesKeys).toEqual([UNASSIGNED_TEAM])
+    expect(filteredRec.points.at(-1)?.total).toBe(1)
+    mixedStore.close()
   })
 })
 
@@ -667,4 +748,221 @@ source = ${JSON.stringify(plugDir)}
   } finally {
     served.stop()
   }
+})
+
+describe("sandbox team resolution and configuration precedence", () => {
+  test("validates [sandbox] team and rootFromInput team settings", () => {
+    const dir = mkdtempSync(join(TMP, "team-val-"))
+    const badTomlType = join(dir, "bad-type.toml")
+    writeFileSync(badTomlType, '[profiles.p.modal]\nprofile = "m"\n[profiles.p.ssh]\nenabled = true\n[profiles.p.sandbox]\nteam = 123\n')
+    expect(() => tomlRoot(badTomlType).profile("p")).toThrow("[sandbox] team must be a string")
+
+    const badTomlCtrl = join(dir, "bad-ctrl.toml")
+    writeFileSync(badTomlCtrl, '[profiles.p.modal]\nprofile = "m"\n[profiles.p.ssh]\nenabled = true\n[profiles.p.sandbox]\nteam = "a\\nb"\n')
+    expect(() => tomlRoot(badTomlCtrl).profile("p")).toThrow("[sandbox] team must be one line of text")
+
+    expect(() =>
+      rootFromInput(join(dir, "bad-code-type.ts"), {
+        profiles: { p: { provider: fakeProvider().definition, team: 123 as unknown as string } },
+      }).profile("p"),
+    ).toThrow("team must be a string")
+
+    expect(() =>
+      rootFromInput(join(dir, "bad-code-ctrl.ts"), {
+        profiles: { p: { provider: fakeProvider().definition, team: "a\nb" } },
+      }).profile("p"),
+    ).toThrow("team must be one line of text")
+  })
+
+  test("resolves team precedence (tag > live team setting > profile > defaults > SBX_DASHBOARD_TEAM > null) and hides team card by default", async () => {
+    const dir = mkdtempSync(join(TMP, "team-prec-"))
+    const state = fileState({ path: join(dir, "state") })
+    const makeRecord = (name: string, profile: string, tags?: Record<string, string>) =>
+      state.put(
+        `sandbox/${profile}/${name}`,
+        JSON.stringify({
+          v: 1,
+          by: "ada",
+          at: 1765001000,
+          sandbox: sampleSandbox({
+            name,
+            profile,
+            plugins: { core: { provider: "fake", ...(tags ? { tags } : {}) } },
+          }),
+        }),
+      )
+    await Promise.all([
+      makeRecord("box-inherited", "inherited"),
+      makeRecord("box-override", "overridden"),
+      makeRecord("box-cleared", "cleared"),
+      makeRecord("box-tagged", "inherited", { team: "ml" }),
+    ])
+
+    // 1. Unset everywhere -> team is null, facets.teams empty, distinctTeams 0, HTML hides team card
+    const unsetFile = join(dir, "unset.toml")
+    writeFileSync(
+      unsetFile,
+      `default_profile = "inherited"
+[defaults.state]
+provider = "file"
+path = ${JSON.stringify(join(dir, "state"))}
+[defaults.ssh]
+enabled = true
+[defaults.modal]
+profile = "m"
+[profiles.inherited]
+[profiles.overridden]
+[profiles.cleared]
+`,
+    )
+    const beforeEnv = process.env.SBX_DASHBOARD_TEAM
+    delete process.env.SBX_DASHBOARD_TEAM
+    try {
+      const unsetServed = serve({
+        root: tomlRoot(unsetFile),
+        host: "127.0.0.1",
+        port: 0,
+        say: () => {},
+        wakeEveryMs: 0,
+        catalog: null,
+        dashboard: true,
+        dashboardDb: ":memory:",
+        dashboardSnapshotMs: 0,
+        trackingReader: null,
+      })
+      try {
+        const base = `http://127.0.0.1:${unsetServed.server.port}`
+        const html = await (await fetch(`${base}/dashboard`)).text()
+        expect(html).toContain('<div class="charts-grid no-team">')
+        expect(html).toContain('<div class="card hidden" id="card-team">')
+
+        const data = (await (await fetch(`${base}/v1/dashboard/sandboxes`)).json()) as {
+          sandboxes: MonitoredSandbox[]
+          facets: { teams: string[] }
+          summary: { distinctTeams: number }
+        }
+        const byName = Object.fromEntries(data.sandboxes.map((s) => [s.name, s.team]))
+        expect(byName).toEqual({
+          "box-inherited": null,
+          "box-override": null,
+          "box-cleared": null,
+          "box-tagged": "ml",
+        })
+        expect(data.facets.teams).toEqual(["ml"])
+        expect(data.summary.distinctTeams).toBe(1)
+      } finally {
+        unsetServed.stop()
+      }
+
+      // 2. SBX_DASHBOARD_TEAM applies when unset in config
+      process.env.SBX_DASHBOARD_TEAM = "platform"
+      const envServed = serve({
+        root: tomlRoot(unsetFile),
+        host: "127.0.0.1",
+        port: 0,
+        say: () => {},
+        wakeEveryMs: 0,
+        catalog: null,
+        dashboard: true,
+        dashboardDb: ":memory:",
+        dashboardSnapshotMs: 0,
+        trackingReader: null,
+      })
+      try {
+        const base = `http://127.0.0.1:${envServed.server.port}`
+        const data = (await (await fetch(`${base}/v1/dashboard/sandboxes`)).json()) as { sandboxes: MonitoredSandbox[] }
+        const byName = Object.fromEntries(data.sandboxes.map((s) => [s.name, s.team]))
+        expect(byName).toEqual({
+          "box-inherited": "platform",
+          "box-override": "platform",
+          "box-cleared": "platform",
+          "box-tagged": "ml",
+        })
+      } finally {
+        envServed.stop()
+      }
+
+      // 3. [defaults.sandbox] team, [profiles.X.sandbox] team, team = "" clearing, and live team settings override
+      delete process.env.SBX_DASHBOARD_TEAM
+      const cfgFile = join(dir, "configured.toml")
+      writeFileSync(
+        cfgFile,
+        `default_profile = "inherited"
+[defaults.state]
+provider = "file"
+path = ${JSON.stringify(join(dir, "state"))}
+[defaults.ssh]
+enabled = true
+[defaults.modal]
+profile = "m"
+[defaults.sandbox]
+team = "core"
+[profiles.inherited]
+[profiles.overridden.sandbox]
+team = "infra"
+[profiles.cleared.sandbox]
+team = ""
+`,
+      )
+      const cfgServed = serve({
+        root: tomlRoot(cfgFile),
+        host: "127.0.0.1",
+        port: 0,
+        say: () => {},
+        wakeEveryMs: 0,
+        catalog: null,
+        dashboard: true,
+        dashboardDb: ":memory:",
+        dashboardSnapshotMs: 0,
+        dashboardTeam: "fallback-env",
+        trackingReader: null,
+      })
+      try {
+        const base = `http://127.0.0.1:${cfgServed.server.port}`
+        const initial = (await (await fetch(`${base}/v1/dashboard/sandboxes`)).json()) as { sandboxes: MonitoredSandbox[] }
+        expect(Object.fromEntries(initial.sandboxes.map((s) => [s.name, s.team]))).toEqual({
+          "box-inherited": "core",
+          "box-override": "infra",
+          "box-cleared": "fallback-env",
+          "box-tagged": "ml",
+        })
+
+        // Live control-plane team setting overrides config
+        await writeTeamSetting(state, "inherited", "ada", "sandbox.team", "live-team")
+        const updated = (await (await fetch(`${base}/v1/dashboard/sandboxes`)).json()) as { sandboxes: MonitoredSandbox[] }
+        expect(Object.fromEntries(updated.sandboxes.map((s) => [s.name, s.team]))).toEqual({
+          "box-inherited": "live-team",
+          "box-override": "infra",
+          "box-cleared": "fallback-env",
+          "box-tagged": "ml",
+        })
+      } finally {
+        cfgServed.stop()
+      }
+
+      // Verify team = "" clears [defaults.sandbox] team to null when SBX_DASHBOARD_TEAM is unset
+      const clearedServed = serve({
+        root: tomlRoot(cfgFile),
+        host: "127.0.0.1",
+        port: 0,
+        say: () => {},
+        wakeEveryMs: 0,
+        catalog: null,
+        dashboard: true,
+        dashboardDb: ":memory:",
+        dashboardSnapshotMs: 0,
+        trackingReader: null,
+      })
+      try {
+        const base = `http://127.0.0.1:${clearedServed.server.port}`
+        const data = (await (await fetch(`${base}/v1/dashboard/sandboxes`)).json()) as { sandboxes: MonitoredSandbox[] }
+        expect(Object.fromEntries(data.sandboxes.map((s) => [s.name, s.team]))["box-cleared"]).toBeNull()
+      } finally {
+        clearedServed.stop()
+      }
+    } finally {
+      if (beforeEnv === undefined) delete process.env.SBX_DASHBOARD_TEAM
+      else process.env.SBX_DASHBOARD_TEAM = beforeEnv
+    }
+  })
 })

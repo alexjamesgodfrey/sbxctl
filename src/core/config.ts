@@ -209,6 +209,8 @@ export interface ProfileInput {
   readonly region?: string
   readonly runtime?: "gvisor" | "vm"
   readonly visibility?: "profile" | "owner"
+  /** Default team name for sandboxes of this profile on the dashboard (`sbx tag NAME team=...` overrides). */
+  readonly team?: string
   readonly maxDepth?: number
   readonly maxChildren?: number
   /** Commit author inside sandboxes. Default: this host's `git config --global`. */
@@ -419,6 +421,10 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const delegators = { ...(base?.delegators ?? {}), ...(defaults.delegators ?? {}), ...(input.delegators ?? {}) }
   const visibility = pick("visibility") ?? from("visibility") ?? "profile"
   if (visibility !== "profile" && visibility !== "owner") refuse(`visibility is "profile" or "owner", not ${JSON.stringify(visibility)}`)
+  const rawTeam = pick("team") ?? from("team")
+  if (rawTeam !== undefined && typeof rawTeam !== "string") refuse(`team must be a string, not ${JSON.stringify(rawTeam)}`)
+  if (typeof rawTeam === "string" && /\p{Cc}/u.test(rawTeam)) refuse("team must be one line of text")
+  const team = typeof rawTeam === "string" ? rawTeam.trim() : undefined
   const maxDepth = pick("maxDepth") ?? from("maxDepth") ?? 0
   if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > 5) refuse(`maxDepth must be an integer between 0 and 5, got ${JSON.stringify(maxDepth)}`)
   const maxChildren = pick("maxChildren") ?? from("maxChildren") ?? 4
@@ -459,6 +465,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       ...(region ? { region } : {}),
       ...(runtime ? { runtime } : {}),
       visibility,
+      ...(team ? { team } : {}),
       maxDepth,
       maxChildren,
       git: {
