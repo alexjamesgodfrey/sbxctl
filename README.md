@@ -2441,7 +2441,7 @@ region = "us-west-2"
 | Lifetime | `timeout_hours`, as on Modal: the pod is ended then, leaves an exit snapshot in S3, and the sandbox is asleep |
 | Snapshots | immutable S3 base + single-delta pairs pruned per `keep_snapshots` (and `sbx image bake` produces a base any number of new sandboxes can start from) |
 | What a sleep keeps | the sandbox's installed tools, repos, config, and caches on top of its image (excluding `/run`, `/tmp`, `/var/tmp`, apt package caches, and systemd journal logs) |
-| Runtime | always a VM, so Docker works |
+| Runtime | always a VM of its own, so Docker works (`docker exec` too), and so do user namespaces (bubblewrap, rootless containers, as root or not): the sandbox's filesystem is the root of a mount namespace of its own, not a `chroot` |
 
 Credentials stay outside the sandbox the same way as on Modal:
 
