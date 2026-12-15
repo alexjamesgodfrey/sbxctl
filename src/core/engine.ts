@@ -371,7 +371,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       }
     }
     for (const plugin of plugins) plugin.register?.(pctx)
-    if (settings.welcome.starter) {
+    if (settings.welcome?.starter) {
       try {
         validateWelcomeStarter(settings.welcome.starter, registry.welcomeStarters)
       } catch (cause) {

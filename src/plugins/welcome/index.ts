@@ -58,7 +58,7 @@ export const resolveWelcome = (
 
 /** The welcome runner, helper library, and resolved script files for a sandbox. */
 export const welcomeFiles = (ctx: ProfileContext): { readonly files: GuestFile[]; readonly resolved: ResolvedWelcome } => {
-  const resolved = resolveWelcome(ctx.settings.welcome, ctx.profile.dir, ctx.registry.welcomeStarters)
+  const resolved = resolveWelcome(ctx.settings.welcome ?? {}, ctx.profile.dir, ctx.registry.welcomeStarters)
   const files: GuestFile[] = [
     { path: "/run/sbx/welcome-lib.sh", content: welcomeLib, mode: "644" },
     { path: "/run/sbx/run-welcome.sh", content: runWelcome, mode: "700" },
@@ -74,7 +74,7 @@ export const welcome = (): SandboxPlugin => ({
   id: "welcome",
   kind: "core",
   doctor: (ctx): Finding[] => {
-    if (!ctx.settings.welcome.enabled) {
+    if (!ctx.settings.welcome?.enabled) {
       return [{ level: "info", label: "welcome: disabled (welcome.enabled = false)" }]
     }
     const resolved = resolveWelcome(ctx.settings.welcome, ctx.profile.dir, ctx.registry.welcomeStarters)
