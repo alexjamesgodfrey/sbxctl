@@ -322,6 +322,19 @@ export const pluginOperations = (commands: ReadonlyArray<{ readonly plugin: stri
             },
           }
         }),
+      ...(command.takesProvider
+        ? [
+            {
+              key: "provider",
+              schema: { type: "string", description: "which of the profile's providers to run on, when the profile has several (without it: the profile's default provider)" },
+              required: false,
+              positional: false,
+              emit: (value: unknown, words: string[]) => {
+                words.push(`--provider=${text(value)}`)
+              },
+            } satisfies Param,
+          ]
+        : []),
     ]
     const json = Boolean(command.options?.json)
     made.set(name, {
@@ -332,6 +345,7 @@ export const pluginOperations = (commands: ReadonlyArray<{ readonly plugin: stri
       input: inputOf(params, true),
       output: json ? (command.output ?? { type: "object" }) : PRINTED,
       ...(json && command.list && command.output ? { list: command.list } : {}),
+      ...(command.long ? { long: true } : {}),
       effect: /^(ls|list|show|search|status|get|read|find|whoami)$|\b(ls|search|status|show)$/.test(command.name) ? "read" : "change",
       openWorld: true,
       profiles: [...profiles],

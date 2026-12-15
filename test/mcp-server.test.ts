@@ -93,6 +93,14 @@ else if (argv[0] === "up") {
 } else if (argv[0] === "rm" && argv.includes("nope")) {
   process.stderr.write("sbx: there is no sandbox nope\\n")
   process.exit(1)
+} else if (argv[0] === "image" && argv[1] === "build") {
+  process.stderr.write("sbx: building image\\n")
+  await Bun.sleep(20)
+  console.log(JSON.stringify({ image: "modal/aaaaaa/im-built", provider: "modal", base: "python:3.12-slim-trixie", layers: ["base"], seconds: 1, said }))
+} else if (argv[0] === "image" && argv[1] === "bake") {
+  process.stderr.write("sbx: baking image\\n")
+  await Bun.sleep(20)
+  console.log(JSON.stringify({ image: "modal/aaaaaa/im-baked", provider: "modal", base: "python:3.12-slim-trixie", layers: ["base"], repo: "https://github.com/acme/web", branch: "main", repos: [], seconds: 2, said }))
 } else if (argv[0] === "ls") console.log(JSON.stringify({ sandboxes: argv.includes("--tag=many") ? ["web", "api", "worker", "search", "docs"].map((name) => record(name, name === "web" ? "awake" : "asleep", { tags: { team: name === "search" ? "search" : "core" } })) : [record("api", "asleep")], said }))
 else console.log(JSON.stringify({ said }))
 `,
@@ -103,7 +111,7 @@ const SELF = [process.execPath, STUB]
 
 /** A machine's own control plane: loopback, nobody signs in. */
 const localConfig = join(TMP, "local.toml")
-writeFileSync(localConfig, ['default_profile = "own"', "[profiles.own]", 'provider = "modal"', "[profiles.own.modal]", 'profile = "x"', "[profiles.own.ssh]", "enabled = true"].join("\n"))
+writeFileSync(localConfig, ['default_profile = "own"', "[profiles.own]", 'provider = "modal"', "[profiles.own.modal]", 'profile = "x"', "[profiles.own.ssh]", "enabled = true", "[profiles.own.image]", "enabled = true"].join("\n"))
 const local = serve({ root: tomlRoot(localConfig), host: "127.0.0.1", port: 0, say: () => {}, self: SELF, wakeEveryMs: 0 })
 afterAll(() => local.stop())
 const LOCAL = `http://127.0.0.1:${local.server.port}`
@@ -749,5 +757,36 @@ describe("OAuth: a client by its metadata document (CIMD)", () => {
     expect(privateAddress("10.1.2.3")).toBe(true)
     expect(privateAddress("::ffff:127.0.0.1")).toBe(true)
     expect(privateAddress("93.184.216.34")).toBe(false)
+  })
+})
+
+describe("MCP: remote image build and image bake tools", () => {
+  test("image_build and image_bake expose schemas, accept provider, and stream SSE progress as long operations", async () => {
+    const listed = await rpc(`${LOCAL}/mcp`, "tools/list", {})
+    const tools = listed.body.result.tools as Array<{ name: string; inputSchema: Record<string, any>; outputSchema: Record<string, any> }>
+    const buildTool = tools.find((t) => t.name === "image_build")
+    const bakeTool = tools.find((t) => t.name === "image_bake")
+    expect(buildTool).toBeDefined()
+    expect(bakeTool).toBeDefined()
+    expect(buildTool!.inputSchema.properties).toHaveProperty("provider")
+    expect(bakeTool!.inputSchema.properties).toMatchObject({
+      provider: expect.objectContaining({ type: "string" }),
+      repo: expect.objectContaining({ type: "array" }),
+      branch: expect.objectContaining({ type: "string" }),
+    })
+    expect(buildTool!.outputSchema.required).toEqual(["image", "provider", "base", "layers", "seconds"])
+    expect(bakeTool!.outputSchema.properties).toHaveProperty("repo")
+    expect(bakeTool!.outputSchema.properties).toHaveProperty("repos")
+
+    const built = await rpc(`${LOCAL}/mcp`, "tools/call", { name: "image_build", arguments: { provider: "nitro" }, _meta: { progressToken: "p-build" } })
+    expect(built.headers.get("content-type")).toContain("text/event-stream")
+    expect(built.events.some((e) => e.method === "notifications/progress" && e.params?.message?.includes("building image"))).toBe(true)
+    expect(built.body.result.structuredContent).toMatchObject({ image: "modal/aaaaaa/im-built", provider: "modal" })
+
+    const baked = await rpc(`${LOCAL}/mcp`, "tools/call", { name: "image_bake", arguments: { repo: ["acme/web"], branch: "main", provider: "modal" }, _meta: { progressToken: "p-bake" } })
+    expect(baked.headers.get("content-type")).toContain("text/event-stream")
+    expect(baked.events.some((e) => e.method === "notifications/progress" && e.params?.message?.includes("baking image"))).toBe(true)
+    expect(baked.body.result.structuredContent).toMatchObject({ image: "modal/aaaaaa/im-baked", repo: "https://github.com/acme/web", branch: "main" })
+    expect(baked.body.result.structuredContent.said.argv).toEqual(["image", "bake", "--repo=acme/web", "--branch=main", "--provider=modal", "--json"])
   })
 })

@@ -34,6 +34,8 @@ const everyPluginCommand = () => {
       "reserve = 2",
       "[profiles.lint.ssh]",
       "enabled = true",
+      "[profiles.lint.image]",
+      "enabled = true",
       "[profiles.lint.board]",
       "enabled = true",
       "[profiles.lint.sessions]",

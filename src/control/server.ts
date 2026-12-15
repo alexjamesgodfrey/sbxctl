@@ -147,7 +147,7 @@ export interface ServeOptions {
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
 const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|team (add|rm))$/
-const CHANGES_SANDBOXES = /^(up|sleep|rm|wake)$/
+const CHANGES_SANDBOXES = /^(up|sleep|rm|wake|image)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
  * services stopped and no snapshot. Often the asker is in the sandbox, and the sleep stops it.
@@ -373,6 +373,8 @@ export const serve = (options: ServeOptions) => {
   }
   /** The profile's settings as the team's make them, made again only when those change (or what it serves does). */
   const withTeams = new Map<string, { key: string; profile: ProfileConfig }>()
+  /** Every operation, for what is served now: made again when that changes. */
+  let madeOps: { readonly for: Serving; readonly ops: ReadonlyArray<Operation> } | undefined
   let now = build(undefined)
   /** A request's profile that is no profile of its own: the file's [defaults], before any is made. */
   const bare = (profile: ProfileConfig) => !now.profiles.has(profile.name)
@@ -537,6 +539,7 @@ export const serve = (options: ServeOptions) => {
       if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) teamSettingsCache.delete(k)
     }
     withTeams.delete(profileName)
+    madeOps = undefined
     inProcess?.invalidateProfile(profileName)
   }
   const invalidateAfterSubprocess = (profileName: string, person: string | undefined, argv: ReadonlyArray<string>) => {
@@ -758,6 +761,7 @@ export const serve = (options: ServeOptions) => {
       resolved = profile
     }
     withTeams.set(profile.name, { key, profile: resolved })
+    madeOps = undefined
     return resolved
   }
 
@@ -864,12 +868,28 @@ export const serve = (options: ServeOptions) => {
     const added = profileCommands(who.profile)
     const theirs = added.filter((one) => one.command.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.command.name.length - a.command.name.length)[0]?.command
     if (!theirs) {
+      const family = added
+        .filter((one) => !one.command.internal && (!who.identity || one.command.remote) && one.command.name.split(" ")[0] === command)
+        .map((one) => `\`sbx ${one.command.name}\``)
+      if (family.length) {
+        throw new Refused(400, `\`sbx ${command}\` is ${family.join(", ")}: say which`)
+      }
       if (command === "reserve") {
         const hasNitro = directProvidersOf(who.profile).some((p) => p.name === "nitro")
         if (hasNitro) {
           throw new Refused(400, `\`sbx reserve\` is off in profile ${who.profile.name} ([nitro] reserve = 0): an admin can turn it on with \`sbx profile set ${who.profile.name} nitro.reserve N\``)
         }
         throw new Refused(400, `\`sbx reserve\` is the nitro provider's, which profile ${who.profile.name} does not have`)
+      }
+      const optIn: Readonly<Record<string, { readonly setting: string; readonly on: string; readonly of: string }>> = {
+        image: { setting: "image.enabled", on: "true", of: "the image plugin" },
+        sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin" },
+        board: { setting: "board.enabled", on: "true", of: "the board plugin" },
+        telemetry: { setting: "telemetry.enabled", on: "true", of: "the telemetry plugin" },
+      }
+      const off = optIn[command]
+      if (off) {
+        throw new Refused(400, `\`sbx ${command}\` comes with ${off.of}, which is off in profile ${who.profile.name}: an admin can turn it on with \`sbx profile set ${who.profile.name} ${off.setting} ${off.on}\``)
       }
       throw new Refused(400, `sbx has no command "${command}" in profile ${who.profile.name}: GET /v1/commands lists them`)
     }
@@ -1981,14 +2001,15 @@ export const serve = (options: ServeOptions) => {
     })
     .catch((cause) => say(`the board's operations are not served over MCP: its OpenAPI document was not read: ${text(cause)}`))
 
-  /** Every operation, for what is served now: made again when that changes. */
-  let madeOps: { readonly for: Serving; readonly ops: ReadonlyArray<Operation> } | undefined
   const ops = (): ReadonlyArray<Operation> => {
     if (madeOps?.for === now) return madeOps.ops
-    const pluginCommands = [...now.profiles.values()].flatMap((profile) => [
-      ...profile.plugins.flatMap((plugin) => (plugin.commands ?? []).map((command) => ({ plugin: plugin.id, command, profiles: [profile.name] }))),
-      ...providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile).flatMap((provider) => (provider.commands ?? []).map((command) => ({ plugin: provider.name, command, profiles: [profile.name] }))),
-    ])
+    const pluginCommands = [...now.profiles.values()].flatMap((raw) => {
+      const profile = withTeams.get(raw.name)?.profile ?? raw
+      return [
+        ...profile.plugins.flatMap((plugin) => (plugin.commands ?? []).map((command) => ({ plugin: plugin.id, command, profiles: [profile.name] }))),
+        ...providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile).flatMap((provider) => (provider.commands ?? []).map((command) => ({ plugin: provider.name, command, profiles: [profile.name] }))),
+      ]
+    })
     const list = operations({ signsIn: now.signIn !== null, pluginCommands, ...(boardDocument ? { boards: { profiles: [...now.profiles.keys()], openapi: boardDocument } } : {}) })
     madeOps = { for: now, ops: list }
     return list

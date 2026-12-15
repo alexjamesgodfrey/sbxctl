@@ -671,6 +671,13 @@ export interface PluginCommand {
    * with a control plane, the control plane runs it, and what it prints is shown here.
    */
   readonly remote?: boolean
+  /** It may take minutes: over MCP a client is sent progress and keep-alives while it runs. */
+  readonly long?: boolean
+  /**
+   * It acts on one of the profile's sandbox providers (`--provider P`), so over MCP and the API
+   * it accepts an optional `provider` parameter in addition to its own options.
+   */
+  readonly takesProvider?: boolean
   /**
    * A sandbox may run it through its control plane, as itself (the sandbox's own `sbx`, with
    * its token): in the sandbox's profile only, with SBX_SANDBOX_CALLER saying which sandbox.

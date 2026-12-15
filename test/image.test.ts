@@ -124,6 +124,12 @@ describe("a profile without the plugin", () => {
     expect(of({}).some((p) => p.id === "image" || (p.commands ?? []).some((c) => c.name.startsWith("image")))).toBe(false)
     const on = of({ image: { enabled: true, base: "ubuntu:24.04" } }).find((p) => p.id === "image")!
     expect(on.commands!.map((c) => c.name)).toEqual(["image build", "image bake"])
+    for (const cmd of on.commands!) {
+      expect(cmd.remote).toBe(true)
+      expect(cmd.long).toBe(true)
+      expect(cmd.takesProvider).toBe(true)
+      expect(cmd.output).toMatchObject({ type: "object", required: ["image", "provider", "base", "layers", "seconds"] })
+    }
     expect(() => of({ image: { enabled: true, prebuilt: "im-1" } })).toThrow("[image]")
   })
 
