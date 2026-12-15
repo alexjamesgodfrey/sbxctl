@@ -194,7 +194,10 @@ export const profileRuns = (options: Options) => {
     if (!closed) {
       const ok = !result.exit || result.stderr.includes(`no sandbox named ${run.sandbox}`)
       db.run("UPDATE runs SET cleanup=? WHERE id=?", [ok ? 0 : now() + 60_000, run.id])
-      if (!ok) report(run.id, "sandbox cleanup will retry")
+      if (!ok) {
+        const why = result.stderr.trim().split("\n").map((line) => line.trim()).filter(Boolean).at(-1)?.slice(0, 300) ?? `exit ${result.exit}`
+        report(run.id, `sandbox cleanup will retry: ${why}`)
+      }
     }
   }
 
