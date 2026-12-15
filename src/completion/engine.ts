@@ -538,6 +538,7 @@ const completePositional = (
       return pos === 0 ? noFiles(sandboxCandidates(ctx.sandboxes(), { profile: active()?.name })) : noFiles([])
 
     case "sleep":
+    case "resize":
     case "inspect":
     case "activity":
     case "run":

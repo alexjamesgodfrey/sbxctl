@@ -12,7 +12,7 @@ import type { App, Image, ModalClient, OutboundRoute, Sandbox, Volume } from "mo
 import { parse as parseToml } from "smol-toml"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec, VolumeMountSpec } from "../../core/plugin.ts"
-import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
+import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type PreparedInstance, type PrepareRequest, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
 import { describeSecret, forgetSecret, secretFields, type SecretRef } from "../../core/secrets.ts"
 import { awsSecrets } from "../../secrets/aws.ts"
 
@@ -360,6 +360,51 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           }),
       })
 
+      const MODAL_PREPARED_TAG = Symbol("modal-prepared")
+      interface ModalPrepared {
+        readonly tag: typeof MODAL_PREPARED_TAG
+        readonly name: string
+        readonly cpu: number
+        readonly memoryMiB: number
+        readonly appResolved: Awaited<ReturnType<ModalClient["apps"]["fromName"]>>
+        readonly routes: OutboundRoute[]
+        readonly volumes: Record<string, Volume>
+        readonly sidecarPreps: ReadonlyArray<{
+          readonly side: PrepareRequest["spec"]["sidecars"][number]
+          readonly image: Image
+          readonly secrets: Awaited<ReturnType<ModalClient["secrets"]["fromName"]>>[]
+        }>
+      }
+
+      const prepareResources = async (spec: PrepareRequest["spec"], announceBuild: (message: string) => void) => {
+        const { OutboundRoute } = await loadModal()
+        const slow = setTimeout(() => announceBuild("building the image (the first build takes several minutes)"), 5000)
+        try {
+          const [appResolved, routes, volumes, sidecarPreps] = await Promise.all([
+            app(),
+            Promise.all(
+              spec.egress.map(async (rule) =>
+                OutboundRoute.https({
+                  domains: [rule.domain],
+                  headerReplacements: [{ headers: { ...rule.headers }, ...(rule.secret ? { secret: await (await client()).secrets.fromName(rule.secret) } : {}) }],
+                }),
+              ),
+            ),
+            client().then((c) => mountVolumes(c.volumes, spec.volumes ?? [])),
+            Promise.all(
+              spec.sidecars.map(async (side) => ({
+                side,
+                image: await build(side.image),
+                secrets: await Promise.all((side.secrets ?? []).map(async (s) => (await client()).secrets.fromName(s))),
+              })),
+            ),
+          ])
+          return { appResolved, routes, volumes, sidecarPreps }
+        } finally {
+          clearTimeout(slow)
+        }
+      }
+
       return {
         name: "modal",
         description,
@@ -379,45 +424,48 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             }
           }),
 
+        prepare: (request: PrepareRequest, { announceBuild }) =>
+          Effect.tryPromise({
+            try: async (): Promise<PreparedInstance> => {
+              const prepped = await prepareResources(request.spec, announceBuild)
+              const token: ModalPrepared = {
+                tag: MODAL_PREPARED_TAG,
+                name: request.name,
+                cpu: request.cpu,
+                memoryMiB: request.memoryMiB,
+                ...prepped,
+              }
+              return { token, release: Effect.void }
+            },
+            catch: (cause) => {
+              resetOnAuthError(cause)
+              return cause instanceof SbxError ? cause : new SbxError({ message: `Modal prepare: ${message(cause)}`, cause })
+            },
+          }),
+
         create: (request, { announceBuild }) =>
           Effect.tryPromise({
             try: async () => {
               const { spec } = request
               const { OutboundPolicy, OutboundRoute } = await loadModal()
-              const slow = setTimeout(() => announceBuild("building the image (the first build takes several minutes)"), 5000)
-              let appResolved: Awaited<ReturnType<ModalClient["apps"]["fromName"]>>
-              let image: Image
-              let routes: OutboundRoute[]
-              let volumes: Record<string, Volume>
-              let sidecarPreps: Array<{
-                readonly side: (typeof spec.sidecars)[number]
-                readonly image: Image
-                readonly secrets: Awaited<ReturnType<ModalClient["secrets"]["fromName"]>>[]
-              }>
-              try {
-                ;[appResolved, image, routes, volumes, sidecarPreps] = await Promise.all([
-                  app(),
-                  "snapshot" in request.image ? client().then(((id) => (c: ModalClient) => c.images.fromId(id))(request.image.snapshot)) : build(request.image.spec),
-                  Promise.all(
-                    spec.egress.map(async (rule) =>
-                      OutboundRoute.https({
-                        domains: [rule.domain],
-                        headerReplacements: [{ headers: { ...rule.headers }, ...(rule.secret ? { secret: await (await client()).secrets.fromName(rule.secret) } : {}) }],
-                      }),
-                    ),
-                  ),
-                  client().then((c) => mountVolumes(c.volumes, spec.volumes ?? [])),
-                  Promise.all(
-                    spec.sidecars.map(async (side) => ({
-                      side,
-                      image: await build(side.image),
-                      secrets: await Promise.all((side.secrets ?? []).map(async (s) => (await client()).secrets.fromName(s))),
-                    })),
-                  ),
-                ])
-              } finally {
-                clearTimeout(slow)
+              const tok = request.prepared?.token as Partial<ModalPrepared> | undefined
+              const matchingPrepared =
+                tok && tok.tag === MODAL_PREPARED_TAG && tok.name === request.name && tok.cpu === request.cpu && tok.memoryMiB === request.memoryMiB
+                  ? (tok as ModalPrepared)
+                  : null
+              const resolveImage = async () => {
+                const slow = setTimeout(() => announceBuild("building the image (the first build takes several minutes)"), 5000)
+                try {
+                  return "snapshot" in request.image
+                    ? await (await client()).images.fromId(request.image.snapshot)
+                    : await build(request.image.spec)
+                } finally {
+                  clearTimeout(slow)
+                }
               }
+              const [image, { routes, volumes, sidecarPreps }] = matchingPrepared
+                ? [await resolveImage(), matchingPrepared]
+                : await Promise.all([resolveImage(), prepareResources(spec, announceBuild)])
               // On a VM a sidecar's memory comes out of a reserve declared up front, itself part of
               // the sandbox's memory.
               const reserve = spec.runtime === "vm" ? spec.sidecars.reduce((n, s) => n + s.memoryMiB, 0) : 0

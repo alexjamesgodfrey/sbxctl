@@ -153,6 +153,16 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     supportsReserveKey: true,
     check: attempt("credentials", () => aws.accountId().then(() => undefined)),
     doctor: attempt("doctor", () => cluster.doctor()),
+    prepare: (request, { announceBuild }) =>
+      Effect.tryPromise({
+        try: () =>
+          cluster.prepare(request, announceBuild).then((staged) =>
+            staged
+              ? { token: staged, release: Effect.promise(() => staged.release().catch(() => undefined)) }
+              : null,
+          ),
+        catch: (cause): SbxError => (cause instanceof SbxError ? cause : new SbxError({ message: `nitro prepare: ${shortMessage(cause)}`, cause })),
+      }),
     create: (request, { announceBuild }) =>
       Effect.tryPromise({
         try: () => cluster.create(request, announceBuild).then(instance),

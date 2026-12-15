@@ -444,6 +444,8 @@ export interface CoreSettings {
   /** True: every wake starts from the profile's image, as a new sandbox does, and not from the
    * snapshot the last one left ([start] fresh). `sbx restore` still wakes from a snapshot. */
   readonly fresh?: boolean
+  /** True: allow a sandbox to resize itself from inside via its own `sbx resize` (through the control plane; default false). */
+  readonly selfResize?: boolean
   /** A new sandbox for each run of the start command, made on a cron line ([schedule]). */
   readonly schedule?: ProfileSchedule
   readonly repos: ReadonlyArray<string>

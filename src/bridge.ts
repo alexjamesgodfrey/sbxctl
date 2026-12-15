@@ -19,6 +19,7 @@ import { ownCommit } from "./core/pin.ts"
 import type { Finding, PluginCommand, SandboxPlugin } from "./core/plugin.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { profilesOf, sandboxReport, sandboxReportOf } from "./core/report.ts"
+import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 import { parseTag, tagKey, tagsOf } from "./core/tags.ts"
@@ -87,6 +88,28 @@ const optStringArray = (params: Record<string, unknown>, key: string): string[] 
     throw rpcError(-32602, "invalid_params", `${key} must be an array of strings`)
   }
   return v
+}
+
+const optCpuParam = (params: Record<string, unknown>): number | undefined => {
+  const v = params.cpu
+  if (v === undefined || v === null) return undefined
+  if (typeof v !== "number" && typeof v !== "string") throw rpcError(-32602, "invalid_params", "cpu must be a number or numeric string")
+  try {
+    return parseCpu(v)
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
+}
+
+const optMemoryParam = (params: Record<string, unknown>): number | undefined => {
+  const v = params.memoryMiB ?? params.memory
+  if (v === undefined || v === null) return undefined
+  if (typeof v !== "number" && typeof v !== "string") throw rpcError(-32602, "invalid_params", "memory must be a number (MiB) or size string (e.g. 16G)")
+  try {
+    return parseMemoryMiB(v)
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
 }
 
 const formatUrls = (urls: ReadonlyArray<{ name: string; url: string }>) =>
@@ -644,6 +667,8 @@ export const runBridge = async (): Promise<number> => {
         const waitSetup = optBool(params, "waitSetup") ?? false
         const pair = optBool(params, "pair") ?? false
         const open = optBool(params, "open") ?? false
+        const cpu = optCpuParam(params)
+        const memoryMiB = optMemoryParam(params)
         let tags: Record<string, string> | undefined
         if (params.tags !== undefined && params.tags !== null) {
           if (typeof params.tags !== "object" || Array.isArray(params.tags)) {
@@ -668,6 +693,8 @@ export const runBridge = async (): Promise<number> => {
                 ...(branch ? { branch } : {}),
                 ...(snapshot !== undefined ? { snapshot } : {}),
                 ...(reserveKey !== undefined ? { reserveKey } : {}),
+                ...(cpu !== undefined ? { cpu } : {}),
+                ...(memoryMiB !== undefined ? { memoryMiB } : {}),
                 ...(tags && Object.keys(tags).length ? { tags } : {}),
                 ...(waitSetup ? { waitSetup: true } : {}),
                 pair,
@@ -756,6 +783,49 @@ export const runBridge = async (): Promise<number> => {
             ? formatUrls(await withEngine(root, profileName, (e) => e.urls(name), madeOn(root, name)).catch(() => []))
             : []
         return { sandbox: sandboxReportOf(root)(store.get(name)!), snapshotId: restored.snapshotId, urls }
+      }
+      case "sandbox.resize": {
+        const root = await getRoot()
+        const name = needString(params, "name")
+        const profileName = pickProfile(root, optString(params, "profile"), name)
+        const cpu = optCpuParam(params)
+        const memoryMiB = optMemoryParam(params)
+        const reset = optBool(params, "reset") ?? false
+        const wake = optBool(params, "wake") ?? true
+        const waitSetup = optBool(params, "waitSetup") ?? false
+        if (reset && (cpu !== undefined || memoryMiB !== undefined)) {
+          throw rpcError(-32602, "invalid_params", "reset cannot be combined with cpu or memory")
+        }
+        if (!reset && cpu === undefined && memoryMiB === undefined) {
+          throw rpcError(-32602, "invalid_params", "give cpu, memory, or reset: true")
+        }
+        const resized = await withEngine(
+          root,
+          profileName,
+          (e) =>
+            e.resize(name, {
+              ...(cpu !== undefined ? { cpu } : {}),
+              ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+              ...(reset ? { reset: true } : {}),
+              wake,
+              ...(waitSetup ? { waitSetup: true } : {}),
+              open: false,
+            }),
+          madeOn(root, name),
+          id,
+        )
+        const urls =
+          resized.status === "awake"
+            ? formatUrls(await withEngine(root, profileName, (e) => e.urls(name, { refresh: false }), madeOn(root, name)).catch(() => []))
+            : []
+        return {
+          sandbox: sandboxReportOf(root)(store.get(name)!),
+          before: resized.before,
+          resources: resized.resources,
+          changed: resized.changed,
+          snapshotId: resized.snapshotId,
+          urls,
+        }
       }
       case "sandbox.url": {
         const root = await getRoot()

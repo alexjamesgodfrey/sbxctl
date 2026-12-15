@@ -130,6 +130,9 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
     // An image is a tag on this machine, and a snapshot a commit: either starts any number of containers.
     buildImage: (spec, { announceBuild }) => build(spec, announceBuild),
 
+    prepare: (request) =>
+      request.spec.egress.length || request.spec.sidecars.length ? unsupported("egress rules or sidecars") : Effect.succeed(null),
+
     create: (request, { announceBuild }) =>
       Effect.gen(function* () {
         const { spec } = request

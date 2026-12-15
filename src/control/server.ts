@@ -147,12 +147,12 @@ export interface ServeOptions {
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
 const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|rm))$/
-const CHANGES_SANDBOXES = /^(up|sleep|rm|wake|image)$/
+const CHANGES_SANDBOXES = /^(up|sleep|rm|wake|image|restore|resize)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
  * services stopped and no snapshot. Often the asker is in the sandbox, and the sleep stops it.
  */
-const FINISHES_ALONE = /^(sleep|rm)$/
+const FINISHES_ALONE = /^(sleep|rm|resize)$/
 /** A command's words, after `--provider P` (which of the profile's providers), which may come first. */
 const wordsOf = (options: ReadonlyArray<string>) =>
   options[0] === "--provider" ? options.slice(2) : options[0]?.startsWith("--provider=") ? options.slice(1) : options
@@ -180,6 +180,26 @@ export const ownWake = (words: ReadonlyArray<string>, sandbox: string): boolean 
       if (words[i + 1] === undefined) return false
       i++
     } else if (word === "--off" || word === "--json") continue
+    else if (word.startsWith("-")) return false
+    else named.push(word)
+  }
+  return named.length === 1 && named[0] === sandbox
+}
+
+/**
+ * `sbx resize` as a sandbox may run it: for itself only, with known resize options.
+ */
+export const ownResize = (words: ReadonlyArray<string>, sandbox: string): boolean => {
+  if (words[0] !== "resize") return false
+  const named: string[] = []
+  for (let i = 1; i < words.length; i++) {
+    const word = words[i]!
+    if (word === "--cpu" || word === "--memory") {
+      if (words[i + 1] === undefined || words[i + 1] === "") return false
+      i++
+    } else if (word.startsWith("--cpu=") || word.startsWith("--memory=")) {
+      if (!word.slice(word.indexOf("=") + 1)) return false
+    } else if (word === "--reset" || word === "--no-wake" || word === "--wait-setup" || word === "--no-open" || word === "--json") continue
     else if (word.startsWith("-")) return false
     else named.push(word)
   }
@@ -2448,22 +2468,32 @@ export const serve = (options: ServeOptions) => {
       const words = argv()
       if (words.some((word) => PROFILE_FLAG.test(word) || word === "--provider" || word.startsWith("--provider="))) throw new Refused(400, "a sandbox's command names no profile and no provider")
       const canSpawn = (resolvedProfile.settings.maxDepth ?? 0) > 0
+      const canSelfResize = resolvedProfile.settings.selfResize === true
       const cmdWord = wordsOf(words)[0] ?? ""
       const allowedSpawnCmd = canSpawn && (cmdWord === "spawn" || cmdWord === "children" || cmdWord === "rm")
+      const allowedResizeCmd = canSelfResize && ownResize(words, claims.sandbox)
       const allowed = resolvedProfile.plugins.flatMap((plugin) => plugin.commands ?? []).filter((one) => one.sandbox)
       const theirs = allowed.filter((one) => one.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)[0]
-      if (!theirs && !allowedSpawnCmd && !ownWake(words, claims.sandbox)) {
+      if (!theirs && !allowedSpawnCmd && !allowedResizeCmd && !ownWake(words, claims.sandbox)) {
+        if (cmdWord === "resize") {
+          throw new Refused(
+            403,
+            canSelfResize
+              ? `a sandbox may only run \`sbx resize\` for itself (${claims.sandbox})`
+              : `resizing from inside a sandbox is disabled for profile ${profile.name} (set [sandbox] self_resize = true in its config to enable)`,
+          )
+        }
         throw new Refused(
           403,
-          `a sandbox may run only \`sbx wake\` for itself${allowed.map((one) => `, \`sbx ${one.name}\``).join("")}${canSpawn ? ", `sbx spawn`, `sbx children`, `sbx rm`" : ""} in profile ${profile.name}`,
+          `a sandbox may run only \`sbx wake\` for itself${allowed.map((one) => `, \`sbx ${one.name}\``).join("")}${canSpawn ? ", `sbx spawn`, `sbx children`, `sbx rm`" : ""}${canSelfResize ? ", `sbx resize` (for itself)" : ""} in profile ${profile.name}`,
         )
       }
-      return json(
-        await complete(who, words, stdin, {
-          ...(allowedSpawnCmd ? { SBX_SERVED: "1", SBX_USER: claims.owner ?? "" } : {}),
-          SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }),
-        }),
-      )
+      const done = await complete(who, words, stdin, {
+        ...(allowedSpawnCmd || allowedResizeCmd ? { SBX_SERVED: "1", SBX_USER: claims.owner ?? "" } : {}),
+        SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }),
+      })
+      if (done.exit === 0 && CHANGES_SANDBOXES.test(cmdWord)) invalidateSandboxCache(who.profile.name)
+      return json(done)
     }
     const skipPerson = (path === "/v1/run" || path === "/v1/call") && NO_SETTINGS_COMMANDS.has(leadingCommand(body))
     const baseWho = await caller(request, body.profile, { needPersonSettings: !skipPerson, needTeamSettings: true })

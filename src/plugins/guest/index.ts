@@ -87,6 +87,7 @@ export const guest = (): SandboxPlugin => ({
       branch: ctx.sandbox.branch,
       workdir: ctx.sandbox.workdir,
       api: url,
+      ...(ctx.settings.selfResize === true ? { selfResize: true } : {}),
     }
     const files = guestFilesSync()
     return {

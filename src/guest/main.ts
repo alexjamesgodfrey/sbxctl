@@ -33,6 +33,7 @@ export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
   ["sessions push [--json]", "store what is new in this sandbox's sessions now (the daemon does it every few minutes, and sbx at every sleep and wake)"],
   ["wake [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--json]", "when this sandbox wakes by itself: on a cron line, once at a time (2026-12-08T08:00 in --tz, else UTC; or +90m, +2h, +3d), or (--off) never; each option changes only what it names. With none: its schedule"],
   ["sleep [--until TIME] [--tz ZONE] [--json]", "put this sandbox to sleep now; --until: wake again by itself then, once (a cron line it has stays)"],
+  ["resize [--cpu N] [--memory M] [--reset] [--no-wake] [--wait-setup] [--json]", "change this sandbox's CPU or memory (when enabled by [sandbox] self_resize = true; stages, snapshots, sleeps and wakes this sandbox, ending running processes)"],
   ["spawn [--name N] [--prompt TEXT] [--tag KEY=VALUE]... [--harness NAME] [--wait-setup] [--json]", "spawn a bounded child sandbox from this sandbox, enforcing depth and child limits"],
   ["children [--json]", "list direct child sandboxes spawned from this sandbox"],
   ["rm NAME [--tree] [--force] [--json]", "remove a child sandbox (or with --tree, descendants bottom-up)"],
@@ -322,6 +323,63 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
     }
     if (values.json) print(done.document)
     else console.log((done.document as { removed?: string[] }).removed?.join(" ") ?? positionals[0]!)
+    return 0
+  }
+  if (first === "resize") {
+    const { values, positionals } = strict(argv.slice(1), {
+      cpu: { type: "string" },
+      memory: { type: "string" },
+      reset: { type: "boolean" },
+      "no-wake": { type: "boolean" },
+      "wait-setup": { type: "boolean" },
+      json: { type: "boolean" },
+    })
+    if (values.help) return console.log(usage()), 0
+    if (positionals.length) throw new Usage("sbx resize is for this sandbox: it takes no name")
+    if (values.reset && (values.cpu !== undefined || values.memory !== undefined)) {
+      throw new GuestError("--reset returns this sandbox to its profile's default size; leave out --cpu and --memory with it")
+    }
+    if (!values.reset && values.cpu === undefined && values.memory === undefined) {
+      throw new GuestError("give --cpu, --memory, or --reset to change this sandbox's size")
+    }
+    const config = readConfig()
+    if (!config.api && config.selfResize !== true) {
+      throw new GuestError(`resizing from inside a sandbox is disabled for profile ${config.profile} (set [sandbox] self_resize = true in its config to enable)`)
+    }
+    const options: Record<string, unknown> = {
+      ...(values.cpu !== undefined ? { cpu: str(values.cpu) ?? "" } : {}),
+      ...(values.memory !== undefined ? { memory: str(values.memory) ?? "" } : {}),
+      ...(values.reset ? { reset: true } : {}),
+      ...(values["no-wake"] ? { "no-wake": true } : {}),
+      ...(values["wait-setup"] ? { "wait-setup": true } : {}),
+      "no-open": true,
+      json: true,
+    }
+    if (!values.json) {
+      console.error(`requesting resize of ${config.sandbox} via control plane (this sandbox will snapshot, sleep, and wake at the new size if changed)`)
+    }
+    const done = await call(config, "resize", [config.sandbox], options, undefined, 600_000)
+    if (done.exit !== 0 || done.document === null) {
+      throw new GuestError(done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx resize failed on the control plane (exit ${done.exit})`)
+    }
+    if (values.json) print(done.document)
+    else {
+      const out = done.document as {
+        changed?: boolean
+        before?: { cpu?: number; memoryMiB?: number }
+        resources?: { cpu?: number; memoryMiB?: number }
+        status?: string
+        sandbox?: { status?: string }
+      }
+      if (out.changed === false) {
+        console.log(`${config.sandbox} is already ${out.resources?.cpu ?? "?"} CPU, ${out.resources?.memoryMiB ?? "?"} MiB`)
+      } else {
+        const status = out.status ?? out.sandbox?.status ?? "ok"
+        console.log(
+          `resized ${config.sandbox}: ${out.before?.cpu ?? "?"} CPU / ${out.before?.memoryMiB ?? "?"} MiB → ${out.resources?.cpu ?? "?"} CPU / ${out.resources?.memoryMiB ?? "?"} MiB (${status})`,
+        )
+      }
+    }
     return 0
   }
   throw new Usage(`no command ${JSON.stringify(first)} in the sandbox's sbx: ${GUEST_COMMANDS.map(([c]) => c.split(" ").slice(0, c.startsWith("sessions") || c.startsWith("s3 ") ? 2 : 1).join(" ")).join(", ")}`)

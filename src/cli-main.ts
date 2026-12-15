@@ -20,6 +20,7 @@ import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pul
 import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, rebaseRepos, trust, trustOf } from "./core/repo.ts"
 import { moveProfileFiles, renamePins } from "./core/rename.ts"
+import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
 import { profilesOf, sandboxReport, sandboxReportOf, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
@@ -62,7 +63,7 @@ export interface CliHost {
   readonly findInstance?: (profileName: string, instanceId: string) => Promise<Sandbox>
 }
 
-const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "spawn", "children", "snapshot", "restore", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag", "repos"])
+const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "spawn", "children", "snapshot", "restore", "resize", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag", "repos"])
 
 /**
  * Keep a config file as it was, beside it, before it is changed. Never over a copy that is
@@ -130,7 +131,7 @@ const addedCommands = (profile: ProfileConfig) => [
 ]
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "--reserve-key", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout", "--starter", "--file"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "--reserve-key", "--cpu", "--memory", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout", "--starter", "--file"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -2038,7 +2039,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const cpu = v.cpu !== undefined ? parseCpu(v.cpu) : undefined
+      const memoryMiB = v.memory !== undefined ? parseMemoryMiB(v.memory) : undefined
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -2061,6 +2064,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
                 ...(v.branch ? { branch: v.branch } : {}),
                 ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
                 ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
+                ...(cpu !== undefined ? { cpu } : {}),
+                ...(memoryMiB !== undefined ? { memoryMiB } : {}),
                 ...(v.tag?.length ? { tags } : {}),
                 ...(v["wait-setup"] ? { waitSetup: true } : {}),
                 ...(v["no-start"] ? { start: false } : {}),
@@ -2257,6 +2262,55 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           sandbox: reportOf(store.get(sandboxName)!),
           snapshotId: restored.snapshotId,
           urls: restored.status === "awake" ? addresses(await engine((e) => e.urls(sandboxName, { refresh: false }), providerFor(sandboxName))) : [],
+        })
+      }
+      return 0
+    }
+    case "resize": {
+      const given = values({
+        cpu: { type: "string" },
+        memory: { type: "string" },
+        reset: { type: "boolean" },
+        "no-wake": { type: "boolean" },
+        "wait-setup": { type: "boolean" },
+        "no-open": { type: "boolean" },
+        json: { type: "boolean" },
+      })
+      const v = given.values
+      const [sandboxName, extra] = given.positionals
+      if (!sandboxName || extra !== undefined) {
+        throw fail(`usage: ${prog} resize NAME [--cpu N] [--memory M] [--reset] [--no-wake] [--wait-setup] [--no-open] [--json]`)
+      }
+      if (v.reset && (v.cpu !== undefined || v.memory !== undefined)) {
+        throw fail(`--reset returns ${sandboxName} to its profile's default size; leave out --cpu and --memory with it`)
+      }
+      if (!v.reset && v.cpu === undefined && v.memory === undefined) {
+        throw fail(`give --cpu, --memory, or --reset to change ${sandboxName}'s size`)
+      }
+      const cpu = v.cpu !== undefined ? parseCpu(v.cpu) : undefined
+      const memoryMiB = v.memory !== undefined ? parseMemoryMiB(v.memory) : undefined
+      const wake = !v["no-wake"]
+      const resized = await quietly(v.json, () =>
+        engine((e) =>
+          e.resize(sandboxName, {
+            ...(cpu !== undefined ? { cpu } : {}),
+            ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+            ...(v.reset ? { reset: true } : {}),
+            wake,
+            ...(v["wait-setup"] ? { waitSetup: true } : {}),
+            open: !v["no-open"],
+          }),
+        ),
+      )
+      host?.onSandboxMutated?.(profileName, sandboxName)
+      if (v.json) {
+        printJson({
+          sandbox: reportOf(store.get(sandboxName)!),
+          before: resized.before,
+          resources: resized.resources,
+          changed: resized.changed,
+          snapshotId: resized.snapshotId,
+          urls: resized.status === "awake" ? addresses(await engine((e) => e.urls(sandboxName, { refresh: false }), providerFor(sandboxName))) : [],
         })
       }
       return 0

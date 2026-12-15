@@ -40,6 +40,8 @@ export interface GuestConfig {
   readonly workdir: string
   /** The control plane's base URL, or "" when the profile has none this sandbox can reach. */
   readonly api: string
+  /** Whether the profile allows this sandbox to resize itself via `sbx resize`. */
+  readonly selfResize?: boolean
 }
 
 export class GuestError extends Error {}
