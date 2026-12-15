@@ -620,6 +620,13 @@ describe("MCP and OAuth, on a team's control plane", () => {
     expect((await api(bob, route + "/cancel", "POST")).status).toBe(404)
     expect((await api(admin, route)).status).toBe(200)
     expect(await (await api(key, route + "/cancel", "POST")).json()).toMatchObject({ status: "cancelled" })
+    const grant = await at("/oauth/token", {
+      method: "POST",
+      body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: admin, subject_token_type: "urn:ietf:params:oauth:token-type:id_token", scope: "sbx:read", run_profile: "team", resource: `${ORIGIN}/mcp` }),
+    })
+    const { access_token } = await grant.json() as { access_token: string }
+    const read = await rpc(`${TEAM}/mcp`, "tools/call", { name: "profile_run", arguments: { profile: "team", id: run.id } }, { host: "sbx.test", authorization: "Bearer " + access_token })
+    expect(read.body.result).toMatchObject({ isError: false, structuredContent: { id: run.id, profile: "team", outputs: {} } })
     expect((await api(admin, "/run-keys/app", "DELETE")).ok).toBe(true)
     expect((await api(key, route)).status).toBe(401)
     expect((await api(key, "/runs", "POST", data)).status).toBe(401)
