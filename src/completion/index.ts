@@ -13,9 +13,9 @@ class Usage extends Error {}
 
 const shellsText = supportedShellsList()
 
-/** `sbx completion SHELL | setup [SHELL] [--dry-run] [--json] | remove [SHELL] [--dry-run] [--json]`. */
+/** `sbx completion SHELL [--json] | setup [SHELL] [--dry-run] [--json] | remove [SHELL] [--dry-run] [--json]`. */
 export const runCompletion = (rest: string[], prog: string): number => {
-  const usage = `usage: ${prog} completion <${shellsText.replaceAll(", ", "|")}> | setup [SHELL] [--dry-run] [--json] | remove [SHELL] [--dry-run] [--json]`
+  const usage = `usage: ${prog} completion <${shellsText.replaceAll(", ", "|")}> [--json] | setup [SHELL] [--dry-run] [--json] | remove [SHELL] [--dry-run] [--json]`
   const [first, ...more] = rest
   try {
     if (first === "setup" || first === "remove") {
@@ -39,11 +39,13 @@ export const runCompletion = (rest: string[], prog: string): number => {
       return 0
     }
 
-    const { positionals } = parseArgs({ args: rest, options: {}, allowPositionals: true, strict: true })
+    const { values, positionals } = parseArgs({ args: rest, options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
     if (positionals.length !== 1) throw new Usage(`name a shell (${shellsText}), or run \`${prog} completion setup\``)
     const shell = normalizeShell(positionals[0])
     if (!shell) throw new Usage(`unknown shell ${JSON.stringify(positionals[0])}: supported shells are ${shellsText}`)
-    process.stdout.write(completionScript(shell))
+    const script = completionScript(shell)
+    if (values.json) process.stdout.write(`${JSON.stringify({ shell, script }, null, 2)}\n`)
+    else process.stdout.write(script)
     return 0
   } catch (cause) {
     if (cause instanceof Usage || (cause as { code?: string }).code?.startsWith("ERR_PARSE_ARGS")) {

@@ -211,17 +211,36 @@ describe("completion engine", () => {
     }
   })
 
-  test("merges trusted repo profiles and ignores untrusted repo configs", () => {
+  test("merges trusted repo profiles with base inheritance (`extends` and `trust --base`) and ignores untrusted repo configs", () => {
     const w = makeWorld()
     try {
+      // Base profiles in user config.toml with distinct providers and plugins.
+      writeFileSync(
+        join(w.configDir, "config.toml"),
+        [
+          '[profiles.work.modal]',
+          'profile = "m"',
+          '[profiles.work.ssh]',
+          'enabled = true',
+          '[profiles.work.board]',
+          'enabled = true',
+          '[profiles.nitro-base.nitro]',
+          'region = "us-west-2"',
+          'reserve = 2',
+          '[profiles.nitro-base.ssh]',
+          'enabled = true',
+          '[profiles.nitro-base.sessions]',
+          'enabled = true',
+        ].join("\n") + "\n",
+      )
       mkdirSync(join(w.cwd, ".sbxctl"), { recursive: true })
-      writeFileSync(join(w.cwd, ".sbxctl", "config.toml"), '[profiles.repo-app.ssh]\nenabled = true\n')
+      writeFileSync(join(w.cwd, ".sbxctl", "config.toml"), '[profiles.repo-app]\nextends = "work"\n')
 
       // Untrusted repo should NOT appear
       const untrusted = complete(["-p", "repo-"], 1, { paths: w.paths, refresh: false })
       expect(untrusted.candidates).toEqual([])
 
-      // Trusted in state/repos.json DOES appear
+      // Trusted in state/repos.json inherits `work` base plugins (`ssh`, `board`) and provider (`modal`)
       writeFileSync(
         join(w.stateDir, "repos.json"),
         JSON.stringify({ repos: [{ root: w.cwd, commonDir: "", profiles: ["repo-app"], trustedAt: 1, usedAt: 1 }] }),
@@ -229,6 +248,27 @@ describe("completion engine", () => {
       const trusted = complete(["-p", "repo-"], 1, { paths: w.paths, refresh: false })
       expect(trusted.candidates.map((c) => c.value)).toEqual(["repo-app"])
       expect(trusted.candidates[0]!.description).toContain("repo profile")
+
+      const topInherited = complete([""], 0, { paths: w.paths, refresh: false })
+      expect(topInherited.candidates.map((c) => c.value)).toContain("ssh")
+      expect(topInherited.candidates.map((c) => c.value)).toContain("board")
+      const provInherited = complete(["up", "api", "--provider", ""], 3, { paths: w.paths, refresh: false })
+      expect(provInherited.candidates.map((c) => c.value)).toEqual(["modal"])
+
+      // `sbx trust --base` override recorded in repos.json overrides `extends` (and works from outside the repo too)
+      const outside = join(w.root, "elsewhere")
+      mkdirSync(outside, { recursive: true })
+      writeFileSync(
+        join(w.stateDir, "repos.json"),
+        JSON.stringify({
+          repos: [{ root: w.cwd, commonDir: "", profiles: ["repo-app"], bases: { "repo-app": "nitro-base" }, trustedAt: 1, usedAt: 1 }],
+        }),
+      )
+      const overrideTop = complete(["-p", "repo-app", ""], 2, { paths: { ...w.paths, cwd: outside }, refresh: false })
+      expect(overrideTop.candidates.map((c) => c.value)).toContain("sessions")
+      expect(overrideTop.candidates.map((c) => c.value)).toContain("reserve")
+      const overrideProv = complete(["-p", "repo-app", "up", "api", "--provider", ""], 5, { paths: { ...w.paths, cwd: outside }, refresh: false })
+      expect(overrideProv.candidates.map((c) => c.value)).toEqual(["nitro"])
     } finally {
       w.cleanup()
     }
@@ -610,6 +650,10 @@ describe("completion setup and remove", () => {
       const zsh = run("completion", "zsh")
       expect(zsh.status).toBe(0)
       expect(zsh.stdout).toStartWith("#compdef sbx sbxctl")
+
+      const zshJson = run("completion", "zsh", "--json")
+      expect(zshJson.status).toBe(0)
+      expect(JSON.parse(zshJson.stdout)).toEqual({ shell: "zsh", script: zsh.stdout })
 
       const dry = run("completion", "setup", "--dry-run", "--json")
       expect(dry.status).toBe(0)

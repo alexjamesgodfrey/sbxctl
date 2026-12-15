@@ -83,6 +83,7 @@ interface RawKnownRepo {
   readonly root?: unknown
   readonly commonDir?: unknown
   readonly profiles?: unknown
+  readonly bases?: unknown
 }
 
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
@@ -272,38 +273,18 @@ export const readProfiles = (paths?: CompletionPaths): ProfileCatalog => {
 
   // Known trusted repos from state/repos.json.
   const knownFile = readJsonSafe<{ repos?: RawKnownRepo[] }>(join(stateDir, "repos.json"))
-  const knownRepos = (knownFile?.repos ?? []).filter((r): r is { root: string; commonDir?: string; profiles?: string[] } => typeof r?.root === "string")
-
-  // 1. Current repo config (only when trusted in repos.json or SBX_TRUST=1).
-  const repoProfiles = new Map<string, { sections: Record<string, unknown>; own: Record<string, unknown> }>()
-  let repoDefault = ""
-  const foundRepo = findRepoFast(cwd, home, env)
-  if (foundRepo) {
-    const common = gitCommonDirFast(foundRepo.root)
-    const trusted =
-      env.SBX_TRUST === "1" ||
-      (env.SBX_TRUST_REPO ? safeReal(env.SBX_TRUST_REPO) === foundRepo.root : false) ||
-      knownRepos.some((r) => safeReal(r.root) === foundRepo.root || (common !== null && r.commonDir === common))
-    if (trusted) {
-      if (foundRepo.kind === "toml") {
-        const parsed = readTomlSafe(foundRepo.file)
-        const rDefaults = parsed && isTable(parsed.defaults) ? parsed.defaults : {}
-        const rProfiles = parsed && isTable(parsed.profiles) ? parsed.profiles : {}
-        if (typeof parsed?.default_profile === "string") repoDefault = parsed.default_profile
-        for (const [name, raw] of Object.entries(rProfiles)) {
-          const own = isTable(raw) ? raw : {}
-          const merged = mergeSections(mergeSections(userDefaults, rDefaults), own)
-          repoProfiles.set(name, { sections: merged, own })
-        }
-      } else {
-        const known = knownRepos.find((r) => safeReal(r.root) === foundRepo.root || (common !== null && r.commonDir === common))
-        for (const name of listStrings(known?.profiles)) repoProfiles.set(name, { sections: userDefaults, own: {} })
-      }
-      if (!repoDefault && repoProfiles.size) repoDefault = [...repoProfiles.keys()][0]!
-    }
+  const knownRepos = (knownFile?.repos ?? []).filter(
+    (r): r is { root: string; commonDir?: string; profiles?: string[]; bases?: Record<string, unknown> } => typeof r?.root === "string",
+  )
+  const basesOf = (raw: unknown): Record<string, string> => {
+    if (!isTable(raw)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(raw)) if (typeof v === "string" && v) out[k] = v
+    return out
   }
 
-  // 2. Cached control-plane profiles (`<state>/control/*.config.json` and `*.about.json`).
+  // 1. Cached control-plane profiles (`<state>/control/*.config.json` and `*.about`).
+  // Loaded before repo profiles so a repo profile extending a control-plane profile inherits its base.
   const handedProfiles = new Map<string, { url: string; sections: Record<string, unknown>; factProviders: string[] }>()
   let handedDefault = ""
   let needsRefresh = false
@@ -359,18 +340,83 @@ export const readProfiles = (paths?: CompletionPaths): ProfileCatalog => {
     }
   }
 
+  // Resolve a repo profile's merged sections including its base (`sbx trust --base` override,
+  // `extends`, or repo `[defaults].extends`), matching `repoTomlRoot` in `src/core/toml.ts`:
+  //   user [defaults] <- base profile <- repo [defaults] <- repo [profiles.<name>]
+  const resolveRepoSections = (
+    name: string,
+    rProfiles: Record<string, unknown>,
+    rDefaults: Record<string, unknown>,
+    bases: Readonly<Record<string, string>>,
+    seen: ReadonlyArray<string> = [],
+  ): { sections: Record<string, unknown>; own: Record<string, unknown>; factProviders: string[] } => {
+    const own = isTable(rProfiles[name]) ? (rProfiles[name] as Record<string, unknown>) : {}
+    const baseName =
+      bases[name] ??
+      (typeof own.extends === "string" && own.extends ? own.extends : undefined) ??
+      (typeof rDefaults.extends === "string" && rDefaults.extends ? rDefaults.extends : undefined)
+
+    let inherited: Record<string, unknown> = userDefaults
+    let factProviders: string[] = []
+    if (baseName && !seen.includes(baseName)) {
+      if (baseName in rProfiles) {
+        const resolved = resolveRepoSections(baseName, rProfiles, rDefaults, bases, [...seen, name])
+        inherited = resolved.sections
+        factProviders = resolved.factProviders
+      } else if (isTable(userProfiles[baseName])) {
+        inherited = mergeSections(userDefaults, userProfiles[baseName] as Record<string, unknown>)
+      } else if (handedProfiles.has(baseName)) {
+        const handedBase = handedProfiles.get(baseName)!
+        inherited = mergeSections(userDefaults, handedBase.sections)
+        factProviders = handedBase.factProviders
+      }
+    }
+    const merged = mergeSections(mergeSections(inherited, rDefaults), own)
+    return { sections: merged, own, factProviders }
+  }
+
+  // 2. Current repo config (only when trusted in repos.json or SBX_TRUST=1).
+  const repoProfiles = new Map<string, { sections: Record<string, unknown>; own: Record<string, unknown>; factProviders: string[] }>()
+  let repoDefault = ""
+  const foundRepo = findRepoFast(cwd, home, env)
+  if (foundRepo) {
+    const common = gitCommonDirFast(foundRepo.root)
+    const knownHere = knownRepos.find((r) => safeReal(r.root) === foundRepo.root || (common !== null && r.commonDir === common))
+    const trusted =
+      env.SBX_TRUST === "1" ||
+      (env.SBX_TRUST_REPO ? safeReal(env.SBX_TRUST_REPO) === foundRepo.root : false) ||
+      Boolean(knownHere)
+    if (trusted) {
+      const bases = basesOf(knownHere?.bases)
+      if (foundRepo.kind === "toml") {
+        const parsed = readTomlSafe(foundRepo.file)
+        const rDefaults = parsed && isTable(parsed.defaults) ? parsed.defaults : {}
+        const rProfiles = parsed && isTable(parsed.profiles) ? parsed.profiles : {}
+        if (typeof parsed?.default_profile === "string") repoDefault = parsed.default_profile
+        for (const name of Object.keys(rProfiles)) {
+          repoProfiles.set(name, resolveRepoSections(name, rProfiles, rDefaults, bases))
+        }
+      } else {
+        for (const name of listStrings(knownHere?.profiles)) {
+          repoProfiles.set(name, resolveRepoSections(name, {}, {}, bases))
+        }
+      }
+      if (!repoDefault && repoProfiles.size) repoDefault = [...repoProfiles.keys()][0]!
+    }
+  }
+
   // 3. Other trusted repos in state/repos.json.
-  const otherRepoProfiles = new Map<string, { sections: Record<string, unknown>; own: Record<string, unknown> }>()
+  const otherRepoProfiles = new Map<string, { sections: Record<string, unknown>; own: Record<string, unknown>; factProviders: string[] }>()
   if (env.SBX_REPO !== "off") {
     for (const repo of knownRepos) {
       if (!existsSync(repo.root)) continue
       const toml = readTomlSafe(join(repo.root, ".sbxctl", "config.toml"))
       const rDefaults = toml && isTable(toml.defaults) ? toml.defaults : {}
       const rProfiles = toml && isTable(toml.profiles) ? toml.profiles : {}
+      const bases = basesOf(repo.bases)
       for (const name of listStrings(repo.profiles)) {
         if (repoProfiles.has(name) || handedProfiles.has(name) || otherRepoProfiles.has(name)) continue
-        const own = isTable(rProfiles[name]) ? (rProfiles[name] as Record<string, unknown>) : {}
-        otherRepoProfiles.set(name, { sections: mergeSections(mergeSections(userDefaults, rDefaults), own), own })
+        otherRepoProfiles.set(name, resolveRepoSections(name, rProfiles, rDefaults, bases))
       }
     }
   }
@@ -412,6 +458,7 @@ export const readProfiles = (paths?: CompletionPaths): ProfileCatalog => {
       source = "repo"
       sections = userOwn ? mergeSections(inRepo.sections, userOwn) : inRepo.sections
       ownForUnset = userOwn ?? inRepo.own
+      factProviders = inRepo.factProviders
     } else if (handed) {
       source = "control"
       sections = userOwn ? mergeSections(handed.sections, userOwn) : handed.sections
@@ -422,6 +469,7 @@ export const readProfiles = (paths?: CompletionPaths): ProfileCatalog => {
       source = "trusted-repo"
       sections = userOwn ? mergeSections(other.sections, userOwn) : other.sections
       ownForUnset = userOwn ?? other.own
+      factProviders = other.factProviders
     } else {
       source = "local"
       sections = mergeSections(userDefaults, userOwn ?? {})
