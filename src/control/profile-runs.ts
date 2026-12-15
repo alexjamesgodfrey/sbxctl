@@ -323,6 +323,12 @@ export const profileRuns = (options: Options) => {
     if (action === "list") {
       const after = input.after ?? 0
       if (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0) throw new OpError(400, "after must be a nonnegative integer.")
+      if (input.key !== undefined) {
+        const row = typeof input.key === "string" && db.query<Run, [string, string, string, number]>(
+          "SELECT id,profile,sandbox,status,created,updated,error,sequence FROM runs WHERE profile=? AND owner=? AND request=? AND sequence>?",
+        ).get(profile, owner, input.key, after)
+        return { key: input.key, runs: row ? [summary(row)] : [] }
+      }
       const rows = db.query<Run, [string, number, number, string]>("SELECT id,profile,sandbox,status,created,updated,error,sequence FROM runs WHERE profile=? AND sequence>? AND (? OR owner=?) ORDER BY sequence LIMIT 500").all(profile, after, Number(admin), owner)
       return { runs: rows.map(summary) }
     }

@@ -1212,6 +1212,8 @@ The profile's permissions apply to its jobs. Disable unnecessary plugins, creden
 network access. Treat the submitted data and the returned files as untrusted.
 
 Read `GET /v1/profiles/reports/runs?after=0` and keep the last `sequence` as a cursor.
+If a submission lost its response and you want to cancel, `GET /v1/profiles/reports/runs?key=job-123`
+looks up only your own submission. Reading a missing key starts nothing.
 Read a single `statusUrl` for its `outputs` or POST to `statusUrl/cancel` to stop the job.
 People see their own runs and admins see everyone's. Over MCP, choose **Only read runs · reports**
 at consent (or ask for `run_profile=reports` when authorizing) to grant only `profile_runs` and `profile_run` for this profile. The restriction

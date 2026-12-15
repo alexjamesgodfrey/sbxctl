@@ -68,6 +68,11 @@ test("one fresh sandbox per unique key, bounded concurrency, selected outputs af
     expect(() => service.request(actor, "other", "read", { id: a.id })).toThrow("No such run")
     const other = { ...actor, identity: { ...identity, subject: "member-2" } }
     expect(service.request(other, "jobs", "list", {})).toEqual({ runs: [] })
+    expect(service.request(actor, "jobs", "list", { key: "one" })).toMatchObject({ runs: [{ id: a.id }] })
+    expect(service.request(actor, "jobs", "list", { key: "never-accepted" })).toEqual({ key: "never-accepted", runs: [] })
+    const admin = { ...other, identity: { ...other.identity, admin: true } }
+    expect(service.request(admin, "jobs", "list", { key: "one" })).toEqual({ key: "one", runs: [] })
+    expect(created).toEqual([a.sandbox, b.sandbox])
     expect(() => service.request(other, "jobs", "cancel", { id: a.id })).toThrow("No such run")
   } finally { service.stop() }
 })
