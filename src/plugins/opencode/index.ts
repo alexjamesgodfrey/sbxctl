@@ -13,6 +13,7 @@ import { secretOf, type EgressRule, type Finding, type SandboxContext, type Sand
 import { account, makersOwn } from "../../core/shared.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import postRefresh from "./guest/post-refresh.sh" with { type: "text" }
 import config from "./guest/config.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 import sessions from "./guest/sessions.py" with { type: "text" }
@@ -152,6 +153,7 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
       ],
       steps: [
         { kind: "boot", order: 27, name: "opencode", script: boot },
+        { kind: "post", order: 82, name: "opencode-refresh", script: postRefresh },
         { kind: "off", name: "opencode", script: off },
         { kind: "activity", name: "opencode", script: activity },
       ],

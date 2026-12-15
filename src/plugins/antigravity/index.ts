@@ -14,6 +14,7 @@
 import type { SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import postRefresh from "./guest/post-refresh.sh" with { type: "text" }
 import mcp from "./guest/mcp.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -43,6 +44,7 @@ export const antigravity = (): SandboxPlugin => ({
     ],
     steps: [
       { kind: "boot", order: 28, name: "antigravity", script: boot },
+      { kind: "post", order: 83, name: "antigravity-refresh", script: postRefresh },
       { kind: "off", name: "antigravity", script: off },
       { kind: "activity", name: "antigravity", script: activity },
     ],
