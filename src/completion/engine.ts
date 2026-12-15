@@ -109,6 +109,7 @@ const GROUP_SUMMARIES: Readonly<Record<string, string>> = {
   plugin: "manage external plugin packages",
   secret: "manage provider and credential secrets",
   team: "manage control-plane users and admins",
+  welcome: "customize and run first-boot welcome scripts",
   cron: "manage scheduled-wake cron deployment",
   state: "set up shared sandbox state store",
   skill: "show or install the coding-agent guide",
@@ -405,6 +406,8 @@ const completeFlagValue = (
   if (flag === "--aws-profile") return noFiles(plain(readAwsProfiles(), "AWS CLI profile"))
   if (flag === "--ssh-key") return { candidates: plain(readSshKeys(), "SSH private key"), directive: DIRECTIVE.FILES }
   if (flag === "--settings") return { candidates: [{ value: "-", description: "read TOML/JSON settings from stdin" }], directive: DIRECTIVE.FILES }
+  if (flag === "--file") return { candidates: [{ value: "-", description: "read from stdin" }], directive: DIRECTIVE.FILES }
+  if (flag === "--starter") return noFiles(plain(ENUM_SETTINGS["welcome.starter"] ?? [], "welcome layout starter"))
   if (flag === "--branch") return noFiles(plain(readGitBranches(ctx.paths), "git branch"))
   if (flag === "--tz") return noFiles(timezoneCandidates())
   if (flag === "--region") return noFiles(plain(AWS_REGIONS, "AWS region"))
@@ -547,7 +550,11 @@ const completePositional = (
     case "t3-link ticket":
     case "telemetry show":
     case "telemetry live":
+    case "welcome run":
       return pos === 0 ? noFiles(sandboxCandidates(ctx.sandboxes(), { profile: active()?.name, preferAwake: true })) : noFiles([])
+
+    case "welcome show":
+      return pos === 0 ? noFiles(plain(ENUM_SETTINGS["welcome.starter"] ?? [], "welcome layout starter")) : noFiles([])
 
     case "t3-link rm":
       return pos === 0 ? noFiles(sandboxCandidates(ctx.sandboxes(), { profile: active()?.name })) : noFiles([])

@@ -52,11 +52,11 @@ import { gateway, gatewayKey, hostOf, SESSION_COOKIE, page as gatewayPage, type 
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
 import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
-import { ALL_SCOPES, inputOf, operations, OpError, routeOf, type Kit, type OpContext, type Operation } from "./api/index.ts"
+import { ALL_SCOPES, inputOf, operations, OpError, routeOf, SCOPES, type Kit, type OpContext, type Operation } from "./api/index.ts"
 import { openapiOf } from "./api/openapi.ts"
 import { profileRuns } from "./profile-runs.ts"
 import { mcp } from "./mcp/server.ts"
-import { MCP_PATH, oauth, type GrantStore } from "./mcp/oauth.ts"
+import { MCP_PATH, oauth, runResourceOf, type GrantStore } from "./mcp/oauth.ts"
 import guideText from "../skill/guide.md" with { type: "text" }
 import {
   computeFacets,
@@ -146,8 +146,8 @@ export interface ServeOptions {
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
-const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|team (add|rm))$/
-const CHANGES_SANDBOXES = /^(up|sleep|rm|wake)$/
+const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|rm))$/
+const CHANGES_SANDBOXES = /^(up|sleep|rm|wake|image)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
  * services stopped and no snapshot. Often the asker is in the sandbox, and the sleep stops it.
@@ -212,7 +212,7 @@ const leadingCommand = (body: Record<string, unknown>): string => {
 const mutatesSettings = (argv: ReadonlyArray<string>): boolean => {
   const start = argv[0] === "--provider" ? 2 : argv[0]?.startsWith("--provider=") ? 1 : 0
   const words = argv.slice(start).filter((w) => !w.startsWith("-"))
-  return words[0] === "profile" && (words[1] === "set" || words[1] === "unset")
+  return (words[0] === "profile" || words[0] === "welcome") && (words[1] === "set" || words[1] === "unset")
 }
 
 class Refused extends Error {
@@ -280,7 +280,8 @@ const row = (argv: ReadonlyArray<string>): CommandInfo | undefined => {
 }
 
 export const serve = (options: ServeOptions) => {
-  const { root, say } = options
+  let root = options.root
+  const { say } = options
   const self = options.self ?? selfCommand()
   const useInProcess = options.inProcess ?? (options.self === undefined || (options.self.length >= 2 && resolve(options.self.at(-1)!) === OWN_CLI))
   const nitroScheduler = new NitroSchedulerRegistry()
@@ -373,6 +374,8 @@ export const serve = (options: ServeOptions) => {
   }
   /** The profile's settings as the team's make them, made again only when those change (or what it serves does). */
   const withTeams = new Map<string, { key: string; profile: ProfileConfig }>()
+  /** Every operation, for what is served now: made again when that changes. */
+  let madeOps: { readonly for: Serving; readonly ops: ReadonlyArray<Operation> } | undefined
   let now = build(undefined)
   /** A request's profile that is no profile of its own: the file's [defaults], before any is made. */
   const bare = (profile: ProfileConfig) => !now.profiles.has(profile.name)
@@ -409,6 +412,20 @@ export const serve = (options: ServeOptions) => {
   }
   const fresh = () => (catalogState && Date.now() - loadedAt > freshMs ? reload() : loading)
   const changes = (argv: ReadonlyArray<string>) => CHANGES_CATALOG.test(argv.filter((word) => !word.startsWith("-")).slice(0, 2).join(" "))
+  /** Reload catalog (or single-user local config.toml when no auth/catalog is configured) after a mutating command. */
+  const reloadAfterChange = (who: Caller): Promise<void> => {
+    if (catalogState) return reload()
+    if (!who.identity && tomlPath && existsSync(tomlPath)) {
+      try {
+        root = tomlRoot(tomlPath)
+        now = build(undefined)
+        inProcess?.invalidateAll()
+      } catch (cause) {
+        say(`could not reload ${tomlPath}: ${text(cause)}`)
+      }
+    }
+    return Promise.resolve()
+  }
   void reload()
 
   // Telemetry & session search stores + HMAC signing key: pooled warmly in-process.
@@ -537,6 +554,7 @@ export const serve = (options: ServeOptions) => {
       if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) teamSettingsCache.delete(k)
     }
     withTeams.delete(profileName)
+    madeOps = undefined
     inProcess?.invalidateProfile(profileName)
   }
   const invalidateAfterSubprocess = (profileName: string, person: string | undefined, argv: ReadonlyArray<string>) => {
@@ -746,7 +764,10 @@ export const serve = (options: ServeOptions) => {
    */
   const withTeamOf = (profile: ProfileConfig, team: TeamSections): ProfileConfig => {
     const root = now.root
-    if (!root.toml || !Object.keys(team).length) return profile
+    if (!root.toml || !Object.keys(team).length) {
+      if (withTeams.delete(profile.name)) madeOps = undefined
+      return profile
+    }
     const key = JSON.stringify(team)
     const made = withTeams.get(profile.name)
     if (made?.key === key) return made.profile
@@ -758,6 +779,7 @@ export const serve = (options: ServeOptions) => {
       resolved = profile
     }
     withTeams.set(profile.name, { key, profile: resolved })
+    madeOps = undefined
     return resolved
   }
 
@@ -864,12 +886,28 @@ export const serve = (options: ServeOptions) => {
     const added = profileCommands(who.profile)
     const theirs = added.filter((one) => one.command.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.command.name.length - a.command.name.length)[0]?.command
     if (!theirs) {
+      const family = added
+        .filter((one) => !one.command.internal && (!who.identity || one.command.remote) && one.command.name.split(" ")[0] === command)
+        .map((one) => `\`sbx ${one.command.name}\``)
+      if (family.length) {
+        throw new Refused(400, `\`sbx ${command}\` is ${family.join(", ")}: say which`)
+      }
       if (command === "reserve") {
         const hasNitro = directProvidersOf(who.profile).some((p) => p.name === "nitro")
         if (hasNitro) {
           throw new Refused(400, `\`sbx reserve\` is off in profile ${who.profile.name} ([nitro] reserve = 0): an admin can turn it on with \`sbx profile set ${who.profile.name} nitro.reserve N\``)
         }
         throw new Refused(400, `\`sbx reserve\` is the nitro provider's, which profile ${who.profile.name} does not have`)
+      }
+      const optIn: Readonly<Record<string, { readonly setting: string; readonly on: string; readonly of: string }>> = {
+        image: { setting: "image.enabled", on: "true", of: "the image plugin" },
+        sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin" },
+        board: { setting: "board.enabled", on: "true", of: "the board plugin" },
+        telemetry: { setting: "telemetry.enabled", on: "true", of: "the telemetry plugin" },
+      }
+      const off = optIn[command]
+      if (off) {
+        throw new Refused(400, `\`sbx ${command}\` comes with ${off.of}, which is off in profile ${who.profile.name}: an admin can turn it on with \`sbx profile set ${who.profile.name} ${off.setting} ${off.on}\``)
       }
       throw new Refused(400, `sbx has no command "${command}" in profile ${who.profile.name}: GET /v1/commands lists them`)
     }
@@ -909,7 +947,7 @@ export const serve = (options: ServeOptions) => {
               signal: ac.signal,
             })
             .then(async (exit) => {
-              if (exit === 0 && changes(argv)) await reload()
+              if (exit === 0 && changes(argv)) await reloadAfterChange(who)
               if (exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
               send({ exit })
             })
@@ -965,7 +1003,7 @@ export const serve = (options: ServeOptions) => {
           // What it changed is served before it is said to be done: the next request has it.
           .then(async ([, , exit]) => {
             if (exit === 0 && invalidateAfter) invalidateAfterSubprocess(who.profile.name, who.identity?.person, argv)
-            if (exit === 0 && changes(argv)) await reload()
+            if (exit === 0 && changes(argv)) await reloadAfterChange(who)
             if (exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
             send({ exit })
           })
@@ -998,7 +1036,7 @@ export const serve = (options: ServeOptions) => {
     takes(who, argv)
     const effOpts = typeof opts === "function" ? opts : opts?.signal && FINISHES_ALONE.test(wordsOf(argv)[0] ?? "") ? { ...(opts.progress ? { progress: opts.progress } : {}) } : opts
     const done = await complete(who, argv, stdin, {}, effOpts)
-    if (done.exit === 0 && changes(argv)) await reload()
+    if (done.exit === 0 && changes(argv)) await reloadAfterChange(who)
     if (done.exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
     return done
   }
@@ -1729,10 +1767,29 @@ export const serve = (options: ServeOptions) => {
   const kit: Kit = {
     profileRuns: async (ctx, action, input) => {
       if (typeof input.profile !== "string" || !now.profiles.has(input.profile)) throw new Refused(404, "No such profile.")
-      const serviceKey = ctx.asked.identity === undefined && /^Bearer\s+(sbxrun_\S+)$/i.exec(ctx.asked.request?.headers.get("authorization") ?? "")?.[1]
-      const who = serviceKey ? await runQueue().service(input.profile, serviceKey) : actor(await askerOf(ctx, input.profile))
-      if (ctx.asked.identity && !who.endpoint && (action === "list" || action === "read")) throw new Refused(403, "This profile no longer serves runs.")
-      return runQueue().request(who, input.profile, action, input, ctx.asked.identity !== undefined)
+      const bearer = ctx.asked.identity === undefined ? /^Bearer\s+(\S+)$/i.exec(ctx.asked.request?.headers.get("authorization") ?? "")?.[1] : undefined
+      const serviceKey = bearer?.startsWith("sbxrun_") ? bearer : undefined
+      const runClaims = !serviceKey && bearer && ctx.asked.request && now.signIn !== null
+        ? auth.verify(bearer, runResourceOf(originOf(ctx.asked.request), input.profile))
+        : null
+      if (runClaims) {
+        if (runClaims.runProfile !== input.profile || !runClaims.scope.split(" ").includes(SCOPES.read) || !(await auth.granted(runClaims))) {
+          throw new Refused(401, "This token is not valid for this profile's runs, or it is over: sign in again.")
+        }
+        if (action !== "list" && action !== "read" && action !== "access") {
+          throw new Refused(403, "This token can only read runs of its authorized profile.")
+        }
+      }
+      const who = serviceKey
+        ? await runQueue().service(input.profile, serviceKey)
+        : runClaims
+          ? actor(await callerByIdentity({ subject: runClaims.sub, ...(runClaims.email ? { email: runClaims.email } : {}), person: runClaims.person, admin: false }, input.profile))
+          : actor(await askerOf(ctx, input.profile))
+      const scoped = ctx.asked.identity !== undefined || Boolean(runClaims)
+      if ((ctx.asked.identity || runClaims) && !who.endpoint && (action === "list" || action === "read" || action === "access")) {
+        throw new Refused(403, "This profile no longer serves runs.")
+      }
+      return runQueue().request(who, input.profile, action, input, scoped)
     },
     profiles: () => [...now.profiles.keys()],
     signsIn: () => now.signIn !== null,
@@ -1981,14 +2038,15 @@ export const serve = (options: ServeOptions) => {
     })
     .catch((cause) => say(`the board's operations are not served over MCP: its OpenAPI document was not read: ${text(cause)}`))
 
-  /** Every operation, for what is served now: made again when that changes. */
-  let madeOps: { readonly for: Serving; readonly ops: ReadonlyArray<Operation> } | undefined
   const ops = (): ReadonlyArray<Operation> => {
     if (madeOps?.for === now) return madeOps.ops
-    const pluginCommands = [...now.profiles.values()].flatMap((profile) => [
-      ...profile.plugins.flatMap((plugin) => (plugin.commands ?? []).map((command) => ({ plugin: plugin.id, command, profiles: [profile.name] }))),
-      ...providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile).flatMap((provider) => (provider.commands ?? []).map((command) => ({ plugin: provider.name, command, profiles: [profile.name] }))),
-    ])
+    const pluginCommands = [...now.profiles.values()].flatMap((raw) => {
+      const profile = withTeams.get(raw.name)?.profile ?? raw
+      return [
+        ...profile.plugins.flatMap((plugin) => (plugin.commands ?? []).map((command) => ({ plugin: plugin.id, command, profiles: [profile.name] }))),
+        ...providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile).flatMap((provider) => (provider.commands ?? []).map((command) => ({ plugin: provider.name, command, profiles: [profile.name] }))),
+      ]
+    })
     const list = operations({ signsIn: now.signIn !== null, pluginCommands, ...(boardDocument ? { boards: { profiles: [...now.profiles.keys()], openapi: boardDocument } } : {}) })
     madeOps = { for: now, ops: list }
     return list

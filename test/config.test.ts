@@ -503,7 +503,7 @@ describe("config.toml", () => {
     expect(section("codex")).toEqual({ enabled: "true (default)", model: '"gpt-old" (your defaults)', auth: '"api-key" (yours)', secret: '"sbx-openai" (default)' })
     expect(section("claude")).toEqual({ enabled: "false (yours)", model: '"claude-opus-5-5" (default)', auth: '"proxy" (default)', secret: '"sbx-anthropic" (default)' })
     expect(settings.sections.map((s) => s.name)).not.toContain("agents")
-    expect(Object.keys(section("welcome"))).toEqual(["enabled", "prompt", "threads"])
+    expect(Object.keys(section("welcome"))).toEqual(["enabled", "prompt", "threads", "starter", "script"])
     expect(Object.keys(section("models"))).toEqual(["anthropic_base_url", "openai_base_url", "tailnet_forwards", "key_secret"])
     // A file is read, never rewritten: the text of a layer is as it was.
     expect(DEFAULTS.agents).toBeUndefined()
@@ -596,7 +596,7 @@ describe("config as code", () => {
     expect(bare.settings).toEqual({
       cpu: 2, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 10, keepSnapshots: 2, region: "us-east", runtime: "gvisor",
       visibility: "profile", maxDepth: 0, maxChildren: 4,
-      git: GIT, welcome: { enabled: true, prompt: "hello world" }, repo: "acme/api", repos: ["acme/web"], repoPanes: {}, image: [], ports: [], preview: {},
+      git: GIT, welcome: { enabled: true, prompt: "hello world", starter: "default", script: "" }, repo: "acme/api", repos: ["acme/web"], repoPanes: {}, image: [], ports: [], preview: {},
     })
     expect(work.settings).toMatchObject({ cpu: 2, memoryMiB: 16384, idleMinutes: 5, region: "eu-west", runtime: "vm", repo: "acme/api", repos: [] })
     expect(bare.provider).toBe(provider)
@@ -604,7 +604,7 @@ describe("config as code", () => {
     expect(work).toMatchObject({ name: "work", dir: join(CONFIG_DIR, "profiles", "work") })
     // Nothing set anywhere: the built-ins, and no region or runtime at all.
     const plain = rootFromInput("x", { profiles: { p: { provider, git: GIT } } }).profile("p").settings
-    expect(plain).toEqual({ cpu: 4, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, visibility: "profile", maxDepth: 0, maxChildren: 4, git: GIT, welcome: { enabled: true, prompt: "hello world" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} })
+    expect(plain).toEqual({ cpu: 4, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, visibility: "profile", maxDepth: 0, maxChildren: 4, git: GIT, welcome: { enabled: true, prompt: "hello world", starter: "default", script: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} })
   })
 
   test("repo panes: checked like the TOML ones, and a profile's repos are added to the defaults'", () => {
@@ -646,7 +646,7 @@ describe("config as code", () => {
       }),
     )
     expect(r.profile("work").settings.git).toEqual({ name: "Team", email: "me@work.example" })
-    expect(r.profile("work").settings.welcome).toEqual({ enabled: false, prompt: "hi" })
+    expect(r.profile("work").settings.welcome).toEqual({ enabled: false, prompt: "hi", starter: "default", script: "" })
   })
 
   // BUG (src/plugins/tailscale/index.ts:23-31 with src/core/config.ts:94): a plugin listed in

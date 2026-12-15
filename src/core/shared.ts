@@ -330,6 +330,7 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
       }
     }
     hState.done.add(hydrationKey)
+    store.markSynced(profile.name)
   })
 
   /** Hydrate Store from KV at most once per (Store, state, profile) in single-writer mode using singleflight. */

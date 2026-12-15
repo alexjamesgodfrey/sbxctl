@@ -127,6 +127,14 @@ export const open = (properties: Record<string, JsonSchema>, required: ReadonlyA
   ...(required.length ? { required: [...required] } : {}),
 })
 
+/** Extend an open object schema with more properties, keeping its required fields. */
+export const extend = (base: JsonSchema, properties: Record<string, JsonSchema>, required: ReadonlyArray<string> = [], description?: string): JsonSchema =>
+  open(
+    { ...((base.properties as Record<string, JsonSchema> | undefined) ?? {}), ...properties },
+    [...new Set([...((base.required as ReadonlyArray<string> | undefined) ?? []), ...required])],
+    description ?? (typeof base.description === "string" ? base.description : undefined),
+  )
+
 export const str = (description: string, more: JsonSchema = {}): JsonSchema => ({ type: "string", description, ...more })
 export const int = (description: string, more: JsonSchema = {}): JsonSchema => ({ type: "integer", description, ...more })
 export const num = (description: string, more: JsonSchema = {}): JsonSchema => ({ type: "number", description, ...more })

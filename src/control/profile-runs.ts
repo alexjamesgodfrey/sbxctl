@@ -32,7 +32,7 @@ type Run = {
   cleanup: number
   notify: number
 }
-export type RunAction = "submit" | "list" | "read" | "cancel" | "setKey" | "revokeKey" | "keys"
+export type RunAction = "access" | "submit" | "list" | "read" | "cancel" | "setKey" | "revokeKey" | "keys"
 type Actor = {
   readonly identity: Identity | null
   readonly endpoint?: RunEndpoint | undefined
@@ -338,6 +338,10 @@ export const profileRuns = (options: Options) => {
     const owner = actor.principal ?? actor.identity?.subject ?? "local"
     const admin = !actor.principal && (!actor.identity || actor.identity.admin)
     const config = actor.endpoint
+    if (action === "access") {
+      if (!config) throw new OpError(404, "This profile has no enabled endpoint.")
+      return { profile, person: actor.principal ?? actor.identity?.person ?? "local", admin, canSubmit: allowedSubmitter(actor, config) }
+    }
     if (action === "setKey" || action === "revokeKey" || action === "keys") {
       if (!admin || !actor.identity) throw new OpError(403, "Only a signed-in profile admin can manage service keys.")
       if (action === "keys") return { keys: db.query<{ name: string }, [string]>("SELECT name FROM run_keys WHERE profile=? ORDER BY name").all(profile) }

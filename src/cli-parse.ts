@@ -52,4 +52,5 @@ export const NO_PROVIDER = new Set([
   "completion",
   "bridge",
   "team",
+  "welcome",
 ])

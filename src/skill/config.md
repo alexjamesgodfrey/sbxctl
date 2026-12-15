@@ -443,6 +443,15 @@ every boot. Write each step so that it is skipped once done:
 `sbx setup SANDBOX` runs them now and prints the log; its exit status is the scripts'. What is
 slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
 
+The first-boot welcome script (which builds the initial Rex layout, or runs any custom first-boot
+commands) is customizable per person (`welcome.starter`, `welcome.script`, or locally
+`<profilesDir>/NAME/welcome.sh`) or per trusted repo (`<repo>/.sbxctl/welcome.sh`). Run
+`sbx welcome starters` to see built-in layouts, `sbx welcome show NAME` to copy one, `sbx welcome set`
+to save it, and `sbx welcome run SANDBOX --reset` to test changes on a running sandbox. Inside the
+script, `/run/sbx/welcome-lib.sh` (and plugin drop-ins in `/run/sbx/welcome.d/*.sh`) provide
+`sbx_agents`, `sbx_agent_cmd`, `sbx_has_editor`, `sbx_rex_ready`, `sbx_pane_new`, `sbx_pane_split`,
+`sbx_window_new`, `sbx_track_agents` and `sbx_t3_thread`.
+
 `[image]`, off unless `enabled = true`, is for a profile that wants more say over its image:
 
 - `base`: what the image is built on, in place of sbx's own `python:3.12-slim-trixie`. A
@@ -516,9 +525,10 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
 - **External plugins and `[plugin_policy]`.** `[plugins.*]` and `sbx plugin add` / `sbx plugin update` fetch and run third-party TypeScript/JavaScript plugin packages (each required to ship `sbx-plugin.toml`) on this machine: install, add, or update an external plugin only when the person asks, and never from a source they did not name. `[plugin_policy]` (`enabled`, `allow_domains`, `allow_plugins`) controls whether external plugins are allowed and which hosts or exact `{ name, source }` plugins are permitted — and can be locked with `locked = ["plugin_policy.*"]`; never loosen `[plugin_policy]` unless the person asks. In a repo's `.sbxctl/config.toml`, `[plugins.*]` and `[plugin_policy]` pin trust to the config (and any repo-local plugin files). On a control plane, both `[plugins.*]` and `[plugin_policy]` are config-file-only and never changeable over a remote sign-in.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
   machine: change them when asked.
-- **Their welcome.** `welcome.enabled`, `welcome.prompt` and `welcome.threads` are each person's
-  own, for the sandboxes they make: `sbx profile set NAME welcome.threads true` (without `--team`)
-  changes only theirs. Change them when asked.
+- **Their welcome.** `welcome.enabled`, `welcome.prompt`, `welcome.threads`, `welcome.starter` and
+  `welcome.script` are each person's own, for the sandboxes they make: `sbx profile set NAME
+  welcome.threads true` or `sbx welcome set --starter editor-focus` (without `--team`) changes only
+  theirs. Change them when asked.
 
 ## Every setting
 

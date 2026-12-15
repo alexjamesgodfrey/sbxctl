@@ -311,6 +311,8 @@ export interface Registry {
   lends: Lend[]
   /** The editor, for the pane it gets in the first-boot terminal layout. */
   editor?: { label: string; command: string }
+  /** Additional starter scripts offered by plugins for `welcome.starter` (built-ins come from plugins/welcome). */
+  welcomeStarters?: Array<{ readonly name: string; readonly summary: string; readonly layout: string; readonly script: string }>
   /** `host:port` on the private network that must be reachable from inside the sandbox. */
   forwards: string[]
   /** Ports inside the sandbox that clients on people's machines use (T3's server, Rex's): a
@@ -431,7 +433,7 @@ export interface CoreSettings {
   /** Maximum direct children a single sandbox may spawn. */
   readonly maxChildren?: number
   readonly git: { readonly name: string; readonly email: string }
-  readonly welcome: { readonly enabled: boolean; readonly prompt: string }
+  readonly welcome: { readonly enabled: boolean; readonly prompt: string; readonly starter?: string; readonly script?: string }
   /** Main repo for `sbx up NAME` without --repo, and repos cloned next to it. */
   readonly repo?: string
   /** True: the main repo's own .sbxctl/setup.sh runs in its sandboxes, as for its trusted config. */
@@ -671,6 +673,13 @@ export interface PluginCommand {
    * with a control plane, the control plane runs it, and what it prints is shown here.
    */
   readonly remote?: boolean
+  /** It may take minutes: over MCP a client is sent progress and keep-alives while it runs. */
+  readonly long?: boolean
+  /**
+   * It acts on one of the profile's sandbox providers (`--provider P`), so over MCP and the API
+   * it accepts an optional `provider` parameter in addition to its own options.
+   */
+  readonly takesProvider?: boolean
   /**
    * A sandbox may run it through its control plane, as itself (the sandbox's own `sbx`, with
    * its token): in the sandbox's profile only, with SBX_SANDBOX_CALLER saying which sandbox.

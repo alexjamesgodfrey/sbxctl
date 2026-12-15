@@ -105,8 +105,10 @@ read `sbx skill show config`.
 `sbx profile ls --json` prints `{ "defaultProfile", "profiles": [...] }`. Each profile has `name`,
 `provider` (for people: where a new sandbox of it is made), `providers` (each one a sandbox of it
 can be made on, as `{ name, description }`, that one first; `name` is what `--provider` takes),
-`plugins`, `defaultRepo` and `sandboxes` (how many it has); one that does not resolve has `error`
-instead, and one that a repo's config defines has `fromRepo`.
+`plugins`, `defaultRepo` and `sandboxes` (how many it has, as this machine last read them; `null`
+for a shared profile whose sandboxes it has not read yet: `sbx ls -p NAME` reads them, so never
+say "none" from it); one that does not resolve has `error` instead, and one that a repo's config
+defines has `fromRepo`.
 
 `sbx ls --json` prints `{ "sandboxes": [...] }`, and, when a profile's sandboxes could not be
 read just now, `"unread": [{ profile, why }]`: what the list has of that profile is then only
@@ -150,6 +152,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx repos NAME [--add REPO[#BRANCH]]... [--rm REPO]...` | its repos next to the main one: read them, add one, take one away. Wakes nothing |
 | `sbx tag NAME [KEY=VALUE...] [--rm KEY]` | notes on it, as tags |
 | `sbx setup NAME` | run the setup scripts again |
+| `sbx welcome run NAME [--reset]` | upload and run the current welcome script on an awake sandbox (`--reset`: rebuild its Rex session) |
 | `sbx pair NAME` | add it to the person's apps again, when they ask |
 | `sbx t3-link ls`, `add NAME`, `rm NAME`; `sbx t3-link sandbox ls FROM`, `add FROM NAME`, `rm FROM NAME` | agents of the person's T3 Code (`t3_link.enabled`), or of sandbox FROM (`t3_link.sandboxes`, the team's; needs S3 Connect or a tailnet), working in a sandbox. `sandbox add` only when asked |
 | `sbx snapshot NAME`, `sbx restore NAME [SNAPSHOT]` | snapshot it while it runs; roll it back |
@@ -162,6 +165,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx profile set NAME SECTION.KEY VALUE`, `sbx profile unset NAME SECTION.KEY` | change one setting ("Change a setting" below) |
 | `sbx profile add NAME [--control]`, `sbx profile default NAME`, `sbx profile rename NAME NEW_NAME`, `sbx profile rm NAME`, `sbx profile history NAME` | make a profile (`--control`: on the control plane, for the team), pick the default one, rename one when the person asks (never on your own), remove one, what changed. Read `sbx skill show profiles` before making one |
 | `sbx plugin add SOURCE`, `sbx plugin ls`, `sbx plugin update`, `sbx plugin rm NAME` | external plugins in `config.toml`; add/update runs host code: only when asked |
+| `sbx welcome starters`, `sbx welcome show [STARTER]`, `sbx welcome set`, `sbx welcome unset` | built-in first-boot welcome layout starters; show, set (`--starter`, `--file`, `--stdin`) or clear your welcome script |
 | `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | is the configuration in order; where it is; add a file someone gave (read `sbx skill show profiles` first); the person's AWS sign-in |
 | `sbx doctor` | is the profile ready: credentials, and what each plugin needs |
 | `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |
@@ -177,7 +181,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx bridge` | JSON-RPC over stdin and stdout, for programs. Not for a task |
 | `sbx tui`, `sbx config setup` | screens for a person. Never run them |
 | `sbx serve`, `sbx doorman` | servers that run until stopped. Not for a task |
-| `sbx completion SHELL`, `sbx completion setup`, `sbx completion remove` | shell tab completion (`zsh`, `bash`, `fish`, `powershell`, `nushell`, `elvish`); `setup`/`remove` only when asked |
+| `sbx completion SHELL`, `sbx completion setup`, `sbx completion remove` | shell tab completion (`zsh`/`bash`/`fish`/`pwsh`/`nu`/`elvish`); `setup`/`remove` only when asked |
 | `sbx update`, `sbx uninstall` | update or remove sbx itself. Only when the person asks |
 
 A profile's plugins add more, there only while the plugin is on (`pluginCommands` in `sbx commands

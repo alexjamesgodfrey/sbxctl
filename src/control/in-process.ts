@@ -155,7 +155,7 @@ const defaultEnvOf = (who: InProcessCaller, extra?: Readonly<Record<string, stri
 
 const MAX_INSTANCE_INDEX = 500
 const HELP = helpText("sbx")
-const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "serve", "login", "logout", "whoami", "state", "uninstall", "update", "bridge", "team"])
+const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "serve", "login", "logout", "whoami", "state", "uninstall", "update", "bridge", "team", "welcome"])
 
 export interface InProcessRunner {
   /** Whether `argv` can be executed directly in-process for `who`. */
@@ -426,7 +426,7 @@ export const createInProcessRunner = (options: {
     cb: InProcessCallbacks,
   ): Promise<number> => {
     const parsed = splitProviderFlag(argv)
-    if (parsed.provider !== undefined && NO_PROVIDER.has(parsed.command) && !(parsed.command === "profile" && parsed.rest[0] === "add")) {
+    if (parsed.provider !== undefined && NO_PROVIDER.has(parsed.command) && !(parsed.command === "profile" && parsed.rest[0] === "add") && !(parsed.command === "welcome" && parsed.rest[0] === "run")) {
       cb.stderr(`sbx: ${parsed.command} takes no --provider: that is for a command that runs on one of a profile's sandbox providers (up, plan, preview, doctor, and a plugin's own such as init)\n`)
       return 2
     }

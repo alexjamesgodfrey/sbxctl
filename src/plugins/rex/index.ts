@@ -18,9 +18,9 @@ import boot from "./guest/boot.sh" with { type: "text" }
 import panesSh from "./guest/panes.sh" with { type: "text" }
 import personSh from "./guest/person.sh" with { type: "text" }
 import postPanes from "./guest/post-panes.sh" with { type: "text" }
-import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
 import stopPanes from "./guest/stop-panes.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
+import welcomeHelper from "./guest/welcome.sh" with { type: "text" }
 
 export interface RexOptions {
   /** The rex CLI on this host. */
@@ -118,6 +118,8 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): San
           : []),
         // For people's own accounts (plugins/ssh).
         { path: "/run/sbx/person.d/rex.sh", content: personSh },
+        // Rex helpers for first-boot welcome scripts (plugins/welcome).
+        { path: "/run/sbx/welcome.d/10-rex.sh", content: welcomeHelper, mode: "644" },
       ]
       return {
         env: {
@@ -125,15 +127,12 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): San
           SBX_REX_PORT: String(port),
           SBX_REX_CHANNEL: channel,
           SBX_REX_LOOPBACK_PORT: String(LOOPBACK_PORT),
-          // The editor pane of the first-boot layout, if a plugin offers an editor.
-          ...(ctx.registry.editor ? { SBX_EDITOR_LABEL: ctx.registry.editor.label, SBX_EDITOR_COMMAND: ctx.registry.editor.command } : {}),
         },
         files,
         steps: [
           { kind: "boot", order: 70, name: "rex", script: boot },
           { kind: "stop", order: 30, name: "rex", script: stop },
           { kind: "stop", order: 20, name: "rex-panes", script: stopPanes },
-          { kind: "post", order: 20, name: "rex-welcome", script: postWelcome },
           { kind: "post", order: 30, name: "rex-panes", script: postPanes },
           { kind: "activity", name: "rex", script: activity },
         ],

@@ -16,6 +16,7 @@ import postProject from "./guest/post-project.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
 import sessions from "./guest/sessions.py" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
+import welcomeHelper from "./guest/welcome.sh" with { type: "text" }
 import confirmSource from "./t3confirm.swift" with { type: "text" }
 
 export interface T3Options {
@@ -385,6 +386,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
           { path: "/run/sbx/t3/agents.json", content: JSON.stringify(welcomed(ctx)) },
           { path: "/run/sbx/sessions.d/t3.py", content: sessions },
           { path: "/run/sbx/t3/ca-watch.sh", content: caWatch, mode: "700" },
+          { path: "/run/sbx/welcome.d/20-t3.sh", content: welcomeHelper, mode: "644" },
         ],
         steps: [
           { kind: "boot", order: 80, name: "t3", script: boot },

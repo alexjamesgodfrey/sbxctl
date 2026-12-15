@@ -58,6 +58,8 @@ const { controlProvider } = await import("../src/control/provider.ts")
 const { makeMirror } = await import("../src/control/mirror.ts")
 const { createInProcessRunner } = await import("../src/control/in-process.ts")
 const { nitro } = await import("../src/providers/nitro/index.ts")
+const { image } = await import("../src/plugins/image/index.ts")
+const { prebuiltId, readPrebuilt } = await import("../src/plugins/image/id.ts")
 const { AGENT_CONTROL_PORT, AgentPortForbiddenError } = await import("../src/providers/nitro/shared-proxies.ts")
 const { ssh } = await import("../src/plugins/ssh/index.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
@@ -278,7 +280,7 @@ describe("the command table", () => {
   test("says where each command runs for a profile with a control plane", () => {
     const where = (kind: string) => COMMANDS.filter((c) => c.control === kind).map((c) => c.name)
     expect(where("both")).toEqual(["up", "sleep", "rm", "restore", "ls", "preview ls", "preview rm"])
-    expect(where("forward")).toEqual(["spawn", "children", "snapshot", "inspect", "activity", "logs", "plan", "run", "setup", "wake", "repos", "tag", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "team ls", "team add", "team rm", "doctor", "cron status"])
+    expect(where("forward")).toEqual(["spawn", "children", "snapshot", "inspect", "activity", "logs", "plan", "run", "setup", "wake", "repos", "tag", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "welcome show", "welcome set", "welcome unset", "welcome run", "team ls", "team add", "team rm", "doctor", "cron status"])
     // What is about the machine it is typed on, or sets up a cloud account, stays there.
     for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
       expect(COMMANDS.find((c) => c.name === name)!.control, name).toBe("local")
@@ -1778,6 +1780,120 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       expect(forwarded).not.toContain("X-Sbx-Bridge-Auth")
     } finally {
       bridge.close()
+    }
+  })
+
+  test("image build and image bake run in-process on a control plane, handle --provider and off/incomplete errors, and controlProvider exposes accurate buildImage errors", async () => {
+    const auth = oidcTeamAuth()
+    const bakingExec = (command: string) =>
+      command.includes("setup-done")
+        ? { stdout: "done\n0 2026-12-15T00:00:00Z\n" }
+        : command.includes("clean.sh")
+          ? { stdout: "baked\n", code: 0 }
+          : undefined
+    const p1 = fakeProvider({ name: "modal", exec: bakingExec })
+    const p2 = fakeProvider({ name: "nitro", exec: bakingExec })
+    const noImg = fakeProvider({ name: "exe", capabilities: ["snapshots"] })
+    const imgStore = new state.Store(":memory:")
+    const root = rootFromInput(join(TMP, "image-cp.ts"), {
+      profiles: {
+        imgteam: { provider: p1.definition, providers: [p1.definition, p2.definition], plugins: [image()], ...SETTINGS, auth },
+        noimage: { provider: p1.definition, plugins: [], ...SETTINGS, auth },
+        noimgprov: { provider: noImg.definition, plugins: [image()], ...SETTINGS, auth },
+      },
+    })
+    const { srv, base } = startSrv(root, { store: imgStore })
+    try {
+      const bo = await as("bo@example.com")
+      const listed = (await (await fetch(`${base}/v1/commands?profile=imgteam`, { headers: bo })).json()) as {
+        profile: string
+        pluginCommands: Array<{ name: string; plugin: string; control: string }>
+      }
+      expect(listed.profile).toBe("imgteam")
+      expect(listed.pluginCommands).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: "image build", plugin: "image", control: "forward" }),
+          expect.objectContaining({ name: "image bake", plugin: "image", control: "forward" }),
+        ]),
+      )
+
+      // 1. `image build --json` over POST /v1/run streams progress and prints BuiltImage JSON.
+      process.env.SBX_TOKEN = await idToken("bo@example.com")
+      let buildOut = ""
+      let buildErr = ""
+      const buildExit = await client.runRemote(
+        base,
+        { profile: "imgteam", argv: ["image", "build", "--json"] },
+        { stdout: (s) => (buildOut += s), stderr: (s) => (buildErr += s) },
+      )
+      expect(buildExit).toBe(0)
+      const built = JSON.parse(buildOut) as { image: string; provider: string; base: string; layers: string[]; seconds: number }
+      expect(built.provider).toBe("modal")
+      expect(readPrebuilt(built.image)).toMatchObject({ provider: "modal", id: "built-1" })
+      expect(buildErr).toContain("building the image of profile imgteam")
+      expect(p1.builds).toHaveLength(1)
+
+      // 2. `image bake --json` over POST /v1/run creates a scratch sandbox, cleans & snapshots it, removes it, and keeps the snapshot.
+      let bakeOut = ""
+      let bakeErr = ""
+      const bakeExit = await client.runRemote(
+        base,
+        { profile: "imgteam", argv: ["image", "bake", "--repo", "acme/web", "--branch", "main", "--json"] },
+        { stdout: (s) => (bakeOut += s), stderr: (s) => (bakeErr += s) },
+      )
+      expect(bakeExit).toBe(0)
+      const baked = JSON.parse(bakeOut) as { image: string; provider: string; repo: string | null; branch: string | null; repos: string[] }
+      expect(baked).toMatchObject({ provider: "modal", repo: "https://github.com/acme/web", branch: "main", repos: [] })
+      expect(readPrebuilt(baked.image)).toMatchObject({ provider: "modal", id: "im-1" })
+      expect(bakeErr).toContain("baking an image of profile imgteam")
+      expect(imgStore.all()).toEqual([])
+      expect(p1.running()).toEqual([])
+      expect(p1.snapshots.has("im-1")).toBe(true)
+
+      // 3. `--provider nitro` targets the secondary provider over POST /v1/call.
+      const nitroBuild = await post(base, "/v1/call", { profile: "imgteam", argv: ["--provider", "nitro", "image", "build", "--json"] }, bo)
+      expect(nitroBuild.status).toBe(200)
+      expect(nitroBuild.body.exit).toBe(0)
+      expect(nitroBuild.body.document).toMatchObject({ provider: "nitro" })
+      expect(p2.builds).toHaveLength(1)
+
+      // 4. Bare `image` (missing subcommand) and off profile return clear 400 errors.
+      const bare = await post(base, "/v1/call", { profile: "imgteam", argv: ["image"] }, bo)
+      expect(bare.status).toBe(400)
+      expect(bare.body.error).toContain("`sbx image build`, `sbx image bake`")
+
+      const off = await post(base, "/v1/call", { profile: "noimage", argv: ["image", "bake"] }, bo)
+      expect(off.status).toBe(400)
+      expect(off.body.error).toContain("image plugin")
+      expect(off.body.error).toContain("sbx profile set noimage image.enabled true")
+
+      // 5. controlProvider on a profile whose remote provider supports "images":
+      //    - exposes buildImage failing with the control-plane message (never "has no images built ahead of a sandbox")
+      //    - allows startSpec with a prebuilt image without falsely failing canPrebuild
+      const cpModal = controlProvider(p1.definition, { url: base }, "imgteam")
+      const modalSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(cpModal.layer)))
+      expect(modalSvc.capabilities.has("images")).toBe(true)
+      expect(modalSvc.buildImage).toBeDefined()
+      const buildFail = await Effect.runPromiseExit(modalSvc.buildImage!({ base: "python:3.12-slim-trixie", steps: [] }, { announceBuild: () => {} }))
+      if (!Exit.isFailure(buildFail)) throw new Error("expected controlProvider.buildImage to fail")
+      expect((Cause.squash(buildFail.cause) as Error).message).toContain(`building an image is done by profile imgteam's control plane (${base})`)
+
+      const prebuilt = prebuiltId("modal", "im-1", { base: "python:3.12-slim-trixie", steps: [] })
+      const localProfile = resolveProfile("imgteam", { provider: p1.definition, plugins: [image({ prebuilt })], control: { url: base }, ...SETTINGS })
+      const localEngine = await Effect.runPromise(
+        makeEngine({ ...localProfile, dir: DIR, settings: FULL }, new state.Store(":memory:")).pipe(Effect.provide(localProfile.provider.layer)),
+      )
+      const startSpec = await localEngine.commandContext(localEngine.plugins.find((p) => p.id === "image")!).startSpec!()
+      expect(startSpec.prebuilt).toBe("im-1")
+
+      // 6. controlProvider on a provider without "images" capability keeps buildImage undefined.
+      const cpExe = controlProvider(noImg.definition, { url: base }, "noimgprov")
+      const exeSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(cpExe.layer)))
+      expect(exeSvc.capabilities.has("images")).toBe(false)
+      expect(exeSvc.buildImage).toBeUndefined()
+    } finally {
+      delete process.env.SBX_TOKEN
+      await srv.stop()
     }
   })
 })

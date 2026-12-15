@@ -138,7 +138,7 @@ describe("who changes which", () => {
   })
 
   test("the first-boot welcome is each person's own, unless the profile locks it", () => {
-    for (const setting of ["welcome.enabled", "welcome.prompt", "welcome.threads"]) {
+    for (const setting of ["welcome.enabled", "welcome.prompt", "welcome.threads", "welcome.starter", "welcome.script"]) {
       expect(PERSON_ONLY, setting).toContain(setting)
       expect(ask(setting, false), setting).toEqual({ layer: "person" })
       expect(ask(setting, true), setting).toEqual({ layer: "person" })
