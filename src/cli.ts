@@ -30,10 +30,14 @@ const main = async (argv: string[]): Promise<number> => {
   } catch {
     process.chdir(homedir())
   }
+  // Shell tab completion and its detached cache refresh stay on the minimal fast path: before
+  // argv splitting, repo pins, or config loading, so Tab never blocks or alters user flags.
+  if (argv[0] === "_complete") return (await import("./completion/index.ts")).runComplete(argv.slice(1))
+  if (argv[0] === "_refresh-config") return (await import("./completion/index.ts")).runRefreshConfig()
   const parsed = splitCliArgv(argv)
-  // A repo that pins another sbxctl is run with that one (core/pin.ts); not `update`, which is
-  // about the sbx installed on this machine.
-  const pinned = parsed.command === "update" ? undefined : runPinned(argv)
+  // A repo that pins another sbxctl is run with that one (core/pin.ts); not `update` or
+  // `completion`, which are about the sbx installed on this machine.
+  const pinned = parsed.command === "update" || parsed.command === "completion" ? undefined : runPinned(argv)
   if (pinned !== undefined) return pinned
   const { command, rest } = parsed
   if (!command || command === "help" || command === "-h" || command === "--help") {
@@ -55,9 +59,10 @@ const main = async (argv: string[]): Promise<number> => {
     process.stderr.write(`${PROG}: ${command} takes no --provider: that is for a command that runs on one of a profile's sandbox providers (up, plan, preview, doctor, and a plugin's own such as init)\n`)
     return 2
   }
-  // Neither needs a configuration: the guide for agents has to print on a machine that has none yet.
+  // None of these needs a configuration: they work on a machine that has none yet.
   if (command === "skill") return (await import("./skill/index.ts")).runSkill(rest, PROG)
   if (command === "version" || command === "--version") return (await import("./skill/index.ts")).runVersion(rest)
+  if (command === "completion") return (await import("./completion/index.ts")).runCompletion(rest, PROG)
   if (command === "ssh-proxy") {
     const target = rest.find((a) => !a.startsWith("-"))
     const envNoWake = process.env.SBX_SSH_NO_WAKE === "1"

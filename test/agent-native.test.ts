@@ -58,8 +58,8 @@ describe("the command table", () => {
   })
 
   test("a command that reads prints JSON, and says so in its usage", () => {
-    // What these print is text by nature: logs, and the guide itself.
-    const text = ["logs", "skill show"]
+    // What these print is text by nature: logs, the guide itself, and shell completion scripts.
+    const text = ["logs", "skill show", "completion"]
     for (const c of COMMANDS) {
       if (c.effect === "read" && !text.includes(c.name)) expect(c.json, `${c.name} reads something: give it --json`).not.toBe("no")
       expect(c.args.includes("--json"), `${c.name}: --json in its usage`).toBe(c.json === "flag")

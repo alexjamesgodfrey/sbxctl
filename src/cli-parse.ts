@@ -49,6 +49,7 @@ export const NO_PROVIDER = new Set([
   "state",
   "uninstall",
   "update",
+  "completion",
   "bridge",
   "team",
 ])

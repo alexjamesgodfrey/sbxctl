@@ -126,6 +126,14 @@ export const about = async (given: string): Promise<About> => {
   const found = (response.ok ? await response.json().catch(() => null) : null) as About | null
   if (found?.name !== "sbxctl" || !Array.isArray(found.profiles)) throw fail(`${url} is not an sbx control plane (it did not answer /v1 as one${response.ok ? "" : `: HTTP ${response.status}`})`)
   if (found.providerFacts) cacheProviderFacts(url, found.providerFacts)
+  try {
+    writeConfigAtomic(
+      aboutPath(url),
+      `${JSON.stringify({ url, at: Math.floor(Date.now() / 1000), defaultProfile: String(found.defaultProfile ?? ""), profiles: found.profiles }, null, 2)}\n`,
+    )
+  } catch {
+    // Best-effort cache for shell completion; never fail /v1 discovery if state dir is read-only.
+  }
   return found
 }
 
@@ -303,6 +311,7 @@ export const logout = (given: string): boolean => {
   const url = controlUrl(given)
   const path = keptPath(url)
   rmSync(handedPath(url), { force: true })
+  rmSync(aboutPath(url), { force: true })
   if (!existsSync(path)) return false
   rmSync(path)
   return true
@@ -550,8 +559,9 @@ export interface HandedConfig {
 }
 
 const handedPath = (url: string) => keptPath(url).replace(/\.json$/, ".config.json")
+const aboutPath = (url: string) => keptPath(url).replace(/\.json$/, ".about")
 /** How long what was handed over is used before it is asked for again. */
-const HANDED_SECONDS = 600
+export const HANDED_SECONDS = 600
 const revalidating = new Map<string, Promise<unknown>>()
 
 const writeConfigAtomic = (filePath: string, content: string) => {
@@ -632,4 +642,28 @@ export const handedConfigs = async (options: { readonly fresh?: boolean } = {}):
     }),
   )
   return all.filter((one): one is HandedConfig => one !== null)
+}
+
+/**
+ * Refresh cached control-plane profile lists quietly in the background (invoked by detached
+ * `sbx _refresh-config` when shell completion sees a missing or stale cache). Never prompts and
+ * never renews tokens that are already expired if the issuer is unreachable; failures are ignored.
+ */
+export const refreshControlCaches = async (timeoutMs = 5_000): Promise<void> => {
+  if (envOf("SBX_CONTROL") === "off" || served()) return
+  const urls = signedInUrls()
+  const now = Date.now() / 1000
+  await Promise.all(
+    urls.map(async (url) => {
+      const before = readHanded(url)
+      if (before && now - before.at < HANDED_SECONDS) return
+      try {
+        await fetchConfig(url, timeoutMs, { renew: true })
+        return
+      } catch {
+        // Code-configured control planes don't serve /v1/config; fall back to /v1 for profile names.
+      }
+      await about(url).catch(() => undefined)
+    }),
+  )
 }

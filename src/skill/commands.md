@@ -78,6 +78,9 @@ command fails and says which there are.
 | `sbx bridge [--stdio]` | serve JSON-RPC 2.0 over stdin and stdout for programmatic SDK clients (runs until closed: not for a task) | |
 | `sbx skill show [TOPIC]` | the guide; a topic of it: `commands`, `profiles`, `schedules`, `images`, `config` | text |
 | `sbx skill status`, `sbx skill setup`, `sbx skill remove` | whether this guide's skill is installed in each coding agent; install it; remove it | `--json` |
+| `sbx completion SHELL` | print dynamic shell tab completion for `zsh`, `bash`, `fish`, `powershell` (`pwsh`), `nushell` (`nu`) or `elvish`, completing commands, flags, profiles (including cached control-plane profiles), settings, values, sandboxes, snapshots, tags and branches | text |
+| `sbx completion setup [SHELL] [--dry-run]` | install tab completion into the person's shell config (auto-detects `$SHELL` when omitted; writes a zero-fork script so new terminals start fast). Only when the person asks | `--json`: `{ shell, action, dryRun, steps, reload }` |
+| `sbx completion remove [SHELL] [--dry-run]` | remove the shell tab completion `sbx completion setup` installed. Only when the person asks | `--json`: `{ shell, action, dryRun, steps }` |
 | `sbx update [--version V] [--dry-run]` | update sbx itself to the latest release (or `V`), where the install script put it; the configuration and the sandboxes are untouched. `update` is only ever this: never a sandbox, a profile or a plugin. Only when the person asks | `--json`: `{ from, to, path, updated, dryRun }` |
 | `sbx uninstall [--dry-run]` | take sbx off this machine (the file the install script put there, and its PATH lines); the configuration and the sandboxes stay. Only when the person asks | `--json`: `{ removed, kept, dryRun }` |
 | `sbx doorman [--port N]` | a server that wakes sandboxes when their link is opened. Runs until stopped: not for a task | |
