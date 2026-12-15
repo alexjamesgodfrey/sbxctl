@@ -63,6 +63,30 @@ const ownBaseLayer: ImageStep = {
   ],
 }
 
+const BUILD_OUTPUT = {
+  type: "object",
+  properties: {
+    image: { type: "string", description: "the image's id, whole, as `[image] prebuilt` takes it" },
+    provider: { type: "string", description: "the provider that built and holds the image" },
+    base: { type: "string", description: "the base image it was built on" },
+    layers: { type: "array", items: { type: "string" }, description: "the layers in the image, in order" },
+    seconds: { type: "integer", description: "how long the build took, in seconds" },
+  },
+  required: ["image", "provider", "base", "layers", "seconds"],
+} as const
+
+const BAKE_OUTPUT = {
+  type: "object",
+  properties: {
+    ...BUILD_OUTPUT.properties,
+    repo: { anyOf: [{ type: "string" }, { type: "null" }], description: "the main repo cloned into the image, or null without one" },
+    branch: { anyOf: [{ type: "string" }, { type: "null" }], description: "the branch the main repo was baked at, or null for its default" },
+    repos: { type: "array", items: { type: "string" }, description: "other repos cloned next to the main one in /work" },
+    seconds: { type: "integer", description: "how long the bake took, in seconds" },
+  },
+  required: ["image", "provider", "base", "layers", "seconds"],
+} as const
+
 export const image = (options: ImageOptions = {}): SandboxPlugin => {
   const base = options.base || undefined
   // What a Dockerfile's FROM takes, and nothing that could carry on past it.
@@ -134,6 +158,9 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
         name: "image build",
         summary: "build the profile's sandbox image now, and print its id",
         remote: true,
+        long: true,
+        takesProvider: true,
+        output: BUILD_OUTPUT,
         options: { json: { type: "boolean", description: "print what was built as JSON" } },
         run: async (ctx, { values, positionals }) => {
           if (positionals.length) throw new Error("usage: sbx image build [--json]")
@@ -150,6 +177,9 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
         name: "image bake",
         summary: "an image with the repo cloned and its setup run, for new sandboxes to start from; it makes a sandbox of its own for that, and removes it. Prints the image's id",
         remote: true,
+        long: true,
+        takesProvider: true,
+        output: BAKE_OUTPUT,
         options: {
           repo: { type: "string", multiple: true, description: "the repo to clone in it, in place of the profile's own; with neither, the image has no repo. Given again: more repos cloned next to it, as `sbx up` takes them (REPO#BRANCH for a branch of its own)" },
           branch: { type: "string", description: "the branch to bake it at" },

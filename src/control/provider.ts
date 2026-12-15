@@ -131,6 +131,7 @@ export const controlProvider = (inner: ProviderDefinition, control: Control, pro
         lifetimeLimit: found.lifetimeLimit,
         check: attempt(() => whoami(url)).pipe(Effect.asVoid),
         create: () => theirs("making or waking a sandbox"),
+        ...(found.capabilities.includes("images") ? { buildImage: () => theirs("building an image") } : {}),
         // The record says whether it runs; the control plane is asked when something is done with it.
         find: (id) => Effect.succeed(instance(id)),
         deleteSnapshot: () => theirs("deleting a snapshot"),

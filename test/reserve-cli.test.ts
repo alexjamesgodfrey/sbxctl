@@ -151,8 +151,8 @@ describe("control plane forwarding for reserve, image, and up --reserve-key", ()
     const [cfgDir, stateDir] = [join(cpRoot, "cfg"), join(cpRoot, "state")]
     mkdirSync(cfgDir, { recursive: true })
     try {
-      // Client profile deliberately sets reserve = 0 so `reserve` isn't registered locally yet still forwards!
-      writeFileSync(join(cfgDir, "config.toml"), `default_profile = "team"\n[defaults.ssh]\nenabled = true\n[profiles.team]\nprovider = "nitro"\n[profiles.team.nitro]\nregion = "us-west-2"\nreserve = 0\n[profiles.team.image]\nenabled = true\n[profiles.team.control]\nurl = "http://127.0.0.1:${stub.port}"\n`)
+      // Client profile deliberately sets reserve = 0 and omits [image] so neither is registered locally yet both still forward!
+      writeFileSync(join(cfgDir, "config.toml"), `default_profile = "team"\n[defaults.ssh]\nenabled = true\n[profiles.team]\nprovider = "nitro"\n[profiles.team.nitro]\nregion = "us-west-2"\nreserve = 0\n[profiles.team.control]\nurl = "http://127.0.0.1:${stub.port}"\n[profiles.imglocal]\nprovider = "nitro"\n[profiles.imglocal.nitro]\nregion = "us-west-2"\n[profiles.imglocal.image]\nenabled = true\n[profiles.imglocal.control]\nurl = "http://127.0.0.1:${stub.port}"\n`)
       const runCli = async (...args: string[]) => {
         const proc = Bun.spawn([process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts"), ...args], {
           env: { ...process.env, HOME: cfgDir, SBX_CONFIG_DIR: cfgDir, SBX_STATE_DIR: stateDir, SBX_NO_PIN: "1", SBX_REPO: "off", SBX_TOKEN: "" },
@@ -167,13 +167,23 @@ describe("control plane forwarding for reserve, image, and up --reserve-key", ()
       expect(JSON.parse((await runCli("reserve", "rm", "--key", "eval-1", "--json", "-p", "team")).stdout)).toMatchObject({ removed: ["r1"], slots: 2 })
       expect((await runCli("image", "build", "--json", "-p", "team")).code).toBe(0)
       expect((await runCli("image", "bake", "--json", "-p", "team")).code).toBe(0)
+      expect((await runCli("image", "bake", "--provider", "nitro", "--json", "-p", "team")).code).toBe(0)
       await runCli("up", "api", "--reserve-key", "eval-1", "--no-open", "--json", "-p", "team")
+
+      // When image IS enabled locally and the subcommand is missing, fail locally (exit 2) instead of forwarding.
+      const beforeBare = recorded.length
+      const bare = await runCli("image", "-p", "imglocal")
+      expect(bare.code).toBe(2)
+      expect(bare.stderr).toContain("image build")
+      expect(bare.stderr).toContain("image bake")
+      expect(recorded.length).toBe(beforeBare)
 
       expect(recorded.some((r) => r.profile === "team" && r.argv[0] === "reserve" && r.argv.includes("--warm") && r.argv.includes("eval-1"))).toBe(true)
       expect(recorded.some((r) => r.argv[0] === "reserve" && r.argv[1] === "ls" && r.argv.includes("eval-1"))).toBe(true)
       expect(recorded.some((r) => r.argv[0] === "reserve" && r.argv[1] === "rm" && r.argv.includes("eval-1"))).toBe(true)
       expect(recorded.some((r) => r.argv[0] === "image" && r.argv[1] === "build")).toBe(true)
       expect(recorded.some((r) => r.argv[0] === "image" && r.argv[1] === "bake")).toBe(true)
+      expect(recorded.some((r) => r.argv[0] === "--provider" && r.argv[1] === "nitro" && r.argv[2] === "image" && r.argv[3] === "bake")).toBe(true)
       expect(recorded.find((r) => r.argv[0] === "up")?.argv).toEqual(expect.arrayContaining(["--reserve-key", "eval-1"]))
     } finally {
       stub.stop(true)

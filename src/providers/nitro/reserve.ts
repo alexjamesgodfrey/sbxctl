@@ -372,6 +372,7 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
     summary:
       "hold room on the cluster for COUNT sandboxes ahead of time: nodes that are up and have the profile's image, so that new sandboxes start in seconds. A sandbox that is made takes a slot's place (with --key, only sandboxes created with --reserve-key KEY). Costs what the nodes cost until --ttl (30m; 12h at most) or `sbx reserve rm`. Prints the reservation's id",
     remote: true,
+    long: true,
     options: {
       count: { type: "string", description: "how many sandboxes' worth of room" },
       ttl: { type: "string", description: "how long it is held at the most: 30m, 2h (default 30m, at most 12h)" },
