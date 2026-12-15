@@ -297,22 +297,29 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     for (const key of [...activeForwards.keys()]) closeForwards(key)
   }
 
-  const forward = async (pod: string, port: number, runningOrAlias?: Running | string): Promise<number> => {
+  /**
+   * A loopback way in to `port` of `pod`. A `held` one belongs to the process that asked for it
+   * (`sbx _connect`) and lives until that process ends, past this cluster's own disposal.
+   */
+  const forward = async (pod: string, port: number, runningOrAlias?: Running | string, options: { readonly held?: boolean } = {}): Promise<number> => {
     if (port === AGENT_CONTROL_PORT) throw new AgentPortForbiddenError(`cannot forward to agent control port ${AGENT_CONTROL_PORT}`)
     const running = typeof runningOrAlias === "string" ? undefined : runningOrAlias
     const alias = typeof runningOrAlias === "string" ? runningOrAlias : running?.sandboxKey
+    const track = (close: () => void) => {
+      if (!options.held) trackForwardClose(pod, close, alias)
+    }
     const resolved = await sharedProxies.resolveAgentTarget(pod, running)
     if (resolved) {
       const bridged = await sharedProxies.bridgeAgentTunnelLoopback(() => resolved.client.openTunnel(resolved.target, port))
       if (bridged !== null) {
-        trackForwardClose(pod, bridged.close, alias)
+        track(bridged.close)
         return bridged.localPort
       }
     }
     if (k8s?.portForward) {
       const wsForward = await k8s.portForward(pod, port)
       if (!wsForward.fallbackToKubectl && wsForward.localPort !== undefined) {
-        if (wsForward.close) trackForwardClose(pod, wsForward.close, alias)
+        if (wsForward.close) track(wsForward.close)
         return wsForward.localPort
       }
     }

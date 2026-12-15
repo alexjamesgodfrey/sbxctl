@@ -937,6 +937,18 @@ describe("direct K8s WebSocket portForward & cluster.forward / closeForwards", (
 
     cluster.closeForwards("sbx-pf")
 
+    // A held way in (`sbx _connect`) outlives the cluster's disposal, which closes every other one.
+    const heldPort = await cluster.forward("sbx-pf", 2222, undefined, { held: true })
+    const plainPort = await cluster.forward("sbx-pf", 2222)
+    cluster.dispose()
+    const reaches = (port: number) =>
+      new Promise<boolean>((resolve) => {
+        const sock = createConnection({ host: "127.0.0.1", port }, () => (sock.destroy(), resolve(true)))
+        sock.on("error", () => resolve(false))
+      })
+    expect(await reaches(plainPort)).toBe(false)
+    expect(await reaches(heldPort)).toBe(true)
+
     // Non-401 WebSocket error falls back cleanly to kubectl port-forward
     const fallbackTransport: NitroTransport = {
       ...transport,
