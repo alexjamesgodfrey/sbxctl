@@ -40,6 +40,7 @@ import xml.etree.ElementTree as ET
 from urllib.parse import quote, unquote
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
+from yarl import URL
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -115,6 +116,10 @@ def denied(host: str, service: str = "") -> bool:
 
 def intercepted(host: str) -> bool:
     host = host.rstrip(".").lower()
+    # EKS cluster Kubernetes API servers (<id>.<cell>.<region>.eks.amazonaws.com) present a
+    # cluster-private CA and bearer-token auth (not SigV4), so never edge-intercept them.
+    if host.endswith((".eks.amazonaws.com", ".eks.amazonaws.com.cn")):
+        return False
     return any(host == d or host.endswith("." + d) for d in INTERCEPT)
 
 
@@ -293,6 +298,14 @@ class Credentials:
         log.info("assumed %s as %s until %s", self.role, self.session_name, self.expires.isoformat())
 
 
+def upstream_url(host: str, raw_path: str, raw_query: str, *, scheme: str = "https", port: int | None = None) -> URL:
+    # Build with encoded=True so yarl/aiohttp forwards the request-target verbatim: passing a plain
+    # str lets yarl decode %3A -> ':' (breaking SigV4 on ARNs/Bedrock model IDs), decode %2F in
+    # queries, collapse '..', and change percent-escape hex casing.
+    path = raw_path if raw_path.startswith("/") else "/" + raw_path
+    return URL.build(scheme=scheme, host=host, port=port, path=path, query_string=raw_query, encoded=True)
+
+
 class Gateway:
     def __init__(self) -> None:
         self.creds = Credentials()
@@ -370,7 +383,7 @@ class Gateway:
         assert self.session is not None
         try:
             async with self.session.request(
-                request.method, f"https://{host}{raw}", headers=out, data=body,
+                request.method, upstream_url(host, raw_path, raw_query), headers=out, data=body,
                 allow_redirects=False, skip_auto_headers={"Accept-Encoding", "User-Agent", "Content-Type"},
             ) as up:
                 resp = web.StreamResponse(status=up.status, reason=up.reason)
