@@ -252,3 +252,247 @@ export function buildSystemControlRoleRules(prefix: string, cacheMaxGb: number) 
     },
   ]
 }
+
+const NITRO_APP_RE = /^[a-z0-9][a-z0-9-]{0,20}$/
+
+export interface K8sMatchExpression {
+  readonly key: string
+  readonly operator: "In" | "NotIn"
+  readonly values: string[]
+}
+
+export interface K8sLabelSelector {
+  readonly matchLabels?: Record<string, string>
+  readonly matchExpressions?: K8sMatchExpression[]
+}
+
+export interface K8sNetworkPolicyPeer {
+  readonly namespaceSelector?: K8sLabelSelector
+  readonly podSelector?: K8sLabelSelector
+  readonly ipBlock?: { readonly cidr: string; readonly except?: string[] }
+}
+
+export interface K8sNetworkPolicyPort {
+  readonly protocol: "TCP" | "UDP"
+  readonly port: number
+}
+
+/** Parse and validate comma-separated `SBX_FENCED_APPS`, deduplicating while preserving order. */
+export function parseFencedApps(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(",")) {
+    const app = part.trim()
+    if (!app) continue
+    if (!NITRO_APP_RE.test(app)) {
+      throw new Error(`SBX_FENCED_APPS: ${JSON.stringify(app)} is not a nitro app`)
+    }
+    if (!seen.has(app)) {
+      seen.add(app)
+      out.push(app)
+    }
+  }
+  return out
+}
+
+function dedupeStrings(values: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const v of values) {
+    if (v && !seen.has(v)) {
+      seen.add(v)
+      out.push(v)
+    }
+  }
+  return out
+}
+
+/** Build a NetworkPolicy `from` peer selecting pods of one or more Nitro apps in `appNamespace`. */
+export function buildNamespaceSandboxFrom(
+  appNamespace: string,
+  allowedApps: readonly string[],
+  roles: readonly string[],
+): { readonly namespaceSelector: K8sLabelSelector; readonly podSelector: K8sLabelSelector } {
+  const apps = dedupeStrings(allowedApps)
+  if (apps.length === 0) throw new Error("buildNamespaceSandboxFrom requires at least one app")
+  const roleExpr: K8sMatchExpression = { key: "sbxctl.dev/role", operator: "In", values: [...roles] }
+  const podSelector: K8sLabelSelector =
+    apps.length === 1
+      ? { matchLabels: { "sbxctl.dev/app": apps[0]! }, matchExpressions: [roleExpr] }
+      : { matchExpressions: [{ key: "sbxctl.dev/app", operator: "In", values: apps }, roleExpr] }
+  return {
+    namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": appNamespace } },
+    podSelector,
+  }
+}
+
+/** Unified sandbox + standby isolation policy: node-proxy ingress, DNS, `sbx-system` daemons, and same-app companions only. */
+export function buildSandboxIsolationSpec(opts: {
+  readonly targetApp: string
+  readonly vpcCidr: string
+  readonly systemNamespaceName: string
+  readonly systemLabels: Readonly<Record<string, string>>
+  readonly nodeProxyLabels: Readonly<Record<string, string>>
+  readonly snapshotProxyLabels: Readonly<Record<string, string>>
+  readonly includeBlobCache: boolean
+}) {
+  const systemNsSelector: K8sLabelSelector = { matchLabels: { "kubernetes.io/metadata.name": opts.systemNamespaceName } }
+  const egress: Array<{ readonly to: K8sNetworkPolicyPeer[]; readonly ports?: K8sNetworkPolicyPort[] }> = [
+    {
+      // Auto Mode answers the cluster's DNS address (172.20.0.10) on each node, in the VPC.
+      // Use explicit longer-prefix CIDRs rather than 0.0.0.0/0: aws-network-policy-agent merges rules keyed
+      // on 0.0.0.0/0 and lets the general internet rule's `except` block drop VPC/Auto Mode DNS traffic.
+      to: [
+        { ipBlock: { cidr: opts.vpcCidr } },
+        { ipBlock: { cidr: "172.20.0.10/32" } },
+        { ipBlock: { cidr: "169.254.169.253/32" } },
+      ],
+      ports: [
+        { protocol: "UDP", port: 53 },
+        { protocol: "TCP", port: 53 },
+      ],
+    },
+    {
+      to: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: { ...opts.nodeProxyLabels } } }],
+      ports: [
+        { protocol: "TCP", port: 8443 },
+        { protocol: "TCP", port: 8444 },
+      ],
+    },
+    {
+      to: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: { ...opts.snapshotProxyLabels } } }],
+      ports: [{ protocol: "TCP", port: 8080 }],
+    },
+    ...(opts.includeBlobCache
+      ? [
+          {
+            to: [
+              {
+                namespaceSelector: systemNsSelector,
+                podSelector: { matchLabels: { ...opts.systemLabels, "sbxctl.dev/role": "blob-cache" } },
+              },
+            ],
+            ports: [{ protocol: "TCP" as const, port: 8081 }],
+          },
+        ]
+      : []),
+    {
+      to: [
+        {
+          podSelector: {
+            matchLabels: { "sbxctl.dev/app": opts.targetApp },
+            matchExpressions: [{ key: "sbxctl.dev/role", operator: "NotIn", values: ["sandbox", "standby", "reservation"] }],
+          },
+        },
+      ],
+    },
+  ]
+
+  return {
+    podSelector: {
+      matchLabels: { "sbxctl.dev/app": opts.targetApp },
+      matchExpressions: [{ key: "sbxctl.dev/role" as const, operator: "In" as const, values: ["sandbox", "standby"] }],
+    },
+    policyTypes: ["Ingress", "Egress"] as Array<"Ingress" | "Egress">,
+    ingress: [
+      {
+        from: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: { ...opts.nodeProxyLabels } } }],
+        ports: [{ protocol: "TCP" as const, port: 19222 }],
+      },
+    ],
+    egress,
+  }
+}
+
+/** Public internet egress for sandboxes not opted into `sbxctl.dev/egress: only` allowlist mode, excluding private/link-local/loopback CIDRs. */
+export function buildSandboxPublicEgressSpec(targetApp: string) {
+  return {
+    podSelector: {
+      matchLabels: { "sbxctl.dev/app": targetApp },
+      matchExpressions: [
+        { key: "sbxctl.dev/role" as const, operator: "In" as const, values: ["sandbox", "standby"] },
+        { key: "sbxctl.dev/egress" as const, operator: "NotIn" as const, values: ["only"] },
+      ],
+    },
+    policyTypes: ["Egress"] as Array<"Ingress" | "Egress">,
+    egress: [
+      {
+        to: [
+          {
+            ipBlock: {
+              cidr: "0.0.0.0/0",
+              except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "127.0.0.0/8"],
+            },
+          },
+        ],
+      },
+    ],
+  }
+}
+
+/** Ingress policy for `blob-cache` in `${app}-system`. */
+export function buildBlobCachePolicySpec(opts: {
+  readonly appNamespace: string
+  readonly apps: readonly string[]
+  readonly systemLabels: Readonly<Record<string, string>>
+  readonly cacheLabels: Readonly<Record<string, string>>
+  readonly controlCidr: string
+}) {
+  return {
+    podSelector: { matchLabels: { ...opts.cacheLabels } },
+    policyTypes: ["Ingress"] as Array<"Ingress" | "Egress">,
+    ingress: [
+      {
+        from: [
+          buildNamespaceSandboxFrom(opts.appNamespace, opts.apps, ["sandbox", "standby", "snapshot"]),
+          { podSelector: { matchLabels: { ...opts.systemLabels, "sbxctl.dev/role": "snapshot-proxy" } } },
+          { podSelector: { matchLabels: { ...opts.cacheLabels } } },
+        ],
+        ports: [{ protocol: "TCP" as const, port: 8081 }],
+      },
+      ...(opts.controlCidr ? [{ from: [{ ipBlock: { cidr: opts.controlCidr } }], ports: [{ protocol: "TCP" as const, port: 8081 }] }] : []),
+    ],
+  }
+}
+
+/** Ingress policy for `snapshot-proxy` in `${app}-system`. */
+export function buildSnapshotProxyPolicySpec(opts: {
+  readonly appNamespace: string
+  readonly apps: readonly string[]
+  readonly snapshotProxyLabels: Readonly<Record<string, string>>
+  readonly controlCidr: string
+}) {
+  return {
+    podSelector: { matchLabels: { ...opts.snapshotProxyLabels } },
+    policyTypes: ["Ingress"] as Array<"Ingress" | "Egress">,
+    ingress: [
+      {
+        from: [buildNamespaceSandboxFrom(opts.appNamespace, opts.apps, ["sandbox", "standby"])],
+        ports: [{ protocol: "TCP" as const, port: 8080 }],
+      },
+      ...(opts.controlCidr ? [{ from: [{ ipBlock: { cidr: opts.controlCidr } }], ports: [{ protocol: "TCP" as const, port: 8081 }] }] : []),
+    ],
+  }
+}
+
+/** Ingress policy for `node-proxy` in `${app}-system`. */
+export function buildNodeProxyPolicySpec(opts: {
+  readonly appNamespace: string
+  readonly apps: readonly string[]
+  readonly nodeProxyLabels: Readonly<Record<string, string>>
+  readonly controlCidr: string
+}) {
+  return {
+    podSelector: { matchLabels: { ...opts.nodeProxyLabels } },
+    policyTypes: ["Ingress"] as Array<"Ingress" | "Egress">,
+    ingress: [
+      {
+        from: [buildNamespaceSandboxFrom(opts.appNamespace, opts.apps, ["sandbox", "standby"])],
+        ports: [{ protocol: "TCP" as const, port: 8443 }, { protocol: "TCP" as const, port: 8444 }],
+      },
+      ...(opts.controlCidr
+        ? [{ from: [{ ipBlock: { cidr: opts.controlCidr } }], ports: [{ protocol: "TCP" as const, port: 8082 }, { protocol: "TCP" as const, port: 8445 }] }]
+        : []),
+    ],
+  }
+}

@@ -14,11 +14,12 @@ const REPO_ROOT = resolve(import.meta.dir, "..")
 const HELP = `usage: bun bench/run.ts <actual|compare> [OPTIONS]
 
 Subcommands:
-  actual     Run live benchmarks via \`sbx\` against a configured profile
-             --profile PROFILE [--suite NAMES] [--sbx CMD] [--repo URL]
-             [--provider P] [--concurrency N] [--iterations N] [--exec-count N]
-             [--warm] [--serve] [--server-url URL] [--warmup | --no-warmup]
-             [--keep-on-fail] [--dry-run] [--json] [--out FILE] [--list]
+  actual     Run live benchmarks or integration checks via \`sbx\` against a configured profile
+             --profile PROFILE [--preview-profile PROFILE] [--suite NAMES|all]
+             [--sbx CMD] [--repo URL] [--provider P] [--concurrency N]
+             [--iterations N] [--exec-count N] [--warm] [--serve]
+             [--server-url URL] [--warmup | --no-warmup] [--keep-on-fail]
+             [--dry-run] [--json] [--out FILE] [--list]
 
   compare    Compare two saved JSON benchmark reports
              <baseline.json> <candidate.json> [--json] [--fail-regression PCT]
@@ -61,8 +62,12 @@ const parsePositiveInt = (raw: string | undefined, flag: string, fallback: numbe
   return n
 }
 
-const splitSuites = <T extends { readonly name: string }>(raw: string | undefined, available: ReadonlyArray<T>): T[] => {
-  if (!raw) return [...available]
+const splitSuites = <T extends { readonly name: string; readonly default?: boolean }>(
+  raw: string | undefined,
+  available: ReadonlyArray<T>,
+): T[] => {
+  if (!raw) return available.filter((s) => s.default !== false)
+  if (raw.trim() === "all") return [...available]
   const names = raw
     .split(",")
     .map((s) => s.trim())
@@ -110,6 +115,7 @@ async function main(): Promise<number> {
         args: rest,
         options: {
           profile: { type: "string" },
+          "preview-profile": { type: "string" },
           suite: { type: "string" },
           sbx: { type: "string" },
           repo: { type: "string" },
@@ -143,10 +149,18 @@ async function main(): Promise<number> {
 
     const v = parsed.values as Record<string, string | boolean | undefined>
     if (v.list === true) {
-      const list = ACTUAL_SUITES.map((s) => ({ name: s.name, description: s.description, cases: s.cases }))
+      const list = ACTUAL_SUITES.map((s) => ({
+        name: s.name,
+        description: s.description,
+        cases: s.cases,
+        default: s.default !== false,
+      }))
       if (v.json === true) console.log(JSON.stringify({ mode: "actual", suites: list }, null, 2))
       else {
-        for (const s of list) console.log(`${s.name.padEnd(18)} ${s.description}\n  cases: ${s.cases.join(", ")}`)
+        for (const s of list) {
+          const suffix = s.default ? "" : " (opt-in)"
+          console.log(`${s.name.padEnd(18)} ${s.description}${suffix}\n  cases: ${s.cases.join(", ")}`)
+        }
       }
       return 0
     }
@@ -169,10 +183,13 @@ async function main(): Promise<number> {
     }
     const warmup = v["no-warmup"] === true ? false : v.warmup === true || serve || Boolean(serverUrl)
 
+    const previewProfile =
+      typeof v["preview-profile"] === "string" && v["preview-profile"].trim() ? v["preview-profile"].trim() : undefined
     const selected = splitSuites(v.suite as string | undefined, ACTUAL_SUITES)
     const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
     const baseCtx: ActualRunContext = {
       profile,
+      ...(previewProfile ? { previewProfile } : {}),
       sbxCmd: splitCmd(v.sbx as string | undefined),
       serve,
       ...(serverUrl ? { serverUrl } : {}),
@@ -244,6 +261,7 @@ async function main(): Promise<number> {
       options: {
         suites: selected.map((s) => s.name),
         profile,
+        ...(previewProfile ? { previewProfile } : {}),
         concurrency: ctx.concurrency,
         iterations: ctx.iterations,
         execCount: ctx.execCount,

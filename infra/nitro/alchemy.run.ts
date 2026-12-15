@@ -31,9 +31,15 @@ import * as Redacted from "effect/Redacted"
 import { generateSelfSignedCa, x509SubjectHash } from "../../src/providers/nitro/x509.ts"
 import {
   SNAPSHOT_PROXY_IMAGE,
+  buildBlobCachePolicySpec,
   buildDaemonCommand,
   buildNodePools,
+  buildNodeProxyPolicySpec,
+  buildSandboxIsolationSpec,
+  buildSandboxPublicEgressSpec,
+  buildSnapshotProxyPolicySpec,
   buildSystemControlRoleRules,
+  parseFencedApps,
   parseNodeInstanceTypes,
   resolveDaemonImage,
   resolveStorageConfig,
@@ -121,6 +127,8 @@ const CONTROL_CIDR = Config.String("SBX_CONTROL_CIDR").pipe(Config.withDefault("
 /** Optional IAM role/user ARNs (comma-separated) granted minimal system-namespace access (defaults to SBX_USERS when unset). */
 const CONTROL_PRINCIPALS = Config.String("SBX_CONTROL_PRINCIPALS").pipe(Config.withDefault(""))
 
+/** Optional comma-separated additional fenced `nitro.app` names sharing this namespace and `sbx-system` daemons. */
+const FENCED_APPS = Config.String("SBX_FENCED_APPS").pipe(Config.withDefault(""))
 /** Nitro Sandboxes need Kubernetes 1.36 or later. */
 const KUBERNETES_VERSION = "1.37"
 
@@ -158,6 +166,9 @@ export default Alchemy.Stack(
     const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
     const group = `${prefix}-users`
     const labels = { "sbxctl.dev/app": app }
+    const fencedApps = parseFencedApps(yield* FENCED_APPS)
+    const extraApps = fencedApps.filter((a) => a !== app)
+    const allowedApps = [app, ...extraApps]
 
     // ---------------------------------------------------------------- the cluster
 
@@ -186,8 +197,6 @@ export default Alchemy.Stack(
       manifest: { apiVersion: "v1", kind: "Namespace", metadata: { name: systemNamespaceName, labels: systemLabels } },
     })
     const systemNamespace = systemMade.name
-    const appNsSelector = { matchLabels: { "kubernetes.io/metadata.name": app } }
-    const systemNsSelector = { matchLabels: { "kubernetes.io/metadata.name": systemNamespaceName } }
     const manifest = (id: string, object: Alchemy.Input<Kubernetes.KubernetesManifest>) => Kubernetes.Manifest(id, { cluster, manifest: object })
     const daemonBasePodSpec = (role: string) => ({
       nodeSelector: { "sbxctl.dev/app": app, "eks.amazonaws.com/nitro-sandbox": "true" },
@@ -230,6 +239,73 @@ export default Alchemy.Stack(
     // and non-admin callers in `app` cannot bind Pods to the shared snapshot/sidecar identities.
     yield* manifest("SidecarAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-sidecar`, namespace: systemNamespace, labels: systemLabels } })
     yield* manifest("SnapshotAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-snapshot`, namespace: systemNamespace, labels: systemLabels } })
+
+    const arn = (service: string, resource: string) => `arn:aws:${service}:${region}:${accountId}:${resource}`
+    const snapshotBucketName = overrideBucket || `${prefix}-snapshots-${accountId}-${region}`
+    const snapshotBucketArn = `arn:aws:s3:::${snapshotBucketName}`
+
+    // Immutable sandbox snapshots while asleep, reached free over the VPC's S3 gateway endpoint.
+    const snapshots = yield* AWS.S3.Bucket("Snapshots", {
+      bucketName: snapshotBucketName,
+      encryption: { sseAlgorithm: "AES256", bucketKeyEnabled: true },
+      publicAccessBlock: { blockPublicAcls: true, ignorePublicAcls: true, blockPublicPolicy: true, restrictPublicBuckets: true },
+      objectOwnership: "BucketOwnerEnforced",
+      lifecycleRules: [
+        {
+          ID: "abort-incomplete-uploads",
+          Status: "Enabled",
+          Filter: { Prefix: "" },
+          AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
+        },
+        {
+          ID: "expire-exit-pointers",
+          Status: "Enabled",
+          Filter: { Prefix: "exits/" },
+          Expiration: { Days: 7 },
+        },
+      ],
+      tags: labels,
+    })
+
+    // Least-privilege IAM role for `<prefix>-snapshot` sidecars: can read/write snapshots and exit
+    // records, never delete or list.
+    const snapshotRole = yield* AWS.IAM.Role("SnapshotRole", {
+      roleName: `${prefix}-snapshot`,
+      description: "What sbxctl's nitro snapshot sidecar does with S3 on behalf of a sandbox",
+      assumeRolePolicyDocument: {
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Effect: "Allow",
+            Principal: { Service: "pods.eks.amazonaws.com" },
+            Action: ["sts:AssumeRole", "sts:TagSession"],
+          },
+        ],
+      },
+      inlinePolicies: {
+        Snapshots: {
+          Version: "2012-10-17",
+          Statement: [
+            { Effect: "Allow", Action: ["s3:GetObject"], Resource: [`${snapshotBucketArn}/snapshots/*`] },
+            {
+              Effect: "Allow",
+              Action: ["s3:PutObject", "s3:AbortMultipartUpload"],
+              Resource: [`${snapshotBucketArn}/snapshots/*`, `${snapshotBucketArn}/exits/*`, `${snapshotBucketArn}/refs/*`],
+            },
+          ],
+        },
+      },
+      tags: labels,
+    })
+
+    // Created strictly before SnapshotProxy so EKS Pod Identity injects credentials into initial DaemonSet pods.
+    const snapshotPodIdentity = yield* AWS.EKS.PodIdentityAssociation("SnapshotPodIdentity", {
+      clusterName: cluster.clusterName,
+      namespace: systemNamespaceName,
+      serviceAccount: `${prefix}-snapshot`,
+      roleArn: snapshotRole.roleArn,
+      tags: labels,
+    })
 
     // Sandbox + node-daemon image repository: declared early so `sbx-node-daemon` defaults to `<images>:sbx-node-daemon`.
     const images = yield* AWS.ECR.Repository("Images", { repositoryName: `${prefix}-images`, tags: labels })
@@ -275,27 +351,13 @@ export default Alchemy.Stack(
         apiVersion: "networking.k8s.io/v1",
         kind: "NetworkPolicy",
         metadata: { name: cacheName, namespace: systemNamespace, labels: systemLabels },
-        spec: {
-          podSelector: { matchLabels: cacheLabels },
-          policyTypes: ["Ingress"],
-          ingress: [
-            {
-              from: [
-                {
-                  namespaceSelector: appNsSelector,
-                  podSelector: {
-                    matchLabels: labels,
-                    matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby", "snapshot"] }],
-                  },
-                },
-                { podSelector: { matchLabels: { ...systemLabels, "sbxctl.dev/role": "snapshot-proxy" } } },
-                { podSelector: { matchLabels: cacheLabels } },
-              ],
-              ports: [{ protocol: "TCP", port: 8081 }],
-            },
-            ...(controlCidr ? [{ from: [{ ipBlock: { cidr: controlCidr } }], ports: [{ protocol: "TCP", port: 8081 }] }] : []),
-          ],
-        },
+        spec: buildBlobCachePolicySpec({
+          appNamespace: app,
+          apps: allowedApps,
+          systemLabels,
+          cacheLabels,
+          controlCidr,
+        }),
       })
       yield* manifest("BlobCache", {
         apiVersion: "apps/v1",
@@ -450,7 +512,9 @@ export default Alchemy.Stack(
       state_file: "/run/sbx-proxy-state/sessions.enc",
       region,
     })
-    const snapshotProxyHash = sha256Short(sbxDaemonLibPy, snapshotDaemonPy, snapshotProxyConfigJson)
+    const snapshotProxyHash = Output.map(snapshotPodIdentity.associationId, (assocId) =>
+      sha256Short(sbxDaemonLibPy, snapshotDaemonPy, snapshotProxyConfigJson, assocId),
+    )
     const { nodeSelector: snapNodeSel, securityContext: snapPodSec, roleLabel: snapshotProxyLabels } = daemonBasePodSpec("snapshot-proxy")
 
     yield* manifest("SnapshotProxyConfig", {
@@ -473,25 +537,12 @@ export default Alchemy.Stack(
       apiVersion: "networking.k8s.io/v1",
       kind: "NetworkPolicy",
       metadata: { name: snapshotProxyName, namespace: systemNamespace, labels: systemLabels },
-      spec: {
-        podSelector: { matchLabels: snapshotProxyLabels },
-        policyTypes: ["Ingress"],
-        ingress: [
-          {
-            from: [
-              {
-                namespaceSelector: appNsSelector,
-                podSelector: {
-                  matchLabels: labels,
-                  matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby"] }],
-                },
-              },
-            ],
-            ports: [{ protocol: "TCP", port: 8080 }],
-          },
-          ...(controlCidr ? [{ from: [{ ipBlock: { cidr: controlCidr } }], ports: [{ protocol: "TCP", port: 8081 }] }] : []),
-        ],
-      },
+      spec: buildSnapshotProxyPolicySpec({
+        appNamespace: app,
+        apps: allowedApps,
+        snapshotProxyLabels,
+        controlCidr,
+      }),
     })
     yield* manifest("SnapshotProxy", {
       apiVersion: "apps/v1",
@@ -652,109 +703,57 @@ export default Alchemy.Stack(
       apiVersion: "networking.k8s.io/v1",
       kind: "NetworkPolicy",
       metadata: { name: `${prefix}-sandbox-isolation`, namespace, labels },
-      spec: {
-        podSelector: {
-          matchLabels: labels,
-          matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby"] }],
-        },
-        policyTypes: ["Ingress", "Egress"],
-        ingress: [
-          {
-            from: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: nodeProxyLabels } }],
-            ports: [{ protocol: "TCP", port: 19222 }],
-          },
-        ],
-        egress: [
-          {
-            // Auto Mode answers the cluster's DNS address (172.20.0.10) on each node, in the VPC.
-            // Use explicit longer-prefix CIDRs rather than an omitted `to:` (0.0.0.0/0): aws-network-policy-agent
-            // merges rules keyed on 0.0.0.0/0 and lets the general internet rule's `except` block drop DNS.
-            to: [
-              { ipBlock: { cidr: VPC_CIDR } },
-              { ipBlock: { cidr: "172.20.0.10/32" } },
-              { ipBlock: { cidr: "169.254.169.253/32" } },
-            ],
-            ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }],
-          },
-          {
-            to: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: nodeProxyLabels } }],
-            ports: [{ protocol: "TCP", port: 8443 }, { protocol: "TCP", port: 8444 }],
-          },
-          {
-            to: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: snapshotProxyLabels } }],
-            ports: [{ protocol: "TCP", port: 8080 }],
-          },
-          {
-            to: [{ namespaceSelector: systemNsSelector, podSelector: { matchLabels: { ...systemLabels, "sbxctl.dev/role": "blob-cache" } } }],
-            ports: [{ protocol: "TCP", port: 8081 }],
-          },
-          {
-            to: [
-              {
-                podSelector: {
-                  matchLabels: labels,
-                  matchExpressions: [{ key: "sbxctl.dev/role", operator: "NotIn", values: ["sandbox", "standby"] }],
-                },
-              },
-            ],
-          },
-        ],
-      },
+      spec: buildSandboxIsolationSpec({
+        targetApp: app,
+        vpcCidr: VPC_CIDR,
+        systemNamespaceName,
+        systemLabels,
+        nodeProxyLabels,
+        snapshotProxyLabels,
+        includeBlobCache: cacheMaxGb > 0,
+      }),
     })
 
     yield* manifest("SandboxPublicEgressPolicy", {
       apiVersion: "networking.k8s.io/v1",
       kind: "NetworkPolicy",
       metadata: { name: `${prefix}-sandbox-public-egress`, namespace, labels },
-      spec: {
-        podSelector: {
-          matchLabels: labels,
-          matchExpressions: [
-            { key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby"] },
-            { key: "sbxctl.dev/egress", operator: "NotIn", values: ["only"] },
-          ],
-        },
-        policyTypes: ["Egress"],
-        egress: [
-          {
-            to: [
-              {
-                ipBlock: {
-                  cidr: "0.0.0.0/0",
-                  except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"],
-                },
-              },
-            ],
-          },
-        ],
-      },
+      spec: buildSandboxPublicEgressSpec(app),
     })
+
+    for (const fencedApp of extraApps) {
+      yield* manifest(`Fence-${fencedApp}`, {
+        apiVersion: "networking.k8s.io/v1",
+        kind: "NetworkPolicy",
+        metadata: { name: `${fencedApp}-fence`, namespace, labels: { "sbxctl.dev/app": fencedApp } },
+        spec: buildSandboxIsolationSpec({
+          targetApp: fencedApp,
+          vpcCidr: VPC_CIDR,
+          systemNamespaceName,
+          systemLabels,
+          nodeProxyLabels,
+          snapshotProxyLabels,
+          includeBlobCache: cacheMaxGb > 0,
+        }),
+      })
+      yield* manifest(`FencePublicEgress-${fencedApp}`, {
+        apiVersion: "networking.k8s.io/v1",
+        kind: "NetworkPolicy",
+        metadata: { name: `${fencedApp}-public-egress`, namespace, labels: { "sbxctl.dev/app": fencedApp } },
+        spec: buildSandboxPublicEgressSpec(fencedApp),
+      })
+    }
 
     yield* manifest("NodeProxyPolicy", {
       apiVersion: "networking.k8s.io/v1",
       kind: "NetworkPolicy",
       metadata: { name: nodeProxyName, namespace: systemNamespace, labels: systemLabels },
-      spec: {
-        podSelector: { matchLabels: nodeProxyLabels },
-        policyTypes: ["Ingress"],
-        ingress: [
-          {
-            from: [
-              {
-                namespaceSelector: appNsSelector,
-                podSelector: {
-                  matchLabels: labels,
-                  matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby"] }],
-                },
-              },
-            ],
-            ports: [{ protocol: "TCP", port: 8443 }, { protocol: "TCP", port: 8444 }],
-          },
-          ...(controlCidr
-            ? [{ from: [{ ipBlock: { cidr: controlCidr } }], ports: [{ protocol: "TCP", port: 8082 }, { protocol: "TCP", port: 8445 }] }]
-            : []),
-        ],
-      },
+      spec: buildNodeProxyPolicySpec({
+        appNamespace: app,
+        apps: allowedApps,
+        nodeProxyLabels,
+        controlCidr,
+      }),
     })
 
     // Network policies are off on a new Auto Mode cluster. The provider writes one per sandbox,
@@ -883,72 +882,6 @@ export default Alchemy.Stack(
     }
 
     // ---------------------------------------------------------------- in the account
-
-    const arn = (service: string, resource: string) => `arn:aws:${service}:${region}:${accountId}:${resource}`
-    const snapshotBucketName = overrideBucket || `${prefix}-snapshots-${accountId}-${region}`
-    const snapshotBucketArn = `arn:aws:s3:::${snapshotBucketName}`
-
-    // Immutable sandbox snapshots while asleep, reached free over the VPC's S3 gateway endpoint.
-    const snapshots = yield* AWS.S3.Bucket("Snapshots", {
-      bucketName: snapshotBucketName,
-      encryption: { sseAlgorithm: "AES256", bucketKeyEnabled: true },
-      publicAccessBlock: { blockPublicAcls: true, ignorePublicAcls: true, blockPublicPolicy: true, restrictPublicBuckets: true },
-      objectOwnership: "BucketOwnerEnforced",
-      lifecycleRules: [
-        {
-          ID: "abort-incomplete-uploads",
-          Status: "Enabled",
-          Filter: { Prefix: "" },
-          AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
-        },
-        {
-          ID: "expire-exit-pointers",
-          Status: "Enabled",
-          Filter: { Prefix: "exits/" },
-          Expiration: { Days: 7 },
-        },
-      ],
-      tags: labels,
-    })
-
-    // Least-privilege IAM role for `<prefix>-snapshot` sidecars: can read/write snapshots and exit
-    // records, never delete or list.
-    const snapshotRole = yield* AWS.IAM.Role("SnapshotRole", {
-      roleName: `${prefix}-snapshot`,
-      description: "What sbxctl's nitro snapshot sidecar does with S3 on behalf of a sandbox",
-      assumeRolePolicyDocument: {
-        Version: "2012-10-17",
-        Statement: [
-          {
-            Effect: "Allow",
-            Principal: { Service: "pods.eks.amazonaws.com" },
-            Action: ["sts:AssumeRole", "sts:TagSession"],
-          },
-        ],
-      },
-      inlinePolicies: {
-        Snapshots: {
-          Version: "2012-10-17",
-          Statement: [
-            { Effect: "Allow", Action: ["s3:GetObject"], Resource: [`${snapshotBucketArn}/snapshots/*`] },
-            {
-              Effect: "Allow",
-              Action: ["s3:PutObject", "s3:AbortMultipartUpload"],
-              Resource: [`${snapshotBucketArn}/snapshots/*`, `${snapshotBucketArn}/exits/*`, `${snapshotBucketArn}/refs/*`],
-            },
-          ],
-        },
-      },
-      tags: labels,
-    })
-
-    yield* AWS.EKS.PodIdentityAssociation("SnapshotPodIdentity", {
-      clusterName: cluster.clusterName,
-      namespace: systemNamespaceName,
-      serviceAccount: `${prefix}-snapshot`,
-      roleArn: snapshotRole.roleArn,
-      tags: labels,
-    })
 
     // Everything the provider does in the account, and nothing else: attach it to whoever uses sbx.
     const policy = yield* AWS.IAM.Policy("UsersPolicy", {

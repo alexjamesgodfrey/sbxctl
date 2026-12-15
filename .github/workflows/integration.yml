@@ -1,0 +1,340 @@
+# Collaborator-only manual live integration + performance regression suite across Modal and AWS Nitro.
+# Never triggers automatically on pull requests or pushes since it consumes live cloud resources.
+name: integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      providers:
+        description: "Providers to verify (all, modal, nitro)"
+        type: choice
+        options: ["all", "modal", "nitro"]
+        default: "all"
+      suites:
+        description: "Suites for direct/serve runs (comma-separated or all)"
+        type: string
+        default: "integration,lifecycle,burst,snapshot-restore"
+      concurrency:
+        description: "Burst concurrency (--concurrency)"
+        type: string
+        default: "5"
+      iterations:
+        description: "Iterations for latency benchmarks (--iterations)"
+        type: string
+        default: "3"
+      fail_regression:
+        description: "Fail compare step if benchmark p50/wall regresses by >= N%"
+        type: string
+        default: "15"
+      compare_main:
+        description: "Compare report against latest green integration run on main"
+        type: boolean
+        default: true
+      warm:
+        description: "Pass --warm for standby pool pre-warming (Nitro)"
+        type: boolean
+        default: false
+      nitro_infra_ref:
+        description: "SpandrelResearch/sbx-infra branch/ref for cluster deploy + bench (when nitro_server_url is empty)"
+        type: string
+        default: "dev"
+      nitro_server_url:
+        description: "Optional direct Nitro control plane URL (e.g. a PR bench slot URL); skips sbx-infra dispatch"
+        type: string
+        default: ""
+      nitro_profile:
+        description: "Nitro profile name for --server-url runs"
+        type: string
+        default: "dev"
+      nitro_preview_profile:
+        description: "Optional preview profile for multi-app Nitro integration checks"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: integration-${{ inputs.providers }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  modal:
+    name: integration (Modal)
+    if: inputs.providers == 'all' || inputs.providers == 'modal'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+
+      - name: Configure ephemeral Modal & sbxctl profile
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          MODAL_ENVIRONMENT: ${{ vars.MODAL_ENVIRONMENT }}
+        run: |
+          if [ -z "${MODAL_TOKEN_ID:-}" ] || [ -z "${MODAL_TOKEN_SECRET:-}" ]; then
+            echo "::error::MODAL_TOKEN_ID and MODAL_TOKEN_SECRET secrets are required to run the Modal integration job." >&2
+            exit 1
+          fi
+          tmp_root=$(mktemp -d "${RUNNER_TEMP}/sbx-modal-XXXXXX")
+          echo "SBX_CONFIG_DIR=${tmp_root}/config" >> "$GITHUB_ENV"
+          echo "SBX_STATE_DIR=${tmp_root}/state" >> "$GITHUB_ENV"
+          mkdir -p "${tmp_root}/config" "${tmp_root}/state"
+          umask 077
+          cat > "$HOME/.modal.toml" <<EOF
+          [ci]
+          token_id = "${MODAL_TOKEN_ID}"
+          token_secret = "${MODAL_TOKEN_SECRET}"
+          active = true
+          EOF
+          env_line=""
+          if [ -n "${MODAL_ENVIRONMENT:-}" ]; then
+            env_line="environment = \"${MODAL_ENVIRONMENT}\""
+          fi
+          cat > "${tmp_root}/config/config.toml" <<EOF
+          [profiles.modal-ci.modal]
+          profile = "ci"
+          app = "sbx-ci-integration"
+          ${env_line}
+
+          [profiles.modal-ci.ssh]
+          enabled = true
+
+          [profiles.modal-ci.claude]
+          enabled = false
+
+          [profiles.modal-ci.codex]
+          enabled = false
+
+          [profiles.modal-ci.antigravity]
+          enabled = false
+
+          [profiles.modal-ci.t3]
+          enabled = false
+
+          [profiles.modal-ci.rex]
+          enabled = false
+
+          [profiles.modal-ci.editor]
+          lazyvim = false
+
+          [profiles.modal-ci.sleep]
+          enabled = false
+          EOF
+          bun src/cli.ts config check
+
+      - name: Run integration + benchmarks against fresh sbx serve
+        id: run_modal
+        run: |
+          set +e
+          bun bench/run.ts actual \
+            --profile modal-ci \
+            --suite "${{ inputs.suites }}" \
+            --serve \
+            --concurrency "${{ inputs.concurrency }}" \
+            --iterations "${{ inputs.iterations }}" \
+            --json \
+            --out modal-report.json
+          status=$?
+          set -e
+          echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
+
+      - name: Write summary & upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: modal-report
+          path: modal-report.json
+          if-no-files-found: warn
+
+      - name: Compare against latest green main baseline
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f modal-report.json ]; then
+            echo "::error::modal-report.json was not produced (suite exit=${{ steps.run_modal.outputs.exit_code }})" >&2
+            exit 1
+          fi
+          {
+            echo "### Modal Integration & Benchmark Report"
+            echo ""
+            bun -e '
+              const r = JSON.parse(await Bun.file("modal-report.json").text());
+              console.log("| Case | Suite | Wall ms | p50 ms | Status |");
+              console.log("| --- | --- | ---: | ---: | --- |");
+              for (const c of r.cases) {
+                console.log(`| ${c.id} | ${c.suite} | ${c.wallMs} | ${c.latency?.p50Ms ?? "-"} | ${c.passed ? "PASS" : "FAIL"} |`);
+              }
+            '
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          compare_rc=0
+          if [ "${{ inputs.compare_main }}" = "true" ]; then
+            baseline_run=$(gh run list --repo "${{ github.repository }}" --workflow integration.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+            if [ -n "$baseline_run" ] && gh run download "$baseline_run" --repo "${{ github.repository }}" -n modal-report -D baseline-modal 2>/dev/null && [ -f baseline-modal/modal-report.json ]; then
+              set +e
+              bun bench/run.ts compare baseline-modal/modal-report.json modal-report.json --fail-regression "${{ inputs.fail_regression }}" | tee compare-modal.txt
+              compare_rc=${PIPESTATUS[0]}
+              set -e
+              {
+                echo ""
+                echo "#### Regression Comparison vs \`main\` run #${baseline_run}"
+                echo '```'
+                cat compare-modal.txt
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "No prior green main modal-report baseline found; skipping comparison." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [ "${{ steps.run_modal.outputs.exit_code }}" != "0" ]; then
+            exit "${{ steps.run_modal.outputs.exit_code }}"
+          fi
+          exit "$compare_rc"
+
+  nitro:
+    name: integration (AWS Nitro)
+    if: inputs.providers == 'all' || inputs.providers == 'nitro'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+
+      - name: Run against direct Nitro control plane URL (--server-url)
+        id: run_nitro_direct
+        if: inputs.nitro_server_url != ''
+        env:
+          SBX_TOKEN: ${{ secrets.SBX_NITRO_TOKEN }}
+        run: |
+          args=(
+            actual
+            --profile "${{ inputs.nitro_profile }}"
+            --server-url "${{ inputs.nitro_server_url }}"
+            --suite "${{ inputs.suites }}"
+            --concurrency "${{ inputs.concurrency }}"
+            --iterations "${{ inputs.iterations }}"
+            --json
+            --out nitro-report.json
+          )
+          if [ -n "${{ inputs.nitro_preview_profile }}" ]; then
+            args+=(--preview-profile "${{ inputs.nitro_preview_profile }}")
+          fi
+          if [ "${{ inputs.warm }}" = "true" ]; then
+            args+=(--warm)
+          fi
+          set +e
+          bun bench/run.ts "${args[@]}"
+          status=$?
+          set -e
+          echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload direct Nitro report artifact
+        if: always() && inputs.nitro_server_url != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: nitro-report
+          path: nitro-report.json
+          if-no-files-found: warn
+
+      - name: Compare direct Nitro report against latest green main baseline
+        if: always() && inputs.nitro_server_url != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f nitro-report.json ]; then
+            echo "::error::nitro-report.json was not produced (suite exit=${{ steps.run_nitro_direct.outputs.exit_code }})" >&2
+            exit 1
+          fi
+          {
+            echo "### AWS Nitro Integration & Benchmark Report (${{ inputs.nitro_server_url }})"
+            echo ""
+            bun -e '
+              const r = JSON.parse(await Bun.file("nitro-report.json").text());
+              console.log("| Case | Suite | Wall ms | p50 ms | Status |");
+              console.log("| --- | --- | ---: | ---: | --- |");
+              for (const c of r.cases) {
+                console.log(`| ${c.id} | ${c.suite} | ${c.wallMs} | ${c.latency?.p50Ms ?? "-"} | ${c.passed ? "PASS" : "FAIL"} |`);
+              }
+            '
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          compare_rc=0
+          if [ "${{ inputs.compare_main }}" = "true" ]; then
+            baseline_run=$(gh run list --repo "${{ github.repository }}" --workflow integration.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+            if [ -n "$baseline_run" ] && gh run download "$baseline_run" --repo "${{ github.repository }}" -n nitro-report -D baseline-nitro 2>/dev/null && [ -f baseline-nitro/nitro-report.json ]; then
+              set +e
+              bun bench/run.ts compare baseline-nitro/nitro-report.json nitro-report.json --fail-regression "${{ inputs.fail_regression }}" | tee compare-nitro.txt
+              compare_rc=${PIPESTATUS[0]}
+              set -e
+              {
+                echo ""
+                echo "#### Regression Comparison vs \`main\` run #${baseline_run}"
+                echo '```'
+                cat compare-nitro.txt
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "No prior green main nitro-report baseline found; skipping comparison." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [ "${{ steps.run_nitro_direct.outputs.exit_code }}" != "0" ]; then
+            exit "${{ steps.run_nitro_direct.outputs.exit_code }}"
+          fi
+          exit "$compare_rc"
+
+      - name: Dispatch sbx-infra deploy + bench workflow (when nitro_server_url is empty)
+        if: inputs.nitro_server_url == ''
+        env:
+          GH_TOKEN: ${{ secrets.SBX_INFRA_TOKEN }}
+        run: |
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::Set SBX_INFRA_TOKEN secret (to dispatch SpandrelResearch/sbx-infra) or supply nitro_server_url." >&2
+            exit 1
+          fi
+          infra_repo="SpandrelResearch/sbx-infra"
+          infra_ref="${{ inputs.nitro_infra_ref }}"
+
+          dispatch_and_watch() {
+            local wf="$1"
+            shift
+            local started_at
+            started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            gh workflow run "$wf" --repo "$infra_repo" --ref "$infra_ref" "$@"
+            local run_id=""
+            for _ in $(seq 1 24); do
+              run_id=$(gh run list --repo "$infra_repo" --workflow "$wf" --branch "$infra_ref" --limit 5 --json databaseId,createdAt --jq "[.[] | select(.createdAt >= \"${started_at}\")][0].databaseId // \"\"")
+              if [ -n "$run_id" ]; then break; fi
+              sleep 5
+            done
+            if [ -z "$run_id" ]; then
+              echo "::error::Timed out waiting for ${wf} run on ${infra_repo}@${infra_ref}" >&2
+              exit 1
+            fi
+            echo "Watching https://github.com/${infra_repo}/actions/runs/${run_id}"
+            echo "- ${wf} (${infra_ref}): https://github.com/${infra_repo}/actions/runs/${run_id}" >> "$GITHUB_STEP_SUMMARY"
+            gh run watch "$run_id" --repo "$infra_repo" --exit-status
+          }
+
+          bench_args="--suite ${{ inputs.suites }} --serve --concurrency ${{ inputs.concurrency }} --iterations ${{ inputs.iterations }}"
+          if [ -n "${{ inputs.nitro_preview_profile }}" ]; then
+            bench_args="${bench_args} --preview-profile ${{ inputs.nitro_preview_profile }}"
+          fi
+          if [ "${{ inputs.warm }}" = "true" ]; then
+            bench_args="${bench_args} --warm"
+          fi
+          echo "### AWS Nitro Dispatched Runs (${infra_repo}@${infra_ref} @ sbxctl=${{ github.sha }})" >> "$GITHUB_STEP_SUMMARY"
+          dispatch_and_watch deploy-dev.yml -f sbxctl="${{ github.sha }}"
+          dispatch_and_watch bench-dev.yml -f label="ci-${{ github.run_id }}" -f args="${bench_args}"

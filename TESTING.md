@@ -523,6 +523,15 @@ with `a runs on modal, not exe: a sandbox stays on the provider it was made on`.
 what exe.dev lacks under `with --provider exe`. Take the `[exe]` section out: `sbx up b` is refused with
 `… was made with the exe provider, which profile P no longer has …`; put it back and it works again.
 
+## Live Multi-Provider Integration & Perf CI
+
+For automated live verification across **Modal** and **AWS Nitro** (functional checks + performance regression gating):
+
+- **Local / direct execution**: run `bun run verify:integration -- --profile P [--preview-profile PREVIEWS] [--serve | --server-url URL]` (or `--suite integration,lifecycle,burst,snapshot-restore --json --out report.json`), followed by `bun run bench:compare -- baseline.json report.json --fail-regression 15`. In `compare`, `integration` cases fail on pass→fail regressions without failing on functional wall-time variance.
+- **Collaborator-only GitHub Actions workflow** ([.github/workflows/integration.yml](.github/workflows/integration.yml)): manually triggered (`workflow_dispatch` only):
+  - **Modal**: boots a fresh `sbx serve` control plane from the checked-out commit (`--serve`), runs `integration,lifecycle,burst,snapshot-restore`, uploads `modal-report.json`, and compares against the latest green `main` baseline. Requires `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` secrets (and optional `vars.MODAL_ENVIRONMENT`).
+  - **AWS Nitro**: either targets a live control plane URL directly (`nitro_server_url` + `SBX_NITRO_TOKEN`), or dispatches `SpandrelResearch/sbx-infra`'s `deploy-dev.yml` (`sbxctl=<sha>`) + `bench-dev.yml` on `nitro_infra_ref` (such as `dev` or a dedicated `ci-integration` branch) using `SBX_INFRA_TOKEN`. Keep `bench-dev.yml` running `--suite integration,lifecycle,burst,snapshot-restore` (and `previews` when configured) on the `sbx-infra` side to gate both functionality and performance on every Nitro deploy.
+
 ## Where to look
 | What | Where |
 | --- | --- |
