@@ -34,7 +34,7 @@ import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
 import { selfCommand } from "../core/self.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
-import { account, me, sandboxVisibleToCurrentCaller } from "../core/shared.ts"
+import { account, me, sameOwner, sandboxVisibleToCurrentCaller } from "../core/shared.ts"
 import { Store, type Sandbox } from "../core/state.ts"
 import type { About, Me } from "./client.ts"
 import { BRIDGE_AUTH_HEADER, bridgeDirectTunnelLoopback } from "../core/loopback-bridge.ts"
@@ -1421,7 +1421,7 @@ export const serve = (options: ServeOptions) => {
   const ownerVisible = (profile: ProfileConfig, identity: Identity | null, owner: string | null | undefined): boolean => {
     if (!identity || identity.admin) return true
     if (profile.settings.visibility !== "owner") return true
-    return Boolean(owner && account(owner) === account(identity.person))
+    return sameOwner(owner ?? undefined, identity.person)
   }
 
   const dashboardSandboxVisible = (access: DashboardAccess, profileName: string, owner: string | null | undefined): boolean => {
@@ -1442,7 +1442,7 @@ export const serve = (options: ServeOptions) => {
     if (access.kind !== "user" && access.kind !== "browser") return true
     if (access.who.identity?.admin) return true
     if (![...now.profiles.values()].some((p) => p.settings.visibility === "owner")) return true
-    return Boolean(access.who.identity && item.owner && account(item.owner) === account(access.who.identity.person))
+    return Boolean(access.who.identity && sameOwner(item.owner ?? undefined, access.who.identity.person))
   }
 
   const loadDashboardData = async (access: DashboardAccess, filters: SandboxFilters = {}): Promise<LoadedSandboxData> => {
@@ -1881,7 +1881,7 @@ export const serve = (options: ServeOptions) => {
         telemetrySandbox(sandbox)
         const store = getTelemetryStore()
         const existing = await store.getSandbox(who.profile.name, sandbox)
-        if (who.identity && !who.identity.admin && existing.latest && existing.latest.owner && account(existing.latest.owner) !== account(who.identity.person)) {
+        if (who.identity && !who.identity.admin && existing.latest && existing.latest.owner && !sameOwner(existing.latest.owner, who.identity.person)) {
           throw new Refused(403, `only an admin or ${existing.latest.owner} may delete telemetry for ${sandbox}`)
         }
         if (!existing.latest) throw new OpError(404, `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}`)

@@ -42,6 +42,25 @@ const BRANCH_RE = /^[^-\s][^\s]*$/
 /** Maximum time a booting sandbox gets to reach "ready" before boot is considered failed / stuck. */
 export const BOOT_DEADLINE_SECONDS = 600
 
+const parentSpawnGates = new Map<string, Promise<void>>()
+const inFlightSpawnChildren = new Map<string, Set<string>>()
+
+const reserveSpawnSlot = <A>(parentKey: string, work: () => Effect.Effect<A, SbxError>): Effect.Effect<A, SbxError> =>
+  Effect.promise(async () => {
+    const prev = parentSpawnGates.get(parentKey) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const queued = prev.then(() => current)
+    parentSpawnGates.set(parentKey, queued)
+    await prev.catch(() => undefined)
+    return () => {
+      release()
+      if (parentSpawnGates.get(parentKey) === queued) parentSpawnGates.delete(parentKey)
+    }
+  }).pipe(Effect.flatMap((releaseGate) => work().pipe(Effect.ensuring(Effect.sync(releaseGate)))))
+
 const bootOf = (kept: unknown): { readonly id: string; readonly at: number; readonly unattended?: boolean } | null => {
   if (typeof kept !== "object" || kept === null) return null
   const b = kept as Record<string, unknown>
@@ -1785,23 +1804,37 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             return yield* fail(`sandbox ${callerSandbox} may only spawn children under itself, not ${parentName}`)
           }
         }
-        yield* sync
-        const parent = yield* need(parentName)
-        const parentTags = tagsOf(parent.plugins.core?.tags)
-        const rawDepth = parentTags["sbx.depth"]
-        const parentDepth = rawDepth !== undefined && /^\d+$/.test(rawDepth) ? Math.min(Number(rawDepth), maxDepth) : maxDepth
-        if (parentDepth <= 0) return yield* fail(`depth_limit_reached: ${parentName} has reached depth 0 and cannot spawn further children`)
-        const maxChildren = settings.maxChildren ?? 4
-        const existingChildren = store.all().filter((s) => s.profile === profile.name && tagsOf(s.plugins.core?.tags)["sbx.parent"] === parentName)
-        if (existingChildren.length >= maxChildren) {
-          return yield* fail(`child_limit_reached: ${parentName} already has ${existingChildren.length} children (limit ${maxChildren})`)
-        }
-        const childDepth = parentDepth - 1
-        const root = parentTags["sbx.root"] || parentName
-        const childName = options.name?.trim() || `${parentName.slice(0, 14).replace(/-+$/, "") || "sbx"}-c${randomBytes(3).toString("hex")}`
-        if (!NAME_RE.test(childName)) return yield* fail("sandbox names are lowercase letters, digits and dashes (max 31)")
-        if (store.get(childName)) return yield* fail(`sandbox ${childName} already exists`)
 
+        const parentKey = `${profile.name}\0${parentName}`
+        const slot = yield* reserveSpawnSlot(parentKey, () =>
+          Effect.gen(function* () {
+            yield* sync
+            const parent = yield* need(parentName)
+            const parentTags = tagsOf(parent.plugins.core?.tags)
+            const rawDepth = parentTags["sbx.depth"]
+            const parentDepth = rawDepth !== undefined && /^\d+$/.test(rawDepth) ? Math.min(Number(rawDepth), maxDepth) : maxDepth
+            if (parentDepth <= 0) return yield* fail(`depth_limit_reached: ${parentName} has reached depth 0 and cannot spawn further children`)
+            const maxChildren = settings.maxChildren ?? 4
+            const reservedSet = inFlightSpawnChildren.get(parentKey) ?? new Set<string>()
+            const allChildNames = new Set<string>(
+              store.all().filter((s) => s.profile === profile.name && tagsOf(s.plugins.core?.tags)["sbx.parent"] === parentName).map((s) => s.name),
+            )
+            for (const name of reservedSet) allChildNames.add(name)
+            if (allChildNames.size >= maxChildren) {
+              return yield* fail(`child_limit_reached: ${parentName} already has ${allChildNames.size} children (limit ${maxChildren})`)
+            }
+            const childDepth = parentDepth - 1
+            const root = parentTags["sbx.root"] || parentName
+            const childName = options.name?.trim() || `${parentName.slice(0, 14).replace(/-+$/, "") || "sbx"}-c${randomBytes(3).toString("hex")}`
+            if (!NAME_RE.test(childName)) return yield* fail("sandbox names are lowercase letters, digits and dashes (max 31)")
+            if (store.get(childName) || reservedSet.has(childName)) return yield* fail(`sandbox ${childName} already exists`)
+            if (!inFlightSpawnChildren.has(parentKey)) inFlightSpawnChildren.set(parentKey, reservedSet)
+            reservedSet.add(childName)
+            return { parent, childDepth, root, childName }
+          }),
+        )
+
+        const { parent, childDepth, root, childName } = slot
         const safeUserTags: Record<string, string> = {}
         for (const [k, v] of Object.entries(options.tags ?? {})) {
           if (!RESERVED_SYSTEM_TAGS.has(k)) safeUserTags[k] = v
@@ -1815,59 +1848,72 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ...(options.prompt ? { prompt: options.prompt } : {}),
           tags: safeUserTags,
         }
-        const contributions = yield* each((p) => (p.onSpawnChild ? lift(p.id, () => p.onSpawnChild!(wctx(p, parent), req)) : undefined))
-        const pluginTags: Record<string, string> = {}
-        const pluginCtx: Record<string, string> = {}
-        const extraPrompts: string[] = []
-        for (const { value } of contributions) {
-          if (!value || typeof value !== "object") continue
-          const c = value as SpawnChildContribution
-          for (const [k, v] of Object.entries(c.tags ?? {})) {
-            if (!RESERVED_SYSTEM_TAGS.has(k)) pluginTags[k] = v
+        const spawnBody = Effect.gen(function* () {
+          const contributions = yield* each((p) => (p.onSpawnChild ? lift(p.id, () => p.onSpawnChild!(wctx(p, parent), req)) : undefined))
+          const pluginTags: Record<string, string> = {}
+          const pluginCtx: Record<string, string> = {}
+          const extraPrompts: string[] = []
+          for (const { value } of contributions) {
+            if (!value || typeof value !== "object") continue
+            const c = value as SpawnChildContribution
+            for (const [k, v] of Object.entries(c.tags ?? {})) {
+              if (!RESERVED_SYSTEM_TAGS.has(k)) pluginTags[k] = v
+            }
+            Object.assign(pluginCtx, c.requestContext ?? {})
+            if (typeof c.extraPrompt === "string" && c.extraPrompt.trim()) extraPrompts.push(c.extraPrompt.trim())
           }
-          Object.assign(pluginCtx, c.requestContext ?? {})
-          if (typeof c.extraPrompt === "string" && c.extraPrompt.trim()) extraPrompts.push(c.extraPrompt.trim())
-        }
-        const boardChannel = plugins.some((p) => p.id === "board") ? `tree-${root}` : undefined
-        const childTags: Record<string, string> = {
-          ...safeUserTags,
-          ...pluginTags,
-          ...(boardChannel ? { "sbx.board_channel": boardChannel } : {}),
-          ...(options.harness ? { harness: options.harness } : {}),
-          "sbx.parent": parentName,
-          "sbx.root": root,
-          "sbx.depth": String(childDepth),
-        }
-        const fullPrompt = [options.prompt?.trim(), ...extraPrompts].filter(Boolean).join("\n\n") || undefined
-        const reqCtx: Record<string, string> = {
-          ...(currentSandboxRequestContext() ?? {}),
-          ...pluginCtx,
-          ...(fullPrompt ? { prompt: fullPrompt } : {}),
-          ...(options.harness ? { harness: options.harness } : {}),
-        }
-        yield* wakeWithOptions(
-          childName,
-          {
-            open: false,
-            tags: childTags,
-            owner: parent.owner || me(),
-            ...(Object.keys(reqCtx).length ? { requestContext: reqCtx } : {}),
-            ...(options.waitSetup ? { waitSetup: true } : {}),
-          },
-          true,
+          const boardChannel = plugins.some((p) => p.id === "board") ? `tree-${root}` : undefined
+          const childTags: Record<string, string> = {
+            ...safeUserTags,
+            ...pluginTags,
+            ...(boardChannel ? { "sbx.board_channel": boardChannel } : {}),
+            ...(options.harness ? { harness: options.harness } : {}),
+            "sbx.parent": parentName,
+            "sbx.root": root,
+            "sbx.depth": String(childDepth),
+          }
+          const fullPrompt = [options.prompt?.trim(), ...extraPrompts].filter(Boolean).join("\n\n") || undefined
+          const reqCtx: Record<string, string> = {
+            ...(currentSandboxRequestContext() ?? {}),
+            ...pluginCtx,
+            ...(fullPrompt ? { prompt: fullPrompt } : {}),
+            ...(options.harness ? { harness: options.harness } : {}),
+          }
+          yield* wakeWithOptions(
+            childName,
+            {
+              open: false,
+              tags: childTags,
+              owner: parent.owner || me(),
+              ...(Object.keys(reqCtx).length ? { requestContext: reqCtx } : {}),
+              ...(options.waitSetup ? { waitSetup: true } : {}),
+            },
+            true,
+          )
+
+          // Best-effort T3 sandbox link from parent -> child when [t3_link] sandboxes = true.
+          const t3LinkPlugin = plugins.find((p) => p.id === "t3-link")
+          const linkCmd = t3LinkPlugin?.commands?.find((c) => c.name === "t3-link sandbox add" && c.remote)
+          if (t3LinkPlugin && linkCmd) {
+            yield* Effect.tryPromise({
+              try: () => Promise.resolve(linkCmd.run(commandContext(t3LinkPlugin), { values: {}, positionals: [parentName, childName] })),
+              catch: asSbx("t3-link"),
+            }).pipe(Effect.catch((e) => Effect.sync(() => say(`note: could not link T3 from ${parentName} to ${childName}: ${e.message}`))))
+          }
+
+          return { sandbox: store.get(childName)!, parent: parentName, root, depth: childDepth, ...(boardChannel ? { boardChannel } : {}) }
+        })
+
+        return yield* spawnBody.pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              const set = inFlightSpawnChildren.get(parentKey)
+              if (!set) return
+              set.delete(childName)
+              if (set.size === 0) inFlightSpawnChildren.delete(parentKey)
+            }),
+          ),
         )
-
-        // Best-effort T3 sandbox link from parent -> child when [t3_link] sandboxes = true.
-        const t3LinkPlugin = plugins.find((p) => p.id === "t3-link")
-        const linkCmd = t3LinkPlugin?.commands?.find((c) => c.name === "t3-link sandbox add" && c.remote)
-        if (t3LinkPlugin && linkCmd) {
-          yield* Effect.tryPromise({
-            try: () => Promise.resolve(linkCmd.run(commandContext(t3LinkPlugin), { values: {}, positionals: [parentName, childName] })),
-            catch: asSbx("t3-link"),
-          }).pipe(Effect.catch((e) => Effect.sync(() => say(`note: could not link T3 from ${parentName} to ${childName}: ${e.message}`))))
-        }
-
-        return { sandbox: store.get(childName)!, parent: parentName, root, depth: childDepth, ...(boardChannel ? { boardChannel } : {}) }
       })
 
     const removing = (name: string, options: { keepSnapshot?: boolean; force?: boolean }) =>

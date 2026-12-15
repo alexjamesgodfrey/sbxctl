@@ -39,10 +39,14 @@ export const account = (who: string = me()): string => {
   return name
 }
 
+export const canonicalOwner = (who: string): string => who.trim().toLowerCase()
+
+export const sameOwner = (a: string | undefined, b: string | undefined): boolean =>
+  Boolean(a && b && canonicalOwner(a) === canonicalOwner(b))
+
 export const sandboxVisibleToCurrentCaller = (visibility: "profile" | "owner" | undefined, owner: string | undefined): boolean => {
   if (visibility !== "owner" || envOf("SBX_SERVED") !== "1" || envOf("SBX_PERSON_ADMIN") === "1") return true
-  if (!owner) return false
-  return account(owner) === account(me())
+  return sameOwner(owner, me())
 }
 
 /**

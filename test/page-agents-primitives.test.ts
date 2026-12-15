@@ -344,6 +344,71 @@ describe("spawn hierarchy, depth/child limits, owner visibility, and requestCont
     expect(removeOrder).toEqual([...removed])
     expect(await lsViaCli(adminEnv)).toEqual([])
   })
+
+  test("rejects lossy account collisions on visibility=owner and serializes concurrent spawn child limits per parent", async () => {
+    let failHook = false
+    const racePlugin: SandboxPlugin = {
+      id: "race-hook",
+      kind: "tool",
+      onSpawnChild: async () => {
+        await Bun.sleep(35)
+        if (failHook) throw new Error("boom in hook")
+        return {}
+      },
+    }
+    const fake = fakeProvider()
+    const root = rootFromInput("race.ts", {
+      defaultProfile: "agents",
+      profiles: {
+        agents: {
+          provider: fake.definition,
+          plugins: [racePlugin],
+          visibility: "owner",
+          maxDepth: 2,
+          maxChildren: 1,
+        },
+      },
+    })
+    const profile = root.profile("agents")
+    const store = new state.Store(":memory:")
+    const runEngine = <A>(person: string, fn: (e: Engine) => Effect.Effect<A, SbxErrorType>) =>
+      withRequestContext(
+        { env: { ...process.env, SBX_SERVED: "1", SBX_USER: person }, stdout: [], stderr: [], root },
+        () => Effect.runPromise(makeEngine(profile, store).pipe(Effect.flatMap(fn), Effect.provide(fake.layer))),
+      )
+
+    const longA = `user-${"a".repeat(30)}-one`
+    const longB = `user-${"a".repeat(30)}-two`
+    await runEngine("alice.foo", (e) => e.up("dot-parent", { open: false }))
+    await runEngine(longA, (e) => e.up("long-box", { open: false }))
+
+    // `alice-foo` and `longB` share `account()` values with `alice.foo` and `longA` but must not see them.
+    await expect(runEngine("alice-foo", (e) => e.children("dot-parent"))).rejects.toThrow(/no sandbox named/)
+    await expect(runEngine("alice-foo", (e) => e.rm("dot-parent", { force: true }))).rejects.toThrow(/no sandbox named/)
+    await expect(runEngine(longB, (e) => e.rm("long-box", { force: true }))).rejects.toThrow(/no sandbox named/)
+    await expect(runEngine("alice.foo", (e) => e.children("dot-parent"))).resolves.toEqual([])
+
+    // Concurrent spawn calls against maxChildren=1 must admit at most 1 child even with async onSpawnChild hooks.
+    const results = await Promise.allSettled([
+      runEngine("alice.foo", (e) => e.spawn("dot-parent", { name: "race-c1" })),
+      runEngine("alice.foo", (e) => e.spawn("dot-parent", { name: "race-c2" })),
+      runEngine("alice.foo", (e) => e.spawn("dot-parent", { name: "race-c3" })),
+    ])
+    const fulfilled = results.filter((r) => r.status === "fulfilled")
+    const rejected = results.filter((r) => r.status === "rejected") as Array<PromiseRejectedResult>
+    expect(fulfilled.length).toBe(1)
+    expect(rejected.length).toBe(2)
+    for (const r of rejected) expect(String(r.reason)).toContain("child_limit_reached")
+    expect((await runEngine("alice.foo", (e) => e.children("dot-parent"))).length).toBe(1)
+
+    // Failed spawn releases its reserved slot so a subsequent spawn succeeds.
+    await runEngine(longA, (e) => e.up("recover-parent", { open: false }))
+    failHook = true
+    await expect(runEngine(longA, (e) => e.spawn("recover-parent", { name: "rec-fail" }))).rejects.toThrow(/boom in hook/)
+    failHook = false
+    const rec = await runEngine(longA, (e) => e.spawn("recover-parent", { name: "rec-ok" }))
+    expect(rec.sandbox.name).toBe("rec-ok")
+  })
 })
 
 describe("server integration: delegator auth, body.context, v1 sandbox spawn/rm, and owner telemetry/connect/dashboard", () => {
@@ -412,6 +477,24 @@ describe("server integration: delegator auth, body.context, v1 sandbox spawn/rm,
         owner: "bob",
         rev: 1,
       },
+      {
+        name: "alice-dot-box",
+        profile: "agents",
+        repo: null,
+        branch: null,
+        workdir: "/work/alice-dot-box",
+        status: "awake",
+        instanceId: "inst-alice-dot",
+        snapshotId: null,
+        snapshotHistory: [],
+        createdAt: 1_800_000_000,
+        wokeAt: 1_800_000_010,
+        sleptAt: null,
+        plugins: { core: { provider: "modal" } },
+        kind: "dev",
+        owner: "alice.alt",
+        rev: 1,
+      },
     ]
     writeFileSync(join(worldDir, "records.json"), JSON.stringify(records))
 
@@ -463,6 +546,15 @@ describe("server integration: delegator auth, body.context, v1 sandbox spawn/rm,
         reportedAt: new Date().toISOString(),
         hardware: hwFixture(20),
         sessions: [{ source: "rex", sessionId: "s-bob", recordId: "r-b", app: "agent", state: "working", kind: null, progress: 50, title: "bob", msg: null, label: "bob", pid: null, cwd: "/work", updatedAt: new Date().toISOString() }],
+      },
+    )
+    await tStore.ingest(
+      { profile: "agents", sandbox: "alice-dot-box", owner: "alice.alt", bootId: "b-dot", iat: tNow, exp: tNow + 300 },
+      {
+        event: "sample",
+        reportedAt: new Date().toISOString(),
+        hardware: hwFixture(30),
+        sessions: [{ source: "rex", sessionId: "s-dot", recordId: "r-d", app: "agent", state: "working", kind: null, progress: 50, title: "dot", msg: null, label: "dot", pid: null, cwd: "/work", updatedAt: new Date().toISOString() }],
       },
     )
     await tStore.close()
@@ -576,6 +668,28 @@ if (cmd === "_records") {
       // Bob sees only bob-box on dashboard.
       const dashBob = await fetch(`${base}/v1/dashboard/sandboxes`, { headers: { authorization: `Bearer ${bobJwt}` } })
       expect(((await dashBob.json()) as { sandboxes: Array<{ name: string }> }).sandboxes.map((s) => s.name)).toEqual(["bob-box"])
+
+      // Distinct delegated identities `alice.alt` and `alice-alt` normalize to the same `account()`,
+      // yet must NOT access each other's sandboxes across dashboard, telemetry, connect, or delete.
+      const dotJwt = makeUserJwt("alice.alt")
+      const dashAltJwt = makeUserJwt("alice-alt")
+      const dashDot = await fetch(`${base}/v1/dashboard/sandboxes`, { headers: { authorization: `Bearer ${dotJwt}` } })
+      expect(((await dashDot.json()) as { sandboxes: Array<{ name: string }> }).sandboxes.map((s) => s.name)).toEqual(["alice-dot-box"])
+      const dashAlt = await fetch(`${base}/v1/dashboard/sandboxes`, { headers: { authorization: `Bearer ${dashAltJwt}` } })
+      expect(((await dashAlt.json()) as { sandboxes: Array<{ name: string }> }).sandboxes.map((s) => s.name)).toEqual([])
+      const telAltList = await fetch(`${base}/v1/telemetry?profile=agents`, { headers: { authorization: `Bearer ${dashAltJwt}` } })
+      expect(((await telAltList.json()) as { sandboxes: Array<{ sandbox: string }> }).sandboxes.map((s) => s.sandbox)).toEqual([])
+      const connAltDot = await fetch(`${base}/v1/connect`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${dashAltJwt}`, "content-type": "application/json" },
+        body: JSON.stringify({ profile: "agents", sandbox: "alice-dot-box", port: 8080 }),
+      })
+      expect(connAltDot.status).toBe(404)
+      const telDelOther = await fetch(`${base}/v1/telemetry/alice-dot-box?profile=agents`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${dashAltJwt}` },
+      })
+      expect(telDelOther.status).toBe(403)
 
       // Sandbox v1 token may call spawn, children, rm on max_depth > 0 profile with SBX_SERVED=1, SBX_USER=alice, non-admin.
       const sbxToken = signSandboxToken({ profile: "agents", sandbox: "alice-box", owner: "alice", bootId: "b-alice", ttlSeconds: 300 }, signingKey)
