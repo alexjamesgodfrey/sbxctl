@@ -226,6 +226,8 @@ export interface ProfileInput {
   /** True: every wake starts from the profile's image, as a new sandbox does, and not from the
    * snapshot the last one left: for a sandbox that wakes to run the profile's start command. */
   readonly fresh?: boolean
+  /** True: allow a sandbox to resize itself from inside via its own `sbx resize` (through the control plane; default false). */
+  readonly selfResize?: boolean
   /** A new sandbox for each run of the start command, on a cron line ([schedule]). */
   readonly schedule?: ProfileSchedule
   readonly endpoint?: CoreSettings["endpoint"]
@@ -421,6 +423,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > 5) refuse(`maxDepth must be an integer between 0 and 5, got ${JSON.stringify(maxDepth)}`)
   const maxChildren = pick("maxChildren") ?? from("maxChildren") ?? 4
   if (!Number.isInteger(maxChildren) || maxChildren < 0 || maxChildren > 32) refuse(`maxChildren must be an integer between 0 and 32, got ${JSON.stringify(maxChildren)}`)
+  const selfResize = pick("selfResize") ?? from("selfResize")
+  if (selfResize !== undefined && typeof selfResize !== "boolean") refuse(`selfResize is true or false, not ${JSON.stringify(selfResize)}`)
   const gateway: Gateway | undefined = pick("gateway") ?? base?.gateway
   if (gateway !== undefined && gateway.public !== undefined && typeof gateway.public !== "boolean") refuse(`gateway public is true or false, got ${JSON.stringify(gateway.public)}`)
   if (gateway !== undefined && gateway.hosts !== undefined && gateway.hosts !== "flat" && gateway.hosts !== "subdomain") refuse(`gateway hosts is "flat" or "subdomain", got ${JSON.stringify(gateway.hosts)}`)
@@ -486,6 +490,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       ...(repo && (pick("repoSetup") ?? from("repoSetup")) === true ? { repoSetup: true } : {}),
       ...((pick("sandboxControlUrl") ?? from("sandboxControlUrl")) ? { sandboxControlUrl: (pick("sandboxControlUrl") ?? from("sandboxControlUrl"))! } : {}),
       ...((pick("fresh") ?? from("fresh")) === true ? { fresh: true } : {}),
+      ...(selfResize === true ? { selfResize: true } : {}),
       ...(input.endpoint ? { endpoint: input.endpoint } : {}),
       ...((pick("schedule") ?? from("schedule")) ? { schedule: (pick("schedule") ?? from("schedule"))! } : {}),
       repos,

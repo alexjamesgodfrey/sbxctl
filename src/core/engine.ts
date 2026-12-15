@@ -20,9 +20,19 @@ import { orderedSteps } from "./image.ts"
 import type {
   Awaitable, CommandContext, ExecResult, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
-import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type ProviderInstance } from "./provider.ts"
+import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
 import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
+import {
+  effectiveResourcesOf,
+  parseCpu,
+  parseMemoryMiB,
+  resourceOverrideOf,
+  runningResourcesOf,
+  toCoreSize,
+  type ResourceOverride,
+  type SandboxResources,
+} from "./resources.ts"
 import { emitControlBootEvent, runWithQuietStdout, served, servedAdmin, type PersonInfo } from "./served.ts"
 import { account, finishing, makeSharing, mcpServersFor, me, sandboxVisibleToCurrentCaller } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
@@ -215,8 +225,32 @@ export interface UpOptions {
   readonly onFirstBoot?: (firstBoot: boolean) => void
   /** Override the recorded owner when creating a child sandbox (`spawn`). */
   readonly owner?: string
+  /** Override vCPU count for this sandbox (saved per-sandbox on create or wake when asleep). */
+  readonly cpu?: number
+  /** Override memory size in MiB for this sandbox (saved per-sandbox on create or wake when asleep). */
+  readonly memoryMiB?: number
+  /** Pre-staged resources returned by `SandboxProviderShape.prepare` (used internally by `resize`). */
+  readonly prepared?: PreparedInstance
   /** Non-persisted per-request context passed into plugin hooks for this boot only. */
   readonly requestContext?: Readonly<Record<string, string>>
+}
+
+export interface ResizeOptions {
+  readonly cpu?: number
+  readonly memoryMiB?: number
+  readonly reset?: boolean
+  readonly wake?: boolean
+  readonly waitSetup?: boolean
+  readonly open?: boolean
+}
+
+export interface ResizeResult {
+  readonly sandbox: string
+  readonly changed: boolean
+  readonly before: SandboxResources
+  readonly resources: SandboxResources
+  readonly snapshotId: string | null
+  readonly status: Sandbox["status"]
 }
 
 export interface SpawnOptions {
@@ -347,6 +381,28 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             argv: own ? argv : ["--provider", provider.name, ...argv],
             ...(person ? { person } : {}),
           }),
+        catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
+      })
+    /** Stream stderr progress from `/v1/run` while capturing a command's `--json` stdout document. */
+    const askStreamJson = <A>(argv: ReadonlyArray<string>, person?: PersonInfo) =>
+      Effect.tryPromise({
+        try: async () => {
+          let stdout = ""
+          const res = await askControl(
+            control!.url,
+            { profile: profile.name, argv: own ? argv : ["--provider", provider.name, ...argv], ...(person ? { person } : {}) },
+            {
+              stdout: (chunk) => { stdout += chunk },
+              stderr: (chunk) => void process.stderr.write(chunk),
+            },
+          )
+          if (res.exit !== 0) throw fail(`${profile.name}'s control plane did not finish \`sbx ${argv[0]}\`: what it said is above`)
+          try {
+            return JSON.parse(stdout) as A
+          } catch (cause) {
+            throw fail(`${profile.name}'s control plane returned malformed JSON for \`sbx ${argv[0]}\``, cause)
+          }
+        },
         catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
       })
     // The repo whose config the person trusted: the one that defines the profile, or the main repo
@@ -1043,6 +1099,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             : options.snapshot !== undefined && !options.snapshot.trim()
               ? Effect.fail(fail("snapshot id must not be empty"))
               : Effect.gen(function* () {
+                  if (options.cpu !== undefined) {
+                    yield* Effect.try({ try: () => parseCpu(options.cpu!), catch: asSbx("cpu") })
+                  }
+                  if (options.memoryMiB !== undefined) {
+                    yield* Effect.try({ try: () => parseMemoryMiB(options.memoryMiB!), catch: asSbx("memory") })
+                  }
                   if (options.reserveKey !== undefined) {
                     yield* Effect.try({ try: () => validateReserveKey(options.reserveKey!, "--reserve-key"), catch: asSbx("reserve key") })
                   }
@@ -1141,6 +1203,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.branch ? ["--branch", options.branch] : []),
             ...(options.snapshot ? ["--snapshot", options.snapshot] : []),
             ...(options.reserveKey ? ["--reserve-key", options.reserveKey] : []),
+            ...(options.cpu !== undefined ? ["--cpu", String(options.cpu)] : []),
+            ...(options.memoryMiB !== undefined ? ["--memory", String(options.memoryMiB)] : []),
             ...Object.entries(options.tags ?? {}).flatMap(([key, value]) => ["--tag", `${key}=${value}`]),
             ...(options.waitSetup ? ["--wait-setup"] : []),
             ...(options.start === false ? ["--no-start"] : []),
@@ -1239,9 +1303,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           // And if what it would start from can't be used (an image built ahead on another base).
           if (!options.scratch && !options.snapshot) yield* memoizedStartSpec()
           sandbox = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`, { owner: options.owner ?? me(), kind: options.kind ?? "dev" })
+          const initialOverride: ResourceOverride | null =
+            options.cpu !== undefined || options.memoryMiB !== undefined
+              ? { ...(options.cpu !== undefined ? { cpu: options.cpu } : {}), ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : {}) }
+              : null
+          const initialRes = { cpu: initialOverride?.cpu ?? settings.cpu, memoryMiB: initialOverride?.memoryMiB ?? settings.memoryMiB }
           notes(name).set({
             provider: provider.name,
-            resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB },
+            ...(initialOverride ? { size: toCoreSize(initialOverride) } : {}),
+            resources: { cpu: initialRes.cpu, memory_mb: initialRes.memoryMiB },
             ...(options.repos?.length ? { repos: uniqueRepos(options.repos) } : {}),
             ...(options.scratch ? { scratch: options.scratch.plugin } : {}),
           })
@@ -1285,6 +1355,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           already = null
         }
         if (already) {
+          if (options.cpu !== undefined || options.memoryMiB !== undefined) {
+            const cur = runningResourcesOf(sandbox, { cpu: settings.cpu, memoryMiB: settings.memoryMiB })
+            const wantCpu = options.cpu ?? cur.cpu
+            const wantMem = options.memoryMiB ?? cur.memoryMiB
+            if (wantCpu !== cur.cpu || wantMem !== cur.memoryMiB) {
+              return yield* fail(
+                `${name} is already awake at ${cur.cpu} CPU / ${cur.memoryMiB} MiB: run \`sbx resize ${name}${options.cpu !== undefined ? ` --cpu ${options.cpu}` : ""}${options.memoryMiB !== undefined ? ` --memory ${options.memoryMiB}` : ""}\` to resize it`,
+              )
+            }
+          }
           options.onFirstBoot?.(false)
           say(`${name} is already awake`)
           if (unseen) return
@@ -1298,6 +1378,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         if (sandbox.status === "awake") {
           sandbox = yield* settle(sandbox, 600).pipe(Effect.mapError((e) => fail(`${name}'s instance stopped and the snapshot it left isn't there yet (${e.message}); try again shortly`)))
+        }
+        if (options.cpu !== undefined || options.memoryMiB !== undefined) {
+          const prevSize = resourceOverrideOf(sandbox)
+          const nextSize: ResourceOverride = {
+            ...(options.cpu !== undefined ? { cpu: options.cpu } : prevSize?.cpu !== undefined ? { cpu: prevSize.cpu } : {}),
+            ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : prevSize?.memoryMiB !== undefined ? { memoryMiB: prevSize.memoryMiB } : {}),
+          }
+          const nextRes = { cpu: nextSize.cpu ?? settings.cpu, memoryMiB: nextSize.memoryMiB ?? settings.memoryMiB }
+          notes(name).set({ size: toCoreSize(nextSize), resources: { cpu: nextRes.cpu, memory_mb: nextRes.memoryMiB } })
+          sandbox = store.get(name)!
         }
 
         const t0 = Date.now()
@@ -1328,6 +1418,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // Pipeline guestBundle assembly (e.g. Tailscale key minting, lazyvim tar) concurrently with
         // provider.create(), which only needs `spec`. Clean up any created instance + brand-new store
         // entry if guestBundle fails or the fiber is interrupted before boot begins.
+        const res = effectiveResourcesOf(sandbox, { cpu: settings.cpu, memoryMiB: settings.memoryMiB })
         const bundleDeferred = yield* Deferred.make<GuestBundle, SbxError>()
         let compactPayload: string | undefined
         let createdInstance: ProviderInstance | undefined
@@ -1343,11 +1434,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               image: from ? { spec: from } : { snapshot: sandbox.snapshotId! },
               command: useStdinBoot ? bootFromStdin() : waitThenBoot(bootId),
               spec,
-              cpu: settings.cpu,
-              memoryMiB: settings.memoryMiB,
+              cpu: res.cpu,
+              memoryMiB: res.memoryMiB,
               timeoutSeconds: Math.round(settings.timeoutHours * 3600),
               ...(settings.region ? { region: settings.region } : {}),
               ...(options.reserveKey ? { reserveKey: options.reserveKey } : {}),
+              ...(options.prepared ? { prepared: options.prepared } : {}),
               getCompactBundle: () =>
                 promise(
                   Deferred.await(bundleDeferred).pipe(
@@ -1372,7 +1464,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const wokeAt = Date.now() / 1000
         store.update(name, { instanceId: instance.id, status: "awake", wokeAt })
         notes(name).set({
-          resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB },
+          resources: { cpu: res.cpu, memory_mb: res.memoryMiB },
           boot: { id: instance.id, at: wokeAt, ...(options.unattended ? { unattended: true } : {}) },
         })
         if (options.unattended) yield* sharing.flush(name)
@@ -2184,6 +2276,241 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             )
             .pipe(Effect.map((v) => v!))
 
+    /** Change a sandbox's CPU/memory: stages compute while awake, then snapshots, sleeps, and wakes in the new sandbox. */
+    const resize = (name: string, options: ResizeOptions = {}): Effect.Effect<ResizeResult, SbxError> =>
+      Effect.gen(function* () {
+        if (options.reset && (options.cpu !== undefined || options.memoryMiB !== undefined)) {
+          return yield* fail(`--reset returns ${name} to its profile's default size; leave out --cpu and --memory with it`)
+        }
+        if (!options.reset && options.cpu === undefined && options.memoryMiB === undefined) {
+          return yield* fail(`give --cpu, --memory, or --reset to change ${name}'s size`)
+        }
+        const parsedCpu = options.cpu !== undefined ? yield* Effect.try({ try: () => parseCpu(options.cpu!), catch: asSbx("cpu") }) : undefined
+        const parsedMem = options.memoryMiB !== undefined ? yield* Effect.try({ try: () => parseMemoryMiB(options.memoryMiB!), catch: asSbx("memory") }) : undefined
+        const callerRaw = envOf("SBX_SANDBOX_CALLER")
+        if (callerRaw) {
+          if (settings.selfResize !== true) {
+            return yield* fail(`resizing from inside a sandbox is disabled for profile ${profile.name} ([sandbox] self_resize = false)`)
+          }
+          let callerSandbox = ""
+          try {
+            callerSandbox = String((JSON.parse(callerRaw) as { sandbox?: unknown })?.sandbox ?? "")
+          } catch {
+            return yield* fail("invalid sandbox caller context")
+          }
+          if (!callerSandbox || callerSandbox !== name) {
+            return yield* fail(`sandbox ${callerSandbox || "(unknown)"} may only resize itself, not ${name}`)
+          }
+        }
+
+        if (control) {
+          const person: PersonInfo = {}
+          const brought = yield* eachParallel((p) =>
+            p.bring
+              ? lift(p.id, () => p.bring!(pctx)).pipe(
+                  Effect.catch((e) =>
+                    Effect.sync(() => {
+                      say(`warning: what you bring to the sandbox: ${e.message}`)
+                      return undefined
+                    }),
+                  ),
+                )
+              : undefined,
+          )
+          for (const { value } of brought) if (value) Object.assign(person, value)
+          const wasAwake = store.get(name)?.status === "awake"
+          const res = yield* askStreamJson<{
+            readonly changed: boolean
+            readonly before: SandboxResources
+            readonly resources: SandboxResources
+            readonly snapshotId: string | null
+          }>(
+            [
+              "resize",
+              name,
+              ...(options.reset ? ["--reset"] : []),
+              ...(parsedCpu !== undefined ? ["--cpu", String(parsedCpu)] : []),
+              ...(parsedMem !== undefined ? ["--memory", String(parsedMem)] : []),
+              ...(options.wake === false ? ["--no-wake"] : []),
+              ...(options.waitSetup ? ["--wait-setup"] : []),
+              "--no-open",
+              "--json",
+            ],
+            person,
+          )
+          yield* sharing.refresh(name)
+          const sandbox = store.get(name)
+          if (!sandbox || sandbox.profile !== profile.name) return yield* fail(`${name} is not among ${profile.name}'s sandboxes after all`)
+          if (options.wake !== false && sandbox.status === "awake" && (res.changed || !wasAwake)) {
+            const instance = yield* running(sandbox)
+            if (!instance) return yield* fail(`${name} did not stay awake`)
+            store.local(name, "core").set({ admitted: instance.id })
+            yield* introduce(sandbox, instance, { pair: false, open: options.open ?? true }, false, sandbox.kind === "preview")
+            if (!acting) yield* printInfo(sandbox, instance)
+          }
+          return {
+            sandbox: name,
+            changed: res.changed,
+            before: res.before,
+            resources: res.resources,
+            snapshotId: res.snapshotId,
+            status: sandbox.status,
+          }
+        }
+
+        return yield* sharing
+          .exclusive(
+            name,
+            "resizing",
+            Effect.gen(function* () {
+              let sandbox = yield* need(name)
+              let instance = yield* running(sandbox)
+              if (instance && notes(name).get().stopping === instance.id) {
+                yield* sleeping(name, "an earlier sleep stopped it and did not finish")
+                sandbox = yield* need(name)
+                instance = null
+              }
+              const defaults: SandboxResources = { cpu: settings.cpu, memoryMiB: settings.memoryMiB }
+              const prevOverride = resourceOverrideOf(sandbox)
+              const nextOverride: ResourceOverride | null = options.reset
+                ? null
+                : {
+                    ...(parsedCpu !== undefined ? { cpu: parsedCpu } : prevOverride?.cpu !== undefined ? { cpu: prevOverride.cpu } : {}),
+                    ...(parsedMem !== undefined ? { memoryMiB: parsedMem } : prevOverride?.memoryMiB !== undefined ? { memoryMiB: prevOverride.memoryMiB } : {}),
+                  }
+              const target: SandboxResources = {
+                cpu: nextOverride?.cpu ?? defaults.cpu,
+                memoryMiB: nextOverride?.memoryMiB ?? defaults.memoryMiB,
+              }
+              const before: SandboxResources = instance ? runningResourcesOf(sandbox, defaults) : effectiveResourcesOf(sandbox, defaults)
+              const changed = before.cpu !== target.cpu || before.memoryMiB !== target.memoryMiB
+              const persistSize = () => {
+                notes(name).set({
+                  size: toCoreSize(nextOverride),
+                  resources: { cpu: target.cpu, memory_mb: target.memoryMiB },
+                })
+              }
+
+              // Case 1: Already awake at the target size.
+              if (instance && !changed) {
+                persistSize()
+                yield* sharing.flush(name)
+                say(`${name} is already ${target.cpu} CPU, ${target.memoryMiB} MiB`)
+                return {
+                  sandbox: name,
+                  changed: false,
+                  before,
+                  resources: target,
+                  snapshotId: sandbox.snapshotId,
+                  status: sandbox.status,
+                }
+              }
+
+              // Case 2: Not currently awake (asleep, new, or crashed).
+              if (!instance) {
+                if (sandbox.status === "awake") sandbox = yield* settle(sandbox, 120)
+                persistSize()
+                yield* sharing.flush(name)
+                if (options.wake !== false) {
+                  say(
+                    changed
+                      ? `resizing ${name}: ${before.cpu} CPU / ${before.memoryMiB} MiB → ${target.cpu} CPU / ${target.memoryMiB} MiB`
+                      : `waking ${name} (already ${target.cpu} CPU / ${target.memoryMiB} MiB)`,
+                  )
+                  yield* waking(name, {
+                    open: options.open ?? true,
+                    pair: false,
+                    resume: true,
+                    ...(sandbox.snapshotId !== null ? { start: false } : {}),
+                    ...(options.waitSetup ? { waitSetup: true } : {}),
+                  })
+                } else {
+                  say(`resized ${name} to ${target.cpu} CPU, ${target.memoryMiB} MiB (applies on next wake)`)
+                }
+                const after = store.get(name)!
+                return {
+                  sandbox: name,
+                  changed,
+                  before,
+                  resources: target,
+                  snapshotId: after.snapshotId,
+                  status: after.status,
+                }
+              }
+
+              // Case 3: Awake and changing size.
+              if (!provider.capabilities.has("snapshots")) {
+                return yield* fail(`the ${provider.name} provider does not support snapshots, which resizing an awake sandbox needs`)
+              }
+              say(`resizing ${name}: ${before.cpu} CPU / ${before.memoryMiB} MiB → ${target.cpu} CPU / ${target.memoryMiB} MiB`)
+              if (options.wake === false) {
+                yield* sleeping(name, `resizing to ${target.cpu} CPU, ${target.memoryMiB} MiB`)
+                persistSize()
+                yield* sharing.flush(name)
+                const after = store.get(name)!
+                return {
+                  sandbox: name,
+                  changed: true,
+                  before,
+                  resources: target,
+                  snapshotId: after.snapshotId,
+                  status: after.status,
+                }
+              }
+
+              // Pre-stage as much as possible while the old instance is still running.
+              const wakeFlags = { firstBoot: false, planning: false, unattended: false, skipStart: true }
+              const spec = yield* sandboxSpec(sandbox, wakeFlags)
+              yield* sharing.holding(name)
+              const prepared = provider.prepare
+                ? yield* provider.prepare(
+                    {
+                      name: instanceName(name),
+                      currentInstanceId: instance.id,
+                      ...(sandbox.snapshotId ? { baseSnapshotId: sandbox.snapshotId } : {}),
+                      spec,
+                      cpu: target.cpu,
+                      memoryMiB: target.memoryMiB,
+                      timeoutSeconds: Math.round(settings.timeoutHours * 3600),
+                      ...(settings.region ? { region: settings.region } : {}),
+                    },
+                    { announceBuild: say },
+                  )
+                : null
+
+              yield* Effect.gen(function* () {
+                yield* sharing.holding(name)
+                yield* sleeping(name, `resizing to ${target.cpu} CPU, ${target.memoryMiB} MiB`)
+                const slept = store.get(name)!
+                if (!slept.snapshotId) {
+                  return yield* fail(`${name} went to sleep without leaving a snapshot to wake in the resized sandbox`)
+                }
+                persistSize()
+                yield* sharing.flush(name)
+                yield* waking(name, {
+                  open: options.open ?? true,
+                  pair: false,
+                  resume: true,
+                  start: false,
+                  ...(options.waitSetup ? { waitSetup: true } : {}),
+                  ...(prepared ? { prepared } : {}),
+                })
+              }).pipe(Effect.ensuring(prepared ? prepared.release : Effect.void))
+
+              const after = store.get(name)!
+              return {
+                sandbox: name,
+                changed: true,
+                before,
+                resources: target,
+                snapshotId: after.snapshotId,
+                status: after.status,
+              }
+            }),
+          )
+          .pipe(Effect.map((v) => v!))
+      })
+
     /** Upload the current setup scripts to a running sandbox and run them now. */
     const runSetup = (name: string): Effect.Effect<{ readonly code: number; readonly log: string }, SbxError> =>
       Effect.gen(function* () {
@@ -2398,6 +2725,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // One that has a snapshot wakes from it, whatever a new one would start from: a plugin's
         // refusal of that is not about this sandbox.
         const image = yield* flags.firstBoot ? startSpec : startSpec.pipe(Effect.catch(() => Effect.succeed(imageSpec())))
+        const res = effectiveResourcesOf(sandbox, { cpu: settings.cpu, memoryMiB: settings.memoryMiB })
         return {
           sandbox: name,
           profile: profile.name,
@@ -2405,7 +2733,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           repo: sandbox.repo,
           repos: extraRepos(sandbox, settings.repos),
           image: { base: image.base, steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })), ...(image.prebuilt !== undefined ? { prebuilt: image.prebuilt } : {}) },
-          resources: { cpu: settings.cpu, memoryMiB: settings.memoryMiB, timeoutHours: settings.timeoutHours, lifetimeLimit: provider.lifetimeLimit !== false, ...(settings.region ? { region: settings.region } : {}) },
+          resources: { cpu: res.cpu, memoryMiB: res.memoryMiB, timeoutHours: settings.timeoutHours, lifetimeLimit: provider.lifetimeLimit !== false, ...(settings.region ? { region: settings.region } : {}) },
           spec,
           guest: { env: bundle.env, oneShot: bundle.secretNames, files: [...bundle.files.keys()].sort() },
         }
@@ -2991,7 +3319,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     })
 
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, setup, runSetup, runWelcome, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, pull: sharing.pull, schedule, tag, repos, wakeDue, scheduledRuns, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, pull: sharing.pull, schedule, tag, repos, wakeDue, scheduledRuns, lastRun,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

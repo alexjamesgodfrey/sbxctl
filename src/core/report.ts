@@ -7,6 +7,7 @@ import { gatewayUrls } from "../control/gateway.ts"
 import { providersOf, type ProfileConfig, type Root } from "./config.ts"
 import { extraRepos } from "./host.ts"
 import { publishedPorts } from "./plugin.ts"
+import { reportedResourcesOf, type SandboxResources } from "./resources.ts"
 import type { Sandbox } from "./state.ts"
 import { tagsOf, type Tags } from "./tags.ts"
 import { nextWake, scheduleOf } from "./wake.ts"
@@ -97,6 +98,8 @@ export interface SandboxReport {
   tags: Tags
   /** Its environment in its maker's S3 Connect account ([s3]), once linked; else null. */
   s3EnvironmentId: string | null
+  /** Effective CPU and memory allocated to this sandbox, when known; omitted when unknown. */
+  resources?: SandboxResources
   /** Published port URLs served by the profile's gateway ([gateway]), when configured; omitted when none. */
   gateway?: Array<{ name: string; url: string }>
   /** How its start command ended the last time it ran ([start]): `exit` 0 is success, 124 with
@@ -139,6 +142,7 @@ const lastRunReport = (sandbox: Sandbox): SandboxReport["lastRun"] => {
 
 export const sandboxReport = (sandbox: Sandbox, profile?: Pick<ProfileConfig, "gateway" | "settings">): SandboxReport => {
   const gateway = profile?.gateway ? gatewayUrls(profile.gateway, sandbox.name, publishedPorts(profile.settings, sandbox.kind)) : []
+  const resources = reportedResourcesOf(sandbox, profile ? { cpu: profile.settings.cpu, memoryMiB: profile.settings.memoryMiB } : undefined)
   return {
     name: sandbox.name,
     profile: sandbox.profile,
@@ -156,6 +160,7 @@ export const sandboxReport = (sandbox: Sandbox, profile?: Pick<ProfileConfig, "g
     wake: wakeReport(sandbox),
     tags: tagsOf(sandbox.plugins.core?.tags),
     s3EnvironmentId: typeof sandbox.plugins.s3?.environmentId === "string" ? sandbox.plugins.s3.environmentId : null,
+    ...(resources ? { resources } : {}),
     ...(gateway.length ? { gateway } : {}),
     lastRun: lastRunReport(sandbox),
   }

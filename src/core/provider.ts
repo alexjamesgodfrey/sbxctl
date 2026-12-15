@@ -29,12 +29,31 @@ export interface CreateRequest {
   readonly region?: string
   /** Optional reservation key (`--reserve-key`) to claim/schedule only onto slots reserved with `--key`. */
   readonly reserveKey?: string
-  /**
-   * Optional lazy supplier of the compact gzip+base64 guest bundle (`encodeCompactPayload`),
+  /** Optional lazy supplier of the compact gzip+base64 guest bundle (`encodeCompactPayload`),
    * allowing providers to deliver the bundle during `create` (e.g. warm-standby `--claim`)
    * without a separate post-create upload exec round-trip.
    */
   readonly getCompactBundle?: () => Promise<string>
+  /** Pre-staged resources returned by `SandboxProviderShape.prepare` before the old instance stopped. */
+  readonly prepared?: PreparedInstance
+}
+
+/** Pre-staged compute/resources ready to be claimed by `create` after the old instance sleeps. */
+export interface PreparedInstance {
+  readonly token: unknown
+  readonly release: Effect.Effect<void, never>
+}
+
+export interface PrepareRequest {
+  readonly name: string
+  readonly currentInstanceId?: string
+  readonly baseSnapshotId?: string
+  readonly spec: SandboxSpec
+  readonly cpu: number
+  readonly memoryMiB: number
+  readonly timeoutSeconds: number
+  readonly region?: string
+  readonly reserveKey?: string
 }
 
 /** What an instance left behind when it stopped by itself: a snapshot, or why there is none. */
@@ -134,6 +153,13 @@ export interface SandboxProviderShape {
   readonly noExitSnapshotOnTerminate?: boolean
   /** True when `create` supports claiming/targeting keyed reservations (`sbx reserve --key` / `sbx up --reserve-key`). */
   readonly supportsReserveKey?: boolean
+  /**
+   * Optional pre-staging before stopping a running sandbox during `sbx resize`: allocate/boot compute
+   * at the target size and warm images, secrets, or blobs while the old instance stays awake.
+   * Returns `null` when nothing can be staged ahead of time. `release` cleans up unused resources if
+   * the swap fails or is aborted before `create` consumes them.
+   */
+  readonly prepare?: (request: PrepareRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<PreparedInstance | null, SbxError>
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
   /**
    * Capability `images`: build an image now, without starting anything from it, and say what the

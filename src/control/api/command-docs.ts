@@ -109,6 +109,20 @@ export const STDIN = {
       stdin.text = text(value)
     },
   },
+  /** `--cpu N`: vCPUs. */
+  cpu: {
+    schema: { type: "number", description: "vCPUs (e.g. 4, 8)" },
+    emit: (value: unknown, words: string[]) => {
+      words.push(`--cpu=${text(value)}`)
+    },
+  },
+  /** `--memory M`: memory size in MiB or with M/G units. */
+  memory: {
+    schema: { anyOf: [{ type: "integer" }, { type: "string" }], description: "memory in MiB (e.g. 16384) or with a unit (e.g. 16G)" },
+    emit: (value: unknown, words: string[]) => {
+      words.push(`--memory=${text(value)}`)
+    },
+  },
   /** `profile set NAME KEY -- VALUE`: any JSON value, written as TOML. */
   value: {
     schema: { description: 'the value: a string, number, boolean, list or table, as JSON ("modal", 60, true, ["a"], { "x": 1 })' },
@@ -176,6 +190,9 @@ const LAST_RUN: JsonSchema = open(
 /** A name and an address. */
 const NAMED_URL: JsonSchema = open({ name: str("what it is: a port's name, t3, rex ..."), url: str("its address") }, ["name", "url"])
 
+/** CPU and memory of a sandbox. */
+const RESOURCES: JsonSchema = open({ cpu: num("vCPUs"), memoryMiB: int("memory in MiB") }, ["cpu", "memoryMiB"], "its CPU and memory")
+
 /** A sandbox as `sbx ls --json` prints it (report.ts, SandboxReport). */
 const SANDBOX: JsonSchema = open(
   {
@@ -195,6 +212,7 @@ const SANDBOX: JsonSchema = open(
     wake: orNull(WAKE, "when it wakes by itself; null: only when someone wakes it"),
     tags: texts("what people and agents noted on it (`tag`), KEY: VALUE"),
     s3EnvironmentId: strOrNull("its environment in its maker's S3 Connect account ([s3]), once linked"),
+    resources: RESOURCES,
     gateway: list(NAMED_URL, "its published ports at the profile's gateway ([gateway]), which wake it when opened; absent without one"),
     lastRun: orNull(LAST_RUN, "how its start command ended the last time it ran ([start]); null: no start command, or no run of it has ended yet"),
   },
@@ -306,6 +324,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       noStart: "in a profile with a start command ([start]), do not run it on this boot",
       pair: "add it to this machine's apps again (T3, Rex): only when the person asks",
     },
+    stdin: { cpu: STDIN.cpu, memory: STDIN.memory },
     output: open({ sandbox: SANDBOX, urls: URLS }, ["sandbox", "urls"], "the sandbox once it is ready, and where it is reached"),
     idempotent: true,
     openWorld: true,
@@ -396,6 +415,27 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     params: { name: P.name, snapshot: "the snapshot to roll back to; without it, its current one", noWake: "leave it asleep afterwards", waitSetup: P.waitSetup },
     output: open({ sandbox: SANDBOX, snapshotId: str("the snapshot it was rolled back to"), urls: URLS }, ["sandbox", "snapshotId", "urls"], "the sandbox afterwards; `urls` is empty when it was not woken"),
     effect: "destroy",
+    openWorld: true,
+    long: true,
+  },
+  resize: {
+    title: "Change a sandbox's CPU or memory",
+    more: "Pre-stages compute/resources while the sandbox is still running, then snapshots, sleeps, and wakes that snapshot at the new size. Stops running processes during the swap and bills at the new size: run when the person asks.",
+    params: { name: P.name, reset: "return to the profile's default CPU and memory", noWake: "save the new size and leave it asleep afterwards", waitSetup: P.waitSetup },
+    stdin: { cpu: STDIN.cpu, memory: STDIN.memory },
+    output: open(
+      {
+        sandbox: SANDBOX,
+        before: RESOURCES,
+        resources: RESOURCES,
+        changed: bool("whether the size changed"),
+        snapshotId: strOrNull("the snapshot woken from or saved; null when none yet"),
+        urls: URLS,
+      },
+      ["sandbox", "before", "resources", "changed", "snapshotId", "urls"],
+      "the sandbox afterwards, its previous and current resources, and its addresses (`urls` is empty when asleep)",
+    ),
+    effect: "change",
     openWorld: true,
     long: true,
   },

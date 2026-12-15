@@ -29,7 +29,7 @@ import { uploadScript } from "../../core/guest.ts"
 import { say, sleep as hostSleep, sq } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, EgressRule, ExecResult, ImageSpec, SidecarSpec } from "../../core/plugin.ts"
-import { SandboxProvider, SbxError, type CreateRequest, type ExitSnapshot, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../../core/provider.ts"
+import { SandboxProvider, SbxError, type CreateRequest, type ExitSnapshot, type PreparedInstance, type PrepareRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../../core/provider.ts"
 import { describeSecret } from "../../core/secrets.ts"
 import { keySecret, makeTransport, type ExeCredentials, type ExeTransport } from "./client.ts"
 import guestPy from "./guest/guest.py" with { type: "text" }
@@ -844,6 +844,32 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     await Promise.allSettled(work)
   }
 
+  const EXE_PREPARED_TAG = Symbol("exe-prepared")
+  interface ExePrepared {
+    readonly tag: typeof EXE_PREPARED_TAG
+    readonly name: string
+    readonly sides: string[]
+  }
+
+  const prepare = async (request: PrepareRequest, announce: (message: string) => void): Promise<PreparedInstance> => {
+    const { spec } = request
+    if (request.region) throw new SbxError({ message: "exe.dev places a VM in the region of its account or pool: take `region` out of the profile's sandbox settings (ssh exe.dev set-region changes the account's)" })
+    if (spec.ports?.length || spec.inboundCidrs?.length) throw new SbxError({ message: "the exe.dev provider has no public tunnels" })
+    for (const side of spec.sidecars) checkSidecar(side)
+    let sharedVms: Promise<VmInfo[]> | undefined
+    const getVms = () => (sharedVms ??= vms())
+    const parsedSnap = request.baseSnapshotId ? parseId(request.baseSnapshotId) : null
+    const [allVms, ...sides] = await Promise.all([
+      parsedSnap ? getVms() : Promise.resolve(null),
+      ...spec.sidecars.map((side) => template(side.image, announce, getVms)),
+    ])
+    if (parsedSnap && allVms && !allVms.some((v) => v.vm_name === parsedSnap.vm)) {
+      throw new SbxError({ message: `the sandbox's VM ${parsedSnap.vm} is gone at exe.dev` })
+    }
+    const token: ExePrepared = { tag: EXE_PREPARED_TAG, name: request.name, sides }
+    return { token, release: Effect.void }
+  }
+
   const create = async (request: CreateRequest, announce: (message: string) => void): Promise<ProviderInstance> => {
     const { spec } = request
     if (request.region) throw new SbxError({ message: "exe.dev places a VM in the region of its account or pool: take `region` out of the profile's sandbox settings (ssh exe.dev set-region changes the account's)" })
@@ -870,10 +896,18 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
       const parsed = parseId(request.image.snapshot)
       if (!parsed) throw new SbxError({ message: `${request.image.snapshot} is not an exe.dev VM: this sandbox was made with another provider, and wakes with that one` })
       vm = parsed.vm
-      const [allVms, ...images] = await Promise.all([getVms(), ...spec.sidecars.map((side) => template(side.image, announce, getVms))])
+      const tok = request.prepared?.token as Partial<ExePrepared> | undefined
+      const matchingPrepared =
+        tok && tok.tag === EXE_PREPARED_TAG && tok.name === request.name && Array.isArray(tok.sides) && tok.sides.length === spec.sidecars.length
+          ? tok.sides
+          : null
+      const [allVms, ...images] = await Promise.all([
+        getVms(),
+        ...(matchingPrepared ? [] : spec.sidecars.map((side) => template(side.image, announce, getVms))),
+      ])
       const found = allVms.find((v) => v.vm_name === vm) ?? null
       if (!found) throw new SbxError({ message: `the sandbox's VM ${vm} is gone at exe.dev` })
-      sides = images
+      sides = matchingPrepared ? [...matchingPrepared] : images
       labelled = found.comment === label
       const sidecarRe = sidecarOf(vm)
       const staleCompanions = allVms.filter((v) => v.vm_name !== vm && (v.tags?.includes(vm) || (!v.tags?.length && sidecarRe.test(v.vm_name)))).map((v) => v.vm_name)
@@ -1044,6 +1078,7 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     // A VM runs until it is paused.
     lifetimeLimit: false,
     check: attempt("credentials", async () => void (await lobby("whoami --json"))),
+    prepare: (request, { announceBuild }) => attempt("prepare", () => prepare(request, announceBuild)),
     create: (request, { announceBuild }) => attempt("create", () => create(request, announceBuild)),
     find: (id) =>
       attempt("find", async () => {

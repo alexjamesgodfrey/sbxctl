@@ -11,7 +11,7 @@
  */
 import { Effect, Layer } from "effect"
 import type { Capability, ExecResult, ImageSpec } from "../src/core/plugin.ts"
-import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
+import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type PreparedInstance, type PrepareRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
 
 /** Everything a provider can do. Every provider snapshots an instance as it exits. */
@@ -81,6 +81,10 @@ export interface FakeProvider {
   readonly capabilities: Set<Capability>
   /** Every create call, including the refused ones. */
   readonly requests: CreateRequest[]
+  /** Every pre-staging call (`prepare`), oldest first. */
+  readonly preparedCalls: PrepareRequest[]
+  /** How many unconsumed prepared tokens were released cleanly. */
+  releasedPrepared: number
   /** Every image built ahead of a sandbox (`buildImage`), oldest first: `built-1` is the first. */
   readonly builds: ImageSpec[]
   /** Every instance created, oldest first; running or not. */
@@ -113,7 +117,7 @@ export interface FakeProvider {
   /** When set, the credentials check fails with this message. */
   checkError: string | null
   /** While an operation has a message here, it fails with it (and does nothing). */
-  readonly failing: { snapshot?: string; terminate?: string; deleteSnapshot?: string; exitSnapshot?: string; registry?: string }
+  readonly failing: { prepare?: string; snapshot?: string; terminate?: string; deleteSnapshot?: string; exitSnapshot?: string; registry?: string }
   readonly running: () => FakeInstance[]
   readonly instance: (id: string | null | undefined) => FakeInstance | undefined
   /** The instance crashes: it stops and leaves nothing behind. */
@@ -132,6 +136,8 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     definition: undefined as never,
     capabilities: new Set(options.capabilities ?? ALL_CAPABILITIES),
     requests: [],
+    preparedCalls: [],
+    releasedPrepared: 0,
     builds: [],
     instances: [],
     execs: [],
@@ -257,12 +263,37 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
       }),
   })
 
+  const FAKE_PREPARED_TAG = Symbol("fake-prepared")
+  interface FakePreparedToken {
+    readonly tag: typeof FAKE_PREPARED_TAG
+    readonly name: string
+    consumed: boolean
+  }
+
   const service: SandboxProviderShape = {
     name,
     description: options.description ?? `Fake ${name}`,
     app: options.app ?? "sbx-test",
     capabilities: fake.capabilities,
     check: Effect.suspend(() => (fake.checkError === null ? Effect.void : Effect.fail(new SbxError({ message: fake.checkError })))),
+    prepare: (request) =>
+      Effect.suspend((): Effect.Effect<PreparedInstance | null, SbxError> => {
+        fake.preparedCalls.push(request)
+        if (fake.failing.prepare !== undefined) return Effect.fail(new SbxError({ message: `${name} prepare: ${fake.failing.prepare}` }))
+        fake.timeline.push(`prepare ${request.name} (${request.cpu}cpu ${request.memoryMiB}MiB)`)
+        const token: FakePreparedToken = { tag: FAKE_PREPARED_TAG, name: request.name, consumed: false }
+        let released = false
+        return Effect.succeed({
+          token,
+          release: Effect.sync(() => {
+            if (!token.consumed && !released) {
+              released = true
+              fake.releasedPrepared++
+              fake.timeline.push(`release prepare ${request.name}`)
+            }
+          }),
+        })
+      }),
     create: (request) =>
       Effect.suspend((): Effect.Effect<ProviderInstance, SbxError | NameInUse> => {
         fake.requests.push(request)
@@ -278,9 +309,12 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
         if ("snapshot" in request.image && !fake.snapshots.has(request.image.snapshot)) {
           return Effect.fail(new SbxError({ message: `${name} create: no snapshot ${request.image.snapshot}` }))
         }
+        const tok = request.prepared?.token as Partial<FakePreparedToken> | undefined
+        const usedPrepared = Boolean(tok && tok.tag === FAKE_PREPARED_TAG && tok.name === request.name && !tok.consumed)
+        if (usedPrepared) (tok as FakePreparedToken).consumed = true
         const instance: FakeInstance = { id: `sb-${++instanceCount}`, request, running: true, execs: [], files: new Map(), snapshots: [] }
         fake.instances.push(instance)
-        fake.timeline.push(`create ${request.name}`)
+        fake.timeline.push(`create ${request.name}${usedPrepared ? " (prepared)" : ""}`)
         return Effect.succeed(wrap(instance))
       }),
     // Only used while the capability `images` is there, as with a real provider.

@@ -80,6 +80,7 @@ export { k8sName } from "./util.ts"
 
 export const SANDBOX = "sbxctl.dev/sandbox"
 export const ROLE = "sbxctl.dev/role"
+export const STAGING_FOR = "sbxctl.dev/staging-for"
 export const BOOT = "sbxctl.dev/boot"
 export const STANDBY_IMAGE = "sbxctl.dev/image-hash"
 export const STANDBY_ARCH = "sbxctl.dev/arch"
@@ -517,7 +518,13 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     readonly egressOnly?: boolean
     readonly claimedHoldNode?: string
     readonly localityAffinity?: KubeObject | null
+    readonly role?: "sandbox" | "staging"
+    readonly sandboxLabel?: string | null
+    readonly stagingFor?: string
+    readonly expires?: string
   }): KubeObject => {
+    const role = opts.role ?? "sandbox"
+    const sandboxLabel = opts.sandboxLabel === null ? null : (opts.sandboxLabel ?? opts.podName)
     const baseResources = { cpu: String(opts.cpu), memory: `${opts.memoryMiB}Mi` }
     const podResources = opts.diskMode === "ephemeral" ? ephemeralDiskResources(baseResources) : baseResources
     const diskVolName = opts.legacyDisk ? "disk" : opts.diskMode === "ebs" ? `disk-${opts.boot}` : "disk"
@@ -528,23 +535,37 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
             name: diskVolName,
             ephemeral: {
               volumeClaimTemplate: {
-                metadata: { labels: { "sbxctl.dev/app": config.app, [SANDBOX]: opts.podName, "sbxctl.dev/disk-of": opts.podName } },
+                metadata: {
+                  labels: {
+                    "sbxctl.dev/app": config.app,
+                    ...(sandboxLabel !== null ? { [SANDBOX]: sandboxLabel } : {}),
+                    "sbxctl.dev/disk-of": opts.podName,
+                  },
+                },
                 spec: { accessModes: ["ReadWriteOncePod"], storageClassName: config.storageClass, resources: { requests: { storage: `${config.diskGiB}Gi` } } },
               },
             },
           }
         : { name: diskVolName, emptyDir: { sizeLimit: `${config.diskGiB}Gi` } }
+    const labels: Record<string, string> = {
+      "sbxctl.dev/app": config.app,
+      ...(sandboxLabel !== null ? { [SANDBOX]: sandboxLabel } : {}),
+      [ROLE]: role,
+      [BOOT]: opts.boot,
+      ...(opts.stagingFor ? { [STAGING_FOR]: opts.stagingFor } : {}),
+      ...(opts.reserveKey ? { [RESERVATION_KEY]: opts.reserveKey } : {}),
+      ...(opts.egressOnly ? { "sbxctl.dev/egress": "only" } : {}),
+    }
     return {
       apiVersion: "v1",
       kind: "Pod",
       metadata: {
-        ...meta(opts.podName, opts.podName, "sandbox", {
-          [BOOT]: opts.boot,
-          ...(opts.reserveKey ? { [RESERVATION_KEY]: opts.reserveKey } : {}),
-          ...(opts.egressOnly ? { "sbxctl.dev/egress": "only" } : {}),
-        }),
+        name: opts.podName,
+        namespace: ns,
+        labels,
         annotations: {
           ...POD_ANNOTATIONS,
+          ...(opts.expires ? { [STANDBY_EXPIRES]: opts.expires } : {}),
           ...(opts.baseSnapshotKey ? { [BASE_SNAPSHOT_ANN]: opts.baseSnapshotKey } : {}),
           [AGENT_NONCE_ANN]: opts.agentNonce,
           [SHARED_PROXY_ANN]: opts.hasCustomSidecars ? "companions" : "1",

@@ -146,7 +146,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx spawn [PARENT] [--name N] [--prompt TEXT] [--tag KEY=VALUE] [--harness NAME]` | spawn a depth-bounded child sandbox from PARENT (or calling sandbox) |
 | `sbx children [PARENT]` | list direct child sandboxes spawned from PARENT |
 | `sbx ls [--tag KEY[=VALUE]]` | every sandbox of every profile |
-| `sbx inspect NAME`, `sbx activity NAME`, `sbx url NAME`, `sbx logs NAME` | what runs in it; what is in use, and when it sleeps; where it and its ports are reached; the end of its logs |
+| `sbx inspect NAME`, `sbx activity NAME`, `sbx url NAME`, `sbx logs NAME` | boot state, usage/idle rule, URLs, and log tail |
 | `sbx run NAME [--cwd DIR] [--timeout SECONDS] -- COMMAND...` | run a command in it, as root |
 | `sbx plan NAME [--repo R]...` | what it would be made of. Creates nothing |
 | `sbx repos NAME [--add REPO[#BRANCH]]... [--rm REPO]...` | its repos next to the main one: read them, add one, take one away. Wakes nothing |
@@ -154,8 +154,9 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx setup NAME` | run the setup scripts again |
 | `sbx welcome run NAME [--reset]` | upload and run the current welcome script on an awake sandbox (`--reset`: rebuild its Rex session) |
 | `sbx pair NAME` | add it to the person's apps again, when they ask |
-| `sbx t3-link ls`, `add NAME`, `rm NAME`; `sbx t3-link sandbox ls FROM`, `add FROM NAME`, `rm FROM NAME` | agents of the person's T3 Code (`t3_link.enabled`), or of sandbox FROM (`t3_link.sandboxes`, the team's; needs S3 Connect or a tailnet), working in a sandbox. `sandbox add` only when asked |
+| `sbx t3-link ls`, `add NAME`, `rm NAME`; `sbx t3-link sandbox ls FROM`, `add FROM NAME`, `rm FROM NAME` | link person's T3 Code (`t3_link.enabled`) or sandbox FROM (`t3_link.sandboxes`; needs S3 Connect or tailnet). `sandbox add` only when asked |
 | `sbx snapshot NAME`, `sbx restore NAME [SNAPSHOT]` | snapshot it while it runs; roll it back |
+| `sbx resize NAME [--cpu N] [--memory M] [--reset]` | change its CPU or memory (stages, snapshots, sleeps and wakes) |
 | `sbx preview [BRANCH]`, `sbx preview ls`, `sbx preview rm NAME` | a sandbox for one branch, to look at the app |
 | `sbx wake NAME --cron "..."`, `sbx wake` | when it wakes by itself (`sbx skill show schedules`) |
 
@@ -163,10 +164,10 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | --- | --- |
 | `sbx profile ls`, `sbx profile show NAME`, `sbx profile settings NAME` | the profiles; one, resolved; its settings, each with what it is for |
 | `sbx profile set NAME SECTION.KEY VALUE`, `sbx profile unset NAME SECTION.KEY` | change one setting ("Change a setting" below) |
-| `sbx profile add NAME [--control]`, `sbx profile default NAME`, `sbx profile rename NAME NEW_NAME`, `sbx profile rm NAME`, `sbx profile history NAME` | make a profile (`--control`: on the control plane, for the team), pick the default one, rename one when the person asks (never on your own), remove one, what changed. Read `sbx skill show profiles` before making one |
+| `sbx profile add NAME [--control]`, `sbx profile default NAME`, `sbx profile rename NAME NEW_NAME`, `sbx profile rm NAME`, `sbx profile history NAME` | make a profile (`--control`: team control plane), set default, rename (only when asked), remove, or view history (`sbx skill show profiles`) |
 | `sbx plugin add SOURCE`, `sbx plugin ls`, `sbx plugin update`, `sbx plugin rm NAME` | external plugins in `config.toml`; add/update runs host code: only when asked |
-| `sbx welcome starters`, `sbx welcome show [STARTER]`, `sbx welcome set`, `sbx welcome unset` | built-in first-boot welcome layout starters; show, set (`--starter`, `--file`, `--stdin`) or clear your welcome script |
-| `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | is the configuration in order; where it is; add a file someone gave (read `sbx skill show profiles` first); the person's AWS sign-in |
+| `sbx welcome starters`, `sbx welcome show [STARTER]`, `sbx welcome set`, `sbx welcome unset` | built-in welcome starters; show, set (`--starter`, `--file`, `--stdin`) or clear welcome script |
+| `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | check config; print paths; import file (`sbx skill show profiles`); set AWS profile |
 | `sbx doctor` | is the profile ready: credentials, and what each plugin needs |
 | `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |
 | `sbx team ls`, `sbx team add EMAIL`, `sbx team rm EMAIL` | who may use a control plane; an admin's to change |
@@ -400,7 +401,7 @@ Read one when a task is about it. Each is `sbx skill show TOPIC`:
 
 | topic | what is in it |
 | --- | --- |
-| `commands` | every command with every option and what its `--json` prints; the plugins' commands; the sandbox's own `sbx`; what the TUI's keys run |
+| `commands` | every command, options, and `--json`; plugin commands; guest `sbx`; TUI keys |
 | `profiles` | set up a configuration someone gave the person; make a profile; another provider; a control plane; secrets; a shared profile |
 | `schedules` | one new sandbox per request (profile endpoints), scheduled wakes and unattended jobs |
 | `images` | faster new sandboxes: a prebuilt image, a cache, room held ahead on AWS |

@@ -139,8 +139,8 @@ const isPatchConflict = (err: unknown): boolean =>
 const newestFirst = (items: ReadonlyArray<KubeObject>) =>
   [...items].sort((a, b) => Date.parse(String(b.metadata?.creationTimestamp ?? "")) - Date.parse(String(a.metadata?.creationTimestamp ?? "")))
 
-const buildClaimPatchOps = (opts: {
-  readonly fromRole: "standby" | "reservation"
+export const buildClaimPatchOps = (opts: {
+  readonly fromRole: "standby" | "reservation" | "staging"
   readonly toRole: "sandbox" | "claimed"
   readonly pod: string
   readonly boot?: string

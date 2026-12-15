@@ -151,6 +151,8 @@ export const DEFAULTS: Record<string, Section> = {
     // true: every wake starts from the profile's image, as a new sandbox does, not from the
     // snapshot the last one left. For sandboxes that wake to run [start] command.
     fresh: false,
+    // true: allow a sandbox to resize itself from inside via `sbx resize`.
+    self_resize: false,
     repos: [],
     // What people open from outside a sandbox, [{ name = "web", port = 3000 }]. With
     // serve = false the app publishes the port itself and sbxctl only knows its address.
@@ -692,6 +694,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (!["profile", "owner"].includes(sandbox.visibility)) refuse(`[sandbox] visibility is "profile" or "owner", not ${JSON.stringify(sandbox.visibility)}`)
   if (!Number.isInteger(sandbox.max_depth) || sandbox.max_depth < 0 || sandbox.max_depth > 5) refuse(`[sandbox] max_depth must be an integer between 0 and 5, got ${JSON.stringify(sandbox.max_depth)}`)
   if (!Number.isInteger(sandbox.max_children) || sandbox.max_children < 0 || sandbox.max_children > 32) refuse(`[sandbox] max_children must be an integer between 0 and 32, got ${JSON.stringify(sandbox.max_children)}`)
+  if (typeof sandbox.self_resize !== "boolean") refuse(`[sandbox] self_resize is true or false, not ${JSON.stringify(sandbox.self_resize)}`)
   const rest = c.sleep!
   // The knowledge store, made when something asks for it: the stored sessions, a start command's results.
   let madeStore: KnowledgeStore | undefined
@@ -1083,6 +1086,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     ...(sandbox.repo_setup === true ? { repoSetup: true } : {}),
     ...(ctl.sandbox_url ? { sandboxControlUrl: String(ctl.sandbox_url) } : {}),
     ...(sandbox.fresh === true ? { fresh: true } : {}),
+    ...(sandbox.self_resize === true ? { selfResize: true } : {}),
     ...(trigger.enabled ? { endpoint: { dailyLimit: trigger.daily_limit, inputType: trigger.input_type, maxInputBytes: trigger.max_input_bytes, command: trigger.command, concurrency: trigger.concurrency, retentionDays: trigger.retention_days, timeoutMinutes: trigger.timeout_minutes, outputs: trigger.outputs, ...(trigger.mcp_outputs !== false ? { mcpOutputs: trigger.mcp_outputs } : {}), submitters: trigger.submitters } } : {}),
     ...(scheduleCron ? { schedule: { cron: scheduleCron, tz: String(sch.tz || "UTC"), owner: String(sch.owner).trim(), keepFailed: sch.keep_failed !== false } } : {}),
     repos: sandbox.repos,

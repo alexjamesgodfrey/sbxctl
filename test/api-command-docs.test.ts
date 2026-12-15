@@ -261,7 +261,9 @@ export default defineConfig({
     { argv: ["sleep", "api", "--json"] },
     { argv: ["restore", "api", "--no-wake", "--json"] },
     { argv: ["restore", "api", "--json"] },
+    { argv: ["resize", "api", "--cpu", "8", "--memory", "16G", "--json"] },
     { argv: ["sleep", "api", "--until", "+1d", "--json"] },
+    { argv: ["resize", "api", "--reset", "--no-wake", "--json"] },
     { argv: ["state", "setup", "-p", "shared", "--json"] },
     { argv: ["up", "together", "-p", "shared", "--no-open", "--json"] },
     { argv: ["profile", "history", "shared", "--json"] },
@@ -437,7 +439,7 @@ test("covers what it set out to", () => {
   // Commands whose real output is checked above; the rest are only described (they need a
   // control plane with sign-in, GitHub, or a cloud account).
   for (const name of [
-    "up", "sleep", "rm", "snapshot", "restore", "ls", "inspect", "activity", "url", "logs", "plan", "run", "wake", "tag",
+    "up", "sleep", "rm", "snapshot", "restore", "resize", "ls", "inspect", "activity", "url", "logs", "plan", "run", "wake", "tag",
     "secret set", "secret rm", "secret has", "profile ls", "profile add", "profile show", "profile settings", "profile default", "profile set", "profile unset", "profile history", "profile rm",
     "plugin ls",
     "doctor", "config path", "config check", "config aws-profile", "config import", "state setup", "cron status", "logout", "whoami", "skill show", "skill status", "commands", "version", "preview ls",
