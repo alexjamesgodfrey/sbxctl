@@ -28,12 +28,13 @@ import { deviceLogin } from "./dashboard-login.ts"
 import { asset, markCatalog, availableRelease, browserId, browserSessions, dashboardHost, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
+import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
 import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
 import { selfCommand } from "../core/self.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
-import { account, me } from "../core/shared.ts"
+import { account, me, sandboxVisibleToCurrentCaller } from "../core/shared.ts"
 import { Store, type Sandbox } from "../core/state.ts"
 import type { About, Me } from "./client.ts"
 import { BRIDGE_AUTH_HEADER, bridgeDirectTunnelLoopback } from "../core/loopback-bridge.ts"
@@ -254,6 +255,8 @@ interface Caller {
   readonly settings?: Sections
   /** The team's settings for the profile that its admins changed here (core/team-settings.ts). */
   readonly team?: TeamSections
+  /** Non-persisted per-request context passed to plugins for this request only. */
+  readonly requestContext?: Readonly<Record<string, string>>
 }
 
 interface Carry {
@@ -331,7 +334,7 @@ export const serve = (options: ServeOptions) => {
         note(name, `not serving profile ${name}: ${text(cause)}`)
         continue
       }
-      if (!profile.auth && !local) {
+      if (!profile.auth && !Object.keys(profile.delegators ?? {}).length && !local) {
         note(name, `not serving profile ${name}: it has no auth provider, so nobody could be told apart ([profiles.${name}.auth] provider = "oidc")`)
         continue
       }
@@ -365,7 +368,7 @@ export const serve = (options: ServeOptions) => {
       signIn: JSON.parse(signIns[0]!) as SignIn | null,
       ...(catalog ? { snapshot: catalogSnapshot(join(STATE_DIR, "served-profiles"), catalog) } : {}),
       // A profile with a cron provider of its own ([cron]) has that act on its schedules instead.
-      scheduled: [...profiles.values()].filter((profile) => profile.auth && profile.state && !profile.cron),
+      scheduled: [...profiles.values()].filter((profile) => (profile.auth || Object.keys(profile.delegators ?? {}).length > 0) && profile.state && !profile.cron),
     }
   }
   /** The profile's settings as the team's make them, made again only when those change (or what it serves does). */
@@ -586,13 +589,35 @@ export const serve = (options: ServeOptions) => {
   }
 
   /** Whether a profile lets in whoever sent the request (the profile's own word, not the default's). */
+  const audiencesOf = (request: Request, profile: ProfileConfig): string[] => {
+    const out = [originOf(request)]
+    if (profile.control?.url) out.push(profile.control.url)
+    return out
+  }
+
+  const parseContext = (raw: unknown, label: string): Readonly<Record<string, string>> | undefined => {
+    try {
+      return sanitizeRequestContext(raw, label)
+    } catch (cause) {
+      throw new Refused(400, text(cause))
+    }
+  }
+
   const admits = async (request: Request, name: string): Promise<boolean> => {
     const profile = now.profiles.get(name)
+    if (!profile) return false
+    const hasDelegators = Boolean(profile.delegators && Object.keys(profile.delegators).length)
     const session = browser.get(request)
-    if (session) return profile?.auth ? verifyLogin(profile, session).then(() => true, () => false) : false
-    if (!profile?.auth) return true
+    if (session) return profile.auth ? verifyLogin(profile, session).then(() => true, () => false) : false
+    if (!profile.auth && !hasDelegators) return true
     const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
     if (!token) return false
+    try {
+      if (verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile) })) return true
+    } catch {
+      return false
+    }
+    if (!profile.auth) return false
     const accessToken = request.headers.get("x-sbx-access-token")?.trim()
     return profile.auth.verify(token, accessToken ? { accessToken } : {}).then(
       () => true,
@@ -622,12 +647,43 @@ export const serve = (options: ServeOptions) => {
         throw new Refused(400, "x-sbx-person is not what a person's machine sends (base64 of a JSON object)")
       }
     }
-    if (!profile.auth && session) throw new Refused(403, "This profile has no sign-in.")
-    if (!profile.auth) return { profile, identity: null, person }
+    const hasDelegators = Boolean(profile.delegators && Object.keys(profile.delegators).length)
+    if (!profile.auth && !hasDelegators && session) throw new Refused(403, "This profile has no sign-in.")
+    if (!profile.auth && !hasDelegators) return { profile, identity: null, person }
     const header = request.headers.get("authorization") ?? ""
     const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1]
     if (!session && !token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
     try {
+      if (!session && token) {
+        const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile) })
+        if (delegated) {
+          if (bare(profile)) {
+            return {
+              profile,
+              identity: delegated.identity,
+              person,
+              ...(delegated.requestContext ? { requestContext: delegated.requestContext } : {}),
+            }
+          }
+          const fresh = opts.freshSettings === true
+          const [settings, team] = await Promise.all([
+            opts.needPersonSettings === false ? Promise.resolve(undefined) : settingsOf(profile, delegated.identity.person, fresh),
+            opts.needTeamSettings === false ? Promise.resolve(undefined) : teamOf(profile, fresh),
+          ])
+          return {
+            profile: team ? withTeamOf(profile, team) : profile,
+            identity: delegated.identity,
+            person,
+            ...(settings !== undefined ? { settings } : {}),
+            ...(team !== undefined ? { team } : {}),
+            ...(delegated.requestContext ? { requestContext: delegated.requestContext } : {}),
+          }
+        }
+      }
+      if (!profile.auth) {
+        if (session) throw new Refused(403, "This profile does not use browser sign-in.")
+        throw new Refused(401, "not signed in: delegated bearer token required")
+      }
       const accessToken = request.headers.get("x-sbx-access-token")?.trim()
       const identity = session ? await verifyLogin(profile, session) : await profile.auth.verify(token!, accessToken ? { accessToken } : {})
       if (bare(profile)) return { profile, identity, person }
@@ -696,7 +752,7 @@ export const serve = (options: ServeOptions) => {
     if (made?.key === key) return made.profile
     let resolved: ProfileConfig
     try {
-      resolved = { ...profileWithTeam(root.toml, profile.name, team, root.path), auth: profile.auth, state: profile.state }
+      resolved = { ...profileWithTeam(root.toml, profile.name, team, root.path), auth: profile.auth, state: profile.state, ...(profile.delegators ? { delegators: profile.delegators } : {}) }
     } catch (cause) {
       say(`profile ${profile.name}: the team's settings kept here don't resolve, so the file's are used for what this control plane decides itself: ${text(cause)}`)
       resolved = profile
@@ -717,6 +773,7 @@ export const serve = (options: ServeOptions) => {
       [STORED_ENV]: now.snapshot,
       // Who a sandbox is, for a command a sandbox runs: only ever this process's to say.
       SBX_SANDBOX_CALLER: undefined,
+      SBX_REQUEST_CONTEXT: who.requestContext && Object.keys(who.requestContext).length ? JSON.stringify(who.requestContext) : undefined,
       ...(options.telemetryDb ? { SBX_TELEMETRY_DATABASE_URL: options.telemetryDb } : {}),
       ...(options.sessionsDb ? { SBX_SESSIONS_DATABASE_URL: options.sessionsDb } : {}),
       ...(sandboxSecret ? { SBX_SANDBOX_SECRET: sandboxSecret } : {}),
@@ -725,7 +782,12 @@ export const serve = (options: ServeOptions) => {
       ...(isBoardCmd
         ? {
             SBX_BOARD_INTERNAL_TOKEN: signBoardUserToken(
-              { profile: who.profile.name, person: who.identity?.person ?? me(), admin: who.identity?.admin ?? true, ttlSeconds: 300 },
+              {
+                profile: who.profile.name,
+                person: who.identity?.person ?? more.SBX_USER ?? me(),
+                admin: who.identity ? who.identity.admin : more.SBX_PERSON_ADMIN === "1" ? true : more.SBX_SERVED ? false : true,
+                ttlSeconds: 300,
+              },
               getSigningKey(),
             ),
           }
@@ -1356,6 +1418,33 @@ export const serve = (options: ServeOptions) => {
     throw new Refused(401, "not signed in: open /dashboard in a browser, or send Authorization: Bearer")
   }
 
+  const ownerVisible = (profile: ProfileConfig, identity: Identity | null, owner: string | null | undefined): boolean => {
+    if (!identity || identity.admin) return true
+    if (profile.settings.visibility !== "owner") return true
+    return Boolean(owner && account(owner) === account(identity.person))
+  }
+
+  const dashboardSandboxVisible = (access: DashboardAccess, profileName: string, owner: string | null | undefined): boolean => {
+    if (access.kind !== "user" && access.kind !== "browser") return true
+    if (access.who.identity?.admin) return true
+    const profile = now.profiles.get(profileName)
+    if (!profile) return true
+    return ownerVisible(profile, access.who.identity, owner)
+  }
+
+  const canSeeAllInDashboard = (access: DashboardAccess): boolean =>
+    access.allProfiles &&
+    ((access.kind !== "user" && access.kind !== "browser") ||
+      Boolean(access.who.identity?.admin) ||
+      ![...now.profiles.values()].some((p) => p.settings.visibility === "owner"))
+
+  const trackingSandboxVisible = (access: DashboardAccess, item: MonitoredSandbox): boolean => {
+    if (access.kind !== "user" && access.kind !== "browser") return true
+    if (access.who.identity?.admin) return true
+    if (![...now.profiles.values()].some((p) => p.settings.visibility === "owner")) return true
+    return Boolean(access.who.identity && item.owner && account(item.owner) === account(access.who.identity.person))
+  }
+
   const loadDashboardData = async (access: DashboardAccess, filters: SandboxFilters = {}): Promise<LoadedSandboxData> => {
     const sourceValues = parseFilterValues(filters.source)
     const wantTracking = access.allProfiles && (sourceValues.length === 0 || sourceValues.includes("sbx-tracking"))
@@ -1367,7 +1456,9 @@ export const serve = (options: ServeOptions) => {
             .read(filters)
             .then((res) => ({
               ok: true as const,
-              items: res.items.map(normalizeTrackingItem).filter((item): item is MonitoredSandbox => item !== null),
+              items: res.items
+                .map(normalizeTrackingItem)
+                .filter((item): item is MonitoredSandbox => item !== null && trackingSandboxVisible(access, item)),
               truncated: res.truncated,
               configured: true as const,
             }))
@@ -1422,6 +1513,7 @@ export const serve = (options: ServeOptions) => {
                   const sb = parsed?.sandbox
                   if (!sb || typeof sb !== "object" || typeof sb.name !== "string") continue
                   if (!access.allProfiles && !visibleProfiles.has(sb.profile)) continue
+                  if (!dashboardSandboxVisible(access, sb.profile, sb.owner)) continue
                   const dedupeKey = `${sb.profile}\0${sb.name}`
                   if (seenKeys.has(dedupeKey)) continue
                   seenKeys.add(dedupeKey)
@@ -1439,6 +1531,7 @@ export const serve = (options: ServeOptions) => {
             localProfiles.map(async (profile) => {
               const records = await ask<{ sandboxes: Sandbox[] }>({ profile, identity: null, person: {} }, ["_records"]).then((r) => r.sandboxes ?? [])
               for (const sb of records) {
+                if (!dashboardSandboxVisible(access, sb.profile, sb.owner)) continue
                 const dedupeKey = `${sb.profile}\0${sb.name}`
                 if (seenKeys.has(dedupeKey)) continue
                 seenKeys.add(dedupeKey)
@@ -1514,13 +1607,23 @@ export const serve = (options: ServeOptions) => {
   const callerByIdentity = async (identity: Identity | null, name: string | undefined, opts: CallerOpts = {}): Promise<Caller> => {
     const profile = name ? now.profiles.get(name) : now.home
     if (!profile) throw new Refused(404, `this control plane has no profile called ${name}: ${now.profiles.size ? `it serves ${[...now.profiles.keys()].join(", ")}` : "it has none yet (`sbx profile add NAME --control`)"}`)
-    if (!profile.auth || identity === null) return { profile, identity: null, person: {} }
-    if (!profile.auth.admit) throw new Refused(403, `profile ${profile.name}'s auth provider can't say who someone is without their own sign-in, so it is not used through MCP`)
+    const hasDelegators = Boolean(profile.delegators && Object.keys(profile.delegators).length)
+    if ((!profile.auth && !hasDelegators) || identity === null) return { profile, identity: null, person: {} }
     let admitted: Identity
-    try {
-      admitted = profile.auth.admit({ ...(identity.email ? { email: identity.email } : {}), subject: identity.subject, person: identity.person })
-    } catch (cause) {
-      throw new Refused(403, `you may not use profile ${profile.name}: ${text(cause)}`)
+    if (identity.delegatedBy) {
+      const delegator = profile.delegators?.[identity.delegatedBy]
+      if (!delegator || (delegator.profiles?.length && !delegator.profiles.includes(profile.name))) {
+        throw new Refused(403, `delegator ${identity.delegatedBy} may not use profile ${profile.name}`)
+      }
+      admitted = { ...identity, admin: false }
+    } else {
+      if (!profile.auth) throw new Refused(403, `profile ${profile.name} accepts delegated identities only`)
+      if (!profile.auth.admit) throw new Refused(403, `profile ${profile.name}'s auth provider can't say who someone is without their own sign-in, so it is not used through MCP`)
+      try {
+        admitted = profile.auth.admit({ ...(identity.email ? { email: identity.email } : {}), subject: identity.subject, person: identity.person })
+      } catch (cause) {
+        throw new Refused(403, `you may not use profile ${profile.name}: ${text(cause)}`)
+      }
     }
     if (bare(profile)) return { profile, identity: admitted, person: {} }
     const fresh = opts.freshSettings === true
@@ -1541,7 +1644,13 @@ export const serve = (options: ServeOptions) => {
     if (ctx.asked.identity === undefined) return admits(ctx.asked.request!, name)
     const identity = ctx.asked.identity
     const profile = now.profiles.get(name)
-    if (!profile?.auth || identity === null) return true
+    if (!profile) return false
+    if (identity === null) return true
+    if (identity.delegatedBy) {
+      const delegator = profile.delegators?.[identity.delegatedBy]
+      return Boolean(delegator && (!delegator.profiles?.length || delegator.profiles.includes(profile.name)))
+    }
+    if (!profile.auth) return true
     try {
       return Boolean(profile.auth.admit?.({ ...(identity.email ? { email: identity.email } : {}), subject: identity.subject, person: identity.person }))
     } catch {
@@ -1593,18 +1702,26 @@ export const serve = (options: ServeOptions) => {
   const actor = (who: Caller) => ({
     identity: who.identity,
     endpoint: who.profile.settings.endpoint,
+    ...(who.requestContext ? { requestContext: who.requestContext } : {}),
     version: JSON.stringify([now.root.toml?.defaults, now.root.toml?.profiles?.[who.profile.name], who.team, who.settings]),
-    execute: (args: string[], stdin?: string) => complete(who, args, stdin).finally(() => invalidateSandboxCache(who.profile.name)),
+    execute: (args: string[], stdin?: string, requestContext?: Readonly<Record<string, string>>) => {
+      const merged = requestContext || who.requestContext ? { ...(who.requestContext ?? {}), ...(requestContext ?? {}) } : undefined
+      const effective: Caller = merged && Object.keys(merged).length ? { ...who, requestContext: merged } : who
+      return complete(effective, args, stdin).finally(() => invalidateSandboxCache(who.profile.name))
+    },
   })
   const runsPath = options.runsDb ?? join(STATE_DIR, "profile-runs.sqlite")
   let runs: ReturnType<typeof profileRuns> | undefined
   const runQueue = () => runs ??= profileRuns({
     path: runsPath,
+    state: (name) => now.profiles.get(name)?.state,
     webhookFile: process.env.SBX_RUN_WEBHOOKS_FILE,
     say,
     resolve: async (name, identity) => {
       await fresh()
-      if (Boolean(identity) !== Boolean(now.profiles.get(name)?.auth)) throw new Refused(403, "Profile authentication changed.")
+      const profile = now.profiles.get(name)
+      const hasAuth = Boolean(profile?.auth || (profile?.delegators && Object.keys(profile.delegators).length))
+      if (Boolean(identity) !== hasAuth) throw new Refused(403, "Profile authentication changed.")
       return actor(await callerByIdentity(identity, name))
     },
   })
@@ -1688,10 +1805,18 @@ export const serve = (options: ServeOptions) => {
       const who = await askerOf(ctx, profile, { needPersonSettings: false, needTeamSettings: true })
       if (body.instance === undefined && typeof body.sandbox === "string") {
         // A sandbox by its name: its instance, as the profile keeps it.
-        const found = (await sandboxesOf(who.profile, 0)).find((one) => one.name === body.sandbox) as { instanceId?: string | null; status?: string } | undefined
-        if (!found) throw new Refused(404, `no sandbox of profile ${who.profile.name} is called ${body.sandbox}`)
+        const found = (await sandboxesOf(who.profile, 0)).find((one) => one.name === body.sandbox) as { instanceId?: string | null; status?: string; owner?: string } | undefined
+        if (!found || !ownerVisible(who.profile, who.identity, found.owner)) {
+          throw new Refused(404, `no sandbox of profile ${who.profile.name} is called ${body.sandbox}`)
+        }
         if (!found.instanceId || found.status !== "awake") throw new Refused(400, `${body.sandbox} is not awake: wake it first (up)`)
         return connect(who, { ...body, instance: found.instanceId })
+      }
+      if (typeof body.instance === "string" && who.identity && !who.identity.admin && who.profile.settings.visibility === "owner") {
+        const found = (await sandboxesOf(who.profile, 0)).find((one) => (one as { instanceId?: string | null }).instanceId === body.instance)
+        if (!found || !ownerVisible(who.profile, who.identity, found.owner)) {
+          throw new Refused(404, `no sandbox of profile ${who.profile.name} has instance ${body.instance}`)
+        }
       }
       return connect(who, body)
     },
@@ -1701,23 +1826,36 @@ export const serve = (options: ServeOptions) => {
         const staleSeconds = positive(filter.staleSeconds, "staleSeconds")
         const active = filter.active === true || filter.active === "true" || filter.active === "1" ? true : filter.active === false || filter.active === "false" || filter.active === "0" ? false : undefined
         const store = getTelemetryStore()
-        const sandboxes = await store.listLatest({
+        const raw = await store.listLatest({
           profile: who.profile.name,
           ...(filter.sandbox ? { sandbox: String(filter.sandbox) } : {}),
           ...(filter.state ? { state: String(filter.state) } : {}),
           ...(active !== undefined ? { active } : {}),
           ...(staleSeconds !== undefined ? { staleSeconds } : {}),
         })
+        const sandboxes = raw.filter((row) => ownerVisible(who.profile, who.identity, row.owner))
         return { profile: who.profile.name, dialect: store.dialect, database: store.description, sandboxes }
       },
       agents: async (ctx, profile, filter) => {
         const who = await askerOf(ctx, profile)
-        const sessions = await getTelemetryStore().listAgentSessions({
+        const store = getTelemetryStore()
+        const raw = await store.listAgentSessions({
           profile: who.profile.name,
           ...(filter.sandbox ? { sandbox: String(filter.sandbox) } : {}),
           ...(filter.state ? { state: String(filter.state) } : {}),
           ...(filter.app ? { app: String(filter.app) } : {}),
         })
+        if (!who.identity || who.identity.admin || who.profile.settings.visibility !== "owner") {
+          return { profile: who.profile.name, sessions: raw }
+        }
+        const [latestRows, stateRecords] = await Promise.all([
+          store.listLatest({ profile: who.profile.name }),
+          sandboxesOf(who.profile, 0).catch(() => []),
+        ])
+        const ownerBySandbox = new Map<string, string>()
+        for (const r of latestRows) if (r.owner) ownerBySandbox.set(r.sandbox, r.owner)
+        for (const r of stateRecords) if (r.owner) ownerBySandbox.set(r.name, r.owner)
+        const sessions = raw.filter((row) => ownerVisible(who.profile, who.identity, ownerBySandbox.get(row.sandbox)))
         return { profile: who.profile.name, sessions }
       },
       sandbox: async (ctx, profile, sandbox, options) => {
@@ -1733,7 +1871,9 @@ export const serve = (options: ServeOptions) => {
         }
         const staleSeconds = positive(options.staleSeconds, "staleSeconds")
         const data = await getTelemetryStore().getSandbox(who.profile.name, sandbox, { historyLimit, since, staleSeconds })
-        if (!data.latest) throw new OpError(404, `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}`)
+        if (!data.latest || !ownerVisible(who.profile, who.identity, data.latest.owner)) {
+          throw new OpError(404, `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}`)
+        }
         return { profile: who.profile.name, sandbox, ...data }
       },
       remove: async (ctx, profile, sandbox) => {
@@ -1754,7 +1894,7 @@ export const serve = (options: ServeOptions) => {
         const access = await dashboardAccessOf(ctx)
         const filters = filtersFromSearch(search)
         const loaded = await loadDashboardData(access, filters)
-        if (!hasNarrowingFilter(filters) && access.allProfiles) {
+        if (!hasNarrowingFilter(filters) && canSeeAllInDashboard(access)) {
           try {
             getDashboardHistory().maybeRecordLiveSnapshot(loaded)
           } catch {
@@ -1787,10 +1927,10 @@ export const serve = (options: ServeOptions) => {
           range: search.get("range"),
           seriesBy: search.get("seriesBy"),
           // Counts a person may see only some of are made from what they may see, not from the snapshots of everything.
-          basis: access.allProfiles ? search.get("basis") : "reconstructed",
+          basis: canSeeAllInDashboard(access) ? search.get("basis") : "reconstructed",
           filters: filtersFromSearch(search),
           loadSandboxes: () => loadDashboardData(access),
-          allowRecord: access.allProfiles,
+          allowRecord: canSeeAllInDashboard(access),
         })) as unknown as Record<string, unknown>
       },
     },
@@ -2018,10 +2158,11 @@ export const serve = (options: ServeOptions) => {
     const path = url.pathname.replace(/\/+$/, "") || "/"
     if (path === "/healthz" && !gate.claims(hostOf(request))) return new Response("ok\n")
     if (path === "/v1/marks.json" && request.method === "GET" && !gate.claims(hostOf(request))) {
-      return new Response(await markCatalog(), {
+      const servedProfiles = [...new Set([now.home, ...now.profiles.values()])]
+      return new Response(await markCatalog(servedProfiles), {
         headers: {
           "content-type": "application/json",
-          "cache-control": "public, max-age=3600",
+          "cache-control": "public, max-age=300",
           "access-control-allow-origin": "*",
           "x-content-type-options": "nosniff",
         },
@@ -2229,18 +2370,36 @@ export const serve = (options: ServeOptions) => {
       const profile = now.profiles.get(claims.profile)
       if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
       if (body.profile !== undefined && body.profile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} runs commands in its own profile only`)
-      const who: Caller = { profile, identity: null, person: {} }
+      const team = await teamOf(profile)
+      const resolvedProfile = withTeamOf(profile, team)
+      const who: Caller = { profile: resolvedProfile, identity: null, person: {} }
       const words = argv()
       if (words.some((word) => PROFILE_FLAG.test(word) || word === "--provider" || word.startsWith("--provider="))) throw new Refused(400, "a sandbox's command names no profile and no provider")
-      const allowed = profile.plugins.flatMap((plugin) => plugin.commands ?? []).filter((one) => one.sandbox)
+      const canSpawn = (resolvedProfile.settings.maxDepth ?? 0) > 0
+      const cmdWord = wordsOf(words)[0] ?? ""
+      const allowedSpawnCmd = canSpawn && (cmdWord === "spawn" || cmdWord === "children" || cmdWord === "rm")
+      const allowed = resolvedProfile.plugins.flatMap((plugin) => plugin.commands ?? []).filter((one) => one.sandbox)
       const theirs = allowed.filter((one) => one.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)[0]
-      if (!theirs && !ownWake(words, claims.sandbox)) {
-        throw new Refused(403, `a sandbox may run only \`sbx wake\` for itself${allowed.map((one) => `, \`sbx ${one.name}\``).join("")} in profile ${profile.name}`)
+      if (!theirs && !allowedSpawnCmd && !ownWake(words, claims.sandbox)) {
+        throw new Refused(
+          403,
+          `a sandbox may run only \`sbx wake\` for itself${allowed.map((one) => `, \`sbx ${one.name}\``).join("")}${canSpawn ? ", `sbx spawn`, `sbx children`, `sbx rm`" : ""} in profile ${profile.name}`,
+        )
       }
-      return json(await complete(who, words, stdin, { SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }) }))
+      return json(
+        await complete(who, words, stdin, {
+          ...(allowedSpawnCmd ? { SBX_SERVED: "1", SBX_USER: claims.owner ?? "" } : {}),
+          SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }),
+        }),
+      )
     }
     const skipPerson = (path === "/v1/run" || path === "/v1/call") && NO_SETTINGS_COMMANDS.has(leadingCommand(body))
-    const who = await caller(request, body.profile, { needPersonSettings: !skipPerson, needTeamSettings: true })
+    const baseWho = await caller(request, body.profile, { needPersonSettings: !skipPerson, needTeamSettings: true })
+    const reqCtx = body.context !== undefined && body.context !== null ? parseContext(body.context, "request context") : undefined
+    if (reqCtx && baseWho.identity && !baseWho.identity.admin && !baseWho.identity.delegatedBy) {
+      throw new Refused(403, "Only admins or trusted delegators may pass request context.")
+    }
+    const who: Caller = reqCtx ? { ...baseWho, requestContext: { ...(baseWho.requestContext ?? {}), ...reqCtx } } : baseWho
     if (path === "/v1/run") return run(who, argv(), stdin, request.signal)
     if (path === "/v1/call") return json(await finish(who, argv(), stdin, { signal: request.signal }))
     return json({ error: `there is nothing at POST ${path}: see GET /v1` }, 404)

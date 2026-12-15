@@ -2,8 +2,11 @@ import { Database } from "bun:sqlite"
 import { createHash, createHmac, randomUUID } from "node:crypto"
 import { chmodSync, mkdirSync, readFileSync } from "node:fs"
 import { dirname } from "node:path"
+import { sanitizeRequestContext } from "../auth/delegated.ts"
 import type { Identity } from "../core/auth.ts"
 import type { RunEndpoint } from "../core/plugin.ts"
+import type { StateProvider } from "../core/state-provider.ts"
+import { tagKey } from "../core/tags.ts"
 import { OpError } from "./api/operation.ts"
 import type { CommandDone } from "./api/kit.ts"
 
@@ -14,9 +17,11 @@ type Run = {
   sandbox: string
   owner: string
   identity: string
+  request: string
   config: string
   fingerprint: string
   payload: string
+  tags: string
   outputs: string
   status: Phase
   error: string | null
@@ -33,11 +38,13 @@ type Actor = {
   readonly endpoint?: RunEndpoint | undefined
   readonly version?: string
   readonly principal?: string
-  readonly execute: (args: string[], stdin?: string) => Promise<CommandDone>
+  readonly requestContext?: Readonly<Record<string, string>>
+  readonly execute: (args: string[], stdin?: string, requestContext?: Readonly<Record<string, string>>) => Promise<CommandDone>
 }
 interface Options {
   readonly path: string
   readonly resolve: (profile: string, identity: Identity | null) => Promise<Actor>
+  readonly state?: (profile: string) => StateProvider | undefined
   readonly say: (message: string) => void
   readonly webhookFile?: string | undefined
   readonly now?: () => number
@@ -48,11 +55,24 @@ const canonical = (value: unknown) => JSON.stringify(value, (_, item) => {
   return Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]]))
 })
 const version = (a: Actor) => digest(canonical([a.endpoint, a.version]))
-const summary = (r: Run) => ({
-  statusUrl: `/v1/profiles/${encodeURIComponent(r.profile)}/runs/${r.id}`,
-  id: r.id, profile: r.profile, sandbox: r.sandbox, status: r.status, sequence: r.sequence,
-  createdAt: new Date(r.created).toISOString(), updatedAt: new Date(r.updated).toISOString(), error: r.error,
-})
+const parseTagsJson = (raw: string | undefined): Record<string, string> => {
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, string>) : {}
+  } catch {
+    return {}
+  }
+}
+const summary = (r: Run) => {
+  const tags = parseTagsJson(r.tags)
+  return {
+    statusUrl: `/v1/profiles/${encodeURIComponent(r.profile)}/runs/${r.id}`,
+    id: r.id, profile: r.profile, sandbox: r.sandbox, status: r.status, sequence: r.sequence,
+    ...(Object.keys(tags).length ? { tags } : {}),
+    createdAt: new Date(r.created).toISOString(), updatedAt: new Date(r.updated).toISOString(), error: r.error,
+  }
+}
 const maxBytes = 96 * 1024
 
 // The only variable content on stdin is the submission. The operator's command runs once,
@@ -117,7 +137,7 @@ export const profileRuns = (options: Options) => {
     );
     CREATE TABLE IF NOT EXISTS runs (
       id TEXT PRIMARY KEY, profile TEXT NOT NULL, sandbox TEXT UNIQUE NOT NULL, owner TEXT NOT NULL, identity TEXT NOT NULL,
-      request TEXT NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL, config TEXT NOT NULL,
+      request TEXT NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '{}', config TEXT NOT NULL,
       outputs TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL, error TEXT, sequence INTEGER NOT NULL DEFAULT 0,
       created INTEGER NOT NULL, updated INTEGER NOT NULL, retention INTEGER NOT NULL, cleanup INTEGER NOT NULL DEFAULT 0,
       notify INTEGER NOT NULL DEFAULT 0, UNIQUE(profile,owner,request)
@@ -135,20 +155,39 @@ export const profileRuns = (options: Options) => {
       UPDATE clock SET n=n+1;
       UPDATE runs SET sequence=(SELECT n FROM clock) WHERE id=new.id;
     END;`)
+  const cols = db.query<{ name: string }, []>("PRAGMA table_info(runs)").all()
+  if (!cols.some((c) => c.name === "tags")) db.exec("ALTER TABLE runs ADD COLUMN tags TEXT NOT NULL DEFAULT '{}'")
   const byId = db.query<Run, [string]>("SELECT * FROM runs WHERE id=?")
   const active = new Map<string, string>()
   const cancelling = new Map<string, Promise<void>>()
+  const transientContexts = new Map<string, Readonly<Record<string, string>>>()
   const limits = new Map<string, number>()
   let closed = false
   let scanning = false
   const report = (id: string, message: string) => options.say(`profile run ${id}: ${message}`)
-  const end = (id: string, status: "succeeded" | "cancelled" | "failed", error: string | null, outputs = {}) => {
-    db.run(`UPDATE runs SET status=?,error=?,outputs=?,payload='',updated=?,notify=?
-       WHERE id=? AND status IN ('queued','starting','running')`, [status, error, JSON.stringify(outputs), now(), options.webhookFile ? now() : 0, id])
+  const mirrorRun = (run: Run | null | undefined) => {
+    const store = run ? options.state?.(run.profile) : undefined
+    if (!store || !run) return
+    // Non-secret durable state mirror: never persists payload or transient requestContext.
+    const doc = {
+      ...summary(run),
+      owner: run.owner,
+      key: run.request,
+      ...(run.status === "succeeded" ? { outputs: JSON.parse(run.outputs || "{}") } : {}),
+    }
+    void store.put(`run/${run.profile}/${run.id}`, JSON.stringify(doc)).catch(() => {})
+  }
+  const end = (id: string, status: "succeeded" | "cancelled" | "failed", error: string | null, outputs = {}, scheduleCleanup = false) => {
+    transientContexts.delete(id)
+    db.run(`UPDATE runs SET status=?,error=?,outputs=?,payload='',updated=?,notify=?,cleanup=CASE WHEN ? THEN ? ELSE cleanup END
+       WHERE id=? AND status IN ('queued','starting','running')`, [status, error, JSON.stringify(outputs), now(), options.webhookFile ? now() : 0, scheduleCleanup ? 1 : 0, now(), id])
+    mirrorRun(byId.get(id))
   }
 
-  // A stopped controller cannot know whether a guest consumed its input. Never replay it.
-  for (const { id } of db.query<{ id: string }, []>("SELECT id FROM runs WHERE status IN ('starting','running')").all()) end(id, "failed", "Controller restarted during execution.")
+  // A stopped controller cannot know whether a guest consumed its input. Never replay it; schedule orphan sandbox cleanup.
+  for (const { id } of db.query<{ id: string }, []>("SELECT id FROM runs WHERE status IN ('starting','running')").all()) {
+    end(id, "failed", "Controller restarted during execution.", {}, true)
+  }
 
   const remove = async (run: Run, actor: Actor) => {
     const result = await actor.execute(["rm", run.sandbox, "--force", "--json"])
@@ -162,11 +201,16 @@ export const profileRuns = (options: Options) => {
   const start = async (run: Run, actor: Actor, config: RunEndpoint) => {
     const { id, sandbox } = run
     if (!db.run("UPDATE runs SET status='starting',updated=?,cleanup=? WHERE id=? AND status='queued'", [now(), now(), id]).changes) return
+    mirrorRun(byId.get(id))
+    const tagFlags = Object.entries(parseTagsJson(run.tags)).flatMap(([k, v]) => ["--tag", `${k}=${v}`])
+    const reqCtx = transientContexts.get(id)
     try {
-      const up = await actor.execute(["up", sandbox, "--no-open", "--no-start", "--wait-setup", "--json"])
+      const up = await actor.execute(["up", sandbox, "--no-open", "--no-start", "--wait-setup", ...tagFlags, "--json"], undefined, reqCtx)
+      transientContexts.delete(id)
       if (closed) return
       if (up.exit) return end(id, "failed", "Sandbox setup failed.")
       if (!db.run("UPDATE runs SET status='running',updated=? WHERE id=? AND status='starting'", [now(), id]).changes) return
+      mirrorRun(byId.get(id))
       const result = await actor.execute(["run", sandbox, "--timeout", String(config.timeoutMinutes * 60), "--stdin", "--", "bash", "-ec", guest, "endpoint", id, config.command, ...config.outputs], run.payload)
       if (closed) return
       if (result.exit) return end(id, "failed", `Command failed (exit ${result.exit}).`)
@@ -176,8 +220,10 @@ export const profileRuns = (options: Options) => {
         end(id, "failed", "Missing, oversized or invalid output files.")
       }
     } catch {
+      transientContexts.delete(id)
       if (!closed) end(id, "failed", "Could not run the profile task.")
     } finally {
+      transientContexts.delete(id)
       if (!closed) {
         try { await (cancelling.get(id) ?? remove(run, actor)) }
         finally { cancelling.delete(id) }
@@ -188,7 +234,17 @@ export const profileRuns = (options: Options) => {
     if (!options.webhookFile) return
     const hook = hookFor(options.webhookFile, run.profile)
     if (hook) {
-      const body = JSON.stringify({ profile: run.profile, id: run.id, status: run.status, sequence: run.sequence })
+      const tags = parseTagsJson(run.tags)
+      const body = JSON.stringify({
+        profile: run.profile,
+        id: run.id,
+        key: run.request,
+        status: run.status,
+        sequence: run.sequence,
+        ...(Object.keys(tags).length ? { tags } : {}),
+        error: run.error,
+        ...(run.status === "succeeded" ? { outputs: JSON.parse(run.outputs) } : {}),
+      })
       const timestamp = String(Math.floor(now() / 1000))
       const signature = createHmac("sha256", hook.key).update(timestamp + "." + body).digest("hex")
       const response = await fetch(hook.url, {
@@ -199,6 +255,13 @@ export const profileRuns = (options: Options) => {
       if (!response.ok) throw Error("delivery failed")
     }
     if (!closed) db.run("UPDATE runs SET notify=0 WHERE id=?", [run.id])
+  }
+
+  const allowedSubmitter = (actor: Actor, config: RunEndpoint) => {
+    if (!config.submitters.length) return true
+    if (config.submitters.includes(actor.identity?.person ?? "local")) return true
+    if (actor.identity?.delegatedBy && config.submitters.includes(`delegator:${actor.identity.delegatedBy}`)) return true
+    return false
   }
 
   const dispatch = async (run: Run) => {
@@ -218,7 +281,7 @@ export const profileRuns = (options: Options) => {
     }
     const config = actor.endpoint
     if (!config || version(actor) !== run.config) return end(id, "failed", "Endpoint configuration changed before launch.")
-    if (config.submitters.length && !config.submitters.includes(actor.identity?.person ?? "local")) return end(id, "failed", "Submission no longer permitted.")
+    if (!allowedSubmitter(actor, config)) return end(id, "failed", "Submission no longer permitted.")
     limits.set(profile, config.concurrency)
     await start(run, actor, config)
   }
@@ -296,8 +359,34 @@ export const profileRuns = (options: Options) => {
     }
     if (action === "submit") {
       if (!config) throw new OpError(404, "This profile has no enabled endpoint.")
-      if (config.submitters.length && !config.submitters.includes(actor.identity?.person ?? "local")) throw new OpError(403, "This account cannot submit runs here.")
+      if (!allowedSubmitter(actor, config)) throw new OpError(403, "This account cannot submit runs here.")
       if (typeof input.key !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(input.key)) throw new OpError(400, "Supply a stable submission key.")
+      let runTags: Record<string, string> = {}
+      if (input.tags !== undefined && input.tags !== null) {
+        if (typeof input.tags !== "object" || Array.isArray(input.tags)) throw new OpError(400, "tags must be a JSON object mapping tag names to strings.")
+        const entries = Object.entries(input.tags as Record<string, unknown>)
+        if (entries.length > 16) throw new OpError(400, "Supply at most 16 tags.")
+        for (const [k, v] of entries) {
+          if (typeof v !== "string" || v.length > 256 || /[\r\n\0]/.test(v)) throw new OpError(400, `Tag ${k} must be a single line string up to 256 characters.`)
+          try {
+            runTags[tagKey(k)] = v
+          } catch (cause) {
+            throw new OpError(400, cause instanceof Error ? cause.message : String(cause))
+          }
+        }
+      }
+      let transientCtx: Readonly<Record<string, string>> | undefined = actor.requestContext
+      if (input.context !== undefined && input.context !== null) {
+        if (actor.identity && !actor.identity.admin && !actor.identity.delegatedBy) {
+          throw new OpError(403, "Only delegated callers or profile admins may pass transient run context.")
+        }
+        try {
+          const extraCtx = sanitizeRequestContext(input.context, "run context")
+          if (extraCtx) transientCtx = { ...(transientCtx ?? {}), ...extraCtx }
+        } catch (cause) {
+          throw new OpError(400, cause instanceof Error ? cause.message : String(cause))
+        }
+      }
       if (config.inputType === "object" && (!input.input || typeof input.input !== "object" || Array.isArray(input.input))) throw new OpError(400, "This profile takes a JSON object.")
       if (config.inputType === "string" && typeof input.input !== "string") throw new OpError(400, "This profile takes a string.")
       const payload = canonical(input.input)
@@ -314,9 +403,11 @@ export const profileRuns = (options: Options) => {
       const id = randomUUID()
       const sandbox = "run-" + id.replaceAll("-", "").slice(0, 24)
       const time = now()
-      db.run(`INSERT INTO runs(id,profile,sandbox,owner,identity,request,fingerprint,payload,config,status,created,updated,retention)
-              VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?)`,
-        [id, profile, sandbox, owner, JSON.stringify(actor.identity), input.key, digest(payload), payload, version(actor), time, time, config.retentionDays * 86_400_000])
+      if (transientCtx) transientContexts.set(id, transientCtx)
+      db.run(`INSERT INTO runs(id,profile,sandbox,owner,identity,request,fingerprint,payload,tags,config,status,created,updated,retention)
+              VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?,?)`,
+        [id, profile, sandbox, owner, JSON.stringify(actor.identity), input.key, digest(payload), payload, JSON.stringify(runTags), version(actor), time, time, config.retentionDays * 86_400_000])
+      mirrorRun(byId.get(id))
       queueMicrotask(pump)
       return summary(byId.get(id)!)
     }
@@ -325,11 +416,11 @@ export const profileRuns = (options: Options) => {
       if (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0) throw new OpError(400, "after must be a nonnegative integer.")
       if (input.key !== undefined) {
         const row = typeof input.key === "string" && db.query<Run, [string, string, string, number]>(
-          "SELECT id,profile,sandbox,status,created,updated,error,sequence FROM runs WHERE profile=? AND owner=? AND request=? AND sequence>?",
+          "SELECT id,profile,sandbox,tags,status,created,updated,error,sequence FROM runs WHERE profile=? AND owner=? AND request=? AND sequence>?",
         ).get(profile, owner, input.key, after)
         return { key: input.key, runs: row ? [summary(row)] : [] }
       }
-      const rows = db.query<Run, [string, number, number, string]>("SELECT id,profile,sandbox,status,created,updated,error,sequence FROM runs WHERE profile=? AND sequence>? AND (? OR owner=?) ORDER BY sequence LIMIT 500").all(profile, after, Number(admin), owner)
+      const rows = db.query<Run, [string, number, number, string]>("SELECT id,profile,sandbox,tags,status,created,updated,error,sequence FROM runs WHERE profile=? AND sequence>? AND (? OR owner=?) ORDER BY sequence LIMIT 500").all(profile, after, Number(admin), owner)
       return { runs: rows.map(summary) }
     }
     const run = typeof input.id === "string" ? byId.get(input.id) : null

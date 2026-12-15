@@ -33,6 +33,9 @@ export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
   ["sessions push [--json]", "store what is new in this sandbox's sessions now (the daemon does it every few minutes, and sbx at every sleep and wake)"],
   ["wake [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--json]", "when this sandbox wakes by itself: on a cron line, once at a time (2026-12-08T08:00 in --tz, else UTC; or +90m, +2h, +3d), or (--off) never; each option changes only what it names. With none: its schedule"],
   ["sleep [--until TIME] [--tz ZONE] [--json]", "put this sandbox to sleep now; --until: wake again by itself then, once (a cron line it has stays)"],
+  ["spawn [--name N] [--prompt TEXT] [--tag KEY=VALUE]... [--harness NAME] [--wait-setup] [--json]", "spawn a bounded child sandbox from this sandbox, enforcing depth and child limits"],
+  ["children [--json]", "list direct child sandboxes spawned from this sandbox"],
+  ["rm NAME [--tree] [--force] [--json]", "remove a child sandbox (or with --tree, descendants bottom-up)"],
   ["s3 link --port PORT --slot SLOT [--dev-url URL | --base-dir DIR] [--wait] [--timeout SECONDS] [--json]", "link an extra local T3/S3 server in this sandbox to the maker's S3 Connect account via the control plane"],
   ["status [--json]", "this sandbox's hardware use and its agents' status, now"],
   ["psp STATE [--app A] [--msg M] [--progress N] ... ", "say an agent's status (Program Status Protocol, OSC 7501): `sbx psp --help`"],
@@ -55,11 +58,11 @@ const usage = () =>
 /** An option this command does not take, or a missing argument: exit 2, as parseArgs refuses. */
 class Usage extends Error {}
 
-type Options = Record<string, { type: "string" | "boolean"; short?: string }>
-const strict = (argv: ReadonlyArray<string>, options: Options): { values: Record<string, string | boolean | undefined>; positionals: string[] } => {
+type Options = Record<string, { type: "string" | "boolean"; multiple?: boolean; short?: string }>
+const strict = (argv: ReadonlyArray<string>, options: Options): { values: Record<string, string | boolean | ReadonlyArray<string> | undefined>; positionals: string[] } => {
   try {
     const parsed = parseArgs({ args: [...argv], options: { ...options, help: { type: "boolean", short: "h" } }, allowPositionals: true, strict: true })
-    return { values: parsed.values as Record<string, string | boolean | undefined>, positionals: parsed.positionals }
+    return { values: parsed.values as Record<string, string | boolean | ReadonlyArray<string> | undefined>, positionals: parsed.positionals }
   } catch (cause) {
     throw new Usage(cause instanceof Error ? cause.message : String(cause))
   }
@@ -251,6 +254,75 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
       return 0
     }
     throw new Usage(`sbx s3 has no command ${JSON.stringify(second ?? "")}: link`)
+  }
+  if (first === "spawn") {
+    const { values, positionals } = strict(argv.slice(1), {
+      name: { type: "string" },
+      prompt: { type: "string" },
+      tag: { type: "string", multiple: true },
+      harness: { type: "string" },
+      "wait-setup": { type: "boolean" },
+      json: { type: "boolean" },
+    })
+    if (values.help) return console.log(usage()), 0
+    if (positionals.length) throw new Usage("sbx spawn inside a sandbox targets this sandbox automatically")
+    const config = readConfig()
+    const options: Record<string, unknown> = {
+      ...(str(values.name) ? { name: str(values.name) } : {}),
+      ...(str(values.prompt) ? { prompt: str(values.prompt) } : {}),
+      ...(Array.isArray(values.tag) && values.tag.length ? { tag: values.tag } : {}),
+      ...(str(values.harness) ? { harness: str(values.harness) } : {}),
+      ...(values["wait-setup"] ? { "wait-setup": true } : {}),
+      json: true,
+    }
+    const done = await call(config, "spawn", [config.sandbox], options)
+    if (done.exit !== 0 || done.document === null) {
+      throw new GuestError(done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx spawn failed (exit ${done.exit})`)
+    }
+    if (values.json) print(done.document)
+    else {
+      const out = done.document as { sandbox?: { name?: string }; depth?: number }
+      console.log(`${out.sandbox?.name ?? "spawned"} (depth ${out.depth ?? "?"})`)
+    }
+    return 0
+  }
+  if (first === "children") {
+    const { values, positionals } = strict(argv.slice(1), { json: { type: "boolean" } })
+    if (values.help) return console.log(usage()), 0
+    if (positionals.length) throw new Usage("sbx children inside a sandbox lists children of this sandbox")
+    const config = readConfig()
+    const done = await call(config, "children", [config.sandbox], { json: true })
+    if (done.exit !== 0 || done.document === null) {
+      throw new GuestError(done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx children failed (exit ${done.exit})`)
+    }
+    if (values.json) print(done.document)
+    else {
+      const doc = done.document as { children?: Array<{ name?: string; status?: string }> }
+      for (const child of doc.children ?? []) console.log(`${child.name ?? ""}\t${child.status ?? ""}`)
+    }
+    return 0
+  }
+  if (first === "rm") {
+    const { values, positionals } = strict(argv.slice(1), {
+      tree: { type: "boolean" },
+      force: { type: "boolean" },
+      json: { type: "boolean" },
+    })
+    if (values.help) return console.log(usage()), 0
+    if (positionals.length !== 1) throw new Usage("sbx rm NAME [--tree] [--force]")
+    const config = readConfig()
+    const options: Record<string, unknown> = {
+      ...(values.tree ? { tree: true } : {}),
+      ...(values.force ? { force: true } : {}),
+      json: true,
+    }
+    const done = await call(config, "rm", [positionals[0]!], options)
+    if (done.exit !== 0 || done.document === null) {
+      throw new GuestError(done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx rm failed (exit ${done.exit})`)
+    }
+    if (values.json) print(done.document)
+    else console.log((done.document as { removed?: string[] }).removed?.join(" ") ?? positionals[0]!)
+    return 0
   }
   throw new Usage(`no command ${JSON.stringify(first)} in the sandbox's sbx: ${GUEST_COMMANDS.map(([c]) => c.split(" ").slice(0, c.startsWith("sessions") || c.startsWith("s3 ") ? 2 : 1).join(" ")).join(", ")}`)
 }

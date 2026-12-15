@@ -36,6 +36,7 @@ export interface InProcessCaller {
   readonly person: PersonInfo
   readonly settings?: Sections
   readonly team?: TeamSections
+  readonly requestContext?: Readonly<Record<string, string>>
 }
 
 export interface InProcessCallbacks {
@@ -464,6 +465,7 @@ export const createInProcessRunner = (options: {
         onStdout: cb.stdout,
         onStderr: cb.stderr,
         ...(cb.onEvent ? { onBootEvent: cb.onEvent } : {}),
+        ...(who.requestContext && Object.keys(who.requestContext).length ? { requestContext: who.requestContext } : {}),
       },
       async () => {
         try {

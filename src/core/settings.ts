@@ -47,6 +47,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "auth.people": "a person's name in sandboxes by their email, [auth.people] \"ada.l@example.com\" = \"ada\", where what stands before the @ is not it",
   "auth.also": "other issuers whose tokens are taken for the same people, [[auth.also]] issuer = \"https://...\" with client_id or audience (what its tokens are made out to) and an optional [auth.also.require]. With person = \"NAME\" it is an issuer of programs, not people (GitHub Actions: issuer https://token.actions.githubusercontent.com): a token that carries every [auth.also.require] claim (repository, ref or job_workflow_ref) is that one name in sbx, with no email and never an admin; require must then name a claim, since such an issuer signs for anyone's programs: an app that signs its people in elsewhere. `sbx login` signs in at the first issuer",
   "auth.require": "claims a sign-in must carry, [auth.require] NAME = \"VALUE\": the token has that value there, or a list with it",
+  "auth.delegators": "config-file-only Ed25519 service callers allowed to submit delegated requests (`[auth.delegators.<name>]` with `public_key`, optional `profiles` and `issuer`)",
 
   "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal a provider of the profile: the one its sandboxes run on, or with a section for another as well, one of those a sandbox can be made on (see provider)",
   "modal.secret": "Modal credentials for a team: a secret of the profile's secret provider ([secrets]) with the fields token_id and token_secret, read with each person's own sign-in there",
@@ -89,6 +90,9 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.keep_snapshots": "snapshots kept per sandbox",
   "sandbox.region": "where sandboxes run; \"\" is the provider's choice (refused on exe.dev)",
   "sandbox.runtime": "\"\" is the provider's default (gVisor on Modal); \"vm\" is a full virtual machine with its own kernel",
+  "sandbox.visibility": "who sees sandboxes through a shared control plane: \"profile\" (default, every admitted user) or \"owner\" (only each sandbox's owner and admins)",
+  "sandbox.max_depth": "maximum nesting depth allowed for `sbx spawn` sub-agents (0 to 5, default 0 disables sub-agent spawning)",
+  "sandbox.max_children": "maximum direct child sandboxes a single parent sandbox may spawn (0 to 32, default 4)",
   "sandbox.docker": "Docker Engine in every sandbox. Needs, and selects, runtime \"vm\"",
   "sandbox.repo": "the main repo for `sbx up NAME` without --repo: \"owner/name\" on GitHub or a git URL",
   "sandbox.repo_setup": "true: the main repo's own .sbxctl/setup.sh runs on every boot, as it does where that repo's config is trusted. For a repo's config imported without a checkout (`sbx config import FILE --repo R`); it runs as root with the profile's credentials, so only for a repo the person trusts",
@@ -233,7 +237,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "cache.git_mirrors": "keep a bare mirror of each of the sandbox's repos in it, refreshed after a boot; a new sandbox's clone borrows from it and still asks the real remote what is current",
   "cache.pkg_caches": "point uv, pip, npm, pnpm, bun and Go's module cache at it",
 
-  "egress.allow": "hold sandboxes to a list of destinations, enforced outside them: [\"api.example.com\", \"*.example.com\", \"203.0.113.0/24\"]. A domain is reached as TLS on port 443 (*.: its subdomains, not the domain itself), a CIDR on any port. With a list, sandboxes reach these, the hosts their credentials are for (GitHub, a model's key, egress headers), and nothing else: no package registry, no other site, unless listed. [] is only those hosts; false (the default): no list, anywhere. On Modal",
+  "egress.allow": "hold sandboxes to a list of destinations, enforced outside them: [\"api.example.com\", \"*.example.com\", \"203.0.113.0/24\"]. A domain is reached as TLS on port 443 (*.: its subdomains, not the domain itself), a CIDR on any port. With a list, sandboxes reach these, the hosts their credentials are for (GitHub, a model's key, egress headers), and nothing else: no package registry, no other site, unless listed. [] is only those hosts; false (the default): no list, anywhere. On Modal and Nitro",
   "egress.header": "tokens for other services, added outside the sandbox: [[profiles.P.egress.header]] with domain, secret and headers = { Authorization = \"Bearer $TOKEN\" }",
 
   "mcp.servers": "MCP servers for every agent, one table each, [profiles.P.mcp.servers.NAME]: command (with args, env), or url (with headers, and secret to add them outside the sandbox). Yours on a control plane too, as a whole table (`sbx profile set P mcp.servers '{ NAME = { url = \"...\" } }'`), next to the team's and only in sandboxes you made, never in a teammate's, even one you wake; one with a secret names a secret of yours, secret = \"p.{person}.NAME\"",

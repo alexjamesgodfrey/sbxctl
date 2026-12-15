@@ -1,4 +1,5 @@
-import { marks } from "./marks.ts"
+import type { ProfileConfig } from "../core/config.ts"
+import { collectPluginUiCatalog, marks } from "./marks.ts"
 import { accountPhoto, nonce, sessionCookie, type Tokens } from "./dashboard-login.ts"
 import { cookies, SESSION_COOKIE } from "./gateway.ts"
 import { latestVersion } from "../update.ts"
@@ -45,10 +46,11 @@ export function asset(name: string) {
 }
 
 // The portable catalog embeds each image once. Clients need neither dashboard
-// cookies nor one HTTP request per plugin. Only static, shipped assets go in it.
-let catalog: Promise<string> | undefined
-export function markCatalog() {
-  return catalog ??= (async () => {
+// cookies nor one HTTP request per plugin. Only static, shipped assets go in it,
+// alongside sanitized public UI metadata declared by active plugins.
+let staticCatalog: Promise<{ marks: typeof marks; images: Record<string, string> }> | undefined
+async function baseCatalog() {
+  return (staticCatalog ??= (async () => {
     const images: Record<string, string> = {}
     for (const path of new Set(Object.values(marks).map((mark) => mark.asset))) {
       const image = asset(path)
@@ -56,8 +58,19 @@ export function markCatalog() {
       const type = path.endsWith(".png") ? "image/png" : "image/svg+xml"
       images[path] = `data:${type};base64,${Buffer.from(await image.arrayBuffer()).toString("base64")}`
     }
-    return JSON.stringify({ marks, images })
-  })()
+    return { marks, images }
+  })())
+}
+
+export async function markCatalog(profiles?: Iterable<ProfileConfig>) {
+  const base = await baseCatalog()
+  const plugins = collectPluginUiCatalog(
+    (function* () {
+      if (!profiles) return
+      for (const profile of profiles) yield* profile.plugins
+    })(),
+  )
+  return JSON.stringify({ ...base, plugins })
 }
 
 function html(body: string, key: string) {

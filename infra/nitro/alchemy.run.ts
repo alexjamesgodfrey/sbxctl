@@ -698,6 +698,24 @@ export default Alchemy.Stack(
               },
             ],
           },
+        ],
+      },
+    })
+
+    yield* manifest("SandboxPublicEgressPolicy", {
+      apiVersion: "networking.k8s.io/v1",
+      kind: "NetworkPolicy",
+      metadata: { name: `${prefix}-sandbox-public-egress`, namespace, labels },
+      spec: {
+        podSelector: {
+          matchLabels: labels,
+          matchExpressions: [
+            { key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby"] },
+            { key: "sbxctl.dev/egress", operator: "NotIn", values: ["only"] },
+          ],
+        },
+        policyTypes: ["Egress"],
+        egress: [
           {
             to: [
               {

@@ -11,6 +11,8 @@
  */
 import { readFileSync } from "node:fs"
 import { dirname } from "node:path"
+import { parseEd25519PublicKey } from "../auth/delegated.ts"
+import type { DelegatorConfig } from "./auth.ts"
 import { checkZone, parseCron } from "./wake.ts"
 import {
   DEFAULT_PLUGIN_POLICY,
@@ -97,7 +99,7 @@ export const DEFAULTS: Record<string, Section> = {
   // whose tokens are taken for the same people (issuer, client_id or audience, require). With
   // person, it is an issuer of programs (a CI system): a token with every require claim is that
   // one name, with no email.
-  auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {}, also: [] },
+  auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {}, also: [], delegators: {} },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
   // Modal workspace for people.
@@ -133,6 +135,12 @@ export const DEFAULTS: Record<string, Section> = {
     region: "",
     // "" is the provider's default (gVisor); "vm" is a full virtual machine with its own kernel.
     runtime: "",
+    // Who sees sandboxes on a control plane: "profile" (everyone admitted) or "owner" (owner + admins only).
+    visibility: "profile",
+    // Maximum nesting depth allowed for `sbx spawn` sub-agents (0 disables).
+    max_depth: 0,
+    // Maximum direct child sandboxes a single parent may spawn.
+    max_children: 4,
     // Docker in every sandbox. Needs, and implies, runtime "vm".
     docker: false,
     // The main repo for `sbx up NAME` without --repo, and repos cloned next to it.
@@ -680,6 +688,9 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (tailnet && !c.tailscale!.tailnet) refuse('needs a tailnet: [defaults.tailscale] tailnet = "<name>.ts.net"')
   const sandbox = c.sandbox!
   if (sandbox.docker && !["", "vm"].includes(sandbox.runtime)) refuse(`[sandbox] docker = true needs runtime = "vm", not "${sandbox.runtime}"`)
+  if (!["profile", "owner"].includes(sandbox.visibility)) refuse(`[sandbox] visibility is "profile" or "owner", not ${JSON.stringify(sandbox.visibility)}`)
+  if (!Number.isInteger(sandbox.max_depth) || sandbox.max_depth < 0 || sandbox.max_depth > 5) refuse(`[sandbox] max_depth must be an integer between 0 and 5, got ${JSON.stringify(sandbox.max_depth)}`)
+  if (!Number.isInteger(sandbox.max_children) || sandbox.max_children < 0 || sandbox.max_children > 32) refuse(`[sandbox] max_children must be an integer between 0 and 32, got ${JSON.stringify(sandbox.max_children)}`)
   const rest = c.sleep!
   // The knowledge store, made when something asks for it: the stored sessions, a start command's results.
   let madeStore: KnowledgeStore | undefined
@@ -718,7 +729,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     }
     if (!Array.isArray(trigger.outputs) || trigger.outputs.length > 16 || new Set(trigger.outputs).size !== trigger.outputs.length || !trigger.outputs.every((file: unknown) => typeof file === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(file))) refuse("[endpoint] outputs must list up to sixteen file names without directories")
     if (trigger.mcp_outputs !== false && (!Array.isArray(trigger.mcp_outputs) || !trigger.mcp_outputs.every((file: unknown) => trigger.outputs.includes(file)))) refuse("[endpoint] mcp_outputs is a subset of outputs or false to share all retained files")
-    if (!Array.isArray(trigger.submitters) || !trigger.submitters.every((name: unknown) => typeof name === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$/.test(name))) refuse("[endpoint] submitters must be a list of account names")
+    if (!Array.isArray(trigger.submitters) || !trigger.submitters.every((name: unknown) => typeof name === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,99}$/.test(name))) refuse("[endpoint] submitters must be a list of account names")
   }
   const sch = c.schedule!
   const scheduleCron = typeof sch.cron === "string" ? sch.cron.trim().split(/\s+/).filter(Boolean).join(" ") : refuse(`[schedule] cron is a cron line, not ${JSON.stringify(sch.cron)}`)
@@ -797,7 +808,28 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const au = c.auth!
   if (!["", "oidc"].includes(au.provider)) refuse(`[auth] provider is "oidc", not ${JSON.stringify(au.provider)}`)
   for (const key of ["scopes", "allow", "admins"]) if (!Array.isArray(au[key])) refuse(`[auth] ${key} is a list, not ${JSON.stringify(au[key])}`)
-  for (const key of ["people", "require"]) if (!isTable(au[key])) refuse(`[auth.${key}] is a table, not ${JSON.stringify(au[key])}`)
+  for (const key of ["people", "require", "delegators"]) if (!isTable(au[key])) refuse(`[auth.${key}] is a table, not ${JSON.stringify(au[key])}`)
+  const delegators: Record<string, DelegatorConfig> = {}
+  for (const [dName, rawCfg] of Object.entries(au.delegators)) {
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(dName)) refuse(`[auth.delegators.${dName}] delegator name must match [a-z0-9][a-z0-9_-]*`)
+    if (!isTable(rawCfg)) refuse(`[auth.delegators.${dName}] must be a table`)
+    const cfg = rawCfg as Record<string, unknown>
+    if (typeof cfg.public_key !== "string" || !cfg.public_key.trim()) refuse(`[auth.delegators.${dName}] requires public_key`)
+    checked(`[auth.delegators.${dName}]`, () => parseEd25519PublicKey(String(cfg.public_key)))
+    let profiles: string[] | undefined
+    if (cfg.profiles !== undefined) {
+      if (!Array.isArray(cfg.profiles) || cfg.profiles.some((p: unknown) => typeof p !== "string" || !p)) {
+        refuse(`[auth.delegators.${dName}] profiles must be a list of profile names`)
+      }
+      profiles = (cfg.profiles as unknown[]).map(String)
+    }
+    if (cfg.issuer !== undefined && typeof cfg.issuer !== "string") refuse(`[auth.delegators.${dName}] issuer must be a string`)
+    delegators[dName] = {
+      publicKey: String(cfg.public_key),
+      ...(profiles ? { profiles } : {}),
+      ...(typeof cfg.issuer === "string" && cfg.issuer.trim() ? { issuer: cfg.issuer.trim() } : {}),
+    }
+  }
   if (!Array.isArray(au.also) || au.also.some((one: unknown) => !isTable(one))) refuse(`[[auth.also]] is a list of tables (issuer, client_id or audience), not ${JSON.stringify(au.also)}`)
   const oidcOptions = (clientId: string): OidcOptions => ({
     issuer: String(au.issuer),
@@ -1034,6 +1066,9 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     keepSnapshots: sandbox.keep_snapshots,
     ...(sandbox.region ? { region: sandbox.region } : {}),
     ...(sandbox.runtime ? { runtime: sandbox.runtime } : {}),
+    visibility: sandbox.visibility as "profile" | "owner",
+    maxDepth: sandbox.max_depth as number,
+    maxChildren: sandbox.max_children as number,
     git: c.git as { name: string; email: string },
     welcome: { enabled: c.welcome!.enabled, prompt: c.welcome!.prompt },
     ...(sandbox.repo ? { repo: sandbox.repo } : {}),
@@ -1055,6 +1090,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     ...(state ? { state } : {}),
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
+    ...(Object.keys(delegators).length ? { delegators } : {}),
     ...(gateway ? { gateway } : {}),
     ...(browserSignIn ? { browserSignIn } : {}),
     ...(ctl.url ? { control: { url: ctl.url } } : {}),

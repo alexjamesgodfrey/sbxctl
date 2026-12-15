@@ -816,6 +816,9 @@ export const gateway = (deps: GatewayDeps) => {
     if ("ambiguous" in target) return page("More than one sandbox", `<p>${escape(target.ambiguous)}.</p>`, 409)
     // Signed in with another profile (the host had no sandbox then): this one's people decide.
     if (session.pr !== target.profile.name) return signIn()
+    if (!identity.admin && target.profile.settings.visibility === "owner" && (!target.sandbox.owner || account(target.sandbox.owner) !== account(identity.person))) {
+      return wantsPage(request) ? page("No such sandbox", `<p>there is no sandbox port at ${escape(host)}.</p>`, 404) : plain(`there is no sandbox port at ${host}`, 404)
+    }
     const key = `${target.profile.name}/${target.sandbox.name}`
     const state = waking.get(key)
     if (state?.error) {

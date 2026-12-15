@@ -24,6 +24,15 @@ export interface Identity {
   readonly person: string
   /** They may change what is the team's: a secret that is not their own. */
   readonly admin: boolean
+  /** Name of the `[auth.delegators.<name>]` key that signed an Ed25519 caller token, if delegated. */
+  readonly delegatedBy?: string
+}
+
+/** A service caller trusted by `[auth.delegators.<name>]` to assert identity and per-request context. */
+export interface DelegatorConfig {
+  readonly publicKey: string
+  readonly profiles?: ReadonlyArray<string>
+  readonly issuer?: string
 }
 
 /** What a client needs to get a token by itself. */

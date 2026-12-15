@@ -611,6 +611,34 @@ _sbx_umount_root_strict() {
   ! _sbx_is_root_mounted
 }
 
+_sbx_sync_proxy_env() {
+  if [ -f "$ROOT/etc/environment" ]; then
+    sed '/^# BEGIN sbx-nitro-proxy$/,/^# END sbx-nitro-proxy$/d' "$ROOT/etc/environment" > "$ROOT/etc/environment.tmp" 2>/dev/null || : > "$ROOT/etc/environment.tmp"
+    mv "$ROOT/etc/environment.tmp" "$ROOT/etc/environment"
+  fi
+  rm -f "$ROOT/etc/profile.d/sbx-proxy.sh"
+  (
+    if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then
+      set -a
+      . "${RUN_DIR}/sbx-claim-env.sh"
+      set +a
+    fi
+    if [ -n "${HTTP_PROXY:-}" ]; then
+      mkdir -p "$ROOT/etc/profile.d" "$ROOT/etc"
+      : > "$ROOT/etc/profile.d/sbx-proxy.sh"
+      printf '# BEGIN sbx-nitro-proxy\n' >> "$ROOT/etc/environment"
+      for _pvar in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+        if [ -n "${!_pvar:-}" ]; then
+          printf 'export %s=%q\n' "$_pvar" "${!_pvar}" >> "$ROOT/etc/profile.d/sbx-proxy.sh"
+          printf '%s=%s\n' "$_pvar" "${!_pvar}" >> "$ROOT/etc/environment"
+        fi
+      done
+      printf '# END sbx-nitro-proxy\n' >> "$ROOT/etc/environment"
+      chmod 644 "$ROOT/etc/profile.d/sbx-proxy.sh"
+    fi
+  )
+}
+
 _sbx_sync_ca_and_hosts() {
   local trusted="$ROOT/usr/local/share/ca-certificates/sbx-nitro-egress.crt" egress_ca_hash ca_rc=0
   egress_ca_hash=$(cat "${NITRO_DIR}/egress-ca.hash" 2>/dev/null || true)
@@ -635,6 +663,7 @@ _sbx_sync_ca_and_hosts() {
     grep -v '# sbx-nitro$' /etc/hosts > "${RUN_DIR}/sbx-hosts" 2>/dev/null || true
     cat "${RUN_DIR}/sbx-hosts" > /etc/hosts 2>/dev/null || true
   fi
+  _sbx_sync_proxy_env
 }
 
 _sbx_prewarm_t3() {

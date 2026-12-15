@@ -1835,6 +1835,14 @@ describe("guest boot speedups and reserve preemption", () => {
       expect(existsSync(join(root, "etc/ssl/certs/sbx-nitro-egress.pem"))).toBe(false)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf2], { encoding: "utf8" }).status).not.toBe(0)
       expect(readFileSync(join(root, "etc/ssl/certs/ca-certificates.crt"), "utf8")).toContain(baseCa.caCert.trim())
+
+      writeFileSync(join(dir, "multi-ca.crt"), `${ca1.caCert.trim()}\n${ca2.caCert.trim()}\n`)
+      const rMulti = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "multi-ca.crt")], { encoding: "utf8" })
+      expect(rMulti.status).toBe(0)
+      expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf1], { encoding: "utf8" }).status).toBe(0)
+      expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf2], { encoding: "utf8" }).status).toBe(0)
+      expect(spawnSync("openssl", ["verify", "-CApath", join(root, "etc/ssl/certs"), leaf1], { encoding: "utf8" }).status).toBe(0)
+      expect(spawnSync("openssl", ["verify", "-CApath", join(root, "etc/ssl/certs"), leaf2], { encoding: "utf8" }).status).toBe(0)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -4069,6 +4077,150 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       await Effect.runPromise(wokeFast.terminate)
     } finally {
       hPin.cleanup()
+    }
+  })
+
+  test("egress.allowlist enforces NetworkPolicy, port 3128 proxy, sidecar domains/ca, and proxy env", async () => {
+    const { fake, service } = await makeService()
+    await run(service.putSecret("sbx-github", { GITHUB_TOKEN: "ghp_secret" }))
+    const made = await create(service, {
+      name: "sbx-locked",
+      spec: {
+        env: { FOO: "bar" },
+        egress: [{ domain: "api.github.com", headers: { Authorization: "Bearer $GITHUB_TOKEN" }, secret: "sbx-github" }],
+        sidecars: [
+          {
+            name: "broker",
+            image: IMAGE,
+            command: ["python3", "/opt/sbx/broker.py"],
+            domains: ["api.spandrelresearch.com", "auth.spandrelresearch.com"],
+            ca: true,
+            memoryMiB: 256,
+            ports: [8443],
+          },
+        ],
+        outbound: { only: true, allow: ["pypi.org", "*.github.com", "203.0.113.0/24", "169.254.169.254/32"] },
+      },
+    })
+
+    const pod = fake.the("pod", "sbx-locked")!
+    expect(pod.metadata.labels["sbxctl.dev/egress"]).toBe("only")
+    const egressSvc = fake.the("service", "sbx-locked-egress")!
+    expect(egressSvc.spec.ports).toEqual([
+      { name: "https", port: 443, targetPort: 443 },
+      { name: "proxy", port: 3128, targetPort: 3128 },
+    ])
+    const egressCfg = JSON.parse(fake.the("secret", "sbx-locked-egress")!.stringData["config.json"])
+    expect(egressCfg.allow_only).toBe(true)
+    expect(egressCfg.proxy_port).toBe(3128)
+    expect(egressCfg.allow).toEqual(["pypi.org", "*.github.com", "203.0.113.0/24", "169.254.169.254/32"])
+    expect(egressCfg.sidecar_routes).toEqual({
+      "api.spandrelresearch.com": "sbx-locked-broker.sbx.svc.cluster.local:8443",
+      "auth.spandrelresearch.com": "sbx-locked-broker.sbx.svc.cluster.local:8443",
+    })
+    const sideSecret = fake.the("secret", "sbx-locked-broker")!.stringData
+    expect(sideSecret.SBX_EGRESS_CA_CERT).toContain("BEGIN CERTIFICATE")
+    expect(sideSecret.SBX_EGRESS_CA_KEY).toContain("BEGIN")
+
+    const claim = fake.claims.at(-1)!.claim as Record<string, any>
+    expect(claim.egressCaCrt).toContain(sideSecret.SBX_EGRESS_CA_CERT.trim())
+    expect(claim.egressCaCrt).toContain(egressCfg.ca_cert.trim())
+    expect(claim.egressCaHash).toBe("")
+    expect(JSON.stringify(claim)).not.toContain("PRIVATE KEY")
+
+    const brokerIp = fake.the("service", "sbx-locked-broker")!.spec.clusterIP
+    const egressIp = egressSvc.spec.clusterIP
+    expect(claim.hosts).toContain(`${brokerIp} broker api.spandrelresearch.com auth.spandrelresearch.com # sbx-nitro`)
+    expect(claim.hosts).toContain(`${egressIp} api.github.com # sbx-nitro`)
+
+    const envMap = claim.env as Record<string, string>
+    expect(envMap.FOO).toBe("bar")
+    expect(envMap.HTTP_PROXY).toBe(`http://${egressIp}:3128`)
+    expect(envMap.HTTPS_PROXY).toBe(`http://${egressIp}:3128`)
+    expect(envMap.ALL_PROXY).toBe(`http://${egressIp}:3128`)
+    expect(envMap.NO_PROXY).toContain("api.spandrelresearch.com")
+    expect(envMap.NO_PROXY).toContain("api.github.com")
+    expect(envMap.NO_PROXY).toContain(brokerIp)
+
+    expect(fake.the("networkpolicy", "sbx-locked")!.spec.ingress[0].from).toEqual([
+      { podSelector: { matchLabels: { "sbxctl.dev/sandbox": "sbx-locked", "sbxctl.dev/role": "sandbox" } } },
+      { podSelector: { matchLabels: { "sbxctl.dev/sandbox": "sbx-locked", "sbxctl.dev/role": "egress" } } },
+    ])
+    const onlyPolicy = fake.the("networkpolicy", "sbx-locked-egress-only")!.spec
+    expect(onlyPolicy.policyTypes).toEqual(["Egress"])
+    expect(onlyPolicy.egress).toContainEqual({ to: [{ podSelector: { matchLabels: { "sbxctl.dev/sandbox": "sbx-locked" } } }] })
+    expect(onlyPolicy.egress).toContainEqual({ to: [{ ipBlock: { cidr: "203.0.113.0/24" } }] })
+    expect(onlyPolicy.egress).not.toContainEqual({ to: [{ ipBlock: { cidr: "169.254.169.254/32" } }] })
+    await run(made.terminate!)
+    expect(fake.the("networkpolicy", "sbx-locked-egress-only")).toBeUndefined()
+  })
+
+  test("egress-allowlist.py allows CIDR/sidecar_routes and blocks unlisted domains and IMDS/RFC1918", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-egress-proxy-"))
+    const ca = generateEphemeralCa("egress-proxy-test")
+    const echoServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      res.writeHead(200, { "content-type": "text/plain" })
+      res.end(`ok:${req.url}`)
+    })
+    await new Promise<void>((r) => echoServer.listen(0, "127.0.0.1", r))
+    const echoPort = (echoServer.address() as { port: number }).port
+
+    const readyFile = join(dir, "ready")
+    const cfgPath = join(dir, "config.json")
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        listen: "127.0.0.1",
+        port: 0,
+        proxy_port: 0,
+        ca_dir: dir,
+        ca_cert: ca.caCert,
+        ca_key: ca.caKey,
+        routes: {},
+        allow_only: true,
+        allow: ["allowed.example.com", "*.sub.example.com", "127.0.0.1/32"],
+        sidecar_routes: { "sidecar.internal": `127.0.0.1:${echoPort}` },
+        ready_file: readyFile,
+      }),
+    )
+
+    const proc = spawn("python3", [resolve(import.meta.dir, "../src/providers/nitro/guest/egress-allowlist.py"), cfgPath], { stdio: "pipe" })
+    try {
+      const deadline = Date.now() + 5000
+      while (!existsSync(readyFile) || !readFileSync(readyFile, "utf8").trim()) {
+        if (Date.now() > deadline) throw new Error("egress-allowlist.py proxy did not become ready")
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const [, proxyPortStr] = readFileSync(readyFile, "utf8").trim().split(/\s+/)
+      const proxyPort = Number(proxyPortStr)
+
+      const rawHttp = (payload: string): Promise<string> =>
+        new Promise((resolveHttp, rejectHttp) => {
+          const { createConnection } = require("node:net") as typeof import("node:net")
+          const sock = createConnection(proxyPort, "127.0.0.1", () => sock.write(payload))
+          let buf = ""
+          sock.setEncoding("utf8")
+          sock.on("data", (chunk: string) => {
+            buf += chunk
+            if (buf.includes("\r\n\r\n") && !payload.startsWith("GET ")) sock.end()
+          })
+          sock.on("end", () => resolveHttp(buf))
+          sock.on("error", rejectHttp)
+        })
+
+      expect(await rawHttp(`GET http://127.0.0.1:${echoPort}/hello HTTP/1.1\r\nHost: 127.0.0.1:${echoPort}\r\nConnection: close\r\n\r\n`)).toContain("200 OK")
+      expect(await rawHttp(`CONNECT sidecar.internal:${echoPort} HTTP/1.1\r\nHost: sidecar.internal:${echoPort}\r\n\r\n`)).toContain("200 Connection Established")
+      expect(await rawHttp("CONNECT sidecar.internal:443 HTTP/1.1\r\nHost: sidecar.internal:443\r\n\r\n")).toContain("200 Connection Established")
+      expect(await rawHttp("CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n")).toContain("403 Forbidden")
+      expect(await rawHttp("CONNECT sub.example.com:443 HTTP/1.1\r\nHost: sub.example.com:443\r\n\r\n")).toContain("403 Forbidden")
+      expect(await rawHttp("CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254:80\r\n\r\n")).toContain("403 Forbidden")
+      expect(await rawHttp("CONNECT 10.0.0.1:443 HTTP/1.1\r\nHost: 10.0.0.1:443\r\n\r\n")).toContain("403 Forbidden")
+      expect(await rawHttp("GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n")).toContain("403 Forbidden")
+    } finally {
+      proc.kill("SIGTERM")
+      await new Promise<void>((r) => proc.once("exit", () => r()))
+      echoServer.close()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

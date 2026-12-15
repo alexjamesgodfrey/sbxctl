@@ -4,7 +4,7 @@
  * (`/dashboard` UI + browser OIDC sign-in).
  */
 import { afterAll, describe, expect, test } from "bun:test"
-import { writeFileSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { mkdirSync, writeFileSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { oidc } from "../src/auth/oidc.ts"
@@ -23,7 +23,7 @@ import {
 } from "../src/control/dashboard.ts"
 import { CALLBACK_PATH, safeTo, SESSION_COOKIE, SIGN_IN_COOKIE, START_PATH } from "../src/control/gateway.ts"
 import { serve } from "../src/control/server.ts"
-import { tomlRoot } from "../src/core/toml.ts"
+import { preloadTomlPlugins, tomlRoot } from "../src/core/toml.ts"
 import { rootFromInput } from "../src/core/config.ts"
 import type { Sandbox } from "../src/core/state.ts"
 import { fileState } from "../src/state/file.ts"
@@ -582,6 +582,88 @@ allow = ["someone@example.com"]
     expect((await send("/workspace/v1/team", "POST", { email: "friend@example.com" })).status).toBe(403)
     const saved = await send("/workspace/v1/profiles/open", "PATCH", { set: { "git.name": "Ada" } })
     expect(await saved.json()).toMatchObject({ changes: [{ setting: "git.name" }] })
+  } finally {
+    served.stop()
+  }
+})
+
+test("/v1/marks.json includes sanitized plugin UI metadata and filters remote-only actions", async () => {
+  const { sanitizePluginUi } = await import("../src/control/marks.ts")
+  const dirty = sanitizePluginUi({
+    id: "bad-ui",
+    kind: "tool",
+    commands: [
+      { name: "local-only", summary: "Local", run: () => {} },
+      { name: "remote-ok", summary: "Remote", remote: true, run: () => {} },
+    ],
+    ui: {
+      displayName: "Bad UI",
+      markSvg: '<svg onload="alert(1)"><script>alert(1)</script><circle/></svg>',
+      links: [
+        { label: "XSS", tag: "url", urlTemplate: "javascript:alert(1)" },
+        { label: "HTTP", tag: "url", urlTemplate: "http://example.com/{id}" },
+        { label: "Valid", tag: "url", urlTemplate: "https://spandrelresearch.com/p/{id}" },
+      ],
+      actions: [
+        { command: "local-only", label: "Local Action" },
+        { command: "remote-ok", label: "Close Agent", confirm: true, scope: "tree", tone: "danger" },
+      ],
+    },
+  })
+  expect(dirty?.markSvg).toBeUndefined()
+  expect(dirty?.links).toEqual([{ label: "Valid", tag: "url", urlTemplate: "https://spandrelresearch.com/p/{id}" }])
+  expect(dirty?.actions).toEqual([{ command: "remote-ok", label: "Close Agent", confirm: true, scope: "tree", tone: "danger" }])
+
+  const dir = mkdtempSync(join(TMP, "marks-plug-"))
+  const plugDir = join(dir, "acme")
+  mkdirSync(plugDir, { recursive: true })
+  writeFileSync(join(plugDir, "sbx-plugin.toml"), 'id = "acme-agent"\nversion = "0.1.0"\ndescription = "Acme UI test"\nentry = "index.js"\n')
+  writeFileSync(
+    join(plugDir, "index.js"),
+    `export default {
+      id: "acme-agent",
+      kind: "tool",
+      commands: [{ name: "acme close", summary: "Close", remote: true, run: () => ({ closed: true }) }],
+      ui: {
+        displayName: "Acme Agent",
+        markSvg: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>',
+        tags: [{ key: "acme.team", label: "Team", tone: "info" }],
+        links: [{ label: "Open Page", tag: "acme.page_url", urlTemplate: "https://pages.example.com/{acme.page_url}" }],
+        parentTag: "sbx.parent",
+        actions: [{ command: "acme close", label: "Close", confirm: true, scope: "tree", tone: "danger" }],
+      },
+    }\n`,
+  )
+  const file = join(dir, "config.toml")
+  writeFileSync(
+    file,
+    `default_profile = "p"
+[profiles.p]
+provider = "modal"
+[profiles.p.modal]
+profile = "team"
+[profiles.p.ssh]
+enabled = true
+[profiles.p.plugins.acme]
+source = ${JSON.stringify(plugDir)}
+`,
+  )
+  await preloadTomlPlugins(file)
+  const root = tomlRoot(file)
+  const served = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0, dashboardSnapshotMs: 0, dashboardDb: ":memory:", trackingReader: null })
+  try {
+    const res = await fetch(`http://127.0.0.1:${served.server.port}/v1/marks.json`)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { marks: Record<string, unknown>; images: Record<string, string>; plugins: Record<string, any> }
+    expect(body.marks.codex).toBeDefined()
+    expect(body.plugins["acme-agent"]).toEqual({
+      displayName: "Acme Agent",
+      markSvg: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>',
+      tags: [{ key: "acme.team", label: "Team", tone: "info" }],
+      links: [{ label: "Open Page", tag: "acme.page_url", urlTemplate: "https://pages.example.com/{acme.page_url}" }],
+      parentTag: "sbx.parent",
+      actions: [{ command: "acme close", label: "Close", confirm: true, scope: "tree", tone: "danger" }],
+    })
   } finally {
     served.stop()
   }

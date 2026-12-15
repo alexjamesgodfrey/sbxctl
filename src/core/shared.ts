@@ -39,6 +39,12 @@ export const account = (who: string = me()): string => {
   return name
 }
 
+export const sandboxVisibleToCurrentCaller = (visibility: "profile" | "owner" | undefined, owner: string | undefined): boolean => {
+  if (visibility !== "owner" || envOf("SBX_SERVED") !== "1" || envOf("SBX_PERSON_ADMIN") === "1") return true
+  if (!owner) return false
+  return account(owner) === account(me())
+}
+
 /**
  * What a person set for the sandboxes they make, and for those only (their model proxy, their
  * OpenCode providers), kept with each sandbox under `key` of the plugin's own data. Whoever

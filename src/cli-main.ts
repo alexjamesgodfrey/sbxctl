@@ -27,7 +27,7 @@ import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSe
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
 import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, profileWithTeam, todaysName, tomlPluginPolicyFor, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
 import { assertPluginAllowed, DEFAULT_PLUGIN_POLICY, defaultPluginName, instantiatePreloadedPlugin, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, pluginPolicyProblems, pluginPolicyViolation, preloadExternalPlugin, readCachedMeta, readCachedSubpathVersion, remoteCacheDir, type ExternalPluginSpec } from "./core/external-plugins.ts"
-import { isFinishing, me, releaseHeld, whenFinished } from "./core/shared.ts"
+import { isFinishing, me, releaseHeld, sandboxVisibleToCurrentCaller, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
 import { checkZone, parseCron, parseWhen, scheduleOf } from "./core/wake.ts"
@@ -61,7 +61,7 @@ export interface CliHost {
   readonly findInstance?: (profileName: string, instanceId: string) => Promise<Sandbox>
 }
 
-const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "snapshot", "restore", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag", "repos"])
+const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "spawn", "children", "snapshot", "restore", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag", "repos"])
 
 /**
  * Keep a config file as it was, beside it, before it is changed. Never over a copy that is
@@ -781,7 +781,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       }
       // For someone signed in to a control plane: the profile they asked about, and no other of this machine's.
       const only = served() ? (parsed.profile ?? root.defaultProfile) : undefined
-      const shown = (sandbox: Sandbox) => has(sandbox) && (only === undefined || sandbox.profile === only)
+      const visibilityOf = (prof: string): "profile" | "owner" | undefined => {
+        try {
+          return root.profile(prof).settings.visibility
+        } catch {
+          return undefined
+        }
+      }
+      const shown = (sandbox: Sandbox) =>
+        has(sandbox) &&
+        (only === undefined || sandbox.profile === only) &&
+        sandboxVisibleToCurrentCaller(visibilityOf(sandbox.profile), sandbox.owner)
       const needed = new Set<string>(only !== undefined ? [only] : store.all().map((s) => s.profile))
       if (!v.local && only === undefined) {
         for (const n of root.names) {
@@ -1803,7 +1813,18 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       if (only) await engine((e) => e.refresh(only), providerFor(only, false))
       else if (given.values.check) await checkProfile(profileName)
       else await engine((e) => e.sync)
-      printJson({ sandboxes: store.all().filter((sandbox) => sandbox.profile === profileName && (only === undefined || sandbox.name === only)) })
+      const visibility = (() => {
+        try {
+          return root.profile(profileName).settings.visibility
+        } catch {
+          return undefined
+        }
+      })()
+      printJson({
+        sandboxes: store
+          .all()
+          .filter((sandbox) => sandbox.profile === profileName && (only === undefined || sandbox.name === only) && sandboxVisibleToCurrentCaller(visibility, sandbox.owner)),
+      })
       return 0
     }
     // Internal: what the provider is, for a machine that only reaches it through a control plane.
@@ -1962,11 +1983,99 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "rm": {
-      const v = values({ force: { type: "boolean" }, "keep-snapshot": { type: "boolean" }, json: { type: "boolean" } })
+      const v = values({ force: { type: "boolean" }, "keep-snapshot": { type: "boolean" }, tree: { type: "boolean" }, json: { type: "boolean" } })
       if (!v.positionals.length) throw fail(`usage: ${prog} rm NAME [MORE...]`)
+      if (v.values.tree) {
+        if (v.positionals.length !== 1) throw fail(`usage: ${prog} rm NAME --tree`)
+        const targetName = v.positionals[0]!
+        const removed = await quietly(v.values.json, () => engine((e) => e.rmTree(targetName, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false }), providerFor(targetName)))
+        if (v.values.json) printJson({ removed })
+        return 0
+      }
       await quietly(v.values.json, () => engineEach(v.positionals, (e, n) => e.rm(n, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false })))
       for (const removed of v.positionals) host?.onSandboxMutated?.(profileName, removed)
       if (v.values.json) printJson({ removed: v.positionals })
+      return 0
+    }
+    case "spawn": {
+      const given = values({
+        name: { type: "string" },
+        prompt: { type: "string" },
+        tag: { type: "string", multiple: true },
+        harness: { type: "string" },
+        "wait-setup": { type: "boolean" },
+        json: { type: "boolean" },
+      })
+      let parentName = given.positionals[0]
+      if (given.positionals.length > 1) throw fail(`usage: ${prog} spawn [PARENT] [options]`)
+      if (!parentName) {
+        const callerRaw = envOf("SBX_SANDBOX_CALLER")
+        if (callerRaw) {
+          try {
+            const parsedCaller = JSON.parse(callerRaw) as { sandbox?: unknown }
+            if (typeof parsedCaller?.sandbox === "string" && parsedCaller.sandbox) parentName = parsedCaller.sandbox
+          } catch {
+            // Validated below if missing.
+          }
+        }
+      }
+      if (!parentName) throw fail(`usage: ${prog} spawn PARENT [options]`)
+      let tags: Record<string, string> | undefined
+      if (given.values.tag?.length) {
+        try {
+          tags = Object.fromEntries(given.values.tag.map(parseTag))
+        } catch (cause) {
+          throw fail(text(cause))
+        }
+      }
+      const out = await quietly(given.values.json, () =>
+        engine(
+          (e) =>
+            e.spawn(parentName!, {
+              ...(given.values.name !== undefined ? { name: given.values.name } : {}),
+              ...(given.values.prompt !== undefined ? { prompt: given.values.prompt } : {}),
+              ...(given.values.harness !== undefined ? { harness: given.values.harness } : {}),
+              ...(tags ? { tags } : {}),
+              ...(given.values["wait-setup"] !== undefined ? { waitSetup: given.values["wait-setup"] } : {}),
+            }),
+          providerFor(parentName!),
+        ),
+      )
+      if (given.values.json) {
+        printJson({
+          parent: out.parent,
+          root: out.root,
+          depth: out.depth,
+          ...(out.boardChannel ? { boardChannel: out.boardChannel } : {}),
+          sandbox: reportOf(out.sandbox),
+        })
+      } else {
+        console.log(`${out.sandbox.name} (parent ${out.parent}, root ${out.root}, depth ${out.depth})`)
+      }
+      return 0
+    }
+    case "children": {
+      const given = values({ json: { type: "boolean" } })
+      let parentName = given.positionals[0]
+      if (given.positionals.length > 1) throw fail(`usage: ${prog} children [PARENT] [--json]`)
+      if (!parentName) {
+        const callerRaw = envOf("SBX_SANDBOX_CALLER")
+        if (callerRaw) {
+          try {
+            const parsedCaller = JSON.parse(callerRaw) as { sandbox?: unknown }
+            if (typeof parsedCaller?.sandbox === "string" && parsedCaller.sandbox) parentName = parsedCaller.sandbox
+          } catch {
+            // Validated below if missing.
+          }
+        }
+      }
+      if (!parentName) throw fail(`usage: ${prog} children PARENT [--json]`)
+      const list = await quietly(given.values.json, () => engine((e) => e.children(parentName!), providerFor(parentName!)))
+      const reports = list.map(reportOf)
+      if (given.values.json) printJson({ parent: parentName, children: reports })
+      else {
+        for (const r of reports) console.log(`${r.name}\t${r.status}\t${r.owner || "-"}`)
+      }
       return 0
     }
     case "snapshot": {

@@ -40,7 +40,7 @@ export const NOT_OPERATIONS: Readonly<Record<string, string>> = {
 /** Options whose value is a number, by their input key. */
 const NUMERIC = new Set(["pr", "port", "timeout", "lines"])
 /** Options that are given once for each value. */
-const REPEATED = new Set(["up --tag", "up --repo", "plan --repo", "ls --tag", "profile add --set", "tag --rm", "repos --add", "repos --rm"])
+const REPEATED = new Set(["up --tag", "up --repo", "plan --repo", "spawn --tag", "ls --tag", "profile add --set", "tag --rm", "repos --add", "repos --rm"])
 /** Options a command is always run with through here, and so not part of its input: nothing is opened on the server. */
 const ALWAYS = new Set(["--no-open", "--json"])
 
@@ -218,8 +218,15 @@ export const resultOf = (name: string, done: CommandDone, json: boolean): Record
 /** What a command said went wrong: its last line without `sbx: `. */
 export const failureOf = (words: string, done: CommandDone) => done.stderr.trim().split("\n").filter(Boolean).pop()?.replace(/^sbx(ctl)?: /, "") || `sbx ${words} failed (exit ${done.exit})`
 
-/** The status a failed command's answer is given: refused (403), not there (404), or what was asked (400). */
-const statusOf = (said: string, exit: number) => (exit === 1 || exit === 2 ? (/only an admin|only they|is not yours|may not/.test(said) ? 403 : 400) : 502)
+/** The status a failed command's answer is given: refused (403), rate/limit (429), not there (404), or what was asked (400). */
+const statusOf = (said: string, exit: number) =>
+  exit === 1 || exit === 2
+    ? /child_limit_reached/.test(said)
+      ? 429
+      : /only an admin|only they|is not yours|may not|depth_limit_reached/.test(said)
+        ? 403
+        : 400
+    : 502
 
 /** Commands about one profile, NAME: run in that profile unless another is named, as its HTTP route does. */
 const IN_NAMED = new Set(["profile settings", "profile set", "profile unset", "profile history", "profile rm", "profile rename", "profile show", "profile default"])
