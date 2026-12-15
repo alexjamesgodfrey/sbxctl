@@ -222,6 +222,11 @@ describe("a machine signed in to the control plane", () => {
     expect(await document(sbx(["profile", "add", "cli", "--control", "--repo", "acme/cli", "--set", "sandbox.cpu=6", "--json"]))).toMatchObject({ profile: "cli", by: "ada", sections: { sandbox: { cpu: 6, repo: "acme/cli" } } })
     const listed = await document(sbx(["profile", "ls", "--json"]))
     expect(listed.profiles.map((p: { name: string }) => p.name).sort()).toEqual(["api", "cli"])
+    // Just signed in: this machine has not read the control plane's sandboxes, so how many there are is not known.
+    expect(listed.profiles.find((p: { name: string }) => p.name === "api").sandboxes).toBeNull()
+    expect((await sbx(["profile", "ls"])).stdout).toContain("- not read on this machine yet: `sbx ls` reads them")
+    expect((await sbx(["ls", "-p", "api", "--json"])).code).toBe(0)
+    expect((await document(sbx(["profile", "ls", "--json"]))).profiles.find((p: { name: string }) => p.name === "api").sandboxes).toBe(0)
     // TOML on stdin, starting from another.
     expect((await document(sbx(["profile", "add", "cli2", "--control", "--like", "cli", "--settings", "-", "--json"], '[sandbox]\nmemory = 16384\n'))).sections.sandbox).toEqual({ cpu: 6, memory: 16384, repo: "acme/cli" })
     expect(await document(sbx(["profile", "set", "cli2", "sandbox.cpu", "2", "--json"]))).toMatchObject({ setting: "sandbox.cpu", value: 2, layer: "profile" })
