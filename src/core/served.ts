@@ -19,6 +19,7 @@ import { envOf } from "./context.ts"
 
 /** This `sbx` was started by a control plane to act for one person. */
 export const served = (): boolean => envOf("SBX_SERVED") === "1"
+export const servedAdmin = (): boolean => served() && envOf("SBX_PERSON_ADMIN") === "1"
 
 /**
  * Whose sandboxes `wake --due` acts on, when a control plane runs it (control/server.ts): it runs

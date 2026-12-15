@@ -1,743 +1,690 @@
 #!/usr/bin/env bash
-# What a sandbox's pod runs, around sbxctl's own command.
-#
-# A pod's own filesystem is lost when the pod stops; /sbx-disk (ephemeral local disk by default,
-# or an opt-in ephemeral EBS volume) holds everything written on top of its image (upper/ and
-# docker/). On wake from an S3 snapshot, launch.sh restores layers into /sbx-disk (via Tier 2
-# node-local blob cache, direct presigned S3, or sidecar proxy fallback) before mounting
-# overlayfs. On `sbx sleep` (`--snapshot ID`), self-sleep, or lifetime exit, it archives upper/
-# and docker/ directly to S3 + node cache via presigned URLs (or proxy fallback).
-#
-#   launch.sh COMMAND...        restore if asked, mount overlayfs, run COMMAND, upload exit snapshot
-#   launch.sh --in COMMAND...   run COMMAND inside the mounted filesystem
+# Nitro sandbox PID 1 entrypoint and CLI modes:
+#   launch.sh COMMAND...             restore if asked, mount overlayfs, run COMMAND, upload exit snapshot
+#   launch.sh --in COMMAND...        run COMMAND inside the mounted filesystem
 #   launch.sh [--stop-first] --snapshot ID
-#                               stop guest services (if --stop-first) and stream /sbx-disk/upper + docker
-#   launch.sh --restore DISK RESTORE_JSON SNAP_URL TOKEN_FILE [LAYER_PY]
-#                               restore layers using fast cache path with layer.py fallback
+#   launch.sh --claim [--stream]     claim a standby pod cleanly
+#   launch.sh --restore DISK RESTORE_JSON SNAP_URL TOKEN_FILE [LAYER_PY] [DIRECT_JSON]
+#   launch.sh --unmount-lazy [SKIP_BASE] | --standby TTL [GIB] | --cold-agent [GIB] | --sync-ca ROOT [SRC] [HASH]
 set -u
 
 DISK="${SBX_DISK_DIR:-/sbx-disk}"
 ROOT="${SBX_ROOT_DIR:-/sbx-root}"
 RUN_DIR="${SBX_RUN_DIR:-/run}"
 NITRO_DIR="${SBX_NITRO_DIR:-${RUN_DIR}/sbx-nitro}"
+RUNTIME_DIR="${SBX_RUNTIME_DIR:-/run/sbx-runtime}"
 SNAPSHOT_DIR="${SBX_SNAPSHOT_DIR:-${RUN_DIR}/sbx-snapshot}"
+LAZY_ROOT="${SBX_LAZY_ROOT:-${RUN_DIR}/sbx-lazy}"
+LAZY_BASE_DIR="${SBX_LAZY_BASE_DIR:-${LAZY_ROOT}/base}"
+LAZY_OVERLAY_PREFIX="${SBX_LAZY_OVERLAY_PREFIX:-${LAZY_ROOT}/overlay}"
+LAZY_PIDS_FILE="${RUN_DIR}/sbx-lazy.pids"
+LAZY_DAEMON_PID_FILE="${RUN_DIR}/sbx-nfs.pid"
+LAZY_DAEMON_PORT_FILE="${RUN_DIR}/sbx-nfs.port"
+LAZY_LAYERS_FILE="${RUN_DIR}/sbx-lazy-layers.json"
+LAZY_CTRL_SOCK="${RUN_DIR}/sbx-nfs.sock"
 # In the pod's own /run, which is not the sandbox's (never bind-mounted into $ROOT).
 READY="${RUN_DIR}/sbx-root-ready"
 FAILED="${RUN_DIR}/sbx-root-failed"
+DISK_FS=""
+UPPER_PARENT=""
+UPPER_DIR=""
+WORK_DIR=""
+DOCKER_DIR=""
+_sbx_agent_pid=""
+_sbx_bundle_installed=0
+_sbx_rollback_requested=0
+_sbx_term_requested=0
+_sbx_lock_held=0
+child=""
+code=0
+timeout_pid=""
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) _SBX_SCRIPT_DIR=$(cd "${_self%/*}" 2>/dev/null && pwd || printf '%s' "${_self%/*}") ;;
+  *) _SBX_SCRIPT_DIR="$PWD" ;;
+esac
+
+_sbx_refresh_disk_vars() {
+  if [ -s "${RUN_DIR}/sbx-disk-fs" ]; then
+    DISK_FS=$(cat "${RUN_DIR}/sbx-disk-fs" 2>/dev/null || echo "ext4")
+  else
+    DISK_FS="${DISK_FS:-ext4}"
+  fi
+  UPPER_PARENT="$DISK"; UPPER_DIR="$DISK/upper"; WORK_DIR="$DISK/work"; DOCKER_DIR="$DISK/docker"
+}
+
+_sbx_refresh_disk_vars
 
 if [ "${1:-}" = "--in" ]; then
   shift
   tries=0
   until [ -e "$READY" ]; do
-    if [ -e "$FAILED" ]; then
-      cat "$FAILED" >&2
-      exit 70
-    fi
+    [ -e "$FAILED" ] && { cat "$FAILED" >&2; exit 70; }
     tries=$((tries + 1))
     [ "$tries" -gt 60000 ] && { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 70; }
     sleep 0.01
   done
-  if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then
-    set -a
-    . "${RUN_DIR}/sbx-claim-env.sh"
-    set +a
+  _sbx_root="$ROOT"
+  _sbx_chroot=$(command -v chroot 2>/dev/null || true)
+  if [ -z "$_sbx_chroot" ]; then
+    for _c in /usr/sbin/chroot /sbin/chroot /usr/bin/chroot /bin/chroot; do
+      [ -x "$_c" ] && { _sbx_chroot="$_c"; break; }
+    done
   fi
-  exec chroot "$ROOT" "$@"
+  [ -n "$_sbx_chroot" ] || _sbx_chroot="chroot"
+  if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then set -a; . "${RUN_DIR}/sbx-claim-env.sh"; set +a; fi
+  unset SBX_AGENT_TOKEN_HASH
+  exec "$_sbx_chroot" "$_sbx_root" "$@"
 fi
 
+_sbx_runtime_file() {
+  local name="$1" d
+  for d in "$RUNTIME_DIR" "$NITRO_DIR" "${SBX_STANDBY_BIN_DIR:-/run/sbx-standby-bin}" "$_SBX_SCRIPT_DIR"; do
+    if [ -n "$d" ] && [ -f "${d}/${name}" ]; then printf '%s\n' "${d}/${name}"; return 0; fi
+  done
+  printf '%s\n' "${NITRO_DIR}/${name}"
+}
+
+_sbx_agent_py() {
+  local src
+  src=$(_sbx_runtime_file agent.py)
+  if [ -s "${RUN_DIR}/agent.pyc" ] && [ ! "$src" -nt "${RUN_DIR}/agent.pyc" ]; then
+    printf '%s\n' "${RUN_DIR}/agent.pyc"
+    return 0
+  fi
+  printf '%s\n' "$src"
+}
+
+_sbx_copy_runtime_bin() {
+  local name="$1" mode="${2:-644}" required="${3:-1}" src="" d
+  for d in "$RUNTIME_DIR" "${SBX_STANDBY_BIN_DIR:-/run/sbx-standby-bin}" "$NITRO_DIR" "$_SBX_SCRIPT_DIR"; do
+    if [ -n "$d" ] && [ -f "${d}/${name}" ]; then src="${d}/${name}"; break; fi
+  done
+  if [ -n "$src" ]; then
+    if [ "$src" != "${NITRO_DIR}/${name}" ]; then
+      cp "$src" "${NITRO_DIR}/${name}" || return 1
+    else
+      [ "$required" = "0" ] || [ -f "${NITRO_DIR}/${name}" ] || return 1
+    fi
+    chmod "$mode" "${NITRO_DIR}/${name}" || return 1
+    return 0
+  fi
+  [ "$required" != "1" ]
+}
+
+_sbx_ca_paths_safe() {
+  local root="$1" chk
+  for chk in \
+    "${root}/usr" "${root}/usr/local" "${root}/usr/local/share" "${root}/usr/local/share/ca-certificates" \
+    "${root}/etc" "${root}/etc/ssl" "${root}/etc/ssl/certs" "${root}/etc/ssl/certs/ca-certificates.crt" \
+    "${root}/usr/local/share/ca-certificates/sbx-nitro-egress.crt"; do
+    [ -L "$chk" ] && return 1
+  done
+  return 0
+}
+
+_sbx_atomic_write_file() {
+  local dst="$1" tmp="${1%/*}/.${1##*/}.${RANDOM}-${RANDOM}-$$.tmp"
+  if ( set -C; cat > "$tmp" ) && [ ! -L "$tmp" ] && chmod 644 "$tmp" && mv -f "$tmp" "$dst"; then
+    return 0
+  fi
+  rm -f "$tmp"; return 1
+}
+
 sync_egress_ca() {
-  python3 - "$1" "${2:-}" <<'SBX_SYNC_CA'
-import os, re, subprocess, sys
+  local root="$1" src="${2:-}" ca_hash="${3:-}"
+  local trusted="${root}/usr/local/share/ca-certificates/sbx-nitro-egress.crt"
+  local certs_dir="${root}/etc/ssl/certs" bundle="${root}/etc/ssl/certs/ca-certificates.crt" pem_link="${root}/etc/ssl/certs/sbx-nitro-egress.pem"
+  local ca_safe=1
+  _sbx_ca_paths_safe "$root" || ca_safe=0
 
-root = sys.argv[1]
-src = sys.argv[2] if len(sys.argv) > 2 else ""
-trusted = os.path.join(root, "usr", "local", "share", "ca-certificates", "sbx-nitro-egress.crt")
-certs_dir = os.path.join(root, "etc", "ssl", "certs")
-bundle = os.path.join(certs_dir, "ca-certificates.crt")
-pem_link = os.path.join(certs_dir, "sbx-nitro-egress.pem")
+  if [ "$ca_safe" -eq 1 ] && [ -f "$bundle" ]; then
+    # Fast path 1: unchanged cert already installed and linked -> 0ms.
+    if [ -n "$src" ] && [ -s "$src" ] && [ -s "$trusted" ] && [ -L "$pem_link" ] \
+      && cmp -s "$src" "$trusted" 2>/dev/null && grep -q '^# BEGIN sbx-nitro-egress$' "$bundle" 2>/dev/null; then
+      if [[ "$ca_hash" =~ ^[0-9a-f]{8}$ ]]; then
+        local _hl
+        for _hl in "${certs_dir}/${ca_hash}".*; do
+          [ -L "$_hl" ] && return 0
+        done
+      else
+        return 0
+      fi
+    fi
 
-if not os.path.isfile(bundle):
-    sys.exit(1)
+    # Fast path 2: fresh install with precomputed 8-hex subject hash -> pure bash.
+    if [ -n "$src" ] && [ -s "$src" ] && [[ "$ca_hash" =~ ^[0-9a-f]{8}$ ]] \
+      && [ ! -e "$trusted" ] && [ ! -L "$trusted" ] && ! grep -q '^# BEGIN sbx-nitro-egress$' "$bundle" 2>/dev/null; then
+      local n=0
+      mkdir -p "${trusted%/*}" || return 1
+      [ -L "${trusted%/*}" ] && return 2
+      _sbx_atomic_write_file "$trusted" < "$src" || return 1
+      rm -f "$pem_link"
+      ln -s "../../../usr/local/share/ca-certificates/sbx-nitro-egress.crt" "$pem_link" || return 1
+      while [ -e "${certs_dir}/${ca_hash}.${n}" ] || [ -L "${certs_dir}/${ca_hash}.${n}" ]; do n=$((n + 1)); done
+      ln -s "sbx-nitro-egress.pem" "${certs_dir}/${ca_hash}.${n}" || return 1
+      { cat "$bundle"; printf '\n# BEGIN sbx-nitro-egress\n'; cat "$src"; printf '\n# END sbx-nitro-egress\n'; } | _sbx_atomic_write_file "$bundle" || return 1
+      return 0
+    fi
+  fi
 
-old_pem = ""
-if os.path.isfile(trusted):
-    with open(trusted, "r", encoding="utf-8", errors="ignore") as f:
-        old_pem = f.read().strip()
-
-new_pem = ""
-if src and os.path.isfile(src):
-    with open(src, "r", encoding="utf-8") as f:
-        new_pem = f.read().strip()
-
-with open(bundle, "r", encoding="utf-8", errors="ignore") as f:
-    text = f.read()
-
-cleaned = re.sub(r"\n?# BEGIN sbx-nitro-egress\r?\n.*?# END sbx-nitro-egress\r?\n?", "\n", text, flags=re.S)
-if old_pem:
-    cleaned = cleaned.replace(old_pem + "\n", "").replace(old_pem, "")
-cleaned = cleaned.rstrip("\n")
-cleaned = (cleaned + "\n") if cleaned else ""
-
-for entry in os.listdir(certs_dir):
-    p = os.path.join(certs_dir, entry)
-    if os.path.islink(p):
-        try:
-            target = os.readlink(p)
-        except OSError:
-            continue
-        if target == "sbx-nitro-egress.pem" or target.endswith("/sbx-nitro-egress.pem"):
-            os.unlink(p)
-
-if new_pem:
-    tdir = os.path.dirname(trusted)
-    os.makedirs(tdir, exist_ok=True)
-    tmp_t = os.path.join(tdir, f".sbx-nitro-egress.{os.getpid()}.tmp")
-    with open(tmp_t, "w", encoding="utf-8") as f:
-        f.write(new_pem + "\n")
-    os.chmod(tmp_t, 0o644)
-    os.replace(tmp_t, trusted)
-
-    h = subprocess.run(["openssl", "x509", "-noout", "-subject_hash", "-in", trusted], check=True, capture_output=True, text=True).stdout.strip()
-    if not h:
-        sys.exit(1)
-    if os.path.lexists(pem_link):
-        os.unlink(pem_link)
-    os.symlink(os.path.relpath(trusted, certs_dir), pem_link)
-    n = 0
-    while os.path.lexists(os.path.join(certs_dir, f"{h}.{n}")):
-        n += 1
-    os.symlink("sbx-nitro-egress.pem", os.path.join(certs_dir, f"{h}.{n}"))
-    cleaned += f"\n# BEGIN sbx-nitro-egress\n{new_pem}\n# END sbx-nitro-egress\n"
-else:
-    if os.path.lexists(trusted):
-        os.unlink(trusted)
-    if os.path.lexists(pem_link):
-        os.unlink(pem_link)
-
-tmp_b = os.path.join(certs_dir, f".ca-certificates.{os.getpid()}.tmp")
-with open(tmp_b, "w", encoding="utf-8") as f:
-    f.write(cleaned)
-os.chmod(tmp_b, 0o644)
-os.replace(tmp_b, bundle)
-SBX_SYNC_CA
+  local layer_py
+  layer_py=$(_sbx_runtime_file layer.py)
+  if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$layer_py" ]; then
+    [ "$ca_safe" -eq 0 ] && return 2
+    return 1
+  fi
+  python3 "$layer_py" sync-ca "$root" "$src" "$ca_hash"
 }
 
 if [ "${1:-}" = "--sync-ca" ]; then
   shift
-  sync_egress_ca "${1:?missing root}" "${2:-}"
+  sync_egress_ca "${1:?missing root}" "${2:-}" "${3:-}"
   exit $?
 fi
+
+_sbx_py() {
+  local script="$1" p=""
+  shift
+  command -v python3 >/dev/null 2>&1 || return 127
+  if [ "$script" = "agent.py" ]; then p=$(_sbx_agent_py); else p=$(_sbx_runtime_file "$script"); fi
+  [ -f "$p" ] || return 127
+  python3 "$p" "$@"
+}
+
+_sbx_source_lib() {
+  local p
+  p=$(_sbx_runtime_file "$1")
+  [ -f "$p" ] && . "$p"
+}
+_sbx_source_lib launch-disk.sh
+_sbx_source_lib launch-snapshot.sh
+_sbx_source_lib launch-restore.sh
+
+_sbx_kill_grace() {
+  local pid="${1:-}" max_tries="${2:-20}" interval="${3:-0.02}" tries=0
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt "$max_tries" ]; do
+    sleep "$interval"; tries=$((tries + 1))
+  done
+  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+}
+
+_sbx_start_agent() {
+  [ -n "${SBX_AGENT_TOKEN_HASH:-}" ] && command -v python3 >/dev/null 2>&1 || return 0
+  local agent_py
+  agent_py=$(_sbx_runtime_file agent.py)
+  [ -f "$agent_py" ] || return 0
+  SBX_RUN_DIR="$RUN_DIR" SBX_NITRO_DIR="$NITRO_DIR" SBX_SNAPSHOT_DIR="$SNAPSHOT_DIR" \
+  SBX_ROOT_DIR="$ROOT" SBX_DISK_DIR="$DISK" SBX_RUNTIME_DIR="$RUNTIME_DIR" \
+    python3 "$agent_py" </dev/null >>"${RUN_DIR}/sbx-agent.log" 2>&1 &
+  _sbx_agent_pid=$!
+}
+
+_sbx_stream_fail() {
+  local msg="$1" fifo="${RUN_DIR}/sbx-boot-stream.fifo"
+  [ -p "$fifo" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    local agent_py
+    agent_py=$(_sbx_runtime_file agent.py)
+    if [ -f "$agent_py" ] && grep -q -- '--stream-fail' "$agent_py" 2>/dev/null; then
+      python3 "$(_sbx_agent_py)" --stream-fail "$fifo" "$msg" >/dev/null 2>&1 || true
+      return 0
+    fi
+  fi
+  ( exec 9>"$fifo" 2>/dev/null || exit 0; printf 'S:failed: %s\n' "$msg" >&9 2>/dev/null || true ) &
+  _sbx_kill_grace "$!" 40 0.05
+  wait "$!" 2>/dev/null || true
+}
 
 die() {
   echo "sbx: $*" >&2
   echo "sbx: $*" > "$FAILED" 2>/dev/null || true
+  _sbx_stream_fail "$*"
+  [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true
   exit 70
 }
 
 _sbx_now_ms() {
   local ms
   ms=$(date +%s%3N 2>/dev/null || true)
-  if [[ "$ms" =~ ^[0-9]+$ ]]; then
-    echo "$ms"
-  else
-    echo "$(($(date +%s) * 1000))"
-  fi
+  [[ "$ms" =~ ^[0-9]+$ ]] && echo "$ms" || echo "$(($(date +%s) * 1000))"
 }
 
 _sbx_timing() {
   echo "sbx-timing: $*" >&2
-  if [ "$$" -ne 1 ] && [ -w /proc/1/fd/2 ]; then
-    echo "sbx-timing: $*" > /proc/1/fd/2 2>/dev/null || true
+  [ "$$" -ne 1 ] && [ -w /proc/1/fd/2 ] && echo "sbx-timing: $*" > /proc/1/fd/2 2>/dev/null || true
+}
+
+_sbx_http_health_code() {
+  local url="$1" token="${2:-}" code=""
+  if command -v curl >/dev/null 2>&1; then
+    local -a h=()
+    [ -n "$token" ] && h=(-H "X-Sbx-Snapshot-Token: $token")
+    code=$(curl -s --connect-timeout 1 --max-time 3 ${h[@]+"${h[@]}"} -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || true)
+    printf '%s\n' "${code:-000}"
+  else
+    _sbx_py layer.py http-code "$url" "$token" 2>/dev/null || echo "000"
   fi
 }
 
-_sbx_http_health() {
-  local url="$1"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS --connect-timeout 1 --max-time 3 "$url" >/dev/null 2>&1
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import sys, urllib.request
-with urllib.request.urlopen(sys.argv[1], timeout=3) as r:
-    sys.exit(0 if r.status == 200 else 1)' "$url" >/dev/null 2>&1
-  else
-    return 1
-  fi
+_sbx_http_health() { [ "$(_sbx_http_health_code "$1" "${2:-}")" = "200" ]; }
+
+# Shared retry loop for snapshot sidecar /health or /presign/restore endpoints.
+# Returns 0 on HTTP 200, 1 on retry exhaustion, 2 on fatal non-retryable HTTP status.
+_sbx_poll_snap_endpoint() {
+  local url="$1" token="${2:-}" max_tries="${3:-3600}" out_file="${4:-/dev/null}" tries=0 code
+  while true; do
+    if [ "$out_file" != "/dev/null" ]; then
+      code=$(curl -s --connect-timeout 0.5 --max-time 3 -H "X-Sbx-Snapshot-Token: $token" -o "$out_file" -w "%{http_code}" "$url" 2>/dev/null || true)
+      code="${code:-000}"
+    else
+      code=$(_sbx_http_health_code "$url" "$token")
+    fi
+    case "$code" in
+      200) health_tries=$(( ${health_tries:-0} + tries )); return 0 ;;
+      000|502|503|504)
+        tries=$((tries + 1))
+        [ "$tries" -gt "$max_tries" ] && { health_tries=$(( ${health_tries:-0} + tries )); return 1; }
+        sleep 0.05
+        ;;
+      *) health_tries=$(( ${health_tries:-0} + tries )); return 2 ;;
+    esac
+  done
 }
 
-_sbx_http_get() {
-  local url="$1" token="$2"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS --connect-timeout 5 -H "X-Sbx-Snapshot-Token: $token" "$url"
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import sys, urllib.request
-req = urllib.request.Request(sys.argv[1], headers={"X-Sbx-Snapshot-Token": sys.argv[2]})
-with urllib.request.urlopen(req, timeout=600) as r:
-    if r.status >= 300:
-        sys.exit(1)
-    while True:
-        chunk = r.read(262144)
-        if not chunk:
-            break
-        sys.stdout.buffer.write(chunk)
-    sys.stdout.buffer.flush()' "$url" "$token"
-  else
-    return 1
-  fi
-}
+_sbx_wait_snapshot_health() { _sbx_poll_snap_endpoint "${1}/health" "${2:-}" "${3:-3600}" && return 0 || return 1; }
 
 _sbx_http_post() {
-  local url="$1" token="$2"
+  local url="$1" token="$2" json_body="${3:-}"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --connect-timeout 5 -H "X-Sbx-Snapshot-Token: $token" -X POST -d "" "$url" >/dev/null
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import sys, urllib.request
-req = urllib.request.Request(sys.argv[1], data=b"", method="POST", headers={"X-Sbx-Snapshot-Token": sys.argv[2], "Content-Length": "0"})
-with urllib.request.urlopen(req, timeout=120) as r:
-    if r.status >= 300:
-        sys.exit(1)' "$url" "$token"
+    local -a ct=()
+    [ -n "$json_body" ] && ct=(-H "Content-Type: application/json")
+    curl -fsS --connect-timeout 5 -H "X-Sbx-Snapshot-Token: $token" ${ct[@]+"${ct[@]}"} -X POST -d "$json_body" "$url"
   else
-    return 1
+    _sbx_py layer.py http-post "$url" "$token" "$json_body"
   fi
 }
 
-_sbx_pick_compression() {
-  if command -v zstd >/dev/null 2>&1; then
-    echo "zstd"
-  else
-    echo "gzip"
-  fi
-}
+_sbx_pick_compression() { command -v zstd >/dev/null 2>&1 && echo zstd || echo gzip; }
 
 _sbx_compress() {
-  if [ "$1" = "zstd" ]; then
-    zstd -T0 -1 -c
+  local comp="$1" is_live="${2:-0}"
+  if [ "$comp" = "zstd" ]; then
+    if [ "$is_live" = "1" ]; then _sbx_run_bg 1 zstd -T2 -1 -c; else zstd -T0 -1 -c; fi
   elif command -v pigz >/dev/null 2>&1; then
-    pigz -1 -c
+    if [ "$is_live" = "1" ]; then _sbx_run_bg 1 pigz -p 2 -1 -c; else pigz -1 -c; fi
   else
-    gzip -1 -c
+    _sbx_run_bg "$is_live" gzip -1 -c
   fi
 }
 
 _sbx_decompress() {
-  if [ "$1" = "zstd" ]; then
-    zstd -d -T0 -c
-  elif command -v pigz >/dev/null 2>&1; then
-    pigz -d -c
-  else
-    gzip -d -c
-  fi
+  [ "$1" = "zstd" ] && { zstd -d -T0 -c; return; }
+  command -v pigz >/dev/null 2>&1 && pigz -d -c || gzip -d -c
 }
 
-_SBX_TAR_XATTRS=(--xattrs --xattrs-include='*')
+_SBX_TAR_XATTRS=(--xattrs --xattrs-include='*' --xattrs-exclude='security.selinux')
+_SBX_TAR_WARN=(--warning=no-file-changed --warning=no-file-removed)
 case "${OSTYPE:-}" in
-  darwin*)
-    if ! tar --version 2>&1 | grep -q "GNU tar"; then
-      _SBX_TAR_XATTRS=()
-    fi
-    ;;
+  darwin*) tar --version 2>&1 | grep -q "GNU tar" || { _SBX_TAR_XATTRS=(); _SBX_TAR_WARN=(); } ;;
 esac
 
 _sbx_tar_extract() {
-  local target_dir="$1"
-  if [ "${#_SBX_TAR_XATTRS[@]}" -gt 0 ]; then
-    tar "${_SBX_TAR_XATTRS[@]}" --numeric-owner -xf - -C "$target_dir"
+  tar ${_SBX_TAR_XATTRS[@]+"${_SBX_TAR_XATTRS[@]}"} --numeric-owner -xf - -C "$1"
+}
+
+_sbx_find_bin() {
+  local name="$1" cand
+  for cand in "$name" "/sbin/${name}" "/usr/sbin/${name}" "/bin/${name}" "/usr/bin/${name}"; do
+    command -v "$cand" >/dev/null 2>&1 && { command -v "$cand"; return 0; }
+    [ -x "$cand" ] && { echo "$cand"; return 0; }
+  done
+  return 1
+}
+
+CHROOT_BIN=$(_sbx_find_bin chroot || echo chroot)
+
+_sbx_bg_prefix_init() {
+  _sbx_bg_cmd=()
+  command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1 && _sbx_bg_cmd+=(ionice -c3)
+  command -v nice >/dev/null 2>&1 && nice -n 19 true >/dev/null 2>&1 && _sbx_bg_cmd+=(nice -n 19)
+}
+
+_sbx_run_bg() {
+  local is_live="$1"; shift
+  if [ "$is_live" = "1" ] && [ -n "${_sbx_bg_cmd[*]+set}" ] && [ "${#_sbx_bg_cmd[@]}" -gt 0 ]; then
+    "${_sbx_bg_cmd[@]}" "$@"
   else
-    tar --numeric-owner -xf - -C "$target_dir"
+    "$@"
   fi
 }
 
-_sbx_find_mkfs() {
-  local cand
-  for cand in mkfs.ext4 /sbin/mkfs.ext4 /usr/sbin/mkfs.ext4; do
-    if command -v "$cand" >/dev/null 2>&1; then
-      command -v "$cand"
-      return 0
-    fi
-    if [ -x "$cand" ]; then
-      echo "$cand"
-      return 0
-    fi
-  done
-  return 1
+_sbx_lock_acquire() {
+  [ "$_sbx_lock_held" = "1" ] && return 0
+  command -v flock >/dev/null 2>&1 || return 0
+  mkdir -p "$RUN_DIR" 2>/dev/null || true
+  exec 8>"${RUN_DIR}/sbx-disk.lock" || return 1
+  flock -w "${1:-30}" 8 || { { exec 8>&-; } 2>/dev/null || true; return 1; }
+  _sbx_lock_held=1
 }
 
-_sbx_upload_snapshot() {
-  local snap_id="$1" is_exit="${2:-0}"
-  local url token comp exit_q=""
-  local t_total_start t_step
-  local sync_ms=0 plan_ms=0 merge_ms=0 upload_upper_ms=0 upload_docker_ms=0 commit_ms=0 total_ms=0
-  t_total_start=$(_sbx_now_ms)
-
-  url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
-  token=$(cat "${SNAPSHOT_DIR}/token" 2>/dev/null || true)
-  [ -n "$url" ] && [ -n "$token" ] && [ -s "${SNAPSHOT_DIR}/token" ] || { echo "sbx: snapshot sidecar config missing" >&2; return 1; }
-  local wait_tries=0
-  until _sbx_http_health "${url}/health"; do
-    wait_tries=$((wait_tries + 1))
-    [ "$wait_tries" -gt 1200 ] && { echo "sbx: snapshot sidecar did not become ready" >&2; return 1; }
-    sleep 0.05
-  done
-  [ "$is_exit" = "1" ] && exit_q="&exit=1"
-  mkdir -p "$DISK/upper" "$DISK/docker"
-
-  local disk_mode
-  disk_mode=$(cat "${NITRO_DIR}/disk-mode" 2>/dev/null || echo "ebs")
-  if [ "$disk_mode" != "ephemeral" ]; then
-    t_step=$(_sbx_now_ms)
-    sync
-    sync_ms=$(( $(_sbx_now_ms) - t_step ))
-  fi
-
-  local SBX_KIND="" SBX_REBASE_REASON="" SBX_NEEDS_MERGE=0 SBX_DOCKER_MODE="" SBX_DOCKER_DIGEST=""
-  local plan_out=""
-  t_step=$(_sbx_now_ms)
-  plan_out=$(python3 "${NITRO_DIR}/layer.py" plan --disk "$DISK" --meta "${NITRO_DIR}/restore-meta.json" --shell) || {
-    echo "sbx: could not plan snapshot" >&2
-    return 1
-  }
-  eval "$plan_out"
-  plan_ms=$(( $(_sbx_now_ms) - t_step ))
-
-  local -a excludes=(
-    "--exclude=upper/tmp/*"
-    "--exclude=upper/var/tmp/*"
-    "--exclude=upper/var/cache/apt/archives/*.deb"
-    "--exclude=upper/var/cache/apt/archives/partial/*"
-    "--exclude=upper/var/lib/apt/lists/*"
-    "--exclude=upper/var/log/journal/*"
-  )
-
-  comp=$(_sbx_pick_compression)
-  local upper_src="$DISK"
-  local stage=""
-  if [ "$SBX_NEEDS_MERGE" = "1" ]; then
-    stage="$DISK/.merge-stage-$$"
-    rm -rf "$stage"
-    mkdir -p "$stage"
-    t_step=$(_sbx_now_ms)
-    if ! python3 "${NITRO_DIR}/layer.py" merge --disk "$DISK" --dest "$stage"; then
-      rm -rf "$stage"
-      echo "sbx: merging base and delta failed" >&2
-      return 1
-    fi
-    merge_ms=$(( $(_sbx_now_ms) - t_step ))
-    upper_src="$stage"
-  fi
-
-  t_step=$(_sbx_now_ms)
-  tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed "${excludes[@]}" -cf - -C "$upper_src" upper \
-    | _sbx_compress "$comp" \
-    | python3 "${NITRO_DIR}/layer.py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part upper
-  local rc=("${PIPESTATUS[@]}")
-  upload_upper_ms=$(( $(_sbx_now_ms) - t_step ))
-  [ -n "$stage" ] && rm -rf "$stage"
-  local tar_rc="${rc[0]:-1}" comp_rc="${rc[1]:-1}" put_rc="${rc[2]:-1}"
-  if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
-    _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
-    echo "sbx: snapshot upper upload failed (tar=$tar_rc compress=$comp_rc upload=$put_rc)" >&2
-    return 1
-  fi
-
-  if [ "$SBX_DOCKER_MODE" = "new" ]; then
-    t_step=$(_sbx_now_ms)
-    tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed -cf - -C "$DISK" docker \
-      | _sbx_compress "$comp" \
-      | python3 "${NITRO_DIR}/layer.py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part docker
-    rc=("${PIPESTATUS[@]}")
-    upload_docker_ms=$(( $(_sbx_now_ms) - t_step ))
-    tar_rc="${rc[0]:-1}"; comp_rc="${rc[1]:-1}"; put_rc="${rc[2]:-1}"
-    if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
-      _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
-      echo "sbx: snapshot docker upload failed (tar=$tar_rc compress=$comp_rc upload=$put_rc)" >&2
-      return 1
-    fi
-  fi
-
-  t_step=$(_sbx_now_ms)
-  if ! _sbx_http_post "${url}/commit?id=${snap_id}&kind=${SBX_KIND}&docker=${SBX_DOCKER_MODE}&docker_digest=${SBX_DOCKER_DIGEST}${exit_q}" "$token"; then
-    _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
-    echo "sbx: snapshot commit failed" >&2
-    return 1
-  fi
-  commit_ms=$(( $(_sbx_now_ms) - t_step ))
-  total_ms=$(( $(_sbx_now_ms) - t_total_start ))
-  _sbx_timing "phase=snapshot id=$snap_id exit=$is_exit kind=$SBX_KIND reason=$SBX_REBASE_REASON comp=$comp sync_ms=$sync_ms plan_ms=$plan_ms merge_ms=$merge_ms upload_upper_ms=$upload_upper_ms upload_docker_ms=$upload_docker_ms commit_ms=$commit_ms total_ms=$total_ms"
+_sbx_lock_release() {
+  [ "$_sbx_lock_held" = "1" ] && { { exec 8>&-; } 2>/dev/null || true; _sbx_lock_held=0; }
 }
 
-_sbx_probe_cache_health() {
-  local cache_url="$1"
-  local base="${cache_url%%/blobs/*}"
-  [ "$base" = "$cache_url" ] && return 0
-  local attempt=0
-  while [ "$attempt" -lt 8 ]; do
-    curl -fsS --connect-timeout 0.15 --max-time 0.5 "${base}/health" >/dev/null 2>&1 && return 0
-    attempt=$((attempt + 1))
-    sleep 0.02
-  done
-  return 0
+_sbx_url_encode() {
+  if [[ "$1" =~ ^[A-Za-z0-9_.-]+$ ]]; then printf '%s' "$1"
+  else _sbx_py layer.py url-encode "$1" 2>/dev/null || printf '%s' "$1"; fi
 }
 
-_sbx_stream_cache_part() {
-  local part="$1" cache_url="$2" comp="$3" size_bytes="$4" target_dir="$5" mode="${6:-cache}"
-  local t_p0 total_p_ms rc
-  t_p0=$(_sbx_now_ms)
-  mkdir -p "$target_dir"
-  curl -fsS --connect-timeout 2 --speed-limit 1 --speed-time 30 --max-time 180 "$cache_url" 2>/dev/null \
-    | _sbx_decompress "$comp" \
-    | _sbx_tar_extract "$target_dir"
-  rc=("${PIPESTATUS[@]}")
-  [ "${rc[0]:-1}" -eq 0 ] && [ "${rc[1]:-1}" -eq 0 ] && [ "${rc[2]:-1}" -eq 0 ] || return 1
-  total_p_ms=$(( $(_sbx_now_ms) - t_p0 ))
-  _sbx_timing "phase=restore_part part=$part mode=$mode comp=$comp bytes=$size_bytes chunks=1 retries=0 fast=1 total_ms=$total_p_ms"
-}
-
-_sbx_direct_part() {
-  local p="$1" c_url="$2" s_url="$3" w_url="$4" comp="$5" bytes="$6" target="$7" clean_dir="$8" disk="$9" snap_url="${10}"
-  if [ -n "$c_url" ] && _sbx_stream_cache_part "$p" "$c_url" "$comp" "$bytes" "$target" "cache"; then
-    return 0
-  fi
-  rm -rf "$clean_dir"
-  mkdir -p "$clean_dir"
-  if [ -n "$s_url" ] && { [ -e "${RUN_DIR}/sbx-standby-claimed" ] || [ -z "$snap_url" ] || { [ "$p" != "base" ] && [ "${bytes:-0}" -le 16777216 ] 2>/dev/null; }; }; then
-    if [ -n "$w_url" ]; then
-      local warm_body
-      warm_body=$(jq -cn --arg u "$s_url" '{url:$u}' 2>/dev/null || true)
-      [ -n "$warm_body" ] && curl -s -X POST --connect-timeout 0.5 --max-time 2 -H "Content-Type: application/json" -d "$warm_body" "$w_url" </dev/null >/dev/null 2>&1 &
-    fi
-    _sbx_stream_cache_part "$p" "$s_url" "$comp" "$bytes" "$target" "direct_s3" && return 0
-  fi
-  return 1
-}
-
-_sbx_direct_restore() {
-  local disk="$1" snap_url="$2" direct_json="$3"
-  [ -s "$direct_json" ] || return 1
-  command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
-
-  local -a parts=() part_cache_urls=() part_s3_urls=() part_warm_urls=() part_comps=() part_bytes=() part_targets=() part_clean_dirs=()
-  local p c_url s_url w_url c_comp c_bytes target clean_dir
-  local has_docker="0" first_cache_url=""
-  while IFS='|' read -r p c_url s_url w_url c_comp c_bytes; do
-    [ -n "$p" ] || continue
-    [ "$c_comp" = "zstd" ] || [ "$c_comp" = "gzip" ] || return 1
-    [ -n "$c_url" ] || [ -n "$s_url" ] || return 1
-    [ -z "$first_cache_url" ] && [ -n "$c_url" ] && first_cache_url="$c_url"
-    target="$disk"
-    clean_dir="$disk/upper"
-    if [ "$p" = "base" ]; then
-      target="$disk/base"
-      clean_dir="$disk/base"
-    elif [ "$p" = "docker" ]; then
-      has_docker="1"
-      clean_dir="$disk/docker"
-    fi
-    parts+=("$p")
-    part_cache_urls+=("$c_url")
-    part_s3_urls+=("$s_url")
-    part_warm_urls+=("$w_url")
-    part_comps+=("$c_comp")
-    part_bytes+=("${c_bytes:-0}")
-    part_targets+=("$target")
-    part_clean_dirs+=("$clean_dir")
-  done < <(
-    jq -r '
-      ["base", "delta", "docker"][] as $p |
-      select(.[$p] != null) |
-      .[$p] |
-      [ $p, (.cacheUrl // ""), (.s3Url // ""), (.cacheWarmUrl // ""), (.compression // ""), ((.sizeBytes // 0) | tostring) ] |
-      join("|")
-    ' "$direct_json" 2>/dev/null || true
-  )
-
-  [ "${#parts[@]}" -gt 0 ] && [ "${parts[0]}" = "base" ] || return 1
-
-  health_wait_ms=0
-  health_tries=0
-  t_restore=$(_sbx_now_ms)
-  mkdir -p "$disk/upper" "$disk/docker" "$disk/base"
-
-  [ -n "$first_cache_url" ] && _sbx_probe_cache_health "$first_cache_url"
-  local stream_failed=0 i spid
-  local -a stream_pids=()
-  for i in "${!parts[@]}"; do
-    _sbx_direct_part "${parts[$i]}" "${part_cache_urls[$i]}" "${part_s3_urls[$i]}" "${part_warm_urls[$i]}" \
-      "${part_comps[$i]}" "${part_bytes[$i]}" "${part_targets[$i]}" "${part_clean_dirs[$i]}" "$disk" "$snap_url" &
-    stream_pids+=($!)
+_sbx_claim_cleanup() {
+  local f
+  for f in disk-mode disk-gib hosts egress-ca.crt egress-ca.hash snapshot-url exit-id restore-compression snapshot-format restore.json restore-meta.json timeout-seconds; do
+    rm -f "${NITRO_DIR}/${f}" 2>/dev/null || true
   done
-  for spid in "${stream_pids[@]}"; do
-    wait "$spid" || stream_failed=1
-  done
-  if [ "$stream_failed" -eq 0 ]; then
-    mkdir -p "$disk/base/upper"
-    if [ "$has_docker" != "1" ] && [ -d "$disk/base/docker" ]; then
-      if [ -z "$(ls -A "$disk/docker" 2>/dev/null)" ]; then
-        rmdir "$disk/docker" 2>/dev/null || true
-        mv "$disk/base/docker" "$disk/docker"
-      fi
-    fi
-    return 0
-  fi
-
-  rm -rf "$disk/base" "$disk/upper" "$disk/docker"
-  mkdir -p "$disk/upper" "$disk/docker"
-  return 1
-}
-
-_sbx_fast_restore_cache() {
-  local disk="$1" restore_json="$2" snap_url="$3" token_file="$4"
-  command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
-  local snap_token has_base has_delta has_docker
-  snap_token=$(cat "$token_file" 2>/dev/null || true)
-  [ -n "$snap_token" ] || return 1
-
-  IFS='|' read -r has_base has_delta has_docker < <(
-    jq -r '[
-      (if .base.compression then "1" else "" end),
-      (if .delta.compression then "1" else "" end),
-      (if .docker.compression then "1" else "" end)
-    ] | join("|")' "$restore_json" 2>/dev/null || true
-  )
-  [ "$has_base" = "1" ] || return 1
-
-  local rf_tmp
-  rf_tmp=$(mktemp -d "${TMPDIR:-/tmp}/sbx-restore.XXXXXX") || return 1
-
-  local t_h code
-  t_h=$(_sbx_now_ms)
-  while true; do
-    code=$(curl -s --connect-timeout 0.5 --max-time 3 -H "X-Sbx-Snapshot-Token: $snap_token" \
-      -o "${rf_tmp}/base.json" -w "%{http_code}" "${snap_url}/presign/restore?part=base" 2>/dev/null || true)
-    [ -n "$code" ] || code="000"
-    case "$code" in
-      200)
-        fast_sidecar_ready=1
-        break
-        ;;
-      000|502|503|504)
-        health_tries=$((health_tries + 1))
-        [ "$health_tries" -gt 3600 ] && { rm -rf "$rf_tmp"; die "snapshot sidecar did not become ready"; }
-        sleep 0.05
-        ;;
-      *)
-        health_wait_ms=$(( $(_sbx_now_ms) - t_h ))
-        fast_sidecar_ready=1
-        t_restore=$(_sbx_now_ms)
-        rm -rf "$rf_tmp"
-        return 1
-        ;;
-    esac
-  done
-  health_wait_ms=$(( $(_sbx_now_ms) - t_h ))
-  t_restore=$(_sbx_now_ms)
-
-  local -a presign_pids=()
-  local presign_pid
-  if [ "$has_delta" = "1" ]; then
-    curl -fsS --connect-timeout 2 --max-time 10 -H "X-Sbx-Snapshot-Token: $snap_token" \
-      -o "${rf_tmp}/delta.json" "${snap_url}/presign/restore?part=delta" 2>/dev/null &
-    presign_pids+=($!)
-  fi
-  if [ "$has_docker" = "1" ]; then
-    curl -fsS --connect-timeout 2 --max-time 10 -H "X-Sbx-Snapshot-Token: $snap_token" \
-      -o "${rf_tmp}/docker.json" "${snap_url}/presign/restore?part=docker" 2>/dev/null &
-    presign_pids+=($!)
-  fi
-  if [ "${#presign_pids[@]}" -gt 0 ]; then
-    local presign_failed=0
-    for presign_pid in "${presign_pids[@]}"; do
-      wait "$presign_pid" || presign_failed=1
-    done
-    if [ "$presign_failed" -ne 0 ]; then
-      rm -rf "$rf_tmp"
-      return 1
-    fi
-  fi
-
-  local -a parts=("base")
-  [ "$has_delta" = "1" ] && parts+=("delta")
-  [ "$has_docker" = "1" ] && parts+=("docker")
-
-  local p c_url c_comp c_bytes target
-  local -a part_urls=() part_comps=() part_bytes=() part_targets=()
-  for p in "${parts[@]}"; do
-    c_url="" c_comp="" c_bytes="0"
-    IFS='|' read -r c_url c_comp c_bytes < <(
-      jq -r '[(.cacheUrl // ""), (.compression // ""), ((.sizeBytes // 0) | tostring)] | join("|")' "${rf_tmp}/${p}.json" 2>/dev/null || true
-    )
-    if [ -z "$c_url" ] || { [ "$c_comp" != "zstd" ] && [ "$c_comp" != "gzip" ]; }; then
-      rm -rf "$rf_tmp"
-      return 1
-    fi
-    target="$disk"
-    [ "$p" = "base" ] && target="$disk/base"
-    part_urls+=("$c_url")
-    part_comps+=("$c_comp")
-    part_bytes+=("$c_bytes")
-    part_targets+=("$target")
-  done
-
-  local i
-  local -a stream_pids=()
-  mkdir -p "$disk/upper" "$disk/docker" "$disk/base"
-  _sbx_probe_cache_health "${part_urls[0]}"
-  for i in "${!parts[@]}"; do
-    _sbx_stream_cache_part "${parts[$i]}" "${part_urls[$i]}" "${part_comps[$i]}" "${part_bytes[$i]}" "${part_targets[$i]}" "cache" &
-    stream_pids+=($!)
-  done
-
-  local stream_failed=0 spid
-  for spid in "${stream_pids[@]}"; do
-    wait "$spid" || stream_failed=1
-  done
-  rm -rf "$rf_tmp"
-
-  if [ "$stream_failed" -ne 0 ]; then
-    rm -rf "$disk/base" "$disk/upper" "$disk/docker"
-    mkdir -p "$disk/upper" "$disk/docker"
-    return 1
-  fi
-
-  mkdir -p "$disk/base/upper"
-  if [ "$has_docker" != "1" ] && [ -d "$disk/base/docker" ]; then
-    if [ -z "$(ls -A "$disk/docker" 2>/dev/null)" ]; then
-      rmdir "$disk/docker" 2>/dev/null || true
-      mv "$disk/base/docker" "$disk/docker"
-    fi
-  fi
-  return 0
-}
-
-_sbx_restore_layers() {
-  local disk="$1" restore_json="$2" snap_url="$3" token_file="$4" layer_py="${5:-${NITRO_DIR}/layer.py}" direct_json="${6:-${SNAPSHOT_DIR}/direct-restore.json}"
-  health_wait_ms=0
-  health_tries=0
-  restore_ms=0
-  local fast_sidecar_ready=0 t_restore=0 t_health=0
-  if [ -s "$direct_json" ]; then
-    if _sbx_direct_restore "$disk" "$snap_url" "$direct_json"; then
-      restore_ms=$(( $(_sbx_now_ms) - t_restore ))
-      return 0
-    fi
-  elif _sbx_fast_restore_cache "$disk" "$restore_json" "$snap_url" "$token_file"; then
-    restore_ms=$(( $(_sbx_now_ms) - t_restore ))
-    return 0
-  fi
-  [ -n "$snap_url" ] && [ -e "$token_file" ] || die "could not restore snapshot from S3"
-  if [ "$fast_sidecar_ready" -eq 0 ]; then
-    t_health=$(_sbx_now_ms)
-    until _sbx_http_health "${snap_url}/health"; do
-      health_tries=$((health_tries + 1))
-      [ "$health_tries" -gt 3600 ] && die "snapshot sidecar did not become ready"
-      sleep 0.05
-    done
-    health_wait_ms=$(( $(_sbx_now_ms) - t_health ))
-    t_restore=$(_sbx_now_ms)
-  fi
-  [ "$t_restore" -eq 0 ] && t_restore=$(_sbx_now_ms)
-  python3 "$layer_py" restore --url "$snap_url" --token-file "$token_file" --disk "$disk" --restore-json "$restore_json" \
-    || die "could not restore snapshot from S3"
-  restore_ms=$(( $(_sbx_now_ms) - t_restore ))
+  rm -f "${SNAPSHOT_DIR}/token" "${SNAPSHOT_DIR}/direct-restore.json" \
+    "${RUN_DIR}/sbx-claim-env.sh" "${RUN_DIR}/sbx-claim-env.json" "${RUN_DIR}/sbx-claim-command.json" "${RUN_DIR}/sbx-bundle-ready" 2>/dev/null || true
+  rm -rf "${RUN_DIR}/sbx-bundle" "${RUN_DIR}/sbx-bundle-root" 2>/dev/null || true
+  rmdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || true
 }
 
 _sbx_claim() {
-  mkdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || { echo "sbx: standby pod already claimed" >&2; exit 2; }
-  command -v jq >/dev/null 2>&1 || { rmdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || true; echo "sbx: jq missing for standby claim" >&2; exit 1; }
-  mkdir -p "$NITRO_DIR" "$SNAPSHOT_DIR" || exit 1
-  chmod 700 "$SNAPSHOT_DIR" || exit 1
-  local claim_tmp f key b64 dst
-  claim_tmp=$(mktemp "${TMPDIR:-/tmp}/sbx-claim.XXXXXX") || exit 1
-  chmod 600 "$claim_tmp" || { rm -f "$claim_tmp"; exit 1; }
-  cat > "$claim_tmp" || { rm -f "$claim_tmp"; exit 1; }
-
-  for f in disk-mode disk-gib hosts egress-ca.crt snapshot-url exit-id restore-compression restore.json restore-meta.json timeout-seconds; do
-    : > "${NITRO_DIR}/${f}"
-  done
-  (
-    umask 077
-    : > "${SNAPSHOT_DIR}/token"
-    : > "${SNAPSHOT_DIR}/direct-restore.json"
-  )
-
-  while IFS='|' read -r key b64; do
-    [ -n "$key" ] && [ -n "$b64" ] || continue
-    case "$key" in
-      token|direct-restore.json)
-        dst="${SNAPSHOT_DIR}/${key}"
-        printf '%s' "$b64" | base64 -d > "$dst"
-        chmod 400 "$dst"
-        ;;
-      *)
-        dst="${NITRO_DIR}/${key}"
-        printf '%s' "$b64" | base64 -d > "$dst"
-        ;;
+  local stream_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --stream) stream_mode=1 ;;
+      *) echo "sbx: unknown --claim option: $1" >&2; exit 2 ;;
     esac
-  done < <(
-    jq -r '
-      [
-        ["disk-mode", (.diskMode // "ephemeral")],
-        ["disk-gib", ((.diskGib // 30) | tostring)],
-        ["hosts", (.hosts // "")],
-        ["egress-ca.crt", (.egressCaCrt // "")],
-        ["snapshot-url", (.snapshotUrl // "")],
-        ["exit-id", (.exitId // "")],
-        ["restore-compression", (.restoreCompression // "")],
-        ["restore.json", (.restoreJson // "")],
-        ["restore-meta.json", (.restoreMetaJson // "")],
-        ["timeout-seconds", ((.timeoutSeconds // 0) | tostring)],
-        ["token", (.token // "")],
-        ["direct-restore.json", (.directRestoreJson // "")]
-      ][] | select(.[1] != "") | [.[0], (.[1] | @base64)] | join("|")
-    ' "$claim_tmp"
-  )
-
-  (
-    umask 077
-    jq -r '(.env // {}) | to_entries[] | "export " + .key + "=" + (.value | tostring | @sh)' "$claim_tmp" > "${RUN_DIR}/sbx-claim-env.sh"
-    jq -c '.command // []' "$claim_tmp" > "${RUN_DIR}/sbx-claim-command.json"
-  )
-  rm -f "$claim_tmp"
+    shift
+  done
+  mkdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || { echo "sbx: standby pod already claimed" >&2; exit 2; }
+  mkdir -p "$NITRO_DIR" "$SNAPSHOT_DIR" && chmod 700 "$SNAPSHOT_DIR" || { rmdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || true; exit 1; }
+  local agent_py
+  agent_py=$(_sbx_runtime_file agent.py)
+  if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$agent_py" ]; then
+    _sbx_claim_cleanup; echo "sbx: python3 and agent.py are required for standby claim" >&2; exit 1
+  fi
+  SBX_RUN_DIR="$RUN_DIR" SBX_NITRO_DIR="$NITRO_DIR" SBX_SNAPSHOT_DIR="$SNAPSHOT_DIR" \
+    python3 "$agent_py" --unpack-claim - || { _sbx_claim_cleanup; exit 1; }
 
   local claim_wait=0
   until [ -p "${RUN_DIR}/sbx-claim-fifo" ] && [ -e "${RUN_DIR}/sbx-standby-disk-ready" ]; do
     claim_wait=$((claim_wait + 1))
-    [ "$claim_wait" -gt 6000 ] && { echo "sbx: standby pod disk did not become ready" >&2; exit 1; }
+    [ "$claim_wait" -gt 6000 ] && { _sbx_claim_cleanup; echo "sbx: standby pod disk did not become ready" >&2; exit 1; }
     sleep 0.01
   done
+  if [ "$stream_mode" -eq 1 ]; then
+    rm -f "${RUN_DIR}/sbx-boot-stream.fifo"
+    mkfifo -m 600 "${RUN_DIR}/sbx-boot-stream.fifo" || { rmdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || true; echo "sbx: cannot create boot stream fifo" >&2; exit 1; }
+  fi
   : > "${RUN_DIR}/sbx-standby-claimed"
-  printf 'go\n' > "${RUN_DIR}/sbx-claim-fifo"
+  if [ "$stream_mode" -eq 1 ]; then
+    python3 "$agent_py" --stream-claim "${RUN_DIR}/sbx-claim-fifo" "${RUN_DIR}/sbx-boot-stream.fifo" "$FAILED"
+  else
+    printf 'go\n' > "${RUN_DIR}/sbx-claim-fifo"
+  fi
 }
 
-stop_first=0
-if [ "${1:-}" = "--stop-first" ]; then
-  stop_first=1
-  shift
-fi
-
-if [ "${1:-}" = "--snapshot" ]; then
-  snap_id="${2:-}"
-  [ -n "$snap_id" ] || { echo "sbx: missing snapshot id" >&2; exit 1; }
-  [ -e "$READY" ] || { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 1; }
-  if [ "$stop_first" = "1" ]; then
-    if [ -x "$ROOT/run/sbx/stop.sh" ]; then
-      timeout 180 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
+_sbx_mount_root() {
+  local ldir="${1:-/}" disk_mode="" dir file
+  _sbx_refresh_disk_vars
+  mkdir -p "$UPPER_DIR" "$WORK_DIR" "$DOCKER_DIR" || return 1
+  rm -rf "$WORK_DIR/work/incompat" 2>/dev/null || true
+  if [ -s "${NITRO_DIR}/disk-mode" ]; then disk_mode=$(cat "${NITRO_DIR}/disk-mode" 2>/dev/null || echo "ebs")
+  elif [ -d "${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}" ]; then disk_mode="ephemeral"
+  else disk_mode="ebs"; fi
+  local base_opts="lowerdir=${ldir},upperdir=${UPPER_DIR},workdir=${WORK_DIR}"
+  if [ "$disk_mode" = "ephemeral" ] && [ "${SBX_OVERLAY_VOLATILE:-1}" != "0" ]; then
+    if ! mount -t overlay overlay -o "${base_opts},volatile" "$ROOT" 2>/dev/null; then
+      rm -rf "$WORK_DIR/work/incompat" 2>/dev/null || true
+      mount -t overlay overlay -o "$base_opts" "$ROOT" || return 1
     fi
-    rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
+  else
+    mount -t overlay overlay -o "$base_opts" "$ROOT" || return 1
   fi
-  _sbx_upload_snapshot "$snap_id" 0 || exit 1
-  : > "${RUN_DIR}/sbx-skip-exit"
-  exit 0
+  for dir in proc sys dev; do mount --rbind "/$dir" "$ROOT/$dir" || return 1; mount --make-rslave "$ROOT/$dir" || true; done
+  mount -t tmpfs -o mode=755 tmpfs "$ROOT/run" || return 1
+  for file in hosts resolv.conf hostname; do [ -e "/etc/$file" ] && { mount --bind "/etc/$file" "$ROOT/etc/$file" || return 1; }; done
+  mkdir -p "$ROOT/var/lib/docker" && mount --bind "$DOCKER_DIR" "$ROOT/var/lib/docker" || return 1
+}
+
+_sbx_umount_std_mounts() {
+  local lazy_dev="$1" file dir
+  umount "$ROOT/var/lib/docker" 2>/dev/null || true
+  for file in hosts resolv.conf hostname; do umount "$ROOT/etc/$file" 2>/dev/null || true; done
+  umount "$ROOT/run" 2>/dev/null || true
+  for dir in dev sys proc; do
+    umount "$ROOT/$dir" 2>/dev/null || { [ "$lazy_dev" = "1" ] && umount -l "$ROOT/$dir" 2>/dev/null; } || true
+  done
+}
+
+_sbx_mounts_under() {
+  local mode="$1" root_norm="${ROOT%/}" simple_path=0
+  [ -r /proc/mounts ] || return 1
+  case "$root_norm" in ""|*" "*|*$'\t'*|*$'\n'*|*"\\"*) ;; *) simple_path=1 ;; esac
+  if [ "$mode" = "check" ]; then
+    [ "$simple_path" = "1" ] && ! grep -qF "$root_norm" /proc/mounts 2>/dev/null && return 1
+  else
+    [ "$simple_path" = "1" ] && ! grep -qF "${root_norm}/" /proc/mounts 2>/dev/null && return 0
+  fi
+  local agent_py
+  agent_py=$(_sbx_agent_py)
+  if command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
+    python3 "$agent_py" --mounts-under "$mode" "$root_norm" 2>/dev/null
+    return $?
+  fi
+  if [ "$mode" = "check" ]; then
+    awk -v r="$root_norm" '$2 == r || index($2, r "/") == 1 { f=1; exit } END { exit !f }' /proc/mounts 2>/dev/null
+  else
+    awk -v r="$root_norm" 'index($2, r "/") == 1 { t=$2; d=gsub(/\//,"/",t); printf "%06d\t%06d\t%s\n",d,length($2),$2 }' /proc/mounts 2>/dev/null | sort -r | cut -f3- | tr '\n' '\0'
+  fi
+}
+
+_sbx_umount_root() {
+  local attempt=0
+  _sbx_umount_std_mounts 1
+  while [ "$attempt" -lt 20 ]; do
+    if umount "$ROOT" 2>/dev/null || ! _sbx_is_path_mounted "$ROOT"; then return 0; fi
+    attempt=$((attempt + 1)); sleep 0.05
+  done
+  ! _sbx_is_path_mounted "$ROOT"
+}
+
+_sbx_is_root_mounted() {
+  if command -v mountpoint >/dev/null 2>&1; then
+    mountpoint -q "$ROOT" 2>/dev/null && return 0
+    [ -d "$ROOT/var/lib/docker" ] && mountpoint -q "$ROOT/var/lib/docker" 2>/dev/null && return 0
+  fi
+  _sbx_mounts_under check
+}
+
+_sbx_umount_root_strict() {
+  local mp
+  # Unmount nested mounts under $ROOT/ deepest-first (NO lazy umount!).
+  while IFS= read -r -d '' mp; do
+    [ -n "$mp" ] && umount "$mp" 2>/dev/null || true
+  done < <(_sbx_mounts_under list)
+  _sbx_umount_std_mounts 0
+  umount "$ROOT" 2>/dev/null || true
+  ! _sbx_is_root_mounted
+}
+
+_sbx_sync_ca_and_hosts() {
+  local trusted="$ROOT/usr/local/share/ca-certificates/sbx-nitro-egress.crt" egress_ca_hash ca_rc=0
+  egress_ca_hash=$(cat "${NITRO_DIR}/egress-ca.hash" 2>/dev/null || true)
+  if [ -s "${NITRO_DIR}/egress-ca.crt" ] || [ -e "$trusted" ]; then
+    sync_egress_ca "$ROOT" "${NITRO_DIR}/egress-ca.crt" "$egress_ca_hash" 2>/dev/null || ca_rc=$?
+    if [ "$ca_rc" -eq 1 ] && _sbx_ca_paths_safe "$ROOT"; then
+      if [ -s "${NITRO_DIR}/egress-ca.crt" ]; then
+        mkdir -p "${trusted%/*}" && cp "${NITRO_DIR}/egress-ca.crt" "$trusted"
+        env -u SBX_AGENT_TOKEN_HASH chroot "$ROOT" update-ca-certificates >/dev/null 2>&1 || true
+      elif [ -e "$trusted" ]; then
+        rm -f "$trusted"
+        env -u SBX_AGENT_TOKEN_HASH chroot "$ROOT" update-ca-certificates --fresh >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+  if [ -s "${NITRO_DIR}/hosts" ]; then
+    { grep -v '# sbx-nitro$' /etc/hosts 2>/dev/null || true; cat "${NITRO_DIR}/hosts"; } > "${RUN_DIR}/sbx-hosts" 2>/dev/null
+    cat "${RUN_DIR}/sbx-hosts" > /etc/hosts 2>/dev/null || true
+  elif [ -f /etc/hosts ] && grep -q '# sbx-nitro$' /etc/hosts 2>/dev/null; then
+    grep -v '# sbx-nitro$' /etc/hosts > "${RUN_DIR}/sbx-hosts" 2>/dev/null || true
+    cat "${RUN_DIR}/sbx-hosts" > /etc/hosts 2>/dev/null || true
+  fi
+}
+
+_sbx_prewarm_t3() {
+  local bin
+  for bin in /usr/local/bin/t3 /usr/bin/t3 /opt/t3/t3 /opt/t3/runtime/versions/*/t3 /root/.t3/runtime/versions/*/t3 /usr/sbin/sshd; do
+    [ -f "$bin" ] && cat "$bin" >/dev/null 2>&1 || true
+  done
+}
+
+_sbx_install_bundle() {
+  [ -e "${RUN_DIR}/sbx-bundle-ready" ] || return 0
+  if [ ! -e "${RUN_DIR}/sbx-bundle-root" ] && [ ! -L "${RUN_DIR}/sbx-bundle-root" ] \
+    && [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ ! -L "$ROOT/run" ] && [ ! -L "$ROOT/run/sbx" ]; then
+    local _fast=1 _bf _bdst
+    if [ -e "${RUN_DIR}/sbx-bundle" ] || [ -L "${RUN_DIR}/sbx-bundle" ]; then
+      if [ -L "${RUN_DIR}/sbx-bundle" ] || [ ! -d "${RUN_DIR}/sbx-bundle" ]; then _fast=0
+      else
+        for _bf in "${RUN_DIR}/sbx-bundle"/* "${RUN_DIR}/sbx-bundle"/.*; do
+          case "${_bf##*/}" in .|..) continue ;; esac
+          [ -e "$_bf" ] || [ -L "$_bf" ] || continue
+          [ -L "$_bf" ] || [ ! -f "$_bf" ] && { _fast=0; break; }
+          _bdst="$ROOT/run/sbx/${_bf##*/}"
+          { [ -L "$_bdst" ] || { [ -e "$_bdst" ] && [ ! -f "$_bdst" ]; }; } && { _fast=0; break; }
+        done
+      fi
+    fi
+    if [ "$_fast" = "1" ]; then
+      if [ -d "${RUN_DIR}/sbx-bundle" ]; then
+        mkdir -p "$ROOT/run/sbx" && chmod 700 "$ROOT/run/sbx" || return 1
+        for _bf in "${RUN_DIR}/sbx-bundle"/* "${RUN_DIR}/sbx-bundle"/.*; do
+          case "${_bf##*/}" in .|..) continue ;; esac
+          [ -e "$_bf" ] && { cp -pf "$_bf" "$ROOT/run/sbx/${_bf##*/}" || return 1; }
+        done
+      fi
+      rm -rf "${RUN_DIR}/sbx-bundle" "${RUN_DIR}/sbx-bundle-ready" 2>/dev/null || true
+      _sbx_bundle_installed=1; return 0
+    fi
+  fi
+  local agent_py bundle_rc=0
+  agent_py=$(_sbx_agent_py)
+  if command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
+    python3 "$agent_py" --install-bundle "$ROOT" "${RUN_DIR}/sbx-bundle" "${RUN_DIR}/sbx-bundle-root" || bundle_rc=$?
+    rm -rf "${RUN_DIR}/sbx-bundle" "${RUN_DIR}/sbx-bundle-root" 2>/dev/null || true
+    [ "$bundle_rc" -eq 0 ] || return 1
+  else
+    [ -d "${RUN_DIR}/sbx-bundle" ] && { mkdir -p "$ROOT/run/sbx" && chmod 700 "$ROOT/run/sbx"; cp -a "${RUN_DIR}/sbx-bundle/." "$ROOT/run/sbx/" 2>/dev/null || true; rm -rf "${RUN_DIR}/sbx-bundle" 2>/dev/null || true; }
+    [ -d "${RUN_DIR}/sbx-bundle-root" ] && { cp -a "${RUN_DIR}/sbx-bundle-root/." "$ROOT/" 2>/dev/null || true; rm -rf "${RUN_DIR}/sbx-bundle-root" 2>/dev/null || true; }
+  fi
+  rm -f "${RUN_DIR}/sbx-bundle-ready" 2>/dev/null || true
+  _sbx_bundle_installed=1
+}
+
+_sbx_claim_cmd=()
+_sbx_read_claim_command() {
+  _sbx_claim_cmd=()
+  if command -v jq >/dev/null 2>&1; then
+    while IFS= read -r -d '' _a; do _sbx_claim_cmd+=("$_a"); done < <(jq -j '.[] | tostring + "\u0000"' "${RUN_DIR}/sbx-claim-command.json")
+  elif command -v python3 >/dev/null 2>&1 && [ -f "$(_sbx_runtime_file agent.py)" ]; then
+    while IFS= read -r -d '' _a; do _sbx_claim_cmd+=("$_a"); done < <(_sbx_py agent.py --read-cmd "${RUN_DIR}/sbx-claim-command.json")
+  else
+    die "jq and python3 missing for standby command"
+  fi
+}
+
+_sbx_maybe_rewrite_boot_cmd() {
+  [ "$_sbx_bundle_installed" = "1" ] && [ -f "$ROOT/run/sbx/boot.sh" ] || return 1
+  case "${1:-}:${2:-}:${3:-}" in
+    bash:-c:*/run/sbx/go-*"/run/sbx/boot.sh"*|sh:-c:*/run/sbx/go-*"/run/sbx/boot.sh"*) return 0 ;;
+  esac
+  return 1
+}
+
+_sbx_stop_timeout() { [ -n "${timeout_pid:-}" ] && { kill "$timeout_pid" 2>/dev/null || true; wait "$timeout_pid" 2>/dev/null || true; timeout_pid=""
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) _SBX_SCRIPT_DIR=$(cd "${_self%/*}" 2>/dev/null && pwd || printf '%s' "${_self%/*}") ;;
+  *) _SBX_SCRIPT_DIR="$PWD" ;;
+esac; }; }
+_sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { ( sleep "$1"; kill -TERM $$ 2>/dev/null || true ) & timeout_pid=$!; }; }
+
+_sbx_stop_guest_pids() {
+  local main_child="${1:-}" agent_py=""
+  [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ] && env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 timeout 5 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || true
+  agent_py=$(_sbx_agent_py)
+  if [ -d /proc ] && command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
+    python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
+  elif [ -n "$main_child" ]; then
+    _sbx_kill_grace "$main_child" 40 0.05
+  fi
+  [ -n "$main_child" ] && wait "$main_child" 2>/dev/null || true
+}
+
+_sbx_spawn_guest() {
+  local fifo_arg="" agent_py
+  [ -p "${RUN_DIR}/sbx-boot-stream.fifo" ] && fifo_arg="${RUN_DIR}/sbx-boot-stream.fifo"
+  agent_py=$(_sbx_agent_py)
+  if command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
+    python3 "$agent_py" --spawn-guest "$fifo_arg" "$ROOT" "${RUN_DIR}/sbx-claim-env.json" "${RUN_DIR}/sbx-claim-env.sh" -- "$@" </dev/null &
+    child=$!
+  else
+    (
+      { exec 8>&-; } 2>/dev/null || true
+      _sbx_root="$ROOT"
+      _sbx_chroot="${CHROOT_BIN:-$(_sbx_find_bin chroot || echo chroot)}"
+      if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then set -a; . "${RUN_DIR}/sbx-claim-env.sh"; set +a; fi
+      unset SBX_AGENT_TOKEN_HASH SBX_STREAM_FD
+      exec "$_sbx_chroot" "$_sbx_root" "$@"
+    ) &
+    child=$!
+  fi
+}
+
+_sbx_cleanup_daemons() {
+  [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true
+  if [ -s "$LAZY_PIDS_FILE" ] || [ -s "$LAZY_DAEMON_PID_FILE" ]; then
+    _sbx_umount_root || true
+    _sbx_umount_lazy_mounts 0 >/dev/null 2>&1 || true
+  fi
+}
+
+if [ "${SBX_LAUNCH_LIB_ONLY:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
 fi
 
-if [ "${1:-}" = "--claim" ]; then
-  _sbx_claim
-  exit $?
-fi
+stop_first=0
+[ "${1:-}" = "--stop-first" ] && { stop_first=1; shift; }
 
-if [ "${1:-}" = "--restore" ]; then
-  shift
-  _sbx_restore_layers "${1:?missing disk}" "${2:?missing restore.json}" "${3:-}" "${4:?missing token_file}" "${5:-${NITRO_DIR}/layer.py}" "${6:-${SNAPSHOT_DIR}/direct-restore.json}"
-  exit $?
-fi
+case "${1:-}" in
+  --snapshot)
+    snap_id="${2:-}"
+    [ -n "$snap_id" ] || { echo "sbx: missing snapshot id" >&2; exit 1; }
+    [ -e "$READY" ] || { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 1; }
+    _sbx_lock_acquire 60 || { echo "sbx: timed out waiting for disk lock" >&2; exit 1; }
+    [ -e "$READY" ] || { _sbx_lock_release; echo "sbx: this sandbox's filesystem is not mounted" >&2; exit 1; }
+    if [ "$stop_first" = "1" ] && [ -x "$ROOT/run/sbx/stop.sh" ]; then
+      env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 180 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
+    fi
+    if ! _sbx_upload_snapshot "$snap_id" 0 "$stop_first"; then _sbx_lock_release; exit 1; fi
+    if [ "$stop_first" = "1" ]; then
+      : > "${RUN_DIR}/sbx-skip-exit"
+      rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
+    fi
+    _sbx_lock_release; exit 0
+    ;;
+  --claim) shift; _sbx_claim "$@"; exit $? ;;
+  --restore)
+    shift
+    _sbx_restore_layers "${1:?missing disk}" "${2:?missing restore.json}" "${3:-}" "${4:?missing token_file}" "${5:-$(_sbx_runtime_file layer.py)}" "${6:-${SNAPSHOT_DIR}/direct-restore.json}"
+    exit $?
+    ;;
+  --unmount-lazy) _sbx_umount_lazy_mounts "${2:-0}"; exit $? ;;
+esac
 
 # A container here has no /dev/fd and friends, which bash needs for <(...).
 for pair in fd:/proc/self/fd stdin:/proc/self/fd/0 stdout:/proc/self/fd/1 stderr:/proc/self/fd/2; do
@@ -745,193 +692,176 @@ for pair in fd:/proc/self/fd stdin:/proc/self/fd/0 stdout:/proc/self/fd/1 stderr
 done
 
 standby_timeout_s=0
-if [ "${1:-}" = "--standby" ]; then
-  standby_ttl="${2:?missing standby ttl}"
-  standby_gib="${3:-30}"
-  mkdir -p "$NITRO_DIR" "$SNAPSHOT_DIR" "$DISK" "$ROOT" "${RUN_DIR}" || die "cannot initialize standby runtime"
+if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
+  wait_mode="$1"
+  [ "$wait_mode" = "--standby" ] && { standby_ttl="${2:?missing standby ttl}"; standby_gib="${3:-30}"; } || { standby_ttl="0"; standby_gib="${2:-30}"; }
+  mkdir -p "$NITRO_DIR" "$SNAPSHOT_DIR" "$DISK" "$ROOT" "$RUN_DIR" || die "cannot initialize standby runtime"
+  printf '%s\n' "$$" > "${RUN_DIR}/sbx-launcher.pid" 2>/dev/null || true
   chmod 700 "$SNAPSHOT_DIR"
-  standby_bin="${SBX_STANDBY_BIN_DIR:-/run/sbx-standby-bin}"
-  cp "${standby_bin}/launch.sh" "${NITRO_DIR}/launch.sh" && chmod 755 "${NITRO_DIR}/launch.sh"
-  cp "${standby_bin}/layer.py" "${NITRO_DIR}/layer.py"
+  for f in launch.sh launch-disk.sh launch-snapshot.sh launch-restore.sh; do
+    _sbx_copy_runtime_bin "$f" 755 "$([ "$f" = launch.sh ] && echo 1 || echo 0)" || die "missing $f in runtime directory"
+  done
+  _sbx_copy_runtime_bin "layer.py" 644 1 || die "missing layer.py in runtime directory"
+  _sbx_copy_runtime_bin "agent.py" 644 0 || true
+  rm -f "${RUN_DIR}/sbx-claim-fifo" && mkfifo -m 600 "${RUN_DIR}/sbx-claim-fifo" || die "cannot create standby claim fifo"
+  _sbx_start_agent
+  unset SBX_AGENT_TOKEN_HASH
 
-  standby_mkfs_ms=0
   t_standby_mkfs=$(_sbx_now_ms)
-  mkfs_bin=$(_sbx_find_mkfs || true)
-  if [ -d /sbx-disk-backing ]; then
-    if [ -n "$mkfs_bin" ] && truncate -s "${standby_gib}G" /sbx-disk-backing/disk.img 2>/dev/null \
-      && "$mkfs_bin" -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1,discard -O ^has_journal /sbx-disk-backing/disk.img >/dev/null 2>&1 \
-      && mount -o loop,noatime /sbx-disk-backing/disk.img "$DISK" 2>/dev/null; then
-      standby_mkfs_ms=$(( $(_sbx_now_ms) - t_standby_mkfs ))
-    else
-      rm -f /sbx-disk-backing/disk.img 2>/dev/null || true
-      mount --bind /sbx-disk-backing "$DISK" || die "standby disk is not writable"
-      standby_mkfs_ms=$(( $(_sbx_now_ms) - t_standby_mkfs ))
-    fi
-  fi
-  mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" || die "standby disk directories missing"
-  _sbx_timing "phase=standby_ready mkfs_ms=$standby_mkfs_ms"
+  _sbx_init_disk "$standby_gib" || die "standby disk is not writable"
+  standby_mkfs_ms=$(( $(_sbx_now_ms) - t_standby_mkfs ))
 
-  rm -f "${RUN_DIR}/sbx-claim-fifo"
-  mkfifo -m 600 "${RUN_DIR}/sbx-claim-fifo" || die "cannot create standby claim fifo"
-  : > "${RUN_DIR}/sbx-standby-disk-ready"
+  standby_premount_ms=0
+  t_standby_premount=$(_sbx_now_ms)
+  if _sbx_mount_root "/" >/dev/null 2>&1; then
+    : > "${RUN_DIR}/sbx-standby-premounted"
+    standby_premount_ms=$(( $(_sbx_now_ms) - t_standby_premount ))
+  else
+    _sbx_umount_root || true
+  fi
+  _sbx_prewarm_t3 </dev/null >/dev/null 2>&1 &
+  _sbx_lazy_backend >/dev/null 2>&1 && { _sbx_ensure_lazy_daemon </dev/null >/dev/null 2>&1 || true; }
+  _sbx_timing "phase=$([ "$wait_mode" = --cold-agent ] && echo cold_agent_ready || echo standby_ready) disk_fs=$DISK_FS mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
 
   (
     exec 3<>"${RUN_DIR}/sbx-claim-fifo"
     claim_sig=""
-    if [ "$standby_ttl" -gt 0 ] 2>/dev/null; then
-      IFS= read -r -t "$standby_ttl" -u 3 claim_sig || exit 1
-    else
-      IFS= read -r -u 3 claim_sig || exit 1
-    fi
+    if [ "$standby_ttl" -gt 0 ] 2>/dev/null; then IFS= read -r -t "$standby_ttl" -u 3 claim_sig || exit 1
+    else IFS= read -r -u 3 claim_sig || exit 1; fi
     [ "$claim_sig" = "go" ]
   ) &
   standby_wait_pid=$!
-  trap 'kill -TERM "$standby_wait_pid" 2>/dev/null || true; wait "$standby_wait_pid" 2>/dev/null || true; exit 0' TERM INT
-  wait "$standby_wait_pid" || exit 0
+  trap 'kill -TERM "$standby_wait_pid" 2>/dev/null || true; _sbx_cleanup_daemons; wait "$standby_wait_pid" 2>/dev/null || true; exit 0' TERM INT
+  : > "${RUN_DIR}/sbx-standby-disk-ready"
+  if ! wait "$standby_wait_pid"; then _sbx_cleanup_daemons; exit 0; fi
   trap - TERM INT
 
-  standby_cmd=()
-  while IFS= read -r -d '' _sbx_arg; do
-    standby_cmd+=("$_sbx_arg")
-  done < <(jq -j '.[] + "\u0000"' "${RUN_DIR}/sbx-claim-command.json")
-  [ "${#standby_cmd[@]}" -gt 0 ] || die "missing standby claim command"
-  set -- "${standby_cmd[@]}"
-  if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then
-    set -a
-    . "${RUN_DIR}/sbx-claim-env.sh"
-    set +a
-  fi
+  _sbx_read_claim_command
+  [ "${#_sbx_claim_cmd[@]}" -gt 0 ] || die "missing standby claim command"
+  set -- "${_sbx_claim_cmd[@]}"
   standby_timeout_s=$(cat "${NITRO_DIR}/timeout-seconds" 2>/dev/null || echo "0")
 fi
 
 t_boot_start=$(_sbx_now_ms)
-mkfs_ms=0
-health_wait_ms=0
-health_tries=0
-restore_ms=0
-overlay_ms=0
-
-mkdir -p "$DISK" "$ROOT" || die "the disk is not writable"
+mkfs_ms=0 health_wait_ms=0 health_tries=0 restore_ms=0 overlay_ms=0
+mkdir -p "$DISK" "$ROOT" "$RUN_DIR" || die "the disk is not writable"
+printf '%s\n' "$$" > "${RUN_DIR}/sbx-launcher.pid" 2>/dev/null || true
 
 disk_mode=$(cat "${NITRO_DIR}/disk-mode" 2>/dev/null || echo "ebs")
-if [ ! -e "${RUN_DIR}/sbx-standby-disk-ready" ] && [ "$disk_mode" = "ephemeral" ] && [ -d /sbx-disk-backing ]; then
-  disk_gib=$(cat "${NITRO_DIR}/disk-gib" 2>/dev/null || echo "30")
-  mkfs_bin=$(_sbx_find_mkfs || true)
-  t_mkfs=$(_sbx_now_ms)
-  if [ -n "$mkfs_bin" ] && truncate -s "${disk_gib}G" /sbx-disk-backing/disk.img 2>/dev/null \
-    && "$mkfs_bin" -q -F -O ^has_journal -E lazy_itable_init=1 /sbx-disk-backing/disk.img >/dev/null 2>&1 \
-    && mount -o loop,noatime /sbx-disk-backing/disk.img "$DISK" 2>/dev/null; then
+if [ ! -e "${RUN_DIR}/sbx-standby-disk-ready" ]; then
+  if [ "$disk_mode" = "ephemeral" ] && [ -d "${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}" ]; then
+    t_mkfs=$(_sbx_now_ms)
+    _sbx_init_disk "$(cat "${NITRO_DIR}/disk-gib" 2>/dev/null || echo 30)" || die "the disk is not writable"
     mkfs_ms=$(( $(_sbx_now_ms) - t_mkfs ))
   else
-    rm -f /sbx-disk-backing/disk.img 2>/dev/null || true
-    mount --bind /sbx-disk-backing "$DISK" || die "the disk is not writable"
-    mkfs_ms=$(( $(_sbx_now_ms) - t_mkfs ))
+    [ -s "${RUN_DIR}/sbx-disk-fs" ] || printf '%s\n' "ext4" > "${RUN_DIR}/sbx-disk-fs" 2>/dev/null || true
+    _sbx_refresh_disk_vars
+    _sbx_clean_stale_rb_trash
   fi
+fi
+
+needs_sync_restore=0
+if [ -s "${NITRO_DIR}/restore.json" ] || { [ -s "${SNAPSHOT_DIR}/direct-restore.json" ] && _sbx_direct_has_sync "${SNAPSHOT_DIR}/direct-restore.json"; }; then
+  needs_sync_restore=1
+fi
+if [ "$needs_sync_restore" -eq 1 ] && [ -e "${RUN_DIR}/sbx-standby-premounted" ]; then
+  _sbx_umount_root || die "could not unmount standby root before restore"
+  rm -f "${RUN_DIR}/sbx-standby-premounted"
+  rm -rf "$DISK/upper" "$DISK/work"
+  mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" || die "could not reset standby overlay directories"
 fi
 
 lowerdir="/"
-if [ -s "${NITRO_DIR}/restore.json" ]; then
+_sbx_layer_py=$(_sbx_runtime_file layer.py)
+if [ "$needs_sync_restore" -eq 1 ]; then
   snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
-  [ -e "${SNAPSHOT_DIR}/token" ] || die "snapshot sidecar config missing for restore"
-  if [ -z "$snap_url" ] && [ ! -s "${SNAPSHOT_DIR}/direct-restore.json" ]; then
-    die "snapshot sidecar config missing for restore"
+  if [ -s "${NITRO_DIR}/restore.json" ] && [ ! -s "${SNAPSHOT_DIR}/direct-restore.json" ]; then
+    [ -e "${SNAPSHOT_DIR}/token" ] && [ -n "$snap_url" ] || die "snapshot sidecar config missing for restore"
   fi
-  _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "${NITRO_DIR}/layer.py" "${SNAPSHOT_DIR}/direct-restore.json"
-  [ -d "$DISK/base/upper" ] && lowerdir="$DISK/base/upper:/"
-elif [ -s "${NITRO_DIR}/restore-compression" ]; then
-  restore_comp=$(cat "${NITRO_DIR}/restore-compression")
-  snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
-  snap_token=$(cat "${SNAPSHOT_DIR}/token" 2>/dev/null || true)
-  [ -n "$snap_url" ] && [ -n "$snap_token" ] || die "snapshot sidecar config missing for restore"
-  t_health=$(_sbx_now_ms)
-  until _sbx_http_health "${snap_url}/health"; do
-    health_tries=$((health_tries + 1))
-    [ "$health_tries" -gt 3600 ] && die "snapshot sidecar did not become ready"
-    sleep 0.05
-  done
-  health_wait_ms=$(( $(_sbx_now_ms) - t_health ))
-  t_restore=$(_sbx_now_ms)
-  _sbx_http_get "${snap_url}/restore" "$snap_token" \
-    | _sbx_decompress "$restore_comp" \
-    | _sbx_tar_extract "$DISK"
-  rc=("${PIPESTATUS[@]}")
-  restore_ms=$(( $(_sbx_now_ms) - t_restore ))
-  [ "${rc[0]:-1}" -eq 0 ] && [ "${rc[1]:-1}" -eq 0 ] && [ "${rc[2]:-1}" -eq 0 ] \
-    || die "could not restore snapshot from S3 (get=${rc[0]:-1} decompress=${rc[1]:-1} tar=${rc[2]:-1})"
+  _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "$_sbx_layer_py" "${SNAPSHOT_DIR}/direct-restore.json"
+  _sbx_record_base_id "${SNAPSHOT_DIR}/direct-restore.json" "${NITRO_DIR}/restore-meta.json"
+  lowerdir=$(_sbx_build_lowerdir)
 fi
 
 t_overlay=$(_sbx_now_ms)
-mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" || die "the restored disk is missing directories"
-mount -t overlay overlay -o "lowerdir=${lowerdir},upperdir=$DISK/upper,workdir=$DISK/work" "$ROOT" || die "could not layer the filesystem over the disk"
-# What is not a file of the image comes along as it is in the pod.
-for dir in proc sys dev; do
-  mount --rbind "/$dir" "$ROOT/$dir" || die "could not bring /$dir along"
-done
-mount -t tmpfs -o mode=755 tmpfs "$ROOT/run" || die "could not make /run"
-mkdir -p "$ROOT/run/sbx-nitro" && mount --bind "$NITRO_DIR" "$ROOT/run/sbx-nitro" || die "could not bring /run/sbx-nitro along"
-# The cluster writes these three for the pod.
-for file in hosts resolv.conf hostname; do
-  [ -e "/etc/$file" ] && { mount --bind "/etc/$file" "$ROOT/etc/$file" || die "could not bring /etc/$file along"; }
-done
-# Docker keeps layered filesystems of its own, which can't sit on this one: straight on the disk.
-mkdir -p "$ROOT/var/lib/docker" && mount --bind "$DISK/docker" "$ROOT/var/lib/docker" || die "could not mount Docker's directory"
+[ -e "${RUN_DIR}/sbx-standby-premounted" ] || _sbx_mount_root "$lowerdir" || die "could not layer the filesystem over the disk"
+_sbx_install_bundle || die "could not install guest bundle"
+_sbx_maybe_rewrite_boot_cmd "$@" && set -- bash /run/sbx/boot.sh
 
-# The egress proxy's certificate for this boot, never its key. One from an earlier boot goes.
-trusted="$ROOT/usr/local/share/ca-certificates/sbx-nitro-egress.crt"
-if [ -s "${NITRO_DIR}/egress-ca.crt" ] || [ -e "$trusted" ]; then
-  if ! sync_egress_ca "$ROOT" "${NITRO_DIR}/egress-ca.crt" 2>/dev/null; then
-    if [ -s "${NITRO_DIR}/egress-ca.crt" ]; then
-      mkdir -p "${trusted%/*}" && cp "${NITRO_DIR}/egress-ca.crt" "$trusted"
-      chroot "$ROOT" update-ca-certificates >/dev/null 2>&1 || true
-    elif [ -e "$trusted" ]; then
-      rm -f "$trusted"
-      chroot "$ROOT" update-ca-certificates --fresh >/dev/null 2>&1 || true
-    fi
-  fi
+if [ -z "${_sbx_agent_pid:-}" ] && [ -n "${SBX_AGENT_TOKEN_HASH:-}" ]; then
+  _sbx_start_agent
 fi
+unset SBX_AGENT_TOKEN_HASH
+_sbx_sync_ca_and_hosts
 
-# The sidecars, and the domains the egress proxy answers for, by name.
-if [ -s "${NITRO_DIR}/hosts" ]; then
-  { grep -v '# sbx-nitro$' /etc/hosts; cat "${NITRO_DIR}/hosts"; } > "${RUN_DIR}/sbx-hosts" 2>/dev/null
-  cat "${RUN_DIR}/sbx-hosts" > /etc/hosts 2>/dev/null || true
-fi
+# Install signal handlers BEFORE marking $READY so SIGUSR1 / SIGTERM are never dropped.
+trap '_sbx_term_requested=1; [ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true' TERM INT
+trap '_sbx_rollback_requested=1; [ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true' USR1
 
 overlay_ms=$(( $(_sbx_now_ms) - t_overlay ))
 : > "$READY"
 boot_ready_ms=$(( $(_sbx_now_ms) - t_boot_start ))
-_sbx_timing "phase=boot mkfs_ms=$mkfs_ms health_wait_ms=$health_wait_ms health_tries=$health_tries restore_ms=$restore_ms overlay_ms=$overlay_ms boot_ready_ms=$boot_ready_ms"
+_sbx_timing "phase=boot disk_fs=$DISK_FS mkfs_ms=$mkfs_ms health_wait_ms=$health_wait_ms health_tries=$health_tries restore_ms=$restore_ms overlay_ms=$overlay_ms boot_ready_ms=$boot_ready_ms"
+_sbx_start_timeout "${standby_timeout_s:-0}"
 
-timeout_pid=""
-if [ "${standby_timeout_s:-0}" -gt 0 ] 2>/dev/null; then
-  ( sleep "$standby_timeout_s"; kill -TERM $$ 2>/dev/null || true ) &
-  timeout_pid=$!
-fi
-
-child=""
-trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true' TERM INT
-chroot "$ROOT" "$@" &
-child=$!
-wait "$child"
-code=$?
-# A signal ends `wait` before the command has ended: what it writes on its way out is kept too.
-while kill -0 "$child" 2>/dev/null; do
-  wait "$child"
-  code=$?
+while true; do
+  [ "$_sbx_term_requested" = "1" ] && break
+  if [ "$_sbx_rollback_requested" != "1" ] && [ ! -e "${RUN_DIR}/sbx-rollback-req" ]; then
+    _sbx_spawn_guest "$@"
+    if [ "$_sbx_rollback_requested" = "1" ] || [ -e "${RUN_DIR}/sbx-rollback-req" ] || [ "$_sbx_term_requested" = "1" ]; then
+      [ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true
+    fi
+    while true; do
+      wait "$child"; code=$?
+      [ "$_sbx_rollback_requested" = "1" ] || [ -e "${RUN_DIR}/sbx-rollback-req" ] && break
+      kill -0 "$child" 2>/dev/null || break
+    done
+  fi
+  if [ "$_sbx_term_requested" != "1" ] && { [ "$_sbx_rollback_requested" = "1" ] || [ -e "${RUN_DIR}/sbx-rollback-req" ]; }; then
+    _sbx_rollback_requested=0
+    if _sbx_do_rollback; then
+      child=""
+      standby_timeout_s=$(cat "${NITRO_DIR}/timeout-seconds" 2>/dev/null || echo "0")
+      _sbx_start_timeout "${standby_timeout_s:-0}"
+      [ -s "${RUN_DIR}/sbx-claim-command.json" ] && _sbx_read_claim_command || _sbx_claim_cmd=()
+      [ "${#_sbx_claim_cmd[@]}" -gt 0 ] && set -- "${_sbx_claim_cmd[@]}"
+      _sbx_maybe_rewrite_boot_cmd "$@" && set -- bash /run/sbx/boot.sh
+      continue
+    else
+      : > "${RUN_DIR}/sbx-skip-exit"; code=70; _rb_wait=0
+      while [ -p "${RUN_DIR}/sbx-boot-stream.fifo" ] && [ "$_rb_wait" -lt 40 ]; do sleep 0.05; _rb_wait=$((_rb_wait + 1)); done
+      break
+    fi
+  fi
+  break
 done
-[ -n "$timeout_pid" ] && kill "$timeout_pid" 2>/dev/null || true
+child=""
+_sbx_stop_timeout
 [ "$disk_mode" != "ephemeral" ] && sync
 
 if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/snapshot-url" ] && [ -s "${NITRO_DIR}/exit-id" ]; then
-  snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
-  if [ -n "$snap_url" ] && _sbx_http_health "${snap_url}/health"; then
-    if [ -x "$ROOT/run/sbx/stop.sh" ] && [ ! -e "$ROOT/run/sbx/stopped" ]; then
-      timeout 60 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
-      rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
-      [ "$disk_mode" != "ephemeral" ] && sync
+  if _sbx_lock_acquire 60; then
+    if [ ! -e "${RUN_DIR}/sbx-skip-exit" ]; then
+      snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
+      snap_token=$(cat "${SNAPSHOT_DIR}/token" 2>/dev/null || true)
+      if [ -n "$snap_url" ] && _sbx_http_health "${snap_url}/health" "$snap_token"; then
+        if [ -x "$ROOT/run/sbx/stop.sh" ] && [ ! -e "$ROOT/run/sbx/stopped" ]; then
+          env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 60 "${CHROOT_BIN:-chroot}" "$ROOT" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
+          rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
+          [ "$disk_mode" != "ephemeral" ] && sync
+        fi
+        exit_id=$(cat "${NITRO_DIR}/exit-id" 2>/dev/null || true)
+        [ -n "$exit_id" ] && { _sbx_upload_snapshot "$exit_id" 1 0 || echo "sbx: warning: exit snapshot upload failed" >&2; }
+      else
+        echo "sbx: warning: skipping exit snapshot (snapshot sidecar unhealthy)" >&2
+      fi
     fi
-    exit_id=$(cat "${NITRO_DIR}/exit-id" 2>/dev/null || true)
-    [ -n "$exit_id" ] && _sbx_upload_snapshot "$exit_id" 1 || true
+    _sbx_lock_release
+  else
+    echo "sbx: warning: skipping exit snapshot (timed out waiting for disk lock)" >&2
   fi
 fi
 
+rm -f "${RUN_DIR}/sbx-launcher.pid" 2>/dev/null || true
+_sbx_cleanup_daemons
 exit "$code"
