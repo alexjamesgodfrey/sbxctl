@@ -619,7 +619,32 @@ describe("MCP and OAuth, on a team's control plane", () => {
     expect((await api(bob, route)).status).toBe(404)
     expect((await api(bob, route + "/cancel", "POST")).status).toBe(404)
     expect((await api(admin, route)).status).toBe(200)
+    // MCP profile_run validates against the declared output schema for both untagged and tagged runs.
+    const tagged = await (await api(key, "/runs", "POST", { key: "tagged", input: { task: "two" }, tags: { kind: "smoke" } })).json() as { id: string }
+    const exchange = async (subjectToken: string) => (await (await at("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token: subjectToken,
+        subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
+        resource: `${ORIGIN}/mcp`,
+        run_profile: "team",
+      }),
+    })).json() as { access_token: string }).access_token
+    const adminMcp = { authorization: `Bearer ${await exchange(admin)}`, host: "sbx.test" }
+    const bobMcp = { authorization: `Bearer ${await exchange(bob)}`, host: "sbx.test" }
+    const untaggedRead = (await rpc(`${TEAM}/mcp`, "tools/call", { name: "profile_run", arguments: { profile: "team", id: run.id } }, adminMcp)).body.result
+    expect(untaggedRead.isError).toBe(false)
+    expect(untaggedRead.structuredContent).toMatchObject({ id: run.id, profile: "team", outputs: {} })
+    expect(untaggedRead.structuredContent.tags).toBeUndefined()
+    const taggedRead = (await rpc(`${TEAM}/mcp`, "tools/call", { name: "profile_run", arguments: { profile: "team", id: tagged.id } }, adminMcp)).body.result
+    expect(taggedRead.isError).toBe(false)
+    expect(taggedRead.structuredContent).toMatchObject({ id: tagged.id, profile: "team", tags: { kind: "smoke" }, outputs: {} })
+    const deniedRead = (await rpc(`${TEAM}/mcp`, "tools/call", { name: "profile_run", arguments: { profile: "team", id: run.id } }, bobMcp)).body.result
+    expect(deniedRead.isError).toBe(true)
     expect(await (await api(key, route + "/cancel", "POST")).json()).toMatchObject({ status: "cancelled" })
+    expect(await (await api(key, "/runs/" + tagged.id + "/cancel", "POST")).json()).toMatchObject({ status: "cancelled" })
     expect((await api(admin, "/run-keys/app", "DELETE")).ok).toBe(true)
     expect((await api(key, route)).status).toBe(401)
     expect((await api(key, "/runs", "POST", data)).status).toBe(401)
