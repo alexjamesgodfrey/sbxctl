@@ -206,7 +206,7 @@ const ensureCliSignalHandlers = () => {
 
 export const runCli = async (parsed: CliParsed, prog: string, help: string, host?: CliHost): Promise<number> => {
   const { command, rest } = parsed
-  if (!host && !currentRequestContext()) ensureCliSignalHandlers()
+  if (!host && !currentRequestContext() && command !== "_connect") ensureCliSignalHandlers()
   const readStdin = () => (host ? Promise.resolve(host.stdin ?? "") : readStdinText())
   const values = <T extends Record<string, { type: "string" | "boolean"; short?: string; multiple?: boolean }>>(options: T) =>
     parseArgs({ args: rest, options, allowPositionals: true, strict: true })
@@ -1969,13 +1969,37 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const id = given.positionals[0]
       if (!id || !given.values.port) throw fail("usage: _connect INSTANCE --port N [--metadata JSON]")
       const sandbox = await runningAs(id)
-      const made = (await engine((e) => e.instance(sandbox.name, { id, action: "connect", port: Number(given.values.port), metadata: given.values.metadata ?? "{}" }), madeOn(root, store, sandbox.name))) as { url: string; token: string; header?: string }
-      const held = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/.test(made.url)
-      process.stdout.write(`${JSON.stringify({ ...made, ...(held ? { held: true } : {}) })}\n`)
-      if (!held) return 0
-      // Until whoever started this ends it, or is gone itself.
-      const parent = process.ppid
-      await new Promise<void>((done) => setInterval(() => process.ppid !== parent && done(), 5_000))
+      const port = Number(given.values.port)
+      const metadata = given.values.metadata ?? "{}"
+      await engine(
+        (e) =>
+          Effect.gen(function* () {
+            const made = (yield* e.instance(sandbox.name, { id, action: "connect", port, metadata })) as { url: string; token: string; header?: string }
+            const held = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/.test(made.url)
+            process.stdout.write(`${JSON.stringify({ ...made, ...(held ? { held: true } : {}) })}\n`)
+            if (!held) return
+            // Keep the provider scope alive (e.g. Nitro's loopback tunnel/port-forward)
+            // until whoever started this ends it, or is gone itself.
+            const parent = process.ppid
+            yield* Effect.promise(
+              () =>
+                new Promise<void>((done) => {
+                  const finish = () => {
+                    clearInterval(timer)
+                    process.off("SIGTERM", finish)
+                    process.off("SIGINT", finish)
+                    done()
+                  }
+                  const timer = setInterval(() => {
+                    if (process.ppid !== parent) finish()
+                  }, 5_000)
+                  process.on("SIGTERM", finish)
+                  process.on("SIGINT", finish)
+                }),
+            )
+          }),
+        madeOn(root, store, sandbox.name),
+      )
       return 0
     }
     // Internal, only ever started by a control plane: keep a provider secret, look for one, or
