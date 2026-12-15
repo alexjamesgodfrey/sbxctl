@@ -117,7 +117,7 @@ describe("resourceOperations output schemas validate minimal and maximal shapes"
       telemetry_rm: [{ deleted: true, profile: "work", sandbox: "api" }],
       dashboard_sandboxes: [
         { sandboxes: [], sources: { tracking: { ok: true }, state: { ok: true } } },
-        { sandboxes: [{ sandbox_id: "id-1", name: "api", status: "awake", provider: null, repo: null, branch: null, woke_at: null, slept_at: null }], sources: {} },
+        { sandboxes: [{ sandbox_id: "id-1", name: "api", status: "awake", team: null, provider: null, repo: null, branch: null, woke_at: null, slept_at: null }], sources: {} },
       ],
       dashboard_sandbox: [{ sandbox: { sandbox_id: "id-1", name: "api", status: "asleep" }, history: [] }],
       dashboard_history: [{ bucket: "1h", buckets: [] }],

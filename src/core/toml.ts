@@ -138,6 +138,8 @@ export const DEFAULTS: Record<string, Section> = {
     runtime: "",
     // Who sees sandboxes on a control plane: "profile" (everyone admitted) or "owner" (owner + admins only).
     visibility: "profile",
+    // Default team name for sandboxes of this profile on the dashboard (`sbx tag NAME team=...` overrides).
+    team: "",
     // Maximum nesting depth allowed for `sbx spawn` sub-agents (0 disables).
     max_depth: 0,
     // Maximum direct child sandboxes a single parent may spawn.
@@ -692,6 +694,9 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const sandbox = c.sandbox!
   if (sandbox.docker && !["", "vm"].includes(sandbox.runtime)) refuse(`[sandbox] docker = true needs runtime = "vm", not "${sandbox.runtime}"`)
   if (!["profile", "owner"].includes(sandbox.visibility)) refuse(`[sandbox] visibility is "profile" or "owner", not ${JSON.stringify(sandbox.visibility)}`)
+  if (typeof sandbox.team !== "string") refuse(`[sandbox] team must be a string, not ${JSON.stringify(sandbox.team)}`)
+  if (/\p{Cc}/u.test(sandbox.team)) refuse("[sandbox] team must be one line of text")
+  const team = sandbox.team.trim()
   if (!Number.isInteger(sandbox.max_depth) || sandbox.max_depth < 0 || sandbox.max_depth > 5) refuse(`[sandbox] max_depth must be an integer between 0 and 5, got ${JSON.stringify(sandbox.max_depth)}`)
   if (!Number.isInteger(sandbox.max_children) || sandbox.max_children < 0 || sandbox.max_children > 32) refuse(`[sandbox] max_children must be an integer between 0 and 32, got ${JSON.stringify(sandbox.max_children)}`)
   if (typeof sandbox.self_resize !== "boolean") refuse(`[sandbox] self_resize is true or false, not ${JSON.stringify(sandbox.self_resize)}`)
@@ -1071,6 +1076,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     ...(sandbox.region ? { region: sandbox.region } : {}),
     ...(sandbox.runtime ? { runtime: sandbox.runtime } : {}),
     visibility: sandbox.visibility as "profile" | "owner",
+    ...(team ? { team } : {}),
     maxDepth: sandbox.max_depth as number,
     maxChildren: sandbox.max_children as number,
     git: c.git as { name: string; email: string },

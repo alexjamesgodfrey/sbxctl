@@ -428,6 +428,8 @@ export interface CoreSettings {
   readonly runtime?: "gvisor" | "vm"
   /** Who sees sandboxes on a shared control plane: `"profile"` (everyone admitted) or `"owner"` (owner + admins only). */
   readonly visibility?: "profile" | "owner"
+  /** Default team name for sandboxes of this profile on the dashboard (`sbx tag NAME team=...` overrides). */
+  readonly team?: string
   /** Maximum sub-agent tree depth allowed by `sbx spawn`. 0 disables sub-agent spawning. */
   readonly maxDepth?: number
   /** Maximum direct children a single sandbox may spawn. */

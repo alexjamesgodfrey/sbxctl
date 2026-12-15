@@ -90,6 +90,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.region": "where sandboxes run; \"\" is the provider's choice (refused on exe.dev)",
   "sandbox.runtime": "\"\" is the provider's default (gVisor on Modal); \"vm\" is a full virtual machine with its own kernel",
   "sandbox.visibility": "who sees sandboxes through a shared control plane: \"profile\" (default, every admitted user) or \"owner\" (only each sandbox's owner and admins)",
+  "sandbox.team": "default team name for sandboxes of this profile on the dashboard (\"\" is none, falling back to SBX_DASHBOARD_TEAM on sbx serve); a sandbox's own team tag (`sbx tag NAME team=...`) wins",
   "sandbox.max_depth": "maximum nesting depth allowed for `sbx spawn` sub-agents (0 to 5, default 0 disables sub-agent spawning)",
   "sandbox.max_children": "maximum direct child sandboxes a single parent sandbox may spawn (0 to 32, default 4)",
   "sandbox.docker": "Docker Engine in every sandbox. Needs, and selects, runtime \"vm\"",

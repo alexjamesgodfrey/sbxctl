@@ -135,6 +135,8 @@ export interface ServeOptions {
   readonly runsDb?: string
   /** Read-only bearer token accepted exclusively on `GET /v1/dashboard/*` (overrides `SBX_DASHBOARD_TOKEN`). */
   readonly dashboardToken?: string
+  /** Fallback team name for sandboxes without a `team` tag or `[sandbox] team` setting (`SBX_DASHBOARD_TEAM`). */
+  readonly dashboardTeam?: string
   /** Optional DynamoDB tracking table name (e.g. `sbx-tracking`) to merge with control-plane sandboxes (`SBX_TRACKING_TABLE`). */
   readonly trackingTable?: string
   /** Optional AWS region for `trackingTable` (`SBX_TRACKING_REGION` or `AWS_REGION`, default `us-west-2`). */
@@ -507,6 +509,7 @@ export const serve = (options: ServeOptions) => {
 
   // Dashboard UI + optional DynamoDB tracking table + 15-minute SQLite history store.
   const dashboardEnabled = Boolean(options.dashboard || /^(1|true|yes)$/i.test(process.env.SBX_DASHBOARD?.trim() ?? ""))
+  const dashboardTeam = (options.dashboardTeam ?? process.env.SBX_DASHBOARD_TEAM ?? "").trim() || undefined
   const sessions = browserSessions()
   const login = deviceLogin(SESSION_COOKIE)
   const deviceOrigin = process.env.SBX_DASHBOARD_ORIGIN?.trim()
@@ -1612,8 +1615,19 @@ export const serve = (options: ServeOptions) => {
             }),
           )
 
+          const resolvedProfiles = new Map<string, ProfileConfig>()
+          const profileNames = [...new Set(rawEntries.map((e) => e.sandbox.profile))]
+          await Promise.all(
+            profileNames.map(async (profileName) => {
+              const baseProfile = now.profiles.get(profileName)
+              if (!baseProfile) return
+              const teamSettings = await teamOf(baseProfile).catch(() => null)
+              resolvedProfiles.set(profileName, teamSettings ? withTeamOf(baseProfile, teamSettings) : baseProfile)
+            }),
+          )
+
           const items = rawEntries.map(({ sandbox, publishedAt, publishedBy }) => {
-            const profile = now.profiles.get(sandbox.profile)
+            const profile = resolvedProfiles.get(sandbox.profile) ?? now.profiles.get(sandbox.profile)
             const defaultResources =
               profile && (typeof profile.settings.cpu === "number" || typeof profile.settings.memoryMiB === "number")
                 ? {
@@ -1626,6 +1640,7 @@ export const serve = (options: ServeOptions) => {
               publishedBy,
               defaultProvider: profile?.provider.name ?? null,
               defaultRegion: profile?.settings.region ?? trackingReader?.region ?? (process.env.AWS_REGION?.trim() || null),
+              defaultTeam: profile?.settings.team ?? (!profile ? now.home.settings.team : undefined) ?? dashboardTeam,
               defaultResources,
               telemetry: telemetryByKey.get(`${sandbox.profile}\0${sandbox.name}`) ?? null,
             })
