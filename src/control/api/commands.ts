@@ -35,6 +35,9 @@ export const NOT_OPERATIONS: Readonly<Record<string, string>> = {
   "plugin add": "installs and runs third-party plugin code on this machine, which only a person decides",
   "plugin update": "re-fetches and runs updated third-party plugin code on this machine, which only a person decides",
   "plugin rm": "changes external plugin code on this machine, which only a person decides",
+  completion: "prints shell tab completion for a person's terminal",
+  "completion setup": "writes shell tab completion into a person's shell startup files on this machine",
+  "completion remove": "removes shell tab completion from a person's shell startup files on this machine",
 }
 
 /** Options whose value is a number, by their input key. */

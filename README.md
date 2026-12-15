@@ -51,6 +51,21 @@ names your AWS profile, once for every profile, `sbx profile default NAME`. A re
 (`[profiles.NAME.sandbox] repo`) its sandboxes get that repo and run its `.sbxctl/setup.sh`
 (`sandbox.repo_setup`); `--repo OWNER/NAME` says which when it does not.
 
+### Shell tab completion
+
+```sh
+sbx completion setup         # auto-detects your shell (zsh, bash, fish, powershell, nushell, elvish)
+```
+
+This writes a small completion hook and adds a zero-fork `source` line to your shell's startup file
+(or autoloads into Fish's completions directory), registering both `sbx` and `sbxctl`. Tab
+completion covers commands, flags, profiles (including control-plane profiles from the local cache,
+refreshing stale caches quietly in the background), `profile set`/`unset` setting keys with
+descriptions and value choices (`true`/`false`, enums, local AWS/Modal/SSH profiles), sandboxes,
+snapshots, tags, repos and git branches. To wire it up yourself, `sbx completion zsh` (or `bash`,
+`fish`, `powershell`, `nushell`, `elvish`) prints the script; `sbx completion remove` takes it out
+again.
+
 ## Profiles
 
 A **profile** is one work context (for example `work` and `personal`). Every sandbox belongs to exactly

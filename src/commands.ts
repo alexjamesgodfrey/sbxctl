@@ -139,6 +139,9 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("agents", "read", "flag", "version [--json]", "which sbxctl this is"),
   command("agents", "serve", "no", "bridge [--stdio]", "serve JSON-RPC 2.0 over stdin and stdout for programmatic SDK clients"),
 
+  command("elsewhere", "read", "flag", "completion SHELL [--json]", "print shell tab completion for zsh, bash, fish, powershell, nushell or elvish (or `completion setup` to install it)"),
+  command("elsewhere", "change", "flag", "completion setup [SHELL] [--dry-run] [--json]", "install shell tab completion into your shell's startup file (auto-detects $SHELL when omitted)"),
+  command("elsewhere", "change", "flag", "completion remove [SHELL] [--dry-run] [--json]", "take out the shell tab completion `completion setup` installed"),
   command("elsewhere", "change", "flag", "update [--version V] [--dry-run] [--json]", "update sbx itself to the latest release (or V), where the install script put it"),
   command("elsewhere", "change", "flag", "uninstall [--dry-run] [--json]", "take sbx off this machine, as the install script put it there; your configuration and sandboxes stay"),
   command("elsewhere", "serve", "no", "doorman [--port N]", "serve links that wake a sandbox when opened (on an always-on host)"),

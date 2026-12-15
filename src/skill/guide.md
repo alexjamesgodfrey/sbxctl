@@ -181,6 +181,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx bridge` | JSON-RPC over stdin and stdout, for programs. Not for a task |
 | `sbx tui`, `sbx config setup` | screens for a person. Never run them |
 | `sbx serve`, `sbx doorman` | servers that run until stopped. Not for a task |
+| `sbx completion SHELL`, `sbx completion setup`, `sbx completion remove` | shell tab completion (`zsh`/`bash`/`fish`/`pwsh`/`nu`/`elvish`); `setup`/`remove` only when asked |
 | `sbx update`, `sbx uninstall` | update or remove sbx itself. Only when the person asks |
 
 A profile's plugins add more, there only while the plugin is on (`pluginCommands` in `sbx commands
