@@ -107,6 +107,6 @@ fi
 
 say ""
 say "Next:"
-say "  sbx config setup     add a teammate's configuration, your sign-ins, a profile"
+say "  sbx config setup     add a teammate's configuration, your team's control plane, a profile"
 say "  sbx doctor           whether a profile is ready"
 say "  sbx skill show       the guide for coding agents (\`sbx skill setup\` installs it, when you want that)"

@@ -222,6 +222,7 @@ describe("sbx profile default and sbx config setup", () => {
     const r = sbx(["config", "setup"])
     expect(r.code).toBe(1)
     expect(r.stderr).toContain("config import FILE")
+    expect(r.stderr).toContain("login URL")
     expect(r.stderr).toContain("profile default NAME")
   })
 })
