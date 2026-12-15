@@ -119,7 +119,7 @@ fi
   for step in /run/sbx/post.d/*.sh; do
     [ -f "$step" ] || continue
     case "$(basename "$step")" in
-      *-unshallow.sh|*-cache-mirror.sh)
+      *-unshallow.sh|*-cache-mirror.sh|*-refresh.sh)
         # Non-setup background maintenance must never delay 10-setup.sh (`--wait-setup`).
         bash "$step" </dev/null >/dev/null 2>&1 &
         ;;

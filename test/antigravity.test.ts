@@ -48,8 +48,14 @@ describe("the plugin", () => {
     // A snapshot made before the plugin was on gets it on its next boot, the same way.
     const boot = step("boot")
     expect(boot).toContain("command -v agy")
+    expect(boot).not.toContain("SBX_FIRST_BOOT")
     expect(boot).toContain("https://antigravity.google/cli/install.sh")
     expect(boot).toContain('HOME="$h" timeout 90 bash "$h/install.sh" --dir "$h/bin"')
+    // First-boot refresh of an already-installed binary runs in the background after ready.
+    const post = step("post")
+    expect(post).toContain("SBX_FIRST_BOOT")
+    expect(post).toContain("/run/sbx/stopping")
+    expect(post).toContain("mv -f")
   })
 
   test("turned off, the CLI is parked, and turning it on again puts it back; nobody's sign-in is touched", () => {

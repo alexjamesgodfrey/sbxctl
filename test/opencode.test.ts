@@ -88,6 +88,13 @@ describe("opencode", () => {
       expect(plugin.image!({} as never)[0]!.commands[0]).toContain(`/releases/${release}/`)
       const guest = await Promise.resolve(plugin.guest!(sandboxCtx(account()))) as GuestContribution
       expect(guest?.env).toMatchObject({ SBX_OPENCODE_VERSION: version ?? "latest", SBX_OPENCODE_RELEASE: release })
+      const bootStep = guest.steps!.find((s) => s.kind === "boot")!.script
+      const postStep = guest.steps!.find((s) => s.kind === "post")!
+      expect(bootStep).not.toContain("SBX_FIRST_BOOT")
+      expect(postStep.name).toBe("opencode-refresh")
+      expect(postStep.script).toContain("SBX_FIRST_BOOT")
+      expect(postStep.script).toContain("/run/sbx/stopping")
+      expect(postStep.script).toContain("mv -f")
     }
   })
 

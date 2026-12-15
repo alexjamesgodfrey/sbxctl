@@ -849,4 +849,88 @@ describe("runner.sh post.d backgrounding, boot-serial-done & bg waiters", () => 
     expect(readFileSync(siblingEnvOut, "utf8")).not.toContain("tskey-auth-secret-2")
     expect(readFileSync(postEnvOut, "utf8").trim()).toBe("SECRET_ONE= SBX_ONE_SHOT= TS2=")
   })
+
+  test("backgrounds *-refresh.sh post steps without delaying ready or setup, and npm-harness skips boot refresh when CLI exists", async () => {
+    const marker = join(TMP, "refresh-order.txt")
+    rmSync(marker, { force: true })
+    const res = await runRelocatedRunner({
+      env: "SBX_FIRST_BOOT=1\n",
+      steps: { "10-fast.sh": "echo ok\n" },
+      postSteps: {
+        "05-claude-refresh.sh": `sleep 0.4\necho refresh >> '${marker}'\n`,
+        "10-setup.sh": `echo setup >> '${marker}'\n`,
+      },
+      waitFor: async ({ runSbx }) => {
+        await until(() => existsSync(join(runSbx, "state")) && readFileSync(join(runSbx, "state"), "utf8").trim() === "ready", "ready", 3000)
+        await until(() => existsSync(marker) && readFileSync(marker, "utf8").includes("setup"), "setup", 2000)
+      },
+    })
+    expect(res.state).toBe("ready")
+    // setup ran immediately without waiting for the slow *-refresh.sh step
+    expect(readFileSync(marker, "utf8").trim()).toBe("setup")
+
+    // Unit-test ensure_npm_harness vs refresh_npm_harness in an isolated directory
+    const root = mkdtempSync(join(TMP, "npm-harness-"))
+    const [binDir, optSbx, varLog, runSbx] = [join(root, "bin"), join(root, "opt-sbx"), join(root, "log"), join(root, "run-sbx")]
+    for (const d of [binDir, optSbx, varLog, runSbx]) mkdirSync(d, { recursive: true })
+    const npmCalled = join(root, "npm-called")
+    writeFileSync(join(binDir, "claude"), "#!/usr/bin/env bash\necho '1.0.0'\n", { mode: 0o755 })
+    writeFileSync(
+      join(binDir, "npm"),
+      `#!/usr/bin/env bash
+echo "$@" >> '${npmCalled}'
+if [ "$1" = "view" ]; then echo "2.0.0"; exit 0; fi
+if [ "$1" = "i" ]; then
+  prefix=""
+  while [ $# -gt 0 ]; do [ "$1" = "--prefix" ] && { prefix=$2; shift 2; continue; }; shift; done
+  mkdir -p "$prefix/bin"
+  printf '#!/usr/bin/env bash\\necho 2.0.0\\n' > "$prefix/bin/claude"
+  chmod 755 "$prefix/bin/claude"
+  exit 0
+fi
+`,
+      { mode: 0o755 },
+    )
+    const helper = readFileSync(join(import.meta.dir, "../src/plugins/npm-harness.sh"), "utf8")
+      .replaceAll("/var/log/", `${varLog}/`)
+      .replaceAll("/opt/sbx", optSbx)
+      .replaceAll("/usr/bin/", `${binDir}/`)
+      .replaceAll("/run/sbx/", `${runSbx}/`)
+
+    // 1. Boot step with existing CLI never invokes npm even on SBX_FIRST_BOOT=1
+    const rBoot = spawnSync("bash", ["-c", `${helper}\nensure_npm_harness claude @anthropic-ai/claude-code`], {
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}`, SBX_FIRST_BOOT: "1" },
+      encoding: "utf8",
+    })
+    expect(rBoot.status).toBe(0)
+    expect(existsSync(npmCalled)).toBe(false)
+
+    // 2. Post refresh on wake (SBX_FIRST_BOOT=0) does nothing
+    const rWake = spawnSync("bash", ["-c", `${helper}\nrefresh_npm_harness claude @anthropic-ai/claude-code`], {
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}`, SBX_FIRST_BOOT: "0" },
+      encoding: "utf8",
+    })
+    expect(rWake.status).toBe(0)
+    expect(existsSync(npmCalled)).toBe(false)
+
+    // 3. Post refresh on SBX_FIRST_BOOT=1 skips when stopping
+    writeFileSync(join(runSbx, "stopping"), "")
+    const rStop = spawnSync("bash", ["-c", `${helper}\nrefresh_npm_harness claude @anthropic-ai/claude-code`], {
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}`, SBX_FIRST_BOOT: "1" },
+      encoding: "utf8",
+    })
+    expect(rStop.status).toBe(0)
+    expect(existsSync(npmCalled)).toBe(false)
+    rmSync(join(runSbx, "stopping"))
+
+    // 4. Post refresh on SBX_FIRST_BOOT=1 upgrades staged binary and swaps symlink atomically
+    const rRefresh = spawnSync("bash", ["-c", `${helper}\nrefresh_npm_harness claude @anthropic-ai/claude-code`], {
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}`, SBX_FIRST_BOOT: "1" },
+      encoding: "utf8",
+    })
+    expect(rRefresh.status).toBe(0)
+    expect(existsSync(npmCalled)).toBe(true)
+    const ver = spawnSync(join(binDir, "claude"), ["--version"], { encoding: "utf8" })
+    expect(ver.stdout.trim()).toBe("2.0.0")
+  })
 })

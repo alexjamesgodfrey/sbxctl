@@ -84,6 +84,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
       ],
       steps: [
         { kind: "boot", order: 26, name: "codex", script: `# sbx-parallel: harnesses\n${npmHarness}\n${boot}` },
+        { kind: "post", order: 81, name: "codex-refresh", script: `${npmHarness}\nrefresh_npm_harness codex @openai/codex\n` },
         { kind: "off", name: "codex", script: off },
         { kind: "activity", name: "codex", script: activity },
       ],

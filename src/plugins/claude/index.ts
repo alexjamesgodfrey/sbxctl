@@ -85,6 +85,7 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
       ],
       steps: [
         { kind: "boot", order: 25, name: "claude", script: `# sbx-parallel: harnesses\n${npmHarness}\n${boot}` },
+        { kind: "post", order: 80, name: "claude-refresh", script: `${npmHarness}\nrefresh_npm_harness claude @anthropic-ai/claude-code\n` },
         { kind: "off", name: "claude", script: off },
         { kind: "activity", name: "claude", script: activity },
       ],

@@ -1,7 +1,7 @@
 # Codex: on PATH, configured for its model provider (the model proxy on the tailnet, or OpenAI with
 # the key added outside the sandbox), and trusting every repo under /work.
 [ -L /opt/sbx/disabled/codex ] && mv /opt/sbx/disabled/codex /usr/bin/codex
-refresh_npm_harness codex @openai/codex
+ensure_npm_harness codex @openai/codex
 mkdir -p /root/.codex
 if [ "${SBX_CODEX_AUTH:-proxy}" = api-key ]; then
   # Straight to OpenAI: Codex sends the placeholder OPENAI_API_KEY and the sandbox's egress layer
