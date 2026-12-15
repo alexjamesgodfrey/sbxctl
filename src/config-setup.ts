@@ -1,7 +1,7 @@
 /**
  * `sbx config setup`: setting up sbx's configuration by answering questions, for a person at a
  * terminal (the install script starts it). It adds nothing of its own: each answer becomes an sbx
- * command (`config import`, `profile add`, `profile set`, `profile default`, `doctor`), run as a subprocess, so
+ * command (`config import`, `login`, `profile add`, `profile set`, `profile default`, `doctor`), run as a subprocess, so
  * an agent does the same by running those (see src/skill/guide.md). Without a terminal it fails
  * and says so.
  */
@@ -10,6 +10,7 @@ import { existsSync, readFileSync, readSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { parse } from "smol-toml"
+import { controlUrl, signedIn } from "./control/client.ts"
 import { CONFIG_DIR } from "./core/host.ts"
 import { PROFILE_RE } from "./core/names.ts"
 import { awsProfiles, modalProfiles, NEW_PROVIDERS } from "./core/new-profile.ts"
@@ -24,13 +25,16 @@ const out = (text = "") => process.stderr.write(`${text}\n`)
 const bold = (text: string) => (process.stderr.isTTY ? `\x1b[1m${text}\x1b[0m` : text)
 const dim = (text: string) => (process.stderr.isTTY ? `\x1b[2m${text}\x1b[0m` : text)
 
-/** This sbx, as a subprocess. `show`: its output goes to the terminal. */
-const sbx = (args: string[], options: { input?: string; show?: boolean } = {}) => {
+/**
+ * This sbx, as a subprocess. `show`: its output goes to the terminal. `talk`: only what it says
+ * (stderr) does, as it says it, and its stdout is kept (a sign-in prints where to sign in there).
+ */
+const sbx = (args: string[], options: { input?: string; show?: boolean; talk?: boolean } = {}) => {
   const [exe, ...prefix] = selfCommand()
   const r = spawnSync(exe!, [...prefix, ...args], {
     encoding: "utf8",
     ...(options.input !== undefined ? { input: options.input } : {}),
-    stdio: options.show ? ["ignore", "inherit", "inherit"] : ["pipe", "pipe", "pipe"],
+    stdio: options.show ? ["ignore", "inherit", "inherit"] : options.talk ? ["ignore", "pipe", "inherit"] : ["pipe", "pipe", "pipe"],
   })
   return { code: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" }
 }
@@ -94,7 +98,7 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
   if (!process.stdin.isTTY || !process.stderr.isTTY) {
     process.stderr.write(
       `${prog}: config setup asks questions, so it is for a person at a terminal. Without one, the same is done with ` +
-        `\`${prog} config import FILE\`, \`${prog} profile add NAME\`, \`${prog} config aws-profile NAME\`, \`${prog} profile set NAME SECTION.KEY VALUE\`, \`${prog} profile default NAME\` and \`${prog} doctor\`\n`,
+        `\`${prog} config import FILE\`, \`${prog} login URL\` (a person signs in), \`${prog} profile add NAME\`, \`${prog} config aws-profile NAME\`, \`${prog} profile set NAME SECTION.KEY VALUE\`, \`${prog} profile default NAME\` and \`${prog} doctor\`\n`,
     )
     return 1
   }
@@ -139,13 +143,20 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
       out()
       const what = await choose(
         "What would you like to add?",
-        ["A configuration a teammate gave you (a file)", `A new profile of your own (${NEW_PROVIDERS.map((p) => p.label).join(", ")})`, "Nothing more"],
-        added.length ? 2 : 0,
+        [
+          "A configuration a teammate gave you (a file)",
+          "Your team's control plane (sign in at its address)",
+          `A new profile of your own (${NEW_PROVIDERS.map((p) => p.label).join(", ")})`,
+          "Nothing more",
+        ],
+        added.length ? 3 : 0,
       )
       if (what.startsWith("Nothing")) break
-      const names = what.startsWith("A configuration") ? await fromFile() : await ownProfile()
+      // A control plane's profiles need nothing of the provider on this machine: no credentials to ask about.
+      const remote = what.startsWith("Your team's")
+      const names = what.startsWith("A configuration") ? await fromFile() : remote ? await controlPlane() : await ownProfile()
       for (const name of names) {
-        await credentials(name)
+        if (!remote) await credentials(name)
         if (!added.includes(name)) added.push(name)
       }
       if (names.length) await makeDefault(names[0]!)
@@ -216,6 +227,49 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
     return result.profiles
   }
 
+  /** `login` to a control plane at the address the person gives. The profiles it handed over. */
+  async function controlPlane(): Promise<string[]> {
+    out()
+    out(dim("The address your team gave you, such as https://sbx.example.com. You sign in to it in your browser."))
+    let url = ""
+    for (;;) {
+      const typed = await ask("Its address:")
+      if (!typed) return []
+      try {
+        url = controlUrl(/^[a-z][a-z0-9+.-]*:\/\//i.test(typed) ? typed : `https://${typed}`)
+        break
+      } catch (cause) {
+        out(why(String((cause as Error).message)))
+      }
+    }
+    const result = signIn([url])
+    if (!result) return []
+    if (!result.profiles.length) {
+      out(`${url} handed over no profiles. A configuration that names it (\`[control] url\`) uses it: add that file.`)
+      return []
+    }
+    out(`Its profiles are yours to use from this machine: ${result.profiles.join(", ")}. They need no credentials of yours.`)
+    if (result.profiles.length === 1) return result.profiles
+    const first = await choose("Which of them do you use most?", result.profiles, 0)
+    return [first, ...result.profiles.filter((p) => p !== first)]
+  }
+
+  /** `login` with `args` (a URL, or -p PROFILE), its sign-in shown as it happens. What it printed, or null. */
+  function signIn(args: string[]): { profiles: string[] } | null {
+    out(dim(`$ ${prog} login ${args.join(" ")}`))
+    const r = sbx(["login", ...args, "--json"], { talk: true })
+    if (r.code !== 0) {
+      out(`Not signed in. \`${prog} login ${args.join(" ")}\` tries again.`)
+      return null
+    }
+    try {
+      const done = JSON.parse(r.stdout) as { profiles?: string[] }
+      return { profiles: Array.isArray(done.profiles) ? done.profiles : [] }
+    } catch {
+      return { profiles: [] }
+    }
+  }
+
   /** A profile of the person's own: `profile add`, with the answers to what its provider needs. */
   async function ownProfile(): Promise<string[]> {
     out()
@@ -263,6 +317,22 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
     const secrets = sections.secrets ?? {}
     const stateAws = sections.state?.provider === "aws"
     out()
+    // Through a control plane, the person signs in to it and needs nothing of the provider.
+    const control: string = typeof sections.control?.url === "string" ? sections.control.url : ""
+    if (control) {
+      let kept: ReturnType<typeof signedIn> = null
+      try {
+        kept = signedIn(control)
+      } catch {}
+      if (kept && (!kept.expiresAt || kept.renews || kept.expiresAt * 1000 > Date.now())) {
+        out(`${name} is used through the control plane at ${control}, and this machine is signed in to it${kept.email ? ` as ${kept.email}` : ""}.`)
+        return
+      }
+      out(`${name} is used through the control plane at ${control}: you sign in to it, and need nothing of its provider.`)
+      if (await yes("Sign in now?", true)) signIn([control])
+      else out(dim(`\`${prog} login ${control}\` signs in when you want to.`))
+      return
+    }
     if (secret && secrets.provider === "1password") {
       out(`${name}'s ${providerName} token is kept in 1Password${secrets.vault ? ` (vault ${secrets.vault})` : ""}: sbx reads it with your own 1Password sign-in, and 1Password asks you to approve.`)
       const account = await ask("Which 1Password account? (Enter for your only or default one)", secrets.account || "")
