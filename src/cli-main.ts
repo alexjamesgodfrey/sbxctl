@@ -114,11 +114,11 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
  * to, and whose commands they are. `provider`: they are that provider's, for a profile that has it.
  */
 const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; readonly on: string; readonly of: string; readonly provider?: string; readonly remote?: boolean }>> = {
-  image: { setting: "image.enabled", on: "true", of: "the image plugin" },
-  sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin" },
+  image: { setting: "image.enabled", on: "true", of: "the image plugin", remote: true },
+  sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin", remote: true },
   browse: { setting: "browse.enabled", on: "true", of: "the browse plugin" },
-  board: { setting: "board.enabled", on: "true", of: "the board plugin" },
-  telemetry: { setting: "telemetry.enabled", on: "true", of: "the telemetry plugin" },
+  board: { setting: "board.enabled", on: "true", of: "the board plugin", remote: true },
+  telemetry: { setting: "telemetry.enabled", on: "true", of: "the telemetry plugin", remote: true },
   "t3-link": { setting: "t3_link.sandboxes", on: "true", of: "the t3-link plugin (its links between sandboxes; `t3_link.enabled true` links T3 Code on this machine instead)" },
   reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro", remote: true },
 }
@@ -930,12 +930,25 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
         const counts = new Map<string, number>()
         for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
+        // Read from this machine's copy, with nothing asked of anyone. A shared profile's sandboxes
+        // (a control plane's, a state provider's) are in it once this machine has read them (`ls`,
+        // `up`, ...): before that, none here says nothing of how many there are. null: not known.
+        const unread = (profileName: string) => {
+          if (counts.has(profileName) || store.syncedAt(profileName) !== null) return false
+          try {
+            return root.profile(profileName).shared
+          } catch {
+            return false
+          }
+        }
+        const countOf = (profileName: string): number | null => (unread(profileName) ? null : (counts.get(profileName) ?? 0))
+        const notRead = root.names.filter(unread)
         if (json) {
           const listed = profilesOf(root)
           printJson({
             defaultProfile: listed.defaultProfile || null,
             // Without the on/off settings the TUI lists: `profile settings NAME --json` has every setting.
-            profiles: listed.profiles.map(({ switches: _, ...p }: ProfileInfo & { switches?: unknown }) => ({ ...p, sandboxes: counts.get(p.name) ?? 0 })),
+            profiles: listed.profiles.map(({ switches: _, ...p }: ProfileInfo & { switches?: unknown }) => ({ ...p, sandboxes: countOf(p.name) })),
             ...(root.untrusted ? { untrusted: root.untrusted.file } : {}),
           })
           return 0
@@ -957,13 +970,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           const mark = profileName === root.defaultProfile ? "*" : " "
           try {
             const p = root.profile(profileName)
-            console.log(`${mark}${profileName.padEnd(nameWide)} ${where(profileName).padEnd(wide)} ${String(counts.get(profileName) ?? 0).padEnd(11)} ${p.plugins.map((x) => x.id).join(", ")}`)
+            console.log(`${mark}${profileName.padEnd(nameWide)} ${where(profileName).padEnd(wide)} ${String(countOf(profileName) ?? "-").padEnd(11)} ${p.plugins.map((x) => x.id).join(", ")}`)
             if (p.repo) fromRepos.push(`  ${profileName}: from ${p.source}${p.base === p.name ? "" : `, built on ${p.base}`}${p.shared ? ", shared" : ""}`)
           } catch (e) {
             console.log(`${mark}${profileName.padEnd(nameWide)} ${text(e)}`)
           }
         }
         console.log(`\n* default profile${root.repo ? " (in this repo)" : ""}`)
+        if (notRead.length) console.log(`- not read on this machine yet: \`${prog} ls\` reads them`)
         if (fromRepos.length) console.log(fromRepos.join("\n"))
         if (root.untrusted) console.log(`\nthis repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
         return 0
@@ -3165,19 +3179,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
   const match = (c: PluginCommand) => c.name.split(" ").every((word, i) => all[i] === word)
   const found = commands.filter(match).sort((a, b) => b.name.length - a.name.length)[0]
   if (!found) {
-    // If a profile uses a control plane whose team settings may have enabled an opt-in remote
-    // command (`nitro.reserve`), forward so the control plane decides authoritatively.
-    const off = OPT_IN_COMMANDS[command]
-    if (control && off?.remote && (!off.provider || providersOf(profile).some((d) => d.name === off.provider))) {
-      if (off.provider && asked !== undefined && asked !== off.provider) {
-        throw fail(`\`${prog} ${command}\` is the ${off.provider} provider's: it does not take --provider ${asked}`)
-      }
-      return forward()
-    }
     // One line, as every failure is: the list itself is `sbx commands`.
     const known = [...new Set([...COMMANDS.map((c) => c.name.split(" ")[0]!), ...commands.filter((c) => !c.internal).map((c) => c.name.split(" ")[0]!)])]
     const spaced = /\s/.test(command) ? " It was given as one word: a command and its options are separate arguments." : ""
-    // A command of a plugin that is off unless a profile turns it on: say that, not "unknown".
     // The first word of some of the profile's plugin commands, with nothing that matches after it.
     // sbx's own commands of that first word (`secret set`), then the profile's plugins' (`secret github`).
     const family = [...COMMANDS.filter((c) => c.name.includes(" ") && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``), ...commands.filter((c) => !c.internal && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``)]
@@ -3185,6 +3189,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       process.stderr.write(`${prog}: \`${prog} ${command}\` is ${family.join(", ")}: say which. \`${prog} commands\` lists what each does\n`)
       return 2
     }
+    // If a profile uses a control plane whose team settings may have enabled an opt-in remote
+    // command (`image`, `reserve`, `sessions`, `board`, `telemetry`), forward so the control plane
+    // decides authoritatively.
+    const off = OPT_IN_COMMANDS[command]
+    if (control && off?.remote && (!off.provider || providersOf(profile).some((d) => d.name === off.provider))) {
+      if (off.provider && asked !== undefined && asked !== off.provider) {
+        throw fail(`\`${prog} ${command}\` is the ${off.provider} provider's: it does not take --provider ${asked}`)
+      }
+      return forward()
+    }
+    // A command of a plugin that is off unless a profile turns it on: say that, not "unknown".
     if (off?.provider && !providersOf(profile).some((d) => d.name === off.provider)) {
       process.stderr.write(`${prog}: \`${prog} ${command}\` is the ${off.provider} provider's, which profile ${profileName} does not have (it is on ${providersOf(profile).map((d) => d.name).join(" and ")})\n`)
       return 2

@@ -50,6 +50,7 @@ export const makeMirror = (control: Control, store: Store, profile: ProfileConfi
       const remote = yield* records(args)
       const names = new Set(remote.filter(take).map((sandbox) => sandbox.name))
       for (const local of store.all()) if (local.profile === profile.name && !names.has(local.name)) store.delete(local.name)
+      store.markSynced(profile.name)
     })
 
   const refresh = (name: string) =>

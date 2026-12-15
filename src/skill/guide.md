@@ -105,8 +105,10 @@ read `sbx skill show config`.
 `sbx profile ls --json` prints `{ "defaultProfile", "profiles": [...] }`. Each profile has `name`,
 `provider` (for people: where a new sandbox of it is made), `providers` (each one a sandbox of it
 can be made on, as `{ name, description }`, that one first; `name` is what `--provider` takes),
-`plugins`, `defaultRepo` and `sandboxes` (how many it has); one that does not resolve has `error`
-instead, and one that a repo's config defines has `fromRepo`.
+`plugins`, `defaultRepo` and `sandboxes` (how many it has, as this machine last read them; `null`
+for a shared profile whose sandboxes it has not read yet: `sbx ls -p NAME` reads them, so never
+say "none" from it); one that does not resolve has `error` instead, and one that a repo's config
+defines has `fromRepo`.
 
 `sbx ls --json` prints `{ "sandboxes": [...] }`, and, when a profile's sandboxes could not be
 read just now, `"unread": [{ profile, why }]`: what the list has of that profile is then only

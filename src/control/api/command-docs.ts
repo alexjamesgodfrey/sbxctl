@@ -723,7 +723,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
               fromRepo: str("the repo whose config defines it, when it is not yours"),
               state: str("for a shared profile: where its sandboxes are kept for everyone"),
               error: str("for one that does not resolve: why (the rest is then absent)"),
-              sandboxes: int("how many sandboxes it has here"),
+              sandboxes: orNull({ type: "integer" }, "how many sandboxes it has, as this machine last read them; null: a shared profile whose sandboxes this machine has not read yet (`sbx ls -p NAME` reads them)"),
             },
             ["name", "sandboxes"],
           ),
