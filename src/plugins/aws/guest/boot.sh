@@ -65,7 +65,7 @@ fi
         openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
       fi
     )
-    if printf '%s\n' "$_live_certs" | grep -q '-----BEGIN CERTIFICATE-----'; then
+    if printf '%s\n' "$_live_certs" | grep -qF -- '-----BEGIN CERTIFICATE-----'; then
       printf '%s\n' "$_live_certs" | awk '/-----BEGIN CERTIFICATE-----/{n++} n==2{print} n==2&&/-----END CERTIFICATE-----/{exit}' > /run/sbx/aws/edge-ca.live
       break
     fi
