@@ -4151,6 +4151,15 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     expect(onlyPolicy.egress).toContainEqual({ to: [{ podSelector: { matchLabels: { "sbxctl.dev/sandbox": "sbx-locked" } } }] })
     expect(onlyPolicy.egress).toContainEqual({ to: [{ ipBlock: { cidr: "203.0.113.0/24" } }] })
     expect(onlyPolicy.egress).not.toContainEqual({ to: [{ ipBlock: { cidr: "169.254.169.254/32" } }] })
+    const selects = (want: Record<string, string>, labels: Record<string, string>) => Object.entries(want).every(([k, v]) => labels[k] === v)
+    const peer = onlyPolicy.egress[0].to[0].podSelector.matchLabels as Record<string, string>
+    for (const [svcName, podName] of [["sbx-locked-egress", "sbx-locked-egress"], ["sbx-locked-broker", "sbx-locked-broker"]] as const) {
+      const selector = fake.the("service", svcName)!.spec.selector as Record<string, string>
+      expect(selects(selector, fake.the("pod", podName)!.metadata.labels)).toBe(true)
+      expect(selects(peer, selector)).toBe(true)
+      expect(selector["sbxctl.dev/app"]).toBe(pod.metadata.labels["sbxctl.dev/app"])
+      expect(["egress", "sidecar"]).toContain(selector["sbxctl.dev/role"] ?? "")
+    }
     await run(made.terminate!)
     expect(fake.the("networkpolicy", "sbx-locked-egress-only")).toBeUndefined()
   })

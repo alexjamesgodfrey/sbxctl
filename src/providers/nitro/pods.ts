@@ -249,7 +249,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
         apiVersion: "v1",
         kind: "Service",
         metadata: meta(name, pod, "sidecar"),
-        spec: { selector: { "sbxctl.dev/pod": name }, ports: ports.map((p) => ({ name: `p-${p}`, port: p, targetPort: p })) },
+        spec: { selector: { ...meta(name, pod, "sidecar").labels, "sbxctl.dev/pod": name }, ports: ports.map((p) => ({ name: `p-${p}`, port: p, targetPort: p })) },
       },
       {
         apiVersion: "v1",
@@ -326,7 +326,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
         apiVersion: "v1",
         kind: "Service",
         metadata: meta(name, opts.pod, "egress"),
-        spec: { selector: { "sbxctl.dev/pod": name }, ports: servicePorts },
+        spec: { selector: { ...meta(name, opts.pod, "egress").labels, "sbxctl.dev/pod": name }, ports: servicePorts },
       },
       {
         apiVersion: "v1",
