@@ -50,6 +50,7 @@ import {
   diskSnapshotId,
   instanceId,
   labelOf,
+  nitroPrefix,
   OWNER,
   parseInstanceId,
   parsePrebuiltId,
@@ -177,7 +178,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   const clusterKey = `${config.region}:${config.cluster}:${ns}`
   const schedulerClient = () => getInProcessNitroScheduler()
 
-  const clusterDiskHash = createHash("sha256").update(`${config.region}\0${config.cluster}\0${ns}`).digest("hex").slice(0, 12)
+  const clusterDiskKey = config.app === ns ? `${config.region}\0${config.cluster}\0${ns}` : `${config.region}\0${config.cluster}\0${ns}\0${config.app}`
+  const clusterDiskHash = createHash("sha256").update(clusterDiskKey).digest("hex").slice(0, 12)
   const blobCacheDiskPath = () => join(awsStateDir(), `blob-cache-${clusterDiskHash}.json`)
   const sharedProxyDiskPath = () => join(awsStateDir(), `shared-proxy-${clusterDiskHash}.json`)
 
@@ -739,10 +741,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         const nm = String(proj.metadata?.name ?? "")
         if (nm) nodesByName.set(nm, proj)
       }
-      return collectProxyPodsByNode(pods.map(projectPod), nodesByName, config.app)
+      const q = sharedProxies.proxyQuery()
+      return collectProxyPodsByNode(pods.map(projectPod), nodesByName, q.app, q.opts)
     }
-    if (clusterFetch.fromCache && sched?.getProxyPods) mergeProxyMaps(proxyMaps, sched.getProxyPods(clusterKey, config.app))
-    else if (clusterFetch.pods !== null) mergeProxyMaps(proxyMaps, extractProxyMapsFromSnapshot(clusterFetch.nodes, clusterFetch.pods))
+    if (clusterFetch.fromCache && sched?.getProxyPods) {
+      const q = sharedProxies.proxyQuery()
+      mergeProxyMaps(proxyMaps, sched.getProxyPods(clusterKey, q.app, q.opts))
+    } else if (clusterFetch.pods !== null) {
+      mergeProxyMaps(proxyMaps, extractProxyMapsFromSnapshot(clusterFetch.nodes, clusterFetch.pods))
+    }
     sharedProxies.updateCachedProxyMaps(proxyMaps.nodeProxyByNode, proxyMaps.snapshotProxyByNode, proxyMaps.blobCacheByNode)
 
     const mayUseSharedProxy = Object.keys(proxyMaps.nodeProxyByNode).length > 0 || Object.keys(proxyMaps.snapshotProxyByNode).length > 0 || Boolean(getDetectedSystemNamespace())
@@ -778,6 +785,25 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       prefetchedSecrets.set(secName, res.value)
     }
     let sharedProxyInfo = sharedProxyRes?.ok ? sharedProxyRes.value : null
+    const reconcileDedicatedProxyMaps = () => {
+      if (config.app === ns || sharedProxyInfo?.proxyApp !== config.app || config.prefix === nitroPrefix(ns)) return
+      const q = sharedProxies.proxyQuery()
+      const strict =
+        clusterFetch.fromCache && sched?.getProxyPods
+          ? sched.getProxyPods(clusterKey, q.app, q.opts)
+          : clusterFetch.pods !== null
+            ? extractProxyMapsFromSnapshot(clusterFetch.nodes, clusterFetch.pods)
+            : sched?.getProxyPods
+              ? sched.getProxyPods(clusterKey, q.app, q.opts)
+              : null
+      if (!strict) return
+      proxyMaps.nodeProxyByNode = strict.nodeProxyByNode
+      proxyMaps.snapshotProxyByNode = strict.snapshotProxyByNode
+      proxyMaps.blobCacheByNode = strict.blobCacheByNode
+      sharedProxies.resetCachedProxyMaps()
+      sharedProxies.updateCachedProxyMaps(proxyMaps.nodeProxyByNode, proxyMaps.snapshotProxyByNode, proxyMaps.blobCacheByNode)
+    }
+    reconcileDedicatedProxyMaps()
 
     const computeProxyFlags = (info: SharedProxyInfo | null) => {
       const allowSys = Boolean(info?.systemNamespace)
@@ -825,9 +851,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const baseSnapshotKey = restore ? (restore.base?.dataKey ?? restore.dataKey) : undefined
     const reportedBlobs = baseSnapshotKey ? [baseSnapshotKey] : []
     const reserveOwner = reserveKey && served() && !servedAdmin() ? labelOf(me()) : undefined
+    const initialProxyQuery = sharedProxies.proxyQuery()
     const planReq: PlanCreateRequest = {
       podName: pod,
       app: config.app,
+      ...(initialProxyQuery.app !== config.app ? { proxyApp: initialProxyQuery.app } : {}),
+      ...(initialProxyQuery.opts.fallbackApp ? { fallbackProxyApp: initialProxyQuery.opts.fallbackApp } : {}),
+      ...(initialProxyQuery.opts.systemNamespace ? { systemNamespace: initialProxyQuery.opts.systemNamespace } : {}),
       arch,
       cpu: request.cpu,
       memoryMiB: request.memoryMiB,
@@ -850,6 +880,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       if (!sharedProxyInfo && (Object.keys(proxyMaps.nodeProxyByNode).length > 0 || Object.keys(proxyMaps.snapshotProxyByNode).length > 0 || Boolean(getDetectedSystemNamespace()))) {
         sharedProxyInfo = await sharedProxies.loadSharedProxyInfo().catch(() => null)
       }
+      reconcileDedicatedProxyMaps()
       flags = computeProxyFlags(sharedProxyInfo)
     }
 
@@ -1493,15 +1524,29 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const r = await kubectl(["get", "namespace", systemNs, "-o", "json"], { namespaced: false, timeoutMs: 10_000 }).catch(() => null)
       return r?.code === 0 ? systemNs : ns
     }
-    const [described, saNs] = await Promise.all([aws.describeCluster(config.cluster), resolveSidecarNs()])
+    const resolveSidecarSa = async (): Promise<string> => {
+      if (sidecar !== "edge" || config.sidecarServiceAccount !== `${config.prefix}-sidecar`) return config.sidecarServiceAccount
+      const info = sharedProxies.getSharedProxyInfo() ?? (k8s ? await sharedProxies.loadSharedProxyInfo().catch(() => null) : null)
+      return info?.proxyPrefix && info.proxyPrefix !== config.prefix ? `${info.proxyPrefix}-sidecar` : config.sidecarServiceAccount
+    }
+    const [described, saNs, saName] = await Promise.all([aws.describeCluster(config.cluster), resolveSidecarNs(), resolveSidecarSa()])
     const issuer = described.identity?.oidc?.issuer
     if (!issuer) throw fail(`EKS cluster ${config.cluster} has no OIDC issuer`)
     return {
       issuer,
       audience: "sts.amazonaws.com",
-      subjects: [`system:serviceaccount:${saNs}:${config.sidecarServiceAccount}`],
-      account: `${config.description}, service account ${saNs}/${config.sidecarServiceAccount} (sidecar ${sidecar})`,
+      subjects: [`system:serviceaccount:${saNs}:${saName}`],
+      account: `${config.description}, service account ${saNs}/${saName} (sidecar ${sidecar})`,
     }
+  }
+
+  const resolveReservePriorityClass = async (): Promise<string> => {
+    const nsPrefix = nitroPrefix(ns)
+    if (nsPrefix === config.prefix) return config.reservePriorityClass
+    if (await get("priorityclass", config.reservePriorityClass).catch(() => null)) return config.reservePriorityClass
+    const fallbackClass = `${nsPrefix}-reserve`
+    if (await get("priorityclass", fallbackClass).catch(() => null)) return fallbackClass
+    return config.reservePriorityClass
   }
 
   const doctor = createDoctor({
@@ -1556,6 +1601,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     admitEdgePerson: sharedProxies.admitEdgePerson,
     openDirectTunnel: sharedProxies.openDirectTunnel,
     handleProxyRestart: sharedProxies.handleProxyRestart,
+    resolveReservePriorityClass,
     prewarmSnapshotBlobs, flushPendingPatches,
     dispose: () => { sharedProxies.dispose(); closeForwards() },
   }

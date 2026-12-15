@@ -7,9 +7,9 @@ import { rfc3986 } from "../../core/aws-sigv4.ts"
 import { PortForwardPool } from "./agent-client.ts"
 import type { AwsServices } from "./aws.ts"
 import type { K8sClient } from "./k8s.ts"
-import { collectProxyPodsByNode, findPeerBlobNode, projectPod, type NitroSchedulerClient, type ProxyPodInfo } from "./scheduler.ts"
+import { collectProxyPodsByNode, findPeerBlobNode, projectPod, type NitroSchedulerClient, type ProxyCollectOptions, type ProxyPodInfo } from "./scheduler.ts"
 import { buildRestoreParts, inferSnapshotFormat, wrapPortForward } from "./shared-proxies.ts"
-import type { NitroConfig, NitroTransport, SnapshotFormat, SnapshotManifest } from "./types.ts"
+import { nitroPrefix, type NitroConfig, type NitroTransport, type SnapshotFormat, type SnapshotManifest } from "./types.ts"
 import { readTtlJson, writeTtlJson, type KubeObject } from "./util.ts"
 
 const BLOB_CACHE_TTL_MS = 300_000
@@ -18,6 +18,7 @@ const ROLE = "sbxctl.dev/role"
 export interface BlobCacheInfo {
   readonly url: string
   readonly key: string
+  readonly app?: string
 }
 
 /** Generalized layer entry in `direct-restore.json`. */
@@ -83,6 +84,7 @@ export interface RestoreHelperDeps {
 
 export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
   const { config, clusterKey, isDefaultExec, aws, k8s, transport, schedulerClient } = deps
+  const nsPrefix = nitroPrefix(deps.ns)
   let blobCacheMem: { readonly info: BlobCacheInfo | null; readonly cachedAt: number } | null = null
 
   const invalidateBlobCache = () => {
@@ -92,35 +94,54 @@ export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
   const loadBlobCacheInfo = async (): Promise<BlobCacheInfo | null> => {
     if (!k8s) return null
     if (blobCacheMem && Date.now() - blobCacheMem.cachedAt < BLOB_CACHE_TTL_MS) return blobCacheMem.info
-    const hit = readTtlJson<{ readonly url?: string; readonly key?: string }>(isDefaultExec, deps.blobCacheDiskPath(), BLOB_CACHE_TTL_MS)
+    const hit = readTtlJson<{ readonly url?: string; readonly key?: string; readonly app?: string }>(isDefaultExec, deps.blobCacheDiskPath(), BLOB_CACHE_TTL_MS)
     if (hit?.value.url && hit.value.key) {
-      const info = { url: hit.value.url, key: hit.value.key }
+      const info: BlobCacheInfo = { url: hit.value.url, key: hit.value.key, ...(hit.value.app ? { app: hit.value.app } : {}) }
       blobCacheMem = { info, cachedAt: hit.cachedAt }
       return info
     }
-    const [sysSvc, sysSec] = await Promise.all([
-      k8s.get("service", `${config.prefix}-blob-cache`, deps.systemNs).catch(() => null),
-      k8s.get("secret", `${config.prefix}-blob-cache-auth`, deps.systemNs).catch(() => null),
-    ])
-    const [svc, sec] =
-      sysSvc && sysSec && sysSvc.metadata?.namespace === deps.systemNs && sysSec.metadata?.namespace === deps.systemNs
-        ? [sysSvc, sysSec]
-        : await Promise.all([
-            k8s.get("service", `${config.prefix}-blob-cache`).catch(() => null),
-            k8s.get("secret", `${config.prefix}-blob-cache-auth`).catch(() => null),
-          ])
-    const ip = String(svc?.spec?.clusterIP ?? "")
-    const rawB64 = sec?.data?.token ? String(sec.data.token) : ""
-    const key = (rawB64 ? Buffer.from(rawB64, "base64").toString("utf8") : String(sec?.stringData?.token ?? "")).trim()
-    if (!ip || ip === "None" || !key) {
-      blobCacheMem = { info: null, cachedAt: Date.now() }
-      return null
+    const fetchForPrefix = async (pfx: string, pfxApp: string): Promise<BlobCacheInfo | null> => {
+      const [sysSvc, sysSec] = await Promise.all([
+        k8s.get("service", `${pfx}-blob-cache`, deps.systemNs).catch(() => null),
+        k8s.get("secret", `${pfx}-blob-cache-auth`, deps.systemNs).catch(() => null),
+      ])
+      const [svc, sec] =
+        sysSvc && sysSec && sysSvc.metadata?.namespace === deps.systemNs && sysSec.metadata?.namespace === deps.systemNs
+          ? [sysSvc, sysSec]
+          : await Promise.all([
+              k8s.get("service", `${pfx}-blob-cache`).catch(() => null),
+              k8s.get("secret", `${pfx}-blob-cache-auth`).catch(() => null),
+            ])
+      const ip = String(svc?.spec?.clusterIP ?? "")
+      const rawB64 = sec?.data?.token ? String(sec.data.token) : ""
+      const key = (rawB64 ? Buffer.from(rawB64, "base64").toString("utf8") : String(sec?.stringData?.token ?? "")).trim()
+      if (!ip || ip === "None" || !key) return null
+      const labeledApp =
+        [svc, sec]
+          .map((obj) => (obj?.metadata?.labels as Record<string, unknown> | undefined)?.["sbxctl.dev/app"])
+          .find((v): v is string => typeof v === "string" && v.length > 0) ?? pfxApp
+      return { url: `http://${ip}:8081`, key, app: labeledApp }
     }
-    const info = { url: `http://${ip}:8081`, key }
+    const info = (await fetchForPrefix(config.prefix, config.app)) ?? (nsPrefix !== config.prefix ? await fetchForPrefix(nsPrefix, deps.ns) : null)
     const now = Date.now()
     blobCacheMem = { info, cachedAt: now }
+    if (!info) return null
     writeTtlJson(isDefaultExec, deps.blobCacheDiskPath(), info, now)
     return info
+  }
+
+  const blobCacheAppOf = (info: BlobCacheInfo | null): string => info?.app || config.app
+
+  const blobCacheCollectOptsOf = (info: BlobCacheInfo | null): ProxyCollectOptions => {
+    const fb =
+      info?.app
+        ? info.app === config.app && config.prefix === nsPrefix && config.app !== deps.ns
+          ? deps.ns
+          : undefined
+        : config.app !== deps.ns
+          ? deps.ns
+          : undefined
+    return { ...(fb ? { fallbackApp: fb } : {}), systemNamespace: deps.systemNs }
   }
 
   const resolvePeerBlobUrl = (opts: {
@@ -137,7 +158,7 @@ export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
     const sched = schedulerClient()
     let peer: ProxyPodInfo | null = null
     if (sched?.findPeerBlobHost) {
-      peer = sched.findPeerBlobHost(clusterKey, key, targetNodeName, config.app)
+      peer = sched.findPeerBlobHost(clusterKey, key, targetNodeName, blobCacheAppOf(blobCacheInfo), blobCacheCollectOptsOf(blobCacheInfo))
     } else if (opts.clusterFetchPods != null) {
       const nodesByName = new Map<string, KubeObject>()
       for (const n of opts.clusterFetchNodes ?? []) {
@@ -203,7 +224,13 @@ export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
       if (blobCacheInfo) {
         if (options?.resolvePeerUrl) peerUrl = (await options.resolvePeerUrl(part.dataKey)) ?? ""
         else {
-          const peer = schedulerClient()?.findPeerBlobHost?.(clusterKey, part.dataKey, options?.targetNode, config.app)
+          const peer = schedulerClient()?.findPeerBlobHost?.(
+            clusterKey,
+            part.dataKey,
+            options?.targetNode,
+            blobCacheAppOf(blobCacheInfo),
+            blobCacheCollectOptsOf(blobCacheInfo),
+          )
           if (peer?.podIp) peerUrl = signBlobCacheUrl({ url: `http://${peer.podIp}:8081`, key: blobCacheInfo.key }, "GET", part.dataKey, ttl)
         }
         if (peerUrl) {
@@ -278,12 +305,18 @@ export const createRestoreHelpers = (deps: RestoreHelperDeps) => {
 
     const sched = schedulerClient()
     const sysNs = k8s ? await deps.detectSystemNamespace().catch(() => undefined) : undefined
-    let targets: Array<ProxyPodInfo & { readonly nodeName?: string }> = sched?.listBlobCacheNodes?.(clusterKey, config.app) ?? []
+    const bcApp = blobCacheAppOf(blobCacheInfo)
+    const bcOpts: ProxyCollectOptions = { ...blobCacheCollectOptsOf(blobCacheInfo), ...(sysNs ? { systemNamespace: sysNs } : {}) }
+    let targets: Array<ProxyPodInfo & { readonly nodeName?: string }> = sched?.listBlobCacheNodes?.(clusterKey, bcApp, bcOpts) ?? []
     if (!targets.length && k8s) {
-      const selector = `sbxctl.dev/app=${config.app},${ROLE}=blob-cache`
-      const sysListed = sysNs ? await k8s.list("pod", { labelSelector: selector, namespace: sysNs }).then((r) => r.items).catch(() => []) : []
-      const listed = sysListed.length ? sysListed : await k8s.list("pod", { labelSelector: selector }).then((r) => r.items).catch(() => [])
-      const { blobCacheByNode } = collectProxyPodsByNode(listed.map(projectPod), new Map(), config.app)
+      const listRole = async (appLabel: string) => {
+        const selector = `sbxctl.dev/app=${appLabel},${ROLE}=blob-cache`
+        const sysListed = sysNs ? await k8s.list("pod", { labelSelector: selector, namespace: sysNs }).then((r) => r.items).catch(() => []) : []
+        return sysListed.length ? sysListed : await k8s.list("pod", { labelSelector: selector }).then((r) => r.items).catch(() => [])
+      }
+      let listed = await listRole(bcApp)
+      if (!listed.length && bcOpts.fallbackApp && bcOpts.fallbackApp !== bcApp) listed = await listRole(bcOpts.fallbackApp)
+      const { blobCacheByNode } = collectProxyPodsByNode(listed.map(projectPod), new Map(), bcApp, bcOpts)
       deps.updateCachedBlobCache(blobCacheByNode)
       targets = Object.entries(blobCacheByNode)
         .filter(([, info]) => info.ready && Boolean(info.podName))

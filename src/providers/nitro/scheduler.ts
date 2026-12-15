@@ -28,6 +28,7 @@ import {
   type PlanCreateResult,
   type ProjectedNode,
   type ProjectedPod,
+  type ProxyCollectOptions,
   type ProxyPodInfo,
   type ScheduleDecision,
   type ScheduleRequest,
@@ -538,17 +539,21 @@ export class NitroSchedulerRegistry {
     return this.clusters.get(clusterKey)?.nodesByName.get(nodeName)?.internalIP
   }
 
-  getProxyPods(clusterKey: string, app?: string) {
+  private proxyCollectOpts(entry: ClusterEntry, opts?: ProxyCollectOptions): ProxyCollectOptions | undefined {
+    return opts?.systemNamespace || !entry.systemNamespace ? opts : { ...opts, systemNamespace: entry.systemNamespace }
+  }
+
+  getProxyPods(clusterKey: string, app?: string, opts?: ProxyCollectOptions) {
     const entry = this.clusters.get(clusterKey)
     return entry
-      ? collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app)
+      ? collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app, this.proxyCollectOpts(entry, opts))
       : { nodeProxyByNode: {}, snapshotProxyByNode: {}, blobCacheByNode: {} }
   }
 
-  findPeerBlobHost(clusterKey: string, blobKey: string, excludeNodeName?: string, app?: string): ProxyPodInfo | null {
+  findPeerBlobHost(clusterKey: string, blobKey: string, excludeNodeName?: string, app?: string, opts?: ProxyCollectOptions): ProxyPodInfo | null {
     const entry = this.clusters.get(clusterKey)
     if (!entry) return null
-    const { blobCacheByNode } = collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app)
+    const { blobCacheByNode } = collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app, this.proxyCollectOpts(entry, opts))
     return findPeerBlobNode({
       blobKey,
       ...(excludeNodeName ? { excludeNodeName } : {}),
@@ -560,10 +565,10 @@ export class NitroSchedulerRegistry {
     })
   }
 
-  listBlobCacheNodes(clusterKey: string, app?: string): ProxyPodInfo[] {
+  listBlobCacheNodes(clusterKey: string, app?: string, opts?: ProxyCollectOptions): ProxyPodInfo[] {
     const entry = this.clusters.get(clusterKey)
     if (!entry) return []
-    const { blobCacheByNode } = collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app)
+    const { blobCacheByNode } = collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app, this.proxyCollectOpts(entry, opts))
     return Object.entries(blobCacheByNode)
       .filter(([, info]) => info.ready && Boolean(info.podName))
       .sort(([a], [b]) => a.localeCompare(b))
@@ -1020,7 +1025,16 @@ export class NitroSchedulerRegistry {
     const activeExistingPods = existingPods.filter((p) => !p.metadata?.deletionTimestamp && !isTerminalPod(p))
     const standbyPods = request.ephemeralDisk !== false && !request.legacyDisk ? filterStandbyPods(allPods, request.app, request.reserveKey) : []
     const holdPods = filterHoldPods(allPods, request.app, request.reserveKey)
-    const { nodeProxyByNode, snapshotProxyByNode, blobCacheByNode } = collectProxyPodsByNode(allPods, entry.nodesByName, request.app)
+    const proxyApp = request.proxyApp ?? request.app
+    const sysNs = request.systemNamespace ?? entry.systemNamespace
+    const proxyCollectOpts: ProxyCollectOptions | undefined =
+      request.fallbackProxyApp || sysNs
+        ? {
+            ...(request.fallbackProxyApp ? { fallbackApp: request.fallbackProxyApp } : {}),
+            ...(sysNs ? { systemNamespace: sysNs } : {}),
+          }
+        : undefined
+    const { nodeProxyByNode, snapshotProxyByNode, blobCacheByNode } = collectProxyPodsByNode(allPods, entry.nodesByName, proxyApp, proxyCollectOpts)
 
     const toCandidate = (item: KubeObject): StandbyCandidate => ({
       name: String(item.metadata?.name ?? ""),

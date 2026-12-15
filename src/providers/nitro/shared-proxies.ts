@@ -26,10 +26,11 @@ import {
   projectNode,
   projectPod,
   type NitroSchedulerClient,
+  type ProxyCollectOptions,
   type ProxyPodInfo,
   type ProxyRestartEvent,
 } from "./scheduler.ts"
-import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, type NitroConfig, type NitroTransport, type SnapshotFormat, type SnapshotManifest } from "./types.ts"
+import { AGENT_CERT_SHA256_ANN, AGENT_NONCE_ANN, nitroPrefix, type NitroConfig, type NitroTransport, type SnapshotFormat, type SnapshotManifest } from "./types.ts"
 import { fail, readTtlJson, writeTtlJson, type KubeObject } from "./util.ts"
 
 const SHARED_PROXY_TTL_MS = 300_000
@@ -80,6 +81,8 @@ export interface SharedProxyInfo {
   readonly egressCaCert: string | null
   readonly egressCaHash: string | null
   readonly systemNamespace: string | null
+  readonly proxyApp?: string | null
+  readonly proxyPrefix?: string | null
 }
 
 export interface ActiveProxySession {
@@ -358,6 +361,7 @@ export interface SharedProxyManagerDeps {
 
 export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
   const { config, ns, clusterKey, isDefaultExec, aws, k8s, transport } = deps
+  const nsPrefix = nitroPrefix(ns)
 
   let sharedProxyMem: { readonly info: SharedProxyInfo; readonly cachedAt: number } | null = null
   let sharedProxyInFlight: Promise<SharedProxyInfo | null> | null = null
@@ -414,6 +418,8 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
           egressCaCert: hit.value.egressCaCert ?? null,
           egressCaHash: hit.value.egressCaHash ?? null,
           systemNamespace: hit.value.systemNamespace ?? null,
+          ...(hit.value.proxyApp !== undefined ? { proxyApp: hit.value.proxyApp } : {}),
+          ...(hit.value.proxyPrefix !== undefined ? { proxyPrefix: hit.value.proxyPrefix } : {}),
         }
         sharedProxyMem = { info, cachedAt: hit.cachedAt }
         return info
@@ -422,35 +428,54 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     }
     const fetchInfo = (async (): Promise<SharedProxyInfo> => {
       const systemNs = `${ns}-system`
-      const sysAuth = await k8s.get("secret", `${config.prefix}-node-proxy-auth`, systemNs).catch(() => null)
-      const hasSysNs = Boolean(sysAuth && sysAuth.metadata?.namespace === systemNs)
-      const ctrlNsArg = hasSysNs ? systemNs : undefined
-      const [authSec, snapAuthSec, agentSec, egressCaCm, snapSvc, edgeSvc, egressSvc] = await Promise.all([
-        hasSysNs ? Promise.resolve(sysAuth) : k8s.get("secret", `${config.prefix}-node-proxy-auth`).catch(() => null),
-        k8s.get("secret", `${config.prefix}-snapshot-proxy-auth`, ctrlNsArg).catch(() => null),
-        k8s.get("secret", `${config.prefix}-agent-master`, ctrlNsArg).catch(() => null),
-        k8s
-          .get("configmap", `${config.prefix}-egress-ca-pub`)
-          .catch(() => null)
-          .then((cm) => cm ?? (ctrlNsArg ? k8s.get("configmap", `${config.prefix}-egress-ca-pub`, ctrlNsArg).catch(() => null) : null)),
-        k8s.get("service", `${config.prefix}-snapshot`, ctrlNsArg).catch(() => null),
-        k8s.get("service", `${config.prefix}-edge`, ctrlNsArg).catch(() => null),
-        k8s.get("service", `${config.prefix}-egress`, ctrlNsArg).catch(() => null),
-      ])
-      const caCertRaw = egressCaCm?.data?.["ca.crt"] ? String(egressCaCm.data["ca.crt"]) : ""
-      const caHashRaw = egressCaCm?.data?.["ca.hash"] ? String(egressCaCm.data["ca.hash"]).trim() : ""
-      const adminKey = readSecretToken(authSec)
-      const info: SharedProxyInfo = {
-        adminKey,
-        snapshotAdminKey: readSecretToken(snapAuthSec) ?? adminKey,
-        agentMasterKey: readSecretToken(agentSec),
-        snapshotSvcIp: readSvcIp(snapSvc),
-        edgeSvcIp: readSvcIp(edgeSvc),
-        egressSvcIp: readSvcIp(egressSvc),
-        egressCaCert: caCertRaw.includes("BEGIN CERTIFICATE") ? caCertRaw : null,
-        egressCaHash: /^[0-9a-f]{8}$/i.test(caHashRaw) ? caHashRaw.toLowerCase() : null,
-        systemNamespace: hasSysNs ? systemNs : null,
+      const tryPrefix = async (pfx: string, pfxApp: string): Promise<SharedProxyInfo & { readonly foundAny: boolean }> => {
+        const sysAuth = await k8s.get("secret", `${pfx}-node-proxy-auth`, systemNs).catch(() => null)
+        const hasSysNs = Boolean(sysAuth && sysAuth.metadata?.namespace === systemNs)
+        const ctrlNsArg = hasSysNs ? systemNs : undefined
+        const [authSec, snapAuthSec, agentSec, egressCaCm, snapSvc, edgeSvc, egressSvc] = await Promise.all([
+          hasSysNs ? Promise.resolve(sysAuth) : k8s.get("secret", `${pfx}-node-proxy-auth`).catch(() => null),
+          k8s.get("secret", `${pfx}-snapshot-proxy-auth`, ctrlNsArg).catch(() => null),
+          k8s.get("secret", `${pfx}-agent-master`, ctrlNsArg).catch(() => null),
+          k8s
+            .get("configmap", `${pfx}-egress-ca-pub`)
+            .catch(() => null)
+            .then((cm) => cm ?? (ctrlNsArg ? k8s.get("configmap", `${pfx}-egress-ca-pub`, ctrlNsArg).catch(() => null) : null)),
+          k8s.get("service", `${pfx}-snapshot`, ctrlNsArg).catch(() => null),
+          k8s.get("service", `${pfx}-edge`, ctrlNsArg).catch(() => null),
+          k8s.get("service", `${pfx}-egress`, ctrlNsArg).catch(() => null),
+        ])
+        const caCertRaw = egressCaCm?.data?.["ca.crt"] ? String(egressCaCm.data["ca.crt"]) : ""
+        const caHashRaw = egressCaCm?.data?.["ca.hash"] ? String(egressCaCm.data["ca.hash"]).trim() : ""
+        const adminKey = readSecretToken(authSec)
+        const snapshotAdminKey = readSecretToken(snapAuthSec) ?? adminKey
+        const agentMasterKey = readSecretToken(agentSec)
+        const snapshotSvcIp = readSvcIp(snapSvc)
+        const edgeSvcIp = readSvcIp(edgeSvc)
+        const egressSvcIp = readSvcIp(egressSvc)
+        const labeledApp =
+          [authSec, snapAuthSec, agentSec, snapSvc, edgeSvc, egressSvc]
+            .map((obj) => (obj?.metadata?.labels as Record<string, unknown> | undefined)?.["sbxctl.dev/app"])
+            .find((v): v is string => typeof v === "string" && v.length > 0) ?? pfxApp
+        const foundAny = Boolean(adminKey || snapshotAdminKey || agentMasterKey || snapshotSvcIp || edgeSvcIp || egressSvcIp)
+        return {
+          adminKey,
+          snapshotAdminKey,
+          agentMasterKey,
+          snapshotSvcIp,
+          edgeSvcIp,
+          egressSvcIp,
+          egressCaCert: caCertRaw.includes("BEGIN CERTIFICATE") ? caCertRaw : null,
+          egressCaHash: /^[0-9a-f]{8}$/i.test(caHashRaw) ? caHashRaw.toLowerCase() : null,
+          systemNamespace: hasSysNs ? systemNs : null,
+          proxyApp: labeledApp,
+          proxyPrefix: pfx,
+          foundAny,
+        }
       }
+      const primary = await tryPrefix(config.prefix, config.app)
+      const fallback = !primary.foundAny && nsPrefix !== config.prefix ? await tryPrefix(nsPrefix, ns) : null
+      const chosen = fallback?.foundAny ? fallback : primary
+      const { foundAny: _foundAny, ...info } = chosen
       const now = Date.now()
       sharedProxyMem = { info, cachedAt: now }
       writeTtlJson(isDefaultExec, deps.sharedProxyDiskPath(), info, now)
@@ -460,6 +485,26 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     })
     sharedProxyInFlight = fetchInfo
     return fetchInfo
+  }
+
+  const effectiveProxyApp = () => sharedProxyMem?.info.proxyApp || config.app
+
+  const effectiveFallbackApp = (): string | undefined => {
+    const resolved = sharedProxyMem?.info.proxyApp
+    if (resolved) return resolved === config.app && config.prefix === nsPrefix && config.app !== ns ? ns : undefined
+    return config.app !== ns ? ns : undefined
+  }
+
+  const proxyQuery = (): { readonly app: string; readonly opts: ProxyCollectOptions } => {
+    const fb = effectiveFallbackApp()
+    const sysNs = sharedProxyMem?.info.systemNamespace ?? `${ns}-system`
+    return { app: effectiveProxyApp(), opts: { ...(fb ? { fallbackApp: fb } : {}), systemNamespace: sysNs } }
+  }
+
+  const resetCachedProxyMaps = () => {
+    lastNodeProxyByNode = {}
+    lastSnapshotProxyByNode = {}
+    lastBlobCacheByNode = {}
   }
 
   const updateCachedProxyMaps = (
@@ -480,7 +525,8 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
   }
 
   const pickReadyProxy = (role: "node-proxy" | "snapshot-proxy", preferredNode?: string): ProxyPodInfo | undefined => {
-    const liveAll = deps.schedulerClient()?.getProxyPods?.(clusterKey, config.app)
+    const q = proxyQuery()
+    const liveAll = deps.schedulerClient()?.getProxyPods?.(clusterKey, q.app, q.opts)
     const live = role === "node-proxy" ? liveAll?.nodeProxyByNode : liveAll?.snapshotProxyByNode
     const map = live && Object.keys(live).length ? live : role === "node-proxy" ? lastNodeProxyByNode : lastSnapshotProxyByNode
     if (preferredNode && map[preferredNode]?.podIp && (role === "snapshot-proxy" || map[preferredNode]!.ready)) return map[preferredNode]
@@ -501,6 +547,16 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     const defaultItems = await k8s.list("pod", { labelSelector }).then((r) => r.items).catch(() => [])
     if (defaultItems.length > 0 || sysNs || `${ns}-system` === ns) return defaultItems
     return k8s.list("pod", { labelSelector, namespace: `${ns}-system` }).then((r) => r.items).catch(() => [])
+  }
+
+  const listProxyPodsForRole = async (role: "node-proxy" | "snapshot-proxy"): Promise<KubeObject[]> => {
+    if (!k8s) return []
+    if (!sharedProxyMem) await loadSharedProxyInfo().catch(() => null)
+    const primaryApp = effectiveProxyApp()
+    const items = await listProxyPodsBySelector(`sbxctl.dev/app=${primaryApp},${ROLE}=${role}`)
+    if (items.length > 0) return items
+    const fb = effectiveFallbackApp()
+    return fb && fb !== primaryApp ? listProxyPodsBySelector(`sbxctl.dev/app=${fb},${ROLE}=${role}`) : items
   }
 
   const portForwardFn = wrapPortForward(k8s)
@@ -527,8 +583,9 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
         const picked = pickReadyNodeProxy()
         if (picked?.podName) return picked.namespace ? { podName: picked.podName, namespace: picked.namespace } : picked.podName
         if (!k8s) return undefined
-        const listed = await listProxyPodsBySelector(`sbxctl.dev/app=${config.app},${ROLE}=node-proxy`)
-        updateCachedProxyMaps(collectProxyPodsByNode(listed.map(projectPod), new Map(), config.app).nodeProxyByNode, {})
+        const listed = await listProxyPodsForRole("node-proxy")
+        const q = proxyQuery()
+        updateCachedProxyMaps(collectProxyPodsByNode(listed.map(projectPod), new Map(), q.app, q.opts).nodeProxyByNode, {})
         const next = pickReadyNodeProxy()
         return next?.podName ? (next.namespace ? { podName: next.podName, namespace: next.namespace } : next.podName) : undefined
       },
@@ -579,7 +636,8 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
       return ip ? { ...info, nodeInternalIp: ip } : info
     }
     const checkLocal = (): ProxyPodInfo | null => {
-      const live = deps.schedulerClient()?.getProxyPods?.(clusterKey, config.app)
+      const q = proxyQuery()
+      const live = deps.schedulerClient()?.getProxyPods?.(clusterKey, q.app, q.opts)
       const candidates = [
         knownByNode?.[nodeName],
         role === "node-proxy" ? live?.nodeProxyByNode[nodeName] : live?.snapshotProxyByNode[nodeName],
@@ -595,8 +653,9 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     const nodesMap = new Map<string, ReturnType<typeof projectNode>>()
     if (knownNodeIp) nodesMap.set(nodeName, projectNode({ metadata: { name: nodeName }, status: { internalIP: knownNodeIp } }))
     for (let attempt = 0; ; attempt++) {
-      const listed = await listProxyPodsBySelector(`sbxctl.dev/app=${config.app},${ROLE}=${role}`)
-      const maps = collectProxyPodsByNode(listed.map(projectPod), nodesMap, config.app)
+      const listed = await listProxyPodsForRole(role)
+      const q = proxyQuery()
+      const maps = collectProxyPodsByNode(listed.map(projectPod), nodesMap, q.app, q.opts)
       updateCachedProxyMaps(maps.nodeProxyByNode, maps.snapshotProxyByNode)
       const hit = role === "node-proxy" ? maps.nodeProxyByNode[nodeName] : maps.snapshotProxyByNode[nodeName]
       if (hit?.podIp && (!requireReady || hit.ready)) return enrichNodeIp(hit)
@@ -922,8 +981,9 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
       (opts.nodeName ? sched?.getNodeInternalIp?.(clusterKey, opts.nodeName) ?? lastNodeInternalIpByNode[opts.nodeName] : undefined) ??
       (opts.nodeName ? pickedProxy?.nodeInternalIp : undefined)
     if (!gatewayPodIp && k8s) {
-      const listed = await listProxyPodsBySelector(`sbxctl.dev/app=${config.app},${ROLE}=node-proxy`)
-      updateCachedProxyMaps(collectProxyPodsByNode(listed.map(projectPod), new Map(), config.app).nodeProxyByNode, {})
+      const listed = await listProxyPodsForRole("node-proxy")
+      const q = proxyQuery()
+      updateCachedProxyMaps(collectProxyPodsByNode(listed.map(projectPod), new Map(), q.app, q.opts).nodeProxyByNode, {})
       pickedProxy = pickReadyNodeProxy(opts.nodeName)
       gatewayPodIp = pickedProxy?.podIp
       gatewayPodName = pickedProxy?.podName
@@ -1124,6 +1184,9 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     refreshSharedProxyInfoOn401,
     getSharedProxyInfo: () => sharedProxyMem?.info ?? null,
     knownSystemNamespace: () => sharedProxyMem?.info.systemNamespace ?? null,
+    knownProxyApp: () => sharedProxyMem?.info.proxyApp ?? null,
+    proxyQuery,
+    resetCachedProxyMaps,
     loadSharedProxyInfo,
     updateCachedProxyMaps,
     pickReadyNodeProxy,
