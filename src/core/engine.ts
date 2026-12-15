@@ -31,6 +31,7 @@ import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
 import { guest } from "../plugins/guest/index.ts"
+import { validateWelcomeStarter, welcome, welcomeFiles } from "../plugins/welcome/index.ts"
 import { ask as askControl, documentRemote } from "../control/client.ts"
 import { makeMirror } from "../control/mirror.ts"
 
@@ -272,8 +273,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
   Effect.gen(function* () {
     const provider = yield* SandboxProvider
     const settings = profile.settings
-    const plugins: ReadonlyArray<SandboxPlugin> = [base(), guest(), ...profile.plugins]
-    const registry: Registry = { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], clientAddresses: [], edge: { domains: [], hosts: [], secrets: [] } }
+    const plugins: ReadonlyArray<SandboxPlugin> = [base(), guest(), welcome(), ...profile.plugins]
+    const registry: Registry = { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], clientAddresses: [], welcomeStarters: [], edge: { domains: [], hosts: [], secrets: [] } }
     // The profile's own provider, or another one a sandbox of it can be made on (config.ts, onProvider).
     const own = providersOf(profile)[0]!.name === provider.name
     const controlUrl = profile.direct?.control?.url ?? profile.control?.url
@@ -370,6 +371,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       }
     }
     for (const plugin of plugins) plugin.register?.(pctx)
+    if (settings.welcome?.starter) {
+      try {
+        validateWelcomeStarter(settings.welcome.starter, registry.welcomeStarters)
+      } catch (cause) {
+        return yield* fail(`profile ${profile.name}: ${cause instanceof Error ? cause.message : String(cause)}`)
+      }
+    }
     // What a plugin needs from the network is known once the network has announced itself.
     for (const plugin of plugins) {
       for (const feature of plugin.needs ?? []) {
@@ -699,6 +707,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           SBX_SYNC: notes(sandbox.name).get().sync === true ? "1" : "0",
           SBX_WELCOME_PROMPT: settings.welcome.prompt,
           SBX_AGENTS: registry.agents.map((a) => a.id).join(" "),
+          ...(registry.editor ? { SBX_EDITOR_LABEL: registry.editor.label, SBX_EDITOR_COMMAND: registry.editor.command } : {}),
         }
         // What plugins registered for each other, for the steps that need it inside the sandbox.
         const shared: GuestContribution = {
@@ -2202,6 +2211,48 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return res.code
       })
 
+    /** Upload the current welcome script and plugin helpers to a running sandbox and run them now. */
+    const runWelcome = (
+      name: string,
+      options: { readonly reset?: boolean } = {},
+    ): Effect.Effect<{ readonly code: number; readonly log: string; readonly source: string; readonly starter: string; readonly reset: boolean }, SbxError> =>
+      Effect.gen(function* () {
+        const sandbox = yield* need(name)
+        const instance = yield* needAwake(sandbox)
+        const { files: baseFiles, resolved } = welcomeFiles(pctx)
+        const part = partOf(sandbox)
+        const helperFiles: Array<{ path: string; content: string; mode?: string }> = []
+        const parts = yield* eachParallelRaw((p) => (part(p) && p.id !== "welcome" && p.guest ? () => p.guest!(wctx(p, sandbox, { firstBoot: false, planning: true })) : undefined))
+        for (const { value } of parts) {
+          for (const f of ((value as GuestContribution | undefined)?.files ?? [])) {
+            if (f.path.startsWith("/run/sbx/welcome.d/")) helperFiles.push(f)
+          }
+        }
+        const allFiles = [...baseFiles, ...helperFiles]
+        yield* instance.exec("rm -rf /run/sbx/welcome /run/sbx/welcome-lib.sh /run/sbx/run-welcome.sh /run/sbx/welcome.d")
+        const put = yield* instance.exec("bash -s", {
+          stdin: uploadScript(new Map(allFiles.map((f) => [f.path, { content: f.content, mode: f.mode ?? "600" }]))),
+        })
+        if (put.code !== 0) return yield* fail(`uploading the welcome scripts failed: ${put.stderr.slice(-400)}`)
+        const sourceLabel =
+          resolved.source === "script"
+            ? "custom script (welcome.script)"
+            : resolved.source === "file"
+              ? "profile welcome.sh"
+              : `starter (${resolved.starter})`
+        const envArgs = [
+          `SBX_WELCOME_PROMPT=${sq(settings.welcome.prompt)}`,
+          `SBX_WELCOME_STARTER=${sq(resolved.starter)}`,
+          `SBX_WELCOME_SOURCE=${sq(sourceLabel)}`,
+          ...(registry.editor ? [`SBX_EDITOR_LABEL=${sq(registry.editor.label)}`, `SBX_EDITOR_COMMAND=${sq(registry.editor.command)}`] : []),
+        ].join(" ")
+        const flag = options.reset ? "--reset" : "--force"
+        const result = yield* instance.exec(`${envArgs} /run/sbx/run-welcome.sh ${flag}`, { timeoutSeconds: 180 })
+        const log = yield* instance.exec(`awk '/^===== sbx welcome/{buf=""} {buf=buf $0 "\\n"} END{printf "%s", buf}' /var/log/sbx-welcome.log`)
+        say(`welcome on ${name} ${result.code === 0 ? "succeeded" : `failed (exit ${result.code})`}; full log: /var/log/sbx-welcome.log`)
+        return { code: result.code, log: log.stdout.trimEnd(), source: resolved.source, starter: resolved.starter, reset: options.reset === true }
+      })
+
     const readLogs = (name: string, lines: number): Effect.Effect<string, SbxError> =>
       Effect.gen(function* () {
         const instance = yield* needAwake(yield* need(name))
@@ -2940,7 +2991,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     })
 
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, setup, runSetup, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, pull: sharing.pull, schedule, tag, repos, wakeDue, scheduledRuns, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, setup, runSetup, runWelcome, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, pull: sharing.pull, schedule, tag, repos, wakeDue, scheduledRuns, lastRun,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

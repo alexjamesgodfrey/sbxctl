@@ -152,6 +152,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx repos NAME [--add REPO[#BRANCH]]... [--rm REPO]...` | its repos next to the main one: read them, add one, take one away. Wakes nothing |
 | `sbx tag NAME [KEY=VALUE...] [--rm KEY]` | notes on it, as tags |
 | `sbx setup NAME` | run the setup scripts again |
+| `sbx welcome run NAME [--reset]` | upload and run the current welcome script on an awake sandbox (`--reset`: rebuild its Rex session) |
 | `sbx pair NAME` | add it to the person's apps again, when they ask |
 | `sbx t3-link ls`, `add NAME`, `rm NAME`; `sbx t3-link sandbox ls FROM`, `add FROM NAME`, `rm FROM NAME` | agents of the person's T3 Code (`t3_link.enabled`), or of sandbox FROM (`t3_link.sandboxes`, the team's; needs S3 Connect or a tailnet), working in a sandbox. `sandbox add` only when asked |
 | `sbx snapshot NAME`, `sbx restore NAME [SNAPSHOT]` | snapshot it while it runs; roll it back |
@@ -164,6 +165,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx profile set NAME SECTION.KEY VALUE`, `sbx profile unset NAME SECTION.KEY` | change one setting ("Change a setting" below) |
 | `sbx profile add NAME [--control]`, `sbx profile default NAME`, `sbx profile rename NAME NEW_NAME`, `sbx profile rm NAME`, `sbx profile history NAME` | make a profile (`--control`: on the control plane, for the team), pick the default one, rename one when the person asks (never on your own), remove one, what changed. Read `sbx skill show profiles` before making one |
 | `sbx plugin add SOURCE`, `sbx plugin ls`, `sbx plugin update`, `sbx plugin rm NAME` | external plugins in `config.toml`; add/update runs host code: only when asked |
+| `sbx welcome starters`, `sbx welcome show [STARTER]`, `sbx welcome set`, `sbx welcome unset` | built-in first-boot welcome layout starters; show, set (`--starter`, `--file`, `--stdin`) or clear your welcome script |
 | `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | is the configuration in order; where it is; add a file someone gave (read `sbx skill show profiles` first); the person's AWS sign-in |
 | `sbx doctor` | is the profile ready: credentials, and what each plugin needs |
 | `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |

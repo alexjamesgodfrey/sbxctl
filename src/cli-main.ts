@@ -31,6 +31,7 @@ import { isFinishing, me, releaseHeld, sandboxVisibleToCurrentCaller, whenFinish
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
 import { checkZone, parseCron, parseWhen, scheduleOf } from "./core/wake.ts"
+import { resolveWelcome, STARTER_NAMES, STARTERS, starterByName, validateWelcomeScript, validateWelcomeStarter } from "./plugins/welcome/index.ts"
 
 export interface CliParsed {
   profile?: string
@@ -129,7 +130,7 @@ const addedCommands = (profile: ProfileConfig) => [
 ]
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "--reserve-key", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "--reserve-key", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout", "--starter", "--file"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -140,10 +141,17 @@ const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   return undefined
 }
 
+/** Sandbox name argument for commands that operate on an existing sandbox. */
+const sandboxArgOf = (command: string | undefined, rest: ReadonlyArray<string>): string | undefined => {
+  if (!command) return undefined
+  if (command === "welcome" && rest[0] === "run") return firstPositional(rest.slice(1))
+  return SANDBOX_COMMANDS.has(command) ? firstPositional(rest) : undefined
+}
+
 /** An existing sandbox's own profile wins; else --profile; else the default. */
 const pickProfile = (root: Root, store: Store, parsed: CliParsed): string => {
-  const name = firstPositional(parsed.rest)
-  if (parsed.command && SANDBOX_COMMANDS.has(parsed.command) && name) {
+  const name = sandboxArgOf(parsed.command, parsed.rest)
+  if (name) {
     const sandbox = store.get(name)
     if (sandbox) {
       if (parsed.profile && parsed.profile !== sandbox.profile) throw fail(`${name} belongs to profile ${sandbox.profile}, not ${parsed.profile}`)
@@ -202,6 +210,39 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
   const readStdin = () => (host ? Promise.resolve(host.stdin ?? "") : readStdinText())
   const values = <T extends Record<string, { type: "string" | "boolean"; short?: string; multiple?: boolean }>>(options: T) =>
     parseArgs({ args: rest, options, allowPositionals: true, strict: true })
+
+  // Built-in welcome starters need no configuration: list or inspect them on any machine.
+  if (command === "welcome" && rest[0] === "starters") {
+    const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
+    if (given.positionals.length) throw fail(`usage: ${prog} welcome starters [--json]`)
+    if (given.values.json) {
+      printJson({ starters: STARTERS })
+      return 0
+    }
+    for (const s of STARTERS) {
+      console.log(`${s.name}  — ${s.summary}`)
+      for (const line of s.layout.split("\n")) console.log(`  ${line}`)
+      console.log()
+    }
+    console.log(`Use one with: ${prog} welcome set --starter NAME`)
+    console.log(`Customize one: ${prog} welcome show NAME > welcome.sh && ${prog} welcome set --file welcome.sh`)
+    return 0
+  }
+  if (command === "welcome" && rest[0] === "show") {
+    const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
+    if (given.positionals.length > 1) throw fail(`usage: ${prog} welcome show [STARTER] [--json]`)
+    if (given.positionals.length === 1) {
+      const want = given.positionals[0]!
+      const found = starterByName(want)
+      if (!found) throw fail(`unknown welcome starter ${JSON.stringify(want)}: choose one of ${STARTER_NAMES.join(", ")} (see \`${prog} welcome starters\`)`)
+      if (given.values.json) {
+        printJson({ source: "built-in", starter: found.name, summary: found.summary, layout: found.layout, script: found.script })
+        return 0
+      }
+      process.stdout.write(found.script.endsWith("\n") ? found.script : `${found.script}\n`)
+      return 0
+    }
+  }
 
   // Before the configuration is loaded: this is what lets a repo's config be loaded at all.
   if (command === "trust") {
@@ -1090,6 +1131,21 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             const problems = pluginPolicyProblems({ [subKey]: (parse(`v = ${literal}`) as { v: unknown }).v }, `profiles.${name}`)
             if (problems.length) throw fail(problems[0]!.message)
           }
+          if (key === "welcome.starter") {
+            const hasPlugins = (settings.sections.find((s) => s.name === "plugins")?.entries.length ?? 0) > 0
+            try {
+              validateWelcomeStarter((parse(`v = ${literal}`) as { v: unknown }).v, undefined, hasPlugins)
+            } catch (cause) {
+              throw fail(text(cause))
+            }
+          }
+          if (key === "welcome.script") {
+            try {
+              validateWelcomeScript((parse(`v = ${literal}`) as { v: unknown }).v)
+            } catch (cause) {
+              throw fail(text(cause))
+            }
+          }
         }
         if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
         const admin = servedAdmin()
@@ -1741,13 +1797,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
   }
   // A sandbox this machine never saw may be a teammate's, on another of the profile's providers
   // than its own: read the shared ones before deciding where a command on it runs.
-  const about = firstPositional(rest)
+  const about = sandboxArgOf(command, rest) ?? firstPositional(rest)
   if (about && !store.get(about)) {
     const profile = root.profile(profileName)
     if (profile.state && providersOf(profile).length > 1) await runEngine(profileName, (e) => e.sync).catch((e) => say(`warning: ${text(e)}`))
   }
   /** Run with the profile's engine: on the provider of the sandbox the command is about (its first argument), unless one is given. */
-  const engine = <A>(use: (engine: Engine) => Effect.Effect<A, SbxError>, on: string | undefined = providerFor(SANDBOX_COMMANDS.has(command) ? firstPositional(rest) : undefined)) =>
+  const engine = <A>(use: (engine: Engine) => Effect.Effect<A, SbxError>, on: string | undefined = providerFor(sandboxArgOf(command, rest))) =>
     runEngine(profileName, use, on)
   /** The same for several sandboxes, which may be on different providers: each group through its own. */
   const engineEach = async (sandboxes: ReadonlyArray<string>, use: (engine: Engine, sandbox: string) => Effect.Effect<unknown, SbxError>) => {
@@ -1784,14 +1840,59 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
    */
   const control = root.profile(profileName).control
   const forward = async (): Promise<number> => {
-    const { runRemote } = await import("./control/client.ts")
+    const { fetchConfig, runRemote } = await import("./control/client.ts")
     const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest
-    const stdin = command === "run" && own.includes("--stdin") ? await readStdin() : undefined
-    return runRemote(
+    let forwardArgv = [...(asked !== undefined ? ["--provider", asked] : []), command, ...rest]
+    let stdin = command === "run" && own.includes("--stdin") ? await readStdin() : undefined
+    if (command === "welcome" && rest[0] === "set") {
+      const given = parseArgs({
+        args: rest.slice(1),
+        options: { starter: { type: "string" }, file: { type: "string" }, stdin: { type: "boolean" }, team: { type: "boolean" }, json: { type: "boolean" } },
+        allowPositionals: true,
+        strict: true,
+      })
+      if (given.positionals.length) throw fail(`usage: ${prog} welcome set [--starter NAME] [--file FILE] [--stdin] [--team] [--json]`)
+      const v = given.values
+      const sources = [v.starter !== undefined, v.file !== undefined, v.stdin === true].filter(Boolean).length
+      if (sources !== 1) throw fail(`give one of --starter NAME, --file FILE, or --stdin (usage: ${prog} welcome set [--starter NAME] [--file FILE] [--stdin] [--team] [--json])`)
+      if (v.starter !== undefined) {
+        let starterName: string
+        try {
+          // Allow valid plugin-starter slugs through to the control plane, which validates against its loaded plugins.
+          starterName = validateWelcomeStarter(v.starter, undefined, true)
+        } catch (cause) {
+          throw fail(text(cause))
+        }
+        forwardArgv = ["welcome", "set", "--starter", starterName, ...(v.team ? ["--team"] : []), ...(v.json ? ["--json"] : [])]
+      } else {
+        let content: string
+        if (v.stdin || v.file === "-") content = await readStdin()
+        else {
+          try {
+            content = readFileSync(v.file!, "utf8")
+          } catch (cause) {
+            throw fail(`cannot read ${v.file}: ${text(cause)}`)
+          }
+        }
+        if (!content.trim()) throw fail("welcome script is empty")
+        try {
+          validateWelcomeScript(content)
+        } catch (cause) {
+          throw fail(text(cause))
+        }
+        stdin = content
+        forwardArgv = ["welcome", "set", "--stdin", ...(v.team ? ["--team"] : []), ...(v.json ? ["--json"] : [])]
+      }
+    }
+    const exit = await runRemote(
       control!.url,
-      { profile: profileName, argv: [...(asked !== undefined ? ["--provider", asked] : []), command, ...rest], ...(stdin !== undefined ? { stdin } : {}) },
+      { profile: profileName, argv: forwardArgv, ...(stdin !== undefined ? { stdin } : {}) },
       { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) },
     )
+    if (exit === 0 && command === "welcome" && (rest[0] === "set" || rest[0] === "unset") && root.handed?.[profileName]) {
+      await fetchConfig(root.handed[profileName]!).catch((cause) => say(`warning: ${text(cause)}`))
+    }
+    return exit
   }
   if (control) {
     const rows = rowsFor([command, ...rest.filter((word) => !word.startsWith("-"))])
@@ -2202,6 +2303,279 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     case "setup":
       values({}) // it takes no option: one that is given is refused, not passed over
       return engine((e) => e.setup(name()))
+    case "welcome": {
+      const action = rest[0]
+      /** Write one or more [welcome] settings (welcome.starter, welcome.script) following profile set/unset rules. */
+      const applyWelcomeChanges = async (
+        changes: ReadonlyArray<{ readonly key: "welcome.starter" | "welcome.script"; readonly value: string | undefined }>,
+        opts: { readonly team: boolean },
+      ): Promise<{ readonly changed: boolean; readonly file?: string; readonly copy?: string; readonly kept?: string; readonly layer?: "team" | "profile" }> => {
+        const settings = root.describe?.(profileName)
+        if (!settings) throw fail(`${profileName} is defined in code: change it there`)
+        const locked = settings.locked ?? []
+        if (settings.repo) {
+          for (const { key, value } of changes) {
+            if (value !== undefined && isLocked(key, locked)) {
+              throw fail(`${key} is locked in ${profileName}'s config (${settings.source}): personal settings may not overwrite it`)
+            }
+          }
+        }
+        if (opts.team && !served()) {
+          throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${profileName}'s are in ${settings.source}, \`${prog} welcome ${action} ...\` without --team changes that`)
+        }
+        if (served()) {
+          const admin = servedAdmin()
+          const personAllowed = PERSON_ONLY.filter((k) => !isLocked(k, locked))
+          const state = root.profile(profileName).state
+          let anyChanged = false
+          let layerOut: "team" | "profile" | undefined
+          for (const { key, value } of changes) {
+            // Allow clearing a stale personal setting on a control plane even after it became locked.
+            if (value === undefined && !opts.team && !admin && !personAllowed.includes(key) && PERSON_ONLY.includes(key)) {
+              if (state) {
+                const existing = await readPersonSettings(state, profileName, envOf("SBX_USER")!)
+                const sub = key.slice("welcome.".length)
+                if (existing.welcome?.[sub] !== undefined) {
+                  await writePersonSetting(state, profileName, envOf("SBX_USER")!, key, undefined)
+                  anyChanged = true
+                  continue
+                }
+              }
+            }
+            if (!(personAllowed.includes(key) && !opts.team)) {
+              const manage = await import("./control/manage.ts")
+              if (manage.isStoredSet(root, profileName)) {
+                const res = await manage.writeStoredSetting(root, profileName, key, value)
+                if (res.changed) anyChanged = true
+                layerOut = "profile"
+                continue
+              }
+            }
+            const layer = settingLayer(key, { admin, team: opts.team, personOnly: personAllowed, profile: profileName, locked: isLocked(key, locked) })
+            if ("refused" in layer) throw fail(layer.refused)
+            if (layer.layer === "team") {
+              if (!state) throw fail(`${profileName} keeps nothing for its team (it has no [state]): its settings can be changed only in its config file`)
+              if (value !== undefined && root.toml && !settings.repo && settings.source === root.path) {
+                try {
+                  profileWithTeam(root.toml, profileName, withTeamValue(await readTeamSettings(state, profileName), key, value), settings.source)
+                } catch (cause) {
+                  throw fail(`${key} would leave ${profileName} unusable for everyone, so it was not changed: ${text(cause)}`)
+                }
+              }
+              const { changed } = await writeTeamSetting(state, profileName, servedUser()!, key, value)
+              if (changed) anyChanged = true
+              layerOut = "team"
+            } else {
+              if (!state) throw fail(`${profileName} keeps nothing for its people (it has no [state]): your settings for it can't be kept here`)
+              const changed = await writePersonSetting(state, profileName, servedUser()!, key, value)
+              if (changed) anyChanged = true
+            }
+          }
+          return { changed: anyChanged, kept: "control plane", ...(layerOut ? { layer: layerOut } : {}) }
+        }
+        const user = await loadUser()
+        if (user && !user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): change it there`)
+        const path = user?.path ?? join(CONFIG_DIR, "config.toml")
+        const before = existsSync(path) ? readFileSync(path, "utf8") : ""
+        let after = before
+        for (const { key, value } of changes) {
+          const literal = value === undefined ? undefined : JSON.stringify(value)
+          try {
+            after = withSetting(after, profileName, key, literal)
+          } catch (cause) {
+            throw fail(`${key} can't be updated this way: ${path} would no longer be valid TOML (${text(cause).split("\n")[0]}). Change it in the file itself`)
+          }
+        }
+        if (after === before) return { changed: false, file: path }
+        const copy = existsSync(path) ? keepCopy(path, before) : undefined
+        mkdirSync(dirname(path), { recursive: true })
+        writeFileSync(path, after, { mode: 0o600 })
+        return { changed: true, file: path, ...(copy ? { copy } : {}) }
+      }
+
+      /** Extra starters contributed by plugins via `registry.welcomeStarters`. */
+      const pluginStarters = async () => {
+        const p = root.profile(profileName)
+        if (!p.plugins.some((pl) => typeof pl.register === "function")) return undefined
+        try {
+          return await engine((e) => Effect.succeed(e.context.registry.welcomeStarters ?? []))
+        } catch {
+          return undefined
+        }
+      }
+
+      /**
+       * Whether any layer *below* the one being written supplies a non-empty `welcome.script`.
+       * Evaluated independently of the target layer so re-selecting a starter (or switching from a
+       * personal custom script to a starter) preserves the `""` mask over a team/defaults/repo script.
+       */
+      const hasInheritedWelcomeScript = async (forTeam: boolean): Promise<boolean> => {
+        const scriptOf = (section: unknown): string | undefined => {
+          const w = (section as { welcome?: { script?: unknown } } | undefined)?.welcome
+          return typeof w?.script === "string" ? w.script : undefined
+        }
+        const firstString = (candidates: ReadonlyArray<string | undefined>): string =>
+          candidates.find((v) => v !== undefined) ?? ""
+        const file = root.toml as { defaults?: unknown; profiles?: Record<string, unknown> } | undefined
+        if (served()) {
+          if (forTeam) {
+            return firstString([scriptOf(file?.profiles?.[profileName]), scriptOf(file?.defaults)]).trim() !== ""
+          }
+          const state = root.profile(profileName).state
+          const teamSec = state ? await readTeamSettings(state, profileName) : undefined
+          return firstString([scriptOf(teamSec), scriptOf(file?.profiles?.[profileName]), scriptOf(file?.defaults)]).trim() !== ""
+        }
+        const settings = root.describe?.(profileName)
+        if (settings?.repo) {
+          let repoToml: { defaults?: unknown; profiles?: Record<string, unknown> } | undefined
+          try {
+            if (existsSync(settings.source)) repoToml = parse(readFileSync(settings.source, "utf8")) as { defaults?: unknown; profiles?: Record<string, unknown> }
+          } catch {
+            // Fall through to user defaults.
+          }
+          const user = await loadUser().catch(() => null)
+          const userToml = user?.toml as { defaults?: unknown; profiles?: Record<string, unknown> } | undefined
+          const baseName = root.profile(profileName).base
+          return (
+            firstString([
+              scriptOf(repoToml?.profiles?.[profileName]),
+              scriptOf(repoToml?.defaults),
+              scriptOf(userToml?.profiles?.[baseName]),
+              scriptOf(userToml?.defaults),
+            ]).trim() !== ""
+          )
+        }
+        return firstString([scriptOf(file?.defaults)]).trim() !== ""
+      }
+
+      if (action === "show") {
+        const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
+        if (given.positionals.length > 1) throw fail(`usage: ${prog} welcome show [STARTER] [--json]`)
+        const p = root.profile(profileName)
+        const extra = !starterByName(p.settings.welcome.starter ?? "default") ? await pluginStarters() : undefined
+        const resolved = resolveWelcome(p.settings.welcome, p.dir, extra)
+        const described = root.describe?.(profileName)
+        const threadsEntry = described?.sections.find((s) => s.name === "welcome")?.entries.find((e) => e.key === "threads")
+        const threads = threadsEntry?.value === true
+        if (given.values.json) {
+          printJson({
+            profile: profileName,
+            enabled: p.settings.welcome.enabled,
+            prompt: p.settings.welcome.prompt,
+            threads,
+            source: resolved.source,
+            starter: resolved.starter,
+            ...(resolved.file ? { file: resolved.file } : {}),
+            overridesRepo: resolved.overridesRepo,
+            script: resolved.script,
+          })
+          return 0
+        }
+        if (!p.settings.welcome.enabled) say(`welcome is disabled for profile ${profileName} (welcome.enabled = false); showing its configured script`)
+        say(`profile ${profileName}: ${resolved.source === "script" ? "custom welcome.script" : resolved.source === "file" ? resolved.file! : `starter "${resolved.starter}"`}`)
+        process.stdout.write(resolved.script.endsWith("\n") ? resolved.script : `${resolved.script}\n`)
+        return 0
+      }
+
+      if (action === "set") {
+        const given = parseArgs({
+          args: rest.slice(1),
+          options: { starter: { type: "string" }, file: { type: "string" }, stdin: { type: "boolean" }, team: { type: "boolean" }, json: { type: "boolean" } },
+          allowPositionals: true,
+          strict: true,
+        })
+        if (given.positionals.length) throw fail(`usage: ${prog} welcome set [--starter NAME] [--file FILE] [--stdin] [--team] [--json]`)
+        const v = given.values
+        const sources = [v.starter !== undefined, v.file !== undefined, v.stdin === true].filter(Boolean).length
+        if (sources !== 1) throw fail(`give one of --starter NAME, --file FILE, or --stdin (usage: ${prog} welcome set [--starter NAME] [--file FILE] [--stdin] [--team] [--json])`)
+        const json = v.json ?? false
+        const team = v.team ?? false
+        if (v.starter !== undefined) {
+          const extra = !starterByName(v.starter.trim()) ? await pluginStarters() : undefined
+          let starterName: string
+          try {
+            starterName = validateWelcomeStarter(v.starter, extra)
+          } catch (cause) {
+            throw fail(text(cause))
+          }
+          const inheritedScript = await hasInheritedWelcomeScript(team)
+          const res = await applyWelcomeChanges(
+            [
+              { key: "welcome.starter", value: starterName },
+              { key: "welcome.script", value: inheritedScript ? "" : undefined },
+            ],
+            { team },
+          )
+          const where = res.kept ? (res.layer ? `the ${res.layer}'s, kept by the control plane` : "yours, kept by the control plane") : res.file!
+          say(res.changed ? `${profileName}: welcome starter set to "${starterName}" (${where})` : `${profileName}: welcome starter was already "${starterName}"`)
+          if (!served()) {
+            const localFile = join(root.profile(profileName).dir, "welcome.sh")
+            if (existsSync(localFile)) say(`note: ${localFile} exists and takes precedence over welcome.starter until removed`)
+          }
+          if (json) printJson({ profile: profileName, mode: "starter", starter: starterName, ...res })
+          return 0
+        }
+        let content: string
+        if (v.stdin || v.file === "-") content = await readStdin()
+        else {
+          try {
+            content = readFileSync(v.file!, "utf8")
+          } catch (cause) {
+            throw fail(`cannot read ${v.file}: ${text(cause)}`)
+          }
+        }
+        if (!content.trim()) throw fail("welcome script is empty")
+        try {
+          validateWelcomeScript(content)
+        } catch (cause) {
+          throw fail(text(cause))
+        }
+        const res = await applyWelcomeChanges([{ key: "welcome.script", value: content }], { team })
+        const bytes = Buffer.byteLength(content, "utf8")
+        const where = res.kept ? (res.layer ? `the ${res.layer}'s, kept by the control plane` : "yours, kept by the control plane") : res.file!
+        say(res.changed ? `${profileName}: custom welcome script saved (${bytes} bytes; ${where})` : `${profileName}: custom welcome script was already identical`)
+        if (json) printJson({ profile: profileName, mode: "script", starter: root.profile(profileName).settings.welcome.starter ?? "default", bytes, ...res })
+        return 0
+      }
+
+      if (action === "unset") {
+        const given = parseArgs({ args: rest.slice(1), options: { team: { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: true, strict: true })
+        if (given.positionals.length) throw fail(`usage: ${prog} welcome unset [--team] [--json]`)
+        const res = await applyWelcomeChanges(
+          [
+            { key: "welcome.script", value: undefined },
+            { key: "welcome.starter", value: undefined },
+          ],
+          { team: given.values.team ?? false },
+        )
+        const where = res.kept ? (res.layer ? `the ${res.layer}'s, kept by the control plane` : "yours, kept by the control plane") : res.file!
+        say(res.changed ? `${profileName}: welcome script and starter cleared (${where})` : `${profileName}: welcome script and starter were already unset`)
+        if (given.values.json) printJson({ profile: profileName, unset: ["welcome.script", "welcome.starter"], ...res })
+        return 0
+      }
+
+      if (action === "run") {
+        const given = parseArgs({ args: rest.slice(1), options: { reset: { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: true, strict: true })
+        if (given.positionals.length !== 1) throw fail(`usage: ${prog} welcome run NAME [--reset] [--json]`)
+        const sandboxName = given.positionals[0]!
+        const res = await engine((e) => e.runWelcome(sandboxName, { reset: given.values.reset === true }), providerFor(sandboxName))
+        if (res.code !== 0) {
+          if (!given.values.json && res.log) console.error(res.log)
+          const tail = res.log.split("\n").filter((l) => l.trim() && !l.startsWith("=====")).pop()
+          throw fail(`welcome on ${sandboxName} failed (exit ${res.code})${tail ? `: ${tail}` : ""}; see /var/log/sbx-welcome.log`)
+        }
+        if (given.values.json) {
+          printJson({ sandbox: sandboxName, profile: profileName, code: res.code, source: res.source, starter: res.starter, reset: res.reset, log: res.log })
+          return 0
+        }
+        if (res.log) console.log(res.log)
+        return 0
+      }
+
+      throw fail(
+        `usage: ${prog} welcome starters [--json] | show [STARTER] [--json] | set [--starter NAME | --file FILE | --stdin] [--team] [--json] | unset [--team] [--json] | run NAME [--reset] [--json]`,
+      )
+    }
     case "plan": {
       const v = values({ repo: { type: "string", multiple: true }, json: { type: "boolean" } }).values
       const plan = await engine((e) => e.plan(name(), { ...(v.repo?.length ? { repo: v.repo[0]! } : {}), ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}) }))

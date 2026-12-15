@@ -420,8 +420,8 @@ const context = (
   planning: false,
 })
 
-/** The plugin's files other than the step it adds for people's accounts (plugins/ssh). */
-const panesOnly = (guest: GuestContribution) => (guest.files ?? []).filter((f) => !f.path.startsWith("/run/sbx/person.d/"))
+/** The plugin's pane files (excluding drop-in helpers for ssh accounts and welcome). */
+const panesOnly = (guest: GuestContribution) => (guest.files ?? []).filter((f) => !f.path.startsWith("/run/sbx/person.d/") && !f.path.startsWith("/run/sbx/welcome.d/"))
 
 describe("the rex plugin", () => {
   test("is a client plugin that installs the Rex server in the image", () => {
@@ -439,14 +439,14 @@ describe("the rex plugin", () => {
     expect(guest.env).toEqual({ SBX_REX: "1", SBX_REX_PORT: "8443", SBX_REX_CHANNEL: "preview", SBX_REX_LOOPBACK_PORT: "7297" })
     expect(panesOnly(guest)).toEqual([])
     expect(guest.secretEnv).toBeUndefined()
+    expect(guest.files!.some((f) => f.path === "/run/sbx/welcome.d/10-rex.sh" && f.content.includes("sbx_pane_new"))).toBe(true)
     expect(guest.steps!.map((s) => `${s.kind}.d/${s.order === undefined ? "" : `${s.order}-`}${s.name}`).sort()).toEqual([
-      "activity.d/rex", "boot.d/70-rex", "post.d/20-rex-welcome", "post.d/30-rex-panes", "stop.d/20-rex-panes", "stop.d/30-rex",
+      "activity.d/rex", "boot.d/70-rex", "post.d/30-rex-panes", "stop.d/20-rex-panes", "stop.d/30-rex",
     ])
     const script = (kind: string, name: string) => guest.steps!.find((s) => s.kind === kind && s.name === name)!.script
     expect(script("boot", "rex")).toContain("rex server run")
     expect(script("stop", "rex")).toContain("pkill -TERM -f 'rex server run'")
     expect(script("stop", "rex-panes")).toContain("/run/sbx/panes.sh stop")
-    expect(script("post", "rex-welcome")).toContain("welcomed-rex")
     expect(script("post", "rex-panes")).toContain("[ -x /run/sbx/panes.sh ] && /run/sbx/panes.sh")
     // Each pane is reported under its label, with its terminal, so the sleep rule can name it.
     expect(script("activity", "rex")).toContain('echo "pane:${label:-${tty##*/}} $(( typed > printed ? typed : printed )) $tty"')
@@ -473,7 +473,7 @@ describe("the rex plugin", () => {
     ])
     expect(guest.files![1]!.content).toStartWith("#!/usr/bin/env bash")
     expect(guest.files![1]!.content).toContain("/run/sbx/panes.json")
-    expect(guest.steps).toHaveLength(6)
+    expect(guest.steps).toHaveLength(5)
   })
 
   test("a repo named like a built-in property has no panes", async () => {

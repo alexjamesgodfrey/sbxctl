@@ -391,7 +391,7 @@ an agent or T3 must find in place, before 65.
 | 7 | cache-mirror | the repos' mirrors on the cache volume are made or fetched, in the background |
 | 8 | lazyvim | Neovim, lazygit and your Neovim config; its plugins install in the background |
 | 10 | setup | the profile's and the repos' setup scripts |
-| 20 | rex-welcome | first boot: the Rex session with the agents and the editor |
+| 20 | welcome | first boot: runs the welcome script (built-in starter, trusted repo `.sbxctl/welcome.sh`, or custom `welcome.script`) with `/run/sbx/welcome-lib.sh` and `/run/sbx/welcome.d/*.sh` |
 | 25 | t3-welcome | first boot: a T3 thread per agent |
 | 30 | rex-panes | the repo panes |
 
@@ -445,7 +445,10 @@ plugin's, and these from sbxctl itself:
 
 Plugins add their own. The ones most useful to others are `SBX_NETWORK` (`tailscale` or `ssh`),
 `SBX_REPO_DIRS` (every repo directory, space-separated), and `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`
-(the editor pane of the first-boot layout, set by rex from the registry's `editor`).
+(the editor pane of the first-boot layout, set from the registry's `editor`).
+Plugins can also drop shell helpers into `/run/sbx/welcome.d/<order>-<id>.sh` (sourced by
+`/run/sbx/welcome-lib.sh` before any welcome script runs; Rex drops `10-rex.sh` and T3 drops `20-t3.sh`)
+or append starter layouts to `registry.welcomeStarters`.
 `sbx plan NAME --json | jq .guest.env` lists them all for a profile.
 
 Who sees what:
