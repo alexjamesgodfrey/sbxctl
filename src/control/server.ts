@@ -749,7 +749,10 @@ export const serve = (options: ServeOptions) => {
    */
   const withTeamOf = (profile: ProfileConfig, team: TeamSections): ProfileConfig => {
     const root = now.root
-    if (!root.toml || !Object.keys(team).length) return profile
+    if (!root.toml || !Object.keys(team).length) {
+      if (withTeams.delete(profile.name)) madeOps = undefined
+      return profile
+    }
     const key = JSON.stringify(team)
     const made = withTeams.get(profile.name)
     if (made?.key === key) return made.profile
