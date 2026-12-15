@@ -271,7 +271,7 @@ export const profileRuns = (options: Options) => {
     if (!actor.identity?.admin || !actor.endpoint) throw invalid()
     return { ...actor, principal: row.principal }
   }
-  const request = (actor: Actor, profile: string, action: RunAction, input: Record<string, unknown>) => {
+  const request = (actor: Actor, profile: string, action: RunAction, input: Record<string, unknown>, mcp = false) => {
     const owner = actor.principal ?? actor.identity?.subject ?? "local"
     const admin = !actor.principal && (!actor.identity || actor.identity.admin)
     const config = actor.endpoint
@@ -330,7 +330,7 @@ export const profileRuns = (options: Options) => {
     if (!run || run.profile !== profile || (!admin && run.owner !== owner)) throw new OpError(404, "No such run.")
     if (action === "read") {
       const files: Record<string, string> = JSON.parse(run.outputs)
-      return { ...summary(run), outputs: Object.fromEntries(Object.entries(files).filter(([name]) => config?.outputs.includes(name))) }
+      return { ...summary(run), outputs: Object.fromEntries(Object.entries(files).filter(([name]) => config?.outputs.includes(name) && (!mcp || (config.mcpOutputs ?? config.outputs).includes(name)))) }
     }
     end(run.id, "cancelled", null)
     if (run.status === "running") cancelling.set(run.id, remove(run, actor).catch(() => {

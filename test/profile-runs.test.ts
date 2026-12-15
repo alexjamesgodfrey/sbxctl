@@ -61,6 +61,8 @@ test("one fresh sandbox per unique key, bounded concurrency, selected outputs af
     expect(removed).toEqual(created)
     const read = (id: string) => service.request(actor, "jobs", "read", { id }) as { sequence: number; outputs: object }
     expect(read(a.id).outputs).toEqual({ result: JSON.stringify(request.input) })
+    const restricted = { ...actor, endpoint: { ...endpoint, mcpOutputs: [] } }
+    expect((service.request(restricted, "jobs", "read", { id: a.id }, true) as { outputs: object }).outputs).toEqual({})
     expect(read(b.id).sequence).toBeGreaterThan(read(a.id).sequence)
     expect(service.request(actor, "jobs", "list", { after: read(a.id).sequence })).toMatchObject({ runs: [{ id: b.id, status: "succeeded" }] })
     expect(() => service.request(actor, "other", "read", { id: a.id })).toThrow("No such run")

@@ -1187,9 +1187,10 @@ storage and back it up with its credentials. Use an authenticated control plane 
 ```toml
 [profiles.reports.endpoint]
 enabled = true
-command = 'cd /work/reports && ./report "$SBX_INPUT" > "$SBX_OUT/report.txt"'
+command = 'cd /work/reports && ./report "$SBX_INPUT" > "$SBX_OUT/report.txt" 2> "$SBX_OUT/raw.txt"'
 input_type = "object"
-outputs = ["report.txt"]
+outputs = ["report.txt", "raw.txt"]
+mcp_outputs = ["report.txt"]
 submitters = ["sam"]
 concurrency = 2
 daily_limit = 20
@@ -1214,7 +1215,8 @@ Read `GET /v1/profiles/reports/runs?after=0` and keep the last `sequence` as a c
 Read a single `statusUrl` for its `outputs` or POST to `statusUrl/cancel` to stop the job.
 People see their own runs and admins see everyone's. Over MCP, choose **Only read runs · reports**
 at consent to grant only `profile_runs` and `profile_run` for this profile. The restriction
-stays on refresh. Revoking the grant stops that connection.
+stays on refresh. Revoking the grant stops that connection. Use `mcp_outputs` to share
+only a subset of the retained files with MCP clients, or `[]` for status only.
 
 A service can use just these four HTTP routes. Generate `sbxrun_` followed by 32 cryptographically
 random bytes in unpadded base64url. Keep that whole string in the service's secret store and send

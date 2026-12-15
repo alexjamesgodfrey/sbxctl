@@ -275,7 +275,7 @@ export const DEFAULTS: Record<string, Section> = {
   // a scheduled wake the sandbox sleeps again when the command has ended. How it ended is noted
   // on the sandbox, and its log and the files it left in $SBX_OUT are kept in [knowledge].
   start: { command: "", timeout_minutes: 60 },
-  endpoint: { enabled: false, daily_limit: 100, input_type: "json", max_input_bytes: 32768, command: "", concurrency: 1, timeout_minutes: 15, retention_days: 7, outputs: [], submitters: [] },
+  endpoint: { enabled: false, daily_limit: 100, input_type: "json", max_input_bytes: 32768, command: "", concurrency: 1, timeout_minutes: 15, retention_days: 7, outputs: [], mcp_outputs: false, submitters: [] },
   // A new sandbox for each run of [start] command: on the cron line (in tz), one named after the
   // profile and the time is made from the profile's image; once its run has ended and it has
   // slept, it is removed if the command succeeded. keep_failed: the newest failed run's sandbox is
@@ -715,6 +715,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
       if (!Number.isInteger(trigger[field]) || trigger[field] < 1 || trigger[field] > max) refuse(`[endpoint] ${field} must be between 1 and ${max}`)
     }
     if (!Array.isArray(trigger.outputs) || trigger.outputs.length > 16 || new Set(trigger.outputs).size !== trigger.outputs.length || !trigger.outputs.every((file: unknown) => typeof file === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(file))) refuse("[endpoint] outputs must list up to sixteen file names without directories")
+    if (trigger.mcp_outputs !== false && (!Array.isArray(trigger.mcp_outputs) || !trigger.mcp_outputs.every((file: unknown) => trigger.outputs.includes(file)))) refuse("[endpoint] mcp_outputs is a subset of outputs or false to share all retained files")
     if (!Array.isArray(trigger.submitters) || !trigger.submitters.every((name: unknown) => typeof name === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$/.test(name))) refuse("[endpoint] submitters must be a list of account names")
   }
   const sch = c.schedule!
@@ -1036,7 +1037,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     ...(sandbox.repo_setup === true ? { repoSetup: true } : {}),
     ...(ctl.sandbox_url ? { sandboxControlUrl: String(ctl.sandbox_url) } : {}),
     ...(sandbox.fresh === true ? { fresh: true } : {}),
-    ...(trigger.enabled ? { endpoint: { dailyLimit: trigger.daily_limit, inputType: trigger.input_type, maxInputBytes: trigger.max_input_bytes, command: trigger.command, concurrency: trigger.concurrency, retentionDays: trigger.retention_days, timeoutMinutes: trigger.timeout_minutes, outputs: trigger.outputs, submitters: trigger.submitters } } : {}),
+    ...(trigger.enabled ? { endpoint: { dailyLimit: trigger.daily_limit, inputType: trigger.input_type, maxInputBytes: trigger.max_input_bytes, command: trigger.command, concurrency: trigger.concurrency, retentionDays: trigger.retention_days, timeoutMinutes: trigger.timeout_minutes, outputs: trigger.outputs, ...(trigger.mcp_outputs !== false ? { mcpOutputs: trigger.mcp_outputs } : {}), submitters: trigger.submitters } } : {}),
     ...(scheduleCron ? { schedule: { cron: scheduleCron, tz: String(sch.tz || "UTC"), owner: String(sch.owner).trim(), keepFailed: sch.keep_failed !== false } } : {}),
     repos: sandbox.repos,
     repoPanes,

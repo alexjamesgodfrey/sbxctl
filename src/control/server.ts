@@ -1388,7 +1388,7 @@ export const serve = (options: ServeOptions) => {
       const serviceKey = ctx.asked.identity === undefined && /^Bearer\s+(sbxrun_\S+)$/i.exec(ctx.asked.request?.headers.get("authorization") ?? "")?.[1]
       const who = serviceKey ? await runQueue().service(input.profile, serviceKey) : actor(await askerOf(ctx, input.profile))
       if (ctx.asked.identity && !who.endpoint && (action === "list" || action === "read")) throw new Refused(403, "This profile no longer serves runs.")
-      return runQueue().request(who, input.profile, action, input)
+      return runQueue().request(who, input.profile, action, input, ctx.asked.identity !== undefined)
     },
     profiles: () => [...now.profiles.keys()],
     signsIn: () => now.signIn !== null,

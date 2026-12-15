@@ -407,6 +407,7 @@ export interface RunEndpoint {
   readonly retentionDays: number
   readonly timeoutMinutes: number
   readonly outputs: ReadonlyArray<string>
+  readonly mcpOutputs?: ReadonlyArray<string>
   readonly submitters: ReadonlyArray<string>
 }
 

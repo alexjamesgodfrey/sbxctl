@@ -253,6 +253,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "endpoint.timeout_minutes": "maximum minutes an endpoint command can run, 1 to 60",
   "endpoint.retention_days": "days to keep completed endpoint runs and their selected output files, 1 to 30",
   "endpoint.outputs": "names of text files to keep from $SBX_OUT and share with authorized run readers, up to 16 files and 96 KiB total",
+  "endpoint.mcp_outputs": "subset of outputs shared over MCP, [] for status only, false to share all retained files",
   "endpoint.submitters": "account names allowed to submit runs. Empty admits every signed-in profile member. Only admins can inspect other accounts' runs",
   "schedule.cron": "a new sandbox for each run of [start] command, on this cron line (five fields, as `sbx wake --cron`): it is named after the profile and the time (PROFILE-MMDDHHMM), made from the profile's image, and removed once its run succeeded and it slept. \"\": none. A run is skipped while the last one is still awake. Needs [start] command, and something that acts on schedules (a control plane, or `sbx cron setup`)",
   "schedule.tz": "the time zone the cron line is read in (IANA, \"America/Los_Angeles\"); default UTC",
