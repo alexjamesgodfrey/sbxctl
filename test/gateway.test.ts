@@ -74,7 +74,7 @@ describe("what the gateway decides by itself", () => {
   test("sandboxReport includes gateway URLs for awake or asleep sandboxes when the profile publishes ports, and omits them otherwise", () => {
     const baseSandbox = (overrides: Partial<Sandbox> = {}): Sandbox => ({
       name: "app",
-      profile: "s3dev",
+      profile: "devprofile",
       repo: "https://github.com/acme/repo",
       branch: null,
       workdir: "/work/repo",
@@ -115,11 +115,11 @@ describe("what the gateway decides by itself", () => {
 
     let lookups = 0
     const root = {
-      names: ["s3dev"],
-      defaultProfile: "s3dev",
+      names: ["devprofile"],
+      defaultProfile: "devprofile",
       profile: (name: string) => {
         lookups++
-        if (name === "s3dev") return withGateway
+        if (name === "devprofile") return withGateway
         throw new Error(`unknown profile ${name}`)
       },
     } as unknown as Root
@@ -229,7 +229,7 @@ describe("what the gateway decides by itself", () => {
     expect(rewriteLocation("http://127.0.0.1:57330/x", own, [5733])).toBe("http://127.0.0.1:57330/x")
     expect(rewriteLocation("/relative", own, [5733])).toBe("/relative")
     expect(rewriteLocation("https://elsewhere.com/", own, [5733])).toBe("https://elsewhere.com/")
-    const back = downstreamHeaders(new Headers([["location", "http://127.0.0.1:8000/x"], ["set-cookie", "a=1"], ["set-cookie", "b=2; Domain=.spandrelresearch.com; Path=/"], ["connection", "close"], ["content-type", "text/html"]]), own, [8000, 8080])
+    const back = downstreamHeaders(new Headers([["location", "http://127.0.0.1:8000/x"], ["set-cookie", "a=1"], ["set-cookie", "b=2; Domain=.example.com; Path=/"], ["connection", "close"], ["content-type", "text/html"]]), own, [8000, 8080])
     expect(back.get("location")).toBe(`${own}/x`)
     expect(back.getSetCookie()).toEqual(["a=1", "b=2; Path=/"])
     expect(back.get("connection")).toBeNull()

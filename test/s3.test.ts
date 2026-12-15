@@ -275,7 +275,7 @@ describe("the S3 Connect plugin", () => {
     const cmd = (name: string) => plugin.commands!.find((c) => c.name === name)!
     const stateBox: PluginState = { get: () => state, set: (patch) => Object.assign(state, patch) }
     const cmdCtx = {
-      profile: { name: "s3dev" },
+      profile: { name: "devprofile" },
       say: () => {},
       provider: { readSecret: async () => ({ S3_LINK_SECRET: "relaylink_secret" }) },
       sandboxState: async () => (sandboxExists ? { sandbox: { name: "api", owner: "alex", status: sandboxStatus }, state } : null),
@@ -307,23 +307,23 @@ describe("the S3 Connect plugin", () => {
     // Refused outside sandbox caller context, and rejects stock T3 port 3773.
     await expect(runCmd("s3 _challenge", null)).rejects.toThrow("only for a sandbox")
     await expect(runCmd("s3 _challenge", { profile: "other", sandbox: "api", owner: "alex" })).rejects.toThrow("only for a sandbox")
-    await expect(runCmd("s3 _complete", { profile: "s3dev", sandbox: "api", owner: "alex" }, JSON.stringify({ slot: "dev", proof: makeProof(3773) }))).rejects.toThrow("port 3773")
+    await expect(runCmd("s3 _complete", { profile: "devprofile", sandbox: "api", owner: "alex" }, JSON.stringify({ slot: "dev", proof: makeProof(3773) }))).rejects.toThrow("port 3773")
 
     // Challenge uses maker's recorded email (personal@example.com over team@example.com) and never leaks secret.
-    const ch = await runCmd("s3 _challenge", { profile: "s3dev", sandbox: "api", owner: "alex" })
+    const ch = await runCmd("s3 _challenge", { profile: "devprofile", sandbox: "api", owner: "alex" })
     expect(ch).toMatchObject({ challenge: "ch-dev", relayUrl: RELAY })
     expect(JSON.stringify(ch)).not.toContain("relaylink_secret")
     expect(relay[0]!.headers["x-relay-link-for"]).toBe("personal@example.com")
 
     // Complete retries transient busy lock, stores extra.dev before returning relay config, and hides link secret.
-    const linked = await runCmd("s3 _complete", { profile: "s3dev", sandbox: "api", owner: "alex" }, JSON.stringify({ slot: "dev", proof: makeProof(13773) }))
+    const linked = await runCmd("s3 _complete", { profile: "devprofile", sandbox: "api", owner: "alex" }, JSON.stringify({ slot: "dev", proof: makeProof(13773) }))
     expect(linked).toMatchObject({ environmentId: "env-dev-1", relayUrl: RELAY, environmentCredential: "cred-env-dev-1" })
     expect(JSON.stringify(linked)).not.toContain("relaylink_secret")
     expect(waits).toEqual([500, 500])
     expect(state.extra).toEqual({ dev: { environmentId: "env-dev-1", email: "personal@example.com", port: 13773 } })
 
     // Re-linking same slot moves superseded env-dev-1 to stale and unlinks it.
-    const relinked = await runCmd("s3 _complete", { profile: "s3dev", sandbox: "api", owner: "alex" }, JSON.stringify({ slot: "dev", proof: makeProof(13773) }))
+    const relinked = await runCmd("s3 _complete", { profile: "devprofile", sandbox: "api", owner: "alex" }, JSON.stringify({ slot: "dev", proof: makeProof(13773) }))
     expect(relinked.environmentId).toBe("env-dev-2")
     expect(state.extra).toEqual({ dev: { environmentId: "env-dev-2", email: "personal@example.com", port: 13773 } })
     expect(relay.some((r) => r.method === "DELETE" && r.path.endsWith("/env-dev-1"))).toBe(true)
@@ -331,9 +331,9 @@ describe("the S3 Connect plugin", () => {
 
     // Enforces max 4 extra slots.
     for (const slot of ["s2", "s3", "s4"]) {
-      await runCmd("s3 _complete", { profile: "s3dev", sandbox: "api", owner: "alex" }, JSON.stringify({ slot, proof: makeProof(13774) }))
+      await runCmd("s3 _complete", { profile: "devprofile", sandbox: "api", owner: "alex" }, JSON.stringify({ slot, proof: makeProof(13774) }))
     }
-    await expect(runCmd("s3 _complete", { profile: "s3dev", sandbox: "api", owner: "alex" }, JSON.stringify({ slot: "s5", proof: makeProof(13775) }))).rejects.toThrow("at most 4")
+    await expect(runCmd("s3 _complete", { profile: "devprofile", sandbox: "api", owner: "alex" }, JSON.stringify({ slot: "s5", proof: makeProof(13775) }))).rejects.toThrow("at most 4")
 
     // If sandbox disappears between relay call and updateState, rolls back the newly created link via DELETE.
     const rollbackCtx = {
@@ -344,7 +344,7 @@ describe("the S3 Connect plugin", () => {
     await expect(
       withRequestContext(
         {
-          env: { SBX_SANDBOX_CALLER: JSON.stringify({ profile: "s3dev", sandbox: "api", owner: "alex" }) },
+          env: { SBX_SANDBOX_CALLER: JSON.stringify({ profile: "devprofile", sandbox: "api", owner: "alex" }) },
           stdin: JSON.stringify({ slot: "dev", proof: makeProof(13773) }),
           stdout: [],
           stderr: [],
@@ -357,9 +357,9 @@ describe("the S3 Connect plugin", () => {
 
     // Asleep sandbox is refused.
     sandboxStatus = "asleep"
-    await expect(runCmd("s3 _challenge", { profile: "s3dev", sandbox: "api", owner: "alex" })).rejects.toThrow("not awake")
+    await expect(runCmd("s3 _challenge", { profile: "devprofile", sandbox: "api", owner: "alex" })).rejects.toThrow("not awake")
     sandboxExists = false
-    await expect(runCmd("s3 _challenge", { profile: "s3dev", sandbox: "api", owner: "alex" })).rejects.toThrow("no sandbox named api")
+    await expect(runCmd("s3 _challenge", { profile: "devprofile", sandbox: "api", owner: "alex" })).rejects.toThrow("no sandbox named api")
   })
 
   test("engine commandContext.updateState publishes extra S3 links to shared KV so sbx rm unlinks both stock and dev", async () => {
@@ -399,8 +399,8 @@ describe("the S3 Connect plugin", () => {
       const s3Plugin = s3Connect({ relayUrl: RELAY, accounts: { [account()]: "me@example.com" } }, { fetch: fakeFetch, linkSecret: async () => "relaylink_s", pause: async () => {} })
       const fake = fakeProvider()
       const profile = {
-        name: "s3dev",
-        base: "s3dev",
+        name: "devprofile",
+        base: "devprofile",
         dir,
         shared: true,
         state: sharedState,
@@ -416,7 +416,7 @@ describe("the S3 Connect plugin", () => {
         const engineA = await Effect.runPromise(makeEngine(profile, storeA).pipe(Effect.provide(fake.layer)))
         // Seed an awake sandbox already in shared KV with stock env-stock linked.
         const nowSec = Date.now() / 1000
-        storeA.create("devbox", "s3dev", null, null, "/work", { owner: account(), kind: "dev" })
+        storeA.create("devbox", "devprofile", null, null, "/work", { owner: account(), kind: "dev" })
         storeA.update("devbox", { status: "awake", instanceId: null, wokeAt: nowSec, rev: 1 })
         storeA.plugin("devbox", "s3").set({ environmentId: "env-stock", email: "me@example.com" })
         await sharedState.put("sandbox/devbox", JSON.stringify({ v: 1, by: account(), at: nowSec, sandbox: storeA.get("devbox")! }))
@@ -426,7 +426,7 @@ describe("the S3 Connect plugin", () => {
         const stdout: string[] = []
         await withRequestContext(
           {
-            env: { SBX_SANDBOX_CALLER: JSON.stringify({ profile: "s3dev", sandbox: "devbox", owner: account() }) },
+            env: { SBX_SANDBOX_CALLER: JSON.stringify({ profile: "devprofile", sandbox: "devbox", owner: account() }) },
             stdin: JSON.stringify({ slot: "dev", proof: makeProof(13773) }),
             stdout,
             stderr: [],
@@ -505,7 +505,7 @@ describe("the S3 Connect plugin", () => {
     })
     try {
       const port = server.port!
-      const guestConfig = { v: 1 as const, version: "0.5.36", commit: "", profile: "s3dev", sandbox: "api", owner: "alex", bootId: "b1", repo: null, branch: null, workdir: "/work/t3code", api: "https://sbx.example.com" }
+      const guestConfig = { v: 1 as const, version: "0.5.36", commit: "", profile: "devprofile", sandbox: "api", owner: "alex", bootId: "b1", repo: null, branch: null, workdir: "/work/t3code", api: "https://sbx.example.com" }
       const triedCommands: string[] = []
       const runTokenCommand = (spec: TokenCommand) => {
         triedCommands.push(spec.command)

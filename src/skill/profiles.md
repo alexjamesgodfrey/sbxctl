@@ -13,7 +13,7 @@ page) without asking: a profile decides what runs with the person's credentials.
 sbx config import team.toml --dry-run --json   # what it would add; changes nothing
 sbx config import team.toml --json             # its profiles, added to the person's config.toml
 sbx config check --json                        # exit 0 and "ok": true
-sbx doctor -p deployment --json                # what is still needed, and by whom
+sbx doctor -p web --json                # what is still needed, and by whom
 ```
 
 - **Pasted text** rather than a file: `sbx config import - --json < file`, after writing it to a

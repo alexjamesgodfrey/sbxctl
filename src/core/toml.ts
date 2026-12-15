@@ -1124,7 +1124,7 @@ export const withRenamedProfile = (text: string, from: string, to: string): stri
 
 /**
  * A `config.toml` with one setting of a profile set to `literal` (a TOML value as written, e.g.
- * `false` or `"spandrel"`), or taken out when it is undefined, as text: everything else stays as
+ * `false` or `"blue"`), or taken out when it is undefined, as text: everything else stays as
  * written. `key` is "section.key", or "key" for one at the profile's top level. Throws when the
  * result isn't valid TOML.
  */

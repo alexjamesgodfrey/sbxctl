@@ -75,16 +75,16 @@ describe("renaming a profile in config.toml", () => {
 
 describe("a profile's name, and names made from it", () => {
   test("up to 63 lowercase letters, digits and dashes, starting with a letter", () => {
-    for (const ok of ["a", "sbxctl-and-infra-spandrel", "a".repeat(63)]) expect(PROFILE_RE.test(ok), ok).toBe(true)
+    for (const ok of ["a", "sbxctl-and-infra-for-acme", "a".repeat(63)]) expect(PROFILE_RE.test(ok), ok).toBe(true)
     for (const bad of ["", "9lives", "-a", "A", "a_b", "a".repeat(64)]) expect(PROFILE_RE.test(bad), bad).toBe(false)
   })
 
   test("a name too long for where it goes keeps its start and gets a hash of all of it", () => {
     expect(fitName("short", 63)).toBe("short")
-    const long = `${"sbxctl-and-infra-spandrel-for-the-team"}-${"some-sandbox-with-a-long-name"}`
+    const long = `${"sbxctl-and-infra-for-acme-for-the-team"}-${"some-sandbox-with-a-long-name"}`
     const fitted = fitName(long, 63)
     expect(fitted.length).toBeLessThanOrEqual(63)
-    expect(fitted).toMatch(/^sbxctl-and-infra-spandrel-for-the-team-some-sandbox-wi-[0-9a-f]{8}$/)
+    expect(fitted).toMatch(/^sbxctl-and-infra-for-acme-for-the-team-some-sandbox-wi-[0-9a-f]{8}$/)
     expect(fitName(long, 63)).toBe(fitted)
     expect(fitName(`${long}x`, 63)).not.toBe(fitted)
   })

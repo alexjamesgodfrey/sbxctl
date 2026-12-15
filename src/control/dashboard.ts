@@ -426,7 +426,7 @@ export const normalizeSandbox = (sb: Sandbox, meta: NormalizeSandboxMeta = {}): 
     name: sb.name,
     type: tags.type ?? "dev",
     owner: str(sb.owner) ?? str(meta.publishedBy) ?? "unknown",
-    team: tags.team ?? meta.defaultTeam ?? "spandrel",
+    team: tags.team ?? meta.defaultTeam ?? "unknown",
     project: tags.project ?? profile ?? repoShortName(repo) ?? "unknown",
     status,
     stateGroup,
@@ -1508,7 +1508,7 @@ const secretCache = new Map<string, string>()
 
 /**
  * Optional read-only bearer token accepted exclusively on `GET /v1/dashboard/*` (for external
- * read-only consumers such as the Spandrel Page dashboard). Never accepted on command/write routes.
+ * read-only consumers such as a dashboard page elsewhere). Never accepted on command/write routes.
  */
 export const resolveDashboardToken = (explicit?: string): string | null => {
   const direct = explicit?.trim() || envOf("SBX_DASHBOARD_TOKEN")?.trim()

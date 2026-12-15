@@ -95,7 +95,7 @@ const makeToken = (aud = "sbx-cli", email = "ada@example.com") => {
 const sampleSandbox = (overrides: Partial<Sandbox> = {}): Sandbox => ({
   name: "api",
   profile: "work",
-  repo: "SpandrelResearch/sbxctl",
+  repo: "acme/sbxctl",
   branch: "main",
   workdir: "/work/sbxctl",
   status: "awake",

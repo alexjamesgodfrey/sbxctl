@@ -7,7 +7,7 @@
  * and the resource it wants a token for (RFC 8707), and gets a code back with `iss` (RFC 9207).
  *
  * Who the person is is not this server's to say: they sign in with the profiles' own auth provider
- * (auth/oidc.ts; Spandrel's own sign-in, say), in the browser, as they do for the gateway and the
+ * (auth/oidc.ts), in the browser, as they do for the gateway and the
  * dashboard (control/gateway.ts), and the profile's people (`allow`, `admins`, the team) decide
  * whether they may. This server then asks them whether the client may act for them, and gives
  * the client a token made out to this MCP endpoint alone, for an hour, and a refresh token that

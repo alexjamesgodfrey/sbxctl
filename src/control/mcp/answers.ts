@@ -1,7 +1,7 @@
 /**
  * What an MCP client gets back, shaped for one that calls tools from code (Claude Code's code
  * mode, a client that types each tool from its schemas, an agent's script) as much as for a model
- * reading the text. The same rules as Spandrel's own MCP server:
+ * reading the text. The rules:
  *
  *   - Every answer is in the shape its tool's `outputSchema` declares, checked here before it is
  *     sent: a client that holds the schema fails a call whose answer differs, so one that would is

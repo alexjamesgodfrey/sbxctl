@@ -244,7 +244,7 @@ describe("config.toml", () => {
     }
     expect(root(`[profiles.team-2.modal]\nprofile = "m"\n[defaults.tailscale]\nenabled = true\ntailnet = "example.ts.net"\n`).profile("team-2").name).toBe("team-2")
     // Longer than the 20 it once was: up to one DNS label.
-    const long = "sbxctl-and-infra-spandrel"
+    const long = "sbxctl-and-infra-for-acme"
     expect(root(`[profiles.${long}.modal]\nprofile = "m"\n[defaults.tailscale]\nenabled = true\ntailnet = "example.ts.net"\n`).profile(long).name).toBe(long)
     expect(root(`[profiles.${"a".repeat(63)}.modal]\nprofile = "m"\n[defaults.tailscale]\nenabled = true\ntailnet = "example.ts.net"\n`).names).toEqual(["a".repeat(63)])
   })

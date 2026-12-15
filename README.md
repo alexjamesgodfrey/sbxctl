@@ -708,8 +708,7 @@ tool of its own (`sbx profile ls` is `profile_ls`), with its input and output sc
 does (read-only, destructive, idempotent).
 
 The tools are made for a client that calls them from code (Claude Code's code mode, a client that
-types each tool from its schemas, an agent's script) as much as for a model reading them, the same
-way as Spandrel's own MCP server:
+types each tool from its schemas, an agent's script) as much as for a model reading them:
 
 - **Every answer is in its tool's declared shape** (`outputSchema`), checked before it is sent. A
   client that holds the schema fails a call whose answer differs, so one that would is the error
