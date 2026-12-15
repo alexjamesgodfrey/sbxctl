@@ -3,7 +3,7 @@
  * Uses direct AWS SigV4 HTTPS calls (`src/core/aws-sigv4.ts`) when `transport.fetch` is available,
  * falling back to the `aws` CLI otherwise.
  */
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -525,22 +525,24 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     secretCache.delete(name)
     const id = secretId(name)
     const secretString = JSON.stringify(values)
-    const putBody = { SecretId: id, SecretString: secretString }
-    const putJson = JSON.stringify(putBody)
-    const put = await smCall("PutSecretValue", putBody, ["secretsmanager", "put-secret-value"], putJson)
+    const putValue = () => {
+      const body = { SecretId: id, SecretString: secretString, ClientRequestToken: randomUUID() }
+      return smCall("PutSecretValue", body, ["secretsmanager", "put-secret-value"], JSON.stringify(body))
+    }
+    const put = await putValue()
     if (put.ok) return
-    if (/marked for deletion|InvalidRequestException/i.test(put.errText)) {
+    if (/marked for deletion/i.test(put.errText)) {
       const r = await smCall("RestoreSecret", { SecretId: id }, ["secretsmanager", "restore-secret", "--secret-id", id])
       if (!r.ok) throw r.err()
     } else if (/ResourceNotFoundException/.test(put.errText)) {
-      const cBody = { Name: id, SecretString: secretString, Tags: [{ Key: "sbxctl:app", Value: config.app }, { Key: "sbxctl:kind", Value: "secret" }] }
+      const cBody = { Name: id, SecretString: secretString, ClientRequestToken: randomUUID(), Tags: [{ Key: "sbxctl:app", Value: config.app }, { Key: "sbxctl:kind", Value: "secret" }] }
       const cr = await smCall("CreateSecret", cBody, ["secretsmanager", "create-secret"], JSON.stringify(cBody))
       if (cr.ok) return
       if (!/ResourceExistsException/.test(cr.errText)) throw cr.err()
     } else {
       throw put.err()
     }
-    const retry = await smCall("PutSecretValue", putBody, ["secretsmanager", "put-secret-value"], putJson)
+    const retry = await putValue()
     if (!retry.ok) throw retry.err()
   }
 
