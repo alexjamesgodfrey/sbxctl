@@ -2524,6 +2524,41 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
 // ---------------------------------------------------------------- Guest optimizations & reserve improvements
 
 describe("guest boot speedups and reserve preemption", () => {
+  test("launch.sh --in enters the sandbox's own mount namespace, and chroots only when the image could not make one", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-enter-"))
+    try {
+      const run = join(dir, "run")
+      const bin = join(dir, "bin")
+      mkdirSync(run, { recursive: true })
+      mkdirSync(bin, { recursive: true })
+      for (const tool of ["nsenter", "chroot"]) {
+        writeFileSync(join(bin, tool), `#!/bin/sh\nprintf '%s|' ${tool} "$@"\nprintf '%s' "$FOO_VAR"\n`, { mode: 0o755 })
+      }
+      writeFileSync(join(run, "sbx-root-ready"), "")
+      writeFileSync(join(run, "sbx-claim-env.sh"), "export FOO_VAR=claimed\n")
+      const launchPath = resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh")
+      const enter = () =>
+        spawnSync("bash", [launchPath, "--in", "bash", "-c", "echo hi"], {
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SBX_RUN_DIR: run, SBX_ROOT_DIR: "/sbx-root" },
+        })
+      const viaNs = enter()
+      expect(viaNs.status).toBe(0)
+      expect(viaNs.stdout).toBe(`nsenter|--mount=${run}/sbx-ns/mnt|--|bash|-c|echo hi|claimed`)
+      writeFileSync(join(run, "sbx-root-chroot"), "")
+      expect(enter().stdout).toBe("chroot|/sbx-root|bash|-c|echo hi|claimed")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("launch.sh reaches the sandbox's filesystem only through its own mount namespace", () => {
+    const launchSh = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh"), "utf8")
+    expect(launchSh.match(/chroot "\$ROOT"/g)).toEqual(['chroot "$ROOT"'])
+    expect(launchSh).toContain("pivot_root . run/.sbx-old-root")
+    expect(launchSh).toContain("/proc/sys/user/max_user_namespaces")
+  })
+
   test("launch.sh --sync-ca surgically installs, rotates, and removes CA with openssl -CAfile and -CApath verification", () => {
     const dir = mkdtempSync(join(tmpdir(), "sbx-sync-ca-"))
     try {

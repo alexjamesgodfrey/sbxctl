@@ -24,6 +24,22 @@ SNAPSHOT_DIR="${SBX_SNAPSHOT_DIR:-${RUN_DIR}/sbx-snapshot}"
 # In the pod's own /run, which is not the sandbox's (never bind-mounted into $ROOT).
 READY="${RUN_DIR}/sbx-root-ready"
 FAILED="${RUN_DIR}/sbx-root-failed"
+# The sandbox's own mount namespace, whose root is $ROOT (pivot_root, not chroot: a chrooted
+# process may not make a user namespace, and runc under one can't give `docker exec` the
+# container's root). Kept by a bind mount of its file, which every way in enters.
+NS_DIR="${RUN_DIR}/sbx-ns"
+ROOT_NS="${NS_DIR}/mnt"
+# Written when the image can't make that namespace (no unshare, nsenter or pivot_root): chroot then.
+CHROOTED="${RUN_DIR}/sbx-root-chroot"
+
+# What a command is run under to run it in the sandbox's filesystem: ${ENTER[@]} COMMAND...
+_sbx_enter() {
+  if [ -e "$CHROOTED" ]; then
+    ENTER=(chroot "$ROOT")
+  else
+    ENTER=(nsenter --mount="$ROOT_NS" --)
+  fi
+}
 
 if [ "${1:-}" = "--in" ]; then
   shift
@@ -42,7 +58,8 @@ if [ "${1:-}" = "--in" ]; then
     . "${RUN_DIR}/sbx-claim-env.sh"
     set +a
   fi
-  exec chroot "$ROOT" "$@"
+  _sbx_enter
+  exec "${ENTER[@]}" "$@"
 fi
 
 sync_egress_ca() {
@@ -719,7 +736,8 @@ if [ "${1:-}" = "--snapshot" ]; then
   [ -e "$READY" ] || { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 1; }
   if [ "$stop_first" = "1" ]; then
     if [ -x "$ROOT/run/sbx/stop.sh" ]; then
-      timeout 180 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
+      _sbx_enter
+      timeout 180 "${ENTER[@]}" /run/sbx/stop.sh >/dev/null 2>&1 || true
     fi
     rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
   fi
@@ -876,16 +894,76 @@ done
 # Docker keeps layered filesystems of its own, which can't sit on this one: straight on the disk.
 mkdir -p "$ROOT/var/lib/docker" && mount --bind "$DISK/docker" "$ROOT/var/lib/docker" || die "could not mount Docker's directory"
 
+# The sandbox's mount namespace: a copy of this one, $ROOT made its root and the pod's own
+# filesystem detached from it. What the pod's side needs ($DISK, $ROOT/run) stays where it is here.
+_sbx_make_root_ns() {
+  local tool holder made="$ROOT/run/.sbx-root-made" tries attempt why=""
+  for tool in unshare nsenter pivot_root umount sleep; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "no $tool"; return 1; }
+  done
+  mkdir -p "$NS_DIR" || return 1
+  mount -t tmpfs -o mode=700,size=64k tmpfs "$NS_DIR" && mount --make-private "$NS_DIR" && : > "$ROOT_NS" || return 1
+  # Its file is bound here from a process held in it (unshare --mount=FILE races one that ends at
+  # once). Linux 6.18 refuses to bind some new namespaces as if they were older than this one
+  # (EINVAL), whichever way it is asked; another one made after is taken.
+  for attempt in $(seq 1 20); do
+    rm -f "$made"
+    mkdir -p "$ROOT/run/.sbx-old-root" || return 1
+    unshare --mount --propagation private -- bash -c '
+      cd "$1" && pivot_root . run/.sbx-old-root && cd / && umount -l /run/.sbx-old-root && rmdir /run/.sbx-old-root \
+        && : > /run/.sbx-root-made && exec sleep 600
+    ' sbx-root "$ROOT" >/dev/null 2>&1 &
+    holder=$!
+    tries=0
+    until [ -e "$made" ]; do
+      tries=$((tries + 1))
+      if ! kill -0 "$holder" 2>/dev/null || [ "$tries" -gt 3000 ]; then
+        kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+        rm -f "$made"; rmdir "$ROOT/run/.sbx-old-root" 2>/dev/null
+        echo "the namespace was not made"; return 1
+      fi
+      sleep 0.01
+    done
+    why=$(mount --bind "/proc/$holder/ns/mnt" "$ROOT_NS" 2>&1) && why=""
+    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    rm -f "$made"
+    if [ -z "$why" ]; then
+      [ "$attempt" -gt 1 ] && echo "attempts=$attempt"
+      return 0
+    fi
+  done
+  echo "attempts=$attempt $why"
+  return 1
+}
+t_ns=$(_sbx_now_ms)
+if ! why=$(_sbx_make_root_ns); then
+  : > "$CHROOTED"
+  _sbx_timing "phase=root_ns mode=chroot reason=$(printf '%s' "$why" | tr -s ' \n' '_' | cut -c1-160)"
+else
+  _sbx_timing "phase=root_ns mode=pivot_root ms=$(( $(_sbx_now_ms) - t_ns )) $(printf '%s' "$why" | tr -s ' \n' '_')"
+fi
+
+# Containers in the sandbox (bubblewrap, rootless Docker, browsers' sandboxes) need user
+# namespaces. The kernel is this sandbox's own, in its own microVM; some leave them at 0.
+if [ -w /proc/sys/user/max_user_namespaces ] && [ "$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo 1)" = "0" ]; then
+  threads=$(cat /proc/sys/kernel/threads-max 2>/dev/null || echo 0)
+  [ "$threads" -gt 2048 ] 2>/dev/null || threads=2048
+  echo $((threads / 2)) > /proc/sys/user/max_user_namespaces 2>/dev/null || true
+fi
+[ -w /proc/sys/kernel/unprivileged_userns_clone ] && { echo 1 > /proc/sys/kernel/unprivileged_userns_clone; } 2>/dev/null
+
 # The egress proxy's certificate for this boot, never its key. One from an earlier boot goes.
 trusted="$ROOT/usr/local/share/ca-certificates/sbx-nitro-egress.crt"
 if [ -s "${NITRO_DIR}/egress-ca.crt" ] || [ -e "$trusted" ]; then
   if ! sync_egress_ca "$ROOT" "${NITRO_DIR}/egress-ca.crt" 2>/dev/null; then
     if [ -s "${NITRO_DIR}/egress-ca.crt" ]; then
       mkdir -p "${trusted%/*}" && cp "${NITRO_DIR}/egress-ca.crt" "$trusted"
-      chroot "$ROOT" update-ca-certificates >/dev/null 2>&1 || true
+      _sbx_enter
+      "${ENTER[@]}" update-ca-certificates >/dev/null 2>&1 || true
     elif [ -e "$trusted" ]; then
       rm -f "$trusted"
-      chroot "$ROOT" update-ca-certificates --fresh >/dev/null 2>&1 || true
+      _sbx_enter
+      "${ENTER[@]}" update-ca-certificates --fresh >/dev/null 2>&1 || true
     fi
   fi
 fi
@@ -909,7 +987,8 @@ fi
 
 child=""
 trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true' TERM INT
-chroot "$ROOT" "$@" &
+_sbx_enter
+"${ENTER[@]}" "$@" &
 child=$!
 wait "$child"
 code=$?
@@ -925,7 +1004,8 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
   snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
   if [ -n "$snap_url" ] && _sbx_http_health "${snap_url}/health"; then
     if [ -x "$ROOT/run/sbx/stop.sh" ] && [ ! -e "$ROOT/run/sbx/stopped" ]; then
-      timeout 60 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
+      _sbx_enter
+      timeout 60 "${ENTER[@]}" /run/sbx/stop.sh >/dev/null 2>&1 || true
       rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
       [ "$disk_mode" != "ephemeral" ] && sync
     fi
