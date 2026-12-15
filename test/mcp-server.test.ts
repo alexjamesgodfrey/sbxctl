@@ -558,6 +558,10 @@ describe("MCP and OAuth, on a team's control plane", () => {
     const headers = { cookie: session("ada@example.com"), origin: ORIGIN }
     const page = await (await at(authorizeUrl(), { headers })).text()
     expect(page).toContain("Only read runs · team")
+    const narrow = await (await at(authorizeUrl({ run_profile: "team" }), { headers })).text()
+    expect(narrow).toContain("only read run history")
+    expect(narrow).not.toContain("All requested permissions")
+    expect(narrow).not.toContain("remove sandboxes")
     const consent = /name="consent" value="([^"]+)"/.exec(page)![1]!
     const approve = (profile: string) => at("/oauth/authorize", { method: "POST", headers, body: new URLSearchParams({ consent, decision: "allow", run_profile: profile }) })
     expect((await approve("unknown")).status).toBe(403)

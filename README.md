@@ -1214,7 +1214,7 @@ network access. Treat the submitted data and the returned files as untrusted.
 Read `GET /v1/profiles/reports/runs?after=0` and keep the last `sequence` as a cursor.
 Read a single `statusUrl` for its `outputs` or POST to `statusUrl/cancel` to stop the job.
 People see their own runs and admins see everyone's. Over MCP, choose **Only read runs · reports**
-at consent to grant only `profile_runs` and `profile_run` for this profile. The restriction
+at consent (or ask for `run_profile=reports` when authorizing) to grant only `profile_runs` and `profile_run` for this profile. The restriction
 stays on refresh. Revoking the grant stops that connection. Use `mcp_outputs` to share
 only a subset of the retained files with MCP clients, or `[]` for status only.
 

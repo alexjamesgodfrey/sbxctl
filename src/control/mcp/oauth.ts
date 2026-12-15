@@ -487,7 +487,9 @@ export const oauth = (deps: OAuthDeps) => {
     if (!/^[A-Za-z0-9_-]{43}$/.test(challenge) || (params.get("code_challenge_method") ?? "plain") !== "S256") return fail("invalid_request", "PKCE with S256 is required: code_challenge and code_challenge_method=S256")
     const resource = resourceOf(params.get("resource"), origin)
     if (!resource) return fail("invalid_target", `this server gives tokens for ${origin}${MCP_PATH} only`)
-    const ask: Ask = { clientId: client.id, redirectUri, ...(state !== undefined ? { state } : {}), challenge, scope: scopesOf(params.get("scope")), resource }
+    const target = params.get("run_profile")
+    if (target !== null && (!target || !scopesOf(params.get("scope")).split(" ").includes(SCOPES.read))) return fail("invalid_scope", "Request read access for one run profile.")
+    const ask: Ask = { clientId: client.id, redirectUri, ...(state !== undefined ? { state } : {}), challenge, ...(target ? { scope: SCOPES.read, runProfile: target } : { scope: scopesOf(params.get("scope")) }), resource }
 
     const person = await personOf(request)
     if (person instanceof Response) return person
@@ -496,6 +498,7 @@ export const oauth = (deps: OAuthDeps) => {
       if (signIn) return signIn
       return page("No sign-in here", "<p>This control plane has no browser sign-in ([gateway] domain and client_id with its [auth]), so an app can't be let in from a browser. A program that has a sign-in already exchanges it for a token at the token endpoint.</p>", 501)
     }
+    if (target && !await canReadRuns(person, target)) return fail("invalid_scope", "This profile is unavailable.")
     const consent = sign({ ...ask, p: person.person, x: seconds() + CONSENT_SECONDS })
     const redirectHost = (() => {
       const target = new URL(redirectUri)
@@ -503,13 +506,13 @@ export const oauth = (deps: OAuthDeps) => {
     })()
     const scopes = ask.scope.split(" ")
     const localOnly = loopback(new URL(redirectUri))
-    const profiles = scopes.includes(SCOPES.read) ? await deps.runProfiles?.(person) : undefined
+    const profiles = !target && scopes.includes(SCOPES.read) ? await deps.runProfiles?.(person) : undefined
     const access = profiles?.length ? `<label>Access<select name="run_profile"><option value="">All requested permissions</option>${profiles.map((name) => `<option value="${escapeHtml(name)}">Only read runs · ${escapeHtml(name)}</option>`).join("")}</select></label><small>When limited to one profile, this app can only read its run history and selected result files. It cannot run commands or change anything.</small>` : ""
     return page(
       `Let ${client.name} use sbx?`,
       `<p class="who">Signed in as <b>${escapeHtml(person.email ?? person.person)}</b> on ${escapeHtml(new URL(origin).host)}.</p>` +
         `<p><b>${escapeHtml(client.name)}</b>${client.from === "document" ? ` (<code>${escapeHtml(new URL(client.id).host)}</code>)` : ""} asks to act as you here. It will be able to:</p><ul>` +
-        (scopes.includes(SCOPES.read) ? "<li>see your profiles, sandboxes, boards and the team</li>" : "") +
+        (target ? `<li>only read run history and selected result files of <b>${escapeHtml(target)}</b></li>` : scopes.includes(SCOPES.read) ? "<li>see your profiles, sandboxes, boards and the team</li>" : "") +
         (scopes.includes(SCOPES.write) ? "<li>make, wake, run commands in, put to sleep and remove sandboxes, and change profiles and settings, as you may</li>" : "") +
         `</ul><p>You will be sent back to <code>${escapeHtml(redirectHost)}</code>.${localOnly ? " That is a program on your own computer: allow it only if you just started it." : ""}</p>` +
         `<form method="post" action="/oauth/authorize"><input type="hidden" name="consent" value="${escapeHtml(consent)}">${access}<button type="submit" name="decision" value="allow">Allow</button><button type="submit" name="decision" value="deny">Deny</button></form>`,
@@ -532,7 +535,7 @@ export const oauth = (deps: OAuthDeps) => {
       deps.say(`mcp: ${person.email ?? person.person} did not let a client in`)
       return back(ask, origin, { error: "access_denied", error_description: "the person did not allow it" })
     }
-    const profile = form.get("run_profile")
+    const profile = ask.runProfile ?? form.get("run_profile")
     if (profile && (!ask.scope.split(" ").includes(SCOPES.read) || !await canReadRuns(person, profile))) return page("Profile unavailable", "<p>Choose a profile with an enabled run endpoint.</p>", 403)
     const approved = profile ? { ...ask, scope: SCOPES.read, runProfile: profile } : ask
     const code = b64(randomBytes(32))
