@@ -107,3 +107,39 @@ test("restart never re-executes an interrupted task and still removes its sandbo
     expect(calls).toEqual(["up", "rm"])
   } finally { after.stop() }
 })
+
+test("cleanup waits out a sandbox in the tree that is still waking, then removes the run's sandbox", async () => {
+  const removed = deferred()
+  const reports: string[] = []
+  let rmCalls = 0
+  const actor = { identity, endpoint, execute: async (args: string[]) => {
+    if (args[0] === "rm") {
+      rmCalls += 1
+      if (rmCalls < 3) return { ...done, exit: 1, stderr: "sbx: removing kid-1\nsbx: kid-1 is busy: sam is waking it (for 11s now, on host). Try again shortly\n" }
+      removed.resolve()
+    }
+    return done
+  } }
+  const service = profileRuns({ path: ":memory:", resolve: async () => actor, say: (line) => reports.push(line), busyRetry: { every: 10, within: 5_000 } })
+  try {
+    service.request(actor, "jobs", "submit", { key: "busy", input: true })
+    await removed.promise
+    expect(rmCalls).toBe(3)
+    expect(reports.filter((line) => line.includes("cleanup will retry"))).toEqual([])
+  } finally { service.stop() }
+})
+
+test("a cleanup that fails says why", async () => {
+  const reported = deferred()
+  const reports: string[] = []
+  const actor = { identity, endpoint, execute: async (args: string[]) => {
+    if (args[0] === "rm") return { ...done, exit: 1, stderr: "sbx: provider said no\n" }
+    return done
+  } }
+  const service = profileRuns({ path: ":memory:", resolve: async () => actor, say: (line) => { reports.push(line); if (line.includes("cleanup will retry")) reported.resolve() }, busyRetry: { every: 10, within: 50 } })
+  try {
+    service.request(actor, "jobs", "submit", { key: "fails", input: true })
+    await reported.promise
+    expect(reports.find((line) => line.includes("cleanup will retry"))).toEndWith("sandbox cleanup will retry: sbx: provider said no")
+  } finally { service.stop() }
+})

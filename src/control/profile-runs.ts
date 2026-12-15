@@ -48,6 +48,7 @@ interface Options {
   readonly say: (message: string) => void
   readonly webhookFile?: string | undefined
   readonly now?: () => number
+  readonly busyRetry?: { readonly every: number; readonly within: number }
 }
 const digest = (value: string) => createHash("sha256").update(value).digest("hex")
 const canonical = (value: unknown) => JSON.stringify(value, (_, item) => {
@@ -189,12 +190,22 @@ export const profileRuns = (options: Options) => {
     end(id, "failed", "Controller restarted during execution.", {}, true)
   }
 
+  const busyRetry = options.busyRetry ?? { every: 10_000, within: 300_000 }
   const remove = async (run: Run, actor: Actor) => {
-    const result = await actor.execute(["rm", run.sandbox, "--tree", "--force", "--json"])
+    const removeTree = () => actor.execute(["rm", run.sandbox, "--tree", "--force", "--json"])
+    let result = await removeTree()
+    const giveUpAt = Date.now() + busyRetry.within
+    while (!closed && result.exit && / is busy: /.test(result.stderr) && Date.now() < giveUpAt) {
+      await new Promise((ready) => setTimeout(ready, busyRetry.every))
+      if (!closed) result = await removeTree()
+    }
     if (!closed) {
       const ok = !result.exit || result.stderr.includes(`no sandbox named ${run.sandbox}`)
       db.run("UPDATE runs SET cleanup=? WHERE id=?", [ok ? 0 : now() + 60_000, run.id])
-      if (!ok) report(run.id, "sandbox cleanup will retry")
+      if (!ok) {
+        const why = result.stderr.trim().split("\n").map((line) => line.trim()).filter(Boolean).at(-1)?.slice(0, 300) ?? `exit ${result.exit}`
+        report(run.id, `sandbox cleanup will retry: ${why}`)
+      }
     }
   }
 
