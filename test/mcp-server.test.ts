@@ -575,15 +575,17 @@ describe("MCP and OAuth, on a team's control plane", () => {
       const auth = { authorization: `Bearer ${grant.access_token}`, host: "sbx.test" }
       const url = `${TEAM}/mcp`
       const tools = (await rpc(url, "tools/list", {}, auth)).body.result.tools
-      expect(tools.map((t: { name: string }) => t.name).sort()).toEqual(["profile_run", "profile_runs"])
+      expect(tools.map((t: { name: string }) => t.name).sort()).toEqual(["profile_run", "profile_run_access", "profile_runs"])
       const call = async (name: string, args: Record<string, unknown>, mode = "") => (await rpc(url + mode, "tools/call", { name, arguments: args }, auth)).body
+      expect((await call("profile_run_access", { profile: "team" })).result.structuredContent).toEqual({ profile: "team", person: "ada", admin: true, canSubmit: true })
+      expect((await call("profile_run_access", { profile: "elsewhere" })).result.isError).toBe(true)
       expect((await call("profile_runs", { profile: "team" })).result.structuredContent.runs).toEqual([])
       expect((await call("profile_runs", { profile: "elsewhere" })).result.isError).toBe(true)
       for (const name of ["ls", "me", "profile_run_submit", "profile_run_cancel", "call", "secret"]) expect((await call(name, {})).error).toBeDefined()
       const resource = (await rpc(url, "resources/read", { uri: "sbx://operations" }, auth)).body.result
-      expect(JSON.parse(resource.contents[0].text)).toHaveLength(2)
+      expect(JSON.parse(resource.contents[0].text)).toHaveLength(3)
       expect((await rpc(url, "resources/read", { uri: "sbx://guide" }, auth)).body.error).toBeDefined()
-      expect((await call("search", {}, "?mode=code")).result.structuredContent.total).toBe(2)
+      expect((await call("search", {}, "?mode=code")).result.structuredContent.total).toBe(3)
       const executed = await call("execute", { code: 'return typeof sbx.up' }, "?mode=code")
       expect(executed.result.structuredContent.result).toBe("undefined")
     }
