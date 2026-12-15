@@ -19,6 +19,8 @@ import type { Control } from "./provider.ts"
 export interface Mirror extends Sharing {
   /** The same as `pull`, after the control plane looked at which sandboxes went to sleep by themselves. */
   readonly checked: Effect.Effect<void, SbxError>
+  /** Adopt a Sandbox record already returned by a streaming control-plane RPC without an extra `_records` round-trip. */
+  readonly adopt: (remote: Sandbox) => boolean
 }
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
@@ -62,6 +64,7 @@ export const makeMirror = (control: Control, store: Store, profile: ProfileConfi
     pull: all([]),
     checked: all(["--check"]),
     refresh,
+    adopt: take,
     // Nothing is changed from here, so there is nothing to hold or to publish.
     exclusive: (_name, _what, body) => body,
     holding: () => Effect.void,

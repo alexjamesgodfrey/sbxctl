@@ -36,7 +36,7 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
   let seq = 0
   let snapSeq = 0
   const active = new Map<string, { id: string; sandboxName: string; fsDir: string; alive: boolean }>()
-  const heldReservations = new Map<string, { id: string; by: string; slots: number; ready: number; expires: string; cpu: number; memoryMiB: number; image: string }>()
+  const heldReservations = new Map<string, { id: string; by: string; slots: number; ready: number; expires: string; cpu: number; memoryMiB: number; image: string; warm?: boolean; key?: string }>()
 
   const runShell = (fsDir: string, command: string, opts?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }): Effect.Effect<ExecResult, SbxError> => {
     if (command.includes("cat /run/sbx/state")) {
@@ -128,6 +128,7 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
     description: `local test (${options.baseDir})`,
     app: "sbx-test",
     capabilities: CAPS,
+    supportsReserveKey: Boolean(options.withMockReserve),
     check: Effect.void,
     create: (request) =>
       Effect.try({
@@ -147,6 +148,7 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
             mkdirSync(fsDir, { recursive: true })
           }
           const rec = { id, sandboxName: request.name, fsDir, alive: true }
+          writeFileSync(join(options.baseDir, `${request.name}.reserve-key`), request.reserveKey ?? "")
           active.set(id, rec)
           return wrap(rec)
         },
@@ -186,10 +188,13 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
         {
           name: "reserve",
           summary: "mock reserve",
+          remote: true,
           options: {
             count: { type: "string" as const },
             ttl: { type: "string" as const },
             wait: { type: "boolean" as const },
+            warm: { type: "boolean" as const },
+            key: { type: "string" as const },
             "no-image": { type: "boolean" as const },
             json: { type: "boolean" as const },
           },
@@ -205,6 +210,8 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
               cpu: 2,
               memoryMiB: 4096,
               image: values["no-image"] ? "small" : "main",
+              ...(values.warm ? { warm: true } : {}),
+              ...(values.key ? { key: String(values.key) } : {}),
             }
             heldReservations.set(id, item)
             if (values.json) console.log(JSON.stringify({ profile: ctx.profile.name, ...item, ttlSeconds: 1800, max: 16 }))
@@ -214,9 +221,10 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
         {
           name: "reserve ls",
           summary: "mock reserve ls",
-          options: { json: { type: "boolean" as const } },
+          remote: true,
+          options: { key: { type: "string" as const }, json: { type: "boolean" as const } },
           run: async (ctx: any, { values }: any) => {
-            const list = [...heldReservations.values()]
+            const list = [...heldReservations.values()].filter((r) => !values.key || r.key === values.key)
             const held = list.reduce((n, r) => n + r.slots, 0)
             if (values.json) console.log(JSON.stringify({ profile: ctx.profile.name, max: 16, held, reservations: list }))
           },
@@ -224,10 +232,15 @@ export const localProvider = (options: LocalProviderOptions): ProviderDefinition
         {
           name: "reserve rm",
           summary: "mock reserve rm",
+          remote: true,
           positionals: "ID...",
-          options: { all: { type: "boolean" as const }, json: { type: "boolean" as const } },
+          options: { all: { type: "boolean" as const }, key: { type: "string" as const }, json: { type: "boolean" as const } },
           run: async (ctx: any, { values, positionals }: any) => {
-            const targets = values.all ? [...heldReservations.keys()] : positionals
+            const targets = values.key
+              ? [...heldReservations.values()].filter((r) => r.key === values.key).map((r) => r.id)
+              : values.all
+                ? [...heldReservations.keys()]
+                : positionals
             const removed: string[] = []
             let slots = 0
             for (const tid of targets) {

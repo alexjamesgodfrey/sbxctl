@@ -17,7 +17,10 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "lint": "bun scripts/lint.ts && tsc --noEmit"
+    "lint": "bun scripts/lint.ts && tsc --noEmit",
+    "bench": "bun bench/run.ts",
+    "bench:actual": "bun bench/run.ts actual",
+    "bench:compare": "bun bench/run.ts compare"
   },
   "dependencies": {
     "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",

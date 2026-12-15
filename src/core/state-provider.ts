@@ -17,6 +17,10 @@
 import { Effect } from "effect"
 import { SbxError } from "./provider.ts"
 
+export type StateWriteOp =
+  | { readonly op: "put"; readonly key: string; readonly value: string; readonly ifAbsent?: boolean }
+  | { readonly op: "delete"; readonly key: string; readonly ifValueEquals?: string }
+
 export interface StateProvider {
   readonly kind: "state"
   /** "aws", "cloudflare". */
@@ -29,6 +33,8 @@ export interface StateProvider {
   /** Write it; with `ifAbsent`, only when the key doesn't exist yet, and say whether it wrote. */
   readonly put: (key: string, value: string, options?: { readonly ifAbsent?: boolean }) => Promise<boolean>
   readonly delete: (key: string) => Promise<void>
+  /** Atomically apply puts and conditional/unconditional deletes together when supported. Returns false if a condition failed. */
+  readonly transactWrite?: (ops: ReadonlyArray<StateWriteOp>) => Promise<boolean>
   /**
    * Make the store, once, as someone allowed to (`sbx state setup`): a table, a database. Leaves
    * one that is there as it is. Resolves to what it did, in a few words for people.
@@ -42,6 +48,7 @@ export interface StateStore {
   readonly get: (key: string) => Effect.Effect<string | null, SbxError>
   readonly put: (key: string, value: string, options?: { readonly ifAbsent?: boolean }) => Effect.Effect<boolean, SbxError>
   readonly delete: (key: string) => Effect.Effect<void, SbxError>
+  readonly transactWrite?: (ops: ReadonlyArray<StateWriteOp>) => Effect.Effect<boolean, SbxError>
 }
 
 export const stateStore = (state: StateProvider): StateStore => {
@@ -55,5 +62,6 @@ export const stateStore = (state: StateProvider): StateStore => {
     get: (key) => attempt(() => state.get(key)),
     put: (key, value, options) => attempt(() => state.put(key, value, options)),
     delete: (key) => attempt(() => state.delete(key)),
+    ...(state.transactWrite ? { transactWrite: (ops) => attempt(() => state.transactWrite!(ops)) } : {}),
   }
 }

@@ -50,7 +50,7 @@ import { cloudflareState } from "../state/cloudflare.ts"
 import { fileState } from "../state/file.ts"
 import { nitro } from "../providers/nitro/index.ts"
 import { PROFILE_NAME_RULE } from "./names.ts"
-import { missingBase, PROFILE_RE, resolveProfile, type ExternalPluginEntry, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
+import { memoizeProfile, missingBase, PROFILE_RE, resolveProfile, type ExternalPluginEntry, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
 import type { SecretProvider } from "./secrets.ts"
@@ -118,6 +118,8 @@ export const DEFAULTS: Record<string, Section> = {
     sidecar_service_account: "", snapshot_service_account: "", snapshot_bucket: "", ecr_repo: "", disk_gib: 30, platform: "linux/arm64", kubeconfig: "", kube_context: "",
     // `sbx reserve`: how much room may be held on the cluster ahead of time, in sandboxes. 0: none.
     reserve: 0,
+    // "auto": .rafs lazy range-loaded image at >=64 MiB (.tar.zst below); "rafs"; or "tar".
+    snapshot_format: "auto",
   },
   sandbox: {
     // "auto": match the T3 desktop app on the broker host. Or pin an exact npm version of `t3`.
@@ -896,6 +898,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           ...(n.kubeconfig ? { kubeconfig: n.kubeconfig } : {}),
           ...(n.kube_context ? { kubeContext: n.kube_context } : {}),
           reserve: n.reserve,
+          snapshotFormat: n.snapshot_format,
         }),
       ),
   }
@@ -1474,27 +1477,7 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
   const names = [...own, ...stored]
   const yours: Yours = { ...yoursWithDir(file, path), ...(options.allowUncachedPlugins ? { allowUncachedPlugins: true } : {}) }
   const sourceOf = (name: string) => (stored.includes(name) ? `${path} (made on its control plane by ${catalog!.profiles[name]!.by})` : path)
-  return {
-    path,
-    defaultProfile: file.default_profile || names[0] || "",
-    names,
-    toml: file,
-    preloadProfile: async (name, opts) => {
-      if (!names.includes(name)) return
-      try {
-        const policy = tomlPluginPolicyFor(file, name)
-        await preloadEntries(tomlExternalPluginsFor(file, path, name), policy, opts?.cachedOnly ?? false)
-      } catch {}
-    },
-    preloadDefaults: async (opts) => {
-      try {
-        const policy = tomlPluginPolicyFor(file)
-        await preloadEntries(tomlExternalPluginsFor(file, path, DEFAULTS_PROFILE), policy, opts?.cachedOnly ?? false)
-      } catch {}
-    },
-    externalPlugins: (name) => (names.includes(name) ? tomlExternalPluginsFor(file, path, name) : []),
-    pluginPolicy: (name) => (names.includes(name) ? tomlPluginPolicyFor(file, name) : DEFAULT_PLUGIN_POLICY),
-    profile: (name) => {
+  const memoized = memoizeProfile((name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
       // On a control plane: the team's settings it keeps over the file's, then the person's own
       // on top, what is theirs to change.
@@ -1511,7 +1494,30 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
         {},
         { source: sourceOf(name), ...(person?.ignored.length ? { ignored: person.ignored } : {}), ...(locked.length ? { locked } : {}) },
       )
+    })
+  return {
+    path,
+    defaultProfile: file.default_profile || names[0] || "",
+    names,
+    toml: file,
+    preloadProfile: async (name, opts) => {
+      if (!names.includes(name)) return
+      try {
+        const policy = tomlPluginPolicyFor(file, name)
+        await preloadEntries(tomlExternalPluginsFor(file, path, name), policy, opts?.cachedOnly ?? false)
+        memoized.clear()
+      } catch {}
     },
+    preloadDefaults: async (opts) => {
+      try {
+        const policy = tomlPluginPolicyFor(file)
+        await preloadEntries(tomlExternalPluginsFor(file, path, DEFAULTS_PROFILE), policy, opts?.cachedOnly ?? false)
+        memoized.clear()
+      } catch {}
+    },
+    externalPlugins: (name) => (names.includes(name) ? tomlExternalPluginsFor(file, path, name) : []),
+    pluginPolicy: (name) => (names.includes(name) ? tomlPluginPolicyFor(file, name) : DEFAULT_PLUGIN_POLICY),
+    profile: memoized,
     describe: (name) => {
       const locked = checkedLocked((message) => {
         throw new SbxError({ message: `profile ${name}: ${message}` })
@@ -1638,29 +1644,7 @@ export const repoTomlRoot = (
     ...(baseYours.awsProfile ? { ...baseYours, personal: true } : {}),
     ...(options.allowUncachedPlugins ? { allowUncachedPlugins: true } : {}),
   }
-  return {
-    path: source.file,
-    // Only ever one of its own: naming one of yours would move your commands to other accounts.
-    defaultProfile: names.includes(file.default_profile) ? file.default_profile : (names[0] ?? ""),
-    names,
-    repo: source,
-    preloadProfile: async (name, opts) => {
-      if (!names.includes(name)) return
-      try {
-        const policy = repoPluginPolicyFor(file, source, user, bases, name)
-        await preloadEntries(repoExternalPluginsFor(file, source, user, bases, name), policy, opts?.cachedOnly ?? false)
-      } catch {}
-    },
-    externalPlugins: (name) => {
-      if (!names.includes(name)) return []
-      try {
-        return repoExternalPluginsFor(file, source, user, bases, name)
-      } catch {
-        return []
-      }
-    },
-    pluginPolicy: (name) => (names.includes(name) ? repoPluginPolicyFor(file, source, user, bases, name) : DEFAULT_PLUGIN_POLICY),
-    profile: (name) => {
+  const memoized = memoizeProfile((name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (${source.file} has: ${names.join(", ") || "none"})` })
       const refuse = (message: string): never => {
         throw new SbxError({ message: `profile ${name} (${source.file}): ${message}` })
@@ -1722,7 +1706,31 @@ export const repoTomlRoot = (
         {},
         { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}), ...(locked.length ? { locked } : {}) },
       )
+    })
+  return {
+    path: source.file,
+    // Only ever one of its own: naming one of yours would move your commands to other accounts.
+    defaultProfile: names.includes(file.default_profile) ? file.default_profile : (names[0] ?? ""),
+    names,
+    repo: source,
+    preloadProfile: async (name, opts) => {
+      if (!names.includes(name)) return
+      try {
+        const policy = repoPluginPolicyFor(file, source, user, bases, name)
+        await preloadEntries(repoExternalPluginsFor(file, source, user, bases, name), policy, opts?.cachedOnly ?? false)
+        memoized.clear()
+      } catch {}
     },
+    externalPlugins: (name) => {
+      if (!names.includes(name)) return []
+      try {
+        return repoExternalPluginsFor(file, source, user, bases, name)
+      } catch {
+        return []
+      }
+    },
+    pluginPolicy: (name) => (names.includes(name) ? repoPluginPolicyFor(file, source, user, bases, name) : DEFAULT_PLUGIN_POLICY),
+    profile: memoized,
     describe: (name) => {
       const own: Section = file.profiles?.[name] ?? {}
       const locked = checkedLocked((message) => {

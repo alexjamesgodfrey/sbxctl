@@ -357,6 +357,81 @@ class TestSandboxOrchestration(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_reserve_warm_and_reserve_key_propagation_sync_and_async(self) -> None:
+        reserve_calls: list[dict] = []
+        pool_calls: list[dict] = []
+        created_pools: list[_FakePool] = []
+
+        def _reserve(count: int, **kwargs) -> _FakeReservation:
+            reserve_calls.append({"count": count, **kwargs})
+            return _FakeReservation(count)
+
+        def _pool(**kwargs) -> _FakePool:
+            pool_calls.append(kwargs)
+            p = _FakePool(size=kwargs["size"], mounts=kwargs.get("mounts") or ())
+            created_pools.append(p)
+            return p
+
+        sbx = Sandbox(name="keyed-sbx", reserve=2, reserve_warm=True, reserve_key="eval-1", pool_size=2)
+        tr = MagicMock()
+        tr.call.return_value = {"sandbox": {"name": "keyed-sbx", "profile": "nitro", "status": "awake"}}
+
+        @sbx.function(pool_size=1)
+        def fn(x: int) -> int:
+            return x + 1
+
+        with patch.object(sbx, "_new_transport", return_value=tr), patch.object(
+            sbx, "reserve", side_effect=_reserve
+        ), patch.object(sbx, "pool", side_effect=_pool):
+            with sbx.run():
+                self.assertEqual(reserve_calls[-1]["warm"], True)
+                self.assertEqual(reserve_calls[-1]["key"], "eval-1")
+                self.assertTrue(all(p.get("reserve_key") == "eval-1" for p in pool_calls))
+            with sbx.run(reserve=1, reserve_warm=False, reserve_key="override-k"):
+                self.assertEqual(reserve_calls[-1]["warm"], False)
+                self.assertEqual(reserve_calls[-1]["key"], "override-k")
+                self.assertEqual(pool_calls[-1]["reserve_key"], "override-k")
+
+        with patch.object(sbx, "_new_transport", return_value=tr):
+            sbx.up("keyed-up", reserve_key="eval-1")
+            method, params = tr.call.call_args[0]
+            self.assertEqual(method, "sandbox.up")
+            self.assertEqual(params["reserveKey"], "eval-1")
+            ephem_fn = fn.with_options(pool_size=None, reserve_key="fn-k")
+            self.assertEqual(ephem_fn.reserve_key, "fn-k")
+
+        async_reserve_calls: list[dict] = []
+        async_pool_calls: list[dict] = []
+
+        async def _areserve(count: int, **kwargs) -> _FakeAsyncReservation:
+            async_reserve_calls.append({"count": count, **kwargs})
+            return _FakeAsyncReservation(count)
+
+        def _apool(**kwargs) -> _FakeAsyncPool:
+            async_pool_calls.append(kwargs)
+            return _FakeAsyncPool(size=kwargs["size"], mounts=kwargs.get("mounts") or ())
+
+        asbx = AsyncSandbox(name="async-keyed", reserve=2, reserve_warm=True, reserve_key="eval-async", pool_size=2)
+        atr = MagicMock()
+        atr.call = AsyncMock(return_value={"sandbox": {"name": "async-keyed", "profile": "nitro", "status": "awake"}})
+        atr.aclose = AsyncMock()
+
+        async def go() -> None:
+            with patch.object(asbx, "_new_transport", return_value=atr), patch.object(
+                asbx, "reserve", side_effect=_areserve
+            ), patch.object(asbx, "pool", side_effect=_apool):
+                async with asbx.run():
+                    self.assertEqual(async_reserve_calls[-1]["warm"], True)
+                    self.assertEqual(async_reserve_calls[-1]["key"], "eval-async")
+                    self.assertEqual(async_pool_calls[-1]["reserve_key"], "eval-async")
+            with patch.object(asbx, "_new_transport", return_value=atr):
+                await asbx.up("async-keyed-up", reserve_key="eval-async")
+                method, params = atr.call.call_args[0]
+                self.assertEqual(method, "sandbox.up")
+                self.assertEqual(params["reserveKey"], "eval-async")
+
+        asyncio.run(go())
+
 
 if __name__ == "__main__":
     unittest.main()

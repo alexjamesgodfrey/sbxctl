@@ -13,6 +13,14 @@ import type { StateProvider } from "./state-provider.ts"
 import { envOf } from "./context.ts"
 import { served } from "./served.ts"
 
+const writeListeners = new Set<(state: StateProvider, profile: string, person: string) => void>()
+
+/** Subscribe to in-process person settings writes (used by `sbx serve` to invalidate its TTL cache). */
+export const onPersonSettingsWritten = (listener: (state: StateProvider, profile: string, person: string) => void): (() => void) => {
+  writeListeners.add(listener)
+  return () => void writeListeners.delete(listener)
+}
+
 /** A TOML document's tables, as parsed: { git: { name: "Ada" } }. */
 export type Sections = Record<string, Record<string, unknown>>
 
@@ -49,6 +57,7 @@ export const writePersonSetting = async (state: StateProvider, profile: string, 
   if (!Object.keys(table).length) delete next[section!]
   if (Object.keys(next).length) await state.put(settingsKey(profile, person), JSON.stringify(next))
   else await state.delete(settingsKey(profile, person))
+  for (const listener of writeListeners) listener(state, profile, person)
   return true
 }
 

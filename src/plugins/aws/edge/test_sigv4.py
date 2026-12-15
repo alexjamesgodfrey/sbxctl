@@ -62,7 +62,14 @@ def test_matches_botocore(case, token):
 def test_intercept_matching():
     assert edge.intercepted("sts.amazonaws.com.")
     assert edge.intercepted("bucket.s3.us-west-2.amazonaws.com")
+    assert edge.intercepted("eks.us-west-2.amazonaws.com")
+    assert edge.intercepted("eks-fips.us-west-2.amazonaws.com")
+    assert edge.intercepted("oidc.eks.us-west-2.amazonaws.com")
+    assert edge.intercepted("eks.amazonaws.com")
     assert edge.intercepted("amazonaws.com")
+    assert not edge.intercepted("131ef0b40f71f0a30f6d9c39080652de.gr7.us-west-2.eks.amazonaws.com")
+    assert not edge.intercepted("131EF0B40F71F0A30F6D9C39080652DE.GR7.US-WEST-2.EKS.AMAZONAWS.COM.")
+    assert not edge.intercepted("abcd1234.gr7.cn-north-1.eks.amazonaws.com.cn")
     assert not edge.intercepted("notamazonaws.com")
     assert not edge.intercepted("github.com")
 

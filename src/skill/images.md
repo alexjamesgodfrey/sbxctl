@@ -72,13 +72,20 @@ When the person is about to make a batch of sandboxes
 and does not want each to wait for a node, room can be held first: `sbx reserve --count N --wait
 -p work` (or `sbx reserve --count N --warm --wait -p work` to pre-boot standby Nitro microVMs on
 profiles using `[nitro] disk = "ephemeral"`, so both `firstBoot` and wakes claim a ready microVM
-in ~1–2s), then the `sbx up`s, then `sbx reserve rm ID -p work` for what is left. The `sbx up`s
-need nothing for it: any new sandbox on the cluster takes a slot's place (or claims a matching warm
-standby slot) by itself. `sbx reserve`
-is always on the profile's nitro provider, also when that is not the profile's default: it needs
-no `--provider`. It needs what a sandbox there needs, the person's AWS sign-in first
-(`sbx doctor -p work --provider nitro --json` says, and whether the cluster's setup allows held
-room).
+in ~1–2s), then the `sbx up`s, then `sbx reserve rm ID -p work` for what is left. Add `--no-scale`
+to fill only spare headroom already available on Ready nodes without triggering Karpenter to launch
+new nodes (useful for opportunistic warm pools; returns `0` slots when nodes are full). Pass
+`--key KEY` to `sbx reserve` to hold an isolated pool for a run: a keyed pool requires `sbx up
+--reserve-key KEY` to claim a warm standby microVM or schedule onto a held node, so unkeyed sandboxes
+and sandboxes with other keys cannot claim or preempt/reclaim it. Without `--key`, any unkeyed
+sandbox can take a slot's place, and if a cold unkeyed sandbox needs room for a different image or
+shape, the control plane may cleanly reclaim an unclaimed unkeyed warm standby pod rather than
+keeping claimed sandboxes preemptible. `sbx reserve` is always on the profile's nitro provider,
+also when that is not the profile's default: it needs no `--provider`. When the profile uses a
+control plane, `sbx reserve` (along with `sbx reserve ls`, `sbx reserve rm`, `sbx image build`, and
+`sbx image bake`) forwards through the control plane automatically; otherwise it needs the person's
+AWS sign-in first (`sbx doctor -p work --provider nitro --json` says, and whether the cluster's
+setup allows held room).
 
 It is only there in a profile that says how much may be held: `nitro.reserve`, the most
 sandboxes' worth of room held at once by everyone in the profile together, 0 unless set. At 0

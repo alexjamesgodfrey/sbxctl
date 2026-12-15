@@ -79,6 +79,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "nitro.kubeconfig": "a kubeconfig file to reach the cluster with, as it is; \"\" lets sbx sign in with the AWS credential",
   "nitro.kube_context": "the context of that kubeconfig to use; \"\" is its current one",
   "nitro.reserve": "`sbx reserve`: how many sandboxes' worth of room on the cluster the profile's people may hold ahead of time, in all, so that a batch of new sandboxes starts in seconds instead of each waiting two minutes for a node and its image. Held room costs what its nodes cost until it ends. 0, the default: none, and the profile has no `sbx reserve`",
+  "nitro.snapshot_format": "format for new Nitro base snapshots: \"auto\" (default: .rafs lazy range-loaded image at >=64 MiB, .tar.zst below), \"rafs\" (always lazy .rafs), or \"tar\" (always eager .tar.zst)",
 
   "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine (the latest release when that app's version is not one of T3 Code's releases, such as a fork's), or an exact release version of t3",
   "sandbox.cpu": "CPUs of a sandbox",

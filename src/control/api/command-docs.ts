@@ -292,6 +292,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       repo: "the repos to clone into a new one: `owner/name` on GitHub, or a git URL; the first is its main repo, each after it is cloned next to it (REPO#BRANCH for a branch of its own) and kept for every wake; without any, the profile's own repo, or none",
       branch: "the branch to check out in a new one",
       snapshot: "boot a brand-new sandbox from this existing snapshot (where snapshots are separate images)",
+      reserveKey: "target a keyed nitro reservation (only claim standby pods matching this key)",
       provider: P.provider,
       tag: "tags to set on it, each KEY=VALUE, as `tag` sets them (new or not)",
       waitSetup: P.waitSetup,

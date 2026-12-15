@@ -32,7 +32,7 @@ start_docker() {
     rm -f /var/run/docker.pid
     (nohup dockerd >>/var/log/dockerd.log 2>&1 &)
   fi
-  for _ in $(seq 1 600); do docker info >/dev/null 2>&1 && break; sleep 0.1; done
+  for _ in $(seq 1 1200); do docker info >/dev/null 2>&1 && break; sleep 0.05; done
   docker info >/dev/null 2>&1 || { echo "[sbx] warning: dockerd did not start (see /var/log/dockerd.log); Docker needs [sandbox] runtime = \"vm\""; return 1; }
   if [ -s "$RUNNING" ]; then
     xargs -r docker start < "$RUNNING" >/dev/null 2>&1 || true
