@@ -1211,10 +1211,15 @@ def sync_egress_ca_py(root: str, src: str = "", pre_hash: str = "") -> int:
     cleaned = (cleaned.rstrip("\n") + "\n") if cleaned.rstrip("\n") else ""
 
     for entry in os.listdir(certs_dir):
-        if os.path.islink(p := os.path.join(certs_dir, entry)):
+        p = os.path.join(certs_dir, entry)
+        if os.path.islink(p):
             with suppress(OSError):
-                if (t := os.readlink(p)) == "sbx-nitro-egress.pem" or t.endswith("/sbx-nitro-egress.pem"):
+                t = os.readlink(p)
+                if t == "sbx-nitro-egress.pem" or t.endswith("/sbx-nitro-egress.pem") or (t.startswith("sbx-nitro-egress-") and t.endswith(".pem")):
                     os.unlink(p)
+        elif entry.startswith("sbx-nitro-egress-") and entry.endswith(".pem"):
+            with suppress(OSError):
+                os.unlink(p)
 
     if new_pem:
         if has_escape(tdir := os.path.dirname(trusted)):
@@ -1222,16 +1227,33 @@ def sync_egress_ca_py(root: str, src: str = "", pre_hash: str = "") -> int:
         os.makedirs(tdir, exist_ok=True)
         if not in_root(tdir) or not write_atomic_nofollow(trusted, new_pem + "\n"):
             return 2
-        h = pre_hash_lc if re.fullmatch(r"[0-9a-f]{8}", pre_hash_lc) else subprocess.run(["openssl", "x509", "-noout", "-subject_hash", "-in", trusted], check=True, capture_output=True, text=True).stdout.strip()
-        if not h:
-            return 1
+        certs = [c.strip() for c in re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", new_pem, flags=re.S)]
+        if not certs:
+            certs = [new_pem]
         if os.path.lexists(pem_link):
             os.unlink(pem_link)
         os.symlink(os.path.relpath(trusted, certs_dir), pem_link)
-        n = 0
-        while os.path.lexists(os.path.join(certs_dir, f"{h}.{n}")):
-            n += 1
-        os.symlink("sbx-nitro-egress.pem", os.path.join(certs_dir, f"{h}.{n}"))
+        if len(certs) == 1:
+            h = pre_hash_lc if re.fullmatch(r"[0-9a-f]{8}", pre_hash_lc) else subprocess.run(["openssl", "x509", "-noout", "-subject_hash", "-in", trusted], check=True, capture_output=True, text=True).stdout.strip()
+            if not h:
+                return 1
+            n = 0
+            while os.path.lexists(os.path.join(certs_dir, f"{h}.{n}")):
+                n += 1
+            os.symlink("sbx-nitro-egress.pem", os.path.join(certs_dir, f"{h}.{n}"))
+        else:
+            for idx, cert_pem in enumerate(certs):
+                h = subprocess.run(["openssl", "x509", "-noout", "-subject_hash"], input=(cert_pem + "\n").encode("utf-8"), check=True, capture_output=True).stdout.decode("utf-8", errors="replace").strip()
+                if not h:
+                    return 1
+                part_name = f"sbx-nitro-egress-{idx}.pem"
+                part_path = os.path.join(certs_dir, part_name)
+                if not write_atomic_nofollow(part_path, cert_pem + "\n"):
+                    return 2
+                n = 0
+                while os.path.lexists(os.path.join(certs_dir, f"{h}.{n}")):
+                    n += 1
+                os.symlink(part_name, os.path.join(certs_dir, f"{h}.{n}"))
         cleaned += f"\n# BEGIN sbx-nitro-egress\n{new_pem}\n# END sbx-nitro-egress\n"
     else:
         for p in (trusted, pem_link):

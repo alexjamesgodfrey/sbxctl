@@ -74,6 +74,7 @@ export interface StandbyClaimContext {
     readonly edgeSidecar?: SidecarSpec
     readonly customSidecars: ReadonlyArray<SidecarSpec>
     readonly builtCustomSidecars: ReadonlyArray<ReadonlyArray<KubeObject>>
+    readonly extraCaCerts?: ReadonlyArray<string>
     readonly sharedEgressRoutes?: Readonly<Record<string, ReadonlyArray<readonly [string, string]>>>
     readonly prefetchedSecrets: ReadonlyMap<string, Readonly<Record<string, string>>>
     readonly restoreParts: { readonly restoreJson: string; readonly restoreMetaJson: string }
@@ -238,6 +239,7 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       sidecars: request.spec.sidecars,
       sharedProxyInfo: currentSharedProxyInfo(),
       ...(sb.sharedEgressRoutes ? { sharedEgressRoutes: sb.sharedEgressRoutes } : {}),
+      ...(sb.extraCaCerts?.length ? { extraCaCerts: sb.extraCaCerts } : {}),
       useSharedNode: useSharedNodeProxy,
       useSharedSnap: useSharedSnapshotProxy,
       ...(opts.serviceIps ? { serviceIps: opts.serviceIps } : {}),

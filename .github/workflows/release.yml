@@ -82,6 +82,13 @@ jobs:
           bun-version: "1.4.4"
       - if: steps.which.outputs.tag
         run: bun install --frozen-lockfile --os='*' --cpu='*'
+      - name: Use Homebrew Python 3 when installed
+        if: steps.which.outputs.tag
+        run: |
+          py_bin=$(python3 -c 'import glob, re; c=glob.glob("/opt/homebrew/opt/python@3.*/libexec/bin")+glob.glob("/usr/local/opt/python@3.*/libexec/bin"); c.sort(key=lambda p: [int(n) for n in re.findall(r"\d+", p)], reverse=True); print(c[0] if c else "")' 2>/dev/null || true)
+          if [ -n "$py_bin" ] && [ -x "$py_bin/python3" ]; then
+            echo "$py_bin" >> "$GITHUB_PATH"
+          fi
       - if: steps.which.outputs.tag
         # The runner is slower than a laptop: a test that runs sbx many times gets more time.
         run: bun test --timeout 30000

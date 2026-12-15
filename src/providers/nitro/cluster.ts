@@ -406,7 +406,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return snap.nodes && snap.pods ? { nodes: snap.nodes, pods: snap.pods, fetchedAtMs: snap.fetchedAtMs, ...(snap.podsResourceVersion ? { podsResourceVersion: snap.podsResourceVersion } : {}) } : null
   }
 
-  const { withPreferNode, fence, sidecarObjects, ensureRuntimeConfigMap, standbyPodSpec, coldAgentPodSpec } = createPodBuilders({ config, ns, aws, apply })
+  const { withPreferNode, fence, sidecarObjects, egressAllowlistObjects, egressOnlyPolicy, ensureRuntimeConfigMap, standbyPodSpec, coldAgentPodSpec } = createPodBuilders({ config, ns, aws, apply })
 
   const runPodExec = async (
     podName: string,
@@ -653,6 +653,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     sharedProxies.ensureProxyRestartHook(sched)
     const edgeSidecar = spec.sidecars.find((s) => s.name === "edge")
     const customSidecars = spec.sidecars.filter((s) => s.name !== "edge")
+    const allowOnly = Boolean(spec.outbound?.only)
 
     const assertNotInUse = (existing: ReadonlyArray<KubeObject>) => {
       const liveExisting = existing.find((p) => {
@@ -800,10 +801,25 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const blobCacheRes = blobCacheP ? await blobCacheP : null
     const blobCacheInfo = blobCacheRes?.ok ? blobCacheRes.value : null
     const lifetime = request.timeoutSeconds > 0 ? request.timeoutSeconds + 600 : 0
-    const [builtCustomSidecars, sharedEgressRoutes] = await Promise.all([
+    const [builtCustomSidecarResults, sharedEgressRoutes] = await Promise.all([
       Promise.all(customSidecars.map((side, i) => sidecarObjects(pod, side, customSidecarImages[i]!, arch, lifetime))),
       spec.egress.length ? aws.resolveEgressRoutes(spec.egress) : Promise.resolve(undefined),
     ])
+    const builtCustomSidecars = builtCustomSidecarResults.map((r) => r.objects)
+    const builtEgressAllowlist = allowOnly
+      ? egressAllowlistObjects({
+          pod,
+          arch,
+          lifetimeSeconds: lifetime,
+          allow: spec.outbound?.allow ?? [],
+          routes: sharedEgressRoutes ?? {},
+          sidecars: spec.sidecars,
+        })
+      : null
+    const extraCaCerts = [
+      ...builtCustomSidecarResults.flatMap((r) => (r.caCert ? [r.caCert] : [])),
+      ...(builtEgressAllowlist?.caCert ? [builtEgressAllowlist.caCert] : []),
+    ]
 
     const wantedImgHash = createHash("sha256").update(image).digest("hex").slice(0, 16)
     const baseSnapshotKey = restore ? (restore.base?.dataKey ?? restore.dataKey) : undefined
@@ -893,11 +909,12 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       releaseDecisionLeases(decision)
       throw fail(`shared Nitro proxies (snapshot-proxy / node-proxy / agent-master) are not installed or ready on ${config.description}: deploy/update infra/nitro in sbxctl's repository and run \`sbx doctor\``)
     }
-    if ((edgeSidecar || spec.egress.length > 0) && !flags.useSharedNodeProxy) {
+    if ((edgeSidecar || (!allowOnly && spec.egress.length > 0)) && !flags.useSharedNodeProxy) {
       releaseDecisionLeases(decision)
       throw fail(`shared node-proxy (edge/egress) is required for ${edgeSidecar ? "edge" : "egress"} on ${config.description}: deploy/update infra/nitro in sbxctl's repository and run \`sbx doctor\``)
     }
 
+    const useSharedNode = flags.useSharedNodeProxy && Boolean(edgeSidecar || (!allowOnly && spec.egress.length > 0))
     const nowMs = Date.now()
     const newestFirst = (items: ReadonlyArray<KubeObject>) =>
       [...items].sort((a, b) => Date.parse(String(b.metadata?.creationTimestamp ?? "")) - Date.parse(String(a.metadata?.creationTimestamp ?? "")))
@@ -906,8 +923,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       ...(item.spec?.nodeName ? { nodeName: String(item.spec.nodeName) } : {}),
       createdAtMs: Date.parse(String(item.metadata?.creationTimestamp ?? "")) || 0,
     })
-    const readyStandby = newestFirst(standbyPods.filter((item) => isReadyStandbyMatch(item, planReq, nowMs)))
-    const readyHolds = newestFirst(holdPods.filter((item) => isReadyHoldMatch(item, planReq, nowMs)))
+    const readyStandby = allowOnly ? [] : newestFirst(standbyPods.filter((item) => isReadyStandbyMatch(item, planReq, nowMs)))
+    const readyHolds = allowOnly ? [] : newestFirst(holdPods.filter((item) => isReadyHoldMatch(item, planReq, nowMs)))
     const scheduleReq: ScheduleRequest = {
       podName: pod,
       app: config.app,
@@ -1002,7 +1019,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         ...(restore ? { restore } : {}),
         ...(edgeSidecar ? { edgeSidecar } : {}),
         ...(placeholderAkid ? { placeholderAkid } : {}),
-        ...(sharedEgressRoutes ? { egressRoutes: sharedEgressRoutes } : {}),
+        ...(!allowOnly && sharedEgressRoutes ? { egressRoutes: sharedEgressRoutes } : {}),
         nodeProxyByNode: proxyMaps.nodeProxyByNode,
         snapshotProxyByNode: proxyMaps.snapshotProxyByNode,
         prefetchedSecrets,
@@ -1044,7 +1061,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       }
 
       const masterKey = sharedProxyInfo.agentMasterKey!
-      const hasCustomCompanions = customSidecars.length > 0
+      const hasCustomCompanions = customSidecars.length > 0 || allowOnly
       // Only wait on pre-existing Terminating/stopped pods before standby claim when this request
       // creates deterministic companion resources on the same sandbox key (which would 409). For
       // normal shared-proxy claims, warm standby picks a fresh `warm-*` pod with no name collision.
@@ -1086,10 +1103,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           ...(restore ? { restore } : {}), ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
           reportedBlobs, lifetime, effectiveEnv, ...(placeholderAkid ? { placeholderAkid } : {}),
           ...(edgeSidecar ? { edgeSidecar } : {}), customSidecars, builtCustomSidecars,
-          ...(sharedEgressRoutes ? { sharedEgressRoutes } : {}), prefetchedSecrets, restoreParts,
+          ...(extraCaCerts.length ? { extraCaCerts } : {}),
+          ...(!allowOnly && sharedEgressRoutes ? { sharedEgressRoutes } : {}), prefetchedSecrets, restoreParts,
         },
-        proxy: { sharedProxyInfo, ...flags, proxyMaps },
-        plan: { standbyPods, holdPods, planReq, standbyOrderIndex, holdOrderIndex, ...(decision?.topNode ? { targetNode: decision.topNode } : {}), activeStandbyLeaseRef },
+        proxy: { sharedProxyInfo, useSharedSnapshotProxy: flags.useSharedSnapshotProxy, useSharedNodeProxy: useSharedNode, hasAgentGateway: flags.hasAgentGateway, proxyMaps },
+        plan: { standbyPods: allowOnly ? [] : standbyPods, holdPods: allowOnly ? [] : holdPods, planReq, standbyOrderIndex, holdOrderIndex, ...(decision?.topNode ? { targetNode: decision.topNode } : {}), activeStandbyLeaseRef },
         deps: {
           k8s, sched, sharedProxies, pendingClaimPatches, listPods, buildDirectRestoreForNode, applyCustomCompanions,
           fence, withPreferNode, registerPodSessions, runPodExec, releaseActiveStandbyLease, releaseAllEvictLeases,
@@ -1156,14 +1174,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const localityAffinity = buildLocalityNodeAffinity(finalDecision?.preferredNodes ?? [])
       const agentNonce = randomBytes(16).toString("hex")
       const { podToken, podTokenHash } = derivePodAgentToken(masterKey, ns, pod, agentNonce)
-      const customObjs = builtCustomSidecars.flat().map((o) => withPreferNode(o, targetNode))
+      const customObjs = [...builtCustomSidecars.flat(), ...(builtEgressAllowlist?.objects ?? [])].map((o) => withPreferNode(o, targetNode))
       const { companionServices, companionPodNames, secretPromises, chainedPodPs } = applyCustomCompanions(customObjs)
       const hasCustomSidecars = companionPodNames.length > 0
 
       const coldPod = coldAgentPodSpec({
         podName: pod, boot, image, arch, cpu: request.cpu, memoryMiB: request.memoryMiB, lifetimeSeconds: request.timeoutSeconds, diskMode,
         ...(legacyDisk ? { legacyDisk } : {}), ...(reserveKey ? { reserveKey } : {}), ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
-        agentNonce, podTokenHash, hasCustomSidecars, ...(claimedHoldNode ? { claimedHoldNode } : {}), ...(localityAffinity ? { localityAffinity } : {}),
+        agentNonce, podTokenHash, hasCustomSidecars, ...(allowOnly ? { egressOnly: true } : {}), ...(claimedHoldNode ? { claimedHoldNode } : {}), ...(localityAffinity ? { localityAffinity } : {}),
       })
 
       const holdNodeHasHeadroom = Boolean(claimedHoldNode && finalDecision?.preferredNodes.some((n) => n.nodeName === claimedHoldNode))
@@ -1174,7 +1192,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const [podRes, createdServices] = await Promise.all([
         settled(holdNodeHasHeadroom || !releaseHoldP ? createPod(coldPod, true) : releaseHoldP.then(() => createPod(coldPod, true))),
         Promise.all(companionServices.map((svc) => k8s.createOrApply(svc))),
-        customObjs.some((o) => o.kind === "Pod") ? k8s.createOrApply(fence(pod)) : Promise.resolve(null),
+        customObjs.some((o) => o.kind === "Pod") ? k8s.createOrApply(fence(pod, allowOnly)) : Promise.resolve(null),
+        allowOnly ? k8s.createOrApply(egressOnlyPolicy(pod, spec.outbound?.allow ?? [])) : Promise.resolve(null),
         Promise.all([...secretPromises.values()]),
         ...(holdNodeHasHeadroom && releaseHoldP ? [releaseHoldP] : []),
       ])
@@ -1199,20 +1218,57 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const exitId = `${pod}-${boot}-exit`
       const [coldDirectRestoreJson, registeredProxies, bundleRes] = await Promise.all([
         buildDirectRestoreForNode(scheduledNode),
-        registerPodSessions({ podName: pod, podUid, podIp, nodeName: scheduledNode, snapToken, exitId, registerSnapshot: true, registerNode: flags.useSharedNodeProxy }),
+        registerPodSessions({ podName: pod, podUid, podIp, nodeName: scheduledNode, snapToken, exitId, registerSnapshot: true, registerNode: useSharedNode }),
         bundleB64P ?? Promise.resolve(null),
       ])
       if (bundleRes && !bundleRes.ok) throw bundleRes.error
       const bundleB64 = bundleRes?.ok && bundleRes.value ? bundleRes.value : undefined
       const serviceIps = new Map(createdServices.map((s) => [String(s.metadata?.name ?? ""), String(s.spec?.clusterIP ?? "")]))
+      const perPodEgressIp = allowOnly ? serviceIps.get(`${pod}-egress`) : undefined
+      const perPodEgressDomains = allowOnly && sharedEgressRoutes ? Object.keys(sharedEgressRoutes) : undefined
+      const claimEnv: Record<string, string> = { ...effectiveEnv }
+      if (perPodEgressIp) {
+        const proxyUrl = `http://${perPodEgressIp}:3128`
+        const noProxyList = [
+          ...(effectiveEnv.NO_PROXY ? effectiveEnv.NO_PROXY.split(",").map((s) => s.trim()).filter(Boolean) : []),
+          "localhost",
+          "127.0.0.1",
+          "::1",
+          ".cluster.local",
+          ".svc",
+          sharedProxyInfo.snapshotSvcIp ?? "",
+          ...(edgeSidecar && sharedProxyInfo.edgeSvcIp ? [sharedProxyInfo.edgeSvcIp] : []),
+          perPodEgressIp,
+          ...customSidecars.flatMap((side) => {
+            const ip = serviceIps.get(`${pod}-${k8sName(side.name)}`)
+            return [side.name, ...(ip ? [ip] : []), ...(side.domains ?? [])]
+          }),
+          ...(perPodEgressDomains ?? []),
+        ]
+        const noProxyStr = [...new Set(noProxyList.filter(Boolean))].join(",")
+        Object.assign(claimEnv, {
+          HTTP_PROXY: proxyUrl,
+          HTTPS_PROXY: proxyUrl,
+          ALL_PROXY: proxyUrl,
+          NO_PROXY: noProxyStr,
+          http_proxy: proxyUrl,
+          https_proxy: proxyUrl,
+          all_proxy: proxyUrl,
+          no_proxy: noProxyStr,
+        })
+      }
       const claimPayloadObj = assembleClaimPayload({
-        pod, sidecars: spec.sidecars, sharedProxyInfo, ...(sharedEgressRoutes ? { sharedEgressRoutes } : {}),
-        useSharedNode: flags.useSharedNodeProxy, useSharedSnap: flags.useSharedSnapshotProxy, serviceIps,
+        pod, sidecars: spec.sidecars, sharedProxyInfo,
+        ...(!allowOnly && sharedEgressRoutes ? { sharedEgressRoutes } : {}),
+        ...(perPodEgressIp ? { perPodEgressIp } : {}),
+        ...(perPodEgressDomains?.length ? { perPodEgressDomains } : {}),
+        ...(extraCaCerts.length ? { extraCaCerts } : {}),
+        useSharedNode, useSharedSnap: flags.useSharedSnapshotProxy, serviceIps,
         diskMode, diskGib: config.diskGiB, exitId, restoreCompression: restore?.compression ?? "",
         restoreJson: restoreParts.restoreJson, restoreMetaJson: restoreParts.restoreMetaJson, timeoutSeconds: request.timeoutSeconds,
         token: snapToken, directRestoreJson: coldDirectRestoreJson,
         ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}), ...(bundleB64 ? { bundleB64 } : {}),
-        env: effectiveEnv, command: request.command,
+        env: claimEnv, command: request.command,
       })
 
       const existingClusterGateway = sharedProxies.pickReadyNodeProxy(scheduledNode)

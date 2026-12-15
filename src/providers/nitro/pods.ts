@@ -6,7 +6,9 @@ import { createHash, randomBytes } from "node:crypto"
 import type { SidecarSpec } from "../../core/plugin.ts"
 import { derivePodAgentToken } from "./agent-client.ts"
 import type { AwsServices } from "./aws.ts"
+import { generateEphemeralCa } from "./aws.ts"
 import agentPy from "./guest/agent.py" with { type: "text" }
+import egressAllowlistPy from "./guest/egress-allowlist.py" with { type: "text" }
 import launchDiskSh from "./guest/launch-disk.sh" with { type: "text" }
 import launchRestoreSh from "./guest/launch-restore.sh" with { type: "text" }
 import launchSnapshotSh from "./guest/launch-snapshot.sh" with { type: "text" }
@@ -15,6 +17,64 @@ import layerPy from "./guest/layer.py" with { type: "text" }
 import { BASE_SNAPSHOT_ANN, buildLocalityNodeAffinity, buildRequiredNodeAffinity } from "./scheduling.ts"
 import { AGENT_NONCE_ANN, RESERVATION_KEY, SHARED_PROXY_ANN, type NitroConfig } from "./types.ts"
 import { k8sName, type KubeObject } from "./util.ts"
+
+const EGRESS_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-trixie"
+
+const ipv4ToInt = (ip: string): number | null => {
+  const parts = ip.split(".")
+  if (parts.length !== 4) return null
+  let out = 0
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null
+    const n = Number(p)
+    if (n > 255) return null
+    out = ((out << 8) | n) >>> 0
+  }
+  return out
+}
+
+const ipv4Range = (cidr: string): readonly [number, number] | null => {
+  const [ipStr, prefixStr] = cidr.split("/")
+  if (!ipStr || !prefixStr || !/^\d+$/.test(prefixStr)) return null
+  const prefix = Number(prefixStr)
+  const ip = ipv4ToInt(ipStr)
+  if (ip === null || prefix < 0 || prefix > 32) return null
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
+  const start = (ip & mask) >>> 0
+  const end = (start | (~mask >>> 0)) >>> 0
+  return [start, end]
+}
+
+const RESERVED_V4_RANGES = [
+  "0.0.0.0/8",
+  "10.0.0.0/8",
+  "100.64.0.0/10",
+  "127.0.0.0/8",
+  "169.254.0.0/16",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "224.0.0.0/4",
+  "240.0.0.0/4",
+].map((c) => ipv4Range(c)!)
+
+const isPublicAllowCidr = (entry: string): boolean => {
+  if (!entry.includes("/")) return false
+  const [ipStr, prefixStr] = entry.split("/")
+  if (!ipStr || !prefixStr || !/^\d+$/.test(prefixStr)) return false
+  if (entry.includes(".")) {
+    const r = ipv4Range(entry)
+    if (!r) return false
+    const [start, end] = r
+    return !RESERVED_V4_RANGES.some(([rs, re]) => start <= re && end >= rs)
+  }
+  const prefix = Number(prefixStr)
+  if (!ipStr.includes(":") || prefix <= 0 || prefix > 128) return false
+  const low = ipStr.toLowerCase()
+  if (low === "::" || low === "::1" || low.startsWith("fc") || low.startsWith("fd") || low.startsWith("fe8") || low.startsWith("fe9") || low.startsWith("fea") || low.startsWith("feb") || low.startsWith("ff") || low.startsWith("::ffff:")) {
+    return false
+  }
+  return true
+}
 
 export { k8sName } from "./util.ts"
 
@@ -150,26 +210,40 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
   const withPreferNode = (obj: KubeObject, nodeName?: string): KubeObject =>
     obj.kind === "Pod" && nodeName ? { ...obj, spec: { ...obj.spec, ...preferNodeAffinity(nodeName) } } : obj
 
-  const fence = (pod: string): KubeObject => ({
+  const fence = (pod: string, allowEgressProxy = false): KubeObject => ({
     apiVersion: "networking.k8s.io/v1",
     kind: "NetworkPolicy",
     metadata: meta(pod, pod, "fence"),
     spec: {
       podSelector: { matchLabels: { [SANDBOX]: pod }, matchExpressions: [{ key: ROLE, operator: "In", values: ["sidecar", "egress", "snapshot"] }] },
       policyTypes: ["Ingress"],
-      ingress: [{ from: [{ podSelector: { matchLabels: { [SANDBOX]: pod, [ROLE]: "sandbox" } } }] }],
+      ingress: [
+        {
+          from: [
+            { podSelector: { matchLabels: { [SANDBOX]: pod, [ROLE]: "sandbox" } } },
+            ...(allowEgressProxy ? [{ podSelector: { matchLabels: { [SANDBOX]: pod, [ROLE]: "egress" } } }] : []),
+          ],
+        },
+      ],
     },
   })
 
-  const sidecarObjects = async (pod: string, side: SidecarSpec, image: string, arch: string, lifetimeSeconds: number): Promise<KubeObject[]> => {
+  const sidecarObjects = async (pod: string, side: SidecarSpec, image: string, arch: string, lifetimeSeconds: number): Promise<{ readonly objects: KubeObject[]; readonly caCert?: string }> => {
     const name = `${pod}-${k8sName(side.name)}`
     const values: Record<string, string> = { ...(side.env ?? {}) }
     for (const map of await Promise.all((side.secrets ?? []).map((s) => aws.readSecret(s)))) Object.assign(values, map)
+    let caCert: string | undefined
+    if (side.ca) {
+      const ca = generateEphemeralCa(`${name} sidecar`)
+      values.SBX_EGRESS_CA_CERT = ca.caCert
+      values.SBX_EGRESS_CA_KEY = ca.caKey
+      caCert = ca.caCert
+    }
     const ports = side.ports?.length ? side.ports : [443]
     const identityVol = side.identityToken
       ? { volumes: [{ name: "identity", projected: { sources: [{ serviceAccountToken: { audience: "sts.amazonaws.com", expirationSeconds: 3600, path: "token" } }] } }] }
       : {}
-    return [
+    const objects: KubeObject[] = [
       { apiVersion: "v1", kind: "Secret", metadata: meta(name, pod, "sidecar"), type: "Opaque", stringData: values },
       {
         apiVersion: "v1",
@@ -205,7 +279,102 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
         }),
       },
     ]
+    return { objects, ...(caCert ? { caCert } : {}) }
   }
+
+  const egressAllowlistObjects = (opts: {
+    readonly pod: string
+    readonly arch: string
+    readonly lifetimeSeconds: number
+    readonly allow: ReadonlyArray<string>
+    readonly routes: Readonly<Record<string, ReadonlyArray<readonly [string, string]>>>
+    readonly sidecars: ReadonlyArray<SidecarSpec>
+  }): { readonly objects: KubeObject[]; readonly caCert?: string } => {
+    const name = `${opts.pod}-egress`
+    const hasHeaderRoutes = Object.keys(opts.routes).length > 0
+    const ca = hasHeaderRoutes ? generateEphemeralCa(`${opts.pod} egress`) : null
+    const sidecarRoutes: Record<string, string> = {}
+    for (const side of opts.sidecars) {
+      const targetPort = side.ports?.[0] ?? 443
+      for (const domain of side.domains ?? []) {
+        sidecarRoutes[domain.toLowerCase()] = `${opts.pod}-${k8sName(side.name)}.${ns}.svc.cluster.local:${targetPort}`
+      }
+    }
+    const servicePorts = [
+      ...(hasHeaderRoutes ? [{ name: "https", port: 443, targetPort: 443 }] : []),
+      { name: "proxy", port: 3128, targetPort: 3128 },
+    ]
+    const cfg: Record<string, unknown> = {
+      listen: "0.0.0.0",
+      port: 443,
+      ...(ca ? { ca_cert: ca.caCert, ca_key: ca.caKey } : {}),
+      routes: opts.routes,
+      allow_only: true,
+      proxy_port: 3128,
+      allow: [...opts.allow],
+      ...(Object.keys(sidecarRoutes).length ? { sidecar_routes: sidecarRoutes } : {}),
+    }
+    const objects: KubeObject[] = [
+      {
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: meta(name, opts.pod, "egress"),
+        type: "Opaque",
+        stringData: { "config.json": JSON.stringify(cfg), "egress.py": egressAllowlistPy },
+      },
+      {
+        apiVersion: "v1",
+        kind: "Service",
+        metadata: meta(name, opts.pod, "egress"),
+        spec: { selector: { "sbxctl.dev/pod": name }, ports: servicePorts },
+      },
+      {
+        apiVersion: "v1",
+        kind: "Pod",
+        metadata: { ...meta(name, opts.pod, "egress", { "sbxctl.dev/pod": name }), annotations: POD_ANNOTATIONS },
+        spec: podSpec(opts.arch, opts.lifetimeSeconds, {
+          terminationGracePeriodSeconds: GONE_AT_ONCE,
+          containers: [
+            {
+              name: "egress",
+              image: EGRESS_IMAGE,
+              command: ["python3", "/etc/sbx-egress/egress.py", "/etc/sbx-egress/config.json"],
+              volumeMounts: [{ name: "config", mountPath: "/etc/sbx-egress", readOnly: true }],
+              ports: servicePorts.map((p) => ({ containerPort: p.targetPort })),
+              resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "256Mi" } },
+            },
+          ],
+          volumes: [{ name: "config", secret: { secretName: name, defaultMode: 0o440 } }],
+        }),
+      },
+    ]
+    return { objects, ...(ca ? { caCert: ca.caCert } : {}) }
+  }
+
+  const egressOnlyPolicy = (pod: string, allow: ReadonlyArray<string>): KubeObject => ({
+    apiVersion: "networking.k8s.io/v1",
+    kind: "NetworkPolicy",
+    metadata: meta(`${pod}-egress-only`, pod, "egress-only"),
+    spec: {
+      podSelector: { matchLabels: { [SANDBOX]: pod, [ROLE]: "sandbox" } },
+      policyTypes: ["Egress"],
+      egress: [
+        { to: [{ podSelector: { matchLabels: { [SANDBOX]: pod } } }] },
+        {
+          to: [
+            { ipBlock: { cidr: "172.20.0.10/32" } },
+            { ipBlock: { cidr: "169.254.20.10/32" } },
+            { ipBlock: { cidr: "169.254.169.253/32" } },
+            { ipBlock: { cidr: "10.0.0.0/8" } },
+            { ipBlock: { cidr: "172.16.0.0/12" } },
+            { ipBlock: { cidr: "192.168.0.0/16" } },
+          ],
+          ports: [{ protocol: "UDP", port: 53 }, { protocol: "TCP", port: 53 }],
+        },
+        ...allow.filter(isPublicAllowCidr).map((cidr) => ({ to: [{ ipBlock: { cidr } }] })),
+      ],
+    },
+  })
 
   let runtimeCmEnsured = false
   let runtimeCmInFlight: Promise<string> | null = null
@@ -345,6 +514,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     readonly agentNonce: string
     readonly podTokenHash: string
     readonly hasCustomSidecars: boolean
+    readonly egressOnly?: boolean
     readonly claimedHoldNode?: string
     readonly localityAffinity?: KubeObject | null
   }): KubeObject => {
@@ -368,7 +538,11 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
       apiVersion: "v1",
       kind: "Pod",
       metadata: {
-        ...meta(opts.podName, opts.podName, "sandbox", { [BOOT]: opts.boot, ...(opts.reserveKey ? { [RESERVATION_KEY]: opts.reserveKey } : {}) }),
+        ...meta(opts.podName, opts.podName, "sandbox", {
+          [BOOT]: opts.boot,
+          ...(opts.reserveKey ? { [RESERVATION_KEY]: opts.reserveKey } : {}),
+          ...(opts.egressOnly ? { "sbxctl.dev/egress": "only" } : {}),
+        }),
         annotations: {
           ...POD_ANNOTATIONS,
           ...(opts.baseSnapshotKey ? { [BASE_SNAPSHOT_ANN]: opts.baseSnapshotKey } : {}),
@@ -403,6 +577,8 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     withPreferNode,
     fence,
     sidecarObjects,
+    egressAllowlistObjects,
+    egressOnlyPolicy,
     ensureRuntimeConfigMap,
     standbyPodSpec,
     coldAgentPodSpec,

@@ -119,6 +119,9 @@ export const buildSharedHostsAndUrls = (opts: {
   readonly useSharedNode: boolean
   readonly useSharedSnap: boolean
   readonly serviceIps?: ReadonlyMap<string, string>
+  readonly perPodEgressIp?: string
+  readonly perPodEgressDomains?: ReadonlyArray<string>
+  readonly extraCaCerts?: ReadonlyArray<string>
 }): {
   readonly hosts: string[]
   readonly snapshotUrl: string
@@ -132,24 +135,31 @@ export const buildSharedHostsAndUrls = (opts: {
   }
   const hosts: string[] = []
   for (const side of opts.sidecars) {
+    const names = [side.name, ...(side.domains ?? [])].join(" ")
     hosts.push(
       opts.useSharedNode && side.name === "edge"
-        ? `${opts.sharedProxyInfo!.edgeSvcIp!} edge # sbx-nitro`
-        : `${address(`${opts.pod}-${k8sName(side.name)}`)} ${side.name} # sbx-nitro`,
+        ? `${opts.sharedProxyInfo!.edgeSvcIp!} ${names} # sbx-nitro`
+        : `${address(`${opts.pod}-${k8sName(side.name)}`)} ${names} # sbx-nitro`,
     )
   }
-  if (opts.useSharedNode && opts.sharedEgressRoutes) {
+  if (opts.perPodEgressIp && opts.perPodEgressDomains?.length) {
+    hosts.push(`${opts.perPodEgressIp} ${opts.perPodEgressDomains.join(" ")} # sbx-nitro`)
+  } else if (opts.useSharedNode && opts.sharedEgressRoutes) {
     const domains = Object.keys(opts.sharedEgressRoutes)
     if (domains.length) hosts.push(`${opts.sharedProxyInfo!.egressSvcIp!} ${domains.join(" ")} # sbx-nitro`)
   }
   if (!opts.useSharedSnap || !opts.sharedProxyInfo?.snapshotSvcIp) {
     throw fail("shared snapshot-proxy Service is not available on cluster")
   }
+  const baseCa = opts.useSharedNode ? (opts.sharedProxyInfo.egressCaCert ?? "") : ""
+  const extra = (opts.extraCaCerts ?? []).map((c) => c.trim()).filter(Boolean)
+  const combinedCa = [baseCa.trim(), ...extra].filter(Boolean).join("\n")
+  const singleSharedCaOnly = extra.length === 0 && Boolean(baseCa)
   return {
     hosts,
     snapshotUrl: `http://${opts.sharedProxyInfo.snapshotSvcIp}:8080`,
-    egressCaCrt: opts.useSharedNode ? (opts.sharedProxyInfo.egressCaCert ?? "") : "",
-    egressCaHash: opts.useSharedNode ? (opts.sharedProxyInfo.egressCaHash ?? "") : "",
+    egressCaCrt: combinedCa,
+    egressCaHash: singleSharedCaOnly ? (opts.sharedProxyInfo.egressCaHash ?? "") : "",
   }
 }
 
@@ -199,6 +209,9 @@ export const assembleClaimPayload = (opts: {
   readonly useSharedNode: boolean
   readonly useSharedSnap: boolean
   readonly serviceIps?: ReadonlyMap<string, string>
+  readonly perPodEgressIp?: string
+  readonly perPodEgressDomains?: ReadonlyArray<string>
+  readonly extraCaCerts?: ReadonlyArray<string>
   readonly diskMode: string
   readonly diskGib: number
   readonly exitId: string

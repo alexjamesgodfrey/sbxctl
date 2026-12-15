@@ -42,7 +42,7 @@ import { discover } from "../auth/oidc.ts"
 import type { Identity } from "../core/auth.ts"
 import type { Gateway, ProfileConfig } from "../core/config.ts"
 import { publishedPorts, type PublishedPort } from "../core/plugin.ts"
-import { account } from "../core/shared.ts"
+import { account, sameOwner } from "../core/shared.ts"
 import type { Sandbox } from "../core/state.ts"
 import { forwardSecret, GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
 
@@ -816,6 +816,9 @@ export const gateway = (deps: GatewayDeps) => {
     if ("ambiguous" in target) return page("More than one sandbox", `<p>${escape(target.ambiguous)}.</p>`, 409)
     // Signed in with another profile (the host had no sandbox then): this one's people decide.
     if (session.pr !== target.profile.name) return signIn()
+    if (!identity.admin && target.profile.settings.visibility === "owner" && !sameOwner(target.sandbox.owner, identity.person)) {
+      return wantsPage(request) ? page("No such sandbox", `<p>there is no sandbox port at ${escape(host)}.</p>`, 404) : plain(`there is no sandbox port at ${host}`, 404)
+    }
     const key = `${target.profile.name}/${target.sandbox.name}`
     const state = waking.get(key)
     if (state?.error) {

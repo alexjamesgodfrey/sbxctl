@@ -29,6 +29,8 @@ export interface RequestContext {
   readonly onStdout?: (chunk: string) => void
   readonly onStderr?: (chunk: string) => void
   readonly onBootEvent?: (event: string) => void
+  /** Non-persisted per-request context passed to plugins for this request only. */
+  readonly requestContext?: Readonly<Record<string, string>>
 }
 
 const storage = new AsyncLocalStorage<RequestContext>()
@@ -54,6 +56,20 @@ export const runWithQuietStdout = <A>(fn: () => A): A | undefined => {
   const ctx = storage.getStore()
   if (!ctx) return undefined
   return storage.run({ ...ctx, quiet: true }, fn)
+}
+
+export const currentSandboxRequestContext = (): Readonly<Record<string, string>> | undefined => {
+  const ctx = storage.getStore()?.requestContext
+  if (ctx) return ctx
+  const raw = envOf("SBX_REQUEST_CONTEXT")
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, string>
+  } catch {
+    return undefined
+  }
+  return undefined
 }
 
 /** Read an environment variable, preferring the active in-process request's overrides. */

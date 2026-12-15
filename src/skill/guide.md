@@ -5,27 +5,10 @@ read or change its configuration.
 
 ## What you are working with
 
-- **A sandbox** is a dev machine in the cloud that lasts: a name, its main repo cloned into
-  `/work/<repo>` (and any others it has, each in `/work/<name>` beside it), and whatever the profile puts in it (coding agents, a T3 server, a Rex server).
-  It is **awake** (running, and billed) or **asleep** (stopped, its disk kept as a snapshot, which
-  costs next to nothing). Waking takes seconds and brings back everything on disk. Processes do
-  not survive a sleep.
-- **A profile** is one work context: the account sandboxes run in (Modal, exe.dev or AWS Nitro Sandboxes; or local
-  Docker, where a sandbox is a container on this machine and nothing is billed), how they are
-  reached (Tailscale or ssh), credentials and settings. Every sandbox belongs
-  to one profile. A command on an existing sandbox uses that sandbox's profile; a new sandbox goes
-  into `-p PROFILE`, else the default profile.
-- **A provider** is where a profile's sandboxes run. Most profiles have one. One that has several
-  (`providers` in `sbx profile ls --json`) makes a new sandbox on its own, the first, unless
-  `--provider NAME` names another: `sbx up api --provider nitro`. A sandbox stays on the provider
-  it was made on (`provider` in `sbx ls --json`), and every later command on it finds that by
-  itself: never pass `--provider` for a sandbox that exists.
-- **The broker host** is the machine `sbx` runs on, usually the person's own computer. It holds the
-  configuration, the list of sandboxes and the provider's credentials. Inside a sandbox there is
-  another, smaller `sbx`, the sandbox's own: it searches stored sessions, says what the sandbox
-  is doing, and can set when that one sandbox wakes and put it to sleep; it can't make, wake or
-  remove anything. **You are inside a sandbox when `/run/sbx/guest.json` exists**: then read
-  `sbx skill show commands`, "Inside a sandbox", before anything here.
+- **A sandbox** is a persistent cloud dev VM/container: a name, main repo in `/work/<repo>` (and extras in `/work/<name>`), and profile tools (agents, T3, Rex). It is **awake** (running, billed) or **asleep** (stopped, disk snapshotted). Processes do not survive sleep.
+- **A profile** is a work context (provider: Modal, exe.dev, AWS Nitro, or local Docker; network: Tailscale or ssh; credentials and settings). Existing sandboxes use their recorded profile; new ones use `-p PROFILE` or the default.
+- **A provider** runs a profile's sandboxes. A sandbox stays on the provider it was made on (`provider` in `sbx ls --json`), so pass `--provider NAME` only when creating a new one.
+- **The broker host** is where `sbx` runs with config and credentials. Inside a sandbox, `/run/sbx/guest.json` exists and the smaller guest `sbx` manages that sandbox; read `sbx skill show commands`, "Inside a sandbox", before running commands there.
 - **A control plane** is an `sbx` that runs where a team's credentials are (`sbx serve`), for a
   profile that names it (`control.url` in `sbx profile settings NAME --json`; its `provider` in
   `sbx profile ls --json` then ends with "through https://..."). The person's machine holds none
@@ -157,7 +140,9 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | --- | --- |
 | `sbx up NAME [--repo R]... [--branch B] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--no-open]` | create it, or wake it ("Create a sandbox for a repo" below) |
 | `sbx sleep NAME` | snapshot it and stop it |
-| `sbx rm NAME` | delete it for good. Ask first (rule 5) |
+| `sbx rm NAME [--tree]` | delete it for good (`--tree`: descendants first). Ask first (rule 5) |
+| `sbx spawn [PARENT] [--name N] [--prompt TEXT] [--tag KEY=VALUE] [--harness NAME]` | spawn a depth-bounded child sandbox from PARENT (or calling sandbox) |
+| `sbx children [PARENT]` | list direct child sandboxes spawned from PARENT |
 | `sbx ls [--tag KEY[=VALUE]]` | every sandbox of every profile |
 | `sbx inspect NAME`, `sbx activity NAME`, `sbx url NAME`, `sbx logs NAME` | what runs in it; what is in use, and when it sleeps; where it and its ports are reached; the end of its logs |
 | `sbx run NAME [--cwd DIR] [--timeout SECONDS] -- COMMAND...` | run a command in it, as root |

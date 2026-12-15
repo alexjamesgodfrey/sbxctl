@@ -11,12 +11,13 @@ const fields = {
   statusUrl: str("Relative URL for reading this run."),
   sandbox: str("Sandbox assigned to this run, including after removal."),
   status: str("queued, starting, running, succeeded, failed or cancelled"),
+  tags: { type: "object", additionalProperties: { type: "string" }, description: "Flat string tags attached to this run." },
   createdAt: str("When the request was accepted (ISO 8601)."),
   updatedAt: str("When the status last changed (ISO 8601)."),
   sequence: int("Position of the latest change. Save the last sequence after reporting a page."),
   error: nullable(str("Reason for failure, if any.")),
 }
-const summary = open(fields, Object.keys(fields))
+const summary = open(fields, Object.keys(fields).filter((k) => k !== "tags"))
 
 export const profileRunOperations = (): Operation[] => [
   {
@@ -52,7 +53,16 @@ export const profileRunOperations = (): Operation[] => [
     title: "Submit a profile run",
     description: "Queue the profile's fixed task in one new sandbox. Use the same idempotency key to retry a lost response. The input is JSON data for the task. The profile decides the command and which outputs are retained.",
     group: "profiles", effect: "change", idempotent: true, openWorld: true,
-    input: object({ profile, key: str("Unique submission ID, at most 128 letters, digits, dots, underscores or dashes."), input: any("JSON input, up to 32 KiB, written to the file named by SBX_INPUT.") }, ["profile", "key", "input"]),
+    input: object(
+      {
+        profile,
+        key: str("Unique submission ID, at most 128 letters, digits, dots, underscores or dashes."),
+        input: any("JSON input, up to 32 KiB, written to the file named by SBX_INPUT."),
+        tags: { type: "object", additionalProperties: { type: "string" }, description: "Optional flat string tags set on the run sandbox and included in webhook callbacks." },
+        context: { type: "object", additionalProperties: { type: "string" }, description: "Optional transient non-persisted request context passed to plugins (delegated/admin callers only)." },
+      },
+      ["profile", "key", "input"],
+    ),
     output: summary,
     http: [{ method: "POST", path, status: 202 }],
     run: (ctx, input) => ctx.kit.profileRuns(ctx, "submit", input),

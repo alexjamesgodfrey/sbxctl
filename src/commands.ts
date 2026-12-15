@@ -40,6 +40,7 @@ export interface CommandInfo {
 /** Where each command runs for a profile with a control plane; one that is not here is `local`. */
 const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   up: "both", sleep: "both", rm: "both", ls: "both", restore: "both", "preview ls": "both", "preview rm": "both",
+  spawn: "forward", children: "forward",
   "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "profile rename": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", repos: "forward", doctor: "forward", "cron status": "forward", snapshot: "forward",
 }
@@ -67,7 +68,9 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--reserve-key KEY] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot; --reserve-key targets a keyed nitro reservation) or wake; the first --repo is its main repo, each one after it (REPO#BRANCH for a branch of its own) is cloned next to it and kept for every wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--until TIME] [--tz ZONE] [--json]", "snapshot and stop; --until: wake again by itself then, once (as `wake --at`; a cron line it has stays)"),
-  command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
+  command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--tree] [--json]", "delete sandboxes and what they registered"),
+  command("sandboxes", "change", "flag", "spawn [PARENT] [--name NAME] [--prompt TEXT] [--tag KEY=VALUE] [--harness NAME] [--wait-setup] [--json]", "spawn a child sandbox bounded by max_depth and max_children, inheriting owner and running plugin spawn hooks"),
+  command("sandboxes", "read", "flag", "children [PARENT] [--json]", "list direct child sandboxes spawned from PARENT (or the calling sandbox)"),
   command("sandboxes", "change", "flag", "snapshot NAME [--ls] [--json]", "snapshot a running sandbox without stopping it, or (--ls) list its snapshots"),
   command("sandboxes", "change", "flag", "restore NAME [SNAPSHOT] [--no-wake] [--wait-setup] [--json]", "restore a sandbox to a snapshot (default: its current snapshot) and wake it unless --no-wake"),
   command("sandboxes", "read", "flag", "ls [--tag KEY[=VALUE]] [--local] [--json]", "all sandboxes, every profile (shared ones: everyone's); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)"),

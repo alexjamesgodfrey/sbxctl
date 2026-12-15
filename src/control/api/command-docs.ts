@@ -320,11 +320,52 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       names: "the sandboxes to remove, by name",
       force: "remove it even while T3 lists unarchived threads in it: only when the person said so",
       keepSnapshot: "keep its last snapshot at the provider",
+      tree: "remove descendants in the spawn tree first, bottom-up, then NAME",
     },
     output: open({ removed: strings("the sandboxes removed") }, ["removed"]),
     effect: "destroy",
     openWorld: true,
     long: true,
+  },
+  spawn: {
+    title: "Spawn a child sandbox",
+    more: "Create and wake a child sandbox from PARENT (or the calling sandbox when invoked from inside one), enforcing [sandbox] max_depth and max_children, inheriting owner, and running plugin onSpawnChild hooks.",
+    params: {
+      parent: "parent sandbox name (optional when invoked from inside a sandbox)",
+      name: "explicit child sandbox name (default generated from parent)",
+      prompt: "task prompt passed to plugins via transient requestContext",
+      tag: "tags to set on the child sandbox, KEY=VALUE",
+      harness: "optional agent harness requested for the child",
+      waitSetup: P.waitSetup,
+    },
+    output: open(
+      {
+        parent: str("the parent sandbox name"),
+        root: str("the root sandbox name in this spawn tree"),
+        depth: int("remaining spawn depth for this child"),
+        boardChannel: str("shared board channel name when [board] is enabled"),
+        sandbox: SANDBOX,
+      },
+      ["parent", "root", "depth", "sandbox"],
+    ),
+    openWorld: true,
+    long: true,
+  },
+  children: {
+    title: "List child sandboxes",
+    list: { items: "children", key: ["name"], text: ["name", "status", "owner", "tags"] },
+    more: "List direct child sandboxes spawned from PARENT (or the calling sandbox when invoked from inside one).",
+    params: {
+      parent: "parent sandbox name (optional when invoked from inside a sandbox)",
+    },
+    output: open(
+      {
+        parent: str("the parent sandbox name"),
+        children: list(SANDBOX, "direct child sandboxes"),
+      },
+      ["parent", "children"],
+    ),
+    openWorld: true,
   },
   snapshot: {
     title: "Snapshot a sandbox, or list its snapshots",

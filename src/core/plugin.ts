@@ -96,6 +96,10 @@ export interface SidecarSpec {
   /** Named provider secrets exposed to the sidecar only. */
   readonly secrets?: ReadonlyArray<string>
   readonly identityToken?: boolean
+  /** Domain names routed to this sidecar via `/etc/hosts` and the egress proxy (provider `nitro`). */
+  readonly domains?: ReadonlyArray<string>
+  /** Generate an ephemeral CA and pass `SBX_EGRESS_CA_CERT` / `SBX_EGRESS_CA_KEY` into this sidecar only. */
+  readonly ca?: boolean
   readonly memoryMiB: number
   /** The TCP ports the sandbox reaches it on, by its name. A provider that carries a sidecar's
    * traffic itself (one whose sidecars are not on the sandbox's own network) needs them named. */
@@ -420,6 +424,12 @@ export interface CoreSettings {
   readonly keepSnapshots: number
   readonly region?: string
   readonly runtime?: "gvisor" | "vm"
+  /** Who sees sandboxes on a shared control plane: `"profile"` (everyone admitted) or `"owner"` (owner + admins only). */
+  readonly visibility?: "profile" | "owner"
+  /** Maximum sub-agent tree depth allowed by `sbx spawn`. 0 disables sub-agent spawning. */
+  readonly maxDepth?: number
+  /** Maximum direct children a single sandbox may spawn. */
+  readonly maxChildren?: number
   readonly git: { readonly name: string; readonly email: string }
   readonly welcome: { readonly enabled: boolean; readonly prompt: string }
   /** Main repo for `sbx up NAME` without --repo, and repos cloned next to it. */
@@ -557,6 +567,24 @@ export interface SandboxContext extends ProfileContext {
   readonly local: PluginState
   /** True for `sbx plan`: describe what would happen, but mint and change nothing. */
   readonly planning: boolean
+  /** Transient non-persisted per-request context (delegated tokens / endpoint triggers / spawn hooks). Never persisted. */
+  readonly requestContext?: Readonly<Record<string, string>>
+}
+
+export interface SpawnChildRequest {
+  readonly parent: SandboxInfo
+  readonly childName: string
+  readonly childDepth: number
+  readonly root: string
+  readonly harness?: string
+  readonly prompt?: string
+  readonly tags: Readonly<Record<string, string>>
+}
+
+export interface SpawnChildContribution {
+  readonly tags?: Readonly<Record<string, string>>
+  readonly requestContext?: Readonly<Record<string, string>>
+  readonly extraPrompt?: string
 }
 
 // ---------------------------------------------------------------- the plugin
@@ -669,10 +697,42 @@ export interface PluginCommand {
  */
 export type PluginKind = "network" | "credential" | "harness" | "client" | "tool" | "core"
 
+export interface PluginUiTag {
+  readonly key: string
+  readonly label: string
+  readonly tone?: "neutral" | "info" | "success" | "warning" | "danger"
+}
+
+export interface PluginUiLink {
+  readonly label: string
+  readonly tag: string
+  readonly urlTemplate: string
+}
+
+export interface PluginUiAction {
+  readonly command: string
+  readonly label: string
+  readonly confirm?: boolean
+  readonly scope?: "sandbox" | "tree"
+  readonly tone?: "default" | "danger"
+}
+
+export interface PluginUiMetadata {
+  readonly displayName: string
+  readonly markSvg?: string
+  readonly markIcon?: string
+  readonly tags?: ReadonlyArray<PluginUiTag>
+  readonly links?: ReadonlyArray<PluginUiLink>
+  readonly parentTag?: string
+  readonly actions?: ReadonlyArray<PluginUiAction>
+}
+
 export interface SandboxPlugin {
   /** Unique within a profile; also names the plugin's guest steps and state. */
   readonly id: string
   readonly kind: PluginKind
+  /** Public UI metadata published via `/v1/marks.json` for desktop/web clients. */
+  readonly ui?: PluginUiMetadata
   /** The profile is refused, with this plugin named, when the provider lacks one of these. */
   readonly requires?: ReadonlyArray<Capability>
   /** The same for the profile's network: refused when it doesn't offer one of these, or there is none. */
@@ -737,6 +797,8 @@ export interface SandboxPlugin {
    */
   readonly watch?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
   readonly beforeSleep?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
+  /** Called right before `sbx spawn` creates a child sandbox from `parent`. May mint attenuated credentials in `requestContext`. */
+  readonly onSpawnChild?: (ctx: SandboxContext, req: SpawnChildRequest) => Awaitable<SpawnChildContribution | void>
   /** Return a reason to refuse `sbx rm` (overridden by --force). `instance` is null when asleep. */
   readonly beforeRemove?: (ctx: SandboxContext, instance: Instance | null) => Awaitable<string | null>
   readonly removed?: (ctx: SandboxContext) => Awaitable<void>

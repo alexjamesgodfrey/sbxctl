@@ -77,6 +77,7 @@ const CAPABILITIES: ReadonlySet<Capability> = new Set([
   "runtime.vm",
   "secrets",
   "egress.headerInjection",
+  "egress.allowlist",
   "sidecars",
   "sidecars.identity",
   "connectTokens",

@@ -17,7 +17,7 @@ import { PROFILE_NAME_RULE, PROFILE_RE } from "./names.ts"
 import { envOf } from "./context.ts"
 import type { CoreSettings, ProfileSchedule, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
-import type { AuthProvider } from "./auth.ts"
+import type { AuthProvider, DelegatorConfig } from "./auth.ts"
 import type { CronProvider } from "./cron-provider.ts"
 import { controlOff, served } from "./served.ts"
 import { me } from "./shared.ts"
@@ -49,6 +49,8 @@ export interface ProfileConfig {
   readonly cron?: CronProvider
   /** Who may use it through a control plane (`sbx serve`), and how they sign in: its auth provider. */
   readonly auth?: AuthProvider
+  /** Config-file-only Ed25519 service callers allowed to submit delegated requests (`[auth.delegators.<name>]`). */
+  readonly delegators?: Readonly<Record<string, DelegatorConfig>>
   /**
    * Its control plane, on a machine that uses it through one: `provider` and `providers` are then
    * the ones the control plane has, reached through it, and its sandboxes are everyone's. Not set
@@ -180,6 +182,8 @@ export interface ProfileInput {
   readonly cron?: CronProvider
   /** Who may use the profile through a control plane, and how they sign in: `oidc({ ... })`. */
   readonly auth?: AuthProvider
+  /** Trusted Ed25519 delegators (`[auth.delegators.<name>]`). */
+  readonly delegators?: Readonly<Record<string, DelegatorConfig>>
   /** Where the profile's control plane is: an `sbx serve` that has its credentials. With it, a
    * person's machine needs none of them, only a sign-in there (`sbx login`). */
   readonly control?: Control
@@ -203,6 +207,9 @@ export interface ProfileInput {
   readonly keepSnapshots?: number
   readonly region?: string
   readonly runtime?: "gvisor" | "vm"
+  readonly visibility?: "profile" | "owner"
+  readonly maxDepth?: number
+  readonly maxChildren?: number
   /** Commit author inside sandboxes. Default: this host's `git config --global`. */
   readonly git?: { readonly name?: string; readonly email?: string }
   readonly welcome?: { readonly enabled?: boolean; readonly prompt?: string }
@@ -406,6 +413,13 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   if (cron !== undefined && cron?.kind !== "cron") refuse("cron is a cron provider, such as modalCron({ ... })")
   const auth: AuthProvider | undefined = pick("auth") ?? base?.auth
   if (auth !== undefined && auth?.kind !== "auth") refuse("auth is an auth provider, such as oidc({ issuer, clientId, allow })")
+  const delegators = { ...(base?.delegators ?? {}), ...(defaults.delegators ?? {}), ...(input.delegators ?? {}) }
+  const visibility = pick("visibility") ?? from("visibility") ?? "profile"
+  if (visibility !== "profile" && visibility !== "owner") refuse(`visibility is "profile" or "owner", not ${JSON.stringify(visibility)}`)
+  const maxDepth = pick("maxDepth") ?? from("maxDepth") ?? 0
+  if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > 5) refuse(`maxDepth must be an integer between 0 and 5, got ${JSON.stringify(maxDepth)}`)
+  const maxChildren = pick("maxChildren") ?? from("maxChildren") ?? 4
+  if (!Number.isInteger(maxChildren) || maxChildren < 0 || maxChildren > 32) refuse(`maxChildren must be an integer between 0 and 32, got ${JSON.stringify(maxChildren)}`)
   const gateway: Gateway | undefined = pick("gateway") ?? base?.gateway
   if (gateway !== undefined && gateway.public !== undefined && typeof gateway.public !== "boolean") refuse(`gateway public is true or false, got ${JSON.stringify(gateway.public)}`)
   if (gateway !== undefined && gateway.hosts !== undefined && gateway.hosts !== "flat" && gateway.hosts !== "subdomain") refuse(`gateway hosts is "flat" or "subdomain", got ${JSON.stringify(gateway.hosts)}`)
@@ -422,6 +436,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     shared: state !== undefined || control !== undefined,
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
+    ...(Object.keys(delegators).length ? { delegators } : {}),
     ...(control ? { control } : {}),
     ...(gateway ? { gateway } : {}),
     ...(browserSignIn?.auth ? { browserSignIn } : {}),
@@ -438,6 +453,9 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       keepSnapshots: pick("keepSnapshots") ?? from("keepSnapshots") ?? 2,
       ...(region ? { region } : {}),
       ...(runtime ? { runtime } : {}),
+      visibility,
+      maxDepth,
+      maxChildren,
       git: {
         name: git.name && git.name !== "auto" ? git.name : (from("git")?.name ?? gitGlobal("name")),
         email: git.email && git.email !== "auto" ? git.email : (from("git")?.email ?? gitGlobal("email")),

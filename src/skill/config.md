@@ -367,7 +367,7 @@ To hold a profile's sandboxes to a list of destinations, for ones that run with 
 They then reach these, the hosts their credentials are for (GitHub, a model's key, each
 `egress.header`), and nothing else, so list what the work needs (package registries too). A
 domain is TLS on port 443 (`*.example.com`: its subdomains); a CIDR, any port. Only the profile's
-file changes it. On Modal:
+file changes it. On Modal and Nitro:
 
 ```toml
 [profiles.jobs.egress]
