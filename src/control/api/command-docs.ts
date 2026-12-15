@@ -9,7 +9,7 @@
  * closed. A field that is sometimes absent is not required.
  */
 import type { CommandDone } from "./kit.ts"
-import { bool, int, list, num, open, str, type Effect, type JsonSchema, type ListOf } from "./operation.ts"
+import { bool, extend, int, list, num, open, str, type Effect, type JsonSchema, type ListOf } from "./operation.ts"
 
 export interface CommandDoc {
   /** A short title for people: "Create or wake a sandbox". */
@@ -132,8 +132,7 @@ const anything = (description: string): JsonSchema => ({ description })
 /** A table of anything: settings, sections. */
 const table = (description: string): JsonSchema => ({ type: "object", description })
 /** An object schema made by `open`, with more properties. */
-const more = (schema: JsonSchema, properties: Record<string, JsonSchema>, required: ReadonlyArray<string> = [], description?: string): JsonSchema =>
-  open({ ...(schema.properties as Record<string, JsonSchema>), ...properties }, [...((schema.required as ReadonlyArray<string> | undefined) ?? []), ...required], description)
+const more = extend
 /** A table of texts: tags, an environment. */
 const texts = (description: string): JsonSchema => ({ type: "object", additionalProperties: { type: "string" }, description })
 
