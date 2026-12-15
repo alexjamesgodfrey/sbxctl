@@ -1074,7 +1074,9 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     welcome: {
       enabled: c.welcome!.enabled,
       prompt: c.welcome!.prompt,
-      starter: checked("[welcome]", () => validateWelcomeStarter(c.welcome!.starter ?? "default")),
+      // External plugins can register extra starters in `registry.welcomeStarters`; defer membership
+      // validation to `makeEngine` when any external plugin is declared.
+      starter: checked("[welcome]", () => validateWelcomeStarter(c.welcome!.starter ?? "default", undefined, isTable(c.plugins) && Object.keys(c.plugins).length > 0)),
       script: checked("[welcome]", () => validateWelcomeScript(c.welcome!.script ?? "")),
     },
     ...(sandbox.repo ? { repo: sandbox.repo } : {}),

@@ -466,7 +466,10 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
         prompt: welcome.prompt ?? from("welcome")?.prompt ?? "hello world",
         starter: (() => {
           try {
-            return validateWelcomeStarter(welcome.starter ?? from("welcome")?.starter ?? "default")
+            // Defer membership checks when plugins with `register` hooks may add `registry.welcomeStarters`
+            // (validated in makeEngine right after every plugin's `register` runs).
+            const mayRegisterStarters = plugins.some((p) => typeof p.register === "function")
+            return validateWelcomeStarter(welcome.starter ?? from("welcome")?.starter ?? "default", undefined, mayRegisterStarters)
           } catch (cause) {
             refuse(cause instanceof Error ? cause.message : String(cause))
           }

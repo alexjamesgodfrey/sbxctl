@@ -1118,8 +1118,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             if (problems.length) throw fail(problems[0]!.message)
           }
           if (key === "welcome.starter") {
+            const hasPlugins = (settings.sections.find((s) => s.name === "plugins")?.entries.length ?? 0) > 0
             try {
-              validateWelcomeStarter((parse(`v = ${literal}`) as { v: unknown }).v)
+              validateWelcomeStarter((parse(`v = ${literal}`) as { v: unknown }).v, undefined, hasPlugins)
             } catch (cause) {
               throw fail(text(cause))
             }
@@ -1843,7 +1844,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       if (v.starter !== undefined) {
         let starterName: string
         try {
-          starterName = validateWelcomeStarter(v.starter)
+          // Allow valid plugin-starter slugs through to the control plane, which validates against its loaded plugins.
+          starterName = validateWelcomeStarter(v.starter, undefined, true)
         } catch (cause) {
           throw fail(text(cause))
         }
@@ -2377,11 +2379,67 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         return { changed: true, file: path, ...(copy ? { copy } : {}) }
       }
 
+      /** Extra starters contributed by plugins via `registry.welcomeStarters`. */
+      const pluginStarters = async () => {
+        const p = root.profile(profileName)
+        if (!p.plugins.some((pl) => typeof pl.register === "function")) return undefined
+        try {
+          return await engine((e) => Effect.succeed(e.context.registry.welcomeStarters ?? []))
+        } catch {
+          return undefined
+        }
+      }
+
+      /**
+       * Whether any layer *below* the one being written supplies a non-empty `welcome.script`.
+       * Evaluated independently of the target layer so re-selecting a starter (or switching from a
+       * personal custom script to a starter) preserves the `""` mask over a team/defaults/repo script.
+       */
+      const hasInheritedWelcomeScript = async (forTeam: boolean): Promise<boolean> => {
+        const scriptOf = (section: unknown): string | undefined => {
+          const w = (section as { welcome?: { script?: unknown } } | undefined)?.welcome
+          return typeof w?.script === "string" ? w.script : undefined
+        }
+        const firstString = (candidates: ReadonlyArray<string | undefined>): string =>
+          candidates.find((v) => v !== undefined) ?? ""
+        const file = root.toml as { defaults?: unknown; profiles?: Record<string, unknown> } | undefined
+        if (served()) {
+          if (forTeam) {
+            return firstString([scriptOf(file?.profiles?.[profileName]), scriptOf(file?.defaults)]).trim() !== ""
+          }
+          const state = root.profile(profileName).state
+          const teamSec = state ? await readTeamSettings(state, profileName) : undefined
+          return firstString([scriptOf(teamSec), scriptOf(file?.profiles?.[profileName]), scriptOf(file?.defaults)]).trim() !== ""
+        }
+        const settings = root.describe?.(profileName)
+        if (settings?.repo) {
+          let repoToml: { defaults?: unknown; profiles?: Record<string, unknown> } | undefined
+          try {
+            if (existsSync(settings.source)) repoToml = parse(readFileSync(settings.source, "utf8")) as { defaults?: unknown; profiles?: Record<string, unknown> }
+          } catch {
+            // Fall through to user defaults.
+          }
+          const user = await loadUser().catch(() => null)
+          const userToml = user?.toml as { defaults?: unknown; profiles?: Record<string, unknown> } | undefined
+          const baseName = root.profile(profileName).base
+          return (
+            firstString([
+              scriptOf(repoToml?.profiles?.[profileName]),
+              scriptOf(repoToml?.defaults),
+              scriptOf(userToml?.profiles?.[baseName]),
+              scriptOf(userToml?.defaults),
+            ]).trim() !== ""
+          )
+        }
+        return firstString([scriptOf(file?.defaults)]).trim() !== ""
+      }
+
       if (action === "show") {
         const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
         if (given.positionals.length > 1) throw fail(`usage: ${prog} welcome show [STARTER] [--json]`)
         const p = root.profile(profileName)
-        const resolved = resolveWelcome(p.settings.welcome, p.dir)
+        const extra = !starterByName(p.settings.welcome.starter ?? "default") ? await pluginStarters() : undefined
+        const resolved = resolveWelcome(p.settings.welcome, p.dir, extra)
         const described = root.describe?.(profileName)
         const threadsEntry = described?.sections.find((s) => s.name === "welcome")?.entries.find((e) => e.key === "threads")
         const threads = threadsEntry?.value === true
@@ -2419,19 +2477,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         const json = v.json ?? false
         const team = v.team ?? false
         if (v.starter !== undefined) {
+          const extra = !starterByName(v.starter.trim()) ? await pluginStarters() : undefined
           let starterName: string
           try {
-            starterName = validateWelcomeStarter(v.starter)
+            starterName = validateWelcomeStarter(v.starter, extra)
           } catch (cause) {
             throw fail(text(cause))
           }
-          const scriptEntry = root.describe?.(profileName)?.sections.find((s) => s.name === "welcome")?.entries.find((e) => e.key === "script")
-          const inheritedScript =
-            !team &&
-            typeof scriptEntry?.value === "string" &&
-            scriptEntry.value.trim() !== "" &&
-            scriptEntry.from !== "yours" &&
-            scriptEntry.from !== "default"
+          const inheritedScript = await hasInheritedWelcomeScript(team)
           const res = await applyWelcomeChanges(
             [
               { key: "welcome.starter", value: starterName },

@@ -8,7 +8,14 @@ import { spawn, spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { GuestContribution, ProfileContext, SandboxContext } from "../src/core/plugin.ts"
+import { resolveProfile, rootFromInput } from "../src/core/config.ts"
+import { makeEngine } from "../src/core/engine.ts"
+import { readPersonSettings } from "../src/core/person-settings.ts"
+import type { GuestContribution, ProfileContext, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
+import { Store } from "../src/core/state.ts"
+import { fileState } from "../src/state/file.ts"
+import { Effect } from "effect"
+import { fakeProvider } from "./fake-provider.ts"
 import { rex } from "../src/plugins/rex/index.ts"
 import { t3 } from "../src/plugins/t3/index.ts"
 import {
@@ -158,6 +165,35 @@ describe("welcome core plugin", () => {
     const customStarter = { name: "custom-plugin", summary: "from plugin", layout: "x", script: "#!/usr/bin/env bash\necho plugin\n" }
     const wf = welcomeFiles(makeCtx({ profileDir: join(TMP, "no-dir"), starter: "custom-plugin", extraStarters: [customStarter] }))
     expect(wf.resolved).toMatchObject({ source: "starter", starter: "custom-plugin", script: customStarter.script })
+  })
+
+  test("plugin-registered starters resolve through config + makeEngine, while unknown starters fail after register", async () => {
+    const customStarter = { name: "pair-programming", summary: "plugin starter", layout: "A | B", script: "#!/usr/bin/env bash\necho pair\n" }
+    const pluginWithStarter: SandboxPlugin = {
+      id: "pair-layout",
+      kind: "tool",
+      register: (ctx) => {
+        ctx.registry.welcomeStarters?.push(customStarter)
+      },
+    }
+    const provider = fakeProvider().definition
+
+    // Valid plugin-registered starter succeeds through resolveProfile + makeEngine
+    const goodRoot = rootFromInput("test", {
+      profiles: {
+        work: { provider, plugins: [pluginWithStarter], welcome: { enabled: true, starter: "pair-programming" } },
+      },
+    })
+    const goodProfile = goodRoot.profile("work")
+    expect(goodProfile.settings.welcome.starter).toBe("pair-programming")
+    const eng = await Effect.runPromise(makeEngine(goodProfile, new Store(":memory:")).pipe(Effect.provide(provider.layer)))
+    expect(welcomeFiles(eng.context).resolved).toMatchObject({ source: "starter", starter: "pair-programming", script: customStarter.script })
+
+    // Unknown starter with a registering plugin fails cleanly in makeEngine with both built-ins and plugin starters listed
+    const badProfile = resolveProfile("work", { provider, plugins: [pluginWithStarter], welcome: { enabled: true, starter: "nonexistent-layout" } })
+    const exit = await Effect.runPromiseExit(makeEngine(badProfile, new Store(":memory:")).pipe(Effect.provide(provider.layer)))
+    expect(exit._tag).toBe("Failure")
+    expect(String(exit)).toContain("pair-programming")
   })
 
   test("doctor reports disabled, starter, local file, and custom script", () => {
@@ -639,7 +675,7 @@ describe("sbx welcome CLI", () => {
     expect(failed.stderr).toContain("welcome on api failed (exit 7)")
   }, 15_000)
 
-  test("control-plane served mode: personal vs --team welcome settings and inheriting/overriding team script", () => {
+  test("control-plane served mode: personal vs --team welcome settings and inheriting/overriding team script", async () => {
     const srv = join(TMP, "served-welcome")
     const srvCfg = join(srv, "config")
     const srvState = join(srv, "state")
@@ -704,20 +740,46 @@ describe("sbx welcome CLI", () => {
     expect(bobStarter.json()).toMatchObject({ profile: "team", mode: "starter", starter: "editor-focus", changed: true, kept: "control plane" })
     expect(bobStarter.json().layer).toBeUndefined()
 
-    // With Bob's persisted personal settings applied over team settings, Bob gets editor-focus (not team script!)
-    const bobShown = runServed(["welcome", "show", "--json"], {
+    const stateStore = fileState({ path: dbPath })
+    expect(await readPersonSettings(stateStore, "team", "bob")).toEqual({ welcome: { starter: "editor-focus", script: "" } })
+
+    // Re-selecting the same starter is idempotent AND preserves welcome.script = "" masking the team script
+    const bobSame = runServed(["welcome", "set", "--starter", "editor-focus", "--json"], {
       user: "bob",
       admin: false,
       teamSettings: { welcome: { script: teamScript } },
       personSettings: { welcome: { starter: "editor-focus", script: "" } },
     })
+    expect(bobSame.code, bobSame.stderr).toBe(0)
+    expect(bobSame.json()).toMatchObject({ changed: false })
+    expect(await readPersonSettings(stateStore, "team", "bob")).toEqual({ welcome: { starter: "editor-focus", script: "" } })
+
+    // Switching to another starter also preserves welcome.script = "" masking the team script
+    const bobSwitch = runServed(["welcome", "set", "--starter", "workbench", "--json"], {
+      user: "bob",
+      admin: false,
+      teamSettings: { welcome: { script: teamScript } },
+      personSettings: { welcome: { starter: "editor-focus", script: "" } },
+    })
+    expect(bobSwitch.code, bobSwitch.stderr).toBe(0)
+    expect(bobSwitch.json()).toMatchObject({ starter: "workbench", changed: true })
+    expect(await readPersonSettings(stateStore, "team", "bob")).toEqual({ welcome: { starter: "workbench", script: "" } })
+
+    // With Bob's persisted personal settings applied over team settings, Bob gets workbench (not team script!)
+    const bobShown = runServed(["welcome", "show", "--json"], {
+      user: "bob",
+      admin: false,
+      teamSettings: { welcome: { script: teamScript } },
+      personSettings: (await readPersonSettings(stateStore, "team", "bob")) as Record<string, unknown>,
+    })
     expect(bobShown.code, bobShown.stderr).toBe(0)
-    expect(bobShown.json()).toMatchObject({ source: "starter", starter: "editor-focus", script: starterByName("editor-focus")!.script })
+    expect(bobShown.json()).toMatchObject({ source: "starter", starter: "workbench", script: starterByName("workbench")!.script })
 
     // Bob unsets personal welcome settings cleanly
     const bobUnset = runServed(["welcome", "unset", "--json"], { user: "bob", admin: false })
     expect(bobUnset.code, bobUnset.stderr).toBe(0)
     expect(bobUnset.json()).toMatchObject({ profile: "team", changed: true, kept: "control plane" })
+    expect(await readPersonSettings(stateStore, "team", "bob")).toEqual({})
   }, 15_000)
 
   test("control-plane forwarding: client `sbx welcome set --file` uploads local script to `sbx serve`", async () => {

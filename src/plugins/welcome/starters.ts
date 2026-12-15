@@ -69,6 +69,9 @@ export const STARTERS: ReadonlyArray<WelcomeStarter> = [
 
 export const STARTER_NAMES: ReadonlyArray<string> = STARTERS.map((s) => s.name)
 
+/** Valid starter slug for built-in and plugin-registered starters. */
+export const STARTER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
 export const allStarters = (extra?: ReadonlyArray<WelcomeStarter>): ReadonlyArray<WelcomeStarter> => {
   if (!extra?.length) return STARTERS
   const byName = new Map<string, WelcomeStarter>(STARTERS.map((s) => [s.name, s]))
@@ -79,17 +82,20 @@ export const allStarters = (extra?: ReadonlyArray<WelcomeStarter>): ReadonlyArra
 export const starterByName = (name: string, extra?: ReadonlyArray<WelcomeStarter>): WelcomeStarter | undefined =>
   allStarters(extra).find((s) => s.name === name)
 
-export const validateWelcomeStarter = (value: unknown, extra?: ReadonlyArray<WelcomeStarter>): string => {
+export const validateWelcomeStarter = (
+  value: unknown,
+  extra?: ReadonlyArray<WelcomeStarter>,
+  allowUnregistered = false,
+): string => {
   if (typeof value !== "string") {
     throw new Error(`welcome.starter must be one of ${allStarters(extra).map((s) => s.name).join(", ")}, not ${JSON.stringify(value)}`)
   }
   const trimmed = value.trim()
   if (!trimmed) return "default"
   const list = allStarters(extra)
-  if (!list.some((s) => s.name === trimmed)) {
-    throw new Error(`welcome.starter must be one of ${list.map((s) => s.name).join(", ")}, not ${JSON.stringify(value)}`)
-  }
-  return trimmed
+  if (list.some((s) => s.name === trimmed)) return trimmed
+  if (allowUnregistered && STARTER_NAME_RE.test(trimmed)) return trimmed
+  throw new Error(`welcome.starter must be one of ${list.map((s) => s.name).join(", ")}, not ${JSON.stringify(value)}`)
 }
 
 export const validateWelcomeScript = (value: unknown): string => {

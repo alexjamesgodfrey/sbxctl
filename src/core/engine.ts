@@ -31,7 +31,7 @@ import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
 import { guest } from "../plugins/guest/index.ts"
-import { welcome, welcomeFiles } from "../plugins/welcome/index.ts"
+import { validateWelcomeStarter, welcome, welcomeFiles } from "../plugins/welcome/index.ts"
 import { ask as askControl, documentRemote } from "../control/client.ts"
 import { makeMirror } from "../control/mirror.ts"
 
@@ -274,7 +274,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const provider = yield* SandboxProvider
     const settings = profile.settings
     const plugins: ReadonlyArray<SandboxPlugin> = [base(), guest(), welcome(), ...profile.plugins]
-    const registry: Registry = { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], clientAddresses: [], edge: { domains: [], hosts: [], secrets: [] } }
+    const registry: Registry = { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], clientAddresses: [], welcomeStarters: [], edge: { domains: [], hosts: [], secrets: [] } }
     // The profile's own provider, or another one a sandbox of it can be made on (config.ts, onProvider).
     const own = providersOf(profile)[0]!.name === provider.name
     const controlUrl = profile.direct?.control?.url ?? profile.control?.url
@@ -371,6 +371,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       }
     }
     for (const plugin of plugins) plugin.register?.(pctx)
+    if (settings.welcome.starter) {
+      try {
+        validateWelcomeStarter(settings.welcome.starter, registry.welcomeStarters)
+      } catch (cause) {
+        return yield* fail(`profile ${profile.name}: ${cause instanceof Error ? cause.message : String(cause)}`)
+      }
+    }
     // What a plugin needs from the network is known once the network has announced itself.
     for (const plugin of plugins) {
       for (const feature of plugin.needs ?? []) {
