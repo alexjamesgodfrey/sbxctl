@@ -684,7 +684,8 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
         if (found === "empty" || !found) break
         const current = [...tracked.values()]
         if (sched?.getProxyPods) {
-          mergeProxyMaps(proxyMaps, sched.getProxyPods(clusterKey, config.app))
+          const q = sharedProxies.proxyQuery()
+          mergeProxyMaps(proxyMaps, sched.getProxyPods(clusterKey, q.app, q.opts))
           sharedProxies.updateCachedProxyMaps(proxyMaps.nodeProxyByNode, proxyMaps.snapshotProxyByNode, proxyMaps.blobCacheByNode)
         }
         const refreshedAgent = await tryClaimStandbyViaAgent(current)

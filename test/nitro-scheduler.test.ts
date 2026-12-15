@@ -26,7 +26,7 @@ import { nitro, resolveNitroOptions } from "../src/providers/nitro/index.ts"
 import { createK8sClient } from "../src/providers/nitro/k8s.ts"
 import { KubeStatusError } from "../src/providers/nitro/k8s.ts"
 import { createReservations } from "../src/providers/nitro/reserve.ts"
-import { isHoldLabelMatch, isStandbyLabelMatch } from "../src/providers/nitro/scheduling.ts"
+import { collectProxyPodsByNode, isHoldLabelMatch, isStandbyLabelMatch } from "../src/providers/nitro/scheduling.ts"
 import { buildNodeProxySessionPayload, buildSnapshotSessionPayload } from "../src/providers/nitro/shared-proxies.ts"
 import {
   BASE_SNAPSHOT_ANN,
@@ -598,6 +598,108 @@ describe("NitroSchedulerRegistry: informer, Peak-50 RV/tombstones/leases, evicti
     expect(await sysReg.ensureInformer("c-sys", src)).toBe(true)
     expect(sysReg.getPod("c-sys", "primary-sbx")?.metadata?.namespace).toBe("sbx")
     expect(sysReg.getProxyPods("c-sys", "sbx").nodeProxyByNode["n-sys"]).toMatchObject({ podName: "sys-np", namespace: "sbx-system", podIp: "10.88.0.10", nodeInternalIp: "10.0.1.50" })
+  })
+
+  test("shared-namespace proxy fallback (sbx-previews in sbx) keeps standby/hold/eviction isolation", async () => {
+    const mkDaemonPod = (app: string, role: string, name: string, uid: string, ip: string, o: { nodeName?: string; ns?: string; createdAt?: string; annotations?: Record<string, string> } = {}) => ({
+      kind: "Pod",
+      metadata: {
+        name,
+        ...(o.ns ? { namespace: o.ns } : {}),
+        uid,
+        creationTimestamp: o.createdAt ?? "2026-01-01T00:00:00Z",
+        labels: { "sbxctl.dev/app": app, "sbxctl.dev/role": role },
+        ...(o.annotations ? { annotations: o.annotations } : {}),
+      },
+      spec: { nodeName: o.nodeName ?? "node-1" },
+      status: { phase: "Running", podIP: ip, conditions: [{ type: "Ready", status: "True" }], containerStatuses: [{ state: { running: {} }, ready: true, restartCount: 0 }] },
+    })
+
+    // 1. collectProxyPodsByNode finds sbx daemons via fallbackApp while preferring systemNamespace over stale legacy namespace pods
+    const nodesByName = new Map([
+      ["node-1", projectNode(mkNode("node-1", { internalIp: "10.0.1.10" }))],
+      ["node-2", projectNode(mkNode("node-2", { internalIp: "10.0.1.20" }))],
+    ])
+    const sysNp = projectPod(mkDaemonPod("sbx", "node-proxy", "sbx-np-sys", "u-np-sys", "10.77.8.10", { nodeName: "node-1", ns: "sbx-system", createdAt: "2026-01-01T01:00:00Z" }))
+    const staleLegacyNp = projectPod(mkDaemonPod("sbx", "node-proxy", "sbx-np-old", "u-np-old", "10.77.8.99", { nodeName: "node-1", ns: "sbx", createdAt: "2026-01-01T02:00:00Z" }))
+    const sysSp = projectPod(mkDaemonPod("sbx", "snapshot-proxy", "sbx-sp-sys", "u-sp-sys", "10.77.8.11", { nodeName: "node-1", ns: "sbx-system" }))
+    const sysBc = projectPod(mkDaemonPod("sbx", "blob-cache", "sbx-bc-sys", "u-bc-sys", "10.77.8.12", { nodeName: "node-1", ns: "sbx-system" }))
+
+    // Omitting fallbackApp keeps S6 multi-app isolation (sbx-previews ignores sbx daemons)
+    const isolated = collectProxyPodsByNode([sysNp, staleLegacyNp, sysSp, sysBc], nodesByName, "sbx-previews")
+    expect(isolated.nodeProxyByNode).toEqual({})
+    expect(isolated.snapshotProxyByNode).toEqual({})
+    expect(isolated.blobCacheByNode).toEqual({})
+
+    // With fallbackApp + systemNamespace, finds sbx daemons in sbx-system and prefers sbx-system over newer stale legacy pod
+    const resolved = collectProxyPodsByNode([staleLegacyNp, sysNp, sysSp, sysBc], nodesByName, "sbx-previews", { fallbackApp: "sbx", systemNamespace: "sbx-system" })
+    expect(resolved.nodeProxyByNode["node-1"]).toMatchObject({ podName: "sbx-np-sys", namespace: "sbx-system", podIp: "10.77.8.10", nodeInternalIp: "10.0.1.10" })
+    expect(resolved.snapshotProxyByNode["node-1"]).toMatchObject({ podName: "sbx-sp-sys", namespace: "sbx-system" })
+    expect(resolved.blobCacheByNode["node-1"]).toMatchObject({ podName: "sbx-bc-sys", namespace: "sbx-system" })
+
+    // 2. Dedicated sbx-previews daemons take precedence over sbx daemons when both exist
+    const dedNp = projectPod(mkDaemonPod("sbx-previews", "node-proxy", "sbx-previews-np", "u-ded-np", "10.77.9.10", { nodeName: "node-1", ns: "sbx-system" }))
+    const dedSp = projectPod(mkDaemonPod("sbx-previews", "snapshot-proxy", "sbx-previews-sp", "u-ded-sp", "10.77.9.11", { nodeName: "node-1", ns: "sbx-system" }))
+    const dedBc = projectPod(mkDaemonPod("sbx-previews", "blob-cache", "sbx-previews-bc", "u-ded-bc", "10.77.9.12", { nodeName: "node-1", ns: "sbx-system" }))
+    const dedicated = collectProxyPodsByNode([sysNp, sysSp, sysBc, dedNp, dedSp, dedBc], nodesByName, "sbx-previews", { fallbackApp: "sbx", systemNamespace: "sbx-system" })
+    expect(dedicated.nodeProxyByNode["node-1"]?.podName).toBe("sbx-previews-np")
+    expect(dedicated.snapshotProxyByNode["node-1"]?.podName).toBe("sbx-previews-sp")
+    expect(dedicated.blobCacheByNode["node-1"]?.podName).toBe("sbx-previews-bc")
+
+    // 3. NitroSchedulerRegistry.getProxyPods, findPeerBlobHost, listBlobCacheNodes, and planCreate resolve shared sbx daemons while isolating standby/hold/evict
+    const reg = track(new NitroSchedulerRegistry({ snapshotTtlMs: 30_000 }))
+    const ck = "us-west-2:c-shared:sbx"
+    const n1 = mkNode("node-1", { cpu: "4", memory: "8Gi", zone: "us-west-2a", internalIp: "10.0.1.10", images: [TEST_IMAGE] })
+    const n2 = mkNode("node-2", { cpu: "4", memory: "8Gi", zone: "us-west-2a", internalIp: "10.0.1.20", images: [TEST_IMAGE] })
+    const sbxPeerBc = mkDaemonPod("sbx", "blob-cache", "sbx-bc-n2", "u-bc-n2", "10.77.8.22", { nodeName: "node-2", ns: "sbx-system" })
+    const sbxBlobPod = mkDaemonPod("sbx", "sandbox", "sbx-blob-owner", "u-sbx-blob", "10.77.0.50", { nodeName: "node-2", ns: "sbx", annotations: { [BASE_SNAPSHOT_ANN]: "snapshots/shared-base.tar.zst" } })
+    const sbxStandbyOnTightN1 = mkStandbyPod("warm-sbx-only", { app: "sbx", nodeName: "node-1", cpu: 2, memoryMiB: 4096, image: TEST_IMAGE })
+    const sbxHoldOnN1 = mkHoldPod("hold-sbx-only", { app: "sbx", nodeName: "node-1", key: "eval-k", cpu: 2, memoryMiB: 4096 })
+    const previewHold = mkHoldPod("hold-preview-only", { app: "sbx-previews", nodeName: "node-2", key: "eval-k", cpu: 2, memoryMiB: 4096 })
+
+    reg.updateSnapshot(ck, [n1, n2], [sysNp, staleLegacyNp, sysSp, sysBc, sbxPeerBc, sbxBlobPod, sbxStandbyOnTightN1, sbxHoldOnN1, previewHold], Date.now(), { force: true })
+
+    expect(reg.getProxyPods(ck, "sbx-previews", { fallbackApp: "sbx", systemNamespace: "sbx-system" }).nodeProxyByNode["node-1"]).toMatchObject({ podName: "sbx-np-sys", namespace: "sbx-system" })
+    expect(reg.getProxyPods(ck, "sbx-previews").nodeProxyByNode).toEqual({})
+    expect(reg.listBlobCacheNodes(ck, "sbx-previews", { fallbackApp: "sbx", systemNamespace: "sbx-system" }).map((p) => p.podName)).toEqual(["sbx-bc-sys", "sbx-bc-n2"])
+    expect(reg.findPeerBlobHost(ck, "snapshots/shared-base.tar.zst", "node-1", "sbx-previews", { fallbackApp: "sbx", systemNamespace: "sbx-system" })?.podIp).toBe("10.77.8.22")
+
+    // Keyed planCreate: sees only previewHold (not sbxHoldOnN1 or sbxStandbyOnTightN1) and resolves sbx-system proxies
+    const keyedPlan = reg.planCreate(ck, {
+      podName: "preview-sbx-1", app: "sbx-previews", fallbackProxyApp: "sbx", systemNamespace: "sbx-system",
+      arch: "arm64", cpu: 2, memoryMiB: 4096, image: TEST_IMAGE, reserveKey: "eval-k",
+    })
+    expect(keyedPlan.standbyPods).toEqual([])
+    expect(keyedPlan.holdPods.map((p) => p.metadata.name)).toEqual(["hold-preview-only"])
+    expect(keyedPlan.nodeProxyByNode?.["node-1"]).toMatchObject({ podName: "sbx-np-sys", namespace: "sbx-system" })
+    expect(keyedPlan.snapshotProxyByNode?.["node-1"]).toMatchObject({ podName: "sbx-sp-sys", namespace: "sbx-system" })
+    expect(keyedPlan.blobCacheByNode?.["node-1"]).toMatchObject({ podName: "sbx-bc-sys", namespace: "sbx-system" })
+
+    // Unkeyed cold create on tight node-1 (occupied by sbx standby): never evicts sbx's standby pod!
+    const fullN2 = mkNode("node-2", { cpu: "2", memory: "4Gi", zone: "us-west-2a", internalIp: "10.0.1.20" })
+    const occupyingSbx = mkPod("sbx-running-n2", { nodeName: "node-2", cpu: "2", memory: "4096Mi", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox" } })
+    const regIso = track(new NitroSchedulerRegistry({ snapshotTtlMs: 30_000 }))
+    const tightN1 = mkNode("node-1", { cpu: "2", memory: "4Gi", zone: "us-west-2a", internalIp: "10.0.1.10" })
+    regIso.updateSnapshot("c-iso", [tightN1, fullN2], [sbxStandbyOnTightN1, occupyingSbx, sysNp, sysSp, sysBc], Date.now(), { force: true })
+    const coldPlan = regIso.planCreate("c-iso", {
+      podName: "preview-sbx-2", app: "sbx-previews", fallbackProxyApp: "sbx", systemNamespace: "sbx-system",
+      arch: "arm64", cpu: 2, memoryMiB: 4096, image: TEST_IMAGE,
+    })
+    expect(coldPlan.standbyPods).toEqual([])
+    expect(coldPlan.evictStandbyPods).toBeUndefined()
+    expect(coldPlan.preferredNodes).toEqual([])
+
+    // Dedicated override inside planCreate prefers sbx-previews daemons over sbx daemons
+    reg.upsertPod(ck, dedNp)
+    reg.upsertPod(ck, dedSp)
+    reg.upsertPod(ck, dedBc)
+    const dedPlan = reg.planCreate(ck, {
+      podName: "preview-sbx-ded", app: "sbx-previews", systemNamespace: "sbx-system",
+      arch: "arm64", cpu: 2, memoryMiB: 4096, image: TEST_IMAGE,
+    })
+    expect(dedPlan.nodeProxyByNode?.["node-1"]?.podName).toBe("sbx-previews-np")
+    expect(dedPlan.snapshotProxyByNode?.["node-1"]?.podName).toBe("sbx-previews-sp")
+    expect(dedPlan.blobCacheByNode?.["node-1"]?.podName).toBe("sbx-previews-bc")
   })
 })
 

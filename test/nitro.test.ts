@@ -4223,4 +4223,262 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test("shared-namespace profile (app != namespace) reuses sbx-system daemons while isolating sandboxes, holds, and standbys", async () => {
+    const sharedOpts: NitroOptions = {
+      region: "us-west-2",
+      app: "sbx-previews",
+      namespace: "sbx",
+      ecrRepo: "sbx-images",
+      snapshotBucket: "sbx-snapshots-123456789012-us-west-2",
+      reserve: 4,
+    }
+
+    // 1. doctor & identity("edge"): succeeds when shared infra uses sbx-* in sbx-system and K8s denies sbx-previews-* secrets / system SAs (403 Forbidden)
+    const fakeDoc = fakeNitro()
+    fakeDoc.objects.delete("serviceaccount/sbx/sbx-sidecar")
+    fakeDoc.objects.delete("serviceaccount/sbx/sbx-snapshot")
+    fakeDoc.objects.delete("service/sbx/sbx-blob-cache")
+    fakeDoc.objects.set("serviceaccount/sbx-system/sbx-sidecar", { kind: "ServiceAccount", metadata: { name: "sbx-sidecar", namespace: "sbx-system" } })
+    fakeDoc.objects.set("serviceaccount/sbx-system/sbx-snapshot", { kind: "ServiceAccount", metadata: { name: "sbx-snapshot", namespace: "sbx-system" } })
+    const origDocFetch = fakeDoc.transport.fetch!
+    const forbiddenDocTransport: NitroTransport = {
+      ...fakeDoc.transport,
+      fetch: async (url, init) => {
+        if (url.includes("/namespaces/sbx-system/serviceaccounts/") || (url.includes("/namespaces/sbx-system/") && url.includes("/sbx-previews-"))) {
+          return { status: 403, headers: new Headers(), text: async () => JSON.stringify({ kind: "Status", code: 403, reason: "Forbidden", message: "forbidden" }), body: null }
+        }
+        return origDocFetch(url, init)
+      },
+    }
+    const docSvc = await makeService(sharedOpts, { ...fakeDoc, transport: forbiddenDocTransport } as FakeNitro)
+    const docFindings = await run(docSvc.service.doctor!)
+    expect(docFindings.filter((f) => f.level === "fix")).toEqual([])
+    expect(docFindings.some((f) => f.level === "ok" && f.label === "priority class sbx-reserve, for sbx reserve")).toBe(true)
+    expect(docFindings.some((f) => f.level === "ok" && f.label === "node blob cache sbx-blob-cache")).toBe(true)
+    expect(docFindings.some((f) => f.level === "ok" && f.label.includes("sbx-snapshot, sbx-edge, sbx-egress, sbx-agent-gateway"))).toBe(true)
+    expect(docFindings.some((f) => f.level === "ok" && f.label === "pod identity for sbx-snapshot")).toBe(true)
+    expect(await run(docSvc.service.identity("edge"))).toMatchObject({
+      subjects: ["system:serviceaccount:sbx-system:sbx-sidecar"],
+    })
+
+    // 2. doctor still reports fix when an explicit custom snapshotServiceAccount is missing
+    const customSaSvc = await makeService({ ...sharedOpts, snapshotServiceAccount: "custom-missing-sa" }, fakeDoc)
+    const customSaFindings = await run(customSaSvc.service.doctor!)
+    expect(customSaFindings.some((f) => f.level === "fix" && f.label === "service account custom-missing-sa")).toBe(true)
+
+    // 3. Full lifecycle (create with edge + egress + S3 snapshot + peer blob cache, exec, rollbackInPlace, find, listRunning, terminate, reserve + warm standby)
+    const h = await makePr5Harness({ sharedNamespace: "sbx-system" })
+    try {
+      const reg = new NitroSchedulerRegistry({ snapshotTtlMs: 30_000 })
+      setInProcessNitroScheduler(reg)
+
+      const origAwsFetch = h.transport.fetch!
+      const baseSnapId = "snap-preview-base"
+      const peerKey = "snapshots/preview-base.tar.zst"
+      const baseManifest = {
+        version: 2, id: baseSnapId, kind: "base", image: h.imgUri, arch: "arm64",
+        dataKey: peerKey, compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z",
+      }
+      const edgeCa = generateEphemeralCa("preview-edge-ca")
+      const previewSecrets = new Map<string, Record<string, string>>([
+        ["sbx-edge-ca", { SBX_CA_CERT: edgeCa.caCert, SBX_CA_KEY: edgeCa.caKey }],
+        ["sbx-github-cole", { SBX_GH_TOKEN_COLE: "ghp_preview_cole", SBX_GH_LOGIN_COLE: "cole" }],
+        ["egress-api", { API_KEY: "sk-preview-secret" }],
+      ])
+      const warmCacheRequests: string[] = []
+      const previewTransport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          if (url.includes("/namespaces/sbx-system/") && url.includes("/sbx-previews-")) {
+            return { status: 403, headers: new Headers(), text: async () => JSON.stringify({ kind: "Status", code: 403, reason: "Forbidden", message: "forbidden" }), body: null }
+          }
+          if (url.includes(`snapshots/${baseSnapId}.json`)) {
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify(baseManifest), body: null }
+          }
+          if (url.startsWith("http://10.77.9.10:8081/warm/") || url.startsWith("http://10.77.9.12:8081/warm/")) {
+            warmCacheRequests.push(url)
+            return { status: 200, headers: new Headers(), text: async () => '{"ok":true}', body: null }
+          }
+          if (url.startsWith("https://secretsmanager.")) {
+            const { SecretId } = JSON.parse(String(init?.body ?? "{}")) as { SecretId?: string }
+            if (String(SecretId ?? "").startsWith("sbx-previews/secret/")) {
+              const sec = previewSecrets.get(String(SecretId).slice("sbx-previews/secret/".length))
+              return sec
+                ? { status: 200, headers: new Headers(), text: async () => JSON.stringify({ SecretString: JSON.stringify(sec) }), body: null }
+                : { status: 404, headers: new Headers(), text: async () => JSON.stringify({ __type: "ResourceNotFoundException" }), body: null }
+            }
+          }
+          return origAwsFetch(url, init)
+        },
+      }
+
+      // Add peer node in same zone with an sbx blob-cache pod + S3 snapshot bucket so S3 restore + peerUrl + prewarm exercise shared sbx-blob-cache
+      h.fake.s3Buckets.get(`sbx-snapshots-${h.fake.account}-us-west-2`)!.set(`snapshots/${baseSnapId}.json`, JSON.stringify(baseManifest))
+      h.srv.nodes.set("node-peer", mkNode("node-peer", { cpu: "64", memory: "128Gi", zone: "us-west-2a", internalIp: "10.0.2.11", images: [h.imgUri] }))
+      h.srv.pods.set("sbx-blob-cache-node-peer", {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "sbx-blob-cache-node-peer", namespace: "sbx-system", uid: "bc-peer-uid", creationTimestamp: "2026-01-01T00:00:00.000Z", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" } },
+        spec: { nodeName: "node-peer" },
+        status: { phase: "Running", podIP: "10.77.9.12", conditions: [{ type: "Ready", status: "True" }], containerStatuses: [{ name: "blob-cache", ready: true, state: { running: {} }, restartCount: 0 }] },
+      })
+      h.srv.pods.set("sbx-blob-owner", {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "sbx-blob-owner", namespace: "sbx", uid: "owner-uid", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox" }, annotations: { [BASE_SNAPSHOT_ANN]: peerKey } },
+        spec: { nodeName: "node-peer" },
+        status: { phase: "Running", podIP: "10.77.0.88" },
+      })
+      // Add an sbx-app standby pod & running sandbox pod to prove sbx-previews never claims or lists sbx's pods
+      h.srv.pods.set("warm-sbx-isolated", mkPr5Standby(h, "warm-sbx-isolated", "10.77.2.210", "nonce-sbx-iso"))
+      h.srv.pods.set("sbx-main-live", {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "sbx-main-live", namespace: "sbx", uid: "main-live-uid", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox", "sbxctl.dev/sandbox": "sbx-main-live", "sbxctl.dev/boot": "bmain1" } },
+        spec: { nodeName: "node-w2" },
+        status: { phase: "Running", podIP: "10.77.0.89", containerStatuses: [{ name: "sandbox", ready: true, state: { running: {} } }] },
+      })
+
+      const previewOpts: NitroOptions = { ...sharedOpts, cluster: h.clusterName }
+      const previewSvc = await Effect.runPromise(
+        Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith(previewOpts, { transport: previewTransport }).layer)),
+      )
+      const inst = await Effect.runPromise(
+        previewSvc.create(pr5Req(h, "preview-app-1", "H4sIAAAAAAAA/prev", { image: { snapshot: s3SnapshotId(baseSnapId) } }), { announceBuild: () => {} }),
+      )
+      expect((await Effect.runPromise(inst.streamBoot!("", () => {}))).ok).toBe(true)
+
+      // Did NOT claim sbx's standby pod; launched cold sandbox labeled sbxctl.dev/app: sbx-previews in namespace sbx
+      expect(h.srv.pods.get("warm-sbx-isolated")?.metadata?.labels?.["sbxctl.dev/role"]).toBe("standby")
+      const createdPod = h.srv.pods.get("preview-app-1")
+      expect(createdPod?.metadata?.namespace).toBe("sbx")
+      expect(createdPod?.metadata?.labels?.["sbxctl.dev/app"]).toBe("sbx-previews")
+      // Registered sessions against sbx-system daemons (8081 & 8445)
+      expect(h.proxyCalls.some((c) => c.op === "put" && c.target.port === 8081 && c.target.namespace === "sbx-system")).toBe(true)
+      expect(h.proxyCalls.some((c) => c.op === "put" && c.target.port === 8445 && c.target.namespace === "sbx-system")).toBe(true)
+      // Claim received sbx-blob-cache URL + peerUrl from sbx-system blob-cache
+      const claimCall = h.agentCalls.filter((c) => c.op === "claimStream").at(-1)!
+      const directRestore = JSON.parse(String(claimCall.payload.directRestoreJson))
+      expect(claimCall.target.gatewayNamespace).toBe("sbx-system")
+      expect(directRestore.base.cacheUrl).toContain("10.96.1.99:8081/blobs/")
+      expect(directRestore.base.peerUrl).toContain("10.77.9.12:8081/blobs/")
+      // Agent exec works via sbx-system gateway
+      expect(await Effect.runPromise(inst.exec("echo hi"))).toMatchObject({ code: 0, stdout: "agent:bash -c echo hi" })
+      // listRunning sees only sbx-previews sandbox, never sbx-main-live
+      expect([...(await Effect.runPromise(previewSvc.listRunning!))]).toEqual([inst.id])
+      // rollbackInPlace succeeds via sbx-system daemons
+      expect(await Effect.runPromise(inst.rollbackInPlace!({ snapshotId: s3SnapshotId(baseSnapId), spec: h.fullEdgeEgressSpec, getCompactBundle: async () => "H4sIAAAAAAAA/prevrb" }))).toEqual({ restored: true })
+
+      // prewarmSnapshotBlobs warms sbx-system sbx-blob-cache pods
+      const cfg = resolveNitroOptions(previewOpts)
+      const awsSvc = createAwsServices(cfg, previewTransport)
+      const cluster = createCluster(cfg, awsSvc, createImageBuilder(cfg, awsSvc, previewTransport), previewTransport)
+      expect(await cluster.prewarmSnapshotBlobs([peerKey], { pin: true })).toEqual({ warmed: 2, failed: 0 })
+      expect(warmCacheRequests.length).toBe(2)
+
+      // Fresh CLI instance (empty podRuntimeMeta) can find, exec, and terminate cleanly
+      const freshSvc = await Effect.runPromise(
+        Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith(previewOpts, { transport: previewTransport }).layer)),
+      )
+      const found = await Effect.runPromise(freshSvc.find(inst.id))
+      expect(found).not.toBeNull()
+      expect(await Effect.runPromise(found!.exec("pwd"))).toMatchObject({ code: 0, stdout: "agent:bash -c pwd" })
+      await Effect.runPromise(found!.terminate)
+      expect(h.proxyCalls.some((c) => c.op === "delete" && c.target.namespace === "sbx-system")).toBe(true)
+
+      // 4. Reserve: unkeyed hold falls back to sbx-reserve PriorityClass; --warm uses sbx-agent-master & sbx-previews claims its own standby
+      h.srv.others.set("priorityclasses//sbx-reserve", { apiVersion: "scheduling.k8s.io/v1", kind: "PriorityClass", metadata: { name: "sbx-reserve" }, value: -10, preemptionPolicy: "Never" })
+      const reservations = createReservations(cfg, cluster, createImageBuilder(cfg, awsSvc, previewTransport), previewTransport)
+      const held = await reservations.reserve("previews", { count: 1, seconds: 600, cpu: 2, memoryMiB: 4096 }, () => {})
+      const holdPod = [...h.srv.pods.values()].find((p) => p.metadata?.labels?.["sbxctl.dev/reservation"] === held.id)!
+      expect(holdPod.metadata.labels["sbxctl.dev/app"]).toBe("sbx-previews")
+      expect(holdPod.spec.priorityClassName).toBe("sbx-reserve")
+      await cluster.deletePodsByNames([String(holdPod.metadata.name)])
+
+      const warmRes = await reservations.reserve("previews", { count: 1, seconds: 600, cpu: 2, memoryMiB: 4096, image: IMAGE, warm: true }, () => {})
+      const warmPod = [...h.srv.pods.values()].find((p) => p.metadata?.labels?.["sbxctl.dev/reservation"] === warmRes.id)!
+      expect(warmPod.metadata.labels["sbxctl.dev/app"]).toBe("sbx-previews")
+      expect(warmPod.metadata.annotations?.[AGENT_NONCE_ANN]).toBeTruthy()
+      const claimedFromWarm = await Effect.runPromise(
+        previewSvc.create(pr5Req(h, "preview-app-warm", "H4sIAAAAAAAA/prevw", { image: { spec: { ...IMAGE } } }), { announceBuild: () => {} }),
+      )
+      expect(claimedFromWarm.id.startsWith(`nitro:pod:${warmPod.metadata.name}:`)).toBe(true)
+      expect(h.srv.pods.get("warm-sbx-isolated")?.metadata?.labels?.["sbxctl.dev/role"]).toBe("standby")
+      if (claimedFromWarm.streamBoot) await Effect.runPromise(claimedFromWarm.streamBoot("", () => {}))
+      await Effect.runPromise(claimedFromWarm.terminate)
+
+      // 5. Dedicated sbx-previews-* secrets/services take precedence over sbx-* and do NOT fall back to sbx-* pods when sbx-previews pods are absent
+      const fakeDed = fakeNitro()
+      fakeDed.objects.delete("serviceaccount/sbx/sbx-sidecar")
+      fakeDed.objects.delete("serviceaccount/sbx/sbx-snapshot")
+      fakeDed.objects.set("serviceaccount/sbx-system/sbx-sidecar", { kind: "ServiceAccount", metadata: { name: "sbx-sidecar", namespace: "sbx-system" } })
+      fakeDed.objects.set("serviceaccount/sbx-system/sbx-snapshot", { kind: "ServiceAccount", metadata: { name: "sbx-snapshot", namespace: "sbx-system" } })
+      // Seed sbx-previews secrets/services in sbx-system (WITHOUT sbx-previews pods), while sbx-* pods still exist in sbx-system
+      const dedCa = generateEphemeralCa("sbx-previews-egress-ca")
+      fakeDed.objects.set("secret/sbx-system/sbx-previews-node-proxy-auth", { apiVersion: "v1", kind: "Secret", metadata: { name: "sbx-previews-node-proxy-auth", namespace: "sbx-system" }, data: { token: Buffer.from("ded-np-key").toString("base64") } })
+      fakeDed.objects.set("secret/sbx-system/sbx-previews-snapshot-proxy-auth", { apiVersion: "v1", kind: "Secret", metadata: { name: "sbx-previews-snapshot-proxy-auth", namespace: "sbx-system" }, data: { token: Buffer.from("ded-sp-key").toString("base64") } })
+      fakeDed.objects.set("secret/sbx-system/sbx-previews-agent-master", { apiVersion: "v1", kind: "Secret", metadata: { name: "sbx-previews-agent-master", namespace: "sbx-system" }, data: { token: Buffer.from("ded-am-key").toString("base64") } })
+      fakeDed.objects.set("configmap/sbx-system/sbx-previews-egress-ca-pub", { apiVersion: "v1", kind: "ConfigMap", metadata: { name: "sbx-previews-egress-ca-pub", namespace: "sbx-system" }, data: { "ca.crt": dedCa.caCert, "ca.hash": dedCa.caHash } })
+      for (const [svcName, ip] of [["snapshot", "172.20.9.10"], ["edge", "172.20.9.11"], ["egress", "172.20.9.12"], ["agent-gateway", "172.20.9.13"]] as const) {
+        fakeDed.objects.set(`service/sbx-system/sbx-previews-${svcName}`, { apiVersion: "v1", kind: "Service", metadata: { name: `sbx-previews-${svcName}`, namespace: "sbx-system" }, spec: { clusterIP: ip } })
+      }
+      fakeDed.objects.set("node//node-1", mkNode("node-1", { internalIp: "10.0.1.10", labels: { "sbxctl.dev/app": "sbx-previews", "eks.amazonaws.com/nitro-sandbox": "true" } }))
+
+      const dedCfg = resolveNitroOptions(sharedOpts)
+      const dedAws = createAwsServices(dedCfg, fakeDed.transport)
+      const dedCluster = createCluster(dedCfg, dedAws, createImageBuilder(dedCfg, dedAws, fakeDed.transport), fakeDed.transport)
+      const loadedDedInfo = await dedCluster.loadSharedProxyInfo()
+      expect(loadedDedInfo).toMatchObject({
+        adminKey: "ded-np-key",
+        snapshotAdminKey: "ded-sp-key",
+        agentMasterKey: "ded-am-key",
+        snapshotSvcIp: "172.20.9.10",
+        proxyApp: "sbx-previews",
+        proxyPrefix: "sbx-previews",
+      })
+      const dedSvc = await makeService(sharedOpts, fakeDed)
+      const dedFix = (await run(dedSvc.service.doctor!)).find((f) => f.level === "fix" && f.label.startsWith("shared node proxies"))
+      expect(dedFix?.label).toContain("sbx-previews-node-proxy pod")
+      expect(dedFix?.label).toContain("sbx-previews-snapshot-proxy pod")
+
+      // Even with an informer holding sbx pods, reconcileDedicatedProxyMaps + create must NOT fall back to sbx-* pods
+      setInProcessNitroScheduler(null)
+      const dedReg = new NitroSchedulerRegistry({ snapshotTtlMs: 30_000 })
+      setInProcessNitroScheduler(dedReg)
+      dedReg.updateSnapshot(`us-west-2:${dedCfg.cluster}:sbx`, [fakeDed.the("node", "node-1")!], [
+        fakeDed.the("pod", "sbx-node-proxy-node-1", "sbx-system")!,
+        fakeDed.the("pod", "sbx-snapshot-proxy-node-1", "sbx-system")!,
+      ])
+      const realNow = Date.now()
+      let tick = 0
+      const nowSpy = spyOn(Date, "now").mockImplementation(() => realNow + (tick++) * 5_000)
+      try {
+        await expect(dedCluster.create(request({ name: "ded-no-pod" }), () => {})).rejects.toThrow(/shared snapshot-proxy pod not found/)
+      } finally {
+        nowSpy.mockRestore()
+        dedReg.stop()
+        setInProcessNitroScheduler(null)
+      }
+
+      // Adding dedicated sbx-previews pods alongside sbx-* pods resolves exclusively to sbx-previews pods
+      fakeDed.objects.set("pod/sbx-system/sbx-previews-node-proxy-node-1", {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "sbx-previews-node-proxy-node-1", namespace: "sbx-system", uid: "ded-np-uid", labels: { "sbxctl.dev/app": "sbx-previews", "sbxctl.dev/role": "node-proxy" } },
+        spec: { nodeName: "node-1" },
+        status: { phase: "Running", podIP: "10.77.19.11", conditions: [{ type: "Ready", status: "True" }], containerStatuses: [{ name: "node-proxy", ready: true, state: { running: {} } }] },
+      })
+      fakeDed.objects.set("pod/sbx-system/sbx-previews-snapshot-proxy-node-1", {
+        apiVersion: "v1", kind: "Pod",
+        metadata: { name: "sbx-previews-snapshot-proxy-node-1", namespace: "sbx-system", uid: "ded-sp-uid", labels: { "sbxctl.dev/app": "sbx-previews", "sbxctl.dev/role": "snapshot-proxy" } },
+        spec: { nodeName: "node-1" },
+        status: { phase: "Running", podIP: "10.77.19.10", conditions: [{ type: "Ready", status: "True" }], containerStatuses: [{ name: "snapshot-proxy", ready: true, state: { running: {} } }] },
+      })
+      const dedOkFindings = await run(dedSvc.service.doctor!)
+      expect(dedOkFindings.some((f) => f.level === "fix" && f.label.startsWith("shared node proxies"))).toBe(false)
+      const dedInst = await Effect.runPromise(dedSvc.service.create(request({ name: "ded-with-pods" }), { announceBuild: () => {} }))
+      expect([...fakeDed.sessions.values()].some((s) => s.target.podName === "sbx-previews-snapshot-proxy-node-1")).toBe(true)
+      expect([...fakeDed.sessions.values()].some((s) => s.target.podName === "sbx-snapshot-proxy-node-1")).toBe(false)
+      await Effect.runPromise(dedInst.terminate)
+    } finally {
+      h.cleanup()
+    }
+  })
 })

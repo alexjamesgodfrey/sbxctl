@@ -5,7 +5,7 @@
 import type { Finding } from "../../core/plugin.ts"
 import type { AwsServices } from "./aws.ts"
 import { KubeStatusError, type K8sClient } from "./k8s.ts"
-import { shortMessage, type NitroConfig, type NitroTransport } from "./types.ts"
+import { nitroPrefix, shortMessage, type NitroConfig, type NitroTransport } from "./types.ts"
 import { lastLine, type KubeObject } from "./util.ts"
 
 export interface DoctorDeps {
@@ -122,33 +122,79 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
       : { level: "fix", label: `nodes for ${config.platform}`, fix: `no node pool of this cluster starts ${arch} nodes, so a sandbox would wait for one until it gives up. infra/nitro makes one; or build for what the cluster has: [nitro] platform` }
   }
 
-  const reserving = async (): Promise<Finding[]> => {
-    if (!config.reserve) return []
-    const label = `priority class ${config.reservePriorityClass}, for sbx reserve`
-    const fixMsg = `this cluster's setup does not have it, so \`sbx reserve\` cannot hold room: infra/nitro in sbxctl's repository makes it. Or turn reserving off: [nitro] reserve = 0`
-    const r = await probeGet("priorityclass", config.reservePriorityClass, { namespaced: false })
-    if ("found" in r) return [r.found ? { level: "ok", label } : { level: "fix", label, fix: fixMsg }]
-    return [{ level: "info", label: `${label}: could not look (${r.error.slice(0, 120)})` }]
-  }
+  const nsPrefix = nitroPrefix(ns)
+  const sharedPrefixDiffers = nsPrefix !== config.prefix
 
   const sysNsObj = await get("namespace", systemNs).catch(() => null)
   const sysNsOpt = sysNsObj?.metadata?.name === systemNs ? systemNs : undefined
   const bucketName = await aws.snapshotBucket()
   const clusterNodesP = listKind("node")
 
+  type SharedProbe = {
+    readonly daemonPrefix: string
+    readonly daemonApp: string
+    readonly svcNames: ReadonlyArray<string>
+    readonly secNames: ReadonlyArray<string>
+    readonly caName: string
+    readonly svcHits: ReadonlyArray<KubeObject | null>
+    readonly secHits: ReadonlyArray<KubeObject | null>
+    readonly caHit: KubeObject | null
+    readonly foundAny: boolean
+  }
+  const probeSharedPrefix = async (pfx: string, pfxApp: string): Promise<SharedProbe> => {
+    const svcNames = ["snapshot", "edge", "egress", "agent-gateway"].map((s) => `${pfx}-${s}`)
+    const secNames = ["node-proxy-auth", "snapshot-proxy-auth", "agent-master"].map((s) => `${pfx}-${s}`)
+    const caName = `${pfx}-egress-ca-pub`
+    const [svcHits, secHits, caHit] = await Promise.all([
+      Promise.all(svcNames.map((n) => get("service", n, sysNsOpt).catch(() => null))),
+      Promise.all(secNames.map((n) => get("secret", n, sysNsOpt).catch(() => null))),
+      (sysNsOpt ? get("configmap", caName, sysNsOpt).catch(() => null) : Promise.resolve(null)).then((cm) => cm ?? get("configmap", caName).catch(() => null)),
+    ])
+    const labeledApp =
+      [...svcHits, ...secHits]
+        .map((obj) => (obj?.metadata?.labels as Record<string, unknown> | undefined)?.["sbxctl.dev/app"])
+        .find((v): v is string => typeof v === "string" && v.length > 0) ?? pfxApp
+    const foundAny = svcHits.some(Boolean) || secHits.some(Boolean) || Boolean(caHit)
+    return { daemonPrefix: pfx, daemonApp: labeledApp, svcNames, secNames, caName, svcHits, secHits, caHit, foundAny }
+  }
+  const sharedProbeP: Promise<SharedProbe> = (async () => {
+    const primary = await probeSharedPrefix(config.prefix, config.app)
+    if (primary.foundAny || !sharedPrefixDiffers) return primary
+    const fallback = await probeSharedPrefix(nsPrefix, ns)
+    return fallback.foundAny ? fallback : primary
+  })()
+
+  const reserving = async (): Promise<Finding[]> => {
+    if (!config.reserve) return []
+    const label = `priority class ${config.reservePriorityClass}, for sbx reserve`
+    const fixMsg = `this cluster's setup does not have it, so \`sbx reserve\` cannot hold room: infra/nitro in sbxctl's repository makes it. Or turn reserving off: [nitro] reserve = 0`
+    const r = await probeGet("priorityclass", config.reservePriorityClass, { namespaced: false })
+    if ("found" in r && r.found) return [{ level: "ok", label }]
+    if ("found" in r && sharedPrefixDiffers) {
+      const fbClass = `${nsPrefix}-reserve`
+      const fb = await probeGet("priorityclass", fbClass, { namespaced: false })
+      if ("found" in fb && fb.found) return [{ level: "ok", label: `priority class ${fbClass}, for sbx reserve` }]
+    }
+    if ("found" in r) return [{ level: "fix", label, fix: fixMsg }]
+    return [{ level: "info", label: `${label}: could not look (${r.error.slice(0, 120)})` }]
+  }
+
   const blobCache = async (): Promise<Finding> => {
-    const hit =
-      (sysNsOpt ? await get("service", `${config.prefix}-blob-cache`, sysNsOpt).catch(() => null) : null) ??
-      (await get("service", `${config.prefix}-blob-cache`).catch(() => null))
-    return hit
-      ? { level: "ok", label: `node blob cache ${config.prefix}-blob-cache` }
-      : { level: "info", label: `node blob cache ${config.prefix}-blob-cache: not installed (optional; snapshots still use S3 directly; infra/nitro adds it)` }
+    const hitFor = async (pfx: string) =>
+      (sysNsOpt ? await get("service", `${pfx}-blob-cache`, sysNsOpt).catch(() => null) : null) ??
+      (await get("service", `${pfx}-blob-cache`).catch(() => null))
+    if (await hitFor(config.prefix)) {
+      return { level: "ok", label: `node blob cache ${config.prefix}-blob-cache` }
+    }
+    if (sharedPrefixDiffers && (await hitFor(nsPrefix))) {
+      return { level: "ok", label: `node blob cache ${nsPrefix}-blob-cache` }
+    }
+    const probe = sharedPrefixDiffers ? await sharedProbeP : null
+    const missingName = `${probe?.daemonPrefix ?? config.prefix}-blob-cache`
+    return { level: "info", label: `node blob cache ${missingName}: not installed (optional; snapshots still use S3 directly; infra/nitro adds it)` }
   }
 
   const sharedProxiesFinding = async (): Promise<Finding> => {
-    const svcNames = ["snapshot", "edge", "egress", "agent-gateway"].map((s) => `${config.prefix}-${s}`)
-    const secNames = ["node-proxy-auth", "snapshot-proxy-auth", "agent-master"].map((s) => `${config.prefix}-${s}`)
-    const caName = `${config.prefix}-egress-ca-pub`
     const isPodReady = (p: KubeObject): boolean => {
       if (p.status?.phase !== "Running") return false
       const conds = (p.status?.conditions ?? []) as ReadonlyArray<KubeObject>
@@ -156,32 +202,40 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
       const cs = (p.status?.containerStatuses ?? []) as ReadonlyArray<KubeObject>
       return cs.length > 0 && cs.every((c) => Boolean(c.ready))
     }
-    const [svcHits, secHits, caHit, proxyPods, clusterNodes] = await Promise.all([
-      Promise.all(svcNames.map((n) => get("service", n, sysNsOpt).catch(() => null))),
-      Promise.all(secNames.map((n) => get("secret", n, sysNsOpt).catch(() => null))),
-      (sysNsOpt ? get("configmap", caName, sysNsOpt).catch(() => null) : Promise.resolve(null)).then((cm) => cm ?? get("configmap", caName).catch(() => null)),
+    const [probe, proxyPods, clusterNodes] = await Promise.all([
+      sharedProbeP,
       listKind("pod", sysNsOpt ?? ns),
       clusterNodesP,
     ])
+    const { daemonPrefix, daemonApp, svcNames, secNames, caName, svcHits, secHits, caHit } = probe
     const missing = [
       ...svcNames.filter((_, i) => !svcHits[i]),
       ...secNames.filter((_, i) => !secHits[i]),
       ...(caHit ? [] : [caName]),
     ]
+    const allowNsFallbackApp = !sharedPrefixDiffers && config.app !== ns
+    const matchesDaemonApp = (obj: KubeObject) => {
+      const objApp = obj.metadata?.labels?.["sbxctl.dev/app"]
+      return objApp === daemonApp || (allowNsFallbackApp && objApp === ns)
+    }
     const sandboxNodes = clusterNodes?.filter(
-      (n) => n.metadata?.labels?.["sbxctl.dev/app"] === config.app && n.metadata?.labels?.["eks.amazonaws.com/nitro-sandbox"] === "true",
+      (n) => matchesDaemonApp(n) && n.metadata?.labels?.["eks.amazonaws.com/nitro-sandbox"] === "true",
     )
     const scaleToZero = sandboxNodes !== undefined && sandboxNodes.length === 0
     let scaledToZeroProxy = false
     if (proxyPods !== null) {
       for (const role of ["node-proxy", "snapshot-proxy"] as const) {
-        const rolePods = proxyPods.filter(
-          (p) => p.metadata?.labels?.["sbxctl.dev/app"] === config.app && p.metadata?.labels?.["sbxctl.dev/role"] === role,
+        const byDaemonApp = proxyPods.filter(
+          (p) => p.metadata?.labels?.["sbxctl.dev/app"] === daemonApp && p.metadata?.labels?.["sbxctl.dev/role"] === role,
         )
+        const rolePods =
+          byDaemonApp.length > 0 || !allowNsFallbackApp
+            ? byDaemonApp
+            : proxyPods.filter((p) => p.metadata?.labels?.["sbxctl.dev/app"] === ns && p.metadata?.labels?.["sbxctl.dev/role"] === role)
         const ready = rolePods.some(isPodReady)
         if (!ready) {
           if (scaleToZero && rolePods.length === 0) scaledToZeroProxy = true
-          else missing.push(`${config.prefix}-${role} pod`)
+          else missing.push(`${daemonPrefix}-${role} pod`)
         }
       }
     }
@@ -203,11 +257,15 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
   }
 
   const snapshotIdentity = async (): Promise<Finding[]> => {
+    const snapSaName =
+      sharedPrefixDiffers && config.snapshotServiceAccount === `${config.prefix}-snapshot`
+        ? `${(await sharedProbeP).daemonPrefix}-snapshot`
+        : config.snapshotServiceAccount
     let saNs = ns
     let sa: KubeObject | null = null
     let sysSaForbidden = false
     if (sysNsOpt) {
-      const sysRes = await probeGetObj("serviceaccount", config.snapshotServiceAccount, { namespace: sysNsOpt, namespaced: false })
+      const sysRes = await probeGetObj("serviceaccount", snapSaName, { namespace: sysNsOpt, namespaced: false })
       if ("obj" in sysRes && sysRes.obj) {
         sa = sysRes.obj
         saNs = sysNsOpt
@@ -218,7 +276,7 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
     }
     let legacySa: KubeObject | null = null
     if (!sa) {
-      const legacyRes = await probeGetObj("serviceaccount", config.snapshotServiceAccount)
+      const legacyRes = await probeGetObj("serviceaccount", snapSaName)
       legacySa = "obj" in legacyRes ? legacyRes.obj : null
       if (legacySa && !sysSaForbidden) {
         sa = legacySa
@@ -226,13 +284,13 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
       }
     }
     if (!sa && !sysSaForbidden) {
-      return [{ level: "fix", label: `service account ${config.snapshotServiceAccount}`, fix: setup("snapshot_service_account") }]
+      return [{ level: "fix", label: `service account ${snapSaName}`, fix: setup("snapshot_service_account") }]
     }
     let irsa = sa?.metadata?.annotations?.["eks.amazonaws.com/role-arn"] as string | undefined
-    let podId = await aws.hasPodIdentity(config.cluster, saNs, config.snapshotServiceAccount)
+    let podId = await aws.hasPodIdentity(config.cluster, saNs, snapSaName)
     if (sysSaForbidden && podId !== "ok" && legacySa) {
       const legacyIrsa = legacySa.metadata?.annotations?.["eks.amazonaws.com/role-arn"] as string | undefined
-      const legacyPodId = await aws.hasPodIdentity(config.cluster, ns, config.snapshotServiceAccount)
+      const legacyPodId = await aws.hasPodIdentity(config.cluster, ns, snapSaName)
       if (legacyPodId === "ok" || legacyIrsa) {
         sa = legacySa
         saNs = ns
@@ -243,17 +301,25 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
     }
     const out: Finding[] = [
       sa
-        ? { level: "ok", label: `service account ${config.snapshotServiceAccount}` }
-        : { level: "info", label: `service account ${config.snapshotServiceAccount}: cannot verify in ${sysNsOpt} (403 Forbidden; expected under SystemControlRole)` },
+        ? { level: "ok", label: `service account ${snapSaName}` }
+        : { level: "info", label: `service account ${snapSaName}: cannot verify in ${sysNsOpt} (403 Forbidden; expected under SystemControlRole)` },
     ]
-    if (podId === "ok") out.push({ level: "ok", label: `pod identity for ${config.snapshotServiceAccount}` })
-    else if (irsa) out.push({ level: "ok", label: `IAM role for ${config.snapshotServiceAccount} (${irsa})` })
+    if (podId === "ok") out.push({ level: "ok", label: `pod identity for ${snapSaName}` })
+    else if (irsa) out.push({ level: "ok", label: `IAM role for ${snapSaName} (${irsa})` })
     else if (podId === "missing") {
-      out.push({ level: "fix", label: `pod identity for ${config.snapshotServiceAccount}`, fix: `no EKS Pod Identity association binds ${saNs}/${config.snapshotServiceAccount} to an S3 IAM role (infra/nitro in sbxctl's repository makes it)` })
+      out.push({ level: "fix", label: `pod identity for ${snapSaName}`, fix: `no EKS Pod Identity association binds ${saNs}/${snapSaName} to an S3 IAM role (infra/nitro in sbxctl's repository makes it)` })
     } else {
-      out.push({ level: "info", label: `pod identity for ${config.snapshotServiceAccount}: could not confirm (${podId.unknown})` })
+      out.push({ level: "info", label: `pod identity for ${snapSaName}: could not confirm (${podId.unknown})` })
     }
     return out
+  }
+
+  const sidecarIdentity = async (): Promise<Finding> => {
+    const sidecarSaName =
+      sharedPrefixDiffers && config.sidecarServiceAccount === `${config.prefix}-sidecar`
+        ? `${(await sharedProbeP).daemonPrefix}-sidecar`
+        : config.sidecarServiceAccount
+    return piece(`service account ${sidecarSaName}`, "sidecar_service_account", ["serviceaccount", sidecarSaName], true, sysNsOpt)
   }
 
   const [nsFinding, reserveFindings, snapIdFindings, ...restFindings] = await Promise.all([
@@ -264,7 +330,7 @@ export const createDoctor = (deps: DoctorDeps) => async (): Promise<Finding[]> =
     config.disk === "ebs"
       ? piece(`storage class ${config.storageClass}`, "storage_class", ["storageclass", config.storageClass], false)
       : Promise.resolve<Finding>({ level: "ok", label: `running disk: ephemeral (local node storage, ${config.diskGiB} GiB)` }),
-    piece(`service account ${config.sidecarServiceAccount}`, "sidecar_service_account", ["serviceaccount", config.sidecarServiceAccount], true, sysNsOpt),
+    sidecarIdentity(),
     nodes(),
     aws.describeEcrRepo(config.ecrRepo).then(
       (): Finding => ({ level: "ok", label: `ECR repository ${config.ecrRepo}` }),

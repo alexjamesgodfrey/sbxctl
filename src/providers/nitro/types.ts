@@ -67,6 +67,8 @@ export interface NitroConfig {
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/
 
+export const nitroPrefix = (name: string): string => (name.startsWith("sbx") ? name : `sbx-${name}`)
+
 export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => {
   const refuse = (message: string): never => {
     throw new SbxError({ message: `nitro: ${message}` })
@@ -75,7 +77,7 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
   if (!region) return refuse("needs region (the AWS region its cluster is in)")
   const app = options.app || "sbx"
   if (!/^[a-z0-9][a-z0-9-]{0,20}$/.test(app)) refuse(`app must be lowercase letters, digits and dashes (max 21), not ${JSON.stringify(app)}`)
-  const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
+  const prefix = nitroPrefix(app)
   const named = (key: string, value: string | undefined, fallback: string) => {
     const name = value || fallback
     if (!NAME_RE.test(name)) refuse(`${key} must be a Kubernetes name (lowercase letters, digits and dashes), not ${JSON.stringify(name)}`)

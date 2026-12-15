@@ -198,13 +198,14 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       )
     } else {
       const asked = { cpu: `${Math.round(request.cpu * 1000) + BESIDE.cpuMilli}m`, memory: `${request.memoryMiB + BESIDE.memoryMiB}Mi` }
+      const reservePriorityClass = !key && cluster.resolveReservePriorityClass ? await cluster.resolveReservePriorityClass() : config.reservePriorityClass
       pods = Array.from({ length: effectiveCount }, (_, i) =>
         holdPodSpec({
           name: `hold-${id}-${i + 1}`,
           app: config.app,
           namespace: config.namespace,
           runtimeClass: config.runtimeClass,
-          reservePriorityClass: config.reservePriorityClass,
+          reservePriorityClass,
           reservationId: id,
           profileLabel,
           ownerLabel,
@@ -221,16 +222,18 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
           ...(requiredNodeAffinity ? { requiredNodeAffinity } : {}),
         }),
       )
-    }
-    try {
-      await Promise.all([cluster.apply(`holding room on ${config.description}`, pods), ...(prewarmP ? [prewarmP] : [])])
-    } catch (cause) {
-      const said = cause instanceof Error ? cause.message : String(cause)
-      if (/PriorityClass/i.test(said)) {
-        throw fail(`${config.description} has no priority class ${config.reservePriorityClass}, which is what lets a sandbox take held room: its setup makes it (infra/nitro in sbxctl's repository). \`sbx doctor\` says the same`)
+      try {
+        await Promise.all([cluster.apply(`holding room on ${config.description}`, pods), ...(prewarmP ? [prewarmP] : [])])
+      } catch (cause) {
+        const said = cause instanceof Error ? cause.message : String(cause)
+        if (/PriorityClass/i.test(said)) {
+          throw fail(`${config.description} has no priority class ${reservePriorityClass}, which is what lets a sandbox take held room: its setup makes it (infra/nitro in sbxctl's repository). \`sbx doctor\` says the same`)
+        }
+        throw cause
       }
-      throw cause
+      return reservations(pods.map((pod) => ({ ...pod, status: { phase: "Pending" } })))[0]!
     }
+    await Promise.all([cluster.apply(`holding room on ${config.description}`, pods), ...(prewarmP ? [prewarmP] : [])])
     return reservations(pods.map((pod) => ({ ...pod, status: { phase: "Pending" } })))[0]!
   }
 

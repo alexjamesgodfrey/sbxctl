@@ -699,6 +699,9 @@ export const projectPod = (pod: KubeObject): ProjectedPod => {
 export interface PlanCreateRequest {
   readonly podName: string
   readonly app: string
+  readonly proxyApp?: string
+  readonly fallbackProxyApp?: string
+  readonly systemNamespace?: string
   readonly arch: string
   readonly cpu: number
   readonly memoryMiB: number
@@ -738,6 +741,11 @@ export interface ProxyPodInfo {
   readonly ready: boolean
 }
 
+export interface ProxyCollectOptions {
+  readonly fallbackApp?: string
+  readonly systemNamespace?: string
+}
+
 export interface PlanCreateResult extends ScheduleDecision {
   readonly existingPods: ReadonlyArray<KubeObject>
   readonly standbyPods: ReadonlyArray<KubeObject>
@@ -747,11 +755,11 @@ export interface PlanCreateResult extends ScheduleDecision {
   readonly blobCacheByNode?: Record<string, ProxyPodInfo>
 }
 
-/** Collect ready/active `node-proxy`, `snapshot-proxy`, and `blob-cache` DaemonSet pods keyed by nodeName. */
-export const collectProxyPodsByNode = (
-  pods: Iterable<ProjectedPod>,
+const collectProxyPodsForApp = (
+  pods: ReadonlyArray<ProjectedPod>,
   nodesByName: ReadonlyMap<string, ProjectedNode>,
-  app?: string,
+  app: string | undefined,
+  sysNs: string | undefined,
 ): {
   readonly nodeProxyByNode: Record<string, ProxyPodInfo>
   readonly snapshotProxyByNode: Record<string, ProxyPodInfo>
@@ -762,7 +770,6 @@ export const collectProxyPodsByNode = (
     "snapshot-proxy": {},
     "blob-cache": {},
   }
-  const sysNs = app ? `${app}-system` : undefined
   const createdAtByKey = new Map<string, number>()
   for (const pod of pods) {
     if (pod.metadata?.deletionTimestamp || isTerminalPod(pod)) continue
@@ -806,6 +813,38 @@ export const collectProxyPodsByNode = (
     }
   }
   return { nodeProxyByNode: buckets["node-proxy"], snapshotProxyByNode: buckets["snapshot-proxy"], blobCacheByNode: buckets["blob-cache"] }
+}
+
+/** Collect ready/active `node-proxy`, `snapshot-proxy`, and `blob-cache` DaemonSet pods keyed by nodeName. */
+export const collectProxyPodsByNode = (
+  pods: Iterable<ProjectedPod>,
+  nodesByName: ReadonlyMap<string, ProjectedNode>,
+  app?: string,
+  opts?: ProxyCollectOptions,
+): {
+  readonly nodeProxyByNode: Record<string, ProxyPodInfo>
+  readonly snapshotProxyByNode: Record<string, ProxyPodInfo>
+  readonly blobCacheByNode: Record<string, ProxyPodInfo>
+} => {
+  const podList = Array.isArray(pods) ? pods : [...pods]
+  const primary = collectProxyPodsForApp(podList, nodesByName, app, opts?.systemNamespace ?? (app ? `${app}-system` : undefined))
+  const fallbackApp = opts?.fallbackApp
+  if (
+    !fallbackApp ||
+    !app ||
+    fallbackApp === app ||
+    (Object.keys(primary.nodeProxyByNode).length > 0 &&
+      Object.keys(primary.snapshotProxyByNode).length > 0 &&
+      Object.keys(primary.blobCacheByNode).length > 0)
+  ) {
+    return primary
+  }
+  const fallback = collectProxyPodsForApp(podList, nodesByName, fallbackApp, opts?.systemNamespace ?? `${fallbackApp}-system`)
+  return {
+    nodeProxyByNode: Object.keys(primary.nodeProxyByNode).length > 0 ? primary.nodeProxyByNode : fallback.nodeProxyByNode,
+    snapshotProxyByNode: Object.keys(primary.snapshotProxyByNode).length > 0 ? primary.snapshotProxyByNode : fallback.snapshotProxyByNode,
+    blobCacheByNode: Object.keys(primary.blobCacheByNode).length > 0 ? primary.blobCacheByNode : fallback.blobCacheByNode,
+  }
 }
 
 /** Find a ready same-AZ peer `blob-cache` pod holding `blobKey` (via `nodeBlobs` history or pod annotations). */
