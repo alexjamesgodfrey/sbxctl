@@ -47,11 +47,12 @@ fi
 # steps so neither blocks the other; runner.sh waits on /run/sbx/bg/*.pid before marking ready.
 mkdir -p /run/sbx/bg
 (
-  mkdir -p /run/sshd /etc/ssh/sshd_config.d
-  # Not the group's to write, whatever the umask above made it: sshd refuses to start otherwise.
-  # Where /run is made anew on every boot (Modal), this is where the directory comes from.
-  chmod 755 /run/sshd
-  cat > /etc/ssh/sshd_config.d/sbx.conf <<'CONF'
+  (
+    mkdir -p /run/sshd /etc/ssh/sshd_config.d
+    # Not the group's to write, whatever the umask above made it: sshd refuses to start otherwise.
+    # Where /run is made anew on every boot (Modal), this is where the directory comes from.
+    chmod 755 /run/sshd
+    cat > /etc/ssh/sshd_config.d/sbx.conf <<'CONF'
 ListenAddress 127.0.0.1
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -62,32 +63,36 @@ AcceptEnv LANG LC_* COLORTERM TERM_PROGRAM
 ClientAliveInterval 30
 StreamLocalBindUnlink yes
 CONF
-  # What people's own machines lend this sandbox (a browser, say): a directory per lend, where each
-  # person's connection puts a socket of their own that leads to their machine.
-  install -d -m 755 /run/sbx-lend
-  for lend in ${SBX_LENDS:-}; do install -d -o root -g sbx -m 1770 "/run/sbx-lend/$lend"; done
-  ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A >/dev/null
-  [ "${SBX_FIRST_BOOT:-0}" = "1" ] || pkill -x sshd 2>/dev/null || true
-  /usr/sbin/sshd -E /var/log/sshd.log || { [ -f /run/sbx/failed ] || echo "sshd did not start (see /var/log/sshd.log)" > /run/sbx/failed; exit 1; }
+    # What people's own machines lend this sandbox (a browser, say): a directory per lend, where each
+    # person's connection puts a socket of their own that leads to their machine.
+    install -d -m 755 /run/sbx-lend
+    for lend in ${SBX_LENDS:-}; do install -d -o root -g sbx -m 1770 "/run/sbx-lend/$lend"; done
+    ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A >/dev/null
+    [ "${SBX_FIRST_BOOT:-0}" = "1" ] || pkill -x sshd 2>/dev/null || true
+    /usr/sbin/sshd -E /var/log/sshd.log || { [ -f /run/sbx/failed ] || echo "sshd did not start (see /var/log/sshd.log)" > /run/sbx/failed; exit 1; }
 
-  # What the sandbox's own processes get from it, for people's sessions too: sshd starts those with
-  # an environment of their own, so it is written where sshd reads it (person.sh copies it). This
-  # boot step has all of it: the sandbox's environment and its SBX_* settings.
-  while IFS= read -r -d '' pair; do
-    name=${pair%%=*}
-    case "$name" in
-      HOME|PWD|OLDPWD|SHLVL|HOSTNAME|TERM|USER|LOGNAME|MAIL|SHELL|_|PATH|TS_AUTHKEY|SBX_STEP|SBX_STEP_T0|BASH_*) continue ;;
-    esac
-    [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    has_word "${SBX_ONE_SHOT:-}" "$name" && continue
-    case "$pair" in *$'\n'*) continue ;; esac
-    printf '%s\n' "$pair"
-  done < <(env -0) > /run/sbx/ssh/environment
-  echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> /run/sbx/ssh/environment
-  chmod 644 /run/sbx/ssh/environment
+    # What the sandbox's own processes get from it, for people's sessions too: sshd starts those with
+    # an environment of their own, so it is written where sshd reads it (person.sh copies it). This
+    # boot step has all of it: the sandbox's environment and its SBX_* settings.
+    while IFS= read -r -d '' pair; do
+      name=${pair%%=*}
+      case "$name" in
+        HOME|PWD|OLDPWD|SHLVL|HOSTNAME|TERM|USER|LOGNAME|MAIL|SHELL|_|PATH|TS_AUTHKEY|SBX_STEP|SBX_STEP_T0|BASH_*) continue ;;
+      esac
+      [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+      has_word "${SBX_ONE_SHOT:-}" "$name" && continue
+      case "$pair" in *$'\n'*) continue ;; esac
+      printf '%s\n' "$pair"
+    done < <(env -0) > /run/sbx/ssh/environment
+    echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> /run/sbx/ssh/environment
+    chmod 644 /run/sbx/ssh/environment
 
-  # People's own sessions: sshd passes on no umask below 022, so theirs is set as a session opens.
-  [ -f /etc/pam.d/sshd ] && ! grep -q 'pam_umask.so umask=002' /etc/pam.d/sshd && echo 'session optional pam_umask.so umask=002' >> /etc/pam.d/sshd
+    # People's own sessions: sshd passes on no umask below 022, so theirs is set as a session opens.
+    if [ -f /etc/pam.d/sshd ] && ! grep -q 'pam_umask.so umask=002' /etc/pam.d/sshd; then
+      echo 'session optional pam_umask.so umask=002' >> /etc/pam.d/sshd
+    fi
+  ) &
+  _sshd_pid=$!
 
   has_person_d=0
   for _f in /run/sbx/person.d/*.sh; do
@@ -98,12 +103,17 @@ CONF
     IFS= read -r init_user < /run/sbx/ssh/init-person || init_user=""
     if [ -n "$init_user" ]; then
       if [ "$has_person_d" -eq 0 ]; then
+        wait "$_sshd_pid" || exit 1
+        _sshd_pid=""
         tail -n +2 /run/sbx/ssh/init-person | /run/sbx/ssh/person.sh "$init_user" >>/var/log/sbx-people.log 2>&1 || true
       else
         tail -n +2 /run/sbx/ssh/init-person | /run/sbx/ssh/person.sh "$init_user" --account-only >>/var/log/sbx-people.log 2>&1 || true
       fi
     fi
     rm -f /run/sbx/ssh/init-person
+  fi
+  if [ -n "$_sshd_pid" ]; then
+    wait "$_sshd_pid" || exit 1
   fi
   if [ "$has_person_d" -eq 1 ]; then
     i=0

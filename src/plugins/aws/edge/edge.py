@@ -23,6 +23,19 @@ secrets) or from /run/edge/people/<account>.json, written when someone connects.
 
 from __future__ import annotations
 
+import socket
+
+_EARLY_SOCK: socket.socket | None = None
+if __name__ == "__main__":
+    _s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        _s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _s.bind(("0.0.0.0", 443))
+        _s.listen(128)
+        _EARLY_SOCK = _s
+    except OSError:
+        _s.close()
+
 import asyncio
 import base64
 import datetime as dt
@@ -33,7 +46,6 @@ import logging
 import os
 import posixpath
 import re
-import socket
 import ssl
 import tempfile
 import xml.etree.ElementTree as ET
@@ -403,7 +415,11 @@ async def main() -> None:
     # Bodies go on as they came: a compressed one (git sends gzip) is forwarded still compressed.
     runner = web.AppRunner(app, access_log=None, handle_signals=True, auto_decompress=False)
     await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", 443, ssl_context=certs.server_context()).start()
+    if _EARLY_SOCK is not None:
+        _EARLY_SOCK.setblocking(False)
+        await web.SockSite(runner, _EARLY_SOCK, ssl_context=certs.server_context()).start()
+    else:
+        await web.TCPSite(runner, "0.0.0.0", 443, ssl_context=certs.server_context()).start()
     await web.TCPSite(runner, "127.0.0.1", 8080).start()  # plain HTTP for local health checks only
     if "github.com" in GITHUB:
         async def _warm_github() -> None:

@@ -3,7 +3,7 @@
 # /etc/resolv.conf can be read-only, so: the libnss_sbx module covers every glibc program for any
 # intercepted name; static /etc/hosts entries cover static Go binaries, which bypass NSS, for the
 # common endpoints only.
-sed -i '/# sbx-edge$/d' /etc/hosts 2>/dev/null || true
+grep -q '# sbx-edge$' /etc/hosts 2>/dev/null && { sed -i '/# sbx-edge$/d' /etc/hosts 2>/dev/null || true; }
 rm -f /run/sbx/nss
 # Normally in the image already. A sandbox whose snapshot predates the plugin, or whose CA was
 # rotated, gets the name-service module and the edge CA here.
@@ -23,21 +23,24 @@ if [ -f /run/sbx/aws/nss_sbx.c ] && { [ ! -e "$AWS_NSS" ] || ! cmp -s /run/sbx/a
   fi
 fi
 grep -Eq '^hosts:.*\bsbx\b' /etc/nsswitch.conf || sed -i -E 's/^hosts:.*/hosts:          files sbx dns/' /etc/nsswitch.conf
-EDGE_IP=""
-for _ in $(seq 1 2000); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}'); [ -n "$EDGE_IP" ] && break; sleep 0.01; done
-[ -n "$EDGE_IP" ] || fail "edge sidecar not reachable"
-# EKS cluster Kubernetes API servers (<id>.<cell>.<region>.eks.amazonaws.com) serve a
-# cluster-private CA and bearer-token auth (not SigV4), so exclude them from edge interception.
-# The AWS EKS control-plane API (eks.<region>.amazonaws.com) remains intercepted.
-{
-  echo "$EDGE_IP"
-  printf '!.eks.amazonaws.com\n!.eks.amazonaws.com.cn\n'
-  tr ',' '\n' <<<"$SBX_INTERCEPT"
-} > /run/sbx/nss.tmp && mv /run/sbx/nss.tmp /run/sbx/nss
-chmod 644 /run/sbx/nss
-[ -n "${SBX_EDGE_HOSTS:-}" ] && printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
-got=$(getent ahostsv4 sts.amazonaws.com | awk '{print $1; exit}')
-[ "$got" = "$EDGE_IP" ] || fail "AWS names do not resolve to the edge ($got != $EDGE_IP)"
+_aws_write_nss() {
+  EDGE_IP=""
+  for _ in $(seq 1 2000); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}'); [ -n "$EDGE_IP" ] && break; sleep 0.01; done
+  [ -n "$EDGE_IP" ] || fail "edge sidecar not reachable"
+  # EKS cluster Kubernetes API servers (<id>.<cell>.<region>.eks.amazonaws.com) serve a
+  # cluster-private CA and bearer-token auth (not SigV4), so exclude them from edge interception.
+  # The AWS EKS control-plane API (eks.<region>.amazonaws.com) remains intercepted.
+  {
+    echo "$EDGE_IP"
+    printf '!.eks.amazonaws.com\n!.eks.amazonaws.com.cn\n'
+    tr ',' '\n' <<<"$SBX_INTERCEPT"
+  } > /run/sbx/nss.tmp && mv /run/sbx/nss.tmp /run/sbx/nss
+  chmod 644 /run/sbx/nss
+  [ -n "${SBX_EDGE_HOSTS:-}" ] && printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
+  got=$(getent ahostsv4 sts.amazonaws.com | awk '{print $1; exit}')
+  [ "$got" = "$EDGE_IP" ] || fail "AWS names do not resolve to the edge ($got != $EDGE_IP)"
+  echo "[sbx] AWS traffic via edge $EDGE_IP"
+}
 mkdir -p /run/sbx/bg
 touch /run/sbx/aws-edge-wait
 # Check whether the bundle's edge CA is already baked into the image/snapshot so the background
@@ -55,7 +58,9 @@ if [ -f /run/sbx/aws/edge-ca.crt ] && [ -f /usr/local/share/ca-certificates/sbx-
 fi
 [ "$EDGE_CA_BAKED" = "1" ] && touch /run/sbx/aws-edge-ca-baked
 (
+  fail() { [ -f /run/sbx/failed ] || echo "$1" > /run/sbx/failed; exit 1; }
   trap 'rm -f /run/sbx/aws-edge-wait' EXIT
+  _aws_write_nss
   EDGE_CA=/run/sbx/aws/edge-ca.crt
   # Wait for a real TLS handshake returning a certificate chain rather than curl != 7 (fail-closed resets exit 52).
   rm -f /run/sbx/aws/edge-ca.live
@@ -112,4 +117,3 @@ fi
   fi
 ) &
 echo $! > /run/sbx/bg/aws-edge.pid
-echo "[sbx] AWS traffic via edge $EDGE_IP"

@@ -33,7 +33,12 @@ fi
 # The MCP servers the profile's plugins registered, in a block of their own.
 /run/sbx/codex/mcp.sh /root/.codex/config.toml || echo "[sbx] warning: could not write Codex's MCP servers"
 if [ -f /root/.codex/config.toml ]; then
-  for d in $({ ls -d /work/*/ 2>/dev/null || true; printf '%s\n' ${SBX_REPO_DIRS:-}; } | sed 's:/$::' | awk 'NF && !seen[$0]++'); do
+  _codex_dirs=$'\n'
+  for d in /work/*/ ${SBX_REPO_DIRS:-}; do
+    d=${d%/}
+    [ -n "$d" ] && [ "$d" != "/work/*" ] || continue
+    case "$_codex_dirs" in *$'\n'"$d"$'\n'*) continue ;; esac
+    _codex_dirs+="$d"$'\n'
     grep -qF "[projects.\"$d\"]" /root/.codex/config.toml || printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$d" >> /root/.codex/config.toml
   done
 fi

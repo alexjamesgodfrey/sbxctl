@@ -394,7 +394,7 @@ print(json.dumps({h: ns["intercepted"](h) for h in json.loads(sys.argv[2])}))`,
       expect(relocated.split("\n").filter((l) => !l.trimStart().startsWith("#") && l.includes(hostPath))).toEqual([])
     }
 
-    const res = spawnSync("bash", ["-euo", "pipefail", "-c", `fail() { echo "FAIL:$1" >&2; exit 1; }\n${relocated}`], {
+    const res = spawnSync("bash", ["-euo", "pipefail", "-c", `fail() { echo "FAIL:$1" >&2; exit 1; }\n${relocated}\n_aws_write_nss`], {
       encoding: "utf8",
       env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, SBX_INTERCEPT: "amazonaws.com,github.com" },
     })
@@ -404,6 +404,18 @@ print(json.dumps({h: ns["intercepted"](h) for h in json.loads(sys.argv[2])}))`,
     expect(readFileSync(join(optSbx, "nss_sbx.c"), "utf8")).toBe("/* v2 */\n")
     expect(readFileSync(etcNsswitch, "utf8")).toBe("hosts:          files sbx dns\n")
     expect(readFileSync(join(runSbx, "nss"), "utf8")).toBe("172.20.99.9\n!.eks.amazonaws.com\n!.eks.amazonaws.com.cn\namazonaws.com\ngithub.com\n")
+    expect(bootSrc.indexOf("_aws_write_nss", bootSrc.indexOf("mkdir -p /run/sbx/bg"))).toBeGreaterThan(0)
+  })
+
+  test("edge.py compiles cleanly, binds _EARLY_SOCK only as __main__, and passes it to web.SockSite", () => {
+    const edgePath = join(import.meta.dir, "../src/plugins/aws/edge/edge.py")
+    const pyCheck = spawnSync("python3", ["-m", "py_compile", edgePath], { encoding: "utf8" })
+    expect({ status: pyCheck.status, stderr: pyCheck.stderr }).toEqual({ status: 0, stderr: "" })
+    const edgeSrc = readFileSync(edgePath, "utf8")
+    expect(edgeSrc).toContain('if __name__ == "__main__":')
+    expect(edgeSrc).toContain("_EARLY_SOCK")
+    expect(edgeSrc).toContain("web.SockSite(runner, _EARLY_SOCK")
+    expect(edgeSrc.indexOf("await gw.start()")).toBeLessThan(edgeSrc.indexOf("web.SockSite(runner, _EARLY_SOCK"))
   })
 })
 
