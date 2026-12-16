@@ -56,6 +56,12 @@ fi
 if [ "$mode" = --account-only ]; then exit 0; fi
 [ -n "$home" ] || exit 0
 mkdir -p /run/sbx/ssh/people
+_sbx_pristine=0
+if [ "${SBX_FIRST_BOOT:-0}" = "1" ]; then
+  _sbx_st=""
+  [ -r /run/sbx/state ] && IFS= read -r _sbx_st < /run/sbx/state || true
+  [ "$_sbx_st" != "ready" ] && _sbx_pristine=1
+fi
 _par_pids=()
 for step in /run/sbx/person.d/*.sh; do
   [ -e "$step" ] || continue
