@@ -8,10 +8,10 @@
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { Effect, Layer } from "effect"
-import type { App, Image, ModalClient, OutboundRoute, Sandbox, Volume } from "modal"
+import type { App, Image, ModalClient, OutboundRoute, Sandbox } from "modal"
 import { parse as parseToml } from "smol-toml"
 import { orderedSteps } from "../../core/image.ts"
-import type { Capability, ExecResult, ImageSpec, VolumeMountSpec } from "../../core/plugin.ts"
+import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type PreparedInstance, type PrepareRequest, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
 import { describeSecret, forgetSecret, secretFields, type SecretRef } from "../../core/secrets.ts"
 import { awsSecrets } from "../../secrets/aws.ts"
@@ -47,35 +47,9 @@ export const outboundRoutes = (
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "tunnels", "connectTokens", "images", "egress.allowlist",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens", "images", "egress.allowlist",
 ])
 
-/**
- * The Modal Volumes for a sandbox's mounts, by mount path. A volume is made the first time it is
- * asked for, as a Volume v2: the kind that several sandboxes can write at once. One that exists
- * already is used as it is, whichever kind it is.
- */
-export const mountVolumes = async (
-  volumes: { readonly fromName: (name: string, params?: { createIfMissing?: boolean; version?: 1 | 2 }) => Promise<Volume> },
-  mounts: ReadonlyArray<VolumeMountSpec>,
-): Promise<Record<string, Volume>> => {
-  const { NotFoundError } = await loadModal()
-  return Object.fromEntries(
-    await Promise.all(
-      mounts.map(async (mount) => {
-        let volume: Volume
-        try {
-          volume = await volumes.fromName(mount.name)
-        } catch (cause) {
-          if (!(cause instanceof NotFoundError)) throw cause
-          volume = await volumes.fromName(mount.name, { createIfMissing: true, version: 2 })
-        }
-        const options = { ...(mount.readOnly ? { readOnly: true } : {}), ...(mount.subPath ? { subPath: mount.subPath } : {}) }
-        return [mount.mountPath, Object.keys(options).length ? volume.withMountOptions(options) : volume] as const
-      }),
-    ),
-  )
-}
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const decoder = new TextDecoder("utf-8", { fatal: false }) // tools can emit invalid UTF-8
 
@@ -402,7 +376,6 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         readonly memoryMiB: number
         readonly appResolved: Awaited<ReturnType<ModalClient["apps"]["fromName"]>>
         readonly routes: OutboundRoute[]
-        readonly volumes: Record<string, Volume>
         readonly sidecarPreps: ReadonlyArray<{
           readonly side: PrepareRequest["spec"]["sidecars"][number]
           readonly image: Image
@@ -414,7 +387,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         const { OutboundRoute } = await loadModal()
         const slow = setTimeout(() => announceBuild("building the image (the first build takes several minutes)"), 5000)
         try {
-          const [appResolved, routes, volumes, sidecarPreps] = await Promise.all([
+          const [appResolved, routes, sidecarPreps] = await Promise.all([
             app(),
             Promise.all(
               spec.egress.map(async (rule) =>
@@ -424,7 +397,6 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 }),
               ),
             ),
-            client().then((c) => mountVolumes(c.volumes, spec.volumes ?? [])),
             Promise.all(
               spec.sidecars.map(async (side) => ({
                 side,
@@ -433,7 +405,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               })),
             ),
           ])
-          return { appResolved, routes, volumes, sidecarPreps }
+          return { appResolved, routes, sidecarPreps }
         } finally {
           clearTimeout(slow)
         }
@@ -497,7 +469,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                   clearTimeout(slow)
                 }
               }
-              const [initialImage, { routes, volumes, sidecarPreps }] = matchingPrepared
+              const [initialImage, { routes, sidecarPreps }] = matchingPrepared
                 ? [await resolveImage(), matchingPrepared]
                 : await Promise.all([resolveImage(), prepareResources(spec, announceBuild)])
               // On a VM a sidecar's memory comes out of a reserve declared up front, itself part of
@@ -521,7 +493,6 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                       }),
                     }
                   : {}),
-                ...(Object.keys(volumes).length ? { volumes } : {}),
                 ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
                 ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
                 // Snapshot the filesystem whenever the instance exits, which is what lets a

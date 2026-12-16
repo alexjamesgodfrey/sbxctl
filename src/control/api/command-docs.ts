@@ -316,6 +316,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       name: P.name,
       repo: "the repos to clone into a new one: `owner/name` on GitHub, or a git URL; the first is its main repo, each after it is cloned next to it (REPO#BRANCH for a branch of its own) and kept for every wake; without any, the profile's own repo, or none",
       branch: "the branch to check out in a new one",
+      clone: "how repos are cloned (`full`, `thin`, or `blobless`): `thin` clones only the current state of the target branch (`--depth=1 --single-branch --no-tags`) without background unshallowing, fetching history/tags/branches lazily on demand",
       snapshot: "boot a brand-new sandbox from this existing snapshot (where snapshots are separate images)",
       reserveKey: "target a keyed nitro reservation (only claim standby pods matching this key)",
       provider: P.provider,
@@ -513,7 +514,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   plan: {
     title: "What a sandbox would be made of",
     more: "Creates nothing, and the sandbox need not exist.",
-    params: { name: P.name, repo: "the repos, as for up: the first its main one", provider: P.provider },
+    params: { name: P.name, repo: "the repos, as for up: the first its main one", clone: "how repos would be cloned (`full`, `thin`, or `blobless`), as for up", provider: P.provider },
     output: open(
       {
         sandbox: str("the sandbox"),

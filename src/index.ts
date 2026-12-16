@@ -6,7 +6,7 @@
  */
 export { defineConfig, type ConfigInput, type ProfileInput } from "./core/config.ts"
 export { fileStep, orderedSteps } from "./core/image.ts"
-export { definePlugin } from "./core/plugin.ts"
+export { definePlugin, GIT_CLONE_MODES, isGitCloneMode } from "./core/plugin.ts"
 export type * from "./core/plugin.ts"
 export { SandboxProvider, SbxError, NameInUse, type CreateRequest, type ExitSnapshot, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "./core/provider.ts"
 export { modal, type ModalOptions } from "./providers/modal/index.ts"

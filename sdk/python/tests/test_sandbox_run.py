@@ -432,6 +432,104 @@ class TestSandboxOrchestration(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_clone_propagation_sync_async_pool_and_remote_fn(self) -> None:
+        sbx = Sandbox(name="thin-sbx", clone="thin")
+        tr = MagicMock()
+        tr.call.return_value = {"sandbox": {"name": "thin-sbx", "profile": "local", "status": "awake"}}
+
+        with patch.object(sbx, "_new_transport", return_value=tr):
+            box = sbx.up("thin-box")
+            method, params = tr.call.call_args[0]
+            self.assertEqual(method, "sandbox.up")
+            self.assertEqual(params["clone"], "thin")
+
+            sbx.up("override-box", clone="blobless")
+            _, params = tr.call.call_args[0]
+            self.assertEqual(params["clone"], "blobless")
+
+            sbx.spawn(name="spawn-thin", clone="thin")
+            _, params = tr.call.call_args[0]
+            self.assertEqual(params["clone"], "thin")
+
+            with sbx.ephemeral(name="ephem-full", clone="full", on_exit="keep"):
+                _, params = tr.call.call_args[0]
+                self.assertEqual(params["clone"], "full")
+
+            box.up(clone="thin")
+            _, params = tr.call.call_args[0]
+            self.assertEqual(params["clone"], "thin")
+
+            box.fork("fork-thin", snapshot_id="snap-1", clone="blobless")
+            method, params = tr.call.call_args[0]
+            self.assertEqual(method, "sandbox.up")
+            self.assertEqual(params["clone"], "blobless")
+            self.assertEqual(params["snapshot"], "snap-1")
+
+        # RemoteFunction + with_options
+        @sbx.function(clone="thin", pool_size=None)
+        def fn(x: int) -> int:
+            return x + 1
+
+        self.assertEqual(fn.clone, "thin")
+        fn2 = fn.with_options(clone="blobless")
+        self.assertEqual(fn2.clone, "blobless")
+
+        # SandboxPool forwarding (both with clone="thin" and omitted when None)
+        calls_with: list[dict] = []
+
+        class _StrictClient:
+            def _up_raw(self, name: str, **kwargs):
+                calls_with.append({"name": name, **kwargs})
+                inst = MagicMock()
+                inst.name = name
+                inst.profile = kwargs.get("profile") or "local"
+                return inst
+
+            up = _up_raw
+
+        pool_thin = sbx.pool(size=1, clone="thin")
+        pool_thin._client = _StrictClient()  # type: ignore[assignment]
+        pool_thin._boot_one(state="ready")
+        self.assertEqual(calls_with[-1]["clone"], "thin")
+
+        calls_none: list[dict] = []
+
+        class _StrictNoCloneClient:
+            def up(self, name: str, *, profile=None, provider=None, repo=None, branch=None, snapshot=None, tags=None, wait_setup=False, pair=False, open=False):
+                calls_none.append({"name": name})
+                inst = MagicMock()
+                inst.name = name
+                inst.profile = profile or "local"
+                return inst
+
+        pool_none = Sandbox().pool(size=1)
+        pool_none._client = _StrictNoCloneClient()  # type: ignore[assignment]
+        pool_none._boot_one(state="ready")
+        self.assertEqual(len(calls_none), 1)
+
+        # AsyncSandbox forwarding
+        asbx = AsyncSandbox(name="ath-sbx", clone="thin")
+        atr = MagicMock()
+        atr.call = AsyncMock(return_value={"sandbox": {"name": "ath-sbx", "profile": "local", "status": "awake"}})
+        atr.aclose = AsyncMock()
+
+        async def go() -> None:
+            with patch.object(asbx, "_new_transport", return_value=atr):
+                abox = await asbx.up("ath-box")
+                method, params = atr.call.call_args[0]
+                self.assertEqual(method, "sandbox.up")
+                self.assertEqual(params["clone"], "thin")
+
+                await asbx.up("ath-override", clone="blobless")
+                _, params = atr.call.call_args[0]
+                self.assertEqual(params["clone"], "blobless")
+
+                await abox.up(clone="thin")
+                _, params = atr.call.call_args[0]
+                self.assertEqual(params["clone"], "thin")
+
+        asyncio.run(go())
+
 
 if __name__ == "__main__":
     unittest.main()

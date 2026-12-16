@@ -38,17 +38,22 @@ for d in $(printf '%s\n' "${SBX_WORKDIR:-}" ${SBX_REPO_DIRS:-} | awk 'NF && !see
         https://github.com/*) _git_opts+=(-c "http.https://github.com/.extraheader=$_gh_hdr") ;;
       esac
     fi
+    _refspec="+refs/heads/${b}:refs/remotes/origin/${b}"
     _fetch_ok=0
-    if [ -f .git/shallow ]; then
-      git "${_git_opts[@]}" fetch --quiet --depth=1 --no-tags --no-recurse-submodules origin "$b" 2>/dev/null && _fetch_ok=1
+    if [ -f .git/shallow ] || [ "${SBX_GIT_CLONE:-full}" = "thin" ]; then
+      git "${_git_opts[@]}" fetch --quiet --depth=1 --no-tags --no-recurse-submodules origin "$_refspec" 2>/dev/null && _fetch_ok=1
     else
-      git "${_git_opts[@]}" fetch --quiet --no-tags --no-recurse-submodules origin "$b" 2>/dev/null && _fetch_ok=1
+      git "${_git_opts[@]}" fetch --quiet --no-tags --no-recurse-submodules origin "$_refspec" 2>/dev/null && _fetch_ok=1
     fi
     if [ "$_fetch_ok" = "1" ]; then
       _cur=$(git rev-parse HEAD 2>/dev/null || true)
       _target=$(git rev-parse FETCH_HEAD 2>/dev/null || true)
       _cur_b=$(git symbolic-ref --short -q HEAD 2>/dev/null || true)
       if [ -z "$_target" ] || [ "$_cur" != "$_target" ] || [ "$_cur_b" != "$b" ]; then
+        if ! git config --get-all remote.origin.fetch 2>/dev/null | grep -Fqx "+refs/heads/*:refs/remotes/origin/*" \
+          && ! git config --get-all remote.origin.fetch 2>/dev/null | grep -Fqx "$_refspec"; then
+          git remote set-branches --add origin "$b" >/dev/null 2>&1 || true
+        fi
         git checkout --quiet -B "$b" FETCH_HEAD && { git branch --quiet --set-upstream-to="origin/$b" "$b" >/dev/null 2>&1 || true; }
       fi
     else
@@ -59,7 +64,7 @@ for d in $(printf '%s\n' "${SBX_WORKDIR:-}" ${SBX_REPO_DIRS:-} | awk 'NF && !see
   _img_pids+=("$!")
 done
 for _p in "${_img_pids[@]:-}"; do [ -n "$_p" ] && wait "$_p" 2>/dev/null || true; done
-if [ "${#_img_dirs[@]}" -gt 0 ]; then
+if [ "${SBX_GIT_CLONE:-full}" = "full" ] && [ "${#_img_dirs[@]}" -gt 0 ]; then
   _img_shallow=()
   for d in "${_img_dirs[@]}"; do
     [ -f "$d/.git/shallow" ] && _img_shallow+=("$d")

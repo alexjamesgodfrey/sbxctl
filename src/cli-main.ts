@@ -14,7 +14,7 @@ import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type
 import { currentRequestContext, envOf, readStdinText } from "./core/context.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
-import { publishedPorts, type Finding, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
+import { isGitCloneMode, publishedPorts, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
 import { gatewayUrls } from "./control/gateway.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "./core/provider.ts"
@@ -2079,7 +2079,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, clone: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
+      const clone: GitCloneMode | undefined = v.clone
       const cpu = v.cpu !== undefined ? parseCpu(v.cpu) : undefined
       const memoryMiB = v.memory !== undefined ? parseMemoryMiB(v.memory) : undefined
       let tags: Record<string, string> = {}
@@ -2102,6 +2104,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
                 ...(v.repo?.length ? { repo: v.repo[0]! } : {}),
                 ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}),
                 ...(v.branch ? { branch: v.branch } : {}),
+                ...(clone ? { clone } : {}),
                 ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
                 ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),
@@ -2697,14 +2700,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       )
     }
     case "plan": {
-      const v = values({ repo: { type: "string", multiple: true }, json: { type: "boolean" } }).values
-      const plan = await engine((e) => e.plan(name(), { ...(v.repo?.length ? { repo: v.repo[0]! } : {}), ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}) }))
+      const v = values({ repo: { type: "string", multiple: true }, clone: { type: "string" }, json: { type: "boolean" } }).values
+      if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
+      const clone: GitCloneMode | undefined = v.clone
+      const plan = await engine((e) => e.plan(name(), { ...(v.repo?.length ? { repo: v.repo[0]! } : {}), ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}), ...(clone ? { clone } : {}) }))
       if (v.json) {
         console.log(JSON.stringify(plan, null, 2))
         return 0
       }
       console.log(`${plan.sandbox} (profile ${plan.profile}, ${plan.provider})`)
-      console.log(`  repos: ${plan.repo ?? "none"}${plan.repos.length ? `, and next to it ${plan.repos.join(", ")}` : ""}`)
+      const cloneNote = plan.guest.env.SBX_GIT_CLONE && plan.guest.env.SBX_GIT_CLONE !== "full" ? ` (clone: ${plan.guest.env.SBX_GIT_CLONE})` : ""
+      console.log(`  repos: ${plan.repo ?? "none"}${plan.repos.length ? `, and next to it ${plan.repos.join(", ")}` : ""}${cloneNote}`)
       console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}`)
       const layers = plan.image.steps.map((s) => s.id).join(", ")
       console.log(

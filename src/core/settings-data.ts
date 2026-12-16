@@ -180,6 +180,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "git.name": "commit author in sandboxes; \"auto\" is this machine's git config --global (yours, per machine)",
   "git.email": "commit author's email; \"auto\" is this machine's git config --global (yours, per machine)",
+  "git.clone": "how repos are cloned into sandboxes: \"full\" (default: shallow on boot, then full history across all branches and tags in the background), \"thin\" (--depth=1 --single-branch --no-tags, never unshallowed; history, tags and other branches are fetched lazily via git or `sbx git fetch`), or \"blobless\" (commit and tree history of the target branch only, --single-branch --no-tags --filter=blob:none, with historical blobs fetched lazily by git)",
 
   "aws.enabled": "AWS access: an edge sidecar re-signs requests with a role's credentials, so no key is in the sandbox",
   "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this",
@@ -235,7 +236,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "coauthors.enabled": "a commit made by the sandbox's shared account (T3, Rex, an agent) names the people connected at that moment, each in a Co-authored-by trailer; needs [ssh]",
 
-  "cache.enabled": "a cache that outlives sandboxes: a volume of the provider's, mounted into every sandbox, so a new one installs and clones from what an earlier one fetched. Each person's sandboxes use a part of it of their own (users/<account>). Modal and local Docker have volumes; exe.dev and Nitro refuse it",
+  "cache.enabled": "a cache that outlives sandboxes: a local Docker volume mounted into every sandbox, so a new one installs and clones from what an earlier one fetched. Each person's sandboxes use a part of it of their own (users/<account>). Supported on local Docker only; Modal, exe.dev and Nitro refuse it (on Modal use `sbx image bake` instead)",
   "cache.volume": "the volume's name at the provider; made the first time a sandbox asks for it, and left there by `sbx rm`",
   "cache.mount_path": "where the volume is mounted in a sandbox",
   "cache.git_mirrors": "keep a bare mirror of each of the sandbox's repos in it, refreshed after a boot; a new sandbox's clone borrows from it and still asks the real remote what is current",
@@ -389,6 +390,7 @@ export const ENUM_SETTINGS: Readonly<Record<string, ReadonlyArray<string>>> = {
   "welcome.starter": ["default", "editor-focus", "agent-shell", "agents-only", "multi-window", "workbench", "clean-shell"],
   "git.name": ["auto"],
   "git.email": ["auto"],
+  "git.clone": ["full", "thin", "blobless"],
   "rex.channel": ["preview", "stable"],
   "t3_link.access": ["full-access", "auto", "auto-accept-edits", "approval-required", "read-only"],
   "knowledge.backend": ["local", "s3", "modal"],

@@ -1,4 +1,7 @@
 # Finish full git history and tags in the background without blocking setup, welcome, or panes.
+case "${SBX_GIT_CLONE:-full}" in
+  thin|blobless) exit 0 ;;
+esac
 [ -s /var/lib/sbx/unshallow-pending ] || exit 0
 (
   exec >>/var/log/sbx-unshallow.log 2>&1

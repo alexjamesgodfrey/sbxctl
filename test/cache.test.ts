@@ -4,11 +4,11 @@
  * - The engine: plugins' volumes are folded into the sandbox spec, and what cannot be mounted is
  *   refused with the plugins named.
  * - The providers: what each makes of a mount. Docker's is read off the arguments a stand-in
- *   `docker` was run with; Modal's off a stand-in for the SDK's volumes.
+ *   `docker` was run with; Modal, exe.dev, and Nitro refuse volumes (and `[cache]`).
  * - The plugin: its volume, environment and steps, and how `config.toml` turns it on.
  * - The scripts, run for real under this machine's bash with the real git: the base plugin's clone
- *   with and without a mirror, against a bare repo in a temp directory, and the step that keeps
- *   the mirror. What they do on a real volume was tried on local Docker and on Modal, by hand.
+ *   with and without a mirror (sourced inside `# sbx-parallel: boot`), against a bare repo in a temp
+ *   directory, and the mirror step including automatic repacking.
  */
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
@@ -16,7 +16,6 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Cause, Effect, Exit } from "effect"
-import { NotFoundError } from "modal"
 import type { Capability, GuestContribution, SandboxPlugin, VolumeMountSpec } from "../src/core/plugin.ts"
 import { SandboxProvider, SbxError, type CreateRequest } from "../src/core/provider.ts"
 import { ALL_CAPABILITIES, fakeProvider, type FakeProvider } from "./fake-provider.ts"
@@ -31,7 +30,7 @@ const { tomlRoot } = await import("../src/core/toml.ts")
 const repo = await import("../src/core/repo.ts")
 const { cache, cacheSubPath, pkgCacheEnv } = await import("../src/plugins/cache/index.ts")
 const { dockerLocal, volumeArgs } = await import("../src/providers/docker/index.ts")
-const { mountVolumes } = await import("../src/providers/modal/index.ts")
+const { modal } = await import("../src/providers/modal/index.ts")
 
 const PROFILE_DIR = join(TMP, "profile")
 mkdirSync(PROFILE_DIR)
@@ -218,48 +217,14 @@ esac
 
 // ---------------------------------------------------------------- Modal
 
-describe("volumes on Modal", () => {
-  type Asked = { name: string; params?: { createIfMissing?: boolean; version?: 1 | 2 } }
-  const sdk = (existing: ReadonlyArray<string>) => {
-    const asked: Asked[] = []
-    const volume = (name: string, options: Record<string, unknown> = {}): any => ({ name, options, withMountOptions: (more: Record<string, unknown>) => volume(name, { ...options, ...more }) })
-    return {
-      asked,
-      fromName: async (name: string, params?: Asked["params"]) => {
-        asked.push({ name, ...(params ? { params } : {}) })
-        if (!existing.includes(name) && !params?.createIfMissing) throw new NotFoundError(`Volume '${name}' not found`)
-        return volume(name)
-      },
-    }
-  }
-
-  test("a volume that is there is used as it is, by mount path", async () => {
-    const modal = sdk(["data"])
-    const mounted = (await mountVolumes(modal, [{ name: "data", mountPath: "/mnt/data" }])) as Record<string, any>
-    expect(Object.keys(mounted)).toEqual(["/mnt/data"])
-    expect(mounted["/mnt/data"]).toMatchObject({ name: "data", options: {} })
-    // Asked for by name only: whichever kind it is, it is not made again.
-    expect(modal.asked).toEqual([{ name: "data" }])
-  })
-
-  test("one that is missing is made, as a Volume v2", async () => {
-    const modal = sdk([])
-    await mountVolumes(modal, [{ name: "fresh", mountPath: "/mnt/fresh" }])
-    expect(modal.asked).toEqual([{ name: "fresh" }, { name: "fresh", params: { createIfMissing: true, version: 2 } }])
-  })
-
-  test("read-only and a sub-path are mount options", async () => {
-    const mounted = (await mountVolumes(sdk(["cache"]), [
-      { name: "cache", mountPath: "/mnt/cache", subPath: "users/ada" },
-      { name: "cache", mountPath: "/mnt/ro", readOnly: true, subPath: "shared" },
-    ])) as Record<string, any>
-    expect(mounted["/mnt/cache"].options).toEqual({ subPath: "users/ada" })
-    expect(mounted["/mnt/ro"].options).toEqual({ readOnly: true, subPath: "shared" })
-  })
-
-  test("any other failure is the caller's to see", async () => {
-    const failing = { fromName: async () => { throw new Error("UNAUTHENTICATED") } }
-    await expect(mountVolumes(failing as never, [{ name: "data", mountPath: "/mnt/data" }])).rejects.toThrow("UNAUTHENTICATED")
+describe("Modal rejects volumes and [cache]", () => {
+  test("Modal provider has no volumes capability and refuses [cache] / volume mounts", async () => {
+    const def = modal({ profile: "m" })
+    const provider = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+    expect(provider.capabilities.has("volumes")).toBe(false)
+    expect(await refused(makeEngine({ name: "m", base: "m", dir: PROFILE_DIR, provider: def, plugins: [cache()], settings: SETTINGS, shared: false, source: "" }, new Store(":memory:")).pipe(Effect.provide(def.layer)))).toBe(
+      'profile m: the cache plugin needs "volumes", which the modal provider doesn\'t have',
+    )
   })
 })
 
@@ -280,7 +245,11 @@ describe("the cache plugin", () => {
     expect(plan.spec.env.GOCACHE).toBeUndefined()
     expect(plan.spec.env.CARGO_HOME).toBeUndefined()
     expect(plan.guest.env).toMatchObject({ SBX_GIT_MIRROR_DIR: "/cache/git", SBX_CACHE_GIT_MIRRORS: "1", SBX_CACHE_PKG: "1" })
-    expect(plan.guest.files).toEqual(expect.arrayContaining(["/run/sbx/boot.d/22-cache.sh", "/run/sbx/post.d/07-cache-mirror.sh", "/run/sbx/stop.d/45-cache.sh", "/run/sbx/person.d/cache.sh"]))
+    expect(plan.guest.files).toEqual(expect.arrayContaining(["/run/sbx/boot.d/22-cache.sh", "/run/sbx/cache-clone.sh", "/run/sbx/post.d/07-cache-mirror.sh", "/run/sbx/stop.d/45-cache.sh", "/run/sbx/person.d/cache.sh"]))
+    // Mirror cloning does not block 22-cache.sh: 22-cache.sh only creates dirs, while 60-repos.sh (# sbx-parallel: boot) sources /run/sbx/cache-clone.sh.
+    expect(CACHE_BOOT).not.toContain("git clone")
+    expect(BASE_BOOT.startsWith("# sbx-parallel: boot")).toBe(true)
+    expect(BASE_BOOT).toContain(". /run/sbx/cache-clone.sh")
   })
 
   test("the defaults: volume sbx-cache at /mnt/sbx-cache, for a provider that has volumes", () => {
@@ -316,6 +285,7 @@ describe("the cache plugin", () => {
     const noMirrors = await engineOf([cache({ gitMirrors: false })])
     const plan = await Effect.runPromise(noMirrors.plan("box"))
     expect(plan.guest.env.SBX_GIT_MIRROR_DIR).toBeUndefined()
+    expect(plan.guest.files).not.toContain("/run/sbx/cache-clone.sh")
     expect(plan.guest.files).not.toContain("/run/sbx/post.d/07-cache-mirror.sh")
     expect(plan.spec.env.UV_CACHE_DIR).toBe("/mnt/sbx-cache/pkg/uv")
 
@@ -390,8 +360,9 @@ describe("[cache] in config.toml", () => {
 const BASE_BOOT = readFileSync(join(import.meta.dir, "../src/plugins/base/guest/boot.sh"), "utf8")
 const guestOf = cache().guest!({} as never) as GuestContribution
 const MIRROR_STEP = guestOf.steps!.find((s) => s.name === "cache-mirror")!.script
-/** The cache plugin's own boot step: the volume's directories, and the clone of a repo that has a mirror. */
+/** The cache plugin's boot step (dir setup) and its mirror clone helper sourced inside 60-repos.sh. */
 const CACHE_BOOT = guestOf.steps!.find((s) => s.name === "cache" && s.kind === "boot")!.script
+const CACHE_CLONE = guestOf.files!.find((f) => f.path === "/run/sbx/cache-clone.sh")!.content
 
 const git = (cwd: string, ...args: string[]) => {
   const done = spawnSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", ...args], { cwd, encoding: "utf8" })
@@ -435,7 +406,14 @@ type World = ReturnType<typeof world>
 const cloneStep = (w: World, workdir: string, given: Record<string, string> = {}) => {
   const withCache = given.SBX_GIT_MIRROR_DIR !== undefined
   const env = withCache ? { SBX_CACHE_GIT_MIRRORS: "1", SBX_CACHE_DIR: w.root, ...given } : given
-  const script = `${withCache ? `${CACHE_BOOT}\n` : ""}${BASE_BOOT}`.replaceAll("/var/lib/sbx", w.lib).replaceAll("/work/", `${w.root}/work/`)
+  const cacheCloneFile = join(w.root, "cache-clone.sh")
+  if (withCache) {
+    writeFileSync(cacheCloneFile, CACHE_CLONE.replaceAll("/var/lib/sbx", w.lib).replaceAll("/work/", `${w.root}/work/`))
+  }
+  const script = `${withCache ? `${CACHE_BOOT}\n` : ""}${BASE_BOOT}`
+    .replaceAll("/run/sbx/cache-clone.sh", cacheCloneFile)
+    .replaceAll("/var/lib/sbx", w.lib)
+    .replaceAll("/work/", `${w.root}/work/`)
   const done = spawnSync("bash", ["-c", `state() { echo "state: $1"; }; fail() { echo "FAILED: $1"; exit 9; }\n${script}`], {
     env: { PATH: process.env.PATH ?? "", HOME: join(w.root, "home"), GIT_CONFIG_NOSYSTEM: "1", SBX_REPO: w.url, SBX_WORKDIR: workdir, ...env },
     encoding: "utf8",
@@ -621,7 +599,7 @@ describe("the clone, with the cache plugin's step before the base plugin's", () 
   })
 
   test("a repo with an account in its URL has the same mirror as without", () => {
-    const name = (url: string) => spawnSync("bash", ["-c", `${CACHE_BOOT.slice(CACHE_BOOT.indexOf("_cache_mirror_of() {"), CACHE_BOOT.indexOf("# _cache_clone URL"))}\nmkdir -p "$SBX_GIT_MIRROR_DIR/$2/objects"; touch "$SBX_GIT_MIRROR_DIR/$2/HEAD"; _cache_mirror_of "$1"`, "_", url, "github.com_acme_app.git"], {
+    const name = (url: string) => spawnSync("bash", ["-c", `${CACHE_CLONE.slice(CACHE_CLONE.indexOf("_cache_mirror_of() {"), CACHE_CLONE.indexOf("# _cache_clone URL"))}\nmkdir -p "$SBX_GIT_MIRROR_DIR/$2/objects"; touch "$SBX_GIT_MIRROR_DIR/$2/HEAD"; _cache_mirror_of "$1"`, "_", url, "github.com_acme_app.git"], {
       env: { PATH: process.env.PATH ?? "", SBX_GIT_MIRROR_DIR: join(TMP, "names") },
       encoding: "utf8",
     }).stdout
@@ -676,5 +654,44 @@ describe("the mirror step (plugins/cache/guest/post-mirror.sh)", () => {
     expect(existsSync(mirrorOf(w))).toBe(false)
     expect(mirrorStep(w).log).toContain(": made")
     expect(git(mirrorOf(w), "rev-parse", "main")).toBe(git(w.remote, "rev-parse", "main"))
+  })
+
+  test("a mirror with multiple packs or loose object dirs is automatically repacked and cleaned up", () => {
+    const w = world()
+    const init = mirrorStep(w)
+    let logLen = init.log.length
+    // Force incremental fetches to write separate packfiles (as multi-commit upstream updates do).
+    git(mirrorOf(w), "config", "fetch.unpackLimit", "1")
+    for (const label of ["second fetch", "third fetch", "fourth fetch"]) {
+      w.advance(label)
+      const res = mirrorStep(w, { SBX_CACHE_MIRROR_REPACK_PACKS: "10", SBX_CACHE_MIRROR_REPACK_LOOSE: "100" })
+      expect(res.log.slice(logLen)).toContain(": fetched")
+      logLen = res.log.length
+    }
+    const packCountBefore = readdirSync(join(mirrorOf(w), "objects", "pack")).filter((n) => n.endsWith(".pack")).length
+    expect(packCountBefore).toBeGreaterThanOrEqual(3)
+
+    // Now allow repack at threshold=3
+    w.advance("fourth fetch triggers repack")
+    const repacked = mirrorStep(w, { SBX_CACHE_MIRROR_REPACK_PACKS: "3", SBX_CACHE_MIRROR_REPACK_LOOSE: "100" })
+    expect(repacked.log).toContain(": repacked (was ")
+    const packsAfter = readdirSync(join(mirrorOf(w), "objects", "pack")).filter((n) => n.endsWith(".pack"))
+    expect(packsAfter).toHaveLength(1)
+    const looseDirs = readdirSync(join(mirrorOf(w), "objects")).filter((n) => /^[0-9a-f]{2}$/.test(n))
+    expect(looseDirs).toEqual([])
+    expect(git(mirrorOf(w), "fsck", "--no-dangling")).toBe("")
+
+    // Subsequent run below threshold does not redundantly repack
+    const next = mirrorStep(w, { SBX_CACHE_MIRROR_REPACK_PACKS: "3", SBX_CACHE_MIRROR_REPACK_LOOSE: "100" })
+    const nextEntry = next.log.slice(repacked.log.length)
+    expect(nextEntry).toContain(": fetched")
+    expect(nextEntry).not.toContain(": repacked")
+
+    // Also verify loose-object-dir threshold triggers repack and prunes loose dirs
+    git(mirrorOf(w), "config", "--unset", "fetch.unpackLimit")
+    w.advance("loose objects")
+    const looseTriggered = mirrorStep(w, { SBX_CACHE_MIRROR_REPACK_PACKS: "100", SBX_CACHE_MIRROR_REPACK_LOOSE: "2" })
+    expect(looseTriggered.log.slice(next.log.length)).toContain(": repacked")
+    expect(readdirSync(join(mirrorOf(w), "objects")).filter((n) => /^[0-9a-f]{2}$/.test(n))).toEqual([])
   })
 })

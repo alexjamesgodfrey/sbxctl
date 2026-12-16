@@ -1,6 +1,6 @@
 # sbx: faster new sandboxes
 
-What a new sandbox spends its time on, and the three ways to spend less: a prebuilt image, a cache, and room held ahead on AWS. Each costs something, and each is the person's decision. Read `sbx skill show` first: its rules hold here too.
+What a new sandbox spends its time on, and the ways to spend less: thin or blobless clones, a prebuilt image, a cache, and room held ahead on AWS. Read `sbx skill show` first: its rules hold here too.
 
 ## Where the time goes
 
@@ -9,6 +9,34 @@ so only the very first is slow), the clone of its repos, and the setup scripts. 
 a sandbox that was slow shows each step's time (`[sbx] step …: N ms`), and `sbx inspect NAME
 --json` when its setup finished. When every new sandbox is slow, not only the first, it is the
 clone or the setup scripts, never the image.
+
+## Thin clones
+
+By default (`git.clone = "full"`), a new sandbox does a shallow clone (`--depth=1 --single-branch`)
+to start fast and then unshallows every branch, tag and commit in the background. On large repos,
+that clone or background unshallow is slow and pulls objects the sandbox may never read.
+
+Use **`thin`** or **`blobless`** clones instead—either for one sandbox (`sbx up NAME --clone thin`),
+for a baked image (`sbx image bake --clone thin`), or across a profile (`sbx profile set work git.clone thin`):
+
+- **`thin`**: `git clone --depth=1 --single-branch --no-tags`, and never unshallowed in the
+  background. Only the target branch's current state (1 commit) is downloaded at boot in a single
+  request, skipping the background fetch of old commits, other branches, and tags. Additional
+  branches, history, or tags can be pulled later via `git` or `sbx git fetch`. `sbx image bake
+  --clone thin` and preview syncs keep repos thin.
+- **`blobless`**: `git clone --single-branch --no-tags --filter=blob:none`. Downloads the full commit
+  and tree graph of the target branch (so `git log` and `git blame` on that branch work immediately),
+  while lazily fetching historical file blobs on demand when read.
+
+Inside the sandbox, inspect and expand a thin or blobless repo on demand with the sandbox's `sbx`:
+
+```sh
+sbx git status --json                         # shallow, promisor, partialFilter, commits, tracked refspecs
+sbx git fetch feat/other --checkout --json    # fetch one branch lazily and check it out with tracking
+sbx git fetch --deepen 50 --json              # fetch 50 more commits of history (or --unshallow)
+sbx git fetch --tags --all-branches --json    # fetch tags and all remote branch tips (still shallow/filtered)
+sbx git fetch --blobs --json                  # materialize all missing blobs for offline work
+```
 
 ## A prebuilt image
 
@@ -63,8 +91,9 @@ stop and say that; nothing is lost, sandboxes there build their image when first
 
 A new sandbox downloads its packages and clones its repos anew. A profile can keep both in a
 cache that outlives sandboxes, `[cache]`, off unless turned on (`cache.enabled`): `sbx skill show
-config` says what it keeps and what it costs. On Modal the first installs in a new sandbox are
-slower with it than without, so say that before turning it on for speed.
+config` says what it keeps and where it works. It is supported on local Docker only (Modal, exe.dev,
+and Nitro refuse it — on Modal, network volumes are slower than downloading fresh, so use `sbx image
+bake` or `--clone thin` instead).
 
 ## Many sandboxes at once, on AWS Nitro
 

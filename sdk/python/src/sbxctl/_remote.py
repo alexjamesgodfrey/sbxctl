@@ -538,6 +538,7 @@ class RemoteFunction(Generic[T]):
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
@@ -578,6 +579,7 @@ class RemoteFunction(Generic[T]):
         self.provider = provider
         self.repo = repo
         self.branch = branch
+        self.clone = clone
         self.snapshot = snapshot
         self.reserve_key = reserve_key
         self.tags = dict(tags) if tags else None
@@ -621,6 +623,7 @@ class RemoteFunction(Generic[T]):
             "provider": self.provider,
             "repo": self.repo,
             "branch": self.branch,
+            "clone": self.clone,
             "snapshot": self.snapshot,
             "reserve_key": self.reserve_key,
             "tags": self.tags,
@@ -694,6 +697,7 @@ class RemoteFunction(Generic[T]):
                 repo=self.repo,
                 branch=self.branch,
                 snapshot=self.snapshot,
+                **({"clone": self.clone} if self.clone is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
                 wait_setup=self.wait_setup,
                 on_release=self.on_release,
@@ -813,6 +817,7 @@ class RemoteFunction(Generic[T]):
             wait_setup=self.wait_setup,
             mounts=self.mounts,
             on_exit=self.on_exit,
+            **({"clone": self.clone} if self.clone is not None else {}),
             **({"reserve_key": eff_key} if eff_key is not None else {}),
         ) as box:
             return self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())
@@ -835,6 +840,7 @@ class RemoteFunction(Generic[T]):
                 repo=self.repo,
                 branch=self.branch,
                 snapshot=self.snapshot,
+                **({"clone": self.clone} if self.clone is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
                 wait_setup=self.wait_setup,
                 on_release=self.on_release,
@@ -915,6 +921,7 @@ class RemoteFunction(Generic[T]):
                 wait_setup=self.wait_setup,
                 mounts=self.mounts,
                 on_exit=self.on_exit,
+                **({"clone": self.clone} if self.clone is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
             ) as box:
                 return await self._run_in_async_sandbox(box, args, kwargs, extra_mounts=())
@@ -1044,6 +1051,7 @@ class AsyncRemoteFunction(Generic[T]):
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
@@ -1084,6 +1092,7 @@ class AsyncRemoteFunction(Generic[T]):
         self.provider = provider
         self.repo = repo
         self.branch = branch
+        self.clone = clone
         self.snapshot = snapshot
         self.reserve_key = reserve_key
         self.tags = dict(tags) if tags else None
@@ -1125,6 +1134,7 @@ class AsyncRemoteFunction(Generic[T]):
             "provider": self.provider,
             "repo": self.repo,
             "branch": self.branch,
+            "clone": self.clone,
             "snapshot": self.snapshot,
             "reserve_key": self.reserve_key,
             "tags": self.tags,
@@ -1190,6 +1200,7 @@ class AsyncRemoteFunction(Generic[T]):
                 repo=self.repo,
                 branch=self.branch,
                 snapshot=self.snapshot,
+                **({"clone": self.clone} if self.clone is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
                 wait_setup=self.wait_setup,
                 on_release=self.on_release,
@@ -1294,6 +1305,7 @@ class AsyncRemoteFunction(Generic[T]):
             wait_setup=self.wait_setup,
             mounts=self.mounts,
             on_exit=self.on_exit,
+            **({"clone": self.clone} if self.clone is not None else {}),
             **({"reserve_key": eff_key} if eff_key is not None else {}),
         ) as box:
             return await self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())

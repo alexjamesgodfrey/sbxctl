@@ -16,7 +16,7 @@ import { runRemote } from "./control/client.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
 import { sq } from "./core/host.ts"
 import { ownCommit } from "./core/pin.ts"
-import type { Finding, PluginCommand, SandboxPlugin } from "./core/plugin.ts"
+import { isGitCloneMode, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { profilesOf, sandboxReport, sandboxReportOf } from "./core/report.ts"
 import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
@@ -662,6 +662,11 @@ export const runBridge = async (): Promise<number> => {
         const profileName = pickProfile(root, requestedProfile, name)
         const repo = optString(params, "repo")
         const branch = optString(params, "branch")
+        const rawClone = optString(params, "clone")
+        if (rawClone !== undefined && !isGitCloneMode(rawClone)) {
+          throw rpcError(-32602, "invalid_params", `clone must be "full", "thin", or "blobless", got ${JSON.stringify(rawClone)}`)
+        }
+        const clone: GitCloneMode | undefined = rawClone
         const snapshot = optString(params, "snapshot")
         const reserveKey = optString(params, "reserveKey")
         const waitSetup = optBool(params, "waitSetup") ?? false
@@ -691,6 +696,7 @@ export const runBridge = async (): Promise<number> => {
               yield* e.up(name, {
                 ...(repo ? { repo } : {}),
                 ...(branch ? { branch } : {}),
+                ...(clone ? { clone } : {}),
                 ...(snapshot !== undefined ? { snapshot } : {}),
                 ...(reserveKey !== undefined ? { reserveKey } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),

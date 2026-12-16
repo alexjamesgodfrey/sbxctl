@@ -105,7 +105,7 @@ export const SANDBOX_ONLY = ["extends", "shared", "sandbox", "repo", "preview", 
 /** Sections of which only these keys stay inside the sandbox: [codex] and [claude] auth and secret
  * say which of your provider's secrets is added to requests to OpenAI or Anthropic, [opencode]
  * providers which keys go to which hosts. */
-export const SANDBOX_ONLY_KEYS: Readonly<Record<string, ReadonlyArray<string>>> = { codex: ["enabled", "model"], claude: ["enabled", "model"], opencode: ["enabled", "version"] }
+export const SANDBOX_ONLY_KEYS: Readonly<Record<string, ReadonlyArray<string>>> = { codex: ["enabled", "model"], claude: ["enabled", "model"], opencode: ["enabled", "version"], git: ["clone"] }
 const lockedBeyondSandbox = (value: unknown): boolean => {
   if (!Array.isArray(value)) return true
   return value.some((one) => {

@@ -85,6 +85,8 @@ jobs:
           tmp_root=$(mktemp -d "${RUNNER_TEMP}/sbx-modal-XXXXXX")
           echo "SBX_CONFIG_DIR=${tmp_root}/config" >> "$GITHUB_ENV"
           echo "SBX_STATE_DIR=${tmp_root}/state" >> "$GITHUB_ENV"
+          export SBX_CONFIG_DIR="${tmp_root}/config"
+          export SBX_STATE_DIR="${tmp_root}/state"
           mkdir -p "${tmp_root}/config" "${tmp_root}/state"
           umask 077
           cat > "$HOME/.modal.toml" <<EOF

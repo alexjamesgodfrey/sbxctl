@@ -42,6 +42,7 @@ export const base = (): SandboxPlugin => ({
     return [
       { level: "info", label: `your setup script: ${existsSync(profile) ? profile : `none (create ${profile})`}` },
       { level: "info", label: `your repo setup scripts: ${repos.join(", ") || "none"}  (${reposDir}/<repo>/setup.sh); a repo's own is its .sbxctl/setup.sh` },
+      ...(ctx.settings.git.clone && ctx.settings.git.clone !== "full" ? [{ level: "info" as const, label: `git clone: ${ctx.settings.git.clone}` }] : []),
       ...(ctx.settings.ports.length ? [{ level: "info" as const, label: `ports: ${ctx.settings.ports.map((p) => `${p.name} ${p.port}`).join(", ")}` }] : []),
       ...panes.map(([repo, list]): Finding => ({ level: "info", label: `repo panes: ${repo}: ${list.map((p) => p.label).join(", ")}` })),
     ]
@@ -84,6 +85,7 @@ export const base = (): SandboxPlugin => ({
         SBX_REPO_DIRS: ctx.sandbox.repos.map((r) => `/work/${r}`).join(" "),
         SBX_GIT_NAME: ctx.settings.git.name,
         SBX_GIT_EMAIL: ctx.settings.git.email,
+        SBX_GIT_CLONE: ctx.sandbox.clone ?? ctx.settings.git.clone ?? "full",
       },
       files: setup,
       steps: [
