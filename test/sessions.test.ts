@@ -563,22 +563,40 @@ describe("the harnesses say where their sessions are", () => {
   test.skipIf(!hasPython)("Antigravity: from its own log of a conversation, the person's and the model's words", () => {
     const root = dir()
     const file = join(root, "brain/conv-1/.system_generated/logs/transcript.jsonl")
+    const t3File = join(root, "brain/conv-t3/.system_generated/logs/transcript.jsonl")
     mkdirSync(dirname(file), { recursive: true })
+    mkdirSync(dirname(t3File), { recursive: true })
     writeFileSync(
       file,
       [
         { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: "2026-12-01T09:00:00Z", content: "<USER_REQUEST>\nwhy is the build slow\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnot theirs\n</ADDITIONAL_METADATA>" },
         { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", thinking: "private", tool_calls: [{ name: "run", args: {} }] },
-        { step_index: 2, source: "SYSTEM", type: "GENERIC", content: "tool output" },
-        { step_index: 3, source: "MODEL", type: "GENERIC", content: "The cache is cold." },
+        { step_index: 2, source: "MODEL", type: "GENERIC", content: "Created At: 2026-12-01T09:00:01Z\nexit_code: 0\nraw tool output" },
+        { step_index: 3, source: "SYSTEM", type: "GENERIC", content: "tool output" },
+        { step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", content: "The cache is cold." },
+      ].map((l) => JSON.stringify(l)).join("\n") + "\n",
+    )
+    writeFileSync(
+      t3File,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: "2026-12-01T09:05:00Z",
+          content: "<USER_REQUEST>\n<t3_code_instructions>\nboilerplate rules\n</t3_code_instructions>\n\n<user_request>\nrun the aggregations\n</user_request><runtime_info>meta</runtime_info>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnot theirs\n</ADDITIONAL_METADATA>",
+        },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", content: "Running the aggregations now." },
       ].map((l) => JSON.stringify(l)).join("\n") + "\n",
     )
     stamp(file)
+    stamp(t3File)
     const script = sources(antigravity()).script("/run/sbx/sessions.d/antigravity.py")
     expect(lines(python(script, {}, { SBX_SESSION_ROOTS: root }))).toEqual([
       { id: "conv-1", title: "why is the build slow", updatedAt: "2026-12-01T10:00:00Z", createdAt: "2026-12-01T09:00:00Z", transcript: "## User\n\nwhy is the build slow\n\n## Antigravity\n\nThe cache is cold.\n" },
+      { id: "conv-t3", title: "run the aggregations", updatedAt: "2026-12-01T10:00:00Z", createdAt: "2026-12-01T09:05:00Z", transcript: "## User\n\nrun the aggregations\n\n## Antigravity\n\nRunning the aggregations now.\n" },
     ])
-    expect(lines(python(script, { "conv-1": "2026-12-01T10:00:00Z" }, { SBX_SESSION_ROOTS: root }))).toEqual([])
+    expect(lines(python(script, { "conv-1": "2026-12-01T10:00:00Z", "conv-t3": "2026-12-01T10:00:00Z" }, { SBX_SESSION_ROOTS: root }))).toEqual([])
   })
 
   test.skipIf(!hasPython)("OpenCode: skips idle CLI invocations when nothing unsynced exists, uses --standalone, and falls back for 1.x", () => {

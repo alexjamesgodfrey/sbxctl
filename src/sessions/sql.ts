@@ -621,17 +621,27 @@ export const openSessionSearchStore = (options: {
         const limitIdx = params.length + 1
         const offsetIdx = params.length + 2
         const rows = (await db().unsafe(
-          `SELECT
-            t.profile, t.sandbox, t.owner, t.repo, t.branch, t.commit_sha,
-            t.harness, t.session_id, t.title, t.cwd, t.transcript_chars,
-            t.created_at, t.updated_at, t.indexed_at,
-            ts_rank_cd(t.search_tsv, websearch_to_tsquery('english', $${qIdx})) AS score,
-            ts_headline('english', t.transcript, websearch_to_tsquery('english', $${qIdx}), 'MaxWords=35, MinWords=15, StartSel=<<, StopSel=>>') AS snippet,
-            COUNT(*) OVER() AS total_count
-          FROM sandbox_session_transcripts t
-          WHERE ${whereSql}
-          ORDER BY score DESC, t.updated_at DESC
-          LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+          `WITH page AS (
+            SELECT
+              t.profile, t.sandbox, t.owner, t.repo, t.branch, t.commit_sha,
+              t.harness, t.session_id, t.title, t.cwd, t.transcript, t.transcript_chars,
+              t.created_at, t.updated_at, t.indexed_at,
+              ts_rank_cd(t.search_tsv, websearch_to_tsquery('english', $${qIdx}), 1) AS score,
+              COUNT(*) OVER() AS total_count
+            FROM sandbox_session_transcripts t
+            WHERE ${whereSql}
+            ORDER BY score DESC, t.updated_at DESC
+            LIMIT $${limitIdx} OFFSET $${offsetIdx}
+          )
+          SELECT
+            p.profile, p.sandbox, p.owner, p.repo, p.branch, p.commit_sha,
+            p.harness, p.session_id, p.title, p.cwd, p.transcript_chars,
+            p.created_at, p.updated_at, p.indexed_at,
+            p.score,
+            ts_headline('english', p.transcript, websearch_to_tsquery('english', $${qIdx}), 'MaxWords=35, MinWords=15, StartSel=<<, StopSel=>>') AS snippet,
+            p.total_count
+          FROM page p
+          ORDER BY p.score DESC, p.updated_at DESC`,
           [...params, limit, offset],
         )) as Record<string, unknown>[]
 
