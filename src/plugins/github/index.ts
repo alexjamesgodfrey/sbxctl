@@ -72,6 +72,13 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       id: "github",
       kind: "credential",
       requires: ["egress.headerInjection", "secrets"],
+      register: (ctx) => {
+        ctx.registry.githubToken = async () => {
+          if (!(await ctx.provider.hasSecret(secret).catch(() => false))) return null
+          const readP = ctx.provider.readSecret(secret).then((kept) => kept.GITHUB_TOKEN ?? null, () => null)
+          return Promise.race([readP, new Promise<null>((r) => setTimeout(() => r(null), 250))])
+        }
+      },
       doctor: async (ctx): Promise<Finding[]> =>
         (await ctx.provider.hasSecret(secret))
           ? [{ level: "ok", label: "GitHub token" }]
@@ -204,6 +211,16 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       ctx.registry.edge.hosts.push(...HOSTS)
       // Each person's token is theirs to keep, and nobody else's.
       ;(ctx.registry.personSecrets ??= []).push(personSecret)
+      ctx.registry.githubToken = async (sandbox) => {
+        const owner = account(sandbox.owner || account())
+        if (!served()) return (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || "").trim() || null
+        const sec = personSecret(owner)
+        if (!(await ctx.provider.hasSecret(sec).catch(() => false))) return null
+        const key = `SBX_GH_TOKEN_${envName(owner)}`
+        // Let readSecret continue warming secretCache in the background if cold; cap wait to 250ms.
+        const readP = ctx.provider.readSecret(sec).then((kept) => kept[key] ?? null, () => null)
+        return Promise.race([readP, new Promise<null>((r) => setTimeout(() => r(null), 250))])
+      }
       // The tokens the edge starts with: the sandbox's maker's (what the sandbox itself runs acts
       // as them) and this person's. Others' are given to the running edge when they connect.
       ctx.registry.edge.secrets.push(async (sandbox, planning) => {

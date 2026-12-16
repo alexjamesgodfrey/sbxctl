@@ -100,9 +100,23 @@ unset _sbx_one_shot SBX_ONE_SHOT
 touch /run/sbx/boot-serial-done
 for pidf in /run/sbx/bg/*.pid; do
   [ -f "$pidf" ] || continue
-  read -r bg_pid < "$pidf" && [ -n "$bg_pid" ] && wait "$bg_pid" 2>/dev/null || true
+  read -r bg_pid < "$pidf" || bg_pid=""
+  if [ -n "$bg_pid" ]; then
+    wait "$bg_pid" 2>/dev/null
+    _bg_rc=$?
+    if [ "$_bg_rc" = 127 ]; then
+      while [ -r "/proc/$bg_pid/stat" ]; do
+        _bg_st=$(awk -F') ' '{print substr($2,1,1)}' "/proc/$bg_pid/stat" 2>/dev/null || true)
+        [ -z "$_bg_st" ] || [ "$_bg_st" = Z ] || [ "$_bg_st" = X ] && break
+        sleep 0.01
+      done
+    fi
+  fi
   rm -f "$pidf"
 done
+if [ -f /run/sbx/failed ]; then
+  fail "$(cat /run/sbx/failed)"
+fi
 if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/null; then
   _edge_ip=$(head -n1 /run/sbx/nss 2>/dev/null || true)
   [ -n "$_edge_ip" ] || _edge_ip=$(getent hosts edge 2>/dev/null | awk '{print $1; exit}')

@@ -350,6 +350,9 @@ export interface Registry {
    * by a registry that names none.
    */
   personSecrets?: Array<(account: string) => string>
+  /** Optional GitHub token reader for control-plane/host pre-checks (e.g. live remote SHA lookup).
+   * Must resolve quickly or return null without blocking boot. */
+  githubToken?: (sandbox: SandboxInfo) => Promise<string | null>
 }
 
 /** The provider secrets a person keeps for themselves under names of their own choosing: the

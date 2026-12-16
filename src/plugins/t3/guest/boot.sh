@@ -13,7 +13,8 @@ t3_wait_edge() {
   while [ -f /run/sbx/aws-edge-wait ]; do [ "$n" -gt 0 ] || return 1; n=$((n - 1)); sleep 0.05; done
 }
 t3_runtime_ok() {
-  [ -f "$1/.install-complete" ] && [ "$(cat "$1/.install-complete" 2>/dev/null)" = "$2" ] && [ -x "$1/t3" ]
+  local _v=""
+  [ -r "$1/.install-complete" ] && [ -x "$1/t3" ] && { IFS= read -r _v < "$1/.install-complete" || [ -n "$_v" ]; } && [ "$_v" = "$2" ]
 }
 t3_ver_newer() {
   [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ] || return 1
@@ -230,7 +231,8 @@ if [ -n "$T3_TARGET_VER" ]; then
       rm -f /root/.t3/runtime/release-base-url
     fi
     if [ "$T3_KEEP_STATE" != "1" ] && [ "$T3_STATE_VER" != "$T3_TARGET_VER" ]; then
-      T3_PROTO=$(jq -r 'if (.protocol == 3 or .protocol == 4) then .protocol else 3 end' "$T3_STATE_FILE" 2>/dev/null || echo 3)
+      T3_PROTO=3
+      [ -f "$T3_STATE_FILE" ] && T3_PROTO=$(jq -r 'if (.protocol == 3 or .protocol == 4) then .protocol else 3 end' "$T3_STATE_FILE" 2>/dev/null || echo 3)
       [ -n "$T3_PROTO" ] || T3_PROTO=3
       T3_STATE_TMP="${T3_STATE_FILE}.tmp.$$"
       printf '{\n  "protocol": %s,\n  "activeVersion": "%s"\n}\n' "$T3_PROTO" "$T3_TARGET_VER" > "$T3_STATE_TMP"

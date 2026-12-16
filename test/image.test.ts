@@ -4,7 +4,8 @@
  * nothing leaves the process.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { spawn, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit } from "effect"
@@ -18,7 +19,7 @@ process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
 const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
-const { image } = await import("../src/plugins/image/index.ts")
+const { image, parseGitInfoRefs, resolveGithubHeads } = await import("../src/plugins/image/index.ts")
 const { layered, profileInput } = await import("../src/core/toml.ts")
 const DIR = join(TMP, "profile")
 mkdirSync(DIR)
@@ -314,5 +315,138 @@ describe("a prebuilt image", () => {
     await run(engine.sleep("web"))
     await run(engine.up("web", { open: false }))
     expect("snapshot" in provider.requests.at(-1)!.image).toBe(true)
+  })
+})
+
+describe("SBX_REPO_HEADS pre-check and update-repos.sh", () => {
+  test("parseGitInfoRefs extracts symref default branch, explicit branches, and handles flush/malformed packets", () => {
+    const shaMain = "a".repeat(40)
+    const shaDev = "b".repeat(40)
+    const pkt = (s: string) => `${(s.length + 4).toString(16).padStart(4, "0")}${s}`
+    const body =
+      pkt("# service=git-upload-pack\n") +
+      "0000" +
+      pkt(`${shaMain} HEAD\0multi_ack symref=HEAD:refs/heads/main agent=git/test\n`) +
+      pkt(`${shaMain} refs/heads/main\n`) +
+      pkt(`${shaDev} refs/heads/feature/sub-3s\n`) +
+      "0000"
+    const parsed = parseGitInfoRefs(body)
+    expect(parsed.headSha).toBe(shaMain)
+    expect(parsed.defaultBranch).toBe("main")
+    expect(parsed.branches.get("main")).toBe(shaMain)
+    expect(parsed.branches.get("feature/sub-3s")).toBe(shaDev)
+
+    const malformed = parseGitInfoRefs("zzzzbad-packet")
+    expect(malformed.branches.size).toBe(0)
+    expect(malformed.headSha).toBeUndefined()
+  })
+
+  test("resolveGithubHeads queries github.com with auth only on github.com and degrades gracefully", async () => {
+    const shaMain = "1".repeat(40)
+    const shaFeat = "2".repeat(40)
+    const pkt = (s: string) => `${(s.length + 4).toString(16).padStart(4, "0")}${s}`
+    const refsBody =
+      pkt("# service=git-upload-pack\n") +
+      "0000" +
+      pkt(`${shaMain} HEAD\0symref=HEAD:refs/heads/main\n`) +
+      pkt(`${shaMain} refs/heads/main\n`) +
+      pkt(`${shaFeat} refs/heads/feat\n`) +
+      "0000"
+    const calls: Array<{ url: string; auth?: string }> = []
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      const hdrs = (init?.headers ?? {}) as Record<string, string>
+      calls.push({ url, auth: hdrs.Authorization })
+      if (url.includes("/fail")) return new Response("unauthorized", { status: 401 })
+      if (url.includes("/boom")) throw new Error("network down")
+      return new Response(refsBody, { status: 200 })
+    }) as typeof fetch
+
+    const heads = await resolveGithubHeads(
+      [
+        { dir: "sbxctl", url: "https://github.com/alexjamesgodfrey/sbxctl.git" },
+        { dir: "sbx-infra", url: "https://github.com/SpandrelResearch/sbx-infra", branch: "feat" },
+        { dir: "gitlab-repo", url: "https://gitlab.com/org/repo" },
+        { dir: "broken", url: "https://github.com/org/fail" },
+        { dir: "errored", url: "https://github.com/org/boom" },
+      ],
+      "ghp_secret123",
+      fakeFetch,
+    )
+    expect(heads).toBe(`sbxctl:main=${shaMain} sbx-infra:feat=${shaFeat}`)
+    expect(calls.every((c) => c.url.startsWith("https://github.com/"))).toBe(true)
+    const expectedAuth = `Basic ${Buffer.from("x-access-token:ghp_secret123").toString("base64")}`
+    expect(calls[0]!.auth).toBe(expectedAuth)
+  })
+
+  test("update-repos.sh fast-paths matching SBX_REPO_HEADS before edge wait and fetches stale commits after edge wait", async () => {
+    const dir = realpathSync(mkdtempSync(join(TMP, "update-repos-")))
+    const originDir = join(dir, "origin.git")
+    const seedDir = join(dir, "seed")
+    const workRepo = join(dir, "repo")
+    const waitFlag = join(dir, "aws-edge-wait")
+    const varLib = join(dir, "var-lib-sbx")
+    const runEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    }
+    const git = (cwd: string, ...args: string[]) => {
+      const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: runEnv })
+      if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`)
+      return r.stdout.trim()
+    }
+    mkdirSync(originDir)
+    git(originDir, "init", "--bare", "--initial-branch=main")
+    spawnSync("git", ["clone", originDir, seedDir], { encoding: "utf8", env: runEnv })
+    git(seedDir, "checkout", "-B", "main")
+    writeFileSync(join(seedDir, "README.md"), "v1\n")
+    git(seedDir, "add", "README.md")
+    git(seedDir, "commit", "-m", "initial")
+    git(seedDir, "push", "-u", "origin", "main")
+    const sha1 = git(seedDir, "rev-parse", "HEAD")
+
+    spawnSync("git", ["clone", originDir, workRepo], { encoding: "utf8", env: runEnv })
+
+    const relocated = readFileSync(join(import.meta.dir, "../src/plugins/image/guest/update-repos.sh"), "utf8")
+      .replaceAll("/run/sbx/aws-edge-wait", waitFlag)
+      .replaceAll("/var/lib/sbx", varLib)
+    const scriptBody = `state() { echo "STATE:$1"; }\n${relocated}`
+
+    // 1. Matching SBX_REPO_HEADS finishes immediately even while aws-edge-wait exists
+    writeFileSync(waitFlag, "")
+    const t0 = Date.now()
+    const fast = spawnSync("bash", ["-euo", "pipefail", "-c", scriptBody], {
+      encoding: "utf8",
+      env: { ...runEnv, SBX_WORKDIR: workRepo, SBX_REPO_DIRS: workRepo, SBX_REPO_HEADS: `repo:main=${sha1}` },
+      timeout: 3000,
+    })
+    expect({ status: fast.status, stderr: fast.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(Date.now() - t0).toBeLessThan(1500)
+    expect(fast.stdout).toContain(`repo is at ${sha1.slice(0, 7)}`)
+    expect(fast.stdout).not.toContain("STATE:updating repo")
+
+    // 2. New upstream commit + matching new SHA in SBX_REPO_HEADS waits for edge flag then fetches and checks out
+    writeFileSync(join(seedDir, "README.md"), "v2\n")
+    git(seedDir, "add", "README.md")
+    git(seedDir, "commit", "-m", "second")
+    git(seedDir, "push", "origin", "main")
+    const sha2 = git(seedDir, "rev-parse", "HEAD")
+
+    const rmChild = spawn("bash", ["-c", `sleep 0.12 && rm -f '${waitFlag}'`], { stdio: "ignore" })
+    try {
+      const slow = spawnSync("bash", ["-euo", "pipefail", "-c", scriptBody], {
+        encoding: "utf8",
+        env: { ...runEnv, SBX_WORKDIR: workRepo, SBX_REPO_DIRS: workRepo, SBX_REPO_HEADS: `repo:main=${sha2}` },
+        timeout: 5000,
+      })
+      expect({ status: slow.status, stderr: slow.stderr }).toEqual({ status: 0, stderr: "" })
+      expect(slow.stdout).toContain("STATE:updating repo")
+      expect(git(workRepo, "rev-parse", "HEAD")).toBe(sha2)
+    } finally {
+      rmChild.kill()
+    }
   })
 })

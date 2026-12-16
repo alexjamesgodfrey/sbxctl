@@ -649,6 +649,15 @@ describe("parallel boot steps and background pids in runner.sh", () => {
     expect(readFileSync(bgMarker, "utf8").trim()).toBe("ok")
   })
 
+  test("propagates /run/sbx/failed written by a background /run/sbx/bg/*.pid job", async () => {
+    const res = await runRelocatedRunner({
+      steps: {
+        "10-bg-fail.sh": `(\nsleep 0.05\n[ -f /run/sbx/failed ] || echo 'bg boom' > /run/sbx/failed\nexit 1\n) &\nmkdir -p /run/sbx/bg\necho $! > /run/sbx/bg/fail.pid\n`,
+      },
+    })
+    expect(res.state).toBe("failed: bg boom")
+  })
+
   test("propagates fail from a parallel boot step and skips later steps", async () => {
     const afterMarker = join(TMP, "fail-after.txt")
     rmSync(afterMarker, { force: true })
