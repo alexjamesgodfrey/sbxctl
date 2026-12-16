@@ -658,13 +658,15 @@ describe("the mirror step (plugins/cache/guest/post-mirror.sh)", () => {
 
   test("a mirror with multiple packs or loose object dirs is automatically repacked and cleaned up", () => {
     const w = world()
-    mirrorStep(w)
+    const init = mirrorStep(w)
+    let logLen = init.log.length
     // Force incremental fetches to write separate packfiles (as multi-commit upstream updates do).
     git(mirrorOf(w), "config", "fetch.unpackLimit", "1")
     for (const label of ["second fetch", "third fetch", "fourth fetch"]) {
       w.advance(label)
       const res = mirrorStep(w, { SBX_CACHE_MIRROR_REPACK_PACKS: "10", SBX_CACHE_MIRROR_REPACK_LOOSE: "100" })
-      expect(res.log).toContain(": fetched")
+      expect(res.log.slice(logLen)).toContain(": fetched")
+      logLen = res.log.length
     }
     const packCountBefore = readdirSync(join(mirrorOf(w), "objects", "pack")).filter((n) => n.endsWith(".pack")).length
     expect(packCountBefore).toBeGreaterThanOrEqual(3)

@@ -49,7 +49,7 @@ mirror_one() {
     at=$(stat -c %Y "$mirror/.sbx-fetched" 2>/dev/null || echo 0)
     if [ $((now - at)) -lt "$fresh" ]; then
       echo "[mirror] $name: fetched $((now - at))s ago"
-    elif git -c safe.directory='*' -C "$mirror" fetch --quiet --prune --no-tags origin; then
+    elif git -c safe.directory='*' -c maintenance.auto=false -c gc.auto=0 -C "$mirror" fetch --quiet --prune --no-tags origin; then
       touch "$mirror/.sbx-fetched"
       echo "[mirror] $name: fetched"
       repack_if_needed "$mirror" "$name"
@@ -66,7 +66,7 @@ mirror_one() {
     # Branches only: no tags, no pull request refs.
     if git init --quiet --bare "$tmp" && git -C "$tmp" remote add origin -- "$url" \
         && git -C "$tmp" config remote.origin.fetch '+refs/heads/*:refs/heads/*' \
-        && git -c safe.directory='*' -C "$tmp" fetch --quiet --no-tags origin \
+        && git -c safe.directory='*' -c maintenance.auto=false -c gc.auto=0 -C "$tmp" fetch --quiet --no-tags origin \
         && touch "$tmp/.sbx-fetched" && rm -rf "$mirror" && mv "$tmp" "$mirror"; then
       echo "[mirror] $name: made"
     else
