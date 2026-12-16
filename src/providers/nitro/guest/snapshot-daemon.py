@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import sys
@@ -1583,13 +1584,29 @@ class _BaseHttpHandler(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            has_connection = False
             for k, v in (extra_headers or {}).items():
+                if k.lower() == "connection":
+                    has_connection = True
                 self.send_header(k, v)
+            if self.close_connection and not has_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
             self.close_connection = True
+
+    def finish(self) -> None:
+        super().finish()
+        if self.close_connection:
+            with suppress(OSError, ValueError, TypeError, AttributeError):
+                self.connection.shutdown(socket.SHUT_WR)
+                for _ in range(8):
+                    if not select.select([self.connection], [], [], 0.0)[0]:
+                        break
+                    if not self.connection.recv(8192):
+                        break
 
     def _send_json(self, status: int, obj: object, extra_headers: dict[str, str] | None = None) -> None:
         self._send_bytes(status, "application/json", json.dumps(obj).encode("utf-8"), extra_headers=extra_headers)
@@ -2038,7 +2055,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
         def _handle_presign_upload_finish(self, sess: TenantSession, snap_id: str, qs: dict[str, list[str]]) -> None:
             part = _qp(qs, "part", "upper")
             if part not in ("upper", "docker"):
-                return self._fail(400, "part must be upper or docker")
+                return self._fail(400, "part must be upper or docker", close=True)
             try:
                 body = self._read_json_body()
                 size_bytes = _pos_int(body.get("sizeBytes"), "sizeBytes")
@@ -2046,7 +2063,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     raise ValueError("sizeBytes must be a positive integer")
                 toc_size_bytes = _pos_int(body.get("tocSizeBytes"), "tocSizeBytes")
             except Exception as e:
-                return self._fail(_err_status(e, conflict_attr=False), str(e))
+                return self._fail(_err_status(e, conflict_attr=False), str(e), close=True)
             upload_key = (snap_id, part)
             with sess.lock:
                 if sess.evicted:
