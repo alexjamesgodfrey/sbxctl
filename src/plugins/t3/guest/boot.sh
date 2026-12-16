@@ -166,6 +166,8 @@ elif [ "$T3_CUSTOM_FEED" = "1" ]; then
   T3_CUR_VER=""
   if [ -n "$T3_STATE_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER"; }; then
     T3_CUR_VER="$T3_STATE_VER"
+  elif [ -f /opt/t3/installed-version ]; then
+    T3_CUR_VER=$(cat /opt/t3/installed-version 2>/dev/null || true)
   elif command -v t3 >/dev/null 2>&1; then
     T3_CUR_VER=$(t3 --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//' || true)
   fi
@@ -183,6 +185,11 @@ else
   if [ -n "$T3_STATE_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER"; }; then
     T3_TARGET_VER="$T3_STATE_VER"
     T3_KEEP_STATE=1
+  elif [ -f /opt/t3/installed-version ]; then
+    T3_CUR_VER=$(cat /opt/t3/installed-version 2>/dev/null || true)
+    if [ -n "$T3_CUR_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER"; }; then
+      T3_TARGET_VER="$T3_CUR_VER"
+    fi
   elif command -v t3 >/dev/null 2>&1; then
     T3_CUR_VER=$(t3 --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//' || true)
     if [ -n "$T3_CUR_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER"; }; then
@@ -242,6 +249,7 @@ fi
 # A provider per enabled agent. Providers this did enable on an earlier boot and whose agent is
 # gone are disabled; providers you added yourself are left alone.
 mkdir -p /root/.t3/userdata
+[ -d /root/.t3/userdata/secrets ] && chmod 700 /root/.t3/userdata/secrets
 if [ -n "${T3_TARGET_VER:-}" ] && [ ! -e /root/.t3/userdata/statev2.sqlite ] && [ -f "/opt/t3/template/statev2-${T3_TARGET_VER}.sqlite" ]; then
   install -m 600 "/opt/t3/template/statev2-${T3_TARGET_VER}.sqlite" /root/.t3/userdata/statev2.sqlite
 fi
@@ -260,6 +268,8 @@ jq --arg on_raw "${SBX_T3_PROVIDERS:-}" --arg managed_raw "$T3_MANAGED_RAW" '
 echo "[sbx] t3 providers: ${SBX_T3_PROVIDERS:-none}"
 
 export T3CODE_SERVER_BROWSER_SANDBOX=0
+export T3CODE_SHELL_ENVIRONMENT_PREPARED="${T3CODE_SHELL_ENVIRONMENT_PREPARED:-1}"
+[ -d /opt/t3/compile-cache ] && export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-/opt/t3/compile-cache}"
 # Name the environment after the sandbox in T3 (otherwise every one is "modal").
 export T3CODE_ENVIRONMENT_LABEL="${SBX_T3_LABEL:-$SBX_NAME}"
 T3_HOST=127.0.0.1; T3_EXTRA=(); T3_TAILSCALE_SERVE=false
@@ -276,23 +286,38 @@ if ! t3_wait_edge 60; then
 fi
 T3_CA_SUM=$(cksum < /etc/ssl/certs/ca-certificates.crt 2>/dev/null || true)
 state starting-t3
-if [ "$T3_USE_LAUNCHER" = "1" ]; then
+if [ "$T3_USE_LAUNCHER" = "1" ] && [ "${SBX_T3_DIRECT_SERVE:-0}" != "1" ]; then
   setsid bash -c 'cd /work 2>/dev/null || cd /root; fallback="$1"; while [ ! -e /run/sbx/stopping ]; do ver=$(jq -r ".activeVersion // empty" /root/.t3/runtime/service-state.json 2>/dev/null || true); bin="$fallback"; [ -n "$ver" ] && [ -x "/root/.t3/runtime/versions/$ver/t3" ] && bin="/root/.t3/runtime/versions/$ver/t3"; T3CODE_HOME=/root/.t3 "$bin" __service-launcher >>/var/log/t3.log 2>&1 & echo $! > /run/sbx/t3-serve.pid; wait $!; [ -e /run/sbx/stopping ] && break; [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }; echo "[sbx] t3 exited; restarting"; sleep 2; done' _ "$T3_BIN" 3>&- </dev/null >/dev/null 2>&1 &
 else
   setsid bash -c 'cd /work 2>/dev/null || cd /root; host="$1"; shift; while [ ! -e /run/sbx/stopping ]; do "$1" serve --host "$host" --port 3773 --base-dir /root/.t3 --no-browser "${@:2}" >>/var/log/t3.log 2>&1 & echo $! > /run/sbx/t3-serve.pid; wait $!; [ -e /run/sbx/stopping ] && break; [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }; echo "[sbx] t3 exited; restarting"; sleep 2; done' _ "$T3_HOST" "$T3_BIN" "${T3_EXTRA[@]}" 3>&- </dev/null >/dev/null 2>&1 &
 fi
-for _ in $(seq 1 1500); do (exec 4<>/dev/tcp/127.0.0.1/3773) 2>/dev/null && break; [ -e /run/sbx/t3-failed ] && break; sleep 0.02; done
-T3_CODE=""
-for _ in $(seq 1 300); do
-  [ -e /run/sbx/t3-failed ] && fail "t3 exited (see /var/log/t3.log)"
-  T3_CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3773/ || true)
-  [ "$T3_CODE" = 200 ] && break
-  sleep 0.02
-done
-[ "$T3_CODE" = 200 ] || fail "t3 not healthy"
-touch /run/sbx/t3-healthy
-# T3 started before the edge CA was settled: restart its server if the CA changed meanwhile.
-[ "$T3_EDGE_LATE" = 1 ] && setsid bash /run/sbx/t3/ca-watch.sh "$T3_CA_SUM" 3>&- </dev/null >>/var/log/sbx-boot.log 2>&1 &
+t3_await_ready() {
+  for _ in $(seq 1 1500); do (exec 4<>/dev/tcp/127.0.0.1/3773) 2>/dev/null && break; [ -e /run/sbx/t3-failed ] && break; sleep 0.02; done
+  T3_CODE=""
+  for _ in $(seq 1 300); do
+    [ -e /run/sbx/t3-failed ] && return 1
+    T3_CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3773/ || true)
+    [ "$T3_CODE" = 200 ] && break
+    sleep 0.02
+  done
+  [ "$T3_CODE" = 200 ] || return 2
+  touch /run/sbx/t3-healthy
+  # T3 started before the edge CA was settled: restart its server if the CA changed meanwhile.
+  [ "$T3_EDGE_LATE" = 1 ] && setsid bash /run/sbx/t3/ca-watch.sh "$T3_CA_SUM" 3>&- </dev/null >>/var/log/sbx-boot.log 2>&1 &
+}
+if [ "${SBX_T3_BG_READY:-0}" = "1" ]; then
+  (
+    [ -n "${SBX_STREAM_FD:-}" ] && eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true
+    t3_await_ready >>/var/log/sbx-boot.log 2>&1 || true
+  ) 3>&- </dev/null >/dev/null 2>&1 &
+else
+  if ! t3_await_ready; then
+    case $? in
+      1) fail "t3 exited (see /var/log/t3.log)" ;;
+      *) fail "t3 not healthy" ;;
+    esac
+  fi
+fi
 if [ "${SBX_T3_WANT_PAIR:-1}" = "1" ] && [ -z "${T3CODE_RELAY_URL:-}" ]; then
   pair_url=""
   for _ in $(seq 1 15); do

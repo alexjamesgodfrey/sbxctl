@@ -1,3 +1,4 @@
+# sbx-parallel: creds
 # AWS: point AWS hostnames at the edge sidecar, which re-signs requests with the real credentials.
 # /etc/resolv.conf can be read-only, so: the libnss_sbx module covers every glibc program for any
 # intercepted name; static /etc/hosts entries cover static Go binaries, which bypass NSS, for the
@@ -58,16 +59,19 @@ fi
   # Wait for a real TLS handshake returning a certificate chain rather than curl != 7 (fail-closed resets exit 52).
   rm -f /run/sbx/aws/edge-ca.live
   for _ in $(seq 1 400); do
-    _live_certs=$(
-      if command -v timeout >/dev/null 2>&1; then
-        timeout 2 openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
-      else
-        openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+    if (exec 3<>"/dev/tcp/$EDGE_IP/443") 2>/dev/null; then
+      exec 3>&- 2>/dev/null || true
+      _live_certs=$(
+        if command -v timeout >/dev/null 2>&1; then
+          timeout 2 openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+        else
+          openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+        fi
+      )
+      if printf '%s\n' "$_live_certs" | grep -qF -- '-----BEGIN CERTIFICATE-----'; then
+        printf '%s\n' "$_live_certs" | awk '/-----BEGIN CERTIFICATE-----/{n++} n==2{print} n==2&&/-----END CERTIFICATE-----/{exit}' > /run/sbx/aws/edge-ca.live
+        break
       fi
-    )
-    if printf '%s\n' "$_live_certs" | grep -qF -- '-----BEGIN CERTIFICATE-----'; then
-      printf '%s\n' "$_live_certs" | awk '/-----BEGIN CERTIFICATE-----/{n++} n==2{print} n==2&&/-----END CERTIFICATE-----/{exit}' > /run/sbx/aws/edge-ca.live
-      break
     fi
     sleep 0.05
   done

@@ -11,7 +11,7 @@ import { format } from "node:util"
 import type { TelemetryStore } from "../control/telemetry-db.ts"
 import type { SessionSearchStore } from "../sessions/sql.ts"
 import type { Root } from "./config.ts"
-import type { Store } from "./state.ts"
+import type { Sandbox, Store } from "./state.ts"
 
 export interface RequestContext {
   readonly env: Readonly<Record<string, string | undefined>>
@@ -29,6 +29,7 @@ export interface RequestContext {
   readonly onStdout?: (chunk: string) => void
   readonly onStderr?: (chunk: string) => void
   readonly onBootEvent?: (event: string) => void
+  readonly onCreated?: (sandbox: Sandbox, firstBoot: boolean) => void
   /** Non-persisted per-request context passed to plugins for this request only. */
   readonly requestContext?: Readonly<Record<string, string>>
 }
@@ -43,6 +44,17 @@ export const emitControlBootEvent = (event: string): void => {
   if (!sink || !event) return
   try {
     sink(event)
+  } catch {
+    // Sink failures must never abort a sandbox boot.
+  }
+}
+
+/** Emit an early created/waking sandbox snapshot into the active in-process request stream, if any. */
+export const emitControlCreated = (sandbox: Sandbox, firstBoot: boolean): void => {
+  const sink = storage.getStore()?.onCreated
+  if (!sink) return
+  try {
+    sink(sandbox, firstBoot)
   } catch {
     // Sink failures must never abort a sandbox boot.
   }

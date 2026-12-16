@@ -108,6 +108,10 @@ if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/nul
   [ -n "$_edge_ip" ] || _edge_ip=$(getent hosts edge 2>/dev/null | awk '{print $1; exit}')
   [ -n "$_edge_ip" ] && printf "$_edge_ip %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
 fi
+if [ -f /run/sbx/post.d/10-setup.sh ] && [ -x /run/sbx/run-setup.sh ] && /run/sbx/run-setup.sh --check 2>/dev/null; then
+  printf 'none\n' > /run/sbx/setup-done.tmp && mv -f /run/sbx/setup-done.tmp /run/sbx/setup-done
+  event "setup:none"
+fi
 state ready
 if [ -n "${SBX_STREAM_FD:-}" ]; then
   eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true

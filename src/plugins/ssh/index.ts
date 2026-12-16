@@ -365,7 +365,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   }
 
   /** This machine's host entry and forwarder for a sandbox its person was let in to. */
-  const connect = async (ctx: SandboxContext, instance: Instance) => {
+  const connect = async (ctx: SandboxContext, instance: Instance, opts?: { readonly pair?: boolean; readonly open?: boolean }) => {
     const { name } = ctx.sandbox
     const s = regState(ctx.registry)
     const pendingEarly = s.earlyForward.get(name)
@@ -410,7 +410,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         break
       }
     }
-    if (first && !(await reachable(`http://127.0.0.1:${first[1]}/`, 90))) {
+    if (first && (!opts || opts.open || opts.pair) && !(await reachable(`http://127.0.0.1:${first[1]}/`, 90))) {
       ctx.say(`warning: ${name}'s ${first[0]} isn't reachable at http://127.0.0.1:${first[1]} yet (see ${logPath(name)})`)
     }
     return allocation
@@ -688,7 +688,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         id: "ssh",
         order: 31,
         commands: [
-          "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd",
+          "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd && (getent group sbx >/dev/null || groupadd sbx)",
         ],
       },
     ],
@@ -733,8 +733,9 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       }
       const user = account()
       const bootKey = `${user}\0${name}`
-      const ownerMatch = !ctx.sandbox.firstBoot && Boolean(ctx.sandbox.owner) && account(ctx.sandbox.owner) === user
-      if (event === "ssh:ready" && (s.bootedUsers.has(bootKey) || ownerMatch) && !forwarderPid(name) && !s.earlyForward.has(name)) {
+      const ownerMatch = Boolean(ctx.sandbox.owner) && account(ctx.sandbox.owner!) === user && !ctx.sandbox.unattended
+      const canEarly = s.bootedUsers.has(bootKey) || ownerMatch || s.preTokens.has(name)
+      if (event === "ssh:ready" && canEarly && !forwarderPid(name) && !s.earlyForward.has(name)) {
         const p = (async () => {
           const pendingToken = s.preTokens.get(name)
           s.preTokens.delete(name)
@@ -767,8 +768,8 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     admit: letIn,
     // On this machine, every time the sandbox is brought up from here: before T3 pairs (its
     // pairing link points at the forward).
-    ready: async (ctx, instance) => {
-      await connect(ctx, instance)
+    ready: async (ctx, instance, opts) => {
+      await connect(ctx, instance, opts)
     },
     beforeSleep: (ctx) => {
       if (served()) return

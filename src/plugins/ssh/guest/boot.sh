@@ -124,7 +124,7 @@ mkdir -p /run/sbx/bg
     i=$((i + 1))
     sleep 0.01
   done
-  echo "ssh:ready" >> /run/sbx/events
+  event "ssh:ready"
 ) &
 echo $! > /run/sbx/bg/ssh.pid
 echo "[sbx] ssh on port ${SBX_SSH_RELAY_PORT:-2222}, through the provider's proxy"

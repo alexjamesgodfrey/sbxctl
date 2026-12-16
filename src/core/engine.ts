@@ -33,7 +33,7 @@ import {
   type ResourceOverride,
   type SandboxResources,
 } from "./resources.ts"
-import { emitControlBootEvent, runWithQuietStdout, served, servedAdmin, type PersonInfo } from "./served.ts"
+import { emitControlBootEvent, emitControlCreated, runWithQuietStdout, served, servedAdmin, type PersonInfo } from "./served.ts"
 import { account, finishing, makeSharing, mcpServersFor, me, sandboxVisibleToCurrentCaller } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
@@ -354,7 +354,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const sharing = mirror ?? makeSharing(profile.state, store, profile)
     const recentUp = new Map<string, { readonly instanceId: string | null; readonly urls?: ReadonlyArray<{ readonly name: string; readonly url: string }> }>()
     /** One sbx command run by the control plane, with what it prints shown here as it comes. */
-    const ask = (argv: ReadonlyArray<string>, person?: PersonInfo, onEvent?: (event: string) => void, onStderr?: (text: string) => void) =>
+    const ask = (argv: ReadonlyArray<string>, person?: PersonInfo, onEvent?: (event: string) => void, onStderr?: (text: string) => void, onCreated?: (sandbox: Sandbox, firstBoot: boolean) => void) =>
       Effect.tryPromise({
         try: () =>
           askControl(
@@ -367,6 +367,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 onStderr?.(text)
               },
               ...(onEvent ? { onEvent } : {}),
+              ...(onCreated ? { onCreated } : {}),
             },
           ),
         catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
@@ -1138,41 +1139,68 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const earlyReadyFor = new Map<string, string>()
         const streamedEvents: string[] = []
         const seenStreamEvents = new Set<string>()
+        const dispatchedStreamEvents = new Set<string>()
+        const pendingLiveEvents: Promise<unknown>[] = []
+        let adoptedSandbox: Sandbox | undefined
+        let adoptedFirstBoot = initialFirstBoot
+        let earlyInstance: ProviderInstance | null = null
+        let earlyResolvePromise: Promise<ProviderInstance | null> | undefined
+        const dispatchLiveEvent = (ev: string) => {
+          if (!adoptedSandbox || !earlyInstance || dispatchedStreamEvents.has(ev)) return
+          dispatchedStreamEvents.add(ev)
+          const flags = { firstBoot: adoptedFirstBoot, planning: false, unattended: Boolean(options.unattended) }
+          const netOnly = adoptedSandbox.kind === "preview" && !options.pair
+          invokeBootEventHooks(adoptedSandbox, earlyInstance, flags, ev, { pair: options.pair || adoptedFirstBoot, open: options.open ?? true }, netOnly, pendingLiveEvents)
+        }
+        const onCreated = (createdSandbox: Sandbox, createdFirstBoot: boolean) => {
+          if (adoptedSandbox) return
+          if (!mirror!.adopt(createdSandbox)) return
+          adoptedSandbox = store.get(name) ?? createdSandbox
+          adoptedFirstBoot = createdFirstBoot
+          earlyResolvePromise ??= Effect.runPromise(running(adoptedSandbox).pipe(Effect.catch(() => Effect.succeed(null)))).then((inst) => {
+            earlyInstance = inst
+            if (inst) {
+              for (const ev of streamedEvents) dispatchLiveEvent(ev)
+            }
+            return inst
+          })
+        }
         const onStreamEvent = (ev: string) => {
           if (seenStreamEvents.has(ev)) return
           seenStreamEvents.add(ev)
           streamedEvents.push(ev)
           options.onBootEvent?.(ev)
+          if (adoptedSandbox && earlyInstance) dispatchLiveEvent(ev)
         }
         let earlyWork: Promise<void> | undefined
         let askDone = false
         let stderrPending = ""
         const readyPrefix = `${name} ready in `
         const startEarlyNetwork = async () => {
-          if (seenStreamEvents.size > 0) return
+          if (seenStreamEvents.size > 0 || adoptedSandbox || earlyResolvePromise) return
           const prevId = before?.instanceId ?? null
           let earlySandbox: Sandbox | undefined
-          let earlyInstance: ProviderInstance | null = null
+          let earlyInstanceLocal: ProviderInstance | null = null
           for (let attempt = 0; attempt < 10 && !askDone; attempt++) {
             await Effect.runPromise(sharing.refresh(name).pipe(Effect.catch(() => Effect.void)))
-            if (askDone) return
+            if (askDone || adoptedSandbox) return
             const cur = store.get(name)
             if (cur && cur.status === "awake" && cur.instanceId && (cur.instanceId !== prevId || before?.status === "awake")) {
               const inst = await Effect.runPromise(running(cur).pipe(Effect.catch(() => Effect.succeed(null))))
               if (inst) {
                 earlySandbox = cur
-                earlyInstance = inst
+                earlyInstanceLocal = inst
                 break
               }
             }
             if (!askDone) await new Promise((resolve) => setTimeout(resolve, 150))
           }
-          if (!earlySandbox || !earlyInstance || askDone) return
+          if (!earlySandbox || !earlyInstanceLocal || askDone || adoptedSandbox) return
           for (const p of plugins) {
             if (p.kind !== "network" || !p.ready) continue
             try {
-              await Promise.resolve(p.ready(wctx(p, earlySandbox, { firstBoot: initialFirstBoot }), handle(earlyInstance), earlyIntroOpts))
-              earlyReadyFor.set(p.id, earlyInstance.id)
+              await Promise.resolve(p.ready(wctx(p, earlySandbox, { firstBoot: initialFirstBoot }), handle(earlyInstanceLocal), earlyIntroOpts))
+              earlyReadyFor.set(p.id, earlyInstanceLocal.id)
             } catch {
               // Fall back to normal sequential introduce() after `up` completes.
             }
@@ -1181,7 +1209,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const onUpStderr = options.unattended
           ? undefined
           : (chunk: string) => {
-              if (earlyWork || seenStreamEvents.size > 0) return
+              if (earlyWork || seenStreamEvents.size > 0 || adoptedSandbox || earlyResolvePromise) return
               stderrPending += chunk
               let nl: number
               while ((nl = stderrPending.indexOf("\n")) >= 0) {
@@ -1199,8 +1227,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.repo ? ["--repo", options.repo] : []),
             ...(options.repos ?? []).flatMap((r) => ["--repo", r]),
             ...(options.branch ? ["--branch", options.branch] : []),
-            ...(options.snapshot ? ["--snapshot", options.snapshot] : []),
-            ...(options.reserveKey ? ["--reserve-key", options.reserveKey] : []),
+            ...(options.snapshot !== undefined ? ["--snapshot", options.snapshot] : []),
+            ...(options.reserveKey !== undefined ? ["--reserve-key", options.reserveKey] : []),
             ...(options.cpu !== undefined ? ["--cpu", String(options.cpu)] : []),
             ...(options.memoryMiB !== undefined ? ["--memory", String(options.memoryMiB)] : []),
             ...Object.entries(options.tags ?? {}).flatMap(([key, value]) => ["--tag", `${key}=${value}`]),
@@ -1210,6 +1238,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           person,
           onStreamEvent,
           onUpStderr,
+          onCreated,
         ).pipe(
           Effect.ensuring(
             Effect.sync(() => {
@@ -1218,6 +1247,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ),
         )
         if (exit !== 0) return yield* fail(`${profile.name}'s control plane did not bring ${name} up: what it said is above`)
+        if (earlyResolvePromise) yield* Effect.promise(() => earlyResolvePromise!)
         if (earlyWork) yield* Effect.promise(() => earlyWork!)
         let firstBoot: boolean
         if (result?.sandbox) {
@@ -1242,12 +1272,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const introOpts = { pair: options.pair || firstBoot, open: options.open ?? true }
         const networkOnly = sandbox.kind === "preview" && !options.pair
         if (streamedEvents.length) {
-          const pendingStreamEvents: Promise<unknown>[] = []
+          const pendingStreamEvents: Promise<unknown>[] = [...pendingLiveEvents]
           const flags = { firstBoot, planning: false, unattended: Boolean(options.unattended) }
           for (const ev of streamedEvents) {
+            if (dispatchedStreamEvents.has(ev)) continue
             invokeBootEventHooks(sandbox, instance, flags, ev, introOpts, networkOnly, pendingStreamEvents)
           }
           if (pendingStreamEvents.length) yield* Effect.promise(() => Promise.allSettled(pendingStreamEvents))
+        } else if (pendingLiveEvents.length) {
+          yield* Effect.promise(() => Promise.allSettled(pendingLiveEvents))
         }
         if (options.unattended) return
         const skipReady = new Set<string>()
@@ -1473,13 +1506,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const networkOnly = current.kind === "preview" && !options.pair
         const seenEvents = new Set<string>()
         const pendingEvents: Promise<unknown>[] = []
+        let setupDoneStatus: string | undefined
         const dispatchEvent = (ev: string) => {
           if (seenEvents.has(ev)) return
           seenEvents.add(ev)
+          if (ev === "setup:none") setupDoneStatus = "none"
+          else if (ev === "setup:0") setupDoneStatus = "0"
           options.onBootEvent?.(ev)
           emitControlBootEvent(ev)
           invokeBootEventHooks(current, instance, flags, ev, introOpts, networkOnly, pendingEvents)
         }
+        emitControlCreated(current, firstBoot)
         dispatchEvent("created")
 
         const bootDeadlineMs = Date.now() + BOOT_DEADLINE_SECONDS * 1000
@@ -1618,7 +1655,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           yield* discardLeftovers(name)
         }
         if (unseen) return yield* sharing.flush(name)
-        if (options.waitSetup) yield* waitSetup(name, instance)
+        if (options.waitSetup) {
+          if (setupDoneStatus === "none") {
+            say(`waiting for setup scripts on ${name}`)
+            say("  no setup script applies")
+          } else if (setupDoneStatus === "0") {
+            say(`waiting for setup scripts on ${name}`)
+            say("  setup scripts succeeded")
+          } else {
+            yield* waitSetup(name, instance)
+          }
+        }
         // A preview is for looking at the running app: it is only added to your apps when asked.
         // The network still gives this machine its way in.
         if (options.unattended) return yield* sharing.flush(name)
@@ -1693,7 +1740,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (options.refresh === false && network.kind !== "ssh" && cached && cached.instanceId === sandbox.instanceId && cached.urls) {
           return [...cached.urls]
         }
-        const instance = yield* needAwake(sandbox)
+        const instance =
+          options.refresh === false && network.kind === "ssh"
+            ? ({ id: sandbox.instanceId ?? "" } as unknown as ProviderInstance)
+            : yield* needAwake(sandbox)
         return yield* Effect.tryPromise({
           try: async () => {
             const found = [{ name: "sandbox", url: await network.url(name, handle(instance)) }]

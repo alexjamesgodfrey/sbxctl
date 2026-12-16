@@ -158,12 +158,14 @@ export const waitThenBoot = (bootId: string) => [
  * to /var/log/sbx-boot.log, and execs /run/sbx/boot.sh directly with zero extra exec RPCs. */
 export const bootFromStdin = () => {
   const warmPy =
-    "import os,sys,concurrent.futures as cf\np=sys.argv[1];sz=os.path.getsize(p);fd=os.open(p,os.O_RDONLY);c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex:list(ex.map(lambda o:os.pread(fd,min(c,sz-o),o),range(0,sz,c)))\nos.close(fd)"
+    "import os,sys,concurrent.futures as cf\ndef warm(p):\n try:\n  sz=os.path.getsize(p);fd=os.open(p,os.O_RDONLY);c=4<<20\n  with cf.ThreadPoolExecutor(16) as ex:list(ex.map(lambda o:os.pread(fd,min(c,sz-o),o),range(0,sz,c)))\n  os.close(fd)\n except OSError:pass\nfor a in sys.argv[1:]:warm(a)"
   const py = [
     "import os,sys,gzip,base64,glob,shutil,subprocess,signal",
     "os.umask(0o077)",
     "bins=sorted(glob.glob('/opt/t3/runtime/versions/*/t3')) or sorted(glob.glob('/root/.t3/runtime/versions/*/t3'))",
-    `bins and subprocess.Popen(['python3','-c',${JSON.stringify(warmPy)},bins[-1]],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)`,
+    "cache=glob.glob('/opt/t3/compile-cache/**/*',recursive=True)",
+    "warm_targets=([bins[-1]] if bins else [])+[p for p in cache if os.path.isfile(p)][:16]",
+    `warm_targets and subprocess.Popen(['python3','-c',${JSON.stringify(warmPy)},*warm_targets],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)`,
     "os.makedirs('/run/sbx',0o700,exist_ok=True)",
     "for e in os.listdir('/run/sbx'):\n ep=os.path.join('/run/sbx',e)\n shutil.rmtree(ep,True) if os.path.isdir(ep) else os.unlink(ep)",
     "signal.alarm(90)",

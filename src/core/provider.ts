@@ -173,6 +173,12 @@ export interface SandboxProviderShape {
   readonly imageSteps?: () => ReadonlyArray<ImageStep>
   /** A running instance by id, or null when it no longer runs. */
   readonly find: (id: string) => Effect.Effect<ProviderInstance | null, SbxError>
+  /** Acquire a connect token directly by provider instance id without a prior `find` lookup. */
+  readonly connectTokenById?: (
+    id: string,
+    port: number,
+    metadata?: string,
+  ) => Effect.Effect<{ readonly url: string; readonly token: string } | null, SbxError>
   /** Return the set of currently running instance ids in a single provider call (`sbx ls`). */
   readonly listRunning?: Effect.Effect<ReadonlySet<string>, SbxError>
   /** Fast direct exec by instance id without a preflight `find` check; returns null to fall back to `needAwake`. */

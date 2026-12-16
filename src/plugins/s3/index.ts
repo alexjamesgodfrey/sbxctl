@@ -13,8 +13,9 @@
  * Once linked, a sandbox stays linked across sleeps: what T3 keeps of the link is in its snapshot.
  * `sbx rm` unlinks it, so that removed sandboxes do not hold tunnels.
  */
+import { createPrivateKey, generateKeyPairSync, randomUUID, sign as cryptoSign } from "node:crypto"
 import { envOf, readStdinText } from "../../core/context.ts"
-import { servedEmail } from "../../core/served.ts"
+import { served, servedEmail } from "../../core/served.ts"
 import { account } from "../../core/shared.ts"
 import type { Awaitable, CommandContext, Instance, PluginState, ProfileContext, SandboxContext, SandboxInfo, SandboxPlugin } from "../../core/plugin.ts"
 
@@ -139,18 +140,26 @@ call() {
     curl -sS -w '\\n%{http_code}' -X POST -H "authorization: Bearer $1" -H 'content-type: application/json' --data-binary "@$body" "${T3}$path"
   fi
 }
-out=$(call "$token")
-code=\${out##*$'\\n'}
-resp=\${out%$'\\n'*}
-if [ "$from_cache" = 1 ] && { [ "$code" = 401 ] || [ "$code" = 403 ]; }; then
-  token=$(issue)
-  out=$(call "$token")
-  code=\${out##*$'\\n'}
-  resp=\${out%$'\\n'*}
-fi
-[ "$1" = config ] && rm -f "$cache"
-printf '%s' "$resp"
-case "$code" in 2??) exit 0 ;; *) exit 22 ;; esac`
+out=""
+code=""
+i=0
+while true; do
+  out=\$(call "\$token") || true
+  code=\${out##*\$'\\n'}
+  resp=\${out%\$'\\n'*}
+  if [ "\$from_cache" = 1 ] && { [ "\$code" = 401 ] || [ "\$code" = 403 ]; }; then
+    token=\$(issue)
+    from_cache=0
+    continue
+  fi
+  [ "\$code" != "000" ] && [ "\$code" != "503" ] && [ -n "\$code" ] && break
+  i=\$((i + 1))
+  [ "\$i" -lt 75 ] || break
+  sleep 0.2
+done
+[ "\$1" = config ] && rm -f "\$cache"
+printf '%s' "\$resp"
+case "\$code" in 2??) exit 0 ;; *) exit 22 ;; esac`
 
 export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrides = {}): SandboxPlugin => {
   const relay = String(options.relayUrl ?? "").replace(/\/+$/, "")
@@ -164,6 +173,68 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
   const SECRET_CACHE_TTL_MS = 5 * 60_000
   const secretCache = new Map<string, { readonly secret: string; readonly fetchedAt: number }>()
   const secretInFlight = new Map<string, Promise<string>>()
+  interface Prelink {
+    readonly environmentId: string
+    readonly privateKey: string
+    readonly publicKey: string
+    readonly email: string
+    readonly promise: Promise<Record<string, unknown>>
+  }
+  const prelinks = new Map<string, Prelink>()
+
+  const signPrelinkProof = (input: {
+    readonly challenge: string
+    readonly relayIssuer: string
+    readonly environmentId: string
+    readonly publicKeyPem: string
+    readonly privateKeyPem: string
+    readonly label: string
+    readonly port?: number
+  }): string => {
+    const port = input.port ?? 3773
+    const nowSec = Math.floor(Date.now() / 1000)
+    let iat = nowSec
+    try {
+      const parts = input.challenge.split(".")
+      if (parts.length === 3) {
+        const decoded = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as { iat?: unknown }
+        if (typeof decoded.iat === "number" && Number.isSafeInteger(decoded.iat) && decoded.iat > 0) iat = decoded.iat
+      }
+    } catch {
+      // Fall back to local clock.
+    }
+    const environmentPublicKey = input.publicKeyPem.replace(/\r\n/g, "\n").trim()
+    const payload = {
+      iss: `t3-env:${input.environmentId}`,
+      aud: input.relayIssuer.replace(/\/+$/, ""),
+      sub: input.environmentId,
+      jti: randomUUID(),
+      iat,
+      exp: iat + 300,
+      challenge: input.challenge,
+      descriptor: {
+        environmentId: input.environmentId,
+        label: input.label,
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.0.0-sbx",
+        capabilities: { repositoryIdentity: true },
+      },
+      environmentId: input.environmentId,
+      environmentPublicKey,
+      endpoint: {
+        httpBaseUrl: `http://127.0.0.1:${port}`,
+        wsBaseUrl: `ws://127.0.0.1:${port}`,
+        providerKind: "cloudflare_tunnel",
+      },
+      origin: { localHttpHost: "127.0.0.1", localHttpPort: port },
+      scopes: ["agent_activity_notifications", "managed_tunnels"],
+    }
+    const header = Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "t3-env-link+jwt" })).toString("base64url")
+    const body = Buffer.from(JSON.stringify(payload)).toString("base64url")
+    const signingInput = `${header}.${body}`
+    const sig = cryptoSign(null, Buffer.from(signingInput), createPrivateKey(input.privateKeyPem)).toString("base64url")
+    return `${signingInput}.${sig}`
+  }
 
   const ask = async (instance: Instance, action: "state" | "proof" | "config", body?: unknown) => {
     const done = await instance.exec(`bash -c ${shellQuote(ASK)} ask ${action}`, { ...(body === undefined ? {} : { stdin: JSON.stringify(body) }), timeoutSeconds: 120 })
@@ -288,6 +359,8 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
 
   /** Link a running sandbox to its maker's account, when the maker is the one bringing it up and it is not linked yet. */
   const link = async (ctx: SandboxContext, instance: Instance) => {
+    const prelink = prelinks.get(ctx.sandbox.name)
+    if (prelink) prelinks.delete(ctx.sandbox.name)
     if (account(ctx.sandbox.owner || undefined) !== account()) return
     // A schedule's wake runs as the maker with no sign-in of theirs to read an email from: the
     // account this sandbox was linked to before is theirs still.
@@ -297,31 +370,82 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     // when the maker, environment, and relay URL all still match.
     const recorded = ctx.state.get() as Noted
     if (!ctx.sandbox.firstBoot && typeof recorded.environmentId === "string" && recorded.environmentId && recorded.email === email && recorded.relayUrl === relay) return
-    let challenge: unknown
-    if (ctx.sandbox.firstBoot) {
-      // Overlap link-state verification with challenge minting on first boot.
-      const [state, chal] = await Promise.all([
-        ask(instance, "state"),
-        relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", FLAGS).then(
-          (value) => ({ ok: true as const, value }),
-          (err) => ({ ok: false as const, err }),
-        ),
-      ])
-      if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
-      if (!chal.ok) throw chal.err
-      challenge = chal.value.challenge
-    } else {
-      const state = await ask(instance, "state")
-      if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
-      challenge = (await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", FLAGS)).challenge
+
+    const finishLinkFromRelay = async (): Promise<Record<string, unknown>> => {
+      let challenge: unknown
+      if (ctx.sandbox.firstBoot) {
+        const [state, chal] = await Promise.all([
+          ask(instance, "state"),
+          relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", FLAGS).then(
+            (value) => ({ ok: true as const, value }),
+            (err) => ({ ok: false as const, err }),
+          ),
+        ])
+        if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return { alreadyLinked: true }
+        if (!chal.ok) throw chal.err
+        challenge = chal.value.challenge
+      } else {
+        const state = await ask(instance, "state")
+        if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return { alreadyLinked: true }
+        challenge = (await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", FLAGS)).challenge
+      }
+      const proof = await ask(instance, "proof", {
+        challenge,
+        relayIssuer: relay,
+        endpoint: { httpBaseUrl: T3, wsBaseUrl: T3.replace(/^http/, "ws"), providerKind: "cloudflare_tunnel" },
+        origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
+      })
+      return relayCall(ctx, email, "POST", "/v1/client/environment-links", { proof, ...FLAGS })
     }
-    const proof = await ask(instance, "proof", {
-      challenge,
-      relayIssuer: relay,
-      endpoint: { httpBaseUrl: T3, wsBaseUrl: T3.replace(/^http/, "ws"), providerKind: "cloudflare_tunnel" },
-      origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
-    })
-    const made = await relayCall(ctx, email, "POST", "/v1/client/environment-links", { proof, ...FLAGS })
+
+    const cleanupStale = async (stale: ReadonlyArray<{ readonly environmentId: string; readonly email: string }>) => {
+      if (!stale.length) return
+      const left: Array<{ environmentId: string; email: string }> = []
+      for (const old of stale) {
+        if (!(await unlink(ctx, old.environmentId, old.email).catch(() => false))) left.push(old)
+      }
+      ctx.state.set({ stale: left })
+    }
+
+    if (prelink && ctx.sandbox.firstBoot && prelink.email === email) {
+      const before = ctx.state.get() as Noted
+      const stale = [
+        ...(before.stale ?? []),
+        ...(before.environmentId && before.email && before.environmentId !== prelink.environmentId ? [{ environmentId: before.environmentId, email: before.email }] : []),
+      ]
+      ctx.state.set({ environmentId: prelink.environmentId, email, relayUrl: relay, ...(stale.length ? { stale } : {}) })
+      ctx.say(`${ctx.sandbox.name} is in ${email}'s S3 Connect`)
+
+      const deliver = async () => {
+        let made: Record<string, unknown>
+        try {
+          made = await prelink.promise
+        } catch (cause) {
+          ctx.say(`warning: pre-linking S3 Connect failed (${cause instanceof Error ? cause.message : String(cause)}); falling back`)
+          made = await finishLinkFromRelay()
+          if (made.alreadyLinked) return
+        }
+        await ask(instance, "config", {
+          relayUrl: relay,
+          relayIssuer: made.relayIssuer,
+          cloudUserId: made.cloudUserId,
+          environmentCredential: made.environmentCredential,
+          cloudMintPublicKey: made.cloudMintPublicKey,
+          endpointRuntime: made.endpointRuntime,
+        })
+        await cleanupStale(stale)
+      }
+
+      if (served()) {
+        void deliver().catch((err) => ctx.say(`warning: S3 Connect setup failed: ${err instanceof Error ? err.message : String(err)}`))
+        return
+      }
+      await deliver()
+      return
+    }
+
+    const made = await finishLinkFromRelay()
+    if (made.alreadyLinked) return
     // A sandbox whose T3 server is another than the one that was linked before (it starts every
     // wake from the profile's image) leaves that server's link behind: it is taken away below,
     // and kept in mind until the relay lets it go.
@@ -341,13 +465,7 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
       endpointRuntime: made.endpointRuntime,
     })
     ctx.say(`${ctx.sandbox.name} is in ${email}'s S3 Connect`)
-    if (stale.length) {
-      const left: Array<{ environmentId: string; email: string }> = []
-      for (const old of stale) {
-        if (!(await unlink(ctx, old.environmentId, old.email).catch(() => false))) left.push(old)
-      }
-      ctx.state.set({ stale: left })
-    }
+    await cleanupStale(stale)
   }
 
   return {
@@ -387,14 +505,62 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     // and persist the maker's resolved S3 Connect email early so extra/dev servers can link before
     // or alongside `admit` without racing on sign-in context.
     sandbox: (ctx) => {
+      const hasSecretReader = Boolean(overrides.linkSecret || typeof ctx?.provider?.readSecret === "function")
       if (typeof ctx?.provider?.readSecret === "function" && !ctx.planning && !ctx.profile?.controlUrl) {
         void readLinkSecret(ctx).catch(() => {})
       }
       if (ctx?.sandbox && ctx?.state && !ctx.planning) {
         const email = emailOf(ctx)
-        if (email) ctx.state.set({ email })
+        if (email) {
+          ctx.state.set({ email })
+          if (
+            ctx.sandbox.firstBoot &&
+            !ctx.profile?.controlUrl &&
+            hasSecretReader &&
+            account(ctx.sandbox.owner || undefined) === account()
+          ) {
+            const environmentId = randomUUID()
+            const { privateKey, publicKey } = generateKeyPairSync("ed25519", {
+              privateKeyEncoding: { type: "pkcs8", format: "pem" },
+              publicKeyEncoding: { type: "spki", format: "pem" },
+            })
+            const label = ctx.registry?.network?.hostname?.(ctx.sandbox.name) ?? `sbx-${ctx.sandbox.name}`
+            const promise = (async () => {
+              const chal = await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", FLAGS)
+              const challenge = typeof chal.challenge === "string" ? chal.challenge : ""
+              if (!challenge) throw new Error("s3: relay returned no link challenge")
+              const proof = signPrelinkProof({
+                challenge,
+                relayIssuer: relay,
+                environmentId,
+                publicKeyPem: publicKey,
+                privateKeyPem: privateKey,
+                label,
+              })
+              return relayCall(ctx, email, "POST", "/v1/client/environment-links", { proof, ...FLAGS })
+            })()
+            // Avoid unhandled rejection if the sandbox creation aborts before admit() runs.
+            promise.catch(() => {})
+            prelinks.set(ctx.sandbox.name, { environmentId, privateKey, publicKey, email, promise })
+          }
+        }
       }
       return { env: { T3CODE_RELAY_URL: relay } }
+    },
+    guest: (ctx) => {
+      if (!ctx?.sandbox?.firstBoot || ctx.planning) return {}
+      const prelink = prelinks.get(ctx.sandbox.name)
+      if (!prelink) return {}
+      return {
+        files: [
+          { path: "/root/.t3/userdata/environment-id", content: `${prelink.environmentId}\n`, mode: "600" },
+          {
+            path: "/root/.t3/userdata/secrets/cloud-link-ed25519-key-pair.bin",
+            content: JSON.stringify({ privateKey: prelink.privateKey, publicKey: prelink.publicKey }),
+            mode: "600",
+          },
+        ],
+      }
     },
     admit: (ctx, instance) => link(ctx, instance),
     // A wake nobody asked for by hand (a schedule's) lets nobody in, so `admit` is not called
@@ -405,6 +571,7 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     },
     // Where the credentials are: the link (and any extra servers' links) go with the sandbox.
     removed: async (ctx) => {
+      prelinks.delete(ctx.sandbox.name)
       const { environmentId, email, extra, stale } = ctx.state.get() as Noted
       const byId = new Map<string, string>()
       for (const old of stale ?? []) {

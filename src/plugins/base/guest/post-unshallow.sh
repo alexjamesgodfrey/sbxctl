@@ -9,7 +9,7 @@
     if [ -f "$d/.git/shallow" ]; then
       git -C "$d" fetch --quiet --unshallow --tags 2>/dev/null || git -C "$d" fetch --quiet --unshallow 2>/dev/null || true
     else
-      git -C "$d" fetch --quiet --tags 2>/dev/null || true
+      git -C "$d" fetch --quiet origin --tags 2>/dev/null || git -C "$d" fetch --quiet --tags 2>/dev/null || true
     fi
     echo "[unshallow] done: $d ($(date -u +%FT%TZ))"
   done < /var/lib/sbx/unshallow-pending
