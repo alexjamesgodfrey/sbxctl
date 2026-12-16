@@ -156,8 +156,10 @@ describe("session search schema and PostgreSQL query builder", () => {
     expect(hitRes.total).toBe(1)
     expect(hitRes.results[0]?.score).toBe(0.7532)
     const searchCall = calls.find((c) => c.sql.includes("websearch_to_tsquery"))!
-    expect(searchCall.sql).toContain("ts_rank_cd")
+    expect(searchCall.sql).toMatch(/ts_rank_cd\(.*,\s*1\)/)
+    expect(searchCall.sql).toContain("WITH page AS")
     expect(searchCall.sql).toContain("ts_headline")
+    expect(searchCall.sql.indexOf("ts_headline")).toBeGreaterThan(searchCall.sql.indexOf("LIMIT "))
     expect(searchCall.sql).toContain("::timestamptz")
 
     // When FTS returns 0 rows on page 0, ILIKE fallback runs.
