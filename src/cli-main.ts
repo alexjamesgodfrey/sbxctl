@@ -22,11 +22,11 @@ import { findRepo, forget, linkIn, pinnedBecause, rebaseRepos, trust, trustOf } 
 import { moveProfileFiles, renamePins } from "./core/rename.ts"
 import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
 import { profilesOf, sandboxReport, sandboxReportOf, wakeReport, type ProfileInfo } from "./core/report.ts"
-import { runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
+import { controlOff, runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, profileWithTeam, todaysName, tomlPluginPolicyFor, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, preloadProfilePlugins, profileWithTeam, todaysName, tomlPluginPolicyFor, validateAndPreloadProfilePlugins, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
 import { assertPluginAllowed, DEFAULT_PLUGIN_POLICY, defaultPluginName, instantiatePreloadedPlugin, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, pluginPolicyProblems, pluginPolicyViolation, preloadExternalPlugin, readCachedMeta, readCachedSubpathVersion, remoteCacheDir, type ExternalPluginSpec } from "./core/external-plugins.ts"
 import { isFinishing, me, releaseHeld, sandboxVisibleToCurrentCaller, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
@@ -1197,8 +1197,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           const now = literal === undefined ? undefined : (parse(`v = ${literal}`) as { v: unknown }).v
           // A change that leaves the profile unusable is not made: it would be everyone's.
           if (now !== undefined && root.toml && !settings.repo && settings.source === root.path) {
+            const nextTeam = withTeamValue(await readTeamSettings(state, name), key, now)
             try {
-              profileWithTeam(root.toml, name, withTeamValue(await readTeamSettings(state, name), key, now), settings.source)
+              await validateAndPreloadProfilePlugins(root.toml, settings.source, name, nextTeam, {
+                ...(pluginTable ? { touchedPlugins: new Set([key.slice("plugins.".length)]) } : {}),
+              })
+              profileWithTeam(root.toml, name, nextTeam, settings.source)
             } catch (cause) {
               throw fail(`${key} = ${literal} would leave ${name} unusable for everyone, so it was not changed: ${text(cause)}`)
             }
@@ -1397,6 +1401,27 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         const profileName = parsed.profile ?? root.defaultProfile
         if (!profileName) throw fail("no profile given and no default profile in the configuration (see `sbx profile ls`)")
         if (!root.names.includes(profileName)) throw fail(`unknown profile "${profileName}" (see \`${prog} profile ls\`)`)
+        const handedBy = root.handed?.[profileName]
+        const rawControlUrl = handedBy ?? (!controlOff()
+          ? (root.toml
+              ? (root.toml.profiles?.[profileName]?.control?.url ?? root.toml.defaults?.control?.url)
+              : (() => {
+                  try {
+                    return root.profile(profileName).control?.url
+                  } catch {
+                    return undefined
+                  }
+                })())
+          : undefined)
+        const controlUrl = typeof rawControlUrl === "string" && rawControlUrl.trim() ? rawControlUrl.trim() : undefined
+        if (!served() && controlUrl) {
+          const { runRemote } = await import("./control/client.ts")
+          return await runRemote(
+            controlUrl,
+            { profile: profileName, argv: ["plugin", "ls", ...(json ? ["--json"] : [])] },
+            { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) },
+          )
+        }
         const entries = root.externalPlugins?.(profileName) ?? []
         const policy = root.pluginPolicy?.(profileName) ?? DEFAULT_PLUGIN_POLICY
 
@@ -2449,8 +2474,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             if (layer.layer === "team") {
               if (!state) throw fail(`${profileName} keeps nothing for its team (it has no [state]): its settings can be changed only in its config file`)
               if (value !== undefined && root.toml && !settings.repo && settings.source === root.path) {
+                const nextTeam = withTeamValue(await readTeamSettings(state, profileName), key, value)
                 try {
-                  profileWithTeam(root.toml, profileName, withTeamValue(await readTeamSettings(state, profileName), key, value), settings.source)
+                  await preloadProfilePlugins(root.toml, settings.source, profileName, nextTeam)
+                  profileWithTeam(root.toml, profileName, nextTeam, settings.source)
                 } catch (cause) {
                   throw fail(`${key} would leave ${profileName} unusable for everyone, so it was not changed: ${text(cause)}`)
                 }

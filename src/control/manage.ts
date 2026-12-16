@@ -37,9 +37,10 @@ import {
   type TeamMember,
 } from "../core/stored-profiles.ts"
 import { renamePins } from "../core/rename.ts"
+import { PLUGIN_DECL_NAME_RE } from "../core/external-plugins.ts"
 import { isConfigTagKey } from "../core/tags.ts"
 import { teamKey, teamLogPrefix, withTeamValue } from "../core/team-settings.ts"
-import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileWithTeam, todaysName } from "../core/toml.ts"
+import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileWithTeam, todaysName, validateAndPreloadProfilePlugins } from "../core/toml.ts"
 
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
@@ -76,6 +77,7 @@ export const valueOf = (given: string): unknown => {
 }
 
 const isTagSetting = (key: string) => key.startsWith("tags.") && isConfigTagKey(key.slice("tags.".length))
+const isPluginSetting = (key: string) => key.startsWith("plugins.") && PLUGIN_DECL_NAME_RE.test(key.slice("plugins.".length))
 
 /** `--set SECTION.KEY=VALUE`, each, into the sections. */
 export const withSets = (sections: ProfileSections, sets: ReadonlyArray<string>): ProfileSections => {
@@ -83,7 +85,7 @@ export const withSets = (sections: ProfileSections, sets: ReadonlyArray<string>)
   for (const one of sets) {
     const at = one.indexOf("=")
     const key = at > 0 ? todaysName(one.slice(0, at).trim()) : ""
-    if (!/^[\w-]+(\.[\w-]+)?$/.test(key) && !isTagSetting(key)) throw fail(`--set is SECTION.KEY=VALUE (sandbox.cpu=8, sandbox.repo=acme/app), not ${JSON.stringify(one)}`)
+    if (!/^[\w-]+(\.[\w-]+)?$/.test(key) && !isTagSetting(key) && !isPluginSetting(key)) throw fail(`--set is SECTION.KEY=VALUE (sandbox.cpu=8, sandbox.repo=acme/app), not ${JSON.stringify(one)}`)
     out = withTeamValue(out, key, valueOf(one.slice(at + 1)))
   }
   return out
@@ -120,7 +122,12 @@ const defaultsLockedOf = (root: Root): string[] =>
   }, root.toml?.defaults?.locked)
 
 /** Why these sections are no profile: an unknown setting, or one that does not resolve. Says nothing when they are one. */
-const checkSections = (root: Root, name: string, sections: ProfileSections) => {
+const checkSections = async (
+  root: Root,
+  name: string,
+  sections: ProfileSections,
+  options: { readonly touchedPlugins?: ReadonlySet<string>; readonly dryRun?: boolean } = {},
+) => {
   for (const setting of settingsIn(sections)) {
     const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : ["", setting]
     if (!isSetting(section, key)) throw fail(`there is no setting ${setting}: \`sbx profile settings NAME\` lists them (\`sbx skill show config\` says what each does)`)
@@ -129,8 +136,13 @@ const checkSections = (root: Root, name: string, sections: ProfileSections) => {
     const problems = lockedProblems(sections.locked, `profiles.${name}`)
     if (problems.length) throw fail(problems[0]!.message)
   }
+  const candidate = { ...root.toml, profiles: { ...(root.toml?.profiles ?? {}), [name]: sections } }
   try {
-    profileWithTeam({ ...root.toml, profiles: { ...(root.toml?.profiles ?? {}), [name]: sections } }, name, {}, root.path)
+    await validateAndPreloadProfilePlugins(candidate, root.path, name, undefined, {
+      touchedPlugins: options.touchedPlugins,
+      cachedOnly: options.dryRun,
+    })
+    profileWithTeam(candidate, name, {}, root.path, options.dryRun ? { allowUncachedPlugins: true } : undefined)
   } catch (cause) {
     throw fail(`${name} would not be a profile that works, so it was not kept: ${text(cause).replace(new RegExp(`^profile ${name}: `), "")}`)
   }
@@ -169,7 +181,8 @@ export const addServed = async (root: Root, given: AddGiven): Promise<number> =>
   const defaultsLocked = defaultsLockedOf(root)
   const refused = sectionsRefusal(sections, who.admin, (setting) => isLocked(setting, defaultsLocked))
   if (refused) throw fail(`${name} was not made: ${refused}`)
-  checkSections(root, name, sections)
+  const touchedPlugins = new Set(Object.keys(isTable(sections.plugins) ? sections.plugins : {}))
+  await checkSections(root, name, sections, { touchedPlugins, dryRun: given.dryRun })
   const at = new Date().toISOString()
   if (!given.dryRun) {
     if (!(await writeStoredProfile(state, name, { sections, by: who.person, at }, { create: true }))) throw fail(`someone made a profile called ${name} just now: choose another name`)
@@ -265,7 +278,7 @@ export const writeStoredSetting = async (root: Root, name: string, key: string, 
   const stored = await madeHere(root, state, name, "changes")
   const why = storedRefusal(key, who.admin, (setting) => isLocked(setting, effectiveLocked))
   if (why) throw fail(`${key} was not changed: ${why}`)
-  if (value !== undefined && !SETTABLE.includes(key) && !/^repo\.[\w.-]+$/.test(key) && !isTagSetting(key) && !(key in PROFILE_KEYS)) throw fail(`there is no setting ${key}: \`sbx profile settings ${name}\` lists them`)
+  if (value !== undefined && !SETTABLE.includes(key) && !/^repo\.[\w.-]+$/.test(key) && !isTagSetting(key) && !isPluginSetting(key) && !(key in PROFILE_KEYS)) throw fail(`there is no setting ${key}: \`sbx profile settings ${name}\` lists them`)
   if (key === "locked" && value !== undefined) {
     const problems = lockedProblems(value, `profiles.${name}`)
     if (problems.length) throw fail(problems[0]!.message)
@@ -273,7 +286,7 @@ export const writeStoredSetting = async (root: Root, name: string, key: string, 
   const before = key.includes(".") ? (stored.sections[key.split(".")[0]!] as Record<string, unknown> | undefined)?.[key.slice(key.indexOf(".") + 1)] : stored.sections[key]
   if (JSON.stringify(before) === JSON.stringify(value)) return { changed: false }
   const sections = withTeamValue(stored.sections, key, value)
-  checkSections(root, name, sections)
+  await checkSections(root, name, sections, value !== undefined && isPluginSetting(key) ? { touchedPlugins: new Set([key.slice("plugins.".length)]) } : {})
   await writeStoredProfile(state, name, { ...stored, sections, changedAt: new Date().toISOString() })
   await logProfileChange(state, name, { person: who.person, setting: key, before: before ?? null, after: value ?? null })
   return { changed: true }
