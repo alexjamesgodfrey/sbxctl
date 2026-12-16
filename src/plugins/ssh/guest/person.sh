@@ -56,11 +56,20 @@ fi
 if [ "$mode" = --account-only ]; then exit 0; fi
 [ -n "$home" ] || exit 0
 mkdir -p /run/sbx/ssh/people
+_par_pids=()
 for step in /run/sbx/person.d/*.sh; do
   [ -e "$step" ] || continue
-  # shellcheck disable=SC1090
-  ( . "$step" ) || echo "[sbx] warning: $(basename "$step") failed for $person"
+  if grep -qE '(ssh/people|\.env)' "$step" 2>/dev/null; then
+    # Steps that mutate /run/sbx/ssh/people/$person.env run serially so atomic mv never races.
+    # shellcheck disable=SC1090
+    ( . "$step" ) || echo "[sbx] warning: $(basename "$step") failed for $person"
+  else
+    # shellcheck disable=SC1090
+    ( ( . "$step" ) || echo "[sbx] warning: $(basename "$step") failed for $person" ) &
+    _par_pids+=("$!")
+  fi
 done
+for _p in "${_par_pids[@]:-}"; do [ -n "$_p" ] && wait "$_p" 2>/dev/null || true; done
 # The sandbox's environment, then what those steps set for this person (later lines win).
 # (No plugin may have set anything for them: that file is then missing, which is fine.)
 { cat /run/sbx/ssh/environment 2>/dev/null || true; cat "/run/sbx/ssh/people/$person.env" 2>/dev/null || true; } > "$home/.ssh/environment.new"

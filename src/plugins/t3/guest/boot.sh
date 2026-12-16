@@ -168,12 +168,17 @@ elif [ "$T3_CUSTOM_FEED" = "1" ]; then
   T3_CUR_VER=""
   if [ -n "$T3_STATE_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER"; }; then
     T3_CUR_VER="$T3_STATE_VER"
-  elif [ -f /opt/t3/installed-version ]; then
-    T3_CUR_VER=$(cat /opt/t3/installed-version 2>/dev/null || true)
+  elif [ -r /opt/t3/installed-version ]; then
+    IFS= read -r T3_CUR_VER < /opt/t3/installed-version || true
   elif command -v t3 >/dev/null 2>&1; then
     T3_CUR_VER=$(t3 --version 2>/dev/null | awk '{print $NF}' | sed 's/^v//' || true)
   fi
-  T3_RECORDED_BASE=$(cat /root/.t3/runtime/release-base-url 2>/dev/null || cat /opt/t3/release-base-url 2>/dev/null || true)
+  T3_RECORDED_BASE=""
+  if [ -r /root/.t3/runtime/release-base-url ]; then
+    IFS= read -r T3_RECORDED_BASE < /root/.t3/runtime/release-base-url || true
+  elif [ -r /opt/t3/release-base-url ]; then
+    IFS= read -r T3_RECORDED_BASE < /opt/t3/release-base-url || true
+  fi
   if [ -n "$T3_CUR_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER"; } && {
     [ "$T3_RECORDED_BASE" = "$T3_BASE" ] || { [ "$T3_BASE" = "https://downloads.bpafreereceipts.com/desktop" ] && [[ "$T3_CUR_VER" == *-s3.* ]]; }
   }; then
@@ -187,8 +192,8 @@ else
   if [ -n "$T3_STATE_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_STATE_VER}" "$T3_STATE_VER"; }; then
     T3_TARGET_VER="$T3_STATE_VER"
     T3_KEEP_STATE=1
-  elif [ -f /opt/t3/installed-version ]; then
-    T3_CUR_VER=$(cat /opt/t3/installed-version 2>/dev/null || true)
+  elif [ -r /opt/t3/installed-version ]; then
+    IFS= read -r T3_CUR_VER < /opt/t3/installed-version || true
     if [ -n "$T3_CUR_VER" ] && { t3_runtime_ok "/root/.t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER" || t3_runtime_ok "/opt/t3/runtime/versions/${T3_CUR_VER}" "$T3_CUR_VER"; }; then
       T3_TARGET_VER="$T3_CUR_VER"
     fi
@@ -223,7 +228,9 @@ if [ -n "$T3_TARGET_VER" ]; then
     T3_BIN="$T3_RT/t3"
     T3_WRAPPER_FALLBACK="$T3_BIN"
     [ -x "$T3_OPT/t3" ] && T3_WRAPPER_FALLBACK="$T3_OPT/t3"
-    t3_write_wrapper "$T3_WRAPPER_FALLBACK"
+    if [ ! -x /usr/local/bin/t3 ] || ! grep -qF "exec '${T3_WRAPPER_FALLBACK//\'/\'\\\'\'}'" /usr/local/bin/t3 2>/dev/null; then
+      t3_write_wrapper "$T3_WRAPPER_FALLBACK"
+    fi
     mkdir -p /root/.t3/runtime
     if [ "$T3_CUSTOM_FEED" = "1" ]; then
       printf '%s\n' "$T3_BASE" > /root/.t3/runtime/release-base-url
