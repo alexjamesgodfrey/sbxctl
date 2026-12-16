@@ -355,7 +355,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     id: "t3",
     kind: "client",
     register: (ctx) => {
-      ctx.registry.clientPorts.push({ name: "t3", port: PORT })
+      ctx.registry.clientPorts.push({ name: "t3", port: PORT, wait: options.app !== false })
       ctx.registry.sessionSources.push({ harness: "t3", command: "python3 /run/sbx/sessions.d/t3.py" })
     },
     image: (ctx) => {

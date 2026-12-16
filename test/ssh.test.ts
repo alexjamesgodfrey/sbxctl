@@ -864,4 +864,27 @@ describe("ephemeralConnectTokens providers (such as Nitro)", () => {
       else process.env.SBX_REPO = prevRepo
     }
   })
+
+  test("connect() skips HTTP reachability check on pair-only (--no-open) or wait:false clients, and checks on open:true with default wait", async () => {
+    const probed: string[] = []
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async (url) => (probed.push(url), true) })
+
+    // { pair: true, open: false } does not wait for client HTTP reachability.
+    const pairNoOpen = context({ name: "pair-no-open" })
+    plugin.register!(pairNoOpen)
+    await plugin.ready!(pairNoOpen, instance(), { pair: true, open: false })
+    expect(probed).toEqual([])
+
+    // wait: false clientPorts entry is skipped even when { pair: false, open: true }.
+    const noWait = context({ name: "no-wait", reg: { ...registry(), clientPorts: [{ name: "t3", port: 3773, wait: false }] } })
+    plugin.register!(noWait)
+    await plugin.ready!(noWait, instance(), { pair: false, open: true })
+    expect(probed).toEqual([])
+
+    // Default wait (undefined) still checks reachability when { pair: false, open: true }.
+    const withOpen = context({ name: "with-open" })
+    plugin.register!(withOpen)
+    await plugin.ready!(withOpen, instance(), { pair: false, open: true })
+    expect(probed).toHaveLength(1)
+  })
 })

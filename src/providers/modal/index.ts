@@ -634,7 +634,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           Effect.tryPromise({
             try: async () => {
               await loadModal()
-              await (await client()).secrets.fromName(name)
+              await getSecretRef(name)
               return true
             },
             catch: (cause) => (resetOnAuthError(cause), cause),

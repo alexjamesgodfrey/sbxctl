@@ -133,11 +133,32 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
     return token ? { token, login: kept[`SBX_GH_LOGIN_${envName(me)}`] ?? "x-access-token" } : null
   }
   /** This person's token, stored as their provider secret when that is new or changed. */
-  const storeMine = (ctx: ProfileContext) => {
+  const storeMine = (ctx: ProfileContext, needToken = false) => {
     // Nothing of the machine a control plane runs on is anyone's: their own machine stored it.
     if (served()) return Promise.resolve(null)
     const me = account()
-    const cacheKey = `${ctx.provider.name}\0${ctx.provider.app}\0${me}`
+    const path = storedPath(ctx, me)
+    const readKnown = (): { hash?: string; login?: string; checkedAt?: number } | undefined => {
+      if (!existsSync(path)) return undefined
+      try {
+        return JSON.parse(readFileSync(path, "utf8")) as { hash?: string; login?: string; checkedAt?: number }
+      } catch {
+        return undefined
+      }
+    }
+    if (
+      !needToken &&
+      !overrides.token &&
+      !process.env.GH_TOKEN &&
+      !process.env.GITHUB_TOKEN &&
+      process.env.SBX_GITHUB_REFRESH !== "1"
+    ) {
+      const known = readKnown()
+      if (known?.hash && known.login && typeof known.checkedAt === "number" && Date.now() - known.checkedAt < 15 * 60_000) {
+        return Promise.resolve({ token: "", login: known.login })
+      }
+    }
+    const cacheKey = `${ctx.provider.name}\0${ctx.provider.app}\0${me}\0${needToken ? "1" : "0"}`
     let pending = mines.get(cacheKey)
     if (!pending) {
       pending = (async () => {
@@ -147,21 +168,16 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
           return null
         }
         const hash = createHash("sha256").update(`${ctx.provider.name}\0${ctx.provider.app}\0${me}:${token}`).digest("hex")
-        const path = storedPath(ctx, me)
-        let known: { hash?: string; login?: string } | undefined
-        if (existsSync(path)) {
-          try {
-            known = JSON.parse(readFileSync(path, "utf8")) as { hash?: string; login?: string }
-          } catch {
-            known = undefined
-          }
-        }
+        const known = readKnown()
         const who = known?.hash === hash && known.login ? known.login : await login(token)
         if (known?.hash !== hash || !(await ctx.provider.hasSecret(personSecret(me)))) {
           await ctx.provider.putSecret(personSecret(me), { [`SBX_GH_TOKEN_${envName(me)}`]: token, [`SBX_GH_LOGIN_${envName(me)}`]: who })
           mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
-          writeFileSync(path, JSON.stringify({ hash, login: who }), { mode: 0o600 })
+          writeFileSync(path, JSON.stringify({ hash, login: who, checkedAt: Date.now() }), { mode: 0o600 })
           ctx.say(`your GitHub token (${who}) is stored for sandboxes as ${ctx.provider.description} secret ${personSecret(me)}`)
+        } else {
+          mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
+          writeFileSync(path, JSON.stringify({ hash, login: who, checkedAt: Date.now() }), { mode: 0o600 })
         }
         return { token, login: who }
       })().then(
@@ -242,7 +258,7 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
     admit: async (ctx, instance) => {
       const me = account()
       if (attachedOf(ctx.registry).delete(`${me}\0${ctx.sandbox.name}`)) return
-      const found = served() ? await keptMine(ctx) : await storeMine(ctx)
+      const found = served() ? await keptMine(ctx) : await storeMine(ctx, true)
       if (!found) return
       const directAdmit = (
         instance as typeof instance & {
