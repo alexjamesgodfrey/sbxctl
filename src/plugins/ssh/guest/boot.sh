@@ -88,7 +88,9 @@ CONF
     chmod 644 /run/sbx/ssh/environment
 
     # People's own sessions: sshd passes on no umask below 022, so theirs is set as a session opens.
-    [ -f /etc/pam.d/sshd ] && ! grep -q 'pam_umask.so umask=002' /etc/pam.d/sshd && echo 'session optional pam_umask.so umask=002' >> /etc/pam.d/sshd
+    if [ -f /etc/pam.d/sshd ] && ! grep -q 'pam_umask.so umask=002' /etc/pam.d/sshd; then
+      echo 'session optional pam_umask.so umask=002' >> /etc/pam.d/sshd
+    fi
   ) &
   _sshd_pid=$!
 
