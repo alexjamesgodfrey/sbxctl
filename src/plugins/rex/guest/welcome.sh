@@ -3,7 +3,11 @@ export REX_SERVER="${REX_SERVER:-unix:///run/rex/server.sock}"
 
 sbx_rex_ready() {
   local sock="${REX_SERVER#unix://}"
-  [ "$sock" != "$REX_SERVER" ] && [ -S "$sock" ]
+  [ "$sock" != "$REX_SERVER" ] || return 1
+  if [ ! -S "$sock" ] && [ "${SBX_REX:-0}" = 1 ]; then
+    for _ in $(seq 1 200); do [ -S "$sock" ] && break; sleep 0.02; done
+  fi
+  [ -S "$sock" ]
 }
 
 sbx_rex_session_exists() {

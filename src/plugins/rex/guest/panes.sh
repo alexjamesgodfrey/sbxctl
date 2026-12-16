@@ -12,6 +12,9 @@ MODE=${1:-start}
 exec >>/var/log/sbx-panes.log 2>&1
 echo "[panes] $(date -u +%FT%TZ) $MODE"
 [ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }
+if [ "$MODE" = start ] && [ "${SBX_REX:-0}" = 1 ] && [ -s /run/sbx/panes.json ] && [ ! -S /run/rex/server.sock ]; then
+  for _ in $(seq 1 200); do [ -S /run/rex/server.sock ] && break; sleep 0.02; done
+fi
 [ "${SBX_REX:-0}" = 1 ] && [ -S /run/rex/server.sock ] && [ -s /run/sbx/panes.json ] || { echo "[panes] nothing to do"; exit 0; }
 export REX_SERVER=unix:///run/rex/server.sock
 SESSION="$SBX_NAME"
