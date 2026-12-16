@@ -44,7 +44,6 @@ const FILE_ONLY_SECTIONS = new Set([
   "cron", // what wakes sandboxes on their schedules, with its own role and secrets
   "knowledge", // where a team's knowledge is kept, and the sign-in that reaches it
   "control", // where people's machines send their commands
-  "plugins", // external plugin code that runs on the host
   "plugin_policy", // which external plugins and domains are allowed to run on the host
 ])
 const FILE_ONLY_KEYS = new Set([
@@ -91,7 +90,7 @@ export const settingLayer = (setting: string, given: { readonly admin: boolean; 
     if (setting === "locked") return { refused: `${setting} is changed only in ${given.profile}'s config file on the control plane, not from a sign-in: ${why}` }
     return { refused: `${setting} is changed only in ${given.profile}'s config file on the control plane, not from a sign-in: ${why}, so a change here could lock people out or send a secret elsewhere` }
   }
-  if (setting.split(".").length > 2 && !setting.startsWith("tags.")) return { refused: `${setting} is a table inside a table: the team's settings here take SECTION.KEY, so change it in ${given.profile}'s config file` }
+  if (setting.split(".").length > 2 && !setting.startsWith("tags.") && !setting.startsWith("plugins.")) return { refused: `${setting} is a table inside a table: the team's settings here take SECTION.KEY, so change it in ${given.profile}'s config file` }
   return { layer: "team" }
 }
 

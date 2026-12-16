@@ -151,7 +151,7 @@ export const logProfileChange = async (state: StateProvider, name: string, chang
 /** Top-level keys a profile's sections may have that are not tables. */
 const TOP = new Set(["provider", "locked"])
 /** What is never a profile's own on a control plane: its file's alone. */
-const NEVER_SECTIONS = new Set(["state", "control", "plugins", "plugin_policy"])
+const NEVER_SECTIONS = new Set(["state", "control", "plugin_policy"])
 const SIGN_IN = new Set(["provider", "issuer", "client_id", "scopes", "audience"])
 
 /** Why `setting` ("section.key", or a top-level key) can't be in a profile made on a control plane by this person; undefined when it can. */

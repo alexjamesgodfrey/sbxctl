@@ -249,3 +249,298 @@ describe("a machine signed in to the control plane", () => {
     expect((await document(sbx(["profile", "rm", "cli-for-everyone-on-the-team", "--json"]))).removed).toBe("cli-for-everyone-on-the-team")
   }, 120_000)
 })
+
+// ---------------------------------------------------------------- per-profile external plugins on a control plane
+
+describe("per-profile external plugins on a control plane", () => {
+  const PLUG_TMP = realpathSync(mkdtempSync(join(TMP, "plug-cp-")))
+  const writeLocalPlugin = (dirName: string, id: string, envKey: string, cmdName: string) => {
+    const dir = join(PLUG_TMP, "plugins", dirName)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(
+      join(dir, "sbx-plugin.toml"),
+      `id = "${id}"\nversion = "0.1.0"\ndescription = "test ${id}"\nentry = "index.ts"\n`,
+    )
+    writeFileSync(
+      join(dir, "index.ts"),
+      `export default () => ({\n` +
+        `  id: "${id}",\n` +
+        `  kind: "tool" as const,\n` +
+        `  guest: () => ({ env: { ${envKey}: "1" } }),\n` +
+        `  commands: [{\n` +
+        `    name: "${cmdName}",\n` +
+        `    summary: "test command from ${id}",\n` +
+        `    remote: true,\n` +
+        `    options: { json: { type: "boolean" } },\n` +
+        `    run: () => console.log(JSON.stringify({ ok: true, plugin: "${id}" })),\n` +
+        `  }],\n` +
+        `})\n`,
+    )
+    return dir
+  }
+
+  const optinDir = writeLocalPlugin("optin", "optin", "SBX_OPTIN_EXT", "ping-optin")
+  const extraDir = writeLocalPlugin("extra", "extra", "SBX_EXTRA_EXT", "ping-extra")
+
+  const makeApi = (port: number | undefined) => async (method: string, path: string, who: string, body?: unknown) => {
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+      method,
+      headers: { "content-type": "application/json", ...(await as(who)) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+    return { status: response.status, body: (await response.json()) as Record<string, any> }
+  }
+
+  const MAIN_CFG = join(PLUG_TMP, "main.toml")
+  writeFileSync(
+    MAIN_CFG,
+    `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
+      `[defaults.state]\nprovider = "file"\npath = "${join(PLUG_TMP, "main.db")}"\n` +
+      `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\nadmins = ["ada@example.com"]\n` +
+      `[defaults.plugin_policy]\nenabled = true\nallow_domains = ["local"]\n` +
+      `[defaults.plugins.optin]\nsource = ${JSON.stringify(optinDir)}\nenabled = false\n` +
+      `[profiles.teamprof.sandbox]\nrepo = "acme/teamprof"\n`,
+  )
+  const mainPlane = serve({
+    root: tomlRoot(MAIN_CFG),
+    host: "127.0.0.1",
+    port: 0,
+    say: () => {},
+    self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")],
+    wakeEveryMs: 0,
+    settingsCacheTtlMs: 0,
+    freshMs: 0,
+  })
+  afterAll(() => mainPlane.stop())
+  const mainUrl = `http://127.0.0.1:${mainPlane.server.port}`
+  const mainCall = makeApi(mainPlane.server.port)
+
+  test("stored profiles opt into/configure plugins in isolation and strip plugins from client configs", async () => {
+    // plain enables neither optin nor extra
+    const plain = await mainCall("POST", "/v1/profiles", "ada@example.com", { name: "plain", repo: "acme/plain" })
+    expect(plain.status).toBe(201)
+
+    // with-plug opts into optin and adds extra
+    const withPlug = await mainCall("POST", "/v1/profiles", "ada@example.com", {
+      name: "with-plug",
+      repo: "acme/with-plug",
+      settings: { plugins: { optin: { source: optinDir, enabled: true }, extra: { source: extraDir } } },
+    })
+    expect(withPlug.status, JSON.stringify(withPlug.body)).toBe(201)
+
+    const withCmds = await mainCall("GET", "/v1/commands?profile=with-plug", "bo@example.com")
+    expect(withCmds.status).toBe(200)
+    expect(withCmds.body.pluginCommands.map((c: { name: string }) => c.name)).toEqual(expect.arrayContaining(["ping-optin", "ping-extra"]))
+
+    const plainCmds = await mainCall("GET", "/v1/commands?profile=plain", "bo@example.com")
+    expect(plainCmds.status).toBe(200)
+    expect(plainCmds.body.pluginCommands.map((c: { name: string }) => c.name)).not.toContain("ping-optin")
+    expect(plainCmds.body.pluginCommands.map((c: { name: string }) => c.name)).not.toContain("ping-extra")
+
+    // POST /v1/call: plugin ls, plan, and remote plugin commands reflect per-profile plugins
+    const lsWith = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "with-plug", argv: ["plugin", "ls", "--json"] })
+    expect(lsWith.body.exit, lsWith.body.stderr).toBe(0)
+    expect(lsWith.body.document.plugins).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "optin", enabled: true, pluginId: "optin" }),
+        expect.objectContaining({ name: "extra", enabled: true, pluginId: "extra", from: "profile (control plane)" }),
+      ]),
+    )
+    const lsPlain = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "plain", argv: ["plugin", "ls", "--json"] })
+    expect(lsPlain.body.exit, lsPlain.body.stderr).toBe(0)
+    expect(lsPlain.body.document.plugins.find((p: { name: string }) => p.name === "optin")).toMatchObject({ enabled: false })
+    expect(lsPlain.body.document.plugins.find((p: { name: string }) => p.name === "extra")).toBeUndefined()
+
+    const planWith = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "with-plug", argv: ["plan", "demo", "--json"] })
+    expect(planWith.body.exit, planWith.body.stderr).toBe(0)
+    expect(planWith.body.document.guest.env).toMatchObject({ SBX_OPTIN_EXT: "1", SBX_EXTRA_EXT: "1" })
+
+    const planPlain = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "plain", argv: ["plan", "demo", "--json"] })
+    expect(planPlain.body.exit, planPlain.body.stderr).toBe(0)
+    expect(planPlain.body.document.guest.env.SBX_OPTIN_EXT).toBeUndefined()
+    expect(planPlain.body.document.guest.env.SBX_EXTRA_EXT).toBeUndefined()
+
+    const pingWith = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "with-plug", argv: ["ping-extra", "--json"] })
+    expect(pingWith.body.exit, pingWith.body.stderr).toBe(0)
+    expect(pingWith.body.document).toEqual({ ok: true, plugin: "extra" })
+
+    const pingPlain = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "plain", argv: ["ping-extra", "--json"] })
+    expect(pingPlain.body.exit).not.toBe(0)
+
+    // GET /v1/config strips plugins from handed client configurations
+    const handed = await mainCall("GET", "/v1/config", "bo@example.com")
+    expect(handed.status).toBe(200)
+    expect(handed.body.profiles["with-plug"].plugins).toBeUndefined()
+    expect(handed.body.profiles.plain.plugins).toBeUndefined()
+  }, 60_000)
+
+  test("signed-in client forwards `sbx plugin ls` to the control plane", async () => {
+    const clientHome = join(PLUG_TMP, "client-home")
+    mkdirSync(clientHome, { recursive: true })
+    const env = { PATH: process.env.PATH ?? "", HOME: clientHome, SBX_CONFIG_DIR: join(clientHome, "config"), SBX_STATE_DIR: join(clientHome, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx", SBX_REPO: "off" }
+    const sbx = async (args: string[], stdin?: string) => {
+      const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts"), ...args], { cwd: PLUG_TMP, env, stdin: stdin === undefined ? "ignore" : new Blob([stdin]), stdout: "pipe", stderr: "pipe" })
+      const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+      return { code, stdout, stderr }
+    }
+    const token = (await as("bo@example.com")).authorization.replace("Bearer ", "")
+    expect((await sbx(["login", mainUrl, "--token-stdin"], token)).code).toBe(0)
+
+    const withRes = await sbx(["plugin", "ls", "-p", "with-plug", "--json"])
+    expect(withRes.code, withRes.stderr).toBe(0)
+    const withDoc = JSON.parse(withRes.stdout) as { profile: string; pluginPolicy: Record<string, unknown>; plugins: Array<Record<string, unknown>> }
+    expect(withDoc.profile).toBe("with-plug")
+    expect(withDoc.pluginPolicy).toMatchObject({ enabled: true, allowDomains: ["local"] })
+    expect(withDoc.plugins).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "optin", enabled: true, pluginId: "optin" }),
+        expect.objectContaining({ name: "extra", enabled: true, pluginId: "extra" }),
+      ]),
+    )
+
+    const plainRes = await sbx(["plugin", "ls", "-p", "plain", "--json"])
+    expect(plainRes.code, plainRes.stderr).toBe(0)
+    const plainDoc = JSON.parse(plainRes.stdout) as { plugins: Array<Record<string, unknown>> }
+    expect(plainDoc.plugins.find((p) => p.name === "optin")).toMatchObject({ enabled: false })
+    expect(plainDoc.plugins.find((p) => p.name === "extra")).toBeUndefined()
+  }, 60_000)
+
+  test("file-defined profiles accept admin team plugin overrides, refuse non-admins, and allow unset", async () => {
+    const nonAdminTeam = await mainCall("PATCH", "/v1/profiles/teamprof", "bo@example.com", { team: true, set: { "plugins.extra": { source: extraDir } } })
+    expect(nonAdminTeam.status).toBe(403)
+    const nonAdminOwn = await mainCall("PATCH", "/v1/profiles/teamprof", "bo@example.com", { set: { "plugins.extra": { source: extraDir } } })
+    expect(nonAdminOwn.status).toBe(400)
+    expect(nonAdminOwn.body.error).toContain("is the team's")
+
+    const adminSet = await mainCall("PATCH", "/v1/profiles/teamprof", "ada@example.com", { team: true, set: { "plugins.extra": { source: extraDir } } })
+    expect(adminSet.status, JSON.stringify(adminSet.body)).toBe(200)
+    expect(adminSet.body.changes[0]).toMatchObject({ setting: "plugins.extra", layer: "team" })
+
+    const cmds = await mainCall("GET", "/v1/commands?profile=teamprof", "bo@example.com")
+    expect(cmds.body.pluginCommands.map((c: { name: string }) => c.name)).toContain("ping-extra")
+
+    const ls = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "teamprof", argv: ["plugin", "ls", "--json"] })
+    expect(ls.body.exit, ls.body.stderr).toBe(0)
+    expect(ls.body.document.plugins).toEqual(expect.arrayContaining([expect.objectContaining({ name: "extra", enabled: true, pluginId: "extra", from: "team (control plane)" })]))
+
+    const plan = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "teamprof", argv: ["plan", "demo", "--json"] })
+    expect(plan.body.exit, plan.body.stderr).toBe(0)
+    expect(plan.body.document.guest.env.SBX_EXTRA_EXT).toBe("1")
+
+    const ping = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "teamprof", argv: ["ping-extra", "--json"] })
+    expect(ping.body.exit, ping.body.stderr).toBe(0)
+    expect(ping.body.document).toEqual({ ok: true, plugin: "extra" })
+
+    const handed = await mainCall("GET", "/v1/config", "bo@example.com")
+    expect(handed.body.profiles.teamprof.plugins).toBeUndefined()
+
+    const adminUnset = await mainCall("PATCH", "/v1/profiles/teamprof", "ada@example.com", { team: true, unset: ["plugins.extra"] })
+    expect(adminUnset.status, JSON.stringify(adminUnset.body)).toBe(200)
+    const cmdsAfter = await mainCall("GET", "/v1/commands?profile=teamprof", "bo@example.com")
+    expect(cmdsAfter.body.pluginCommands.map((c: { name: string }) => c.name)).not.toContain("ping-extra")
+  }, 60_000)
+
+  test("enforces [plugin_policy] boundaries, immutability, dryRun validation, and locked = [\"plugins.*\"]", async () => {
+    // [plugin_policy] cannot be set remotely even by an admin
+    const policyStored = await mainCall("POST", "/v1/profiles", "ada@example.com", {
+      name: "bad-policy",
+      settings: { plugin_policy: { enabled: false } },
+    })
+    expect(policyStored.status).toBe(400)
+    const policyTeam = await mainCall("PATCH", "/v1/profiles/teamprof", "ada@example.com", {
+      team: true,
+      set: { "plugin_policy.enabled": false },
+    })
+    expect(policyTeam.status).toBe(400)
+
+    // Disallowed domain/source is rejected before saving
+    const badDomain = await mainCall("POST", "/v1/profiles", "bo@example.com", {
+      name: "bad-domain",
+      settings: { plugins: { evil: { source: "github:evil/plug" } } },
+    })
+    expect(badDomain.status).toBe(400)
+    expect(badDomain.body.error).toContain("allow_domains")
+    expect((await mainCall("GET", "/v1/profiles", "bo@example.com")).body.profiles.map((p: { name: string }) => p.name)).not.toContain("bad-domain")
+
+    // dryRun validates valid and invalid plugins without writing to state
+    const dryOk = await mainCall("POST", "/v1/profiles", "bo@example.com", {
+      name: "dry-plug",
+      settings: { plugins: { extra: { source: extraDir } } },
+      dryRun: true,
+    })
+    expect(dryOk.status, JSON.stringify(dryOk.body)).toBe(201)
+    expect(dryOk.body).toMatchObject({ profile: "dry-plug", made: false, dryRun: true })
+    expect((await mainCall("GET", "/v1/profiles", "bo@example.com")).body.profiles.map((p: { name: string }) => p.name)).not.toContain("dry-plug")
+    const dryBad = await mainCall("POST", "/v1/profiles", "bo@example.com", {
+      name: "dry-bad",
+      settings: { plugins: { evil: { source: "github:evil/plug" } } },
+      dryRun: true,
+    })
+    expect(dryBad.status).toBe(400)
+
+    // Separate policy planes: enabled = false, allow_plugins, and locked = ["plugins.*"]
+    const offCfg = join(PLUG_TMP, "off.toml")
+    writeFileSync(
+      offCfg,
+      `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
+        `[defaults.state]\nprovider = "file"\npath = "${join(PLUG_TMP, "off.db")}"\n` +
+        `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n` +
+        `[defaults.plugin_policy]\nenabled = false\n[profiles.teamprof.sandbox]\nrepo = "acme/t"\n`,
+    )
+    const offPlane = serve({ root: tomlRoot(offCfg), host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, settingsCacheTtlMs: 0, freshMs: 0 })
+    try {
+      const offCall = makeApi(offPlane.server.port)
+      const r1 = await offCall("POST", "/v1/profiles", "ada@example.com", { name: "x", settings: { plugins: { extra: { source: extraDir } } } })
+      expect(r1.status).toBe(400)
+      expect(r1.body.error).toContain("disabled by [plugin_policy]")
+      const r2 = await offCall("PATCH", "/v1/profiles/teamprof", "ada@example.com", { team: true, set: { "plugins.extra": { source: extraDir } } })
+      expect(r2.status).toBe(400)
+    } finally {
+      offPlane.stop()
+    }
+
+    const allowCfg = join(PLUG_TMP, "allow.toml")
+    writeFileSync(
+      allowCfg,
+      `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
+        `[defaults.state]\nprovider = "file"\npath = "${join(PLUG_TMP, "allow.db")}"\n` +
+        `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n` +
+        `[defaults.plugin_policy]\nenabled = true\nallow_domains = ["local"]\nallow_plugins = [{ name = "optin", source = ${JSON.stringify(optinDir)} }]\n`,
+    )
+    const allowPlane = serve({ root: tomlRoot(allowCfg), host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, settingsCacheTtlMs: 0, freshMs: 0 })
+    try {
+      const allowCall = makeApi(allowPlane.server.port)
+      expect((await allowCall("POST", "/v1/profiles", "ada@example.com", { name: "ok", settings: { plugins: { optin: { source: optinDir } } } })).status).toBe(201)
+      const blocked = await allowCall("POST", "/v1/profiles", "ada@example.com", { name: "no", settings: { plugins: { extra: { source: extraDir } } } })
+      expect(blocked.status).toBe(400)
+      expect(blocked.body.error).toContain("allow_plugins")
+    } finally {
+      allowPlane.stop()
+    }
+
+    const lockedCfg = join(PLUG_TMP, "locked.toml")
+    writeFileSync(
+      lockedCfg,
+      `[defaults]\nprovider = "modal"\nlocked = ["plugins.*"]\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
+        `[defaults.state]\nprovider = "file"\npath = "${join(PLUG_TMP, "locked.db")}"\n` +
+        `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\nadmins = ["ada@example.com"]\n`,
+    )
+    const lockedPlane = serve({ root: tomlRoot(lockedCfg), host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, settingsCacheTtlMs: 0, freshMs: 0 })
+    try {
+      const lockedCall = makeApi(lockedPlane.server.port)
+      const nonAdminAdd = await lockedCall("POST", "/v1/profiles", "bo@example.com", { name: "bob-plug", settings: { plugins: { extra: { source: extraDir } } } })
+      expect(nonAdminAdd.status).toBe(403)
+      expect(nonAdminAdd.body.error).toContain("locked in the config")
+
+      expect((await lockedCall("POST", "/v1/profiles", "bo@example.com", { name: "bob-plain" })).status).toBe(201)
+      const nonAdminPatch = await lockedCall("PATCH", "/v1/profiles/bob-plain", "bo@example.com", { set: { "plugins.extra": { source: extraDir } } })
+      expect(nonAdminPatch.status).toBe(403)
+      expect(nonAdminPatch.body.error).toContain("locked in the config")
+
+      const adminAdd = await lockedCall("POST", "/v1/profiles", "ada@example.com", { name: "ada-plug", settings: { plugins: { extra: { source: extraDir } } } })
+      expect(adminAdd.status, JSON.stringify(adminAdd.body)).toBe(201)
+    } finally {
+      lockedPlane.stop()
+    }
+  }, 60_000)
+})

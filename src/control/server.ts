@@ -40,7 +40,7 @@ import type { About, Me } from "./client.ts"
 import { BRIDGE_AUTH_HEADER, bridgeDirectTunnelLoopback } from "../core/loopback-bridge.ts"
 import { onPersonSettingsWritten, readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { onTeamSettingsWritten, readTeamSettings, type TeamSections } from "../core/team-settings.ts"
-import { catalogStateOf, defaultsProfileOf, profileWithTeam, sectionsForClient, tomlRoot } from "../core/toml.ts"
+import { catalogStateOf, defaultsProfileOf, preloadProfilePlugins, profileWithTeam, sectionsForClient, tomlRoot } from "../core/toml.ts"
 import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
@@ -341,12 +341,21 @@ export const serve = (options: ServeOptions) => {
     if (noted.get(name) !== why) say(why)
     noted.set(name, why)
   }
-  const build = (catalog: Catalog | undefined): Serving => {
+  const build = (catalog: Catalog | undefined, prebuilt?: Root): Serving => {
     let current = root
     if (catalog && tomlPath) {
-      const made = tomlRoot(tomlPath, catalog)
+      const made = prebuilt ?? tomlRoot(tomlPath, catalog)
       const names = [...new Set([...root.names, ...made.names])]
-      current = { ...root, names, toml: made.toml!, profile: (name) => (made.names.includes(name) ? made.profile(name) : root.profile(name)), ...(made.describe ? { describe: made.describe } : {}) }
+      current = {
+        ...root,
+        names,
+        toml: made.toml!,
+        profile: (name) => (made.names.includes(name) ? made.profile(name) : root.profile(name)),
+        ...(made.describe ? { describe: made.describe } : {}),
+        ...(made.preloadProfile ? { preloadProfile: made.preloadProfile } : {}),
+        ...(made.externalPlugins ? { externalPlugins: made.externalPlugins } : {}),
+        ...(made.pluginPolicy ? { pluginPolicy: made.pluginPolicy } : {}),
+      }
     }
     const profiles = new Map<string, ProfileConfig>()
     for (const name of current.names) {
@@ -417,7 +426,9 @@ export const serve = (options: ServeOptions) => {
         const seen = JSON.stringify(catalog)
         if (seen !== lastCatalog) {
           const before = [...now.profiles.keys()].join(", ")
-          now = build(catalog)
+          const made = tomlPath ? tomlRoot(tomlPath, catalog) : undefined
+          if (made) await Promise.all(made.names.map((n) => made.preloadProfile?.(n)))
+          now = build(catalog, made)
           inProcess?.invalidateAll()
           const after = [...now.profiles.keys()].join(", ")
           if (after !== before) say(`serving ${after || "no profile"}`)
@@ -435,18 +446,19 @@ export const serve = (options: ServeOptions) => {
   const fresh = () => (catalogState && Date.now() - loadedAt > freshMs ? reload() : loading)
   const changes = (argv: ReadonlyArray<string>) => CHANGES_CATALOG.test(argv.filter((word) => !word.startsWith("-")).slice(0, 2).join(" "))
   /** Reload catalog (or single-user local config.toml when no auth/catalog is configured) after a mutating command. */
-  const reloadAfterChange = (who: Caller): Promise<void> => {
+  const reloadAfterChange = async (who: Caller): Promise<void> => {
     if (catalogState) return reload()
     if (!who.identity && tomlPath && existsSync(tomlPath)) {
       try {
-        root = tomlRoot(tomlPath)
+        const reloaded = tomlRoot(tomlPath)
+        await Promise.all([reloaded.preloadDefaults?.(), ...reloaded.names.map((n) => reloaded.preloadProfile?.(n))])
+        root = reloaded
         now = build(undefined)
         inProcess?.invalidateAll()
       } catch (cause) {
         say(`could not reload ${tomlPath}: ${text(cause)}`)
       }
     }
-    return Promise.resolve()
   }
   void reload()
 
@@ -712,7 +724,7 @@ export const serve = (options: ServeOptions) => {
             opts.needTeamSettings === false ? Promise.resolve(undefined) : teamOf(profile, fresh),
           ])
           return {
-            profile: team ? withTeamOf(profile, team) : profile,
+            profile: team ? await withTeamOf(profile, team) : profile,
             identity: delegated.identity,
             person,
             ...(settings !== undefined ? { settings } : {}),
@@ -734,7 +746,7 @@ export const serve = (options: ServeOptions) => {
         opts.needTeamSettings === false ? Promise.resolve(undefined) : teamOf(profile, fresh),
       ])
       return {
-        profile: team ? withTeamOf(profile, team) : profile,
+        profile: team ? await withTeamOf(profile, team) : profile,
         identity,
         person,
         ...(settings !== undefined ? { settings } : {}),
@@ -785,7 +797,7 @@ export const serve = (options: ServeOptions) => {
    * commands and providers a request may use. Who signs in and where things are kept stay as the
    * file says (those are never the team's to change here). Made again only when they change.
    */
-  const withTeamOf = (profile: ProfileConfig, team: TeamSections): ProfileConfig => {
+  const withTeamOf = async (profile: ProfileConfig, team: TeamSections): Promise<ProfileConfig> => {
     const root = now.root
     if (!root.toml || !Object.keys(team).length) {
       if (withTeams.delete(profile.name)) madeOps = undefined
@@ -796,6 +808,7 @@ export const serve = (options: ServeOptions) => {
     if (made?.key === key) return made.profile
     let resolved: ProfileConfig
     try {
+      await preloadProfilePlugins(root.toml, root.path, profile.name, team)
       resolved = { ...profileWithTeam(root.toml, profile.name, team, root.path), auth: profile.auth, state: profile.state, ...(profile.delegators ? { delegators: profile.delegators } : {}) }
     } catch (cause) {
       say(`profile ${profile.name}: the team's settings kept here don't resolve, so the file's are used for what this control plane decides itself: ${text(cause)}`)
@@ -1384,7 +1397,7 @@ export const serve = (options: ServeOptions) => {
         }
       }
       if (stopped) return
-      const effective = withTeamOf(profile, profileTeam)
+      const effective = await withTeamOf(profile, profileTeam)
       const own: Caller = { profile: effective, identity: null, person: {}, ...(Object.keys(profileTeam).length ? { team: profileTeam } : {}) }
       try {
         const { sandboxes } = await ask<{ sandboxes: Array<{ owner?: string; plugins?: { core?: { wake?: unknown } } }> }>(own, ["_records"])
@@ -1437,7 +1450,7 @@ export const serve = (options: ServeOptions) => {
         } catch {
           // The file's settings, then.
         }
-        const resolved = withTeamOf(profile, team)
+        const resolved = await withTeamOf(profile, team)
         if (resolved.gateway) all.push(resolved)
       }
       return all
@@ -1636,7 +1649,7 @@ export const serve = (options: ServeOptions) => {
               const baseProfile = now.profiles.get(profileName)
               if (!baseProfile) return
               const teamSettings = await teamOf(baseProfile).catch(() => null)
-              resolvedProfiles.set(profileName, teamSettings ? withTeamOf(baseProfile, teamSettings) : baseProfile)
+              resolvedProfiles.set(profileName, teamSettings ? await withTeamOf(baseProfile, teamSettings) : baseProfile)
             }),
           )
 
@@ -1734,7 +1747,7 @@ export const serve = (options: ServeOptions) => {
       opts.needTeamSettings === false ? Promise.resolve(undefined) : teamOf(profile, fresh),
     ])
     return {
-      profile: team ? withTeamOf(profile, team) : profile,
+      profile: team ? await withTeamOf(profile, team) : profile,
       identity: admitted,
       person: {},
       ...(settings !== undefined ? { settings } : {}),
@@ -1792,7 +1805,7 @@ export const serve = (options: ServeOptions) => {
           }
           const team = await teamOf(profile).catch(() => null)
           if (team === null) return
-          teamed.set(name, withTeamOf(profile, team))
+          teamed.set(name, await withTeamOf(profile, team))
           if (Object.keys(team).length) teamKeys.set(name, JSON.stringify(team))
         }),
       )
@@ -1907,7 +1920,7 @@ export const serve = (options: ServeOptions) => {
       const teamed = new Map<string, ProfileConfig>()
       const teamKeys = new Map<string, string>()
       for (const { name, profile: one, team } of resolved) {
-        teamed.set(name, team ? withTeamOf(one, team) : one)
+        teamed.set(name, team ? await withTeamOf(one, team) : one)
         if (team && Object.keys(team).length) teamKeys.set(name, JSON.stringify(team))
       }
       const providerFacts = inProcess ? await inProcess.providerFactsFor(teamed, teamKeys).catch(() => undefined) : undefined
@@ -2493,7 +2506,7 @@ export const serve = (options: ServeOptions) => {
       if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
       if (body.profile !== undefined && body.profile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} runs commands in its own profile only`)
       const team = await teamOf(profile)
-      const resolvedProfile = withTeamOf(profile, team)
+      const resolvedProfile = await withTeamOf(profile, team)
       const who: Caller = { profile: resolvedProfile, identity: null, person: {} }
       const words = argv()
       if (words.some((word) => PROFILE_FLAG.test(word) || word === "--provider" || word.startsWith("--provider="))) throw new Refused(400, "a sandbox's command names no profile and no provider")

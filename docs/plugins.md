@@ -950,7 +950,7 @@ allow_plugins = [                                 # optional: when non-empty, ON
 ]
 ```
 
-On a control plane, `[plugin_policy]` (like `[plugins]`) is config-file-only and cannot be changed from a remote sign-in. In a repo's `.sbxctl/config.toml`, setting `[plugin_policy]` pins trust to the exact config.
+On a control plane, `[plugin_policy]` is config-file-only and cannot be changed from a remote sign-in. `[plugins.*]` can be configured per profile on the control plane (on stored profiles by the profile's maker or an admin via `sbx profile add`/`set`/`unset`, or on file-defined profiles by an admin as team settings), subject to the profile's `[plugin_policy]` and any `locked` rules (such as `locked = ["plugins.*"]`). `plugins` is stripped from client configs handed over by `GET /v1/config`; external plugins always run on the control plane itself (`sbx plugin ls` forwards there to inspect them). In a repo's `.sbxctl/config.toml`, setting `[plugin_policy]` pins trust to the exact config.
 
 ### From `sbxctl.config.ts`
 

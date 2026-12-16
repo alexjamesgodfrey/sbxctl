@@ -1389,18 +1389,23 @@ const repoPluginPolicyFor = (
   })
 }
 
+/** Where `sbx profile settings` says a setting of the team's kept by the control plane comes from. */
+export const TEAM_LAYER = "team (control plane)"
+
 /** Collect merged external plugin entries (with owning layer and `baseDir`) for one profile in a user `config.toml`. */
-const tomlExternalPluginsFor = (file: Section, path: string, profileName: string): ExternalPluginEntry[] => {
+const tomlExternalPluginsFor = (file: Section, path: string, profileName: string, team?: TeamSections, ownFrom = "yours"): ExternalPluginEntry[] => {
   const dir = dirname(path)
   const defaults = renamed(file.defaults ?? {})
   const own = renamed(file.profiles?.[profileName] ?? {})
+  const teamRenamed = team ? teamKept(renamed(team)) : {}
   const defaultPlugins = isTable(defaults.plugins) ? defaults.plugins : {}
   const ownPlugins = isTable(own.plugins) ? own.plugins : {}
-  const merged = merge(defaultPlugins, ownPlugins)
+  const teamPlugins = isTable(teamRenamed.plugins) ? teamRenamed.plugins : {}
+  const merged = merge(merge(defaultPlugins, ownPlugins), teamPlugins)
   return Object.entries(merged).map(([name, raw]) => ({
     name,
     raw,
-    from: name in ownPlugins ? "yours" : "your defaults",
+    from: name in teamPlugins ? TEAM_LAYER : name in ownPlugins ? ownFrom : "your defaults",
     baseDir: dir,
   }))
 }
@@ -1482,14 +1487,60 @@ const preloadEntries = async (entries: ReadonlyArray<ExternalPluginEntry>, polic
   await Promise.allSettled(specs.map(({ name, spec, baseDir }) => preloadExternalPlugin(spec, baseDir, { name, policy, cachedOnly })))
 }
 
+/** Preload external plugins for `profileName` merged with team settings under its `[plugin_policy]`. */
+export const preloadProfilePlugins = async (
+  file: Section,
+  path: string,
+  profileName: string,
+  team?: TeamSections,
+  options: { readonly cachedOnly?: boolean } = {},
+): Promise<void> => {
+  const policy = tomlPluginPolicyFor(file, profileName)
+  await preloadEntries(tomlExternalPluginsFor(file, path, profileName, team), policy, options.cachedOnly ?? false)
+}
+
+/**
+ * Validate and preload external plugins for a candidate control-plane profile update before it is
+ * saved. Entries in `touchedPlugins` fail when invalid, disallowed by `[plugin_policy]`, or unable
+ * to load; untouched inherited entries are preloaded best-effort so synchronous `profileWithTeam`
+ * sees them.
+ */
+export const validateAndPreloadProfilePlugins = async (
+  file: Section,
+  path: string,
+  profileName: string,
+  team?: TeamSections,
+  options: { readonly touchedPlugins?: ReadonlySet<string>; readonly cachedOnly?: boolean } = {},
+): Promise<void> => {
+  const policy = tomlPluginPolicyFor(file, profileName)
+  const entries = tomlExternalPluginsFor(file, path, profileName, team)
+  const touched = options.touchedPlugins
+  if (touched?.size) {
+    for (const entry of entries) {
+      if (!touched.has(entry.name)) continue
+      const spec = parseExternalPluginEntry(entry.name, entry.raw, (message) => {
+        throw new SbxError({ message })
+      })
+      if (!spec) continue
+      await preloadExternalPlugin(spec, entry.baseDir, {
+        name: entry.name,
+        policy,
+        cachedOnly: options.cachedOnly,
+      })
+    }
+  }
+  await preloadEntries(entries, policy, options.cachedOnly ?? false)
+}
+
 /** Preload external plugins referenced by `path` (one profile when `profile` is given, else all profiles). */
 export const preloadTomlPlugins = async (path: string, options: { readonly profile?: string; readonly cachedOnly?: boolean } = {}): Promise<void> => {
-  let file: Section
+  let parsed: Section
   try {
-    file = read(path)
+    parsed = read(path)
   } catch {
     return
   }
+  const { file } = withCatalog(parsed, servedCatalog())
   const targets = options.profile ? [options.profile] : Object.keys(file.profiles ?? {})
   if (!targets.length && isTable(file.defaults?.plugins)) {
     try {
@@ -1504,7 +1555,7 @@ export const preloadTomlPlugins = async (path: string, options: { readonly profi
     } catch {
       continue
     }
-    await preloadEntries(tomlExternalPluginsFor(file, path, name), policy, options.cachedOnly ?? false)
+    await preloadEntries(tomlExternalPluginsFor(file, path, name, servedTeamSettings(name)), policy, options.cachedOnly ?? false)
   }
 }
 
@@ -1579,8 +1630,7 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
     preloadProfile: async (name, opts) => {
       if (!names.includes(name)) return
       try {
-        const policy = tomlPluginPolicyFor(file, name)
-        await preloadEntries(tomlExternalPluginsFor(file, path, name), policy, opts?.cachedOnly ?? false)
+        await preloadProfilePlugins(file, path, name, servedTeamSettings(name), opts)
         memoized.clear()
       } catch {}
     },
@@ -1591,7 +1641,7 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
         memoized.clear()
       } catch {}
     },
-    externalPlugins: (name) => (names.includes(name) ? tomlExternalPluginsFor(file, path, name) : []),
+    externalPlugins: (name) => (names.includes(name) ? tomlExternalPluginsFor(file, path, name, servedTeamSettings(name), stored.includes(name) ? STORED_LAYER : "yours") : []),
     pluginPolicy: (name) => (names.includes(name) ? tomlPluginPolicyFor(file, name) : DEFAULT_PLUGIN_POLICY),
     profile: memoized,
     describe: (name) => {
@@ -1623,9 +1673,6 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
   }
 }
 
-/** Where `sbx profile settings` says a setting of the team's kept by the control plane comes from. */
-export const TEAM_LAYER = "team (control plane)"
-
 /**
  * A profile's sections in a config.toml, with the team's settings that its control plane keeps
  * (core/team-settings.ts) over the file's: what stays in the file is left out of those.
@@ -1637,8 +1684,10 @@ export const withTeam = (file: Section, name: string, team: TeamSections | undef
 }
 
 /** A profile of a config.toml as it is with `team`'s settings: for a control plane, for what it runs and to check a change. */
-export const profileWithTeam = (file: Section, name: string, team: TeamSections, path: string) =>
-  resolveProfile(name, profileInput(name, withTeam(file, name, team, path), yoursWithDir(file, path)), {}, { source: path })
+export const profileWithTeam = (file: Section, name: string, team: TeamSections, path: string, options: { readonly allowUncachedPlugins?: boolean } = {}) => {
+  const yours: Yours = { ...yoursWithDir(file, path), ...(options.allowUncachedPlugins ? { allowUncachedPlugins: true } : {}) }
+  return resolveProfile(name, profileInput(name, withTeam(file, name, team, path), yours), {}, { source: path })
+}
 
 /** A person's own settings for a profile, as the control plane that runs this command read them. */
 const personLayer = (name: string, locked: ReadonlyArray<string> = []): { kept: Section; ignored: string[] } | undefined => {
