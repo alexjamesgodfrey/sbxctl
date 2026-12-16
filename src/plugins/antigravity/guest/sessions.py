@@ -14,6 +14,18 @@ LIMIT = 2_000_000
 # Where conversations are kept; the variable is for tests.
 ROOTS = os.environ.get("SBX_SESSION_ROOTS", "/root/.t3/userdata/providers/antigravity/*/antigravity-acp:/root/.gemini/antigravity-cli:/home/*/.gemini/antigravity-cli").split(":")
 
+
+def user_text(raw):
+    asked = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", raw, re.S)
+    text = asked.group(1) if asked else raw
+    inner = re.search(r"<user_request>(.*)</user_request>", text, re.S)
+    if inner:
+        return inner.group(1).strip()
+    text = re.sub(r"<t3_code_instructions>.*?</t3_code_instructions>", "", text, flags=re.S)
+    text = re.sub(r"<runtime_info>.*?</runtime_info>", "", text, flags=re.S)
+    return text.strip()
+
+
 for path in sorted(p for root in ROOTS for p in glob.glob(os.path.join(root, "brain/*/.system_generated/logs/transcript.jsonl"))):
     sid = path.split("/brain/")[1].split("/")[0]
     updated = datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -29,12 +41,11 @@ for path in sorted(p for root in ROOTS for p in glob.glob(os.path.join(root, "br
                 continue
             if not isinstance(step, dict) or not isinstance(step.get("content"), str):
                 continue
-            who = "User" if step.get("type") == "USER_INPUT" else "Antigravity" if step.get("source") == "MODEL" else ""
+            who = "User" if step.get("type") == "USER_INPUT" else "Antigravity" if step.get("type") == "PLANNER_RESPONSE" and step.get("source") == "MODEL" else ""
             said = step["content"].strip()
             if who == "User":
-                # Antigravity wraps what the person wrote, and adds what they did not write after it.
-                asked = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", said, re.S)
-                said = (asked.group(1) if asked else said).strip()
+                # Antigravity wraps what the person wrote, and T3/ACP adds envelope tags around the request.
+                said = user_text(said)
             if not who or not said or size > LIMIT:
                 continue
             created = created or step.get("created_at") or ""
