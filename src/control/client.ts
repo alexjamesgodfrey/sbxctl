@@ -413,6 +413,7 @@ export const runRemote = async (
     readonly stdout: (text: string) => void
     readonly stderr: (text: string) => void
     readonly onEvent?: (event: string) => void
+    readonly onCreated?: (sandbox: Sandbox, firstBoot: boolean) => void
     readonly onResult?: (result: UpStreamResult) => void
     readonly signal?: AbortSignal
   },
@@ -430,7 +431,7 @@ export const runRemote = async (
   let exit: number | undefined
   const take = (line: string) => {
     if (!line.trim()) return
-    let event: { out?: string; err?: string; exit?: number; error?: string; event?: string; sandbox?: Sandbox; firstBoot?: boolean; urls?: ReadonlyArray<{ readonly name: string; readonly url: string }> }
+    let event: { out?: string; err?: string; exit?: number; error?: string; event?: string; created?: Sandbox; sandbox?: Sandbox; firstBoot?: boolean; urls?: ReadonlyArray<{ readonly name: string; readonly url: string }> }
     try {
       event = JSON.parse(line) as typeof event
     } catch {
@@ -438,6 +439,7 @@ export const runRemote = async (
     }
     if (typeof event.out === "string") on.stdout(event.out)
     if (typeof event.err === "string") on.stderr(event.err)
+    if (event.created && typeof event.created === "object") on.onCreated?.(event.created, Boolean(event.firstBoot))
     if (typeof event.event === "string") on.onEvent?.(event.event)
     if (event.sandbox && typeof event.sandbox === "object") {
       on.onResult?.({ sandbox: event.sandbox, firstBoot: Boolean(event.firstBoot), ...(Array.isArray(event.urls) ? { urls: event.urls } : {}) })
@@ -470,6 +472,7 @@ export const ask = async (
     readonly stdout?: (text: string) => void
     readonly stderr?: (text: string) => void
     readonly onEvent?: (event: string) => void
+    readonly onCreated?: (sandbox: Sandbox, firstBoot: boolean) => void
     readonly signal?: AbortSignal
   } = {},
 ): Promise<{ readonly exit: number; readonly result?: UpStreamResult }> => {
@@ -478,6 +481,7 @@ export const ask = async (
     stdout: on.stdout ?? ((text) => void process.stderr.write(text)),
     stderr: on.stderr ?? ((text) => void process.stderr.write(text)),
     ...(on.onEvent ? { onEvent: on.onEvent } : {}),
+    ...(on.onCreated ? { onCreated: on.onCreated } : {}),
     onResult: (r) => {
       result = r
     },

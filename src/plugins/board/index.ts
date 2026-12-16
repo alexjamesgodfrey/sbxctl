@@ -2,7 +2,6 @@
  * Cross-agent messaging plugin (`[board]`), powered by `@vercel/board` mounted alongside the
  * sbxctl control plane (`sbx serve`) or pointed at an external HTTPS board with egress secret injection.
  */
-import { createBoardHost } from "../../control/board-host.ts"
 import { DEFAULT_SANDBOX_CAN, sanitizeBoardProfile, validateSandboxCan } from "../../control/board-token.ts"
 import { envOf } from "../../core/context.ts"
 import { OUTBOUND_DOMAIN_RE, secretOf, type Finding, type ProfileContext, type SandboxPlugin, type SandboxSpec } from "../../core/plugin.ts"
@@ -173,6 +172,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
     }
 
     const boardDir = envOf("SBX_BOARD_DIR")?.trim()
+    const { createBoardHost } = await import("../../control/board-host.ts")
     const host = createBoardHost(boardDir ? { dir: boardDir } : {})
     try {
       return await fn(async (path, init) => {

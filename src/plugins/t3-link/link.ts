@@ -84,7 +84,12 @@ const NAMED = `export T3CODE_ENVIRONMENT_LABEL="$(curl -fsS --max-time 5 http://
 
 export const TICKET_SCRIPT = `set -euo pipefail
 ${ACCEPT_LINKS}id=$(cat /root/.t3/userdata/environment-id 2>/dev/null || true)
-desc=$(curl -fsS --max-time 10 http://127.0.0.1:3773/.well-known/t3/environment 2>/dev/null) || { echo "its T3 server does not answer" >&2; exit 3; }
+desc=""
+for _ in $(seq 1 50); do
+  if desc=$(curl -fsS --max-time 2 http://127.0.0.1:3773/.well-known/t3/environment 2>/dev/null); then break; fi
+  sleep 0.2
+done
+[ -n "$desc" ] || { echo "its T3 server does not answer" >&2; exit 3; }
 [ -n "$id" ] && [ "$(jq -r .environmentId <<<"$desc")" = "$id" ] || { echo "its T3 server answers as another environment than /root/.t3 holds" >&2; exit 3; }
 [ "$(jq -r '(.capabilities.linkFence == true) and (.capabilities.mcpModeLimitHeader == true)' <<<"$desc")" = true ] || { echo "its T3 server ($(jq -r .serverVersion <<<"$desc")) is too old to be linked: sandbox.t3_version to an S3 Code server of 0.1.15 or later" >&2; exit 4; }
 code=$(t3 auth pairing create --json --ttl 5m --label "$1" ${LINK_SCOPES.map((s) => `--scope ${s}`).join(" ")} --base-dir /root/.t3 2>/dev/null) || { echo "t3 auth pairing create failed" >&2; exit 3; }

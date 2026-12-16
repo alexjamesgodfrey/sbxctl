@@ -43,6 +43,7 @@ export interface InProcessCallbacks {
   readonly stdout: (chunk: string) => void
   readonly stderr: (chunk: string) => void
   readonly onEvent?: (event: string) => void
+  readonly onCreated?: (sandbox: Sandbox, firstBoot: boolean) => void
   readonly onResult?: (result: UpStreamResult) => void
   readonly signal?: AbortSignal
   readonly wakeFor?: string
@@ -181,6 +182,14 @@ export interface InProcessRunner {
     port: number,
     providerName?: string,
   ) => Promise<{ readonly first: DirectTunnel; readonly openTunnel: () => Promise<DirectTunnel | null> } | null>
+  /** Mint an in-process connect token for a non-loopback provider (e.g. Modal), skipping `_connect` subprocesses. */
+  readonly connectToken: (
+    who: InProcessCaller,
+    instanceId: string,
+    port: number,
+    metadata: string,
+    providerName?: string,
+  ) => Promise<{ readonly url: string; readonly token: string; readonly header?: string } | null>
   /** Clear cached runtimes/profiles when team settings change for `profileName`. */
   readonly invalidateProfile: (profileName: string) => void
   /** Clear all cached runtimes/profiles when the served catalog reloads. */
@@ -411,6 +420,31 @@ export const createInProcessRunner = (options: {
       return null
     })
 
+  const connectToken = (
+    who: InProcessCaller,
+    instanceId: string,
+    port: number,
+    metadata: string,
+    providerName?: string,
+  ): Promise<{ readonly url: string; readonly token: string; readonly header?: string } | null> =>
+    runWithCallerCtx(who, ["_connect"], async () => {
+      const profile = callerProfile(who)
+      const directProfile = profile.direct ? { ...profile, provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile
+      const targetName = providerName ?? directProfile.provider.name
+      const res = await runWithProviderFor(
+        profile,
+        (prov) => (prov.connectTokenById ? prov.connectTokenById(instanceId, port, metadata) : Effect.succeed(undefined)),
+        targetName,
+        who.team,
+      )
+      if (res === undefined) return null
+      if (res === null) {
+        throw fail(`no sandbox of profile ${profile.name} runs as ${instanceId}: it went to sleep or was removed (\`sbx up\` it again)`)
+      }
+      if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/.test(res.url)) return null
+      return res
+    })
+
   const canHandle = (_who: InProcessCaller, argv: ReadonlyArray<string>): boolean => {
     const { command, rest } = splitProviderFlag(argv)
     if (NON_IN_PROCESS.has(command)) return false
@@ -465,6 +499,7 @@ export const createInProcessRunner = (options: {
         onStdout: cb.stdout,
         onStderr: cb.stderr,
         ...(cb.onEvent ? { onBootEvent: cb.onEvent } : {}),
+        ...(cb.onCreated ? { onCreated: cb.onCreated } : {}),
         ...(who.requestContext && Object.keys(who.requestContext).length ? { requestContext: who.requestContext } : {}),
       },
       async () => {
@@ -593,5 +628,5 @@ export const createInProcessRunner = (options: {
     }
   }
 
-  return { canHandle, run, complete, providerFactsFor, findInstance, openDirectTunnel, invalidateProfile, invalidateAll, flushStore, dispose }
+  return { canHandle, run, complete, providerFactsFor, findInstance, openDirectTunnel, connectToken, invalidateProfile, invalidateAll, flushStore, dispose }
 }

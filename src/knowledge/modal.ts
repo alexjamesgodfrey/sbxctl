@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { ModalClient, NotFoundError } from "modal"
+import type { ModalClient } from "modal"
 import { STATE_DIR } from "../core/host.ts"
 import { part, type KnowledgeStore } from "../core/knowledge.ts"
 import { forgetSecret, secretFields, type SecretRef } from "../core/secrets.ts"
@@ -60,9 +60,14 @@ const GRPC_NOT_FOUND = 5
 const encoder = new TextEncoder()
 const decoder = new TextDecoder("utf-8", { fatal: false })
 
+let modalSdk: typeof import("modal") | undefined
+const loadModal = async () => (modalSdk ??= await import("modal"))
+
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)
 const isNotFound = (cause: unknown) =>
-  cause instanceof NotFoundError || (typeof cause === "object" && cause !== null && "code" in cause && (cause as { code?: unknown }).code === GRPC_NOT_FOUND)
+  (modalSdk !== undefined && cause instanceof modalSdk.NotFoundError) ||
+  (cause instanceof Error && cause.name === "NotFoundError") ||
+  (typeof cause === "object" && cause !== null && "code" in cause && (cause as { code?: unknown }).code === GRPC_NOT_FOUND)
 
 const checkKey = (key: string) => {
   if (!key || key.startsWith("/") || key.split("/").some((name) => name === "" || name === "." || name === "..")) {
@@ -148,7 +153,7 @@ export const modalVolumeStore = (options: ModalVolumeStoreOptions, overrides: Mo
   const cp = async (): Promise<ModalVolumeClient> => {
     if (overrides.cpClient) return overrides.cpClient
     if (!madeClient) {
-      const making = resolveToken().then((found) => new ModalClient({ ...found, environment }))
+      const making = Promise.all([resolveToken(), loadModal()]).then(([found, sdk]) => new sdk.ModalClient({ ...found, environment }))
       making.catch(() => madeClient === making && (madeClient = undefined))
       madeClient = making
     }

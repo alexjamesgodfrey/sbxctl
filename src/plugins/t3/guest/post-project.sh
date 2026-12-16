@@ -19,6 +19,12 @@ set -uo pipefail
     fi
   fi
   : "${T3_BIN:=t3}"
+  for _ in $(seq 1 300); do
+    [ -e /run/sbx/t3-healthy ] && break
+    curl -fsS --max-time 1 http://127.0.0.1:3773/.well-known/t3/environment >/dev/null 2>&1 && break
+    [ -e /run/sbx/t3-failed ] && break
+    sleep 0.05
+  done
   if [ ! -e /var/lib/sbx/project-added ]; then
     mkdir -p "$SBX_WORKDIR"
     "$T3_BIN" project add "$SBX_WORKDIR" --title "$SBX_NAME" --base-dir /root/.t3 && touch /var/lib/sbx/project-added \

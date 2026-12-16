@@ -32,14 +32,16 @@ if command -v rex >/dev/null; then
   for _ in $(seq 1 100); do [ -S /run/rex/server.sock ] && break; sleep 0.05; done
   [ "${SBX_NETWORK:-}" = ssh ] && [ -S /run/rex/server.sock ] && chgrp sbx /run/rex/server.sock
   # Sessions made before they were named after the sandbox were all called "dev".
-  rex session rename dev "$SBX_NAME" >/dev/null 2>&1 || true
-  # Agent panes from the first-boot layout whose agent is no longer enabled.
-  for label in $(cat /var/lib/sbx/rex-agent-panes 2>/dev/null || echo "claude codex"); do
-    has_word "${SBX_AGENTS:-}" "$label" && continue
-    for b in $(rex block ls -s "$SBX_NAME" 2>/dev/null | awk -v a="$label" 'NR>1 && $4==a {print $2}'); do
-      rex block close "$b" >/dev/null 2>&1 && echo "[sbx] closed the $label pane"
+  if [ "${SBX_FIRST_BOOT:-0}" != "1" ] || [ -f /var/lib/sbx/rex-agent-panes ]; then
+    rex session rename dev "$SBX_NAME" >/dev/null 2>&1 || true
+    # Agent panes from the first-boot layout whose agent is no longer enabled.
+    for label in $(cat /var/lib/sbx/rex-agent-panes 2>/dev/null || echo "claude codex"); do
+      has_word "${SBX_AGENTS:-}" "$label" && continue
+      for b in $(rex block ls -s "$SBX_NAME" 2>/dev/null | awk -v a="$label" 'NR>1 && $4==a {print $2}'); do
+        rex block close "$b" >/dev/null 2>&1 && echo "[sbx] closed the $label pane"
+      done
     done
-  done
+  fi
   if [ "${SBX_NETWORK:-}" != tailscale ]; then
     [ -S /run/rex/server.sock ] && echo "[sbx] rex on /run/rex/server.sock" || echo "[sbx] warning: rex server did not start (see /var/log/rex.log)"
   elif [ -S /run/rex/serve.sock ]; then

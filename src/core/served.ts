@@ -15,9 +15,9 @@
  *
  * Anything else is plain: a profile without a control plane, where one `sbx` does both.
  */
-import { emitControlBootEvent, envOf, runInRequestContext, runWithQuietStdout } from "./context.ts"
+import { emitControlBootEvent, emitControlCreated, envOf, runInRequestContext, runWithQuietStdout } from "./context.ts"
 
-export { emitControlBootEvent, runWithQuietStdout }
+export { emitControlBootEvent, emitControlCreated, runWithQuietStdout }
 
 export interface ServedRequestContext {
   readonly scope?: object

@@ -191,6 +191,9 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       yield* Effect.addFinalizer(() => Effect.sync(() => close(made)))
       let appPromise: ReturnType<ModalClient["apps"]["fromName"]> | undefined
       const secretCache = new Map<string, Promise<Readonly<Record<string, string>>>>()
+      const secretRefCache = new Map<string, Promise<Awaited<ReturnType<ModalClient["secrets"]["fromName"]>>>>()
+      const imageByIdCache = new Map<string, Promise<Image>>()
+      const builtImageCache = new Map<string, Promise<Image>>()
       const resetOnAuthError = (cause: unknown) => {
         if (secret && !options.profile && /UNAUTHENTICATED|invalid.*token|auth/i.test(message(cause))) {
           forgetSecret(secret)
@@ -198,6 +201,9 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           made = undefined
           appPromise = undefined
           secretCache.clear()
+          secretRefCache.clear()
+          imageByIdCache.clear()
+          builtImageCache.clear()
         }
       }
       const attempt = <A>(what: string, f: () => Promise<A>) =>
@@ -211,16 +217,44 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
 
       const app = () => (appPromise ??= client().then((c) => c.apps.fromName(appName, { createIfMissing: true })))
       const withApp = async <A>(fn: (resolved: App) => Promise<A>): Promise<A> => fn(await app())
+      const getSecretRef = (name: string) => {
+        const cached = secretRefCache.get(name)
+        if (cached) return cached
+        const p = client().then((c) => c.secrets.fromName(name))
+        p.catch(() => secretRefCache.get(name) === p && secretRefCache.delete(name))
+        secretRefCache.set(name, p)
+        return p
+      }
+      const getImageById = (id: string) => {
+        const cached = imageByIdCache.get(id)
+        if (cached) return cached
+        const p = client().then((c) => c.images.fromId(id))
+        p.catch(() => imageByIdCache.get(id) === p && imageByIdCache.delete(id))
+        imageByIdCache.set(id, p)
+        return p
+      }
 
       /** The image a spec describes: from a registry, or from an image of this environment's own
        * (one built here, or a snapshot), with the steps on top. Modal builds each layer once. */
-      const build = async (spec: ImageSpec): Promise<Image> => {
-        const modal = await client()
-        let image = spec.prebuilt ? await modal.images.fromId(spec.prebuilt) : modal.images.fromRegistry(spec.base)
-        // An image of its own with nothing to add is that image.
-        if (spec.prebuilt && spec.steps.length === 0) return image
-        for (const step of orderedSteps(spec)) image = image.dockerfileCommands([...step.commands])
-        return withApp((resolved) => image.build(resolved))
+      const build = (spec: ImageSpec): Promise<Image> => {
+        const steps = orderedSteps(spec)
+        if (spec.prebuilt && steps.length === 0) return getImageById(spec.prebuilt)
+        const key = JSON.stringify({
+          prebuilt: spec.prebuilt ?? null,
+          base: spec.base,
+          steps: steps.map((step) => [step.id, step.commands]),
+        })
+        const cached = builtImageCache.get(key)
+        if (cached) return cached
+        const work = (async () => {
+          const modal = await client()
+          let image = spec.prebuilt ? await getImageById(spec.prebuilt) : modal.images.fromRegistry(spec.base)
+          for (const step of steps) image = image.dockerfileCommands([...step.commands])
+          return withApp((resolved) => image.build(resolved))
+        })()
+        work.catch(() => builtImageCache.get(key) === work && builtImageCache.delete(key))
+        builtImageCache.set(key, work)
+        return work
       }
 
       type SidecarOutcome = { readonly ok: true } | { readonly ok: false; readonly cause: unknown }
@@ -386,7 +420,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               spec.egress.map(async (rule) =>
                 OutboundRoute.https({
                   domains: [rule.domain],
-                  headerReplacements: [{ headers: { ...rule.headers }, ...(rule.secret ? { secret: await (await client()).secrets.fromName(rule.secret) } : {}) }],
+                  headerReplacements: [{ headers: { ...rule.headers }, ...(rule.secret ? { secret: await getSecretRef(rule.secret) } : {}) }],
                 }),
               ),
             ),
@@ -395,7 +429,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               spec.sidecars.map(async (side) => ({
                 side,
                 image: await build(side.image),
-                secrets: await Promise.all((side.secrets ?? []).map(async (s) => (await client()).secrets.fromName(s))),
+                secrets: await Promise.all((side.secrets ?? []).map((s) => getSecretRef(s))),
               })),
             ),
           ])
@@ -457,45 +491,58 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 const slow = setTimeout(() => announceBuild("building the image (the first build takes several minutes)"), 5000)
                 try {
                   return "snapshot" in request.image
-                    ? await (await client()).images.fromId(request.image.snapshot)
+                    ? await getImageById(request.image.snapshot)
                     : await build(request.image.spec)
                 } finally {
                   clearTimeout(slow)
                 }
               }
-              const [image, { routes, volumes, sidecarPreps }] = matchingPrepared
+              const [initialImage, { routes, volumes, sidecarPreps }] = matchingPrepared
                 ? [await resolveImage(), matchingPrepared]
                 : await Promise.all([resolveImage(), prepareResources(spec, announceBuild)])
               // On a VM a sidecar's memory comes out of a reserve declared up front, itself part of
               // the sandbox's memory.
               const reserve = spec.runtime === "vm" ? spec.sidecars.reduce((n, s) => n + s.memoryMiB, 0) : 0
-              const sb = await withApp(async (resolved) =>
-                (await client()).sandboxes.create(resolved, image, {
-                  command: [...request.command],
-                  name: request.name,
-                  env: { ...spec.env },
-                  cpu: request.cpu,
-                  memoryMiB: request.memoryMiB,
-                  timeoutMs: request.timeoutSeconds * 1000,
-                  ...(request.region ? { regions: [request.region] } : {}),
-                  ...(spec.runtime ? { runtime: spec.runtime } : {}),
-                  ...(routes.length || spec.outbound
-                    ? {
-                        outboundPolicy: new OutboundPolicy({
-                          // Only header rules are decrypted; a list of destinations alone decrypts nothing.
-                          allowTlsDecryption: routes.length > 0,
-                          routes: [...routes, ...outboundRoutes(OutboundRoute, spec.outbound)],
-                        }),
-                      }
-                    : {}),
-                  ...(Object.keys(volumes).length ? { volumes } : {}),
-                  ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
-                  ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
-                  // Snapshot the filesystem whenever the instance exits, which is what lets a
-                  // sandbox put itself to sleep (see `exitSnapshot`).
-                  experimentalOptions: { enable_exit_snapshot: true, ...(reserve ? { vm_sidecar_memory_reserve_mib: String(reserve) } : {}) },
-                }),
-              )
+              const createOptions = {
+                command: [...request.command],
+                name: request.name,
+                env: { ...spec.env },
+                cpu: request.cpu,
+                memoryMiB: request.memoryMiB,
+                timeoutMs: request.timeoutSeconds * 1000,
+                ...(request.region ? { regions: [request.region] } : {}),
+                ...(spec.runtime ? { runtime: spec.runtime } : {}),
+                ...(routes.length || spec.outbound
+                  ? {
+                      outboundPolicy: new OutboundPolicy({
+                        // Only header rules are decrypted; a list of destinations alone decrypts nothing.
+                        allowTlsDecryption: routes.length > 0,
+                        routes: [...routes, ...outboundRoutes(OutboundRoute, spec.outbound)],
+                      }),
+                    }
+                  : {}),
+                ...(Object.keys(volumes).length ? { volumes } : {}),
+                ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
+                ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
+                // Snapshot the filesystem whenever the instance exits, which is what lets a
+                // sandbox put itself to sleep (see `exitSnapshot`).
+                experimentalOptions: { enable_exit_snapshot: true, ...(reserve ? { vm_sidecar_memory_reserve_mib: String(reserve) } : {}) },
+              }
+              const createSandbox = async (img: Image) =>
+                withApp(async (resolved) => (await client()).sandboxes.create(resolved, img, createOptions))
+              let sb: Sandbox
+              try {
+                sb = await createSandbox(initialImage)
+              } catch (cause) {
+                const { NotFoundError } = await loadModal()
+                if (!(cause instanceof NotFoundError)) throw cause
+                if ("snapshot" in request.image) imageByIdCache.delete(request.image.snapshot)
+                else {
+                  if (request.image.spec.prebuilt) imageByIdCache.delete(request.image.spec.prebuilt)
+                  builtImageCache.clear()
+                }
+                sb = await createSandbox(await resolveImage())
+              }
               const sidecarsPromise: Promise<SidecarOutcome> | undefined = sidecarPreps.length
                 ? Promise.all(
                     sidecarPreps.map(({ side, image: sideImg, secrets }) =>
@@ -529,7 +576,25 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             catch: (cause) => (resetOnAuthError(cause), cause),
           }).pipe(Effect.catch(() => Effect.succeed(null))),
 
-        deleteSnapshot: (id) => attempt("delete snapshot", async () => (await client()).images.delete(id)),
+        connectTokenById: (id, port, metadata) =>
+          attempt("connect token", async () => {
+            const { NotFoundError } = await loadModal()
+            try {
+              const sb = await (await client()).sandboxes.fromId(id)
+              const made = await sb.createConnectToken({ port, ...(metadata !== undefined ? { userMetadata: metadata } : {}) })
+              return { url: made.url, token: made.token }
+            } catch (cause) {
+              if (cause instanceof NotFoundError) return null
+              throw cause
+            }
+          }),
+
+        deleteSnapshot: (id) =>
+          attempt("delete snapshot", async () => {
+            imageByIdCache.delete(id)
+            builtImageCache.clear()
+            await (await client()).images.delete(id)
+          }),
 
         exitSnapshot: (id, { waitSeconds }) =>
           attempt("exit snapshot", async (): Promise<ExitSnapshot> => {
@@ -584,6 +649,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         putSecret: (name, values) =>
           attempt(`secret ${name}`, async () => {
             secretCache.delete(name)
+            secretRefCache.delete(name)
             await (await client()).cpClient.secretGetOrCreate({
               deploymentName: name, environmentName: environment, objectCreationType: OVERWRITE_IF_EXISTS,
               envDict: { ...values }, appId: "", requiredKeys: [],
@@ -594,6 +660,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           Effect.tryPromise({
             try: async () => {
               secretCache.delete(name)
+              secretRefCache.delete(name)
               await loadModal()
               await (await client()).secrets.delete(name, { environment })
               return true

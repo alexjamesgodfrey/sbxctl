@@ -32,6 +32,7 @@ import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.
 import type { Identity, SignIn } from "../core/auth.ts"
 import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
+import { SbxError } from "../core/provider.ts"
 import { selfCommand } from "../core/self.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
 import { account, me, sameOwner, sandboxVisibleToCurrentCaller } from "../core/shared.ts"
@@ -443,7 +444,12 @@ export const serve = (options: ServeOptions) => {
     })()
     return loading
   }
-  const fresh = () => (catalogState && Date.now() - loadedAt > freshMs ? reload() : loading)
+  const fresh = (): Promise<void> | undefined => {
+    if (!catalogState) return loading
+    if (freshMs === 0) return reload()
+    if (Date.now() - loadedAt > freshMs) void reload()
+    return loadedAt > 0 || !loading ? undefined : loading
+  }
   const changes = (argv: ReadonlyArray<string>) => CHANGES_CATALOG.test(argv.filter((word) => !word.startsWith("-")).slice(0, 2).join(" "))
   /** Reload catalog (or single-user local config.toml when no auth/catalog is configured) after a mutating command. */
   const reloadAfterChange = async (who: Caller): Promise<void> => {
@@ -575,18 +581,27 @@ export const serve = (options: ServeOptions) => {
     }))
 
   const settingsTtlMs = options.settingsCacheTtlMs ?? DEFAULT_SETTINGS_CACHE_TTL_MS
+  const settingsStaleMs = settingsTtlMs > 0 ? Math.max(settingsTtlMs * 10, 300_000) : 0
   const personSettingsCache = new Map<string, { readonly at: number; readonly value: Sections }>()
+  const personSettingsInflight = new Map<string, Promise<Sections>>()
   const teamSettingsCache = new Map<string, { readonly at: number; readonly value: TeamSections }>()
+  const teamSettingsInflight = new Map<string, Promise<TeamSections>>()
   const invalidatePersonSettings = (stateDesc: string | undefined, profileName: string, person: string) => {
     const suffix = `\0${profileName}\0${person}`
     for (const k of personSettingsCache.keys()) {
       if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) personSettingsCache.delete(k)
+    }
+    for (const k of personSettingsInflight.keys()) {
+      if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) personSettingsInflight.delete(k)
     }
   }
   const invalidateTeamSettings = (stateDesc: string | undefined, profileName: string) => {
     const suffix = `\0${profileName}`
     for (const k of teamSettingsCache.keys()) {
       if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) teamSettingsCache.delete(k)
+    }
+    for (const k of teamSettingsInflight.keys()) {
+      if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) teamSettingsInflight.delete(k)
     }
     withTeams.delete(profileName)
     madeOps = undefined
@@ -759,34 +774,72 @@ export const serve = (options: ServeOptions) => {
   }
 
   /** A person's own settings for a profile, from where it keeps its sandboxes; none without such a place. */
+  const refreshPersonSettings = (state: NonNullable<ProfileConfig["state"]>, key: string, profileName: string, person: string): Promise<Sections> => {
+    const active = personSettingsInflight.get(key)
+    if (active) return active
+    const work = readPersonSettings(state, profileName, person)
+      .then((value) => {
+        if (settingsTtlMs > 0) personSettingsCache.set(key, { at: Date.now(), value })
+        return value
+      })
+      .finally(() => {
+        if (personSettingsInflight.get(key) === work) personSettingsInflight.delete(key)
+      })
+    personSettingsInflight.set(key, work)
+    return work
+  }
   const settingsOf = async (profile: ProfileConfig, person: string, fresh = false): Promise<Sections> => {
     if (!profile.state) return {}
     const key = `${profile.state.description}\0${profile.name}\0${person}`
     if (!fresh && settingsTtlMs > 0) {
       const hit = personSettingsCache.get(key)
-      if (hit && Date.now() - hit.at < settingsTtlMs) return hit.value
+      if (hit) {
+        const age = Date.now() - hit.at
+        if (age < settingsTtlMs) return hit.value
+        if (age < settingsStaleMs) {
+          void refreshPersonSettings(profile.state, key, profile.name, person).catch(() => {})
+          return hit.value
+        }
+      }
     }
     try {
-      const value = await readPersonSettings(profile.state, profile.name, person)
-      if (settingsTtlMs > 0) personSettingsCache.set(key, { at: Date.now(), value })
-      return value
+      return await refreshPersonSettings(profile.state, key, profile.name, person)
     } catch (cause) {
       throw new Refused(503, `could not read ${person}'s settings for ${profile.name} from ${profile.state.description}: ${text(cause)}`)
     }
   }
 
   /** The team's settings for a profile, from where it keeps its sandboxes; none without such a place. */
+  const refreshTeamSettings = (state: NonNullable<ProfileConfig["state"]>, key: string, profileName: string): Promise<TeamSections> => {
+    const active = teamSettingsInflight.get(key)
+    if (active) return active
+    const work = readTeamSettings(state, profileName)
+      .then((value) => {
+        if (settingsTtlMs > 0) teamSettingsCache.set(key, { at: Date.now(), value })
+        return value
+      })
+      .finally(() => {
+        if (teamSettingsInflight.get(key) === work) teamSettingsInflight.delete(key)
+      })
+    teamSettingsInflight.set(key, work)
+    return work
+  }
   const teamOf = async (profile: ProfileConfig, fresh = false): Promise<TeamSections> => {
     if (!profile.state) return {}
     const key = `${profile.state.description}\0${profile.name}`
     if (!fresh && settingsTtlMs > 0) {
       const hit = teamSettingsCache.get(key)
-      if (hit && Date.now() - hit.at < settingsTtlMs) return hit.value
+      if (hit) {
+        const age = Date.now() - hit.at
+        if (age < settingsTtlMs) return hit.value
+        if (age < settingsStaleMs) {
+          void refreshTeamSettings(profile.state, key, profile.name).catch(() => {})
+          return hit.value
+        }
+      }
     }
     try {
-      const value = await readTeamSettings(profile.state, profile.name)
-      if (settingsTtlMs > 0) teamSettingsCache.set(key, { at: Date.now(), value })
-      return value
+      return await refreshTeamSettings(profile.state, key, profile.name)
     } catch (cause) {
       throw new Refused(503, `could not read the team's settings for ${profile.name} from ${profile.state.description}: ${text(cause)}`)
     }
@@ -979,6 +1032,7 @@ export const serve = (options: ServeOptions) => {
               stdout: (chunk) => send({ out: chunk }),
               stderr: (chunk) => send({ err: chunk }),
               onEvent: (event) => send({ event }),
+              onCreated: (sandbox, firstBoot) => send({ created: sandbox, firstBoot }),
               onResult: (res) => send({ sandbox: res.sandbox, firstBoot: res.firstBoot, ...(res.urls ? { urls: res.urls } : {}) }),
               signal: ac.signal,
             })
@@ -1151,7 +1205,7 @@ export const serve = (options: ServeOptions) => {
     }
     const metadata = JSON.stringify({ user: account(who.identity?.person ?? me()), ...(from ? { from } : {}) })
     if (inProcess) {
-      await inProcess.findInstance(who, instance, requestedProvider).catch((cause) => {
+      const foundSandbox = await inProcess.findInstance(who, instance, requestedProvider).catch((cause) => {
         throw new Refused(404, text(cause))
       })
       const direct = await inProcess.openDirectTunnel(who, instance, port, requestedProvider).catch((cause) => {
@@ -1177,6 +1231,13 @@ export const serve = (options: ServeOptions) => {
         carries.set(id, carry)
         return { carry: `/v1/carry/${id}`, token: carry.token }
       }
+      const sandboxProvider = typeof foundSandbox.plugins.core?.provider === "string" ? foundSandbox.plugins.core.provider : requestedProvider
+      const tok = await inProcess.connectToken(who, instance, port, metadata, sandboxProvider).catch((cause) => {
+        if ((cause as { status?: unknown } | null | undefined)?.status === 403) throw new Refused(403, text(cause))
+        if (cause instanceof SbxError) throw new Refused(404, text(cause))
+        return null
+      })
+      if (tok) return { url: tok.url, token: tok.token, ...(tok.header ? { header: tok.header } : {}) }
     }
     const { made, child } = await wayIn(who, { provFlag, instance, port, metadata })
     if (!made.held) return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }

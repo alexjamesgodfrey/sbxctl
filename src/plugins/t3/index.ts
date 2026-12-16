@@ -140,11 +140,13 @@ export const buildT3ImageStep = (options: {
     'tar -xzf "$tmp/$tar" -C "$dest" --strip-components=1 --no-same-owner; ' +
     stripClientCmd +
     `printf "%s\\n" "${verExpr}" > "$dest/.install-complete"; ` +
+    `printf "%s\\n" "${verExpr}" > /opt/t3/installed-version; ` +
     '"$dest/t3" --version; ' +
     `printf "%s\\n" "#!/bin/sh" "exec /opt/t3/runtime/versions/${verExpr}/t3 \\"\\$@\\"" > /usr/local/bin/t3; ` +
     "chmod 755 /usr/local/bin/t3; " +
-    'mkdir -p /opt/t3/template "$tmp/tpl"; ' +
-    'T3CODE_NO_BROWSER=1 "$dest/t3" auth session list --base-dir "$tmp/tpl" >/dev/null; ' +
+    'mkdir -p /opt/t3/template /opt/t3/compile-cache "$tmp/tpl"; ' +
+    'T3CODE_NO_BROWSER=1 NODE_COMPILE_CACHE=/opt/t3/compile-cache T3CODE_SHELL_ENVIRONMENT_PREPARED=1 "$dest/t3" auth session list --base-dir "$tmp/tpl" >/dev/null; ' +
+    'NODE_COMPILE_CACHE=/opt/t3/compile-cache T3CODE_SHELL_ENVIRONMENT_PREPARED=1 T3CODE_SERVER_BROWSER_SANDBOX=0 "$dest/t3" serve --host 127.0.0.1 --port 13773 --no-browser --base-dir "$tmp/tpl" >/dev/null 2>&1 & _pid=$!; for _ in $(seq 1 40); do curl -fsS http://127.0.0.1:13773/ >/dev/null 2>&1 && break; sleep 0.2; done; kill "$_pid" 2>/dev/null || true; wait "$_pid" 2>/dev/null || true; ' +
     'command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$tmp/tpl/userdata/statev2.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true; ' +
     `cp "$tmp/tpl/userdata/statev2.sqlite" "/opt/t3/template/statev2-${verExpr}.sqlite"; ` +
     `chmod 644 "/opt/t3/template/statev2-${verExpr}.sqlite"; ` +
@@ -379,6 +381,10 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
           SBX_WELCOME_THREADS: (options.welcomeThreads ?? false) ? "1" : "0",
           SBX_T3_STRIP_CLIENT: stripClient ? "1" : "0",
           SBX_T3_WANT_PAIR: options.app !== false && Boolean(ctx.sandbox.firstBoot) && !ctx.sandbox.unattended ? "1" : "0",
+          NODE_COMPILE_CACHE: "/opt/t3/compile-cache",
+          T3CODE_SHELL_ENVIRONMENT_PREPARED: "1",
+          SBX_T3_DIRECT_SERVE: "1",
+          SBX_T3_BG_READY: options.app === false ? "1" : "0",
           ...(releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL ? { SBX_T3_RELEASE_BASE_URL: releaseBaseUrl } : {}),
         },
         // For the first-boot threads: [{ name, provider, model? }].

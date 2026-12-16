@@ -11,10 +11,23 @@
 # there was no script to run it says so on its last line of output and records nothing. Used at
 # boot and by `sbx setup NAME`.
 set -uo pipefail
-log=/var/log/sbx-setup.log
-{ echo; echo "===== sbx setup $(date -u +%FT%TZ)"; } >>"$log"
 # Same environment at boot and from `sbx setup`: the sandbox's SBX_* settings.
 [ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }
+if [ "${1:-}" = "--check" ]; then
+  [ -f /run/sbx/setup/profile.sh ] && exit 1
+  for dir in ${SBX_REPO_DIRS:-}; do
+    [ -d "$dir" ] || continue
+    name=$(basename "$dir")
+    case " ${SBX_OWN_SETUP:-} " in
+      *" $name "*) [ -f "$dir/.sbxctl/setup.sh" ] && exit 1 ;;
+    esac
+    [ -f "/run/sbx/setup/repo/$name.sh" ] && exit 1
+  done
+  rm -f /var/lib/sbx/setup-status
+  exit 0
+fi
+log=/var/log/sbx-setup.log
+{ echo; echo "===== sbx setup $(date -u +%FT%TZ)"; } >>"$log"
 rc=0
 ran=0
 run() {  # LABEL DIR SCRIPT

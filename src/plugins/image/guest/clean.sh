@@ -22,6 +22,12 @@ rm -f /var/lib/sbx/sbx.env /var/lib/sbx/setup-status
 find /var/log -type f -delete 2>/dev/null
 rm -f /root/.bash_history /root/.lesshst /root/.viminfo /root/.python_history /root/.node_repl_history
 find /tmp /var/tmp -mindepth 1 -delete 2>/dev/null
+# Pre-bake /work sharing ACLs so ssh boot skips recursive find/setfacl on every sandbox start.
+if [ -d /work ]; then
+  getent group sbx >/dev/null || groupadd sbx
+  chgrp -R sbx /work && chmod -R g+rwX /work && find /work -type d -exec chmod g+s {} +
+  command -v setfacl >/dev/null 2>&1 && find /work -type d -exec setfacl -m g:sbx:rwX -m d:g:sbx:rwX {} + 2>/dev/null || true
+fi
 # For the first boot from the image: the repos are here, to be brought to their heads (boot.sh).
 mkdir -p /var/lib/sbx && touch /var/lib/sbx/baked || exit 1
 sync

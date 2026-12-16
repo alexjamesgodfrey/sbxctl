@@ -70,6 +70,9 @@ const world = (linked = false, more: { account?: string; accounts?: Record<strin
   return { asked, relay, state, said, instance, ctx, plugin }
 }
 
+import { verify as cryptoVerify } from "node:crypto"
+import { runWithServedContext } from "../src/core/served.ts"
+
 describe("the S3 Connect plugin", () => {
   test("links a new sandbox to its maker's account, the relay asked from outside it", async () => {
     const w = world()
@@ -717,5 +720,100 @@ describe("the S3 Connect plugin", () => {
     expect(readCount).toBe(2)
     expect(authHeaders).toEqual(["Bearer stale-secret", "Bearer fresh-secret", "Bearer fresh-secret"])
     expect(state2).toMatchObject({ environmentId: "env-2", relayUrl: RELAY })
+  })
+
+  test("pre-links firstBoot in sandbox()/guest() with valid Ed25519 JWS and non-blocking served admit(), falling back on error", async () => {
+    const w = world()
+    const firstCtx = {
+      ...w.ctx(account()),
+      sandbox: { name: "fast-1", owner: account(), firstBoot: true },
+      planning: false,
+    } as unknown as SandboxContext
+
+    expect(w.plugin.sandbox!(firstCtx)).toEqual({ env: { T3CODE_RELAY_URL: RELAY } })
+    const g = (await w.plugin.guest!(firstCtx)) as GuestContribution
+    expect(g.files?.map((f) => [f.path, f.mode])).toEqual([
+      ["/root/.t3/userdata/environment-id", "600"],
+      ["/root/.t3/userdata/secrets/cloud-link-ed25519-key-pair.bin", "600"],
+    ])
+    const envId = g.files![0]!.content.trim()
+    const kp = JSON.parse(g.files![1]!.content) as { privateKey: string; publicKey: string }
+    expect(envId).toMatch(/^[0-9a-f-]{36}$/i)
+
+    // Admit inside served(): returns immediately after persisting environmentId, delivers config asynchronously.
+    let deliveredConfig = false
+    const asyncInst = {
+      id: "i-pre",
+      exec: async (command: string, opts?: { stdin?: string }) => {
+        const action = command.split(" ").pop()!
+        w.asked.push({ action, body: opts?.stdin ? JSON.parse(opts.stdin) : undefined })
+        if (action === "config") deliveredConfig = true
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: "" }
+      },
+    } as unknown as Instance
+
+    await runWithServedContext({ served: true, user: account() }, async () => {
+      await w.plugin.admit!(firstCtx, asyncInst)
+      // Optimistic state is already set synchronously when admit() returns.
+      expect(w.state).toMatchObject({ environmentId: envId, email: "me@example.com", relayUrl: RELAY })
+    })
+    for (let i = 0; i < 40 && !deliveredConfig; i++) await Bun.sleep(5)
+    expect(deliveredConfig).toBe(true)
+    expect(w.asked.map((a) => a.action)).toEqual(["config"])
+    // Verify the JWS proof sent to relay was validly signed with the injected keypair.
+    const linkCall = w.relay.find((r) => r.path === "/v1/client/environment-links")!
+    const proof = String((linkCall.body as { proof: string }).proof)
+    const [hdr, pay, sig] = proof.split(".")
+    expect(cryptoVerify(null, Buffer.from(`${hdr}.${pay}`), kp.publicKey, Buffer.from(sig!, "base64url"))).toBe(true)
+    const payload = JSON.parse(Buffer.from(pay!, "base64url").toString("utf8")) as Record<string, unknown>
+    expect(payload).toMatchObject({
+      iss: `t3-env:${envId}`,
+      aud: RELAY,
+      sub: envId,
+      environmentId: envId,
+      descriptor: { environmentId: envId, platform: { os: "linux", arch: "x64" } },
+      origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
+    })
+
+    // Fallback when prelink fails: falls back cleanly to standard ask(proof) -> relay -> ask(config).
+    let failChallenge = true
+    const fbRelay: Array<string> = []
+    const fbAsked: Array<string> = []
+    const fbState: Record<string, unknown> = {}
+    const fbPlugin = s3Connect(
+      { relayUrl: RELAY, accounts: { [account()]: "me@example.com" } },
+      {
+        fetch: async (url) => {
+          const path = url.replace(RELAY, "")
+          fbRelay.push(path)
+          if (path === "/v1/client/environment-link-challenges" && failChallenge) {
+            failChallenge = false
+            return new Response(JSON.stringify({ reason: "transient" }), { status: 503 })
+          }
+          if (path === "/v1/client/environment-link-challenges") return new Response(JSON.stringify({ challenge: "c2" }))
+          return new Response(JSON.stringify({ ok: true, environmentId: "env-fb", relayIssuer: RELAY, cloudUserId: "u1", environmentCredential: "c", cloudMintPublicKey: "k", endpointRuntime: null }))
+        },
+        linkSecret: async () => "relaylink_s",
+      },
+    )
+    const fbCtx = {
+      ...w.ctx(account()),
+      sandbox: { name: "fast-fb", owner: account(), firstBoot: true },
+      state: { get: () => fbState, set: (patch: Record<string, unknown>) => Object.assign(fbState, patch) },
+      planning: false,
+    } as unknown as SandboxContext
+    fbPlugin.sandbox!(fbCtx)
+    const fbInst = {
+      id: "i-fb",
+      exec: async (command: string) => {
+        const action = command.split(" ").pop()!
+        fbAsked.push(action)
+        const answers: Record<string, unknown> = { state: { linked: false }, proof: { signed: "fb-proof" }, config: { ok: true } }
+        return { code: 0, stdout: JSON.stringify(answers[action]), stderr: "" }
+      },
+    } as unknown as Instance
+    await fbPlugin.admit!(fbCtx, fbInst)
+    expect(fbAsked).toEqual(["state", "proof", "config"])
+    expect(fbRelay).toEqual(["/v1/client/environment-link-challenges", "/v1/client/environment-link-challenges", "/v1/client/environment-links"])
   })
 })
