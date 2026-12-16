@@ -1,5 +1,9 @@
-rm -f /var/lib/sbx/baked
 while [ -f /run/sbx/aws-edge-wait ]; do sleep 0.01; done
+_gh_hdr=""
+if [ -n "${SBX_GH_OWNER:-}" ]; then
+  _gh_b64=$(printf 'x-access-token:sbx-gh-%s' "$SBX_GH_OWNER" | base64 | tr -d '\r\n')
+  [ -n "$_gh_b64" ] && _gh_hdr="Authorization: Basic $_gh_b64"
+fi
 _img_pids=()
 _img_dirs=()
 for d in $(printf '%s\n' "${SBX_WORKDIR:-}" ${SBX_REPO_DIRS:-} | awk 'NF && !seen[$0]++'); do
@@ -11,11 +15,18 @@ for d in $(printf '%s\n' "${SBX_WORKDIR:-}" ${SBX_REPO_DIRS:-} | awk 'NF && !see
     [ "$d" = "${SBX_WORKDIR:-}" ] && b=${SBX_BRANCH:-$b}
     [ -n "$b" ] || exit 0
     cd "$d"
+    _git_opts=(-c protocol.version=2)
+    if [ -n "$_gh_hdr" ]; then
+      _origin_url=$(git remote get-url origin 2>/dev/null || true)
+      case "$_origin_url" in
+        https://github.com/*) _git_opts+=(-c "http.https://github.com/.extraheader=$_gh_hdr") ;;
+      esac
+    fi
     _fetch_ok=0
     if [ -f .git/shallow ]; then
-      git fetch --quiet --depth=1 --no-tags --no-recurse-submodules origin "$b" 2>/dev/null && _fetch_ok=1
+      git "${_git_opts[@]}" fetch --quiet --depth=1 --no-tags --no-recurse-submodules origin "$b" 2>/dev/null && _fetch_ok=1
     else
-      git fetch --quiet --no-tags --no-recurse-submodules origin "$b" 2>/dev/null && _fetch_ok=1
+      git "${_git_opts[@]}" fetch --quiet --no-tags --no-recurse-submodules origin "$b" 2>/dev/null && _fetch_ok=1
     fi
     if [ "$_fetch_ok" = "1" ]; then
       _cur=$(git rev-parse HEAD 2>/dev/null || true)
