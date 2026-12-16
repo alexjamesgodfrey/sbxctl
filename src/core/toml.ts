@@ -55,6 +55,7 @@ import { nitro } from "../providers/nitro/index.ts"
 import { PROFILE_NAME_RULE } from "./names.ts"
 import { memoizeProfile, missingBase, PROFILE_RE, resolveProfile, type ExternalPluginEntry, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
+import { validateConfigTags, type Tags } from "./tags.ts"
 import type { RepoSource } from "./repo.ts"
 import type { SecretProvider } from "./secrets.ts"
 import type { KnowledgeStore } from "./knowledge.ts"
@@ -138,8 +139,6 @@ export const DEFAULTS: Record<string, Section> = {
     runtime: "",
     // Who sees sandboxes on a control plane: "profile" (everyone admitted) or "owner" (owner + admins only).
     visibility: "profile",
-    // Default team name for sandboxes of this profile on the dashboard (`sbx tag NAME team=...` overrides).
-    team: "",
     // Maximum nesting depth allowed for `sbx spawn` sub-agents (0 disables).
     max_depth: 0,
     // Maximum direct child sandboxes a single parent may spawn.
@@ -162,6 +161,8 @@ export const DEFAULTS: Record<string, Section> = {
     // Dockerfile commands added to the sandbox image (slow installs, done once).
     image: [],
   },
+  // Default tags seeded onto new sandboxes of this profile and shown on the dashboard; "" clears an inherited default.
+  tags: {},
   // How people reach a sandbox: one of these. Tailscale: the sandbox joins your tailnet
   // (oauth_file: default <config dir>/tailscale-oauth.json). ssh: plain ssh through the
   // provider's proxy, with nothing to install and nothing public (needs connect tokens).
@@ -334,6 +335,8 @@ const MOVED: ReadonlyArray<readonly [string, string, string, string]> = [
   ["exe", "aws_secret", "exe", "secret"],
   ["exe", "aws_region", "secrets", "region"],
   ["exe", "aws_profile", "secrets", "profile"],
+  // Legacy v0.5.67 name before general [tags] defaults.
+  ["sandbox", "team", "tags", "team"],
 ]
 
 /** A setting's name today, as "section.key", and the names it had before (see MOVED). */
@@ -694,9 +697,12 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const sandbox = c.sandbox!
   if (sandbox.docker && !["", "vm"].includes(sandbox.runtime)) refuse(`[sandbox] docker = true needs runtime = "vm", not "${sandbox.runtime}"`)
   if (!["profile", "owner"].includes(sandbox.visibility)) refuse(`[sandbox] visibility is "profile" or "owner", not ${JSON.stringify(sandbox.visibility)}`)
-  if (typeof sandbox.team !== "string") refuse(`[sandbox] team must be a string, not ${JSON.stringify(sandbox.team)}`)
-  if (/\p{Cc}/u.test(sandbox.team)) refuse("[sandbox] team must be one line of text")
-  const team = sandbox.team.trim()
+  let tags: Tags = {}
+  try {
+    tags = validateConfigTags(c.tags, "[tags]")
+  } catch (cause) {
+    refuse(cause instanceof Error ? cause.message : String(cause))
+  }
   if (!Number.isInteger(sandbox.max_depth) || sandbox.max_depth < 0 || sandbox.max_depth > 5) refuse(`[sandbox] max_depth must be an integer between 0 and 5, got ${JSON.stringify(sandbox.max_depth)}`)
   if (!Number.isInteger(sandbox.max_children) || sandbox.max_children < 0 || sandbox.max_children > 32) refuse(`[sandbox] max_children must be an integer between 0 and 32, got ${JSON.stringify(sandbox.max_children)}`)
   if (typeof sandbox.self_resize !== "boolean") refuse(`[sandbox] self_resize is true or false, not ${JSON.stringify(sandbox.self_resize)}`)
@@ -1076,7 +1082,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     ...(sandbox.region ? { region: sandbox.region } : {}),
     ...(sandbox.runtime ? { runtime: sandbox.runtime } : {}),
     visibility: sandbox.visibility as "profile" | "owner",
-    ...(team ? { team } : {}),
+    ...(Object.keys(tags).length ? { tags } : {}),
     maxDepth: sandbox.max_depth as number,
     maxChildren: sandbox.max_children as number,
     git: c.git as { name: string; email: string },
@@ -1197,7 +1203,9 @@ export const withSetting = (text: string, profile: string, key: string, literal:
     return found ? [{ i, array: found[1] === "[[", path: path(found[2]!) }] : []
   })
   const at = headers.findIndex((h) => !h.array && h.path.join("\u0000") === want.join("\u0000"))
-  const keyRe = new RegExp(`^\\s*["']?${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']?\\s*=`)
+  const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const quotedName = JSON.stringify(name)
+  const keyRe = new RegExp(`^\\s*(?:["']?${escRe(name)}["']?|${escRe(quotedName)})\\s*=`)
   const line = literal === undefined ? undefined : `${/^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name)} = ${literal}`
   if (at >= 0) {
     const start = headers[at]!.i
@@ -1605,7 +1613,7 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
           ...yoursLayer(yours),
           { from: person ? "team defaults" : "your defaults", data: file.defaults ?? {} },
           { from: made ? STORED_LAYER : person ? "team" : "yours", data: file.profiles?.[name] ?? {} },
-          ...(team ? [{ from: TEAM_LAYER, data: teamKept(team) }] : []),
+          ...(team ? [{ from: TEAM_LAYER, data: teamKept(renamed(team)) }] : []),
           ...(person ? [{ from: "yours", data: person.kept }] : []),
         ],
         person ? (key) => (PERSON_ONLY.includes(key) && !isKeyLocked(key)) || (made ? owner && !storedRefusal(key, admin, isKeyLocked) : admin && !teamFileOnly(key)) : () => true,
@@ -1625,7 +1633,7 @@ export const TEAM_LAYER = "team (control plane)"
 export const withTeam = (file: Section, name: string, team: TeamSections | undefined, path: string): Record<string, Section> => {
   const sections = layered(file, name)
   if (sections.extends) throw new SbxError({ message: `profile ${name}: only a repo's config (.sbxctl/config.toml) can extend a profile; in ${path} give ${name} its own sections` })
-  return team ? (merge(sections, teamKept(team)) as Record<string, Section>) : sections
+  return team ? (merge(sections, teamKept(renamed(team))) as Record<string, Section>) : sections
 }
 
 /** A profile of a config.toml as it is with `team`'s settings: for a control plane, for what it runs and to check a change. */
@@ -1670,7 +1678,7 @@ export const controlledProfile = (name: string, sections: Section, url: string, 
 
 /** A profile's sections for a person's machine, with the team's and their own settings in: everything but who signs in and where it is kept. */
 export const sectionsForClient = (file: Section, name: string, person: Section | undefined, team?: TeamSections): Section => {
-  const all = (team ? merge(layered(file, name), teamKept(team)) : layered(file, name)) as Section
+  const all = (team ? merge(layered(file, name), teamKept(renamed(team))) : layered(file, name)) as Section
   const locked = checkedLocked((message) => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }, all.locked)

@@ -37,6 +37,7 @@ import {
   type TeamMember,
 } from "../core/stored-profiles.ts"
 import { renamePins } from "../core/rename.ts"
+import { isConfigTagKey } from "../core/tags.ts"
 import { teamKey, teamLogPrefix, withTeamValue } from "../core/team-settings.ts"
 import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileWithTeam, todaysName } from "../core/toml.ts"
 
@@ -74,13 +75,15 @@ export const valueOf = (given: string): unknown => {
   }
 }
 
+const isTagSetting = (key: string) => key.startsWith("tags.") && isConfigTagKey(key.slice("tags.".length))
+
 /** `--set SECTION.KEY=VALUE`, each, into the sections. */
 export const withSets = (sections: ProfileSections, sets: ReadonlyArray<string>): ProfileSections => {
   let out = sections
   for (const one of sets) {
     const at = one.indexOf("=")
     const key = at > 0 ? todaysName(one.slice(0, at).trim()) : ""
-    if (!/^[\w-]+(\.[\w-]+)?$/.test(key)) throw fail(`--set is SECTION.KEY=VALUE (sandbox.cpu=8, sandbox.repo=acme/app), not ${JSON.stringify(one)}`)
+    if (!/^[\w-]+(\.[\w-]+)?$/.test(key) && !isTagSetting(key)) throw fail(`--set is SECTION.KEY=VALUE (sandbox.cpu=8, sandbox.repo=acme/app), not ${JSON.stringify(one)}`)
     out = withTeamValue(out, key, valueOf(one.slice(at + 1)))
   }
   return out
@@ -262,7 +265,7 @@ export const writeStoredSetting = async (root: Root, name: string, key: string, 
   const stored = await madeHere(root, state, name, "changes")
   const why = storedRefusal(key, who.admin, (setting) => isLocked(setting, effectiveLocked))
   if (why) throw fail(`${key} was not changed: ${why}`)
-  if (value !== undefined && !SETTABLE.includes(key) && !/^repo\.[\w.-]+$/.test(key) && !(key in PROFILE_KEYS)) throw fail(`there is no setting ${key}: \`sbx profile settings ${name}\` lists them`)
+  if (value !== undefined && !SETTABLE.includes(key) && !/^repo\.[\w.-]+$/.test(key) && !isTagSetting(key) && !(key in PROFILE_KEYS)) throw fail(`there is no setting ${key}: \`sbx profile settings ${name}\` lists them`)
   if (key === "locked" && value !== undefined) {
     const problems = lockedProblems(value, `profiles.${name}`)
     if (problems.length) throw fail(problems[0]!.message)

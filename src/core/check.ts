@@ -15,6 +15,7 @@ import { PLUGIN_DECL_KEYS, PLUGIN_DECL_NAME_RE, pluginPolicyProblems } from "./e
 import { CONFIG_DIR, STATE_DIR } from "./host.ts"
 import { findRepo, trustOf, type RepoSource } from "./repo.ts"
 import { FILE_KEYS, isSetting, PROFILE_KEYS, SETTABLE } from "./settings.ts"
+import { configTagKeyProblem, configTagValueProblem, isConfigTagKey, MAX_TAGS } from "./tags.ts"
 import { DEFAULTS, renamed, todaysName } from "./toml.ts"
 
 export interface ConfigFile {
@@ -173,6 +174,11 @@ export const lockedPatternProblem = (raw: string): string | undefined => {
     if (PLUGIN_DECL_NAME_RE.test(key)) return undefined
     return `"${raw}" in locked is not a valid plugin name`
   }
+  if (section === "tags") {
+    if (!key) return `write "tags.*" to lock every default tag, or "tags.<key>" for one tag`
+    if (isConfigTagKey(key)) return undefined
+    return `"${raw}" in locked is not a valid tag key`
+  }
   if (isSetting(section, key)) return undefined
   if (canonical.startsWith("mcp.servers.")) return `write "mcp.servers" to lock [mcp.servers], or "mcp.*" for all of [mcp]`
   if (canonical.startsWith("opencode.providers.")) return `write "opencode.providers" to lock [opencode.providers], or "opencode.*" for all of [opencode]`
@@ -251,6 +257,24 @@ const unknownIn = (table: Table, at: string, add: (setting: string, message: str
           }
         }
       }
+      continue
+    }
+    if (section === "tags") {
+      let kept = 0
+      for (const [k, v] of Object.entries(value)) {
+        const keyErr = configTagKeyProblem(k)
+        if (keyErr) {
+          add(`tags.${k}`, `[${at}.tags] ${keyErr}`, "error")
+          continue
+        }
+        const valErr = configTagValueProblem(k, v)
+        if (valErr) {
+          add(`tags.${k}`, `[${at}.tags] ${valErr}`, "error")
+          continue
+        }
+        if (v !== "") kept++
+      }
+      if (kept > MAX_TAGS) add("tags", `[${at}.tags] has ${kept} tags; a sandbox has ${MAX_TAGS} at most`, "error")
       continue
     }
     // Each server's own keys are checked when the profile is resolved (plugins/mcp).

@@ -4,7 +4,13 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { parseTag, tagKey, tagsLine, tagsOf } from "../src/core/tags.ts"
+import { configTagKeyProblem, configTagValueProblem, isConfigTagKey, parseTag, tagKey, tagsLine, tagsOf, validateConfigTags } from "../src/core/tags.ts"
+import { rootFromInput } from "../src/core/config.ts"
+import { makeEngine } from "../src/core/engine.ts"
+import { Store } from "../src/core/state.ts"
+import { tomlRoot } from "../src/core/toml.ts"
+import { Effect } from "effect"
+import { fakeProvider } from "./fake-provider.ts"
 
 describe("a tag as typed", () => {
   test("is a key and a value, split at the first =", () => {
@@ -117,5 +123,153 @@ describe("sbx tag", () => {
   test("without tags the list is as it was", () => {
     expect(run("tag", "api", "--rm", "env", "--rm", "team", "--json").json().tags).toEqual({})
     expect(run("ls", "--local").stdout).toMatch(/^NAME +PROFILE +STATUS +SINCE +BY +REPO\n/)
+  })
+})
+
+describe("config [tags] defaults", () => {
+  test("validates keys, values, reserved system tags, and empty clears", () => {
+    expect(validateConfigTags({ team: "infra", env: "", "acme.team": "search", cost_center: "123" })).toEqual({
+      "acme.team": "search",
+      cost_center: "123",
+      team: "infra",
+    })
+    expect(isConfigTagKey("team")).toBe(true)
+    expect(isConfigTagKey("acme.dev/ticket")).toBe(true)
+    expect(isConfigTagKey("sbx.parent")).toBe(false)
+    expect(configTagKeyProblem("sbx.depth")).toContain("reserved by sbx")
+    expect(configTagValueProblem("acme", { team: "x" })).toContain('quote dotted tag keys in TOML, e.g. "acme.sub" = "value"')
+    expect(configTagValueProblem("count", 123)).toContain("must be a string")
+    expect(configTagValueProblem("note", "a\nb")).toContain("one line")
+    expect(configTagValueProblem("note", "x".repeat(257))).toContain("256 characters at most")
+    expect(() => validateConfigTags("bad")).toThrow("must be a table")
+    expect(() => validateConfigTags(Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`k${i}`, "v"])))).toThrow("50 at most")
+  })
+
+  test("CLI profile set/unset/check and sbx up seed configured default tags without re-adding removed ones", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "sbx-cfg-tags-")))
+    try {
+      const cfgTomlDir = join(home, "toml-cfg")
+      mkdirSync(cfgTomlDir)
+      const tomlPath = join(cfgTomlDir, "config.toml")
+      writeFileSync(
+        tomlPath,
+        `default_profile = "work"
+[defaults.ssh]
+enabled = true
+[defaults.modal]
+profile = "m"
+[defaults.tags]
+env = "prod"
+team = "core"
+[profiles.work]
+`,
+      )
+      const runToml = (...args: string[]) => {
+        const r = spawnSync(process.execPath, [join(import.meta.dir, "..", "src", "cli.ts"), ...args], {
+          cwd: home,
+          encoding: "utf8",
+          env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: cfgTomlDir, SBX_STATE_DIR: join(cfgTomlDir, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx" },
+        })
+        return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: () => JSON.parse(r.stdout) }
+      }
+
+      expect(runToml("config", "check", "--json").json().ok).toBe(true)
+      expect(runToml("profile", "set", "work", "tags.team", "infra", "--json").json().changed).toBe(true)
+      expect(runToml("profile", "set", "work", "tags.acme.team", "search", "--json").json().changed).toBe(true)
+      expect(runToml("profile", "set", "work", "tags.cost_center", '"12345"', "--json").json().changed).toBe(true)
+      expect(runToml("profile", "set", "work", "tags.env", "", "--json").json().changed).toBe(true)
+      expect(runToml("config", "check", "--json").json().ok).toBe(true)
+      expect(tomlRoot(tomlPath).profile("work").settings.tags).toEqual({
+        "acme.team": "search",
+        cost_center: "12345",
+        team: "infra",
+      })
+
+      // Unquoted number / reserved tag refused cleanly
+      const numErr = runToml("profile", "set", "work", "tags.cost_center", "12345")
+      expect(numErr.code).toBe(1)
+      expect(numErr.stderr).toContain("must be a string")
+      const sysErr = runToml("profile", "set", "work", "tags.sbx.parent", "root")
+      expect(sysErr.code).toBe(1)
+      expect(sysErr.stderr).toContain("reserved by sbx")
+
+      // Unset works for regular and dotted tag keys
+      expect(runToml("profile", "unset", "work", "tags.acme.team", "--json").json().changed).toBe(true)
+      expect(tomlRoot(tomlPath).profile("work").settings.tags).toEqual({ cost_center: "12345", team: "infra" })
+
+      // `config check` catches unquoted dotted keys and reserved system tags in TOML
+      writeFileSync(
+        tomlPath,
+        `[profiles.work.modal]
+profile = "m"
+[profiles.work.ssh]
+enabled = true
+[profiles.work.tags]
+acme.team = "bad"
+"sbx.parent" = "bad"
+`,
+      )
+      const checked = runToml("config", "check", "--json")
+      expect(checked.code).toBe(1)
+      const msgs = (checked.json().problems as Array<{ message: string }>).map((p) => p.message)
+      expect(msgs.some((m) => m.includes("quote dotted tag keys in TOML"))).toBe(true)
+      expect(msgs.some((m) => m.includes("reserved by sbx"))).toBe(true)
+
+      // End-to-end `sbx up` with config-as-code defaults + profile overrides + clearing
+      const codeDir = join(home, "code-cfg")
+      mkdirSync(codeDir)
+      writeFileSync(
+        join(codeDir, "sbxctl.config.ts"),
+        `import { defineConfig } from "sbxctl"
+import { fakeProvider } from ${JSON.stringify(join(import.meta.dir, "fake-provider.ts"))}
+export default defineConfig({
+  defaults: { provider: fakeProvider().definition, plugins: [], tags: { team: "core", env: "prod", project: "web" } },
+  profiles: { test: { tags: { team: "infra", env: "" } } },
+})
+`,
+      )
+      const runCode = (...args: string[]) => {
+        const r = spawnSync(process.execPath, [join(import.meta.dir, "..", "src", "cli.ts"), ...args], {
+          cwd: home,
+          encoding: "utf8",
+          env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: codeDir, SBX_STATE_DIR: join(codeDir, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx" },
+        })
+        return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: () => JSON.parse(r.stdout) }
+      }
+      expect(runCode("up", "box1", "--no-open", "--json").json().sandbox.tags).toEqual({ project: "web", team: "infra" })
+      expect(runCode("tag", "box1", "--json").json().tags).toEqual({ project: "web", team: "infra" })
+      expect(runCode("up", "box2", "--tag", "team=ml", "--tag", "owner_note=hi", "--no-open", "--json").json().sandbox.tags).toEqual({
+        owner_note: "hi",
+        project: "web",
+        team: "ml",
+      })
+      // Removing a default tag on box1 stays removed after sleep + wake
+      expect(runCode("tag", "box1", "--rm", "team", "--json").json().tags).toEqual({ project: "web" })
+      expect(runCode("sleep", "box1").code).toBe(0)
+      expect(runCode("up", "box1", "--no-open", "--json").json().sandbox.tags).toEqual({ project: "web" })
+
+      // `sbx spawn` child sandboxes inherit profile default tags while keeping child/system tags
+      const fp = fakeProvider()
+      const store = new Store(join(home, "spawn-store"))
+      const prof = rootFromInput(join(home, "spawn.ts"), {
+        profiles: { p: { provider: fp.definition, maxDepth: 2, maxChildren: 4, tags: { team: "infra", env: "staging" } } },
+      }).profile("p")
+      const engine = await Effect.runPromise(makeEngine(prof, store).pipe(Effect.provide(fp.layer)))
+      await Effect.runPromise(engine.up("parent", { open: false }))
+      expect(store.get("parent")!.plugins.core?.tags).toEqual({ env: "staging", team: "infra" })
+      const spawned = await Effect.runPromise(engine.spawn("parent", { name: "child", tags: { team: "ml" } }))
+      expect(spawned.sandbox.plugins.core?.tags).toMatchObject({ env: "staging", team: "ml", "sbx.parent": "parent", "sbx.depth": "1" })
+
+      // Backwards compatibility: legacy [sandbox] team maps to [tags] team via MOVED, and [tags] team wins
+      const legacyToml = join(home, "legacy-team.toml")
+      writeFileSync(
+        legacyToml,
+        `[profiles.a.modal]\nprofile = "m"\n[profiles.a.ssh]\nenabled = true\n[profiles.a.sandbox]\nteam = "legacy"\n[profiles.b.modal]\nprofile = "m"\n[profiles.b.ssh]\nenabled = true\n[profiles.b.sandbox]\nteam = "legacy"\n[profiles.b.tags]\nteam = "new"\n`,
+      )
+      expect(tomlRoot(legacyToml).profile("a").settings.tags).toEqual({ team: "legacy" })
+      expect(tomlRoot(legacyToml).profile("b").settings.tags).toEqual({ team: "new" })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })

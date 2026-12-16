@@ -37,7 +37,7 @@ import { emitControlBootEvent, runWithQuietStdout, served, servedAdmin, type Per
 import { account, finishing, makeSharing, mcpServersFor, me, sandboxVisibleToCurrentCaller } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
-import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
+import { MAX_TAGS, RESERVED_SYSTEM_TAGS, tagsOf, type Tags } from "./tags.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
 import { guest } from "../plugins/guest/index.ts"
@@ -260,8 +260,6 @@ export interface SpawnOptions {
   readonly tags?: Tags
   readonly waitSetup?: boolean
 }
-
-const RESERVED_SYSTEM_TAGS = new Set(["sbx.parent", "sbx.root", "sbx.depth"])
 
 /** What `sbx wake --due` did about one sandbox whose schedule asked for a wake. */
 export interface WakeOutcome {
@@ -1267,10 +1265,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const createdLocally = !sandbox
         // Before anything is made or woken: with these it would have too many.
         const existingTags = tagsOf(sandbox?.plugins.core?.tags)
-        let tags = existingTags
+        const baseTags: Tags = createdLocally ? (settings.tags ?? {}) : existingTags
+        let tags: Tags = baseTags
         if (options.tags && Object.keys(options.tags).length) {
           const canEditSystemTags = internalSystemTags || (!envOf("SBX_SANDBOX_CALLER") && (!acting || envOf("SBX_PERSON_ADMIN") === "1"))
-          const validated = validateTagUpdates(existingTags, options.tags, [], { canEditSystemTags, maxDepth: settings.maxDepth })
+          const validated = validateTagUpdates(baseTags, options.tags, [], { canEditSystemTags, maxDepth: settings.maxDepth })
           if (typeof validated === "string") return yield* fail(validated)
           tags = validated
           if (Object.keys(tags).length > MAX_TAGS) return yield* fail(`${name} would have ${Object.keys(tags).length} tags; a sandbox has ${MAX_TAGS} at most`)
@@ -1331,7 +1330,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         } else if (scratchOf(sandbox) && !options.scratch) {
           return yield* fail(`${name} is a throwaway sandbox the ${scratchOf(sandbox)} plugin made, left over from a command that did not finish: remove it with \`sbx rm ${name} --force ${pctx.profile.flags}\``)
         }
-        if (options.tags && Object.keys(options.tags).length) notes(name).set({ tags })
+        if ((createdLocally && Object.keys(tags).length) || (options.tags && Object.keys(options.tags).length)) notes(name).set({ tags: tagsOf(tags) })
         // More repos for one that exists: kept with the ones it has, cloned from its next boot on.
         sandbox = store.get(name)!
         const added = uniqueRepos(options.repos ?? []).filter((spec) => !reposOf(sandbox!).includes(spec))

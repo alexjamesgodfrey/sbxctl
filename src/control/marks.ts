@@ -30,6 +30,7 @@ export const marks: Record<string, Mark> = {
   mcp: logo("MCP", "model-context-protocol-icon", true),
   lazyvim: logo("LazyVim", "neovim"),
   sandbox: symbol("Sandbox", "box"),
+  tags: symbol("Tags", "tag"),
   "": symbol("General", "settings-2"),
   sleep: symbol("Sleep", "moon"),
   schedule: symbol("Schedule", "calendar-clock"),

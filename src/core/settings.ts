@@ -17,11 +17,15 @@ export { ABOUT, BEYOND_DEFAULTS, BOOLEAN_SETTINGS, ENUM_SETTINGS, FILE_KEYS, PRO
  * Whether a key found in a profile's sections is a setting, as `sbx profile settings` lists them.
  * One written by a name it had before still is (core/toml.ts, MOVED).
  */
-export const isSetting = (section: string, key: string): boolean =>
-  section === ""
-    ? key in PROFILE_KEYS
-    : // Tables keyed by a name of your choosing: their own keys are looked at where they are read.
-      ((section === "repo" || section === "plugins") && key !== "") || (section === "preview" && key === "repo") || todaysName(`${section}.${key}`) in ABOUT
+export const isSetting = (section: string, key: string): boolean => {
+  if (section === "") return key in PROFILE_KEYS
+  const canonical = todaysName(`${section}.${key}`)
+  const dot = canonical.indexOf(".")
+  const sec = dot < 0 ? "" : canonical.slice(0, dot)
+  const k = dot < 0 ? canonical : canonical.slice(dot + 1)
+  // Tables keyed by a name of your choosing: their own keys are looked at where they are read.
+  return ((sec === "repo" || sec === "plugins" || sec === "tags") && k !== "") || (sec === "preview" && k === "repo") || canonical in ABOUT
+}
 
 /** Every "section.key" that DEFAULTS has: what ABOUT has to cover. */
 export const defaultKeys = (): string[] =>

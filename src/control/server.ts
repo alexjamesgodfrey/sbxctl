@@ -135,7 +135,7 @@ export interface ServeOptions {
   readonly runsDb?: string
   /** Read-only bearer token accepted exclusively on `GET /v1/dashboard/*` (overrides `SBX_DASHBOARD_TOKEN`). */
   readonly dashboardToken?: string
-  /** Fallback team name for sandboxes without a `team` tag or `[sandbox] team` setting (`SBX_DASHBOARD_TEAM`). */
+  /** Fallback team name for sandboxes without a `team` tag or `[tags]` `team` setting (`SBX_DASHBOARD_TEAM`). */
   readonly dashboardTeam?: string
   /** Optional DynamoDB tracking table name (e.g. `sbx-tracking`) to merge with control-plane sandboxes (`SBX_TRACKING_TABLE`). */
   readonly trackingTable?: string
@@ -1640,7 +1640,8 @@ export const serve = (options: ServeOptions) => {
               publishedBy,
               defaultProvider: profile?.provider.name ?? null,
               defaultRegion: profile?.settings.region ?? trackingReader?.region ?? (process.env.AWS_REGION?.trim() || null),
-              defaultTeam: profile?.settings.team ?? (!profile ? now.home.settings.team : undefined) ?? dashboardTeam,
+              defaultTags: profile ? profile.settings.tags : now.home.settings.tags,
+              defaultTeam: dashboardTeam,
               defaultResources,
               telemetry: telemetryByKey.get(`${sandbox.profile}\0${sandbox.name}`) ?? null,
             })
