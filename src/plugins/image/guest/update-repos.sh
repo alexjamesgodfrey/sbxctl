@@ -1,4 +1,3 @@
-while [ -f /run/sbx/aws-edge-wait ]; do sleep 0.01; done
 _gh_hdr=""
 if [ -n "${SBX_GH_OWNER:-}" ]; then
   _gh_b64=$(printf 'x-access-token:sbx-gh-%s' "$SBX_GH_OWNER" | base64 | tr -d '\r\n')
@@ -10,11 +9,28 @@ for d in $(printf '%s\n' "${SBX_WORKDIR:-}" ${SBX_REPO_DIRS:-} | awk 'NF && !see
   [ -d "$d/.git" ] || continue
   _img_dirs+=("$d")
   (
-    state "updating $(basename "$d")"
     b=$(git -C "$d" symbolic-ref --short -q HEAD || true)
     [ "$d" = "${SBX_WORKDIR:-}" ] && b=${SBX_BRANCH:-$b}
     [ -n "$b" ] || exit 0
     cd "$d"
+    _repo_name=$(basename "$d")
+    _want_sha=""
+    for _entry in ${SBX_REPO_HEADS:-}; do
+      case "$_entry" in
+        "${_repo_name}:${b}="*) _want_sha="${_entry#*=}"; break ;;
+      esac
+    done
+    if [ -n "$_want_sha" ]; then
+      _cur=$(git rev-parse HEAD 2>/dev/null || true)
+      _cur_b=$(git symbolic-ref --short -q HEAD 2>/dev/null || true)
+      _cur_origin=$(git rev-parse "refs/remotes/origin/$b" 2>/dev/null || true)
+      if [ "$_cur" = "$_want_sha" ] && [ "$_cur_b" = "$b" ] && [ "$_cur_origin" = "$_want_sha" ]; then
+        echo "[sbx] ${_repo_name} is at $(git log -1 --format='%h %s') ($b)"
+        exit 0
+      fi
+    fi
+    while [ -f /run/sbx/aws-edge-wait ]; do sleep 0.01; done
+    state "updating ${_repo_name}"
     _git_opts=(-c protocol.version=2)
     if [ -n "$_gh_hdr" ]; then
       _origin_url=$(git remote get-url origin 2>/dev/null || true)

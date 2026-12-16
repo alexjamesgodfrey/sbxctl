@@ -654,6 +654,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               deploymentName: name, environmentName: environment, objectCreationType: OVERWRITE_IF_EXISTS,
               envDict: { ...values }, appId: "", requiredKeys: [],
             })
+            secretCache.set(name, Promise.resolve({ ...values }))
           }),
 
         deleteSecret: (name) =>

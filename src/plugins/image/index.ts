@@ -22,6 +22,86 @@ import prefetch from "./guest/prefetch.sh" with { type: "text" }
 import updateRepos from "./guest/update-repos.sh" with { type: "text" }
 import { lacking, prebuiltId, readPrebuilt } from "./id.ts"
 
+const DIR_NAME_RE = /^[A-Za-z0-9._-]+$/
+const BRANCH_NAME_RE = /^[A-Za-z0-9._/@+-]+$/
+const SHA40_RE = /^[0-9a-f]{40}$/
+
+/** Parse a Git smart-HTTP `/info/refs?service=git-upload-pack` pkt-line response. */
+export const parseGitInfoRefs = (
+  body: string,
+): { readonly headSha?: string; readonly defaultBranch?: string; readonly branches: ReadonlyMap<string, string> } => {
+  const branches = new Map<string, string>()
+  let headSha: string | undefined
+  let defaultBranch: string | undefined
+  let i = 0
+  while (i + 4 <= body.length) {
+    const hex = body.slice(i, i + 4)
+    if (hex === "0000") {
+      i += 4
+      continue
+    }
+    if (!/^[0-9a-fA-F]{4}$/.test(hex)) break
+    const len = parseInt(hex, 16)
+    if (Number.isNaN(len) || len < 4 || i + len > body.length) break
+    const line = body.slice(i + 4, i + len).replace(/\r?\n$/, "")
+    i += len
+    if (!line || line.startsWith("#")) continue
+    const nul = line.indexOf("\0")
+    const refPart = nul >= 0 ? line.slice(0, nul) : line
+    const caps = nul >= 0 ? line.slice(nul + 1) : ""
+    const match = /^([0-9a-f]{40}) (\S+)$/.exec(refPart)
+    if (!match) continue
+    const [, sha, ref] = match
+    if (ref === "HEAD") {
+      headSha = sha
+      const sym = /(?:^|\s)symref=HEAD:refs\/heads\/([^\s\0]+)/.exec(caps)
+      if (sym?.[1]) defaultBranch = sym[1]
+    } else if (ref!.startsWith("refs/heads/")) {
+      branches.set(ref!.slice("refs/heads/".length), sha!)
+    }
+  }
+  return { ...(headSha ? { headSha } : {}), ...(defaultBranch ? { defaultBranch } : {}), branches }
+}
+
+/** Query GitHub HTTPS smart-HTTP refs in parallel to seed `SBX_REPO_HEADS` ("dir:branch=sha ..."). */
+export const resolveGithubHeads = async (
+  repos: ReadonlyArray<{ readonly dir: string; readonly url: string; readonly branch?: string }>,
+  token: string | null,
+  fetchFn: typeof fetch = fetch,
+): Promise<string> => {
+  const entries = await Promise.all(
+    repos.map(async (entry): Promise<string | null> => {
+      try {
+        if (!DIR_NAME_RE.test(entry.dir)) return null
+        const parsed = new URL(entry.url)
+        if (parsed.protocol !== "https:" || parsed.hostname !== "github.com") return null
+        const segments = parsed.pathname.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "").split("/")
+        if (segments.length !== 2 || !segments[0] || !segments[1]) return null
+        const refsUrl = `https://github.com/${segments[0]}/${segments[1]}.git/info/refs?service=git-upload-pack`
+        const headers: Record<string, string> = { "User-Agent": "git/2.45.0" }
+        if (token) headers.Authorization = `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`
+        const res = await fetchFn(refsUrl, { headers, signal: AbortSignal.timeout(700) })
+        if (!res.ok) return null
+        const refs = parseGitInfoRefs(await res.text())
+        const targetBranch = entry.branch || refs.defaultBranch
+        if (!targetBranch || !BRANCH_NAME_RE.test(targetBranch)) return null
+        const sha = refs.branches.get(targetBranch) ?? (!entry.branch ? refs.headSha : undefined)
+        if (!sha || !SHA40_RE.test(sha)) return null
+        return `${entry.dir}:${targetBranch}=${sha}`
+      } catch {
+        return null
+      }
+    }),
+  )
+  return entries.filter((v): v is string => Boolean(v)).join(" ")
+}
+
+const repoDirName = (url: string): string => {
+  const clean = url.split("#", 1)[0]!.replace(/\/+$/, "").replace(/\.git$/, "")
+  const last = clean.lastIndexOf("/")
+  return last >= 0 ? clean.slice(last + 1) : clean
+}
+
 export interface ImageOptions {
   /** A registry reference the sandbox image is built on, such as "ubuntu:24.04". Debian or Ubuntu
    * underneath: the plugins' layers install with apt. */
@@ -146,20 +226,48 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
       return findings
     },
 
-    guest: (ctx) =>
-      ctx.sandbox.scratch
-        ? {
-            files: [{ path: CLEAN, content: clean, mode: "700" }],
-            // After the setup scripts (post 10): what `sbx image bake` waits for.
-            steps: [{ kind: "post", order: 99, name: "image", script: `mkdir -p ${SETUP_DONE.slice(0, SETUP_DONE.lastIndexOf("/"))} && touch ${SETUP_DONE}\n` }],
+    guest: async (ctx) => {
+      if (ctx.sandbox.scratch) {
+        return {
+          files: [{ path: CLEAN, content: clean, mode: "700" }],
+          // After the setup scripts (post 10): what `sbx image bake` waits for.
+          steps: [{ kind: "post", order: 99, name: "image", script: `mkdir -p ${SETUP_DONE.slice(0, SETUP_DONE.lastIndexOf("/"))} && touch ${SETUP_DONE}\n` }],
+        }
+      }
+      let heads = ""
+      if (!ctx.planning && ctx.sandbox.firstBoot && prebuilt && prebuilt.provider === ctx.provider.name && ctx.provider.name !== "fake") {
+        const seen = new Set<string>()
+        const repoList: Array<{ dir: string; url: string; branch?: string }> = []
+        if (ctx.sandbox.repo) {
+          const dir = repoDirName(ctx.sandbox.repo)
+          if (dir) {
+            seen.add(dir)
+            repoList.push({ dir, url: ctx.sandbox.repo, ...(ctx.sandbox.branch ? { branch: ctx.sandbox.branch } : {}) })
           }
-        : {
-            files: [{ path: "/run/sbx/image/update-repos.sh", content: updateRepos, mode: "644" }],
-            steps: [
-              { kind: "boot", order: 15, name: "image-prefetch", script: prefetch },
-              { kind: "boot", order: 61, name: "image", script: boot },
-            ],
-          },
+        }
+        for (const spec of ctx.sandbox.extraRepos) {
+          const hashIdx = spec.indexOf("#")
+          const url = hashIdx >= 0 ? spec.slice(0, hashIdx) : spec
+          const branch = hashIdx >= 0 ? spec.slice(hashIdx + 1) : undefined
+          const dir = repoDirName(url)
+          if (!dir || seen.has(dir)) continue
+          seen.add(dir)
+          repoList.push({ dir, url, ...(branch ? { branch } : {}) })
+        }
+        if (repoList.length) {
+          const token = ctx.registry.githubToken ? await ctx.registry.githubToken(ctx.sandbox).catch(() => null) : null
+          heads = await resolveGithubHeads(repoList, token).catch(() => "")
+        }
+      }
+      return {
+        ...(heads ? { env: { SBX_REPO_HEADS: heads } } : {}),
+        files: [{ path: "/run/sbx/image/update-repos.sh", content: updateRepos, mode: "644" }],
+        steps: [
+          { kind: "boot", order: 15, name: "image-prefetch", script: prefetch },
+          { kind: "boot", order: 61, name: "image", script: boot },
+        ],
+      }
+    },
 
     commands: [
       {
