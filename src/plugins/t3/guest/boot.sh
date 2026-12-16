@@ -263,18 +263,57 @@ mkdir -p /root/.t3/userdata
 if [ -n "${T3_TARGET_VER:-}" ] && [ ! -e /root/.t3/userdata/statev2.sqlite ] && [ -f "/opt/t3/template/statev2-${T3_TARGET_VER}.sqlite" ]; then
   install -m 600 "/opt/t3/template/statev2-${T3_TARGET_VER}.sqlite" /root/.t3/userdata/statev2.sqlite
 fi
-[ -f /root/.t3/userdata/settings.json ] || echo '{}' > /root/.t3/userdata/settings.json
-T3_MANAGED_RAW=$(cat /var/lib/sbx/t3-providers 2>/dev/null || printf 'claudeAgent\ncodex\n')
-jq --arg on_raw "${SBX_T3_PROVIDERS:-}" --arg managed_raw "$T3_MANAGED_RAW" '
-  ($on_raw | gsub("\t|\n"; " ") | split(" ") | map(select(length > 0))) as $on
-  | ($managed_raw | gsub("\t|\n"; " ") | split(" ") | map(select(length > 0))) as $managed
-  | (.providerInstances // {}) as $cur
-  | .providerInstances = ($cur
-      + ([($managed - $on)[] | . as $p | {($p): (($cur[$p] // {driver: $p}) + {enabled: false})}] | add // {})
-      + ([$on[] | . as $p | {($p): (($cur[$p] // {driver: $p}) + {enabled: true})}] | add // {}))' \
-  /root/.t3/userdata/settings.json > /root/.t3/userdata/settings.json.tmp \
-  && mv /root/.t3/userdata/settings.json.tmp /root/.t3/userdata/settings.json
-{ printf '%s\n' "$T3_MANAGED_RAW"; printf '%s\n' ${SBX_T3_PROVIDERS:-}; } | awk 'NF && !seen[$0]++' | sort > /var/lib/sbx/t3-providers
+_t3_fast=0
+if [ ! -f /root/.t3/userdata/settings.json ] && [ ! -f /var/lib/sbx/t3-providers ]; then
+  _t3_fast=1
+  for _p in ${SBX_T3_PROVIDERS:-}; do
+    [[ "$_p" =~ ^[A-Za-z0-9_-]+$ ]] || { _t3_fast=0; break; }
+  done
+fi
+if [ "$_t3_fast" = 1 ]; then
+  _t3_on=" "
+  for _p in ${SBX_T3_PROVIDERS:-}; do _t3_on+="$_p "; done
+  _t3_entries=""
+  _t3_sep=""
+  _t3_seen=" "
+  for _p in claudeAgent codex; do
+    case "$_t3_on" in
+      *" $_p "*) ;;
+      *) _t3_entries+="${_t3_sep}\"${_p}\":{\"driver\":\"${_p}\",\"enabled\":false}"; _t3_sep="," ;;
+    esac
+  done
+  for _p in ${SBX_T3_PROVIDERS:-}; do
+    case "$_t3_seen" in *" $_p "*) continue ;; esac
+    _t3_seen+="$_p "
+    _t3_entries+="${_t3_sep}\"${_p}\":{\"driver\":\"${_p}\",\"enabled\":true}"
+    _t3_sep=","
+  done
+  printf '{"providerInstances":{%s}}\n' "$_t3_entries" > /root/.t3/userdata/settings.json.tmp \
+    && mv /root/.t3/userdata/settings.json.tmp /root/.t3/userdata/settings.json
+  mkdir -p /var/lib/sbx
+  _t3_prov_list=""
+  _t3_seen=" "
+  for _p in claudeAgent codex ${SBX_T3_PROVIDERS:-}; do
+    case "$_t3_seen" in *" $_p "*) continue ;; esac
+    _t3_seen+="$_p "
+    _t3_prov_list+="${_p}"$'\n'
+  done
+  printf '%s' "$_t3_prov_list" > /var/lib/sbx/t3-providers
+else
+  [ -f /root/.t3/userdata/settings.json ] || echo '{}' > /root/.t3/userdata/settings.json
+  T3_MANAGED_RAW=$(cat /var/lib/sbx/t3-providers 2>/dev/null || printf 'claudeAgent\ncodex\n')
+  jq --arg on_raw "${SBX_T3_PROVIDERS:-}" --arg managed_raw "$T3_MANAGED_RAW" '
+    ($on_raw | gsub("\t|\n"; " ") | split(" ") | map(select(length > 0))) as $on
+    | ($managed_raw | gsub("\t|\n"; " ") | split(" ") | map(select(length > 0))) as $managed
+    | (.providerInstances // {}) as $cur
+    | .providerInstances = ($cur
+        + ([($managed - $on)[] | . as $p | {($p): (($cur[$p] // {driver: $p}) + {enabled: false})}] | add // {})
+        + ([$on[] | . as $p | {($p): (($cur[$p] // {driver: $p}) + {enabled: true})}] | add // {}))' \
+    /root/.t3/userdata/settings.json > /root/.t3/userdata/settings.json.tmp \
+    && mv /root/.t3/userdata/settings.json.tmp /root/.t3/userdata/settings.json
+  mkdir -p /var/lib/sbx
+  { printf '%s\n' "$T3_MANAGED_RAW"; printf '%s\n' ${SBX_T3_PROVIDERS:-}; } | awk 'NF && !seen[$0]++' | sort > /var/lib/sbx/t3-providers
+fi
 echo "[sbx] t3 providers: ${SBX_T3_PROVIDERS:-none}"
 
 export T3CODE_SERVER_BROWSER_SANDBOX=0

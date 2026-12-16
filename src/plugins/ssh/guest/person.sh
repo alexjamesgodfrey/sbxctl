@@ -13,15 +13,23 @@ if [ "$mode" != --refresh ]; then
   IFS= read -r key; IFS= read -r name || true; IFS= read -r email || true
   [[ "$key" =~ ^ssh-(ed25519|rsa)\ [A-Za-z0-9+/=]+ ]] || { echo "not a public key" >&2; exit 2; }
   getent group sbx >/dev/null || groupadd sbx
+  _new_acct=0
   if [ -z "$home" ]; then
     useradd -m -s /bin/bash -G sbx "$person"
     home=$(getent passwd "$person" | cut -d: -f6)
+    _new_acct=1
     echo "[sbx] made an account for $person"
   fi
-  groups_of=" $(id -nG "$person" 2>/dev/null || true) "
-  case "$groups_of" in *" sbx "*) ;; *) usermod -aG sbx "$person" ;; esac
-  if getent group docker >/dev/null; then
-    case "$groups_of" in *" docker "*) ;; *) usermod -aG docker "$person" ;; esac
+  if [ "$_new_acct" -eq 1 ]; then
+    if getent group docker >/dev/null; then
+      usermod -aG docker "$person"
+    fi
+  else
+    groups_of=" $(id -nG "$person" 2>/dev/null || true) "
+    case "$groups_of" in *" sbx "*) ;; *) usermod -aG sbx "$person" ;; esac
+    if getent group docker >/dev/null; then
+      case "$groups_of" in *" docker "*) ;; *) usermod -aG docker "$person" ;; esac
+    fi
   fi
   [ -f "/etc/sudoers.d/sbx-$person" ] || { echo "$person ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/sbx-$person" && chmod 440 "/etc/sudoers.d/sbx-$person"; }
   [ -d "$home/.ssh" ] || install -d -m 700 -o "$person" -g "$person" "$home/.ssh"
@@ -33,22 +41,41 @@ if [ "$mode" != --refresh ]; then
     chown "$person:$person" "$home/.ssh/authorized_keys" && chmod 600 "$home/.ssh/authorized_keys"
   fi
   gitconfig="$home/.gitconfig"
-  git_cur=$([ -f "$gitconfig" ] && git config --file "$gitconfig" --list 2>/dev/null || true)
-  git_changed=0
-  if [ -n "$name" ] && ! printf '%s\n' "$git_cur" | grep -qxF "user.name=$name"; then
-    git config --file "$gitconfig" user.name "$name"
-    git_changed=1
-  fi
-  if [ -n "$email" ] && ! printf '%s\n' "$git_cur" | grep -qxF "user.email=$email"; then
-    git config --file "$gitconfig" user.email "$email"
-    git_changed=1
-  fi
-  if ! printf '%s\n' "$git_cur" | grep -qxF "safe.directory=*"; then
-    git config --file "$gitconfig" --replace-all safe.directory '*'
-    git_changed=1
-  fi
-  if [ "$git_changed" -eq 1 ] && [ -f "$gitconfig" ]; then
+  _git_val_safe() {
+    case "$1" in
+      *[\\\"\;\#\[\]$'\n'$'\r']*) return 1 ;;
+      [[:space:]]*|*[[:space:]]) return 1 ;;
+    esac
+    return 0
+  }
+  if [ ! -f "$gitconfig" ] && { [ -z "$name" ] || _git_val_safe "$name"; } && { [ -z "$email" ] || _git_val_safe "$email"; }; then
+    {
+      if [ -n "$name" ] || [ -n "$email" ]; then
+        printf '[user]\n'
+        [ -n "$name" ] && printf '\tname = %s\n' "$name"
+        [ -n "$email" ] && printf '\temail = %s\n' "$email"
+      fi
+      printf '[safe]\n\tdirectory = *\n'
+    } > "$gitconfig"
     chown "$person:$person" "$gitconfig" && chmod 644 "$gitconfig"
+  else
+    git_cur=$([ -f "$gitconfig" ] && git config --file "$gitconfig" --list 2>/dev/null || true)
+    git_changed=0
+    if [ -n "$name" ] && ! printf '%s\n' "$git_cur" | grep -qxF "user.name=$name"; then
+      git config --file "$gitconfig" user.name "$name"
+      git_changed=1
+    fi
+    if [ -n "$email" ] && ! printf '%s\n' "$git_cur" | grep -qxF "user.email=$email"; then
+      git config --file "$gitconfig" user.email "$email"
+      git_changed=1
+    fi
+    if ! printf '%s\n' "$git_cur" | grep -qxF "safe.directory=*"; then
+      git config --file "$gitconfig" --replace-all safe.directory '*'
+      git_changed=1
+    fi
+    if [ "$git_changed" -eq 1 ] && [ -f "$gitconfig" ]; then
+      chown "$person:$person" "$gitconfig" && chmod 644 "$gitconfig"
+    fi
   fi
   grep -q 'umask 002' "$home/.profile" 2>/dev/null || echo 'umask 002' >> "$home/.profile"
   grep -q 'SBX_WORKDIR' "$home/.bashrc" 2>/dev/null || echo '[ "$PWD" = "$HOME" ] && [ -n "${SBX_WORKDIR:-}" ] && cd "$SBX_WORKDIR"' >> "$home/.bashrc"

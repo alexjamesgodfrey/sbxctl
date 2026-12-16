@@ -13,9 +13,13 @@ want=${SBX_MCP_JSON:-/run/sbx/mcp.json}
 dir="$home/.gemini/config"
 config="$dir/mcp_config.json"
 managed="$dir/sbx-mcp.json"
-was=$(cat "$managed" 2>/dev/null || echo '[]')
+was='[]'
+[ -r "$managed" ] && { IFS= read -r -d '' was < "$managed" || true; }
+[ -n "$was" ] || was='[]'
 # Nothing registered and nothing of ours to take out: leave the account as it is.
-[ "$(jq length "$want")" != 0 ] || [ "$was" != '[]' ] || exit 0
+IFS= read -r -d '' _want_raw < "$want" || true
+_want_compact=${_want_raw//[[:space:]]/}
+{ [ -n "$_want_compact" ] && [ "$_want_compact" != '[]' ]; } || [ "$was" != '[]' ] || exit 0
 mkdir -p "$dir"
 # `agy` leaves an empty file here until a server is added.
 [ -s "$config" ] || echo '{}' > "$config"

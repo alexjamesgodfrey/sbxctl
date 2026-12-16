@@ -23,11 +23,37 @@ if [ "${ANTHROPIC_API_KEY:-}" = sbx-placeholder ]; then
 fi
 # This must happen before anything starts claude (T3 does, as it comes up): a claude that finds
 # no config writes a fresh one, which would discard these settings.
-dirs_raw=$({ ls -d /work/*/ 2>/dev/null || true; printf '%s\n' ${SBX_REPO_DIRS:-}; } | sed 's:/$::' | awk 'NF && !seen[$0]++')
-{ cat /root/.claude.json 2>/dev/null || echo '{}'; } | jq --arg dirs_raw "$dirs_raw" '
-  ($dirs_raw | split("\n") | map(select(length > 0))) as $dirs
-  | .hasCompletedOnboarding = true
-  | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
-  > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json
-# The MCP servers the profile's plugins registered.
-/run/sbx/claude/mcp.sh /root || echo "[sbx] warning: could not write Claude's MCP servers"
+dirs_raw=""
+for _d in /work/*/ ${SBX_REPO_DIRS:-}; do
+  _d=${_d%/}
+  [ -n "$_d" ] && [ "$_d" != "/work/*" ] || continue
+  case $'\n'"$dirs_raw"$'\n' in *$'\n'"$_d"$'\n'*) continue ;; esac
+  dirs_raw+="${dirs_raw:+$'\n'}$_d"
+done
+_mcp_want=${SBX_MCP_JSON:-/run/sbx/mcp.json}
+if [ -f "$_mcp_want" ] && [ ! -f /root/.claude/sbx-mcp.json ] && [ "${ANTHROPIC_API_KEY:-}" != sbx-placeholder ]; then
+  mkdir -p /root/.claude
+  _claude_jq='
+    ($dirs_raw | split("\n") | map(select(length > 0))) as $dirs
+    | ($want[0] | map({key: .name, value: (
+        if .url then {type: "http", url: .url} + (if .headers then {headers: .headers} else {} end)
+        else {type: "stdio", command: .command, args: (.args // [])} + (if .env then {env: .env} else {} end) end)}) | from_entries) as $servers
+    | .hasCompletedOnboarding = true
+    | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))
+    | .mcpServers = ((.mcpServers // {}) + $servers)
+    | if (.mcpServers | length) == 0 then del(.mcpServers) else . end'
+  if [ -s /root/.claude.json ]; then
+    jq --arg dirs_raw "$dirs_raw" --slurpfile want "$_mcp_want" "$_claude_jq" /root/.claude.json > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json
+  else
+    jq -n --arg dirs_raw "$dirs_raw" --slurpfile want "$_mcp_want" "$_claude_jq" > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json
+  fi
+  jq 'map(.name)' "$_mcp_want" > /root/.claude/sbx-mcp.json || echo "[sbx] warning: could not write Claude's MCP servers"
+else
+  { [ -s /root/.claude.json ] && cat /root/.claude.json || echo '{}'; } | jq --arg dirs_raw "$dirs_raw" '
+    ($dirs_raw | split("\n") | map(select(length > 0))) as $dirs
+    | .hasCompletedOnboarding = true
+    | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
+    > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json
+  # The MCP servers the profile's plugins registered.
+  /run/sbx/claude/mcp.sh /root || echo "[sbx] warning: could not write Claude's MCP servers"
+fi
