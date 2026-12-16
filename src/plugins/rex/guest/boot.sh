@@ -29,7 +29,7 @@ if command -v rex >/dev/null; then
   fi
   setsid bash -c 'cd "$1" 2>/dev/null || cd /root; shift; while [ ! -e /run/sbx/stopping ]; do rex server run --listen /run/rex/server.sock --state-dir /var/lib/rex --log-format text "$@" >>/var/log/rex.log 2>&1; [ -e /run/sbx/stopping ] || { echo "[sbx] rex exited; restarting" >>/var/log/sbx-boot.log; sleep 2; }; done' _ "$SBX_WORKDIR" "${REX_EXTRA[@]}" 3>&- </dev/null >/dev/null 2>&1 &
   [ "${SBX_NETWORK:-}" = tailscale ] && for _ in $(seq 1 200); do [ -S /run/rex/serve.sock ] && break; sleep 0.05; done
-  for _ in $(seq 1 100); do [ -S /run/rex/server.sock ] && break; sleep 0.05; done
+  for _ in $(seq 1 500); do [ -S /run/rex/server.sock ] && break; sleep 0.01; done
   [ "${SBX_NETWORK:-}" = ssh ] && [ -S /run/rex/server.sock ] && chgrp sbx /run/rex/server.sock
   # Sessions made before they were named after the sandbox were all called "dev".
   if [ "${SBX_FIRST_BOOT:-0}" != "1" ] || [ -f /var/lib/sbx/rex-agent-panes ]; then

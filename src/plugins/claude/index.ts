@@ -63,7 +63,7 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
       ctx.registry.sessionSources.push({ harness: "claude", command: "python3 /run/sbx/sessions.d/claude.py", restore: "python3 /run/sbx/sessions.d/claude-restore.py" })
       ctx.registry.agents.push({ id: "claude", name: "Claude", command: `claude --model ${model}`, model })
     },
-    image: () => [{ id: "claude", order: 44, commands: ["RUN npm i -g @anthropic-ai/claude-code@latest"] }],
+    image: () => [{ id: "claude", order: 44, commands: ["RUN npm i -g @anthropic-ai/claude-code@latest && mkdir -p /opt/sbx && touch /opt/sbx/.claude-ok"] }],
     sandbox: (ctx): Partial<SandboxSpec> => {
       // Claude Code refuses its skip-permissions mode (T3's full-access mode) as root unless
       // told it runs in a sandbox, which it does.

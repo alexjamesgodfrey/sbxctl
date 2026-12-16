@@ -103,7 +103,7 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): San
     id: "rex",
     kind: "client",
     register: (ctx) => {
-      ctx.registry.clientPorts.push({ name: "rex", port: LOOPBACK_PORT })
+      ctx.registry.clientPorts.push({ name: "rex", port: LOOPBACK_PORT, wait: options.app !== false })
     },
     // The binary only; boot.sh runs it and publishes it on the tailnet.
     image: () => [{ id: "rex", order: 52, commands: [`RUN curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball --channel ${channel}`] }],

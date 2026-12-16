@@ -108,9 +108,24 @@ if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/nul
   [ -n "$_edge_ip" ] || _edge_ip=$(getent hosts edge 2>/dev/null | awk '{print $1; exit}')
   [ -n "$_edge_ip" ] && printf "$_edge_ip %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
 fi
-if [ -f /run/sbx/post.d/10-setup.sh ] && [ -x /run/sbx/run-setup.sh ] && /run/sbx/run-setup.sh --check 2>/dev/null; then
-  printf 'none\n' > /run/sbx/setup-done.tmp && mv -f /run/sbx/setup-done.tmp /run/sbx/setup-done
-  event "setup:none"
+if [ -f /run/sbx/post.d/10-setup.sh ] && [ -x /run/sbx/run-setup.sh ]; then
+  _sbx_has_setup=0
+  [ -f /run/sbx/setup/profile.sh ] && _sbx_has_setup=1
+  if [ "$_sbx_has_setup" = 0 ]; then
+    for _sd in ${SBX_REPO_DIRS:-}; do
+      [ -d "$_sd" ] || continue
+      _sn=$(basename "$_sd")
+      case " ${SBX_OWN_SETUP:-} " in
+        *" $_sn "*) [ -f "$_sd/.sbxctl/setup.sh" ] && { _sbx_has_setup=1; break; } ;;
+      esac
+      [ -f "/run/sbx/setup/repo/$_sn.sh" ] && { _sbx_has_setup=1; break; }
+    done
+  fi
+  if [ "$_sbx_has_setup" = 0 ]; then
+    rm -f /var/lib/sbx/setup-status
+    printf 'none\n' > /run/sbx/setup-done.tmp && mv -f /run/sbx/setup-done.tmp /run/sbx/setup-done
+    event "setup:none"
+  fi
 fi
 state ready
 if [ -n "${SBX_STREAM_FD:-}" ]; then

@@ -158,7 +158,7 @@ export const waitThenBoot = (bootId: string) => [
  * to /var/log/sbx-boot.log, and execs /run/sbx/boot.sh directly with zero extra exec RPCs. */
 export const bootFromStdin = () => {
   const warmPy =
-    "import os,sys,concurrent.futures as cf\ndef warm(p):\n try:\n  sz=os.path.getsize(p);fd=os.open(p,os.O_RDONLY);c=4<<20\n  with cf.ThreadPoolExecutor(16) as ex:list(ex.map(lambda o:os.pread(fd,min(c,sz-o),o),range(0,sz,c)))\n  os.close(fd)\n except OSError:pass\nfor a in sys.argv[1:]:warm(a)"
+    "import os,sys,concurrent.futures as cf\ndef warm(p):\n try:\n  sz=os.path.getsize(p);fd=os.open(p,os.O_RDONLY);c=4<<20\n  with cf.ThreadPoolExecutor(4) as ex:list(ex.map(lambda o:os.pread(fd,min(c,sz-o),o),range(0,sz,c)))\n  os.close(fd)\n except OSError:pass\nfor a in sys.argv[1:]:warm(a)"
   const py = [
     "import os,sys,gzip,base64,glob,shutil,subprocess,signal",
     "os.umask(0o077)",

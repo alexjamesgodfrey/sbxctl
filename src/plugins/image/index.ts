@@ -18,6 +18,8 @@ import { orderedSteps } from "../../core/image.ts"
 import type { CommandContext, Finding, ImageSpec, ImageStep, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import clean from "./guest/clean.sh" with { type: "text" }
+import prefetch from "./guest/prefetch.sh" with { type: "text" }
+import updateRepos from "./guest/update-repos.sh" with { type: "text" }
 import { lacking, prebuiltId, readPrebuilt } from "./id.ts"
 
 export interface ImageOptions {
@@ -151,7 +153,13 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
             // After the setup scripts (post 10): what `sbx image bake` waits for.
             steps: [{ kind: "post", order: 99, name: "image", script: `mkdir -p ${SETUP_DONE.slice(0, SETUP_DONE.lastIndexOf("/"))} && touch ${SETUP_DONE}\n` }],
           }
-        : { steps: [{ kind: "boot", order: 61, name: "image", script: boot }] },
+        : {
+            files: [{ path: "/run/sbx/image/update-repos.sh", content: updateRepos, mode: "644" }],
+            steps: [
+              { kind: "boot", order: 15, name: "image-prefetch", script: prefetch },
+              { kind: "boot", order: 61, name: "image", script: boot },
+            ],
+          },
 
     commands: [
       {

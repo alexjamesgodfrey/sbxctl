@@ -318,7 +318,7 @@ export interface Registry {
   forwards: string[]
   /** Ports inside the sandbox that clients on people's machines use (T3's server, Rex's): a
    * network that doesn't publish the sandbox itself brings these to each machine. */
-  clientPorts: Array<{ readonly name: string; readonly port: number }>
+  clientPorts: Array<{ readonly name: string; readonly port: number; readonly wait?: boolean }>
   /**
    * Where any machine reaches one of the `clientPorts`, besides the network: S3 Connect's tunnel
    * to T3's server, say. In the order to try them; `url` is undefined while there is none.

@@ -1,16 +1,57 @@
 /** Small tools for the broker host: paths, running local commands, shell quoting. */
 import { spawn, spawnSync } from "node:child_process"
+import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { currentEnv, currentRequestContext, envOf } from "./context.ts"
 
 const gitGlobalMemo = new Map<string, string>()
 
+const readGitUserFromFile = (cfgPath: string, key: "name" | "email"): string | undefined => {
+  let raw: string
+  try {
+    raw = readFileSync(cfgPath, "utf8")
+  } catch {
+    return undefined
+  }
+  if (/^\s*\[\s*include(?:if)?[\s\]]/im.test(raw)) return undefined
+  let inUser = false
+  let found: string | undefined
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue
+    const sec = /^\[\s*([^\]]+)\]\s*(?:[#;].*)?$/.exec(line)
+    if (sec) {
+      inUser = sec[1]!.trim().toLowerCase() === "user"
+      continue
+    }
+    if (!inUser) continue
+    const kv = new RegExp(`^${key}\\s*=\\s*(.*)$`, "i").exec(line)
+    if (!kv) continue
+    let val = kv[1]!.trim()
+    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+      val = val.slice(1, -1).replace(/\\(.)/g, "$1")
+    } else {
+      val = val.replace(/\s+[#;].*$/, "").trim()
+    }
+    found = val
+  }
+  return found
+}
+
 /** Memoized lookup of global git config (`user.name`, `user.email`), keyed by HOME + GIT_CONFIG_GLOBAL + key. */
 export const gitGlobal = (key: "name" | "email"): string => {
-  const cacheKey = `${envOf("HOME") ?? ""}\0${envOf("GIT_CONFIG_GLOBAL") ?? ""}\0${key}`
+  const home = envOf("HOME") || ""
+  const globalCfg = envOf("GIT_CONFIG_GLOBAL") || ""
+  const cacheKey = `${home}\0${globalCfg}\0${key}`
   const hit = gitGlobalMemo.get(cacheKey)
   if (hit !== undefined) return hit
+  const cfgPath = globalCfg || join(home || homedir(), ".gitconfig")
+  const fast = readGitUserFromFile(cfgPath, key)
+  if (fast !== undefined) {
+    gitGlobalMemo.set(cacheKey, fast)
+    return fast
+  }
   const req = currentRequestContext()
   const out = spawnSync("git", ["config", "--global", `user.${key}`], { encoding: "utf8", ...(req ? { env: currentEnv() } : {}) }).stdout?.trim() ?? ""
   gitGlobalMemo.set(cacheKey, out)

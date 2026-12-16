@@ -8,6 +8,7 @@
 # starts, would fail every such call for as long as it runs. So wait for it, a minute at most; with
 # the aws plugin off, or the CA already settled, there is no flag and no wait.
 t3_wait_edge() {
+  [ -f /run/sbx/aws-edge-ca-baked ] && return 0
   local n=$(( ${1:-60} * 20 ))
   while [ -f /run/sbx/aws-edge-wait ]; do [ "$n" -gt 0 ] || return 1; n=$((n - 1)); sleep 0.05; done
 }

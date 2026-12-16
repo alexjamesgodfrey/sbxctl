@@ -24,7 +24,7 @@ if [ -f /run/sbx/aws/nss_sbx.c ] && { [ ! -e "$AWS_NSS" ] || ! cmp -s /run/sbx/a
 fi
 grep -Eq '^hosts:.*\bsbx\b' /etc/nsswitch.conf || sed -i -E 's/^hosts:.*/hosts:          files sbx dns/' /etc/nsswitch.conf
 EDGE_IP=""
-for _ in $(seq 1 400); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}'); [ -n "$EDGE_IP" ] && break; sleep 0.05; done
+for _ in $(seq 1 2000); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}'); [ -n "$EDGE_IP" ] && break; sleep 0.01; done
 [ -n "$EDGE_IP" ] || fail "edge sidecar not reachable"
 # EKS cluster Kubernetes API servers (<id>.<cell>.<region>.eks.amazonaws.com) serve a
 # cluster-private CA and bearer-token auth (not SigV4), so exclude them from edge interception.
@@ -53,40 +53,62 @@ if [ -f /run/sbx/aws/edge-ca.crt ] && [ -f /usr/local/share/ca-certificates/sbx-
     [ -n "$_b_fp" ] && [ "$_b_fp" = "$_i_fp" ] && EDGE_CA_BAKED=1
   fi
 fi
+[ "$EDGE_CA_BAKED" = "1" ] && touch /run/sbx/aws-edge-ca-baked
 (
   trap 'rm -f /run/sbx/aws-edge-wait' EXIT
   EDGE_CA=/run/sbx/aws/edge-ca.crt
   # Wait for a real TLS handshake returning a certificate chain rather than curl != 7 (fail-closed resets exit 52).
   rm -f /run/sbx/aws/edge-ca.live
-  for _ in $(seq 1 400); do
-    if (exec 3<>"/dev/tcp/$EDGE_IP/443") 2>/dev/null; then
-      exec 3>&- 2>/dev/null || true
-      _live_certs=$(
-        if command -v timeout >/dev/null 2>&1; then
-          timeout 2 openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
-        else
-          openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+  _aws_verify_live_ca() {
+    for _ in $(seq 1 2000); do
+      if (exec 3<>"/dev/tcp/$EDGE_IP/443") 2>/dev/null; then
+        exec 3>&- 2>/dev/null || true
+        _live_certs=$(
+          if command -v timeout >/dev/null 2>&1; then
+            timeout 2 openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+          else
+            openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+          fi
+        )
+        if printf '%s\n' "$_live_certs" | grep -qF -- '-----BEGIN CERTIFICATE-----'; then
+          printf '%s\n' "$_live_certs" | awk '/-----BEGIN CERTIFICATE-----/{n++} n==2{print} n==2&&/-----END CERTIFICATE-----/{exit}' > /run/sbx/aws/edge-ca.live
+          break
         fi
-      )
-      if printf '%s\n' "$_live_certs" | grep -qF -- '-----BEGIN CERTIFICATE-----'; then
-        printf '%s\n' "$_live_certs" | awk '/-----BEGIN CERTIFICATE-----/{n++} n==2{print} n==2&&/-----END CERTIFICATE-----/{exit}' > /run/sbx/aws/edge-ca.live
-        break
+      fi
+      sleep 0.01
+    done
+    # Trust the CA the edge signs with: it sends it after the host certificate in every handshake. The
+    # copy the waking machine sent can be stale (rotated from another machine), so it is the fallback.
+    openssl x509 -noout -in /run/sbx/aws/edge-ca.live 2>/dev/null && EDGE_CA=/run/sbx/aws/edge-ca.live
+    ca_print() { openssl x509 -noout -fingerprint -sha256 -in "$1" 2>/dev/null; }
+    if ! { [ "$EDGE_CA_BAKED" = "1" ] && [ "$EDGE_CA" = /run/sbx/aws/edge-ca.crt ]; }; then
+      if [ -f "$EDGE_CA" ] && [ "$(ca_print "$EDGE_CA")" != "$(ca_print /usr/local/share/ca-certificates/sbx-edge.crt)" ]; then
+        cp "$EDGE_CA" /usr/local/share/ca-certificates/sbx-edge.crt && update-ca-certificates >/dev/null 2>&1
+        echo "[sbx] trusted the edge CA"
       fi
     fi
-    sleep 0.05
-  done
-  # Trust the CA the edge signs with: it sends it after the host certificate in every handshake. The
-  # copy the waking machine sent can be stale (rotated from another machine), so it is the fallback.
-  openssl x509 -noout -in /run/sbx/aws/edge-ca.live 2>/dev/null && EDGE_CA=/run/sbx/aws/edge-ca.live
-  ca_print() { openssl x509 -noout -fingerprint -sha256 -in "$1" 2>/dev/null; }
-  if ! { [ "$EDGE_CA_BAKED" = "1" ] && [ "$EDGE_CA" = /run/sbx/aws/edge-ca.crt ]; }; then
-    if [ -f "$EDGE_CA" ] && [ "$(ca_print "$EDGE_CA")" != "$(ca_print /usr/local/share/ca-certificates/sbx-edge.crt)" ]; then
-      cp "$EDGE_CA" /usr/local/share/ca-certificates/sbx-edge.crt && update-ca-certificates >/dev/null 2>&1
-      echo "[sbx] trusted the edge CA"
+  }
+  if [ "$EDGE_CA_BAKED" = "1" ]; then
+    for _ in $(seq 1 2000); do
+      if (exec 3<>"/dev/tcp/$EDGE_IP/443") 2>/dev/null; then
+        exec 3>&- 2>/dev/null || true
+        break
+      fi
+      sleep 0.01
+    done
+    if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/null; then
+      printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
     fi
-  fi
-  if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/null; then
-    printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
+    rm -f /run/sbx/aws-edge-wait
+    (
+      [ -n "${SBX_STREAM_FD:-}" ] && eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true
+      _aws_verify_live_ca
+    ) </dev/null >/dev/null 2>&1 &
+  else
+    _aws_verify_live_ca
+    if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/null; then
+      printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
+    fi
   fi
 ) &
 echo $! > /run/sbx/bg/aws-edge.pid

@@ -410,8 +410,10 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         break
       }
     }
-    if (first && (!opts || opts.open || opts.pair) && !(await reachable(`http://127.0.0.1:${first[1]}/`, 90))) {
-      ctx.say(`warning: ${name}'s ${first[0]} isn't reachable at http://127.0.0.1:${first[1]} yet (see ${logPath(name)})`)
+    const waitClient = ctx.registry.clientPorts.find((c) => c.wait !== false && allocation.clients[c.name] !== undefined)
+    const waitPort = waitClient ? allocation.clients[waitClient.name] : undefined
+    if (waitClient && waitPort && (!opts || opts.open) && !(await reachable(`http://127.0.0.1:${waitPort}/`, 90))) {
+      ctx.say(`warning: ${name}'s ${waitClient.name} isn't reachable at http://127.0.0.1:${waitPort} yet (see ${logPath(name)})`)
     }
     return allocation
   }
