@@ -15,7 +15,7 @@ import { join } from "node:path"
 import { CONFIG_DIR, gitGlobal, isRepo, isRepoSpec } from "./host.ts"
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./names.ts"
 import { envOf } from "./context.ts"
-import type { CoreSettings, ProfileSchedule, PublishedPort, SandboxPlugin } from "./plugin.ts"
+import { isGitCloneMode, type CoreSettings, type GitCloneMode, type ProfileSchedule, type PublishedPort, type SandboxPlugin } from "./plugin.ts"
 import { validateConfigTags, type Tags } from "./tags.ts"
 import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcome/starters.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
@@ -214,8 +214,8 @@ export interface ProfileInput {
   readonly tags?: Readonly<Record<string, string>>
   readonly maxDepth?: number
   readonly maxChildren?: number
-  /** Commit author inside sandboxes. Default: this host's `git config --global`. */
-  readonly git?: { readonly name?: string; readonly email?: string }
+  /** Commit author inside sandboxes (default: this host's `git config --global`), and repo clone mode (`full`, `thin`, `blobless`). */
+  readonly git?: { readonly name?: string; readonly email?: string; readonly clone?: GitCloneMode }
   readonly welcome?: { readonly enabled?: boolean; readonly prompt?: string; readonly starter?: string; readonly script?: string }
   /** Main repo for `sbx up NAME` without --repo: "owner/name" or a git URL. In a repo's config
    * the default is that repo. */
@@ -394,6 +394,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   }
 
   const git = { ...defaults.git, ...input.git }
+  const gitClone = git.clone ?? from("git")?.clone ?? "full"
+  if (!isGitCloneMode(gitClone)) refuse(`git.clone is "full", "thin" or "blobless", not ${JSON.stringify(gitClone)}`)
   const welcome = { ...defaults.welcome, ...input.welcome }
   const region = pick("region") ?? from("region")
   const runtime = pick("runtime") ?? from("runtime")
@@ -480,6 +482,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       git: {
         name: git.name && git.name !== "auto" ? git.name : (from("git")?.name ?? gitGlobal("name")),
         email: git.email && git.email !== "auto" ? git.email : (from("git")?.email ?? gitGlobal("email")),
+        clone: gitClone,
       },
       welcome: {
         enabled: welcome.enabled ?? from("welcome")?.enabled ?? true,

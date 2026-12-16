@@ -6,10 +6,11 @@
  * - Package managers are pointed at it through their own settings: uv, pip, npm, pnpm, bun and
  *   Go's module cache. Not Go's build cache, which holds compiled output.
  * - Mirrors: after a boot, each of the sandbox's repos is mirrored into it in the background (a
- *   bare clone, fetched again on later boots). A new sandbox's repo that has a mirror is cloned
- *   by this plugin's own boot step, before the repos step: the clone borrows objects from the
- *   mirror and still asks the real remote which commit a branch is at. No other plugin knows of
- *   the mirrors: the repos step finds the checkout there and leaves it.
+ *   bare clone, fetched and repacked when needed on later boots). A new sandbox's repo that has a
+ *   mirror is cloned by `/run/sbx/cache-clone.sh` inside the repos step (`# sbx-parallel: boot`),
+ *   so cloning runs concurrently with t3/docker/other boot steps and borrows objects from the mirror
+ *   while still asking the real remote what is current. The repos step finds the checkout there and
+ *   leaves it.
  *
  * Each person gets a part of the volume of their own, `users/<account>`: a sandbox mounts only the
  * part of whoever made it. In a profile a team shares, one sandbox can therefore not change what
@@ -23,6 +24,7 @@
 import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 import { account } from "../../core/shared.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
+import cacheClone from "./guest/cache-clone.sh" with { type: "text" }
 import mirror from "./guest/post-mirror.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
@@ -83,9 +85,13 @@ export const cache = (options: CacheOptions = {}): SandboxPlugin => {
     }),
     guest: () => ({
       env: { SBX_CACHE_PKG: pkgCaches ? "1" : "0", SBX_CACHE_GIT_MIRRORS: gitMirrors ? "1" : "0", ...(gitMirrors ? { SBX_GIT_MIRROR_DIR: `${mountPath}/git` } : {}) },
-      files: pkgCaches ? [{ path: "/run/sbx/person.d/cache.sh", content: person }] : [],
+      files: [
+        ...(pkgCaches ? [{ path: "/run/sbx/person.d/cache.sh", content: person }] : []),
+        ...(gitMirrors ? [{ path: "/run/sbx/cache-clone.sh", content: cacheClone, mode: "600" }] : []),
+      ],
       steps: [
-        // After ssh (21), which makes the group people's accounts are in; before the repos (60).
+        // After ssh (21), which makes the group people's accounts are in; creates pkg/git dirs quickly
+        // while /run/sbx/cache-clone.sh runs mirror clones inside 60-repos.sh (`# sbx-parallel: boot`).
         { kind: "boot", order: 22, name: "cache", script: boot },
         // Before the setup scripts (10), and in the background: it must not make them wait.
         ...(gitMirrors ? [{ kind: "post" as const, order: 7, name: "cache-mirror", script: mirror }] : []),

@@ -421,6 +421,11 @@ export interface RunEndpoint {
   readonly submitters: ReadonlyArray<string>
 }
 
+export const GIT_CLONE_MODES = ["full", "thin", "blobless"] as const
+export type GitCloneMode = (typeof GIT_CLONE_MODES)[number]
+export const isGitCloneMode = (value: unknown): value is GitCloneMode =>
+  typeof value === "string" && (GIT_CLONE_MODES as ReadonlyArray<string>).includes(value)
+
 export interface CoreSettings {
   readonly endpoint?: RunEndpoint
   readonly cpu: number
@@ -438,7 +443,7 @@ export interface CoreSettings {
   readonly maxDepth?: number
   /** Maximum direct children a single sandbox may spawn. */
   readonly maxChildren?: number
-  readonly git: { readonly name: string; readonly email: string }
+  readonly git: { readonly name: string; readonly email: string; readonly clone?: GitCloneMode }
   readonly welcome: { readonly enabled: boolean; readonly prompt: string; readonly starter?: string; readonly script?: string }
   /** Main repo for `sbx up NAME` without --repo, and repos cloned next to it. */
   readonly repo?: string
@@ -553,6 +558,8 @@ export interface SandboxInfo {
   readonly kind: "dev" | "preview"
   /** Who created it (their user name on their machine). */
   readonly owner: string
+  /** Clone mode override for this sandbox (`full`, `thin`, or `blobless`). */
+  readonly clone?: GitCloneMode
   /** true: made by a plugin's command to be thrown away (`CommandContext.scratch`). Nobody
    * connects to it, and only a few plugins take part in it. */
   readonly scratch?: boolean
@@ -653,7 +660,7 @@ export interface CommandContext extends ProfileContext {
    * provider with the capability `images`.
    */
   readonly scratch: (
-    options: { readonly image: ImageSpec; readonly repo?: string; readonly branch?: string; readonly repos?: ReadonlyArray<string> },
+    options: { readonly image: ImageSpec; readonly repo?: string; readonly branch?: string; readonly repos?: ReadonlyArray<string>; readonly clone?: GitCloneMode },
     use: (ctx: SandboxContext, instance: Instance) => Promise<void>,
   ) => Promise<{ readonly snapshot: string; readonly repo: string | null; readonly branch: string | null; readonly repos: ReadonlyArray<string> }>
 }

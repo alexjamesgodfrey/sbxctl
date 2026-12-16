@@ -35,7 +35,7 @@ const REPO = resolve(import.meta.dir, "..")
 const PROFILE_DIR = join(TMP, "profile-dir")
 /** A Tailscale OAuth client file: the plugin wants one to exist before it plans anything. */
 const OAUTH_FILE = join(TMP, "tailscale-oauth.json")
-const GIT = { name: "Test Person", email: "test@example.com" }
+const GIT = { name: "Test Person", email: "test@example.com", clone: "full" as const }
 
 let fetched: Mock<typeof fetch>
 let previousGitConfig: string | undefined
@@ -408,10 +408,10 @@ describe("config.toml", () => {
   })
 
   test("the commit author: the host's, unless the file says otherwise, key by key", () => {
-    expect(root(BASE).profile("a").settings.git).toEqual({ name: "Host Person", email: "host@example.com" })
-    expect(root(BASE + '[profiles.a.git]\nname = "auto"\nemail = "auto"\n').profile("a").settings.git).toEqual({ name: "Host Person", email: "host@example.com" })
-    expect(root(BASE + '[profiles.a.git]\nemail = "me@work.example"\n').profile("a").settings.git).toEqual({ name: "Host Person", email: "me@work.example" })
-    expect(root('[defaults.git]\nname = "Team"\n' + BASE + '[profiles.a.git]\nemail = "me@work.example"\n').profile("a").settings.git).toEqual({ name: "Team", email: "me@work.example" })
+    expect(root(BASE).profile("a").settings.git).toEqual({ name: "Host Person", email: "host@example.com", clone: "full" })
+    expect(root(BASE + '[profiles.a.git]\nname = "auto"\nemail = "auto"\n').profile("a").settings.git).toEqual({ name: "Host Person", email: "host@example.com", clone: "full" })
+    expect(root(BASE + '[profiles.a.git]\nemail = "me@work.example"\n').profile("a").settings.git).toEqual({ name: "Host Person", email: "me@work.example", clone: "full" })
+    expect(root('[defaults.git]\nname = "Team"\n' + BASE + '[profiles.a.git]\nemail = "me@work.example"\n').profile("a").settings.git).toEqual({ name: "Team", email: "me@work.example", clone: "full" })
   })
 
   test("the remaining [sandbox] settings map onto the profile", () => {
@@ -645,7 +645,7 @@ describe("config as code", () => {
         profiles: { work: { git: { email: "me@work.example" }, welcome: { prompt: "hi" } } },
       }),
     )
-    expect(r.profile("work").settings.git).toEqual({ name: "Team", email: "me@work.example" })
+    expect(r.profile("work").settings.git).toEqual({ name: "Team", email: "me@work.example", clone: "full" })
     expect(r.profile("work").settings.welcome).toEqual({ enabled: false, prompt: "hi", starter: "default", script: "" })
   })
 

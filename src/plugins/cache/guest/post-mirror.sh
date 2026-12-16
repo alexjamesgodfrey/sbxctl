@@ -11,10 +11,26 @@ mkdir -p "$SBX_GIT_MIRROR_DIR" 2>/dev/null || exit 0
 log=${SBX_CACHE_MIRROR_LOG:-/var/log/sbx-cache-mirror.log}
 # Fetched again at most this often: several sandboxes of one person start close together.
 fresh=${SBX_CACHE_MIRROR_FRESH_SECONDS:-300}
+repack_packs=${SBX_CACHE_MIRROR_REPACK_PACKS:-4}
+repack_loose=${SBX_CACHE_MIRROR_REPACK_LOOSE:-16}
 
 # The mirror's name for a repo: its URL without the scheme, a user and `.git`, with `_` for
-# anything but letters, digits, dots and dashes. The same rule as in boot.sh.
+# anything but letters, digits, dots and dashes. The same rule as in boot.sh / cache-clone.sh.
 mirror_name() { printf '%s' "$1" | sed -E 's#^[A-Za-z0-9+.-]+://##; s#^[^/@]*@##; s#/+$##; s#\.git$##; s#[^A-Za-z0-9.-]+#_#g'; }
+
+repack_if_needed() {
+  local mirror=$1 name=$2 packs loose_dirs
+  packs=$(find "$mirror/objects/pack" -maxdepth 1 -type f -name '*.pack' 2>/dev/null | wc -l | tr -d ' ')
+  loose_dirs=$(find "$mirror/objects" -maxdepth 1 -type d -name '[0-9a-f][0-9a-f]' 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${packs:-0}" -ge "$repack_packs" ] || [ "${loose_dirs:-0}" -ge "$repack_loose" ]; then
+    if git -c safe.directory='*' -C "$mirror" repack -a -d -q --write-bitmap-index 2>/dev/null \
+        || git -c safe.directory='*' -C "$mirror" repack -a -d -q 2>/dev/null; then
+      git -c safe.directory='*' -C "$mirror" prune-packed -q 2>/dev/null || true
+      rmdir "$mirror"/objects/[0-9a-f][0-9a-f] 2>/dev/null || true
+      echo "[mirror] $name: repacked (was ${packs} packs, ${loose_dirs} loose dirs)"
+    fi
+  fi
+}
 
 mirror_one() {
   local url=$1 name mirror lock tmp now at
@@ -36,6 +52,7 @@ mirror_one() {
     elif git -c safe.directory='*' -C "$mirror" fetch --quiet --prune --no-tags origin; then
       touch "$mirror/.sbx-fetched"
       echo "[mirror] $name: fetched"
+      repack_if_needed "$mirror" "$name"
     elif git ls-remote --quiet --exit-code "$url" HEAD >/dev/null 2>&1; then
       # The remote answers, so it is the mirror that is broken: made anew on the next boot.
       rm -rf "$mirror"

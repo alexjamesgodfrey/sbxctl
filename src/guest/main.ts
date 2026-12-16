@@ -21,6 +21,7 @@ import { parseArgs } from "node:util"
 import { call } from "./api.ts"
 import { GuestError, partNames, readConfig, readPart } from "./config.ts"
 import { daemon } from "./daemon.ts"
+import { formatGitFetch, formatGitStatus, gitFetch, gitStatus } from "./git.ts"
 import { mcp } from "./mcp.ts"
 import { s3Link } from "./s3.ts"
 import { FILTERS, sessionsList, sessionsPush, sessionsReceive, sessionsSearch, sessionsShow, type Filter } from "./sessions.ts"
@@ -38,6 +39,8 @@ export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
   ["children [--json]", "list direct child sandboxes spawned from this sandbox"],
   ["rm NAME [--tree] [--force] [--json]", "remove a child sandbox (or with --tree, descendants bottom-up)"],
   ["s3 link --port PORT --slot SLOT [--dev-url URL | --base-dir DIR] [--wait] [--timeout SECONDS] [--json]", "link an extra local T3/S3 server in this sandbox to the maker's S3 Connect account via the control plane"],
+  ["git status [--dir DIR] [--json]", "show this repo's clone state (shallow/promisor/partial filter, branches, commits, tags)"],
+  ["git fetch [BRANCH...] [--deepen N] [--depth N] [--unshallow] [--all-branches] [--tags] [--blobs] [--checkout] [--dir DIR] [--json]", "lazily fetch history, branches, tags or blobs from origin into a thin or blobless clone"],
   ["status [--json]", "this sandbox's hardware use and its agents' status, now"],
   ["psp STATE [--app A] [--msg M] [--progress N] ... ", "say an agent's status (Program Status Protocol, OSC 7501): `sbx psp --help`"],
   ["daemon [--once]", "what runs in the background: telemetry and the sessions' push (started at boot; --once does one round)"],
@@ -141,7 +144,7 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
   }
   if (first === "commands") {
     const { values } = strict(argv.slice(1), { json: { type: "boolean" } })
-    if (values.json) print({ commands: GUEST_COMMANDS.map(([usage, summary]) => ({ name: usage.split(" ").filter((w) => /^[a-z0-9]+$/.test(w)).slice(0, usage.startsWith("sessions") || usage.startsWith("s3 ") ? 2 : 1).join(" "), usage: `sbx ${usage}`, summary })) })
+    if (values.json) print({ commands: GUEST_COMMANDS.map(([usage, summary]) => ({ name: usage.split(" ").filter((w) => /^[a-z0-9]+$/.test(w)).slice(0, usage.startsWith("sessions") || usage.startsWith("s3 ") || usage.startsWith("git ") ? 2 : 1).join(" "), usage: `sbx ${usage}`, summary })) })
     else console.log(usage())
     return 0
   }
@@ -255,6 +258,67 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
       return 0
     }
     throw new Usage(`sbx s3 has no command ${JSON.stringify(second ?? "")}: link`)
+  }
+  if (first === "git") {
+    const rest = argv.slice(2)
+    if (second === "status") {
+      const { values, positionals } = strict(rest, { dir: { type: "string" }, json: { type: "boolean" } })
+      if (values.help) return console.log(usage()), 0
+      if (positionals.length) throw new Usage("sbx git status takes no positional arguments (pass --dir DIR for another repo)")
+      const status = gitStatus(str(values.dir))
+      if (values.json) print(status)
+      else console.log(formatGitStatus(status))
+      return 0
+    }
+    if (second === "fetch") {
+      const { values, positionals } = strict(rest, {
+        dir: { type: "string" },
+        deepen: { type: "string" },
+        depth: { type: "string" },
+        unshallow: { type: "boolean" },
+        "all-branches": { type: "boolean" },
+        tags: { type: "boolean" },
+        blobs: { type: "boolean" },
+        checkout: { type: "boolean", short: "c" },
+        json: { type: "boolean" },
+      })
+      if (values.help) return console.log(usage()), 0
+      const parsePosInt = (raw: unknown, flag: string): number | undefined => {
+        if (raw === undefined) return undefined
+        const s = String(raw).trim()
+        if (!/^[1-9]\d*$/.test(s)) throw new Usage(`${flag} must be a positive integer, got ${JSON.stringify(raw)}`)
+        return Number(s)
+      }
+      const deepen = parsePosInt(values.deepen, "--deepen")
+      const depth = parsePosInt(values.depth, "--depth")
+      if (values.unshallow && (deepen !== undefined || depth !== undefined)) {
+        throw new Usage("cannot combine --unshallow with --deepen or --depth")
+      }
+      if (values["all-branches"] && positionals.length) {
+        throw new Usage("cannot pass branch names with --all-branches")
+      }
+      if (values.checkout && positionals.length !== 1) {
+        throw new Usage("--checkout requires exactly one branch name")
+      }
+      for (const b of positionals) {
+        if (!b.trim() || b.startsWith("-") || /\s/.test(b)) throw new Usage(`invalid branch name ${JSON.stringify(b)}`)
+      }
+      const done = gitFetch({
+        ...(str(values.dir) ? { dir: str(values.dir)! } : {}),
+        ...(positionals.length ? { branches: positionals } : {}),
+        ...(deepen !== undefined ? { deepen } : {}),
+        ...(depth !== undefined ? { depth } : {}),
+        ...(values.unshallow ? { unshallow: true } : {}),
+        ...(values["all-branches"] ? { allBranches: true } : {}),
+        ...(values.tags ? { tags: true } : {}),
+        ...(values.blobs ? { blobs: true } : {}),
+        ...(values.checkout ? { checkout: true } : {}),
+      })
+      if (values.json) print(done)
+      else console.log(formatGitFetch(done))
+      return 0
+    }
+    throw new Usage(`sbx git has no command ${JSON.stringify(second ?? "")}: status or fetch`)
   }
   if (first === "spawn") {
     const { values, positionals } = strict(argv.slice(1), {
@@ -382,7 +446,7 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
     }
     return 0
   }
-  throw new Usage(`no command ${JSON.stringify(first)} in the sandbox's sbx: ${GUEST_COMMANDS.map(([c]) => c.split(" ").slice(0, c.startsWith("sessions") || c.startsWith("s3 ") ? 2 : 1).join(" ")).join(", ")}`)
+  throw new Usage(`no command ${JSON.stringify(first)} in the sandbox's sbx: ${GUEST_COMMANDS.map(([c]) => c.split(" ").slice(0, c.startsWith("sessions") || c.startsWith("s3 ") || c.startsWith("git ") ? 2 : 1).join(" ")).join(", ")}`)
 }
 
 interface Row {

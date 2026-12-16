@@ -18,10 +18,10 @@ import { duration, extraRepos, isRepo, isRepoSpec, repoClash, repoDirname, repoS
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
 import type {
-  Awaitable, CommandContext, ExecResult, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SpawnChildContribution, SpawnChildRequest,
+  Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
-import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
+import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import {
   effectiveResourcesOf,
@@ -191,6 +191,8 @@ export interface UpOptions {
    * B`): kept on it, so every wake has them; the profile's `repos` come after. */
   readonly repos?: ReadonlyArray<string>
   readonly branch?: string
+  /** Clone mode override for this sandbox (`full`, `thin`, or `blobless`). */
+  readonly clone?: GitCloneMode
   /** Boot a brand-new sandbox directly from an existing provider snapshot (`sbx up --snapshot`). */
   readonly snapshot?: string
   /** Claim or schedule onto a Nitro reservation pool created with `sbx reserve --key KEY`. */
@@ -461,8 +463,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     // ------------------------------------------------------------ helpers
 
+    const cloneOf = (sandbox: Sandbox): GitCloneMode | undefined => {
+      const fromSandbox = sandbox.plugins.core?.clone
+      if (isGitCloneMode(fromSandbox)) return fromSandbox
+      const fromNotes = notes(sandbox.name).get().clone
+      return isGitCloneMode(fromNotes) ? fromNotes : undefined
+    }
+    const effectiveCloneOf = (sandbox: Sandbox): GitCloneMode => cloneOf(sandbox) ?? settings.git.clone ?? "full"
+
     const info = (sandbox: Sandbox, firstBoot: boolean, unattended = false, skipStart = false): SandboxInfo => {
       const others = extraRepos(sandbox, settings.repos)
+      const clone = cloneOf(sandbox)
       return {
         name: sandbox.name,
         repo: sandbox.repo,
@@ -473,6 +484,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         firstBoot,
         kind: sandbox.kind,
         owner: sandbox.owner,
+        ...(clone ? { clone } : {}),
         ...(scratchOf(sandbox) ? { scratch: true } : {}),
         ...(unattended ? { unattended: true } : {}),
         ...(skipStart ? { skipStart: true } : {}),
@@ -1097,7 +1109,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               ? Effect.fail(fail("the first --repo is the sandbox's main repo, and the others are cloned next to it: give its main repo first"))
             : options.snapshot !== undefined && !options.snapshot.trim()
               ? Effect.fail(fail("snapshot id must not be empty"))
-              : Effect.gen(function* () {
+              : options.clone !== undefined && !isGitCloneMode(options.clone)
+                ? Effect.fail(fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(options.clone)}`))
+                : Effect.gen(function* () {
                   if (options.cpu !== undefined) {
                     yield* Effect.try({ try: () => parseCpu(options.cpu!), catch: asSbx("cpu") })
                   }
@@ -1227,6 +1241,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.repo ? ["--repo", options.repo] : []),
             ...(options.repos ?? []).flatMap((r) => ["--repo", r]),
             ...(options.branch ? ["--branch", options.branch] : []),
+            ...(options.clone ? ["--clone", options.clone] : []),
             ...(options.snapshot !== undefined ? ["--snapshot", options.snapshot] : []),
             ...(options.reserveKey !== undefined ? ["--reserve-key", options.reserveKey] : []),
             ...(options.cpu !== undefined ? ["--cpu", String(options.cpu)] : []),
@@ -1345,6 +1360,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(initialOverride ? { size: toCoreSize(initialOverride) } : {}),
             resources: { cpu: initialRes.cpu, memory_mb: initialRes.memoryMiB },
             ...(options.repos?.length ? { repos: uniqueRepos(options.repos) } : {}),
+            ...(options.clone ? { clone: options.clone } : {}),
             ...(options.scratch ? { scratch: options.scratch.plugin } : {}),
           })
           if (options.snapshot !== undefined) {
@@ -1364,6 +1380,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           return yield* fail(`${name} is a throwaway sandbox the ${scratchOf(sandbox)} plugin made, left over from a command that did not finish: remove it with \`sbx rm ${name} --force ${pctx.profile.flags}\``)
         }
         if ((createdLocally && Object.keys(tags).length) || (options.tags && Object.keys(options.tags).length)) notes(name).set({ tags: tagsOf(tags) })
+        if (!createdLocally && options.clone !== undefined) notes(name).set({ clone: options.clone })
         // More repos for one that exists: kept with the ones it has, cloned from its next boot on.
         sandbox = store.get(name)!
         const added = uniqueRepos(options.repos ?? []).filter((spec) => !reposOf(sandbox!).includes(spec))
@@ -1400,7 +1417,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           options.onFirstBoot?.(false)
           say(`${name} is already awake`)
           if (unseen) return
-          if (added.length) yield* cloneNow(already, added)
+          if (added.length) yield* cloneNow(already, added, effectiveCloneOf(sandbox))
           if (options.waitSetup) yield* waitSetup(name, already)
           // Someone else may have woken it: this machine still needs its way in.
           yield* introduce(sandbox, already, { pair: options.pair ?? false, open: options.open ?? true }, false, sandbox.kind === "preview" && !options.pair)
@@ -2751,11 +2768,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
 
     /** What `up` would create, without creating or minting anything. */
-    const plan = (name: string, options: { repo?: string; repos?: ReadonlyArray<string> } = {}): Effect.Effect<Plan, SbxError> =>
+    const plan = (name: string, options: { repo?: string; repos?: ReadonlyArray<string>; clone?: GitCloneMode } = {}): Effect.Effect<Plan, SbxError> =>
       Effect.gen(function* () {
         if (options.repo !== undefined && !isRepo(options.repo)) return yield* fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`)
         const bad = (options.repos ?? []).find((r) => !isRepoSpec(r))
         if (bad !== undefined) return yield* fail(`a repo is "owner/name" or a git URL, with #BRANCH for a branch of its own, not ${JSON.stringify(bad)}`)
+        if (options.clone !== undefined && !isGitCloneMode(options.clone)) return yield* fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(options.clone)}`)
         const chosen = options.repo ?? settings.repo
         const repo = chosen ? repoUrl(chosen) : null
         const found = store.get(name)
@@ -2767,7 +2785,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         // The repos it would have: the ones it was given before, and these.
         const repos = uniqueRepos([...reposOf(given), ...(options.repos ?? [])])
-        const sandbox: Sandbox = repos.length ? { ...given, plugins: { ...given.plugins, core: { ...given.plugins.core, repos } } } : given
+        const corePatch = { ...(repos.length ? { repos } : {}), ...(options.clone ? { clone: options.clone } : {}) }
+        const sandbox: Sandbox = Object.keys(corePatch).length ? { ...given, plugins: { ...given.plugins, core: { ...given.plugins.core, ...corePatch } } } : given
         const flags = { firstBoot: sandbox.snapshotId === null, planning: true }
         const spec = yield* sandboxSpec(sandbox, flags)
         const bundle: GuestBundle = yield* guestBundle(sandbox, flags)
@@ -2883,16 +2902,22 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * next to the main one), and say how it went. One already there is left as it is. T3 and the
      * other plugins see it as a project of the sandbox from its next boot on.
      */
-    const cloneNow = (instance: ProviderInstance, specs: ReadonlyArray<string>): Effect.Effect<string[], SbxError> =>
+    const cloneNow = (instance: ProviderInstance, specs: ReadonlyArray<string>, mode: GitCloneMode = settings.git.clone ?? "full"): Effect.Effect<string[], SbxError> =>
       Effect.gen(function* () {
+        const cloneFlags =
+          mode === "thin"
+            ? "--depth=1 --single-branch --no-tags"
+            : mode === "blobless"
+              ? "--single-branch --no-tags --filter=blob:none"
+              : "--no-tags"
         const script = [
           "cloned=",
           "for spec in \"$@\"; do",
           '  url=${spec%#*}; branch=; [ "$url" = "$spec" ] || branch=${spec##*#}',
           '  d="/work/$(basename "${url%.git}")"',
           '  if [ -d "$d/.git" ]; then echo "there $d"; continue; fi',
-          '  if git clone --quiet --no-tags ${branch:+--branch "$branch"} -- "$url" "$d" 2>&1 \\',
-          '    || { [ -n "$branch" ] && rm -rf "$d" && git clone --quiet --no-tags -- "$url" "$d" 2>&1 && git -C "$d" checkout -q -b "$branch"; }; then',
+          `  if git clone --quiet ${cloneFlags} \${branch:+--branch "$branch"} -- "$url" "$d" 2>&1 \\`,
+          `    || { [ -n "$branch" ] && rm -rf "$d" && git clone --quiet ${cloneFlags} -- "$url" "$d" 2>&1 && git -C "$d" checkout -q -b "$branch"; }; then`,
           '    echo "cloned $d"',
           "  else",
           '    rm -rf "$d"; echo "failed $url"',
@@ -2948,7 +2973,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             let cloned: string[] | null = null
             if (given.length) {
               const instance = sandbox.status === "awake" ? yield* running(sandbox) : null
-              if (instance) cloned = yield* cloneNow(instance, given)
+              if (instance) cloned = yield* cloneNow(instance, given, effectiveCloneOf(sandbox))
               else say(`${name} is asleep: ${given.length === 1 ? "it is" : "they are"} cloned when it wakes (\`sbx up ${name}\`)`)
             }
             return { repos: next, added: given, removed, cloned }
@@ -3345,6 +3370,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 ...(options.repo ? { repo: options.repo } : {}),
                 ...(options.repos?.length ? { repos: options.repos } : {}),
                 ...(options.branch ? { branch: options.branch } : {}),
+                ...(options.clone ? { clone: options.clone } : {}),
                 scratch: { plugin: plugin.id, image: options.image },
                 pair: false,
                 open: false,

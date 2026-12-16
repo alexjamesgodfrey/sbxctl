@@ -183,7 +183,7 @@ const PLUGIN_COMMANDS: ReadonlyArray<CommandSpec> = [
   pluginCmd("start", "runs ls [--sandbox NAME] [--json]", "list past runs of the profile's start command"),
   pluginCmd("start", "runs show RUN [--json]", "show one run's exit status, log and output files"),
   pluginCmd("image", "image build [--provider P] [--json]", "build the profile's sandbox image now"),
-  pluginCmd("image", "image bake [--repo R] [--branch B] [--provider P] [--json]", "bake an image with the repo cloned and setup run"),
+  pluginCmd("image", "image bake [--repo R] [--branch B] [--clone full|thin|blobless] [--provider P] [--json]", "bake an image with the repo cloned and setup run"),
   pluginCmd("browse", "browse setup [--json]", "set up local browse relay and paired browser"),
   pluginCmd("browse", "browse status [--json]", "show local browse relay and attached sandboxes"),
   pluginCmd("browse", "browse pair [--json]", "pair another browser profile with browse"),
@@ -409,6 +409,7 @@ const completeFlagValue = (
   if (flag === "--file") return { candidates: [{ value: "-", description: "read from stdin" }], directive: DIRECTIVE.FILES }
   if (flag === "--starter") return noFiles(plain(ENUM_SETTINGS["welcome.starter"] ?? [], "welcome layout starter"))
   if (flag === "--branch") return noFiles(plain(readGitBranches(ctx.paths), "git branch"))
+  if (flag === "--clone") return noFiles(plain(ENUM_SETTINGS["git.clone"] ?? [], "git clone mode"))
   if (flag === "--tz") return noFiles(timezoneCandidates())
   if (flag === "--region") return noFiles(plain(AWS_REGIONS, "AWS region"))
   if (flag === "--agent") return noFiles([...AGENT_IDS])

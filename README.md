@@ -258,7 +258,7 @@ Settings that belong to the profile itself rather than to a plugin:
 | Snapshots kept per sandbox (on exe.dev a sandbox's VM is its one snapshot) | `[sandbox] keep_snapshots` | `keepSnapshots` | 2 |
 | Region | `[sandbox] region` | `region` | the provider's choice |
 | Runtime (`"vm"` for a full virtual machine) | `[sandbox] runtime` | `runtime` | the provider's (gVisor on Modal) |
-| Commit author in sandboxes | `[git] name`, `email` | `git` | the broker host's `git config --global` |
+| Commit author and clone mode in sandboxes | `[git] name`, `email`, `clone` (`"full"` \| `"thin"` \| `"blobless"`) | `git` | broker host's `git config`, `"full"` |
 | First-boot welcome (each person's own) | `[welcome] enabled`, `prompt`, `threads` | `welcome` | on, `"hello world"`, threads off |
 | Main repo, and repos cloned next to it | `[sandbox] repo`, `repos` (for one sandbox: `sbx up NAME --repo MAIN --repo OTHER`) | `repo`, `repos` | none |
 | Repo panes | `[repo.<repo>] panes` | `repoPanes` | none |
@@ -904,7 +904,7 @@ starts a new one from the latest snapshot.
 
 | command | what happens |
 | --- | --- |
-| `sbx up NAME [-p P] [--repo URL]... [--branch B] [--provider X] [--tag KEY=VALUE] [--wait-setup] [--no-start]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--repo` more than once: the first is the main repo, the others (`REPO#BRANCH` for a branch of their own) are cloned next to it in `/work` and kept on the sandbox for every wake. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does. `--wait-setup`: wait for setup scripts to finish (and fail if one exits non-zero). `--no-start`: do not run the profile's [start command](#a-start-command) on this boot |
+| `sbx up NAME [-p P] [--repo URL]... [--branch B] [--clone full\|thin\|blobless] [--provider X] [--tag KEY=VALUE] [--wait-setup] [--no-start]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--repo` more than once: the first is the main repo, the others (`REPO#BRANCH` for a branch of their own) are cloned next to it in `/work` and kept on the sandbox for every wake. `--clone`: `full` (default: depth-1 then unshallowed in background), `thin` (depth-1 single-branch without background unshallowing, fetching history/tags/branches lazily via `git` or `sbx git fetch`), or `blobless` (target branch history with historical blobs fetched on demand). `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does. `--wait-setup`: wait for setup scripts to finish (and fail if one exits non-zero). `--no-start`: do not run the profile's [start command](#a-start-command) on this boot |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME [--until TIME]` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s). `--until`: wake again by itself then, once |
 | `sbx wake NAME [--cron "…"] [--at TIME] [--tz ZONE] [--off] [--json]` | when it [wakes by itself](#scheduled-wakes): on a cron line, once at a time, or (`--off`) never. Without those: its schedule; without NAME: every schedule. `sbx wake --due` wakes what is due now, and is what a cron runs every minute |
@@ -1571,6 +1571,7 @@ outside. It is not the sbx on your machine: it can't make or wake sandboxes, and
 | `sbx psp STATE --app A --msg M` | say an agent's status by the Program Status Protocol (OSC 7501) |
 | `sbx mcp` | the sessions commands as an MCP server (every agent has it as `sessions`: `search_sessions`, `list_sessions`, `read_session`) |
 | `sbx daemon` | what runs in the background: telemetry samples and the sessions' push. Started at boot when a plugin asks for it, stopped before a sleep, with a last word from each |
+| `sbx git status`, `sbx git fetch [BRANCH...] [--deepen N] [--unshallow] [--all-branches] [--tags] [--blobs] [-c\|--checkout]` | inspect whether a repo in the sandbox is `thin` / `blobless` (`shallow`, `promisor`, commits, tracked refspecs) and lazily fetch another branch, more commits, tags, or missing blobs on demand |
 | `sbx config`, `sbx version` | what it knows: the sandbox, its profile and repo, its control plane, what plugins asked of it |
 
 It reaches the profile's control plane (`[control] url`; on the control plane itself, `[control]
@@ -1798,6 +1799,15 @@ The id says which layers the image has. A profile that has gained a layer since 
 still works: the layer is added on top, and `sbx plan NAME` and `sbx up` name it. An image built on another
 `base` is refused. sbx never deletes an image; remove old ones at the provider.
 
+### Thin and blobless clones
+
+By default (`[git] clone = "full"`), a new sandbox performs a `--depth=1 --single-branch --no-tags` clone at boot and unshallows all branches, commits, and tags in the background (`post-unshallow.sh`). On large repositories you can skip the background full-history fetch either per profile, in a repo's `.sbxctl/config.toml`, or per sandbox (`sbx up NAME --clone thin`, `sbx image bake --clone thin`):
+
+- **`thin`** (`[git] clone = "thin"`): runs `git clone --depth=1 --single-branch --no-tags` and skips background unshallowing. Only the current state of the target branch (HEAD) is downloaded in a single request; additional history, tags, or other branches can be fetched on demand.
+- **`blobless`** (`[git] clone = "blobless"`): runs `git clone --single-branch --no-tags --filter=blob:none` without unshallowing other branches or historical blobs. Full commit and tree history of the target branch is available locally while historical blobs are fetched lazily on read.
+
+Inside a sandbox, `sbx git status [--json]` shows the clone state and `sbx git fetch` pulls additional branches (`sbx git fetch feat/other --checkout`), history (`--deepen N`, `--depth N`, `--unshallow`), `--all-branches`, `--tags`, or all missing `--blobs` on demand.
+
 ## Repo panes
 
 Long-running commands a repo needs while you work on it, such as a dev server, each in its own Rex pane:
@@ -1826,11 +1836,11 @@ enabled = true
 ```
 
 Off unless turned on (`cache()` in a config written as code). A sandbox starts from an image and has
-nothing an earlier sandbox downloaded. With the cache on, every sandbox of the profile mounts a volume
-of the provider's that outlives them all: it is in no snapshot, `sbx rm` leaves it, and the next sandbox
-finds it as the last one left it. The provider makes the volume the first time it is asked for. Modal
-(a Modal Volume) and local Docker (a named Docker volume) have volumes; on exe.dev and Nitro a profile
-with `[cache]` is refused, with that said. Two things are kept in it:
+nothing an earlier sandbox downloaded. With the cache on, every sandbox of the profile mounts a named
+Docker volume that outlives them all: it is in no snapshot, `sbx rm` leaves it, and the next sandbox
+finds it as the last one left it. Local Docker provides `volumes`; on Modal, exe.dev, and Nitro a
+profile with `[cache]` is refused (because network filesystems like Modal Volumes are slower than
+downloading fresh; use `sbx image bake` on Modal instead). Two things are kept in it:
 
 - **What package managers downloaded** (`pkg_caches`). uv, pip, npm, pnpm, bun and Go's module cache
   are pointed at `pkg/` in it, each through its own setting (`UV_CACHE_DIR`, `PIP_CACHE_DIR`,
@@ -1838,20 +1848,20 @@ with `[cache]` is refused, with that said. Two things are kept in it:
   own environment, so agents, terminals and setup scripts all use it. Go's build cache is left where it
   is: it holds compiled output.
 - **Mirrors of the repos** (`git_mirrors`). After a boot, each of the sandbox's repos is mirrored into
-  `git/` in the background: a bare clone of its branches, fetched again on later boots
-  (`/var/log/sbx-cache-mirror.log`). A new sandbox's clone borrows the objects the mirror has
-  (`git clone --reference-if-able … --dissociate`) and is still a clone of the real remote: which commit
-  a branch is at comes from there, and so does every object the mirror lacks. A mirror that is behind,
-  missing or broken therefore costs time and nothing else, and the clone doesn't depend on it afterwards.
+  `git/` in the background: a bare clone of its branches, fetched and repacked when needed on later
+  boots (`/var/log/sbx-cache-mirror.log`). A new sandbox's clone runs concurrently with boot (`t3`,
+  `docker`) and borrows the objects the mirror has (`git clone --reference-if-able … --dissociate`),
+  while still checking the real remote for current commits and any missing objects. A mirror that is
+  behind, missing or broken costs time and nothing else, and the clone doesn't depend on it afterwards.
 
 **Each person has a part of their own.** A sandbox mounts only `users/<account>` of the volume, the
 account being that of whoever made the sandbox (their user name on their machine, or `SBX_USER`). In a
 profile a team shares, your sandboxes therefore never install or clone from what a teammate's sandbox
 wrote, and can't change theirs. `sbx doctor` says which part is yours. What this does not do:
 
-- It does not keep the volume from anyone with the provider's credentials. They can read and write all
-  of it (`modal volume ls`, `docker run -v`), and who a person is comes from their own machine, so
-  someone who sets `SBX_USER` to your name mounts your part.
+- It does not keep the volume from anyone with access to the host Docker daemon (`docker run -v`), and
+  who a person is comes from their own machine, so someone who sets `SBX_USER` to your name mounts
+  your part.
 - It does not keep your own sandboxes apart. What runs in one of them (a repo's install script, an
   agent) can leave a package or a git object where your next sandbox, for another repo, takes its from.
   That is why a repo's config can't turn the cache on unseen, and a reason to leave it off in a profile
@@ -1863,19 +1873,12 @@ wrote, and can't change theirs. `sbx doctor` says which part is yours. What this
 Nothing is ever run from the volume: it holds downloads and git objects, never programs that a boot
 unpacks.
 
-**Whether it is faster depends on the provider.** Measured on Modal (2 CPUs, django/django, and installs
-of five packages each with uv, npm and bun): without the cache the clone took about 3 s, uv 1.1 to 1.5 s,
-npm 11 to 12 s and bun 1.3 to 1.7 s. With it, in a new sandbox, the clone took 3 to 5 s and
-the first installs took longer, uv 14 to 15 s, npm 31 to 36 s and bun 37 to 54 s, because a Modal Volume
-is a network filesystem whose files are slow the first time a sandbox reads them, slower than Modal's
-downloads. Once read they are as fast as without, or faster (npm 9.5 s). So on Modal turn it on for what
-is slow to fetch or to build, not for ordinary installs, or set `pkg_caches = false` and keep the
-mirrors. On local Docker the volume is a local disk: there a second sandbox cloned in 0.4 s instead of
-0.7 s and installed from the cache without the network (uv 0.2 s instead of 1.4 s, npm 0.6 s instead of
-3.8 s).
+On local Docker the volume is a local disk: a second sandbox clones in ~0.4 s instead of ~0.7 s and
+installs from the cache without the network (e.g. uv 0.2 s instead of 1.4 s, npm 0.6 s instead of 3.8 s).
+On Modal, volumes are a remote network filesystem (`virtiofs`) whose cold per-file latency is slower
+than downloading fresh or running `sbx image bake`, so `[cache]` is not offered there.
 
-To empty it, remove the volume while no sandbox uses it: `modal volume delete sbx-cache -e ENVIRONMENT`,
-or `docker volume rm sbx-cache`. sbx never deletes it.
+To empty it, remove the volume while no sandbox uses it: `docker volume rm sbx-cache`. sbx never deletes it.
 
 ## Docker and the VM runtime
 

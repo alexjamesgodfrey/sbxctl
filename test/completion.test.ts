@@ -393,6 +393,16 @@ describe("completion engine", () => {
       const upBranch = complete(["up", "api", "--branch", "feat/"], 3, { paths: w.paths, refresh: false })
       expect(upBranch.candidates.map((c) => c.value)).toEqual(["feat/tab-complete"])
 
+      // `--clone` and `git.clone` complete `full`, `thin`, `blobless`
+      const upClone = complete(["up", "api", "--clone", ""], 3, { paths: w.paths, refresh: false })
+      expect(upClone.candidates.map((c) => c.value)).toEqual(["full", "thin", "blobless"])
+      const planClone = complete(["plan", "api", "--clone", "t"], 3, { paths: w.paths, refresh: false })
+      expect(planClone.candidates.map((c) => c.value)).toEqual(["thin"])
+      const bakeClone = complete(["image", "bake", "--clone", "b"], 3, { paths: w.paths, refresh: false })
+      expect(bakeClone.candidates.map((c) => c.value)).toEqual(["blobless"])
+      const setGitClone = complete(["profile", "set", "work", "git.clone", ""], 4, { paths: w.paths, refresh: false })
+      expect(setGitClone.candidates.map((c) => c.value)).toEqual(["full", "thin", "blobless"])
+
       // External plugins (`plugin rm` vs `plugin rm --defaults`)
       const plugProf = complete(["plugin", "rm", ""], 2, { paths: w.paths, refresh: false })
       expect(plugProf.candidates.map((c) => c.value)).toEqual(["dotfiles"])

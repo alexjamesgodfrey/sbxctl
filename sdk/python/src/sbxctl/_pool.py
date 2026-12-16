@@ -63,6 +63,7 @@ class SandboxPool:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         wait_setup: bool = False,
@@ -86,6 +87,7 @@ class SandboxPool:
         self.provider = provider
         self.repo = repo
         self.branch = branch
+        self.clone = clone
         self.snapshot = snapshot
         self.reserve_key = reserve_key
         self.wait_setup = wait_setup
@@ -135,6 +137,7 @@ class SandboxPool:
             wait_setup=self.wait_setup,
             pair=False,
             open=False,
+            **({"clone": self.clone} if self.clone is not None else {}),
             **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
         )
         if self.mounts:
@@ -533,6 +536,7 @@ class AsyncSandboxPool:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         wait_setup: bool = False,
@@ -556,6 +560,7 @@ class AsyncSandboxPool:
         self.provider = provider
         self.repo = repo
         self.branch = branch
+        self.clone = clone
         self.snapshot = snapshot
         self.reserve_key = reserve_key
         self.wait_setup = wait_setup
@@ -609,6 +614,7 @@ class AsyncSandboxPool:
                 wait_setup=self.wait_setup,
                 pair=False,
                 open=False,
+                **({"clone": self.clone} if self.clone is not None else {}),
                 **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
             )
             if self.mounts:

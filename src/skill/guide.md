@@ -140,7 +140,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 
 | sandboxes | |
 | --- | --- |
-| `sbx up NAME [--repo R]... [--branch B] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--no-open]` | create it, or wake it ("Create a sandbox for a repo" below) |
+| `sbx up NAME [--repo R]... [--branch B] [--clone full\|thin\|blobless] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--no-open]` | create it, or wake it ("Create a sandbox for a repo" below) |
 | `sbx sleep NAME` | snapshot it and stop it |
 | `sbx rm NAME [--tree]` | delete it for good (`--tree`: descendants first). Ask first (rule 5) |
 | `sbx spawn [PARENT] [--name N] [--prompt TEXT] [--tag KEY=VALUE] [--harness NAME]` | spawn a depth-bounded child sandbox from PARENT (or calling sandbox) |
@@ -259,8 +259,7 @@ shows such a profile with `fromRepo`. While the config is not trusted on this ma
 `config`, `commands`, `version` and `skill` stops and says so. Then it is the person's turn
 (rule 6).
 
-**Slow or many new sandboxes**: `sbx skill show images` says where the time goes, and what a
-prebuilt image, a cache or room held on AWS would cost. Each is the person's decision.
+**Slow or many new sandboxes**: `--clone thin` (`git.clone`) clones HEAD only; `sbx skill show images` says where the time goes, and what a prebuilt image, a cache or AWS room costs (the person's decision).
 
 ### Several repos in one sandbox
 
@@ -404,7 +403,7 @@ Read one when a task is about it. Each is `sbx skill show TOPIC`:
 | `commands` | every command, options, and `--json`; plugin commands; guest `sbx`; TUI keys |
 | `profiles` | set up a configuration someone gave the person; make a profile; another provider; a control plane; secrets; a shared profile |
 | `schedules` | one new sandbox per request (profile endpoints), scheduled wakes and unattended jobs |
-| `images` | faster new sandboxes: a prebuilt image, a cache, room held ahead on AWS |
+| `images` | faster new sandboxes: thin clones, a prebuilt image, a cache, room held ahead on AWS |
 | `config` | the configuration: its layout, every setting, how to change it safely |
 
 ## Report what you did

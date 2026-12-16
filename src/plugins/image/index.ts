@@ -15,7 +15,7 @@
  * sandbox does, with one step of this plugin's that brings the repos to their heads.
  */
 import { orderedSteps } from "../../core/image.ts"
-import type { CommandContext, Finding, ImageSpec, ImageStep, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
+import { isGitCloneMode, type CommandContext, type Finding, type GitCloneMode, type ImageSpec, type ImageStep, type ProfileContext, type SandboxPlugin } from "../../core/plugin.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import clean from "./guest/clean.sh" with { type: "text" }
 import prefetch from "./guest/prefetch.sh" with { type: "text" }
@@ -299,17 +299,23 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
         options: {
           repo: { type: "string", multiple: true, description: "the repo to clone in it, in place of the profile's own; with neither, the image has no repo. Given again: more repos cloned next to it, as `sbx up` takes them (REPO#BRANCH for a branch of its own)" },
           branch: { type: "string", description: "the branch to bake it at" },
+          clone: { type: "string", description: 'how repos are cloned into the baked image: "full", "thin", or "blobless" (default: the profile\'s git.clone)' },
           json: { type: "boolean", description: "print what was baked as JSON" },
         },
         run: async (ctx, { values, positionals }) => {
-          if (positionals.length) throw new Error("usage: sbx image bake [--repo URL]... [--branch B] [--json]")
+          if (positionals.length) throw new Error("usage: sbx image bake [--repo URL]... [--branch B] [--clone full|thin|blobless] [--json]")
+          let clone: GitCloneMode | undefined
+          if (values.clone !== undefined) {
+            if (!isGitCloneMode(values.clone)) throw new Error(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(values.clone)}`)
+            clone = values.clone
+          }
           const given = Array.isArray(values.repo) ? (values.repo as string[]) : typeof values.repo === "string" ? [values.repo] : []
           const t0 = Date.now()
           const spec = whole(ctx.imageSpec())
           ctx.say(`baking an image of profile ${ctx.profile.name} in a sandbox of its own, which is removed afterwards`)
           let setupRan = false
           const taken = await ctx.scratch(
-            { image: spec, ...(given.length ? { repo: given[0]! } : {}), ...(given.length > 1 ? { repos: given.slice(1) } : {}), ...(typeof values.branch === "string" ? { branch: values.branch } : {}) },
+            { image: spec, ...(given.length ? { repo: given[0]! } : {}), ...(given.length > 1 ? { repos: given.slice(1) } : {}), ...(typeof values.branch === "string" ? { branch: values.branch } : {}), ...(clone ? { clone } : {}) },
             async (_sandbox, instance) => {
               // Ready is before the setup scripts, which are the point of baking: wait for them.
               ctx.say("  waiting for the setup scripts")

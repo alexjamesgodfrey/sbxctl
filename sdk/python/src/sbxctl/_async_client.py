@@ -209,6 +209,7 @@ class AsyncSandboxInstance:
         *,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         provider: Optional[str] = None,
         reserve_key: Optional[str] = None,
@@ -228,6 +229,8 @@ class AsyncSandboxInstance:
             params["repo"] = repo
         if branch is not None:
             params["branch"] = branch
+        if clone is not None:
+            params["clone"] = clone
         if snapshot is not None:
             params["snapshot"] = snapshot
         if provider is not None:
@@ -297,6 +300,7 @@ class AsyncSandboxInstance:
         snapshot_id: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         prefix: Optional[str] = None,
@@ -318,6 +322,7 @@ class AsyncSandboxInstance:
             provider=self.provider,
             repo=repo,
             branch=branch,
+            clone=clone,
             snapshot=target_snapshot,
             tags=tags,
             wait_setup=wait_setup,
@@ -787,6 +792,7 @@ class AsyncSandbox:
         pool_max_size: Optional[int] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         wait_setup: bool = False,
         reset_cmd: Optional[str] = None,
@@ -830,6 +836,7 @@ class AsyncSandbox:
         self.pool_max_size = pool_max_size
         self.repo = repo
         self.branch = branch
+        self.clone = clone
         self.snapshot = snapshot
         self.wait_setup = wait_setup
         self.reset_cmd = reset_cmd
@@ -936,6 +943,7 @@ class AsyncSandbox:
                     provider=self.provider,
                     repo=self.repo,
                     branch=self.branch,
+                    clone=self.clone,
                     snapshot=self.snapshot,
                     reserve_key=reserve_key,
                     wait_setup=self.wait_setup,
@@ -1121,6 +1129,7 @@ class AsyncSandbox:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
@@ -1138,6 +1147,7 @@ class AsyncSandbox:
         prov = self._provider(provider)
         eff_repo = self.repo if repo is None else repo
         eff_branch = self.branch if branch is None else branch
+        eff_clone = self.clone if clone is None else clone
         eff_snapshot = self.snapshot if snapshot is None else snapshot
         eff_reserve_key = self._resolve_reserve_key(reserve_key)
         merged_tags = {**(self.tags or {}), **({str(k): str(v) for k, v in tags.items()} if tags else {})}
@@ -1149,6 +1159,8 @@ class AsyncSandbox:
             params["repo"] = eff_repo
         if eff_branch is not None:
             params["branch"] = eff_branch
+        if eff_clone is not None:
+            params["clone"] = eff_clone
         if eff_snapshot is not None:
             params["snapshot"] = eff_snapshot
         if eff_reserve_key is not None:
@@ -1168,6 +1180,7 @@ class AsyncSandbox:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
@@ -1183,6 +1196,7 @@ class AsyncSandbox:
             provider=provider,
             repo=repo,
             branch=branch,
+            clone=clone,
             snapshot=snapshot,
             reserve_key=reserve_key,
             tags=tags,
@@ -1203,6 +1217,7 @@ class AsyncSandbox:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
@@ -1217,6 +1232,7 @@ class AsyncSandbox:
             provider=provider,
             repo=repo,
             branch=branch,
+            clone=clone,
             snapshot=snapshot,
             reserve_key=reserve_key,
             tags=tags,
@@ -1315,6 +1331,7 @@ class AsyncSandbox:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
@@ -1331,6 +1348,7 @@ class AsyncSandbox:
             provider=provider,
             repo=repo,
             branch=branch,
+            clone=clone,
             snapshot=snapshot,
             reserve_key=reserve_key,
             tags=tags,
@@ -1419,6 +1437,7 @@ class AsyncSandbox:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         wait_setup: Optional[bool] = None,
@@ -1443,6 +1462,7 @@ class AsyncSandbox:
             provider=self._provider(provider),
             repo=self.repo if repo is None else repo,
             branch=self.branch if branch is None else branch,
+            clone=self.clone if clone is None else clone,
             snapshot=self.snapshot if snapshot is None else snapshot,
             reserve_key=self._resolve_reserve_key(reserve_key),
             wait_setup=self.wait_setup if wait_setup is None else wait_setup,
@@ -1491,6 +1511,7 @@ class AsyncSandbox:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
@@ -1531,6 +1552,7 @@ class AsyncSandbox:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
@@ -1575,6 +1597,7 @@ class AsyncSandbox:
                 provider=self._provider(provider),
                 repo=self.repo if repo is None else repo,
                 branch=self.branch if branch is None else branch,
+                clone=self.clone if clone is None else clone,
                 snapshot=self.snapshot if snapshot is None else snapshot,
                 reserve_key=reserve_key,
                 tags=merged_tags,

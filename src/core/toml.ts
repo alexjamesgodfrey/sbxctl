@@ -54,6 +54,7 @@ import { fileState } from "../state/file.ts"
 import { nitro } from "../providers/nitro/index.ts"
 import { PROFILE_NAME_RULE } from "./names.ts"
 import { memoizeProfile, missingBase, PROFILE_RE, resolveProfile, type ExternalPluginEntry, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
+import { isGitCloneMode, type GitCloneMode } from "./plugin.ts"
 import { SbxError } from "./provider.ts"
 import { validateConfigTags, type Tags } from "./tags.ts"
 import type { RepoSource } from "./repo.ts"
@@ -219,7 +220,7 @@ export const DEFAULTS: Record<string, Section> = {
   // per_person: each person acts on GitHub as themselves (their `gh auth token`), swapped in at
   // the edge (needs [aws]); otherwise everyone acts with the token in secret.
   github: { enabled: false, secret: "sbx-github", per_person: false },
-  git: { name: "auto", email: "auto" },
+  git: { name: "auto", email: "auto", clone: "full" },
   aws: { enabled: false, role_arn: "", secret: "sbx-aws", region: "us-west-2", intercept: ["amazonaws.com"], bedrock: false },
   edge: { ca_secret: "sbx-edge-ca", memory: 512 },
   rex: {
@@ -281,7 +282,7 @@ export const DEFAULTS: Record<string, Section> = {
   // python:3.12-slim-trixie). prebuilt: the id one of those two commands printed, which new
   // sandboxes then start from ("" builds the image when it is first needed).
   image: { enabled: false, base: "", prebuilt: "" },
-  // A cache that outlives sandboxes: a volume of the provider's (Modal, local Docker), mounted at
+  // A cache that outlives sandboxes: a volume of the provider's (local Docker), mounted at
   // mount_path, that keeps what package managers downloaded (pkg_caches) and bare mirrors of the
   // repos to clone with (git_mirrors). Each person's sandboxes use a part of it of their own.
   cache: { enabled: false, volume: "sbx-cache", mount_path: "/mnt/sbx-cache", git_mirrors: true, pkg_caches: true },
@@ -706,6 +707,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (!Number.isInteger(sandbox.max_depth) || sandbox.max_depth < 0 || sandbox.max_depth > 5) refuse(`[sandbox] max_depth must be an integer between 0 and 5, got ${JSON.stringify(sandbox.max_depth)}`)
   if (!Number.isInteger(sandbox.max_children) || sandbox.max_children < 0 || sandbox.max_children > 32) refuse(`[sandbox] max_children must be an integer between 0 and 32, got ${JSON.stringify(sandbox.max_children)}`)
   if (typeof sandbox.self_resize !== "boolean") refuse(`[sandbox] self_resize is true or false, not ${JSON.stringify(sandbox.self_resize)}`)
+  if (!isGitCloneMode(c.git!.clone)) refuse(`[git] clone is "full", "thin" or "blobless", not ${JSON.stringify(c.git!.clone)}`)
   const rest = c.sleep!
   // The knowledge store, made when something asks for it: the stored sessions, a start command's results.
   let madeStore: KnowledgeStore | undefined
@@ -1085,7 +1087,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     ...(Object.keys(tags).length ? { tags } : {}),
     maxDepth: sandbox.max_depth as number,
     maxChildren: sandbox.max_children as number,
-    git: c.git as { name: string; email: string },
+    git: c.git as { name: string; email: string; clone: GitCloneMode },
     welcome: {
       enabled: c.welcome!.enabled,
       prompt: c.welcome!.prompt,

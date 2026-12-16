@@ -6,11 +6,12 @@
 const text = async (load: Promise<unknown>) => ((await load) as { default: string }).default
 
 const FILES: Record<string, string> = await (async () => {
-  const [mainTs, configTs, apiTs, daemonTs, s3Ts, sessionsTs, mcpTs, telemetryTs, hardwareTs, pspTs, boardTs] = await Promise.all([
+  const [mainTs, configTs, apiTs, daemonTs, gitTs, s3Ts, sessionsTs, mcpTs, telemetryTs, hardwareTs, pspTs, boardTs] = await Promise.all([
     text(import("../../guest/main.ts", { with: { type: "text" } })),
     text(import("../../guest/config.ts", { with: { type: "text" } })),
     text(import("../../guest/api.ts", { with: { type: "text" } })),
     text(import("../../guest/daemon.ts", { with: { type: "text" } })),
+    text(import("../../guest/git.ts", { with: { type: "text" } })),
     text(import("../../guest/s3.ts", { with: { type: "text" } })),
     text(import("../../guest/sessions.ts", { with: { type: "text" } })),
     text(import("../../guest/mcp.ts", { with: { type: "text" } })),
@@ -24,6 +25,7 @@ const FILES: Record<string, string> = await (async () => {
     "config.ts": configTs,
     "api.ts": apiTs,
     "daemon.ts": daemonTs,
+    "git.ts": gitTs,
     "s3.ts": s3Ts,
     "sessions.ts": sessionsTs,
     "mcp.ts": mcpTs,

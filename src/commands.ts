@@ -67,7 +67,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--reserve-key KEY] [--cpu N] [--memory M] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot; --reserve-key targets a keyed nitro reservation; --cpu/--memory set resources on creation or wake) or wake; the first --repo is its main repo, each one after it (REPO#BRANCH for a branch of its own) is cloned next to it and kept for every wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--clone full|thin|blobless] [--snapshot ID] [--reserve-key KEY] [--cpu N] [--memory M] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --clone picks full, thin, or blobless repo cloning; --snapshot forks from an existing snapshot; --reserve-key targets a keyed nitro reservation; --cpu/--memory set resources on creation or wake) or wake; the first --repo is its main repo, each one after it (REPO#BRANCH for a branch of its own) is cloned next to it and kept for every wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--until TIME] [--tz ZONE] [--json]", "snapshot and stop; --until: wake again by itself then, once (as `wake --at`; a cron line it has stays)"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--tree] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "change", "flag", "spawn [PARENT] [--name NAME] [--prompt TEXT] [--tag KEY=VALUE] [--harness NAME] [--wait-setup] [--json]", "spawn a child sandbox bounded by max_depth and max_children, inheriting owner and running plugin spawn hooks"),
@@ -80,7 +80,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
-  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--provider P] [--json]", "what it would be made of (--repo as for up)"),
+  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--clone full|thin|blobless] [--provider P] [--json]", "what it would be made of (--repo and --clone as for up)"),
   command("sandboxes", "change", "no", "run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...", "run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),
