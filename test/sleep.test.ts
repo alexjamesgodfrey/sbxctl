@@ -820,3 +820,38 @@ describe.skipIf(!has("timeout", "1", "true"))("the watchdog", () => {
     expect(watch("lifetime 84000 -").slept).toBe("lifetime limit (awake 1400m)")
   })
 })
+
+describe("the watchdog exit on cleanup", () => {
+  test("exits cleanly without log errors when /run/sbx/sleep/verdict.sh is removed", async () => {
+    const root = sandboxRoot()
+    mkdirSync(join(root, "run/sleep"), { recursive: true })
+    mkdirSync(join(root, "log"))
+    writeFileSync(join(root, "run/sleep/verdict.sh"), "#!/bin/bash\necho \"busy 0 t3\"\n", { mode: 0o755 })
+    writeFileSync(join(root, "run/sleep.sh"), "#!/bin/bash\ntrue\n", { mode: 0o755 })
+    const script = moved(join(PLUGIN, "watchdog.sh"), root).replaceAll("/var/log", join(root, "log")).replace('sleep "${SBX_SLEEP_CHECK_SECONDS:-60}"', "sleep 0.1")
+    const env = { PATH: process.env.PATH ?? "", SBX_SLEEP_IDLE_SECONDS: "1800", SBX_SLEEP_IGNORE: "pane:dev", SBX_SLEEP_CHECK_SECONDS: "60" }
+    const proc = spawn("bash", ["-c", script], { env, stdio: "ignore" })
+    try {
+      const logPath = join(root, "log/sbx-sleep.log")
+      const deadline = Date.now() + 3000
+      while (!existsSync(logPath) || !readFileSync(logPath, "utf8").includes("watching:")) {
+        if (Date.now() > deadline) throw new Error("timed out waiting for watchdog startup log")
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      rmSync(join(root, "run/sleep"), { recursive: true, force: true })
+      const code = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("watchdog did not exit after verdict.sh removal")), 3000)
+        proc.once("close", (c) => {
+          clearTimeout(timer)
+          resolve(c)
+        })
+      })
+      expect(code).toBe(0)
+      const log = readFileSync(logPath, "utf8")
+      expect(log).not.toContain("No such file or directory")
+      expect(log).not.toContain("verdict.sh")
+    } finally {
+      proc.kill("SIGKILL")
+    }
+  })
+})

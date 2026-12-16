@@ -1050,6 +1050,119 @@ describe("sleep", () => {
     expect(provider.snapshots.has("im-1")).toBe(true)
     expect(store.get("api")!.snapshotId).toBe("im-1")
   })
+
+  test("emits phase markers during sleep (with and without beforeSleep or stopAndSnapshot)", async () => {
+    const { engine } = await setup()
+    await run(engine.up("api"))
+    said.length = 0
+    await run(engine.sleep("api"))
+    expect(said).toContain("sleeping api")
+    expect(said).not.toContain("  saving state")
+    expect(said.slice(said.indexOf("sleeping api"))).toEqual([
+      "sleeping api",
+      "  stopping services",
+      "  snapshotting filesystem",
+      "  stopping instance",
+      expect.stringMatching(/^api asleep \(snapshot im-1, \d+s\)$/),
+    ])
+
+    const hookPlugin: SandboxPlugin = { id: "tidy", kind: "client", beforeSleep: () => {} }
+    const withHook = await setup([hookPlugin])
+    await run(withHook.engine.up("api"))
+    said.length = 0
+    await run(withHook.engine.sleep("api"))
+    expect(said.indexOf("  saving state")).toBeGreaterThan(said.indexOf("sleeping api"))
+    expect(said.indexOf("  stopping services")).toBeGreaterThan(said.indexOf("  saving state"))
+
+    const provider = fakeProvider()
+    const wrapCombined = (inst: ProviderInstance): ProviderInstance => ({
+      ...inst,
+      stopAndSnapshot: inst.exec("[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*").pipe(Effect.andThen(inst.snapshot)),
+    })
+    const { engine: combinedEngine } = await setup([], {
+      provider: overrideProvider(provider, (svc) => ({
+        create: (req, opts) => svc.create(req, opts).pipe(Effect.map(wrapCombined)),
+        find: (id) => svc.find(id).pipe(Effect.map((inst) => (inst ? wrapCombined(inst) : null))),
+      })),
+    })
+    await run(combinedEngine.up("api"))
+    said.length = 0
+    await run(combinedEngine.sleep("api"))
+    expect(said).toEqual([
+      "sleeping api",
+      "  stopping services and snapshotting filesystem",
+      "  stopping instance",
+      expect.stringMatching(/^api asleep \(snapshot im-1, \d+s\)$/),
+    ])
+  })
+
+  test("emits periodic heartbeats for slow stop steps, beforeSleep hooks, and snapshots, and stops ticking afterward", async () => {
+    const waitForSaid = async (line: string, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs
+      while (!said.includes(line)) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${JSON.stringify(line)} in ${JSON.stringify(said)}`)
+        await new Promise((r) => setTimeout(r, 2))
+      }
+    }
+
+    const provider = fakeProvider()
+    let slowMode: "sleep" | "snapshot" = "sleep"
+    const wrapInst = (inst: ProviderInstance): ProviderInstance => ({
+      ...inst,
+      exec: (command, execOpts) => {
+        if (slowMode === "sleep" && command.includes("/run/sbx/stop.sh")) {
+          return Effect.promise(async () => {
+            execOpts?.onStdout?.("S:docker\n")
+            await waitForSaid("  still stopping services (docker, 15s)")
+            execOpts?.onStdout?.("stopped\n")
+            return { code: 0, stdout: "S:docker\nstopped\n", stderr: "" }
+          })
+        }
+        return inst.exec(command, execOpts)
+      },
+      snapshot: Effect.promise(() =>
+        waitForSaid(slowMode === "sleep" ? "  still snapshotting filesystem (30s)" : "  still snapshotting filesystem (15s)"),
+      ).pipe(Effect.andThen(inst.snapshot)),
+    })
+    const slowPlugin: SandboxPlugin = {
+      id: "slow",
+      kind: "client",
+      beforeSleep: async () => {
+        await waitForSaid("  still saving state (slow, 15s)")
+      },
+    }
+    const { engine } = await setup([slowPlugin], {
+      provider: overrideProvider(provider, (svc) => ({
+        create: (req, opts) => svc.create(req, opts).pipe(Effect.map(wrapInst)),
+        find: (id) => svc.find(id).pipe(Effect.map((inst) => (inst ? wrapInst(inst) : null))),
+      })),
+    })
+
+    await run(engine.up("api"))
+    said.length = 0
+    await run(engine.sleep("api"))
+
+    expect(said).toContain("  still saving state (slow, 15s)")
+    expect(said).toContain("  still stopping services (docker, 15s)")
+    const hb15 = said.indexOf("  still snapshotting filesystem (15s)")
+    const hb30 = said.indexOf("  still snapshotting filesystem (30s)")
+    expect(hb15).toBeGreaterThan(-1)
+    expect(hb30).toBeGreaterThan(hb15)
+
+    const countBefore = said.filter((l) => l.startsWith("  still ")).length
+    await new Promise((r) => setTimeout(r, 25))
+    expect(said.filter((l) => l.startsWith("  still ")).length).toBe(countBefore)
+
+    // Live `sbx snapshot` also announces and emits heartbeats without duplicating the phase line.
+    await run(engine.up("api"))
+    slowMode = "snapshot"
+    said.length = 0
+    const live = await run(engine.snapshot("api"))
+    expect(said).toContain("snapshotting api")
+    expect(said).not.toContain("  snapshotting filesystem")
+    expect(said).toContain("  still snapshotting filesystem (15s)")
+    expect(said.some((l) => new RegExp(`^snapshotted api \\(${live.snapshotId}, \\d+s\\)$`).test(l))).toBe(true)
+  })
 })
 
 describe("waking", () => {

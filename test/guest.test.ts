@@ -943,3 +943,50 @@ fi
     expect(ver.stdout.trim()).toBe("2.0.0")
   })
 })
+
+describe("stop.sh (core/guest/stop.sh)", () => {
+  const stopScript = readFileSync(join(import.meta.dir, "../src/core/guest/stop.sh"), "utf8")
+
+  test("streams S:<step> markers for stop.d steps and sync, respects --no-sync, logs timings, and stays idempotent", () => {
+    const setupStopDir = () => {
+      const root = newRoot()
+      const runDir = join(root, "run")
+      const logDir = join(root, "log")
+      const binDir = join(root, "bin")
+      mkdirSync(join(runDir, "stop.d"), { recursive: true })
+      mkdirSync(logDir, { recursive: true })
+      mkdirSync(binDir, { recursive: true })
+      if (spawnSync("flock", ["--version"], { stdio: "ignore" }).status !== 0) {
+        writeFileSync(join(binDir, "flock"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+      }
+      writeFileSync(join(runDir, "stop.d", "10-t3.sh"), `echo t3 > '${root}/ran-t3'\n`, { mode: 0o700 })
+      writeFileSync(join(runDir, "stop.d", "40-docker.sh"), `echo docker > '${root}/ran-docker'\n`, { mode: 0o700 })
+      const relocated = stopScript.replaceAll("/run/sbx", runDir).replaceAll("/var/log", logDir)
+      writeFileSync(join(runDir, "stop.sh"), relocated, { mode: 0o700 })
+      return { root, runDir, logDir, env: { PATH: `${binDir}:${process.env.PATH ?? ""}` } }
+    }
+
+    const normal = setupStopDir()
+    const first = spawnSync("bash", [join(normal.runDir, "stop.sh")], { encoding: "utf8", env: normal.env })
+    expect({ status: first.status, stderr: first.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(first.stdout.trim().split("\n")).toEqual(["S:t3", "S:docker", "S:sync", "stopped"])
+    expect(existsSync(join(normal.runDir, "stopping"))).toBe(true)
+    expect(existsSync(join(normal.runDir, "stopped"))).toBe(true)
+    expect(readFileSync(join(normal.root, "ran-t3"), "utf8").trim()).toBe("t3")
+    expect(readFileSync(join(normal.root, "ran-docker"), "utf8").trim()).toBe("docker")
+    const log = readFileSync(join(normal.logDir, "sbx-stop.log"), "utf8")
+    expect(log).toContain(" t3\n")
+    expect(log).toContain(" docker\n")
+    expect(log).toContain(" stopped\n")
+
+    rmSync(join(normal.root, "ran-t3"))
+    const second = spawnSync("bash", [join(normal.runDir, "stop.sh")], { encoding: "utf8", env: normal.env })
+    expect({ status: second.status, stdout: second.stdout, stderr: second.stderr }).toEqual({ status: 0, stdout: "stopped\n", stderr: "" })
+    expect(existsSync(join(normal.root, "ran-t3"))).toBe(false)
+
+    const noSync = setupStopDir()
+    const third = spawnSync("bash", [join(noSync.runDir, "stop.sh"), "--no-sync"], { encoding: "utf8", env: noSync.env })
+    expect({ status: third.status, stderr: third.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(third.stdout.trim().split("\n")).toEqual(["S:t3", "S:docker", "stopped"])
+  })
+})

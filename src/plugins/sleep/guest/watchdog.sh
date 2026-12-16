@@ -11,9 +11,9 @@ minutes() { echo "$(( $1 / 60 ))m"; }
 
 say "watching: sleeps after $(minutes "$SBX_SLEEP_IDLE_SECONDS") without use${SBX_SLEEP_IGNORE:+, not counting $SBX_SLEEP_IGNORE}"
 previous=""
-while [ ! -e /run/sbx/stopping ]; do
+while [ ! -e /run/sbx/stopping ] && [ -x /run/sbx/sleep/verdict.sh ]; do
   sleep "${SBX_SLEEP_CHECK_SECONDS:-60}"
-  [ -e /run/sbx/stopping ] && break
+  if [ -e /run/sbx/stopping ] || [ ! -x /run/sbx/sleep/verdict.sh ]; then break; fi
   read -r state seconds source < <(/run/sbx/sleep/verdict.sh) || continue
   case $state in
     busy) summary="in use: $source"; reason="" ;;

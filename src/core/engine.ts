@@ -7,7 +7,7 @@
  * the profile's plugins, through the hooks in plugin.ts.
  */
 import { randomBytes } from "node:crypto"
-import { Cause, Deferred, Duration, Effect, Exit, Schedule } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Schedule } from "effect"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
@@ -110,6 +110,37 @@ const lineStreamer = (onLine: (line: string) => void) => {
   }
   return { onStdout: push, flush }
 }
+
+const PROGRESS_HEARTBEAT_SECONDS = 15
+
+/** Announce a potentially slow phase and emit elapsed-time heartbeats while it runs. */
+const trackProgress = <A, E, R>(
+  label: string,
+  effect: (setStep: (step: string | undefined) => void) => Effect.Effect<A, E, R>,
+  options: { readonly announce?: boolean } = {},
+): Effect.Effect<A, E, R> =>
+  Effect.gen(function* () {
+    if (options.announce !== false) say(`  ${label}`)
+    const started = Date.now()
+    let ticks = 0
+    let current: string | undefined
+    const ticker = yield* Effect.forkChild(
+      Effect.forever(
+        Effect.sleep(`${PROGRESS_HEARTBEAT_SECONDS} seconds`).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              ticks += 1
+              const elapsed = Math.max(ticks * PROGRESS_HEARTBEAT_SECONDS, Math.floor((Date.now() - started) / 1000))
+              say(`  still ${label} (${current ? `${current}, ` : ""}${elapsed}s)`)
+            }),
+          ),
+        ),
+      ),
+    )
+    return yield* effect((step) => {
+      current = step
+    }).pipe(Effect.ensuring(Fiber.interrupt(ticker)))
+  })
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : typeof cause === "string" ? cause : JSON.stringify(cause)).split("\n")[0]!.slice(0, 400)
 const asSbx = (what: string) => (cause: unknown) => (cause instanceof SbxError ? cause : fail(`${what}: ${text(cause)}`, cause))
@@ -1833,25 +1864,42 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const t0 = Date.now()
         say(`sleeping ${name}${reason ? ` (${reason})` : ""}`)
         const part = partOf(sandbox)
-        yield* eachSoft("before sleep", (p) => (part(p) && p.beforeSleep ? lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))) : undefined))
+        if (plugins.some((p) => part(p) && p.beforeSleep)) {
+          yield* trackProgress("saving state", (setStep) =>
+            eachSoft("before sleep", (p) =>
+              part(p) && p.beforeSleep
+                ? Effect.sync(() => setStep(p.id)).pipe(
+                    Effect.andThen(lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance)))),
+                  )
+                : undefined,
+            ),
+          )
+        }
         const t1 = Date.now()
         let t2 = t1
         yield* sharing.holding(name)
         notes(name).set({ stopping: instance.id })
         yield* sharing.flush(name)
         const taken = yield* finishing(instance.stopAndSnapshot
-          ? instance.stopAndSnapshot!.pipe(Effect.result)
+          ? trackProgress("stopping services and snapshotting filesystem", () => instance.stopAndSnapshot!).pipe(Effect.result)
           : Effect.gen(function* () {
               // Stopping cleanly is best effort. If it can't be confirmed (the connection dropped, e.g.
               // because this machine slept mid-way), the snapshot is still taken: an instance must never
               // be left running with its services half-stopped.
-              const stopRes = yield* instance
-                .exec("[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", { timeoutSeconds: 180 })
-                .pipe(Effect.catch((e) => Effect.sync(() => (say(`warning: couldn't confirm a clean stop (${e.message}); snapshotting anyway`), null))))
+              const stopRes = yield* trackProgress("stopping services", (setStep) => {
+                const stream = lineStreamer((line) => {
+                  if (line.startsWith("S:")) setStep(line.slice(2) || undefined)
+                  else if (line === "stopped") setStep(undefined)
+                })
+                return instance
+                  .exec("[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", { timeoutSeconds: 180, onStdout: stream.onStdout })
+                  .pipe(Effect.catch((e) => Effect.sync(() => (say(`warning: couldn't confirm a clean stop (${e.message}); snapshotting anyway`), null))))
+              })
               t2 = Date.now()
               yield* sharing.holding(name)
               const stopConfirmed = stopRes !== null && stopRes.code === 0 && stopRes.stdout.split(/\r?\n/).some((line) => line.trim() === "stopped")
-              return yield* (stopConfirmed && instance.snapshotSynced ? instance.snapshotSynced : instance.snapshot).pipe(Effect.result)
+              const snap = stopConfirmed && instance.snapshotSynced ? instance.snapshotSynced : instance.snapshot
+              return yield* trackProgress("snapshotting filesystem", () => snap).pipe(Effect.result)
             }))
         if (taken._tag === "Failure") {
           // It may have put itself to sleep in the meantime, which is just as good.
@@ -1864,7 +1912,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // Recorded as soon as it exists: if stopping or pruning fails below, the next wake still
         // restores this snapshot and not an older one.
         const older = keep(sandbox, snapshot)
-        yield* finishing(instance.terminate)
+        yield* finishing(trackProgress("stopping instance", () => instance.terminate))
         store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
         notes(name).set({ stopping: undefined })
         clearBoot(name)
@@ -2140,7 +2188,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   return yield* fail(`the ${provider.name} provider does not support snapshots`)
                 }
                 const t0 = Date.now()
-                const snapshotId = yield* instance.snapshot
+                say(`snapshotting ${name}`)
+                const snapshotId = yield* trackProgress("snapshotting filesystem", () => instance.snapshot, { announce: false })
                 const older = keep(sandbox, snapshotId)
                 yield* prune(name, older)
                 say(`snapshotted ${name} (${snapshotId}, ${Math.round((Date.now() - t0) / 1000)}s)`)
