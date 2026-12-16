@@ -405,6 +405,17 @@ async def main() -> None:
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", 443, ssl_context=certs.server_context()).start()
     await web.TCPSite(runner, "127.0.0.1", 8080).start()  # plain HTTP for local health checks only
+    if "github.com" in GITHUB:
+        async def _warm_github() -> None:
+            try:
+                certs.context_for("github.com")
+                assert gw.session is not None
+                async with gw.session.head("https://github.com/", allow_redirects=False):
+                    pass
+            except Exception:  # noqa: BLE001
+                pass
+
+        asyncio.create_task(_warm_github())
     log.info("ready ip=%s intercept=%s", ip, INTERCEPT)
     await asyncio.Event().wait()
 

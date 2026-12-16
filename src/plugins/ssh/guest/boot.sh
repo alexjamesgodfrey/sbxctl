@@ -40,7 +40,7 @@ CONF
 install -d -m 755 /run/sbx-lend
 for lend in ${SBX_LENDS:-}; do install -d -o root -g sbx -m 1770 "/run/sbx-lend/$lend"; done
 ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A >/dev/null
-pkill -x sshd 2>/dev/null || true
+[ "${SBX_FIRST_BOOT:-0}" = "1" ] || pkill -x sshd 2>/dev/null || true
 /usr/sbin/sshd -E /var/log/sshd.log || fail "sshd did not start (see /var/log/sshd.log)"
 
 # What the sandbox's own processes get from it, for people's sessions too: sshd starts those with

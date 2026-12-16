@@ -285,7 +285,8 @@ if ! t3_wait_edge 60; then
   T3_EDGE_LATE=1
   echo "[sbx] warning: the edge CA is still being refreshed after 60s; starting t3 now, and again once it is done if the CA changed"
 fi
-T3_CA_SUM=$(cksum < /etc/ssl/certs/ca-certificates.crt 2>/dev/null || true)
+T3_CA_SUM=""
+[ "$T3_EDGE_LATE" = 1 ] && T3_CA_SUM=$(cksum < /etc/ssl/certs/ca-certificates.crt 2>/dev/null || true)
 state starting-t3
 if [ "$T3_USE_LAUNCHER" = "1" ] && [ "${SBX_T3_DIRECT_SERVE:-0}" != "1" ]; then
   setsid bash -c 'cd /work 2>/dev/null || cd /root; fallback="$1"; while [ ! -e /run/sbx/stopping ]; do ver=$(jq -r ".activeVersion // empty" /root/.t3/runtime/service-state.json 2>/dev/null || true); bin="$fallback"; [ -n "$ver" ] && [ -x "/root/.t3/runtime/versions/$ver/t3" ] && bin="/root/.t3/runtime/versions/$ver/t3"; T3CODE_HOME=/root/.t3 "$bin" __service-launcher >>/var/log/t3.log 2>&1 & echo $! > /run/sbx/t3-serve.pid; wait $!; [ -e /run/sbx/stopping ] && break; [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }; echo "[sbx] t3 exited; restarting"; sleep 2; done' _ "$T3_BIN" 3>&- </dev/null >/dev/null 2>&1 &

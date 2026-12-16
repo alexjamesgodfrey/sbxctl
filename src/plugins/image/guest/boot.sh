@@ -11,9 +11,10 @@ if [ -f /run/sbx/bg/image-prefetch.pid ]; then
     [ -z "$_st" ] || [ "$_st" = Z ] || [ "$_st" = X ] && break
     sleep 0.01
   done
-  rm -f /run/sbx/bg/image-prefetch.pid
+  rm -f /run/sbx/bg/image-prefetch.pid /var/lib/sbx/baked /run/sbx/image-prefetch-started /run/sbx/image-prefetch-done
 elif [ -e /var/lib/sbx/baked ]; then
   if [ -f /run/sbx/image/update-repos.sh ]; then
     . /run/sbx/image/update-repos.sh
   fi
+  rm -f /var/lib/sbx/baked /run/sbx/image-prefetch-started /run/sbx/image-prefetch-done
 fi
