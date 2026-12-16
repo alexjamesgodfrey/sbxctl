@@ -737,6 +737,7 @@ source = ${JSON.stringify(plugDir)}
     expect(res.status).toBe(200)
     const body = (await res.json()) as { marks: Record<string, unknown>; images: Record<string, string>; plugins: Record<string, any> }
     expect(body.marks.codex).toBeDefined()
+    expect(body.marks.tags).toBeDefined()
     expect(body.plugins["acme-agent"]).toEqual({
       displayName: "Acme Agent",
       markSvg: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>',
@@ -750,31 +751,45 @@ source = ${JSON.stringify(plugDir)}
   }
 })
 
-describe("sandbox team resolution and configuration precedence", () => {
-  test("validates [sandbox] team and rootFromInput team settings", () => {
+describe("config [tags] dashboard resolution, precedence, and API edits", () => {
+  test("validates [tags] in TOML and rootFromInput", () => {
     const dir = mkdtempSync(join(TMP, "team-val-"))
     const badTomlType = join(dir, "bad-type.toml")
-    writeFileSync(badTomlType, '[profiles.p.modal]\nprofile = "m"\n[profiles.p.ssh]\nenabled = true\n[profiles.p.sandbox]\nteam = 123\n')
-    expect(() => tomlRoot(badTomlType).profile("p")).toThrow("[sandbox] team must be a string")
+    writeFileSync(badTomlType, '[profiles.p.modal]\nprofile = "m"\n[profiles.p.ssh]\nenabled = true\n[profiles.p.tags]\nteam = 123\n')
+    expect(() => tomlRoot(badTomlType).profile("p")).toThrow("must be a string")
+
+    const badTomlTable = join(dir, "bad-table.toml")
+    writeFileSync(badTomlTable, '[profiles.p.modal]\nprofile = "m"\n[profiles.p.ssh]\nenabled = true\n[profiles.p.tags]\nacme.team = "infra"\n')
+    expect(() => tomlRoot(badTomlTable).profile("p")).toThrow("quote dotted tag keys in TOML")
 
     const badTomlCtrl = join(dir, "bad-ctrl.toml")
-    writeFileSync(badTomlCtrl, '[profiles.p.modal]\nprofile = "m"\n[profiles.p.ssh]\nenabled = true\n[profiles.p.sandbox]\nteam = "a\\nb"\n')
-    expect(() => tomlRoot(badTomlCtrl).profile("p")).toThrow("[sandbox] team must be one line of text")
+    writeFileSync(badTomlCtrl, '[profiles.p.modal]\nprofile = "m"\n[profiles.p.ssh]\nenabled = true\n[profiles.p.tags]\nteam = "a\\nb"\n')
+    expect(() => tomlRoot(badTomlCtrl).profile("p")).toThrow("one line of text")
+
+    const badTomlReserved = join(dir, "bad-reserved.toml")
+    writeFileSync(badTomlReserved, '[profiles.p.modal]\nprofile = "m"\n[profiles.p.ssh]\nenabled = true\n[profiles.p.tags]\n"sbx.parent" = "root"\n')
+    expect(() => tomlRoot(badTomlReserved).profile("p")).toThrow("reserved by sbx")
 
     expect(() =>
       rootFromInput(join(dir, "bad-code-type.ts"), {
-        profiles: { p: { provider: fakeProvider().definition, team: 123 as unknown as string } },
+        profiles: { p: { provider: fakeProvider().definition, tags: { team: 123 as unknown as string } } },
       }).profile("p"),
-    ).toThrow("team must be a string")
+    ).toThrow("must be a string")
 
     expect(() =>
       rootFromInput(join(dir, "bad-code-ctrl.ts"), {
-        profiles: { p: { provider: fakeProvider().definition, team: "a\nb" } },
+        profiles: { p: { provider: fakeProvider().definition, tags: { team: "a\nb" } } },
       }).profile("p"),
-    ).toThrow("team must be one line of text")
+    ).toThrow("one line of text")
+
+    expect(() =>
+      rootFromInput(join(dir, "bad-code-reserved.ts"), {
+        profiles: { p: { provider: fakeProvider().definition, tags: { "sbx.depth": "1" } } },
+      }).profile("p"),
+    ).toThrow("reserved by sbx")
   })
 
-  test("resolves team precedence (tag > live team setting > profile > defaults > SBX_DASHBOARD_TEAM > null) and hides team card by default", async () => {
+  test("resolves [tags] defaults, precedence, live updates, PATCH /v1/profiles, and mergeSandboxes tag backfill", async () => {
     const dir = mkdtempSync(join(TMP, "team-prec-"))
     const state = fileState({ path: join(dir, "state") })
     const makeRecord = (name: string, profile: string, tags?: Record<string, string>) =>
@@ -793,7 +808,7 @@ describe("sandbox team resolution and configuration precedence", () => {
       )
     await Promise.all([
       makeRecord("box-inherited", "inherited"),
-      makeRecord("box-override", "overridden"),
+      makeRecord("box-override", "overridden", { cost_center: "own-99" }),
       makeRecord("box-cleared", "cleared"),
       makeRecord("box-tagged", "inherited", { team: "ml" }),
     ])
@@ -882,7 +897,7 @@ profile = "m"
         envServed.stop()
       }
 
-      // 3. [defaults.sandbox] team, [profiles.X.sandbox] team, team = "" clearing, and live team settings override
+      // 3. [defaults.tags], [profiles.X.tags], "" clearing, live team settings, and PATCH /v1/profiles
       delete process.env.SBX_DASHBOARD_TEAM
       const cfgFile = join(dir, "configured.toml")
       writeFileSync(
@@ -895,12 +910,16 @@ path = ${JSON.stringify(join(dir, "state"))}
 enabled = true
 [defaults.modal]
 profile = "m"
-[defaults.sandbox]
+[defaults.tags]
 team = "core"
+env = "prod"
+cost_center = "cc-0"
+"acme.team" = "base"
 [profiles.inherited]
-[profiles.overridden.sandbox]
+[profiles.overridden.tags]
 team = "infra"
-[profiles.cleared.sandbox]
+"acme.team" = "override"
+[profiles.cleared.tags]
 team = ""
 `,
       )
@@ -920,15 +939,27 @@ team = ""
       try {
         const base = `http://127.0.0.1:${cfgServed.server.port}`
         const initial = (await (await fetch(`${base}/v1/dashboard/sandboxes`)).json()) as { sandboxes: MonitoredSandbox[] }
+        const initialByName = Object.fromEntries(initial.sandboxes.map((s) => [s.name, s]))
         expect(Object.fromEntries(initial.sandboxes.map((s) => [s.name, s.team]))).toEqual({
           "box-inherited": "core",
           "box-override": "infra",
           "box-cleared": "fallback-env",
           "box-tagged": "ml",
         })
+        expect(initialByName["box-override"]!.tags).toEqual({
+          "acme.team": "override",
+          cost_center: "own-99",
+          env: "prod",
+          team: "infra",
+        })
+        expect(initialByName["box-cleared"]!.tags).toEqual({
+          "acme.team": "base",
+          cost_center: "cc-0",
+          env: "prod",
+        })
 
         // Live control-plane team setting overrides config
-        await writeTeamSetting(state, "inherited", "ada", "sandbox.team", "live-team")
+        await writeTeamSetting(state, "inherited", "ada", "tags.team", "live-team")
         const updated = (await (await fetch(`${base}/v1/dashboard/sandboxes`)).json()) as { sandboxes: MonitoredSandbox[] }
         expect(Object.fromEntries(updated.sandboxes.map((s) => [s.name, s.team]))).toEqual({
           "box-inherited": "live-team",
@@ -940,7 +971,7 @@ team = ""
         cfgServed.stop()
       }
 
-      // Verify team = "" clears [defaults.sandbox] team to null when SBX_DASHBOARD_TEAM is unset
+      // Verify team = "" clears [defaults.tags] team to null when SBX_DASHBOARD_TEAM is unset
       const clearedServed = serve({
         root: tomlRoot(cfgFile),
         host: "127.0.0.1",
@@ -960,9 +991,129 @@ team = ""
       } finally {
         clearedServed.stop()
       }
+
+      // Verify mergeSandboxes backfills missing tags from sbx-state onto deduplicated sbx-tracking items
+      const tracking = normalizeTrackingItem({
+        sandbox_id: "trk-1",
+        name: "box-dup",
+        type: "dev",
+        owner: "ada",
+        status: "running",
+        tags: { team: "trk-team" },
+      })!
+      const stateDup = normalizeSandbox(sampleSandbox({ name: "box-dup" }), {
+        defaultTags: { team: "state-team", env: "prod", project: "web" },
+      })
+      const merged = mergeSandboxes([tracking], [stateDup])
+      expect(merged).toHaveLength(1)
+      expect(merged[0]!.tags).toEqual({ env: "prod", project: "web", team: "trk-team" })
     } finally {
       if (beforeEnv === undefined) delete process.env.SBX_DASHBOARD_TEAM
       else process.env.SBX_DASHBOARD_TEAM = beforeEnv
+    }
+  })
+
+  test("authenticated admin PATCH /v1/profiles updates [tags] in state and reflects in dashboard and GET /v1/profiles", async () => {
+    const dir = mkdtempSync(join(TMP, "team-auth-patch-"))
+    const state = fileState({ path: join(dir, "state") })
+    await state.put(
+      "sandbox/overridden/box-override",
+      JSON.stringify({
+        v: 1,
+        by: "ada",
+        at: 1765001000,
+        sandbox: sampleSandbox({ name: "box-override", profile: "overridden", plugins: { core: { provider: "fake" } } }),
+      }),
+    )
+    const authCfgFile = join(dir, "auth-config.toml")
+    writeFileSync(
+      authCfgFile,
+      `default_profile = "overridden"
+[defaults.state]
+provider = "file"
+path = ${JSON.stringify(join(dir, "state"))}
+[defaults.ssh]
+enabled = true
+[defaults.modal]
+profile = "m"
+[defaults.auth]
+provider = "oidc"
+issuer = ${JSON.stringify(issuerOrigin)}
+client_id = "sbx-cli"
+admins = ["ada@example.com"]
+[defaults.tags]
+team = "core"
+[profiles.overridden]
+`,
+    )
+    const served = serve({
+      root: tomlRoot(authCfgFile),
+      host: "127.0.0.1",
+      port: 0,
+      say: () => {},
+      wakeEveryMs: 0,
+      catalog: null,
+      dashboard: true,
+      dashboardDb: ":memory:",
+      dashboardSnapshotMs: 0,
+      trackingReader: null,
+    })
+    try {
+      const base = `http://127.0.0.1:${served.server.port}`
+      const token = await makeToken("sbx-cli", "ada@example.com")
+      const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" }
+
+      const patchSet = await fetch(`${base}/v1/profiles/overridden`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ set: { "tags.owner_group": "platform", "tags.acme.tier": "1" } }),
+      })
+      expect(patchSet.status).toBe(200)
+
+      const getProf = (await (await fetch(`${base}/v1/profiles/overridden`, { headers })).json()) as {
+        admin: boolean
+        sections: Array<{ name: string; entries: Array<{ setting: string; value: unknown; scope?: string | null; about?: string; unknown?: boolean }> }>
+      }
+      expect(getProf.admin).toBe(true)
+      const tagsSection = getProf.sections.find((s) => s.name === "tags")!
+      const ownerEntry = tagsSection.entries.find((e) => e.setting === "tags.owner_group")!
+      expect(ownerEntry.value).toBe("platform")
+      expect(ownerEntry.scope).toBe("team")
+      expect(ownerEntry.unknown).toBeUndefined()
+      expect(ownerEntry.about).toContain("default tag")
+      const dottedEntry = tagsSection.entries.find((e) => e.setting === "tags.acme.tier")!
+      expect(dottedEntry.value).toBe("1")
+      expect(dottedEntry.scope).toBe("team")
+      expect(dottedEntry.about).toContain("default tag")
+
+      const dash1 = (await (await fetch(`${base}/v1/dashboard/sandboxes`, { headers })).json()) as { sandboxes: MonitoredSandbox[] }
+      expect(dash1.sandboxes.find((s) => s.name === "box-override")!.tags).toEqual({
+        "acme.tier": "1",
+        owner_group: "platform",
+        team: "core",
+      })
+
+      const patchUnset = await fetch(`${base}/v1/profiles/overridden`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ unset: ["tags.owner_group"] }),
+      })
+      expect(patchUnset.status).toBe(200)
+
+      const dash2 = (await (await fetch(`${base}/v1/dashboard/sandboxes`, { headers })).json()) as { sandboxes: MonitoredSandbox[] }
+      expect(dash2.sandboxes.find((s) => s.name === "box-override")!.tags).toEqual({
+        "acme.tier": "1",
+        team: "core",
+      })
+
+      const patchBad = await fetch(`${base}/v1/profiles/overridden`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ set: { "tags.bad_num": 123 } }),
+      })
+      expect(patchBad.status).toBe(400)
+    } finally {
+      served.stop()
     }
   })
 })

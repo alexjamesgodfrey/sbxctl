@@ -357,6 +357,7 @@ export interface NormalizeSandboxMeta {
   readonly publishedBy?: string
   readonly defaultProvider?: string | null
   readonly defaultRegion?: string | null
+  readonly defaultTags?: Readonly<Record<string, string>>
   readonly defaultTeam?: string
   readonly defaultResources?: SandboxResources | null
   readonly telemetry?: TelemetryLatest | null
@@ -366,7 +367,8 @@ export interface NormalizeSandboxMeta {
 export const normalizeSandbox = (sb: Sandbox, meta: NormalizeSandboxMeta = {}): MonitoredSandbox => {
   const plugins = (sb.plugins && typeof sb.plugins === "object" ? sb.plugins : {}) as Record<string, Record<string, unknown> | undefined>
   const core = (plugins.core && typeof plugins.core === "object" ? plugins.core : {}) as Record<string, unknown>
-  const tags = stringMap(core.tags)
+  const ownTagsRaw = core.tags && typeof core.tags === "object" && !Array.isArray(core.tags) ? (core.tags as Record<string, unknown>) : {}
+  const tags = meta.defaultTags ? stringMap({ ...meta.defaultTags, ...ownTagsRaw }) : stringMap(ownTagsRaw)
   const repo = str(sb.repo)
   const profile = str(sb.profile)
   const status = str(sb.status) ?? "new"
@@ -473,8 +475,11 @@ export const mergeSandboxes = (
   for (const item of stateItems) {
     const dupIdx = indexById.get(item.sandbox_id) ?? (item.type === "dev" ? indexByDevName.get(item.name) : undefined)
     if (dupIdx !== undefined) {
-      if (merged[dupIdx]!.team === null && item.team !== null) {
-        merged[dupIdx] = { ...merged[dupIdx]!, team: item.team }
+      const existing = merged[dupIdx]!
+      const mergedTags = Object.keys(item.tags).length ? stringMap({ ...item.tags, ...existing.tags }) : existing.tags
+      const nextTeam = existing.team ?? item.team
+      if (nextTeam !== existing.team || Object.keys(mergedTags).length !== Object.keys(existing.tags).length) {
+        merged[dupIdx] = { ...existing, team: nextTeam, tags: mergedTags }
       }
       continue
     }

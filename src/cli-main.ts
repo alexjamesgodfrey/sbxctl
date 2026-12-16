@@ -30,7 +30,7 @@ import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPlug
 import { assertPluginAllowed, DEFAULT_PLUGIN_POLICY, defaultPluginName, instantiatePreloadedPlugin, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, pluginPolicyProblems, pluginPolicyViolation, preloadExternalPlugin, readCachedMeta, readCachedSubpathVersion, remoteCacheDir, type ExternalPluginSpec } from "./core/external-plugins.ts"
 import { isFinishing, me, releaseHeld, sandboxVisibleToCurrentCaller, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
-import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
+import { configTagKeyProblem, configTagValueProblem, parseTag, tagKey, tagsLine } from "./core/tags.ts"
 import { checkZone, parseCron, parseWhen, scheduleOf } from "./core/wake.ts"
 import { resolveWelcome, STARTER_NAMES, STARTERS, starterByName, validateWelcomeScript, validateWelcomeStarter } from "./plugins/welcome/index.ts"
 
@@ -1008,7 +1008,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         if (json) {
           // `unknown`: written in a config, and not a setting: it is ignored (`sbx config check`).
           const about = (section: string, key: string) => {
-            const line = section ? ABOUT[`${section}.${key}`] : PROFILE_KEYS[key]
+            const line = section ? (ABOUT[`${section}.${key}`] ?? (section === "tags" ? ABOUT["tags.<key>"] : undefined)) : PROFILE_KEYS[key]
             return line ? { about: line } : isSetting(section, key) ? {} : { unknown: true }
           }
           // On a control plane, `scope`: where `profile set` would keep a change by the one who
@@ -1083,7 +1083,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       }
       if ((action === "set" || action === "unset") && name) {
         // Any name that could stand in the file, for `unset`; `set` is held to the settings below.
-        if (!asWritten || !/^[\w-]+(\.[\w.-]+)?$/.test(asWritten) || (action === "set" && value === undefined)) {
+        const isTagArg = (s: string) => s.startsWith("tags.") && s.length > 5 && !/[\s=]/.test(s) && !/\p{Cc}/u.test(s)
+        if (!asWritten || (!/^[\w-]+(\.[\w.-]+)?$/.test(asWritten) && !isTagArg(asWritten)) || (action === "set" && value === undefined)) {
           throw fail(`usage: ${prog} profile set NAME SECTION.KEY VALUE | ${prog} profile unset NAME SECTION.KEY`)
         }
         // A setting given by a name it had before is written under today's.
@@ -1098,7 +1099,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         // An external plugin is named after the plugin: `plugins.dotfiles '{ source = "..." }'`.
         const repoTable = /^repo\.[\w.-]+$/.test(key)
         const pluginTable = /^plugins\.[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(key)
-        if (action === "set" && !SETTABLE.includes(key) && !repoTable && !pluginTable) {
+        const tagSetting = key.startsWith("tags.")
+        if (action === "set" && tagSetting) {
+          const err = configTagKeyProblem(key.slice("tags.".length))
+          if (err) throw fail(err)
+        }
+        if (action === "set" && !SETTABLE.includes(key) && !repoTable && !pluginTable && !tagSetting) {
           const nested = /^(preview\.repo|mcp\.servers)\./.test(key)
             ? ` ${key.split(".").slice(0, 2).join(".")} is a table of tables: write [profiles.${name}.${key.split(".").slice(0, 3).join(".")}] in the file itself${key.startsWith("mcp.servers.") ? `, or set the whole table: ${prog} profile set ${name} mcp.servers '{ ${key.split(".")[2]} = { url = "https://..." } }'` : ""}.`
             : ""
@@ -1146,6 +1152,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             } catch (cause) {
               throw fail(text(cause))
             }
+          }
+          if (tagSetting) {
+            const subKey = key.slice("tags.".length)
+            const parsedVal = (parse(`v = ${literal}`) as { v: unknown }).v
+            if (typeof parsedVal !== "string") {
+              throw fail(`tag ${JSON.stringify(subKey)} value must be a string (quote numbers or booleans, e.g. ${JSON.stringify(JSON.stringify(String(parsedVal)))}), not ${JSON.stringify(parsedVal)}`)
+            }
+            const err = configTagValueProblem(subKey, parsedVal)
+            if (err) throw fail(err)
           }
         }
         if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)

@@ -91,7 +91,7 @@ export const settingLayer = (setting: string, given: { readonly admin: boolean; 
     if (setting === "locked") return { refused: `${setting} is changed only in ${given.profile}'s config file on the control plane, not from a sign-in: ${why}` }
     return { refused: `${setting} is changed only in ${given.profile}'s config file on the control plane, not from a sign-in: ${why}, so a change here could lock people out or send a secret elsewhere` }
   }
-  if (setting.split(".").length > 2) return { refused: `${setting} is a table inside a table: the team's settings here take SECTION.KEY, so change it in ${given.profile}'s config file` }
+  if (setting.split(".").length > 2 && !setting.startsWith("tags.")) return { refused: `${setting} is a table inside a table: the team's settings here take SECTION.KEY, so change it in ${given.profile}'s config file` }
   return { layer: "team" }
 }
 

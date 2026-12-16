@@ -190,6 +190,9 @@ sbx profile unset NAME SECTION.KEY
   takes any key, which is how a mistyped one already in the file is removed.
 - A repo's own table is set whole, under the repo's name:
   `sbx profile set NAME repo.app '{ panes = [{ label = "dev", command = "./dev.sh" }] }'`.
+- Default sandbox tags are set by tag name: `sbx profile set NAME tags.KEY VALUE` (values are
+  strings; quote a number like `'"123"'`, and pass `""` to clear an inherited `[defaults.tags]`
+  value). Dotted tag names need quotes in `config.toml` (`"acme.team" = "infra"`).
 - Anything deeper (`[profiles.NAME.mcp.servers.X]`, `[profiles.NAME.preview.repo.X]`) and
   anything outside one profile is not for `profile set`. `default_profile` is
   `sbx profile default NAME`, `aws_profile` is `sbx config aws-profile NAME`, a new profile is

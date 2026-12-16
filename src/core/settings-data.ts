@@ -90,7 +90,6 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.region": "where sandboxes run; \"\" is the provider's choice (refused on exe.dev)",
   "sandbox.runtime": "\"\" is the provider's default (gVisor on Modal); \"vm\" is a full virtual machine with its own kernel",
   "sandbox.visibility": "who sees sandboxes through a shared control plane: \"profile\" (default, every admitted user) or \"owner\" (only each sandbox's owner and admins)",
-  "sandbox.team": "default team name for sandboxes of this profile on the dashboard (\"\" is none, falling back to SBX_DASHBOARD_TEAM on sbx serve); a sandbox's own team tag (`sbx tag NAME team=...`) wins",
   "sandbox.max_depth": "maximum nesting depth allowed for `sbx spawn` sub-agents (0 to 5, default 0 disables sub-agent spawning)",
   "sandbox.max_children": "maximum direct child sandboxes a single parent sandbox may spawn (0 to 32, default 4)",
   "sandbox.docker": "Docker Engine in every sandbox. Needs, and selects, runtime \"vm\"",
@@ -101,6 +100,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.repos": "repos cloned next to the main one into /work/<name> in every sandbox of the profile, each its own T3 project: [\"acme/api\", \"acme/shared#dev\"] (#BRANCH: cloned on that branch, made when the repo lacks it). For one sandbox only, `sbx up NAME --repo MAIN --repo OTHER` or `sbx repos NAME --add OTHER` instead",
   "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port; enter = \"COMMAND\": with [gateway], run as root in the main repo the first time a browser opens the port through the gateway, and the browser is sent to the last address it prints (a pairing link, say); wildcard = true: with [gateway] hosts = \"subdomain\", any one label more in front of the port's host (<label>.<port>.<sandbox>.<domain>) reaches the port too",
   "sandbox.image": "Dockerfile commands (RUN, ENV, WORKDIR, ARG, SHELL, USER) added to the sandbox image: slow installs, done once. Only new sandboxes get them",
+
+  "tags.<key>": "default tag applied to new sandboxes of this profile and shown on the dashboard (e.g. [defaults.tags] or [profiles.NAME.tags] with team = \"infra\", project = \"web\"); a sandbox's own tag (`sbx tag NAME KEY=VALUE`) wins, and \"\" clears an inherited default",
 
   "tailscale.enabled": "the network is Tailscale: each sandbox joins your tailnet. A profile has exactly one of [tailscale] and [ssh]",
   "tailscale.tailnet": "your tailnet's MagicDNS suffix, \"<name>.ts.net\"",
@@ -307,7 +308,7 @@ export const FILE_KEYS: Readonly<Record<string, string>> = {
  * Settings that exist without a default in DEFAULTS: tables keyed by a name of your choosing, and
  * one that is only read when it is there.
  */
-export const BEYOND_DEFAULTS: ReadonlyArray<string> = ["repo.<repo>.panes", "preview.repo.<repo>.panes", "preview.ports", "plugins.<name>"]
+export const BEYOND_DEFAULTS: ReadonlyArray<string> = ["tags.<key>", "repo.<repo>.panes", "preview.repo.<repo>.panes", "preview.ports", "plugins.<name>"]
 
 /** The settings `sbx profile set` can name: "section.key", or a key of the profile's top level. */
 export const SETTABLE: ReadonlyArray<string> = [...Object.keys(ABOUT).filter((key) => !key.includes("<")), ...Object.keys(PROFILE_KEYS)]

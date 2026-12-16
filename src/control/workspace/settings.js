@@ -2,7 +2,7 @@ import { repoFields, bindRepos, extraRepos, checkRepos, repoList } from "./repos
 import { $, api, date, dialog, empty, errorBox, esc, github, heading, icon, mark, markInfo, skeleton, avatar, title, toast } from "./ui.js"
 
 const groups = [
-  ["Runtime", ["sandbox", "", "sleep", "schedule", "start", "image", "cache", "preview", "repo"]],
+  ["Runtime", ["sandbox", "tags", "", "sleep", "schedule", "start", "image", "cache", "preview", "repo"]],
   ["Providers", ["modal", "nitro", "exe", "aws", "secrets", "state", "cron", "control"]],
   ["Development", ["github", "git", "editor", "t3", "ssh", "welcome", "coauthors", "rex"]],
   ["Agents", ["claude", "codex", "codex_app", "opencode", "models", "antigravity", "mcp", "browse"]],
@@ -102,6 +102,29 @@ function edit(entry, data, refresh) {
     for (const input of $("new-value").querySelectorAll("input, select, textarea")) input.disabled = $("new-value").hidden
   }
   form.onchange()
+}
+
+function addTag(data, refresh) {
+  dialog(
+    `Add tag to ${data.profile}`,
+    `<label>Tag name<input class="input" name="key" required maxlength="64" placeholder="team"></label>
+    <label>Tag value<input class="input" name="value" maxlength="256" placeholder="platform"></label>
+    <p class="callout warn">Applies to new sandboxes of ${esc(data.profile)} and appears on the dashboard. Leave value empty to clear an inherited default.</p>`,
+    "Add tag",
+    async (input) => {
+      const key = String(input.get("key") ?? "").trim()
+      const val = String(input.get("value") ?? "")
+      if (!key) throw Error("Enter a tag name.")
+      if (/[\s=]/.test(key) || /\p{Cc}/u.test(key)) throw Error('Tag names cannot contain spaces, "=", or control characters.')
+      if (key.length > 64) throw Error("Tag names can be 64 characters at most.")
+      if (["sbx.parent", "sbx.root", "sbx.depth"].includes(key)) throw Error(`Tag "${key}" is reserved by sbx.`)
+      if (/\p{Cc}/u.test(val)) throw Error("Tag values must be one line of text.")
+      if (val.length > 256) throw Error("Tag values can be 256 characters at most.")
+      const result = await api(base + "/" + data.profile, "PATCH", { set: { ["tags." + key]: val } })
+      toast(result.changes?.[0]?.changed === false ? "No change was needed" : `tags.${key} saved`)
+      refresh()
+    },
+  )
 }
 
 async function history(el, path) {
@@ -217,6 +240,8 @@ export async function configuration(el, listing, name, reload, ctx, view) {
     const entries = sections(data)
     const value = (key) => entries.find((e) => e.setting === key)?.value
     const made = data.source?.match(/\(made on its control plane by (.+)\)$/)?.[1]
+    const tagsLocked = (data.locked ?? []).some((p) => p === "*" || p === "tags.*")
+    const canAddTag = Boolean(data.admin) || (Boolean(made) && !tagsLocked && entries.some((e) => e.scope === "profile"))
     const other = data.sections.map((s) => s.name).filter((s) => !groups.some((g) => g[1].includes(s)))
     const categories = other.length ? [...groups, ["Other", other]] : groups
     const repo = value("sandbox.repo")
@@ -352,7 +377,7 @@ export async function configuration(el, listing, name, reload, ctx, view) {
             const items = names
               .map((n) => {
                 const count = all.filter((e) => e.section === n).length
-                if (!count) return ""
+                if (!count && (n !== "tags" || q || filter)) return ""
                 return `<button data-section="${esc(n)}" aria-pressed="${!q && !filter && n === section}">${mark(n)}${esc(label(n))}<small>${count}</small></button>`
               })
               .join("")
@@ -375,13 +400,16 @@ export async function configuration(el, listing, name, reload, ctx, view) {
         <small>${esc(ctx.email || ctx.person)} · ${esc(profile)}</small></div></div>
         <button class="btn" data-switch>${mine ? "Can personalize · " + allowed.length : "My overrides · " + personal.length}</button></div>
         ${ignored}`
-          : `<div class="row spread inset"><h2>${q || filter ? "Results" : esc(label(section))}</h2><small>${shown.length} settings</small></div>`
+          : !q && !filter && section === "tags"
+            ? `<div class="row spread inset"><div><h2>${esc(label(section))}</h2><small>Default tags applied to new sandboxes and shown on the dashboard. Per-sandbox tags override.</small></div><div class="row"><small>${shown.length} ${shown.length === 1 ? "tag" : "tags"}</small>${canAddTag ? `<button class="btn" id="add-tag">${icon("plus")} Add tag</button>` : ""}</div></div>`
+            : `<div class="row spread inset"><h2>${q || filter ? "Results" : esc(label(section))}</h2><small>${shown.length} settings</small></div>`
       $("settings").innerHTML =
         intro +
         (shown
           .map((e) => {
             const editable = e.changeable && e.scope
             const v = e.value
+            const keyTitle = e.section === "tags" ? esc(e.key) : esc(title(e.key).replace(/\b(Cpu|Gpu|T3|Ssh|Url|Api)\b/gi, (word) => word.toUpperCase()))
             const field =
               typeof v === "boolean"
                 ? `<span class="badge ${v ? "active" : ""}">${v ? "Enabled" : "Disabled"}</span>`
@@ -390,12 +418,12 @@ export async function configuration(el, listing, name, reload, ctx, view) {
                   : e.setting === "sandbox.repo" && v
                     ? github(v)
                     : `<pre class="value">${esc(display(v))}</pre>`
-            return `<article class="field"><div class="row spread"><div class="row"><strong>${esc(title(e.key).replace(/\b(Cpu|Gpu|T3|Ssh|Url|Api)\b/gi, (word) => word.toUpperCase()))}</strong><code>${esc(e.setting)}</code>
+            return `<article class="field"><div class="row spread"><div class="row"><strong>${keyTitle}</strong><code>${esc(e.setting)}</code>
             ${e.from === "yours" ? '<span class="dev">My override</span>' : ""}${e.locked ? '<span class="badge">Locked</span>' : ""}${e.unknown ? '<span class="badge">Unknown</span>' : ""}</div>
             ${editable ? `<button class="btn" data-index="${entries.indexOf(e)}">${icon("pencil")} Edit</button>` : `<small class="row">${icon("lock-keyhole")} Read only</small>`}</div>
             <p class="muted">${esc(e.about)}</p><div class="row spread">${field}<small>${e.from === "yours" ? "Only you" : esc(e.from)}${editable && e.from !== "yours" ? (e.scope === "yours" ? " · Personalizable" : " · " + esc(e.scope)) : ""}</small></div></article>`
           })
-          .join("") || empty(mine && !q ? "You’re using the shared settings for this profile." : "No matching settings."))
+          .join("") || empty(mine && !q ? "You’re using the shared settings for this profile." : section === "tags" && !q && !filter ? "No default tags configured yet." : "No matching settings."))
     }
     $("groups").onclick = (e) => {
       const b = e.target.closest("button")
@@ -407,6 +435,7 @@ export async function configuration(el, listing, name, reload, ctx, view) {
       if ($("settings").getBoundingClientRect().top < 0) $("settings").scrollIntoView()
     }
     content.onclick = (e) => {
+      if (e.target.closest("#add-tag")) return addTag(data, () => load().catch((err) => (content.innerHTML = errorBox(err))))
       if (e.target.closest("[data-switch]")) {
         filter = $("filter").value = filter === "mine" ? "personal" : "mine"
         search = $("find").value = ""
