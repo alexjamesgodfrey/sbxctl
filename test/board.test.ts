@@ -6,7 +6,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect } from "effect"
@@ -104,9 +104,14 @@ const makeOidcIssuer = async () => {
   return { origin, signIdToken, stop: () => server.stop(true) }
 }
 
-const makeWakeHarness = (dir: string, delayMs = 80) => {
+const makeWakeHarness = (dir: string, delayMs = 80, recordsDelayMs = 0) => {
   mkdirSync(dir, { recursive: true })
-  const [recordsFile, callsLog, fakeSbx] = [join(dir, "records.json"), join(dir, "calls.jsonl"), join(dir, "fake-sbx.mjs")]
+  const [recordsFile, callsLog, recordsLog, fakeSbx] = [
+    join(dir, "records.json"),
+    join(dir, "calls.jsonl"),
+    join(dir, "records.jsonl"),
+    join(dir, "fake-sbx.mjs"),
+  ]
   writeFileSync(
     fakeSbx,
     [
@@ -116,23 +121,33 @@ const makeWakeHarness = (dir: string, delayMs = 80) => {
       'const profile = pIdx >= 0 ? args[pIdx + 1] : "team";',
       'const rest = pIdx >= 0 ? args.slice(0, pIdx).concat(args.slice(pIdx + 2)) : args;',
       `const all = JSON.parse(readFileSync(${JSON.stringify(recordsFile)}, "utf8"));`,
-      'if (rest[0] === "_records") console.log(JSON.stringify({ sandboxes: all[profile] ?? [] }));',
-      'else if (rest[0] === "up") {',
+      'if (rest[0] === "_records") {',
+      `  appendFileSync(${JSON.stringify(recordsLog)}, JSON.stringify({ profile }) + "\\n");`,
+      `  if (${recordsDelayMs} > 0) await new Promise((r) => setTimeout(r, ${recordsDelayMs}));`,
+      '  console.log(JSON.stringify({ sandboxes: all[profile] ?? [] }));',
+      '} else if (rest[0] === "up") {',
       `  await new Promise((r) => setTimeout(r, ${delayMs}));`,
       `  appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ profile, user: process.env.SBX_USER ?? null, argv: rest }) + "\\n");`,
       '  console.log(JSON.stringify({ name: rest[1], status: "awake" }));',
       '} else console.log("{}");',
     ].join("\n"),
   )
+  let recordWriteSeq = 0
   const setRecords = (profile: string, rows: Array<{ name: string; owner: string; status: string }>) => {
     let existing: Record<string, Array<{ name: string; owner: string; status: string }>> = {}
     try { existing = JSON.parse(readFileSync(recordsFile, "utf8")) } catch {}
     existing[profile] = rows
-    writeFileSync(recordsFile, JSON.stringify(existing))
+    const tmp = `${recordsFile}.${process.pid}.${++recordWriteSeq}.tmp`
+    writeFileSync(tmp, JSON.stringify(existing))
+    renameSync(tmp, recordsFile)
   }
   const readWakeCalls = () =>
     existsSync(callsLog)
       ? readFileSync(callsLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { profile: string; user: string | null; argv: string[] })
+      : []
+  const readRecordsCalls = () =>
+    existsSync(recordsLog)
+      ? readFileSync(recordsLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { profile: string })
       : []
   const pollUntil = async <T>(fn: () => T | null | false | undefined, timeoutMs = 6000): Promise<T> => {
     const end = Date.now() + timeoutMs
@@ -143,7 +158,7 @@ const makeWakeHarness = (dir: string, delayMs = 80) => {
     }
     throw new Error("timed out polling condition")
   }
-  return { fakeSbx, setRecords, readWakeCalls, pollUntil }
+  return { fakeSbx, setRecords, readWakeCalls, readRecordsCalls, pollUntil }
 }
 
 const callMcpTool = (
@@ -628,6 +643,41 @@ describe("board mention settlement and wake-on-inbox", () => {
     } finally {
       cp.stop()
       issuer.stop()
+      await new Promise((r) => setTimeout(r, 60))
+    }
+  })
+
+  test("fresh wake-on-inbox check does not reuse a stale in-flight _records lookup", async () => {
+    const { fakeSbx, setRecords, readWakeCalls, readRecordsCalls, pollUntil } = makeWakeHarness(join(TMP, "stale-inflight-wake"), 20, 300)
+    setRecords("team", [
+      { name: "a", owner: "ada", status: "awake" },
+      { name: "b", owner: "ada", status: "awake" },
+    ])
+
+    const fake = fakeProvider()
+    const root = rootFromInput(join(TMP, "stale-inflight-cfg.ts"), {
+      profiles: {
+        team: { provider: fake.definition, plugins: [board({ wakeOnInbox: true })] },
+      },
+    })
+    const SECRET = "stale-inflight-signing-secret-0123456789"
+    const cp = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0, boardMemory: true, boardSecret: SECRET, self: [process.execPath, fakeSbx] })
+    const baseTeam = `http://127.0.0.1:${cp.server.port}/v1/board/team`
+    const tokA = signSandboxToken({ profile: "team", sandbox: "a", owner: "ada", bootId: "b-a" }, SECRET)
+
+    try {
+      expect((await boardReq(`${baseTeam}/messages`, tokA, { body: { channel: "general", text: "public update" } })).status).toBe(201)
+      await pollUntil(() => readRecordsCalls().length >= 1)
+
+      setRecords("team", [
+        { name: "a", owner: "ada", status: "awake" },
+        { name: "b", owner: "ada", status: "asleep" },
+      ])
+      expect((await boardReq(`${baseTeam}/messages`, tokA, { body: { channel: "coord/race", text: "wake @[b] now" } })).status).toBe(201)
+
+      await pollUntil(() => readWakeCalls().some((c) => c.argv[1] === "b"))
+    } finally {
+      cp.stop()
       await new Promise((r) => setTimeout(r, 60))
     }
   })

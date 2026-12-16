@@ -1230,24 +1230,38 @@ export const serve = (options: ServeOptions) => {
    */
   const wakeEvery = options.wakeEveryMs ?? 60_000
   const wakingNow = new Map<string, Promise<void>>()
-  const sandboxCache = new Map<string, { readonly at: number; readonly records: ReadonlyArray<BoardSandboxRecord> }>()
-  const sandboxInflight = new Map<string, Promise<ReadonlyArray<BoardSandboxRecord>>>()
+  const sandboxCache = new Map<string, { readonly at: number; readonly gen: number; readonly records: ReadonlyArray<BoardSandboxRecord> }>()
+  const sandboxInflight = new Map<string, { readonly gen: number; readonly promise: Promise<ReadonlyArray<BoardSandboxRecord>> }>()
+  const sandboxGen = new Map<string, number>()
+  const bumpSandboxGen = (profileName: string): number => {
+    const next = (sandboxGen.get(profileName) ?? 0) + 1
+    sandboxGen.set(profileName, next)
+    return next
+  }
   const invalidateSandboxCache = (profileName: string) => {
+    bumpSandboxGen(profileName)
     sandboxCache.delete(profileName)
   }
   const sandboxesOf = async (profile: ProfileConfig, maxAgeMs = 1_000): Promise<ReadonlyArray<BoardSandboxRecord>> => {
     const cached = sandboxCache.get(profile.name)
     if (maxAgeMs > 0 && cached && Date.now() - cached.at <= maxAgeMs) return cached.records
+    const curGen = sandboxGen.get(profile.name) ?? 0
     const inflight = sandboxInflight.get(profile.name)
-    if (inflight) return inflight
+    if (maxAgeMs > 0 && inflight && inflight.gen === curGen) return inflight.promise
+    const gen = bumpSandboxGen(profile.name)
+    const startedAt = Date.now()
     const p = ask<{ sandboxes: BoardSandboxRecord[] }>({ profile, identity: null, person: {} }, ["_records"])
       .then((res) => {
         const records = Array.isArray(res?.sandboxes) ? res.sandboxes : []
-        sandboxCache.set(profile.name, { at: Date.now(), records })
+        if ((sandboxGen.get(profile.name) ?? 0) === gen) {
+          sandboxCache.set(profile.name, { at: startedAt, gen, records })
+        }
         return records
       })
-      .finally(() => sandboxInflight.delete(profile.name))
-    sandboxInflight.set(profile.name, p)
+      .finally(() => {
+        if (sandboxInflight.get(profile.name)?.promise === p) sandboxInflight.delete(profile.name)
+      })
+    sandboxInflight.set(profile.name, { gen, promise: p })
     return p
   }
 

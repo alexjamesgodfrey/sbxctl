@@ -713,11 +713,14 @@ await import(${JSON.stringify(CLI_TS)})
         body: "snap-payload-1",
       })
       expect(up1.status).toBeGreaterThanOrEqual(500)
+      expect(up1.headers.get("connection")?.toLowerCase()).toBe("close")
+      await up1.text()
       const commitFail = await fetch(`http://127.0.0.1:${missPorts.port}/commit?id=pod-1-b1-s1`, {
         method: "POST",
         headers: { "X-Sbx-Snapshot-Token": tok1 },
       })
       expect(commitFail.status).toBeGreaterThanOrEqual(400)
+      await commitFail.text()
       expect(s3.objects.size).toBe(0)
       sdMissing.kill("SIGTERM")
 
