@@ -36,6 +36,11 @@ clock booted
 grep -a '^\[sbx\] step ' /var/log/sbx-boot.log 2>/dev/null | sed 's/^\[sbx\] step /@@step /'
 grep -av '^\[sbx\] ' /var/log/sbx-boot.log 2>/dev/null | grep -av '^$' | head -n 40 | sed 's/^/@@said /'
 if [ "$state" = ready ]; then
+  # As the runner runs them: in its environment, everything /run/sbx/env sets (which it removes
+  # once read), without the one-shot secrets it unsets after the boot.
+  set -a; . /cell/files/run/sbx/env; set +a
+  for _one in ${SBX_ONE_SHOT:-}; do unset "$_one"; done
+  unset _one SBX_ONE_SHOT
   for step in /run/sbx-matrix-post.d/*.sh; do
     [ -f "$step" ] || continue
     out=$(timeout 30 bash "$step" </dev/null 2>&1); code=$?

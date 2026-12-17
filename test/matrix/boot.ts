@@ -137,8 +137,9 @@ export const runBoot = async (options: BootOptions = {}): Promise<MatrixReport> 
     base ||= planned.plan.image.base
     for (const step of planned.plan.image.steps) if (REAL_LAYERS.includes(step.id) && !layers.has(step.id)) layers.set(step.id, step.commands)
   }
-  const image = bootImage(base, REAL_LAYERS.flatMap((id) => layers.get(id) ?? []), say)
-  ensureNetwork()
+  // Only refused cells: nothing to boot, and no image to make.
+  const image = base ? bootImage(base, REAL_LAYERS.flatMap((id) => layers.get(id) ?? []), say) : ""
+  if (base) ensureNetwork()
 
   const info: MatrixInfo = {
     tier: "boot",
