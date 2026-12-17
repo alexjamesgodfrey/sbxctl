@@ -211,6 +211,37 @@ export const ownResize = (words: ReadonlyArray<string>, sandbox: string): boolea
   return named.length === 1 && named[0] === sandbox
 }
 
+/**
+ * What a sandbox may do to the sandboxes it spawned, on a profile that lets it spawn: run a command
+ * in one, put one to sleep, wake one, each with the few options listed; and pick the provider of a
+ * new one (`spawn --provider`). Which sandbox it names is the engine's to check: itself or one it
+ * spawned, never another (engine.ts, sandboxCallerCanManage). Null: allowed; else why not.
+ */
+const CHILD_OPTIONS: Readonly<Record<string, { readonly flags: ReadonlySet<string>; readonly valued: ReadonlySet<string> }>> = {
+  run: { flags: new Set(["--stdin"]), valued: new Set(["--cwd", "--timeout"]) },
+  sleep: { flags: new Set(["--json"]), valued: new Set() },
+  up: { flags: new Set(["--no-open", "--json", "--wait-setup"]), valued: new Set() },
+}
+export const childCommandRefusal = (words: ReadonlyArray<string>): string | null => {
+  const [command, ...rest] = words
+  const allowed = CHILD_OPTIONS[command ?? ""]
+  if (!allowed) return null
+  const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest
+  const named: string[] = []
+  for (let i = 0; i < own.length; i++) {
+    const word = own[i]!
+    const key = word.includes("=") ? word.slice(0, word.indexOf("=")) : word
+    if (allowed.valued.has(key)) {
+      if (!word.includes("=")) i++
+    } else if (allowed.flags.has(word)) continue
+    else if (word.startsWith("-")) return `a sandbox's \`sbx ${command}\` takes ${[...allowed.flags, ...allowed.valued].join(", ") || "no option"}, not ${word}`
+    else named.push(word)
+  }
+  if (named.length !== 1) return `a sandbox's \`sbx ${command}\` names one sandbox it spawned`
+  if (command === "run" && !rest.includes("--")) return "a sandbox's `sbx run` gives its command after --"
+  return null
+}
+
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"])
 const HEARTBEAT_MS = 10_000
 /** A way in that this process carries, if nobody connects to it: how long it is kept. */
@@ -1013,8 +1044,11 @@ export const serve = (options: ServeOptions) => {
     if (who.identity && !theirs.remote) throw new Refused(400, `\`sbx ${theirs.name}\` is about the machine it is typed on, so this control plane does not run it: run it there`)
   }
 
-  /** One command, answered as it runs: a line of JSON for each piece it prints, and one for how it ended. */
-  const run = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, signal: AbortSignal): Response => {
+  /**
+   * One command, answered as it runs: a line of JSON for each piece it prints, and one for how it
+   * ended. `more`: what the command is told besides who asked (a sandbox's own call, as itself).
+   */
+  const run = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, signal: AbortSignal, more: Record<string, string> = {}): Response => {
     takes(who, argv)
     const alone = FINISHES_ALONE.test(wordsOf(argv)[0] ?? "")
     const encoder = new TextEncoder()
@@ -1045,6 +1079,7 @@ export const serve = (options: ServeOptions) => {
               onCreated: (sandbox, firstBoot) => send({ created: sandbox, firstBoot }),
               onResult: (res) => send({ sandbox: res.sandbox, firstBoot: res.firstBoot, ...(res.urls ? { urls: res.urls } : {}) }),
               signal: ac.signal,
+              ...(Object.keys(more).length ? { env: more } : {}),
             })
             .then(async (exit) => {
               if (exit === 0 && changes(argv)) await reloadAfterChange(who)
@@ -1072,7 +1107,7 @@ export const serve = (options: ServeOptions) => {
       })
       return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" } })
     }
-    const child = start(who, argv, stdin)
+    const child = start(who, argv, stdin, more)
     const invalidateAfter = mutatesSettings(argv)
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -2661,7 +2696,8 @@ export const serve = (options: ServeOptions) => {
       const claims = verifySandboxToken(bearer, getSigningKey())
       if (!claims) throw new Refused(401, "this sandbox's token is not good here (it ran out, or another control plane signed it): the sandbox gets a new one when it wakes")
       if (claims.use) throw new Refused(403, `a token for the ${claims.use} runs no commands: the sandbox uses its own (/run/sbx/token)`)
-      if (path !== "/v1/call") throw new Refused(403, "a sandbox runs its commands with POST /v1/call, and nothing else")
+      // /v1/run answers as the command goes, for one that takes minutes (waking a child).
+      if (path !== "/v1/call" && path !== "/v1/run") throw new Refused(403, "a sandbox runs its commands with POST /v1/call or /v1/run, and nothing else")
       const profile = now.profiles.get(claims.profile)
       if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
       if (body.profile !== undefined && body.profile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} runs commands in its own profile only`)
@@ -2669,11 +2705,19 @@ export const serve = (options: ServeOptions) => {
       const resolvedProfile = await withTeamOf(profile, team)
       const who: Caller = { profile: resolvedProfile, identity: null, person: {} }
       const words = argv()
-      if (words.some((word) => PROFILE_FLAG.test(word) || word === "--provider" || word.startsWith("--provider="))) throw new Refused(400, "a sandbox's command names no profile and no provider")
+      const ownWords = words.includes("--") ? words.slice(0, words.indexOf("--")) : words
+      const cmdWord = wordsOf(ownWords)[0] ?? ""
+      if (ownWords.some((word) => PROFILE_FLAG.test(word))) throw new Refused(400, "a sandbox's command names no profile")
+      // Which of the profile's providers a child is made on is the sandbox's to choose; nothing else.
+      if (cmdWord !== "spawn" && ownWords.some((word) => word === "--provider" || word.startsWith("--provider="))) throw new Refused(400, "a sandbox's command names no provider, but for the child it spawns")
       const canSpawn = (resolvedProfile.settings.maxDepth ?? 0) > 0
       const canSelfResize = resolvedProfile.settings.selfResize === true
-      const cmdWord = wordsOf(words)[0] ?? ""
-      const allowedSpawnCmd = canSpawn && (cmdWord === "spawn" || cmdWord === "children" || cmdWord === "rm")
+      const childCmd = canSpawn && (cmdWord === "run" || cmdWord === "sleep" || cmdWord === "up")
+      if (childCmd) {
+        const refusal = childCommandRefusal(wordsOf(words))
+        if (refusal) throw new Refused(400, refusal)
+      }
+      const allowedSpawnCmd = canSpawn && (cmdWord === "spawn" || cmdWord === "children" || cmdWord === "rm" || childCmd)
       const allowedResizeCmd = canSelfResize && ownResize(words, claims.sandbox)
       const allowed = resolvedProfile.plugins.flatMap((plugin) => plugin.commands ?? []).filter((one) => one.sandbox)
       const theirs = allowed.filter((one) => one.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)[0]
@@ -2688,13 +2732,15 @@ export const serve = (options: ServeOptions) => {
         }
         throw new Refused(
           403,
-          `a sandbox may run only \`sbx wake\` for itself${allowed.map((one) => `, \`sbx ${one.name}\``).join("")}${canSpawn ? ", `sbx spawn`, `sbx children`, `sbx rm`" : ""}${canSelfResize ? ", `sbx resize` (for itself)" : ""} in profile ${profile.name}`,
+          `a sandbox may run only \`sbx wake\` for itself${allowed.map((one) => `, \`sbx ${one.name}\``).join("")}${canSpawn ? ", `sbx spawn`, `sbx children`, `sbx rm`, and `sbx run`, `sbx sleep` and `sbx up` for a sandbox it spawned" : ""}${canSelfResize ? ", `sbx resize` (for itself)" : ""} in profile ${profile.name}`,
         )
       }
-      const done = await complete(who, words, stdin, {
+      const env = {
         ...(allowedSpawnCmd || allowedResizeCmd ? { SBX_SERVED: "1", SBX_USER: claims.owner ?? "" } : {}),
         SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }),
-      })
+      }
+      if (path === "/v1/run") return run(who, words, stdin, request.signal, env)
+      const done = await complete(who, words, stdin, env)
       if (done.exit === 0 && CHANGES_SANDBOXES.test(cmdWord)) invalidateSandboxCache(who.profile.name)
       return json(done)
     }

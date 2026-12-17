@@ -2244,7 +2244,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
               ...(tags ? { tags } : {}),
               ...(given.values["wait-setup"] !== undefined ? { waitSetup: given.values["wait-setup"] } : {}),
             }),
-          providerFor(parentName!),
+          // The child is made on --provider when given, else on its parent's.
+          asked ?? providerFor(parentName!),
         ),
       )
       if (given.values.json) {

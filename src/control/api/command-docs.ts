@@ -363,6 +363,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       prompt: "task prompt passed to plugins via transient requestContext",
       tag: "tags to set on the child sandbox, KEY=VALUE",
       harness: "optional agent harness requested for the child",
+      provider: "which of the profile's sandbox providers (`profile_ls` gives each profile's `providers`) the child is made on; without it its parent's",
       waitSetup: P.waitSetup,
     },
     output: open(
