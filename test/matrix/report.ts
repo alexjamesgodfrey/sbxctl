@@ -13,7 +13,7 @@
  * exit code is this command's.
  */
 import { execSync, spawn } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { createWriteStream, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -405,14 +405,15 @@ if (import.meta.main) {
     say(`running: bun ${args.join(" ")}`)
     exit = await new Promise<number>((done) => {
       const child = spawn("bun", args, { cwd: ROOT, stdio: ["ignore", "pipe", "inherit"] })
-      const chunks: Buffer[] = []
-      child.stdout.on("data", (d: Buffer) => chunks.push(d))
+      // Each event on disk as it comes: a run stopped half way (a CI timeout) keeps what it did.
+      const sink = createWriteStream(eventsFile)
+      child.stdout.pipe(sink)
       // Ctrl-C reaches the run too, which stops cleanly (live.ts); the report is made of what it did.
       process.on("SIGINT", () => {})
-      child.on("close", (code) => {
-        writeFileSync(eventsFile, Buffer.concat(chunks))
-        done(code ?? 1)
-      })
+      let code: number | null = null
+      const closed = new Promise<void>((r) => child.on("close", (c) => ((code = c), r())))
+      const written = new Promise<void>((r) => sink.on("finish", () => r()))
+      void Promise.all([closed, written]).then(() => done(code ?? 1))
     })
   }
   if (!existsSync(eventsFile)) {

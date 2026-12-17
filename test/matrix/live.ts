@@ -232,6 +232,8 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
       } catch {
         // No plan: the cost isn't reckoned, the cell goes on.
       }
+      // Stopped while it planned: nothing made, nothing to make.
+      if (halted()) return
       alive.set(name, profile)
       const up = await sbx(["up", name, "-p", profile, "--no-open", "--json"], 40 * 60)
       if (!check("created", "made and booted", up.code === 0, up.code === 0 ? `${(up.ms / 1000).toFixed(1)} s` : why(up))) {
