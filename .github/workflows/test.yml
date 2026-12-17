@@ -25,7 +25,23 @@ jobs:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
       - run: bunx tsc --noEmit
+      # The plugin matrix's page runs in a browser: its own types (test/matrix/view/tsconfig.json).
+      - run: bunx tsc -p test/matrix/view --noEmit
       # The API is one list of operations, each an HTTP route and an MCP tool (src/control/api/lint.ts).
       - run: bun scripts/lint.ts
       # The runner is slower than a laptop: a test that runs sbx many times gets more time.
       - run: bun test --timeout 30000
+
+  # The plugin matrix's boot tier (test/matrix/boot.ts): every stack's boot scripts, run in a
+  # container of their own each. Its image is made once on the runner (a minute or two).
+  matrix-boot:
+    name: plugin matrix, boot (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun test/matrix/run.ts --tier boot

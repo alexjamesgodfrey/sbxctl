@@ -8,6 +8,71 @@ Rex, with credentials kept outside it.
 The unit tests are separate: `bun test`, and for the edge sidecar's signer
 `uv run --with pytest --with botocore --with aiohttp --with cryptography python -m pytest src/plugins/aws/edge/test_sigv4.py`.
 
+## The plugin matrix
+
+`bun test` also plans the stacks of plugins people use together (`test/matrix/stacks.ts`) on every
+provider: 12 stacks on 4 providers, a cell each, in well under a second. It uses the real engine and
+plugins and nothing is started. Each cell is refused with exactly the words the stack expects, or
+planned; the "mismatched" stack is a wrong pair of plugins on each provider (a plugin that needs a
+network or a plugin the profile lacks), refused on all four. A planned cell must give the same plan
+twice, every one of its plugins must change the plan (or the stack says why not), no two of its
+plugins may write the same file or variable, and its plan must match the one saved in
+`test/matrix/plans.json`: its image layers, variables, egress, sidecars, volumes, and every file it
+puts in the sandbox with a hash of what is in it. A change to a boot script shows there as a line
+for each cell it reaches. A built-in plugin that is in no stack fails it.
+
+```sh
+bun test/matrix/run.ts            # the same outside bun test; --json for the report
+bun test/matrix/run.ts --update   # a change to a plan is meant: save the plans as they are now
+bun test/matrix/view.ts --watch   # draw it at http://localhost:4477, again on every save
+bun test/matrix/view.ts --export film.mp4             # the film of a run, 1920×1080 at 60 fps
+bun test/matrix/view.ts --export film.mp4 --sample    # the same with sample data for a live run
+```
+
+The page and the export need Chrome and ffmpeg. `--sample` makes up a run of real sandboxes from
+the plan (the times, the checks inside them, two failures), and says so on every frame.
+
+Two more tiers go further with the same stacks (`--tier` on `run.ts` and on `view.ts`):
+
+- **`life`**, the lifecycle (`test/matrix/life.ts`): each stack made, slept, woken and removed by
+  the real engine, plugins and provider code on the stand-ins for exe.dev and AWS Nitro
+  (`test/fake-exe.ts`, `test/fake-nitro.ts`), after the `sbx init` its plugins need. A cell must
+  get the files its plan names (each plugin's own among them), keep every secret's value out of
+  the sandbox and off this machine's command lines, leave nothing at the provider after `rm` but
+  what the profile keeps, and leave the person's home as it found it. 24 cells in about a second.
+  It runs plugins' code for a person's machine, so it runs in Linux with no network: on a Mac in
+  a Docker container (made once for each `bun.lock`), on Linux (CI) as part of `bun test`, with
+  stub programs first on PATH and only an in-memory Tailscale API.
+- **`boot`** (`test/matrix/boot.ts`): each planned cell's boot run for real, in a Linux container
+  of its own on a network with no way out, made from the plan's base image and its `base`, `ssh`
+  and `aws-nss` layers. What other plugins' layers install (claude, t3, tailscale…) is a stand-in
+  that notes it ran; the daemons a boot waits on open their socket. Every script must parse
+  (bash 5, Python), the boot must reach "ready", each after-ready step and `stop.sh` must exit 0.
+  About a minute for 48 cells; needs Docker. CI runs it in a job of its own.
+
+- **`live`** (`test/matrix/live.ts`): a few stacks (`bare`, `agents`, `more-agents` unless
+  `--only` says others) on the real providers, through the real `sbx`, in a scratch world of its
+  own whose `sbxctl.config.ts` imports the same stacks. For each cell: `sbx up`, a look inside for
+  each plugin (`claude --version`, `nvim --headless`, the sleep watchdog running…), a file
+  written, `sbx sleep`, `sbx up`, the file read back, and `sbx rm`, which runs whatever happened
+  before it (and on Ctrl-C). It costs money and takes minutes, so it never runs in `bun test`;
+  the `matrix-live` workflow runs it on demand on Modal and the runner's Docker, and uploads the
+  events and a film of the run. The providers come from the environment, and one not given is
+  left out (the run says so). The images each provider builds for a stack are kept, as for any
+  profile, so the next run starts fast.
+
+```sh
+bun test/matrix/run.ts --tier life               # in Docker on a Mac
+bun test/matrix/run.ts --tier boot --only t3-rex # SBX_MATRIX_KEEP=1 keeps each cell's files
+bun test/matrix/view.ts --tier boot --export boot.mp4
+
+# live: name the providers to use
+SBX_MATRIX_DOCKER=1 SBX_MATRIX_MODAL_PROFILE=<~/.modal.toml profile> SBX_MATRIX_MODAL_ENV=dev \
+SBX_MATRIX_EXE_KEY=<ssh key registered at exe.dev> SBX_MATRIX_NITRO_AWS_PROFILE=<aws profile> \
+  bun test/matrix/run.ts --tier live --events > live.jsonl
+bun test/matrix/view.ts --from live.jsonl --export live.mp4   # a film of a recorded run
+```
+
 ## With a coding agent
 
 `bun test` holds the guide for coding agents (`sbx skill show`) to the commands, the TUI and the
