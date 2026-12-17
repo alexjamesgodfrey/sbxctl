@@ -111,3 +111,17 @@ describe("a profile run on the control plane", () => {
     expect(done.error).toContain("403 This admin cannot submit runs here.")
   })
 })
+
+describe("the run keys", () => {
+  const k = (c: string) => `sbxrun_${c.repeat(43)}`
+  test("one for each profile, from a JSON object; a lone key only for a config of one profile", async () => {
+    const { keysOf } = await import("./control.ts")
+    const keys = keysOf(JSON.stringify({ "matrix-agents": k("a"), "matrix-bare": k("b") }), config)
+    expect(keys("matrix-agents")).toBe(k("a"))
+    expect(keys("matrix-bare")).toBe(k("b"))
+    expect(keys("other")).toBeUndefined()
+    expect(() => keysOf(k("a"), config)).toThrow("one key for several profiles")
+    expect(keysOf(k("a"), { ...config, profiles: [config.profiles[0]!] })("matrix-agents")).toBe(k("a"))
+    expect(() => keysOf(JSON.stringify({ "matrix-agents": "secret" }), config)).toThrow("not a run key")
+  })
+})

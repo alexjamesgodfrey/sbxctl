@@ -39,7 +39,11 @@ export interface MatrixProfile {
 export interface MatrixConfig {
   /** The control plane's address, as `https://sbx.example.com`. */
   readonly url: string
-  /** The environment variable that holds the run key (`sbxrun_…`). */
+  /**
+   * The environment variable that holds the run keys: a JSON object of each profile's key
+   * (`{"matrix-agents": "sbxrun_…"}`), a control plane taking a key for one profile only; or one
+   * key, for a config of one profile.
+   */
   readonly keyEnv?: string
   /** The sbxctl commit or branch each run takes children.ts from; default main. */
   readonly sbxctl?: string
@@ -167,6 +171,24 @@ export const mergeRuns = (
   ]
 }
 
+/**
+ * Each profile's run key, from what the key variable holds: a JSON object by profile, or one key
+ * for a config of one profile. A key is `sbxrun_` and 43 more characters; anything else is refused.
+ */
+export const keysOf = (value: string, config: MatrixConfig): ((profile: string) => string | undefined) => {
+  const good = (key: unknown): key is string => typeof key === "string" && /^sbxrun_[A-Za-z0-9_-]{43}$/.test(key)
+  const text = value.trim()
+  if (text.startsWith("{")) {
+    const map = JSON.parse(text) as Record<string, unknown>
+    for (const [profile, key] of Object.entries(map)) if (!good(key)) throw new Error(`the key for ${profile} is not a run key (sbxrun_…)`)
+    return (profile) => map[profile] as string | undefined
+  }
+  if (!text) return () => undefined
+  if (!good(text)) throw new Error("not a run key (sbxrun_…), nor a JSON object of them by profile")
+  if (config.profiles.length > 1) throw new Error("one key for several profiles: a control plane takes a key for one profile only, so give a JSON object of each profile's key")
+  return () => text
+}
+
 const loadConfig = async (file: string): Promise<MatrixConfig> => {
   const raw = file.endsWith(".json") ? JSON.parse(readFileSync(file, "utf8")) : ((await import(file)) as { default?: unknown }).default
   const c = raw as Partial<MatrixConfig> | undefined
@@ -198,13 +220,20 @@ if (import.meta.main) {
   }
   const config: MatrixConfig = values.sbxctl ? { ...loaded, sbxctl: values.sbxctl } : loaded
   const keyEnv = config.keyEnv ?? "SBX_MATRIX_RUN_KEY"
-  const key = process.env[keyEnv]
-  if (!key) {
-    say(`no run key: set ${keyEnv} (sbxrun_…), the key whose digest the profiles' admin registered`)
+  let keys: (profile: string) => string | undefined
+  try {
+    keys = keysOf(process.env[keyEnv] ?? "", config)
+  } catch (cause) {
+    say(`${keyEnv}: ${cause instanceof Error ? cause.message : String(cause)}`)
+    process.exit(1)
+  }
+  const missing = config.profiles.filter((p) => !keys(p.profile)).map((p) => p.profile)
+  if (missing.length) {
+    say(`no run key for ${missing.join(", ")}: set ${keyEnv} to {"<profile>": "sbxrun_…", …}, each key the one whose digest that profile's admin registered`)
     process.exit(1)
   }
   say(`${config.profiles.length} profile runs on ${config.url}`)
-  const runs = await Promise.all(config.profiles.map(async (entry) => ({ entry, ...(await runProfile(config, entry, key, { say })) })))
+  const runs = await Promise.all(config.profiles.map(async (entry) => ({ entry, ...(await runProfile(config, entry, keys(entry.profile)!, { say })) })))
   for (const r of runs) if (r.error) say(`${r.entry.profile}: ${r.error}`)
   const events = mergeRuns(config, runs)
   const out = at(values.out ?? join(mkdtempSync(join(tmpdir(), "sbx-matrix-control-")), "matrix-live.html"))
