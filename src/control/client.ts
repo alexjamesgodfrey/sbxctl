@@ -272,6 +272,14 @@ export const whoami = async (given: string): Promise<Me> => {
   return (await (await authorized(url, "/v1/me", { signal: AbortSignal.timeout(30_000) })).json()) as Me
 }
 
+/** Every command a profile has there, its plugins' too (GET /v1/commands). */
+export const commandsAt = async (given: string, profile: string): Promise<{ readonly pluginCommands?: ReadonlyArray<{ readonly name: string; readonly args: string; readonly summary: string; readonly plugin: string; readonly options: string[] }> }> => {
+  const url = controlUrl(given)
+  const response = await authorized(url, `/v1/commands?profile=${encodeURIComponent(profile)}`, { signal: AbortSignal.timeout(30_000) })
+  if (!response.ok) throw fail(`${url} answered ${response.status} for the commands of profile ${profile}`)
+  return (await response.json()) as never
+}
+
 /**
  * Who the control plane takes this machine's person to be, by the name they have in its
  * sandboxes: as it was noted at sign-in, or asked now (with SBX_TOKEN, once for each token).

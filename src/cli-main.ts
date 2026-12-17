@@ -546,6 +546,19 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           .filter((c) => !c.internal)
           .map((c) => ({ name: c.name, args: c.positionals ?? "", summary: c.summary, plugin: c.plugin, options: Object.keys(c.options ?? {}).map((o) => `--${o}`) })),
       }
+      // Through a control plane, the profile may have plugins only the control plane loads (it
+      // keeps `[plugins]` to itself): their commands are listed too, as it lists them.
+      const controlUrl = controlOff() ? undefined : (loaded.handed?.[profileName] ?? loaded.profile(profileName).control?.url)
+      if (controlUrl) {
+        try {
+          const { commandsAt } = await import("./control/client.ts")
+          const there = await commandsAt(controlUrl, profileName)
+          const known = new Set(from.commands.map((c) => c.name))
+          from.commands.push(...(there.pluginCommands ?? []).filter((c) => !known.has(c.name)))
+        } catch (e) {
+          note = `the commands of plugins only the control plane loads are not listed: ${text(e)}`
+        }
+      }
     } catch (e) {
       note = `the commands of a profile's plugins are not listed: ${text(e)}`
     }
