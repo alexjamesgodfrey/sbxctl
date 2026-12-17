@@ -208,20 +208,20 @@ const button = (label: string, onClick: () => void, active = false, title = "") 
 const renderBar = () => {
   bar.querySelectorAll("button").forEach((b) => b.remove())
   const items: HTMLButtonElement[] = []
-  if (!inline) items.push(button("Run", runNow, false, "Plan every cell of this checkout now (R)"))
+  if (!inline) items.push(button("Run", runNow, false, "Run every cell of this checkout now (R)"))
   items.push(
     button(
-      "Plan run",
+      "Last run",
       () => planEvents && play(planEvents, "plan"),
       showing === "plan" && mode.kind !== "live",
-      "Replay the last plan run (Space)",
+      "Replay the last run (Space)",
     ),
   )
   items.push(button("Sample: live run", playSample, showing === "sample", "Sample data for the live tier: real sandboxes, made up (S)"))
   items.push(button(tour ? "Tour on" : "Tour off", () => ((tour = !tour), renderBar()), tour, "After a run, show some cells whole and the summary (T)"))
   if (!inline) items.push(button("Export video", () => void exportVideo(), false, "An MP4 of the film, 1920×1080 at 60 fps (E)"))
   for (const b of items.reverse()) bar.prepend(b)
-  const what = model ? `${model.info.sample ? "sample data" : isLive(model) ? "live" : "plan"} · ${model.ms !== undefined ? formatMs(model.ms, isLive(model)) : "running"}` : "no run yet"
+  const what = model ? `${model.info.sample ? "sample data" : model.info.tier === "life" ? "lifecycle" : isLive(model) ? "live" : "plan"} · ${model.ms !== undefined ? formatMs(model.ms, isLive(model)) : "running"}` : "no run yet"
   statusText.textContent = [what, serverStatus].filter(Boolean).join("  ·  ")
 }
 

@@ -102,6 +102,13 @@ export interface Stack {
 }
 
 const TAILNET = "example.ts.net"
+
+/**
+ * The OAuth clients the tailscale plugins mint keys with. The secret stays on the person's machine
+ * (src/plugins/tailscale/api.ts): the lifecycle tier looks for it in the sandbox.
+ */
+export const TAILSCALE_OAUTH = { client_id: "matrix", client_secret: "MATRIXSECRETtailscaleoauthclient" }
+export const COMPANY_OAUTH = { client_id: "matrix-acme", client_secret: "MATRIXSECRETcompanytailnetclient" }
 const MODEL_HOST = "models.example.ts.net:8318"
 /** Pinned: "auto" reads the T3 app on this machine, and a plan must not depend on the machine. */
 const T3_VERSION = "0.0.20"
@@ -239,7 +246,7 @@ export const STACKS: ReadonlyArray<Stack> = [
     about: "the company tailnet for ssh to its machines, the gateway, and a start command",
     plugins: (dir) => {
       const oauthFile = join(dir, "tailscale-oauth.json")
-      writeFileSync(oauthFile, "{}\n")
+      writeFileSync(oauthFile, `${JSON.stringify(COMPANY_OAUTH)}\n`)
       return [
         P.tailscale({ tailnet: TAILNET }),
         P.tailscaleSsh({ name: "acme", tag: "tag:sbx-sandbox", oauthFile, ssh: [{ alias: "build", host: "build-server", user: "dev" }] }),

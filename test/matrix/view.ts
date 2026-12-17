@@ -5,12 +5,13 @@
  *
  *   bun test/matrix/view.ts                       serve the page (http://localhost:4477) and open it
  *   bun test/matrix/view.ts --watch               ... and run again whenever src/ or test/matrix/ changes
+ *   bun test/matrix/view.ts --tier life           the lifecycle on the providers' stand-ins; boot: each boot, run
  *   bun test/matrix/view.ts --export film.mp4     the film of a fresh run as an MP4, 1920×1080, 60 fps
  *   bun test/matrix/view.ts --export film.mp4 --sample    the same with sample data for the live tier
  *   bun test/matrix/view.ts --stills DIR --at 0.5,1.4,4   frames of the film, as PNGs
  *   bun test/matrix/view.ts --html page.html      one file that plays the last run and the sample anywhere
  *
- * A run is `bun test/matrix/run.ts --events` in a process of its own, so it sees the code as it is
+ * A run is `bun test/matrix/run.ts --tier T --events` in a process of its own, so it sees the code as it is
  * now. An export draws in a headless Chrome (CHROME=path to choose one) and encodes with ffmpeg.
  */
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs"
@@ -40,6 +41,7 @@ const { values } = parseArgs({
     sample: { type: "boolean" },
     fps: { type: "string" },
     html: { type: "string" },
+    tier: { type: "string" },
     help: { type: "boolean", short: "h" },
   },
 })
@@ -53,6 +55,9 @@ const fail = (line: string): never => {
   process.exit(1)
 }
 const outPath = (p: string) => (isAbsolute(p) ? p : resolve(process.cwd(), p))
+const TIERS = ["plan", "life", "boot"]
+let tier = values.tier ?? "plan"
+if (!TIERS.includes(tier)) fail(`--tier is ${TIERS.map((t) => `"${t}"`).join(" or ")}, not ${JSON.stringify(tier)}`)
 
 // ---------------------------------------------------------------- the marks
 
@@ -124,7 +129,7 @@ const run = async (): Promise<void> => {
     return
   }
   const events: MatrixEvent[] = []
-  const proc = Bun.spawn(["bun", "test/matrix/run.ts", "--events"], { cwd: ROOT, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+  const proc = Bun.spawn(["bun", "test/matrix/run.ts", "--tier", tier, "--events"], { cwd: ROOT, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
   running = proc
   setStatus("running")
   const errText = new Response(proc.stderr).text()
@@ -197,7 +202,7 @@ const startJob = (body: { kind?: string; fps?: number; sample?: boolean; out?: s
     return job
   }
   if (!H264) throw new Error("exporting a video needs ffmpeg with an H.264 encoder (brew install ffmpeg)")
-  const out = body.out ? outPath(body.out) : join(tmpdir(), `sbx-matrix-${body.sample ? "sample" : "plan"}-${stamp}.mp4`)
+  const out = body.out ? outPath(body.out) : join(tmpdir(), `sbx-matrix-${body.sample ? "sample" : tier}-${stamp}.mp4`)
   const fps = String(body.fps ?? 60)
   const ffmpeg = Bun.spawn(["ffmpeg", "-loglevel", "error", "-y", "-f", "image2pipe", "-framerate", fps, "-c:v", "png", "-i", "-", ...H264, "-r", fps, "-movflags", "+faststart", out], {
     stdin: "pipe",
@@ -275,6 +280,11 @@ const server = Bun.serve({
       }
       case "/run":
         if (req.method !== "POST") return new Response("POST it", { status: 405 })
+        if (url.searchParams.has("tier")) {
+          const asked = url.searchParams.get("tier")!
+          if (!TIERS.includes(asked)) return new Response(`tier is ${TIERS.join(" or ")}`, { status: 400 })
+          tier = asked
+        }
         void run()
         return new Response("running", { status: 202 })
       case "/events": {
