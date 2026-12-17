@@ -123,3 +123,59 @@ export const generateCa = async (domains: ReadonlyArray<string>, options: { read
     rmSync(dir, { recursive: true, force: true })
   }
 }
+
+interface Tlv {
+  readonly tag: number
+  readonly body: Buffer
+}
+
+/** The DER values one after the other in `data`. */
+const tlvs = (data: Buffer): Tlv[] => {
+  const found: Tlv[] = []
+  let at = 0
+  while (at < data.length) {
+    const tag = data[at++]!
+    let length = data[at++]!
+    if (length & 0x80) {
+      const bytes = length & 0x7f
+      if (bytes < 1 || bytes > 4) throw new Error("not DER")
+      length = 0
+      for (let i = 0; i < bytes; i++) length = length * 256 + data[at++]!
+    }
+    if (at + length > data.length) throw new Error("not DER")
+    found.push({ tag, body: data.subarray(at, at + length) })
+    at += length
+  }
+  return found
+}
+
+const NAME_CONSTRAINTS = Buffer.from([0x55, 0x1d, 0x1e]) // 2.5.29.30
+
+/**
+ * The DNS names a CA certificate may sign for (its name constraints' permitted dNSNames), or null
+ * when it has no such constraint and may sign for any. Read from the certificate itself, so a CA
+ * made before a plugin added domains to the edge shows as one that doesn't cover them.
+ */
+export const permittedDomains = (pem: string): string[] | null => {
+  const der = Buffer.from(pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64")
+  const [certificate] = tlvs(der)
+  const [tbs] = tlvs(certificate!.body)
+  const extensions = tlvs(tbs!.body).find((one) => one.tag === 0xa3)
+  if (!extensions) return null
+  for (const extension of tlvs(tlvs(extensions.body)[0]!.body)) {
+    const parts = tlvs(extension.body)
+    if (parts[0]?.tag !== 0x06 || !parts[0].body.equals(NAME_CONSTRAINTS)) continue
+    const value = parts.find((one) => one.tag === 0x04)!
+    const permitted = tlvs(tlvs(value.body)[0]!.body).find((one) => one.tag === 0xa0)
+    if (!permitted) return null
+    // Each GeneralSubtree's base; a dNSName is [2] IA5String.
+    return tlvs(permitted.body).flatMap((subtree) => tlvs(subtree.body).filter((name) => name.tag === 0x82).map((name) => name.body.toString("ascii").toLowerCase().replace(/^\.+/, "")))
+  }
+  return null
+}
+
+/** The domains of `domains` that a CA permitting `permitted` can't sign for. */
+export const uncovered = (permitted: ReadonlyArray<string> | null, domains: ReadonlyArray<string>): string[] => {
+  if (permitted === null) return []
+  return [...new Set(domains.map((d) => d.trim().toLowerCase().replace(/^\.+|\.+$/g, "")))].filter((d) => !permitted.some((p) => d === p || d.endsWith(`.${p}`)))
+}

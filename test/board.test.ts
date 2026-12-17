@@ -436,7 +436,7 @@ describe("board plugin, security rules, TOML, and CLI commands", () => {
     expect(planned.spec.outbound?.allow).toContain("ctrl.example.com")
 
     const extPlugin = board({ url: "https://board.acme.example/team", secret: "acme-board" })
-    const extRegistry = { agents: [], sessionSources: [], mcpServers: [] as Array<{ name: string; env?: Record<string, string> }>, lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }
+    const extRegistry = { agents: [], sessionSources: [], mcpServers: [] as Array<{ name: string; env?: Record<string, string> }>, lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } }
     const extCtx = {
       profile: { name: "work", base: "work", dir: TMP, providerDir: TMP, flags: "-p work" },
       sandbox: { name: "api", owner: "ada", repo: "", branch: "", workdir: "/work" },

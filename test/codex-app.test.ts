@@ -56,7 +56,7 @@ const machine = (o: { running?: boolean; platform?: string; opens?: boolean; unk
     kind: "ssh", hostname: (s) => `sbx-${s}`, url: async () => "",
     ssh: { host: (s) => `sbx-${s}`, user: "alice", ...((o.noWake ?? true) ? { noWakeHost: (s: string) => (made.push(s), `sbx-${s}.nowake`) } : {}) },
   }
-  const reg: SandboxContext["registry"] = { agents: o.agents ?? [CODEX, CLAUDE], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, network }
+  const reg: SandboxContext["registry"] = { agents: o.agents ?? [CODEX, CLAUDE], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] }, network }
   const ctx = (name = "api", repos: string[] = ["app"]): SandboxContext => ({
     profile: { name: "team", base: "team", dir: join(dir, "profile"), providerDir: join(dir, "profile"), flags: "-p team" },
     settings: { cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1, git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} },
@@ -415,7 +415,7 @@ describe("sbx doctor", () => {
       profile: { name: "team", base: "team", dir, providerDir: dir, flags: "-p team" },
       settings: { cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1, git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} },
       provider: { name: "fake", description: "Fake", app: "sbx", capabilities: new Set(), hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}), identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }) },
-      registry: { agents, sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, network: net },
+      registry: { agents, sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] }, network: net },
       say: (m) => void said.push(m),
       sandbox: { name: alias ?? "api", repo: null, branch: null, workdir: "/work/app", repos: ["app"], extraRepos: [], firstBoot: false, kind: "dev", owner: "" },
       state: { get: () => ({}), set: () => {} },

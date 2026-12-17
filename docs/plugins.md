@@ -487,7 +487,7 @@ and read in any later hook:
 | `network` | tailscale, ssh | t3 (the environment's label, the pairing link), rex, tailscale-ssh, codex-app. `{ kind, hostname(sandbox), url(sandbox, instance), portUrl(sandbox, instance, port), ssh?, clientUrl? }`. `ssh` is `{ host(sandbox), user, noWakeHost?(sandbox) }`: the name a person's ssh knows the sandbox by, and a second one whose connection never wakes it (a sleeping sandbox answers "asleep" and the connection fails), for an app that connects again by itself. The ssh network makes that one the first time it is asked for, so ask only when you use it. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.sandbox.kind)` is the list for a sandbox. |
 | `clientPorts` | t3, rex | ssh: each `{ name, port }` inside the sandbox is forwarded to a port of its own on each person's machine, found with `network.clientUrl(sandbox, name)` |
 | `clientAddresses` | s3 | t3-link: each `{ name, url(sandbox, instance) }` is where any machine reaches one of the `clientPorts` besides the network (S3 Connect's tunnel to T3's server), in the order to try; `url` gives `undefined` while there is none. Unlike `network.clientUrl` it is no one machine's own, so a control plane can hand it out |
-| `edge` | github (per person) | aws: more `domains` for the edge sidecar to route and mint certificates for, `hosts` for `/etc/hosts`, and `secrets` (callbacks that name provider secrets the sidecar should have) |
+| `edge` | github (per person), a plugin of a service that trusts sandboxes | aws: more `domains` for the edge sidecar to route and mint certificates for, `hosts` for `/etc/hosts`, `secrets` (callbacks that name provider secrets the sidecar should have) and `exchanges` (services whose tokens the edge gets by token exchange, [below](#the-edge)) |
 | `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
 | `editor` | lazyvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
@@ -545,6 +545,61 @@ like a secret provider it is one object a profile has (`KnowledgeStore`: `list`,
 `localStore`, `s3Store` and `modalVolumeStore`), handed to the plugins that keep things in it. Its layout
 (`v1/repos/<owner>/<name>/people/<person>/<folder>/…`, in [src/core/knowledge.ts](../src/core/knowledge.ts))
 is what another plugin with a folder of its own writes next to `sessions/`.
+
+### The edge
+
+The aws plugin's edge sidecar holds what the sandbox must not: it routes the domains plugins name
+(`ctx.registry.edge.domains`, minting certificates for them with the profile's edge CA) and adds
+credentials on the way out. A service that can trust a sandbox's identity needs no secret at all:
+push an `EdgeExchange` and the edge gets the service's own short-lived token for each sandbox.
+
+```ts
+import { definePlugin, type EdgeExchange } from "sbxctl"
+
+export const acme = () =>
+  definePlugin({
+    id: "acme",
+    kind: "credential",
+    requires: ["sidecars"],
+    register: (ctx) => {
+      const exchange: EdgeExchange = {
+        id: "acme",                                       // unique in the profile
+        domains: ["api.acme.example"],                    // hosts, or parent domains
+        tokenEndpoint: "https://auth.acme.example/token", // RFC 8693, https
+        audience: "https://auth.acme.example",            // the identity token's aud
+        // header: "Authorization", format: "Bearer {token}"   (the defaults)
+      }
+      ctx.registry.edge.exchanges.push(exchange)
+    },
+    // The sandbox's programs send a placeholder: the edge replaces it.
+    sandbox: () => ({ env: { ACME_TOKEN: "sbx-placeholder" } }),
+  })
+```
+
+What the edge does for it, on every boot:
+
+1. It asks the control plane for the sandbox's identity token: `POST <sandbox_url>/v1/sandbox/identity-token`
+   with `{ "audience": "..." }` and `Authorization: Bearer $SBX_EDGE_TOKEN`, a token for this sandbox and
+   boot whose `use` is `"edge"`. Only the edge has it; the sandbox's own token (`/run/sbx/token`) is
+   refused there, and the edge's is refused everywhere else. The answer is `{ "token", "expires_in": 300 }`:
+   a JWT signed with EdDSA by the control plane, `iss` the control plane's issuer, `sub`
+   `sbx:<owner>:<profile>/<sandbox>`, `aud` the exchange's audience, and `sbx_person`, `sbx_profile`,
+   `sbx_sandbox`, `sbx_boot`. The service checks it with `<issuer>/.well-known/openid-configuration` and
+   `/.well-known/jwks.json`.
+2. It posts that to `tokenEndpoint` as a form: `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
+   `subject_token=<jwt>`, `subject_token_type=urn:ietf:params:oauth:token-type:jwt`, and keeps the
+   `access_token` it gets, in memory only, for its `expires_in`.
+3. Every request to the exchange's domains leaves with `header` set to `format` (`{token}` replaced),
+   whatever the sandbox put there. The token is got again in the background at 80% of its life, and at
+   once when the service answers 401 to one the edge attached; then the request goes once more if its
+   body was at most 1 MiB (or it had none). Redirects are never followed, and no token is logged.
+
+The edge starts on it when the sandbox boots, so the first request finds a token waiting. An exchange
+needs a control plane (the profile's sandboxes are made by `sbx serve`, or `[control] sandbox_url` says
+where they reach one); without one the sandbox is refused, with that said. Its domains go into the
+edge CA's name constraints only when the CA is made: on a profile whose CA predates the plugin, run
+`sbx init --rotate-ca` (sandboxes pick the new CA up on their next wake). On the provider `nitro`,
+whose edge is its own, exchanges are not carried yet.
 
 ### MCP servers
 

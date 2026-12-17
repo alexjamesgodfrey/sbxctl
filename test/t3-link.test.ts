@@ -76,7 +76,7 @@ const machine = (o: { s3?: () => string | undefined; network?: NetworkInfo; id?:
   const registry: Registry = {
     agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }],
     clientAddresses: o.s3 === undefined ? [{ name: "t3", url: async () => S3 }] : [{ name: "t3", url: async () => o.s3!() }],
-    edge: { domains: [], hosts: [], secrets: [] }, network: o.network ?? sshNetwork,
+    edge: { domains: [], hosts: [], secrets: [], exchanges: [] }, network: o.network ?? sshNetwork,
   }
   const plugin = t3Link({}, { linker: { ...t3.linker, ownUrls: async () => [FORWARD] }, recordPath, answersAs: async (url, wanted) => answering.has(url) && id() === wanted })
   const ctx = (name = "api"): SandboxContext =>
@@ -270,7 +270,7 @@ describe("links between two sandboxes", () => {
     const registry: Registry = {
       agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }],
       clientAddresses: o.s3 === false ? [] : [{ name: "t3", url: async () => S3 }],
-      edge: { domains: [], hosts: [], secrets: [] }, network: sshNetwork,
+      edge: { domains: [], hosts: [], secrets: [], exchanges: [] }, network: sshNetwork,
     }
     const sctx = (name: string) =>
       ({

@@ -78,7 +78,7 @@ const asServed = (person: string, mine?: Record<string, unknown>) => {
   return tomlRoot(TEAM)
 }
 
-const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } })
 
 /** What `sbx plan` makes of `sandbox` for the profile, with the mcp plugin only; `owner` is who made it. */
 const planned = async (profile: ProfileConfig, sandbox: string, owner?: string) => {

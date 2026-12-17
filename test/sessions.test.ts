@@ -27,7 +27,7 @@ const TMP = mkdtempSync(join(tmpdir(), "sbx-sessions-test-"))
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 let n = 0
 const dir = () => join(TMP, `d${++n}`)
-const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } })
 const REPO = "https://github.com/acme/app"
 const HEAD = "0123456789abcdef0123456789abcdef01234567"
 const hasPython = spawnSync("python3", ["--version"]).status === 0

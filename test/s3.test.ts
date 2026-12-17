@@ -33,7 +33,7 @@ const makeProof = (port: number, overrides: Record<string, unknown> = {}) => {
 }
 
 const RELAY = "https://relay.example.com"
-const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } })
 
 const world = (linked = false, more: { account?: string; accounts?: Record<string, string> } = {}) => {
   const asked: Array<{ action: string; body: unknown }> = []
@@ -600,7 +600,7 @@ describe("the S3 Connect plugin", () => {
       lends: [],
       forwards: [],
       clientPorts: [],
-      edge: { domains: [], hosts: [], secrets: [] },
+      edge: { domains: [], hosts: [], secrets: [], exchanges: [] },
     })
 
     // Control plane (no desktop version): resolves latest S3 release from latest-linux*.yml instead of npm i -g t3.

@@ -342,6 +342,8 @@ export interface Registry {
     domains: string[]
     hosts: string[]
     secrets: Array<(sandbox: SandboxInfo, planning: boolean) => Promise<ReadonlyArray<string>>>
+    /** Services whose tokens the edge gets for the sandbox by token exchange (see EdgeExchange). */
+    exchanges: EdgeExchange[]
   }
   /**
    * The provider secrets that are one person's own, by their account name: what a plugin keeps
@@ -353,6 +355,29 @@ export interface Registry {
   /** Optional GitHub token reader for control-plane/host pre-checks (e.g. live remote SHA lookup).
    * Must resolve quickly or return null without blocking boot. */
   githubToken?: (sandbox: SandboxInfo) => Promise<string | null>
+}
+
+/**
+ * A service whose own short-lived token the edge sidecar (plugins/aws) attaches to the sandbox's
+ * requests to it, so that no token of it is kept in the sandbox or anywhere else. The edge asks
+ * the control plane for the sandbox's identity token (a JWT for `audience`, see
+ * control/sandbox-identity.ts), trades it at `tokenEndpoint` (RFC 8693 token exchange) for the
+ * service's access token, and puts that in `header` of every request to `domains`, replacing
+ * whatever the sandbox sent there. It needs the profile to be served by a control plane.
+ */
+export interface EdgeExchange {
+  /** A name for the exchange, unique in the profile: "spandrel". */
+  readonly id: string
+  /** Hosts, or parent domains, whose requests the edge intercepts and authorizes. */
+  readonly domains: ReadonlyArray<string>
+  /** The service's RFC 8693 token endpoint. */
+  readonly tokenEndpoint: string
+  /** The `aud` of the sandbox identity token: who the service says it is. */
+  readonly audience: string
+  /** The header the token goes in. Default "Authorization". */
+  readonly header?: string
+  /** What the header says, with {token} for the token. Default "Bearer {token}". */
+  readonly format?: string
 }
 
 /** The provider secrets a person keeps for themselves under names of their own choosing: the

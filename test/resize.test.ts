@@ -739,7 +739,7 @@ describe("in-sandbox self_resize config and control-plane gating", () => {
         putSecret: async () => {},
         readSecret: async () => ({}),
       },
-      registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } },
+      registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } },
       say: () => {},
       settings: { ...SETTINGS, ...(selfResize !== undefined ? { selfResize } : {}) },
       planning: false,
