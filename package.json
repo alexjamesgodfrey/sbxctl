@@ -9,7 +9,8 @@
     "sbx": "./src/cli.ts"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./matrix": "./test/matrix/index.ts"
   },
   "files": [
     "src"

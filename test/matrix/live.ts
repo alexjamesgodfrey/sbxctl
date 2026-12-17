@@ -22,22 +22,13 @@ import { homedir, tmpdir } from "node:os"
 import { spawn } from "node:child_process"
 import { join, resolve } from "node:path"
 import type { CellPlugin, CellResult, CheckResult, MatrixEvent, MatrixInfo, MatrixReport } from "./events.ts"
+import { probeOf } from "./probes.ts"
 import { PROVIDERS, STACKS, type ProviderId } from "./stacks.ts"
 
 const ROOT = resolve(import.meta.dir, "../..")
 
 /** The stacks a live run makes by default: no tailnet, no person's accounts, nothing to sign in to. */
 export const LIVE_STACKS: ReadonlyArray<string> = ["bare", "agents", "more-agents"]
-
-/** A look inside the sandbox for each plugin, by plugin id: a command that must exit 0. */
-const PROBES: Readonly<Record<string, { readonly label: string; readonly command: string }>> = {
-  claude: { label: "claude --version", command: "claude --version" },
-  codex: { label: "codex --version", command: "codex --version" },
-  lazyvim: { label: "nvim starts headless", command: "nvim --headless +qa" },
-  sleep: { label: "the idle watchdog runs", command: "pgrep -f /run/sbx/sleep/watchdog.sh" },
-  opencode: { label: "opencode --version", command: "opencode --version" },
-  antigravity: { label: "agy --version", command: "agy --version" },
-}
 
 /** The providers this environment gives, as config-as-code, and why each other one is left out. */
 const providersHere = (): { readonly given: Map<ProviderId, string>; readonly left: Map<ProviderId, string> } => {
@@ -242,11 +233,7 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
       }
       if (halted()) return
       for (const plugin of pluginIds) {
-        // A plugin with no look of its own: if it has a boot step, the boot's log says it ran.
-        const probe = PROBES[plugin] ?? {
-          label: "its boot steps ran",
-          command: `if ls /run/sbx/boot.d | grep -q -- '-${plugin}.sh$'; then grep -q '^\\[sbx\\] step ${plugin}:' /var/log/sbx-boot.log; fi`,
-        }
+        const probe = probeOf(plugin)
         const r = await run(probe.command, 120)
         const ok = check(`plugin:${plugin}`, probe.label, r.code === 0, r.code === 0 ? r.out.trim().split("\n")[0]?.slice(0, 120) || undefined : why(r), plugin)
         states.set(plugin, ok ? "counts" : "failed")
