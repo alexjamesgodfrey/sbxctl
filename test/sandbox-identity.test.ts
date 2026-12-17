@@ -19,6 +19,7 @@ for (const name of ["SBX_OIDC_KEY", "SBX_OIDC_KEY_FILE", "SBX_OIDC_ISSUER", "SBX
 const { EDGE_USE, signSandboxToken, verifySandboxToken } = await import("../src/control/sandbox-token.ts")
 const identity = await import("../src/control/sandbox-identity.ts")
 const { serve } = await import("../src/control/server.ts")
+const { oidc } = await import("../src/auth/oidc.ts")
 const { rootFromInput } = await import("../src/core/config.ts")
 const state = await import("../src/core/state.ts")
 const { fakeProvider } = await import("./fake-provider.ts")
@@ -91,6 +92,28 @@ describe("identity tokens", () => {
     expect(parts(identity.signIdentityToken({ issuer: "https://x", audience: "a", person: "ada", profile: "team", sandbox: "api", boot: "b" }, key).token).payload.jti).not.toBe(payload.jti)
   })
 
+  test("name the person's emails, lowercased, and leave sbx_emails out when there are none", () => {
+    const key = identity.resolveOidcKey({ stateDir: join(TMP, "keys") })
+    const base = { issuer: "https://x", audience: "a", person: "cole", profile: "team", sandbox: "api", boot: "b" }
+    expect(parts(identity.signIdentityToken({ ...base, emails: ["Cole@SHV.com", "cole.christini@spandrelresearch.com"] }, key).token).payload.sbx_emails).toEqual(["cole@shv.com", "cole.christini@spandrelresearch.com"])
+    expect(parts(identity.signIdentityToken({ ...base, emails: [] }, key).token).payload).not.toHaveProperty("sbx_emails")
+  })
+
+  test("the emails are each address the auth config names by itself that is that person's; no domain or pattern", () => {
+    const auth = oidc({
+      issuer: "https://auth.example.com", clientId: "sbx",
+      allow: ["alex.godfrey@shv.com", "cole@shv.com", "cole.christini@spandrelresearch.com", "*@wild.example"],
+      allowDomain: "spandrelresearch.com",
+      admins: ["Ada@Example.com"],
+      people: { "cole.christini@spandrelresearch.com": "cole", "ops@example.com": "ada" },
+    })
+    expect(auth.emailsOf!("cole")).toEqual(["cole.christini@spandrelresearch.com", "cole@shv.com"])
+    expect(auth.emailsOf!("alex-godfrey")).toEqual(["alex.godfrey@shv.com"])
+    expect(auth.emailsOf!("ada")).toEqual(["ada@example.com", "ops@example.com"])
+    expect(auth.emailsOf!("cole-christini")).toEqual([])
+    expect(auth.emailsOf!("nobody")).toEqual([])
+  })
+
   test("are refused for names a subject can't carry, and without an audience", () => {
     expect(identity.identityRefusal({ audience: "a", person: "", profile: "team", sandbox: "api" })).toMatch(/no owner/)
     expect(identity.identityRefusal({ audience: "a", person: "Ada", profile: "team", sandbox: "api" })).toMatch(/owner/)
@@ -159,6 +182,20 @@ describe("the control plane", () => {
     expect(payload).toMatchObject({ iss: "https://sbx.example.com", sub: "sbx:ada:team/api", aud: "https://auth.example.com", sbx_person: "ada", sbx_profile: "team", sbx_sandbox: "api", sbx_boot: "boot-1" })
     expect(payload.exp - payload.iat).toBe(300)
     expect(await verifies(body.token, (await (await fetch(`${base}/.well-known/jwks.json`)).json()) as { keys: Array<Record<string, unknown>> })).toBe(true)
+  })
+
+  test("with sign-in, the token names the emails the control plane knows the person by", async () => {
+    const root = rootFromInput(join(TMP, "identity-auth.ts"), {
+      profiles: { team: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, auth: oidc({ issuer: "https://auth.example.com", clientId: "sbx", allow: ["ada.l@example.com", "bo@example.com"], people: { "ada.l@example.com": "ada" } }) } },
+    })
+    const signed = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, store, inProcess: true, wakeEveryMs: 0, telemetrySecret: SECRET })
+    try {
+      const r = await fetch(`http://127.0.0.1:${signed.server.port}/v1/sandbox/identity-token`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${edgeToken()}` }, body: JSON.stringify({ audience: "https://auth.example.com" }) })
+      expect(r.status).toBe(200)
+      expect(parts(((await r.json()) as { token: string }).token).payload).toMatchObject({ sub: "sbx:ada:team/api", sbx_emails: ["ada.l@example.com"] })
+    } finally {
+      await signed.stop()
+    }
   })
 
   test("refuses the sandbox's own token, a forged one, none, and a GET", async () => {

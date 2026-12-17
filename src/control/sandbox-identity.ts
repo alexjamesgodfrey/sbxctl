@@ -24,7 +24,7 @@ export const IDENTITY_TTL_SECONDS = 300
 /** What a person, profile and sandbox are called in a token's subject. */
 export const IDENTITY_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/
 
-export const IDENTITY_CLAIMS = ["iss", "sub", "aud", "iat", "nbf", "exp", "jti", "sbx_person", "sbx_profile", "sbx_sandbox", "sbx_boot"] as const
+export const IDENTITY_CLAIMS = ["iss", "sub", "aud", "iat", "nbf", "exp", "jti", "sbx_person", "sbx_profile", "sbx_sandbox", "sbx_boot", "sbx_emails"] as const
 
 const loadKey = (pem: string, source: string): KeyObject => {
   let key: KeyObject
@@ -113,6 +113,9 @@ export interface IdentityInput {
   readonly profile: string
   readonly sandbox: string
   readonly boot: string
+  /** The addresses the control plane knows the person by (its auth's own list): `sbx_emails`,
+   * left out when there are none. A service can ask that whoever trusts the subject is one. */
+  readonly emails?: ReadonlyArray<string>
   readonly nowSeconds?: number
 }
 
@@ -149,6 +152,7 @@ export const signIdentityToken = (input: IdentityInput, key: KeyObject): { reado
     sbx_profile: input.profile,
     sbx_sandbox: input.sandbox,
     sbx_boot: input.boot,
+    ...(input.emails?.length ? { sbx_emails: [...new Set(input.emails.map((one) => one.trim().toLowerCase()).filter(Boolean))] } : {}),
   }
   const head = `${b64({ alg: "EdDSA", typ: "JWT", kid: publicJwk(key).kid })}.${b64(claims)}`
   const signature = sign(null, Buffer.from(head), key).toString("base64url")

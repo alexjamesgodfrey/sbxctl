@@ -583,8 +583,11 @@ What the edge does for it, on every boot:
    boot whose `use` is `"edge"`. Only the edge has it; the sandbox's own token (`/run/sbx/token`) is
    refused there, and the edge's is refused everywhere else. The answer is `{ "token", "expires_in": 300 }`:
    a JWT signed with EdDSA by the control plane, `iss` the control plane's issuer, `sub`
-   `sbx:<owner>:<profile>/<sandbox>`, `aud` the exchange's audience, and `sbx_person`, `sbx_profile`,
-   `sbx_sandbox`, `sbx_boot`. The service checks it with `<issuer>/.well-known/openid-configuration` and
+   `sbx:<person>:<profile>/<sandbox>` (the person the edge token was signed for: the sandbox's maker, or
+   someone let in to it), `aud` the exchange's audience, and `sbx_person`, `sbx_profile`, `sbx_sandbox`,
+   `sbx_boot`, and `sbx_emails`: the addresses the profile's `[auth]` names by themselves (`allow`,
+   `admins`, `people`) that are that person's, lowercased; no domain or pattern, and left out when there
+   are none. A service can require that whoever trusts the subject signed in with one of them. The service checks it with `<issuer>/.well-known/openid-configuration` and
    `/.well-known/jwks.json`.
 2. It posts that to `tokenEndpoint` as a form: `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
    `subject_token=<jwt>`, `subject_token_type=urn:ietf:params:oauth:token-type:jwt`, and keeps the

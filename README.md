@@ -2090,8 +2090,9 @@ This relies on what version 26.1123 of the app reads, which an update could chan
 - **Services that trust the sandbox itself (token exchange)**: a plugin can ask the edge for a
   service's own token, got for each sandbox and never stored (`EdgeExchange`,
   [docs/plugins.md](docs/plugins.md#the-edge)). The control plane is then an OpenID Connect issuer:
-  it signs each sandbox a five-minute identity token (`sub` = `sbx:<owner>:<profile>/<sandbox>`,
-  EdDSA, keys at `<issuer>/.well-known/jwks.json`), which only the sandbox's edge sidecar can ask
+  it signs each sandbox a five-minute identity token (`sub` = `sbx:<person>:<profile>/<sandbox>`,
+  `sbx_emails` the addresses `[auth]` lists for that person, EdDSA, keys at
+  `<issuer>/.well-known/jwks.json`), which only the sandbox's edge sidecar can ask
   for (`POST /v1/sandbox/identity-token`, with a token of its own that the sandbox never has). The
   edge trades it at the service (RFC 8693) for a short-lived token, and puts that on the sandbox's
   requests there in place of the placeholder the sandbox sent. The issuer is `SBX_OIDC_ISSUER`, else

@@ -71,6 +71,12 @@ export interface AuthProvider {
   readonly admit?: (who: { readonly email?: string; readonly subject: string; readonly person?: string }) => Identity
   /** Recheck a sign-in made by this server's browser client against this profile's policy. */
   readonly verifyBrowser?: (clientId: string, token: string, more: { readonly accessToken?: string }) => Promise<Identity>
+  /**
+   * The email addresses the profile names that are this person's: each one it lists by itself
+   * (allowed, an admin, or given a name) whose sign-in would be `person`. No pattern or domain.
+   * For a service that trusts a sandbox's identity (control/sandbox-identity.ts, `sbx_emails`).
+   */
+  readonly emailsOf?: (person: string) => ReadonlyArray<string>
 }
 
 /** A person's name in sbx from their email: what stands before the `@`, made fit for an account. */

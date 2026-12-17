@@ -2526,7 +2526,8 @@ export const serve = (options: ServeOptions) => {
       // for: its maker at boot, or someone let in to it since (plugins/aws, admit).
       const found = (await sandboxesOf(profile)).find((one) => one.name === claims.sandbox)
       if (!found) throw new Refused(403, `${claims.sandbox} is no longer a sandbox of profile ${claims.profile}`)
-      return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId }, getOidcKey()))
+      const emails = profile.auth?.emailsOf?.(claims.owner) ?? []
+      return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, getOidcKey()))
     }
     // An operation of the API, at its route.
     const routed = routeOf(ops(), request.method, path)
