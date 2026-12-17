@@ -1319,6 +1319,13 @@ describe("Peak-50 Seam: cluster.ts 50-way warm-standby concurrency and standby l
       edgeSidecar: { name: "edge", image: "x", command: [], env: { SBX_INTERCEPT: "amazonaws.com" } } as never,
     })
     expect(without.edge as Record<string, unknown>).not.toHaveProperty("exchange")
+    // An edge without AWS (exchanges only): no AWS on the node proxy at all.
+    const awsOff = await buildNodeProxySessionPayload({
+      sessionId: "s-5", podName: "p-5", podUid: "u-5", podIp: "10.0.0.5", sandboxName: "s5", region: "us-west-2", lifetimeSeconds: 0, readSecret: async () => ({}),
+      edgeSidecar: { name: "edge", image: "x", command: [], env: { SBX_INTERCEPT: "api.svc.test", SBX_AWS_OFF: "1", SBX_EDGE_EXCHANGES: JSON.stringify(exchanges), SBX_EDGE_TOKEN: "edge-tok", SBX_IDENTITY_URL: "https://cp.test/v1/sandbox/identity-token" } } as never,
+    })
+    expect(awsOff.edge as Record<string, unknown>).not.toHaveProperty("aws")
+    expect((awsOff.edge as Record<string, unknown>).exchange).toBeDefined()
 
     // 2. Cold listProxyPodsBySelector discovers ${ns}-system even before loadSharedProxyInfo()
     const srvSys = track(createFakeK8sServer({

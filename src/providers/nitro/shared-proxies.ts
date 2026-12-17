@@ -321,13 +321,18 @@ export const buildNodeProxySessionPayload = async (opts: {
       caCertPem: merged.SBX_CA_CERT ?? "",
       caKeyPem: merged.SBX_CA_KEY ?? "",
       intercept: splitCsv(opts.edgeSidecar.env?.SBX_INTERCEPT ?? "amazonaws.com"),
-      aws: {
-        region: opts.edgeSidecar.env?.AWS_REGION || merged.AWS_REGION || opts.region,
-        placeholderAkid: opts.placeholderAkid ?? "AKIASBXPLACEHOLDER00",
-        ...(roleArn ? { roleArn } : {}),
-        ...(staticKeys ? { staticKeys } : {}),
-        ...(deny.length ? { deny } : {}),
-      },
+      // An edge without AWS (exchanges only, SBX_AWS_OFF): no AWS at all on the node proxy.
+      ...(merged.SBX_AWS_OFF === "1"
+        ? {}
+        : {
+            aws: {
+              region: opts.edgeSidecar.env?.AWS_REGION || merged.AWS_REGION || opts.region,
+              placeholderAkid: opts.placeholderAkid ?? "AKIASBXPLACEHOLDER00",
+              ...(roleArn ? { roleArn } : {}),
+              ...(staticKeys ? { staticKeys } : {}),
+              ...(deny.length ? { deny } : {}),
+            },
+          }),
       ...(ghDomains.length || Object.keys(people).length ? { github: { domains: ghDomains, people } } : {}),
       // Other services' tokens, by token exchange (EdgeExchange): the node proxy does what the
       // edge sidecar does elsewhere, with the maker's edge token and those of people let in.

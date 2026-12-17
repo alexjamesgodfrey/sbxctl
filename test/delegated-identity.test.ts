@@ -50,8 +50,12 @@ describe("the delegation in a request's context", () => {
     expect(delegation.delegationOfContext(delegation.stampContext({ spandrel_access: "write" }, pages))?.access).toBeUndefined()
   })
 
-  test("a subject a token's subject can't carry is no delegation", () => {
-    expect(delegation.stampContext({}, { ...pages, subject: "page 1/2" })).toBeUndefined()
+  test("a delegator's caller whose sub or name a token can't carry is refused, never served as a person", () => {
+    expect(() => delegation.stampContext({}, { ...pages, subject: "page 1/2" })).toThrow(delegation.DelegationRefused)
+    expect(() => delegation.stampContext({}, { ...pages, delegatedBy: "Pages" })).toThrow(/delegator's name "Pages"/)
+    expect(delegation.delegationRefusal({ ...pages, subject: "page 1/2" })).toMatch(/sub "page 1\/2" is not one a sandbox identity can carry/)
+    expect(delegation.delegationRefusal(pages)).toBeNull()
+    expect(delegation.delegationRefusal({ subject: "x y", person: "ada", admin: false })).toBeNull()
     expect(delegation.delegationFrom({ delegator: "Pages", onBehalfOf: "x" })).toBeUndefined()
   })
 })
@@ -98,8 +102,19 @@ describe("a sandbox made for a delegator", () => {
     const asAda = { SBX_SERVED: "1", SBX_USER: "ada" }
     await call(asAda, (e) => e.up("ada-box", { open: false }), delegation.stampContext({ "sbx.delegator": "spandrel-pages", "sbx.on_behalf_of": "spandrel:page:0b9d" }, { subject: "u-ada", person: "ada", admin: false }))
     expect(store.get("ada-box")!.plugins.core?.delegation).toBeUndefined()
-    const adaChild = await call(asAda, (e) => e.spawn("ada-box", { name: "ada-box-c1" }), { "sbx.delegator": "spandrel-pages", "sbx.on_behalf_of": "spandrel:page:0b9d" })
+    const adaChild = await call(asAda, (e) => e.spawn("ada-box", { name: "ada-box-c1" }), {})
     expect(adaChild.sandbox.plugins.core?.delegation).toBeUndefined()
+
+    // A delegated caller acts only on its delegation's sandboxes: not ada's, not another page's.
+    const pagesCtx = delegation.stampContext({}, pages)
+    for (const act of [(e: Engine) => e.up("ada-box", { open: false }), (e: Engine) => e.sleep("ada-box"), (e: Engine) => e.rm("ada-box", { force: true }), (e: Engine) => e.spawn("ada-box", { name: "ada-box-c2" })]) {
+      await expect(call(asPages, act, pagesCtx)).rejects.toThrow("ada-box was not made for this delegation (spandrel-pages for spandrel:page:0b9d): a delegated caller acts only on the sandboxes made for it")
+    }
+    const otherPage = delegation.stampContext({}, { ...pages, subject: "spandrel:page:other" })
+    await expect(call(asPages, (e) => e.sleep("run-1"), otherPage)).rejects.toThrow("run-1 was not made for this delegation (spandrel-pages for spandrel:page:other)")
+    expect(store.get("ada-box")).toBeDefined()
+    // Its own: fine.
+    expect((await call(asPages, (e) => e.children("run-1"), pagesCtx)).map((s) => s.name)).toEqual(["run-1-c1"])
   })
 })
 
@@ -120,6 +135,8 @@ describe("the control plane's identity route, for a delegated sandbox", () => {
   beforeAll(() => {
     store.put(sandbox("run-1", "p-0b9d", { delegation: { delegator: "spandrel-pages", onBehalfOf: "spandrel:page:0b9d" } }))
     store.put(sandbox("odd", "p-0b9d", { delegation: { delegator: "Bad Name", onBehalfOf: "x" } }))
+    // A maker whose name isn't an account as it is: its edge token names account("ada.l") = "ada-l".
+    store.put(sandbox("dotted", "ada.l", { delegation: { delegator: "spandrel-pages", onBehalfOf: "spandrel:page:0b9d" } }))
     const root = rootFromInput(join(TMP, "server.ts"), { profiles: { agents: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096 } } })
     process.env.SBX_SANDBOX_CONTROL_URL = "https://agents.example.com/"
     srv = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, store, inProcess: true, wakeEveryMs: 0, telemetrySecret: SECRET })
@@ -142,10 +159,99 @@ describe("the control plane's identity route, for a delegated sandbox", () => {
     })
   })
 
-  test("someone let in to it is themselves, and a delegation that can't be carried is none", async () => {
-    expect(payload(((await (await ask("ada", "run-1")).json()) as { token: string }).token)).toMatchObject({ sub: "sbx:ada:agents/run-1", sbx_person: "ada" })
-    const odd = payload(((await (await ask("p-0b9d", "odd")).json()) as { token: string }).token)
-    expect(odd.sub).toBe("sbx:p-0b9d:agents/odd")
-    expect(odd).not.toHaveProperty("sbx_delegator")
+  test("compares the maker as the edge token names it (its account)", async () => {
+    const r = await ask("ada-l", "dotted")
+    expect(r.status).toBe(200)
+    expect(payload(((await r.json()) as { token: string }).token)).toMatchObject({ sub: "sbx:@spandrel-pages:spandrel:page:0b9d:agents/dotted", sbx_delegator: "spandrel-pages" })
+  })
+
+  test("never falls back to a person: anyone else let in, and a delegation that can't be read, get nothing", async () => {
+    const other = await ask("ada", "run-1")
+    expect(other.status).toBe(403)
+    expect(((await other.json()) as { error: string }).error).toContain("run-1 was made for spandrel-pages (for spandrel:page:0b9d): only that delegation's identity is signed for it, not ada's")
+    const odd = await ask("p-0b9d", "odd")
+    expect(odd.status).toBe(403)
+    expect(((await odd.json()) as { error: string }).error).toContain("can't carry")
+  })
+})
+
+describe("a delegator's caller at the control plane", () => {
+  const { generateKeyPairSync, sign } = require("node:crypto") as typeof import("node:crypto")
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519")
+  const raw = Buffer.from((publicKey.export({ type: "spki", format: "der" }) as Buffer).subarray(12)).toString("base64url")
+  let srv: ReturnType<typeof serve>
+  let base = ""
+  const store = new state.Store(":memory:")
+  const now = Date.now() / 1000
+  const sandbox = (name: string, owner: string, core: Record<string, unknown> = {}): Sandbox => ({ name, profile: "agents", repo: null, branch: null, workdir: "/work", status: "awake", instanceId: `i-${name}`, snapshotId: null, snapshotHistory: [], createdAt: now, wokeAt: now, sleptAt: null, kind: "dev", owner, rev: 0, plugins: { core } })
+  const token = (sub: string) => {
+    const t = Math.floor(Date.now() / 1000)
+    const head = `${Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "sbx-delegator+jwt" })).toString("base64url")}.${Buffer.from(JSON.stringify({ iss: "pages", sub, person: "p-0b9d", aud: base, profile: "agents", iat: t, exp: t + 120 })).toString("base64url")}`
+    return `${head}.${sign(null, Buffer.from(head), privateKey).toString("base64url")}`
+  }
+  const as = (sub: string, path: string, init: RequestInit = {}) =>
+    fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", authorization: `Bearer ${token(sub)}`, ...(init.headers ?? {}) } })
+
+  beforeAll(() => {
+    store.put(sandbox("ada-box", "ada"))
+    store.put(sandbox("run-1", "p-0b9d", { delegation: { delegator: "pages", onBehalfOf: "spandrel:page:0b9d" } }))
+    const root = rootFromInput(join(TMP, "delegator-server.ts"), { profiles: { agents: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, delegators: { pages: { publicKey: raw, profiles: ["agents"] } } } } })
+    srv = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, store, inProcess: true, wakeEveryMs: 0, telemetrySecret: "delegator-server-hmac-signing-key-0123456789" })
+    base = `http://127.0.0.1:${srv.server.port}`
+  })
+  afterAll(async () => {
+    await srv?.stop()
+  })
+
+  test("a delegated token whose sub a sandbox identity can't carry is refused outright", async () => {
+    const r = await as("page 1/2", "/v1/telemetry?profile=agents")
+    expect(r.status).toBe(403)
+    expect(((await r.json()) as { error: string }).error).toContain(`the delegated token's sub "page 1/2" is not one a sandbox identity can carry`)
+  })
+
+  test("is refused a way in to a sandbox not made for its delegation, by name or instance, and its telemetry", async () => {
+    for (const body of [{ profile: "agents", sandbox: "ada-box", port: 22 }, { profile: "agents", instance: "i-ada-box", port: 22 }]) {
+      const r = await as("spandrel:page:0b9d", "/v1/connect", { method: "POST", body: JSON.stringify(body) })
+      expect(r.status).toBe(403)
+      expect(((await r.json()) as { error: string }).error).toContain("ada-box was not made for this delegation (pages for spandrel:page:0b9d)")
+    }
+    const other = await as("spandrel:page:other", "/v1/connect", { method: "POST", body: JSON.stringify({ profile: "agents", sandbox: "run-1", port: 22 }) })
+    expect(other.status).toBe(403)
+    expect((await as("spandrel:page:0b9d", "/v1/telemetry/ada-box?profile=agents")).status).toBe(403)
+    expect((await as("spandrel:page:0b9d", "/v1/telemetry/ada-box?profile=agents", { method: "DELETE" })).status).toBe(403)
+    // Its own sandbox is not refused for that reason.
+    const own = await as("spandrel:page:0b9d", "/v1/connect", { method: "POST", body: JSON.stringify({ profile: "agents", sandbox: "run-1", port: 22 }) })
+    expect(own.status).not.toBe(403)
+  })
+
+  test("commands it runs refuse the person's sandboxes, and ls shows only its own", async () => {
+    const call = async (argv: string[]) => (await (await as("spandrel:page:0b9d", "/v1/call", { method: "POST", body: JSON.stringify({ profile: "agents", argv }) })).json()) as { exit: number; stdout: string; stderr: string }
+    const slept = await call(["sleep", "ada-box"])
+    expect(slept.exit).not.toBe(0)
+    expect(slept.stderr).toContain("ada-box was not made for this delegation (pages for spandrel:page:0b9d)")
+    const ls = await call(["ls", "--json"])
+    expect((JSON.parse(ls.stdout) as { sandboxes: Array<{ name: string }> }).sandboxes.map((s) => s.name)).toEqual(["run-1"])
+  })
+})
+
+describe("[edge.exchanges] in TOML", () => {
+  test("without [aws]: the edge without AWS access, with the exchange; without exchanges or plugins: no edge", async () => {
+    const { writeFileSync, mkdirSync } = await import("node:fs")
+    const { tomlRoot } = await import("../src/core/toml.ts")
+    const dir = join(TMP, "toml-exchanges")
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, "config.toml")
+    writeFileSync(path, [
+      'default_profile = "a"',
+      "[profiles.a.modal]", 'profile = "m"', "[profiles.a.ssh]", "enabled = true",
+      "[profiles.a.edge.exchanges.acme]", 'domains = ["api.acme.test"]', 'token_endpoint = "https://auth.acme.test/token"', 'audience = "https://auth.acme.test"',
+      "[profiles.b.modal]", 'profile = "m"', "[profiles.b.ssh]", "enabled = true",
+    ].join("\n"))
+    const root = tomlRoot(path)
+    const a = root.profile("a").plugins
+    expect(a.find((p) => p.id === "aws")?.requires).toEqual([])
+    expect(a.find((p) => p.id === "aws")?.commands?.map((c) => c.name)).toEqual(["init"])
+    expect(a.some((p) => p.id === "edge-exchanges")).toBe(true)
+    expect(root.profile("b").plugins.some((p) => p.id === "aws")).toBe(false)
   })
 })

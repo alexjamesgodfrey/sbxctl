@@ -6,7 +6,7 @@
  * It knows no integration by name. Everything specific comes from the provider service and from
  * the profile's plugins, through the hooks in plugin.ts.
  */
-import { delegationContext, delegationFrom, delegationOfContext, stampContext } from "./delegation.ts"
+import { delegationContext, delegationFrom, delegationOfContext, notForDelegation, sameDelegation, stampContext } from "./delegation.ts"
 import { randomBytes } from "node:crypto"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Schedule } from "effect"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
@@ -534,7 +534,19 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const takesPart = (by: string | null) => (plugin: SandboxPlugin) => by === null || plugin.id === "base" || plugin.kind === "credential" || plugin.id === by
     const partOf = (sandbox: Sandbox) => takesPart(scratchOf(sandbox))
-    const visible = (sandbox: Sandbox): boolean => sandboxVisibleToCurrentCaller(settings.visibility, sandbox.owner)
+    // A delegator's caller (its request carries the delegation the control plane stamped) acts only
+    // on the sandboxes made for that delegation, whatever the profile's visibility.
+    const callerDelegation = () => delegationOfContext(currentSandboxRequestContext())
+    const forCallersDelegation = (sandbox: Sandbox): boolean => {
+      const d = callerDelegation()
+      return !d || sameDelegation(d, sandbox.plugins.core?.delegation)
+    }
+    const visible = (sandbox: Sandbox): boolean => sandboxVisibleToCurrentCaller(settings.visibility, sandbox.owner) && forCallersDelegation(sandbox)
+    /** What a caller is told of a sandbox it may not see: a delegated caller, why. */
+    const hiddenFrom = (name: string, sandbox: Sandbox | null | undefined) => {
+      const d = callerDelegation()
+      return fail(sandbox && d && !forCallersDelegation(sandbox) ? notForDelegation(name, d) : `no sandbox named ${name}`)
+    }
 
     const wctx = (
       plugin: SandboxPlugin,
@@ -664,7 +676,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const needLocal = (name: string) =>
       Effect.gen(function* () {
         const sandbox = store.get(name)
-        if (!sandbox || !visible(sandbox)) return yield* fail(`no sandbox named ${name}`)
+        if (!sandbox || !visible(sandbox)) return yield* hiddenFrom(name, sandbox)
         if (sandbox.profile !== profile.name) return yield* fail(`${name} belongs to profile ${sandbox.profile}, not ${profile.name}`)
         const made = madeElsewhere(sandbox)
         if (made) return yield* elsewhere(sandbox, made)
@@ -1341,7 +1353,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const waking = (name: string, options: UpOptions, internalSystemTags = false) =>
       Effect.gen(function* () {
         let sandbox = store.get(name)
-        if (sandbox && !visible(sandbox)) return yield* fail(`no sandbox named ${name}`)
+        if (sandbox && !visible(sandbox)) return yield* hiddenFrom(name, sandbox)
         const createdLocally = !sandbox
         // Before anything is made or woken: with these it would have too many.
         const existingTags = tagsOf(sandbox?.plugins.core?.tags)
@@ -2831,7 +2843,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const chosen = options.repo ?? settings.repo
         const repo = chosen ? repoUrl(chosen) : null
         const found = store.get(name)
-        if (found && !visible(found)) return yield* fail(`no sandbox named ${name}`)
+        if (found && !visible(found)) return yield* hiddenFrom(name, found)
         const given: Sandbox = found ?? {
           name, profile: profile.name, repo, branch: null, workdir: `/work/${repoDirname(repo)}`, status: "new",
           instanceId: null, snapshotId: null, snapshotHistory: [], createdAt: 0, wokeAt: null, sleptAt: null, plugins: {},

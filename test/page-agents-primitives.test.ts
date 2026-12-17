@@ -454,7 +454,8 @@ describe("server integration: delegator auth, body.context, v1 sandbox spawn/rm,
         createdAt: 1_800_000_000,
         wokeAt: 1_800_000_010,
         sleptAt: null,
-        plugins: { core: { provider: "modal" } },
+        // Made for pages on alice's behalf: what a delegated caller may act on (core/delegation.ts).
+        plugins: { core: { provider: "modal", delegation: { delegator: "pages", onBehalfOf: "u-alice" } } },
         kind: "dev",
         owner: "alice",
         rev: 1,
@@ -472,7 +473,8 @@ describe("server integration: delegator auth, body.context, v1 sandbox spawn/rm,
         createdAt: 1_800_000_000,
         wokeAt: 1_800_000_010,
         sleptAt: null,
-        plugins: { core: { provider: "modal" } },
+        // Made for pages on bob's behalf: what a delegated caller may act on (core/delegation.ts).
+        plugins: { core: { provider: "modal", delegation: { delegator: "pages", onBehalfOf: "u-bob" } } },
         kind: "dev",
         owner: "bob",
         rev: 1,
@@ -490,7 +492,7 @@ describe("server integration: delegator auth, body.context, v1 sandbox spawn/rm,
         createdAt: 1_800_000_000,
         wokeAt: 1_800_000_010,
         sleptAt: null,
-        plugins: { core: { provider: "modal" } },
+        plugins: { core: { provider: "modal", delegation: { delegator: "pages", onBehalfOf: "u-alice.alt" } } },
         kind: "dev",
         owner: "alice.alt",
         rev: 1,
@@ -648,23 +650,25 @@ if (cmd === "_records") {
       expect(telAgents.status).toBe(200)
       expect(((await telAgents.json()) as { sessions: Array<{ sandbox: string }> }).sessions.map((s) => s.sandbox)).toEqual(["alice-box"])
 
+      // bob-box exists but was not made for alice's delegation: refused, saying so.
       const telBob = await fetch(`${base}/v1/telemetry/bob-box?profile=agents`, { headers: { authorization: `Bearer ${aliceJwt}` } })
-      expect(telBob.status).toBe(404)
+      expect(telBob.status).toBe(403)
 
-      // Connect refuses Bob's sandbox (by name and by instanceId) to Alice.
+      // Connect refuses Bob's sandbox (by name and by instanceId) to Alice: a delegated caller is
+      // told it was not made for its delegation (403).
       const connBobName = await fetch(`${base}/v1/connect`, {
         method: "POST",
         headers: { authorization: `Bearer ${aliceJwt}`, "content-type": "application/json" },
         body: JSON.stringify({ profile: "agents", sandbox: "bob-box", port: 8080 }),
       })
-      expect(connBobName.status).toBe(404)
+      expect(connBobName.status).toBe(403)
 
       const connBobInstance = await fetch(`${base}/v1/connect`, {
         method: "POST",
         headers: { authorization: `Bearer ${aliceJwt}`, "content-type": "application/json" },
         body: JSON.stringify({ profile: "agents", instance: "inst-bob", port: 8080 }),
       })
-      expect(connBobInstance.status).toBe(404)
+      expect(connBobInstance.status).toBe(403)
 
       // Bob sees only bob-box on dashboard.
       const dashBob = await fetch(`${base}/v1/dashboard/sandboxes`, { headers: { authorization: `Bearer ${bobJwt}` } })
@@ -685,7 +689,7 @@ if (cmd === "_records") {
         headers: { authorization: `Bearer ${dashAltJwt}`, "content-type": "application/json" },
         body: JSON.stringify({ profile: "agents", sandbox: "alice-dot-box", port: 8080 }),
       })
-      expect(connAltDot.status).toBe(404)
+      expect(connAltDot.status).toBe(403)
       const telDelOther = await fetch(`${base}/v1/telemetry/alice-dot-box?profile=agents`, {
         method: "DELETE",
         headers: { authorization: `Bearer ${dashAltJwt}` },

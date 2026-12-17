@@ -46,10 +46,39 @@ export const delegationOfContext = (ctx: Readonly<Record<string, string>> | unde
 export const delegationContext = (d: Delegation | undefined): Record<string, string> =>
   d ? { [DELEGATOR]: d.delegator, [ON_BEHALF_OF]: d.onBehalfOf, ...(d.access ? { [ACCESS]: d.access } : {}) } : {}
 
+/** Why a delegator's caller can't be served, or null: its delegation must be one a token can
+ * carry, or the sandboxes it makes would have no identity of their own (and must never have a
+ * person's). */
+export const delegationRefusal = (identity: Identity | null | undefined): string | null => {
+  if (!identity?.delegatedBy) return null
+  if (!DELEGATOR_RE.test(identity.delegatedBy)) return `the delegator's name ${JSON.stringify(identity.delegatedBy)} is not one a sandbox identity can carry (lowercase letters, digits, ., _ and -)`
+  if (!ON_BEHALF_OF_RE.test(identity.subject)) return `the delegated token's sub ${JSON.stringify(identity.subject)} is not one a sandbox identity can carry (up to 200 of letters, digits, . _ : @ -)`
+  return null
+}
+
+/** Thrown for a delegator's caller whose delegation can't be carried (delegationRefusal). */
+export class DelegationRefused extends Error {}
+
+/** Whether `stored` (a sandbox's `core.delegation`) is the delegation of `d`: same delegator, same
+ * behalf. */
+export const sameDelegation = (d: Delegation, stored: unknown): boolean => {
+  const s = delegationFrom(stored)
+  return s !== undefined && s.delegator === d.delegator && s.onBehalfOf === d.onBehalfOf
+}
+
+/** The delegation a delegator's caller acts in (no access narrowing), or undefined for anyone else. */
+export const delegationOfIdentity = (identity: Identity | null | undefined): Delegation | undefined =>
+  identity?.delegatedBy && !delegationRefusal(identity) ? { delegator: identity.delegatedBy, onBehalfOf: identity.subject } : undefined
+
+/** What a delegated caller is told about a sandbox not made for its delegation. */
+export const notForDelegation = (name: string, d: Delegation) =>
+  `${name} was not made for this delegation (${d.delegator} for ${d.onBehalfOf}): a delegated caller acts only on the sandboxes made for it`
+
 /**
  * The context a command runs with for `identity`: what the caller gave, without the keys only the
  * control plane may set, and, for a delegator's caller, the delegation. Its `access` (or a
- * service's own `<service>_access`) of "read" narrows the delegation to reading.
+ * service's own `<service>_access`) of "read" narrows the delegation to reading. A delegator's
+ * caller whose delegation can't be carried is refused (DelegationRefused), never served as a person.
  */
 export const stampContext = (
   ctx: Readonly<Record<string, string>> | undefined,
@@ -57,7 +86,9 @@ export const stampContext = (
 ): Readonly<Record<string, string>> | undefined => {
   const kept: Record<string, string> = {}
   for (const [k, v] of Object.entries(ctx ?? {})) if (!RESERVED.has(k)) kept[k] = v
-  if (identity?.delegatedBy && ON_BEHALF_OF_RE.test(identity.subject)) {
+  const why = delegationRefusal(identity)
+  if (why) throw new DelegationRefused(why)
+  if (identity?.delegatedBy) {
     const read = Object.entries(kept).some(([k, v]) => (k === "access" || /^[a-z0-9]+_access$/.test(k)) && v === "read")
     Object.assign(kept, delegationContext({ delegator: identity.delegatedBy, onBehalfOf: identity.subject, ...(read ? { access: "read" as const } : {}) }))
   }

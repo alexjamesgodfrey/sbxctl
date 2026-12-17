@@ -986,3 +986,53 @@ describe("the edge CA's domains", () => {
     expect(readdirSync(temp)).toEqual([])
   })
 })
+
+// ---------------------------------------------------------------- an edge without AWS
+
+describe("an edge without AWS (exchanges only)", () => {
+  const SVC = { id: "svc", domains: ["api.svc.test"], tokenEndpoint: "https://auth.svc.test/token", audience: "https://auth.svc.test" }
+  const served = (capabilities?: Capability[]) => {
+    const made = fakeProfile({ secrets: ["sbx-edge-ca"], ...(capabilities ? { capabilities } : {}) })
+    const ctx: ProfileContext = { ...made.ctx, profile: { ...made.ctx.profile, sandboxUrl: "https://sbx.example.com" } }
+    return { ...made, ctx }
+  }
+
+  test("does nothing in a profile with no exchange, and needs nothing of the provider then", async () => {
+    const { ctx } = served([])
+    const p = plugin({ access: false })
+    expect(p.requires).toEqual([])
+    expect(p.commands!.map((c) => c.name)).toEqual(["init"])
+    await plain(p.preflight!(ctx))
+    expect(await plain(p.doctor!(ctx))).toEqual([])
+    expect(await plain(p.sandbox!(sandboxOf(ctx, { firstBoot: true })))).toEqual({})
+    expect(await plain(p.guest!(sandboxOf(ctx)))).toEqual({})
+    expect(await plain(p.image!(ctx))).toEqual([])
+  })
+
+  test("with one: an edge with no AWS role, keys, domains or doctor fix", async () => {
+    const { ctx } = served()
+    mkdirSync(ctx.profile.dir, { recursive: true })
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["api.svc.test"])).certificate)
+    ctx.registry.edge.exchanges.push(SVC)
+    const p = plugin({ access: false, roleArn: "arn:aws:iam::1:role/ignored" })
+    const spec = await plain(p.sandbox!(sandboxOf(ctx, { firstBoot: true })))
+    expect(Object.keys(spec.env!).filter((k) => k.startsWith("AWS_"))).toEqual([])
+    const edge = spec.sidecars![0]!
+    expect(edge.env!.SBX_AWS_OFF).toBe("1")
+    expect(edge.env!.SBX_INTERCEPT).toBe("api.svc.test")
+    expect(edge.env).not.toHaveProperty("AWS_ROLE_ARN")
+    expect(edge.env).not.toHaveProperty("SBX_AWS_DENY")
+    expect(edge.secrets).toEqual(["sbx-edge-ca"])
+    expect(edge.identityToken).toBe(false)
+    expect(JSON.parse(edge.env!.SBX_EDGE_EXCHANGES!)[0].id).toBe("svc")
+    expect(await plain(p.doctor!(ctx))).toEqual([{ level: "ok", label: "edge CA" }])
+    expect((await plain(p.guest!(sandboxOf(ctx)))).env!.SBX_EDGE_HOSTS).toBe("api.svc.test")
+  })
+
+  test("with one, on a provider that can't run the edge: refused, saying why", async () => {
+    const { ctx } = served([])
+    ctx.registry.edge.exchanges.push(SVC)
+    const p = plugin({ access: false })
+    await expect(plain(p.preflight!(ctx))).rejects.toThrow("profile work: svc needs the edge, a sidecar the fake provider can't run (it has no sidecars or secrets)")
+  })
+})

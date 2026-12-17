@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { run } from "../../core/host.ts"
 import { fileStep } from "../../core/image.ts"
-import type { Capability, EdgeExchange, Finding, ImageSpec, ImageStep, ProfileContext, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import type { Capability, EdgeExchange, Finding, ImageSpec, ImageStep, PluginCommand, ProfileContext, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import { EDGE_USE, signSandboxToken } from "../../control/sandbox-token.ts"
 import { generateCa, permittedDomains, uncovered } from "./ca.ts"
 import edge from "./edge/edge.py" with { type: "text" }
@@ -45,6 +45,9 @@ export interface AwsOptions {
   /** Amazon Bedrock with the profile's AWS credentials. Off unless asked for: an agent that is not
    * signed in would otherwise find the credentials and run its models on the team's account. */
   readonly bedrock?: boolean
+  /** false: the edge without AWS (no role, no keys, no AWS domains, nothing re-signed), for other
+   * services' tokens by exchange alone. It does nothing in a profile that has no exchange. */
+  readonly access?: boolean
 }
 
 // Static Go binaries (terraform providers, etc.) skip NSS, so common endpoints also go in /etc/hosts.
@@ -131,13 +134,24 @@ const exchangeEnv = (ctx: SandboxContext): Record<string, string> => {
 
 /** `aws`, with the runner of local commands (the `aws` CLI) given: tests pass a fake. */
 export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
-  const roleArn = options.roleArn || undefined
+  const access = options.access !== false
+  const roleArn = access ? options.roleArn || undefined : undefined
   const secret = options.secret ?? "sbx-aws"
   const region = options.region ?? "us-west-2"
-  const intercept = options.intercept ?? ["amazonaws.com"]
+  const intercept = access ? (options.intercept ?? ["amazonaws.com"]) : []
   const caSecret = options.caSecret ?? "sbx-edge-ca"
   const memoryMiB = options.memoryMiB ?? 512
-  const requires: Capability[] = ["sidecars", "secrets", ...(roleArn ? (["sidecars.identity"] as const) : [])]
+  // Without AWS the edge is there only for exchanges, which a profile may not have: what it needs
+  // is checked when it has one (needsEdge).
+  const requires: Capability[] = access ? ["sidecars", "secrets", ...(roleArn ? (["sidecars.identity"] as const) : [])] : []
+  /** Whether this profile has an edge at all: always with AWS; without, only for an exchange. */
+  const active = (ctx: ProfileContext) => access || ctx.registry.edge.exchanges.length > 0
+  const needsEdge = (ctx: ProfileContext) => {
+    const missing = (["sidecars", "secrets"] as const).filter((c) => !ctx.provider.capabilities.has(c))
+    if (missing.length) {
+      throw new Error(`profile ${ctx.profile.base}: ${ctx.registry.edge.exchanges.map((one) => one.id).join(", ")} ${ctx.registry.edge.exchanges.length > 1 ? "need" : "needs"} the edge, a sidecar the ${ctx.provider.name} provider can't run (it has no ${missing.join(" or ")})`)
+    }
+  }
 
   /** The CA certificate, from this machine, else read once from the provider secret and kept. */
   const caCertificate = async (ctx: ProfileContext): Promise<string | undefined> => {
@@ -171,9 +185,12 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
     // A machine that never made the CA (a teammate's) reads its certificate from the provider
     // secret once: the image and every boot need it.
     preflight: async (ctx) => {
+      if (!active(ctx)) return
+      if (!access) needsEdge(ctx)
       await caCertificate(ctx)
     },
     doctor: async (ctx): Promise<Finding[]> => {
+      if (!active(ctx)) return []
       const at = ctx.profile.flags
       const hasCa = await ctx.provider.hasSecret(caSecret)
       const certificate = hasCa ? await caCertificate(ctx).catch(() => undefined) : undefined
@@ -185,6 +202,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             ? { level: "fix", label: `edge CA (does not cover ${missing.join(", ")})`, fix: `sbx init --rotate-ca ${at}` }
             : { level: "ok", label: "edge CA" },
       ]
+      if (!access) return findings
       if (roleArn) findings.push({ level: "ok", label: `AWS role ${roleArn.split("/").pop()}` })
       else if (await ctx.provider.hasSecret(secret)) findings.push({ level: "ok", label: "AWS static keys secret" })
       else findings.push({ level: "fix", label: "AWS static keys secret", fix: `sbx aws-setup ${at} --aws-profile …   (a role, no stored keys; or static keys: sbx secret aws ${at} --aws-profile …)` })
@@ -215,6 +233,8 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
           if (rotating) ctx.say("sandboxes that are awake keep working with the old CA until they sleep; each picks the new one up on its next wake")
         },
       },
+      ...(access
+        ? ([
       {
         name: "aws-setup",
         summary: "create or update the profile's AWS role (assumed with the sidecar's identity; no stored keys)",
@@ -259,9 +279,12 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
           if (roleArn) ctx.say(`note: profile ${ctx.profile.base} uses the role ${roleArn.split("/").pop()}; these keys are only used without one`)
         },
       },
+          ] satisfies PluginCommand[])
+        : []),
     ],
 
     image: (ctx) => {
+      if (!active(ctx)) return []
       const steps: ImageStep[] = [
         // Name-service module that points intercepted domains at the edge sidecar (see nss_sbx.c).
         fileStep("aws-nss", 60, [{ path: "/opt/sbx/nss_sbx.c", content: nss }], [
@@ -277,6 +300,8 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
     },
 
     sandbox: async (ctx) => {
+      if (!active(ctx)) return {}
+      if (!access) needsEdge(ctx)
       // A first boot builds the image; without the certificate it would trust no edge, for good.
       if (ctx.sandbox.firstBoot && !ctx.planning && !(await caCertificate(ctx))) {
         throw new Error(`profile ${ctx.profile.base} has no edge CA on ${ctx.provider.description} yet: run \`sbx init ${ctx.profile.flags}\` first`)
@@ -293,11 +318,15 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       return {
         // Placeholders: the edge re-signs what is signed with them. No real key is ever here.
         env: {
-          AWS_ACCESS_KEY_ID: "AKIASBXPLACEHOLDER00",
-          AWS_SECRET_ACCESS_KEY: "sbx-placeholder-not-a-real-secret",
-          AWS_REGION: region,
-          AWS_DEFAULT_REGION: region,
-          AWS_CA_BUNDLE: CA_BUNDLE,
+          ...(access
+            ? {
+                AWS_ACCESS_KEY_ID: "AKIASBXPLACEHOLDER00",
+                AWS_SECRET_ACCESS_KEY: "sbx-placeholder-not-a-real-secret",
+                AWS_REGION: region,
+                AWS_DEFAULT_REGION: region,
+                AWS_CA_BUNDLE: CA_BUNDLE,
+              }
+            : {}),
           REQUESTS_CA_BUNDLE: CA_BUNDLE,
           SSL_CERT_FILE: CA_BUNDLE,
         },
@@ -310,14 +339,14 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
               SBX_INTERCEPT: domains.join(","),
               ...(ctx.registry.edge.domains.length ? { SBX_GITHUB_DOMAINS: ctx.registry.edge.domains.join(",") } : {}),
               SBX_NAME: ctx.sandbox.name,
-              AWS_REGION: region,
-              ...(options.bedrock ? {} : { SBX_AWS_DENY: "bedrock" }),
+              // Without AWS: no AWS credentials at all, and nothing signed with them.
+              ...(access ? { AWS_REGION: region, ...(options.bedrock ? {} : { SBX_AWS_DENY: "bedrock" }) } : { SBX_AWS_OFF: "1" }),
               // With a role, the sidecar trades its own identity token for short-lived credentials.
               ...(roleArn ? { AWS_ROLE_ARN: roleArn } : {}),
               // Other services' tokens, by token exchange with the sandbox's identity.
               ...exchangeEnv(ctx),
             },
-            secrets: [...new Set([caSecret, ...(roleArn ? [] : [secret]), ...more])],
+            secrets: [...new Set([caSecret, ...(roleArn || !access ? [] : [secret]), ...more])],
             identityToken: roleArn !== undefined,
             memoryMiB,
             // Where the edge listens for the sandbox: TLS, for the intercepted domains.
@@ -347,8 +376,8 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       if (r.code !== 0) ctx.say(`warning: couldn't give the edge your identity (${exchangesOf(ctx).map((one) => one.id).join(", ")}): ${r.stderr.trim().slice(-200)}`)
     },
 
-    guest: async (ctx) => ({
-      env: { SBX_INTERCEPT: edgeDomains(ctx, intercept).join(","), SBX_EDGE_HOSTS: [...new Set([...awsStaticHosts(region), ...ctx.registry.edge.hosts, ...ctx.registry.edge.exchanges.flatMap((one) => one.domains)])].join(" ") },
+    guest: async (ctx) => !active(ctx) ? {} : ({
+      env: { SBX_INTERCEPT: edgeDomains(ctx, intercept).join(","), SBX_EDGE_HOSTS: [...new Set([...(access ? awsStaticHosts(region) : []), ...ctx.registry.edge.hosts, ...ctx.registry.edge.exchanges.flatMap((one) => one.domains)])].join(" ") },
       // Also given at boot, not only baked into the image: a sandbox whose snapshot predates the
       // plugin, or a rotated CA, is brought up to date by the boot step.
       files: [

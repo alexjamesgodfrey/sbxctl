@@ -12,6 +12,7 @@
 //! connected; anything else with the maker's.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ const JWT_TYPE: &str = "urn:ietf:params:oauth:token-type:jwt";
 /// A request whose body is at most this is kept whole, so it can be sent again after a 401.
 pub const MAX_RETRY_BODY: usize = 1 << 20;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ExchangeSpec {
     pub id: String,
     pub domains: Vec<String>,
@@ -138,7 +139,7 @@ async fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u16, 
     Ok((resp.status, out))
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Held { token: Option<String>, expires_at: Option<Instant>, refresh_at: Option<Instant>, margin: Duration }
 
 /// Where a source's edge token comes from: the maker's, fixed, or a person's, which a new
@@ -154,6 +155,8 @@ pub struct TokenSource {
     lazy: bool,
     held: StdMutex<Held>,
     fetching: tokio::sync::Mutex<()>,
+    /** A task keeps it fresh (keep_fresh): one, however many sessions it has served. */
+    refreshing: AtomicBool,
 }
 
 impl TokenSource {
@@ -224,6 +227,7 @@ impl TokenSource {
 /// session it belongs to is gone.
 fn keep_fresh(source: &Arc<TokenSource>) {
     let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    if source.refreshing.swap(true, AtomicOrdering::SeqCst) { return; }
     let weak: Weak<TokenSource> = Arc::downgrade(source);
     rt.spawn(async move {
         let mut backoff = 2.0f64;
@@ -282,7 +286,7 @@ impl Exchanges {
         let owner = token_owner(&token);
         let sources: HashMap<(String, String), Arc<TokenSource>> = specs.iter().map(|s| ((s.id.clone(), owner.clone()), Arc::new(TokenSource {
             spec: s.clone(), identity_url: url.clone(), edge_token: EdgeTokenOf::Fixed(token.clone()), person: owner.clone(), lazy: false,
-            held: StdMutex::new(Held::default()), fetching: tokio::sync::Mutex::new(()),
+            held: StdMutex::new(Held::default()), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
         }))).collect();
         Ok(Some(Self { specs, identity_url: url, owner, people: Arc::new(RwLock::new(people)), sources: StdMutex::new(sources) }))
     }
@@ -290,6 +294,37 @@ impl Exchanges {
     /// Start keeping the maker's tokens fresh (when there is a runtime to do it on).
     pub fn start(&self) {
         for s in self.sources.lock().unwrap().values() { keep_fresh(s); }
+    }
+
+    /// Take over the tokens of the same session as it was before (a PUT again, a bulk resync, a
+    /// restart's checkpoint, which rebuild it): each source whose exchange, identity URL and edge
+    /// token are unchanged is the old one, warm and still kept fresh by its task, so the node does
+    /// not trade every token again. Returns how many were carried over.
+    pub fn carry_from(&self, old: &Exchanges) -> usize {
+        if self.identity_url != old.identity_url || self.owner != old.owner { return 0; }
+        let (old_sources, old_people, new_people) = (old.sources.lock().unwrap(), old.people.read().unwrap(), self.people.read().unwrap());
+        let mut sources = self.sources.lock().unwrap();
+        let mut carried = 0;
+        for ((id, person), src) in old_sources.iter() {
+            let Some(spec) = self.specs.iter().find(|s| &s.id == id) else { continue };
+            if **spec != *src.spec { continue; }
+            let same_token = match (&src.edge_token, person == &self.owner) {
+                (EdgeTokenOf::Fixed(t), true) => sources.get(&(id.clone(), person.clone())).is_some_and(|mine| matches!(&mine.edge_token, EdgeTokenOf::Fixed(n) if n == t)),
+                (EdgeTokenOf::Person(_), false) => old_people.get(person).is_some() && old_people.get(person) == new_people.get(person),
+                _ => false,
+            };
+            if !same_token { continue; }
+            let adopted = if let EdgeTokenOf::Person(_) = src.edge_token {
+                // Reads its person's edge token from this session's people from now on.
+                Arc::new(TokenSource {
+                    spec: spec.clone(), identity_url: self.identity_url.clone(), edge_token: EdgeTokenOf::Person(self.people.clone()), person: person.clone(), lazy: true,
+                    held: StdMutex::new(src.held.lock().unwrap().clone()), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
+                })
+            } else { src.clone() };
+            sources.insert((id.clone(), person.clone()), adopted);
+            carried += 1;
+        }
+        carried
     }
 
     pub fn domains(&self) -> impl Iterator<Item = &String> { self.specs.iter().flat_map(|s| s.domains.iter()) }
@@ -304,7 +339,7 @@ impl Exchanges {
         if !self.people.read().unwrap().get(&who).is_some_and(|t| !t.is_empty()) { return Err(NoIdentity(who)); }
         Ok(sources.entry((spec.id.clone(), who.clone())).or_insert_with(|| Arc::new(TokenSource {
             spec: spec.clone(), identity_url: self.identity_url.clone(), edge_token: EdgeTokenOf::Person(self.people.clone()), person: who, lazy: true,
-            held: StdMutex::new(Held::default()), fetching: tokio::sync::Mutex::new(()),
+            held: StdMutex::new(Held::default()), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
         })).clone())
     }
 

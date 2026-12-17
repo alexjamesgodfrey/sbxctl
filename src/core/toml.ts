@@ -974,6 +974,11 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           ...(models.key_secret ? { keySecret: models.key_secret } : {}),
         }),
       c.github!.enabled && github({ secret: c.github!.secret, perPerson: c.github!.per_person === true }),
+      // Without [aws], the edge still serves exchanges (its own or a plugin's): an edge with no
+      // AWS access, which does nothing in a profile that has none.
+      !c.aws!.enabled &&
+        (Object.keys((c.edge!.exchanges as Record<string, unknown> | undefined) ?? {}).length > 0 || (isTable(c.plugins) && Object.keys(c.plugins).length > 0)) &&
+        aws({ access: false, caSecret: c.edge!.ca_secret, memoryMiB: c.edge!.memory }),
       c.aws!.enabled &&
         aws({
           ...(c.aws!.role_arn ? { roleArn: c.aws!.role_arn } : {}),

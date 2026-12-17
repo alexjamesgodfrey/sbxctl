@@ -598,7 +598,11 @@ What the edge does for it, on every boot:
    work's context asked for reading only (`access`, or a service's own `<name>_access`, = `"read"`). No
    person's name begins with `@`, so no person's sandbox has such a subject. The control plane alone
    says a sandbox is a delegator's, keeps that with the sandbox, and gives it to every child spawned
-   from it; someone let in to such a sandbox is still themselves.
+   from it. Such a sandbox has that identity and no other: an edge token of anyone else let in to it
+   gets none (403), so code in it can never act as a person; nor does one whose stored delegation
+   can't be read. A delegator's caller acts only on the sandboxes made for its delegation (same
+   delegator, same behalf): any other is refused, 403 where the control plane answers itself, and a
+   delegated token whose sub can't be carried is refused outright.
 2. It posts that to `tokenEndpoint` as a form: `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
    `subject_token=<jwt>`, `subject_token_type=urn:ietf:params:oauth:token-type:jwt`, and keeps the
    `access_token` it gets, in memory only, for its `expires_in`.
@@ -615,8 +619,10 @@ edge CA's name constraints only when the CA is made: on a profile whose CA preda
 edge is the node's shared proxy, not a sidecar: it does the same, for every sandbox on the node, and
 someone let in is given to it directly.
 
-A profile can name an exchange without a plugin, in its configuration (it needs `[aws]`, whose edge
-does the work):
+A profile can name an exchange without a plugin, in its configuration. Neither needs `[aws]`: a
+profile without it gets an edge with no AWS access at all (no role, no keys, no AWS domains, nothing
+re-signed), there only for its exchanges, on a provider with sidecars (Modal) or on Nitro's node
+proxy; Docker has no edge.
 
 ```toml
 [profiles.P.edge.exchanges.acme]
