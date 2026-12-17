@@ -19,6 +19,7 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
+import { spawn } from "node:child_process"
 import { join, resolve } from "node:path"
 import type { CellPlugin, CellResult, CheckResult, MatrixEvent, MatrixInfo, MatrixReport } from "./events.ts"
 import { PROVIDERS, STACKS, type ProviderId } from "./stacks.ts"
@@ -142,15 +143,21 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
     PATH: `${bin}:${process.env.PATH}`,
     SBX_MATRIX_DOCKER_CREDS: join(world, "docker-credentials.json"),
   }
-  const sbx = async (args: ReadonlyArray<string>, timeoutSeconds: number): Promise<Ran> => {
-    const t0 = performance.now()
-    const proc = Bun.spawn(["bun", join(ROOT, "src/cli.ts"), ...args], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
-    const killer = setTimeout(() => proc.kill(), timeoutSeconds * 1000)
-    const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()])
-    const code = await proc.exited
-    clearTimeout(killer)
-    return { code, out, err, ms: Math.round(performance.now() - t0) }
-  }
+  // Each `sbx` in a process group of its own: Ctrl-C reaches this run, which stops cleanly, and
+  // not an `sbx up` half way (on exe.dev, one killed after its copy leaves a VM nothing stops).
+  const sbx = (args: ReadonlyArray<string>, timeoutSeconds: number): Promise<Ran> =>
+    new Promise((done) => {
+      const t0 = performance.now()
+      const child = spawn("bun", [join(ROOT, "src/cli.ts"), ...args], { env, stdio: ["ignore", "pipe", "pipe"], detached: true })
+      let out = "", err = ""
+      child.stdout.on("data", (d) => (out += d))
+      child.stderr.on("data", (d) => (err += d))
+      const killer = setTimeout(() => child.kill(), timeoutSeconds * 1000)
+      child.on("close", (code) => {
+        clearTimeout(killer)
+        done({ code: code ?? -1, out, err, ms: Math.round(performance.now() - t0) })
+      })
+    })
 
   const info: MatrixInfo = {
     tier: "live",
@@ -165,14 +172,26 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
   const start = performance.now()
   const now = () => Math.round(performance.now() - start)
   const results: CellResult[] = []
-  /** Sandboxes made and not yet removed, to remove if the run is stopped. */
+  /** Sandboxes made and not yet removed: what the end of the run removes, if a cell couldn't. */
   const alive = new Map<string, string>()
   const removeAll = async () => {
     await Promise.all([...alive].map(([name, profile]) => sbx(["rm", name, "-p", profile, "--force"], 300)))
   }
+  const queue = [...cells]
+  /**
+   * Stopped (Ctrl-C, SIGTERM): no new cell starts, each one under way finishes the step it is on
+   * and goes straight to `sbx rm`, and the run ends once they are removed. A second signal leaves
+   * at once, saying what may still be running.
+   */
+  let stopping = false
   const onSignal = () => {
-    say("stopped: removing what this run made")
-    void removeAll().then(() => process.exit(130))
+    if (stopping) {
+      say(`stopped again: leaving now${alive.size ? `; may still be running: ${[...alive].map(([n, p]) => `${n} (-p ${p})`).join(", ")}, scratch world ${world}` : ""}`)
+      process.exit(130)
+    }
+    stopping = true
+    queue.length = 0
+    say("stopping: no new cells; those under way finish their step and are removed (Ctrl-C again to leave now)")
   }
   process.on("SIGINT", onSignal)
   process.on("SIGTERM", onSignal)
@@ -196,6 +215,13 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
     const pluginIds = stack.plugins(world, providerId).map((p) => p.id)
     const states = new Map<string, CellPlugin["state"]>(pluginIds.map((p) => [p, "waiting"]))
     let failed = false
+    /** The run was stopped: this cell goes no further than `sbx rm`. */
+    const halted = () => {
+      if (!stopping) return false
+      failed = true
+      check("stopped", "the run was stopped", false, "removed without the rest of its checks")
+      return true
+    }
     try {
       alive.set(name, profile)
       const up = await sbx(["up", name, "-p", profile, "--no-open", "--json"], 40 * 60)
@@ -203,6 +229,7 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
         failed = true
         return
       }
+      if (halted()) return
       for (const plugin of pluginIds) {
         // A plugin with no look of its own: if it has a boot step, the boot's log says it ran.
         const probe = PROBES[plugin] ?? {
@@ -214,13 +241,16 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
         states.set(plugin, ok ? "counts" : "failed")
         if (!ok) failed = true
       }
+      if (halted()) return
       const wrote = await run("echo kept > /work/.matrix-kept")
       if (!check("wrote", "a file written", wrote.code === 0, wrote.code === 0 ? undefined : why(wrote))) failed = true
+      if (halted()) return
       const slept = await sbx(["sleep", name, "-p", profile, "--json"], 10 * 60)
       if (!check("slept", "slept", slept.code === 0, slept.code === 0 ? `${(slept.ms / 1000).toFixed(1)} s` : why(slept))) {
         failed = true
         return
       }
+      if (halted()) return
       const woke = await sbx(["up", name, "-p", profile, "--no-open", "--json"], 20 * 60)
       if (!check("woke", "woke", woke.code === 0, woke.code === 0 ? `${(woke.ms / 1000).toFixed(1)} s` : why(woke))) {
         failed = true
@@ -230,8 +260,10 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
       if (!check("kept", "the file is still there", kept.code === 0 && kept.out.trim() === "kept", kept.code === 0 ? kept.out.trim().slice(0, 80) : why(kept))) failed = true
     } finally {
       const rm = await sbx(["rm", name, "-p", profile, "--force", "--json"], 10 * 60)
-      if (rm.code === 0) alive.delete(name)
-      if (!check("removed", "removed", rm.code === 0, rm.code === 0 ? `${(rm.ms / 1000).toFixed(1)} s` : why(rm))) failed = true
+      // An `up` that failed before anything was made leaves nothing to remove.
+      const none = rm.code !== 0 && rm.err.includes(`no sandbox named ${name}`)
+      if (rm.code === 0 || none) alive.delete(name)
+      if (!check("removed", "removed", rm.code === 0 || none, rm.code === 0 ? `${(rm.ms / 1000).toFixed(1)} s` : none ? "nothing was made" : why(rm))) failed = true
       const result: CellResult = {
         id,
         provider: providerId,
@@ -248,7 +280,6 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
   }
 
   try {
-    const queue = [...cells]
     const workers = Array.from({ length: Math.max(1, options.concurrency ?? 6) }, async () => {
       for (let next = queue.shift(); next; next = queue.shift()) await one(next[0].id, next[1].id)
     })
