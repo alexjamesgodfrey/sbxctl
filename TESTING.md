@@ -50,10 +50,27 @@ Two more tiers go further with the same stacks (`--tier` on `run.ts` and on `vie
   (bash 5, Python), the boot must reach "ready", each after-ready step and `stop.sh` must exit 0.
   About a minute for 48 cells; needs Docker. CI runs it in a job of its own.
 
+- **`live`** (`test/matrix/live.ts`): a few stacks (`bare`, `agents`, `more-agents` unless
+  `--only` says others) on the real providers, through the real `sbx`, in a scratch world of its
+  own whose `sbxctl.config.ts` imports the same stacks. For each cell: `sbx up`, a look inside for
+  each plugin (`claude --version`, `nvim --headless`, the sleep watchdog running…), a file
+  written, `sbx sleep`, `sbx up`, the file read back, and `sbx rm`, which runs whatever happened
+  before it (and on Ctrl-C). It costs money and takes minutes, so it never runs in `bun test`;
+  the `matrix-live` workflow runs it on demand on Modal and the runner's Docker, and uploads the
+  events and a film of the run. The providers come from the environment, and one not given is
+  left out (the run says so). The images each provider builds for a stack are kept, as for any
+  profile, so the next run starts fast.
+
 ```sh
 bun test/matrix/run.ts --tier life               # in Docker on a Mac
 bun test/matrix/run.ts --tier boot --only t3-rex # SBX_MATRIX_KEEP=1 keeps each cell's files
 bun test/matrix/view.ts --tier boot --export boot.mp4
+
+# live: name the providers to use
+SBX_MATRIX_DOCKER=1 SBX_MATRIX_MODAL_PROFILE=<~/.modal.toml profile> SBX_MATRIX_MODAL_ENV=dev \
+SBX_MATRIX_EXE_KEY=<ssh key registered at exe.dev> SBX_MATRIX_NITRO_AWS_PROFILE=<aws profile> \
+  bun test/matrix/run.ts --tier live --events > live.jsonl
+bun test/matrix/view.ts --from live.jsonl --export live.mp4   # a film of a recorded run
 ```
 
 ## With a coding agent

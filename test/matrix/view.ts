@@ -10,6 +10,7 @@
  *   bun test/matrix/view.ts --export film.mp4 --sample    the same with sample data for the live tier
  *   bun test/matrix/view.ts --stills DIR --at 0.5,1.4,4   frames of the film, as PNGs
  *   bun test/matrix/view.ts --html page.html      one file that plays the last run and the sample anywhere
+ *   bun test/matrix/view.ts --from run.jsonl ...  a run recorded with `run.ts --events`, in place of a new one
  *
  * A run is `bun test/matrix/run.ts --tier T --events` in a process of its own, so it sees the code as it is
  * now. An export draws in a headless Chrome (CHROME=path to choose one) and encodes with ffmpeg.
@@ -42,6 +43,7 @@ const { values } = parseArgs({
     fps: { type: "string" },
     html: { type: "string" },
     tier: { type: "string" },
+    from: { type: "string" },
     help: { type: "boolean", short: "h" },
   },
 })
@@ -55,7 +57,7 @@ const fail = (line: string): never => {
   process.exit(1)
 }
 const outPath = (p: string) => (isAbsolute(p) ? p : resolve(process.cwd(), p))
-const TIERS = ["plan", "life", "boot"]
+const TIERS = ["plan", "life", "boot", "live"]
 let tier = values.tier ?? "plan"
 if (!TIERS.includes(tier)) fail(`--tier is ${TIERS.map((t) => `"${t}"`).join(" or ")}, not ${JSON.stringify(tier)}`)
 
@@ -355,8 +357,17 @@ const standalone = async (file: string) => {
   writeFileSync(file, html)
 }
 
+/** A recorded run: its events, a line of JSON each. */
+const recorded = (file: string): MatrixEvent[] => {
+  if (!existsSync(file)) fail(`no file ${file}`)
+  const events = readFileSync(file, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as MatrixEvent)
+  if (!events.some((e) => e.type === "begin") || !events.some((e) => e.type === "end")) fail(`${file} is not a whole run (run.ts --events): it needs its begin and its end`)
+  return events
+}
+if (values.from) last = recorded(outPath(values.from))
+
 if (exporting || values.html) {
-  await run()
+  if (!values.from) await run()
   if (!last) fail("the matrix did not run; see above")
   if (values.html) {
     await standalone(outPath(values.html))
@@ -378,7 +389,7 @@ if (exporting || values.html) {
 
 const url = `http://localhost:${server.port}`
 say(`the plugin matrix at ${url}`)
-void run()
+if (!values.from) void run()
 if (values.watch) {
   let timer: ReturnType<typeof setTimeout> | undefined
   const soon = (path: string | null) => {

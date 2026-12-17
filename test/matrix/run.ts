@@ -6,6 +6,7 @@
  *   bun test/matrix/run.ts                 every cell, a line each on stderr, a summary
  *   bun test/matrix/run.ts --tier life     the lifecycle (in a Linux container on a Mac)
  *   bun test/matrix/run.ts --tier boot     each cell's boot run in a container of its own (needs Docker)
+ *   bun test/matrix/run.ts --tier live     a few stacks on the real providers (live.ts says which)
  *   bun test/matrix/run.ts --json          the report as one JSON document on stdout
  *   bun test/matrix/run.ts --events        each event as a line of JSON on stdout, as it happens
  *   bun test/matrix/run.ts --update        save the plans as they are now (plans.json)
@@ -34,7 +35,7 @@ const { values } = parseArgs({
   },
 })
 if (values.help) {
-  console.error("usage: bun test/matrix/run.ts [--tier plan|life|boot] [--json | --events] [--update] [--only provider,stack,provider/stack]")
+  console.error("usage: bun test/matrix/run.ts [--tier plan|life|boot|live] [--json | --events] [--update] [--only provider,stack,provider/stack]")
   process.exit(0)
 }
 if (values.json && values.events) {
@@ -42,8 +43,8 @@ if (values.json && values.events) {
   process.exit(2)
 }
 const tier = values.tier ?? "plan"
-if (tier !== "plan" && tier !== "life" && tier !== "boot") {
-  console.error(`matrix: --tier is "plan", "life" or "boot", not ${JSON.stringify(tier)}`)
+if (!["plan", "life", "boot", "live"].includes(tier)) {
+  console.error(`matrix: --tier is "plan", "life", "boot" or "live", not ${JSON.stringify(tier)}`)
   process.exit(2)
 }
 if (tier !== "plan" && values.update) {
@@ -58,6 +59,7 @@ if (tier === "life") {
 const root = mkdtempSync(join(tmpdir(), "sbx-matrix-run-"))
 process.env.SBX_CONFIG_DIR = join(root, "config")
 process.env.SBX_STATE_DIR = join(root, "state")
+process.env.SBX_MATRIX_REAL_HOME ??= process.env.HOME
 process.env.HOME = join(root, "home")
 process.env.SBX_USER = "matrix"
 process.env.SBX_MATRIX_ROOT = root
@@ -81,13 +83,14 @@ const quiet = values.json || values.events
 const { runMatrix } = await import("./matrix.ts")
 const { runLife, matrixFetch } = await import("./life.ts")
 const { runBoot } = await import("./boot.ts")
+const { runLive } = await import("./live.ts")
 // Nothing here reaches a network: a plugin that would is told so at once (but for a tailnet's API, in memory).
 if (tier === "life") globalThis.fetch = matrixFetch
 const { writeOut, writeErr } = await import("./life.ts")
 const write = (line: string) => writeOut(line + "\n")
 const tell = (line: string) => writeErr(line + "\n")
 try {
-  const report = await (tier === "life" ? runLife : tier === "boot" ? runBoot : runMatrix)({
+  const report = await (tier === "life" ? runLife : tier === "boot" ? runBoot : tier === "live" ? runLive : runMatrix)({
     say: (line: string) => tell(`matrix: ${line}`),
     ...(values.update ? { update: true } : {}),
     ...(values.only ? { only: values.only.split(",").map((s) => s.trim()).filter(Boolean) } : {}),
