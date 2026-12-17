@@ -164,7 +164,7 @@ const differences = (was: Saved | undefined, now: Saved): string => {
  * "the github plugin needs "egress.headerInjection"" → github, egress.headerInjection; "the browse
  * plugin needs a network that … ("lends")" → browse, lends; "s3: needs the T3 server" → s3.
  */
-const refusalOf = (message: string) => {
+export const refusalOf = (message: string) => {
   const m = /the (\S+) plugin needs "([^"]+)"/.exec(message) ?? /the (\S+) plugin needs [^(]*\("([^"]+)"\)/.exec(message) ?? /^(\S+?): needs (?:the )?(\S+)/.exec(message)
   return { message, ...(m?.[1] ? { plugin: m[1] } : {}), ...(m?.[2] ? { needs: m[2] } : {}) }
 }

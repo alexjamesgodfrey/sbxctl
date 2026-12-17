@@ -799,7 +799,7 @@ const drawOverlay = (d: Draw, a: number) => {
   const parts: Array<[string, string]> = [
     [`${model.info.stacks.length} stacks × ${model.info.providers.length} providers`, C.soft],
     [`${planned} ${live ? "passed" : "planned"}`, C.soft],
-    [`${refused} refused as expected`, C.soft],
+    ...(refused ? ([[`${refused} refused as expected`, C.soft]] as Array<[string, string]>) : []),
     ...(failed ? ([[`${failed} failed`, C.bad]] as Array<[string, string]>) : []),
   ]
   ctx.font = sans(26)
@@ -814,9 +814,14 @@ const drawOverlay = (d: Draw, a: number) => {
     write(ctx, s, x, 574 + rise, sans(26), color)
     x += ctx.measureText(s).width
   })
-  const third = live
-    ? `made, booted, checked, slept, woke and removed${model.info.sample ? "  ·  sample data, not a real run" : ""}`
-    : "real engine, real plugins, nothing started, nothing reached"
+  const third =
+    model.info.tier === "plan"
+      ? "real engine, real plugins, nothing started, nothing reached"
+      : model.info.tier === "life"
+        ? "made, slept, woken and removed by the real engine, plugins and providers  ·  their clouds in memory"
+        : model.info.tier === "boot"
+          ? "each boot run in a Linux container of its own  ·  stand-ins for what plugins install"
+        : `made, booted, checked, slept, woke and removed${model.info.sample ? "  ·  sample data, not a real run" : ""}`
   write(ctx, third, W / 2, 614 + rise, sans(26), model.info.sample ? "#8b8b93" : C.soft, "center")
   ctx.restore()
 }

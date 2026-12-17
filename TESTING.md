@@ -32,6 +32,30 @@ bun test/matrix/view.ts --export film.mp4 --sample    # the same with sample dat
 The page and the export need Chrome and ffmpeg. `--sample` makes up a run of real sandboxes from
 the plan (the times, the checks inside them, two failures), and says so on every frame.
 
+Two more tiers go further with the same stacks (`--tier` on `run.ts` and on `view.ts`):
+
+- **`life`**, the lifecycle (`test/matrix/life.ts`): each stack made, slept, woken and removed by
+  the real engine, plugins and provider code on the stand-ins for exe.dev and AWS Nitro
+  (`test/fake-exe.ts`, `test/fake-nitro.ts`), after the `sbx init` its plugins need. A cell must
+  get the files its plan names (each plugin's own among them), keep every secret's value out of
+  the sandbox and off this machine's command lines, leave nothing at the provider after `rm` but
+  what the profile keeps, and leave the person's home as it found it. 24 cells in about a second.
+  It runs plugins' code for a person's machine, so it runs in Linux with no network: on a Mac in
+  a Docker container (made once for each `bun.lock`), on Linux (CI) as part of `bun test`, with
+  stub programs first on PATH and only an in-memory Tailscale API.
+- **`boot`** (`test/matrix/boot.ts`): each planned cell's boot run for real, in a Linux container
+  of its own on a network with no way out, made from the plan's base image and its `base`, `ssh`
+  and `aws-nss` layers. What other plugins' layers install (claude, t3, tailscale…) is a stand-in
+  that notes it ran; the daemons a boot waits on open their socket. Every script must parse
+  (bash 5, Python), the boot must reach "ready", each after-ready step and `stop.sh` must exit 0.
+  About a minute for 48 cells; needs Docker. CI runs it in a job of its own.
+
+```sh
+bun test/matrix/run.ts --tier life               # in Docker on a Mac
+bun test/matrix/run.ts --tier boot --only t3-rex # SBX_MATRIX_KEEP=1 keeps each cell's files
+bun test/matrix/view.ts --tier boot --export boot.mp4
+```
+
 ## With a coding agent
 
 `bun test` holds the guide for coding agents (`sbx skill show`) to the commands, the TUI and the
