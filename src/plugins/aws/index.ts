@@ -195,6 +195,9 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       {
         name: "init",
         summary: "create the profile's edge CA (its key is stored only as a provider secret)",
+        // Its names are the edge's domains, which a control plane's own plugins add to (an edge
+        // token exchange): through one, it makes the CA where those plugins are loaded.
+        remote: true,
         options: { "rotate-ca": { type: "boolean", description: "replace the CA the profile already has" } },
         run: async (ctx, { values }) => {
           const path = caCertificatePath(ctx)
