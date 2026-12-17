@@ -404,6 +404,12 @@ describe("per-profile external plugins on a control plane", () => {
     expect(plainDoc.plugins.find((p) => p.name === "optin")).toMatchObject({ enabled: false })
     expect(plainDoc.plugins.find((p) => p.name === "extra")).toBeUndefined()
 
+    // `sbx commands` lists the commands of plugins only the control plane loads, so that an agent
+    // can find them.
+    const listed = await sbx(["commands", "-p", "with-plug", "--json"])
+    expect(listed.code, listed.stderr).toBe(0)
+    expect((JSON.parse(listed.stdout) as { pluginCommands: Array<{ name: string }> }).pluginCommands.map((c) => c.name)).toEqual(expect.arrayContaining(["ping-extra", "ping-optin"]))
+
     // A command of a plugin this machine never loads goes to the control plane, which runs it
     // where the profile has the plugin, and refuses it where it has not; `--stdin` goes along.
     const ping = await sbx(["ping-extra", "-p", "with-plug", "--json"])
