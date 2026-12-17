@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://sbxctl.dev/install | bash
 #
-# It downloads the release for this machine from GitHub (github.com/alexjamesgodfrey/sbxctl),
+# It downloads the release for this machine from GitHub (github.com/alexjamesgodfrey/sbxctl), gzipped,
 # checks it against the release's SHA256SUMS, puts it at ~/.sbx/bin/sbx (with `sbxctl` beside it)
 # and adds that directory to PATH in your shell's startup file. Then, at a terminal and with no
 # configuration yet, it starts `sbx config setup`, which asks for a teammate's configuration and
@@ -53,12 +53,17 @@ fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-say "Downloading sbxctl ($version, $os-$arch)"
-curl -fL --progress-bar -o "$tmp/$file" "$base/$file" || fail "could not download $base/$file"
 curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || fail "could not download $base/SHA256SUMS"
-want=$(awk -v f="$file" '$2 == f { print $1 }' "$tmp/SHA256SUMS")
+listed() { awk -v f="$1" '$2 == f { print $1 }' "$tmp/SHA256SUMS"; }
+# The gzipped file, under half the size, when the release has one (older releases do not).
+get=$file
+if [ -n "$(listed "$file.gz")" ] && command -v gunzip >/dev/null; then get=$file.gz; fi
+want=$(listed "$get")
 [ -n "$want" ] || fail "SHA256SUMS of $version does not list $file"
-[ "$(sha "$tmp/$file")" = "$want" ] || fail "$file does not match its checksum in SHA256SUMS: not installed"
+say "Downloading sbxctl ($version, $os-$arch)"
+curl -fL --progress-bar -o "$tmp/$get" "$base/$get" || fail "could not download $base/$get"
+[ "$(sha "$tmp/$get")" = "$want" ] || fail "$get does not match its checksum in SHA256SUMS: not installed"
+if [ "$get" != "$file" ]; then gunzip -f "$tmp/$get" || fail "could not unpack $get"; fi
 chmod 755 "$tmp/$file"
 SBX_NO_PIN=1 "$tmp/$file" version >/dev/null 2>&1 || fail "the downloaded sbx does not run on this machine"
 

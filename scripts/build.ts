@@ -1,14 +1,16 @@
 /**
  * Builds sbxctl as one file per platform, into dist/: sbx-darwin-arm64, sbx-darwin-x64,
- * sbx-linux-x64, sbx-linux-arm64, and SHA256SUMS for them. These are what a release carries and
- * what install.sh (site/install.sh) downloads. Each has the commit it was built from in it, so a
- * repo's pin (core/pin.ts) knows what it is.
+ * sbx-linux-x64, sbx-linux-arm64, each gzipped beside it (sbx-linux-x64.gz, ...), and SHA256SUMS
+ * for them all. These are what a release carries. install.sh (site/install.sh) downloads the .gz,
+ * under half the size; the plain files are for install scripts from before the .gz. Each has the
+ * commit it was built from in it, so a repo's pin (core/pin.ts) knows what it is.
  *
  *   bun install --os='*' --cpu='*'     # once: the TUI's native part for every platform
  *   bun scripts/build.ts [TARGET...]   # all four, or the ones named (darwin-arm64, ...)
  */
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
+import { gzipSync } from "node:zlib"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 
@@ -39,7 +41,11 @@ for (const target of targets) {
     { stdio: ["ignore", "ignore", "inherit"] },
   )
   if (r.status !== 0) throw new Error(`building ${file} failed`)
-  sums.push(`${createHash("sha256").update(readFileSync(out)).digest("hex")}  ${file}`)
+  const bytes = readFileSync(out)
+  const gz = gzipSync(bytes, { level: 9 })
+  writeFileSync(`${out}.gz`, gz)
+  sums.push(`${createHash("sha256").update(bytes).digest("hex")}  ${file}`)
+  sums.push(`${createHash("sha256").update(gz).digest("hex")}  ${file}.gz`)
   console.error(`build: ${file}`)
 }
 writeFileSync(join(DIST, "SHA256SUMS"), `${sums.join("\n")}\n`)
