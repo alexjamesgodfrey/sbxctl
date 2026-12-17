@@ -14,10 +14,15 @@ touch /run/sbx/stopping
 for step in /run/sbx/stop.d/*.sh; do
   [ -f "$step" ] || continue
   name=$(basename "$step" .sh)
-  echo "$(date -u +%FT%TZ) ${name#*-}" >> /var/log/sbx-stop.log
+  step_name=${name#*-}
+  echo "$(date -u +%FT%TZ) $step_name" >> /var/log/sbx-stop.log
+  printf 'S:%s\n' "$step_name"
   bash "$step" 9>&-
 done
-[ "$NO_SYNC" = "1" ] || sync
+if [ "$NO_SYNC" != "1" ]; then
+  printf 'S:sync\n'
+  sync
+fi
 echo "$(date -u +%FT%TZ) stopped" >> /var/log/sbx-stop.log
 touch /run/sbx/stopped
 echo stopped

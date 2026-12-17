@@ -599,7 +599,7 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
         env: { ...(process.env as Record<string, string>), PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`, SBX_CACHE_DIR: cacheDir, ...(mode === "env" ? { SBX_STOP_NO_SYNC: "1" } : {}) },
         timeoutMs: 5000,
       })
-      expect(res.status, res.stderr).toBe(0); expect(res.stdout.trim()).toBe("stopped")
+      expect(res.status, res.stderr).toBe(0); expect(res.stdout.trim().split(/\r?\n/).at(-1)).toBe("stopped")
       const syncCalls = existsSync(syncLog) ? readFileSync(syncLog, "utf8").trim() : ""
       expect(readFileSync(stepLog, "utf8").trim()).toBe(mode === "default" ? "NO_SYNC=unset" : "NO_SYNC=1")
       if (mode === "default") expect(syncCalls).toContain("SYNC")
