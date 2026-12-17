@@ -104,7 +104,7 @@ outputs = ["events.jsonl"]
 timeout_minutes = 45
 ```
 
-Spandrel's are in sbx-infra (`matrix/`).
+An organization keeps its own in its infra repo.
 
 ## With a coding agent
 
@@ -628,7 +628,7 @@ For automated live verification across **Modal** and **AWS Nitro** (functional c
 - **Local / direct execution**: run `bun run verify:integration -- --profile P [--preview-profile PREVIEWS] [--serve | --server-url URL]` (or `--suite integration,lifecycle,burst,snapshot-restore --json --out report.json`), followed by `bun run bench:compare -- baseline.json report.json --fail-regression 15`. In `compare`, `integration` cases fail on pass→fail regressions without failing on functional wall-time variance.
 - **Collaborator-only GitHub Actions workflow** ([.github/workflows/integration.yml](.github/workflows/integration.yml)): manually triggered (`workflow_dispatch` only):
   - **Modal**: boots a fresh `sbx serve` control plane from the checked-out commit (`--serve`), runs `integration,lifecycle,burst,snapshot-restore`, uploads `modal-report.json`, and compares against the latest green `main` baseline. Requires `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` secrets (and optional `vars.MODAL_ENVIRONMENT`).
-  - **AWS Nitro**: either targets a live control plane URL directly (`nitro_server_url` + `SBX_NITRO_TOKEN`), or dispatches `SpandrelResearch/sbx-infra`'s `deploy-dev.yml` (`sbxctl=<sha>`) + `bench-dev.yml` on `nitro_infra_ref` (such as `dev` or a dedicated `ci-integration` branch) using `SBX_INFRA_TOKEN`. Keep `bench-dev.yml` running `--suite integration,lifecycle,burst,snapshot-restore` (and `previews` when configured) on the `sbx-infra` side to gate both functionality and performance on every Nitro deploy.
+  - **AWS Nitro**: either targets a live control plane URL directly (`nitro_server_url` + `SBX_NITRO_TOKEN`), or dispatches the infra repo's (`vars.SBX_INFRA_REPO`) `deploy-dev.yml` (`sbxctl=<sha>`) + `bench-dev.yml` on `nitro_infra_ref` (such as `dev` or a dedicated `ci-integration` branch) using `SBX_INFRA_TOKEN`. Keep `bench-dev.yml` running `--suite integration,lifecycle,burst,snapshot-restore` (and `previews` when configured) on the infra repo's side to gate both functionality and performance on every Nitro deploy.
 
 ## Where to look
 | What | Where |

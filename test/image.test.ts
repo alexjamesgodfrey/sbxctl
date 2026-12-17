@@ -365,7 +365,7 @@ describe("SBX_REPO_HEADS pre-check and update-repos.sh", () => {
     const heads = await resolveGithubHeads(
       [
         { dir: "sbxctl", url: "https://github.com/alexjamesgodfrey/sbxctl.git" },
-        { dir: "sbx-infra", url: "https://github.com/SpandrelResearch/sbx-infra", branch: "feat" },
+        { dir: "sbx-infra", url: "https://github.com/acme/sbx-infra", branch: "feat" },
         { dir: "gitlab-repo", url: "https://gitlab.com/org/repo" },
         { dir: "broken", url: "https://github.com/org/fail" },
         { dir: "errored", url: "https://github.com/org/boom" },

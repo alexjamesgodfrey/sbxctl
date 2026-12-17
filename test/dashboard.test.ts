@@ -683,7 +683,7 @@ test("/v1/marks.json includes sanitized plugin UI metadata and filters remote-on
       links: [
         { label: "XSS", tag: "url", urlTemplate: "javascript:alert(1)" },
         { label: "HTTP", tag: "url", urlTemplate: "http://example.com/{id}" },
-        { label: "Valid", tag: "url", urlTemplate: "https://spandrelresearch.com/p/{id}" },
+        { label: "Valid", tag: "url", urlTemplate: "https://acme.example/p/{id}" },
       ],
       actions: [
         { command: "local-only", label: "Local Action" },
@@ -692,7 +692,7 @@ test("/v1/marks.json includes sanitized plugin UI metadata and filters remote-on
     },
   })
   expect(dirty?.markSvg).toBeUndefined()
-  expect(dirty?.links).toEqual([{ label: "Valid", tag: "url", urlTemplate: "https://spandrelresearch.com/p/{id}" }])
+  expect(dirty?.links).toEqual([{ label: "Valid", tag: "url", urlTemplate: "https://acme.example/p/{id}" }])
   expect(dirty?.actions).toEqual([{ command: "remote-ok", label: "Close Agent", confirm: true, scope: "tree", tone: "danger" }])
 
   const dir = mkdtempSync(join(TMP, "marks-plug-"))

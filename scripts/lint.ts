@@ -17,6 +17,7 @@ const { operations } = await import("../src/control/api/index.ts")
 const { lintApi } = await import("../src/control/api/lint.ts")
 const { providersOf } = await import("../src/core/config.ts")
 const { tomlRoot } = await import("../src/core/toml.ts")
+const { findOrganizationNames } = await import("./lint-names.ts")
 
 /** Every command a plugin or provider adds: a profile with each of those that have any. */
 const everyPluginCommand = () => {
@@ -67,3 +68,12 @@ if (problems.length) {
   process.exit(1)
 }
 console.error(`lint: ${ops.length} operations, every route one of them or a way in that says why`)
+
+// No organization that uses sbx is named in it (scripts/lint-names.ts says why).
+const named = findOrganizationNames(root)
+if (named.length) {
+  for (const one of named) console.error(`lint: ${one}`)
+  console.error(`lint: ${named.length} place${named.length === 1 ? "" : "s"} naming an organization (scripts/lint-names.ts says why)`)
+  process.exit(1)
+}
+console.error("lint: no organization named")

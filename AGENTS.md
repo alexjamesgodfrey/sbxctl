@@ -63,6 +63,11 @@ keeps that true is below, and `test/agent-native.test.ts` fails when one of thes
    plugin and no install script writes into a coding agent's configuration; `sbx doctor` reads
    whether the skill is there and says so, no more. The guide tells agents the same.
 
+10. **No organization that uses sbx is named in it**: not in code, commands, the guide, tests or CI.
+    What one organization needs lives in its own plugin (loaded from configuration) and its own
+    infra repo; tests and examples use neutral names ("acme", example.com). `bun run lint` refuses
+    a name listed in `scripts/lint-names.ts`.
+
 ## When what agents are told changes, try it with agents
 
 The tests check that the guide names everything. They cannot check that an agent that has only
