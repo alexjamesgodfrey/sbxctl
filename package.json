@@ -20,6 +20,7 @@
     "lint": "bun scripts/lint.ts && tsc --noEmit && tsc -p test/matrix/view --noEmit",
     "matrix": "bun test/matrix/run.ts",
     "matrix:view": "bun test/matrix/view.ts --watch",
+    "matrix:report": "bun test/matrix/report.ts",
     "bench": "bun bench/run.ts",
     "bench:actual": "bun bench/run.ts actual",
     "bench:compare": "bun bench/run.ts compare",

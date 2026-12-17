@@ -69,9 +69,14 @@ bun test/matrix/view.ts --tier boot --export boot.mp4
 # live: name the providers to use
 SBX_MATRIX_DOCKER=1 SBX_MATRIX_MODAL_PROFILE=<~/.modal.toml profile> SBX_MATRIX_MODAL_ENV=dev \
 SBX_MATRIX_EXE_KEY=<ssh key registered at exe.dev> SBX_MATRIX_NITRO_AWS_PROFILE=<aws profile> \
-  bun test/matrix/run.ts --tier live --events > live.jsonl
+  bun test/matrix/report.ts --tier live --out live.html --open
 bun test/matrix/view.ts --from live.jsonl --export live.mp4   # a film of a recorded run
 ```
+
+`report.ts` runs any tier and writes one HTML file that opens anywhere: the film, every cell with
+how long it took (and, live, about what it cost), a timeline of each cell's steps, and each check
+with what it found. Next to it are the run's events (`.jsonl`) and the film (`.mp4`);
+`--from FILE` makes a report of a recorded run, `--no-video` skips the film.
 
 ## With a coding agent
 

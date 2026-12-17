@@ -20,10 +20,9 @@ import { tmpdir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import type { Subprocess } from "bun"
-import { marks } from "../../src/control/marks.ts"
 import type { MatrixEvent } from "./events.ts"
 import page from "./view/index.html"
-import type { AssetBundle, MarkInfo } from "./view/bundle.ts"
+import { assetBundle } from "./marks.ts"
 
 const ROOT = resolve(import.meta.dir, "../..")
 const WORKSPACE = join(ROOT, "src/control/workspace")
@@ -62,27 +61,6 @@ let tier = values.tier ?? "plan"
 if (!TIERS.includes(tier)) fail(`--tier is ${TIERS.map((t) => `"${t}"`).join(" or ")}, not ${JSON.stringify(tier)}`)
 
 // ---------------------------------------------------------------- the marks
-
-const assetBundle = (): AssetBundle => {
-  const icons = JSON.parse(readFileSync(join(WORKSPACE, "icons.json"), "utf8")) as Record<string, string>
-  const files: Record<string, string> = { ...icons }
-  for (const name of readdirSync(join(WORKSPACE, "marks"))) {
-    files[`marks/${name}`] = `data:image/png;base64,${readFileSync(join(WORKSPACE, "marks", name)).toString("base64")}`
-  }
-  const lucide = (name: string) => {
-    const path = join(ROOT, "node_modules/lucide-static/icons", `${name}.svg`)
-    if (existsSync(path)) files[`icons/${name}.svg`] = readFileSync(path, "utf8")
-  }
-  lucide("link-2")
-  const all: Record<string, MarkInfo> = {}
-  for (const [key, m] of Object.entries(marks)) all[key] = { name: m.name, asset: m.asset, ...(m.mono ? { mono: true } : {}), ...(m.lightBackground ? { lightBackground: true } : {}) }
-  // Plugins whose id has no mark of its own.
-  all["t3-link"] = { name: "T3 link", asset: "icons/link-2.svg", mono: true }
-  all["egress-allow"] = { name: "Egress allowlist", asset: "icons/lock-keyhole.svg", mono: true }
-  all["codex-app"] ??= all.codex_app!
-  all["tailscale-ssh"] ??= { ...all.tailscale!, name: "Tailscale SSH" }
-  return { marks: all, files }
-}
 
 const MONO_FONT = ["/System/Library/Fonts/SFNSMono.ttf", "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf"].find((p) => existsSync(p))
 
