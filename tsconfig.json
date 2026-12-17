@@ -28,5 +28,10 @@
     "test",
     "examples",
     "scripts"
+  ],
+  "exclude": [
+    "test/matrix/view/app.ts",
+    "test/matrix/view/stage.ts",
+    "test/matrix/view/assets.ts"
   ]
 }
