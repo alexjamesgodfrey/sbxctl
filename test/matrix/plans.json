@@ -207,6 +207,9 @@
     "sidecars": [],
     "volumes": []
   },
+  "docker/exchange": {
+    "refused": "aws: profile matrix: acme needs the edge, a sidecar the docker provider can't run (it has no sidecars or secrets)"
+  },
   "docker/keys-at-edge": {
     "refused": "profile matrix: the claude plugin needs \"egress.headerInjection\", which the docker provider doesn't have"
   },
@@ -584,6 +587,9 @@
     "sidecars": [],
     "volumes": []
   },
+  "exe/exchange": {
+    "refused": "aws: profile matrix: acme needs the sandbox's identity from a control plane, and this profile has none (its sandboxes are made from this machine): use it through `sbx serve`, or set [control] sandbox_url"
+  },
   "exe/keys-at-edge": {
     "layers": ["base", "node", "cli-tools", "codex", "claude"],
     "files": {
@@ -911,7 +917,7 @@
       "/run/sbx/agents.json": "27a2c164f9",
       "/run/sbx/aws/nss_sbx.c": "a25cd078fa",
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
-      "/run/sbx/boot.d/10-aws.sh": "95bcc9c123",
+      "/run/sbx/boot.d/10-aws.sh": "9402357290",
       "/run/sbx/boot.d/20-tailscale.sh": "94356919ea",
       "/run/sbx/boot.d/22-tailscale-ports.sh": "8c0fdfd44f",
       "/run/sbx/boot.d/25-claude.sh": "69fcf428ee",
@@ -1145,6 +1151,9 @@
     "egress": [],
     "sidecars": [],
     "volumes": []
+  },
+  "modal/exchange": {
+    "refused": "aws: profile matrix: acme needs the sandbox's identity from a control plane, and this profile has none (its sandboxes are made from this machine): use it through `sbx serve`, or set [control] sandbox_url"
   },
   "modal/keys-at-edge": {
     "layers": ["base", "node", "cli-tools", "codex", "claude"],
@@ -1512,7 +1521,7 @@
       "/run/sbx/agents.json": "27a2c164f9",
       "/run/sbx/aws/nss_sbx.c": "a25cd078fa",
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
-      "/run/sbx/boot.d/10-aws.sh": "95bcc9c123",
+      "/run/sbx/boot.d/10-aws.sh": "9402357290",
       "/run/sbx/boot.d/20-tailscale.sh": "94356919ea",
       "/run/sbx/boot.d/22-tailscale-ports.sh": "8c0fdfd44f",
       "/run/sbx/boot.d/25-claude.sh": "69fcf428ee",
@@ -1746,6 +1755,9 @@
     "egress": [],
     "sidecars": [],
     "volumes": []
+  },
+  "nitro/exchange": {
+    "refused": "aws: profile matrix: acme needs the sandbox's identity from a control plane, and this profile has none (its sandboxes are made from this machine): use it through `sbx serve`, or set [control] sandbox_url"
   },
   "nitro/keys-at-edge": {
     "layers": ["base", "node", "cli-tools", "codex", "claude", "sbx-nfs"],
@@ -2113,7 +2125,7 @@
       "/run/sbx/agents.json": "27a2c164f9",
       "/run/sbx/aws/nss_sbx.c": "a25cd078fa",
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
-      "/run/sbx/boot.d/10-aws.sh": "95bcc9c123",
+      "/run/sbx/boot.d/10-aws.sh": "9402357290",
       "/run/sbx/boot.d/20-tailscale.sh": "94356919ea",
       "/run/sbx/boot.d/22-tailscale-ports.sh": "8c0fdfd44f",
       "/run/sbx/boot.d/25-claude.sh": "69fcf428ee",
