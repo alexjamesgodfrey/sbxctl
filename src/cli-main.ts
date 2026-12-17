@@ -1884,7 +1884,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     const { fetchConfig, runRemote } = await import("./control/client.ts")
     const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest
     let forwardArgv = [...(asked !== undefined ? ["--provider", asked] : []), command, ...rest]
-    let stdin = command === "run" && own.includes("--stdin") ? await readStdin() : undefined
+    // `--stdin`: what this machine is given goes with the command (`sbx run --stdin`, and a
+    // plugin's command that reads it, such as a token piped in).
+    let stdin = own.includes("--stdin") ? await readStdin() : undefined
     if (command === "welcome" && rest[0] === "set") {
       const given = parseArgs({
         args: rest.slice(1),
@@ -3334,6 +3336,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       process.stderr.write(`${prog}: \`${prog} ${command}\` comes with ${off.of}, which is off in profile ${profileName}: \`${prog} profile set ${profileName} ${off.setting} ${off.on}\` turns it on, which is the person's decision\n`)
       return 2
     }
+    // A profile used through a control plane may have plugins this machine never loads (the
+    // control plane keeps `[plugins]` to itself): their commands are its to run or refuse.
+    if (control && !off) return forward()
     process.stderr.write(`${prog}: unknown command "${command}".${spaced}${meant(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
     return 2
   }

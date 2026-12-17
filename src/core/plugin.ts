@@ -643,6 +643,12 @@ export interface Finding {
 /** What a plugin's command gets: the profile, and a way to reach one of its sandboxes. */
 export interface CommandContext extends ProfileContext {
   /**
+   * What the command was given on stdin. Read it with this, not `Bun.stdin`: on a control plane
+   * a command runs in its process, and its stdin is what the person's machine sent with it
+   * (`sbx … --stdin` forwards this machine's stdin).
+   */
+  readonly readStdin: () => Promise<string>
+  /**
    * A sandbox of the profile and its running instance, with this plugin's context for it.
    * `wake`: wake it when it is asleep (without introducing it to this machine's apps); otherwise
    * a sandbox that is asleep is null. Output of a wake goes to stderr. `admit`: and let this

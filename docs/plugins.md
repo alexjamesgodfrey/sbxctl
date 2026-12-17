@@ -786,6 +786,11 @@ commands: [
   here. A command without it runs on the person's machine, also then: with `ctx.open(name, { wake,
   admit })` it reaches a sandbox through the control plane (`admit`: and has the person let in, for a
   command that then enters it).
+  A plugin the control plane runs from its own `[plugins]` is never loaded on the person's machine:
+  its commands, `remote` or not, go to the control plane, which runs them there.
+- `ctx.readStdin()` is what the command was given on stdin. Use it, not `Bun.stdin`: on a control
+  plane a command runs inside its process, and its stdin is what the person's machine sent. `sbx …
+  --stdin` sends this machine's stdin with a command that goes to the control plane (a token piped in).
 - `sbx commands` lists the profile's plugin commands with their `summary`, `positionals` and
   options, for people and, as `--json`, for coding agents. So the `summary` is how an agent learns the
   command exists: say in it what the command does and where its input comes from ("on stdin").

@@ -271,8 +271,8 @@ describe("per-profile external plugins on a control plane", () => {
         `    name: "${cmdName}",\n` +
         `    summary: "test command from ${id}",\n` +
         `    remote: true,\n` +
-        `    options: { json: { type: "boolean" } },\n` +
-        `    run: () => console.log(JSON.stringify({ ok: true, plugin: "${id}" })),\n` +
+        `    options: { json: { type: "boolean" }, stdin: { type: "boolean" } },\n` +
+        `    run: async (ctx: { readStdin: () => Promise<string> }, { values }: { values: Record<string, unknown> }) => console.log(JSON.stringify({ ok: true, plugin: "${id}", ...(values.stdin ? { got: (await ctx.readStdin()).trim() } : {}) })),\n` +
         `  }],\n` +
         `})\n`,
     )
@@ -403,6 +403,18 @@ describe("per-profile external plugins on a control plane", () => {
     const plainDoc = JSON.parse(plainRes.stdout) as { plugins: Array<Record<string, unknown>> }
     expect(plainDoc.plugins.find((p) => p.name === "optin")).toMatchObject({ enabled: false })
     expect(plainDoc.plugins.find((p) => p.name === "extra")).toBeUndefined()
+
+    // A command of a plugin this machine never loads goes to the control plane, which runs it
+    // where the profile has the plugin, and refuses it where it has not; `--stdin` goes along.
+    const ping = await sbx(["ping-extra", "-p", "with-plug", "--json"])
+    expect(ping.code, ping.stderr).toBe(0)
+    expect(JSON.parse(ping.stdout)).toEqual({ ok: true, plugin: "extra" })
+    const piped = await sbx(["ping-extra", "-p", "with-plug", "--stdin", "--json"], "a token\n")
+    expect(piped.code, piped.stderr).toBe(0)
+    expect(JSON.parse(piped.stdout)).toEqual({ ok: true, plugin: "extra", got: "a token" })
+    const refused = await sbx(["ping-extra", "-p", "plain", "--json"])
+    expect(refused.code).not.toBe(0)
+    expect(refused.stderr).toContain("ping-extra")
   }, 60_000)
 
   test("file-defined profiles accept admin team plugin overrides, refuse non-admins, and allow unset", async () => {

@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
-import { envOf, currentSandboxRequestContext } from "./context.ts"
+import { envOf, currentSandboxRequestContext, readStdinText } from "./context.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { duration, extraRepos, isRepo, isRepoSpec, repoClash, repoDirname, repoSpecUrl, repoUrl, reposOf, say, splitRepoSpec, sq, STATE_DIR, uniqueRepos } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
@@ -3327,6 +3327,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     /** What a plugin's command gets (see CommandContext). */
     const commandContext = (plugin: SandboxPlugin): CommandContext => ({
       ...pctx,
+      readStdin: readStdinText,
       open: (name, options = {}) =>
         promise(
           Effect.gen(function* () {
