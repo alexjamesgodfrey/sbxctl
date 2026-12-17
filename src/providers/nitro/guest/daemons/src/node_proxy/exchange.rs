@@ -98,7 +98,7 @@ pub fn token_owner(edge_token: &str) -> String {
 }
 
 /// What a failed answer says, without anything that could be a token: its error fields only.
-fn why(status: u16, body: &[u8]) -> String {
+pub(crate) fn why(status: u16, body: &[u8]) -> String {
     let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(body) else { return format!("HTTP {status}") };
     let said: Vec<String> = ["error", "error_description"].iter()
         .filter_map(|k| m.get(*k).and_then(Value::as_str).map(|s| s.chars().take(200).collect())).collect();
@@ -111,7 +111,7 @@ fn tls() -> &'static Arc<ClientConfig> {
 }
 
 /// One POST, its answer's status and body (at most 1 MiB).
-async fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+pub(crate) async fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u16, Vec<u8>), String> {
     let parsed = Url::parse(url).map_err(|e| format!("bad URL {url}: {e}"))?;
     let scheme = parsed.scheme();
     if scheme != "https" && scheme != "http" { return Err(format!("unsupported URL scheme {scheme}")); }
@@ -261,6 +261,8 @@ pub struct Exchanges {
     specs: Vec<Arc<ExchangeSpec>>,
     identity_url: String,
     owner: String,
+    /// The maker's edge token, also what a role per person (aws_people.rs) is assumed with.
+    maker_token: String,
     pub people: Arc<RwLock<HashMap<String, String>>>,
     sources: StdMutex<HashMap<(String, String), Arc<TokenSource>>>,
 }
@@ -276,19 +278,21 @@ impl Exchanges {
             if let Some(h) = s.header.as_deref() { if !crate::common::is_valid_header_name(h) { return Err(format!("edge exchange {}: bad header {h:?}", s.id)); } }
             specs.push(Arc::new(s));
         }
-        if specs.is_empty() { return Ok(None); }
         let (url, token) = (raw.identity_url.trim().to_string(), raw.token.trim().to_string());
         if url.is_empty() || token.is_empty() {
-            log_line(LOG_P, &format!("exchanges {} are off: no identityUrl or token", specs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(",")));
+            if !specs.is_empty() {
+                log_line(LOG_P, &format!("exchanges {} are off: no identityUrl or token", specs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(",")));
+            }
             return Ok(None);
         }
+        // With no exchange it is still the session's identity: a role per person is assumed with it.
         let people: HashMap<String, String> = raw.people.into_iter().filter(|(p, t)| is_person_name(p) && !t.trim().is_empty()).map(|(p, t)| (p, t.trim().to_string())).collect();
         let owner = token_owner(&token);
         let sources: HashMap<(String, String), Arc<TokenSource>> = specs.iter().map(|s| ((s.id.clone(), owner.clone()), Arc::new(TokenSource {
             spec: s.clone(), identity_url: url.clone(), edge_token: EdgeTokenOf::Fixed(token.clone()), person: owner.clone(), lazy: false,
             held: StdMutex::new(Held::default()), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
         }))).collect();
-        Ok(Some(Self { specs, identity_url: url, owner, people: Arc::new(RwLock::new(people)), sources: StdMutex::new(sources) }))
+        Ok(Some(Self { specs, identity_url: url, owner, maker_token: token, people: Arc::new(RwLock::new(people)), sources: StdMutex::new(sources) }))
     }
 
     /// Start keeping the maker's tokens fresh (when there is a runtime to do it on).
@@ -326,6 +330,9 @@ impl Exchanges {
         }
         carried
     }
+
+    /// Where the session's identity is asked for, whose it is, and the maker's edge token.
+    pub fn identity(&self) -> (&str, &str, &str) { (&self.identity_url, &self.owner, &self.maker_token) }
 
     pub fn domains(&self) -> impl Iterator<Item = &String> { self.specs.iter().flat_map(|s| s.domains.iter()) }
 

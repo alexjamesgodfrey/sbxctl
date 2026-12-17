@@ -496,7 +496,8 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   for them unasked, and never in a repo's `.sbxctl/config.toml` without saying that the repo's
   config is then trusted only as it is.
 - **Cloud accounts.** `sbx init` and `sbx aws-setup` create a certificate authority and an AWS
-  role. The tailnet's policy and OAuth client are set up in Tailscale's console.
+  role. A role per person (`aws.role_arn` with `{person}`) is made in IAM by the person, one role
+  each, trusting the control plane's issuer: do not make or change those roles yourself. The tailnet's policy and OAuth client are set up in Tailscale's console.
 - **A control plane and who may use it.** `[control] url` says that a profile's sandboxes are
   made by an `sbx` that runs elsewhere with the team's credentials; `[auth]` says who may use the
   profile through it. Both decide whose credentials are used and who gets in: change them only

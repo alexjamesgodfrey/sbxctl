@@ -19,6 +19,7 @@ use crate::node_proxy::checkpoint::{
 use crate::node_proxy::exchange::{Exchanges, RawExchange};
 use crate::node_proxy::config::{has_ctl_or_crlf, is_aws_host, is_safe_person_key, NodeProxyConfig, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS};
 use crate::node_proxy::gateway::AgentConnPool;
+use crate::node_proxy::aws_people::PersonAwsCredentials;
 use crate::node_proxy::sigv4::SandboxAwsCredentials;
 
 const LOG_P: &str = "node-proxy";
@@ -46,6 +47,8 @@ struct RawStaticKeys {
 struct RawAws {
     #[serde(rename = "placeholderAkid")] placeholder_akid: Option<String>,
     #[serde(rename = "roleArn")] role_arn: Option<String>,
+    /// A role per person (an ARN with {person}), assumed with the session's identity (aws_people.rs).
+    #[serde(rename = "rolePerPerson")] role_per_person: Option<String>,
     #[serde(alias = "deniedServices")] deny: Vec<String>,
     region: Option<String>,
     #[serde(rename = "staticKeys")] static_keys: Option<RawStaticKeys>,
@@ -93,6 +96,8 @@ pub struct EdgeConfig {
     pub intercept: Vec<String>,
     pub placeholder_akid: String,
     pub aws_creds: Option<Arc<SandboxAwsCredentials>>,
+    /// Each person's own role, when the session has one per person.
+    pub aws_people: Option<Arc<PersonAwsCredentials>>,
     pub aws_deny: Vec<String>,
     pub github_domains: Vec<String>,
     pub github_people: RwLock<HashMap<String, GithubPerson>>,
@@ -114,12 +119,25 @@ impl EdgeConfig {
             for d in x.domains() { if !intercept.contains(d) { intercept.push(d.clone()); } }
         }
 
-        let (mut placeholder_akid, mut aws_deny, mut aws_creds) = (String::new(), Vec::new(), None);
+        let (mut placeholder_akid, mut aws_deny, mut aws_creds, mut aws_people) = (String::new(), Vec::new(), None, None);
         if let Some(a) = raw.aws {
             placeholder_akid = a.placeholder_akid.as_deref().unwrap_or("AKIASBXPLACEHOLDER00").trim().to_string();
-            let role_arn = non_empty_trim(a.role_arn.as_deref());
+            // A role per person asked for is that or nothing: never a shared role or keys instead.
+            let per_person_asked = non_empty_trim(a.role_per_person.as_deref()).is_some();
+            if let Some(template) = non_empty_trim(a.role_per_person.as_deref()) {
+                if !template.contains("{person}") || has_ctl_or_crlf(&template) { return Err(format!("rolePerPerson {template:?} has no {{person}}")); }
+                match exchanges.as_ref() {
+                    Some(x) => {
+                        let (url, owner, token) = x.identity();
+                        let reg = a.region.as_deref().unwrap_or("us-east-1");
+                        aws_people = Some(Arc::new(PersonAwsCredentials::new(&template, reg, sandbox, sts_endpoint, url, owner, token, x.people.clone())));
+                    }
+                    None => log_line("node-proxy", "a role per person is off: the session has no identityUrl or token"),
+                }
+            }
+            let role_arn = non_empty_trim(a.role_arn.as_deref()).filter(|_| !per_person_asked);
             aws_deny = a.deny.into_iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
-            let (ak, sec, tok) = a.static_keys.map_or((None, None, None), |sk| (sk.access_key_id, sk.secret_access_key, sk.session_token));
+            let (ak, sec, tok) = a.static_keys.filter(|_| !per_person_asked).map_or((None, None, None), |sk| (sk.access_key_id, sk.secret_access_key, sk.session_token));
             if role_arn.is_some() || (ak.as_deref().is_some_and(|s| !s.is_empty()) && sec.as_deref().is_some_and(|s| !s.is_empty())) {
                 let reg = a.region.as_deref().unwrap_or("us-east-1");
                 aws_creds = Some(Arc::new(SandboxAwsCredentials::new(sandbox, reg, role_arn.as_deref(), ak.as_deref(), sec.as_deref(), tok.as_deref(), identity_token_file, sts_endpoint)));
@@ -138,7 +156,7 @@ impl EdgeConfig {
                 github_people.insert(person, GithubPerson { token: info.token, login });
             }
         }
-        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_deny, github_domains, github_people: RwLock::new(github_people), exchanges })
+        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_people, aws_deny, github_domains, github_people: RwLock::new(github_people), exchanges })
     }
 
     pub fn is_intercepted(&self, host: &str) -> bool {
@@ -362,6 +380,11 @@ impl NodeProxyState {
             if let Some(ox) = old.as_ref().and_then(|o| o.edge.as_ref()).and_then(|e| e.exchanges.as_ref()) { x.carry_from(ox); }
             x.start();
         }
+        // A role per person: the same session's credentials, when it is only being rebuilt.
+        if let Some(p) = built.edge.as_ref().and_then(|e| e.aws_people.as_ref()) {
+            let old = if restored { None } else { self.sessions.read().unwrap().by_id.get(sid).cloned() };
+            if let Some(op) = old.as_ref().and_then(|o| o.edge.as_ref()).and_then(|e| e.aws_people.as_ref()) { p.carry_from(op); }
+        }
         Ok(built)
     }
 
@@ -475,6 +498,8 @@ impl NodeProxyState {
             let Some(ref edge) = sess.edge else { return Ok(false) };
             let (mut people, mut raw) = (edge.github_people.write().unwrap(), sess.raw_spec.write().unwrap());
             let token = token.filter(|s| !s.is_empty());
+            // Credentials got with an edge token that has changed, or gone, are not kept.
+            if edge_token.is_some() || token.is_none() { if let Some(ref p) = edge.aws_people { p.forget(person); } }
             if let Some(et) = edge_token {
                 let Some(ref x) = edge.exchanges else { return Ok(false) };
                 x.set_person(person, Some(et));
@@ -656,6 +681,30 @@ mod tests {
     use super::*;
     use crate::node_proxy::config::test_node_proxy_state;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn test_a_role_per_person_uses_the_session_identity() {
+        let maker = crate::node_proxy::exchange::tests::jwt(json!({ "owner": "ada" }));
+        let spec = |aws: Value, exchange: Option<Value>| {
+            let mut edge = json!({ "intercept": ["amazonaws.com"], "aws": aws });
+            if let Some(x) = exchange { edge["exchange"] = x; }
+            serde_json::from_value::<RawEdge>(edge).unwrap()
+        };
+        let identity = json!({ "exchanges": [], "identityUrl": "https://control.example/v1/sandbox/identity-token", "token": maker, "people": {} });
+        // With the session's identity and no exchange: each person's role, no provider identity.
+        let e = EdgeConfig::from_raw(spec(json!({ "placeholderAkid": "AKIASBXSESSION000000", "rolePerPerson": "arn:aws:iam::123456789012:role/{person}-dev", "region": "us-west-2" }), Some(identity.clone())), "api", "/nonexistent", None).unwrap();
+        assert!(e.aws_people.is_some() && e.aws_creds.is_none());
+        assert_eq!(e.aws_people.as_ref().unwrap().person_of("AKIASBXSESSION000000", &e.placeholder_akid).as_deref(), Some("ada"));
+        assert_eq!(e.aws_people.as_ref().unwrap().role_of("ada"), "arn:aws:iam::123456789012:role/ada-dev");
+        assert!(e.exchanges.as_ref().is_some_and(|x| x.domains().next().is_none()), "an identity with no exchange intercepts nothing more");
+        // Without an identity it is off, never the provider's identity in its place.
+        let off = EdgeConfig::from_raw(spec(json!({ "rolePerPerson": "arn:aws:iam::123456789012:role/{person}-dev", "roleArn": "arn:aws:iam::123456789012:role/shared", "staticKeys": { "accessKeyId": "AKIDEXAMPLE", "secretAccessKey": "s" } }), None), "api", "/nonexistent", None).unwrap();
+        assert!(off.aws_people.is_none() && off.aws_creds.is_none());
+        // A plain role is as before.
+        let plain = EdgeConfig::from_raw(spec(json!({ "roleArn": "arn:aws:iam::123456789012:role/shared" }), Some(identity)), "api", "/nonexistent", None).unwrap();
+        assert!(plain.aws_people.is_none() && plain.aws_creds.is_some());
+        assert!(EdgeConfig::from_raw(spec(json!({ "rolePerPerson": "arn:aws:iam::123456789012:role/shared" }), None), "api", "/nonexistent", None).is_err());
+    }
 
     #[test]
     fn test_eks_cluster_k8s_exclusion() {

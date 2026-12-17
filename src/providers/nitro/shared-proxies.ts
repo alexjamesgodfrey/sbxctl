@@ -306,10 +306,13 @@ export const buildNodeProxySessionPayload = async (opts: {
     }
 
     const roleArn = opts.edgeSidecar.env?.AWS_ROLE_ARN || merged.AWS_ROLE_ARN || undefined
+    // A role per person (an ARN with {person}): the node proxy assumes each person's with the
+    // control plane's identity of the sandbox for them, as the edge sidecar does elsewhere.
+    const rolePerPerson = opts.edgeSidecar.env?.SBX_AWS_ROLE_PER_PERSON || merged.SBX_AWS_ROLE_PER_PERSON || undefined
     const deny = splitCsv(opts.edgeSidecar.env?.SBX_AWS_DENY ?? merged.SBX_AWS_DENY, true)
     const ghDomains = splitCsv(opts.edgeSidecar.env?.SBX_GITHUB_DOMAINS)
     const staticKeys =
-      !roleArn && merged.AWS_ACCESS_KEY_ID && merged.AWS_SECRET_ACCESS_KEY
+      !roleArn && !rolePerPerson && merged.AWS_ACCESS_KEY_ID && merged.AWS_SECRET_ACCESS_KEY
         ? {
             accessKeyId: merged.AWS_ACCESS_KEY_ID,
             secretAccessKey: merged.AWS_SECRET_ACCESS_KEY,
@@ -328,7 +331,7 @@ export const buildNodeProxySessionPayload = async (opts: {
             aws: {
               region: opts.edgeSidecar.env?.AWS_REGION || merged.AWS_REGION || opts.region,
               placeholderAkid: opts.placeholderAkid ?? "AKIASBXPLACEHOLDER00",
-              ...(roleArn ? { roleArn } : {}),
+              ...(rolePerPerson ? { rolePerPerson } : roleArn ? { roleArn } : {}),
               ...(staticKeys ? { staticKeys } : {}),
               ...(deny.length ? { deny } : {}),
             },
@@ -336,8 +339,10 @@ export const buildNodeProxySessionPayload = async (opts: {
       ...(ghDomains.length || Object.keys(people).length ? { github: { domains: ghDomains, people } } : {}),
       // Other services' tokens, by token exchange (EdgeExchange): the node proxy does what the
       // edge sidecar does elsewhere, with the maker's edge token and those of people let in.
-      ...(merged.SBX_EDGE_EXCHANGES && merged.SBX_EDGE_TOKEN && merged.SBX_IDENTITY_URL
-        ? { exchange: { exchanges: JSON.parse(merged.SBX_EDGE_EXCHANGES) as unknown[], identityUrl: merged.SBX_IDENTITY_URL, token: merged.SBX_EDGE_TOKEN, people: {} } }
+      // The same identity (the maker's edge token, and those of people let in) is what a role per
+      // person is assumed with, so it is there for that too, with no exchange.
+      ...((merged.SBX_EDGE_EXCHANGES || rolePerPerson) && merged.SBX_EDGE_TOKEN && merged.SBX_IDENTITY_URL
+        ? { exchange: { exchanges: merged.SBX_EDGE_EXCHANGES ? (JSON.parse(merged.SBX_EDGE_EXCHANGES) as unknown[]) : [], identityUrl: merged.SBX_IDENTITY_URL, token: merged.SBX_EDGE_TOKEN, people: {} } }
         : {}),
     }
   }

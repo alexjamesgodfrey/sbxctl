@@ -2591,6 +2591,21 @@ and app (the OIDC token's `sub` must match
 the session name is `sbx-<sandbox>`, so CloudTrail shows which sandbox did what.
 Fallback without OIDC: a dedicated IAM user's keys via `sbx secret aws -p P --aws-profile <that user>`, with no `role_arn`.
 
+**A role per person.** With `{person}` in `role_arn` (and `{profile}` if you like), everyone acts on
+AWS as a role of their own, and no provider identity is involved: the profile must be served by a
+control plane, which is the OIDC issuer (`<control plane>/.well-known/openid-configuration`; its
+AWS tokens are ES256). Make each role in IAM yourself (`sbx aws-setup` makes one role for a
+profile, not these), trusting that issuer with `<issuer host>:aud` = `sts.amazonaws.com` and
+`<issuer host>:sub` like `sbx:<person>:*` (or `sbx:<person>:<profile>/*`). What a sandbox runs acts
+as its maker; each person in it, in their own account, as themselves (their account signs with a
+placeholder key of their own, which the edge knows them by), and the session name is
+`sbx-<person>-<sandbox>`. A person with no role gets an AWS error that says so.
+```toml
+[profiles.work.aws]
+enabled = true
+role_arn = "arn:aws:iam::123456789012:role/sbx-people/{person}-dev"
+```
+
 `sbx init` needs `openssl`. It writes the CA's certificate to `~/.config/sbx/profiles/P/edge-ca.crt`;
 `--rotate-ca` replaces a CA the profile already has.
 

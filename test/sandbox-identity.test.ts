@@ -14,7 +14,7 @@ import type { Sandbox } from "../src/core/state.ts"
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-identity-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
-for (const name of ["SBX_OIDC_KEY", "SBX_OIDC_KEY_FILE", "SBX_OIDC_ISSUER", "SBX_SANDBOX_CONTROL_URL", "SBX_CONTROL_PUBLIC_URL", "SBX_SANDBOX_SECRET", "SBX_SANDBOX_SECRET_FILE"]) delete process.env[name]
+for (const name of ["SBX_OIDC_KEY", "SBX_OIDC_KEY_FILE", "SBX_OIDC_ES256_KEY", "SBX_OIDC_ES256_KEY_FILE", "SBX_OIDC_ISSUER", "SBX_SANDBOX_CONTROL_URL", "SBX_CONTROL_PUBLIC_URL", "SBX_SANDBOX_SECRET", "SBX_SANDBOX_SECRET_FILE"]) delete process.env[name]
 
 const { EDGE_USE, signSandboxToken, verifySandboxToken } = await import("../src/control/sandbox-token.ts")
 const identity = await import("../src/control/sandbox-identity.ts")
@@ -29,11 +29,15 @@ const parts = (jwt: string) => {
   const [h, p, s] = jwt.split(".")
   return { header: JSON.parse(Buffer.from(h!, "base64url").toString()), payload: JSON.parse(Buffer.from(p!, "base64url").toString()), signed: `${h}.${p}`, signature: Buffer.from(s!, "base64url") }
 }
-/** Whether `jwt` is signed by a key of `jwks`, checked with WebCrypto. */
-const verifies = async (jwt: string, jwks: { keys: ReadonlyArray<{ readonly kid?: unknown; readonly x?: unknown }> }) => {
+/** Whether `jwt` is signed by a key of `jwks`, checked with WebCrypto, by the key's own alg. */
+const verifies = async (jwt: string, jwks: { keys: ReadonlyArray<{ readonly kid?: unknown; readonly x?: unknown; readonly y?: unknown; readonly alg?: unknown }> }) => {
   const { header, signed, signature } = parts(jwt)
   const jwk = jwks.keys.find((k) => k.kid === header.kid)
-  if (!jwk) return false
+  if (!jwk || jwk.alg !== header.alg) return false
+  if (header.alg === "ES256") {
+    const key = await crypto.subtle.importKey("jwk", { kty: "EC", crv: "P-256", x: jwk.x as string, y: jwk.y as string }, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"])
+    return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature, new TextEncoder().encode(signed))
+  }
   const key = await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x: jwk.x as string }, { name: "Ed25519" }, false, ["verify"])
   return crypto.subtle.verify({ name: "Ed25519" }, key, signature, new TextEncoder().encode(signed))
 }
@@ -69,6 +73,26 @@ describe("the signing key", () => {
     }
   })
 
+  test("the ES256 one is P-256, in a file of its own, from SBX_OIDC_ES256_KEY first; an Ed25519 key is refused for it", () => {
+    const dir = join(TMP, "keys-es")
+    const key = identity.resolveOidcKey({ stateDir: dir, alg: "ES256" })
+    expect(key.asymmetricKeyType).toBe("ec")
+    expect(statSync(join(dir, "control", "oidc-signing-es256.pem")).mode & 0o777).toBe(0o600)
+    expect(identity.publicJwk(identity.resolveOidcKey({ stateDir: dir, alg: "ES256" }))).toEqual(identity.publicJwk(key))
+    expect(identity.publicJwk(key)).toMatchObject({ kty: "EC", crv: "P-256", alg: "ES256", use: "sig" })
+    const pem = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "pem", type: "pkcs8" }).toString()
+    process.env.SBX_OIDC_ES256_KEY = pem
+    try {
+      expect(identity.publicJwk(identity.resolveOidcKey({ stateDir: dir, alg: "ES256" })).kid).not.toBe(identity.publicJwk(key).kid)
+      process.env.SBX_OIDC_ES256_KEY = generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString()
+      expect(() => identity.resolveOidcKey({ alg: "ES256" })).toThrow(/not P-256/)
+      process.env.SBX_OIDC_ES256_KEY = generateKeyPairSync("ec", { namedCurve: "secp384r1" }).privateKey.export({ format: "pem", type: "pkcs8" }).toString()
+      expect(() => identity.resolveOidcKey({ alg: "ES256" })).toThrow(/not P-256/)
+    } finally {
+      delete process.env.SBX_OIDC_ES256_KEY
+    }
+  })
+
   test("its kid is the RFC 7638 thumbprint", () => {
     // RFC 8037, appendix A.3: the thumbprint of its example Ed25519 key.
     const key = createPrivateKey({ key: { kty: "OKP", crv: "Ed25519", d: "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A", x: "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" }, format: "jwk" })
@@ -90,6 +114,23 @@ describe("identity tokens", () => {
     })
     expect(await verifies(token, identity.jwksOf(key))).toBe(true)
     expect(parts(identity.signIdentityToken({ issuer: "https://x", audience: "a", person: "ada", profile: "team", sandbox: "api", boot: "b" }, key).token).payload.jti).not.toBe(payload.jti)
+  })
+
+  test("for AWS STS are ES256 (it takes no EdDSA), and verify with the JWKS of both keys", async () => {
+    const ed = identity.resolveOidcKey({ stateDir: join(TMP, "keys") })
+    const es = identity.resolveOidcKey({ stateDir: join(TMP, "keys"), alg: "ES256" })
+    expect(identity.algFor("sts.amazonaws.com")).toBe("ES256")
+    expect(identity.algFor("https://auth.example.com")).toBe("EdDSA")
+    expect(identity.algFor("https://auth.example.com", "ES256")).toBe("ES256")
+    expect(identity.algFor("sts.amazonaws.com", "EdDSA")).toBe("EdDSA")
+    const { token } = identity.signIdentityToken({ issuer: "https://sbx.example.com", audience: "sts.amazonaws.com", person: "ada", profile: "team", sandbox: "api", boot: "b1" }, es)
+    const { header, payload, signature } = parts(token)
+    expect(header).toEqual({ alg: "ES256", typ: "JWT", kid: identity.publicJwk(es).kid })
+    // JWS wants r||s, 64 bytes, not DER.
+    expect(signature.length).toBe(64)
+    expect(payload).toMatchObject({ sub: "sbx:ada:team/api", aud: "sts.amazonaws.com" })
+    expect(await verifies(token, identity.jwksOf(ed, es))).toBe(true)
+    expect(await verifies(token, identity.jwksOf(ed))).toBe(false)
   })
 
   test("name the person's emails, lowercased, and leave sbx_emails out when there are none", () => {
@@ -152,7 +193,7 @@ describe("the control plane", () => {
     expect(await conf.json()).toEqual({
       issuer: "https://sbx.example.com",
       jwks_uri: "https://sbx.example.com/.well-known/jwks.json",
-      id_token_signing_alg_values_supported: ["EdDSA"],
+      id_token_signing_alg_values_supported: ["EdDSA", "ES256"],
       subject_types_supported: ["public"],
       response_types_supported: ["id_token"],
       claims_supported: [...identity.IDENTITY_CLAIMS],
@@ -160,7 +201,10 @@ describe("the control plane", () => {
     const jwks = await fetch(`${base}/.well-known/jwks.json`)
     expect(jwks.headers.get("cache-control")).toBe("public, max-age=300")
     const { keys } = (await jwks.json()) as { keys: Array<Record<string, unknown>> }
-    expect(keys).toEqual([{ kty: "OKP", crv: "Ed25519", x: expect.any(String), kid: expect.any(String), alg: "EdDSA", use: "sig" }])
+    expect(keys).toEqual([
+      { kty: "OKP", crv: "Ed25519", x: expect.any(String), kid: expect.any(String), alg: "EdDSA", use: "sig" },
+      { kty: "EC", crv: "P-256", x: expect.any(String), y: expect.any(String), kid: expect.any(String), alg: "ES256", use: "sig" },
+    ])
     expect((await fetch(`${base}/.well-known/jwks.json`, { method: "POST" })).status).toBe(405)
   })
 
@@ -182,6 +226,20 @@ describe("the control plane", () => {
     expect(payload).toMatchObject({ iss: "https://sbx.example.com", sub: "sbx:ada:team/api", aud: "https://auth.example.com", sbx_person: "ada", sbx_profile: "team", sbx_sandbox: "api", sbx_boot: "boot-1" })
     expect(payload.exp - payload.iat).toBe(300)
     expect(await verifies(body.token, (await (await fetch(`${base}/.well-known/jwks.json`)).json()) as { keys: Array<Record<string, unknown>> })).toBe(true)
+  })
+
+  test("signs for AWS STS with ES256, by its audience or when asked; refuses an alg it has no key for", async () => {
+    const jwks = (await (await fetch(`${base}/.well-known/jwks.json`)).json()) as { keys: Array<Record<string, unknown>> }
+    const sts = await ask(edgeToken(), { audience: "sts.amazonaws.com" })
+    expect(sts.status).toBe(200)
+    const token = ((await sts.json()) as { token: string }).token
+    expect(parts(token).header.alg).toBe("ES256")
+    expect(parts(token).payload).toMatchObject({ sub: "sbx:ada:team/api", aud: "sts.amazonaws.com" })
+    expect(await verifies(token, jwks)).toBe(true)
+    const asked = ((await (await ask(edgeToken(), { audience: "https://auth.example.com", alg: "ES256" })).json()) as { token: string }).token
+    expect(parts(asked).header.alg).toBe("ES256")
+    expect(await verifies(asked, jwks)).toBe(true)
+    expect((await ask(edgeToken(), { audience: "https://auth.example.com", alg: "RS256" })).status).toBe(400)
   })
 
   test("with sign-in, the token names the emails the control plane knows the person by", async () => {

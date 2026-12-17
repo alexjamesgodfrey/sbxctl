@@ -183,7 +183,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "git.clone": "how repos are cloned into sandboxes: \"full\" (default: shallow on boot, then full history across all branches and tags in the background), \"thin\" (--depth=1 --single-branch --no-tags, never unshallowed; history, tags and other branches are fetched lazily via git or `sbx git fetch`), or \"blobless\" (commit and tree history of the target branch only, --single-branch --no-tags --filter=blob:none, with historical blobs fetched lazily by git)",
 
   "aws.enabled": "AWS access: an edge sidecar re-signs requests with a role's credentials, so no key is in the sandbox",
-  "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this",
+  "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this. With {person} in it (and optionally {profile}), a role per person: everyone acts as their own, assumed with the control plane's identity of the sandbox for them (it must be served by one); each role trusts the control plane's issuer for sub sbx:<person>:*",
   "aws.secret": "the provider secret for static keys, when there is no role (`sbx secret aws`)",
   "aws.region": "the default AWS region in sandboxes",
   "aws.bedrock": "Amazon Bedrock with the profile's AWS credentials; false (the default): the edge refuses Bedrock, so an agent not signed in can't run models on the team's account unasked. Yours too",

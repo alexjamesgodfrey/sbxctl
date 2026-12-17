@@ -12,6 +12,11 @@ secret. The main container never has either: its SDKs sign requests with placeho
   3. throws away the placeholder SigV4 signature, re-signs the request with the real keys,
      and forwards it to the real AWS endpoint.
 
+With a role per person (SBX_AWS_ROLE_PER_PERSON, an ARN with {person}), the keys are each
+person's: a request signed with a person's placeholder access key id (person_akid) is re-signed
+with their role's credentials, assumed at STS with the control plane's identity of the sandbox
+for them; one signed with the sandbox's own placeholder, with the maker's.
+
 Not supported yet (the request fails with 501 and a message): presigned URLs, and S3's
 signed streaming uploads (STREAMING-AWS4-HMAC-SHA256-PAYLOAD), which current SDKs only use over plain HTTP.
 
@@ -323,6 +328,128 @@ class Credentials:
         log.info("assumed %s as %s until %s", self.role, self.session_name, self.expires.isoformat())
 
 
+# ---------------------------------------------------------------- a role per person
+
+STS_AUDIENCE = "sts.amazonaws.com"
+
+
+def person_akid(person: str) -> str:
+    """The placeholder access key id a person's account signs with when each has a role of their
+    own: AKIASBX and 13 hex digits of a hash of their name (the aws plugin and its guest
+    person.sh make the same). Not a secret: it only says whose role to sign with."""
+    return "AKIASBX" + hashlib.sha256(f"sbx-aws-person:{person}".encode()).hexdigest()[:13].upper()
+
+
+def sts_why(status: int, text: str) -> str:
+    """What STS said, its error code and message only (they hold nothing secret)."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return f"HTTP {status}"
+    code = next((e.text for e in root.iter() if e.tag.endswith("Code")), None)
+    message = next((e.text for e in root.iter() if e.tag.endswith("Message")), None)
+    return f"HTTP {status}" + (f": {code}" if code else "") + (f": {message[:300]}" if message else "")
+
+
+class RoleRefused(Exception):
+    """STS would not let this person assume their role (they have none, or it trusts not them)."""
+
+
+class PersonCredentials:
+    """A role per person (SBX_AWS_ROLE_PER_PERSON, with {person}): each person's credentials,
+    assumed with the control plane's identity of this sandbox for them (audience
+    sts.amazonaws.com), kept in memory per person and assumed again when a fifth of their life
+    is left. The maker's with the edge's own token; anyone else's with the edge token they were
+    given when they connected (/run/edge/people/<person>.edge-token)."""
+
+    def __init__(self) -> None:
+        self.template = os.environ.get("SBX_AWS_ROLE_PER_PERSON") or None
+        # Asked for: then it is that or nothing, never the shared credentials instead.
+        self.asked = self.template is not None
+        self.region = os.environ.get("AWS_REGION", "us-east-1")
+        # STS's regional endpoint, unless told another (a test's).
+        self.sts = os.environ.get("SBX_STS_ENDPOINT") or f"https://sts.{self.region}.amazonaws.com/"
+        self.sandbox = os.environ.get("SBX_NAME", "edge")
+        self.url = os.environ.get("SBX_IDENTITY_URL", "")
+        self.token = os.environ.get("SBX_EDGE_TOKEN", "")
+        if self.template and (not self.url or not self.token):
+            log.warning("a role per person is off: no SBX_IDENTITY_URL or SBX_EDGE_TOKEN")
+            self.template = None
+        self.owner = token_owner(self.token)
+        self.held: dict[str, tuple[str, str, str, float, float]] = {}
+        self.locks: dict[str, asyncio.Lock] = {}
+
+    @property
+    def on(self) -> bool:
+        return self.template is not None
+
+    def people(self) -> list[str]:
+        """The maker and everyone given an edge token here."""
+        found = [self.owner] if self.owner else []
+        try:
+            for name in os.listdir(PEOPLE_DIR):
+                if name.endswith(".edge-token") and PERSON_NAME_RE.fullmatch(name[: -len(".edge-token")]):
+                    found.append(name[: -len(".edge-token")])
+        except OSError:
+            pass
+        return found
+
+    def person_of(self, akid: str) -> str | None:
+        """Whose placeholder `akid` is: the sandbox's own is the maker's."""
+        if akid == PLACEHOLDER_AKID:
+            return self.owner or None
+        found = {p for p in self.people() if hmac.compare_digest(person_akid(p), akid)}
+        # Two people whose placeholders are the same: neither, rather than either.
+        return found.pop() if len(found) == 1 else None
+
+    def role_of(self, person: str) -> str:
+        return self.template.replace("{person}", person)  # type: ignore[union-attr]
+
+    def session_name(self, person: str) -> str:
+        return re.sub(r"[^\w+=,.@-]", "-", f"sbx-{person}-{self.sandbox}")[:64]
+
+    async def get(self, session: ClientSession, person: str) -> tuple[str, str, str]:
+        held = self.held.get(person)
+        if held and time.monotonic() < held[4]:
+            return held[0], held[1], held[2]
+        lock = self.locks.setdefault(person, asyncio.Lock())
+        async with lock:
+            held = self.held.get(person)
+            if held and time.monotonic() < held[4]:
+                return held[0], held[1], held[2]
+            await self._assume(session, person)
+            held = self.held[person]
+            return held[0], held[1], held[2]
+
+    async def _assume(self, session: ClientSession, person: str) -> None:
+        edge_token = self.token if person == self.owner else person_edge_token(person)
+        async with session.post(
+            self.url, json={"audience": STS_AUDIENCE}, headers={"Authorization": f"Bearer {edge_token}"},
+            allow_redirects=False, timeout=ClientTimeout(total=20),
+        ) as r:
+            text = await r.text()
+            if r.status != 200:
+                raise RuntimeError(f"the control plane gave no identity token for {person} ({_why(r.status, text)})")
+            identity = json.loads(text)["token"]
+        role = self.role_of(person)
+        form = {
+            "Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15", "RoleArn": role,
+            "RoleSessionName": self.session_name(person), "WebIdentityToken": identity, "DurationSeconds": "3600",
+        }
+        async with session.post(self.sts, data=form, timeout=ClientTimeout(total=20)) as r:
+            body = await r.text()
+            if r.status != 200:
+                why = sts_why(r.status, body)
+                if r.status in (400, 403):
+                    raise RoleRefused(f"{person} has no AWS role here: STS refused {role} ({why})")
+                raise RuntimeError(f"STS gave no credentials for {person} ({why})")
+        akid, secret, token, expires = parse_assume_role(body)
+        life = max((expires - dt.datetime.now(dt.timezone.utc)).total_seconds(), 60.0)
+        now = time.monotonic()
+        self.held[person] = (akid, secret, token, now + life, now + life * 0.8)
+        log.info("assumed %s as %s for %ds", role, self.session_name(person), int(life))
+
+
 # ---------------------------------------------------------------- token exchange
 
 TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
@@ -532,6 +659,7 @@ class Exchanges:
 class Gateway:
     def __init__(self) -> None:
         self.creds = Credentials()
+        self.people = PersonCredentials()
         self.session: ClientSession | None = None
         self.exchanges = Exchanges()
 
@@ -555,7 +683,7 @@ class Gateway:
         raw_path, _, raw_query = raw.partition("?")
         auth = request.headers.get("Authorization", "")
         presigned = PRESIGNED_RE.search(raw_query)
-        if presigned and presigned.group(1) == PLACEHOLDER_AKID:
+        if presigned and (presigned.group(1) == PLACEHOLDER_AKID or (self.people.on and self.people.person_of(presigned.group(1)))):
             return web.Response(status=501, text="sbx edge: presigned URLs made inside the sandbox are not supported yet\n")
 
         out = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
@@ -610,15 +738,29 @@ class Gateway:
                             del out[k]
                     out["Authorization"] = swapped
             service = "github"
-        elif m and m.group(1) == PLACEHOLDER_AKID:
+        elif m and self.people.on and m.group(1).startswith("AKIASBX") and not self.people.person_of(m.group(1)):
+            # A person's placeholder from someone not (or no longer) let in to this sandbox.
+            return aws_error(403, "InvalidClientTokenId", "sbx edge: this placeholder access key id is no one's in this sandbox: whoever it was connects again from their machine (`sbx up NAME` or `sbx ssh NAME`)")
+        elif m and (m.group(1) == PLACEHOLDER_AKID or (self.people.on and self.people.person_of(m.group(1)))):
             _, _, region, service, signed_hdrs, _ = m.groups()
             if denied(host, service):
                 return aws_error(403, "SbxEdgeServiceOff", f"sbx edge: {service} is off for this sandbox (Amazon Bedrock is used only where a profile sets aws.bedrock = true)")
             payload_hash = request.headers.get("x-amz-content-sha256")
             if payload_hash and payload_hash.startswith("STREAMING-AWS4-HMAC-SHA256"):
                 return web.Response(status=501, text="sbx edge: signed streaming uploads are not supported; use HTTPS (the default) so the SDK sends unsigned trailers\n")
+            if self.people.asked and not self.people.on:
+                return aws_error(503, "SbxEdgeCredentialsUnavailable", "sbx edge: a role per person is off here (the edge has no identity from a control plane), and no other credentials stand in for it")
             try:
-                akid, secret, token = await self.creds.get(self.session)  # type: ignore[arg-type]
+                if self.people.on:
+                    person = self.people.person_of(m.group(1))
+                    akid, secret, token = await self.people.get(self.session, person)  # type: ignore[arg-type]
+                else:
+                    akid, secret, token = await self.creds.get(self.session)  # type: ignore[arg-type]
+            except NoIdentity as e:
+                return aws_error(401, "SbxEdgeNoIdentity", f"sbx edge: {e} has no identity in this sandbox yet: connect to it from your machine (`sbx up NAME` or `sbx ssh NAME`), which gives the edge yours")
+            except RoleRefused as e:
+                log.warning("credentials refused: %s", e)
+                return aws_error(403, "SbxEdgeNoRole", f"sbx edge: {e}")
             except Exception as e:  # noqa: BLE001
                 log.warning("credentials unavailable: %s", e)
                 return aws_error(503, "SbxEdgeCredentialsUnavailable", f"sbx edge could not get AWS credentials: {e}")
@@ -704,6 +846,16 @@ async def main() -> None:
                 pass
 
         asyncio.create_task(_warm_github())
+    # The maker's role is assumed now (a role per person), so the sandbox's first request finds
+    # its credentials waiting; a failure is said, and tried again on use.
+    if gw.people.on and gw.people.owner:
+        async def _warm_role() -> None:
+            try:
+                await gw.people.get(gw.session, gw.people.owner)  # type: ignore[arg-type]
+            except Exception as e:  # noqa: BLE001
+                log.warning("role per person: %s", e)
+
+        asyncio.create_task(_warm_role())
     # Exchanged tokens are got now, so the sandbox's first request finds one waiting.
     refreshing = [asyncio.create_task(source.run(gw.session)) for source in gw.exchanges.makers()]  # type: ignore[arg-type]  # noqa: F841
     log.info("ready ip=%s intercept=%s", ip, INTERCEPT)
