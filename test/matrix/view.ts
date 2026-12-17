@@ -173,8 +173,11 @@ const jobs = new Map<string, Job>()
 let finished: ((job: Job) => void) | undefined
 let failed: ((why: string) => void) | undefined
 
+/** The H.264 encoder this machine's ffmpeg has: only a video export needs one. */
 const H264 = (() => {
-  const probe = Bun.spawnSync(["ffmpeg", "-hide_banner", "-encoders"], { stdout: "pipe", stderr: "ignore" })
+  const ffmpeg = Bun.which("ffmpeg")
+  if (!ffmpeg) return undefined
+  const probe = Bun.spawnSync([ffmpeg, "-hide_banner", "-encoders"], { stdout: "pipe", stderr: "ignore" })
   if (probe.exitCode !== 0) return undefined
   const text = probe.stdout.toString()
   if (text.includes("libx264")) return ["-c:v", "libx264", "-preset", "slow", "-tune", "animation", "-crf", "12", "-pix_fmt", "yuv420p"]
