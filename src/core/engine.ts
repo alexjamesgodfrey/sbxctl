@@ -3328,6 +3328,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const commandContext = (plugin: SandboxPlugin): CommandContext => ({
       ...pctx,
       readStdin: readStdinText,
+      person: account(),
       open: (name, options = {}) =>
         promise(
           Effect.gen(function* () {
