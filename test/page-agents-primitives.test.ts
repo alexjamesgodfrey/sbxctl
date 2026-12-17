@@ -325,6 +325,15 @@ describe("spawn hierarchy, depth/child limits, owner visibility, and requestCont
     await expect(engineCall(g1Caller, (e) => e.rm("agent-root", { force: true }))).rejects.toThrow("descendants")
     await expect(engineCall(g1Caller, (e) => e.rmTree("agent-root", { force: true }))).rejects.toThrow("descendants")
 
+    // A sandbox runs commands in, sleeps and wakes only itself and what it spawned, and wakes
+    // nothing that isn't there: making one is spawn's.
+    await expect(engineCall(g1Caller, (e) => e.exec("agent-root", "true"))).rejects.toThrow("descendants")
+    await expect(engineCall(g1Caller, (e) => e.sleep("agent-c1"))).rejects.toThrow("descendants")
+    await expect(engineCall(g1Caller, (e) => e.up("agent-root", { open: false }))).rejects.toThrow("descendants")
+    await expect(engineCall(c1Caller, (e) => e.up("agent-new", { open: false }))).rejects.toThrow("makes its children with `sbx spawn`")
+    const ran = await engineCall(c1Caller, (e) => e.exec("agent-g1", "echo from-parent"))
+    expect(ran.code).toBe(0)
+
     // Second child succeeds; third child hits child_limit_reached (maxChildren = 2).
     await engineCall(aliceEnv, (e) => e.spawn("agent-root", { name: "agent-c2" }), { grant: "grant-root" })
     await expect(engineCall(aliceEnv, (e) => e.spawn("agent-root", { name: "agent-c3" }))).rejects.toThrow("child_limit_reached")
@@ -589,7 +598,7 @@ if (cmd === "_records") {
     ? records.filter((r) => r.owner === user)
     : records
   console.log(JSON.stringify({ sandboxes: mine }))
-} else if (cmd === "spawn" || cmd === "children" || cmd === "rm") {
+} else if (cmd === "spawn" || cmd === "children" || cmd === "rm" || cmd === "run" || cmd === "sleep" || cmd === "up") {
   console.log(JSON.stringify({ ok: true, cmd, rest, user: process.env.SBX_USER, caller: JSON.parse(process.env.SBX_SANDBOX_CALLER ?? "null"), reqCtx: JSON.parse(process.env.SBX_REQUEST_CONTEXT ?? "null") }))
 } else {
   console.log(JSON.stringify({ ok: true, cmd, rest, reqCtx: JSON.parse(process.env.SBX_REQUEST_CONTEXT ?? "null") }))
@@ -709,13 +718,42 @@ if (cmd === "_records") {
       expect(spawnDoc.user).toBe("alice")
       expect(spawnDoc.caller.sandbox).toBe("alice-box")
 
-      // Sandbox v1 token still blocked from arbitrary non-allowlisted commands like `up` or `ls`.
+      // Sandbox v1 token still blocked from arbitrary non-allowlisted commands like `ls`.
       const deniedRes = await fetch(`${base}/v1/call`, {
         method: "POST",
         headers: { authorization: `Bearer ${sbxToken}`, "content-type": "application/json" },
         body: JSON.stringify({ argv: ["ls", "--json"] }),
       })
       expect(deniedRes.status).toBe(403)
+
+      // What a sandbox does to the children it spawns: which child is the engine's to check; the
+      // control plane passes on only these commands with these few options, as the sandbox's owner.
+      const asSandbox = (path: string, argv: string[]) =>
+        fetch(`${base}${path}`, { method: "POST", headers: { authorization: `Bearer ${sbxToken}`, "content-type": "application/json" }, body: JSON.stringify({ argv }) })
+      const spawnOn = await asSandbox("/v1/call", ["spawn", "alice-box", "--provider", "nitro", "--json"])
+      expect(spawnOn.status).toBe(200)
+      expect(((await spawnOn.json()) as { document: { rest: string[] } }).document.rest).toContain("alice-box")
+      for (const argv of [["up", "alice-c1", "--no-open", "--json"], ["sleep", "alice-c1", "--json"]]) {
+        const res = await asSandbox("/v1/call", argv)
+        expect(res.status).toBe(200)
+        expect(((await res.json()) as { document: { cmd: string; user: string } }).document).toMatchObject({ cmd: argv[0], user: "alice" })
+      }
+      // `run` answered as it goes (/v1/run), its command after --.
+      const streamed = await asSandbox("/v1/run", ["run", "--timeout", "60", "alice-c1", "--", "echo", "--provider"])
+      expect(streamed.status).toBe(200)
+      const lines = (await streamed.text()).trim().split("\n").map((l) => JSON.parse(l) as { out?: string; exit?: number })
+      expect(lines.at(-1)).toEqual({ exit: 0 })
+      expect(lines.map((l) => l.out ?? "").join("")).toContain('"cmd":"run"')
+      // Refused: a provider for anything but spawn, options these commands don't take, run without --.
+      for (const argv of [
+        ["up", "alice-c1", "--provider", "nitro"],
+        ["up", "alice-c1", "--repo", "acme/app"],
+        ["sleep", "alice-c1", "--until", "+1h"],
+        ["run", "alice-c1", "echo", "hi"],
+        ["run", "--provider", "nitro", "alice-c1", "--", "true"],
+      ]) {
+        expect((await asSandbox("/v1/call", argv)).status).toBe(400)
+      }
     } finally {
       srv.server.stop(true)
     }

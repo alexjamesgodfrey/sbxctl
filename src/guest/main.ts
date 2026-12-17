@@ -18,7 +18,7 @@
  * there; a failure is `sbx: <why>` on stderr and exit 1; an option it does not know, exit 2.
  */
 import { parseArgs } from "node:util"
-import { call } from "./api.ts"
+import { call, stream } from "./api.ts"
 import { GuestError, partNames, readConfig, readPart } from "./config.ts"
 import { daemon } from "./daemon.ts"
 import { formatGitFetch, formatGitStatus, gitFetch, gitStatus } from "./git.ts"
@@ -33,10 +33,13 @@ export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
   ["sessions show ID [--sandbox S] [--harness H] [--max-chars N] [--offset N] [--json]", "one stored session's transcript, by its id or the start of it"],
   ["sessions push [--json]", "store what is new in this sandbox's sessions now (the daemon does it every few minutes, and sbx at every sleep and wake)"],
   ["wake [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--json]", "when this sandbox wakes by itself: on a cron line, once at a time (2026-12-08T08:00 in --tz, else UTC; or +90m, +2h, +3d), or (--off) never; each option changes only what it names. With none: its schedule"],
-  ["sleep [--until TIME] [--tz ZONE] [--json]", "put this sandbox to sleep now; --until: wake again by itself then, once (a cron line it has stays)"],
+  ["sleep [--until TIME] [--tz ZONE] [--json]", "put this sandbox to sleep now; --until: wake again by itself then, once (a cron line it has stays). `sbx sleep NAME`: a sandbox it spawned"],
   ["resize [--cpu N] [--memory M] [--reset] [--no-wake] [--wait-setup] [--json]", "change this sandbox's CPU or memory (when enabled by [sandbox] self_resize = true; stages, snapshots, sleeps and wakes this sandbox, ending running processes)"],
-  ["spawn [--name N] [--prompt TEXT] [--tag KEY=VALUE]... [--harness NAME] [--wait-setup] [--json]", "spawn a bounded child sandbox from this sandbox, enforcing depth and child limits"],
+  ["spawn [--name N] [--prompt TEXT] [--tag KEY=VALUE]... [--harness NAME] [--provider P] [--wait-setup] [--json]", "spawn a bounded child sandbox from this sandbox, enforcing depth and child limits; --provider: on which of the profile's providers"],
   ["children [--json]", "list direct child sandboxes spawned from this sandbox"],
+  ["run NAME [--cwd DIR] [--timeout SECONDS] -- COMMAND...", "run a command in a sandbox this one spawned; what it prints comes back as it goes, and its exit code is this command's"],
+  ["sleep NAME [--json]", "put a sandbox this one spawned to sleep"],
+  ["up NAME [--wait-setup] [--json]", "wake a sandbox this one spawned (it makes none: that is spawn)"],
   ["rm NAME [--tree] [--force] [--json]", "remove a child sandbox (or with --tree, descendants bottom-up)"],
   ["s3 link --port PORT --slot SLOT [--dev-url URL | --base-dir DIR] [--wait] [--timeout SECONDS] [--json]", "link an extra local T3/S3 server in this sandbox to the maker's S3 Connect account via the control plane"],
   ["git status [--dir DIR] [--json]", "show this repo's clone state (shallow/promisor/partial filter, branches, commits, tags)"],
@@ -91,7 +94,9 @@ const schedule = async (command: "wake" | "sleep", argv: ReadonlyArray<string>):
   const sleeping = command === "sleep"
   const { values, positionals } = strict(argv, sleeping ? { until: { type: "string" }, tz: { type: "string" }, json: { type: "boolean" } } : { cron: { type: "string" }, at: { type: "string" }, tz: { type: "string" }, off: { type: "boolean" }, json: { type: "boolean" } })
   if (values.help) return console.log(usage()), 0
-  if (positionals.length) throw new Usage(`sbx ${command} is for this sandbox: it takes no name`)
+  // `sbx sleep NAME`: a sandbox this one spawned, through the control plane.
+  if (sleeping && positionals.length === 1 && values.until === undefined && values.tz === undefined) return child("sleep", positionals[0]!, { json: true }, values.json === true)
+  if (positionals.length) throw new Usage(sleeping ? "sbx sleep is for this sandbox, or `sbx sleep NAME` (no --until) for one it spawned" : `sbx ${command} is for this sandbox: it takes no name`)
   const config = readConfig()
   const at = str(sleeping ? values.until : values.at)
   const options: Record<string, unknown> = {
@@ -114,6 +119,19 @@ const schedule = async (command: "wake" | "sleep", argv: ReadonlyArray<string>):
   else console.error(`${config.sandbox} is going to sleep${wake ? `; ${describeWake(config.sandbox, wake)}` : ""}`)
   const done = Bun.spawnSync(["/run/sbx/sleep.sh", "asked from inside (sbx sleep)"], { stdout: "ignore", stderr: "pipe" })
   if (done.exitCode !== 0) throw new GuestError(`/run/sbx/sleep.sh did not start: ${done.stderr.toString().trim() || `exit ${done.exitCode}`}`)
+  return 0
+}
+
+/**
+ * `sbx sleep NAME`, `sbx up NAME`: to a sandbox this one spawned, on the control plane, answered as
+ * it goes (waking one takes minutes). The control plane lets a sandbox do this to its own children only.
+ */
+const child = async (command: "sleep" | "up", name: string, options: Record<string, unknown>, json: boolean): Promise<number> => {
+  const config = readConfig()
+  const done = await stream(config, command, [name], options, json ? {} : { stderr: (text) => process.stderr.write(text) })
+  if (done.exit !== 0) throw new GuestError(done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx ${command} ${name} failed (exit ${done.exit})`)
+  if (json) print(done.document ?? { sandbox: name })
+  else console.log(command === "sleep" ? `${name} is asleep` : `${name} is awake`)
   return 0
 }
 
@@ -326,6 +344,7 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
       prompt: { type: "string" },
       tag: { type: "string", multiple: true },
       harness: { type: "string" },
+      provider: { type: "string" },
       "wait-setup": { type: "boolean" },
       json: { type: "boolean" },
     })
@@ -337,10 +356,12 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
       ...(str(values.prompt) ? { prompt: str(values.prompt) } : {}),
       ...(Array.isArray(values.tag) && values.tag.length ? { tag: values.tag } : {}),
       ...(str(values.harness) ? { harness: str(values.harness) } : {}),
+      ...(str(values.provider) ? { provider: str(values.provider) } : {}),
       ...(values["wait-setup"] ? { "wait-setup": true } : {}),
       json: true,
     }
-    const done = await call(config, "spawn", [config.sandbox], options)
+    // Making one takes minutes: answered as it goes, so nothing in between ends it.
+    const done = await stream(config, "spawn", [config.sandbox], options, values.json ? {} : { stderr: (text) => process.stderr.write(text) })
     if (done.exit !== 0 || done.document === null) {
       throw new GuestError(done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx spawn failed (exit ${done.exit})`)
     }
@@ -366,6 +387,31 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
       for (const child of doc.children ?? []) console.log(`${child.name ?? ""}\t${child.status ?? ""}`)
     }
     return 0
+  }
+  if (first === "run") {
+    // NAME and its options, then -- and the command: what follows -- is the command's own.
+    const at = argv.indexOf("--")
+    if (at < 0) throw new Usage("sbx run NAME [--cwd DIR] [--timeout SECONDS] -- COMMAND...")
+    const { values, positionals } = strict(argv.slice(1, at), { cwd: { type: "string" }, timeout: { type: "string" } })
+    if (values.help) return console.log(usage()), 0
+    const command = argv.slice(at + 1)
+    if (positionals.length !== 1 || !command.length) throw new Usage("sbx run NAME [--cwd DIR] [--timeout SECONDS] -- COMMAND...")
+    const config = readConfig()
+    const options: Record<string, unknown> = {
+      ...(str(values.cwd) ? { cwd: str(values.cwd) } : {}),
+      ...(str(values.timeout) ? { timeout: str(values.timeout) } : {}),
+    }
+    const done = await stream(config, "run", [positionals[0]!, "--", ...command], options, {
+      stdout: (text) => process.stdout.write(text),
+      stderr: (text) => process.stderr.write(text),
+    })
+    return done.exit
+  }
+  if (first === "up") {
+    const { values, positionals } = strict(argv.slice(1), { "wait-setup": { type: "boolean" }, json: { type: "boolean" } })
+    if (values.help) return console.log(usage()), 0
+    if (positionals.length !== 1) throw new Usage("sbx up NAME [--wait-setup] [--json]: a sandbox this one spawned")
+    return child("up", positionals[0]!, { "no-open": true, json: true, ...(values["wait-setup"] ? { "wait-setup": true } : {}) }, values.json === true)
   }
   if (first === "rm") {
     const { values, positionals } = strict(argv.slice(1), {

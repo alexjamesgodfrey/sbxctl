@@ -694,6 +694,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* sharing.refresh(name)
         return yield* needLocal(name)
       })
+    /** A sandbox of this profile on any of its providers, only to read it: a spawned child's parent. */
+    const needAnyProvider = (name: string) =>
+      Effect.gen(function* () {
+        yield* sharing.refresh(name)
+        const sandbox = store.get(name)
+        if (!sandbox || !visible(sandbox)) return yield* hiddenFrom(name, sandbox)
+        if (sandbox.profile !== profile.name) return yield* fail(`${name} belongs to profile ${sandbox.profile}, not ${profile.name}`)
+        return sandbox
+      })
     const running = (sandbox: Sandbox) => (sandbox.instanceId ? provider.find(sandbox.instanceId) : Effect.succeed(null))
 
     /** The profile's image as it is built from sbxctl's base: every plugin's layers. */
@@ -1170,6 +1179,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   }
                   if (options.reserveKey !== undefined) {
                     yield* Effect.try({ try: () => validateReserveKey(options.reserveKey!, "--reserve-key"), catch: asSbx("reserve key") })
+                  }
+                  // A sandbox wakes one it spawned, never makes one: that is `sbx spawn`, with its limits.
+                  if (envOf("SBX_SANDBOX_CALLER")) {
+                    yield* sharing.refresh(name)
+                    if (!store.get(name)) return yield* fail(`a sandbox makes its children with \`sbx spawn\`: there is no sandbox ${name} to wake`)
+                    const denied = sandboxCallerCanManage(name)
+                    if (denied) return yield* fail(denied)
                   }
                   yield* control ? asked(name, options) : wakeWithOptions(name, options, false)
                 })
@@ -1859,7 +1875,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     /** `until`: wake again by itself then (epoch seconds), once; a cron line it has stays. */
     const sleep = (name: string, reason = "", until?: number): Effect.Effect<void, SbxError> =>
-      control
+      sandboxCallerCanManage(name) !== null
+        ? Effect.fail(fail(sandboxCallerCanManage(name)!))
+        : control
         ? Effect.gen(function* () {
             const at = until === undefined ? [] : ["--until", `${new Date(Math.ceil(until / 60) * 60_000).toISOString().slice(0, 16)}Z`]
             if ((yield* ask(["sleep", name, ...at])).exit !== 0) return yield* fail(`${profile.name}'s control plane did not put ${name} to sleep: what it said is above`)
@@ -2045,7 +2063,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const slot = yield* reserveSpawnSlot(parentKey, () =>
           Effect.gen(function* () {
             yield* sync
-            const parent = yield* need(parentName)
+            // The child may be made on another of the profile's providers than its parent's.
+            const parent = yield* needAnyProvider(parentName)
             const parentTags = tagsOf(parent.plugins.core?.tags)
             const rawDepth = parentTags["sbx.depth"]
             const parentDepth = rawDepth !== undefined && /^\d+$/.test(rawDepth) ? Math.min(Number(rawDepth), maxDepth) : maxDepth
@@ -2735,6 +2754,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     const exec = (name: string, command: string, options: ExecOptions = {}): Effect.Effect<ExecResult, SbxError> =>
       Effect.gen(function* () {
+        const denied = sandboxCallerCanManage(name)
+        if (denied) return yield* fail(denied)
         const sandbox = yield* need(name)
         const full = options.cwd !== undefined ? `cd ${sq(options.cwd)} || exit $?\n${command}` : command
         let streamed = false
