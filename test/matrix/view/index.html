@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Plugin matrix</title>
+    <style>
+      @font-face {
+        font-family: "Inter Matrix";
+        src: url("/fonts/inter.woff2") format("woff2");
+        font-weight: 100 900;
+        font-display: block;
+      }
+      @font-face {
+        font-family: "Matrix Mono";
+        src: url("/fonts/mono");
+        font-weight: 100 900;
+        font-display: block;
+      }
+      :root {
+        color-scheme: dark;
+        --bg: #0b0b0c;
+        --panel: rgba(24, 24, 27, 0.86);
+        --edge: rgba(255, 255, 255, 0.09);
+        --text: #e4e4e7;
+        --soft: #a1a1aa;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: var(--bg);
+        overflow: hidden;
+        font: 13px/1.4 "Inter Matrix", Inter, system-ui, sans-serif;
+        color: var(--text);
+      }
+      canvas {
+        display: block;
+      }
+      #bar {
+        position: fixed;
+        left: 50%;
+        bottom: 18px;
+        transform: translate(-50%, 12px);
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 5px;
+        border-radius: 14px;
+        background: var(--panel);
+        border: 1px solid var(--edge);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+        opacity: 0;
+        transition:
+          opacity 0.25s ease,
+          transform 0.25s ease;
+        white-space: nowrap;
+        max-width: calc(100vw - 32px);
+        overflow-x: auto;
+      }
+      #bar.shown {
+        opacity: 1;
+        transform: translate(-50%, 0);
+      }
+      #bar button {
+        font: inherit;
+        font-weight: 500;
+        color: var(--soft);
+        background: transparent;
+        border: 0;
+        border-radius: 9px;
+        padding: 7px 12px;
+        cursor: pointer;
+      }
+      #bar button:hover {
+        color: var(--text);
+        background: rgba(255, 255, 255, 0.06);
+      }
+      #bar button.on {
+        color: var(--text);
+        background: rgba(255, 255, 255, 0.09);
+      }
+      #status {
+        color: #71717a;
+        padding: 0 10px 0 8px;
+        font-variant-numeric: tabular-nums;
+      }
+      #tip {
+        position: fixed;
+        z-index: 2;
+        max-width: 320px;
+        padding: 9px 11px;
+        border-radius: 10px;
+        background: var(--panel);
+        border: 1px solid var(--edge);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.12s ease;
+      }
+      #tip.shown {
+        opacity: 1;
+      }
+      #tip b {
+        display: block;
+        font-weight: 600;
+        margin-bottom: 2px;
+      }
+      #tip span {
+        display: block;
+        color: var(--soft);
+      }
+      #tip span.bad {
+        color: #fca5a5;
+      }
+      body.exporting #bar,
+      body.exporting #tip {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="stage"></canvas>
+    <div id="bar"><span id="status"></span></div>
+    <div id="tip"></div>
+    <script type="module" src="./app.ts"></script>
+  </body>
+</html>

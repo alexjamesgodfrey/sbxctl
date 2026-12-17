@@ -8,6 +8,30 @@ Rex, with credentials kept outside it.
 The unit tests are separate: `bun test`, and for the edge sidecar's signer
 `uv run --with pytest --with botocore --with aiohttp --with cryptography python -m pytest src/plugins/aws/edge/test_sigv4.py`.
 
+## The plugin matrix
+
+`bun test` also plans the stacks of plugins people use together (`test/matrix/stacks.ts`) on every
+provider: 12 stacks on 4 providers, a cell each, in well under a second. It uses the real engine and
+plugins and nothing is started. Each cell is refused with exactly the words the stack expects, or
+planned; the "mismatched" stack is a wrong pair of plugins on each provider (a plugin that needs a
+network or a plugin the profile lacks), refused on all four. A planned cell must give the same plan
+twice, every one of its plugins must change the plan (or the stack says why not), no two of its
+plugins may write the same file or variable, and its plan must match the one saved in
+`test/matrix/plans.json`: its image layers, variables, egress, sidecars, volumes, and every file it
+puts in the sandbox with a hash of what is in it. A change to a boot script shows there as a line
+for each cell it reaches. A built-in plugin that is in no stack fails it.
+
+```sh
+bun test/matrix/run.ts            # the same outside bun test; --json for the report
+bun test/matrix/run.ts --update   # a change to a plan is meant: save the plans as they are now
+bun test/matrix/view.ts --watch   # draw it at http://localhost:4477, again on every save
+bun test/matrix/view.ts --export film.mp4             # the film of a run, 1920×1080 at 60 fps
+bun test/matrix/view.ts --export film.mp4 --sample    # the same with sample data for a live run
+```
+
+The page and the export need Chrome and ffmpeg. `--sample` makes up a run of real sandboxes from
+the plan (the times, the checks inside them, two failures), and says so on every frame.
+
 ## With a coding agent
 
 `bun test` holds the guide for coding agents (`sbx skill show`) to the commands, the TUI and the

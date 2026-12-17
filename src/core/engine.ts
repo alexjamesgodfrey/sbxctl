@@ -334,6 +334,12 @@ export interface Plan {
   readonly guest: { readonly env: Readonly<Record<string, string>>; readonly oneShot: ReadonlyArray<string>; readonly files: ReadonlyArray<string> }
 }
 
+export interface PlanOptions {
+  readonly repo?: string
+  readonly repos?: ReadonlyArray<string>
+  readonly clone?: GitCloneMode
+}
+
 export const makeEngine = (profile: ProfileConfig, store: Store) =>
   Effect.gen(function* () {
     const provider = yield* SandboxProvider
@@ -2817,7 +2823,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
 
     /** What `up` would create, without creating or minting anything. */
-    const plan = (name: string, options: { repo?: string; repos?: ReadonlyArray<string>; clone?: GitCloneMode } = {}): Effect.Effect<Plan, SbxError> =>
+    const plan = (name: string, options: PlanOptions = {}): Effect.Effect<Plan, SbxError> => planned(name, options).pipe(Effect.map((p) => p.plan))
+
+    /** `plan`, and every file it would write in the sandbox with what is in it (test/matrix reads them). */
+    const planned = (name: string, options: PlanOptions = {}): Effect.Effect<{ readonly plan: Plan; readonly bundle: GuestBundle }, SbxError> =>
       Effect.gen(function* () {
         if (options.repo !== undefined && !isRepo(options.repo)) return yield* fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`)
         const bad = (options.repos ?? []).find((r) => !isRepoSpec(r))
@@ -2843,7 +2852,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // refusal of that is not about this sandbox.
         const image = yield* flags.firstBoot ? startSpec : startSpec.pipe(Effect.catch(() => Effect.succeed(imageSpec())))
         const res = effectiveResourcesOf(sandbox, { cpu: settings.cpu, memoryMiB: settings.memoryMiB })
-        return {
+        const plan: Plan = {
           sandbox: name,
           profile: profile.name,
           provider: provider.description,
@@ -2854,6 +2863,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           spec,
           guest: { env: bundle.env, oneShot: bundle.secretNames, files: [...bundle.files.keys()].sort() },
         }
+        return { plan, bundle }
       })
 
     const doctor: Effect.Effect<ReadonlyArray<Finding>, SbxError> = Effect.gen(function* () {
@@ -3445,7 +3455,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     })
 
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, pull: sharing.pull, schedule, tag, repos, wakeDue, scheduledRuns, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, inspect, check, activity, plan, planned, doctor, finish, sync, pull: sharing.pull, schedule, tag, repos, wakeDue, scheduledRuns, lastRun,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

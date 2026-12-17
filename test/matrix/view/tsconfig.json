@@ -1,0 +1,10 @@
+{
+  "//": "The page runs in a browser: DOM types and no Bun ones. The root tsconfig leaves these files out.",
+  "extends": "../../../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": []
+  },
+  "include": ["app.ts", "stage.ts", "assets.ts"],
+  "exclude": []
+}
