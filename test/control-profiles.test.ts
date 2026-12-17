@@ -330,12 +330,17 @@ describe("per-profile external plugins on a control plane", () => {
 
     const withCmds = await mainCall("GET", "/v1/commands?profile=with-plug", "bo@example.com")
     expect(withCmds.status).toBe(200)
-    expect(withCmds.body.pluginCommands.map((c: { name: string }) => c.name)).toEqual(expect.arrayContaining(["ping-optin", "ping-extra"]))
+    expect(withCmds.body.pluginCommands.map((c: { name: string }) => c.name)).toEqual(expect.arrayContaining(["external ping-optin", "external ping-extra"]))
+    expect(withCmds.body.pluginCommands.find((c: { name: string }) => c.name === "external ping-extra")).toMatchObject({ plugin: "extra", external: true })
+    // `sbx external`, run there: the external commands of the plugins it loads for the profile.
+    const listedThere = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "with-plug", argv: ["external", "--json"] })
+    expect(listedThere.body.exit, listedThere.body.stderr).toBe(0)
+    expect(listedThere.body.document.commands.map((c: { name: string }) => c.name).sort()).toEqual(["external ping-extra", "external ping-optin"])
 
     const plainCmds = await mainCall("GET", "/v1/commands?profile=plain", "bo@example.com")
     expect(plainCmds.status).toBe(200)
-    expect(plainCmds.body.pluginCommands.map((c: { name: string }) => c.name)).not.toContain("ping-optin")
-    expect(plainCmds.body.pluginCommands.map((c: { name: string }) => c.name)).not.toContain("ping-extra")
+    expect(plainCmds.body.pluginCommands.map((c: { name: string }) => c.name)).not.toContain("external ping-optin")
+    expect(plainCmds.body.pluginCommands.map((c: { name: string }) => c.name)).not.toContain("external ping-extra")
 
     // POST /v1/call: plugin ls, plan, and remote plugin commands reflect per-profile plugins
     const lsWith = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "with-plug", argv: ["plugin", "ls", "--json"] })
@@ -360,11 +365,11 @@ describe("per-profile external plugins on a control plane", () => {
     expect(planPlain.body.document.guest.env.SBX_OPTIN_EXT).toBeUndefined()
     expect(planPlain.body.document.guest.env.SBX_EXTRA_EXT).toBeUndefined()
 
-    const pingWith = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "with-plug", argv: ["ping-extra", "--json"] })
+    const pingWith = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "with-plug", argv: ["external", "ping-extra", "--json"] })
     expect(pingWith.body.exit, pingWith.body.stderr).toBe(0)
     expect(pingWith.body.document).toEqual({ ok: true, plugin: "extra" })
 
-    const pingPlain = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "plain", argv: ["ping-extra", "--json"] })
+    const pingPlain = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "plain", argv: ["external", "ping-extra", "--json"] })
     expect(pingPlain.body.exit).not.toBe(0)
 
     // GET /v1/config strips plugins from handed client configurations
@@ -408,23 +413,36 @@ describe("per-profile external plugins on a control plane", () => {
     // can find them.
     const listed = await sbx(["commands", "-p", "with-plug", "--json"])
     expect(listed.code, listed.stderr).toBe(0)
-    expect((JSON.parse(listed.stdout) as { pluginCommands: Array<{ name: string }> }).pluginCommands.map((c) => c.name)).toEqual(expect.arrayContaining(["ping-extra", "ping-optin"]))
+    expect((JSON.parse(listed.stdout) as { pluginCommands: Array<{ name: string }> }).pluginCommands.map((c) => c.name)).toEqual(expect.arrayContaining(["external ping-extra", "external ping-optin"]))
+    // So does `sbx external`, which lists nothing else.
+    const external = await sbx(["external", "-p", "with-plug", "--json"])
+    expect(external.code, external.stderr).toBe(0)
+    expect((JSON.parse(external.stdout) as { commands: Array<{ name: string; external: boolean }> }).commands.map((c) => c.name).sort()).toEqual(["external ping-extra", "external ping-optin"])
 
-    // A command of a plugin this machine never loads goes to the control plane, which runs it
-    // where the profile has the plugin, and refuses it where it has not; `--stdin` goes along.
-    const ping = await sbx(["ping-extra", "-p", "with-plug", "--json"])
+    // A command of a plugin this machine never loads goes to the control plane under `sbx
+    // external`, which runs it where the profile has the plugin, and refuses it where it has
+    // not; `--stdin` goes along.
+    const ping = await sbx(["external", "ping-extra", "-p", "with-plug", "--json"])
     expect(ping.code, ping.stderr).toBe(0)
     expect(JSON.parse(ping.stdout)).toEqual({ ok: true, plugin: "extra" })
-    const piped = await sbx(["ping-extra", "-p", "with-plug", "--stdin", "--json"], "a token\n")
+    const piped = await sbx(["external", "ping-extra", "-p", "with-plug", "--stdin", "--json"], "a token\n")
     expect(piped.code, piped.stderr).toBe(0)
     expect(JSON.parse(piped.stdout)).toEqual({ ok: true, plugin: "extra", got: "a token" })
     // The command knows who runs it: the person signed in, not the control plane's own user.
-    const who = await sbx(["ping-extra", "-p", "with-plug", "--who", "--json"])
+    const who = await sbx(["external", "ping-extra", "-p", "with-plug", "--who", "--json"])
     expect(who.code, who.stderr).toBe(0)
     expect(JSON.parse(who.stdout)).toEqual({ ok: true, plugin: "extra", person: "bo" })
-    const refused = await sbx(["ping-extra", "-p", "plain", "--json"])
+    const refused = await sbx(["external", "ping-extra", "-p", "plain", "--json"])
     expect(refused.code).not.toBe(0)
     expect(refused.stderr).toContain("ping-extra")
+    // At the top it is not forwarded: the error says where it is.
+    const top = await sbx(["ping-extra", "-p", "with-plug", "--json"])
+    expect(top.code).toBe(2)
+    expect(top.stdout).toBe("")
+    expect(top.stderr).toContain("`sbx external ping-extra`")
+    const unknown = await sbx(["no-such-thing", "-p", "with-plug"])
+    expect(unknown.code).toBe(2)
+    expect(unknown.stderr).toContain('unknown command "no-such-thing"')
   }, 60_000)
 
   test("file-defined profiles accept admin team plugin overrides, refuse non-admins, and allow unset", async () => {
@@ -439,7 +457,7 @@ describe("per-profile external plugins on a control plane", () => {
     expect(adminSet.body.changes[0]).toMatchObject({ setting: "plugins.extra", layer: "team" })
 
     const cmds = await mainCall("GET", "/v1/commands?profile=teamprof", "bo@example.com")
-    expect(cmds.body.pluginCommands.map((c: { name: string }) => c.name)).toContain("ping-extra")
+    expect(cmds.body.pluginCommands.map((c: { name: string }) => c.name)).toContain("external ping-extra")
 
     const ls = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "teamprof", argv: ["plugin", "ls", "--json"] })
     expect(ls.body.exit, ls.body.stderr).toBe(0)
@@ -449,7 +467,7 @@ describe("per-profile external plugins on a control plane", () => {
     expect(plan.body.exit, plan.body.stderr).toBe(0)
     expect(plan.body.document.guest.env.SBX_EXTRA_EXT).toBe("1")
 
-    const ping = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "teamprof", argv: ["ping-extra", "--json"] })
+    const ping = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "teamprof", argv: ["external", "ping-extra", "--json"] })
     expect(ping.body.exit, ping.body.stderr).toBe(0)
     expect(ping.body.document).toEqual({ ok: true, plugin: "extra" })
 
@@ -459,7 +477,7 @@ describe("per-profile external plugins on a control plane", () => {
     const adminUnset = await mainCall("PATCH", "/v1/profiles/teamprof", "ada@example.com", { team: true, unset: ["plugins.extra"] })
     expect(adminUnset.status, JSON.stringify(adminUnset.body)).toBe(200)
     const cmdsAfter = await mainCall("GET", "/v1/commands?profile=teamprof", "bo@example.com")
-    expect(cmdsAfter.body.pluginCommands.map((c: { name: string }) => c.name)).not.toContain("ping-extra")
+    expect(cmdsAfter.body.pluginCommands.map((c: { name: string }) => c.name)).not.toContain("external ping-extra")
   }, 60_000)
 
   test("enforces [plugin_policy] boundaries, immutability, dryRun validation, and locked = [\"plugins.*\"]", async () => {

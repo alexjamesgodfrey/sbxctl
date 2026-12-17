@@ -804,6 +804,13 @@ commands: [
   profiles that have the plugin.
 - `name` may be several words. The built-in commands win over a plugin's of the same name, and between
   plugins the longest match wins.
+- An external plugin's commands (one loaded from a `source`, below: not one sbxctl ships) are under
+  `sbx external`, never at the top. Name them as above, without that word: sbxctl puts it before
+  each name when it loads the plugin, so `name: "acme auth"` is run as `sbx external acme auth`, is
+  listed by `sbx external` and `sbx commands` as `external acme auth` (with `"external": true` in
+  `--json`), and is the operation `external_acme_auth` of a control plane's API and MCP server. The
+  commands its `ui.actions` name get the word too. Start the name with the plugin's own id, so
+  that two external plugins don't want the same one. `sbx acme auth` is refused, saying where it is.
 - `positionals` is the usage line of its arguments (`NAME`, `[REPO]`, `FILES...`); `positionalsAbout` says what each is, by that name, for an MCP client of a control plane.
 - `options` are those of `node:util`'s `parseArgs` (`type: "string" | "boolean"`, `short`, `multiple`);
   an option that isn't declared is an error. `run` gets `{ values, positionals }`.
@@ -815,7 +822,9 @@ commands: [
   admit })` it reaches a sandbox through the control plane (`admit`: and has the person let in, for a
   command that then enters it).
   A plugin the control plane runs from its own `[plugins]` is never loaded on the person's machine:
-  its commands, `remote` or not, go to the control plane, which runs them there.
+  its commands, `remote` or not, go to the control plane under `sbx external` (`sbx external acme
+  auth --stdin -p work`, with its options and stdin), which runs them there. Nothing else typed on
+  the person's machine is sent there for a plugin to answer: a command sbx does not know is unknown.
 - `ctx.person` is who runs the command, as their account name: on a control plane, the person
   signed in (the control plane's own user is not anyone's).
 - `ctx.readStdin()` is what the command was given on stdin. Use it, not `Bun.stdin`: on a control
@@ -1043,7 +1052,7 @@ allow_plugins = [                                 # optional: when non-empty, ON
 ]
 ```
 
-On a control plane, `[plugin_policy]` is config-file-only and cannot be changed from a remote sign-in. `[plugins.*]` can be configured per profile on the control plane (on stored profiles by the profile's maker or an admin via `sbx profile add`/`set`/`unset`, or on file-defined profiles by an admin as team settings), subject to the profile's `[plugin_policy]` and any `locked` rules (such as `locked = ["plugins.*"]`). `plugins` is stripped from client configs handed over by `GET /v1/config`; external plugins always run on the control plane itself (`sbx plugin ls` forwards there to inspect them). In a repo's `.sbxctl/config.toml`, setting `[plugin_policy]` pins trust to the exact config.
+On a control plane, `[plugin_policy]` is config-file-only and cannot be changed from a remote sign-in. `[plugins.*]` can be configured per profile on the control plane (on stored profiles by the profile's maker or an admin via `sbx profile add`/`set`/`unset`, or on file-defined profiles by an admin as team settings), subject to the profile's `[plugin_policy]` and any `locked` rules (such as `locked = ["plugins.*"]`). `plugins` is stripped from client configs handed over by `GET /v1/config`; external plugins always run on the control plane itself (`sbx plugin ls` forwards there to inspect them, and `sbx external` lists their commands, which `sbx external NAME ...` runs there). In a repo's `.sbxctl/config.toml`, setting `[plugin_policy]` pins trust to the exact config.
 
 ### From `sbxctl.config.ts`
 

@@ -744,7 +744,7 @@ source = ${JSON.stringify(plugDir)}
       tags: [{ key: "acme.team", label: "Team", tone: "info" }],
       links: [{ label: "Open Page", tag: "acme.page_url", urlTemplate: "https://pages.example.com/{acme.page_url}" }],
       parentTag: "sbx.parent",
-      actions: [{ command: "acme close", label: "Close", confirm: true, scope: "tree", tone: "danger" }],
+      actions: [{ command: "external acme close", label: "Close", confirm: true, scope: "tree", tone: "danger" }],
     })
   } finally {
     served.stop()

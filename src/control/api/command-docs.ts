@@ -1400,12 +1400,46 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
         ),
         profile: strOrNull("the profile whose plugins' commands are listed; null when the configuration did not load"),
         pluginCommands: list(
-          open({ name: str("as typed after `sbx`"), args: str("its arguments"), summary: str("what it does"), plugin: str("whose"), options: strings("its options") }, ["name", "args", "summary", "plugin", "options"]),
+          open(
+            {
+              name: str("as typed after `sbx`: an external plugin's starts with `external`"),
+              args: str("its arguments"),
+              summary: str("what it does"),
+              plugin: str("whose"),
+              options: strings("its options"),
+              external: bool("an external plugin's (loaded from a source, not shipped with sbx), run as `sbx external ...`"),
+            },
+            ["name", "args", "summary", "plugin", "options", "external"],
+          ),
           "the commands the profile's plugins and providers add",
         ),
         note: str("why the plugins' commands are not listed"),
       },
       ["commands", "profile", "pluginCommands"],
+    ),
+  },
+  external: {
+    title: "The commands of the profile's external plugins",
+    output: open(
+      {
+        profile: str("the profile whose external plugins' commands are listed"),
+        commands: list(
+          open(
+            {
+              name: str("as typed after `sbx`: `external`, then the plugin's own words"),
+              args: str("its arguments"),
+              summary: str("what it does"),
+              plugin: str("whose"),
+              options: strings("its options"),
+              external: bool("always true"),
+            },
+            ["name", "args", "summary", "plugin", "options", "external"],
+          ),
+          "each command, from the plugins this machine loads and those only the profile's control plane loads",
+        ),
+        note: str("why some are not listed (the control plane was not reached)"),
+      },
+      ["profile", "commands"],
     ),
   },
   version: {

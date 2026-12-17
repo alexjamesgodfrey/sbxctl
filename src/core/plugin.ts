@@ -701,8 +701,20 @@ export interface CommandContext extends ProfileContext {
   ) => Promise<{ readonly snapshot: string; readonly repo: string | null; readonly branch: string | null; readonly repos: ReadonlyArray<string> }>
 }
 
+/**
+ * The word an external plugin's commands are under (a plugin loaded from a `source`, not one
+ * sbxctl ships): `sbx external acme auth`. Its author names the command `acme auth`, and sbxctl
+ * puts this word before it when the plugin is loaded (core/external-plugins.ts), so that the CLI,
+ * `sbx commands` and the control plane's operations (`external_acme_auth`) all have it.
+ */
+export const EXTERNAL = "external"
+
+/** Whether a command, by its name as sbx has it, is an external plugin's. */
+export const isExternalCommand = (name: string): boolean => name.startsWith(`${EXTERNAL} `)
+
 /** A subcommand a plugin adds to the CLI, e.g. `sbx aws-setup`. Runs in a profile. */
 export interface PluginCommand {
+  /** As typed after `sbx`. An external plugin's is typed after `sbx external`: sbxctl adds that word. */
   readonly name: string
   readonly summary: string
   /** Options as accepted by node:util parseArgs. */

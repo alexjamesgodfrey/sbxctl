@@ -934,6 +934,7 @@ starts a new one from the latest snapshot.
 | `sbx config path`, `sbx config check` | where the configuration and the state are; is the configuration in order (settings sbx does not know, profiles that do not resolve), without touching anything |
 | `sbx config aws-profile [NAME] [--unset]` | your AWS sign-in on this machine, once for every profile: the `aws` CLI profile sbx uses wherever a profile names none of its own. Without `NAME`: which it is |
 | `sbx commands`, `sbx version` | every command, with the ones the profile's plugins add; which sbxctl this is |
+| `sbx external` | the commands of the profile's external plugins, each run as `sbx external NAME ...` (through a control plane: there) |
 | `sbx skill show`, `sbx skill setup`, `sbx skill status`, `sbx skill remove` | the guide for [coding agents](#from-a-coding-agent), and its skill in each agent on this machine |
 
 Every command that reads something prints it as JSON with `--json`, and `up`, `sleep`, `rm`, `preview`
