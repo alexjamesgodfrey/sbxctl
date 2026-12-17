@@ -335,6 +335,14 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       if (!ctx.sandbox.owner || person === account(ctx.sandbox.owner)) return
       if (!/^[a-z0-9][a-z0-9._-]*$/.test(person)) return ctx.say(`warning: ${person} is not a name the edge can know you by, so services it exchanges tokens for see this sandbox's maker's identity only`)
       const token = edgeToken(ctx, person, `admit-${randomBytes(9).toString("hex")}`)
+      // A shared edge (Nitro's node proxy) is told directly; a sidecar gets a file.
+      const direct = (instance as typeof instance & { readonly admitEdgePerson?: (person: string, creds: { readonly edgeToken: string }) => Promise<void> }).admitEdgePerson
+      if (direct) {
+        await direct(person, { edgeToken: token }).catch((cause: unknown) =>
+          ctx.say(`warning: couldn't give the edge your identity (${exchangesOf(ctx).map((one) => one.id).join(", ")}): ${cause instanceof Error ? cause.message : String(cause)}`),
+        )
+        return
+      }
       const r = await instance.sidecarExec("edge", `mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/${person}.edge-token && chmod 600 /run/edge/people/${person}.edge-token`, { stdin: token })
       if (r.code !== 0) ctx.say(`warning: couldn't give the edge your identity (${exchangesOf(ctx).map((one) => one.id).join(", ")}): ${r.stderr.trim().slice(-200)}`)
     },
@@ -356,3 +364,33 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
 }
 
 export const aws = (options: AwsOptions = {}): SandboxPlugin => awsWith(options, run)
+
+/**
+ * Exchanges set in the configuration ([edge.exchanges.NAME]) rather than by a plugin: each is an
+ * EdgeExchange, registered for the edge as a plugin's would be.
+ */
+export const edgeExchanges = (table: Readonly<Record<string, Readonly<Record<string, unknown>>>>): SandboxPlugin => {
+  const list: EdgeExchange[] = Object.entries(table).map(([id, one]) => {
+    const known = new Set(["domains", "token_endpoint", "audience", "header", "format"])
+    const extra = Object.keys(one ?? {}).filter((k) => !known.has(k))
+    if (extra.length) throw new Error(`${id}: ${extra.join(", ")} ${extra.length > 1 ? "are not settings" : "is not a setting"} of an exchange (domains, token_endpoint, audience, header, format)`)
+    const str = (k: string) => (typeof one[k] === "string" ? (one[k] as string) : undefined)
+    if (!Array.isArray(one.domains) || one.domains.some((d) => typeof d !== "string")) throw new Error(`${id}: domains is a list of host names`)
+    return {
+      id,
+      domains: one.domains as string[],
+      tokenEndpoint: str("token_endpoint") ?? "",
+      audience: str("audience") ?? "",
+      ...(str("header") ? { header: str("header")! } : {}),
+      ...(str("format") ? { format: str("format")! } : {}),
+    }
+  })
+  return {
+    id: "edge-exchanges",
+    kind: "credential",
+    register: (ctx) => {
+      ctx.registry.edge.exchanges.push(...list)
+      ctx.registry.edge.hosts.push(...list.flatMap((one) => one.domains))
+    },
+  }
+}

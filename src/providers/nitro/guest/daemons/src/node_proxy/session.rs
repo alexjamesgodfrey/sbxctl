@@ -16,6 +16,7 @@ use crate::node_proxy::checkpoint::{
     checkpoint_session_path, checkpoint_shard_dir, cleanup_stale_checkpoint_tmps,
     cleanup_stale_tmps_in_dir, read_checkpoint, unlink_checkpoint_quiet, write_checkpoint_atomic_opts,
 };
+use crate::node_proxy::exchange::{Exchanges, RawExchange};
 use crate::node_proxy::config::{has_ctl_or_crlf, is_aws_host, is_safe_person_key, NodeProxyConfig, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS};
 use crate::node_proxy::gateway::AgentConnPool;
 use crate::node_proxy::sigv4::SandboxAwsCredentials;
@@ -66,6 +67,7 @@ struct RawEdge {
     intercept: Vec<String>,
     aws: Option<RawAws>,
     github: Option<RawGithub>,
+    exchange: Option<RawExchange>,
 }
 
 #[derive(Default, Deserialize)]
@@ -94,6 +96,8 @@ pub struct EdgeConfig {
     pub aws_deny: Vec<String>,
     pub github_domains: Vec<String>,
     pub github_people: RwLock<HashMap<String, GithubPerson>>,
+    /// Other services' tokens, by token exchange (exchange.rs).
+    pub exchanges: Option<Exchanges>,
 }
 
 impl EdgeConfig {
@@ -104,7 +108,11 @@ impl EdgeConfig {
         let clean_doms = |v: Vec<String>| -> Vec<String> {
             v.into_iter().map(|s| s.trim().to_ascii_lowercase().trim_start_matches('.').to_string()).filter(|s| !s.is_empty()).collect()
         };
-        let intercept = clean_doms(raw.intercept);
+        let mut intercept = clean_doms(raw.intercept);
+        let exchanges = match raw.exchange { Some(x) => Exchanges::from_raw(x)?, None => None };
+        if let Some(ref x) = exchanges {
+            for d in x.domains() { if !intercept.contains(d) { intercept.push(d.clone()); } }
+        }
 
         let (mut placeholder_akid, mut aws_deny, mut aws_creds) = (String::new(), Vec::new(), None);
         if let Some(a) = raw.aws {
@@ -130,7 +138,8 @@ impl EdgeConfig {
                 github_people.insert(person, GithubPerson { token: info.token, login });
             }
         }
-        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_deny, github_domains, github_people: RwLock::new(github_people) })
+        if let Some(ref x) = exchanges { x.start(); }
+        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_deny, github_domains, github_people: RwLock::new(github_people), exchanges })
     }
 
     pub fn is_intercepted(&self, host: &str) -> bool {
@@ -444,9 +453,12 @@ impl NodeProxyState {
         Ok(count)
     }
 
-    pub fn patch_person(&self, session_id: &str, person: &str, token: Option<&str>, login: Option<&str>) -> Result<bool, String> {
+    /// A person's credentials on a session's edge: their GitHub token (and login), their edge
+    /// token for exchanges, or both. Neither takes away both.
+    pub fn patch_person(&self, session_id: &str, person: &str, token: Option<&str>, login: Option<&str>, edge_token: Option<&str>) -> Result<bool, String> {
         if !is_safe_person_key(person) { return Err("invalid person name".into()); }
-        if token.is_some_and(has_ctl_or_crlf) || login.is_some_and(has_ctl_or_crlf) { return Err("invalid token or login".into()); }
+        if token.is_some_and(has_ctl_or_crlf) || login.is_some_and(has_ctl_or_crlf) || edge_token.is_some_and(has_ctl_or_crlf) { return Err("invalid token or login".into()); }
+        let edge_token = edge_token.filter(|s| !s.is_empty());
         let lk = self.session_locks.get(session_id);
         let guard = lk.lock().unwrap();
         let updated = {
@@ -454,7 +466,20 @@ impl NodeProxyState {
             let Some(sess) = inner.by_id.get(session_id).filter(|s| !s.is_expired(now_unix_secs())) else { return Ok(false); };
             let Some(ref edge) = sess.edge else { return Ok(false) };
             let (mut people, mut raw) = (edge.github_people.write().unwrap(), sess.raw_spec.write().unwrap());
-            if let Some(tok) = token.filter(|s| !s.is_empty()) {
+            let token = token.filter(|s| !s.is_empty());
+            if let Some(et) = edge_token {
+                let Some(ref x) = edge.exchanges else { return Ok(false) };
+                x.set_person(person, Some(et));
+                if let Some(root) = raw.as_object_mut() {
+                    ensure_obj(ensure_obj(ensure_obj(root, "edge"), "exchange"), "people").insert(person.into(), json!(et));
+                }
+            } else if token.is_none() {
+                if let Some(ref x) = edge.exchanges { x.set_person(person, None); }
+                if let Some(ppl) = raw.pointer_mut("/edge/exchange/people").and_then(Value::as_object_mut) { ppl.remove(person); }
+            }
+            if edge_token.is_some() && token.is_none() {
+                // Only the edge token was given: GitHub's is left as it is.
+            } else if let Some(tok) = token {
                 let login_str = login.filter(|s| !s.is_empty()).unwrap_or("x-access-token").to_string();
                 people.insert(person.into(), GithubPerson { token: tok.into(), login: login_str.clone() });
                 if let Some(root) = raw.as_object_mut() {
@@ -643,7 +668,7 @@ mod tests {
         let st1 = test_node_proxy_state(&dir, Some(sf.clone()), 19222, true, false);
         st1.upsert_session("s-one", &json!({ "podName": "pod-1", "podUid": "uid-1", "podIp": "10.77.1.11", "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": {} } } })).unwrap();
         st1.upsert_session("s-two", &json!({ "podName": "pod-2", "podUid": "uid-2", "podIp": "10.77.1.12", "ttlSeconds": 3600 })).unwrap();
-        assert!(st1.patch_person("s-one", "alice", Some("ghp_alice"), Some("alice-gh")).unwrap());
+        assert!(st1.patch_person("s-one", "alice", Some("ghp_alice"), Some("alice-gh"), None).unwrap());
         let (shard1, shard2) = (checkpoint_session_path(&sf, "s-one"), checkpoint_session_path(&sf, "s-two"));
         assert!(shard1.exists() && shard2.exists());
         assert_eq!(fs::metadata(&sf).unwrap().permissions().mode() & 0o777, 0o600);
@@ -668,7 +693,7 @@ mod tests {
             std::thread::spawn(move || {
                 let sid = format!("sess-{i}");
                 st_c.upsert_session(&sid, &json!({ "podName": format!("pod-{i}"), "podUid": format!("uid-{i}"), "podIp": format!("10.77.5.{}", 10 + i), "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": {} } } })).unwrap();
-                assert!(st_c.patch_person(&sid, "bob", Some(&format!("tok-{i}")), Some("bob")).unwrap());
+                assert!(st_c.patch_person(&sid, "bob", Some(&format!("tok-{i}")), Some("bob"), None).unwrap());
                 if i % 2 == 1 { assert!(st_c.delete_session(&sid)); }
             })
         }).collect();

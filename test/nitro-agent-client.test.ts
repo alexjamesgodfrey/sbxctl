@@ -73,9 +73,11 @@ describe("SharedProxyClient", () => {
   test("uses direct in-VPC HTTP with valid HMAC headers for all admin endpoints", async () => {
     const adminKey = randomBytes(32)
     const recorded: string[] = []
+    const patches: unknown[] = []
     const srv = startHmacMock((req, pwq, body) => {
       if (!verifyHmac(adminKey, req.method, pwq, body, req.headers)) return new Response("invalid hmac", { status: 403 })
       recorded.push(`${req.method} ${pwq}`)
+      if (req.method === "PATCH") patches.push(JSON.parse(Buffer.from(body).toString("utf8")))
       if (pwq === "/admin/health") return Response.json({ ok: true, bootId: "b1", sessions: 2, egressCaSha256: "abc123" })
       return req.method === "DELETE" && pwq.endsWith("/missing") ? new Response("not found", { status: 404 }) : Response.json({ ok: true })
     })
@@ -85,13 +87,15 @@ describe("SharedProxyClient", () => {
     const target = { podName: "sbx-node-proxy-1", podIp: "127.0.0.1", port: srv.port! }
     expect(await client.putSession(target, "sbx-a:1", { podIp: "10.77.1.2" })).toMatchObject({ ok: true, transport: "direct" })
     expect((await client.patchEdgePerson(target, "sbx-a:1", "alice", { token: "gho_123", login: "alice" })).ok).toBe(true)
+    expect((await client.patchEdgePerson(target, "sbx-a:1", "bo", { edgeToken: "edge-bo" })).ok).toBe(true)
+    expect(patches).toEqual([{ token: "gho_123", login: "alice" }, { edgeToken: "edge-bo" }])
     expect((await client.bulkSessions(target, [{ sessionId: "sbx-a:1" }])).ok).toBe(true)
     expect((await client.deleteSession(target, "sbx-a:1")).status).toBe(200)
     expect((await client.deleteSession(target, "missing")).status).toBe(404)
     expect((await client.health(target)).data?.egressCaSha256).toBe("abc123")
     expect(pfOpens).toBe(0)
     expect(recorded).toEqual([
-      "PUT /admin/sessions/sbx-a%3A1", "PATCH /admin/sessions/sbx-a%3A1/people/alice",
+      "PUT /admin/sessions/sbx-a%3A1", "PATCH /admin/sessions/sbx-a%3A1/people/alice", "PATCH /admin/sessions/sbx-a%3A1/people/bo",
       "POST /admin/sessions/bulk", "DELETE /admin/sessions/sbx-a%3A1", "DELETE /admin/sessions/missing", "GET /admin/health",
     ])
   })

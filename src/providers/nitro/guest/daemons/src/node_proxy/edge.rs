@@ -17,6 +17,7 @@ use crate::common::http::{
 };
 use crate::common::{ct_eq_str, log_line, sha256_hex};
 use crate::node_proxy::certs::peek_client_hello_sni;
+use crate::node_proxy::exchange::{placeholder_person, NoIdentity, TokenSource, MAX_RETRY_BODY};
 use crate::node_proxy::config::{is_aws_host, is_valid_sni_host, NodeProxyConfig, HOP_BY_HOP_HEADERS, MAX_SIGV4_BUFFER};
 use crate::node_proxy::session::{EdgeConfig, NodeProxyState, ProxySession};
 use crate::node_proxy::sigv4::{extract_presigned_akid, parse_sigv4_authorization, sign_sigv4};
@@ -106,10 +107,68 @@ pub async fn handle_mitm_socket(sock: TcpStream, peer_ip: String, state: Arc<Nod
     let _ = tls.shutdown().await;
 }
 
+/// How to send an exchanged request again after the service answers 401: with a new token.
+struct ExchangeRetry { source: Arc<TokenSource>, sent: String, header: String }
+
+type Buffered = Option<(Vec<u8>, OwnedSemaphorePermit)>;
+
+/// Another service's token, by exchange (exchange.rs): whatever the sandbox put in the header
+/// goes, after saying whose it is. A body small enough to keep is kept, so the request can go
+/// again after a 401.
+async fn apply_exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S, client_buf: &mut Vec<u8>, req: &ParsedHttpRequest, edge: &EdgeConfig, host: &str,
+    state: &NodeProxyState, out_headers: &mut Vec<(String, String)>,
+) -> Option<Result<(Buffered, Option<ExchangeRetry>), ()>> {
+    let x = edge.exchanges.as_ref()?;
+    let spec = x.exchange_for(host)?.clone();
+    let name = spec.header_name().to_string();
+    let person = req.header_first(&name).and_then(placeholder_person);
+    let source = match x.source(&spec, person.as_deref()) {
+        Ok(s) => s,
+        Err(NoIdentity(p)) => {
+            send_plain(stream, 401, &format!("sbx edge: {p} has no {} identity in this sandbox yet: connect to it from your machine (`sbx up NAME` or `sbx ssh NAME`), which gives the edge yours\n", spec.id)).await;
+            return Some(Err(()));
+        }
+    };
+    out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+    let attached = match source.get().await {
+        Ok(t) => t,
+        Err(e) => {
+            log_line(LOG_P, &format!("exchange {}: {e}", spec.id));
+            send_plain(stream, 503, &format!("sbx edge: no {} token for this sandbox: {e}\n", spec.id)).await;
+            return Some(Err(()));
+        }
+    };
+    out_headers.push((name.clone(), spec.header_value(&attached)));
+    let size = req.content_length.unwrap_or(0);
+    if req.has_chunked || size > MAX_RETRY_BODY as u64 { return Some(Ok((None, None))); }
+    let mut buffered = None;
+    if size > 0 {
+        let Ok(Ok(permit)) = tokio::time::timeout(Duration::from_secs(30), state.sigv4_buf_sem.clone().acquire_many_owned(size as u32)).await else {
+            send_plain(stream, 503, "sbx edge: proxy buffer busy\n").await;
+            return Some(Err(()));
+        };
+        let Ok(body) = read_body_bytes(stream, client_buf, req, MAX_RETRY_BODY, Duration::from_secs(60)).await else { return Some(Err(())) };
+        out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Content-Length"));
+        out_headers.push(("Content-Length".into(), body.len().to_string()));
+        buffered = Some((body, permit));
+    }
+    Some(Ok((buffered, Some(ExchangeRetry { source, sent: attached, header: name }))))
+}
+
 async fn apply_edge_auth<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S, client_buf: &mut Vec<u8>, req: &ParsedHttpRequest, edge: &EdgeConfig, host: &str,
     state: &NodeProxyState, drop_hdrs: &HashSet<String>, out_headers: &mut Vec<(String, String)>,
-) -> Result<Option<(Vec<u8>, OwnedSemaphorePermit)>, ()> {
+) -> Result<(Buffered, Option<ExchangeRetry>), ()> {
+    if let Some(done) = apply_exchange(stream, client_buf, req, edge, host, state, out_headers).await { return done; }
+    apply_signing(stream, client_buf, req, edge, host, state, drop_hdrs, out_headers).await.map(|b| (b, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S, client_buf: &mut Vec<u8>, req: &ParsedHttpRequest, edge: &EdgeConfig, host: &str,
+    state: &NodeProxyState, drop_hdrs: &HashSet<String>, out_headers: &mut Vec<(String, String)>,
+) -> Result<Buffered, ()> {
     let (raw_path, raw_query) = req.target.split_once('?').unwrap_or((req.target.as_str(), ""));
     let auth = req.header_first("Authorization").unwrap_or("");
     let parsed_sigv4 = parse_sigv4_authorization(auth);
@@ -236,6 +295,7 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
         drop_hdrs.extend(connection_nominated_headers(&req.headers));
         let mut out_headers = vec![("Host".into(), host.clone())];
         let mut buffered_body = None;
+        let mut retry: Option<ExchangeRetry> = None;
 
         match mode {
             MitmMode::Edge => {
@@ -245,8 +305,9 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
                     let kl = k.to_ascii_lowercase();
                     if !drop_hdrs.contains(&kl) && kl != "host" { out_headers.push((k.clone(), v.clone())); }
                 }
-                let Ok(buf_b) = apply_edge_auth(stream, &mut client_buf, &req, edge, &host, state, &drop_hdrs, &mut out_headers).await else { break };
+                let Ok((buf_b, again)) = apply_edge_auth(stream, &mut client_buf, &req, edge, &host, state, &drop_hdrs, &mut out_headers).await else { break };
                 buffered_body = buf_b;
+                retry = again;
             }
             MitmMode::Egress => {
                 let Some(injected) = session.egress_routes.get(&host) else {
@@ -268,6 +329,7 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
             Err(e) => { log_line(LOG_P, &format!("{label} upstream error: {host} {e}")); send_plain(stream, 502, &format!("sbx {label}: upstream error: {e}\n")).await; break; }
         };
         let req_head = format_http_head(&format!("{} {} HTTP/1.1", req.method, req.target), &out_headers);
+        let kept_body: Option<Vec<u8>> = retry.as_ref().and(buffered_body.as_ref().map(|(b, _)| b.clone()));
         let send_res = async {
             up.write_all(&req_head).await.map_err(|e| e.to_string())?;
             if let Some((body, _permit)) = buffered_body.take() {
@@ -283,11 +345,39 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
         if let Err(e) = send_res { send_plain(stream, 502, &format!("sbx {label}: upstream error: {e}\n")).await; break; }
 
         let mut up_buf = Vec::with_capacity(4096);
-        let parsed_resp = match read_non100_response_head(&mut up, &mut up_buf, MAX_HEAD_BYTES, Some(Duration::from_secs(300))).await {
+        let mut parsed_resp = match read_non100_response_head(&mut up, &mut up_buf, MAX_HEAD_BYTES, Some(Duration::from_secs(300))).await {
             Ok(Some(r)) => r,
             Ok(None) => { send_plain(stream, 502, &format!("sbx {label}: upstream closed before response head\n")).await; break; }
             Err(e) => { send_plain(stream, 502, &format!("sbx {label}: invalid upstream response: {e}\n")).await; break; }
         };
+        // An exchanged token the service no longer takes (revoked, or the service restarted): a
+        // new one, and the request once more.
+        if parsed_resp.status == 401 {
+            if let Some(again) = retry.take() {
+                match again.source.renew(Some(&again.sent)).await {
+                    Err(e) => log_line(LOG_P, &format!("exchange {}: {e}", again.source.spec.id)),
+                    Ok(fresh) => {
+                        out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&again.header));
+                        out_headers.push((again.header.clone(), again.source.spec.header_value(&fresh)));
+                        let head = format_http_head(&format!("{} {} HTTP/1.1", req.method, req.target), &out_headers);
+                        let resent = async {
+                            let mut up2 = open_upstream_for_host(&state.config, &host, &state.default_upstream_tls, &state.gateway_tls).await?;
+                            up2.write_all(&head).await.map_err(|e| e.to_string())?;
+                            if let Some(ref b) = kept_body { if !b.is_empty() { up2.write_all(b).await.map_err(|e| e.to_string())?; } }
+                            up2.flush().await.map_err(|e| e.to_string())?;
+                            let mut buf2 = Vec::with_capacity(4096);
+                            let head2 = read_non100_response_head(&mut up2, &mut buf2, MAX_HEAD_BYTES, Some(Duration::from_secs(300))).await?
+                                .ok_or_else(|| "upstream closed before response head".to_string())?;
+                            Ok::<_, String>((up2, buf2, head2))
+                        }.await;
+                        match resent {
+                            Ok((up2, buf2, head2)) => { up = up2; up_buf = buf2; parsed_resp = head2; }
+                            Err(e) => { send_plain(stream, 502, &format!("sbx {label}: upstream error: {e}\n")).await; break; }
+                        }
+                    }
+                }
+            }
+        }
         let client_close = !req.is_keep_alive(req.is_http10);
         match stream_parsed_http_response(&req.method, &parsed_resp, &[], &mut up, &mut up_buf, stream, Some(Duration::from_secs(300))).await {
             Ok((keep, _)) => if !keep || client_close { break; },
@@ -302,7 +392,7 @@ mod tests {
     use crate::node_proxy::certs::{ensure_egress_ca, CertManager};
     use crate::node_proxy::config::default_k8s_watch;
     use rustls::ServerConfig;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsConnector;
 
@@ -335,6 +425,119 @@ mod tests {
         let sni = rustls::pki_types::ServerName::try_from("example.com".to_string()).unwrap();
         let mut err_buf = Vec::new();
         if let Ok(mut tls) = TlsConnector::from(tls_cfg).connect(sni, client).await { let _ = tls.read_to_end(&mut err_buf).await; }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A service behind the edge: it answers with the Authorization it got, and refuses the first
+    /// token it sees once (as a service that restarted would), to try the retry.
+    async fn service() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let s2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let s3 = s2.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        let t = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(he) = t.find("\r\n\r\n") {
+                            let cl = t[..he].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                            if buf.len() >= he + 4 + cl { break; }
+                        }
+                    }
+                    let t = String::from_utf8_lossy(&buf).to_string();
+                    let (head, body) = t.split_once("\r\n\r\n").unwrap_or((&t, ""));
+                    let auth = head.lines().find_map(|l| { let (k, v) = l.split_once(':')?; k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_string()) }).unwrap_or_default();
+                    let first = { let mut g = s3.lock().unwrap(); let first = !g.iter().any(|x| x.starts_with(&auth)); g.push(format!("{auth} {body}")); first };
+                    let (status, answer) = if auth == "Bearer svc-id-alex-1" && first { (401, "stale".to_string()) } else { (200, format!("{auth}|{body}")) };
+                    let resp = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    async fn through(state: &Arc<NodeProxyState>, request: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st2 = state.clone();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            handle_mitm_socket(sock, "127.0.0.1".into(), st2, MitmMode::Edge).await;
+        });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let tls_cfg = Arc::new(build_tls_client_config(None, true).unwrap());
+        let sni = rustls::pki_types::ServerName::try_from("api.example.com".to_string()).unwrap();
+        let mut tls = TlsConnector::from(tls_cfg).connect(sni, client).await.unwrap();
+        tls.write_all(request.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tls.read_to_end(&mut out).await;
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[tokio::test]
+    async fn test_exchange_through_the_edge() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("sbx-edge-exchange-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (cert, key) = ensure_egress_ca(&dir, None, None).unwrap();
+        let certs = Arc::new(CertManager::new(&dir).unwrap());
+        let (svc_port, svc_seen) = service().await;
+        let (base, _count, _) = crate::node_proxy::exchange::tests::stub().await;
+        let mut overrides = HashMap::new();
+        overrides.insert("api.example.com".to_string(), crate::node_proxy::config::UpstreamOverride { host: Some("127.0.0.1".into()), port: Some(svc_port), tls: false, cafile: None });
+        let cfg = NodeProxyConfig {
+            listen: "127.0.0.1".into(), edge_port: 0, egress_port: 0, admin_listen: "127.0.0.1".into(), admin_port: 0,
+            gateway_listen: "127.0.0.1".into(), gateway_port: 0, hmac_key: b"k".to_vec(), agent_hmac_key: b"k2".to_vec(),
+            state_file: None, identity_token_file: "/nonexistent".into(), sts_endpoint: None, allow_loopback_target: false,
+            require_pod_uid: false, gateway_target_port: 19222, gateway_target_tls: true, upstream_overrides: overrides,
+            ca_dir: dir.clone(), egress_ca_cert_pem: None, egress_ca_key_pem: None, k8s_watch: default_k8s_watch(),
+            reaper_interval_seconds: 30.0, ready_file: None,
+        };
+        let state = Arc::new(NodeProxyState::new(cfg, cert.clone(), key.clone(), certs).unwrap());
+        let raw = crate::node_proxy::exchange::tests::raw(&base, "alex", &[]);
+        state.upsert_session("s1", &serde_json::json!({
+            "podIp": "127.0.0.1", "podName": "p", "podUid": "u", "ttlSeconds": 600,
+            "edge": { "caCertPem": cert, "caKeyPem": key, "intercept": [], "exchange": serde_json::to_value(serde_json::json!({
+                "exchanges": [{ "id": "svc", "domains": ["api.example.com"], "tokenEndpoint": format!("{base}/token"), "audience": "https://example.com" }],
+                "identityUrl": format!("{base}/identity"), "token": raw.token, "people": {}
+            })).unwrap() }
+        })).unwrap();
+
+        // The maker: what the sandbox sent is thrown away, the service's token goes; the service
+        // refuses the first once, and the request goes again with a new one, body and all.
+        let out = through(&state, "POST /v1/me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer whatever\r\nContent-Length: 5\r\n\r\nhello".into()).await;
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert!(out.contains("Bearer svc-id-alex-2|hello"), "{out}");
+        assert!(svc_seen.lock().unwrap().iter().all(|l| !l.contains("whatever")));
+
+        // A person not let in: 401, and nothing reaches the service.
+        let before = svc_seen.lock().unwrap().len();
+        let ph = crate::node_proxy::exchange::tests::placeholder("bo");
+        let out = through(&state, format!("GET /v1/me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {ph}\r\n\r\n")).await;
+        assert!(out.starts_with("HTTP/1.1 401") && out.contains("bo has no svc identity in this sandbox yet"), "{out}");
+        assert_eq!(svc_seen.lock().unwrap().len(), before);
+
+        // Let in (as the admin route does): bo's own token.
+        let bo_token = crate::node_proxy::exchange::tests::jwt(serde_json::json!({ "owner": "bo" }));
+        assert!(state.patch_person("s1", "bo", None, None, Some(&bo_token)).unwrap());
+        let out = through(&state, format!("GET /v1/me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {ph}\r\n\r\n")).await;
+        assert!(out.starts_with("HTTP/1.1 200") && out.contains("Bearer svc-id-bo-"), "{out}");
+
+        // One the service won't give a token for: 503 with its reason.
+        let cy = crate::node_proxy::exchange::tests::jwt(serde_json::json!({ "owner": "denied" }));
+        assert!(state.patch_person("s1", "cy", None, None, Some(&cy)).unwrap());
+        let out = through(&state, format!("GET /v1/me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {}\r\n\r\n", crate::node_proxy::exchange::tests::placeholder("cy"))).await;
+        assert!(out.starts_with("HTTP/1.1 503") && out.contains("no svc token for this sandbox") && out.contains("no delegation covers this subject"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

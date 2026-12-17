@@ -72,15 +72,16 @@ async fn route_authenticated(state: &Arc<NodeProxyState>, method: &str, path: &s
         if sid.is_empty() || person.is_empty() || person.contains('/') || !is_safe_person_key(&person) {
             return (400, json!({ "error": "invalid sessionId or person" }));
         }
-        let (mut token_val, mut login_val) = (None, None);
+        let (mut token_val, mut login_val, mut edge_val) = (None, None, None);
         if method == "PATCH" {
             let body = match parse_json_obj_or_empty(raw_body) { Ok(v) => v, Err(r) => return r };
             let Some(obj) = body.as_object() else { return (400, json!({ "error": "body must be object" })) };
             token_val = obj.get("token").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             login_val = obj.get("login").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            edge_val = obj.get("edgeToken").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         }
         let (st_c, sid_c, p_c) = (state.clone(), sid.clone(), person.clone());
-        return match spawn_blocking_res(move || st_c.patch_person(&sid_c, &p_c, token_val.as_deref(), login_val.as_deref())).await {
+        return match spawn_blocking_res(move || st_c.patch_person(&sid_c, &p_c, token_val.as_deref(), login_val.as_deref(), edge_val.as_deref())).await {
             Ok(true) => (200, json!({ "ok": true, "sessionId": sid, "person": person })),
             Ok(false) => (404, json!({ "error": "session or edge config not found" })),
             Err(e) => (400, json!({ "error": e })),

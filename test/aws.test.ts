@@ -13,7 +13,7 @@ import { parseArgs } from "node:util"
 import { run, type RunResult } from "../src/core/host.ts"
 import type { Awaitable, Capability, CommandContext, Finding, ProfileContext, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
 import { constrainedDomains, generateCa, permittedDomains, uncovered } from "../src/plugins/aws/ca.ts"
-import { aws, awsStaticHosts, awsWith, type AwsOptions } from "../src/plugins/aws/index.ts"
+import { aws, awsStaticHosts, awsWith, edgeExchanges, type AwsOptions } from "../src/plugins/aws/index.ts"
 import { trustPolicy, type Exec } from "../src/plugins/aws/setup.ts"
 import { verifySandboxToken } from "../src/control/sandbox-token.ts"
 
@@ -640,10 +640,26 @@ describe("an edge whose domains grow", () => {
       expect(runs).toHaveLength(1)
       expect(runs[0]!.command).toBe("mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/bo.edge-token && chmod 600 /run/edge/people/bo.edge-token")
       expect(verifySandboxToken(runs[0]!.stdin!)).toMatchObject({ profile: "work", sandbox: "api", owner: "bo", use: "edge" })
+      // A shared edge (Nitro's node proxy) is told directly, not through a sidecar.
+      const told: Array<{ person: string; creds: { edgeToken?: string } }> = []
+      const shared = { ...(instance as object), admitEdgePerson: async (person: string, creds: { edgeToken?: string }) => void told.push({ person, creds }) } as never
+      await plain(plugin().admit!(sandboxOwnedBy("ada"), shared))
+      expect(runs).toHaveLength(1)
+      expect(told.map((t) => t.person)).toEqual(["bo"])
+      expect(verifySandboxToken(told[0]!.creds.edgeToken!)).toMatchObject({ sandbox: "api", owner: "bo", use: "edge" })
     } finally {
       if (was === undefined) delete process.env.SBX_USER
       else process.env.SBX_USER = was
     }
+  })
+
+  test("exchanges set in the configuration ([edge.exchanges.NAME]) are registered like a plugin's, and checked", () => {
+    const { ctx } = served()
+    edgeExchanges({ acme: { domains: ["api.acme.test"], token_endpoint: "https://auth.acme.test/token", audience: "https://auth.acme.test", format: "Token {token}" } }).register!(ctx)
+    expect(ctx.registry.edge.exchanges).toEqual([{ id: "acme", domains: ["api.acme.test"], tokenEndpoint: "https://auth.acme.test/token", audience: "https://auth.acme.test", format: "Token {token}" }])
+    expect(ctx.registry.edge.hosts).toContain("api.acme.test")
+    expect(() => edgeExchanges({ acme: { domains: "api.acme.test" } })).toThrow("acme: domains is a list of host names")
+    expect(() => edgeExchanges({ acme: { domains: ["a.test"], tokenendpoint: "x" } })).toThrow("acme: tokenendpoint is not a setting of an exchange")
   })
 })
 

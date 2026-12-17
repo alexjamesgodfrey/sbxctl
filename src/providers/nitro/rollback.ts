@@ -232,6 +232,14 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
           if (!(person in nextEdge.github.people)) nextEdge.github.people[person] = creds
         }
       }
+      // And the edge tokens of people let in since, for token exchanges.
+      const prevEdgeTokens = (prevNodeSession?.payload?.edge as Record<string, any> | undefined)?.exchange?.people as Record<string, string> | undefined
+      if (prevEdgeTokens && nextEdge?.exchange) {
+        nextEdge.exchange.people ??= {}
+        for (const [person, token] of Object.entries(prevEdgeTokens)) {
+          if (!(person in nextEdge.exchange.people)) nextEdge.exchange.people[person] = token
+        }
+      }
     }
 
     const snapTarget = proxyTargetOf(snapProxy, 8081, sharedProxyInfo.systemNamespace)

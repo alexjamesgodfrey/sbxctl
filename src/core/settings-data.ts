@@ -191,6 +191,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "edge.ca_secret": "the provider secret holding the edge's certificate authority (`sbx init`)",
   "edge.memory": "memory of the edge sidecar, in MiB",
+  "edge.exchanges": "other services' tokens by token exchange (RFC 8693), with no secret kept: the edge trades the sandbox's identity token from the control plane for the service's own token and adds it to requests to the service's domains. One table each, [profiles.P.edge.exchanges.NAME]: domains, token_endpoint (https), audience (the `aud` the service expects), optional header (default \"Authorization\") and format (default \"Bearer {token}\"). The service must trust the control plane as an OIDC issuer. Needs [aws] (the edge) and a control plane",
 
   "rex.enabled": "a Rex server in sandboxes",
   "rex.cli": "the rex CLI on this machine (yours, per machine)",

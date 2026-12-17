@@ -634,4 +634,59 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       expect((await rawHttp({ port: pInfo.edgePort, localAddress: "127.0.0.3", tls: true, ca: caB.certPem, servername: "api.github.com", path: "/u", headers: { Host: "api.github.com", Authorization: "Bearer sbx-gh-alice" } })).status).toBe(401)
     },
   )
+  test.skipIf(!DAEMON_BIN)(
+    "Edge token exchange (RFC 8693): the maker's token, a person let in by PATCH, 401 for one who wasn't, 503 with the service's reason, the sandbox's header thrown away",
+    async () => {
+      const dir = scope.mkTmpDir("sbx-np-exchange-")
+      const [hmacKey, agentKey] = [randomBytes(32).toString("hex"), randomBytes(32).toString("hex")]
+      const [hmacFile, agentFile] = [join(dir, "hmac.key"), join(dir, "agent.key")]
+      writeFileSync(hmacFile, hmacKey, { mode: 0o600 }); writeFileSync(agentFile, agentKey, { mode: 0o600 })
+      const ca = generateTestCa(dir, "exchange")
+      const jwt = (claims: object) => `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`
+      const placeholder = (person: string) => `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from(JSON.stringify({ sbx_person: person })).toString("base64url")}.placeholder`
+      // The control plane's identity route and the service's token endpoint.
+      const asked: string[] = []
+      let exchanged = 0
+      const auth = await listenHttp(scope, (req, body, res) => {
+        const text = body.toString("utf8")
+        if (req.url === "/v1/sandbox/identity-token") {
+          const owner = JSON.parse(Buffer.from(String(req.headers.authorization).split(" ")[1]!.split(".")[1]!, "base64url").toString()).owner
+          asked.push(`${owner} ${JSON.parse(text).audience}`)
+          return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ token: `id-${owner}`, expires_in: 300 }))
+        }
+        const subject = new URLSearchParams(text).get("subject_token")
+        if (new URLSearchParams(text).get("grant_type") !== "urn:ietf:params:oauth:grant-type:token-exchange") return res.writeHead(400).end("{}")
+        if (subject === "id-cy") return res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "invalid_grant", error_description: "no delegation covers this subject" }))
+        exchanged += 1
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ access_token: `svc-${subject}`, expires_in: 900, token_type: "Bearer" }))
+      })
+      const upstream = await listenHttp(scope, (req, _b, res) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ auth: req.headers.authorization })))
+      const p = await startNodeProxy<{ edgePort: number; adminPort: number }>(scope, dir, { hmac_key_file: hmacFile, agent_hmac_key_file: agentFile, ca_dir: join(dir, "ca"), upstream_overrides: { "api.svc.test": { host: "127.0.0.1", port: upstream.port, tls: false } } })
+      const base = `http://127.0.0.1:${auth.port}`
+      expect((await adminReq(p.adminPort, hmacKey, "PUT", "/admin/sessions/x", {
+        podName: "pod-x", podUid: "uid-x", podIp: "127.0.0.1", ttlSeconds: 3600,
+        edge: { caCertPem: ca.certPem, caKeyPem: ca.keyPem, intercept: ["amazonaws.com"], exchange: {
+          exchanges: [{ id: "svc", domains: ["svc.test"], tokenEndpoint: `${base}/token`, audience: "https://svc.test", header: "Authorization", format: "Bearer {token}" }],
+          identityUrl: `${base}/v1/sandbox/identity-token`, token: jwt({ owner: "ada", use: "edge" }), people: {},
+        } },
+      })).status).toBe(200)
+      const call = (authorization: string) => rawHttp({ port: p.edgePort, tls: true, ca: ca.certPem, servername: "api.svc.test", path: "/v1/me", headers: { Host: "api.svc.test", Authorization: authorization } })
+      const maker = await call("Bearer whatever-the-sandbox-had")
+      expect(maker.status).toBe(200)
+      expect(JSON.parse(maker.body.toString()).auth).toBe("Bearer svc-id-ada")
+      expect(asked).toEqual(["ada https://svc.test"])
+      expect((await call(`Bearer ${placeholder("ada")}`)).status).toBe(200)
+      expect(exchanged).toBe(1)
+      const bo = await call(`Bearer ${placeholder("bo")}`)
+      expect(bo.status).toBe(401)
+      expect(bo.body.toString()).toContain("bo has no svc identity in this sandbox yet")
+      expect((await adminReq(p.adminPort, hmacKey, "PATCH", "/admin/sessions/x/people/bo", { edgeToken: jwt({ owner: "bo", use: "edge" }) })).status).toBe(200)
+      expect(JSON.parse((await call(`Bearer ${placeholder("bo")}`)).body.toString()).auth).toBe("Bearer svc-id-bo")
+      expect((await adminReq(p.adminPort, hmacKey, "PATCH", "/admin/sessions/x/people/cy", { edgeToken: jwt({ owner: "cy", use: "edge" }) })).status).toBe(200)
+      const cy = await call(`Bearer ${placeholder("cy")}`)
+      expect(cy.status).toBe(503)
+      expect(cy.body.toString()).toContain("no svc token for this sandbox")
+      expect(cy.body.toString()).toContain("invalid_grant no delegation covers this subject")
+    },
+  )
 })

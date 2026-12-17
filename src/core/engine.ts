@@ -6,6 +6,7 @@
  * It knows no integration by name. Everything specific comes from the provider service and from
  * the profile's plugins, through the hooks in plugin.ts.
  */
+import { delegationContext, delegationFrom, delegationOfContext, stampContext } from "./delegation.ts"
 import { randomBytes } from "node:crypto"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Schedule } from "effect"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
@@ -20,7 +21,7 @@ import { orderedSteps } from "./image.ts"
 import type {
   Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
-import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
+import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type EdgePersonCreds, type PreparedInstance, type ProviderInstance } from "./provider.ts"
 import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import {
@@ -170,7 +171,7 @@ const handle = (instance: ProviderInstance): Instance => {
   let cached = handles.get(instance)
   if (!cached) {
     const built: Instance & {
-      admitEdgePerson?: (person: string, creds: { readonly token: string; readonly login: string }) => Promise<void>
+      admitEdgePerson?: (person: string, creds: EdgePersonCreds) => Promise<void>
     } = {
       id: instance.id,
       exec: (command, options) => promise(instance.exec(command, options)),
@@ -178,7 +179,7 @@ const handle = (instance: ProviderInstance): Instance => {
       connectToken: (port, metadata) => promise(instance.connectToken(port, metadata)),
       sidecarExec: (sidecar, command, options) => promise(instance.sidecarExec(sidecar, command, options)),
       ...(instance.admitEdgePerson
-        ? { admitEdgePerson: (person: string, creds: { readonly token: string; readonly login: string }) => promise(instance.admitEdgePerson!(person, creds)) }
+        ? { admitEdgePerson: (person: string, creds: EdgePersonCreds) => promise(instance.admitEdgePerson!(person, creds)) }
         : {}),
     }
     cached = built
@@ -1393,6 +1394,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.repos?.length ? { repos: uniqueRepos(options.repos) } : {}),
             ...(options.clone ? { clone: options.clone } : {}),
             ...(options.scratch ? { scratch: options.scratch.plugin } : {}),
+            // Made for a delegator: whose behalf it acts on (core/delegation.ts), for its identity.
+            ...((d) => (d ? { delegation: d } : {}))(delegationOfContext(options.requestContext ?? currentSandboxRequestContext())),
           })
           if (options.snapshot !== undefined) {
             store.update(name, { snapshotId: options.snapshot })
@@ -2089,10 +2092,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           }
           const fullPrompt = [options.prompt?.trim(), ...extraPrompts].filter(Boolean).join("\n\n") || undefined
           const reqCtx: Record<string, string> = {
-            ...(currentSandboxRequestContext() ?? {}),
-            ...pluginCtx,
+            ...(stampContext({ ...(currentSandboxRequestContext() ?? {}), ...pluginCtx }, null) ?? {}),
             ...(fullPrompt ? { prompt: fullPrompt } : {}),
             ...(options.harness ? { harness: options.harness } : {}),
+            // A child of a sandbox made for a delegator is made for it too, and only then.
+            ...delegationContext(delegationFrom(parent.plugins.core?.delegation)),
           }
           yield* wakeWithOptions(
             childName,
@@ -2100,7 +2104,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               open: false,
               tags: childTags,
               owner: parent.owner || me(),
-              ...(Object.keys(reqCtx).length ? { requestContext: reqCtx } : {}),
+              // Given even when empty: a child's context is this, never the request's as it came.
+              requestContext: reqCtx,
               ...(options.waitSetup ? { waitSetup: true } : {}),
             },
             true,

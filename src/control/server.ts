@@ -54,6 +54,7 @@ import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchSt
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
 import { EDGE_USE, resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
 import { discoveryOf, jwksOf, normalIssuer, resolveOidcKey, signIdentityToken, identityRefusal } from "./sandbox-identity.ts"
+import { delegationFrom, stampContext } from "../core/delegation.ts"
 import { ALL_SCOPES, inputOf, operations, OpError, routeOf, SCOPES, type Kit, type OpContext, type Operation } from "./api/index.ts"
 import { openapiOf } from "./api/openapi.ts"
 import { profileRuns } from "./profile-runs.ts"
@@ -888,7 +889,9 @@ export const serve = (options: ServeOptions) => {
       [STORED_ENV]: now.snapshot,
       // Who a sandbox is, for a command a sandbox runs: only ever this process's to say.
       SBX_SANDBOX_CALLER: undefined,
-      SBX_REQUEST_CONTEXT: who.requestContext && Object.keys(who.requestContext).length ? JSON.stringify(who.requestContext) : undefined,
+      // What a caller gave, without what only this process says (a delegator's caller's
+      // delegation, core/delegation.ts), and with that.
+      SBX_REQUEST_CONTEXT: ((stamped) => (stamped ? JSON.stringify(stamped) : undefined))(stampContext(who.requestContext, who.identity)),
       ...(options.telemetryDb ? { SBX_TELEMETRY_DATABASE_URL: options.telemetryDb } : {}),
       ...(options.sessionsDb ? { SBX_SESSIONS_DATABASE_URL: options.sessionsDb } : {}),
       ...(sandboxSecret ? { SBX_SANDBOX_SECRET: sandboxSecret } : {}),
@@ -2526,6 +2529,10 @@ export const serve = (options: ServeOptions) => {
       // for: its maker at boot, or someone let in to it since (plugins/aws, admit).
       const found = (await sandboxesOf(profile)).find((one) => one.name === claims.sandbox)
       if (!found) throw new Refused(403, `${claims.sandbox} is no longer a sandbox of profile ${claims.profile}`)
+      // One made for a delegator (core/delegation.ts) is that delegation's, for its maker's edge
+      // token; anyone let in to it since is themselves.
+      const delegation = claims.owner === found.owner ? delegationFrom((found as { plugins?: { core?: { delegation?: unknown } } }).plugins?.core?.delegation) : undefined
+      if (delegation) return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, delegation }, getOidcKey()))
       const emails = profile.auth?.emailsOf?.(claims.owner) ?? []
       return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, getOidcKey()))
     }

@@ -1305,6 +1305,20 @@ describe("Peak-50 Seam: cluster.ts 50-way warm-standby concurrency and standby l
       sessionId: "s-2", podName: "p-2", podUid: "u-2", podIp: "10.0.0.2", sandboxName: "s2", region: "us-west-2", lifetimeSeconds: 10 * 86_400, readSecret: async () => ({}),
     })
     expect(nodeTenDays.ttlSeconds).toBe(10 * 86_400)
+    // Exchanges: the node proxy is given them, the maker's edge token and where to ask for the
+    // sandbox's identity, from the edge sidecar's environment.
+    const exchanges = [{ id: "svc", domains: ["api.svc.test"], tokenEndpoint: "https://auth.svc.test/token", audience: "https://auth.svc.test", header: "Authorization", format: "Bearer {token}" }]
+    const withExchange = await buildNodeProxySessionPayload({
+      sessionId: "s-3", podName: "p-3", podUid: "u-3", podIp: "10.0.0.3", sandboxName: "s3", region: "us-west-2", lifetimeSeconds: 0, readSecret: async () => ({}),
+      edgeSidecar: { name: "edge", image: "x", command: [], env: { SBX_INTERCEPT: "amazonaws.com,api.svc.test", SBX_EDGE_EXCHANGES: JSON.stringify(exchanges), SBX_EDGE_TOKEN: "edge-tok", SBX_IDENTITY_URL: "https://cp.test/v1/sandbox/identity-token" } } as never,
+    })
+    expect((withExchange.edge as Record<string, unknown>).exchange).toEqual({ exchanges, identityUrl: "https://cp.test/v1/sandbox/identity-token", token: "edge-tok", people: {} })
+    expect((withExchange.edge as Record<string, unknown>).intercept).toEqual(["amazonaws.com", "api.svc.test"])
+    const without = await buildNodeProxySessionPayload({
+      sessionId: "s-4", podName: "p-4", podUid: "u-4", podIp: "10.0.0.4", sandboxName: "s4", region: "us-west-2", lifetimeSeconds: 0, readSecret: async () => ({}),
+      edgeSidecar: { name: "edge", image: "x", command: [], env: { SBX_INTERCEPT: "amazonaws.com" } } as never,
+    })
+    expect(without.edge as Record<string, unknown>).not.toHaveProperty("exchange")
 
     // 2. Cold listProxyPodsBySelector discovers ${ns}-system even before loadSharedProxyInfo()
     const srvSys = track(createFakeK8sServer({

@@ -16,6 +16,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, ran
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { envOf } from "../core/context.ts"
+import type { Delegation } from "../core/delegation.ts"
 import { STATE_DIR } from "../core/host.ts"
 
 /** How long a sandbox identity token is good for, in seconds. */
@@ -24,7 +25,7 @@ export const IDENTITY_TTL_SECONDS = 300
 /** What a person, profile and sandbox are called in a token's subject. */
 export const IDENTITY_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/
 
-export const IDENTITY_CLAIMS = ["iss", "sub", "aud", "iat", "nbf", "exp", "jti", "sbx_person", "sbx_profile", "sbx_sandbox", "sbx_boot", "sbx_emails"] as const
+export const IDENTITY_CLAIMS = ["iss", "sub", "aud", "iat", "nbf", "exp", "jti", "sbx_person", "sbx_profile", "sbx_sandbox", "sbx_boot", "sbx_emails", "sbx_delegator", "sbx_on_behalf_of", "sbx_access"] as const
 
 const loadKey = (pem: string, source: string): KeyObject => {
   let key: KeyObject
@@ -116,11 +117,18 @@ export interface IdentityInput {
   /** The addresses the control plane knows the person by (its auth's own list): `sbx_emails`,
    * left out when there are none. A service can ask that whoever trusts the subject is one. */
   readonly emails?: ReadonlyArray<string>
+  /** A sandbox made for a delegator (core/delegation.ts): the token says whose behalf it acts on,
+   * not a person, and has no person's emails. */
+  readonly delegation?: Delegation
   readonly nowSeconds?: number
 }
 
 /** `sbx:<person>:<profile>/<sandbox>`, the token's `sub`. */
 export const identitySubject = (person: string, profile: string, sandbox: string) => `sbx:${person}:${profile}/${sandbox}`
+
+/** `sbx:@<delegator>:<on behalf of>:<profile>/<sandbox>`, a delegated sandbox's `sub`. No person's
+ * name begins with @, so no person's sandbox has a subject like it. */
+export const delegatedSubject = (d: Delegation, profile: string, sandbox: string) => `sbx:@${d.delegator}:${d.onBehalfOf}:${profile}/${sandbox}`
 
 /** Why these can't be in a token, or null when they can. */
 export const identityRefusal = (input: Pick<IdentityInput, "audience" | "person" | "profile" | "sandbox">): string | null => {
@@ -142,7 +150,7 @@ export const signIdentityToken = (input: IdentityInput, key: KeyObject): { reado
   const iat = Math.floor(input.nowSeconds ?? Date.now() / 1000)
   const claims = {
     iss: input.issuer,
-    sub: identitySubject(input.person, input.profile, input.sandbox),
+    sub: input.delegation ? delegatedSubject(input.delegation, input.profile, input.sandbox) : identitySubject(input.person, input.profile, input.sandbox),
     aud: input.audience,
     iat,
     nbf: iat,
@@ -152,7 +160,16 @@ export const signIdentityToken = (input: IdentityInput, key: KeyObject): { reado
     sbx_profile: input.profile,
     sbx_sandbox: input.sandbox,
     sbx_boot: input.boot,
-    ...(input.emails?.length ? { sbx_emails: [...new Set(input.emails.map((one) => one.trim().toLowerCase()).filter(Boolean))] } : {}),
+    ...(input.delegation
+      ? {
+          sbx_emails: [],
+          sbx_delegator: input.delegation.delegator,
+          sbx_on_behalf_of: input.delegation.onBehalfOf,
+          ...(input.delegation.access ? { sbx_access: input.delegation.access } : {}),
+        }
+      : input.emails?.length
+        ? { sbx_emails: [...new Set(input.emails.map((one) => one.trim().toLowerCase()).filter(Boolean))] }
+        : {}),
   }
   const head = `${b64({ alg: "EdDSA", typ: "JWT", kid: publicJwk(key).kid })}.${b64(claims)}`
   const signature = sign(null, Buffer.from(head), key).toString("base64url")

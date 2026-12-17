@@ -630,7 +630,8 @@ if (cmd === "_records") {
       const lsCall = calls.find((c) => c.argv.includes("ls"))!
       expect(lsCall.SBX_USER).toBe("alice")
       expect(lsCall.SBX_PERSON_ADMIN).toBeUndefined()
-      expect(JSON.parse(lsCall.SBX_REQUEST_CONTEXT)).toEqual({ token_secret: "tok-123", extra: "val" })
+      // The control plane adds the delegation of a delegator's caller (core/delegation.ts).
+      expect(JSON.parse(lsCall.SBX_REQUEST_CONTEXT)).toEqual({ token_secret: "tok-123", extra: "val", "sbx.delegator": "pages", "sbx.on_behalf_of": "u-alice" })
 
       // Dashboard API filters by owner on visibility="owner".
       const dashAlice = await fetch(`${base}/v1/dashboard/sandboxes`, { headers: { authorization: `Bearer ${aliceJwt}` } })
