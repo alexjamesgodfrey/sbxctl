@@ -1026,7 +1026,37 @@ describe("an edge without AWS (exchanges only)", () => {
     expect(edge.identityToken).toBe(false)
     expect(JSON.parse(edge.env!.SBX_EDGE_EXCHANGES!)[0].id).toBe("svc")
     expect(await plain(p.doctor!(ctx))).toEqual([{ level: "ok", label: "edge CA" }])
-    expect((await plain(p.guest!(sandboxOf(ctx)))).env!.SBX_EDGE_HOSTS).toBe("api.svc.test")
+    const guest = await plain(p.guest!(sandboxOf(ctx)))
+    expect(guest.env!.SBX_EDGE_HOSTS).toBe("api.svc.test")
+    // The sandbox's boot checks the edge with one of its own names, not an AWS one.
+    expect(guest.env!.SBX_AWS_OFF).toBe("1")
+  })
+
+  test("boot.sh with no AWS: checks the edge with the first name it intercepts, never an AWS one", () => {
+    const bootSrc = readFileSync(join(import.meta.dir, "../src/plugins/aws/guest/boot.sh"), "utf8")
+    const root = emptyDir()
+    const binDir = join(root, "bin")
+    mkdirSync(binDir, { recursive: true })
+    // The edge answers for the services' names; AWS names resolve as they would without an edge.
+    writeFileSync(
+      join(binDir, "getent"),
+      "#!/usr/bin/env bash\ncase \"$1:$2\" in\n  hosts:edge) echo '172.20.99.9 edge' ;;\n  ahostsv4:api.svc.test) echo '172.20.99.9 STREAM api.svc.test' ;;\n  ahostsv4:sts.amazonaws.com) echo '32.1.2.3 STREAM sts.amazonaws.com' ;;\n  *) exit 2 ;;\nesac\n",
+      { mode: 0o755 },
+    )
+    const start = bootSrc.indexOf("# The name the boot checks the edge with")
+    const probe = bootSrc.slice(start, bootSrc.indexOf("_aws_write_nss() {"))
+    const check = bootSrc.slice(bootSrc.indexOf('  got=$(getent ahostsv4 "$EDGE_PROBE"'), bootSrc.indexOf('  echo "[sbx] ${SBX_AWS_OFF'))
+    const run = (env: Record<string, string>) =>
+      spawnSync("bash", ["-euo", "pipefail", "-c", `fail() { echo "FAIL:$1" >&2; exit 1; }\nEDGE_IP=172.20.99.9\n${probe}\n${check}\necho "$EDGE_PROBE"`], {
+        encoding: "utf8",
+        env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, ...env },
+      })
+    const off = run({ SBX_AWS_OFF: "1", SBX_INTERCEPT: "!.eks.amazonaws.com,.api.svc.test,other.test" })
+    expect({ status: off.status, out: off.stdout.trim(), err: off.stderr }).toEqual({ status: 0, out: "api.svc.test", err: "" })
+    // With AWS, the AWS name is the one checked: here it isn't the edge's, which fails as before.
+    const on = run({ SBX_INTERCEPT: "amazonaws.com,api.svc.test" })
+    expect(on.status).toBe(1)
+    expect(on.stderr).toContain("FAIL:sts.amazonaws.com does not resolve to the edge (32.1.2.3 != 172.20.99.9)")
   })
 
   test("with one, on a provider that can't run the edge: refused, saying why", async () => {

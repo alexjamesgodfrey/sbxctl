@@ -377,7 +377,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
     },
 
     guest: async (ctx) => !active(ctx) ? {} : ({
-      env: { SBX_INTERCEPT: edgeDomains(ctx, intercept).join(","), SBX_EDGE_HOSTS: [...new Set([...(access ? awsStaticHosts(region) : []), ...ctx.registry.edge.hosts, ...ctx.registry.edge.exchanges.flatMap((one) => one.domains)])].join(" ") },
+      env: { ...(access ? {} : { SBX_AWS_OFF: "1" }), SBX_INTERCEPT: edgeDomains(ctx, intercept).join(","), SBX_EDGE_HOSTS: [...new Set([...(access ? awsStaticHosts(region) : []), ...ctx.registry.edge.hosts, ...ctx.registry.edge.exchanges.flatMap((one) => one.domains)])].join(" ") },
       // Also given at boot, not only baked into the image: a sandbox whose snapshot predates the
       // plugin, or a rotated CA, is brought up to date by the boot step.
       files: [

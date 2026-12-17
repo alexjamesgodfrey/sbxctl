@@ -23,6 +23,13 @@ if [ -f /run/sbx/aws/nss_sbx.c ] && { [ ! -e "$AWS_NSS" ] || ! cmp -s /run/sbx/a
   fi
 fi
 grep -Eq '^hosts:.*\bsbx\b' /etc/nsswitch.conf || sed -i -E 's/^hosts:.*/hosts:          files sbx dns/' /etc/nsswitch.conf
+# The name the boot checks the edge with: an AWS one, or with no AWS access (an edge only for
+# token exchanges) the first name it intercepts.
+EDGE_PROBE=sts.amazonaws.com
+if [ -n "${SBX_AWS_OFF:-}" ]; then
+  EDGE_PROBE=$(tr ',' '\n' <<<"$SBX_INTERCEPT" | grep -v '^!' | sed 's/^\.//' | grep . | head -n1)
+  [ -n "$EDGE_PROBE" ] || fail "the edge intercepts no names"
+fi
 _aws_write_nss() {
   EDGE_IP=""
   for _ in $(seq 1 2000); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}'); [ -n "$EDGE_IP" ] && break; sleep 0.01; done
@@ -37,9 +44,9 @@ _aws_write_nss() {
   } > /run/sbx/nss.tmp && mv /run/sbx/nss.tmp /run/sbx/nss
   chmod 644 /run/sbx/nss
   [ -n "${SBX_EDGE_HOSTS:-}" ] && printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
-  got=$(getent ahostsv4 sts.amazonaws.com | awk '{print $1; exit}')
-  [ "$got" = "$EDGE_IP" ] || fail "AWS names do not resolve to the edge ($got != $EDGE_IP)"
-  echo "[sbx] AWS traffic via edge $EDGE_IP"
+  got=$(getent ahostsv4 "$EDGE_PROBE" | awk '{print $1; exit}')
+  [ "$got" = "$EDGE_IP" ] || fail "$EDGE_PROBE does not resolve to the edge ($got != $EDGE_IP)"
+  echo "[sbx] ${SBX_AWS_OFF:+edge (no AWS) }traffic via edge $EDGE_IP"
 }
 mkdir -p /run/sbx/bg
 touch /run/sbx/aws-edge-wait
@@ -70,9 +77,9 @@ fi
         exec 3>&- 2>/dev/null || true
         _live_certs=$(
           if command -v timeout >/dev/null 2>&1; then
-            timeout 2 openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+            timeout 2 openssl s_client -connect "$EDGE_IP:443" -servername "$EDGE_PROBE" -showcerts </dev/null 2>/dev/null || true
           else
-            openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+            openssl s_client -connect "$EDGE_IP:443" -servername "$EDGE_PROBE" -showcerts </dev/null 2>/dev/null || true
           fi
         )
         if printf '%s\n' "$_live_certs" | grep -qF -- '-----BEGIN CERTIFICATE-----'; then
