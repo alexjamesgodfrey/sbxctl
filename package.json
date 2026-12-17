@@ -9,10 +9,12 @@
     "sbx": "./src/cli.ts"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./matrix": "./test/matrix/index.ts"
   },
   "files": [
-    "src"
+    "src",
+    "test/matrix"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p test/matrix/view --noEmit",

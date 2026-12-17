@@ -78,6 +78,34 @@ how long it took (and, live, about what it cost), a timeline of each cell's step
 with what it found. Next to it are the run's events (`.jsonl`) and the film (`.mp4`);
 `--from FILE` makes a report of a recorded run, `--no-video` skips the film.
 
+### On a control plane, in its own sandboxes
+
+The live tier also runs with nothing but a control plane and a run key: for each profile a config
+names, one profile run (the profile's `[endpoint]`), whose sandbox spawns a child on each provider
+and checks it as the live tier does (`test/matrix/children.ts`), with only its own identity. The
+child is in the run's profile, so a profile is a stack. `test/matrix/control.ts` submits the runs,
+waits, and makes one report of them all; the config (`defineMatrix`, from `sbxctl/matrix`) says
+which control plane, which profiles, on which providers, with which plugins:
+
+```sh
+SBX_MATRIX_RUN_KEY=sbxrun_… bun test/matrix/control.ts --config matrix.json --out live.html
+```
+
+A profile for it needs `[sandbox] max_depth = 1` (its run sandbox spawns the children), the repo
+`alexjamesgodfrey/sbxctl`, and an endpoint whose command takes children.ts from the commit the
+input names, keeping `events.jsonl`:
+
+```toml
+[profiles.matrix-agents.endpoint]
+enabled = true
+command = 'cd /work/sbxctl && git fetch -q --depth 1 origin "$(jq -r ".sbxctl // \"main\"" "$SBX_INPUT")" && git checkout -q FETCH_HEAD && bun test/matrix/children.ts'
+input_type = "object"
+outputs = ["events.jsonl"]
+timeout_minutes = 45
+```
+
+Spandrel's are in sbx-infra (`matrix/`).
+
 ## With a coding agent
 
 `bun test` holds the guide for coding agents (`sbx skill show`) to the commands, the TUI and the
