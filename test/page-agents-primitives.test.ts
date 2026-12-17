@@ -180,7 +180,7 @@ describe("delegated Ed25519 auth & TOML config", () => {
         "[profiles.agents.auth.delegators.pages]",
         `public_key = ${JSON.stringify(rawPubKeyBase64Url)}`,
         'profiles = ["agents"]',
-        'issuer = "spandrel-pages"',
+        'issuer = "acme-pages"',
       ].join("\n"),
     )
     const root = tomlRoot(tomlPath)
@@ -191,7 +191,7 @@ describe("delegated Ed25519 auth & TOML config", () => {
     expect(profile.delegators?.pages).toEqual({
       publicKey: rawPubKeyBase64Url,
       profiles: ["agents"],
-      issuer: "spandrel-pages",
+      issuer: "acme-pages",
     })
   })
 })
@@ -213,7 +213,7 @@ describe("spawn hierarchy, depth/child limits, owner visibility, and requestCont
       onSpawnChild: async (ctx, req) => {
         hookEvents.push({ hook: "onSpawnChild", sandbox: req.childName, parent: req.parent.name, depth: req.childDepth, grant: ctx.requestContext?.grant })
         return {
-          tags: { "spandrel.role": "worker", "sbx.depth": "99" },
+          tags: { "acme.role": "worker", "sbx.depth": "99" },
           requestContext: { grant: `${ctx.requestContext?.grant ?? "none"}->child-${req.childDepth}` },
           extraPrompt: "respect team boundaries",
         }
@@ -298,7 +298,7 @@ describe("spawn hierarchy, depth/child limits, owner visibility, and requestCont
     expect(c1.root).toBe("agent-root")
     expect(c1.sandbox.owner).toBe("alice")
     expect(c1.sandbox.plugins.core?.tags).toMatchObject({
-      "spandrel.role": "worker",
+      "acme.role": "worker",
       "sbx.parent": "agent-root",
       "sbx.root": "agent-root",
       "sbx.depth": "1",

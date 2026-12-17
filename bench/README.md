@@ -27,7 +27,7 @@ bun bench/run.ts compare /tmp/baseline.json /tmp/candidate.json --fail-regressio
 
 ## Manual CI Workflow & `sbx-infra`
 
-`.github/workflows/integration.yml` runs on collaborator-only `workflow_dispatch` (never on PR commits) across both Modal (with `--serve` standing up a fresh control plane on `ubuntu-latest`) and AWS Nitro (`nitro_server_url` direct mode or dispatching `SpandrelResearch/sbx-infra` `deploy-dev.yml` + `bench-dev.yml` on `dev` / `ci-integration`), comparing reports against the latest green `main` artifact baseline via `--fail-regression`.
+`.github/workflows/integration.yml` runs on collaborator-only `workflow_dispatch` (never on PR commits) across both Modal (with `--serve` standing up a fresh control plane on `ubuntu-latest`) and AWS Nitro (`nitro_server_url` direct mode or dispatching the infra repo's (`vars.SBX_INFRA_REPO`) `deploy-dev.yml` + `bench-dev.yml` on `dev` / `ci-integration`), comparing reports against the latest green `main` artifact baseline via `--fail-regression`.
 
 ## Notes
 

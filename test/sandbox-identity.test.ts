@@ -95,19 +95,19 @@ describe("identity tokens", () => {
   test("name the person's emails, lowercased, and leave sbx_emails out when there are none", () => {
     const key = identity.resolveOidcKey({ stateDir: join(TMP, "keys") })
     const base = { issuer: "https://x", audience: "a", person: "cole", profile: "team", sandbox: "api", boot: "b" }
-    expect(parts(identity.signIdentityToken({ ...base, emails: ["Cole@SHV.com", "cole.christini@spandrelresearch.com"] }, key).token).payload.sbx_emails).toEqual(["cole@shv.com", "cole.christini@spandrelresearch.com"])
+    expect(parts(identity.signIdentityToken({ ...base, emails: ["Cole@SHV.com", "cole.christini@acme.example"] }, key).token).payload.sbx_emails).toEqual(["cole@shv.com", "cole.christini@acme.example"])
     expect(parts(identity.signIdentityToken({ ...base, emails: [] }, key).token).payload).not.toHaveProperty("sbx_emails")
   })
 
   test("the emails are each address the auth config names by itself that is that person's; no domain or pattern", () => {
     const auth = oidc({
       issuer: "https://auth.example.com", clientId: "sbx",
-      allow: ["alex.godfrey@shv.com", "cole@shv.com", "cole.christini@spandrelresearch.com", "*@wild.example"],
-      allowDomain: "spandrelresearch.com",
+      allow: ["alex.godfrey@shv.com", "cole@shv.com", "cole.christini@acme.example", "*@wild.example"],
+      allowDomain: "acme.example",
       admins: ["Ada@Example.com"],
-      people: { "cole.christini@spandrelresearch.com": "cole", "ops@example.com": "ada" },
+      people: { "cole.christini@acme.example": "cole", "ops@example.com": "ada" },
     })
-    expect(auth.emailsOf!("cole")).toEqual(["cole.christini@spandrelresearch.com", "cole@shv.com"])
+    expect(auth.emailsOf!("cole")).toEqual(["cole.christini@acme.example", "cole@shv.com"])
     expect(auth.emailsOf!("alex-godfrey")).toEqual(["alex.godfrey@shv.com"])
     expect(auth.emailsOf!("ada")).toEqual(["ada@example.com", "ops@example.com"])
     expect(auth.emailsOf!("cole-christini")).toEqual([])

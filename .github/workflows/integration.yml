@@ -35,7 +35,7 @@ on:
         type: boolean
         default: false
       nitro_infra_ref:
-        description: "SpandrelResearch/sbx-infra branch/ref for cluster deploy + bench (when nitro_server_url is empty)"
+        description: "Branch/ref of the infra repo (vars.SBX_INFRA_REPO) for cluster deploy + bench (when nitro_server_url is empty)"
         type: string
         default: "dev"
       nitro_server_url:
@@ -302,11 +302,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.SBX_INFRA_TOKEN }}
         run: |
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::error::Set SBX_INFRA_TOKEN secret (to dispatch SpandrelResearch/sbx-infra) or supply nitro_server_url." >&2
+          infra_repo="${{ vars.SBX_INFRA_REPO }}"
+          if [ -z "${GH_TOKEN:-}" ] || [ -z "$infra_repo" ]; then
+            echo "::error::Set the SBX_INFRA_REPO variable and SBX_INFRA_TOKEN secret (to dispatch the infra repo's deploy and bench workflows) or supply nitro_server_url." >&2
             exit 1
           fi
-          infra_repo="SpandrelResearch/sbx-infra"
           infra_ref="${{ inputs.nitro_infra_ref }}"
 
           dispatch_and_watch() {

@@ -308,22 +308,22 @@ print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazon
     const { ctx } = fakeProfile()
     const served: ProfileContext = { ...ctx, profile: { ...ctx.profile, sandboxUrl: "https://sbx.example.com" } }
     served.registry.edge.domains.push("github.com")
-    served.registry.edge.exchanges.push({ id: "spandrel", domains: ["spandrel.test", "auth.spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/v1/agents/token-exchange", audience: "https://auth.spandrel.test" })
+    served.registry.edge.exchanges.push({ id: "acme", domains: ["acme.test", "auth.acme.test"], tokenEndpoint: "https://auth.acme.test/v1/agents/token-exchange", audience: "https://auth.acme.test" })
     const p = plugin({ region: "us-west-2" })
     const edge = (await plain(p.sandbox!({ ...sandboxOf(served), sandbox: { ...sandboxOf(served).sandbox, owner: "ada" } }))).sidecars![0]!
-    expect(edge.env!.SBX_INTERCEPT).toBe("amazonaws.com,github.com,spandrel.test,auth.spandrel.test")
+    expect(edge.env!.SBX_INTERCEPT).toBe("amazonaws.com,github.com,acme.test,auth.acme.test")
     // Only the plugins' GitHub domains are GitHub's.
     expect(edge.env!.SBX_GITHUB_DOMAINS).toBe("github.com")
     expect(JSON.parse(edge.env!.SBX_EDGE_EXCHANGES!)).toEqual([
-      { id: "spandrel", domains: ["spandrel.test", "auth.spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/v1/agents/token-exchange", audience: "https://auth.spandrel.test", header: "Authorization", format: "Bearer {token}" },
+      { id: "acme", domains: ["acme.test", "auth.acme.test"], tokenEndpoint: "https://auth.acme.test/v1/agents/token-exchange", audience: "https://auth.acme.test", header: "Authorization", format: "Bearer {token}" },
     ])
     expect(edge.env!.SBX_IDENTITY_URL).toBe("https://sbx.example.com/v1/sandbox/identity-token")
     const claims = verifySandboxToken(edge.env!.SBX_EDGE_TOKEN!)
     expect(claims).toMatchObject({ profile: "work", sandbox: "api", owner: "ada", use: "edge" })
     // The sandbox resolves them to the edge, and is given no token.
     const guest = await plain(p.guest!(sandboxOf(served)))
-    expect(guest.env!.SBX_INTERCEPT).toBe("amazonaws.com,github.com,spandrel.test,auth.spandrel.test")
-    expect(guest.env!.SBX_EDGE_HOSTS!.split(" ")).toEqual(expect.arrayContaining(["spandrel.test", "auth.spandrel.test"]))
+    expect(guest.env!.SBX_INTERCEPT).toBe("amazonaws.com,github.com,acme.test,auth.acme.test")
+    expect(guest.env!.SBX_EDGE_HOSTS!.split(" ")).toEqual(expect.arrayContaining(["acme.test", "auth.acme.test"]))
     expect(JSON.stringify(guest)).not.toContain(edge.env!.SBX_EDGE_TOKEN!)
     // A plan holds no real token.
     expect((await plain(p.sandbox!(sandboxOf(served, { planning: true })))).sidecars![0]!.env!.SBX_EDGE_TOKEN).toBe("<the edge's token for this boot>")
@@ -331,12 +331,12 @@ print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazon
 
   test("exchanges need a control plane, and are checked", async () => {
     const { ctx } = fakeProfile()
-    ctx.registry.edge.exchanges.push({ id: "spandrel", domains: ["spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/x", audience: "a" })
+    ctx.registry.edge.exchanges.push({ id: "acme", domains: ["acme.test"], tokenEndpoint: "https://auth.acme.test/x", audience: "a" })
     await expect(plain(plugin().sandbox!(sandboxOf(ctx)))).rejects.toThrow(/control plane/)
     const served: ProfileContext = { ...ctx, profile: { ...ctx.profile, sandboxUrl: "https://sbx.example.com" } }
-    served.registry.edge.exchanges[0] = { id: "spandrel", domains: ["spandrel.test"], tokenEndpoint: "http://auth.spandrel.test/x", audience: "a" }
+    served.registry.edge.exchanges[0] = { id: "acme", domains: ["acme.test"], tokenEndpoint: "http://auth.acme.test/x", audience: "a" }
     await expect(plain(plugin().sandbox!(sandboxOf(served)))).rejects.toThrow(/https token endpoint/)
-    served.registry.edge.exchanges[0] = { id: "spandrel", domains: ["spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/x", audience: "a" }
+    served.registry.edge.exchanges[0] = { id: "acme", domains: ["acme.test"], tokenEndpoint: "https://auth.acme.test/x", audience: "a" }
     served.registry.edge.exchanges.push(served.registry.edge.exchanges[0])
     await expect(plain(plugin().sandbox!(sandboxOf(served)))).rejects.toThrow(/twice/)
     // Without any, nothing of them.
@@ -586,7 +586,7 @@ describe("doctor", () => {
 // ---------------------------------------------------------------- exchanges and the CA
 
 describe("an edge whose domains grow", () => {
-  const SPANDREL = { id: "spandrel", domains: ["auth.spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/token", audience: "https://auth.spandrel.test" }
+  const ACME = { id: "acme", domains: ["auth.acme.test"], tokenEndpoint: "https://auth.acme.test/token", audience: "https://auth.acme.test" }
   const served = (secrets: string[] = ["sbx-edge-ca"]) => {
     const made = fakeProfile({ secrets })
     const ctx: ProfileContext = { ...made.ctx, profile: { ...made.ctx.profile, sandboxUrl: "https://sbx.example.com" } }
@@ -595,23 +595,23 @@ describe("an edge whose domains grow", () => {
 
   test("init makes a CA that covers the exchanges' domains", async () => {
     const { ctx, put } = served([])
-    ctx.registry.edge.exchanges.push(SPANDREL)
+    ctx.registry.edge.exchanges.push(ACME)
     await invoke(plugin(), "init", [], ctx)
-    expect(permittedDomains(put[0]!.values.SBX_CA_CERT!)).toEqual(["amazonaws.com", "auth.spandrel.test"])
+    expect(permittedDomains(put[0]!.values.SBX_CA_CERT!)).toEqual(["amazonaws.com", "auth.acme.test"])
   })
 
   test("a CA made before them: a new sandbox is refused, a wake is told, and doctor says to rotate it", async () => {
     const { ctx, said } = served()
     mkdirSync(ctx.profile.dir, { recursive: true })
     writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["amazonaws.com"])).certificate)
-    ctx.registry.edge.exchanges.push(SPANDREL)
+    ctx.registry.edge.exchanges.push(ACME)
     const p = plugin()
-    await expect(plain(p.sandbox!(sandboxOf(ctx, { firstBoot: true })))).rejects.toThrow("profile work's edge CA can't sign for auth.spandrel.test (it was made before a plugin added it to the edge), so TLS to that host would fail in its sandboxes: run `sbx init --rotate-ca -p work`")
+    await expect(plain(p.sandbox!(sandboxOf(ctx, { firstBoot: true })))).rejects.toThrow("profile work's edge CA can't sign for auth.acme.test (it was made before a plugin added it to the edge), so TLS to that host would fail in its sandboxes: run `sbx init --rotate-ca -p work`")
     await plain(p.sandbox!(sandboxOf(ctx)))
-    expect(said.join("\n")).toContain("warning: profile work's edge CA can't sign for auth.spandrel.test")
-    expect((await plain(p.doctor!(ctx)))[0]).toEqual({ level: "fix", label: "edge CA (does not cover auth.spandrel.test)", fix: "sbx init --rotate-ca -p work" })
+    expect(said.join("\n")).toContain("warning: profile work's edge CA can't sign for auth.acme.test")
+    expect((await plain(p.doctor!(ctx)))[0]).toEqual({ level: "fix", label: "edge CA (does not cover auth.acme.test)", fix: "sbx init --rotate-ca -p work" })
     // Once rotated, all is well.
-    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["amazonaws.com", "spandrel.test"])).certificate)
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["amazonaws.com", "acme.test"])).certificate)
     expect((await plain(p.sandbox!(sandboxOf(ctx, { firstBoot: true })))).sidecars).toHaveLength(1)
     expect((await plain(p.doctor!(ctx)))[0]).toEqual({ level: "ok", label: "edge CA" })
   })
@@ -619,7 +619,7 @@ describe("an edge whose domains grow", () => {
   test("the permitted names are read from the certificate; one without a constraint covers all", async () => {
     const { certificate } = await generateCa(["amazonaws.com", "github.com"])
     expect(permittedDomains(certificate)).toEqual(["amazonaws.com", "github.com"])
-    expect(uncovered(["amazonaws.com", "github.com"], ["sts.amazonaws.com", "github.com", "api.github.com.evil.example", "x.spandrel.test"])).toEqual(["api.github.com.evil.example", "x.spandrel.test"])
+    expect(uncovered(["amazonaws.com", "github.com"], ["sts.amazonaws.com", "github.com", "api.github.com.evil.example", "x.acme.test"])).toEqual(["api.github.com.evil.example", "x.acme.test"])
     expect(uncovered(null, ["anything.example"])).toEqual([])
   })
 
@@ -633,7 +633,7 @@ describe("an edge whose domains grow", () => {
     try {
       await plain(plugin().admit!(sandboxOwnedBy("ada"), instance))
       expect(runs).toEqual([])
-      ctx.registry.edge.exchanges.push(SPANDREL)
+      ctx.registry.edge.exchanges.push(ACME)
       await plain(plugin().admit!(sandboxOwnedBy("bo"), instance))
       expect(runs).toEqual([])
       await plain(plugin().admit!(sandboxOwnedBy("ada"), instance))

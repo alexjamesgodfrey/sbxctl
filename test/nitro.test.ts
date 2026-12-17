@@ -4093,7 +4093,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
             name: "broker",
             image: IMAGE,
             command: ["python3", "/opt/sbx/broker.py"],
-            domains: ["api.spandrelresearch.com", "auth.spandrelresearch.com"],
+            domains: ["api.acme.example", "auth.acme.example"],
             ca: true,
             memoryMiB: 256,
             ports: [8443],
@@ -4115,8 +4115,8 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     expect(egressCfg.proxy_port).toBe(3128)
     expect(egressCfg.allow).toEqual(["pypi.org", "*.github.com", "203.0.113.0/24", "169.254.169.254/32"])
     expect(egressCfg.sidecar_routes).toEqual({
-      "api.spandrelresearch.com": "sbx-locked-broker.sbx.svc.cluster.local:8443",
-      "auth.spandrelresearch.com": "sbx-locked-broker.sbx.svc.cluster.local:8443",
+      "api.acme.example": "sbx-locked-broker.sbx.svc.cluster.local:8443",
+      "auth.acme.example": "sbx-locked-broker.sbx.svc.cluster.local:8443",
     })
     const sideSecret = fake.the("secret", "sbx-locked-broker")!.stringData
     expect(sideSecret.SBX_EGRESS_CA_CERT).toContain("BEGIN CERTIFICATE")
@@ -4130,7 +4130,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
 
     const brokerIp = fake.the("service", "sbx-locked-broker")!.spec.clusterIP
     const egressIp = egressSvc.spec.clusterIP
-    expect(claim.hosts).toContain(`${brokerIp} broker api.spandrelresearch.com auth.spandrelresearch.com # sbx-nitro`)
+    expect(claim.hosts).toContain(`${brokerIp} broker api.acme.example auth.acme.example # sbx-nitro`)
     expect(claim.hosts).toContain(`${egressIp} api.github.com # sbx-nitro`)
 
     const envMap = claim.env as Record<string, string>
@@ -4138,7 +4138,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     expect(envMap.HTTP_PROXY).toBe(`http://${egressIp}:3128`)
     expect(envMap.HTTPS_PROXY).toBe(`http://${egressIp}:3128`)
     expect(envMap.ALL_PROXY).toBe(`http://${egressIp}:3128`)
-    expect(envMap.NO_PROXY).toContain("api.spandrelresearch.com")
+    expect(envMap.NO_PROXY).toContain("api.acme.example")
     expect(envMap.NO_PROXY).toContain("api.github.com")
     expect(envMap.NO_PROXY).toContain(brokerIp)
 

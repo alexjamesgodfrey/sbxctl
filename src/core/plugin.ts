@@ -366,7 +366,7 @@ export interface Registry {
  * whatever the sandbox sent there. It needs the profile to be served by a control plane.
  */
 export interface EdgeExchange {
-  /** A name for the exchange, unique in the profile: "spandrel". */
+  /** A name for the exchange, unique in the profile: "acme". */
   readonly id: string
   /** Hosts, or parent domains, whose requests the edge intercepts and authorizes. */
   readonly domains: ReadonlyArray<string>

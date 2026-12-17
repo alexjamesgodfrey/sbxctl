@@ -91,8 +91,8 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
         await self.fake.start_server()
         base = str(self.fake.make_url("")).rstrip("/")
         env = {
-            "SBX_INTERCEPT": "amazonaws.com,spandrel.test",
-            "SBX_EDGE_EXCHANGES": json.dumps([{"id": "spandrel", "domains": ["spandrel.test"], "tokenEndpoint": f"{base}/token", "audience": "https://auth.spandrel.test"}]),
+            "SBX_INTERCEPT": "amazonaws.com,acme.test",
+            "SBX_EDGE_EXCHANGES": json.dumps([{"id": "acme", "domains": ["acme.test"], "tokenEndpoint": f"{base}/token", "audience": "https://auth.acme.test"}]),
             "SBX_EDGE_TOKEN": EDGE_TOKEN,
             "SBX_IDENTITY_URL": f"{base}/v1/sandbox/identity-token",
             "SBX_EDGE_PEOPLE_DIR": self.people,
@@ -121,7 +121,7 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
         await self.fake.close()
         self.env.stop()
 
-    async def ask(self, method: str = "GET", host: str = "api.spandrel.test", **kwargs):
+    async def ask(self, method: str = "GET", host: str = "api.acme.test", **kwargs):
         async with self.client.request(method, self.proxy.make_url("/x?y=1"), headers={"Host": host, **kwargs.pop("headers", {})}, **kwargs) as r:
             return r.status, await r.text()
 
@@ -130,7 +130,7 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.world.seen[-1]["all"], ["Bearer agent-1"])
         self.assertEqual(self.world.seen[-1]["path"], "/api/x?y=1")
-        self.assertEqual(self.world.identity_asks, [{"auth": f"Bearer {EDGE_TOKEN}", "body": {"audience": "https://auth.spandrel.test"}}])
+        self.assertEqual(self.world.identity_asks, [{"auth": f"Bearer {EDGE_TOKEN}", "body": {"audience": "https://auth.acme.test"}}])
         self.assertEqual(self.world.exchanges[0]["subject_token"], "jwt-ada-1")
         # Cached: a second request needs no new exchange.
         await self.ask()
@@ -139,10 +139,10 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_hosts_outside_the_exchange_get_nothing(self) -> None:
         ex = self.gw.exchanges
-        self.assertIsNone(ex.exchange_for("spandrel.test.evil.example"))
+        self.assertIsNone(ex.exchange_for("acme.test.evil.example"))
         self.assertIsNone(ex.exchange_for("sts.amazonaws.com"))
-        self.assertIsNotNone(ex.exchange_for("spandrel.test"))
-        self.assertIsNotNone(ex.exchange_for("auth.spandrel.test"))
+        self.assertIsNotNone(ex.exchange_for("acme.test"))
+        self.assertIsNotNone(ex.exchange_for("auth.acme.test"))
 
     async def test_each_person_is_themselves(self) -> None:
         # The maker's placeholder, or none: the maker's token.
@@ -205,7 +205,7 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
         self.gw.exchanges.makers()[0].edge_token = "v1.not-the-edge"
         status, text = await self.ask(headers={"Authorization": "Bearer sbx-placeholder"})
         self.assertEqual(status, 503)
-        self.assertIn("no spandrel token", text)
+        self.assertIn("no acme token", text)
         self.assertEqual(self.world.seen, [])
 
     async def test_tokens_are_never_logged(self) -> None:
