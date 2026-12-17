@@ -271,8 +271,8 @@ describe("per-profile external plugins on a control plane", () => {
         `    name: "${cmdName}",\n` +
         `    summary: "test command from ${id}",\n` +
         `    remote: true,\n` +
-        `    options: { json: { type: "boolean" }, stdin: { type: "boolean" } },\n` +
-        `    run: async (ctx: { readStdin: () => Promise<string> }, { values }: { values: Record<string, unknown> }) => console.log(JSON.stringify({ ok: true, plugin: "${id}", ...(values.stdin ? { got: (await ctx.readStdin()).trim() } : {}) })),\n` +
+        `    options: { json: { type: "boolean" }, stdin: { type: "boolean" }, who: { type: "boolean" } },\n` +
+        `    run: async (ctx: { readStdin: () => Promise<string>; person: string }, { values }: { values: Record<string, unknown> }) => console.log(JSON.stringify({ ok: true, plugin: "${id}", ...(values.stdin ? { got: (await ctx.readStdin()).trim() } : {}), ...(values.who ? { person: ctx.person } : {}) })),\n` +
         `  }],\n` +
         `})\n`,
     )
@@ -412,6 +412,10 @@ describe("per-profile external plugins on a control plane", () => {
     const piped = await sbx(["ping-extra", "-p", "with-plug", "--stdin", "--json"], "a token\n")
     expect(piped.code, piped.stderr).toBe(0)
     expect(JSON.parse(piped.stdout)).toEqual({ ok: true, plugin: "extra", got: "a token" })
+    // The command knows who runs it: the person signed in, not the control plane's own user.
+    const who = await sbx(["ping-extra", "-p", "with-plug", "--who", "--json"])
+    expect(who.code, who.stderr).toBe(0)
+    expect(JSON.parse(who.stdout)).toEqual({ ok: true, plugin: "extra", person: "bo" })
     const refused = await sbx(["ping-extra", "-p", "plain", "--json"])
     expect(refused.code).not.toBe(0)
     expect(refused.stderr).toContain("ping-extra")

@@ -788,6 +788,8 @@ commands: [
   command that then enters it).
   A plugin the control plane runs from its own `[plugins]` is never loaded on the person's machine:
   its commands, `remote` or not, go to the control plane, which runs them there.
+- `ctx.person` is who runs the command, as their account name: on a control plane, the person
+  signed in (the control plane's own user is not anyone's).
 - `ctx.readStdin()` is what the command was given on stdin. Use it, not `Bun.stdin`: on a control
   plane a command runs inside its process, and its stdin is what the person's machine sent. `sbx …
   --stdin` sends this machine's stdin with a command that goes to the control plane (a token piped in).

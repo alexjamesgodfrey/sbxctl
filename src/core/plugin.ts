@@ -649,6 +649,11 @@ export interface CommandContext extends ProfileContext {
    */
   readonly readStdin: () => Promise<string>
   /**
+   * Who runs the command, as their account name (the one their sandboxes are made by): on a
+   * control plane, the person signed in, not the user the control plane runs as.
+   */
+  readonly person: string
+  /**
    * A sandbox of the profile and its running instance, with this plugin's context for it.
    * `wake`: wake it when it is asleep (without introducing it to this machine's apps); otherwise
    * a sandbox that is asleep is null. Output of a wake goes to stderr. `admit`: and let this
