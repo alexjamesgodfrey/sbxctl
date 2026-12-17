@@ -275,7 +275,10 @@ for (const s of JSON.parse(await Bun.file(${JSON.stringify(harnessFile)}).text()
     expect((await call({ profile: "other", command: "sessions ls" }, token)).status).toBe(403)
     expect((await call({ argv: ["sessions", "ls", "-p", "other"] }, token)).status).toBe(400)
     expect((await call({ command: "sessions ls" }, signSandboxToken({ profile: "work", sandbox: "api", owner: "ada", bootId: "b1" }, "x".repeat(40)))).status).toBe(401)
-    expect((await fetch(`${api}/v1/run`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ command: "sessions ls" }) })).status).toBe(403)
+    // Answered as it goes (/v1/run) by the same rules: what a sandbox may run, and nothing else.
+    expect((await fetch(`${api}/v1/run`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ command: "sessions ls" }) })).status).toBe(200)
+    expect((await fetch(`${api}/v1/run`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ command: "ls" }) })).status).toBe(403)
+    expect((await fetch(`${api}/v1/sessions`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ command: "sessions ls" }) })).status).toBe(403)
     // A person (here: this machine, nobody signs in) can't store sessions as if a sandbox.
     const person = await fetch(`${api}/v1/call`, { method: "POST", body: JSON.stringify({ command: "sessions ingest", stdin: "{}" }) })
     expect(((await person.json()) as { stderr: string }).stderr).toContain("only a sandbox stores its sessions this way")
