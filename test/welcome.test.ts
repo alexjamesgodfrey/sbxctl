@@ -80,7 +80,7 @@ const makeCtx = (opts: {
     lends: [],
     forwards: [],
     clientPorts: [],
-    edge: { domains: [], hosts: [], secrets: [] },
+    edge: { domains: [], hosts: [], secrets: [], exchanges: [] },
     ...(opts.extraStarters ? { welcomeStarters: opts.extraStarters } : {}),
   },
   say: () => {},

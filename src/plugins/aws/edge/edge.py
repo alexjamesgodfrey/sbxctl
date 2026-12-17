@@ -19,6 +19,16 @@ It also gives each person their own GitHub token (SBX_GITHUB_DOMAINS, plugins/gi
 to GitHub whose credentials are a person's placeholder (sbx-gh-<account>) leaves with that
 person's token instead. Tokens come from the environment (SBX_GH_TOKEN_<ACCOUNT>, from provider
 secrets) or from /run/edge/people/<account>.json, written when someone connects.
+
+And it holds other services' tokens for the sandbox, got by token exchange (SBX_EDGE_EXCHANGES,
+EdgeExchange in sbxctl's plugin API): it asks the control plane for the sandbox's identity token
+(SBX_IDENTITY_URL, with its own SBX_EDGE_TOKEN, which the sandbox never has), trades it at the
+service's RFC 8693 token endpoint for the service's own short-lived token, and puts that in the
+header of every request to the exchange's domains, in place of what the sandbox sent. Tokens are
+kept in memory only, refreshed before they run out, and never logged. Each person is themselves:
+a request whose header holds a person's placeholder (an unsigned JWT, `<b64>.<b64>.placeholder`,
+whose `sbx_person` names them) is sent with that person's token, got with the edge token they were
+given when they connected (/run/edge/people/<person>.edge-token); anything else with the maker's.
 """
 
 from __future__ import annotations
@@ -48,6 +58,7 @@ import posixpath
 import re
 import ssl
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from urllib.parse import quote, unquote
 
@@ -309,10 +320,220 @@ class Credentials:
         log.info("assumed %s as %s until %s", self.role, self.session_name, self.expires.isoformat())
 
 
+# ---------------------------------------------------------------- token exchange
+
+TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
+JWT_TYPE = "urn:ietf:params:oauth:token-type:jwt"
+# A request whose body is at most this is read whole, so it can be sent again after a 401.
+MAX_RETRY_BODY = 1 << 20
+PEOPLE_DIR = os.environ.get("SBX_EDGE_PEOPLE_DIR", "/run/edge/people")
+PERSON_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+PLACEHOLDER_RE = re.compile(r"(?:^|\s)([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.placeholder\s*$")
+
+
+def _b64json(part: str) -> dict:
+    found = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    return found if isinstance(found, dict) else {}
+
+
+def placeholder_person(value: str) -> str | None:
+    """The person a placeholder in a header names (its `sbx_person`), or None."""
+    m = PLACEHOLDER_RE.search(value or "")
+    if not m:
+        return None
+    try:
+        person = _b64json(m.group(2)).get("sbx_person")
+    except (ValueError, TypeError):
+        return None
+    return person if isinstance(person, str) and PERSON_NAME_RE.fullmatch(person) else None
+
+
+def token_owner(edge_token: str) -> str:
+    """Whom an edge token acts for (its `owner`). Read, not checked: the control plane checks it."""
+    try:
+        owner = _b64json(edge_token.split(".")[1]).get("owner")
+    except (ValueError, TypeError, IndexError):
+        return ""
+    return owner if isinstance(owner, str) else ""
+
+
+class NoIdentity(Exception):
+    """A person with no edge token here: they have not connected to this sandbox."""
+
+
+def load_exchanges() -> list[dict]:
+    raw = os.environ.get("SBX_EDGE_EXCHANGES", "").strip()
+    if not raw:
+        return []
+    found = []
+    for one in json.loads(raw):
+        found.append({
+            "id": str(one["id"]),
+            "domains": [d.strip().lower().strip(".") for d in one["domains"] if d.strip()],
+            "tokenEndpoint": str(one["tokenEndpoint"]),
+            "audience": str(one["audience"]),
+            "header": str(one.get("header") or "Authorization"),
+            "format": str(one.get("format") or "Bearer {token}"),
+        })
+    return found
+
+
+def _why(status: int, text: str) -> str:
+    """What a failed answer says, without anything that could be a token: its error fields only."""
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return f"HTTP {status}"
+    if not isinstance(body, dict):
+        return f"HTTP {status}"
+    said = [str(body[k])[:200] for k in ("error", "error_description") if isinstance(body.get(k), str)]
+    return f"HTTP {status}" + (f": {' '.join(said)}" if said else "")
+
+
+class TokenSource:
+    """One exchange's token: the sandbox's identity from the control plane, traded at the service.
+    Kept in memory, refreshed in the background at 80% of its life, and at once after a 401."""
+
+    def __init__(self, exchange: dict, identity_url: str, edge_token, person: str = "", lazy: bool = False) -> None:
+        self.exchange = exchange
+        self.id = exchange["id"]
+        self.identity_url = identity_url
+        # The edge token, or how to read it (a person's file, which a new connection replaces).
+        self.edge_token = edge_token
+        self.person = person
+        # Not refreshed in the background (someone let in, who may have gone): got again on use
+        # once 80% of its life has passed.
+        self.lazy = lazy
+        self.token: str | None = None
+        self.expires_at = 0.0
+        self.refresh_at = 0.0
+        # How long before it runs out a token is no longer handed out.
+        self.margin = 15.0
+        self.lock = asyncio.Lock()
+
+    def header_value(self, token: str) -> str:
+        return self.exchange["format"].replace("{token}", token)
+
+    def _good(self) -> bool:
+        return self.token is not None and time.monotonic() < (self.refresh_at if self.lazy else self.expires_at - self.margin)
+
+    async def _fetch(self, session: ClientSession) -> None:
+        edge_token = self.edge_token() if callable(self.edge_token) else self.edge_token
+        async with session.post(
+            self.identity_url, json={"audience": self.exchange["audience"]},
+            headers={"Authorization": f"Bearer {edge_token}"}, allow_redirects=False,
+            timeout=ClientTimeout(total=20),
+        ) as r:
+            text = await r.text()
+            if r.status != 200:
+                raise RuntimeError(f"the control plane gave no identity token ({_why(r.status, text)})")
+            identity = json.loads(text)["token"]
+        form = {"grant_type": TOKEN_EXCHANGE, "subject_token": identity, "subject_token_type": JWT_TYPE}
+        async with session.post(self.exchange["tokenEndpoint"], data=form, allow_redirects=False, timeout=ClientTimeout(total=20)) as r:
+            text = await r.text()
+            if r.status != 200:
+                raise RuntimeError(f"{self.exchange['tokenEndpoint']} refused the exchange ({_why(r.status, text)})")
+            answer = json.loads(text)
+        token = answer.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise RuntimeError(f"{self.exchange['tokenEndpoint']} answered with no access_token")
+        life = float(answer.get("expires_in") or 300)
+        now = time.monotonic()
+        self.token = token
+        self.expires_at = now + life
+        self.refresh_at = now + life * 0.8
+        self.margin = min(15.0, life * 0.1)
+        log.info("exchange %s: token for %s for %ds", self.id, self.person or "the maker", int(life))
+
+    async def get(self, session: ClientSession) -> str:
+        if self._good():
+            return self.token  # type: ignore[return-value]
+        async with self.lock:
+            if not self._good():
+                await self._fetch(session)
+            return self.token  # type: ignore[return-value]
+
+    async def renew(self, session: ClientSession, stale: str | None = None) -> str:
+        """A new token, unless another was got since `stale` was handed out."""
+        async with self.lock:
+            if stale is not None and self.token != stale and self._good():
+                return self.token  # type: ignore[return-value]
+            await self._fetch(session)
+            return self.token  # type: ignore[return-value]
+
+    async def run(self, session: ClientSession) -> None:
+        """Get the token now (the edge starts warm), then again at 80% of each one's life."""
+        backoff = 2.0
+        while True:
+            wait = self.refresh_at - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(min(wait, 60))
+                continue
+            try:
+                await self.renew(session)
+                backoff = 2.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("exchange %s: %s (again in %ds)", self.id, e, int(backoff))
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 60.0)
+
+
+def person_edge_token(person: str) -> str:
+    try:
+        with open(os.path.join(PEOPLE_DIR, f"{person}.edge-token")) as f:
+            token = f.read().strip()
+    except OSError:
+        token = ""
+    if not token:
+        raise NoIdentity(person)
+    return token
+
+
+class Exchanges:
+    """Every exchange's tokens, one source per (exchange, person): the maker's from the boot's edge
+    token, warm and refreshed in the background; anyone else's from the edge token they were given."""
+
+    def __init__(self) -> None:
+        self.exchanges = load_exchanges()
+        self.url = os.environ.get("SBX_IDENTITY_URL", "")
+        self.token = os.environ.get("SBX_EDGE_TOKEN", "")
+        if self.exchanges and (not self.url or not self.token):
+            log.warning("exchanges %s are off: no SBX_IDENTITY_URL or SBX_EDGE_TOKEN", ",".join(e["id"] for e in self.exchanges))
+            self.exchanges = []
+        self.owner = token_owner(self.token)
+        self.sources: dict[tuple[str, str], TokenSource] = {
+            (one["id"], self.owner): TokenSource(one, self.url, self.token, self.owner) for one in self.exchanges
+        }
+
+    def makers(self) -> list[TokenSource]:
+        return [self.sources[(one["id"], self.owner)] for one in self.exchanges]
+
+    def exchange_for(self, host: str) -> dict | None:
+        host = host.rstrip(".").lower()
+        return next((one for one in self.exchanges if any(host == d or host.endswith("." + d) for d in one["domains"])), None)
+
+    def source(self, exchange: dict, person: str | None) -> TokenSource:
+        """The source for `person` (the maker when None or the maker). NoIdentity when that
+        person has no edge token here."""
+        if not person or person == self.owner:
+            return self.sources[(exchange["id"], self.owner)]
+        person_edge_token(person)  # NoIdentity now, not at the first fetch
+        key = (exchange["id"], person)
+        if key not in self.sources:
+            self.sources[key] = TokenSource(exchange, self.url, lambda: person_edge_token(person), person, lazy=True)
+        return self.sources[key]
+
+
 class Gateway:
     def __init__(self) -> None:
         self.creds = Credentials()
         self.session: ClientSession | None = None
+        self.exchanges = Exchanges()
+
+    def upstream_of(self, host: str) -> str:
+        return f"https://{host}"
 
     async def start(self) -> None:
         self.session = ClientSession(
@@ -338,7 +559,43 @@ class Gateway:
         body: object = request.content if request.body_exists else None
 
         m = AUTH_RE.search(auth)
-        if on_github(host):
+        exchange = self.exchanges.exchange_for(host)
+        retry = None
+        if exchange is not None:
+            # Another service's token, by exchange: whatever the sandbox put in the header goes,
+            # after saying whose it is.
+            m = None
+            name = exchange["header"]
+            person = placeholder_person(request.headers.get(name, ""))
+            try:
+                source = self.exchanges.source(exchange, person)
+            except NoIdentity:
+                return web.Response(status=401, text=f"sbx edge: {person} has no {exchange['id']} identity in this sandbox yet: connect to it from your machine (`sbx up NAME` or `sbx ssh NAME`), which gives the edge yours\n")
+            for k in list(out):
+                if k.lower() == name.lower():
+                    del out[k]
+            try:
+                attached = await source.get(self.session)  # type: ignore[arg-type]
+            except Exception as e:  # noqa: BLE001
+                log.warning("exchange %s: %s", source.id, e)
+                return web.Response(status=503, text=f"sbx edge: no {source.id} token for this sandbox: {e}\n")
+            out[name] = source.header_value(attached)
+            # A body small enough to keep is kept, so the request can go again after a 401.
+            retryable = not request.body_exists
+            if request.body_exists and request.content_length is not None and request.content_length <= MAX_RETRY_BODY:
+                body = await request.read()
+                retryable = True
+            if retryable:
+                async def retry() -> bool:
+                    try:
+                        fresh = await source.renew(self.session, attached)  # type: ignore[arg-type]
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("exchange %s: %s", source.id, e)
+                        return False
+                    out[name] = source.header_value(fresh)
+                    return True
+            service = f"exchange:{source.id}"
+        elif on_github(host):
             m = None
             if auth:
                 swapped, person = github_auth(auth)
@@ -384,11 +641,21 @@ class Gateway:
             service = "passthrough" if (m or presigned) else "-"
 
         assert self.session is not None
-        try:
-            async with self.session.request(
-                request.method, f"https://{host}{raw}", headers=out, data=body,
+        session = self.session
+
+        async def send():
+            return await session.request(
+                request.method, f"{self.upstream_of(host)}{raw}", headers=out, data=body,
                 allow_redirects=False, skip_auto_headers={"Accept-Encoding", "User-Agent", "Content-Type"},
-            ) as up:
+            )
+
+        try:
+            up = await send()
+            # A token we attached that the service no longer takes: a new one, and once more.
+            if up.status == 401 and retry is not None and await retry():
+                up.release()
+                up = await send()
+            try:
                 resp = web.StreamResponse(status=up.status, reason=up.reason)
                 for k, v in up.headers.items():
                     if k.lower() not in HOP:
@@ -397,8 +664,10 @@ class Gateway:
                 async for chunk in up.content.iter_any():
                     await resp.write(chunk)
                 await resp.write_eof()
-                log.info("%s %s %s%s -> %s", service, request.method, host, raw_path[:80], up.status)
-                return resp
+            finally:
+                up.release()
+            log.info("%s %s %s%s -> %s", service, request.method, host, raw_path[:80], up.status)
+            return resp
         except Exception as e:  # noqa: BLE001
             log.warning("upstream error %s %s: %s", host, raw_path[:80], e)
             return web.Response(status=502, text=f"sbx edge: upstream error: {e}\n")
@@ -432,6 +701,8 @@ async def main() -> None:
                 pass
 
         asyncio.create_task(_warm_github())
+    # Exchanged tokens are got now, so the sandbox's first request finds one waiting.
+    refreshing = [asyncio.create_task(source.run(gw.session)) for source in gw.exchanges.makers()]  # type: ignore[arg-type]  # noqa: F841
     log.info("ready ip=%s intercept=%s", ip, INTERCEPT)
     await asyncio.Event().wait()
 

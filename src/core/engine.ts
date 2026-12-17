@@ -339,7 +339,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const provider = yield* SandboxProvider
     const settings = profile.settings
     const plugins: ReadonlyArray<SandboxPlugin> = [base(), guest(), welcome(), ...profile.plugins]
-    const registry: Registry = { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], clientAddresses: [], welcomeStarters: [], edge: { domains: [], hosts: [], secrets: [] } }
+    const registry: Registry = { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], clientAddresses: [], welcomeStarters: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } }
     // The profile's own provider, or another one a sandbox of it can be made on (config.ts, onProvider).
     const own = providersOf(profile)[0]!.name === provider.name
     const controlUrl = profile.direct?.control?.url ?? profile.control?.url

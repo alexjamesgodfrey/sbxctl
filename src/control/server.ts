@@ -52,7 +52,8 @@ import { boardSettingsOf } from "../plugins/board/index.ts"
 import { gateway, gatewayKey, hostOf, SESSION_COOKIE, page as gatewayPage, type GatewaySocket } from "./gateway.ts"
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
-import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
+import { EDGE_USE, resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
+import { discoveryOf, jwksOf, normalIssuer, resolveOidcKey, signIdentityToken, identityRefusal } from "./sandbox-identity.ts"
 import { ALL_SCOPES, inputOf, operations, OpError, routeOf, SCOPES, type Kit, type OpContext, type Operation } from "./api/index.ts"
 import { openapiOf } from "./api/openapi.ts"
 import { profileRuns } from "./profile-runs.ts"
@@ -477,6 +478,9 @@ export const serve = (options: ServeOptions) => {
   let inProcess: ReturnType<typeof createInProcessRunner> | null = null
   let signingKey: string | undefined
   const getSigningKey = () => (signingKey ??= resolveSigningKey(sandboxSecret ? { secret: sandboxSecret } : {}))
+  // The key sandbox identity tokens are signed with (control/sandbox-identity.ts), made when first asked for.
+  let oidcKey: ReturnType<typeof resolveOidcKey> | undefined
+  const getOidcKey = () => (oidcKey ??= resolveOidcKey())
   const getTelemetryStore = (url?: string, retentionHours?: number) => {
     const resolvedUrl = resolveTelemetryDbUrl(url ?? options.telemetryDb)
     const effectiveRetention = retentionHours ?? options.telemetryRetentionHours
@@ -2198,6 +2202,11 @@ export const serve = (options: ServeOptions) => {
     return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host) ? `http://${host}` : `https://${host}`
   }
 
+  /** The issuer of sandbox identity tokens: SBX_OIDC_ISSUER, else where sandboxes reach this
+   * control plane (SBX_SANDBOX_CONTROL_URL, the profile's sandbox_url), else its own address. */
+  const issuerOf = (request: Request) =>
+    normalIssuer(process.env.SBX_OIDC_ISSUER?.trim() || process.env.SBX_SANDBOX_CONTROL_URL?.trim() || now.home.settings.sandboxControlUrl?.trim() || originOf(request))
+
   /** Where the grants of MCP clients' refresh tokens are kept: with the profiles, or (with nowhere for them) on this machine. */
   const grantsPath = join(STATE_DIR, "mcp-grants.json")
   const grantStore = (): GrantStore => {
@@ -2345,7 +2354,7 @@ export const serve = (options: ServeOptions) => {
    * A request. What is not an operation of the API (control/api, whose routes and MCP tools are
    * made from one list) is one of these ways in, each carrying what an operation can't: the
    * gateway's sandbox addresses and sign-in, the MCP endpoint and its OAuth server, the dashboard's
-   * pages, a sandbox's own reports and calls, a WebSocket carried to a sandbox's port, a profile's
+   * pages, a sandbox's own reports and calls, its edge's identity token and the keys that check it, a WebSocket carried to a sandbox's port, a profile's
    * board as the board itself serves it, and any command by its words (/v1/call, /v1/run).
    * `bun run lint` holds the routes here to that list (scripts/lint.ts, TRANSPORT_ROUTES).
    */
@@ -2362,6 +2371,15 @@ export const serve = (options: ServeOptions) => {
           "access-control-allow-origin": "*",
           "x-content-type-options": "nosniff",
         },
+      })
+    }
+    // The control plane as the issuer of sandbox identities (control/sandbox-identity.ts): what a
+    // service that trusts them reads to check their signatures.
+    if ((path === "/.well-known/openid-configuration" || path === "/.well-known/jwks.json") && !gate.claims(hostOf(request))) {
+      if (request.method !== "GET" && request.method !== "HEAD") return json({ error: `${request.method} ${path}: GET only` }, 405)
+      const document = path === "/.well-known/jwks.json" ? jwksOf(getOidcKey()) : discoveryOf(issuerOf(request))
+      return new Response(request.method === "HEAD" ? null : JSON.stringify(document), {
+        headers: { "content-type": "application/json", "cache-control": "public, max-age=300", "access-control-allow-origin": "*", "x-content-type-options": "nosniff" },
       })
     }
     await fresh()
@@ -2455,6 +2473,7 @@ export const serve = (options: ServeOptions) => {
       if (!token) throw new Refused(401, "missing telemetry bearer token")
       const claims = verifySandboxToken(token, getSigningKey())
       if (!claims) throw new Refused(401, "invalid or expired telemetry bearer token")
+      if (claims.use) throw new Refused(403, `a token for the ${claims.use} reports no telemetry: the sandbox reports with its own (/run/sbx/token)`)
       if (!now.profiles.has(claims.profile)) {
         throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
       }
@@ -2481,6 +2500,34 @@ export const serve = (options: ServeOptions) => {
       const receivedAt = new Date()
       await getTelemetryStore().ingest(claims, validated, receivedAt)
       return json({ ok: true, profile: claims.profile, sandbox: claims.sandbox, receivedAt: receivedAt.toISOString() })
+    }
+    // A sandbox's identity, signed for a service that trusts this control plane: asked for by the
+    // sandbox's edge sidecar with its own token (use "edge"), never by the sandbox itself.
+    if (path === "/v1/sandbox/identity-token") {
+      if (request.method !== "POST") return json({ error: `${request.method} ${path}: POST only` }, 405)
+      const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
+      if (!token) throw new Refused(401, "an identity token is asked for with the edge's token (Authorization: Bearer $SBX_EDGE_TOKEN)")
+      const claims = verifySandboxToken(token, getSigningKey())
+      if (!claims) throw new Refused(401, "the edge's token is not good here (it ran out, or another control plane signed it): the edge gets a new one when the sandbox wakes")
+      if (claims.use !== EDGE_USE) throw new Refused(403, "only a sandbox's edge sidecar asks for its identity token (with SBX_EDGE_TOKEN); the sandbox's own token cannot")
+      const profile = now.profiles.get(claims.profile)
+      if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
+      let body: Record<string, unknown>
+      try {
+        body = (await request.json()) as Record<string, unknown>
+        if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error("not an object")
+      } catch {
+        return json({ error: 'the body is { "audience": "<who the token is for>" }' }, 400)
+      }
+      const input = { audience: typeof body.audience === "string" ? body.audience : "", person: claims.owner, profile: profile.base || profile.name, sandbox: claims.sandbox }
+      const why = identityRefusal(input)
+      if (why) return json({ error: why }, 400)
+      // Only a sandbox that is still there. The person is the one the edge's token was signed
+      // for: its maker at boot, or someone let in to it since (plugins/aws, admit).
+      const found = (await sandboxesOf(profile)).find((one) => one.name === claims.sandbox)
+      if (!found) throw new Refused(403, `${claims.sandbox} is no longer a sandbox of profile ${claims.profile}`)
+      const emails = profile.auth?.emailsOf?.(claims.owner) ?? []
+      return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, getOidcKey()))
     }
     // An operation of the API, at its route.
     const routed = routeOf(ops(), request.method, path)
@@ -2516,6 +2563,7 @@ export const serve = (options: ServeOptions) => {
       if (bearer.startsWith("v1.")) {
         const claims = verifySandboxToken(bearer, getSigningKey())
         if (!claims) throw new Refused(401, "invalid or expired sandbox board token")
+        if (claims.use) throw new Refused(403, `a token for the ${claims.use} has no board: the sandbox uses its own (/run/sbx/token)`)
         if (claims.profile !== profileName) {
           throw new Refused(403, `sandbox board token is for profile ${claims.profile}, not ${profileName}`)
         }
@@ -2562,6 +2610,7 @@ export const serve = (options: ServeOptions) => {
     if (bearer.startsWith("v1.")) {
       const claims = verifySandboxToken(bearer, getSigningKey())
       if (!claims) throw new Refused(401, "this sandbox's token is not good here (it ran out, or another control plane signed it): the sandbox gets a new one when it wakes")
+      if (claims.use) throw new Refused(403, `a token for the ${claims.use} runs no commands: the sandbox uses its own (/run/sbx/token)`)
       if (path !== "/v1/call") throw new Refused(403, "a sandbox runs its commands with POST /v1/call, and nothing else")
       const profile = now.profiles.get(claims.profile)
       if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)

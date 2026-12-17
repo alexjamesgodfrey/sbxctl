@@ -7,6 +7,10 @@
  * can only do what a sandbox may: report telemetry (`POST /v1/telemetry/report`) and run the
  * commands a plugin marks `sandbox: true` (`POST /v1/call`), such as storing and searching
  * sessions. The in-sandbox `sbx` (src/guest) reads it from /run/sbx/token.
+ *
+ * A token may say what it is for (`use`). The sandbox's own has none. The edge sidecar's
+ * (plugins/aws, `SBX_EDGE_TOKEN`) says "edge": with it the edge asks for the sandbox's identity
+ * token (control/oidc.ts) and for nothing else, and the sandbox's own token cannot ask for that.
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
@@ -19,9 +23,14 @@ export interface SandboxTokenClaims {
   readonly sandbox: string
   readonly owner: string
   readonly bootId: string
+  /** What the token is for, when not the sandbox's own: "edge" for the edge sidecar's. */
+  readonly use?: string
   readonly iat: number
   readonly exp: number
 }
+
+/** The `use` of the edge sidecar's token. */
+export const EDGE_USE = "edge"
 
 const MIN_KEY_LENGTH = 16
 
@@ -76,6 +85,7 @@ export const signSandboxToken = (
     readonly sandbox: string
     readonly owner: string
     readonly bootId: string
+    readonly use?: string
     readonly ttlSeconds?: number
     readonly nowSeconds?: number
   },
@@ -92,6 +102,7 @@ export const signSandboxToken = (
     sandbox: input.sandbox,
     owner: input.owner,
     bootId: input.bootId,
+    ...(input.use ? { use: input.use } : {}),
     iat,
     exp: iat + ttl,
   }
@@ -138,7 +149,8 @@ export const verifySandboxToken = (token: string, key?: string, nowSeconds?: num
     typeof obj.iat !== "number" ||
     !Number.isFinite(obj.iat) ||
     typeof obj.exp !== "number" ||
-    !Number.isFinite(obj.exp)
+    !Number.isFinite(obj.exp) ||
+    (obj.use !== undefined && (typeof obj.use !== "string" || !obj.use))
   ) {
     return null
   }
@@ -151,6 +163,7 @@ export const verifySandboxToken = (token: string, key?: string, nowSeconds?: num
     sandbox: obj.sandbox,
     owner: obj.owner,
     bootId: obj.bootId,
+    ...(typeof obj.use === "string" ? { use: obj.use } : {}),
     iat: obj.iat,
     exp: obj.exp,
   }

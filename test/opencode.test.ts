@@ -21,7 +21,7 @@ const MORPH = {
   models: { "morph-kimik3": { name: "Kimi K3 (Morph)", tool_call: true } },
 }
 
-const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } })
 /** A plugin's own data about one sandbox, as the state database keeps it. */
 const data = () => {
   let kept: Record<string, unknown> = {}

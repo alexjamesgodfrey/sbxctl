@@ -8,19 +8,27 @@
  * Inside the sandbox a name-service module (nss_sbx.c) and /etc/hosts entries point AWS hostnames
  * at the sidecar, the CA's certificate is in the system trust store (`sbx init`), and the
  * environment holds placeholder keys only.
+ *
+ * The edge also holds other services' tokens for the sandbox, got by token exchange
+ * (`ctx.registry.edge.exchanges`, EdgeExchange): it asks the control plane for the sandbox's
+ * identity token with a token of its own (SBX_EDGE_TOKEN, use "edge"; the sandbox never sees it),
+ * trades it at the service for a short-lived token, and puts that on the sandbox's requests there.
  */
+import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { run } from "../../core/host.ts"
 import { fileStep } from "../../core/image.ts"
-import type { Capability, Finding, ImageSpec, ImageStep, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
-import { generateCa } from "./ca.ts"
+import type { Capability, EdgeExchange, Finding, ImageSpec, ImageStep, ProfileContext, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import { EDGE_USE, signSandboxToken } from "../../control/sandbox-token.ts"
+import { generateCa, permittedDomains, uncovered } from "./ca.ts"
 import edge from "./edge/edge.py" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 import nss from "./nss_sbx.c" with { type: "text" }
 import { setupRole, staticKeys, type Exec } from "./setup.ts"
 import { fitName } from "../../core/names.ts"
+import { account } from "../../core/shared.ts"
 
 export interface AwsOptions {
   /** An IAM role that trusts the provider's sidecar identity (`sbx aws-setup`). No stored keys. */
@@ -69,7 +77,57 @@ const EDGE_IMAGE: ImageSpec = {
 export const caCertificatePath = (ctx: ProfileContext) => join(ctx.profile.providerDir, "edge-ca.crt")
 
 /** The domains the edge handles: the profile's AWS ones and what other plugins ask for. */
-const edgeDomains = (ctx: ProfileContext, intercept: ReadonlyArray<string>) => [...new Set([...intercept, ...ctx.registry.edge.domains])]
+const edgeDomains = (ctx: ProfileContext, intercept: ReadonlyArray<string>) =>
+  [...new Set([...intercept, ...ctx.registry.edge.domains, ...ctx.registry.edge.exchanges.flatMap((one) => one.domains)])]
+
+/** The exchanges plugins asked for, checked: one id each, https endpoints, domains that are names. */
+const exchangesOf = (ctx: ProfileContext): EdgeExchange[] => {
+  const seen = new Set<string>()
+  return ctx.registry.edge.exchanges.map((one) => {
+    const refuse = (why: string): never => {
+      throw new Error(`profile ${ctx.profile.base}: the edge exchange ${JSON.stringify(one.id)} ${why}`)
+    }
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(one.id ?? "")) refuse("needs an id of lowercase letters, digits, _ and -")
+    if (seen.has(one.id)) refuse("is asked for twice")
+    seen.add(one.id)
+    if (!one.domains?.length || one.domains.some((d) => !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i.test(d) || d.includes(".."))) refuse(`has domains that are not host names: ${JSON.stringify(one.domains)}`)
+    if (!/^https:\/\//.test(one.tokenEndpoint ?? "")) refuse(`needs an https token endpoint, not ${JSON.stringify(one.tokenEndpoint)}`)
+    if (!one.audience) refuse("needs an audience")
+    if (one.format !== undefined && !one.format.includes("{token}")) refuse(`has a format without {token}: ${JSON.stringify(one.format)}`)
+    return {
+      id: one.id,
+      domains: one.domains.map((d) => d.toLowerCase().replace(/^\.+|\.+$/g, "")),
+      tokenEndpoint: one.tokenEndpoint,
+      audience: one.audience,
+      header: one.header ?? "Authorization",
+      format: one.format ?? "Bearer {token}",
+    }
+  })
+}
+
+/** How long an edge token is good for: as long as the provider lets the instance run. */
+const edgeTtl = (ctx: ProfileContext) => (ctx.provider.lifetimeLimit === false ? 7 * 86_400 : Math.max(ctx.settings.timeoutHours, 24) * 3600 + 3600)
+
+/** An edge token for `person` in this sandbox (control/sandbox-token.ts, use "edge"). */
+const edgeToken = (ctx: SandboxContext, person: string, bootId: string) =>
+  signSandboxToken({ profile: ctx.profile.name, sandbox: ctx.sandbox.name, owner: person, bootId, use: EDGE_USE, ttlSeconds: edgeTtl(ctx) })
+
+/** What the edge needs for its exchanges: them, its own token and where it asks for the sandbox's identity. */
+const exchangeEnv = (ctx: SandboxContext): Record<string, string> => {
+  const exchanges = exchangesOf(ctx)
+  if (!exchanges.length) return {}
+  const url = ctx.profile.sandboxUrl
+  if (!url) {
+    throw new Error(`profile ${ctx.profile.base}: ${exchanges.map((one) => one.id).join(", ")} ${exchanges.length > 1 ? "need" : "needs"} the sandbox's identity from a control plane, and this profile has none (its sandboxes are made from this machine): use it through \`sbx serve\`, or set [control] sandbox_url`)
+  }
+  // The maker's: what the sandbox itself runs acts as them. Others are let in later (admit).
+  const token = ctx.planning ? "<the edge's token for this boot>" : edgeToken(ctx, ctx.sandbox.owner ? account(ctx.sandbox.owner) : "", randomBytes(12).toString("hex"))
+  return {
+    SBX_EDGE_EXCHANGES: JSON.stringify(exchanges),
+    SBX_EDGE_TOKEN: token,
+    SBX_IDENTITY_URL: `${url}/v1/sandbox/identity-token`,
+  }
+}
 
 /** `aws`, with the runner of local commands (the `aws` CLI) given: tests pass a fake. */
 export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
@@ -94,6 +152,17 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
     return path
   }
 
+  /** The edge's domains the profile's CA can't sign for: one made before a plugin added them. */
+  const notCovered = (ctx: ProfileContext, certificate: string): string[] => {
+    try {
+      return uncovered(permittedDomains(readFileSync(certificate, "utf8")), edgeDomains(ctx, intercept))
+    } catch {
+      return []
+    }
+  }
+  const rotate = (ctx: ProfileContext, missing: ReadonlyArray<string>) =>
+    `profile ${ctx.profile.base}'s edge CA can't sign for ${missing.join(", ")} (it was made before a plugin added ${missing.length > 1 ? "them" : "it"} to the edge), so TLS to ${missing.length > 1 ? "those hosts" : "that host"} would fail in its sandboxes: run \`sbx init --rotate-ca ${ctx.profile.flags}\``
+
   return {
     id: "aws",
     kind: "credential",
@@ -106,10 +175,15 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
     },
     doctor: async (ctx): Promise<Finding[]> => {
       const at = ctx.profile.flags
+      const hasCa = await ctx.provider.hasSecret(caSecret)
+      const certificate = hasCa ? await caCertificate(ctx).catch(() => undefined) : undefined
+      const missing = certificate ? notCovered(ctx, certificate) : []
       const findings: Finding[] = [
-        (await ctx.provider.hasSecret(caSecret))
-          ? { level: "ok", label: "edge CA" }
-          : { level: "fix", label: "edge CA", fix: `sbx init ${at}` },
+        !hasCa
+          ? { level: "fix", label: "edge CA", fix: `sbx init ${at}` }
+          : missing.length
+            ? { level: "fix", label: `edge CA (does not cover ${missing.join(", ")})`, fix: `sbx init --rotate-ca ${at}` }
+            : { level: "ok", label: "edge CA" },
       ]
       if (roleArn) findings.push({ level: "ok", label: `AWS role ${roleArn.split("/").pop()}` })
       else if (await ctx.provider.hasSecret(secret)) findings.push({ level: "ok", label: "AWS static keys secret" })
@@ -204,6 +278,12 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       if (ctx.sandbox.firstBoot && !ctx.planning && !(await caCertificate(ctx))) {
         throw new Error(`profile ${ctx.profile.base} has no edge CA on ${ctx.provider.description} yet: run \`sbx init ${ctx.profile.flags}\` first`)
       }
+      // A CA that can't sign for every domain of the edge: a new sandbox is refused, a wake told.
+      if (!ctx.planning && existsSync(caCertificatePath(ctx))) {
+        const missing = notCovered(ctx, caCertificatePath(ctx))
+        if (missing.length && ctx.sandbox.firstBoot) throw new Error(rotate(ctx, missing))
+        if (missing.length) ctx.say(`warning: ${rotate(ctx, missing)}`)
+      }
       const domains = edgeDomains(ctx, intercept)
       const more: string[] = []
       for (const ask of ctx.registry.edge.secrets) more.push(...(await ask(ctx.sandbox, ctx.planning)))
@@ -231,6 +311,8 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
               ...(options.bedrock ? {} : { SBX_AWS_DENY: "bedrock" }),
               // With a role, the sidecar trades its own identity token for short-lived credentials.
               ...(roleArn ? { AWS_ROLE_ARN: roleArn } : {}),
+              // Other services' tokens, by token exchange with the sandbox's identity.
+              ...exchangeEnv(ctx),
             },
             secrets: [...new Set([caSecret, ...(roleArn ? [] : [secret]), ...more])],
             identityToken: roleArn !== undefined,
@@ -242,8 +324,20 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       }
     },
 
+    // A person let in to a running sandbox gets an edge token of their own there, so that a
+    // service the edge exchanges for knows them as themselves, not as the sandbox's maker.
+    admit: async (ctx, instance) => {
+      if (!exchangesOf(ctx).length || !ctx.profile.sandboxUrl) return
+      const person = account()
+      if (!ctx.sandbox.owner || person === account(ctx.sandbox.owner)) return
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(person)) return ctx.say(`warning: ${person} is not a name the edge can know you by, so services it exchanges tokens for see this sandbox's maker's identity only`)
+      const token = edgeToken(ctx, person, `admit-${randomBytes(9).toString("hex")}`)
+      const r = await instance.sidecarExec("edge", `mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/${person}.edge-token && chmod 600 /run/edge/people/${person}.edge-token`, { stdin: token })
+      if (r.code !== 0) ctx.say(`warning: couldn't give the edge your identity (${exchangesOf(ctx).map((one) => one.id).join(", ")}): ${r.stderr.trim().slice(-200)}`)
+    },
+
     guest: async (ctx) => ({
-      env: { SBX_INTERCEPT: edgeDomains(ctx, intercept).join(","), SBX_EDGE_HOSTS: [...awsStaticHosts(region), ...ctx.registry.edge.hosts].join(" ") },
+      env: { SBX_INTERCEPT: edgeDomains(ctx, intercept).join(","), SBX_EDGE_HOSTS: [...new Set([...awsStaticHosts(region), ...ctx.registry.edge.hosts, ...ctx.registry.edge.exchanges.flatMap((one) => one.domains)])].join(" ") },
       // Also given at boot, not only baked into the image: a sandbox whose snapshot predates the
       // plugin, or a rotated CA, is brought up to date by the boot step.
       files: [

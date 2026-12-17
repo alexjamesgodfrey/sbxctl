@@ -2087,6 +2087,18 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   Statically linked Go binaries skip NSS, so common endpoints for the region are also listed in
   `/etc/hosts`. Anything that bypasses both reaches AWS with placeholder keys and fails.
   Not supported yet: presigned URLs made inside the sandbox, and S3's signed streaming uploads.
+- **Services that trust the sandbox itself (token exchange)**: a plugin can ask the edge for a
+  service's own token, got for each sandbox and never stored (`EdgeExchange`,
+  [docs/plugins.md](docs/plugins.md#the-edge)). The control plane is then an OpenID Connect issuer:
+  it signs each sandbox a five-minute identity token (`sub` = `sbx:<person>:<profile>/<sandbox>`,
+  `sbx_emails` the addresses `[auth]` lists for that person, EdDSA, keys at
+  `<issuer>/.well-known/jwks.json`), which only the sandbox's edge sidecar can ask
+  for (`POST /v1/sandbox/identity-token`, with a token of its own that the sandbox never has). The
+  edge trades it at the service (RFC 8693) for a short-lived token, and puts that on the sandbox's
+  requests there in place of the placeholder the sandbox sent. The issuer is `SBX_OIDC_ISSUER`, else
+  the address sandboxes reach the control plane at (`SBX_SANDBOX_CONTROL_URL`, `[control]
+  sandbox_url`); its key is `SBX_OIDC_KEY` (an Ed25519 PEM), `SBX_OIDC_KEY_FILE`, or one made once in
+  `<state>/control/oidc-signing.pem`. Control planes behind one issuer share the key.
 - **Anthropic (optional)**: with `[claude] auth = "api-key"`, the egress policy sets the key as
   `x-api-key` on requests to api.anthropic.com (`sbx secret anthropic -p P`); Claude Code in the
   sandbox sends a placeholder in its place.

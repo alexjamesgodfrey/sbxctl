@@ -12,9 +12,10 @@ import { join } from "node:path"
 import { parseArgs } from "node:util"
 import { run, type RunResult } from "../src/core/host.ts"
 import type { Awaitable, Capability, CommandContext, Finding, ProfileContext, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
-import { constrainedDomains, generateCa } from "../src/plugins/aws/ca.ts"
+import { constrainedDomains, generateCa, permittedDomains, uncovered } from "../src/plugins/aws/ca.ts"
 import { aws, awsStaticHosts, awsWith, type AwsOptions } from "../src/plugins/aws/index.ts"
 import { trustPolicy, type Exec } from "../src/plugins/aws/setup.ts"
+import { verifySandboxToken } from "../src/control/sandbox-token.ts"
 
 const scratch = mkdtempSync(join(tmpdir(), "sbx-aws-test-"))
 // CA generation works in the system's temporary directory. Give it one of our own, so that what
@@ -92,7 +93,7 @@ const fakeProfile = (options: { dir?: string; secrets?: string[]; capabilities?:
         return IDENTITY
       },
     },
-    registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } },
+    registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } },
     say: (message) => void said.push(message),
   }
   return { ctx, said, put, identityOf }
@@ -301,6 +302,46 @@ print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazon
       { kind: "boot", order: 10, name: "aws", script: readFileSync(join(import.meta.dir, "../src/plugins/aws/guest/boot.sh"), "utf8") },
       { kind: "off", name: "aws", script: readFileSync(join(import.meta.dir, "../src/plugins/aws/guest/off.sh"), "utf8") },
     ])
+  })
+
+  test("exchanges: their domains go through the edge, which gets them, its own token and where to ask for the sandbox's identity", async () => {
+    const { ctx } = fakeProfile()
+    const served: ProfileContext = { ...ctx, profile: { ...ctx.profile, sandboxUrl: "https://sbx.example.com" } }
+    served.registry.edge.domains.push("github.com")
+    served.registry.edge.exchanges.push({ id: "spandrel", domains: ["spandrel.test", "auth.spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/v1/agents/token-exchange", audience: "https://auth.spandrel.test" })
+    const p = plugin({ region: "us-west-2" })
+    const edge = (await plain(p.sandbox!({ ...sandboxOf(served), sandbox: { ...sandboxOf(served).sandbox, owner: "ada" } }))).sidecars![0]!
+    expect(edge.env!.SBX_INTERCEPT).toBe("amazonaws.com,github.com,spandrel.test,auth.spandrel.test")
+    // Only the plugins' GitHub domains are GitHub's.
+    expect(edge.env!.SBX_GITHUB_DOMAINS).toBe("github.com")
+    expect(JSON.parse(edge.env!.SBX_EDGE_EXCHANGES!)).toEqual([
+      { id: "spandrel", domains: ["spandrel.test", "auth.spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/v1/agents/token-exchange", audience: "https://auth.spandrel.test", header: "Authorization", format: "Bearer {token}" },
+    ])
+    expect(edge.env!.SBX_IDENTITY_URL).toBe("https://sbx.example.com/v1/sandbox/identity-token")
+    const claims = verifySandboxToken(edge.env!.SBX_EDGE_TOKEN!)
+    expect(claims).toMatchObject({ profile: "work", sandbox: "api", owner: "ada", use: "edge" })
+    // The sandbox resolves them to the edge, and is given no token.
+    const guest = await plain(p.guest!(sandboxOf(served)))
+    expect(guest.env!.SBX_INTERCEPT).toBe("amazonaws.com,github.com,spandrel.test,auth.spandrel.test")
+    expect(guest.env!.SBX_EDGE_HOSTS!.split(" ")).toEqual(expect.arrayContaining(["spandrel.test", "auth.spandrel.test"]))
+    expect(JSON.stringify(guest)).not.toContain(edge.env!.SBX_EDGE_TOKEN!)
+    // A plan holds no real token.
+    expect((await plain(p.sandbox!(sandboxOf(served, { planning: true })))).sidecars![0]!.env!.SBX_EDGE_TOKEN).toBe("<the edge's token for this boot>")
+  })
+
+  test("exchanges need a control plane, and are checked", async () => {
+    const { ctx } = fakeProfile()
+    ctx.registry.edge.exchanges.push({ id: "spandrel", domains: ["spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/x", audience: "a" })
+    await expect(plain(plugin().sandbox!(sandboxOf(ctx)))).rejects.toThrow(/control plane/)
+    const served: ProfileContext = { ...ctx, profile: { ...ctx.profile, sandboxUrl: "https://sbx.example.com" } }
+    served.registry.edge.exchanges[0] = { id: "spandrel", domains: ["spandrel.test"], tokenEndpoint: "http://auth.spandrel.test/x", audience: "a" }
+    await expect(plain(plugin().sandbox!(sandboxOf(served)))).rejects.toThrow(/https token endpoint/)
+    served.registry.edge.exchanges[0] = { id: "spandrel", domains: ["spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/x", audience: "a" }
+    served.registry.edge.exchanges.push(served.registry.edge.exchanges[0])
+    await expect(plain(plugin().sandbox!(sandboxOf(served)))).rejects.toThrow(/twice/)
+    // Without any, nothing of them.
+    const { ctx: plainCtx } = fakeProfile()
+    expect(Object.keys((await plain(plugin().sandbox!(sandboxOf({ ...plainCtx, profile: { ...plainCtx.profile, sandboxUrl: "https://sbx.example.com" } })))).sidecars![0]!.env!)).not.toContain("SBX_EDGE_TOKEN")
   })
 
   test("image: the name-service module, and the CA certificate once the profile has one", () => {
@@ -539,6 +580,70 @@ describe("doctor", () => {
     expect(missing.label).toBe("AWS static keys secret")
     expect(missing.fix).toContain("sbx aws-setup -p work --aws-profile")
     expect(missing.fix).toContain("sbx secret aws -p work --aws-profile")
+  })
+})
+
+// ---------------------------------------------------------------- exchanges and the CA
+
+describe("an edge whose domains grow", () => {
+  const SPANDREL = { id: "spandrel", domains: ["auth.spandrel.test"], tokenEndpoint: "https://auth.spandrel.test/token", audience: "https://auth.spandrel.test" }
+  const served = (secrets: string[] = ["sbx-edge-ca"]) => {
+    const made = fakeProfile({ secrets })
+    const ctx: ProfileContext = { ...made.ctx, profile: { ...made.ctx.profile, sandboxUrl: "https://sbx.example.com" } }
+    return { ...made, ctx }
+  }
+
+  test("init makes a CA that covers the exchanges' domains", async () => {
+    const { ctx, put } = served([])
+    ctx.registry.edge.exchanges.push(SPANDREL)
+    await invoke(plugin(), "init", [], ctx)
+    expect(permittedDomains(put[0]!.values.SBX_CA_CERT!)).toEqual(["amazonaws.com", "auth.spandrel.test"])
+  })
+
+  test("a CA made before them: a new sandbox is refused, a wake is told, and doctor says to rotate it", async () => {
+    const { ctx, said } = served()
+    mkdirSync(ctx.profile.dir, { recursive: true })
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["amazonaws.com"])).certificate)
+    ctx.registry.edge.exchanges.push(SPANDREL)
+    const p = plugin()
+    await expect(plain(p.sandbox!(sandboxOf(ctx, { firstBoot: true })))).rejects.toThrow("profile work's edge CA can't sign for auth.spandrel.test (it was made before a plugin added it to the edge), so TLS to that host would fail in its sandboxes: run `sbx init --rotate-ca -p work`")
+    await plain(p.sandbox!(sandboxOf(ctx)))
+    expect(said.join("\n")).toContain("warning: profile work's edge CA can't sign for auth.spandrel.test")
+    expect((await plain(p.doctor!(ctx)))[0]).toEqual({ level: "fix", label: "edge CA (does not cover auth.spandrel.test)", fix: "sbx init --rotate-ca -p work" })
+    // Once rotated, all is well.
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["amazonaws.com", "spandrel.test"])).certificate)
+    expect((await plain(p.sandbox!(sandboxOf(ctx, { firstBoot: true })))).sidecars).toHaveLength(1)
+    expect((await plain(p.doctor!(ctx)))[0]).toEqual({ level: "ok", label: "edge CA" })
+  })
+
+  test("the permitted names are read from the certificate; one without a constraint covers all", async () => {
+    const { certificate } = await generateCa(["amazonaws.com", "github.com"])
+    expect(permittedDomains(certificate)).toEqual(["amazonaws.com", "github.com"])
+    expect(uncovered(["amazonaws.com", "github.com"], ["sts.amazonaws.com", "github.com", "api.github.com.evil.example", "x.spandrel.test"])).toEqual(["api.github.com.evil.example", "x.spandrel.test"])
+    expect(uncovered(null, ["anything.example"])).toEqual([])
+  })
+
+  test("admit: a person let in gets an edge token of their own in the edge; the maker, and a profile without exchanges, none", async () => {
+    const { ctx } = served()
+    const runs: Array<{ command: string; stdin?: string }> = []
+    const instance = { id: "i-1", sidecarExec: async (_sidecar: string, command: string, opts?: { stdin?: string }) => (runs.push({ command, ...(opts?.stdin ? { stdin: opts.stdin } : {}) }), { code: 0, stdout: "", stderr: "" }) } as never
+    const sandboxOwnedBy = (owner: string) => ({ ...sandboxOf(ctx), sandbox: { ...sandboxOf(ctx).sandbox, owner } })
+    const was = process.env.SBX_USER
+    process.env.SBX_USER = "bo"
+    try {
+      await plain(plugin().admit!(sandboxOwnedBy("ada"), instance))
+      expect(runs).toEqual([])
+      ctx.registry.edge.exchanges.push(SPANDREL)
+      await plain(plugin().admit!(sandboxOwnedBy("bo"), instance))
+      expect(runs).toEqual([])
+      await plain(plugin().admit!(sandboxOwnedBy("ada"), instance))
+      expect(runs).toHaveLength(1)
+      expect(runs[0]!.command).toBe("mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/bo.edge-token && chmod 600 /run/edge/people/bo.edge-token")
+      expect(verifySandboxToken(runs[0]!.stdin!)).toMatchObject({ profile: "work", sandbox: "api", owner: "bo", use: "edge" })
+    } finally {
+      if (was === undefined) delete process.env.SBX_USER
+      else process.env.SBX_USER = was
+    }
   })
 })
 
