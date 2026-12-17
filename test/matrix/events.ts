@@ -56,6 +56,8 @@ export interface CellResult {
   /** The provider's words, for a refused cell (or a cell that failed by being refused). */
   readonly refusal?: { readonly message: string; readonly plugin?: string; readonly needs?: string }
   readonly plan?: PlanOutline
+  /** What the sandbox asked its provider for (a live cell): what its cost is reckoned from. */
+  readonly resources?: { readonly cpu: number; readonly memoryMiB: number }
 }
 
 export interface MatrixInfo {

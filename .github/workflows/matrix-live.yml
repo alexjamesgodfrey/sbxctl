@@ -60,22 +60,22 @@ jobs:
           echo "SBX_MATRIX_MODAL_PROFILE=ci" >> "$GITHUB_ENV"
           if [ -n "${MODAL_ENVIRONMENT:-}" ]; then echo "SBX_MATRIX_MODAL_ENV=${MODAL_ENVIRONMENT}" >> "$GITHUB_ENV"; fi
 
-      - name: Run the live cells
+      # The run, its film and the report of both (test/matrix/report.ts): live.html, live.jsonl, live.mp4.
+      - name: Run the live cells and report them
         id: live
         env:
           SBX_MATRIX_DOCKER: ${{ inputs.docker && '1' || '' }}
         run: |
           set +e
-          args=(--tier live --events)
+          args=(--tier live --out live.html)
           if [ -n "${{ inputs.only }}" ]; then args+=(--only "${{ inputs.only }}"); fi
-          bun test/matrix/run.ts "${args[@]}" > live.jsonl
+          CHROME=$(command -v google-chrome || command -v chromium) bun test/matrix/report.ts "${args[@]}"
           echo "exit_code=$?" >> "$GITHUB_OUTPUT"
 
-      - name: Film it
+      - name: Summary
         if: always()
         run: |
           [ -s live.jsonl ] || exit 0
-          CHROME=$(command -v google-chrome || command -v chromium) bun test/matrix/view.ts --from live.jsonl --export live.mp4 || true
           bun -e '
             const events = (await Bun.file("live.jsonl").text()).split("\n").filter(Boolean).map((l) => JSON.parse(l))
             const cells = events.filter((e) => e.type === "cell").map((e) => e.cell)
@@ -92,6 +92,7 @@ jobs:
         with:
           name: matrix-live
           path: |
+            live.html
             live.jsonl
             live.mp4
           if-no-files-found: warn

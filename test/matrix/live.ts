@@ -215,6 +215,7 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
     const pluginIds = stack.plugins(world, providerId).map((p) => p.id)
     const states = new Map<string, CellPlugin["state"]>(pluginIds.map((p) => [p, "waiting"]))
     let failed = false
+    let resources: CellResult["resources"]
     /** The run was stopped: this cell goes no further than `sbx rm`. */
     const halted = () => {
       if (!stopping) return false
@@ -223,6 +224,14 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
       return true
     }
     try {
+      // What it will ask the provider for, which is what it costs by.
+      const planned = await sbx(["plan", name, "-p", profile, "--json"], 120)
+      try {
+        const r = (JSON.parse(planned.out) as { resources?: { cpu: number; memoryMiB: number } }).resources
+        if (r) resources = { cpu: r.cpu, memoryMiB: r.memoryMiB }
+      } catch {
+        // No plan: the cost isn't reckoned, the cell goes on.
+      }
       alive.set(name, profile)
       const up = await sbx(["up", name, "-p", profile, "--no-open", "--json"], 40 * 60)
       if (!check("created", "made and booted", up.code === 0, up.code === 0 ? `${(up.ms / 1000).toFixed(1)} s` : why(up))) {
@@ -273,6 +282,7 @@ export const runLive = async (options: LiveOptions = {}): Promise<MatrixReport> 
         t1: now(),
         plugins: pluginIds.map((p) => ({ id: p, factory: p, state: states.get(p)! })),
         checks,
+        ...(resources ? { resources } : {}),
       }
       results.push(result)
       emit({ type: "cell", cell: result })
