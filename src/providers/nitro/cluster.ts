@@ -66,6 +66,10 @@ import {
 } from "./types.ts"
 import { escapeJsonPointer, fail, k8sName, lastLine, settled, type KubeObject } from "./util.ts"
 
+/** NO_PROXY entries for the names an edge intercepts (its SBX_INTERCEPT, "!" for those it leaves alone). */
+export const edgeNoProxy = (intercept: string | undefined): string[] =>
+  (intercept ?? "").split(",").map((d) => d.trim().replace(/^\*?\./, "")).filter((d) => d && !d.startsWith("!"))
+
 export { restoreBlobKeys, type BlobCacheInfo, type BootStream, type DirectRestoreLayer, type SharedProxyInfo }
 
 type ExecOptions = { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }
@@ -1871,6 +1875,10 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           ".svc",
           sharedProxyInfo.snapshotSvcIp ?? "",
           ...(edgeSidecar && sharedProxyInfo.edgeSvcIp ? [sharedProxyInfo.edgeSvcIp] : []),
+          // The names the edge intercepts are reached at the edge, never through this proxy: it
+          // would tunnel them to the real service, past the edge and what it adds (a token from an
+          // exchange, AWS signatures). Clients match NO_PROXY by name, not by the address it resolves to.
+          ...(edgeSidecar ? edgeNoProxy(edgeSidecar.env?.SBX_INTERCEPT) : []),
           perPodEgressIp,
           ...customSidecars.flatMap((side) => {
             const ip = serviceIps.get(`${pod}-${k8sName(side.name)}`)
