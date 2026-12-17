@@ -16,7 +16,7 @@ import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type
 import { currentRequestContext, envOf, readStdinText } from "./core/context.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
-import { isGitCloneMode, publishedPorts, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
+import { EXTERNAL, isExternalCommand, isGitCloneMode, publishedPorts, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
 import { gatewayUrls } from "./control/gateway.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "./core/provider.ts"
@@ -533,10 +533,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     throw fail(`usage: ${prog} config path [--json] | ${prog} config check [--json] | ${prog} config aws-profile [NAME] [--unset] [--json] | ${prog} config import FILE [--repo R] [--replace] [--dry-run] [--json] | ${prog} config setup`)
   }
 
-  // Every command there is. With a configuration, also those of the profile's plugins.
-  if (command === "commands") {
-    const v = values({ json: { type: "boolean" } }).values
-    let from: { profile: string; commands: Array<{ name: string; args: string; summary: string; plugin: string; options: string[] }> } | undefined
+  // The commands a profile's plugins and providers add: those this machine loads, and, through a
+  // control plane, those of plugins only it loads (it keeps `[plugins]` to itself), as it lists
+  // them. An external plugin's are under `sbx external` (EXTERNAL), wherever it is loaded.
+  type Listed = { name: string; args: string; summary: string; plugin: string; options: string[]; external: boolean }
+  const pluginCommandsOf = async (): Promise<{ from?: { profile: string; commands: Listed[] }; note?: string }> => {
+    let from: { profile: string; commands: Listed[] } | undefined
     let note: string | undefined
     try {
       const loaded = await resolveRoot(host)
@@ -546,17 +548,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         profile: profileName,
         commands: addedCommands(loaded.profile(profileName))
           .filter((c) => !c.internal)
-          .map((c) => ({ name: c.name, args: c.positionals ?? "", summary: c.summary, plugin: c.plugin, options: Object.keys(c.options ?? {}).map((o) => `--${o}`) })),
+          .map((c) => ({ name: c.name, args: c.positionals ?? "", summary: c.summary, plugin: c.plugin, options: Object.keys(c.options ?? {}).map((o) => `--${o}`), external: isExternalCommand(c.name) })),
       }
-      // Through a control plane, the profile may have plugins only the control plane loads (it
-      // keeps `[plugins]` to itself): their commands are listed too, as it lists them.
       const controlUrl = controlOff() ? undefined : (loaded.handed?.[profileName] ?? loaded.profile(profileName).control?.url)
       if (controlUrl) {
         try {
           const { commandsAt } = await import("./control/client.ts")
           const there = await commandsAt(controlUrl, profileName)
           const known = new Set(from.commands.map((c) => c.name))
-          from.commands.push(...(there.pluginCommands ?? []).filter((c) => !known.has(c.name)))
+          for (const c of there.pluginCommands ?? []) {
+            if (!known.has(c.name)) from.commands.push({ name: c.name, args: c.args, summary: c.summary, plugin: c.plugin, options: c.options, external: isExternalCommand(c.name) })
+          }
         } catch (e) {
           note = `the commands of plugins only the control plane loads are not listed: ${text(e)}`
         }
@@ -564,6 +566,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     } catch (e) {
       note = `the commands of a profile's plugins are not listed: ${text(e)}`
     }
+    return { ...(from ? { from } : {}), ...(note ? { note } : {}) }
+  }
+
+  // Every command there is. With a configuration, also those of the profile's plugins.
+  if (command === "commands") {
+    const v = values({ json: { type: "boolean" } }).values
+    const { from, note } = await pluginCommandsOf()
     if (v.json) {
       printJson({ commands: COMMANDS, ...(from ? { profile: from.profile, pluginCommands: from.commands } : { profile: null, pluginCommands: [] }), ...(note ? { note } : {}) })
       return 0
@@ -572,6 +581,26 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     if (from?.commands.length) {
       console.log(`\nfrom profile ${from.profile}'s plugins`)
       for (const c of from.commands) console.log(commandLine({ name: c.name, args: [c.args, ...c.options.map((o) => `[${o}]`)].filter(Boolean).join(" "), summary: c.summary }))
+    }
+    if (note) say(note)
+    return 0
+  }
+
+  // `sbx external` alone: the commands of the profile's external plugins. With words after it,
+  // it is one of them, run below as any plugin's command is.
+  if (command === "external" && !rest.some((word) => !word.startsWith("-"))) {
+    const v = values({ json: { type: "boolean" } }).values
+    const { from, note } = await pluginCommandsOf()
+    if (!from) throw fail(note ?? "the configuration did not load")
+    const theirs = from.commands.filter((c) => c.external)
+    if (v.json) {
+      printJson({ profile: from.profile, commands: theirs, ...(note ? { note } : {}) })
+      return 0
+    }
+    if (!theirs.length) say(`profile ${from.profile} has no external plugin with commands (\`${prog} plugin ls\` lists its external plugins)`)
+    else {
+      console.log(`the commands of profile ${from.profile}'s external plugins`)
+      for (const c of theirs) console.log(commandLine({ name: c.name, args: [c.args, ...c.options.map((o) => `[${o}]`)].filter(Boolean).join(" "), summary: `${c.summary} (${c.plugin})` }))
     }
     if (note) say(note)
     return 0
@@ -3330,6 +3359,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     const spaced = /\s/.test(command) ? " It was given as one word: a command and its options are separate arguments." : ""
     // The first word of some of the profile's plugin commands, with nothing that matches after it.
     // sbx's own commands of that first word (`secret set`), then the profile's plugins' (`secret github`).
+    // `sbx external ...` that none of the plugins this machine loads has: through a control plane,
+    // one of a plugin only it loads (it keeps `[plugins]` to itself), its to run or refuse.
+    if (command === "external") {
+      if (control) return forward()
+      const options = rest.findIndex((word) => word.startsWith("-"))
+      const typed = [EXTERNAL, ...rest.slice(0, options < 0 ? rest.length : options)].join(" ")
+      const near = commands.filter((c) => !c.internal && c.name.startsWith(`${typed} `)).map((c) => `\`${prog} ${c.name}\``)
+      if (near.length) process.stderr.write(`${prog}: \`${prog} ${typed}\` is ${near.join(", ")}: say which. \`${prog} external\` lists what each does\n`)
+      else process.stderr.write(`${prog}: profile ${profileName} has no external command "${typed.slice(EXTERNAL.length + 1)}": \`${prog} external\` lists those of its external plugins\n`)
+      return 2
+    }
     const family = [...COMMANDS.filter((c) => c.name.includes(" ") && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``), ...commands.filter((c) => !c.internal && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``)]
     if (family.length) {
       process.stderr.write(`${prog}: \`${prog} ${command}\` is ${family.join(", ")}: say which. \`${prog} commands\` lists what each does\n`)
@@ -3354,9 +3394,22 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       process.stderr.write(`${prog}: \`${prog} ${command}\` comes with ${off.of}, which is off in profile ${profileName}: \`${prog} profile set ${profileName} ${off.setting} ${off.on}\` turns it on, which is the person's decision\n`)
       return 2
     }
-    // A profile used through a control plane may have plugins this machine never loads (the
-    // control plane keeps `[plugins]` to itself): their commands are its to run or refuse.
-    if (control && !off) return forward()
+    // An external plugin's command typed without `external` before it: say how it is run. Its
+    // plugin may be one only the profile's control plane loads, so it is asked too.
+    let externals = commands.filter((c) => !c.internal && isExternalCommand(c.name)).map((c) => c.name)
+    if (control && !controlOff()) {
+      try {
+        const { commandsAt } = await import("./control/client.ts")
+        externals = [...externals, ...((await commandsAt(control.url, profileName)).pluginCommands ?? []).map((c) => c.name).filter(isExternalCommand)]
+      } catch {
+        // Not reached: it is an unknown command as far as this machine can tell.
+      }
+    }
+    const theirs = [...new Set(externals.filter((name) => name.split(" ")[1] === command))].map((name) => `\`${prog} ${name}\``)
+    if (theirs.length) {
+      process.stderr.write(`${prog}: \`${prog} ${command}\` is an external plugin's: ${theirs.join(", ")}. An external plugin's commands are run under \`${prog} external\`, which lists them\n`)
+      return 2
+    }
     process.stderr.write(`${prog}: unknown command "${command}".${spaced}${meant(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
     return 2
   }

@@ -35,7 +35,7 @@ import { parse } from "smol-toml"
 import pkg from "../../package.json" with { type: "json" }
 import { COMPILED } from "./build.ts"
 import { expandHome, say, STATE_DIR } from "./host.ts"
-import type { PluginKind, SandboxPlugin } from "./plugin.ts"
+import { EXTERNAL, isExternalCommand, type PluginKind, type SandboxPlugin } from "./plugin.ts"
 import { SbxError } from "./provider.ts"
 
 export const SBXCTL_VERSION: string = pkg.version
@@ -1471,7 +1471,25 @@ export const resolvePluginFromModule = (
       message: `plugin ${name} (${spec.source}): ${PLUGIN_MANIFEST_FILE} declares id "${manifest.id}", but the loaded plugin returned id "${plugin.id}"`,
     })
   }
-  return plugin
+  return asExternal(plugin)
+}
+
+/**
+ * The plugin with its commands under `sbx external` (EXTERNAL): `acme auth` becomes `external acme
+ * auth`, and so do the commands its UI actions name. A copy, with the plugin's own prototype, so
+ * that the module's object (shared by every profile that loads it) is left as it is.
+ */
+export const asExternal = (plugin: SandboxPlugin): SandboxPlugin => {
+  if (!plugin.commands?.length) return plugin
+  const named = (name: string) => (isExternalCommand(name) ? name : `${EXTERNAL} ${name}`)
+  const own = new Set(plugin.commands.map((c) => c.name))
+  const descriptors = Object.getOwnPropertyDescriptors(plugin) as Record<string, PropertyDescriptor>
+  descriptors.commands = { value: plugin.commands.map((c) => ({ ...c, name: named(c.name) })), enumerable: true, writable: false, configurable: true }
+  if (plugin.ui?.actions?.length) {
+    const ui = { ...plugin.ui, actions: plugin.ui.actions.map((a) => (typeof a?.command === "string" && own.has(a.command) ? { ...a, command: named(a.command) } : a)) }
+    descriptors.ui = { value: ui, enumerable: true, writable: false, configurable: true }
+  }
+  return Object.create(Object.getPrototypeOf(plugin) as object | null, descriptors) as SandboxPlugin
 }
 
 /**

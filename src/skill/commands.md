@@ -79,7 +79,8 @@ command fails and says which there are.
 | `sbx whoami [URL]` | who the profile's control plane (or the one at `URL`) takes the person to be, and whether this machine is signed in to it. Fails, saying so, for a profile without one | `--json`: `{ url, person, email, admin, signedIn, kept }`; `kept.expiresAt` is when this machine's token ends, in seconds since 1970, and `kept.renews` whether it renews by itself |
 | `sbx login [URL] [--token-stdin] [--no-open]` | sign in to the profile's control plane. It prints where to sign in and waits for a person to do so in a browser: the person runs it, never you | `--json` |
 | `sbx logout [URL]` | forget this machine's sign-in. The person's decision | `--json`: `{ url, signedOut }` |
-| `sbx commands` | every command | `--json` |
+| `sbx commands` | every command | `--json`: `{ commands, profile, pluginCommands: [{ name, args, summary, plugin, options, external }], note? }`; `external`: an external plugin's, whose `name` starts with `external` |
+| `sbx external` | the commands of the profile's external plugins: those loaded on this machine and, through a control plane, those only it loads. Each is run as `sbx external NAME ...` (its options, `--help`, and `--stdin` as for any plugin's), and through a control plane it is run there | `--json`: `{ profile, commands: [{ name, args, summary, plugin, options, external }], note? }`; `note`: the control plane was not reached |
 | `sbx version` | which sbxctl this is | `--json` |
 | `sbx bridge [--stdio]` | serve JSON-RPC 2.0 over stdin and stdout for programmatic SDK clients (runs until closed: not for a task) | |
 | `sbx skill show [TOPIC]` | the guide; a topic of it: `commands`, `profiles`, `schedules`, `images`, `config` | text |
@@ -93,7 +94,7 @@ command fails and says which there are.
 | `sbx serve [--host H] [--port N] [--telemetry-db URL] [--sessions-db URL] [--board-dir DIR] [--dashboard] [--tracking-table TABLE]` | sbx's commands, dashboard (`/dashboard` with `--dashboard`, `/v1/dashboard/*` API) and agent board over HTTP: for a program on this machine, or as a team's control plane. Runs until stopped: not for a task | |
 | `sbx tui` | a screen for a person. Never run it | |
 
-A profile's plugins add commands, listed under `pluginCommands` in `sbx commands --json`. One exists only while its plugin is on in that profile (`sbx secret opencode` once `opencode.enabled` is true):
+A profile's plugins add commands, listed under `pluginCommands` in `sbx commands --json`. One exists only while its plugin is on in that profile (`sbx secret opencode` once `opencode.enabled` is true). Those below come with sbx. An external plugin's (one loaded from a source) are under `sbx external` and only there: `sbx external` lists them, and `sbx acme auth` for one called `external acme auth` is refused, saying so. Over a control plane's MCP server each is a tool named after all its words (`external_acme_auth`):
 
 | command | plugin | what it does |
 | --- | --- | --- |

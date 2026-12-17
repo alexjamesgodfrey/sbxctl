@@ -202,6 +202,21 @@ describe("external plugin manifest (sbx-plugin.toml) & export resolution", () =>
     expect(guest).toMatchObject({ env: { SBX_DOTFILES_REPO: "https://github.com/you/dotfiles", SBX_DOTFILES_INSTALL: "setup.sh" } })
   })
 
+  test("puts an external plugin's commands under `sbx external`, and its operations under external_", async () => {
+    writePluginDir(join(dir, "acme-cmds"), {
+      id: "acme",
+      version: "0.1.0",
+      code: `export default () => ({ id: "acme", kind: "tool", ui: { displayName: "Acme", actions: [{ command: "acme auth", label: "Sign in" }] }, commands: [{ name: "acme auth", summary: "sign in to acme", remote: true, options: { stdin: { type: "boolean" } }, run: () => {} }] })\n`,
+    })
+    const { plugin } = await loadExternalPlugin("acme", { source: "./acme-cmds" }, dir)
+    expect(plugin.commands!.map((c) => c.name)).toEqual(["external acme auth"])
+    expect(plugin.ui!.actions!.map((a) => a.command)).toEqual(["external acme auth"])
+    // Loaded again (another profile, the same module): the word is there once.
+    expect((await loadExternalPlugin("acme", { source: "./acme-cmds" }, dir)).plugin.commands!.map((c) => c.name)).toEqual(["external acme auth"])
+    const { pluginOperations } = await import("../src/control/api/commands.ts")
+    expect(pluginOperations([{ plugin: "acme", command: plugin.commands![0]!, profiles: ["work"] }]).map((op) => op.name)).toEqual(["external_acme_auth"])
+  })
+
   test("supports default export, named export, manifest export, static plugin, and explicit export", async () => {
     writePluginDir(join(dir, "default-fn"), {
       id: "motd",
@@ -514,9 +529,24 @@ enabled = true
     expect(plan.guest.env.SBX_GREETER_PHRASE).toBe("ahoy")
     expect(plan.guest.files).toContain("/run/sbx/boot.d/63-greeter.sh")
 
+    // An external plugin's command is under `sbx external`: its author named it `greet`.
     const cmds = sbx("commands", "--json").json()
-    expect(cmds.pluginCommands.map((c: any) => c.name)).toContain("greet")
-    expect(sbx("greet", "--json").json()).toEqual({ phrase: "ahoy" })
+    expect(cmds.pluginCommands.find((c: any) => c.plugin === "greeter")).toMatchObject({ name: "external greet", external: true })
+    expect(cmds.pluginCommands.find((c: any) => c.name === "ssh")).toMatchObject({ external: false })
+    expect(sbx("commands").stdout).toContain("external greet")
+    expect(sbx("external", "--json").json()).toEqual({ profile: "work", commands: [{ name: "external greet", args: "", summary: "print the greeter phrase", plugin: "greeter", options: ["--json"], external: true }] })
+    expect(sbx("external").stdout).toContain("external greet")
+    expect(sbx("external", "greet", "--json").json()).toEqual({ phrase: "ahoy" })
+    expect(sbx("external", "greet", "--help").stdout).toContain("usage: sbx external greet [--json]")
+    expect(sbx("external", "greet", "--nope").code).toBe(2)
+    // Not at the top: the error says where it is.
+    const top = sbx("greet", "--json")
+    expect(top.code).toBe(2)
+    expect(top.stdout).toBe("")
+    expect(top.stderr).toContain("`sbx external greet`")
+    const missing = sbx("external", "nope")
+    expect(missing.code).toBe(2)
+    expect(missing.stderr).toContain("`sbx external`")
 
     // Add git plugin to [defaults.plugins], disable in minimal profile, and update after new commit
     const gitAdded = sbx("plugin", "add", `git+file://${gitOrigin}`, "--name", "remote-one", "--defaults", "--json")

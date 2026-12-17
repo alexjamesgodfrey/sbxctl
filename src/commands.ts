@@ -5,7 +5,7 @@
  * one starts here (see AGENTS.md).
  *
  * Plugins add commands of their own, per profile (`commands` in core/plugin.ts); `sbx commands`
- * lists those too.
+ * lists those too. An external plugin's are under `sbx external` (EXTERNAL in core/plugin.ts).
  */
 
 export type Group = "sandboxes" | "profiles" | "agents" | "elsewhere"
@@ -41,6 +41,8 @@ export interface CommandInfo {
 const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   up: "both", sleep: "both", rm: "both", ls: "both", restore: "both", resize: "both", "preview ls": "both", "preview rm": "both",
   spawn: "forward", children: "forward",
+  // The control plane lists the external commands of the plugins it loads; this machine adds those it loads.
+  external: "both",
   "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "profile rename": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward", "plugin ls": "forward",
   "welcome show": "forward", "welcome set": "forward", "welcome unset": "forward", "welcome run": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", repos: "forward", doctor: "forward", "cron status": "forward", snapshot: "forward",
@@ -137,6 +139,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("agents", "change", "flag", "skill setup [--agent A] [--project] [--dry-run] [--force] [--json]", "install the skill into the agents on this machine"),
   command("agents", "change", "flag", "skill remove [--agent A] [--project] [--dry-run] [--json]", "take the skill out again"),
   command("agents", "read", "flag", "commands [--json]", "every command, with those of the profile's plugins"),
+  command("agents", "read", "flag", "external [--json]", "the commands of the profile's external plugins (those loaded from a source, not shipped with sbx), its control plane's too: each is run as `external NAME ...`"),
   command("agents", "read", "flag", "version [--json]", "which sbxctl this is"),
   command("agents", "serve", "no", "bridge [--stdio]", "serve JSON-RPC 2.0 over stdin and stdout for programmatic SDK clients"),
 
@@ -161,10 +164,13 @@ export const helpText = (prog: string) =>
   `usage: ${prog} [-p PROFILE] COMMAND ...\n\nSleepable cloud dev sandboxes for T3 Code and Rex\n` +
   GROUPS.map(({ id, title }) => `\n${title}\n${COMMANDS.filter((c) => c.group === id).map(commandLine).join("\n")}\n`).join("") +
   `\nA profile's plugins add commands of their own (secret github, ssh, browse ...): \`${prog} commands\` lists them.\n` +
+  `An external plugin's (one loaded from a source) are run under \`${prog} external\`: \`${prog} external acme auth\`.\n` +
   `A profile with several sandbox providers makes a sandbox on its own, or on the one --provider names; a sandbox stays where it was made.\n`
 
 /** The rows for a command as it was typed: the one it names, else every one that starts with its first word. */
 export const rowsFor = (words: ReadonlyArray<string>): ReadonlyArray<CommandInfo> => {
+  // `sbx external acme auth` is an external plugin's command, not a row of this table.
+  if (words[0] === "external" && words.length > 1) return []
   const exact = COMMANDS.filter((c) => c.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)
   return exact.length ? [exact[0]!] : COMMANDS.filter((c) => c.name.split(" ")[0] === words[0])
 }

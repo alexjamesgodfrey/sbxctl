@@ -178,6 +178,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | for agents, and the rest | |
 | --- | --- |
 | `sbx commands`, `sbx version`, `sbx skill show [TOPIC]` | every command (with the plugins'); which sbxctl this is; this guide and its topics |
+| `sbx external` | the commands of external plugins (a team's own), run only as `sbx external NAME ...` |
 | `sbx skill status`, `sbx skill setup`, `sbx skill remove` | the skill in the person's coding agents. Only when asked (rule 11) |
 | `sbx bridge` | JSON-RPC over stdin and stdout, for programs. Not for a task |
 | `sbx tui`, `sbx config setup` | screens for a person. Never run them |

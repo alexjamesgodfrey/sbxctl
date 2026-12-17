@@ -24,6 +24,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { join, resolve } from "node:path"
+import { isExternalCommand } from "../core/plugin.ts"
 import { deviceLogin } from "./dashboard-login.ts"
 import { asset, markCatalog, availableRelease, browserId, browserSessions, dashboardHost, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
 import pkg from "../../package.json" with { type: "json" }
@@ -1022,6 +1023,9 @@ export const serve = (options: ServeOptions) => {
       if (family.length) {
         throw new Refused(400, `\`sbx ${command}\` is ${family.join(", ")}: say which`)
       }
+      if (command === "external") {
+        throw new Refused(400, `profile ${who.profile.name} has no external command "${words.slice(1).join(" ")}": \`sbx external\` lists those of its external plugins`)
+      }
       if (command === "reserve") {
         const hasNitro = directProvidersOf(who.profile).some((p) => p.name === "nitro")
         if (hasNitro) {
@@ -1039,6 +1043,8 @@ export const serve = (options: ServeOptions) => {
       if (off) {
         throw new Refused(400, `\`sbx ${command}\` comes with ${off.of}, which is off in profile ${who.profile.name}: an admin can turn it on with \`sbx profile set ${who.profile.name} ${off.setting} ${off.on}\``)
       }
+      const external = added.filter((one) => !one.command.internal && isExternalCommand(one.command.name) && one.command.name.split(" ")[1] === command).map((one) => `\`sbx ${one.command.name}\``)
+      if (external.length) throw new Refused(400, `\`sbx ${command}\` is an external plugin's: ${external.join(", ")}. An external plugin's commands are run under \`sbx external\``)
       throw new Refused(400, `sbx has no command "${command}" in profile ${who.profile.name}: GET /v1/commands lists them`)
     }
     if (who.identity && !theirs.remote) throw new Refused(400, `\`sbx ${theirs.name}\` is about the machine it is typed on, so this control plane does not run it: run it there`)
@@ -2061,7 +2067,7 @@ export const serve = (options: ServeOptions) => {
       const who = await askerOf(ctx, profile)
       const added = profileCommands(who.profile)
         .filter(({ command }) => !command.internal)
-        .map(({ command: one, plugin }) => ({ name: one.name, args: one.positionals ?? "", summary: one.summary, plugin, options: Object.keys(one.options ?? {}).map((o) => `--${o}`), control: one.remote ? "forward" : "local" }))
+        .map(({ command: one, plugin }) => ({ name: one.name, args: one.positionals ?? "", summary: one.summary, plugin, options: Object.keys(one.options ?? {}).map((o) => `--${o}`), external: isExternalCommand(one.name), control: one.remote ? "forward" : "local" }))
       return { commands: COMMANDS, profile: who.profile.name, pluginCommands: added }
     },
     secret: async (ctx, profile, body) => secret(await askerOf(ctx, profile), body),
