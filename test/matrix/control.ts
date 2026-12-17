@@ -5,7 +5,9 @@
  * with a run key, waited for, and its events read back; then all of them as one run, and its
  * report (report.ts): the film, each cell's time and cost, a timeline of its steps.
  *
- *   bun test/matrix/control.ts --config matrix.json [--out report.html] [--no-video]
+ *   bun test/matrix/control.ts --config matrix.json [--sbxctl REF] [--out report.html] [--no-video]
+ *
+ * --sbxctl: the commit or branch each run takes children.ts from, over the config's.
  *
  * Nothing here holds a provider's credentials, nor a person's: only the run key, which can do no
  * more than start that one task on those profiles. Which profiles, on which providers, with which
@@ -181,15 +183,20 @@ if (import.meta.main) {
   const { values } = parseArgs({
     args: Bun.argv.slice(2),
     strict: true,
-    options: { config: { type: "string" }, out: { type: "string" }, "no-video": { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    options: { config: { type: "string" }, sbxctl: { type: "string" }, out: { type: "string" }, "no-video": { type: "boolean" }, help: { type: "boolean", short: "h" } },
   })
   if (values.help || !values.config) {
-    console.error(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 13).map((l) => l.replace(/^ \* ?/, "")).join("\n"))
+    console.error(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 15).map((l) => l.replace(/^ \* ?/, "")).join("\n"))
     process.exit(values.help ? 0 : 2)
   }
   const say = (line: string) => console.error(`matrix: ${line}`)
   const at = (p: string) => (isAbsolute(p) ? p : resolve(process.cwd(), p))
-  const config = await loadConfig(at(values.config))
+  const loaded = await loadConfig(at(values.config))
+  if (values.sbxctl !== undefined && !/^[A-Za-z0-9._/-]{1,100}$/.test(values.sbxctl)) {
+    say(`--sbxctl is a commit or a branch, not ${JSON.stringify(values.sbxctl)}`)
+    process.exit(2)
+  }
+  const config: MatrixConfig = values.sbxctl ? { ...loaded, sbxctl: values.sbxctl } : loaded
   const keyEnv = config.keyEnv ?? "SBX_MATRIX_RUN_KEY"
   const key = process.env[keyEnv]
   if (!key) {
