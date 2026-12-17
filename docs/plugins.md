@@ -589,6 +589,20 @@ What the edge does for it, on every boot:
    `admins`, `people`) that are that person's, lowercased; no domain or pattern, and left out when there
    are none. A service can require that whoever trusts the subject signed in with one of them. The service checks it with `<issuer>/.well-known/openid-configuration` and
    `/.well-known/jwks.json`.
+
+   A sandbox made for a delegator (a service the profile trusts with `[auth.delegators.NAME]`, which
+   submitted the work with a caller token signed with its key) is no person's: its maker's token says
+   so instead. `sub` is `sbx:@<delegator>:<on behalf of>:<profile>/<sandbox>`, where `<on behalf of>`
+   is the `sub` of the delegator's caller token (whom it acts for, as it signed), `sbx_delegator` and
+   `sbx_on_behalf_of` say the same apart, `sbx_emails` is `[]`, and `sbx_access` is `"read"` when the
+   work's context asked for reading only (`access`, or a service's own `<name>_access`, = `"read"`). No
+   person's name begins with `@`, so no person's sandbox has such a subject. The control plane alone
+   says a sandbox is a delegator's, keeps that with the sandbox, and gives it to every child spawned
+   from it. Such a sandbox has that identity and no other: an edge token of anyone else let in to it
+   gets none (403), so code in it can never act as a person; nor does one whose stored delegation
+   can't be read. A delegator's caller acts only on the sandboxes made for its delegation (same
+   delegator, same behalf): any other is refused, 403 where the control plane answers itself, and a
+   delegated token whose sub can't be carried is refused outright.
 2. It posts that to `tokenEndpoint` as a form: `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
    `subject_token=<jwt>`, `subject_token_type=urn:ietf:params:oauth:token-type:jwt`, and keeps the
    `access_token` it gets, in memory only, for its `expires_in`.
@@ -601,8 +615,22 @@ The edge starts on it when the sandbox boots, so the first request finds a token
 needs a control plane (the profile's sandboxes are made by `sbx serve`, or `[control] sandbox_url` says
 where they reach one); without one the sandbox is refused, with that said. Its domains go into the
 edge CA's name constraints only when the CA is made: on a profile whose CA predates the plugin, run
-`sbx init --rotate-ca` (sandboxes pick the new CA up on their next wake). On the provider `nitro`,
-whose edge is its own, exchanges are not carried yet.
+`sbx init --rotate-ca` (sandboxes pick the new CA up on their next wake). On the provider `nitro` the
+edge is the node's shared proxy, not a sidecar: it does the same, for every sandbox on the node, and
+someone let in is given to it directly.
+
+A profile can name an exchange without a plugin, in its configuration. Neither needs `[aws]`: a
+profile without it gets an edge with no AWS access at all (no role, no keys, no AWS domains, nothing
+re-signed), there only for its exchanges, on a provider with sidecars (Modal) or on Nitro's node
+proxy; Docker has no edge.
+
+```toml
+[profiles.P.edge.exchanges.acme]
+domains = ["api.acme.example"]
+token_endpoint = "https://auth.acme.example/token"
+audience = "https://auth.acme.example"
+# header = "Authorization", format = "Bearer {token}"   (the defaults)
+```
 
 ### MCP servers
 

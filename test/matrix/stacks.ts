@@ -126,6 +126,9 @@ const t3AndRex = () => [
   P.sleep(),
 ]
 
+const NO_CONTROL_PLANE =
+  "aws: profile matrix: acme needs the sandbox's identity from a control plane, and this profile has none (its sandboxes are made from this machine): use it through `sbx serve`, or set [control] sandbox_url"
+
 const needs = (provider: string, plugin: string, capability: string) =>
   `profile matrix: the ${plugin} plugin needs "${capability}", which the ${provider} provider doesn't have`
 
@@ -184,6 +187,23 @@ export const STACKS: ReadonlyArray<Stack> = [
       P.mcp({ docs: { url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer $TOKEN" }, secret: "mcp-docs" } }),
     ],
     refused: { docker: needs("docker", "claude", "egress.headerInjection") },
+  },
+  {
+    id: "exchange",
+    name: "exchange, no AWS",
+    about: "a service's token by token exchange, with the edge and no AWS access ([edge.exchanges] without [aws])",
+    plugins: () => [
+      P.aws({ access: false }),
+      P.edgeExchanges({ acme: { domains: ["api.acme.example"], token_endpoint: "https://auth.acme.example/token", audience: "https://auth.acme.example" } }),
+    ],
+    // The matrix plans its profiles on this machine, with no control plane to sign the sandbox's
+    // identity: an exchange is refused then, and says so; Docker can't run the edge at all.
+    refused: {
+      docker: "aws: profile matrix: acme needs the edge, a sidecar the docker provider can't run (it has no sidecars or secrets)",
+      modal: NO_CONTROL_PLANE,
+      nitro: NO_CONTROL_PLANE,
+      exe: NO_CONTROL_PLANE,
+    },
   },
   {
     id: "locked-down",

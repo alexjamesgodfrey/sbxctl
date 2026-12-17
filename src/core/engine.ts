@@ -6,6 +6,7 @@
  * It knows no integration by name. Everything specific comes from the provider service and from
  * the profile's plugins, through the hooks in plugin.ts.
  */
+import { delegationContext, delegationFrom, delegationOfContext, notForDelegation, sameDelegation, stampContext } from "./delegation.ts"
 import { randomBytes } from "node:crypto"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Schedule } from "effect"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
@@ -20,7 +21,7 @@ import { orderedSteps } from "./image.ts"
 import type {
   Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
-import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
+import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type EdgePersonCreds, type PreparedInstance, type ProviderInstance } from "./provider.ts"
 import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import {
@@ -170,7 +171,7 @@ const handle = (instance: ProviderInstance): Instance => {
   let cached = handles.get(instance)
   if (!cached) {
     const built: Instance & {
-      admitEdgePerson?: (person: string, creds: { readonly token: string; readonly login: string }) => Promise<void>
+      admitEdgePerson?: (person: string, creds: EdgePersonCreds) => Promise<void>
     } = {
       id: instance.id,
       exec: (command, options) => promise(instance.exec(command, options)),
@@ -178,7 +179,7 @@ const handle = (instance: ProviderInstance): Instance => {
       connectToken: (port, metadata) => promise(instance.connectToken(port, metadata)),
       sidecarExec: (sidecar, command, options) => promise(instance.sidecarExec(sidecar, command, options)),
       ...(instance.admitEdgePerson
-        ? { admitEdgePerson: (person: string, creds: { readonly token: string; readonly login: string }) => promise(instance.admitEdgePerson!(person, creds)) }
+        ? { admitEdgePerson: (person: string, creds: EdgePersonCreds) => promise(instance.admitEdgePerson!(person, creds)) }
         : {}),
     }
     cached = built
@@ -539,7 +540,19 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const takesPart = (by: string | null) => (plugin: SandboxPlugin) => by === null || plugin.id === "base" || plugin.kind === "credential" || plugin.id === by
     const partOf = (sandbox: Sandbox) => takesPart(scratchOf(sandbox))
-    const visible = (sandbox: Sandbox): boolean => sandboxVisibleToCurrentCaller(settings.visibility, sandbox.owner)
+    // A delegator's caller (its request carries the delegation the control plane stamped) acts only
+    // on the sandboxes made for that delegation, whatever the profile's visibility.
+    const callerDelegation = () => delegationOfContext(currentSandboxRequestContext())
+    const forCallersDelegation = (sandbox: Sandbox): boolean => {
+      const d = callerDelegation()
+      return !d || sameDelegation(d, sandbox.plugins.core?.delegation)
+    }
+    const visible = (sandbox: Sandbox): boolean => sandboxVisibleToCurrentCaller(settings.visibility, sandbox.owner) && forCallersDelegation(sandbox)
+    /** What a caller is told of a sandbox it may not see: a delegated caller, why. */
+    const hiddenFrom = (name: string, sandbox: Sandbox | null | undefined) => {
+      const d = callerDelegation()
+      return fail(sandbox && d && !forCallersDelegation(sandbox) ? notForDelegation(name, d) : `no sandbox named ${name}`)
+    }
 
     const wctx = (
       plugin: SandboxPlugin,
@@ -669,7 +682,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const needLocal = (name: string) =>
       Effect.gen(function* () {
         const sandbox = store.get(name)
-        if (!sandbox || !visible(sandbox)) return yield* fail(`no sandbox named ${name}`)
+        if (!sandbox || !visible(sandbox)) return yield* hiddenFrom(name, sandbox)
         if (sandbox.profile !== profile.name) return yield* fail(`${name} belongs to profile ${sandbox.profile}, not ${profile.name}`)
         const made = madeElsewhere(sandbox)
         if (made) return yield* elsewhere(sandbox, made)
@@ -1346,7 +1359,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const waking = (name: string, options: UpOptions, internalSystemTags = false) =>
       Effect.gen(function* () {
         let sandbox = store.get(name)
-        if (sandbox && !visible(sandbox)) return yield* fail(`no sandbox named ${name}`)
+        if (sandbox && !visible(sandbox)) return yield* hiddenFrom(name, sandbox)
         const createdLocally = !sandbox
         // Before anything is made or woken: with these it would have too many.
         const existingTags = tagsOf(sandbox?.plugins.core?.tags)
@@ -1399,6 +1412,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.repos?.length ? { repos: uniqueRepos(options.repos) } : {}),
             ...(options.clone ? { clone: options.clone } : {}),
             ...(options.scratch ? { scratch: options.scratch.plugin } : {}),
+            // Made for a delegator: whose behalf it acts on (core/delegation.ts), for its identity.
+            ...((d) => (d ? { delegation: d } : {}))(delegationOfContext(options.requestContext ?? currentSandboxRequestContext())),
           })
           if (options.snapshot !== undefined) {
             store.update(name, { snapshotId: options.snapshot })
@@ -2095,10 +2110,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           }
           const fullPrompt = [options.prompt?.trim(), ...extraPrompts].filter(Boolean).join("\n\n") || undefined
           const reqCtx: Record<string, string> = {
-            ...(currentSandboxRequestContext() ?? {}),
-            ...pluginCtx,
+            ...(stampContext({ ...(currentSandboxRequestContext() ?? {}), ...pluginCtx }, null) ?? {}),
             ...(fullPrompt ? { prompt: fullPrompt } : {}),
             ...(options.harness ? { harness: options.harness } : {}),
+            // A child of a sandbox made for a delegator is made for it too, and only then.
+            ...delegationContext(delegationFrom(parent.plugins.core?.delegation)),
           }
           yield* wakeWithOptions(
             childName,
@@ -2106,7 +2122,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               open: false,
               tags: childTags,
               owner: parent.owner || me(),
-              ...(Object.keys(reqCtx).length ? { requestContext: reqCtx } : {}),
+              // Given even when empty: a child's context is this, never the request's as it came.
+              requestContext: reqCtx,
               ...(options.waitSetup ? { waitSetup: true } : {}),
             },
             true,
@@ -2835,7 +2852,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const chosen = options.repo ?? settings.repo
         const repo = chosen ? repoUrl(chosen) : null
         const found = store.get(name)
-        if (found && !visible(found)) return yield* fail(`no sandbox named ${name}`)
+        if (found && !visible(found)) return yield* hiddenFrom(name, found)
         const given: Sandbox = found ?? {
           name, profile: profile.name, repo, branch: null, workdir: `/work/${repoDirname(repo)}`, status: "new",
           instanceId: null, snapshotId: null, snapshotHistory: [], createdAt: 0, wokeAt: null, sleptAt: null, plugins: {},

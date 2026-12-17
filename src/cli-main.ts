@@ -1,6 +1,8 @@
 /**
  * Full CLI execution path, loaded on demand by `cli.ts` when fast-path commands don't apply.
  */
+import { currentSandboxRequestContext } from "./core/context.ts"
+import { delegationOfContext, sameDelegation } from "./core/delegation.ts"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { parse } from "smol-toml"
@@ -846,7 +848,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const shown = (sandbox: Sandbox) =>
         has(sandbox) &&
         (only === undefined || sandbox.profile === only) &&
-        sandboxVisibleToCurrentCaller(visibilityOf(sandbox.profile), sandbox.owner)
+        sandboxVisibleToCurrentCaller(visibilityOf(sandbox.profile), sandbox.owner) &&
+        // A delegator's caller lists only the sandboxes made for its delegation.
+        ((d) => !d || sameDelegation(d, sandbox.plugins.core?.delegation))(delegationOfContext(currentSandboxRequestContext()))
       const needed = new Set<string>(only !== undefined ? [only] : store.all().map((s) => s.profile))
       if (!v.local && only === undefined) {
         for (const n of root.names) {

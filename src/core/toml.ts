@@ -34,7 +34,7 @@ import { CODEX_MODEL } from "../plugins/codex/index.ts"
 import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcome/starters.ts"
 import { OPENCODE_VERSION } from "../plugins/opencode/index.ts"
 import { GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
-import { antigravity, aws, board, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, t3Link, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
+import { antigravity, aws, board, edgeExchanges, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, t3Link, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
 import { DEFAULT_SANDBOX_CAN } from "../control/board-token.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
@@ -222,7 +222,7 @@ export const DEFAULTS: Record<string, Section> = {
   github: { enabled: false, secret: "sbx-github", per_person: false },
   git: { name: "auto", email: "auto", clone: "full" },
   aws: { enabled: false, role_arn: "", secret: "sbx-aws", region: "us-west-2", intercept: ["amazonaws.com"], bedrock: false },
-  edge: { ca_secret: "sbx-edge-ca", memory: 512 },
+  edge: { ca_secret: "sbx-edge-ca", memory: 512, exchanges: {} },
   rex: {
     enabled: true,
     cli: "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
@@ -974,6 +974,11 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           ...(models.key_secret ? { keySecret: models.key_secret } : {}),
         }),
       c.github!.enabled && github({ secret: c.github!.secret, perPerson: c.github!.per_person === true }),
+      // Without [aws], the edge still serves exchanges (its own or a plugin's): an edge with no
+      // AWS access, which does nothing in a profile that has none.
+      !c.aws!.enabled &&
+        (Object.keys((c.edge!.exchanges as Record<string, unknown> | undefined) ?? {}).length > 0 || (isTable(c.plugins) && Object.keys(c.plugins).length > 0)) &&
+        aws({ access: false, caSecret: c.edge!.ca_secret, memoryMiB: c.edge!.memory }),
       c.aws!.enabled &&
         aws({
           ...(c.aws!.role_arn ? { roleArn: c.aws!.role_arn } : {}),
@@ -984,6 +989,8 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           caSecret: c.edge!.ca_secret,
           memoryMiB: c.edge!.memory,
         }),
+      Object.keys((c.edge!.exchanges as Record<string, unknown> | undefined) ?? {}).length > 0 &&
+        checked("[edge.exchanges]", () => edgeExchanges(c.edge!.exchanges as Record<string, Record<string, unknown>>)),
       ...(c.egress!.header as Array<{ domain: string; headers: Record<string, string>; secret?: string }>).map((rule) => egressHeader(rule)),
       c.egress!.allow !== false &&
         checked("[egress]", () => {

@@ -54,6 +54,7 @@ import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchSt
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
 import { EDGE_USE, resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
 import { discoveryOf, jwksOf, normalIssuer, resolveOidcKey, signIdentityToken, identityRefusal } from "./sandbox-identity.ts"
+import { DelegationRefused, delegationFrom, delegationOfIdentity, delegationRefusal, notForDelegation, sameDelegation, stampContext, type Delegation } from "../core/delegation.ts"
 import { ALL_SCOPES, inputOf, operations, OpError, routeOf, SCOPES, type Kit, type OpContext, type Operation } from "./api/index.ts"
 import { openapiOf } from "./api/openapi.ts"
 import { profileRuns } from "./profile-runs.ts"
@@ -729,6 +730,9 @@ export const serve = (options: ServeOptions) => {
       if (!session && token) {
         const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile) })
         if (delegated) {
+          // A delegation a sandbox identity can't carry is refused: never served as a person.
+          const why = delegationRefusal(delegated.identity)
+          if (why) throw new Refused(403, why)
           if (bare(profile)) {
             return {
               profile,
@@ -888,7 +892,9 @@ export const serve = (options: ServeOptions) => {
       [STORED_ENV]: now.snapshot,
       // Who a sandbox is, for a command a sandbox runs: only ever this process's to say.
       SBX_SANDBOX_CALLER: undefined,
-      SBX_REQUEST_CONTEXT: who.requestContext && Object.keys(who.requestContext).length ? JSON.stringify(who.requestContext) : undefined,
+      // What a caller gave, without what only this process says (a delegator's caller's
+      // delegation, core/delegation.ts), and with that.
+      SBX_REQUEST_CONTEXT: ((stamped) => (stamped ? JSON.stringify(stamped) : undefined))(stampContext(who.requestContext, who.identity)),
       ...(options.telemetryDb ? { SBX_TELEMETRY_DATABASE_URL: options.telemetryDb } : {}),
       ...(options.sessionsDb ? { SBX_SESSIONS_DATABASE_URL: options.sessionsDb } : {}),
       ...(sandboxSecret ? { SBX_SANDBOX_SECRET: sandboxSecret } : {}),
@@ -1585,16 +1591,39 @@ export const serve = (options: ServeOptions) => {
     throw new Refused(401, "not signed in: open /dashboard in a browser, or send Authorization: Bearer")
   }
 
-  const ownerVisible = (profile: ProfileConfig, identity: Identity | null, owner: string | null | undefined): boolean => {
+  type SandboxPlugins = { readonly core?: { readonly delegation?: unknown } }
+  const delegationOfRecord = (record: { readonly plugins?: SandboxPlugins } | undefined): unknown => record?.plugins?.core?.delegation
+  /** For a delegator's caller: a sandbox that exists but was not made for its delegation is refused
+   * with 403, saying so. Anyone else, and a sandbox that doesn't exist, are left to the usual checks. */
+  const refuseForDelegation = (identity: Identity | null, name: string, record: { readonly plugins?: SandboxPlugins } | undefined): void => {
+    const mine = delegationOfIdentity(identity)
+    if (!identity?.delegatedBy || !record) return
+    if (!mine || !sameDelegation(mine, delegationOfRecord(record))) throw new Refused(403, notForDelegation(name, mine ?? { delegator: identity.delegatedBy, onBehalfOf: identity.subject }))
+  }
+  /** Each sandbox's delegation by name, for a delegator's caller (empty for anyone else). */
+  const delegationsOf = async (who: Caller): Promise<Map<string, unknown>> => {
+    if (!who.identity?.delegatedBy) return new Map()
+    const records = (await sandboxesOf(who.profile, 0).catch(() => [])) as ReadonlyArray<{ readonly name: string; readonly plugins?: SandboxPlugins }>
+    return new Map(records.map((one) => [one.name, delegationOfRecord(one)]))
+  }
+
+  /** Whether `identity` may see a sandbox of `profile` made by `owner`. A delegator's caller sees
+   * only the sandboxes made for its delegation (`delegation`, the sandbox's `core.delegation`; none
+   * given: none). */
+  const ownerVisible = (profile: ProfileConfig, identity: Identity | null, owner: string | null | undefined, delegation?: unknown): boolean => {
+    const mine = delegationOfIdentity(identity)
+    if (identity?.delegatedBy) return mine !== undefined && sameDelegation(mine, delegation)
     if (!identity || identity.admin) return true
     if (profile.settings.visibility !== "owner") return true
     return sameOwner(owner ?? undefined, identity.person)
   }
 
-  const dashboardSandboxVisible = (access: DashboardAccess, profileName: string, owner: string | null | undefined): boolean => {
+  const dashboardSandboxVisible = (access: DashboardAccess, profileName: string, owner: string | null | undefined, delegation?: unknown): boolean => {
     if (access.kind !== "user" && access.kind !== "browser") return true
-    if (access.who.identity?.admin) return true
     const profile = now.profiles.get(profileName)
+    // A delegator's caller: only its delegation's sandboxes, of a profile it may use.
+    if (access.who.identity?.delegatedBy) return profile !== undefined && ownerVisible(profile, access.who.identity, owner, delegation)
+    if (access.who.identity?.admin) return true
     if (!profile) return true
     return ownerVisible(profile, access.who.identity, owner)
   }
@@ -1607,6 +1636,7 @@ export const serve = (options: ServeOptions) => {
 
   const trackingSandboxVisible = (access: DashboardAccess, item: MonitoredSandbox): boolean => {
     if (access.kind !== "user" && access.kind !== "browser") return true
+    if (access.who.identity?.delegatedBy) return false
     if (access.who.identity?.admin) return true
     if (![...now.profiles.values()].some((p) => p.settings.visibility === "owner")) return true
     return Boolean(access.who.identity && sameOwner(item.owner ?? undefined, access.who.identity.person))
@@ -1680,7 +1710,7 @@ export const serve = (options: ServeOptions) => {
                   const sb = parsed?.sandbox
                   if (!sb || typeof sb !== "object" || typeof sb.name !== "string") continue
                   if (!access.allProfiles && !visibleProfiles.has(sb.profile)) continue
-                  if (!dashboardSandboxVisible(access, sb.profile, sb.owner)) continue
+                  if (!dashboardSandboxVisible(access, sb.profile, sb.owner, sb.plugins?.core?.delegation)) continue
                   const dedupeKey = `${sb.profile}\0${sb.name}`
                   if (seenKeys.has(dedupeKey)) continue
                   seenKeys.add(dedupeKey)
@@ -1698,7 +1728,7 @@ export const serve = (options: ServeOptions) => {
             localProfiles.map(async (profile) => {
               const records = await ask<{ sandboxes: Sandbox[] }>({ profile, identity: null, person: {} }, ["_records"]).then((r) => r.sandboxes ?? [])
               for (const sb of records) {
-                if (!dashboardSandboxVisible(access, sb.profile, sb.owner)) continue
+                if (!dashboardSandboxVisible(access, sb.profile, sb.owner, sb.plugins?.core?.delegation)) continue
                 const dedupeKey = `${sb.profile}\0${sb.name}`
                 if (seenKeys.has(dedupeKey)) continue
                 seenKeys.add(dedupeKey)
@@ -2004,16 +2034,18 @@ export const serve = (options: ServeOptions) => {
       const who = await askerOf(ctx, profile, { needPersonSettings: false, needTeamSettings: true })
       if (body.instance === undefined && typeof body.sandbox === "string") {
         // A sandbox by its name: its instance, as the profile keeps it.
-        const found = (await sandboxesOf(who.profile, 0)).find((one) => one.name === body.sandbox) as { instanceId?: string | null; status?: string; owner?: string } | undefined
-        if (!found || !ownerVisible(who.profile, who.identity, found.owner)) {
+        const found = (await sandboxesOf(who.profile, 0)).find((one) => one.name === body.sandbox) as { instanceId?: string | null; status?: string; owner?: string; plugins?: SandboxPlugins } | undefined
+        refuseForDelegation(who.identity, body.sandbox, found)
+        if (!found || !ownerVisible(who.profile, who.identity, found.owner, delegationOfRecord(found))) {
           throw new Refused(404, `no sandbox of profile ${who.profile.name} is called ${body.sandbox}`)
         }
         if (!found.instanceId || found.status !== "awake") throw new Refused(400, `${body.sandbox} is not awake: wake it first (up)`)
         return connect(who, { ...body, instance: found.instanceId })
       }
-      if (typeof body.instance === "string" && who.identity && !who.identity.admin && who.profile.settings.visibility === "owner") {
-        const found = (await sandboxesOf(who.profile, 0)).find((one) => (one as { instanceId?: string | null }).instanceId === body.instance)
-        if (!found || !ownerVisible(who.profile, who.identity, found.owner)) {
+      if (typeof body.instance === "string" && who.identity && !who.identity.admin && (who.profile.settings.visibility === "owner" || who.identity.delegatedBy)) {
+        const found = (await sandboxesOf(who.profile, 0)).find((one) => (one as { instanceId?: string | null }).instanceId === body.instance) as (BoardSandboxRecord & { plugins?: SandboxPlugins }) | undefined
+        if (found) refuseForDelegation(who.identity, found.name, found)
+        if (!found || !ownerVisible(who.profile, who.identity, found.owner, delegationOfRecord(found))) {
           throw new Refused(404, `no sandbox of profile ${who.profile.name} has instance ${body.instance}`)
         }
       }
@@ -2032,7 +2064,8 @@ export const serve = (options: ServeOptions) => {
           ...(active !== undefined ? { active } : {}),
           ...(staleSeconds !== undefined ? { staleSeconds } : {}),
         })
-        const sandboxes = raw.filter((row) => ownerVisible(who.profile, who.identity, row.owner))
+        const delegations = await delegationsOf(who)
+        const sandboxes = raw.filter((row) => ownerVisible(who.profile, who.identity, row.owner, delegations.get(row.sandbox)))
         return { profile: who.profile.name, dialect: store.dialect, database: store.description, sandboxes }
       },
       agents: async (ctx, profile, filter) => {
@@ -2044,7 +2077,7 @@ export const serve = (options: ServeOptions) => {
           ...(filter.state ? { state: String(filter.state) } : {}),
           ...(filter.app ? { app: String(filter.app) } : {}),
         })
-        if (!who.identity || who.identity.admin || who.profile.settings.visibility !== "owner") {
+        if (!who.identity || (!who.identity.delegatedBy && (who.identity.admin || who.profile.settings.visibility !== "owner"))) {
           return { profile: who.profile.name, sessions: raw }
         }
         const [latestRows, stateRecords] = await Promise.all([
@@ -2054,7 +2087,8 @@ export const serve = (options: ServeOptions) => {
         const ownerBySandbox = new Map<string, string>()
         for (const r of latestRows) if (r.owner) ownerBySandbox.set(r.sandbox, r.owner)
         for (const r of stateRecords) if (r.owner) ownerBySandbox.set(r.name, r.owner)
-        const sessions = raw.filter((row) => ownerVisible(who.profile, who.identity, ownerBySandbox.get(row.sandbox)))
+        const delegations = await delegationsOf(who)
+        const sessions = raw.filter((row) => ownerVisible(who.profile, who.identity, ownerBySandbox.get(row.sandbox), delegations.get(row.sandbox)))
         return { profile: who.profile.name, sessions }
       },
       sandbox: async (ctx, profile, sandbox, options) => {
@@ -2069,8 +2103,10 @@ export const serve = (options: ServeOptions) => {
           since = new Date(parsed).toISOString()
         }
         const staleSeconds = positive(options.staleSeconds, "staleSeconds")
+        const delegations = await delegationsOf(who)
+        if (who.identity?.delegatedBy) refuseForDelegation(who.identity, sandbox, delegations.has(sandbox) ? { plugins: { core: { delegation: delegations.get(sandbox) } } } : undefined)
         const data = await getTelemetryStore().getSandbox(who.profile.name, sandbox, { historyLimit, since, staleSeconds })
-        if (!data.latest || !ownerVisible(who.profile, who.identity, data.latest.owner)) {
+        if (!data.latest || !ownerVisible(who.profile, who.identity, data.latest.owner, delegations.get(sandbox))) {
           throw new OpError(404, `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}`)
         }
         return { profile: who.profile.name, sandbox, ...data }
@@ -2078,6 +2114,10 @@ export const serve = (options: ServeOptions) => {
       remove: async (ctx, profile, sandbox) => {
         const who = await askerOf(ctx, profile)
         telemetrySandbox(sandbox)
+        if (who.identity?.delegatedBy) {
+          const delegations = await delegationsOf(who)
+          refuseForDelegation(who.identity, sandbox, delegations.has(sandbox) ? { plugins: { core: { delegation: delegations.get(sandbox) } } } : undefined)
+        }
         const store = getTelemetryStore()
         const existing = await store.getSandbox(who.profile.name, sandbox)
         if (who.identity && !who.identity.admin && existing.latest && existing.latest.owner && !sameOwner(existing.latest.owner, who.identity.person)) {
@@ -2526,6 +2566,16 @@ export const serve = (options: ServeOptions) => {
       // for: its maker at boot, or someone let in to it since (plugins/aws, admit).
       const found = (await sandboxesOf(profile)).find((one) => one.name === claims.sandbox)
       if (!found) throw new Refused(403, `${claims.sandbox} is no longer a sandbox of profile ${claims.profile}`)
+      // One made for a delegator (core/delegation.ts) has that delegation's identity and no other:
+      // its maker's edge token gets it; anyone else's, or a delegation that can't be read, nothing.
+      // It never falls back to a person's.
+      const stored = delegationOfRecord(found as { plugins?: SandboxPlugins })
+      if (stored !== undefined && stored !== null) {
+        const delegation: Delegation | undefined = delegationFrom(stored)
+        if (!delegation) throw new Refused(403, `${claims.sandbox} was made for a delegation its identity can't carry, so it has no identity to sign`)
+        if (claims.owner !== account(found.owner || "")) throw new Refused(403, `${claims.sandbox} was made for ${delegation.delegator} (for ${delegation.onBehalfOf}): only that delegation's identity is signed for it, not ${claims.owner}'s`)
+        return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, delegation }, getOidcKey()))
+      }
       const emails = profile.auth?.emailsOf?.(claims.owner) ?? []
       return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, getOidcKey()))
     }

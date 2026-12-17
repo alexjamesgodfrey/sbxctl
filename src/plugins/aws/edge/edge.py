@@ -291,12 +291,15 @@ class Credentials:
             self.akid = self.secret = self.token = None
             self.expires = dt.datetime.fromtimestamp(0, dt.timezone.utc)
         else:
-            self.akid = os.environ["AWS_ACCESS_KEY_ID"]
-            self.secret = os.environ["AWS_SECRET_ACCESS_KEY"]
+            # None at all (SBX_AWS_OFF: an edge for exchanges only): nothing is signed.
+            self.akid = os.environ.get("AWS_ACCESS_KEY_ID") or None
+            self.secret = os.environ.get("AWS_SECRET_ACCESS_KEY") or None
             self.token = os.environ.get("AWS_SESSION_TOKEN") or None
             self.expires = None
 
     async def get(self, session: ClientSession) -> tuple[str, str, str | None]:
+        if not self.role and not (self.akid and self.secret):
+            raise RuntimeError("this sandbox has no AWS access")
         if self.role:
             async with self.lock:
                 if dt.datetime.now(dt.timezone.utc) > self.expires - dt.timedelta(minutes=10):

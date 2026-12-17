@@ -16,6 +16,7 @@ use crate::node_proxy::checkpoint::{
     checkpoint_session_path, checkpoint_shard_dir, cleanup_stale_checkpoint_tmps,
     cleanup_stale_tmps_in_dir, read_checkpoint, unlink_checkpoint_quiet, write_checkpoint_atomic_opts,
 };
+use crate::node_proxy::exchange::{Exchanges, RawExchange};
 use crate::node_proxy::config::{has_ctl_or_crlf, is_aws_host, is_safe_person_key, NodeProxyConfig, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS};
 use crate::node_proxy::gateway::AgentConnPool;
 use crate::node_proxy::sigv4::SandboxAwsCredentials;
@@ -66,6 +67,7 @@ struct RawEdge {
     intercept: Vec<String>,
     aws: Option<RawAws>,
     github: Option<RawGithub>,
+    exchange: Option<RawExchange>,
 }
 
 #[derive(Default, Deserialize)]
@@ -94,6 +96,8 @@ pub struct EdgeConfig {
     pub aws_deny: Vec<String>,
     pub github_domains: Vec<String>,
     pub github_people: RwLock<HashMap<String, GithubPerson>>,
+    /// Other services' tokens, by token exchange (exchange.rs).
+    pub exchanges: Option<Exchanges>,
 }
 
 impl EdgeConfig {
@@ -104,7 +108,11 @@ impl EdgeConfig {
         let clean_doms = |v: Vec<String>| -> Vec<String> {
             v.into_iter().map(|s| s.trim().to_ascii_lowercase().trim_start_matches('.').to_string()).filter(|s| !s.is_empty()).collect()
         };
-        let intercept = clean_doms(raw.intercept);
+        let mut intercept = clean_doms(raw.intercept);
+        let exchanges = match raw.exchange { Some(x) => Exchanges::from_raw(x)?, None => None };
+        if let Some(ref x) = exchanges {
+            for d in x.domains() { if !intercept.contains(d) { intercept.push(d.clone()); } }
+        }
 
         let (mut placeholder_akid, mut aws_deny, mut aws_creds) = (String::new(), Vec::new(), None);
         if let Some(a) = raw.aws {
@@ -130,7 +138,7 @@ impl EdgeConfig {
                 github_people.insert(person, GithubPerson { token: info.token, login });
             }
         }
-        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_deny, github_domains, github_people: RwLock::new(github_people) })
+        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_deny, github_domains, github_people: RwLock::new(github_people), exchanges })
     }
 
     pub fn is_intercepted(&self, host: &str) -> bool {
@@ -343,9 +351,18 @@ impl NodeProxyState {
     fn build_session(&self, session_id: &str, spec: &Value, exp_override: Option<f64>, restored: bool) -> Result<Arc<ProxySession>, String> {
         let sid = session_id.trim();
         if sid.is_empty() { return Err("sessionId is required".into()); }
-        Ok(Arc::new(ProxySession::from_spec(
+        let built = Arc::new(ProxySession::from_spec(
             sid, spec, exp_override, &self.config.identity_token_file, self.config.sts_endpoint.as_deref(), restored, self.config.require_pod_uid,
-        )?))
+        )?);
+        // Exchanged tokens: the same session's, warm, when it is only being rebuilt; then fresh
+        // ones for what it didn't have.
+        // (Not for a restart's checkpoint: there is no session before it, and its lock is held.)
+        if let Some(x) = built.edge.as_ref().and_then(|e| e.exchanges.as_ref()) {
+            let old = if restored { None } else { self.sessions.read().unwrap().by_id.get(sid).cloned() };
+            if let Some(ox) = old.as_ref().and_then(|o| o.edge.as_ref()).and_then(|e| e.exchanges.as_ref()) { x.carry_from(ox); }
+            x.start();
+        }
+        Ok(built)
     }
 
     fn ensure_manifest(&self) -> Result<String, String> {
@@ -444,9 +461,12 @@ impl NodeProxyState {
         Ok(count)
     }
 
-    pub fn patch_person(&self, session_id: &str, person: &str, token: Option<&str>, login: Option<&str>) -> Result<bool, String> {
+    /// A person's credentials on a session's edge: their GitHub token (and login), their edge
+    /// token for exchanges, or both. Neither takes away both.
+    pub fn patch_person(&self, session_id: &str, person: &str, token: Option<&str>, login: Option<&str>, edge_token: Option<&str>) -> Result<bool, String> {
         if !is_safe_person_key(person) { return Err("invalid person name".into()); }
-        if token.is_some_and(has_ctl_or_crlf) || login.is_some_and(has_ctl_or_crlf) { return Err("invalid token or login".into()); }
+        if token.is_some_and(has_ctl_or_crlf) || login.is_some_and(has_ctl_or_crlf) || edge_token.is_some_and(has_ctl_or_crlf) { return Err("invalid token or login".into()); }
+        let edge_token = edge_token.filter(|s| !s.is_empty());
         let lk = self.session_locks.get(session_id);
         let guard = lk.lock().unwrap();
         let updated = {
@@ -454,7 +474,20 @@ impl NodeProxyState {
             let Some(sess) = inner.by_id.get(session_id).filter(|s| !s.is_expired(now_unix_secs())) else { return Ok(false); };
             let Some(ref edge) = sess.edge else { return Ok(false) };
             let (mut people, mut raw) = (edge.github_people.write().unwrap(), sess.raw_spec.write().unwrap());
-            if let Some(tok) = token.filter(|s| !s.is_empty()) {
+            let token = token.filter(|s| !s.is_empty());
+            if let Some(et) = edge_token {
+                let Some(ref x) = edge.exchanges else { return Ok(false) };
+                x.set_person(person, Some(et));
+                if let Some(root) = raw.as_object_mut() {
+                    ensure_obj(ensure_obj(ensure_obj(root, "edge"), "exchange"), "people").insert(person.into(), json!(et));
+                }
+            } else if token.is_none() {
+                if let Some(ref x) = edge.exchanges { x.set_person(person, None); }
+                if let Some(ppl) = raw.pointer_mut("/edge/exchange/people").and_then(Value::as_object_mut) { ppl.remove(person); }
+            }
+            if edge_token.is_some() && token.is_none() {
+                // Only the edge token was given: GitHub's is left as it is.
+            } else if let Some(tok) = token {
                 let login_str = login.filter(|s| !s.is_empty()).unwrap_or("x-access-token").to_string();
                 people.insert(person.into(), GithubPerson { token: tok.into(), login: login_str.clone() });
                 if let Some(root) = raw.as_object_mut() {
@@ -643,7 +676,7 @@ mod tests {
         let st1 = test_node_proxy_state(&dir, Some(sf.clone()), 19222, true, false);
         st1.upsert_session("s-one", &json!({ "podName": "pod-1", "podUid": "uid-1", "podIp": "10.77.1.11", "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": {} } } })).unwrap();
         st1.upsert_session("s-two", &json!({ "podName": "pod-2", "podUid": "uid-2", "podIp": "10.77.1.12", "ttlSeconds": 3600 })).unwrap();
-        assert!(st1.patch_person("s-one", "alice", Some("ghp_alice"), Some("alice-gh")).unwrap());
+        assert!(st1.patch_person("s-one", "alice", Some("ghp_alice"), Some("alice-gh"), None).unwrap());
         let (shard1, shard2) = (checkpoint_session_path(&sf, "s-one"), checkpoint_session_path(&sf, "s-two"));
         assert!(shard1.exists() && shard2.exists());
         assert_eq!(fs::metadata(&sf).unwrap().permissions().mode() & 0o777, 0o600);
@@ -668,7 +701,7 @@ mod tests {
             std::thread::spawn(move || {
                 let sid = format!("sess-{i}");
                 st_c.upsert_session(&sid, &json!({ "podName": format!("pod-{i}"), "podUid": format!("uid-{i}"), "podIp": format!("10.77.5.{}", 10 + i), "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": {} } } })).unwrap();
-                assert!(st_c.patch_person(&sid, "bob", Some(&format!("tok-{i}")), Some("bob")).unwrap());
+                assert!(st_c.patch_person(&sid, "bob", Some(&format!("tok-{i}")), Some("bob"), None).unwrap());
                 if i % 2 == 1 { assert!(st_c.delete_session(&sid)); }
             })
         }).collect();
@@ -686,6 +719,46 @@ mod tests {
                 assert!(!shard.exists() && st_reloaded.lookup_by_ip(&ip).is_none());
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rebuilt_session_keeps_its_warm_exchange_tokens() {
+        use crate::node_proxy::exchange::tests::{jwt, raw, stub};
+        use std::sync::atomic::Ordering;
+        let (base, count, _) = stub().await;
+        let dir = std::env::temp_dir().join(format!("sbx-sess-carry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let st = test_node_proxy_state(&dir, None, 19222, true, false);
+        let r = raw(&base, "alex", &[("bo", "bo")]);
+        let spec = |token: &str| json!({ "podName": "p", "podUid": "u", "podIp": "10.77.9.1", "ttlSeconds": 3600, "edge": { "intercept": [], "exchange": {
+            "exchanges": serde_json::to_value(&r.exchanges.iter().map(|e| json!({ "id": e.id, "domains": e.domains, "tokenEndpoint": e.token_endpoint, "audience": e.audience })).collect::<Vec<_>>()).unwrap(),
+            "identityUrl": r.identity_url, "token": token, "people": r.people } } });
+        let maker = r.token.clone();
+        let put = |v: Value| { let st_c = st.clone(); tokio::task::spawn_blocking(move || st_c.upsert_session("s", &v)) };
+        put(spec(&maker)).await.unwrap().unwrap();
+        let get = |who: Option<&'static str>| {
+            let sess = st.lookup_by_ip("10.77.9.1").unwrap();
+            let x = sess.edge.as_ref().unwrap().exchanges.as_ref().unwrap();
+            let spec = x.exchange_for("api.example.com").unwrap().clone();
+            x.source(&spec, who).unwrap()
+        };
+        assert_eq!(get(None).get().await.unwrap(), "svc-id-alex-1");
+        assert!(get(Some("bo")).get().await.unwrap().starts_with("svc-id-bo-"));
+        let before = count.load(Ordering::SeqCst);
+        // The same session again, and again by bulk: nothing traded again.
+        put(spec(&maker)).await.unwrap().unwrap();
+        let mut one = spec(&maker);
+        one["sessionId"] = json!("s");
+        let st3 = st.clone();
+        tokio::task::spawn_blocking(move || st3.bulk_sessions(&[one], false)).await.unwrap().unwrap();
+        assert_eq!(get(None).get().await.unwrap(), "svc-id-alex-1");
+        assert!(get(Some("bo")).get().await.unwrap().starts_with("svc-id-bo-"));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(count.load(Ordering::SeqCst), before);
+        // A new maker edge token (a new boot): a new token.
+        put(spec(&jwt(json!({ "owner": "alex", "use": "edge", "boot": 2 })))).await.unwrap().unwrap();
+        assert_ne!(get(None).get().await.unwrap(), "svc-id-alex-1");
         let _ = fs::remove_dir_all(&dir);
     }
 

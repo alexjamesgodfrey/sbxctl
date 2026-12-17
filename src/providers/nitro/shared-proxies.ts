@@ -321,14 +321,24 @@ export const buildNodeProxySessionPayload = async (opts: {
       caCertPem: merged.SBX_CA_CERT ?? "",
       caKeyPem: merged.SBX_CA_KEY ?? "",
       intercept: splitCsv(opts.edgeSidecar.env?.SBX_INTERCEPT ?? "amazonaws.com"),
-      aws: {
-        region: opts.edgeSidecar.env?.AWS_REGION || merged.AWS_REGION || opts.region,
-        placeholderAkid: opts.placeholderAkid ?? "AKIASBXPLACEHOLDER00",
-        ...(roleArn ? { roleArn } : {}),
-        ...(staticKeys ? { staticKeys } : {}),
-        ...(deny.length ? { deny } : {}),
-      },
+      // An edge without AWS (exchanges only, SBX_AWS_OFF): no AWS at all on the node proxy.
+      ...(merged.SBX_AWS_OFF === "1"
+        ? {}
+        : {
+            aws: {
+              region: opts.edgeSidecar.env?.AWS_REGION || merged.AWS_REGION || opts.region,
+              placeholderAkid: opts.placeholderAkid ?? "AKIASBXPLACEHOLDER00",
+              ...(roleArn ? { roleArn } : {}),
+              ...(staticKeys ? { staticKeys } : {}),
+              ...(deny.length ? { deny } : {}),
+            },
+          }),
       ...(ghDomains.length || Object.keys(people).length ? { github: { domains: ghDomains, people } } : {}),
+      // Other services' tokens, by token exchange (EdgeExchange): the node proxy does what the
+      // edge sidecar does elsewhere, with the maker's edge token and those of people let in.
+      ...(merged.SBX_EDGE_EXCHANGES && merged.SBX_EDGE_TOKEN && merged.SBX_IDENTITY_URL
+        ? { exchange: { exchanges: JSON.parse(merged.SBX_EDGE_EXCHANGES) as unknown[], identityUrl: merged.SBX_IDENTITY_URL, token: merged.SBX_EDGE_TOKEN, people: {} } }
+        : {}),
     }
   }
 
@@ -1145,7 +1155,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
   const admitEdgePerson = async (
     running: { readonly pod: string; readonly boot: string; readonly nodeName?: string },
     person: string,
-    creds: { readonly token: string; readonly login: string },
+    creds: { readonly token?: string; readonly login?: string; readonly edgeToken?: string },
   ): Promise<void> => {
     const nodeName = running.nodeName ?? podRuntimeMeta.get(running.pod)?.nodeName
     if (!nodeName) throw fail(`cannot admit ${person} on ${running.pod}: hosting node is unknown`)
@@ -1155,10 +1165,14 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     const target = proxyTargetOf(proxy, 8445, sharedProxyMem?.info.systemNamespace)
     await withProxyAuthRetry("node-proxy", (_info, client) => client.patchEdgePerson(target, sid, person, creds))
     const edge = activeNodeSessions.get(sid)?.payload.edge as Record<string, any> | undefined
-    if (edge) {
+    if (edge && creds.token) {
       edge.github ??= { domains: [], people: {} }
       edge.github.people ??= {}
-      edge.github.people[person] = { token: creds.token, login: creds.login }
+      edge.github.people[person] = { token: creds.token, login: creds.login ?? "x-access-token" }
+    }
+    if (edge?.exchange && creds.edgeToken) {
+      edge.exchange.people ??= {}
+      edge.exchange.people[person] = creds.edgeToken
     }
   }
 

@@ -470,8 +470,8 @@ export class SharedProxyClient {
     return this.checked(target, "PUT", `/admin/sessions/${encodeURIComponent(sessionId)}`, `PUT session ${sessionId}`, { body: payload, ...opts })
   }
 
-  patchEdgePerson(target: SharedProxyTarget, sessionId: string, person: string, creds: { readonly token: string; readonly login: string }, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) {
-    return this.checked(target, "PATCH", `/admin/sessions/${encodeURIComponent(sessionId)}/people/${encodeURIComponent(person)}`, `PATCH person ${person} on ${sessionId}`, { body: { token: creds.token, login: creds.login }, ...opts })
+  patchEdgePerson(target: SharedProxyTarget, sessionId: string, person: string, creds: { readonly token?: string; readonly login?: string; readonly edgeToken?: string }, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) {
+    return this.checked(target, "PATCH", `/admin/sessions/${encodeURIComponent(sessionId)}/people/${encodeURIComponent(person)}`, `PATCH person ${person} on ${sessionId}`, { body: { ...(creds.token ? { token: creds.token, login: creds.login } : {}), ...(creds.edgeToken ? { edgeToken: creds.edgeToken } : {}) }, ...opts })
   }
 
   bulkSessions(target: SharedProxyTarget, sessions: ReadonlyArray<Record<string, unknown>> | Record<string, unknown>, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) {

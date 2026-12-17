@@ -20,6 +20,7 @@ import type { Sections } from "../core/person-settings.ts"
 import type { PluginCommand } from "../core/plugin.ts"
 import { fail, SandboxProvider, SbxError, type DirectTunnel, type SandboxProviderShape } from "../core/provider.ts"
 import { WAKE_FOR, type PersonInfo } from "../core/served.ts"
+import { stampContext } from "../core/delegation.ts"
 import { me } from "../core/shared.ts"
 import { Store, type Sandbox } from "../core/state.ts"
 import type { TeamSections } from "../core/team-settings.ts"
@@ -500,7 +501,7 @@ export const createInProcessRunner = (options: {
         onStderr: cb.stderr,
         ...(cb.onEvent ? { onBootEvent: cb.onEvent } : {}),
         ...(cb.onCreated ? { onCreated: cb.onCreated } : {}),
-        ...(who.requestContext && Object.keys(who.requestContext).length ? { requestContext: who.requestContext } : {}),
+        ...((stamped) => (stamped ? { requestContext: stamped } : {}))(stampContext(who.requestContext, who.identity)),
       },
       async () => {
         try {
