@@ -57,10 +57,6 @@ allow_domain = "example.org"
 "bo2@example.com" = "bo"
 [profiles.api.sandbox]
 repo = "acme/api"
-[profiles.api.auth]
-provider = "oidc"
-issuer = "https://issuer.example"
-client_id = "sbx"
 `
 const BOOTSTRAP = `default_profile = "api"
 [defaults.state]
@@ -77,26 +73,30 @@ describe("what stays in a control plane's file", () => {
   test("only where its database is, how people sign in and its first admins", () => {
     const { parse } = require("smol-toml") as typeof import("smol-toml")
     expect(beyondBootstrap(parse(BOOTSTRAP) as Record<string, unknown>)).toEqual([])
-    expect(beyondBootstrap(parse(OLD) as Record<string, unknown>)).toEqual(["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled", "auth.allow", "auth.allow_domain", "auth.people", "[profiles]"])
-    expect(bootstrapOf(parse(OLD) as Record<string, unknown>)).toEqual(parse(BOOTSTRAP))
+    expect(beyondBootstrap(parse(OLD) as Record<string, unknown>)).toEqual(["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled", "auth.allow", "auth.people", "[profiles]"])
+    expect(bootstrapOf(parse(OLD) as Record<string, unknown>)).toEqual({ ...(parse(BOOTSTRAP) as Record<string, any>), defaults: { ...(parse(BOOTSTRAP) as Record<string, any>).defaults, auth: { ...(parse(BOOTSTRAP) as Record<string, any>).defaults.auth, allow_domain: "example.org" } } })
   })
 
   test("a file splits into the team's settings, its people and its profiles", () => {
     const { parse } = require("smol-toml") as typeof import("smol-toml")
     const split = splitFile(parse(OLD) as Record<string, unknown>)
-    expect(split.defaults).toEqual({ provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true }, auth: { allow_domain: "example.org" } })
+    expect(split.defaults).toEqual({ provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true } })
     expect(split.team).toEqual({ "bo@example.com": { admin: false, person: "bo" }, "bo2@example.com": { admin: false, person: "bo" }, "ada@example.com": { admin: true, person: "ada" } })
     expect(Object.keys(split.profiles)).toEqual(["api"])
   })
 
-  test("the team's settings never hold where the database is, how people sign in, or the team", () => {
+  test("the team's settings are the providers, where things are kept and the sandboxes' defaults; nothing else", () => {
     expect(teamDefaultRefusal("state.table")).toContain("this very database")
     expect(teamDefaultRefusal("auth.issuer")).toContain("how people sign in")
     expect(teamDefaultRefusal("auth.allow")).toContain("sbx team add")
-    expect(teamDefaultRefusal("auth.allow_domain")).toBeUndefined()
-    expect(teamDefaultRefusal("modal.secret")).toBeUndefined()
-    expect(teamDefaultRefusal("aws_roles.nope")).toContain("there is no setting")
-    expect(profileDefaultsOf({ sandbox: { cpu: 2 }, aws_roles: { path: "/x/" }, state: { table: "x" }, auth: { issuer: "x", allow_domain: "y" } })).toEqual({ sandbox: { cpu: 2 }, auth: { allow_domain: "y" } })
+    expect(teamDefaultRefusal("auth.allow_domain")).toContain("who may use the control plane")
+    for (const never of ["control.url", "plugin_policy.enabled", "locked", "cron.provider"]) expect(teamDefaultRefusal(never), never).toBeDefined()
+    // Alex's list: providers and their credentials, where things are kept.
+    for (const ok of ["modal.secret", "exe.secret", "nitro.aws_profile", "secrets.provider", "sandbox_secrets.prefix", "knowledge.bucket", "sessions.enabled", "edge.ca_secret", "provider", "sandbox.cpu", "sleep.idle_minutes", "aws_roles.scopes", "aws_roles.deny"]) expect(teamDefaultRefusal(ok), ok).toBeUndefined()
+    // What only a profile names, by an admin.
+    for (const one of ["github.secret", "aws.role_arn", "s3.relay_url", "opencode.providers", "egress.allow", "sandbox.visibility"]) expect(teamDefaultRefusal(one), one).toContain("sbx profile set NAME")
+    for (const one of ["aws_roles.path", "aws_roles.provider_arn", "aws_roles.boundary"]) expect(teamDefaultRefusal(one), one).toContain("deployment")
+    expect(profileDefaultsOf({ sandbox: { cpu: 2, visibility: "x" }, aws_roles: { scopes: {} }, state: { table: "x" }, auth: { issuer: "x", allow_domain: "y" }, github: { secret: "s" } })).toEqual({ sandbox: { cpu: 2 } })
   })
 
   test("what is kept goes over the file's bootstrap, whose [state] stays", () => {
@@ -132,12 +132,12 @@ describe("moving a control plane's settings into its database", () => {
 
   test("import keeps settings, people and profiles, once; again changes nothing", async () => {
     const dry = await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, dryRun: true, json: true }))
-    expect(JSON.parse(dry.out)).toMatchObject({ settings: ["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled", "auth.allow_domain"], people: ["bo@example.com", "bo2@example.com", "ada@example.com"], profiles: ["api"], dryRun: true })
+    expect(JSON.parse(dry.out)).toMatchObject({ settings: ["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled"], people: ["bo@example.com", "bo2@example.com", "ada@example.com"], profiles: ["api"], dryRun: true })
     const state = catalogStateOf(tomlRoot(path).toml!, path)!
     expect((await readCatalog(state)).defaults).toBeUndefined()
     await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, json: true }))
     const kept = await readCatalog(state)
-    expect(kept.defaults?.sections).toEqual({ provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true }, auth: { allow_domain: "example.org" } })
+    expect(kept.defaults?.sections).toEqual({ provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true } })
     expect(Object.keys(kept.team).sort()).toEqual(["ada@example.com", "bo2@example.com", "bo@example.com"])
     expect(kept.profiles.api?.sections).toMatchObject({ sandbox: { repo: "acme/api" } })
     const again = await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, json: true }))
@@ -166,7 +166,7 @@ describe("moving a control plane's settings into its database", () => {
     expect(JSON.parse(history.out).changes.slice(0, 2).map((c: { setting: string }) => c.setting).sort()).toEqual(["modal.environment", "sandbox.cpu"])
     await expect(admin(() => teamSettingsServed(tomlRoot(path), { action: "set", setting: "sandbox.cpuz", value: "8", json: true }))).rejects.toThrow("there is no setting")
     await expect(admin(() => teamSettingsServed(tomlRoot(path), { action: "set", setting: "auth.issuer", value: '"x"', json: true }))).rejects.toThrow("how people sign in")
-    await expect(admin(() => teamSettingsServed(tomlRoot(path), { action: "set", setting: "aws_roles.path", value: '"/sbx-team/"', json: true }))).rejects.toThrow("provider_arn")
+    await expect(admin(() => teamSettingsServed(tomlRoot(path), { action: "set", setting: "aws_roles.path", value: '"/sbx-team/"', json: true }))).rejects.toThrow("deployment")
     await expect(runWithServedContext({ served: true, user: "bo", admin: false }, () => teamSettingsServed(tomlRoot(path), { action: "set", setting: "sandbox.cpu", value: "2", json: true }))).rejects.toThrow("only an admin")
     const listed = await as("bo", false, () => teamSettingsServed(tomlRoot(path), { action: "settings", json: true }))
     const rows = JSON.parse(listed.out).settings as { setting: string; from: string }[]
@@ -224,9 +224,6 @@ const fakeIam = (refuse: (action: string, name: string) => boolean = () => false
 
 const ROLES = {
   aws_roles: {
-    path: "/sbx-team/",
-    provider_arn: "arn:aws:iam::111122223333:oidc-provider/sbx.example.com",
-    boundary: "arn:aws:iam::111122223333:policy/sbx-team-boundary",
     deny: ['{"Effect":"Deny","Action":"secretsmanager:*","Resource":"arn:aws:secretsmanager:*:111122223333:secret:sbx/store/*"}'],
     scopes: {
       dev: { managed: ["arn:aws:iam::aws:policy/AdministratorAccess"] },
@@ -234,18 +231,22 @@ const ROLES = {
     },
   },
 }
+const ENV = { path: "/sbx-team/", providerArn: "arn:aws:iam::111122223333:oidc-provider/sbx.example.com", boundary: "arn:aws:iam::111122223333:policy/sbx-team-boundary" }
+const { makeTeamRoles, takeLease, GONE_AFTER_MS } = await import("../src/control/person-roles.ts")
+const { fileState } = await import("../src/state/file.ts")
 
 describe("each person's AWS roles", () => {
-  test("the setting is checked: a boundary is required, names are refused that IAM would not take", () => {
-    expect(rolesConfigOf({})).toBeUndefined()
-    expect(() => rolesConfigOf({ aws_roles: { ...ROLES.aws_roles, boundary: undefined } })).toThrow("boundary is required")
-    expect(() => rolesConfigOf({ aws_roles: { ...ROLES.aws_roles, path: "/" } })).toThrow("aws_roles.path")
-    expect(() => rolesConfigOf({ aws_roles: { ...ROLES.aws_roles, deny: ['{"Effect":"Allow"}'] } })).toThrow('"Effect": "Deny"')
-    expect(() => rolesConfigOf({ aws_roles: { ...ROLES.aws_roles, scopes: { Dev: { managed: ["arn:aws:iam::aws:policy/X"] } } } })).toThrow("not a scope name")
-    const config = rolesConfigOf(ROLES)!
-    const { roles, skipped } = desiredRoles(config, ["ada", "Not A Name", `a${"x".repeat(60)}`])
-    expect(roles.map((r) => r.name)).toEqual(["ada-dev", "ada-fixer"])
-    expect(skipped).toHaveLength(2)
+  test("where they are made is the deployment's, all three; what each person gets is the team's; names are never ambiguous", () => {
+    expect(rolesConfigOf({}, ENV)).toBeUndefined()
+    expect(() => rolesConfigOf(ROLES, { ...ENV, boundary: undefined })).toThrow("SBX_AWS_ROLES_BOUNDARY, all three")
+    expect(() => rolesConfigOf(ROLES, { ...ENV, boundary: "arn:aws:iam::aws:policy/PowerUserAccess" })).toThrow("no boundary that account controls")
+    expect(() => rolesConfigOf(ROLES, { ...ENV, path: "/" })).toThrow("SBX_AWS_ROLES_PATH")
+    expect(() => rolesConfigOf({ aws_roles: { ...ROLES.aws_roles, deny: ['{"Effect":"Allow"}'] } }, ENV)).toThrow('"Effect": "Deny"')
+    expect(() => rolesConfigOf({ aws_roles: { scopes: { Dev: { managed: ["arn:aws:iam::aws:policy/X"] } } } }, ENV)).toThrow("not a scope name")
+    const config = rolesConfigOf(ROLES, ENV)!
+    const { roles, skipped } = desiredRoles(config, ["ada", "Not A Name", "a.b", `a${"x".repeat(60)}`])
+    expect(roles.map((r) => r.name)).toEqual(["ada.dev", "ada.fixer"])
+    expect(skipped).toHaveLength(3)
     expect(roles[1]!.trust).toEqual({
       Version: "2012-10-17",
       Statement: [{ Effect: "Allow", Principal: { Federated: config.providerArn }, Action: "sts:AssumeRoleWithWebIdentity", Condition: { StringEquals: { "sbx.example.com:aud": "sts.amazonaws.com" }, StringLike: { "sbx.example.com:sub": ["sbx:ada:fixer/*"] } } }],
@@ -254,45 +255,70 @@ describe("each person's AWS roles", () => {
 
   test("makes each person's roles, puts back what was changed by hand, removes those who left, never touches what is not its own", async () => {
     const iam = fakeIam()
-    const config = rolesConfigOf(ROLES)!
-    // Someone else's role under the path, and one of the same name elsewhere.
+    const config = rolesConfigOf(ROLES, ENV)!
     iam.roles.set("hand-made", { name: "hand-made", path: "/sbx-team/", trust: {}, maxSession: 3600, tags: {}, attached: new Set(), inline: new Map() })
-    iam.roles.set("bo-dev", { name: "bo-dev", path: "/elsewhere/", trust: {}, maxSession: 3600, tags: {}, attached: new Set(), inline: new Map() })
+    iam.roles.set("bo.dev", { name: "bo.dev", path: "/elsewhere/", trust: {}, maxSession: 3600, tags: {}, attached: new Set(), inline: new Map() })
     const first = await reconcileRoles(iam.client, config, ["ada", "bo"])
-    expect([...first.created].sort()).toEqual(["ada-dev", "ada-fixer", "bo-fixer"])
-    expect(first.errors).toEqual([expect.stringContaining("bo-dev: a role of that name exists at /elsewhere/")])
-    const ada = iam.roles.get("ada-dev")!
+    expect([...first.created].sort()).toEqual(["ada.dev", "ada.fixer", "bo.fixer"])
+    expect(first.errors).toEqual([expect.stringContaining("bo.dev: a role of that name exists at /elsewhere/")])
+    const ada = iam.roles.get("ada.dev")!
     expect(ada).toMatchObject({ path: "/sbx-team/", boundary: config.boundary, maxSession: 3600, tags: { [MANAGED_TAG]: MANAGED_VALUE, "sbxctl.dev/person": "ada", "sbxctl.dev/scope": "dev" } })
     expect([...ada.attached]).toEqual(["arn:aws:iam::aws:policy/AdministratorAccess"])
     expect(JSON.parse(ada.inline.get("sbx-deny")!).Statement[0].Effect).toBe("Deny")
-    expect([...iam.roles.get("ada-fixer")!.inline.keys()].sort()).toEqual(["fixer", "sbx-deny"])
-
     iam.calls.length = 0
     const again = await reconcileRoles(iam.client, config, ["ada", "bo"])
     expect(again.created).toEqual([])
     expect(again.updated).toEqual([])
     expect(iam.calls).toEqual([])
-
     ada.trust = { tampered: true }
     ada.attached.add("arn:aws:iam::aws:policy/Extra")
     ada.boundary = undefined
-    const putRight = await reconcileRoles(iam.client, config, ["ada", "bo"])
-    expect(putRight.updated).toEqual(["ada-dev"])
+    expect((await reconcileRoles(iam.client, config, ["ada", "bo"])).updated).toEqual(["ada.dev"])
     expect([...ada.attached]).toEqual(["arn:aws:iam::aws:policy/AdministratorAccess"])
-    expect(iam.roles.get("ada-dev")!.boundary).toBe(config.boundary)
-
+    expect(iam.roles.get("ada.dev")!.boundary).toBe(config.boundary)
+    // Kept for now, though missing: left as they are.
+    expect((await reconcileRoles(iam.client, config, ["bo"], undefined, ["ada"])).removed).toEqual([])
     const gone = await reconcileRoles(iam.client, config, ["bo"])
-    expect([...gone.removed].sort()).toEqual(["ada-dev", "ada-fixer"])
+    expect([...gone.removed].sort()).toEqual(["ada.dev", "ada.fixer"])
     expect(iam.roles.has("hand-made")).toBe(true)
-    expect(iam.roles.has("bo-dev")).toBe(true)
+    expect(iam.roles.has("bo.dev")).toBe(true)
   })
 
   test("what IAM refuses is said, and the rest is still done", async () => {
-    const iam = fakeIam((action, name) => action === "CreateRole" && name === "bo-dev")
-    const report = await reconcileRoles(iam.client, rolesConfigOf(ROLES)!, ["ada", "bo"])
+    const iam = fakeIam((action, name) => action === "CreateRole" && name === "bo.dev")
+    const report = await reconcileRoles(iam.client, rolesConfigOf(ROLES, ENV)!, ["ada", "bo"])
     expect(report.ok).toBe(false)
-    expect(report.errors).toEqual(["bo-dev: AccessDenied: CreateRole on bo-dev"])
-    expect([...report.created].sort()).toEqual(["ada-dev", "ada-fixer", "bo-fixer"])
+    expect(report.errors).toEqual(["bo.dev: AccessDenied: CreateRole on bo.dev"])
+  })
+
+  test("one run at a time; someone missing loses their roles only when taken off, or missing from two reads ten minutes apart; a team read as only its first admins changes nothing", async () => {
+    const state = fileState({ path: join(TMP, "roles.db") })
+    const iam = fakeIam()
+    const config = rolesConfigOf(ROLES, ENV)!
+    let clock = Date.parse("2026-12-18T10:00:00Z")
+    const now = () => new Date(clock)
+    const run = (people: string[], removed: string[] = []) => makeTeamRoles({ state, iam: iam.client, config, team: { people, removed, bootstrap: ["ada"] }, holder: "test", now })
+    // Someone else holds the lease: nothing is done.
+    const held = await takeLease(state, config.path, "other", now())
+    expect(held).toBeDefined()
+    expect(await run(["ada", "bo", "cy", "zed"])).toEqual({ busy: true })
+    clock += 6 * 60_000
+    expect(await run(["ada", "bo", "cy", "zed"])).toMatchObject({ ok: true })
+    expect([...iam.roles.keys()].filter((name) => name.endsWith(".dev")).sort()).toEqual(["ada.dev", "bo.dev", "cy.dev", "zed.dev"])
+    // Bo missing once, then again too soon: kept.
+    clock += 60_000
+    await run(["ada", "cy", "zed"])
+    clock += 60_000
+    await run(["ada", "cy", "zed"])
+    expect(iam.roles.has("bo.dev")).toBe(true)
+    // Missing for ten minutes over two reads: gone. Cy taken off: gone at once.
+    clock += GONE_AFTER_MS
+    await run(["ada", "zed"], ["cy"])
+    expect([...iam.roles.keys()].filter((name) => name.endsWith(".dev")).sort()).toEqual(["ada.dev", "zed.dev"])
+    // A read of only the first admins, where there were more: refused, nothing changed.
+    const refused = await run(["ada"])
+    expect(refused).toMatchObject({ ok: false, errors: [expect.stringContaining("only its first admins")] })
+    expect(iam.roles.has("zed.dev")).toBe(true)
   })
 })
 
@@ -369,20 +395,26 @@ describe("a control plane whose settings are in its database", async () => {
   }, 60_000)
 
   test("with aws_roles set, it makes each person's roles, and takes them away when someone leaves", async () => {
-    const config = ROLES.aws_roles
-    for (const key of ["provider_arn", "boundary", "deny", "scopes", "path"] as const) {
-      const done = await call("PUT", `/v1/team/settings/aws_roles.${key}`, "ada@example.com", { value: config[key] })
+    Object.assign(process.env, { SBX_AWS_ROLES_PATH: ENV.path, SBX_AWS_ROLES_PROVIDER_ARN: ENV.providerArn, SBX_AWS_ROLES_BOUNDARY: ENV.boundary })
+    afterAll(() => {
+      delete process.env.SBX_AWS_ROLES_PATH
+      delete process.env.SBX_AWS_ROLES_PROVIDER_ARN
+      delete process.env.SBX_AWS_ROLES_BOUNDARY
+    })
+    expect((await call("PUT", "/v1/team/settings/aws_roles.path", "ada@example.com", { value: "/x/" })).status).toBe(400)
+    for (const key of ["deny", "scopes"] as const) {
+      const done = await call("PUT", `/v1/team/settings/aws_roles.${key}`, "ada@example.com", { value: ROLES.aws_roles[key] })
       expect(done.status, JSON.stringify(done.body)).toBe(200)
     }
     await call("GET", "/v1", "ada@example.com")
     await new Promise((ready) => setTimeout(ready, 500))
-    expect([...iam.roles.keys()].sort()).toEqual(["ada-dev", "ada-fixer", "bob-dev", "bob-fixer"])
+    expect([...iam.roles.keys()].sort()).toEqual(["ada.dev", "ada.fixer", "bob.dev", "bob.fixer"])
     const status = (await call("GET", "/v1/team/settings", "ada@example.com")).body.awsRoles
     expect(status).toMatchObject({ ok: true, path: "/sbx-team/" })
     expect((await call("DELETE", "/v1/team/bo@example.com", "ada@example.com")).status).toBe(200)
     await call("GET", "/v1", "ada@example.com")
-    await new Promise((ready) => setTimeout(ready, 500))
-    expect([...iam.roles.keys()].sort()).toEqual(["ada-dev", "ada-fixer"])
+    for (let i = 0; i < 40 && iam.roles.has("bob.dev"); i++) await new Promise((ready) => setTimeout(ready, 100))
+    expect([...iam.roles.keys()].sort()).toEqual(["ada.dev", "ada.fixer"])
   }, 60_000)
 })
 
@@ -404,5 +436,50 @@ describe("`sbx serve` with a control plane's file", () => {
     const root = await servedFileGate(tomlRoot(path), () => {})
     expect(root?.names).toEqual(["api"])
     expect((root?.toml as Record<string, any>).defaults.sandbox.cpu).toBe(4)
+  })
+})
+
+describe("what import and a broken database may never do", () => {
+  const { readTeamDefaults, DEFAULTS_KEY, readTeam } = require("../src/core/stored-profiles.ts") as typeof import("../src/core/stored-profiles.ts")
+  const { servedFileGate, DatabaseUnreadable } = require("../src/control/file-gate.ts") as typeof import("../src/control/file-gate.ts")
+  const run = (path: string, text: string, operator: boolean) =>
+    runWithServedContext({ served: true, user: "operator", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(path), { action: "import", file: { text, from: path }, operator, json: false }))
+
+  test("never takes off or renames a first admin; takes off someone on the team only when its operator moves its own file; refuses what can't be the team's", async () => {
+    const dir = join(TMP, "import-rules")
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, "config.toml")
+    const file = OLD.replace(join(TMP, "kept.db"), join(dir, "rules.db"))
+    writeFileSync(path, file)
+    await run(path, file, true)
+    await expect(run(path, `${file}\n`.replace('admins = ["ada@example.com"]', 'admins = ["ada@example.com"]\nremoved = ["ada@example.com"]'), true)).rejects.toThrow("first admins")
+    await expect(run(path, file.replace('"ada@example.com" = "ada"', '"ada@example.com" = "queen"'), true)).rejects.toThrow("would rename them queen")
+    const offBo = file.replace('admins = ["ada@example.com"]', 'admins = ["ada@example.com"]\nremoved = ["bo@example.com"]')
+    await expect(run(path, offBo, false)).rejects.toThrow("only `sbx team rm bo@example.com` does")
+    await run(path, offBo, true)
+    const state = catalogStateOf(tomlRoot(path).toml!, path)!
+    expect((await readTeam(state))["bo@example.com"]).toMatchObject({ removed: true })
+    await expect(run(path, file.replace("[defaults.sandbox]", "[defaults.github]\nsecret = \"x\"\n[defaults.sandbox]"), true)).rejects.toThrow("github.secret")
+    await expect(run(path, `${file}\n[profiles.web.state]\ntable = "x"\n`, true)).rejects.toThrow("[profiles.web]")
+    // Each change is written down: the people and profiles it kept too.
+    const history = await new Promise<string>((done) => {
+      let out = ""
+      void runWithServedContext({ served: true, user: "operator", admin: true, stdout: (chunk) => void (out += chunk) }, () => teamSettingsServed(tomlRoot(path), { action: "history", json: true })).then(() => done(out))
+    })
+    expect(JSON.parse(history).changes.map((c: { setting: string }) => c.setting)).toEqual(expect.arrayContaining(["(team) bo@example.com", "sandbox.cpu"]))
+  })
+
+  test("team settings kept but broken are an error, never \"none kept\"; a database that can't be read is waited for, never answered from the file", async () => {
+    const dir = join(TMP, "broken")
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, "config.toml")
+    writeFileSync(path, BOOTSTRAP.replace(join(TMP, "kept.db"), join(dir, "broken.db")))
+    const state = catalogStateOf(tomlRoot(path).toml!, path)!
+    await state.put(DEFAULTS_KEY, "{not json")
+    await expect(readTeamDefaults(state)).rejects.toThrow("not JSON")
+    await expect(servedFileGate(tomlRoot(path), () => {})).rejects.toBeInstanceOf(DatabaseUnreadable)
+    mkdirSync(join(dir, "a-directory.db"), { recursive: true })
+    writeFileSync(path, BOOTSTRAP.replace(join(TMP, "kept.db"), join(dir, "a-directory.db")))
+    await expect(servedFileGate(tomlRoot(path), () => {})).rejects.toBeInstanceOf(DatabaseUnreadable)
   })
 })

@@ -209,14 +209,22 @@ profile's. A control plane whose settings are still in its file says so when it 
 settings import FILE` (once, on its machine as its service's user, or by an admin) moves them,
 and the person then takes them out of the file. Do that only when the person asks.
 
-**Each person's AWS roles.** With `aws_roles` in the team's settings, the control plane makes
-every person of the team their own AWS roles (`<path><person>-<scope>`), trusting only its own
-tokens for that person, and takes away the roles of people who leave. A profile picks one with
-`aws.role_arn = "arn:aws:iam::ACCOUNT:role<path>{person}-<scope>"`. `aws_roles.path`,
-`provider_arn` (the IAM OIDC identity provider for the control plane), `boundary` (required),
-`deny` (statements denied in every role) and `scopes` (`{ dev = { managed = ["arn:…"] }, ops = {
-profiles = ["ops"], inline = '{…}' } }`) are an admin's, set only when the person asks; `sbx team
-settings --json` says under `awsRoles` what it made and what IAM refused.
+**Each person's AWS roles.** With `aws_roles.scopes` in the team's settings, the control plane
+makes every person of the team their own AWS roles (`<path><person>.<scope>`), trusting only its
+own tokens for that person, and takes away the roles of people taken off the team (or missing from
+it for ten minutes). A profile picks one with `aws.role_arn =
+"arn:aws:iam::ACCOUNT:role<path>{person}.<scope>"`. `scopes` (`{ dev = { managed = ["arn:…"] },
+ops = { profiles = ["ops"], inline = '{…}' } }`) and `deny` (statements denied in every role) are
+an admin's, set only when the person asks; where they are made and their permissions boundary are
+the control plane's deployment's. `sbx team settings --json` says under `awsRoles` what it made
+and what IAM refused.
+
+What a team setting can be: the providers and their credentials (`modal.*`, `nitro.*`, `exe.*`,
+`secrets.*`), where things are kept (`edge.ca_secret`, `sandbox_secrets.*`, `knowledge.*`,
+`sessions.*`) and the sandboxes' defaults. Not `[auth]`, `[state]`, `[control]`,
+`[plugin_policy]`, `[cron]` or `locked`, and not what names a secret or where one is sent
+(`github.secret`, `aws.role_arn`, `models.*`, `egress.*`, …): an admin sets those for one profile,
+`sbx profile set NAME`. The command says which and why.
 
 A program that has a sign-in reaches the same as HTTP: `GET /v1/profiles`, `POST /v1/profiles`
 (`{ name, provider, repo, like, settings, dryRun }`), `GET`, `PATCH` (`{ set: { "section.key":

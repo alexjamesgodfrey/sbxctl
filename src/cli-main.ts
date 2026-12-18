@@ -359,7 +359,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     const importing = action === "settings" && first === "import"
     const fileText = importing ? (second === "-" ? await readStdin() : existsSync(second!) ? readFileSync(second!, "utf8") : undefined) : undefined
     if (importing && fileText === undefined) throw fail(`there is no file ${second}`)
-    const run = async (root: Root) =>
+    const run = async (root: Root, operator = false) =>
       people
         ? manage.teamServed(root, { action, ...(first !== undefined ? { email: first } : {}), ...(v.admin ? { admin: true } : v["not-admin"] ? { admin: false } : {}), ...(v.name !== undefined ? { name: v.name } : {}), json: v.json ?? false })
         : manage.teamSettingsServed(root, {
@@ -368,6 +368,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             ...(action === "set" ? { value: second! } : {}),
             ...(importing ? { file: { text: fileText!, from: second === "-" ? "stdin" : second! } } : {}),
             dryRun: v["dry-run"] ?? false,
+            operator,
             json: v.json ?? false,
           })
     if (served()) return run(await resolveRoot(host))
@@ -377,11 +378,23 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     const here = await resolveRoot(host).catch(() => null)
     const defaults = here?.toml?.defaults
     if (here && !here.repo && here.path.endsWith(".toml") && defaults?.state?.provider && defaults?.auth?.provider && !defaults?.control?.url) {
+      // Only its service's user: the one whose state directory it is.
+      const { STATE_DIR } = await import("./core/host.ts")
+      const { statSync } = await import("node:fs")
+      let owner: number | undefined
+      try {
+        owner = statSync(STATE_DIR).uid
+      } catch {
+        owner = undefined
+      }
+      if (owner === undefined || owner !== process.getuid?.()) {
+        throw fail(`this machine's configuration (${here.path}) is a control plane's, whose team only its service's user changes here (the owner of ${STATE_DIR}): run it as that user (\`sudo -u <it> …\`), or through the control plane, signed in as an admin`)
+      }
       const { runWithServedContext } = await import("./core/served.ts")
       // This process's own output, as it is before the request's context redirects it.
       const out = process.stdout.write.bind(process.stdout)
       const err = process.stderr.write.bind(process.stderr)
-      return runWithServedContext({ served: true, user: `operator@${hostname().split(".")[0]}`, admin: true, stdout: (chunk) => void out(chunk), stderr: (chunk) => void err(chunk) }, () => run(here))
+      return runWithServedContext({ served: true, user: `operator@${hostname().split(".")[0]}`, admin: true, stdout: (chunk) => void out(chunk), stderr: (chunk) => void err(chunk) }, () => run(here, true))
     }
     const url = await manage.controlPlaneFor(here, parsed.profile)
     const { runRemote } = await import("./control/client.ts")
@@ -848,8 +861,22 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
       const { serve } = await import("./control/server.ts")
       // Once its settings are kept in its database, it starts from them, not from its file alone.
-      const { servedFileGate } = await import("./control/file-gate.ts")
-      root = (await servedFileGate(root, say)) ?? root
+      const { servedFileGate, DatabaseUnreadable } = await import("./control/file-gate.ts")
+      // Until its database can be read it stays up, answering that, and tries again: it never
+      // serves from its file alone, and never takes a failed read for "nothing kept".
+      let waiting: ReturnType<typeof Bun.serve> | undefined
+      for (let delay = 2_000; ; delay = Math.min(delay * 2, 60_000)) {
+        try {
+          root = (await servedFileGate(root, say)) ?? root
+          break
+        } catch (cause) {
+          if (!(cause instanceof DatabaseUnreadable)) throw cause
+          say(`${cause.message}; trying again in ${Math.round(delay / 1000)}s`)
+          waiting ??= Bun.serve({ hostname: v.host ?? "127.0.0.1", port, fetch: () => Response.json({ error: `the control plane is starting: ${cause.message}` }, { status: 503, headers: { "retry-after": "10" } }) })
+          await new Promise((ready) => setTimeout(ready, delay))
+        }
+      }
+      waiting?.stop(true)
       await Promise.all([root.preloadDefaults?.(), ...root.names.map((n) => root.preloadProfile?.(n))])
       try {
         serve({

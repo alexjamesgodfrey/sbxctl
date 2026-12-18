@@ -8,6 +8,9 @@ import { fail } from "../core/provider.ts"
  * (core/team-defaults.ts): one that still says more does not start, and says what to take out.
  * Before they were moved it starts as before, and says loudly how to move them.
  */
+/** The database could not be read: tried again, never taken as "nothing kept" and never answered from the file alone. */
+export class DatabaseUnreadable extends Error {}
+
 export const servedFileGate = async (root: Root, say: (line: string) => void): Promise<Root | undefined> => {
   if (!root.toml || !root.path.endsWith(".toml") || root.repo || !root.toml.defaults?.state?.provider || !root.toml.defaults?.auth?.provider) return undefined
   const { catalogStateOf, tomlRoot } = await import("../core/toml.ts")
@@ -15,7 +18,12 @@ export const servedFileGate = async (root: Root, say: (line: string) => void): P
   const { beyondBootstrap } = await import("../core/team-defaults.ts")
   const beyond = beyondBootstrap(parse(readFileSync(root.path, "utf8")) as Record<string, unknown>)
   const state = catalogStateOf(root.toml, root.path)
-  const catalog = state ? await readCatalog(state) : undefined
+  let catalog: Awaited<ReturnType<typeof readCatalog>> | undefined
+  try {
+    catalog = state ? await readCatalog(state) : undefined
+  } catch (cause) {
+    throw new DatabaseUnreadable(`the control plane's database (${state!.description}) was not read: ${cause instanceof Error ? cause.message : String(cause)}`)
+  }
   const moved = catalog?.defaults
   if (!beyond.length) return moved ? tomlRoot(root.path, catalog) : undefined
   const list = beyond.length > 12 ? `${beyond.slice(0, 12).join(", ")} and ${beyond.length - 12} more` : beyond.join(", ")

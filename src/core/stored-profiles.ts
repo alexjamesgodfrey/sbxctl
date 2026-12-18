@@ -105,16 +105,18 @@ export const readCatalog = async (state: StateProvider): Promise<Catalog> => {
   return { profiles, team, ...(defaults ? { defaults } : {}) }
 }
 
-/** The team's settings, or undefined when they were never moved here. */
+/** The team's settings, or undefined when none were ever kept here; what is there but can't be read is an error, never "none". */
 export const readTeamDefaults = async (state: StateProvider): Promise<TeamDefaults | undefined> => {
   const text = await state.get(DEFAULTS_KEY)
   if (!text) return undefined
+  let parsed: TeamDefaults
   try {
-    const parsed = JSON.parse(text) as TeamDefaults
-    return isTable(parsed) && isTable(parsed.sections) && typeof parsed.since === "string" ? parsed : undefined
-  } catch {
-    return undefined
+    parsed = JSON.parse(text) as TeamDefaults
+  } catch (cause) {
+    throw new Error(`the team's settings kept in ${state.description} (${DEFAULTS_KEY}) are not JSON: ${cause instanceof Error ? cause.message : String(cause)}`)
   }
+  if (!isTable(parsed) || !isTable(parsed.sections) || typeof parsed.since !== "string") throw new Error(`the team's settings kept in ${state.description} (${DEFAULTS_KEY}) are not what they should be`)
+  return parsed
 }
 
 export const writeTeamDefaults = async (state: StateProvider, defaults: TeamDefaults) => {
@@ -228,14 +230,17 @@ export const sectionsRefusal = (sections: ProfileSections, admin: boolean, isSet
 export const servedCatalog = (): Catalog | undefined => {
   const path = envOf(STORED_ENV)
   if (!path) return undefined
+  // What the control plane read for this request, or nothing at all: never the file alone instead.
+  let parsed: Partial<Catalog>
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Catalog>
-    if (!isTable(parsed)) return undefined
-    const defaults = isTable(parsed.defaults) && isTable(parsed.defaults.sections) && typeof parsed.defaults.since === "string" ? parsed.defaults : undefined
-    return { profiles: isTable(parsed.profiles) ? parsed.profiles : {}, team: isTable(parsed.team) ? parsed.team : {}, ...(defaults ? { defaults } : {}) }
-  } catch {
-    return undefined
+    parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Catalog>
+  } catch (cause) {
+    throw new Error(`what the control plane read of its database for this request (${path}) can't be read: ${cause instanceof Error ? cause.message : String(cause)}`)
   }
+  if (!isTable(parsed)) throw new Error(`what the control plane read of its database for this request (${path}) is not what it should be`)
+  const defaults = parsed.defaults === undefined ? undefined : isTable(parsed.defaults) && isTable(parsed.defaults.sections) && typeof parsed.defaults.since === "string" ? parsed.defaults : null
+  if (defaults === null) throw new Error(`the team's settings the control plane read for this request (${path}) are not what they should be`)
+  return { profiles: isTable(parsed.profiles) ? parsed.profiles : {}, team: isTable(parsed.team) ? parsed.team : {}, ...(defaults ? { defaults } : {}) }
 }
 
 /**

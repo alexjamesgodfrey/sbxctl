@@ -677,9 +677,10 @@ What changes with it:
   is kept (`[defaults.state]`) and how people sign in (`[defaults.auth]` provider, issuer,
   client_id and its first admins), and it does not start with more once the settings were moved:
   `sbx team settings import /etc/sbx/config.toml`, once, on its machine as its service's user.
-  With `aws_roles` set there, the control plane makes each person of the team their own AWS roles
-  (`<path><person>-<scope>`, with a permissions boundary and only that person's tokens trusted),
-  and takes away those of people who leave.
+  With `aws_roles.scopes` set there, the control plane makes each person of the team their own AWS
+  roles (`<path><person>.<scope>`, only that person's tokens trusted), under the path, identity
+  provider and permissions boundary its deployment gives it (`SBX_AWS_ROLES_PATH`,
+  `SBX_AWS_ROLES_PROVIDER_ARN`, `SBX_AWS_ROLES_BOUNDARY`), and takes away those of people taken off.
 - **ssh goes where the provider's way in is.** `ssh sbx-api` asks the control plane for a way in. On
   Modal and exe.dev that is a token for the provider's own proxy, and the connection goes there
   straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the

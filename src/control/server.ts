@@ -23,6 +23,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
+import { parse } from "smol-toml"
 import { join, resolve } from "node:path"
 import { isExternalCommand } from "../core/plugin.ts"
 import { deviceLogin } from "./dashboard-login.ts"
@@ -31,7 +32,7 @@ import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.ts"
 import { personOf, type Identity, type SignIn } from "../core/auth.ts"
-import { awsIamClient, reconcileRoles, rolesConfigOf, writeRolesStatus, type IamClient } from "./person-roles.ts"
+import { awsIamClient, makeTeamRoles, rolesConfigOf, type IamClient } from "./person-roles.ts"
 import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
 import { SbxError } from "../core/provider.ts"
@@ -537,21 +538,34 @@ export const serve = (options: ServeOptions) => {
           return
         }
         if (!config) return
+        // The team exactly as sign-in has it now, by the names sandboxes' identity tokens carry.
         const auth = (now.root.toml?.defaults?.auth ?? {}) as Record<string, unknown>
+        const signIn = now.home.auth
         const list = (value: unknown) => (Array.isArray(value) ? value.map((one) => String(one).toLowerCase()) : [])
-        const removed = new Set(list(auth.removed))
         const people = (typeof auth.people === "object" && auth.people !== null ? auth.people : {}) as Record<string, string>
-        const names = [...new Set([...list(auth.allow), ...list(auth.admins)])]
-          .filter((email) => !removed.has(email))
-          .flatMap((email) => {
-            try {
-              return [account(people[email] ?? personOf(email))]
-            } catch {
-              return []
-            }
-          })
-        const report = await reconcileRoles(options.iam ?? awsIamClient(), config, names)
-        await writeRolesStatus(catalogState!, report).catch(() => {})
+        const nameOf = (email: string) => {
+          try {
+            return people[email] ?? personOf(email)
+          } catch {
+            return undefined
+          }
+        }
+        const names = new Set<string>()
+        for (const email of new Set([...list(auth.allow), ...list(auth.admins), ...Object.keys(people).map((one) => one.toLowerCase())])) {
+          const name = nameOf(email)
+          if (name && (signIn?.emailsOf?.(name) ?? []).includes(email) && (signIn?.knows?.(name) ?? true)) names.add(account(name))
+        }
+        // Those taken off, by the name they had (kept with them on the team).
+        const removed = Object.entries(catalog.team)
+          .filter(([, one]) => one.removed)
+          .map(([email, one]) => one.person ?? nameOf(email))
+          .filter((name): name is string => !!name)
+          .map((name) => account(name))
+        const file = tomlPath ? (parse(readFileSync(tomlPath, "utf8")) as { defaults?: { auth?: { admins?: unknown } } }) : {}
+        const bootstrap = list(file.defaults?.auth?.admins).map(nameOf).filter((name): name is string => !!name).map((name) => account(name))
+        const done = await makeTeamRoles({ state: catalogState!, iam: options.iam ?? awsIamClient(), config, team: { people: [...names], removed, bootstrap }, holder: `${hostname()}:${process.pid}` })
+        if ("busy" in done) return
+        const report = done
         const said = `AWS roles under ${report.path}: ${report.roles.length}${report.created.length ? `, made ${report.created.join(", ")}` : ""}${report.updated.length ? `, put right ${report.updated.join(", ")}` : ""}${report.removed.length ? `, removed ${report.removed.join(", ")}` : ""}${report.errors.length ? `; refused: ${report.errors.join("; ")}` : ""}${report.skipped.length ? `; left out: ${report.skipped.join("; ")}` : ""}`
         if (said !== lastRolesSaid || report.created.length || report.updated.length || report.removed.length) say(said)
         lastRolesSaid = said
@@ -569,7 +583,18 @@ export const serve = (options: ServeOptions) => {
     return makingRoles
   }
   const rolesEvery = options.rolesEveryMs ?? 600_000
-  const rolesTimer = rolesEvery > 0 && catalogState ? setInterval(() => void makeRoles(), rolesEvery) : undefined
+  // Every so often from a read made just then: a stale read never counts as seeing someone missing.
+  const rolesTimer =
+    rolesEvery > 0 && catalogState
+      ? setInterval(() => {
+          void readCatalog(catalogState!)
+            .then(async (catalog) => {
+              await reload()
+              await makeRoles(catalog)
+            })
+            .catch((cause) => say(`AWS roles for each person were not made: the team was not read: ${text(cause)}`))
+        }, rolesEvery)
+      : undefined
 
   // Telemetry & session search stores + HMAC signing key: pooled warmly in-process.
   const explicitDb = Boolean(options.telemetryDb?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim() || process.env.SBX_TELEMETRY_DATABASE_SECRET?.trim())

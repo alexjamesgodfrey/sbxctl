@@ -1,10 +1,14 @@
 /**
- * Each person's own AWS roles, made by the control plane itself from its team (`aws_roles` in the
- * team's settings, core/team-defaults.ts): no deploy when someone joins or leaves.
+ * Each person's own AWS roles, made by the control plane itself from its team: no deploy when
+ * someone joins or leaves. Where they are made and what bounds them is the control plane's
+ * deployment's (SBX_AWS_ROLES_PATH, SBX_AWS_ROLES_PROVIDER_ARN, SBX_AWS_ROLES_BOUNDARY, all three);
+ * what each person gets is the team's settings (`aws_roles.scopes`, `aws_roles.deny`,
+ * core/team-defaults.ts).
  *
  * A sandbox's edge trades its maker's identity token from this control plane (an OIDC issuer) for
  * the maker's role at AWS STS (plugins/aws). For that, every person of the team has, for each
- * scope, `<path><person>-<scope>`, trusting only this control plane's tokens for them (aud
+ * scope, `<path><person>.<scope>` (a person's name in sbx has no dot, so no two pairs make one
+ * name), trusting only this control plane's tokens for them (aud
  * sts.amazonaws.com, sub sbx:<person>:… or sbx:<person>:<profile>/… for a scope limited to some
  * profiles), with the scope's policies, the configured permissions boundary (required) and deny
  * statements, a session of an hour at most, and tags that say it is the control plane's.
@@ -33,7 +37,8 @@ export const MAX_SESSION_SECONDS = 3600
 
 const PATH_RE = /^\/([\w+=,.@-]+\/)*$/
 const SCOPE_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
-const PERSON_RE = /^[a-z0-9][a-z0-9_.-]{0,31}$/
+/** A person's name as sbx makes it (core/shared.ts account()): never a dot, which separates the scope. */
+const PERSON_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
 const ARN_RE = /^arn:aws[\w-]*:iam::\d{12}:(policy|oidc-provider)\/[\w+=,.@/-]+$/
 const MANAGED_ARN_RE = /^arn:aws[\w-]*:iam::(\d{12}|aws):policy\/[\w+=,.@/-]+$/
 const PROFILE_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
@@ -69,28 +74,31 @@ const jsonOf = (value: unknown, what: string): Table => {
   return parsed
 }
 
-/**
- * The team's `aws_roles`, checked: undefined when it says no path (no roles are made), a reason
- * when it can't be used.
- */
-export const rolesConfigOf = (sections: Table): RolesConfig | undefined => {
+/** What the control plane's deployment gives it for making people's roles. */
+export interface RolesEnv {
+  readonly path?: string
+  readonly providerArn?: string
+  readonly boundary?: string
+}
+
+export const rolesEnv = (env: Readonly<Record<string, string | undefined>> = process.env): RolesEnv => ({
+  ...(env.SBX_AWS_ROLES_PATH ? { path: env.SBX_AWS_ROLES_PATH } : {}),
+  ...(env.SBX_AWS_ROLES_PROVIDER_ARN ? { providerArn: env.SBX_AWS_ROLES_PROVIDER_ARN } : {}),
+  ...(env.SBX_AWS_ROLES_BOUNDARY ? { boundary: env.SBX_AWS_ROLES_BOUNDARY } : {}),
+})
+
+/** The team's `aws_roles` (scopes, deny) checked on their own: a reason when they can't be used. */
+export const teamRolesOf = (sections: Table): { readonly deny: ReadonlyArray<Table>; readonly scopes: Readonly<Record<string, Scope>> } | undefined => {
   const raw = sections.aws_roles
   if (raw === undefined) return undefined
-  if (!isTable(raw)) throw new Error("aws_roles is a table: aws_roles.path, provider_arn, boundary, deny, scopes")
-  if (raw.path === undefined || raw.path === "") return undefined
-  const path = String(raw.path)
-  if (!PATH_RE.test(path) || path === "/" || path.length > 512) throw new Error(`aws_roles.path is an IAM path of its own, such as "/sbx-team/" (not "/"), not ${JSON.stringify(path)}`)
-  const providerArn = String(raw.provider_arn ?? "")
-  if (!ARN_RE.test(providerArn) || !providerArn.includes(":oidc-provider/")) throw new Error(`aws_roles.provider_arn is the ARN of an IAM OIDC identity provider (arn:aws:iam::ACCOUNT:oidc-provider/HOST), not ${JSON.stringify(providerArn)}`)
-  const issuerHost = providerArn.slice(providerArn.indexOf(":oidc-provider/") + ":oidc-provider/".length)
-  const boundary = String(raw.boundary ?? "")
-  if (!MANAGED_ARN_RE.test(boundary)) throw new Error("aws_roles.boundary is required: the ARN of the permissions boundary every role made gets (arn:aws:iam::ACCOUNT:policy/NAME)")
+  if (!isTable(raw)) throw new Error("aws_roles is a table: aws_roles.scopes, aws_roles.deny")
   const deny = (Array.isArray(raw.deny) ? raw.deny : raw.deny === undefined ? [] : [raw.deny]).map((one, i) => {
     const statement = jsonOf(one, `aws_roles.deny[${i}]`)
     if (statement.Effect !== "Deny") throw new Error(`aws_roles.deny[${i}] is a statement with "Effect": "Deny"`)
     return statement
   })
-  if (!isTable(raw.scopes) || !Object.keys(raw.scopes).length) throw new Error('aws_roles.scopes says the roles each person gets: { dev = { managed = ["arn:aws:iam::aws:policy/…"] } }')
+  if (raw.scopes === undefined) return { deny, scopes: {} }
+  if (!isTable(raw.scopes)) throw new Error('aws_roles.scopes says the roles each person gets: { dev = { managed = ["arn:aws:iam::aws:policy/…"] } }')
   const scopes: Record<string, Scope> = {}
   for (const [name, value] of Object.entries(raw.scopes)) {
     if (!SCOPE_RE.test(name)) throw new Error(`aws_roles.scopes: ${JSON.stringify(name)} is not a scope name (lowercase letters, digits and -, 31 at most)`)
@@ -103,7 +111,27 @@ export const rolesConfigOf = (sections: Table): RolesConfig | undefined => {
     for (const profile of profiles ?? []) if (!PROFILE_RE.test(profile)) throw new Error(`aws_roles.scopes.${name}.profiles: ${JSON.stringify(profile)} is not a profile name`)
     scopes[name] = { managed, ...(inline ? { inline } : {}), ...(profiles?.length ? { profiles } : {}) }
   }
-  return { path, providerArn, issuerHost, boundary, deny, scopes }
+  return { deny, scopes }
+}
+
+/**
+ * Everything needed to make people's roles, checked: undefined when the team gives no scopes (none
+ * are made); a reason when the deployment gives too little, or the team's settings can't be used.
+ */
+export const rolesConfigOf = (sections: Table, env: RolesEnv = rolesEnv()): RolesConfig | undefined => {
+  const team = teamRolesOf(sections)
+  if (!team || !Object.keys(team.scopes).length) return undefined
+  if (!env.path || !env.providerArn || !env.boundary) {
+    throw new Error("the team's settings give aws_roles.scopes, but the control plane's deployment does not say where to make them: SBX_AWS_ROLES_PATH, SBX_AWS_ROLES_PROVIDER_ARN and SBX_AWS_ROLES_BOUNDARY, all three")
+  }
+  const path = env.path
+  if (!PATH_RE.test(path) || path === "/" || path.length > 512) throw new Error(`SBX_AWS_ROLES_PATH is an IAM path of its own, such as "/sbx-team/" (not "/"), not ${JSON.stringify(path)}`)
+  const providerArn = env.providerArn
+  if (!ARN_RE.test(providerArn) || !providerArn.includes(":oidc-provider/")) throw new Error(`SBX_AWS_ROLES_PROVIDER_ARN is the ARN of an IAM OIDC identity provider (arn:aws:iam::ACCOUNT:oidc-provider/HOST), not ${JSON.stringify(providerArn)}`)
+  const issuerHost = providerArn.slice(providerArn.indexOf(":oidc-provider/") + ":oidc-provider/".length)
+  const boundary = env.boundary
+  if (!ARN_RE.test(boundary) || !boundary.includes(":policy/")) throw new Error(`SBX_AWS_ROLES_BOUNDARY is the ARN of a policy of the account's own (arn:aws:iam::ACCOUNT:policy/NAME), not ${JSON.stringify(boundary)}: an AWS managed policy is no boundary that account controls`)
+  return { path, providerArn, issuerHost, boundary, deny: team.deny, scopes: team.scopes }
 }
 
 export interface DesiredRole {
@@ -143,7 +171,11 @@ export const desiredRoles = (config: RolesConfig, people: ReadonlyArray<string>)
       continue
     }
     for (const [scope, def] of Object.entries(config.scopes)) {
-      const name = `${person}-${scope}`
+      const name = `${person}.${scope}`
+      if (roles.some((one) => one.name === name)) {
+        skipped.push(`${name}: two people or scopes make this one name`)
+        continue
+      }
       if (name.length > 64) {
         skipped.push(`${name}: longer than an IAM role name may be (64)`)
         continue
@@ -218,7 +250,14 @@ export interface ReconcileReport {
 const why = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).slice(0, 300)
 
 /** Make IAM have exactly the team's roles under the path: idempotent; changes only roles it made. */
-export const reconcileRoles = async (iam: IamClient, config: RolesConfig, people: ReadonlyArray<string>, now: () => Date = () => new Date()): Promise<ReconcileReport> => {
+export const reconcileRoles = async (
+  iam: IamClient,
+  config: RolesConfig,
+  people: ReadonlyArray<string>,
+  now: () => Date = () => new Date(),
+  /** People not on the team now whose roles stay as they are for the time being (not yet known to be gone). */
+  protect: ReadonlyArray<string> = [],
+): Promise<ReconcileReport> => {
   const { roles, skipped } = desiredRoles(config, people)
   const created: string[] = []
   const updated: string[] = []
@@ -299,11 +338,13 @@ export const reconcileRoles = async (iam: IamClient, config: RolesConfig, people
     }
   }
   const wanted = new Set(roles.map((one) => one.name))
+  const kept = new Set(protect)
   for (const name of there) {
     if (wanted.has(name)) continue
     try {
       const state = await iam.getRole(name)
       if (!state || state.tags[MANAGED_TAG] !== MANAGED_VALUE) continue
+      if (kept.has(state.tags[PERSON_TAG] ?? "")) continue
       for (const arn of await iam.listAttached(name)) await iam.detach(name, arn)
       for (const policy of await iam.listInline(name)) await iam.deleteInline(name, policy)
       await iam.deleteRole(name)
@@ -313,6 +354,116 @@ export const reconcileRoles = async (iam: IamClient, config: RolesConfig, people
     }
   }
   return { at: now().toISOString(), ok: errors.length === 0, path: config.path, roles: roles.map((one) => one.name), created, updated, removed, skipped, errors }
+}
+
+// ---------------------------------------------------------------- one run, as the control plane makes it
+
+/** Where it keeps who it last saw on the team, and who has been missing since when. */
+export const SEEN_KEY = "control/aws-roles-seen"
+const LEASE_PREFIX = "control/aws-roles-lease/"
+/** How long one run may hold the lease. */
+export const LEASE_MS = 5 * 60_000
+/** How long someone must have been missing (over two reads) before their roles are taken away. */
+export const GONE_AFTER_MS = 10 * 60_000
+
+interface Seen {
+  readonly at: string
+  readonly people: ReadonlyArray<string>
+  /** By person: when they were first found missing, and how many reads since. */
+  readonly missing: Readonly<Record<string, { readonly since: string; readonly reads: number }>>
+}
+
+const readSeen = async (state: StateProvider): Promise<Seen | undefined> => {
+  const text = await state.get(SEEN_KEY)
+  if (!text) return undefined
+  const parsed = JSON.parse(text) as Seen
+  if (!isTable(parsed) || !Array.isArray(parsed.people) || !isTable(parsed.missing)) throw new Error(`${SEEN_KEY} is not what it should be`)
+  return parsed
+}
+
+/** Hold the lease for `path`: only one control plane process makes its roles at a time. */
+export const takeLease = async (state: StateProvider, path: string, holder: string, now: Date): Promise<string | undefined> => {
+  const key = `${LEASE_PREFIX}${encodeURIComponent(path)}`
+  const mine = JSON.stringify({ holder, until: now.getTime() + LEASE_MS })
+  if (await state.put(key, mine, { ifAbsent: true })) return mine
+  const there = await state.get(key)
+  if (there === null) return (await state.put(key, mine, { ifAbsent: true })) ? mine : undefined
+  let until = 0
+  try {
+    until = Number((JSON.parse(there) as { until?: unknown }).until ?? 0)
+  } catch {
+    // Not a lease: taken over below.
+  }
+  if (until > now.getTime()) return undefined
+  // Expired: taken over only if it is still the one read (another may have taken it meanwhile).
+  if (state.transactWrite) return (await state.transactWrite([{ op: "delete", key, ifValueEquals: there }, { op: "put", key, value: mine, ifAbsent: true }])) ? mine : undefined
+  if ((await state.get(key)) !== there) return undefined
+  await state.delete(key)
+  return (await state.put(key, mine, { ifAbsent: true })) ? mine : undefined
+}
+
+export const giveLease = async (state: StateProvider, path: string, mine: string) => {
+  const key = `${LEASE_PREFIX}${encodeURIComponent(path)}`
+  if (state.transactWrite) return void (await state.transactWrite([{ op: "delete", key, ifValueEquals: mine }]))
+  if ((await state.get(key)) === mine) await state.delete(key)
+}
+
+export interface TeamRead {
+  /** The names the team signs in as now, as an edge token's owner has them (account()). */
+  readonly people: ReadonlyArray<string>
+  /** Names of those explicitly taken off (`sbx team rm`). */
+  readonly removed: ReadonlyArray<string>
+  /** Names of its first admins (the file's). */
+  readonly bootstrap: ReadonlyArray<string>
+}
+
+/**
+ * One run: under the lease, from a team read that succeeded, keeping the roles of people who are
+ * missing but not yet known to be gone (taken off, or missing from two reads at least
+ * GONE_AFTER_MS apart). A read that finds only the first admins where there were more is refused.
+ */
+export const makeTeamRoles = async (options: {
+  readonly state: StateProvider
+  readonly iam: IamClient
+  readonly config: RolesConfig
+  readonly team: TeamRead
+  readonly holder: string
+  readonly now?: () => Date
+}): Promise<ReconcileReport | { readonly busy: true }> => {
+  const now = options.now ?? (() => new Date())
+  const at = now()
+  const lease = await takeLease(options.state, options.config.path, options.holder, at)
+  if (!lease) return { busy: true }
+  try {
+    const seen = await readSeen(options.state)
+    const people = [...new Set(options.team.people)]
+    const onlyBootstrap = people.every((one) => options.team.bootstrap.includes(one))
+    // Those taken off on purpose are not what makes such a read suspect.
+    if (seen && onlyBootstrap && seen.people.some((one) => !options.team.bootstrap.includes(one) && !options.team.removed.includes(one))) {
+      const report: ReconcileReport = { at: at.toISOString(), ok: false, path: options.config.path, roles: [], created: [], updated: [], removed: [], skipped: [], errors: [`the team read as only its first admins (${people.join(", ") || "none"}) where it had ${seen.people.join(", ")}: nothing was changed, in case that read was wrong`] }
+      await writeRolesStatus(options.state, report)
+      return report
+    }
+    const removed = new Set(options.team.removed)
+    const missing: Record<string, { since: string; reads: number }> = {}
+    const protect: string[] = []
+    for (const person of new Set([...(seen?.people ?? []), ...Object.keys(seen?.missing ?? {})])) {
+      if (people.includes(person) || removed.has(person)) continue
+      const before = seen?.missing[person]
+      const entry = { since: before?.since ?? at.toISOString(), reads: (before?.reads ?? 0) + 1 }
+      const gone = entry.reads >= 2 && at.getTime() - Date.parse(entry.since) >= GONE_AFTER_MS
+      if (!gone) {
+        missing[person] = entry
+        protect.push(person)
+      }
+    }
+    const report = await reconcileRoles(options.iam, options.config, people, now, protect)
+    await options.state.put(SEEN_KEY, JSON.stringify({ at: at.toISOString(), people, missing } satisfies Seen))
+    await writeRolesStatus(options.state, report)
+    return report
+  } finally {
+    await giveLease(options.state, options.config.path, lease).catch(() => {})
+  }
 }
 
 export const writeRolesStatus = async (state: StateProvider, report: ReconcileReport) => state.put(STATUS_KEY, JSON.stringify(report))

@@ -1622,7 +1622,11 @@ export const catalogStateOf = (file: Section, path: string): StateProvider | und
   // that and how people sign in (core/team-defaults.ts): the rest of its settings are kept there.
   const st = { ...DEFAULTS.state, ...(isTable(file.defaults?.state) ? file.defaults!.state : {}) } as Record<string, string>
   if (st.provider === "aws") {
-    return awsState({ table: st.table, region: st.region || "us-west-2", ...(st.profile ? { profile: st.profile } : {}) })
+    // As a profile finds it: the secret provider's AWS sign-in and region, unless [state] says another.
+    const from = (isTable(file.defaults?.secrets) ? file.defaults!.secrets : {}) as Record<string, string>
+    const fromAws = from.provider === "aws"
+    const profile = st.profile || (fromAws ? from.profile : "") || ""
+    return awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...(profile ? { profile } : {}) })
   }
   if (st.provider === "file") {
     if (!st.path) throw new SbxError({ message: `[defaults.state] provider = "file" needs the SQLite file: path = "/var/lib/sbx/state.db"` })
