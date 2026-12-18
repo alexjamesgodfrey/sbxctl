@@ -53,7 +53,7 @@ import { boardSettingsOf } from "../plugins/board/index.ts"
 import { gateway, gatewayKey, hostOf, SESSION_COOKIE, page as gatewayPage, type GatewaySocket } from "./gateway.ts"
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
-import { EDGE_USE, resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
+import { EDGE_BOOT_NOTE, EDGE_USE, resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
 import { answerSecretFetch } from "./sandbox-secrets.ts"
 import { algFor, discoveryOf, jwksOf, normalIssuer, resolveOidcKey, signIdentityToken, identityRefusal, type IdentityAlg } from "./sandbox-identity.ts"
 import { DelegationRefused, delegationFrom, delegationOfIdentity, delegationRefusal, notForDelegation, sameDelegation, stampContext, type Delegation } from "../core/delegation.ts"
@@ -1640,6 +1640,12 @@ export const serve = (options: ServeOptions) => {
 
   type SandboxPlugins = { readonly core?: { readonly delegation?: unknown } }
   const delegationOfRecord = (record: { readonly plugins?: SandboxPlugins } | undefined): unknown => record?.plugins?.core?.delegation
+  /** The boot whose edge token is answered (core/engine.ts, EDGE_BOOT_NOTE): a boot id, null for
+   * none now, undefined on a record from before it was kept. */
+  const edgeBootOf = (record: { readonly plugins?: SandboxPlugins } | undefined): string | null | undefined => {
+    const kept = (record?.plugins?.core as Record<string, unknown> | undefined)?.[EDGE_BOOT_NOTE]
+    return typeof kept === "string" || kept === null ? kept : undefined
+  }
   /** For a delegator's caller: a sandbox that exists but was not made for its delegation is refused
    * with 403, saying so. Anyone else, and a sandbox that doesn't exist, are left to the usual checks. */
   const refuseForDelegation = (identity: Identity | null, name: string, record: { readonly plugins?: SandboxPlugins } | undefined): void => {
@@ -2666,7 +2672,7 @@ export const serve = (options: ServeOptions) => {
               delegators: Object.keys(profile.delegators ?? {}),
             }
           : null,
-        sandbox: found ? { ...(found.owner ? { owner: found.owner } : {}), status: found.status, sleptAt: (found as { sleptAt?: number | null }).sleptAt ?? null, ...(delegation !== undefined && delegation !== null ? { delegator: delegationFrom(delegation)?.delegator ?? "a delegation that can't be read" } : {}) } : null,
+        sandbox: found ? { ...(found.owner ? { owner: found.owner } : {}), status: found.status, sleptAt: (found as { sleptAt?: number | null }).sleptAt ?? null, createdAt: (found as { createdAt?: number | null }).createdAt ?? null, edgeBoot: edgeBootOf(found as { plugins?: SandboxPlugins }), ...(delegation !== undefined && delegation !== null ? { delegator: delegationFrom(delegation)?.delegator ?? "a delegation that can't be read" } : {}) } : null,
         ...(names ? { names } : {}),
       })
       // Which secrets went where, never what they hold.

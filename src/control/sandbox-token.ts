@@ -38,6 +38,11 @@ export interface SandboxTokenClaims {
 /** The `use` of the edge sidecar's token. */
 export const EDGE_USE = "edge"
 
+/** The engine's note (plugins.core) naming the boot whose edge token the control plane answers
+ * (control/sandbox-secrets.ts): set as a wake begins, null when the sandbox stops or the wake
+ * fails; left out on a record from before it was kept. */
+export const EDGE_BOOT_NOTE = "edgeBoot"
+
 /** Whose a secret an edge may fetch is: the sandbox's maker's own, or the team's. */
 export type SecretWhose = "maker" | "team"
 

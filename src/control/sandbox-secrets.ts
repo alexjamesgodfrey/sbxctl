@@ -40,6 +40,11 @@ export interface SecretFetchInput {
     readonly delegator?: string | null
     /** When it last went to sleep (seconds), as its record says; null or left out: never. */
     readonly sleptAt?: number | null
+    /** When it was made (seconds). */
+    readonly createdAt?: number | null
+    /** The boot whose edge token is answered (core/engine.ts, EDGE_BOOT_NOTE): set as a wake
+     * begins, cleared when the sandbox stops; left out on a record from before it was kept. */
+    readonly edgeBoot?: string | null
   } | null
   /** The names asked for; left out: every one the token names. */
   readonly names?: ReadonlyArray<string>
@@ -65,27 +70,35 @@ const NOT_YOURS = "a sandbox acts as its maker only: its edge is given the maker
 export const SLEEP_SLACK_SECONDS = 5
 
 /**
- * Why an edge token is not its sandbox's current boot's, or null when it is. By status, and only
- * these (any other, "crashed" or one this does not know, is refused):
+ * Why an edge token is not its sandbox's current boot's, or null when it is.
  *
- * - "awake" or "new": a token signed since the sandbox last went to sleep, when it ever did.
+ * Each wake records the boot its edge's token is for before the provider makes the instance, and
+ * every way a sandbox stops (asleep, crashed, a wake that failed or was reaped) clears it. So the
+ * token answered is that boot's and no other: an older boot's, a removed sandbox's of the same
+ * name, or one of a wake that was given up on is refused. By status, and only these (any other,
+ * "crashed" or one this does not know, is refused):
+ *
+ * - "awake" or "new": its current boot's token.
  * - "asleep": a wake in flight (there is no "waking": the record says asleep until the provider's
- *   instance is made, and the edge starts with it and asks meanwhile). Only a token signed since
- *   the last sleep, and only when the record says when that was.
+ *   instance is made, and the edge starts with it and asks meanwhile): that wake's token.
  *
- * Each boot's edge token is signed as the boot begins, after the sandbox last went to sleep; the
- * token of any boot before that one was signed before it, so it is refused, awake or not.
+ * A record from before the boot was kept has none: then a token signed since the sandbox was made
+ * and since it last went to sleep, and while asleep only when the record says when that was.
  */
-export const bootRefusal = (claims: Pick<SandboxTokenClaims, "sandbox" | "iat">, sandbox: { readonly status: string; readonly sleptAt?: number | null }): string | null => {
-  const slept = typeof sandbox.sleptAt === "number" && Number.isFinite(sandbox.sleptAt) ? sandbox.sleptAt : null
-  const old = `this edge token is of a boot of ${claims.sandbox} before it last went to sleep: each boot's edge has its own, given when the sandbox wakes`
-  const since = (at: number) => claims.iat + SLEEP_SLACK_SECONDS >= at
-  if (sandbox.status === "awake" || sandbox.status === "new") return slept !== null && !since(slept) ? old : null
-  if (sandbox.status === "asleep") {
-    if (slept === null) return `${claims.sandbox} is asleep, and its record says not since when: only an awake or waking sandbox's edge is given its secrets`
-    return since(slept) ? null : old
-  }
-  return `${claims.sandbox} is ${sandbox.status}: only an awake or waking sandbox's edge is given its secrets`
+export const bootRefusal = (claims: Pick<SandboxTokenClaims, "sandbox" | "iat" | "bootId">, sandbox: NonNullable<SecretFetchInput["sandbox"]>): string | null => {
+  const waking = sandbox.status === "asleep"
+  if (!waking && sandbox.status !== "awake" && sandbox.status !== "new") return `${claims.sandbox} is ${sandbox.status}: only an awake or waking sandbox's edge is given its secrets`
+  const notThisBoot = `this edge token is not of ${claims.sandbox}'s current boot (an earlier one's, or a sandbox of that name since removed): each boot's edge has its own, given when the sandbox wakes`
+  if (typeof sandbox.edgeBoot === "string" && sandbox.edgeBoot) return claims.bootId === sandbox.edgeBoot ? null : notThisBoot
+  if (waking && sandbox.edgeBoot === null) return `${claims.sandbox} is asleep, with no wake in flight: only an awake or waking sandbox's edge is given its secrets`
+  // A record from before each boot was kept.
+  const at = (n: number | null | undefined) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : null)
+  const since = (when: number) => claims.iat + SLEEP_SLACK_SECONDS >= when
+  const made = at(sandbox.createdAt)
+  if (made !== null && !since(made)) return notThisBoot
+  const slept = at(sandbox.sleptAt)
+  if (waking && slept === null) return `${claims.sandbox} is asleep, and its record says not since when: only an awake or waking sandbox's edge is given its secrets`
+  return slept !== null && !since(slept) ? notThisBoot : null
 }
 
 /** Who made a sandbox, as its edge token names them: their account name; "" for no one. */
