@@ -9,6 +9,14 @@
  * at the sidecar, the CA's certificate is in the system trust store (`sbx init`), and the
  * environment holds placeholder keys only.
  *
+ * With `{person}` in the role (`arn:aws:iam::1:role/sbx-{person}`), each person's sandboxes act as
+ * their own role, with no provider identity either: the edge asks the control plane for the
+ * sandbox's identity token (audience sts.amazonaws.com, ES256) and trades it at STS
+ * (AssumeRoleWithWebIdentity) for its maker's role. A sandbox acts as its maker only: everyone in
+ * it has sudo, so nothing tells people apart there, and a visitor's own role would be the maker's
+ * agents' to use. The account of someone let in signs with the visitor placeholder
+ * (VISITOR_AKID), which the edge refuses, saying so.
+ *
  * The edge also holds other services' tokens for the sandbox, got by token exchange
  * (`ctx.registry.edge.exchanges`, EdgeExchange): it asks the control plane for the sandbox's
  * identity token with a token of its own (SBX_EDGE_TOKEN, use "edge"; the sandbox never sees it),
@@ -25,13 +33,17 @@ import { generateCa, permittedDomains, uncovered } from "./ca.ts"
 import edge from "./edge/edge.py" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
+import personScript from "./guest/person.sh" with { type: "text" }
 import nss from "./nss_sbx.c" with { type: "text" }
 import { setupRole, staticKeys, type Exec } from "./setup.ts"
 import { fitName } from "../../core/names.ts"
 import { account } from "../../core/shared.ts"
 
 export interface AwsOptions {
-  /** An IAM role that trusts the provider's sidecar identity (`sbx aws-setup`). No stored keys. */
+  /** An IAM role that trusts the provider's sidecar identity (`sbx aws-setup`). No stored keys.
+   * With `{person}` (and optionally `{profile}`) in it, a role per person: each person's sandboxes
+   * act as their role, assumed with the control plane's identity of the sandbox (the profile
+   * must be served by one); a sandbox acts as its maker only. */
   readonly roleArn?: string
   /** Without a role: the provider secret holding static keys (`sbx secret aws`). */
   readonly secret?: string
@@ -76,6 +88,20 @@ const EDGE_IMAGE: ImageSpec = {
   ],
 }
 
+/** What the account of someone let in to another's sandbox signs AWS requests with, with a role
+ * per person: the edge refuses it (guest/person.sh, edge.py and the node proxy have the same). */
+export const VISITOR_AKID = "AKIASBXVISITOR000000"
+
+/** A role ARN with `{person}`: one role per person. Only {person} and {profile} may be in it. */
+export const rolePerPerson = (roleArn: string | undefined): boolean => {
+  // A plain role is taken as it is, as before.
+  if (!roleArn || !/[{}]/.test(roleArn)) return false
+  const left = roleArn.replace(/\{person\}|\{profile\}/g, "")
+  if (/[{}]/.test(left)) throw new Error(`aws.role_arn ${JSON.stringify(roleArn)}: only {person} and {profile} can be filled in`)
+  if (!/^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@/{}-]+$/.test(roleArn)) throw new Error(`aws.role_arn ${JSON.stringify(roleArn)} is not an IAM role ARN`)
+  return roleArn.includes("{person}")
+}
+
 /** The profile's edge CA certificate on the broker host. Its key exists only in the provider secret. */
 export const caCertificatePath = (ctx: ProfileContext) => join(ctx.profile.providerDir, "edge-ca.crt")
 
@@ -115,18 +141,20 @@ const edgeTtl = (ctx: ProfileContext) => (ctx.provider.lifetimeLimit === false ?
 const edgeToken = (ctx: SandboxContext, person: string, bootId: string) =>
   signSandboxToken({ profile: ctx.profile.name, sandbox: ctx.sandbox.name, owner: person, bootId, use: EDGE_USE, ttlSeconds: edgeTtl(ctx) })
 
-/** What the edge needs for its exchanges: them, its own token and where it asks for the sandbox's identity. */
-const exchangeEnv = (ctx: SandboxContext): Record<string, string> => {
+/** What the edge needs for its exchanges and a role per person: the exchanges, its own token and
+ * where it asks for the sandbox's identity. */
+const exchangeEnv = (ctx: SandboxContext, perPerson: boolean): Record<string, string> => {
   const exchanges = exchangesOf(ctx)
-  if (!exchanges.length) return {}
+  if (!exchanges.length && !perPerson) return {}
   const url = ctx.profile.sandboxUrl
   if (!url) {
-    throw new Error(`profile ${ctx.profile.base}: ${exchanges.map((one) => one.id).join(", ")} ${exchanges.length > 1 ? "need" : "needs"} the sandbox's identity from a control plane, and this profile has none (its sandboxes are made from this machine): use it through \`sbx serve\`, or set [control] sandbox_url`)
+    const who = [...exchanges.map((one) => one.id), ...(perPerson ? ["a role per person (aws.role_arn with {person})"] : [])]
+    throw new Error(`profile ${ctx.profile.base}: ${who.join(", ")} ${who.length > 1 ? "need" : "needs"} the sandbox's identity from a control plane, and this profile has none (its sandboxes are made from this machine): use it through \`sbx serve\`, or set [control] sandbox_url`)
   }
-  // The maker's: what the sandbox itself runs acts as them. Others are let in later (admit).
+  // The maker's: a sandbox acts as its maker only.
   const token = ctx.planning ? "<the edge's token for this boot>" : edgeToken(ctx, ctx.sandbox.owner ? account(ctx.sandbox.owner) : "", randomBytes(12).toString("hex"))
   return {
-    SBX_EDGE_EXCHANGES: JSON.stringify(exchanges),
+    ...(exchanges.length ? { SBX_EDGE_EXCHANGES: JSON.stringify(exchanges) } : {}),
     SBX_EDGE_TOKEN: token,
     SBX_IDENTITY_URL: `${url}/v1/sandbox/identity-token`,
   }
@@ -136,6 +164,10 @@ const exchangeEnv = (ctx: SandboxContext): Record<string, string> => {
 export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
   const access = options.access !== false
   const roleArn = access ? options.roleArn || undefined : undefined
+  // A role per person: the maker's, with the control plane's identity of the sandbox, never the
+  // provider's; so no sidecar identity is needed.
+  const perPerson = rolePerPerson(roleArn)
+  const roleFor = (ctx: ProfileContext) => roleArn?.replaceAll("{profile}", ctx.profile.base)
   const secret = options.secret ?? "sbx-aws"
   const region = options.region ?? "us-west-2"
   const intercept = access ? (options.intercept ?? ["amazonaws.com"]) : []
@@ -143,7 +175,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
   const memoryMiB = options.memoryMiB ?? 512
   // Without AWS the edge is there only for exchanges, which a profile may not have: what it needs
   // is checked when it has one (needsEdge).
-  const requires: Capability[] = access ? ["sidecars", "secrets", ...(roleArn ? (["sidecars.identity"] as const) : [])] : []
+  const requires: Capability[] = access ? ["sidecars", "secrets", ...(roleArn && !perPerson ? (["sidecars.identity"] as const) : [])] : []
   /** Whether this profile has an edge at all: always with AWS; without, only for an exchange. */
   const active = (ctx: ProfileContext) => access || ctx.registry.edge.exchanges.length > 0
   const needsEdge = (ctx: ProfileContext) => {
@@ -203,7 +235,9 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             : { level: "ok", label: "edge CA" },
       ]
       if (!access) return findings
-      if (roleArn) findings.push({ level: "ok", label: `AWS role ${roleArn.split("/").pop()}` })
+      if (perPerson && !ctx.profile.sandboxUrl) findings.push({ level: "fix", label: `AWS role per person (${roleFor(ctx)})`, fix: "a role per person needs the profile served by a control plane (`sbx serve`, or [control] sandbox_url): the edge gets each person's identity from it" })
+      else if (perPerson) findings.push({ level: "ok", label: `AWS role per person: ${roleFor(ctx)!.split(":role/").pop()}` })
+      else if (roleArn) findings.push({ level: "ok", label: `AWS role ${roleArn.split("/").pop()}` })
       else if (await ctx.provider.hasSecret(secret)) findings.push({ level: "ok", label: "AWS static keys secret" })
       else findings.push({ level: "fix", label: "AWS static keys secret", fix: `sbx aws-setup ${at} --aws-profile …   (a role, no stored keys; or static keys: sbx secret aws ${at} --aws-profile …)` })
       return findings
@@ -246,6 +280,9 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
         run: async (ctx, { values }) => {
           const awsProfile = values["aws-profile"]
           if (typeof awsProfile !== "string" || !awsProfile) throw new Error("`sbx aws-setup` needs --aws-profile (a local AWS profile with IAM admin in the target account)")
+          if (perPerson) {
+            throw new Error(`profile ${ctx.profile.base} has a role per person (${roleArn}): each is made in IAM, trusting the control plane's issuer for that person's subject (sbx:<person>:*); \`sbx aws-setup\` makes one role for a profile, not these`)
+          }
           if (!ctx.provider.capabilities.has("sidecars.identity")) {
             throw new Error(`the ${ctx.provider.name} provider gives sidecars no identity a role could trust; use static keys instead (sbx secret aws)`)
           }
@@ -339,15 +376,20 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
               SBX_INTERCEPT: domains.join(","),
               ...(ctx.registry.edge.domains.length ? { SBX_GITHUB_DOMAINS: ctx.registry.edge.domains.join(",") } : {}),
               SBX_NAME: ctx.sandbox.name,
+              // Whose sandbox it is: the only person whose credentials the edge ever holds.
+              SBX_EDGE_OWNER: account(ctx.sandbox.owner || account()),
               // Without AWS: no AWS credentials at all, and nothing signed with them.
               ...(access ? { AWS_REGION: region, ...(options.bedrock ? {} : { SBX_AWS_DENY: "bedrock" }) } : { SBX_AWS_OFF: "1" }),
-              // With a role, the sidecar trades its own identity token for short-lived credentials.
-              ...(roleArn ? { AWS_ROLE_ARN: roleArn } : {}),
+              // With a role, the sidecar trades its own identity token for short-lived credentials;
+              // with one per person, the control plane's identity of the sandbox for each person.
+              // A sandbox made for a delegator acts as no person: no one's role (the edge answers
+              // that it has no AWS access).
+              ...(perPerson ? (ctx.sandbox.delegated ? {} : { SBX_AWS_ROLE_PER_PERSON: roleFor(ctx)! }) : roleArn ? { AWS_ROLE_ARN: roleFor(ctx)! } : {}),
               // Other services' tokens, by token exchange with the sandbox's identity.
-              ...exchangeEnv(ctx),
+              ...exchangeEnv(ctx, perPerson),
             },
             secrets: [...new Set([caSecret, ...(roleArn || !access ? [] : [secret]), ...more])],
-            identityToken: roleArn !== undefined,
+            identityToken: roleArn !== undefined && !perPerson,
             memoryMiB,
             // Where the edge listens for the sandbox: TLS, for the intercepted domains.
             ports: [443],
@@ -356,32 +398,14 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       }
     },
 
-    // A person let in to a running sandbox gets an edge token of their own there, so that a
-    // service the edge exchanges for knows them as themselves, not as the sandbox's maker.
-    admit: async (ctx, instance) => {
-      if (!exchangesOf(ctx).length || !ctx.profile.sandboxUrl) return
-      const person = account()
-      if (!ctx.sandbox.owner || person === account(ctx.sandbox.owner)) return
-      if (!/^[a-z0-9][a-z0-9._-]*$/.test(person)) return ctx.say(`warning: ${person} is not a name the edge can know you by, so services it exchanges tokens for see this sandbox's maker's identity only`)
-      const token = edgeToken(ctx, person, `admit-${randomBytes(9).toString("hex")}`)
-      // A shared edge (Nitro's node proxy) is told directly; a sidecar gets a file.
-      const direct = (instance as typeof instance & { readonly admitEdgePerson?: (person: string, creds: { readonly edgeToken: string }) => Promise<void> }).admitEdgePerson
-      if (direct) {
-        await direct(person, { edgeToken: token }).catch((cause: unknown) =>
-          ctx.say(`warning: couldn't give the edge your identity (${exchangesOf(ctx).map((one) => one.id).join(", ")}): ${cause instanceof Error ? cause.message : String(cause)}`),
-        )
-        return
-      }
-      const r = await instance.sidecarExec("edge", `mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/${person}.edge-token && chmod 600 /run/edge/people/${person}.edge-token`, { stdin: token })
-      if (r.code !== 0) ctx.say(`warning: couldn't give the edge your identity (${exchangesOf(ctx).map((one) => one.id).join(", ")}): ${r.stderr.trim().slice(-200)}`)
-    },
-
     guest: async (ctx) => !active(ctx) ? {} : ({
-      env: { ...(access ? {} : { SBX_AWS_OFF: "1" }), SBX_INTERCEPT: edgeDomains(ctx, intercept).join(","), SBX_EDGE_HOSTS: [...new Set([...(access ? awsStaticHosts(region) : []), ...ctx.registry.edge.hosts, ...ctx.registry.edge.exchanges.flatMap((one) => one.domains)])].join(" ") },
+      env: { ...(access ? {} : { SBX_AWS_OFF: "1" }), ...(perPerson ? { SBX_AWS_OWNER: account(ctx.sandbox.owner || account()) } : {}), SBX_INTERCEPT: edgeDomains(ctx, intercept).join(","), SBX_EDGE_HOSTS: [...new Set([...(access ? awsStaticHosts(region) : []), ...ctx.registry.edge.hosts, ...ctx.registry.edge.exchanges.flatMap((one) => one.domains)])].join(" ") },
       // Also given at boot, not only baked into the image: a sandbox whose snapshot predates the
       // plugin, or a rotated CA, is brought up to date by the boot step.
       files: [
         { path: "/run/sbx/aws/nss_sbx.c", content: nss },
+        // A role per person: anyone else let in signs with the visitor placeholder.
+        ...(perPerson ? [{ path: "/run/sbx/person.d/aws.sh", content: personScript }] : []),
         ...((ctx.planning ? existsSync(caCertificatePath(ctx)) : await caCertificate(ctx).catch(() => undefined)) ? [{ path: "/run/sbx/aws/edge-ca.crt", content: readFileSync(caCertificatePath(ctx), "utf8") }] : []),
       ],
       steps: [

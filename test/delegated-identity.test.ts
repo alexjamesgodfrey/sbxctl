@@ -82,6 +82,35 @@ describe("a delegated identity token", () => {
   })
 })
 
+describe("a sandbox made for a delegator is no person's", () => {
+  test("no person's secret is loaded for it, and plugins are told it is a delegator's", async () => {
+    const fake = fakeProvider()
+    const seen: Array<{ sandbox: string; delegated?: string }> = []
+    const personal = {
+      id: "personal",
+      kind: "credential" as const,
+      sandbox: (ctx: { sandbox: { name: string; delegated?: string } }) => {
+        seen.push({ sandbox: ctx.sandbox.name, ...(ctx.sandbox.delegated ? { delegated: ctx.sandbox.delegated } : {}) })
+        return { egress: [{ domain: "api.acme.example", headers: { Authorization: "Bearer $TOKEN" }, secret: "p.{person}.acme" }, { domain: "team.acme.example", headers: { Authorization: "Bearer $TOKEN" }, secret: "acme-team" }] }
+      },
+    }
+    const root = rootFromInput(join(TMP, "engine-personal.ts"), { defaultProfile: "agents", profiles: { agents: { provider: fake.definition, plugins: [personal as never] } } })
+    const store = new state.Store(":memory:")
+    const call = <A>(env: Record<string, string>, fn: (e: Engine) => Effect.Effect<A, SbxErrorType>, requestContext?: Readonly<Record<string, string>>) =>
+      withRequestContext({ env: { ...process.env, ...env }, stdout: [], stderr: [], root, ...(requestContext ? { requestContext } : {}) }, () =>
+        Effect.runPromise(makeEngine(root.profile("agents"), store).pipe(Effect.flatMap(fn), Effect.provide(fake.layer))),
+      )
+    // Named "ada" by its delegator: still no one's.
+    await call({ SBX_SERVED: "1", SBX_USER: "ada" }, (e) => e.up("run-p", { open: false }), delegation.stampContext({}, { ...pages, person: "ada" }))
+    await call({ SBX_SERVED: "1", SBX_USER: "ada" }, (e) => e.up("ada-own", { open: false }), {})
+    const secretsOf = (name: string) => fake.requests.find((r) => r.name.endsWith(name))!.spec.egress.map((rule) => rule.secret)
+    expect(secretsOf("run-p")).toEqual(["acme-team"])
+    expect(secretsOf("ada-own")).toEqual(["p.ada.acme", "acme-team"])
+    expect(seen.find((one) => one.sandbox === "run-p")).toEqual({ sandbox: "run-p", delegated: "acme-pages" })
+    expect(seen.find((one) => one.sandbox === "ada-own")).toEqual({ sandbox: "ada-own" })
+  })
+})
+
 describe("a sandbox made for a delegator", () => {
   test("keeps the delegation; its child inherits it; a person's sandbox and its child have none", async () => {
     const fake = fakeProvider()
@@ -137,7 +166,8 @@ describe("the control plane's identity route, for a delegated sandbox", () => {
     store.put(sandbox("odd", "p-0b9d", { delegation: { delegator: "Bad Name", onBehalfOf: "x" } }))
     // A maker whose name isn't an account as it is: its edge token names account("ada.l") = "ada-l".
     store.put(sandbox("dotted", "ada.l", { delegation: { delegator: "acme-pages", onBehalfOf: "acme:page:0b9d" } }))
-    const root = rootFromInput(join(TMP, "server.ts"), { profiles: { agents: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096 } } })
+    const delegators = { "acme-pages": { issuer: "https://pages.acme.example", publicKey: "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" } }
+    const root = rootFromInput(join(TMP, "server.ts"), { profiles: { agents: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, delegators } } })
     process.env.SBX_SANDBOX_CONTROL_URL = "https://agents.example.com/"
     srv = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, store, inProcess: true, wakeEveryMs: 0, telemetrySecret: SECRET })
     base = `http://127.0.0.1:${srv.server.port}`
@@ -157,6 +187,22 @@ describe("the control plane's identity route, for a delegated sandbox", () => {
       sbx_on_behalf_of: "acme:page:0b9d",
       sbx_emails: [],
     })
+  })
+
+  test("a delegator the profile no longer has gets nothing for what it made", async () => {
+    const root = rootFromInput(join(TMP, "server-nodelegators.ts"), { profiles: { agents: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096 } } })
+    const other = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, store, inProcess: true, wakeEveryMs: 0, telemetrySecret: SECRET })
+    try {
+      const r = await fetch(`http://127.0.0.1:${other.server.port}/v1/sandbox/identity-token`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${signSandboxToken({ profile: "agents", sandbox: "run-1", owner: "p-0b9d", bootId: "boot-1", use: EDGE_USE }, SECRET)}` },
+        body: JSON.stringify({ audience: "https://auth.example.com" }),
+      })
+      expect(r.status).toBe(403)
+      expect(((await r.json()) as { error: string }).error).toContain("acme-pages is no longer a delegator of profile agents")
+    } finally {
+      await other.stop()
+    }
   })
 
   test("compares the maker as the edge token names it (its account)", async () => {

@@ -17,9 +17,10 @@ use crate::common::http::{
 };
 use crate::common::{ct_eq_str, log_line, sha256_hex};
 use crate::node_proxy::certs::peek_client_hello_sni;
-use crate::node_proxy::exchange::{placeholder_person, NoIdentity, TokenSource, MAX_RETRY_BODY};
+use crate::node_proxy::exchange::{placeholder_person, NotTheMaker, TokenSource, MAX_RETRY_BODY};
 use crate::node_proxy::config::{is_aws_host, is_valid_sni_host, NodeProxyConfig, HOP_BY_HOP_HEADERS, MAX_SIGV4_BUFFER};
 use crate::node_proxy::session::{EdgeConfig, NodeProxyState, ProxySession};
+use crate::node_proxy::aws_maker::{RoleError, NOT_YOUR_SANDBOX, VISITOR_AKID};
 use crate::node_proxy::sigv4::{extract_presigned_akid, parse_sigv4_authorization, sign_sigv4};
 
 const MAX_HEAD_BYTES: usize = 131_072;
@@ -125,8 +126,8 @@ async fn apply_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let person = req.header_first(&name).and_then(placeholder_person);
     let source = match x.source(&spec, person.as_deref()) {
         Ok(s) => s,
-        Err(NoIdentity(p)) => {
-            send_plain(stream, 401, &format!("sbx edge: {p} has no {} identity in this sandbox yet: connect to it from your machine (`sbx up NAME` or `sbx ssh NAME`), which gives the edge yours\n", spec.id)).await;
+        Err(NotTheMaker(p)) => {
+            send_plain(stream, 403, &format!("sbx edge: no {} token for {p} here: {NOT_YOUR_SANDBOX}\n", spec.id)).await;
             return Some(Err(()));
         }
     };
@@ -188,7 +189,7 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
         if !auth.is_empty() {
             let (swapped, person) = edge.github_auth(auth);
             if let (Some(p), None) = (person, &swapped) {
-                send_plain(stream, 401, &format!("sbx edge: no GitHub token for {p} here\n")).await;
+                send_plain(stream, 403, &format!("sbx edge: no GitHub token for {p} here: {NOT_YOUR_SANDBOX}\n")).await;
                 return Err(());
             }
             if let Some(new_auth) = swapped {
@@ -199,6 +200,12 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     let Some(sigv4) = parsed_sigv4 else { return Ok(None) };
+    // With a role per person, the account of someone let in to another's sandbox signs with the
+    // visitor placeholder: their own role is for sandboxes of their own.
+    if edge.aws_maker.is_some() && ct_eq_str(&sigv4.akid, VISITOR_AKID) {
+        send_aws_err(stream, 403, "SbxEdgeNotYourSandbox", &format!("sbx edge: your AWS role is not available in someone else's sandbox: {NOT_YOUR_SANDBOX}")).await;
+        return Err(());
+    }
     if !(!edge.placeholder_akid.is_empty() && ct_eq_str(&sigv4.akid, &edge.placeholder_akid)) {
         if sigv4.akid.starts_with("AKIASBX") {
             send_aws_err(stream, 403, "InvalidClientTokenId", "placeholder access key id does not match this sandbox session").await;
@@ -207,7 +214,7 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     if !is_aws_host(host) { send_aws_err(stream, 403, "SbxEdgeForbiddenHost", "AWS SigV4 signing requires an AWS endpoint host").await; return Err(()); }
-    let Some(ref aws_creds) = edge.aws_creds else { send_aws_err(stream, 503, "SbxEdgeCredentialsUnavailable", "no AWS credentials configured").await; return Err(()); };
+    if edge.aws_maker.is_none() && edge.aws_creds.is_none() { send_aws_err(stream, 503, "SbxEdgeCredentialsUnavailable", "no AWS credentials configured").await; return Err(()); }
     if !is_valid_aws_region_or_service(&sigv4.region, 32) || !is_valid_aws_region_or_service(&sigv4.service, 64) {
         send_aws_err(stream, 400, "InvalidParameterValue", "invalid AWS region or service").await; return Err(());
     }
@@ -216,8 +223,24 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
         if ph.starts_with("STREAMING-AWS4-HMAC-SHA256") { send_plain(stream, 501, "sbx edge: signed streaming uploads are not supported\n").await; return Err(()); }
         if !is_valid_payload_hash(ph) { send_aws_err(stream, 400, "InvalidParameterValue", "invalid x-amz-content-sha256 header").await; return Err(()); }
     }
-    let Ok((akid, secret, tok)) = aws_creds.get().await else {
-        send_aws_err(stream, 503, "SbxEdgeCredentialsUnavailable", "sbx edge could not obtain AWS credentials").await; return Err(());
+    let got = match (&edge.aws_maker, &edge.aws_creds) {
+        (Some(maker), _) => maker.get().await,
+        (None, Some(c)) => c.get().await.map_err(RoleError::Other),
+        (None, None) => Err(RoleError::Other("no AWS credentials configured".into())),
+    };
+    let (akid, secret, tok) = match got {
+        Ok(c) => c,
+        Err(RoleError::Refused(m)) => {
+            log_line(LOG_P, &m);
+            send_aws_err(stream, 403, "SbxEdgeNoRole", &format!("sbx edge: {m}")).await;
+            return Err(());
+        }
+        Err(RoleError::Other(m)) => {
+            log_line(LOG_P, &format!("AWS credentials unavailable: {m}"));
+            let shown = if edge.aws_maker.is_some() { m } else { "sbx edge could not obtain AWS credentials".into() };
+            send_aws_err(stream, 503, "SbxEdgeCredentialsUnavailable", &shown).await;
+            return Err(());
+        }
     };
     let mut buffered_body = None;
     let payload_hash = match raw_ph {
@@ -504,12 +527,12 @@ mod tests {
             reaper_interval_seconds: 30.0, ready_file: None,
         };
         let state = Arc::new(NodeProxyState::new(cfg, cert.clone(), key.clone(), certs).unwrap());
-        let raw = crate::node_proxy::exchange::tests::raw(&base, "alex", &[]);
+        let raw = crate::node_proxy::exchange::tests::raw(&base, "alex");
         state.upsert_session("s1", &serde_json::json!({
             "podIp": "127.0.0.1", "podName": "p", "podUid": "u", "ttlSeconds": 600,
             "edge": { "caCertPem": cert, "caKeyPem": key, "intercept": [], "exchange": serde_json::to_value(serde_json::json!({
                 "exchanges": [{ "id": "svc", "domains": ["api.example.com"], "tokenEndpoint": format!("{base}/token"), "audience": "https://example.com" }],
-                "identityUrl": format!("{base}/identity"), "token": raw.token, "people": {}
+                "identityUrl": format!("{base}/identity"), "token": raw.token
             })).unwrap() }
         })).unwrap();
 
@@ -520,24 +543,15 @@ mod tests {
         assert!(out.contains("Bearer svc-id-alex-2|hello"), "{out}");
         assert!(svc_seen.lock().unwrap().iter().all(|l| !l.contains("whatever")));
 
-        // A person not let in: 401, and nothing reaches the service.
+        // A visitor (a placeholder naming anyone but the maker): 403, and nothing reaches the service.
         let before = svc_seen.lock().unwrap().len();
         let ph = crate::node_proxy::exchange::tests::placeholder("bo");
         let out = through(&state, format!("GET /v1/me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {ph}\r\n\r\n")).await;
-        assert!(out.starts_with("HTTP/1.1 401") && out.contains("bo has no svc identity in this sandbox yet"), "{out}");
+        assert!(out.starts_with("HTTP/1.1 403") && out.contains("no svc token for bo here") && out.contains("use a sandbox of your own"), "{out}");
         assert_eq!(svc_seen.lock().unwrap().len(), before);
-
-        // Let in (as the admin route does): bo's own token.
-        let bo_token = crate::node_proxy::exchange::tests::jwt(serde_json::json!({ "owner": "bo" }));
-        assert!(state.patch_person("s1", "bo", None, None, Some(&bo_token)).unwrap());
-        let out = through(&state, format!("GET /v1/me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {ph}\r\n\r\n")).await;
-        assert!(out.starts_with("HTTP/1.1 200") && out.contains("Bearer svc-id-bo-"), "{out}");
-
-        // One the service won't give a token for: 503 with its reason.
-        let cy = crate::node_proxy::exchange::tests::jwt(serde_json::json!({ "owner": "denied" }));
-        assert!(state.patch_person("s1", "cy", None, None, Some(&cy)).unwrap());
-        let out = through(&state, format!("GET /v1/me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {}\r\n\r\n", crate::node_proxy::exchange::tests::placeholder("cy"))).await;
-        assert!(out.starts_with("HTTP/1.1 503") && out.contains("no svc token for this sandbox") && out.contains("no delegation covers this subject"), "{out}");
+        // The maker named in a placeholder is the maker.
+        let out = through(&state, format!("GET /v1/me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {}\r\n\r\n", crate::node_proxy::exchange::tests::placeholder("alex"))).await;
+        assert!(out.starts_with("HTTP/1.1 200") && out.contains("Bearer svc-id-alex-"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

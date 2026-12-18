@@ -12,23 +12,27 @@ secret. The main container never has either: its SDKs sign requests with placeho
   3. throws away the placeholder SigV4 signature, re-signs the request with the real keys,
      and forwards it to the real AWS endpoint.
 
+With a role per person (SBX_AWS_ROLE_PER_PERSON, an ARN with {person}), the keys are the
+sandbox's maker's: their own role, assumed at STS with the control plane's identity of the
+sandbox. A sandbox acts as its maker only (everyone in it has sudo, so nothing here tells people
+apart): the account of someone let in signs with the visitor placeholder, which is refused.
+
 Not supported yet (the request fails with 501 and a message): presigned URLs, and S3's
 signed streaming uploads (STREAMING-AWS4-HMAC-SHA256-PAYLOAD), which current SDKs only use over plain HTTP.
 
-It also gives each person their own GitHub token (SBX_GITHUB_DOMAINS, plugins/github): a request
-to GitHub whose credentials are a person's placeholder (sbx-gh-<account>) leaves with that
-person's token instead. Tokens come from the environment (SBX_GH_TOKEN_<ACCOUNT>, from provider
-secrets) or from /run/edge/people/<account>.json, written when someone connects.
+It also holds the maker's own GitHub token (SBX_GITHUB_DOMAINS, plugins/github, per person): a
+request to GitHub whose credentials are the maker's placeholder (sbx-gh-<account>) leaves with
+their token, from the environment (SBX_GH_TOKEN_<ACCOUNT>, their provider secret). Anyone else's
+placeholder (someone let in to another's sandbox) is refused: a sandbox acts as its maker only.
 
 And it holds other services' tokens for the sandbox, got by token exchange (SBX_EDGE_EXCHANGES,
 EdgeExchange in sbxctl's plugin API): it asks the control plane for the sandbox's identity token
 (SBX_IDENTITY_URL, with its own SBX_EDGE_TOKEN, which the sandbox never has), trades it at the
 service's RFC 8693 token endpoint for the service's own short-lived token, and puts that in the
 header of every request to the exchange's domains, in place of what the sandbox sent. Tokens are
-kept in memory only, refreshed before they run out, and never logged. Each person is themselves:
-a request whose header holds a person's placeholder (an unsigned JWT, `<b64>.<b64>.placeholder`,
-whose `sbx_person` names them) is sent with that person's token, got with the edge token they were
-given when they connected (/run/edge/people/<person>.edge-token); anything else with the maker's.
+kept in memory only, refreshed before they run out, and never logged. They are the maker's only:
+a request whose header holds a placeholder (an unsigned JWT, `<b64>.<b64>.placeholder`) naming
+anyone else in its `sbx_person` is refused.
 """
 
 from __future__ import annotations
@@ -92,19 +96,15 @@ def on_github(host: str) -> bool:
 
 
 def person_token(person: str) -> tuple[str | None, str]:
-    try:
-        with open(f"/run/edge/people/{person}.json") as f:
-            found = json.load(f)
-        return found["token"], found.get("login") or "x-access-token"
-    except (OSError, ValueError, KeyError):
-        pass
+    """The GitHub token of the account a placeholder names: the maker's only (a sandbox acts as
+    its maker), from the environment (SBX_GH_TOKEN_<ACCOUNT>, their provider secret)."""
     key = re.sub(r"[^A-Z0-9]", "_", person.upper())
     return os.environ.get(f"SBX_GH_TOKEN_{key}"), os.environ.get(f"SBX_GH_LOGIN_{key}") or "x-access-token"
 
 
 def github_auth(auth: str) -> tuple[str | None, str | None]:
-    """The Authorization to send for a person's placeholder: (header, person). (None, person)
-    when that person's token is not here; (None, None) when it holds no placeholder."""
+    """The Authorization to send for a placeholder: (header, person). (None, person) when that
+    person's token is not here (a visitor's: refused); (None, None) when it holds no placeholder."""
     scheme, _, value = auth.strip().partition(" ")
     if scheme.lower() == "basic":
         try:
@@ -323,13 +323,127 @@ class Credentials:
         log.info("assumed %s as %s until %s", self.role, self.session_name, self.expires.isoformat())
 
 
+# ---------------------------------------------------------------- a role per person
+
+STS_AUDIENCE = "sts.amazonaws.com"
+
+
+def sts_why(status: int, text: str) -> str:
+    """What STS said, its error code and message only (they hold nothing secret)."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return f"HTTP {status}"
+    code = next((e.text for e in root.iter() if e.tag.endswith("Code")), None)
+    message = next((e.text for e in root.iter() if e.tag.endswith("Message")), None)
+    return f"HTTP {status}" + (f": {code}" if code else "") + (f": {message[:300]}" if message else "")
+
+
+# How long a refusal (the control plane gave no identity, STS refused the role, a service refused
+# the exchange) is remembered, so every request doesn't ask again.
+REFUSAL_SECONDS = 45.0
+# What the account of someone let in to another's sandbox signs AWS requests with: never anyone's role.
+VISITOR_AKID = "AKIASBXVISITOR000000"
+# What a visitor is told, for AWS, GitHub and exchanges alike.
+NOT_YOUR_SANDBOX = ("a sandbox acts as its maker only: your own credentials are not used in someone else's sandbox "
+                    "(everyone in it has sudo); use a sandbox of your own")
+
+
+class RoleRefused(Exception):
+    """STS would not let the maker assume their role (they have none, or it trusts not them)."""
+
+
+class MakerRole:
+    """A role per person (SBX_AWS_ROLE_PER_PERSON, with {person}), which in a sandbox is its
+    maker's only: everyone in it has sudo, so nothing here tells people apart. Assumed with the
+    control plane's identity of this sandbox (audience sts.amazonaws.com, with the edge's own
+    token), kept in memory and assumed again when a fifth of its life is left."""
+
+    def __init__(self) -> None:
+        self.template = os.environ.get("SBX_AWS_ROLE_PER_PERSON") or None
+        # Asked for: then it is that or nothing, never the shared credentials instead.
+        self.asked = self.template is not None
+        self.region = os.environ.get("AWS_REGION", "us-east-1")
+        # STS's regional endpoint, unless told another (a test's).
+        self.sts = os.environ.get("SBX_STS_ENDPOINT") or f"https://sts.{self.region}.amazonaws.com/"
+        self.sandbox = os.environ.get("SBX_NAME", "edge")
+        self.url = os.environ.get("SBX_IDENTITY_URL", "")
+        self.token = os.environ.get("SBX_EDGE_TOKEN", "")
+        if self.template and (not self.url or not self.token):
+            log.warning("a role per person is off: no SBX_IDENTITY_URL or SBX_EDGE_TOKEN")
+            self.template = None
+        self.owner = token_owner(self.token)
+        self.held: tuple[str, str, str, float, float] | None = None
+        self.lock = asyncio.Lock()
+        # The last refusal: (until, what was raised).
+        self.refused: tuple[float, Exception] | None = None
+
+    @property
+    def on(self) -> bool:
+        return self.template is not None
+
+    @property
+    def role(self) -> str:
+        return self.template.replace("{person}", self.owner)  # type: ignore[union-attr]
+
+    @property
+    def session_name(self) -> str:
+        return re.sub(r"[^\w+=,.@-]", "-", f"sbx-{self.owner}-{self.sandbox}")[:64]
+
+    async def get(self, session: ClientSession) -> tuple[str, str, str]:
+        held = self.held
+        if held and time.monotonic() < held[4]:
+            return held[0], held[1], held[2]
+        async with self.lock:
+            held = self.held
+            if held and time.monotonic() < held[4]:
+                return held[0], held[1], held[2]
+            if self.refused and time.monotonic() < self.refused[0]:
+                raise self.refused[1]
+            try:
+                await self._assume(session)
+            except (RoleRefused, RuntimeError) as e:
+                self.refused = (time.monotonic() + REFUSAL_SECONDS, e)
+                raise
+            self.refused = None
+            held = self.held
+            return held[0], held[1], held[2]  # type: ignore[index]
+
+    async def _assume(self, session: ClientSession) -> None:
+        who = self.owner
+        async with session.post(
+            self.url, json={"audience": STS_AUDIENCE}, headers={"Authorization": f"Bearer {self.token}"},
+            allow_redirects=False, timeout=ClientTimeout(total=20),
+        ) as r:
+            text = await r.text()
+            if r.status != 200:
+                raise RuntimeError(f"the control plane gave no identity token for {who} ({_why(r.status, text)})")
+            identity = json.loads(text)["token"]
+        role = self.role
+        form = {
+            "Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15", "RoleArn": role,
+            "RoleSessionName": self.session_name, "WebIdentityToken": identity, "DurationSeconds": "3600",
+        }
+        async with session.post(self.sts, data=form, timeout=ClientTimeout(total=20)) as r:
+            body = await r.text()
+            if r.status != 200:
+                why = sts_why(r.status, body)
+                if r.status in (400, 403):
+                    raise RoleRefused(f"{who} has no AWS role here: STS refused {role} ({why})")
+                raise RuntimeError(f"STS gave no credentials for {who} ({why})")
+        akid, secret, token, expires = parse_assume_role(body)
+        life = max((expires - dt.datetime.now(dt.timezone.utc)).total_seconds(), 60.0)
+        now = time.monotonic()
+        self.held = (akid, secret, token, now + life, now + life * 0.8)
+        log.info("assumed %s as %s for %ds", role, self.session_name, int(life))
+
+
 # ---------------------------------------------------------------- token exchange
 
 TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 JWT_TYPE = "urn:ietf:params:oauth:token-type:jwt"
 # A request whose body is at most this is read whole, so it can be sent again after a 401.
 MAX_RETRY_BODY = 1 << 20
-PEOPLE_DIR = os.environ.get("SBX_EDGE_PEOPLE_DIR", "/run/edge/people")
 PERSON_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 PLACEHOLDER_RE = re.compile(r"(?:^|\s)([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.placeholder\s*$")
 
@@ -360,8 +474,8 @@ def token_owner(edge_token: str) -> str:
     return owner if isinstance(owner, str) else ""
 
 
-class NoIdentity(Exception):
-    """A person with no edge token here: they have not connected to this sandbox."""
+class NotTheMaker(Exception):
+    """A placeholder naming someone other than the sandbox's maker: a visitor (NOT_YOUR_SANDBOX)."""
 
 
 def load_exchanges() -> list[dict]:
@@ -397,34 +511,30 @@ class TokenSource:
     """One exchange's token: the sandbox's identity from the control plane, traded at the service.
     Kept in memory, refreshed in the background at 80% of its life, and at once after a 401."""
 
-    def __init__(self, exchange: dict, identity_url: str, edge_token, person: str = "", lazy: bool = False) -> None:
+    def __init__(self, exchange: dict, identity_url: str, edge_token: str) -> None:
         self.exchange = exchange
         self.id = exchange["id"]
         self.identity_url = identity_url
-        # The edge token, or how to read it (a person's file, which a new connection replaces).
         self.edge_token = edge_token
-        self.person = person
-        # Not refreshed in the background (someone let in, who may have gone): got again on use
-        # once 80% of its life has passed.
-        self.lazy = lazy
         self.token: str | None = None
         self.expires_at = 0.0
         self.refresh_at = 0.0
         # How long before it runs out a token is no longer handed out.
         self.margin = 15.0
         self.lock = asyncio.Lock()
+        # The last refusal: (until, why), so a request doesn't ask again.
+        self.refused: tuple[float, str] | None = None
 
     def header_value(self, token: str) -> str:
         return self.exchange["format"].replace("{token}", token)
 
     def _good(self) -> bool:
-        return self.token is not None and time.monotonic() < (self.refresh_at if self.lazy else self.expires_at - self.margin)
+        return self.token is not None and time.monotonic() < self.expires_at - self.margin
 
     async def _fetch(self, session: ClientSession) -> None:
-        edge_token = self.edge_token() if callable(self.edge_token) else self.edge_token
         async with session.post(
             self.identity_url, json={"audience": self.exchange["audience"]},
-            headers={"Authorization": f"Bearer {edge_token}"}, allow_redirects=False,
+            headers={"Authorization": f"Bearer {self.edge_token}"}, allow_redirects=False,
             timeout=ClientTimeout(total=20),
         ) as r:
             text = await r.text()
@@ -446,22 +556,33 @@ class TokenSource:
         self.expires_at = now + life
         self.refresh_at = now + life * 0.8
         self.margin = min(15.0, life * 0.1)
-        log.info("exchange %s: token for %s for %ds", self.id, self.person or "the maker", int(life))
+        log.info("exchange %s: token for the maker for %ds", self.id, int(life))
 
     async def get(self, session: ClientSession) -> str:
         if self._good():
             return self.token  # type: ignore[return-value]
         async with self.lock:
             if not self._good():
-                await self._fetch(session)
+                if self.refused and time.monotonic() < self.refused[0]:
+                    raise RuntimeError(self.refused[1])
+                try:
+                    await self._fetch(session)
+                except Exception as e:  # noqa: BLE001
+                    self.refused = (time.monotonic() + REFUSAL_SECONDS, str(e))
+                    raise
+                self.refused = None
             return self.token  # type: ignore[return-value]
 
     async def renew(self, session: ClientSession, stale: str | None = None) -> str:
-        """A new token, unless another was got since `stale` was handed out."""
+        """A new token, unless another was got since `stale` was handed out; with no `stale` (the
+        background refresh), unless the one held is not yet due (another got it meanwhile)."""
         async with self.lock:
             if stale is not None and self.token != stale and self._good():
                 return self.token  # type: ignore[return-value]
+            if stale is None and self._good() and time.monotonic() < self.refresh_at:
+                return self.token  # type: ignore[return-value]
             await self._fetch(session)
+            self.refused = None
             return self.token  # type: ignore[return-value]
 
     async def run(self, session: ClientSession) -> None:
@@ -483,20 +604,9 @@ class TokenSource:
                 backoff = min(backoff * 2, 60.0)
 
 
-def person_edge_token(person: str) -> str:
-    try:
-        with open(os.path.join(PEOPLE_DIR, f"{person}.edge-token")) as f:
-            token = f.read().strip()
-    except OSError:
-        token = ""
-    if not token:
-        raise NoIdentity(person)
-    return token
-
-
 class Exchanges:
-    """Every exchange's tokens, one source per (exchange, person): the maker's from the boot's edge
-    token, warm and refreshed in the background; anyone else's from the edge token they were given."""
+    """Every exchange's token, the maker's: from the boot's edge token, warm and refreshed in the
+    background. A sandbox acts as its maker only."""
 
     def __init__(self) -> None:
         self.exchanges = load_exchanges()
@@ -506,32 +616,26 @@ class Exchanges:
             log.warning("exchanges %s are off: no SBX_IDENTITY_URL or SBX_EDGE_TOKEN", ",".join(e["id"] for e in self.exchanges))
             self.exchanges = []
         self.owner = token_owner(self.token)
-        self.sources: dict[tuple[str, str], TokenSource] = {
-            (one["id"], self.owner): TokenSource(one, self.url, self.token, self.owner) for one in self.exchanges
-        }
+        self.sources: dict[str, TokenSource] = {one["id"]: TokenSource(one, self.url, self.token) for one in self.exchanges}
 
     def makers(self) -> list[TokenSource]:
-        return [self.sources[(one["id"], self.owner)] for one in self.exchanges]
+        return [self.sources[one["id"]] for one in self.exchanges]
 
     def exchange_for(self, host: str) -> dict | None:
         host = host.rstrip(".").lower()
         return next((one for one in self.exchanges if any(host == d or host.endswith("." + d) for d in one["domains"])), None)
 
     def source(self, exchange: dict, person: str | None) -> TokenSource:
-        """The source for `person` (the maker when None or the maker). NoIdentity when that
-        person has no edge token here."""
-        if not person or person == self.owner:
-            return self.sources[(exchange["id"], self.owner)]
-        person_edge_token(person)  # NoIdentity now, not at the first fetch
-        key = (exchange["id"], person)
-        if key not in self.sources:
-            self.sources[key] = TokenSource(exchange, self.url, lambda: person_edge_token(person), person, lazy=True)
-        return self.sources[key]
+        """The maker's source. A placeholder naming anyone else is a visitor's: NotTheMaker."""
+        if person and person != self.owner:
+            raise NotTheMaker(person)
+        return self.sources[exchange["id"]]
 
 
 class Gateway:
     def __init__(self) -> None:
         self.creds = Credentials()
+        self.maker_role = MakerRole()
         self.session: ClientSession | None = None
         self.exchanges = Exchanges()
 
@@ -572,8 +676,8 @@ class Gateway:
             person = placeholder_person(request.headers.get(name, ""))
             try:
                 source = self.exchanges.source(exchange, person)
-            except NoIdentity:
-                return web.Response(status=401, text=f"sbx edge: {person} has no {exchange['id']} identity in this sandbox yet: connect to it from your machine (`sbx up NAME` or `sbx ssh NAME`), which gives the edge yours\n")
+            except NotTheMaker:
+                return web.Response(status=403, text=f"sbx edge: no {exchange['id']} token for {person} here: {NOT_YOUR_SANDBOX}\n")
             for k in list(out):
                 if k.lower() == name.lower():
                     del out[k]
@@ -603,13 +707,18 @@ class Gateway:
             if auth:
                 swapped, person = github_auth(auth)
                 if person and not swapped:
-                    return web.Response(status=401, text=f"sbx edge: no GitHub token for {person} here; they connect with `sbx up` from their machine, signed in to gh\n")
+                    return web.Response(status=403, text=f"sbx edge: no GitHub token for {person} here: {NOT_YOUR_SANDBOX}\n")
                 if swapped:
                     for k in list(out):
                         if k.lower() == "authorization":
                             del out[k]
                     out["Authorization"] = swapped
             service = "github"
+        elif m and self.maker_role.asked and m.group(1) == VISITOR_AKID:
+            # The account of someone let in to another's sandbox: their own role is for their own.
+            return aws_error(403, "SbxEdgeNotYourSandbox", f"sbx edge: your AWS role is not available in someone else's sandbox: {NOT_YOUR_SANDBOX}")
+        elif m and self.maker_role.asked and m.group(1).startswith("AKIASBX") and m.group(1) != PLACEHOLDER_AKID:
+            return aws_error(403, "InvalidClientTokenId", "sbx edge: placeholder access key id does not match this sandbox")
         elif m and m.group(1) == PLACEHOLDER_AKID:
             _, _, region, service, signed_hdrs, _ = m.groups()
             if denied(host, service):
@@ -617,8 +726,16 @@ class Gateway:
             payload_hash = request.headers.get("x-amz-content-sha256")
             if payload_hash and payload_hash.startswith("STREAMING-AWS4-HMAC-SHA256"):
                 return web.Response(status=501, text="sbx edge: signed streaming uploads are not supported; use HTTPS (the default) so the SDK sends unsigned trailers\n")
+            if self.maker_role.asked and not self.maker_role.on:
+                return aws_error(503, "SbxEdgeCredentialsUnavailable", "sbx edge: a role per person is off here (the edge has no identity from a control plane), and no other credentials stand in for it")
             try:
-                akid, secret, token = await self.creds.get(self.session)  # type: ignore[arg-type]
+                if self.maker_role.on:
+                    akid, secret, token = await self.maker_role.get(self.session)  # type: ignore[arg-type]
+                else:
+                    akid, secret, token = await self.creds.get(self.session)  # type: ignore[arg-type]
+            except RoleRefused as e:
+                log.warning("credentials refused: %s", e)
+                return aws_error(403, "SbxEdgeNoRole", f"sbx edge: {e}")
             except Exception as e:  # noqa: BLE001
                 log.warning("credentials unavailable: %s", e)
                 return aws_error(503, "SbxEdgeCredentialsUnavailable", f"sbx edge could not get AWS credentials: {e}")
@@ -704,6 +821,16 @@ async def main() -> None:
                 pass
 
         asyncio.create_task(_warm_github())
+    # The maker's role is assumed now (a role per person), so the sandbox's first request finds
+    # its credentials waiting; a failure is said, and tried again on use.
+    if gw.maker_role.on and gw.maker_role.owner:
+        async def _warm_role() -> None:
+            try:
+                await gw.maker_role.get(gw.session)  # type: ignore[arg-type]
+            except Exception as e:  # noqa: BLE001
+                log.warning("role per person: %s", e)
+
+        asyncio.create_task(_warm_role())
     # Exchanged tokens are got now, so the sandbox's first request finds one waiting.
     refreshing = [asyncio.create_task(source.run(gw.session)) for source in gw.exchanges.makers()]  # type: ignore[arg-type]  # noqa: F841
     log.info("ready ip=%s intercept=%s", ip, INTERCEPT)

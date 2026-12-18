@@ -119,7 +119,7 @@ plain value, a Promise or an Effect (`Effect<A, unknown, never>`): sbxctl runs w
 | `guest` | `SandboxContext` | `GuestContribution` | Just before a boot: files to put in the sandbox, steps to run there and their settings. May mint one-shot values. |
 | `afterBoot` | context, instance | nothing | After every boot attempt, successful or not: record what the boot registered. |
 | `bring` | `ProfileContext` | what to tell of the person (`{ key?, gitName?, gitEmail? }`), or nothing | Only for a profile with a [control plane](../README.md#a-control-plane), on the person's machine, before the control plane makes or wakes a sandbox for them: what of theirs it needs from here. Return what it is to be told (their public key); keep what later wakes need as a provider secret (their GitHub token), through `ctx.provider.putSecret`. |
-| `admit` | context, instance | nothing | A person is let in to a sandbox that runs: what they need inside it and at its edge, done with the profile's credentials (their account, their token at the edge). Runs where those credentials are: on the person's own machine before `ready`, or on a control plane, as the person it acts for. |
+| `admit` | context, instance | nothing | A person is let in to a sandbox that runs: what they need inside it, done with the profile's credentials (their account, say). Never their own credentials at the edge: a sandbox acts as its maker only (everyone in it has sudo). Runs where those credentials are: on the person's own machine before `ready`, or on a control plane, as the person it acts for. |
 | `ready` | context, instance, `{ pair, open }` | nothing | The sandbox is up: this machine's half. Never called on a control plane. `pair` says whether to introduce it to clients (a first boot, `--pair`, `sbx pair`); `open` is false with `--no-open`: print links instead of opening apps. |
 | `info` | context, instance | `string[]` | Lines for `sbx up` to print. The network plugin's first line (the sandbox's URL) becomes the headline. |
 | `watch` | context, instance | nothing | A look at a sandbox that is awake, with nobody asking: called for each running sandbox of the profile by whatever acts on its schedules (`sbx wake --due`, every minute), as the sandbox's maker where a control plane runs it. For what has to be read out of a sandbox before it sleeps by itself (the start plugin reads how its command ended). One cheap command when nothing has changed; what it notes in `ctx.state` is published with the sandbox. |
@@ -583,8 +583,8 @@ What the edge does for it, on every boot:
    boot whose `use` is `"edge"`. Only the edge has it; the sandbox's own token (`/run/sbx/token`) is
    refused there, and the edge's is refused everywhere else. The answer is `{ "token", "expires_in": 300 }`:
    a JWT signed with EdDSA by the control plane, `iss` the control plane's issuer, `sub`
-   `sbx:<person>:<profile>/<sandbox>` (the person the edge token was signed for: the sandbox's maker, or
-   someone let in to it), `aud` the exchange's audience, and `sbx_person`, `sbx_profile`, `sbx_sandbox`,
+   `sbx:<person>:<profile>/<sandbox>` (the sandbox's maker: a sandbox acts as its maker only, since
+   everyone in it has sudo and nothing there tells people apart), `aud` the exchange's audience, and `sbx_person`, `sbx_profile`, `sbx_sandbox`,
    `sbx_boot`, and `sbx_emails`: the addresses the profile's `[auth]` names by themselves (`allow`,
    `admins`, `people`) that are that person's, lowercased; no domain or pattern, and left out when there
    are none. A service can require that whoever trusts the subject signed in with one of them. The service checks it with `<issuer>/.well-known/openid-configuration` and
@@ -598,16 +598,20 @@ What the edge does for it, on every boot:
    work's context asked for reading only (`access`, or a service's own `<name>_access`, = `"read"`). No
    person's name begins with `@`, so no person's sandbox has such a subject. The control plane alone
    says a sandbox is a delegator's, keeps that with the sandbox, and gives it to every child spawned
-   from it. Such a sandbox has that identity and no other: an edge token of anyone else let in to it
-   gets none (403), so code in it can never act as a person; nor does one whose stored delegation
-   can't be read. A delegator's caller acts only on the sandboxes made for its delegation (same
+   from it. Such a sandbox has that identity and no other: an edge token naming anyone else gets
+   none (403), so code in it can never act as a person; nor does one whose stored delegation can't
+   be read. The control plane signs an identity only for a person it still lets use the profile, and
+   a delegated sandbox's only while its delegator is still trusted. A delegator's caller acts only on the sandboxes made for its delegation (same
    delegator, same behalf): any other is refused, 403 where the control plane answers itself, and a
    delegated token whose sub can't be carried is refused outright.
 2. It posts that to `tokenEndpoint` as a form: `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
    `subject_token=<jwt>`, `subject_token_type=urn:ietf:params:oauth:token-type:jwt`, and keeps the
    `access_token` it gets, in memory only, for its `expires_in`.
 3. Every request to the exchange's domains leaves with `header` set to `format` (`{token}` replaced),
-   whatever the sandbox put there. The token is got again in the background at 80% of its life, and at
+   whatever the sandbox put there, unless it holds a placeholder (an unsigned JWT, `<b64>.<b64>.placeholder`)
+   naming anyone but the maker in its `sbx_person`: that is refused (403), saying a sandbox acts as its
+   maker only and to use a sandbox of their own. A refusal from the control plane or the service is
+   remembered for 45 seconds, so every request doesn't ask again. The token is got again in the background at 80% of its life, and at
    once when the service answers 401 to one the edge attached; then the request goes once more if its
    body was at most 1 MiB (or it had none). Redirects are never followed, and no token is logged.
 
@@ -616,8 +620,7 @@ needs a control plane (the profile's sandboxes are made by `sbx serve`, or `[con
 where they reach one); without one the sandbox is refused, with that said. Its domains go into the
 edge CA's name constraints only when the CA is made: on a profile whose CA predates the plugin, run
 `sbx init --rotate-ca` (sandboxes pick the new CA up on their next wake). On the provider `nitro` the
-edge is the node's shared proxy, not a sidecar: it does the same, for every sandbox on the node, and
-someone let in is given to it directly.
+edge is the node's shared proxy, not a sidecar: it does the same, for every sandbox on the node.
 
 A profile can name an exchange without a plugin, in its configuration. Neither needs `[aws]`: a
 profile without it gets an edge with no AWS access at all (no role, no keys, no AWS domains, nothing

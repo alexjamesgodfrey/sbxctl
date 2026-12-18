@@ -43,6 +43,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "auth.allow": "who may use the profile, by the email the issuer verified. An issuer signs in anyone it knows: this list, allow_domain and admins are who the profile takes",
   "auth.allow_domain": "and everyone whose email is at this domain, e.g. \"example.com\"",
   "auth.admins": "who of them may also change what is the team's: a provider secret that is not a person's own",
+  "auth.removed": "emails taken off the team (`sbx team rm` keeps them here): they may not sign in, even at allow_domain, and nothing of theirs that outlives a sign-in (an edge token) is honoured. `sbx team add` lets them in again",
   "auth.people": "a person's name in sandboxes by their email, [auth.people] \"ada.l@example.com\" = \"ada\", where what stands before the @ is not it",
   "auth.also": "other issuers whose tokens are taken for the same people, [[auth.also]] issuer = \"https://...\" with client_id or audience (what its tokens are made out to) and an optional [auth.also.require]. With person = \"NAME\" it is an issuer of programs, not people (GitHub Actions: issuer https://token.actions.githubusercontent.com): a token that carries every [auth.also.require] claim (repository, ref or job_workflow_ref) is that one name in sbx, with no email and never an admin; require must then name a claim, since such an issuer signs for anyone's programs: an app that signs its people in elsewhere. `sbx login` signs in at the first issuer",
   "auth.require": "claims a sign-in must carry, [auth.require] NAME = \"VALUE\": the token has that value there, or a list with it",
@@ -176,14 +177,14 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "github.enabled": "GitHub access: a token added to requests outside the sandbox (`sbx secret github`)",
   "github.secret": "the provider secret holding the token",
-  "github.per_person": "everyone acts on GitHub as themselves (their `gh auth token`), swapped in at the edge; needs [aws]",
+  "github.per_person": "each person's sandboxes act on GitHub as them (their `gh auth token`), swapped in at the edge; a sandbox acts as its maker only, so someone let in to another's has no GitHub there (everyone in a sandbox has sudo); needs [aws]",
 
   "git.name": "commit author in sandboxes; \"auto\" is this machine's git config --global (yours, per machine)",
   "git.email": "commit author's email; \"auto\" is this machine's git config --global (yours, per machine)",
   "git.clone": "how repos are cloned into sandboxes: \"full\" (default: shallow on boot, then full history across all branches and tags in the background), \"thin\" (--depth=1 --single-branch --no-tags, never unshallowed; history, tags and other branches are fetched lazily via git or `sbx git fetch`), or \"blobless\" (commit and tree history of the target branch only, --single-branch --no-tags --filter=blob:none, with historical blobs fetched lazily by git)",
 
   "aws.enabled": "AWS access: an edge sidecar re-signs requests with a role's credentials, so no key is in the sandbox",
-  "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this",
+  "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this. With {person} in it (and optionally {profile}), a role per person: each person's sandboxes act as their role, assumed with the control plane's identity of the sandbox (it must be served by one); a sandbox acts as its maker only, so someone let in to another's has no AWS there; each role trusts the control plane's issuer for sub sbx:<person>:*",
   "aws.secret": "the provider secret for static keys, when there is no role (`sbx secret aws`)",
   "aws.region": "the default AWS region in sandboxes",
   "aws.bedrock": "Amazon Bedrock with the profile's AWS credentials; false (the default): the edge refuses Bedrock, so an agent not signed in can't run models on the team's account unasked. Yours too",

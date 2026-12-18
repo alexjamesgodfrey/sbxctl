@@ -46,6 +46,9 @@ export interface StoredProfile {
 /** Someone the control plane lets in besides those its file names. */
 export interface TeamMember {
   readonly admin: boolean
+  /** Taken off the team (`sbx team rm`): kept so that what they were let in with (an edge token
+   * that outlives it, their name on a profile any of a domain may use) is known to be gone. */
+  readonly removed?: boolean
   /** Their name in sandboxes, where the start of their email is not it. */
   readonly person?: string
   readonly by: string
@@ -112,8 +115,9 @@ export const PERSON_RE = /^[a-z][a-z0-9_-]{0,31}$/
  * plane added: the file's own entries stay as they are, and win.
  */
 export const authWithTeam = (auth: Record<string, unknown>, team: Readonly<Record<string, TeamMember>>): Record<string, unknown> => {
-  const emails = Object.keys(team)
-  if (!emails.length) return auth
+  const removed = Object.keys(team).filter((email) => team[email]!.removed)
+  const emails = Object.keys(team).filter((email) => !team[email]!.removed)
+  if (!emails.length && !removed.length) return auth
   const list = (value: unknown) => (Array.isArray(value) ? value.map(String) : [])
   const people = isTable(auth.people) ? (auth.people as Record<string, string>) : {}
   return {
@@ -121,6 +125,7 @@ export const authWithTeam = (auth: Record<string, unknown>, team: Readonly<Recor
     allow: [...new Set([...list(auth.allow), ...emails])],
     admins: [...new Set([...list(auth.admins), ...emails.filter((email) => team[email]!.admin)])],
     people: { ...Object.fromEntries(emails.filter((email) => team[email]!.person).map((email) => [email, team[email]!.person!])), ...people },
+    ...(removed.length ? { removed: [...new Set([...list(auth.removed), ...removed])] } : {}),
   }
 }
 

@@ -12,7 +12,6 @@ import importlib
 import json
 import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -86,7 +85,6 @@ class World:
 class ExchangeTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.world = World()
-        self.people = tempfile.mkdtemp(prefix="edge-people-")
         self.fake = TestServer(self.world.app())
         await self.fake.start_server()
         base = str(self.fake.make_url("")).rstrip("/")
@@ -95,7 +93,6 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
             "SBX_EDGE_EXCHANGES": json.dumps([{"id": "acme", "domains": ["acme.test"], "tokenEndpoint": f"{base}/token", "audience": "https://auth.acme.test"}]),
             "SBX_EDGE_TOKEN": EDGE_TOKEN,
             "SBX_IDENTITY_URL": f"{base}/v1/sandbox/identity-token",
-            "SBX_EDGE_PEOPLE_DIR": self.people,
             "AWS_ACCESS_KEY_ID": "AKIDEXAMPLE",
             "AWS_SECRET_ACCESS_KEY": "secret",
         }
@@ -144,28 +141,32 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(ex.exchange_for("acme.test"))
         self.assertIsNotNone(ex.exchange_for("auth.acme.test"))
 
-    async def test_each_person_is_themselves(self) -> None:
+    async def test_the_maker_only(self) -> None:
         # The maker's placeholder, or none: the maker's token.
         await self.ask(headers={"Authorization": placeholder("ada")})
         self.assertEqual(self.world.seen[-1]["auth"], "Bearer agent-1")
-        # Someone who has not connected: refused, and told how.
+        # Anyone else's placeholder (someone let in to the maker's sandbox): refused, saying why,
+        # and nothing is asked for or sent.
         status, text = await self.ask(headers={"Authorization": placeholder("bo")})
-        self.assertEqual(status, 401)
-        self.assertIn("connect to it from your machine", text)
+        self.assertEqual(status, 403)
+        self.assertIn("no acme token for bo here", text)
+        self.assertIn("use a sandbox of your own", text)
         self.assertEqual(len(self.world.seen), 1)
-        # Once they connected (admit wrote their edge token): theirs, cached apart from the maker's.
-        with open(os.path.join(self.people, "bo.edge-token"), "w") as f:
-            f.write(edge_token("bo") + "\n")
-        status, _ = await self.ask(headers={"Authorization": placeholder("bo")})
-        self.assertEqual(status, 200)
-        self.assertEqual(self.world.seen[-1]["all"], ["Bearer agent-bo-2"])
-        self.assertEqual(self.world.identity_asks[-1]["auth"], f"Bearer {edge_token('bo')}")
-        await self.ask(headers={"Authorization": placeholder("bo")})
-        await self.ask()
-        self.assertEqual([s["auth"] for s in self.world.seen[-2:]], ["Bearer agent-bo-2", "Bearer agent-1"])
-        self.assertEqual(len(self.world.exchanges), 2)
+        self.assertEqual(len(self.world.exchanges), 1)
         # A name that is no name is the maker's (and reads no file).
         self.assertIsNone(self.edge.placeholder_person(placeholder("../etc/passwd")))
+
+    async def test_a_refusal_is_remembered(self) -> None:
+        # The control plane refuses the edge's token: the first request asks, the next doesn't.
+        self.gw.exchanges.sources["acme"].edge_token = edge_token("cy")
+        self.gw.exchanges.sources["acme"].token = None
+        status, _ = await self.ask()
+        self.assertEqual(status, 503)
+        asked = len(self.world.identity_asks)
+        status, text = await self.ask()
+        self.assertEqual(status, 503)
+        self.assertIn("gave no identity token", text)
+        self.assertEqual(len(self.world.identity_asks), asked)
 
     async def test_a_401_gets_a_new_token_and_the_request_goes_once_more(self) -> None:
         await self.ask()

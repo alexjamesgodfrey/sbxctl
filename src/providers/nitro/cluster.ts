@@ -2208,7 +2208,6 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     resolveImage, ensureRuntimeConfigMap, buildDirectRestoreJson, standbyPodSpec,
     loadSharedProxyInfo: sharedProxies.loadSharedProxyInfo,
     invalidateSharedProxyInfo: sharedProxies.invalidateSharedProxyInfo,
-    admitEdgePerson: sharedProxies.admitEdgePerson,
     openDirectTunnel: sharedProxies.openDirectTunnel,
     handleProxyRestart: sharedProxies.handleProxyRestart,
     resolveReservePriorityClass,

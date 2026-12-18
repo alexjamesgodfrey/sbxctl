@@ -589,13 +589,28 @@ describe("GitHub as each person", () => {
     expect(ctx.registry.edge.secrets).toHaveLength(1)
   })
 
-  test("your token is stored once, and the edge starts with the maker's and yours", async () => {
+  test("the edge has the maker's token only: in someone else's sandbox, yours is neither attached nor needed", async () => {
     const secrets = new Map<string, Record<string, string>>([[personSecret("bob"), { SBX_GH_TOKEN_BOB: "ghp_bob" }]])
+    const ctx = context({ owner: "bob", secrets })
+    plugin().register!(ctx)
+    expect(await ctx.registry.edge.secrets[0]!(ctx.sandbox, false)).toEqual([personSecret("bob")])
+    expect(secrets.has(personSecret(account()))).toBe(false)
+  })
+
+  test("a sandbox made for a delegator gets no one's token, whatever its owner is called", async () => {
+    const secrets = new Map<string, Record<string, string>>([[personSecret("bob"), { SBX_GH_TOKEN_BOB: "ghp_bob" }]])
+    const ctx = context({ owner: "bob", secrets })
+    plugin().register!(ctx)
+    expect(await ctx.registry.edge.secrets[0]!({ ...ctx.sandbox, delegated: "acme-pages" }, false)).toEqual([])
+  })
+
+  test("your token is stored once, for your own sandboxes", async () => {
+    const secrets = new Map<string, Record<string, string>>()
     const said: string[] = []
-    const ctx = context({ owner: "bob", secrets, said })
+    const ctx = context({ secrets, said })
     plugin().register!(ctx)
     const asked = await ctx.registry.edge.secrets[0]!(ctx.sandbox, false)
-    expect(asked).toEqual([personSecret("bob"), personSecret(account())])
+    expect(asked).toEqual([personSecret(account())])
     const mine = secrets.get(personSecret(account()))!
     const key = account().toUpperCase().replace(/[^A-Z0-9]/g, "_")
     expect(mine).toEqual({ [`SBX_GH_TOKEN_${key}`]: "ghp_alice", [`SBX_GH_LOGIN_${key}`]: "alice-gh" })
@@ -613,17 +628,6 @@ describe("GitHub as each person", () => {
     expect(guest.files![0]!.content).toContain("sbx-gh-%s")
   })
 
-  test("connecting gives the running edge your token, on stdin only", async () => {
-    const sidecar: Call[] = []
-    const ctx = context()
-    const p = plugin()
-    p.register!(ctx)
-    await p.admit!(ctx, instance([], sidecar))
-    expect(sidecar).toHaveLength(1)
-    expect(sidecar[0]!.command).toBe(`edge: mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/'${account()}'.json`)
-    expect(JSON.parse(sidecar[0]!.stdin!)).toEqual({ token: "ghp_alice", login: "alice-gh" })
-  })
-
   test("without a token on this machine, nothing is stored and the doctor says how", async () => {
     const said: string[] = []
     const ctx = context({ said })
@@ -634,7 +638,7 @@ describe("GitHub as each person", () => {
     expect(await p.doctor!(ctx)).toEqual([{ level: "fix", label: "your GitHub token", fix: "gh auth login (sandboxes act on GitHub as you, with gh's token)" }])
   })
 
-  test("cached token hash skips login() and attached edge secret skips sidecarExec in admit()", async () => {
+  test("cached token hash skips login()", async () => {
     let loginCalls = 0
     const secrets = new Map<string, Record<string, string>>()
     const ctx1 = context({ secrets })
@@ -644,16 +648,11 @@ describe("GitHub as each person", () => {
     expect(loginCalls).toBe(1)
 
     // Fresh plugin instance on the same machine sees matching hash and login on disk: no GitHub API call.
-    const sidecar: Call[] = []
     const ctx2 = context({ secrets })
     const p2 = github({ perPerson: true }, { token: () => "ghp_cached", login: async () => (loginCalls++, "alice-gh") })
     p2.register!(ctx2)
     await ctx2.registry.edge.secrets[0]!(ctx2.sandbox, false)
     expect(loginCalls).toBe(1)
-
-    // edge.secrets attached the user's secret for this sandbox, so admit() skips sidecarExec.
-    await p2.admit!(ctx2, instance([], sidecar))
-    expect(sidecar).toHaveLength(0)
   })
 })
 
@@ -802,26 +801,18 @@ describe("ephemeralConnectTokens providers (such as Nitro)", () => {
       [personSecret("bob"), { SBX_GH_TOKEN_BOB: "tok-b", SBX_GH_LOGIN_BOB: "bob-gh" }],
     ])
     const ghReg = registry()
-    const ghBase = context({ reg: ghReg, secrets })
+    const ghBase = context({ reg: ghReg, secrets, owner: "alice" })
     github({ perPerson: true }, { token: () => "", login: async () => "" }).register!(ghBase)
+    // Whoever brings it up, the edge gets the maker's token and no one else's: a sandbox acts as its maker.
     const [secAlice, secBob] = await Promise.all([
       runWithServedContext({ served: true, user: "alice" }, () => ghReg.edge.secrets[0]!(ghBase.sandbox, false)),
       runWithServedContext({ served: true, user: "bob" }, () => ghReg.edge.secrets[0]!(ghBase.sandbox, false)),
     ])
-    expect([secAlice, secBob]).toEqual([[personSecret("alice")], [personSecret("bob")]])
+    expect([secAlice, secBob]).toEqual([[personSecret("alice")], [personSecret("alice")]])
   })
 
-  test("github.admit prefers admitEdgePerson and falls back to sidecarExec", async () => {
-    const plugin = github({ perPerson: true }, { token: () => "gho_test_token_123", login: async () => "octocat" })
-    const ctx = context({ name: "api", owner: "other" })
-    const sidecarCalls: Call[] = []
-    const admitted: unknown[] = []
-    await plugin.admit!(ctx, { ...instance([], sidecarCalls), admitEdgePerson: async (_p: unknown, creds: unknown) => void admitted.push(creds) } as Instance & { admitEdgePerson: any })
-    expect(admitted).toEqual([{ token: "gho_test_token_123", login: "octocat" }])
-    expect(sidecarCalls).toEqual([])
-    await plugin.admit!(ctx, instance([], sidecarCalls))
-    expect(sidecarCalls).toHaveLength(1)
-    expect(JSON.parse(sidecarCalls[0]!.stdin!)).toEqual({ token: "gho_test_token_123", login: "octocat" })
+  test("github gives the edge no one's token on admit: a sandbox acts as its maker only", () => {
+    expect(github({ perPerson: true }, { token: () => "gho_test_token_123", login: async () => "octocat" }).admit).toBeUndefined()
   })
 
   test("beforeSleep stops forwarder/lender/token files when local, skips under served(), and connect() restarts unreachable forwarders", async () => {

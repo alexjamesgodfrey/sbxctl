@@ -13,7 +13,7 @@ import { parseArgs } from "node:util"
 import { run, type RunResult } from "../src/core/host.ts"
 import type { Awaitable, Capability, CommandContext, Finding, ProfileContext, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
 import { constrainedDomains, generateCa, permittedDomains, uncovered } from "../src/plugins/aws/ca.ts"
-import { aws, awsStaticHosts, awsWith, edgeExchanges, type AwsOptions } from "../src/plugins/aws/index.ts"
+import { aws, awsStaticHosts, awsWith, edgeExchanges, rolePerPerson, VISITOR_AKID, type AwsOptions } from "../src/plugins/aws/index.ts"
 import { trustPolicy, type Exec } from "../src/plugins/aws/setup.ts"
 import { verifySandboxToken } from "../src/control/sandbox-token.ts"
 
@@ -231,7 +231,7 @@ describe("the plugin", () => {
     const edge = part.sidecars![0]!
     expect(edge.name).toBe("edge")
     expect(edge.command).toEqual(["python3", "/opt/sbx/edge.py"])
-    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com", SBX_NAME: "api", AWS_REGION: "eu-west-1", SBX_AWS_DENY: "bedrock", AWS_ROLE_ARN: ROLE })
+    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com", SBX_NAME: "api", SBX_EDGE_OWNER: expect.any(String), AWS_REGION: "eu-west-1", SBX_AWS_DENY: "bedrock", AWS_ROLE_ARN: ROLE })
     expect(edge.secrets).toEqual(["sbx-edge-ca"])
     expect(edge.identityToken).toBe(true)
     expect(edge.memoryMiB).toBe(768)
@@ -243,7 +243,7 @@ describe("the plugin", () => {
     expect(part.env!.AWS_REGION).toBe("us-west-2")
     expect(Object.keys(part.env!).sort()).toEqual(["AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"])
     const edge = part.sidecars![0]!
-    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com,example.org", SBX_NAME: "api", AWS_REGION: "us-west-2", SBX_AWS_DENY: "bedrock" })
+    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com,example.org", SBX_NAME: "api", SBX_EDGE_OWNER: expect.any(String), AWS_REGION: "us-west-2", SBX_AWS_DENY: "bedrock" })
     expect(edge.secrets).toEqual(["my-ca", "my-keys"])
     expect(edge.identityToken).toBe(false)
     expect(edge.memoryMiB).toBe(512)
@@ -623,34 +623,11 @@ describe("an edge whose domains grow", () => {
     expect(uncovered(null, ["anything.example"])).toEqual([])
   })
 
-  test("admit: a person let in gets an edge token of their own in the edge; the maker, and a profile without exchanges, none", async () => {
-    const { ctx } = served()
-    const runs: Array<{ command: string; stdin?: string }> = []
-    const instance = { id: "i-1", sidecarExec: async (_sidecar: string, command: string, opts?: { stdin?: string }) => (runs.push({ command, ...(opts?.stdin ? { stdin: opts.stdin } : {}) }), { code: 0, stdout: "", stderr: "" }) } as never
-    const sandboxOwnedBy = (owner: string) => ({ ...sandboxOf(ctx), sandbox: { ...sandboxOf(ctx).sandbox, owner } })
-    const was = process.env.SBX_USER
-    process.env.SBX_USER = "bo"
-    try {
-      await plain(plugin().admit!(sandboxOwnedBy("ada"), instance))
-      expect(runs).toEqual([])
-      ctx.registry.edge.exchanges.push(ACME)
-      await plain(plugin().admit!(sandboxOwnedBy("bo"), instance))
-      expect(runs).toEqual([])
-      await plain(plugin().admit!(sandboxOwnedBy("ada"), instance))
-      expect(runs).toHaveLength(1)
-      expect(runs[0]!.command).toBe("mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/bo.edge-token && chmod 600 /run/edge/people/bo.edge-token")
-      expect(verifySandboxToken(runs[0]!.stdin!)).toMatchObject({ profile: "work", sandbox: "api", owner: "bo", use: "edge" })
-      // A shared edge (Nitro's node proxy) is told directly, not through a sidecar.
-      const told: Array<{ person: string; creds: { edgeToken?: string } }> = []
-      const shared = { ...(instance as object), admitEdgePerson: async (person: string, creds: { edgeToken?: string }) => void told.push({ person, creds }) } as never
-      await plain(plugin().admit!(sandboxOwnedBy("ada"), shared))
-      expect(runs).toHaveLength(1)
-      expect(told.map((t) => t.person)).toEqual(["bo"])
-      expect(verifySandboxToken(told[0]!.creds.edgeToken!)).toMatchObject({ sandbox: "api", owner: "bo", use: "edge" })
-    } finally {
-      if (was === undefined) delete process.env.SBX_USER
-      else process.env.SBX_USER = was
-    }
+  test("no one let in is given an identity at the edge: a sandbox acts as its maker only", () => {
+    // Everyone in a sandbox has sudo, so nothing at the edge tells people apart: a visitor's own
+    // identity there would be the maker's agents' to use. There is nothing to give the edge.
+    expect(plugin().admit).toBeUndefined()
+    expect(plugin({ roleArn: "arn:aws:iam::123456789012:role/{person}-dev" }).admit).toBeUndefined()
   })
 
   test("exchanges set in the configuration ([edge.exchanges.NAME]) are registered like a plugin's, and checked", () => {
@@ -1064,5 +1041,98 @@ describe("an edge without AWS (exchanges only)", () => {
     ctx.registry.edge.exchanges.push(SVC)
     const p = plugin({ access: false })
     await expect(plain(p.preflight!(ctx))).rejects.toThrow("profile work: svc needs the edge, a sidecar the fake provider can't run (it has no sidecars or secrets)")
+  })
+})
+
+describe("a role per person (aws.role_arn with {person})", () => {
+  const TEMPLATE = "arn:aws:iam::123456789012:role/people/{person}-{profile}"
+  const served = (capabilities: Capability[] = ["sidecars", "secrets"]) => {
+    const made = fakeProfile({ secrets: ["sbx-edge-ca"], capabilities })
+    const ctx: ProfileContext = { ...made.ctx, profile: { ...made.ctx.profile, sandboxUrl: "https://sbx.example.com" } }
+    return { ...made, ctx }
+  }
+  const ownedBy = (ctx: ProfileContext, owner: string) => ({ ...sandboxOf(ctx), sandbox: { ...sandboxOf(ctx).sandbox, owner } })
+
+  test("the template: only {person} and {profile}, in an IAM role ARN; a plain role is as before", () => {
+    expect(rolePerPerson(undefined)).toBe(false)
+    expect(rolePerPerson(ROLE)).toBe(false)
+    expect(rolePerPerson(TEMPLATE)).toBe(true)
+    expect(rolePerPerson("arn:aws:iam::123456789012:role/sbx-{profile}")).toBe(false)
+    expect(() => rolePerPerson("arn:aws:iam::123456789012:role/{who}")).toThrow(/only \{person\} and \{profile\}/)
+    expect(() => rolePerPerson("arn:aws:s3:::bucket/{person}")).toThrow(/not an IAM role ARN/)
+    expect(() => plugin({ roleArn: "arn:aws:iam::123456789012:role/{who}" })).toThrow(/only \{person\}/)
+  })
+
+  test("the visitor placeholder is the same everywhere (edge.py, the node proxy, person.sh)", () => {
+    expect(VISITOR_AKID).toBe("AKIASBXVISITOR000000")
+    expect(VISITOR_AKID).toHaveLength(20)
+    expect(readFileSync(join(import.meta.dir, "../src/plugins/aws/edge/edge.py"), "utf8")).toContain(`VISITOR_AKID = "${VISITOR_AKID}"`)
+    expect(readFileSync(join(import.meta.dir, "../src/providers/nitro/guest/daemons/src/node_proxy/aws_maker.rs"), "utf8")).toContain(`VISITOR_AKID: &str = "${VISITOR_AKID}"`)
+    expect(readFileSync(join(import.meta.dir, "../src/plugins/aws/guest/person.sh"), "utf8")).toContain(VISITOR_AKID)
+  })
+
+  test("needs no sidecar identity: the edge gets each person's role, with the profile filled in, and the control plane's identity", async () => {
+    const { ctx } = served()
+    const p = plugin({ roleArn: TEMPLATE, region: "eu-west-1" })
+    expect(p.requires).toEqual(["sidecars", "secrets"])
+    const spec = await plain(p.sandbox!(ownedBy(ctx, "ada")))
+    // What the sandbox itself runs signs with the sandbox's placeholder: the maker's.
+    expect(spec.env!.AWS_ACCESS_KEY_ID).toBe("AKIASBXPLACEHOLDER00")
+    const edge = spec.sidecars![0]!
+    expect(edge.env!.SBX_AWS_ROLE_PER_PERSON).toBe("arn:aws:iam::123456789012:role/people/{person}-work")
+    expect(edge.env).not.toHaveProperty("AWS_ROLE_ARN")
+    expect(edge.env).not.toHaveProperty("SBX_EDGE_EXCHANGES")
+    expect(edge.env!.SBX_IDENTITY_URL).toBe("https://sbx.example.com/v1/sandbox/identity-token")
+    expect(verifySandboxToken(edge.env!.SBX_EDGE_TOKEN!)).toMatchObject({ profile: "work", sandbox: "api", owner: "ada", use: "edge" })
+    expect(edge.identityToken).toBe(false)
+    expect(edge.secrets).toEqual(["sbx-edge-ca"])
+    expect(edge.env!.SBX_EDGE_OWNER).toBe("ada")
+    // Made for a delegator: no one's role, whatever its owner is called.
+    const delegated = await plain(p.sandbox!({ ...ownedBy(ctx, "ada"), sandbox: { ...ownedBy(ctx, "ada").sandbox, delegated: "acme-pages" } }))
+    expect(delegated.sidecars![0]!.env).not.toHaveProperty("SBX_AWS_ROLE_PER_PERSON")
+    expect(delegated.sidecars![0]!.env).not.toHaveProperty("AWS_ROLE_ARN")
+    // A plain role with {profile} gets it filled in, and still needs the sidecar's identity.
+    const plainRole = await plain(plugin({ roleArn: "arn:aws:iam::123456789012:role/sbx-{profile}" }).sandbox!(sandboxOf(fakeProfile({ secrets: ["sbx-edge-ca"] }).ctx)))
+    expect(plainRole.sidecars![0]!.env!.AWS_ROLE_ARN).toBe("arn:aws:iam::123456789012:role/sbx-work")
+    expect(plainRole.sidecars![0]!.identityToken).toBe(true)
+  })
+
+  test("needs a control plane, and doctor says so; aws-setup won't make one role for it", async () => {
+    const { ctx } = fakeProfile({ secrets: ["sbx-edge-ca"], capabilities: ["sidecars", "secrets"] })
+    const p = plugin({ roleArn: TEMPLATE })
+    await expect(plain(p.sandbox!(ownedBy(ctx, "ada")))).rejects.toThrow(/a role per person .* needs the sandbox's identity from a control plane/)
+    const findings = await plain(p.doctor!(ctx))
+    expect(findings.find((f) => f.label.startsWith("AWS role per person"))).toMatchObject({ level: "fix" })
+    const ok = await plain(p.doctor!(served().ctx))
+    expect(ok.find((f) => f.label.startsWith("AWS role per person"))).toEqual({ level: "ok", label: "AWS role per person: people/{person}-work" })
+    await expect(invoke(p, "aws-setup", ["--aws-profile", "admin"], served().ctx)).rejects.toThrow(/role per person/)
+  })
+
+  test("someone let in to another's sandbox signs with the visitor placeholder; the maker's account as the sandbox (guest person.d/aws.sh)", async () => {
+    const { ctx } = served()
+    const guest = await plain(plugin({ roleArn: TEMPLATE }).guest!(ownedBy(ctx, "ada")))
+    expect(guest.env!.SBX_AWS_OWNER).toBe("ada")
+    const file = guest.files!.find((f) => f.path === "/run/sbx/person.d/aws.sh")!
+    expect(file).toBeDefined()
+    // A plain role: no such script, everyone acts as the profile's role.
+    const plainGuest = await plain(plugin({ roleArn: ROLE }).guest!(sandboxOf(fakeProfile({ secrets: ["sbx-edge-ca"] }).ctx)))
+    expect(plainGuest.files!.map((f) => f.path)).not.toContain("/run/sbx/person.d/aws.sh")
+    expect(plainGuest.env).not.toHaveProperty("SBX_AWS_OWNER")
+    // Run it as ssh's person.sh sources it, against a scratch people directory.
+    const root = emptyDir()
+    mkdirSync(join(root, "people"), { recursive: true })
+    const run = (person: string) => {
+      writeFileSync(join(root, "people", `${person}.env`), `GH_TOKEN=sbx-gh-${person}\nAWS_ACCESS_KEY_ID=old\n`)
+      const script = file.content.replaceAll("/run/sbx/ssh/people", join(root, "people"))
+      const r = spawnSync("bash", ["-euc", `person=${person}; home=/home/${person}; SBX_AWS_OWNER=ada\n${script}`], { encoding: "utf8" })
+      expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: "" })
+      return readFileSync(join(root, "people", `${person}.env`), "utf8")
+    }
+    const visitor = run("bo")
+    expect(visitor).toContain(`AWS_ACCESS_KEY_ID=${VISITOR_AKID}\n`)
+    expect(visitor).toContain("GH_TOKEN=sbx-gh-bo")
+    expect(visitor).not.toContain("AWS_ACCESS_KEY_ID=old")
+    // The maker's own account is left as it is (the sandbox's placeholder, theirs).
+    expect(run("ada")).toBe("GH_TOKEN=sbx-gh-ada\nAWS_ACCESS_KEY_ID=old\n")
   })
 })

@@ -5,13 +5,14 @@
  *   HTTPS requests to GitHub's hosts with a token it holds as a secret. `git` and `gh` work with
  *   no credential helper; `GH_TOKEN` inside is a placeholder.
  *
- * - Each person as themselves (`perPerson`): everyone who works in a sandbox acts on GitHub with
- *   their own token, the one `gh auth token` gives on their machine. Inside, each person's
- *   account has a placeholder of its own (`sbx-gh-<account>`), and the edge sidecar (plugins/aws)
- *   swaps it for that person's token on the way out. What the sandbox itself runs (its agents,
- *   T3, Rex) acts as the person who made the sandbox. A person's token is kept as a provider
- *   secret so that it is there at every wake, and given to the running edge when they connect.
- *   Everyone who can use the provider account could read those secrets, as they could any other.
+ * - Each person as themselves (`perPerson`): each person's sandboxes act on GitHub with their own
+ *   token, the one `gh auth token` gives on their machine. A sandbox acts as its maker only:
+ *   everyone in it has sudo, so nothing tells people apart there, and a visitor's token would be
+ *   the maker's agents' to use. Inside, each account has a placeholder of its own
+ *   (`sbx-gh-<account>`); the edge sidecar (plugins/aws) swaps the maker's for their token on the
+ *   way out and refuses anyone else's, saying to use a sandbox of their own. The maker's token is
+ *   kept as their provider secret so that it is there at every wake. Everyone who can use the
+ *   provider account could read those secrets, as they could any other.
  *   With a control plane (core/served.ts) only it can: a person's machine hands their token to
  *   it (`bring`), and the control plane's sbx takes it from the secret, never from a machine.
  */
@@ -20,7 +21,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { readStdinText } from "../../core/context.ts"
-import { STATE_DIR, sq } from "../../core/host.ts"
+import { STATE_DIR } from "../../core/host.ts"
 import { self } from "../../core/self.ts"
 import { served } from "../../core/served.ts"
 import type { Finding, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
@@ -122,25 +123,8 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
   /** This machine's token as it was last stored, by its hash: stored again only when it changed. */
   const storedPath = (ctx: ProfileContext, me: string) => join(STATE_DIR, "github", `${ctx.profile.base}-${ctx.provider.name}-${envName(me)}.json`)
   const mines = new Map<string, Promise<{ token: string; login: string } | null>>()
-  const attachedByReg = new WeakMap<object, Set<string>>()
-  const attachedOf = (reg: object): Set<string> => {
-    let set = attachedByReg.get(reg)
-    if (!set) {
-      set = new Set<string>()
-      attachedByReg.set(reg, set)
-    }
-    return set
-  }
-  /** As the control plane's sbx: the token of the person it acts for, as their machine left it. */
-  const keptMine = async (ctx: ProfileContext): Promise<{ token: string; login: string } | null> => {
-    const me = account()
-    if (!(await ctx.provider.hasSecret(personSecret(me)))) return null
-    const kept = await ctx.provider.readSecret(personSecret(me))
-    const token = kept[`SBX_GH_TOKEN_${envName(me)}`]
-    return token ? { token, login: kept[`SBX_GH_LOGIN_${envName(me)}`] ?? "x-access-token" } : null
-  }
   /** This person's token, stored as their provider secret when that is new or changed. */
-  const storeMine = (ctx: ProfileContext, needToken = false) => {
+  const storeMine = (ctx: ProfileContext) => {
     // Nothing of the machine a control plane runs on is anyone's: their own machine stored it.
     if (served()) return Promise.resolve(null)
     const me = account()
@@ -154,7 +138,6 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       }
     }
     if (
-      !needToken &&
       !overrides.token &&
       !process.env.GH_TOKEN &&
       !process.env.GITHUB_TOKEN &&
@@ -165,7 +148,7 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
         return Promise.resolve({ token: "", login: known.login })
       }
     }
-    const cacheKey = `${ctx.provider.name}\0${ctx.provider.app}\0${me}\0${needToken ? "1" : "0"}`
+    const cacheKey = `${ctx.provider.name}\0${ctx.provider.app}\0${me}`
     let pending = mines.get(cacheKey)
     if (!pending) {
       pending = (async () => {
@@ -221,28 +204,16 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
         const readP = ctx.provider.readSecret(sec).then((kept) => kept[key] ?? null, () => null)
         return Promise.race([readP, new Promise<null>((r) => setTimeout(() => r(null), 250))])
       }
-      // The tokens the edge starts with: the sandbox's maker's (what the sandbox itself runs acts
-      // as them) and this person's. Others' are given to the running edge when they connect.
+      // The edge's token: the sandbox's maker's, and no one else's (a sandbox acts as its maker).
       ctx.registry.edge.secrets.push(async (sandbox, planning) => {
+        // One made for a delegator acts as no person: no one's token.
+        if (sandbox.delegated) return []
         const me = account()
-        const stored = !planning ? await storeMine(ctx) : null
-        const people = [...new Set([account(sandbox.owner || me), me])]
-        const checks = await Promise.all(
-          people.map(async (p) => {
-            const sec = personSecret(p)
-            const ok = planning || (p === me && Boolean(stored)) || (await ctx.provider.hasSecret(sec))
-            return { p, sec, ok }
-          }),
-        )
-        const attached = attachedOf(ctx.registry)
-        const found: string[] = []
-        for (const { p, sec, ok } of checks) {
-          if (ok) {
-            found.push(sec)
-            if (!planning && p === me) attached.add(`${me}\0${sandbox.name}`)
-          }
-        }
-        return found
+        const maker = account(sandbox.owner || me)
+        // Whoever brings their sandbox up from their own machine keeps their token up to date.
+        const stored = !planning && maker === me ? await storeMine(ctx) : null
+        const sec = personSecret(maker)
+        return planning || Boolean(stored) || (await ctx.provider.hasSecret(sec)) ? [sec] : []
       })
     },
     doctor: async (ctx): Promise<Finding[]> => {
@@ -269,32 +240,6 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
     // What a control plane needs of this person, from their machine: their token, kept as a secret.
     bring: async (ctx) => {
       await storeMine(ctx)
-    },
-    // Where the profile's credentials are: the running edge gets this person's token, in case it
-    // started without it.
-    admit: async (ctx, instance) => {
-      const me = account()
-      if (attachedOf(ctx.registry).delete(`${me}\0${ctx.sandbox.name}`)) return
-      const found = served() ? await keptMine(ctx) : await storeMine(ctx, true)
-      if (!found) return
-      const directAdmit = (
-        instance as typeof instance & {
-          readonly admitEdgePerson?: (person: string, creds: { readonly token: string; readonly login: string }) => Promise<void>
-        }
-      ).admitEdgePerson
-      if (directAdmit) {
-        try {
-          await directAdmit(me, { token: found.token, login: found.login })
-          return
-        } catch (cause) {
-          ctx.say(`warning: couldn't give the edge your GitHub token: ${cause instanceof Error ? cause.message : String(cause)}`)
-          return
-        }
-      }
-      const r = await instance.sidecarExec("edge", `mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/${sq(me)}.json`, {
-        stdin: JSON.stringify({ token: found.token, login: found.login }),
-      })
-      if (r.code !== 0) ctx.say(`warning: couldn't give the edge your GitHub token: ${r.stderr.trim().slice(-200)}`)
     },
   }
 }

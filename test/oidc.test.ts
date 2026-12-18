@@ -139,6 +139,57 @@ describe("the OpenID Connect auth provider", () => {
     expect(() => oidc({ issuer: ISSUER, clientId: "sbx", allow: ["a@b.c"], people: { "a@b.c": "root" } })).toThrow("a name in sandboxes")
   })
 
+  test("a name made from an email never takes another's: given names win, and two made alike are neither's", async () => {
+    const key = await makeKey("EdDSA", "k")
+    const from = issuer([key])
+    const as = async (auth: ReturnType<typeof provider>, email: string) => {
+      const got = await auth.verify(await token(key, claims({ sub: email, email })))
+      return got.person
+    }
+    // Given: ada@corp.example is "ada". Anyone else whose email would make "ada" is refused, saying how to be named.
+    const given = provider(from, { allow: ["ada@corp.example", "1ada@corp.example", "ada-@corp.example"], allowDomain: "corp.example", people: { "ada@corp.example": "ada" } })
+    expect(await as(given, "ada@corp.example")).toBe("ada")
+    for (const email of ["1ada@corp.example", "-ada@corp.example", "ada-@corp.example"]) {
+      expect(await refused(given.verify(await token(key, claims({ sub: email, email }))))).toBe(`${email} would be called ada in sandboxes, which is already ada@corp.example's name: an admin gives you a name of your own, \`sbx team add ${email} --name NAME\` (or [auth.people] "${email}" = "<name>")`)
+    }
+    // Two listed emails that make the same name: neither has it (whoever signed in first would win otherwise).
+    const alike = provider(from, { allow: ["ada.l@corp.example", "ada-l@corp.example"] })
+    expect(await refused(alike.verify(await token(key, claims({ sub: "a", email: "ada.l@corp.example" }))))).toContain("which is already ada-l@corp.example's name")
+    expect(await refused(alike.verify(await token(key, claims({ sub: "b", email: "ada-l@corp.example" }))))).toContain("which is already ada.l@corp.example's name")
+    // A name given to two emails on purpose (one person) is theirs at both.
+    const one = provider(from, { allow: ["ada@corp.example", "ada@home.example"], people: { "ada@corp.example": "ada", "ada@home.example": "ada" } })
+    expect(await as(one, "ada@home.example")).toBe("ada")
+    // The same check where a sign-in made here is taken again (MCP clients' tokens): admit.
+    expect(() => given.admit!({ email: "1ada@corp.example", subject: "s" })).toThrow("already ada@corp.example's name")
+  })
+
+  test("someone taken off the team may not sign in, even at the domain; a line left behind blocks no one", async () => {
+    const key = await makeKey("EdDSA", "k")
+    const from = issuer([key])
+    const auth = provider(from, { allow: [], allowDomain: "corp.example", removed: ["eve@corp.example"], people: { "old@outside.example": "ada" } })
+    expect(await refused(auth.verify(await token(key, claims({ sub: "e", email: "eve@corp.example" }))))).toBe("eve@corp.example was taken off this control plane's team: an admin lets you in again, `sbx team add eve@corp.example`")
+    // old@outside.example may not sign in, so its name "ada" is free for ada@corp.example.
+    expect((await auth.verify(await token(key, claims({ sub: "a", email: "ada@corp.example" })))).person).toBe("ada")
+  })
+
+  test("knows by name who may still use the profile", () => {
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["bo@corp.example", "ada.l@corp.example", "ada-l@corp.example", "cy@corp.example"], people: { "cy@corp.example": "cy", "old@corp.example": "dee" } })
+    expect(auth.knows!("bo")).toBe(true)
+    expect(auth.knows!("cy")).toBe(true)
+    // A line left behind ([auth.people] for an email no longer let in): not known.
+    expect(auth.knows!("dee")).toBe(false)
+    // Taken off the team (not listed any more), or a name two emails would make: no.
+    expect(auth.knows!("eve")).toBe(false)
+    expect(auth.knows!("ada-l")).toBe(false)
+    // Where a whole domain may sign in, a name no email listed holds may be anyone's there; not one
+    // taken off (sbx team rm), even inside the domain, nor a line left behind.
+    const domain = oidc({ issuer: ISSUER, clientId: "sbx", allowDomain: "corp.example", allow: ["bo@corp.example"], removed: ["eve@corp.example", "fay@outside.example"], people: { "gil@outside.example": "gil" } })
+    expect(domain.knows!("zed")).toBe(true)
+    expect(domain.knows!("eve")).toBe(false)
+    expect(domain.knows!("fay")).toBe(false)
+    expect(domain.knows!("gil")).toBe(false)
+  })
+
   test("claims the profile asks for must be there: the value, or a list with it", async () => {
     const key = await makeKey("EdDSA", "k")
     const from = issuer([key])
@@ -218,7 +269,7 @@ describe("more than one issuer (also)", () => {
       return own.fetch(url, init)
     }
     const auth = oidc({
-      issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com", "ada@personal.example"], people: { "ada@personal.example": "ada" },
+      issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com", "ada@personal.example"], people: { "ada@personal.example": "ada", "ada@example.com": "ada" },
       also: [{ issuer: OTHER, audience: "sbx-app" }], fetch, now: () => NOW,
     })
     return { auth, own, otherKey }

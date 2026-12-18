@@ -8,6 +8,7 @@ pub mod gateway;
 pub mod k8s_watch;
 pub mod session;
 pub mod sigv4;
+pub mod aws_maker;
 
 use std::sync::Arc;
 use std::time::Duration;

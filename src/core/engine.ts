@@ -21,7 +21,7 @@ import { orderedSteps } from "./image.ts"
 import type {
   Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
-import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type EdgePersonCreds, type PreparedInstance, type ProviderInstance } from "./provider.ts"
+import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
 import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import {
@@ -170,17 +170,12 @@ const handles = new WeakMap<ProviderInstance, Instance>()
 const handle = (instance: ProviderInstance): Instance => {
   let cached = handles.get(instance)
   if (!cached) {
-    const built: Instance & {
-      admitEdgePerson?: (person: string, creds: EdgePersonCreds) => Promise<void>
-    } = {
+    const built: Instance = {
       id: instance.id,
       exec: (command, options) => promise(instance.exec(command, options)),
       tunnelUrl: (port) => promise(instance.tunnelUrl(port)),
       connectToken: (port, metadata) => promise(instance.connectToken(port, metadata)),
       sidecarExec: (sidecar, command, options) => promise(instance.sidecarExec(sidecar, command, options)),
-      ...(instance.admitEdgePerson
-        ? { admitEdgePerson: (person: string, creds: EdgePersonCreds) => promise(instance.admitEdgePerson!(person, creds)) }
-        : {}),
     }
     cached = built
     handles.set(instance, cached)
@@ -526,6 +521,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ...(scratchOf(sandbox) ? { scratch: true } : {}),
         ...(unattended ? { unattended: true } : {}),
         ...(skipStart ? { skipStart: true } : {}),
+        // Any stored delegation, even one that can't be read: such a sandbox is never a person's.
+        ...(sandbox.plugins.core?.delegation != null ? { delegated: delegationFrom(sandbox.plugins.core.delegation)?.delegator ?? "a delegator" } : {}),
       }
     }
     /** The plugin a sandbox was made for by `CommandContext.scratch`; null for one people use. */
@@ -801,12 +798,19 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           return yield* fail(`profile ${profile.name}: its sandboxes are held to a list of destinations ([egress] allow), which the ${provider.name} provider can't do ("egress.allowlist")`)
         }
         if (mounts.size) spec = { ...spec, volumes: [...mounts.values()].map((m) => m.volume) }
-        // A secret named for a person is, in a sandbox, its maker's own.
+        // A secret named for a person is, in a sandbox, its maker's own. One made for a delegator
+        // is no person's: whatever name its owner has, no person's secret is loaded for it.
         const maker = account(sandbox.owner || me())
+        const delegated = sandbox.plugins.core?.delegation != null
+        const personal = (name: string) => name.includes("{person}")
         return {
           ...spec,
-          egress: spec.egress.map((rule) => (rule.secret ? { ...rule, secret: secretOf(rule.secret, maker) } : rule)),
-          sidecars: spec.sidecars.map((sidecar) => (sidecar.secrets ? { ...sidecar, secrets: sidecar.secrets.map((name) => secretOf(name, maker)) } : sidecar)),
+          egress: spec.egress
+            .filter((rule) => !(delegated && rule.secret && personal(rule.secret)))
+            .map((rule) => (rule.secret ? { ...rule, secret: secretOf(rule.secret, maker) } : rule)),
+          sidecars: spec.sidecars.map((sidecar) =>
+            sidecar.secrets ? { ...sidecar, secrets: sidecar.secrets.filter((name) => !(delegated && personal(name))).map((name) => secretOf(name, maker)) } : sidecar,
+          ),
         }
       })
 

@@ -412,7 +412,7 @@ finally: watch_gate.set(); stop_ev.set(); k8s_srv.shutdown(); cache_srv.shutdown
 
 describe("Rust sbx-node-daemon node-proxy", () => {
   test.skipIf(!DAEMON_BIN)(
-    "Edge AWS SigV4 (static & OIDC STS), Edge GitHub PATCH, Egress MITM, K8s eviction, pre-TLS/fronting/smuggling hardening & sharded v2 checkpoint",
+    "Edge AWS SigV4 (static & OIDC STS), Edge GitHub (the maker's only), Egress MITM, K8s eviction, pre-TLS/fronting/smuggling hardening & sharded v2 checkpoint",
     async () => {
       const dir = scope.mkTmpDir("sbx-np-e2e-")
       const [hmacKey, agentKey] = [randomBytes(32).toString("hex"), randomBytes(32).toString("hex")]
@@ -460,11 +460,11 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       await expect(new Promise<void>((res, rej) => { const s = tlsConnect({ host: "127.0.0.1", port: p1.edgePort, servername: "s3.us-west-2.amazonaws.com", rejectUnauthorized: false }, () => { s.destroy(); res() }); s.once("error", rej) })).rejects.toThrow()
       expect((await rawHttp({ port: p1.gatewayPort, path: "/pods/127.0.0.1/v1/health", headers: signAdminHeaders(agentKey, "GET", "/pods/127.0.0.1/v1/health") })).status).toBe(403)
 
-      // 2. Session A: staticKeys, deny bedrock, GitHub PATCH, Egress openai, fronting 421, smuggling 400
+      // 2. Session A: staticKeys, deny bedrock, GitHub (the maker's), Egress openai, fronting 421, smuggling 400
       const sigHeader = (akid: string) => `AWS4-HMAC-SHA256 Credential=${akid}/20261208/us-west-2/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=${"a".repeat(64)}`
       expect((await adminReq(p1.adminPort, hmacKey, "PUT", "/admin/sessions/sess-a", {
         podName: "pod-a", podUid: "uid-a", podIp: "127.0.0.1", sandbox: "sandbox-a", ttlSeconds: 3600,
-        edge: { caCertPem: caA.certPem, caKeyPem: caA.keyPem, intercept: ["amazonaws.com", "github.com"], aws: { region: "us-west-2", placeholderAkid: "AKIASBXAAAAAAAAAAAAA", deny: ["bedrock"], staticKeys: { accessKeyId: "AKIA_REAL_A", secretAccessKey: "secret_a", sessionToken: "tok_a" } }, github: { domains: ["github.com", "api.github.com"], people: { alice: { token: "gho_alice", login: "alice-gh" } } } },
+        edge: { owner: "alice", caCertPem: caA.certPem, caKeyPem: caA.keyPem, intercept: ["amazonaws.com", "github.com"], aws: { region: "us-west-2", placeholderAkid: "AKIASBXAAAAAAAAAAAAA", deny: ["bedrock"], staticKeys: { accessKeyId: "AKIA_REAL_A", secretAccessKey: "secret_a", sessionToken: "tok_a" } }, github: { domains: ["github.com", "api.github.com"], people: { alice: { token: "gho_alice", login: "alice-gh" } } } },
         egress: { routes: { "api.openai.com": [["Authorization", "Bearer sk-secret-a"]] } },
       })).status).toBe(200)
 
@@ -491,11 +491,15 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       })
       expect(smuggle.startsWith("HTTP/1.1 400")).toBe(true)
 
-      expect((await tlsReq(p1.edgePort, caA.certPem, "api.github.com", "/user", { Authorization: "Bearer sbx-gh-bob" })).status).toBe(401)
-      expect((await adminReq(p1.adminPort, hmacKey, "PATCH", "/admin/sessions/sess-a/people/bob", { token: "gho_bob_dynamic", login: "bob-gh" })).status).toBe(200)
-      const ghOk = await tlsReq(p1.edgePort, caA.certPem, "api.github.com", "/user", { Authorization: "Bearer sbx-gh-bob" })
+      // The maker's placeholder gets their token; a visitor's gets none, and is told why. There is
+      // no way to add someone to a session: a sandbox acts as its maker only.
+      const ghOk = await tlsReq(p1.edgePort, caA.certPem, "api.github.com", "/user", { Authorization: "Bearer sbx-gh-alice" })
       expect(ghOk.status).toBe(200)
-      expect(JSON.parse(ghOk.body.toString()).headers.authorization).toBe("Bearer gho_bob_dynamic")
+      expect(JSON.parse(ghOk.body.toString()).headers.authorization).toBe("Bearer gho_alice")
+      const ghBob = await tlsReq(p1.edgePort, caA.certPem, "api.github.com", "/user", { Authorization: "Bearer sbx-gh-bob" })
+      expect(ghBob.status).toBe(403)
+      expect(ghBob.body.toString()).toContain("use a sandbox of your own")
+      expect((await adminReq(p1.adminPort, hmacKey, "PATCH", "/admin/sessions/sess-a/people/bob", { token: "gho_bob_dynamic", login: "bob-gh" })).status).toBe(404)
 
       const egOk = await tlsReq(p1.egressPort, egressCa.certPem, "api.openai.com", "/v1/r", { Authorization: "Bearer spoof" })
       expect(egOk.status).toBe(200)
@@ -628,14 +632,14 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       const [caA, caB] = [generateTestCa(dir, "multi-a"), generateTestCa(dir, "multi-b")]
       const upstream = await listenHttp(scope, (req, _b, res) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ auth: req.headers.authorization })))
       const pInfo = await startNodeProxy<{ edgePort: number; adminPort: number }>(scope, dir, { hmac_key_file: hmacFile, agent_hmac_key_file: agentFile, ca_dir: join(dir, "ca"), upstream_overrides: { "api.github.com": { host: "127.0.0.1", port: upstream.port, tls: false } } })
-      await adminReq(pInfo.adminPort, hmacKey, "PUT", "/admin/sessions/a", { podName: "pod-a", podUid: "uid-a", podIp: "127.0.0.2", ttlSeconds: 3600, edge: { caCertPem: caA.certPem, caKeyPem: caA.keyPem, intercept: ["github.com"], github: { domains: ["api.github.com"], people: { alice: { token: "gho_a", login: "a" } } } } })
+      await adminReq(pInfo.adminPort, hmacKey, "PUT", "/admin/sessions/a", { podName: "pod-a", podUid: "uid-a", podIp: "127.0.0.2", ttlSeconds: 3600, edge: { owner: "alice", caCertPem: caA.certPem, caKeyPem: caA.keyPem, intercept: ["github.com"], github: { domains: ["api.github.com"], people: { alice: { token: "gho_a", login: "a" } } } } })
       await adminReq(pInfo.adminPort, hmacKey, "PUT", "/admin/sessions/b", { podName: "pod-b", podUid: "uid-b", podIp: "127.0.0.3", ttlSeconds: 3600, edge: { caCertPem: caB.certPem, caKeyPem: caB.keyPem, intercept: ["github.com"], github: { domains: ["api.github.com"], people: {} } } })
       expect((await rawHttp({ port: pInfo.edgePort, localAddress: "127.0.0.2", tls: true, ca: caA.certPem, servername: "api.github.com", path: "/u", headers: { Host: "api.github.com", Authorization: "Bearer sbx-gh-alice" } })).status).toBe(200)
-      expect((await rawHttp({ port: pInfo.edgePort, localAddress: "127.0.0.3", tls: true, ca: caB.certPem, servername: "api.github.com", path: "/u", headers: { Host: "api.github.com", Authorization: "Bearer sbx-gh-alice" } })).status).toBe(401)
+      expect((await rawHttp({ port: pInfo.edgePort, localAddress: "127.0.0.3", tls: true, ca: caB.certPem, servername: "api.github.com", path: "/u", headers: { Host: "api.github.com", Authorization: "Bearer sbx-gh-alice" } })).status).toBe(403)
     },
   )
   test.skipIf(!DAEMON_BIN)(
-    "Edge token exchange (RFC 8693): the maker's token, a person let in by PATCH, 401 for one who wasn't, 503 with the service's reason, the sandbox's header thrown away",
+    "Edge token exchange (RFC 8693): the maker's token only, 403 for anyone else's placeholder, 503 with the service's reason, the sandbox's header thrown away",
     async () => {
       const dir = scope.mkTmpDir("sbx-np-exchange-")
       const [hmacKey, agentKey] = [randomBytes(32).toString("hex"), randomBytes(32).toString("hex")]
@@ -656,36 +660,41 @@ describe("Rust sbx-node-daemon node-proxy", () => {
         }
         const subject = new URLSearchParams(text).get("subject_token")
         if (new URLSearchParams(text).get("grant_type") !== "urn:ietf:params:oauth:grant-type:token-exchange") return res.writeHead(400).end("{}")
-        if (subject === "id-cy") return res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "invalid_grant", error_description: "no delegation covers this subject" }))
+        if (req.url === "/token-deny") return res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "invalid_grant", error_description: "no delegation covers this subject" }))
         exchanged += 1
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ access_token: `svc-${subject}`, expires_in: 900, token_type: "Bearer" }))
       })
       const upstream = await listenHttp(scope, (req, _b, res) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ auth: req.headers.authorization })))
-      const p = await startNodeProxy<{ edgePort: number; adminPort: number }>(scope, dir, { hmac_key_file: hmacFile, agent_hmac_key_file: agentFile, ca_dir: join(dir, "ca"), upstream_overrides: { "api.svc.test": { host: "127.0.0.1", port: upstream.port, tls: false } } })
+      const p = await startNodeProxy<{ edgePort: number; adminPort: number }>(scope, dir, { hmac_key_file: hmacFile, agent_hmac_key_file: agentFile, ca_dir: join(dir, "ca"), upstream_overrides: { "api.svc.test": { host: "127.0.0.1", port: upstream.port, tls: false }, "api.deny.test": { host: "127.0.0.1", port: upstream.port, tls: false } } })
       const base = `http://127.0.0.1:${auth.port}`
       expect((await adminReq(p.adminPort, hmacKey, "PUT", "/admin/sessions/x", {
         podName: "pod-x", podUid: "uid-x", podIp: "127.0.0.1", ttlSeconds: 3600,
         edge: { caCertPem: ca.certPem, caKeyPem: ca.keyPem, intercept: ["amazonaws.com"], exchange: {
-          exchanges: [{ id: "svc", domains: ["svc.test"], tokenEndpoint: `${base}/token`, audience: "https://svc.test", header: "Authorization", format: "Bearer {token}" }],
-          identityUrl: `${base}/v1/sandbox/identity-token`, token: jwt({ owner: "ada", use: "edge" }), people: {},
+          exchanges: [
+            { id: "svc", domains: ["svc.test"], tokenEndpoint: `${base}/token`, audience: "https://svc.test", header: "Authorization", format: "Bearer {token}" },
+            // A service that won't give the maker a token.
+            { id: "deny", domains: ["deny.test"], tokenEndpoint: `${base}/token-deny`, audience: "https://deny.test", header: "Authorization", format: "Bearer {token}" },
+          ],
+          identityUrl: `${base}/v1/sandbox/identity-token`, token: jwt({ owner: "ada", use: "edge" }),
         } },
       })).status).toBe(200)
       const call = (authorization: string) => rawHttp({ port: p.edgePort, tls: true, ca: ca.certPem, servername: "api.svc.test", path: "/v1/me", headers: { Host: "api.svc.test", Authorization: authorization } })
       const maker = await call("Bearer whatever-the-sandbox-had")
       expect(maker.status).toBe(200)
       expect(JSON.parse(maker.body.toString()).auth).toBe("Bearer svc-id-ada")
-      expect(asked).toEqual(["ada https://svc.test"])
+      expect(asked.filter((one) => one.endsWith("svc.test"))).toEqual(["ada https://svc.test"])
       expect((await call(`Bearer ${placeholder("ada")}`)).status).toBe(200)
       expect(exchanged).toBe(1)
       const bo = await call(`Bearer ${placeholder("bo")}`)
-      expect(bo.status).toBe(401)
-      expect(bo.body.toString()).toContain("bo has no svc identity in this sandbox yet")
-      expect((await adminReq(p.adminPort, hmacKey, "PATCH", "/admin/sessions/x/people/bo", { edgeToken: jwt({ owner: "bo", use: "edge" }) })).status).toBe(200)
-      expect(JSON.parse((await call(`Bearer ${placeholder("bo")}`)).body.toString()).auth).toBe("Bearer svc-id-bo")
-      expect((await adminReq(p.adminPort, hmacKey, "PATCH", "/admin/sessions/x/people/cy", { edgeToken: jwt({ owner: "cy", use: "edge" }) })).status).toBe(200)
-      const cy = await call(`Bearer ${placeholder("cy")}`)
+      expect(bo.status).toBe(403)
+      expect(bo.body.toString()).toContain("no svc token for bo here")
+      expect(bo.body.toString()).toContain("use a sandbox of your own")
+      expect(asked.every((one) => one.startsWith("ada "))).toBe(true)
+      expect((await adminReq(p.adminPort, hmacKey, "PATCH", "/admin/sessions/x/people/bo", { edgeToken: jwt({ owner: "bo", use: "edge" }) })).status).toBe(404)
+      // A service that won't give the maker a token: 503 with its reason.
+      const cy = await rawHttp({ port: p.edgePort, tls: true, ca: ca.certPem, servername: "api.deny.test", path: "/v1/me", headers: { Host: "api.deny.test", Authorization: "Bearer x" } })
       expect(cy.status).toBe(503)
-      expect(cy.body.toString()).toContain("no svc token for this sandbox")
+      expect(cy.body.toString()).toContain("no deny token for this sandbox")
       expect(cy.body.toString()).toContain("invalid_grant no delegation covers this subject")
     },
   )

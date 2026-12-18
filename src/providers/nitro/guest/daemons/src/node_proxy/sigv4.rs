@@ -101,7 +101,7 @@ pub fn extract_presigned_akid(raw_query: &str) -> Option<String> {
     })
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+pub(crate) fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let mut pos = 0;
     while let Some(lt) = xml[pos..].find('<') {
         let start = pos + lt + 1;

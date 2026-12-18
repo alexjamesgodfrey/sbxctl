@@ -54,7 +54,7 @@ import { gateway, gatewayKey, hostOf, SESSION_COOKIE, page as gatewayPage, type 
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
 import { EDGE_USE, resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
-import { discoveryOf, jwksOf, normalIssuer, resolveOidcKey, signIdentityToken, identityRefusal } from "./sandbox-identity.ts"
+import { algFor, discoveryOf, jwksOf, normalIssuer, resolveOidcKey, signIdentityToken, identityRefusal, type IdentityAlg } from "./sandbox-identity.ts"
 import { DelegationRefused, delegationFrom, delegationOfIdentity, delegationRefusal, notForDelegation, sameDelegation, stampContext, type Delegation } from "../core/delegation.ts"
 import { ALL_SCOPES, inputOf, operations, OpError, routeOf, SCOPES, type Kit, type OpContext, type Operation } from "./api/index.ts"
 import { openapiOf } from "./api/openapi.ts"
@@ -512,8 +512,12 @@ export const serve = (options: ServeOptions) => {
   let signingKey: string | undefined
   const getSigningKey = () => (signingKey ??= resolveSigningKey(sandboxSecret ? { secret: sandboxSecret } : {}))
   // The key sandbox identity tokens are signed with (control/sandbox-identity.ts), made when first asked for.
-  let oidcKey: ReturnType<typeof resolveOidcKey> | undefined
-  const getOidcKey = () => (oidcKey ??= resolveOidcKey())
+  const oidcKeys = new Map<IdentityAlg, ReturnType<typeof resolveOidcKey>>()
+  const getOidcKey = (alg: IdentityAlg = "EdDSA") => {
+    let key = oidcKeys.get(alg)
+    if (!key) oidcKeys.set(alg, (key = resolveOidcKey({ alg })))
+    return key
+  }
   const getTelemetryStore = (url?: string, retentionHours?: number) => {
     const resolvedUrl = resolveTelemetryDbUrl(url ?? options.telemetryDb)
     const effectiveRetention = retentionHours ?? options.telemetryRetentionHours
@@ -718,7 +722,7 @@ export const serve = (options: ServeOptions) => {
     const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
     if (!token) return false
     try {
-      if (verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile) })) return true
+      if (verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.emailsOf ? { emailsOf: profile.auth.emailsOf } : {}) })) return true
     } catch {
       return false
     }
@@ -760,7 +764,7 @@ export const serve = (options: ServeOptions) => {
     if (!session && !token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
     try {
       if (!session && token) {
-        const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile) })
+        const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.emailsOf ? { emailsOf: profile.auth.emailsOf } : {}) })
         if (delegated) {
           // A delegation a sandbox identity can't carry is refused: never served as a person.
           const why = delegationRefusal(delegated.identity)
@@ -809,6 +813,7 @@ export const serve = (options: ServeOptions) => {
       }
     } catch (cause) {
       if (cause instanceof Refused) throw cause
+      if (cause instanceof DelegationRefused) throw new Refused(403, cause.message)
       throw new Refused(401, text(cause))
     }
   }
@@ -2458,7 +2463,7 @@ export const serve = (options: ServeOptions) => {
     // service that trusts them reads to check their signatures.
     if ((path === "/.well-known/openid-configuration" || path === "/.well-known/jwks.json") && !gate.claims(hostOf(request))) {
       if (request.method !== "GET" && request.method !== "HEAD") return json({ error: `${request.method} ${path}: GET only` }, 405)
-      const document = path === "/.well-known/jwks.json" ? jwksOf(getOidcKey()) : discoveryOf(issuerOf(request))
+      const document = path === "/.well-known/jwks.json" ? jwksOf(getOidcKey("EdDSA"), getOidcKey("ES256")) : discoveryOf(issuerOf(request))
       return new Response(request.method === "HEAD" ? null : JSON.stringify(document), {
         headers: { "content-type": "application/json", "cache-control": "public, max-age=300", "access-control-allow-origin": "*", "x-content-type-options": "nosniff" },
       })
@@ -2603,6 +2608,9 @@ export const serve = (options: ServeOptions) => {
       const input = { audience: typeof body.audience === "string" ? body.audience : "", person: claims.owner, profile: profile.base || profile.name, sandbox: claims.sandbox }
       const why = identityRefusal(input)
       if (why) return json({ error: why }, 400)
+      if (body.alg !== undefined && body.alg !== "EdDSA" && body.alg !== "ES256") return json({ error: 'alg is "EdDSA" (the default) or "ES256" (the default for AWS STS)' }, 400)
+      // AWS STS takes no EdDSA: its tokens are ES256 (sandbox-identity.ts, algFor).
+      const identityKey = getOidcKey(algFor(input.audience, body.alg))
       // Only a sandbox that is still there. The person is the one the edge's token was signed
       // for: its maker at boot, or someone let in to it since (plugins/aws, admit).
       const found = (await sandboxesOf(profile)).find((one) => one.name === claims.sandbox)
@@ -2615,10 +2623,15 @@ export const serve = (options: ServeOptions) => {
         const delegation: Delegation | undefined = delegationFrom(stored)
         if (!delegation) throw new Refused(403, `${claims.sandbox} was made for a delegation its identity can't carry, so it has no identity to sign`)
         if (claims.owner !== account(found.owner || "")) throw new Refused(403, `${claims.sandbox} was made for ${delegation.delegator} (for ${delegation.onBehalfOf}): only that delegation's identity is signed for it, not ${claims.owner}'s`)
-        return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, delegation }, getOidcKey()))
+        // A delegator the profile no longer trusts gets nothing more for what it made.
+        if (!Object.keys(profile.delegators ?? {}).includes(delegation.delegator)) throw new Refused(403, `${delegation.delegator} is no longer a delegator of profile ${claims.profile}, so ${claims.sandbox} has no identity to sign`)
+        return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, delegation }, identityKey))
       }
+      // The edge token outlives a place on the team (days): whoever it names must still be on the
+      // profile, by the same rule sign-in uses, every time.
+      if (profile.auth?.knows && !profile.auth.knows(claims.owner)) throw new Refused(403, `${claims.owner} may no longer use profile ${claims.profile}, so no identity is signed for them`)
       const emails = profile.auth?.emailsOf?.(claims.owner) ?? []
-      return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, getOidcKey()))
+      return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, identityKey))
     }
     // An operation of the API, at its route.
     const routed = routeOf(ops(), request.method, path)

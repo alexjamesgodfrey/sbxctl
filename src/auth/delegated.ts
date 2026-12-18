@@ -1,5 +1,6 @@
 import { createPublicKey, verify, type KeyObject } from "node:crypto"
 import { personOf, type DelegatorConfig, type Identity } from "../core/auth.ts"
+import { DelegationRefused } from "../core/delegation.ts"
 
 export interface DelegatedVerification {
   readonly identity: Identity
@@ -67,7 +68,14 @@ const decodeSegment = (segment: string, label: string): Record<string, unknown> 
 export const verifyDelegatedToken = (
   token: string,
   delegators: Readonly<Record<string, DelegatorConfig>> | undefined,
-  options: { readonly profile: string; readonly audiences: ReadonlyArray<string>; readonly now?: () => number },
+  options: {
+    readonly profile: string
+    readonly audiences: ReadonlyArray<string>
+    readonly now?: () => number
+    /** The emails the profile gives a name to (AuthProvider.emailsOf): a delegator names its own
+     * people, never one of these (by its `person` or by a name made from its `email`). */
+    readonly emailsOf?: (person: string) => ReadonlyArray<string>
+  },
 ): DelegatedVerification | null => {
   const parts = token.split(".")
   if (parts.length !== 3) return null
@@ -144,6 +152,12 @@ export const verifyDelegatedToken = (
   if (!person && email) person = personOf(email)
   if (!PERSON_RE.test(person) || person === "root" || person === "cron") {
     throw new Error(`delegated token has invalid person ${JSON.stringify(person)}`)
+  }
+  // A delegator acts for its own callers, never as one of the profile's people: their name would
+  // be theirs in sandboxes (whose credentials are loaded by it).
+  const theirs = options.emailsOf?.(person) ?? []
+  if (theirs.length) {
+    throw new DelegationRefused(`delegator ${delegatorName} names its caller ${person}, which is ${theirs[0]}'s name in profile ${options.profile}: a delegator names its own people (person), never the team's`)
   }
 
   const requestContext = sanitizeRequestContext(claims.context, "token context")

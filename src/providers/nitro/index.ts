@@ -129,11 +129,6 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
         return { url: `http://127.0.0.1:${local}`, token: "port-forward" }
       }),
     sidecarExec: (sidecar, command, options) => attempt(`exec in ${sidecar}`, () => cluster.execIn(cluster.sidecarPod(running.sandboxKey ?? running.pod, sidecar), "sidecar", command, options)),
-    ...(running.sharedProxy
-      ? {
-          admitEdgePerson: (person, creds) => attempt("admit edge person", () => cluster.admitEdgePerson(running, person, creds)),
-        }
-      : {}),
     openDirectTunnel: (port) => cluster.openDirectTunnel(running, port),
     ...(!running.legacyDisk
       ? {

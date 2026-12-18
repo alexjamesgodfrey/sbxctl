@@ -3481,7 +3481,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     }
   })
 
-  test("direct exec, stopAndSnapshot blob report, admitEdgePerson, openDirectTunnel, DaemonSet restart bulk re-sync, & Topology C fallback", async () => {
+  test("direct exec, stopAndSnapshot blob report, openDirectTunnel, DaemonSet restart bulk re-sync, & Topology C fallback", async () => {
     const h = await makePr5Harness()
     const reg = new NitroSchedulerRegistry()
     setInProcessNitroScheduler(reg)
@@ -3502,7 +3502,6 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       expect(reg.findPeerBlobHost(`us-west-2:${h.clusterName}:sbx`, "snapshots/wt-1.tar.zst", "node-other", "sbx")?.podIp).toBe(h.shared.blobCacheIp)
       h.setOnAgentExec(null)
 
-      await Effect.runPromise(created.admitEdgePerson!("ada", { token: "ghp_ada_token", login: "ada-gh" }))
       const tun = await created.openDirectTunnel!(22)
       expect(tun).not.toBeNull()
       const rx = await new Promise<string>((r) => {
@@ -3525,7 +3524,8 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       await waitUntil(() => h.proxyCalls.filter((c) => c.op === "bulk").length >= 2)
       const bulks = h.proxyCalls.filter((c) => c.op === "bulk")
       expect(bulks).toHaveLength(2)
-      expect(bulks.find((b) => b.target.port === 8445)!.body[0].edge.github.people.ada).toEqual({ token: "ghp_ada_token", login: "ada-gh" })
+      // The session goes back as it was made: the maker's credentials only (no one is added to it later).
+      expect(bulks.find((b) => b.target.port === 8445)!.body[0].edge).toBeDefined()
       await Effect.runPromise(created.terminate)
 
       // Topology C AgentUnavailableError falls back cleanly to K8s WS `--claim --stream`.
@@ -3674,7 +3674,6 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
 
       const inst = await Effect.runPromise(service.create(pr5Req(h, "sbx-rb-fast", "H4sIAAAAAAAA/init", { image: { snapshot: s3SnapshotId(initSnapId) } }), { announceBuild: () => {} }))
       await Effect.runPromise(inst.streamBoot!("", () => {}))
-      await Effect.runPromise(inst.admitEdgePerson!("bob", { token: "ghp_bob_live", login: "bob-login" }))
 
       const reqBeforeRb = h.srv.requests.length
       const proxyBefore = h.proxyCalls.length
@@ -3682,7 +3681,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       expect(await Effect.runPromise(inst.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: h.fullEdgeEgressSpec, getCompactBundle: async () => "H4sIAAAAAAAA/rb", onEvent: (e) => events.push(e) }))).toEqual({ restored: true })
       expect(h.srv.requests.slice(reqBeforeRb)).toEqual([])
       expect(events).toEqual(["S:restoring", "E:ts:ip=100.64.0.9", "P:https://pair.example/rb", "S:ready"])
-      expect((h.proxyCalls.slice(proxyBefore).find((c) => c.op === "put" && c.target.port === 8445)!.body as any).edge.github.people.bob).toEqual({ token: "ghp_bob_live", login: "bob-login" })
+      expect(h.proxyCalls.slice(proxyBefore).find((c) => c.op === "put" && c.target.port === 8445)).toBeDefined()
 
       // Arch mismatch returns null cleanly; 409 rollback throws!
       expect(await Effect.runPromise(inst.rollbackInPlace!({ snapshotId: s3SnapshotId("snap-wrong-arch"), spec: h.fullEdgeEgressSpec, getCompactBundle: async () => "H4sIAAAAAAAA/bad" }))).toBeNull()
