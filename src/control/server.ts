@@ -44,7 +44,7 @@ import type { About, Me } from "./client.ts"
 import { BRIDGE_AUTH_HEADER, bridgeDirectTunnelLoopback } from "../core/loopback-bridge.ts"
 import { onPersonSettingsWritten, readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { onTeamSettingsWritten, readTeamSettings, type TeamSections } from "../core/team-settings.ts"
-import { catalogStateOf, defaultsProfileOf, preloadProfilePlugins, profileWithTeam, sectionsForClient, tomlRoot } from "../core/toml.ts"
+import { catalogStateOf, defaultsProfileOf, preloadProfilePlugins, profileWithTeam, sectionsForClient, signInProfileOf, tomlRoot } from "../core/toml.ts"
 import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
@@ -423,7 +423,17 @@ export const serve = (options: ServeOptions) => {
         const bare = defaultsProfileOf(current.toml, tomlPath)
         if (bare.auth || local) home = bare
       } catch (cause) {
-        note("", `the configuration's [defaults] do not resolve: ${text(cause)}`)
+        // No team settings yet (a new control plane, its file only the bootstrap): it signs its
+        // first admins in, and nothing else, until they are put there.
+        try {
+          const bare = signInProfileOf(current.toml, tomlPath)
+          if (bare.auth) {
+            home = bare
+            note("", `the team's settings do not make a profile yet (${text(cause)}): signing people in only, until an admin puts them here (\`sbx team settings import FILE\`, \`sbx team set\`)`)
+          }
+        } catch {
+          note("", `the configuration's [defaults] do not resolve: ${text(cause)}`)
+        }
       }
     }
     if (!home) {

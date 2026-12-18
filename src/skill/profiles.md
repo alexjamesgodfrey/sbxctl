@@ -205,9 +205,10 @@ says only where they are kept (`[defaults.state]`) and how people sign in (`[def
 provider, issuer, client_id and its first admins). An admin changes one with `sbx team set
 SECTION.KEY VALUE` and takes one out with `sbx team unset SECTION.KEY`; `sbx team history --json`
 has who changed what. Change one only when the person asked for that change: it is every
-profile's. A control plane whose settings are still in its file says so when it starts; `sbx team
-settings import FILE` (once, by an admin, through the control plane) moves them,
-and the person then takes them out of the file. Do that only when the person asks.
+profile's. A control plane does not start while its file says more than that. A new one starts
+from that alone, with no team settings, and signs its first admins in: one of them puts the
+settings there, `sbx team settings import FILE` (a config file's settings, people and profiles)
+or `sbx team set` one at a time. Do that only when the person asks.
 
 **Each person's AWS roles.** With `aws_roles.scopes` in the team's settings, the control plane
 makes every person of the team their own AWS roles (`<path><person>.<scope>`), trusting only its

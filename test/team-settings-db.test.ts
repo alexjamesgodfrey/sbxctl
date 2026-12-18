@@ -133,10 +133,6 @@ describe("moving a control plane's settings into its database", () => {
   }
   const quiet = <A>(fn: () => Promise<A>) => as("operator", true, fn)
 
-  test("set is refused until they were moved", async () => {
-    await expect(admin(() => teamSettingsServed(tomlRoot(path), { action: "set", setting: "sandbox.cpu", value: "8", json: true }))).rejects.toThrow("sbx team settings import")
-  })
-
   test("import keeps settings, people and profiles, once; again changes nothing", async () => {
     const dry = await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, dryRun: true, json: true }))
     expect(JSON.parse(dry.out)).toMatchObject({ settings: ["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled"], people: ["ada@example.com", "bo@example.com", "bo2@example.com"], profiles: ["api"], dryRun: true })
@@ -449,23 +445,83 @@ describe("a control plane whose settings are in its database", async () => {
 
 describe("`sbx serve` with a control plane's file", () => {
   const { servedFileGate } = require("../src/control/file-gate.ts") as typeof import("../src/control/file-gate.ts")
-  test("before the settings moved: starts from the file, saying loudly how to move them; after: refuses a file that says more, starts from the database with one that doesn't", async () => {
+  test("refuses a file that says more than the bootstrap, kept settings or not; starts from a bootstrap-only one, kept settings or not", async () => {
     const dir = join(TMP, "gate")
     mkdirSync(dir, { recursive: true })
     const path = join(dir, "config.toml")
     const old = OLD.replace(join(TMP, "kept.db"), join(dir, "gate.db"))
+    const bootstrap = BOOTSTRAP.replace(join(TMP, "kept.db"), join(dir, "gate.db"))
     writeFileSync(path, old)
-    const said: string[] = []
-    expect(await servedFileGate(tomlRoot(path), (line) => void said.push(line))).toBeUndefined()
-    expect(said[0]).toContain("WARNING")
-    expect(said[0]).toContain("sbx team settings import FILE")
-    await runWithServedContext({ served: true, user: "operator", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: old, from: path }, json: false }))
-    await expect(servedFileGate(tomlRoot(path), () => {})).rejects.toThrow("take these out of the file")
-    writeFileSync(path, BOOTSTRAP.replace(join(TMP, "kept.db"), join(dir, "gate.db")))
-    const root = await servedFileGate(tomlRoot(path), () => {})
+    await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("Start it from that, then, as one of its first admins")
+    await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("modal.workspace")
+    writeFileSync(path, bootstrap)
+    expect((await servedFileGate(tomlRoot(path)))?.names).toEqual([])
+    await runWithServedContext({ served: true, user: "ada", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: old, from: "old.toml" }, json: false }))
+    writeFileSync(path, old)
+    await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("says more than")
+    writeFileSync(path, bootstrap)
+    const root = await servedFileGate(tomlRoot(path))
     expect(root?.names).toEqual(["api"])
     expect((root?.toml as Record<string, any>).defaults.sandbox.cpu).toBe(4)
   })
+})
+
+describe("a new control plane, its file only the bootstrap", async () => {
+  const { serve } = await import("../src/control/server.ts")
+  const { servedFileGate } = await import("../src/control/file-gate.ts")
+  const { resolve } = await import("node:path")
+  const subtle = crypto.subtle as unknown as {
+    generateKey: (algorithm: unknown, extractable: boolean, usages: string[]) => Promise<{ publicKey: unknown; privateKey: unknown }>
+    exportKey: (format: "jwk", key: unknown) => Promise<Record<string, unknown>>
+    sign: (algorithm: unknown, key: unknown, data: Uint8Array) => Promise<ArrayBuffer>
+  }
+  const pair = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])
+  const jwk = { ...(await subtle.exportKey("jwk", pair.publicKey)), kid: "k1", alg: "EdDSA", use: "sig" }
+  const b64 = (data: string | Uint8Array) => Buffer.from(data as Uint8Array).toString("base64url")
+  let origin = ""
+  const issuer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) => {
+      const path = new URL(request.url).pathname
+      const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } })
+      if (path === "/.well-known/openid-configuration") return json({ issuer: origin, jwks_uri: `${origin}/jwks` })
+      if (path === "/jwks") return json({ keys: [jwk] })
+      return new Response("not found", { status: 404 })
+    },
+  })
+  origin = `http://127.0.0.1:${issuer.port}`
+  afterAll(() => void issuer.stop(true))
+  const as = async (email: string) => {
+    const t = Math.floor(Date.now() / 1000)
+    const head = `${b64(JSON.stringify({ alg: "EdDSA", kid: "k1" }))}.${b64(JSON.stringify({ iss: origin, aud: "sbx", sub: `user-${email}`, email, email_verified: true, iat: t, exp: t + 3600 }))}`
+    const signature = b64(new Uint8Array(await subtle.sign({ name: "Ed25519" }, pair.privateKey, new TextEncoder().encode(head))))
+    return { authorization: `Bearer ${head}.${signature}` }
+  }
+  const dir = join(TMP, "fresh")
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, "config.toml")
+  writeFileSync(file, `[defaults.state]\nprovider = "file"\npath = "${join(dir, "fresh.db")}"\n[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nadmins = ["ada@example.com"]\n`)
+  const root = (await servedFileGate(tomlRoot(file)))!
+  const plane = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: 0 })
+  afterAll(() => plane.stop())
+  const AT = `http://127.0.0.1:${plane.server.port}`
+  const call = async (method: string, path: string, who: string, body?: unknown) => {
+    const response = await fetch(`${AT}${path}`, { method, headers: { "content-type": "application/json", ...(await as(who)) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+    return { status: response.status, body: (await response.json()) as Record<string, any> }
+  }
+
+  test("starts with no team settings, signs its first admin in, who puts them there one at a time", async () => {
+    expect((await call("GET", "/v1/me", "ada@example.com")).body).toMatchObject({ person: "ada", admin: true })
+    expect((await call("GET", "/v1/me", "bo@example.com")).status).toBe(401)
+    for (const [key, value] of [["modal.profile", "team"], ["ssh.enabled", true], ["sandbox.cpu", 4]] as const) {
+      const done = await call("PUT", `/v1/team/settings/${key}`, "ada@example.com", { value })
+      expect(done.status, JSON.stringify(done.body)).toBe(200)
+    }
+    const made = await call("POST", "/v1/profiles", "ada@example.com", { name: "api", repo: "acme/api" })
+    expect(made.status, JSON.stringify(made.body)).toBe(201)
+    expect((await call("GET", "/v1/config", "ada@example.com")).body.profiles.api.sandbox).toMatchObject({ cpu: 4, repo: "acme/api" })
+  }, 90_000)
 })
 
 describe("what import and a broken database may never do", () => {

@@ -619,15 +619,16 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
   const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : [setting, undefined]
   const known = TEAM_ONLY.includes(section) ? `${section}.${key}` in TEAM_ONLY_ABOUT : key === undefined ? setting in PROFILE_KEYS : isSetting(section, key) || SETTABLE.includes(setting)
   if (given.action === "set" && !known) throw fail(`there is no setting ${setting}: \`sbx profile settings NAME\` lists them (\`sbx skill show config\` says what each does)`)
-  if (!kept) throw fail(`no team settings are kept on the control plane yet: put them there first, \`sbx team settings import FILE\` (an admin, signed in to the control plane), then change them here`)
   const value = given.action === "set" ? valueOf(given.value ?? "") : undefined
-  const before = key === undefined ? kept.sections[section] : isTable(kept.sections[section]) ? (kept.sections[section] as Record<string, unknown>)[key] : undefined
+  // None kept yet (a new control plane): this is the first.
+  const current = kept ?? { sections: {}, since: new Date().toISOString(), from: "sbx team set" }
+  const before = key === undefined ? current.sections[section] : isTable(current.sections[section]) ? (current.sections[section] as Record<string, unknown>)[key] : undefined
   if (JSON.stringify(before) === JSON.stringify(value)) {
     say(`${setting} was already ${value === undefined ? "unset" : literal(value)}`)
     if (given.json) printJson({ setting, value: value ?? null, changed: false, kept: "control plane", layer: "team" })
     return 0
   }
-  const sections = withTeamValue(kept.sections, setting, value)
+  const sections = withTeamValue(current.sections, setting, value)
   if (section === "aws_roles") {
     try {
       teamRolesOf(sections)
@@ -639,15 +640,21 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
     const problems = lockedProblems(value, "defaults")
     if (problems.length) throw fail(problems[0]!.message)
   }
-  try {
-    const team = await readTeam(state)
-    const candidate = withCatalog(file as never, { profiles: {}, team, defaults: { sections, since: kept.since } })
-    defaultsProfileOf(candidate.file, root.path)
-  } catch (cause) {
-    throw fail(`${setting} was not changed: the team's settings would not resolve: ${text(cause)}`)
+  // A change that leaves settings that resolved unresolved is refused; ones that do not resolve
+  // yet (a new team, filled in one setting at a time) may be changed.
+  const team = await readTeam(state)
+  const resolves = (of: ProfileSections) => {
+    try {
+      defaultsProfileOf(withCatalog(file as never, { profiles: {}, team, defaults: { sections: of, since: current.since } }).file, root.path)
+      return undefined
+    } catch (cause) {
+      return text(cause)
+    }
   }
+  const after = resolves(sections)
+  if (after && !resolves(current.sections)) throw fail(`${setting} was not changed: the team's settings would not resolve: ${after}`)
   const { DEFAULTS_KEY } = await import("../core/stored-profiles.ts")
-  await writeRecorded(state, [{ name: DEFAULTS_PROFILE, change: { person: who.person, setting, before: before ?? null, after: value ?? null } }], [{ key: DEFAULTS_KEY, value: JSON.stringify({ ...kept, sections }), ifValueEquals: keptText! }])
+  await writeRecorded(state, [{ name: DEFAULTS_PROFILE, change: { person: who.person, setting, before: before ?? null, after: value ?? null } }], [{ key: DEFAULTS_KEY, value: JSON.stringify({ ...current, sections }), ...(keptText === null ? { ifAbsent: true } : { ifValueEquals: keptText }) }])
   say(value === undefined ? `${setting} unset (the team's, for every profile, kept by the control plane)` : `${setting} = ${literal(value)} (the team's, for every profile, kept by the control plane)`)
   if (given.json) printJson({ setting, value: value ?? null, changed: true, kept: "control plane", layer: "team" })
   return 0
