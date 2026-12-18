@@ -28,6 +28,7 @@ import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
+import { profileDefaultsOf } from "./team-defaults.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
 import { CODEX_MODEL } from "../plugins/codex/index.ts"
@@ -1297,12 +1298,16 @@ export const withSetting = (text: string, profile: string, key: string, literal:
  * its team in [defaults.auth]. `stored` names the profiles that came from there.
  */
 export const withCatalog = (file: Section, catalog: Catalog | undefined): { file: Section; stored: string[] } => {
-  if (!catalog || (!Object.keys(catalog.profiles).length && !Object.keys(catalog.team).length)) return { file, stored: [] }
+  if (!catalog || (!Object.keys(catalog.profiles).length && !Object.keys(catalog.team).length && !catalog.defaults)) return { file, stored: [] }
   const own = file.profiles ?? {}
   const stored = Object.keys(catalog.profiles).filter((name) => !(name in own) && PROFILE_RE.test(name) && name !== DEFAULTS_PROFILE).sort()
   const profiles: Section = { ...own }
   for (const name of stored) profiles[name] = renamed(structuredClone(catalog.profiles[name]!.sections) as Section)
-  const defaults: Section = { ...(file.defaults ?? {}) }
+  // The team's settings, once moved to the database (core/team-defaults.ts), over the file's
+  // bootstrap: where the database is and how people sign in stay the file's.
+  const team = catalog.defaults ? (renamed(profileDefaultsOf(catalog.defaults.sections)) as Section) : undefined
+  const defaults: Section = team ? (merge(file.defaults ?? {}, team) as Section) : { ...(file.defaults ?? {}) }
+  if (team && isTable(file.defaults?.state)) defaults.state = file.defaults!.state
   if (isTable(defaults.auth) && Object.keys(catalog.team).length) defaults.auth = authWithTeam(merge(DEFAULTS.auth!, defaults.auth), catalog.team)
   return { file: { ...file, defaults, profiles }, stored }
 }
@@ -1612,7 +1617,20 @@ export const preloadRepoTomlPlugins = async (
 }
 
 /** Where a control plane whose configuration is this file keeps the profiles and people made on it: its [defaults]' state provider. */
-export const catalogStateOf = (file: Section, path: string): StateProvider | undefined => defaultsProfileOf(file, path).state
+export const catalogStateOf = (file: Section, path: string): StateProvider | undefined => {
+  // Found from [defaults.state] alone, so that a control plane's file needs to say no more than
+  // that and how people sign in (core/team-defaults.ts): the rest of its settings are kept there.
+  const st = { ...DEFAULTS.state, ...(isTable(file.defaults?.state) ? file.defaults!.state : {}) } as Record<string, string>
+  if (st.provider === "aws") {
+    return awsState({ table: st.table, region: st.region || "us-west-2", ...(st.profile ? { profile: st.profile } : {}) })
+  }
+  if (st.provider === "file") {
+    if (!st.path) throw new SbxError({ message: `[defaults.state] provider = "file" needs the SQLite file: path = "/var/lib/sbx/state.db"` })
+    return fileState({ path: st.path })
+  }
+  // One that needs a secret to be reached (cloudflare) is found as the profile it is in finds it.
+  return st.provider ? defaultsProfileOf(file, path).state : undefined
+}
 
 /** The file's [defaults] resolved as a profile of their own: what a control plane with no profile yet signs people in with. */
 export const defaultsProfileOf = (file: Section, path: string) =>

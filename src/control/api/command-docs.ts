@@ -278,6 +278,18 @@ const SETTING_CHANGE: JsonSchema = open(
   ["profile", "setting", "value", "changed"],
 )
 
+/** What `team set` and `team unset` print. */
+const TEAM_SETTING_CHANGE: JsonSchema = open(
+  {
+    setting: str("the setting, SECTION.KEY, by today's name"),
+    value: anything("what it is now; null once unset"),
+    changed: bool("false: it was that already"),
+    kept: str("`control plane`"),
+    layer: str("`team`: for every profile on the control plane"),
+  },
+  ["setting", "value", "changed"],
+)
+
 /** One provider's answer about a secret. */
 const perProvider = (key: string, description: string): JsonSchema => list(open({ provider: str("the provider's name"), [key]: bool(description) }, ["provider", key]), "each of the profile's providers it was asked of")
 
@@ -1083,6 +1095,64 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     params: { email: "their email" },
     output: open({ removed: str("their email"), kept: str("`control plane`") }, ["removed"]),
     effect: "destroy",
+  },
+  "team settings": {
+    title: "The team's settings",
+    more: "Every setting the team's profiles are on, kept on the control plane (`from` says where each is: its config file says only where that is and how people sign in), and how the AWS roles it makes for each person stand.",
+    output: open(
+      {
+        settings: list(open({ setting: str("SECTION.KEY"), value: anything("its value"), from: str("`control plane`, or `config file (bootstrap)`") }, ["setting", "value", "from"]), "each setting that is set"),
+        kept: { type: ["object", "null"], description: "since when they are kept on the control plane (null: still its config file's)", additionalProperties: true },
+        teamOnly: { type: "object", description: "the settings that are the team's alone, and what each is for", additionalProperties: true },
+        awsRoles: { type: ["object", "null"], description: "the last time the control plane made each person's AWS roles: ok, roles, created, updated, removed, skipped, errors (what IAM refused)", additionalProperties: true },
+      },
+      ["settings", "kept"],
+    ),
+  },
+  "team settings import": {
+    title: "Move a config file's settings into the control plane",
+    more: "Once, as an admin: a control plane's config file's settings, people and profiles are kept on the control plane, and the file keeps only where that is and how people sign in. Ask first; `dryRun` first says what would change.",
+    params: { dryRun: "say what it would do, and change nothing" },
+    output: open(
+      {
+        settings: strings("the settings kept (changed or new)"),
+        people: strings("the emails added to the team"),
+        profiles: strings("the profiles kept"),
+        profilesKeptAsTheyAre: strings("profiles already kept, which the file says otherwise"),
+        dryRun: bool("nothing was changed"),
+      },
+      ["settings", "people", "profiles", "dryRun"],
+    ),
+    stdin: { content: STDIN.content },
+    drop: ["file"],
+  },
+  "team set": {
+    title: "Change one of the team's settings",
+    more: "An admin's, for every profile on the control plane, and only when the person asks: it changes every sandbox made after it.",
+    params: { key: "the setting, SECTION.KEY (`sandbox.cpu`, `modal.workspace`, `aws_roles.scopes`); `team_settings` lists those set" },
+    output: TEAM_SETTING_CHANGE,
+    stdin: { value: STDIN.value },
+    idempotent: true,
+  },
+  "team unset": {
+    title: "Take one of the team's settings out",
+    more: "An admin's: sbx's own default counts again.",
+    params: { key: "the setting, SECTION.KEY" },
+    output: TEAM_SETTING_CHANGE,
+    idempotent: true,
+  },
+  "team history": {
+    title: "Changes to the team's settings",
+    list: { items: "changes", key: ["at", "setting", "person"], text: ["person", "setting"], order: "given" },
+    output: open(
+      {
+        changes: list(
+          open({ person: str("who made it"), setting: str("the setting"), before: anything("its value before"), after: anything("its value after"), at: time("when") }, ["person", "setting", "before", "after", "at"]),
+          "the changes, the newest first",
+        ),
+      },
+      ["changes"],
+    ),
   },
   doctor: {
     title: "Check that a profile is ready",

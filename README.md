@@ -666,11 +666,20 @@ What changes with it:
   or JSON) give its settings. Anyone signed in makes one; what names credentials or a secret, or
   who may use it, only an admin. Its maker and the admins change it with `sbx profile set` and
   remove it with `sbx profile rm`. Who may sign in is kept the same way: `sbx team ls`, and for an
-  admin `sbx team add EMAIL [--admin] [--name NAME]` and `sbx team rm EMAIL`. So a control plane's
-  own file can be just `[defaults]` with `[defaults.auth]` (the sign-in and its first admins) and
-  `[defaults.state]`. Programs have the same as HTTP: `/v1/profiles` (GET, POST),
-  `/v1/profiles/NAME` (GET, PATCH, DELETE), `/v1/profiles/NAME/history`, `/v1/team` (GET, POST)
-  and `/v1/team/EMAIL` (PUT, DELETE), each answering with what the command prints.
+  admin `sbx team add EMAIL [--admin] [--name NAME]` and `sbx team rm EMAIL`. Programs have the
+  same as HTTP: `/v1/profiles` (GET, POST), `/v1/profiles/NAME` (GET, PATCH, DELETE),
+  `/v1/profiles/NAME/history`, `/v1/team` (GET, POST) and `/v1/team/EMAIL` (PUT, DELETE), each
+  answering with what the command prints.
+- **And the team's settings.** What every profile on it is on (its provider and credentials,
+  sandbox defaults, where things are kept) is kept on the control plane too: `sbx team settings`,
+  and for an admin `sbx team set SECTION.KEY VALUE`, `sbx team unset` and `sbx team history`
+  (`/v1/team/settings`, also on the dashboard's Team page). Its own file says only where all of it
+  is kept (`[defaults.state]`) and how people sign in (`[defaults.auth]` provider, issuer,
+  client_id and its first admins), and it does not start with more once the settings were moved:
+  `sbx team settings import /etc/sbx/config.toml`, once, on its machine as its service's user.
+  With `aws_roles` set there, the control plane makes each person of the team their own AWS roles
+  (`<path><person>-<scope>`, with a permissions boundary and only that person's tokens trusted),
+  and takes away those of people who leave.
 - **ssh goes where the provider's way in is.** `ssh sbx-api` asks the control plane for a way in. On
   Modal and exe.dev that is a token for the provider's own proxy, and the connection goes there
   straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the

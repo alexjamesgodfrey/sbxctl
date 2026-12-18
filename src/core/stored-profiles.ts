@@ -60,10 +60,25 @@ export interface Catalog {
   readonly profiles: Readonly<Record<string, StoredProfile>>
   /** By email, as the issuer verifies it. */
   readonly team: Readonly<Record<string, TeamMember>>
+  /**
+   * The team's settings, which every profile made here is on (`sbx team set`): what a config.toml's
+   * [defaults] would say, kept here instead. Undefined until a control plane's settings were moved
+   * here (`sbx team settings import`): until then its file says them, as before.
+   */
+  readonly defaults?: TeamDefaults
+}
+
+/** The team's settings as kept (`control/defaults`). */
+export interface TeamDefaults {
+  readonly sections: ProfileSections
+  /** When they were first moved here, and from where (`sbx team settings import`). */
+  readonly since: string
+  readonly from?: string
 }
 
 export const EMPTY_CATALOG: Catalog = { profiles: {}, team: {} }
 export const TEAM_KEY = "control/team"
+export const DEFAULTS_KEY = "control/defaults"
 
 export const storedKey = (name: string) => `profile/${name}`
 const PREFIX = "profile/"
@@ -84,10 +99,26 @@ export const readStoredProfiles = async (state: StateProvider): Promise<Record<s
   return found
 }
 
-/** Profiles and people, as kept. */
+/** Profiles, people and the team's settings, as kept. */
 export const readCatalog = async (state: StateProvider): Promise<Catalog> => {
-  const [profiles, team] = await Promise.all([readStoredProfiles(state), readTeam(state)])
-  return { profiles, team }
+  const [profiles, team, defaults] = await Promise.all([readStoredProfiles(state), readTeam(state), readTeamDefaults(state)])
+  return { profiles, team, ...(defaults ? { defaults } : {}) }
+}
+
+/** The team's settings, or undefined when they were never moved here. */
+export const readTeamDefaults = async (state: StateProvider): Promise<TeamDefaults | undefined> => {
+  const text = await state.get(DEFAULTS_KEY)
+  if (!text) return undefined
+  try {
+    const parsed = JSON.parse(text) as TeamDefaults
+    return isTable(parsed) && isTable(parsed.sections) && typeof parsed.since === "string" ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export const writeTeamDefaults = async (state: StateProvider, defaults: TeamDefaults) => {
+  await state.put(DEFAULTS_KEY, JSON.stringify(defaults))
 }
 
 export const readTeam = async (state: StateProvider): Promise<Record<string, TeamMember>> => {
@@ -199,7 +230,9 @@ export const servedCatalog = (): Catalog | undefined => {
   if (!path) return undefined
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Catalog>
-    return isTable(parsed) ? { profiles: isTable(parsed.profiles) ? parsed.profiles : {}, team: isTable(parsed.team) ? parsed.team : {} } : undefined
+    if (!isTable(parsed)) return undefined
+    const defaults = isTable(parsed.defaults) && isTable(parsed.defaults.sections) && typeof parsed.defaults.since === "string" ? parsed.defaults : undefined
+    return { profiles: isTable(parsed.profiles) ? parsed.profiles : {}, team: isTable(parsed.team) ? parsed.team : {}, ...(defaults ? { defaults } : {}) }
   } catch {
     return undefined
   }

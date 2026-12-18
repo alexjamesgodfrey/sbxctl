@@ -322,7 +322,7 @@ const teamOf = async (root: Root, state: StateProvider) => {
   const kept = Object.fromEntries(Object.entries(all).filter(([, one]) => !one.removed))
   const fromFile = [...new Set([...list(auth.allow), ...list(auth.admins)])]
   const members = [
-    ...fromFile.map((email) => ({ email, name: nameOf(email), admin: list(auth.admins).includes(email), from: "config file" as const })),
+    ...fromFile.map((email) => ({ email, name: nameOf(email, all[email]), admin: list(auth.admins).includes(email), from: "config file" as const })),
     ...Object.entries(kept)
       .filter(([email]) => !fromFile.includes(email))
       .map(([email, one]) => ({ email, name: nameOf(email, one), admin: one.admin, from: "control plane" as const, by: one.by, at: one.at })),
@@ -413,4 +413,178 @@ export const controlPlaneFor = async (root: Root | null, named: string | undefin
   const urls = signedInUrls()
   if (urls.length === 1) return urls[0]!
   throw fail(urls.length ? `this machine is signed in to several control planes (${urls.join(", ")}): -p PROFILE, one of the profiles of the one to use` : "this machine is signed in to no control plane: `sbx login URL` first")
+}
+
+// ---------------------------------------------------------------- the team's settings, kept on the control plane
+
+export interface TeamSettingsGiven {
+  readonly action: "settings" | "set" | "unset" | "history" | "import"
+  readonly setting?: string
+  /** For `set`: as typed (TOML, else text). */
+  readonly value?: string
+  /** For `import`: the config file's text, and where it came from. */
+  readonly file?: { readonly text: string; readonly from: string }
+  readonly dryRun?: boolean
+  readonly json: boolean
+}
+
+const literal = (value: unknown) => stringify({ v: value }).replace(/^v = /, "").trim()
+
+/** `team settings`, `set`, `unset`, `history` and `settings import` as a control plane runs them. */
+export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): Promise<number> => {
+  const { readTeamDefaults, writeTeamDefaults, readTeam, writeTeam } = await import("../core/stored-profiles.ts")
+  const { readTeamLog } = await import("../core/team-settings.ts")
+  const { teamDefaultRefusal, TEAM_ONLY, TEAM_ONLY_ABOUT, splitFile, bootstrapOf } = await import("./../core/team-defaults.ts")
+  const { rolesConfigOf, readRolesStatus } = await import("./person-roles.ts")
+  const { withCatalog, defaultsProfileOf } = await import("../core/toml.ts")
+  const state = catalogOf(root)
+  const who = asker()
+  const kept = await readTeamDefaults(state)
+  const file = ownFile(root)
+
+  if (given.action === "history") {
+    const changes = await readTeamLog(state, DEFAULTS_PROFILE)
+    if (given.json) printJson({ changes })
+    else if (!changes.length) say("no change to the team's settings yet")
+    else for (const one of changes) console.log(`${one.at}  ${one.person.padEnd(14)} ${one.setting} ${one.before === null ? "(unset)" : literal(one.before)} -> ${one.after === null ? "(unset)" : literal(one.after)}`)
+    return 0
+  }
+
+  if (given.action === "settings") {
+    const rows: { setting: string; value: unknown; from: string }[] = []
+    const add = (sections: Record<string, unknown>, from: string) => {
+      for (const setting of settingsIn(sections)) {
+        const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : [setting, undefined]
+        rows.push({ setting, value: key === undefined ? sections[section] : (sections[section] as Record<string, unknown>)[key], from })
+      }
+    }
+    add((bootstrapOf(file).defaults ?? {}) as Record<string, unknown>, "config file (bootstrap)")
+    if (kept) add(kept.sections, "control plane")
+    const roles = await readRolesStatus(state).catch(() => undefined)
+    if (given.json) {
+      printJson({ settings: rows, kept: kept ? { since: kept.since, ...(kept.from ? { from: kept.from } : {}) } : null, teamOnly: TEAM_ONLY_ABOUT, awsRoles: roles ?? null })
+      return 0
+    }
+    if (!kept) say(`the team's settings are not kept on the control plane yet: they are its config file's (${root.path}) until \`sbx team settings import FILE\``)
+    for (const row of rows) console.log(`${row.setting.padEnd(34)} ${literal(row.value).slice(0, 80).padEnd(40)} ${row.from}`)
+    if (roles) {
+      console.log(`\nAWS roles under ${roles.path} (${roles.at}): ${roles.ok ? "as they should be" : "NOT as they should be"}; ${roles.roles.length} roles${roles.created.length ? `, made ${roles.created.join(", ")}` : ""}${roles.removed.length ? `, removed ${roles.removed.join(", ")}` : ""}`)
+      for (const error of roles.errors) console.log(`  refused: ${error}`)
+      for (const skipped of roles.skipped) console.log(`  left out: ${skipped}`)
+    }
+    return 0
+  }
+
+  if (!who.admin) throw fail("only an admin of the control plane changes the team's settings: `sbx team ls` says who the admins are")
+
+  if (given.action === "import") {
+    const source = given.file?.text ?? ""
+    let parsed: Record<string, unknown>
+    try {
+      parsed = parse(source) as Record<string, unknown>
+    } catch (cause) {
+      throw fail(`${given.file?.from ?? "the file"} is not TOML: ${String(cause instanceof Error ? cause.message : cause).split("\n")[0]}`)
+    }
+    const split = splitFile(parsed)
+    const now = new Date().toISOString()
+    // Settings: the file's, over what is kept (each change written down).
+    const before = kept?.sections ?? {}
+    let sections: ProfileSections = structuredClone(before)
+    const changed: string[] = []
+    for (const setting of settingsIn(split.defaults)) {
+      const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : [setting, undefined]
+      const value = key === undefined ? split.defaults[section] : (split.defaults[section] as Record<string, unknown>)[key]
+      const was = key === undefined ? before[section] : isTable(before[section]) ? (before[section] as Record<string, unknown>)[key] : undefined
+      if (JSON.stringify(was) === JSON.stringify(value)) continue
+      sections = withTeamValue(sections, setting, value)
+      changed.push(setting)
+    }
+    // The team: who is not kept yet is added; a name is filled in where none is kept.
+    const team = await readTeam(state)
+    const next = { ...team }
+    const added: string[] = []
+    for (const [email, one] of Object.entries(split.team)) {
+      const has = next[email]
+      if (has && !has.removed && (has.person || !one.person) && !one.removed) continue
+      if (has?.removed && !one.removed) continue
+      if (has && one.removed && has.removed) continue
+      next[email] = { admin: one.admin || (has?.admin ?? false), ...(one.person ?? has?.person ? { person: (one.person ?? has?.person)! } : {}), ...(one.removed ? { removed: true } : {}), by: who.person, at: has?.at ?? now }
+      added.push(email)
+    }
+    // Profiles: one not kept yet is kept as the file has it; one kept already stays as it is.
+    const profiles: string[] = []
+    const differ: string[] = []
+    for (const [name, sectionsOf] of Object.entries(split.profiles)) {
+      if (!PROFILE_RE.test(name) || name === DEFAULTS_PROFILE) throw fail(`[profiles.${name}]: "${name}" is not a profile name: ${PROFILE_NAME_RULE}`)
+      const has = await readStoredProfile(state, name)
+      if (!has) profiles.push(name)
+      else if (JSON.stringify(has.sections) !== JSON.stringify(sectionsOf)) differ.push(name)
+    }
+    // What it would be has to resolve, as the control plane will read it.
+    try {
+      const candidate = withCatalog(bootstrapOf(file) as never, { profiles: {}, team: next, defaults: { sections, since: kept?.since ?? now } })
+      defaultsProfileOf(candidate.file, root.path)
+    } catch (cause) {
+      throw fail(`nothing imported: the team's settings would not resolve: ${text(cause)}`)
+    }
+    const summary = { settings: changed, people: added, profiles, profilesKeptAsTheyAre: differ, dryRun: given.dryRun ?? false }
+    if (!given.dryRun) {
+      if (changed.length || !kept) await writeTeamDefaults(state, { sections, since: kept?.since ?? now, from: kept?.from ?? given.file?.from ?? "import" })
+      for (const setting of changed) {
+        const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : [setting, undefined]
+        const was = key === undefined ? before[section] : isTable(before[section]) ? (before[section] as Record<string, unknown>)[key] : undefined
+        const after = key === undefined ? sections[section] : (sections[section] as Record<string, unknown>)[key]
+        await logProfileChange(state, DEFAULTS_PROFILE, { person: who.person, setting, before: was ?? null, after: after ?? null })
+      }
+      if (added.length) await writeTeam(state, next)
+      for (const name of profiles) await writeStoredProfile(state, name, { sections: split.profiles[name]!, by: who.person, at: now }, { create: true })
+    }
+    const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+    say(`${given.dryRun ? "would keep" : "kept"} on the control plane: ${count(changed.length, "setting", "settings")}${changed.length ? ` (${changed.join(", ")})` : ""}, ${count(added.length, "person", "people")}${added.length ? ` (${added.join(", ")})` : ""}, ${count(profiles.length, "profile", "profiles")}${profiles.length ? ` (${profiles.join(", ")})` : ""}`)
+    if (differ.length) say(`kept as they are on the control plane, though the file says otherwise: profiles ${differ.join(", ")} (\`sbx profile set\` changes them)`)
+    if (!given.dryRun) say(`next: leave only [defaults.state] and [defaults.auth] provider, issuer, client_id and admins in ${given.file?.from ?? "the file"}; the control plane refuses to start with more from now on`)
+    if (given.json) printJson(summary)
+    return 0
+  }
+
+  // set / unset
+  const setting = todaysName((given.setting ?? "").trim())
+  if (!/^[\w-]+(\.[\w-]+)?$/.test(setting)) throw fail(`a team setting is SECTION.KEY (sandbox.cpu, modal.workspace), not ${JSON.stringify(given.setting ?? "")}`)
+  const refused = teamDefaultRefusal(setting)
+  if (refused) throw fail(`${setting} was not changed: ${refused}`)
+  const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : [setting, undefined]
+  const known = TEAM_ONLY.includes(section) ? `${section}.${key}` in TEAM_ONLY_ABOUT : key === undefined ? setting in PROFILE_KEYS : isSetting(section, key) || SETTABLE.includes(setting)
+  if (given.action === "set" && !known) throw fail(`there is no setting ${setting}: \`sbx profile settings NAME\` lists them (\`sbx skill show config\` says what each does)`)
+  if (!kept) throw fail(`the team's settings are still its config file's: move them first, \`sbx team settings import ${root.path}\` (on the control plane's machine, as its service's user), then change them here`)
+  const value = given.action === "set" ? valueOf(given.value ?? "") : undefined
+  const before = key === undefined ? kept.sections[section] : isTable(kept.sections[section]) ? (kept.sections[section] as Record<string, unknown>)[key] : undefined
+  if (JSON.stringify(before) === JSON.stringify(value)) {
+    say(`${setting} was already ${value === undefined ? "unset" : literal(value)}`)
+    if (given.json) printJson({ setting, value: value ?? null, changed: false, kept: "control plane", layer: "team" })
+    return 0
+  }
+  const sections = withTeamValue(kept.sections, setting, value)
+  if (section === "aws_roles") {
+    try {
+      rolesConfigOf(sections)
+    } catch (cause) {
+      throw fail(`${setting} was not changed: ${text(cause)}`)
+    }
+  }
+  if (setting === "locked" && value !== undefined) {
+    const problems = lockedProblems(value, "defaults")
+    if (problems.length) throw fail(problems[0]!.message)
+  }
+  try {
+    const team = await readTeam(state)
+    const candidate = withCatalog(file as never, { profiles: {}, team, defaults: { sections, since: kept.since } })
+    defaultsProfileOf(candidate.file, root.path)
+  } catch (cause) {
+    throw fail(`${setting} was not changed: the team's settings would not resolve: ${text(cause)}`)
+  }
+  await writeTeamDefaults(state, { ...kept, sections })
+  await logProfileChange(state, DEFAULTS_PROFILE, { person: who.person, setting, before: before ?? null, after: value ?? null })
+  say(value === undefined ? `${setting} unset (the team's, for every profile, kept by the control plane)` : `${setting} = ${literal(value)} (the team's, for every profile, kept by the control plane)`)
+  if (given.json) printJson({ setting, value: value ?? null, changed: true, kept: "control plane", layer: "team" })
+  return 0
 }

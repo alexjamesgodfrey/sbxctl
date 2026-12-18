@@ -30,7 +30,8 @@ import { asset, markCatalog, availableRelease, browserId, browserSessions, dashb
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.ts"
-import type { Identity, SignIn } from "../core/auth.ts"
+import { personOf, type Identity, type SignIn } from "../core/auth.ts"
+import { awsIamClient, reconcileRoles, rolesConfigOf, writeRolesStatus, type IamClient } from "./person-roles.ts"
 import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
 import { SbxError } from "../core/provider.ts"
@@ -118,6 +119,11 @@ export interface ServeOptions {
   readonly catalog?: StateProvider | null
   /** How long what was read of them is used before it is read again, for a request. */
   readonly freshMs?: number
+  /** How often it makes each person's AWS roles as the team's settings say (`aws_roles`), besides
+   * whenever the team or those settings change; 0: only then. Ten minutes. */
+  readonly rolesEveryMs?: number
+  /** IAM, in place of the control plane's own AWS credentials (tests). */
+  readonly iam?: IamClient
   /** PostgreSQL or SQLite URL for the central telemetry database (overrides SBX_TELEMETRY_DATABASE_URL). */
   readonly telemetryDb?: string
   /** PostgreSQL or SQLite URL for the central session search database (overrides SBX_SESSIONS_DATABASE_URL). */
@@ -153,7 +159,7 @@ export interface ServeOptions {
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
-const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|rm))$/
+const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|rm|set|unset|settings))$/
 const CHANGES_SANDBOXES = /^(up|sleep|rm|wake|image|restore|resize)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
@@ -167,7 +173,7 @@ const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
 /** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
 const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by|a program's name/
 /** What a request may ask of a control plane that has no profile yet: to make one, and its team. */
-const BARE = new Set(["profile add", "profile ls", "team ls", "team add", "team rm"])
+const BARE = new Set(["profile add", "profile ls", "team ls", "team add", "team rm", "team settings", "team settings import", "team set", "team unset", "team history"])
 
 /** Commands the control plane runs for a client's own half, which are not in the table. */
 const INTERNAL = new Set(["_records", "_instance", "_provider"])
@@ -466,6 +472,7 @@ export const serve = (options: ServeOptions) => {
           if (made) await Promise.all(made.names.map((n) => made.preloadProfile?.(n)))
           now = build(catalog, made)
           inProcess?.invalidateAll()
+          void makeRoles(catalog)
           const after = [...now.profiles.keys()].join(", ")
           if (after !== before) say(`serving ${after || "no profile"}`)
         }
@@ -502,6 +509,67 @@ export const serve = (options: ServeOptions) => {
     }
   }
   void reload()
+
+  // Each person's own AWS roles, as the team's settings say (control/person-roles.ts): when the
+  // team or those settings change, and every so often, so that what was changed by hand is put back.
+  let lastRolesCatalog: Catalog | undefined
+  let makingRoles: Promise<void> | undefined
+  let rolesAgain = false
+  let lastRolesSaid = ""
+  const makeRoles = (catalog: Catalog | undefined = lastRolesCatalog): Promise<void> => {
+    lastRolesCatalog = catalog
+    if (!catalog?.defaults || !catalogState) return Promise.resolve()
+    // One at a time; a change while one runs is made right after it, with what was read last.
+    if (makingRoles) {
+      rolesAgain = true
+      return makingRoles
+    }
+    const run = (async () => {
+      await Promise.resolve()
+      try {
+        let config
+        try {
+          config = rolesConfigOf(catalog.defaults!.sections)
+        } catch (cause) {
+          const said = `AWS roles for each person are not made: ${text(cause)}`
+          if (said !== lastRolesSaid) say(said)
+          lastRolesSaid = said
+          return
+        }
+        if (!config) return
+        const auth = (now.root.toml?.defaults?.auth ?? {}) as Record<string, unknown>
+        const list = (value: unknown) => (Array.isArray(value) ? value.map((one) => String(one).toLowerCase()) : [])
+        const removed = new Set(list(auth.removed))
+        const people = (typeof auth.people === "object" && auth.people !== null ? auth.people : {}) as Record<string, string>
+        const names = [...new Set([...list(auth.allow), ...list(auth.admins)])]
+          .filter((email) => !removed.has(email))
+          .flatMap((email) => {
+            try {
+              return [account(people[email] ?? personOf(email))]
+            } catch {
+              return []
+            }
+          })
+        const report = await reconcileRoles(options.iam ?? awsIamClient(), config, names)
+        await writeRolesStatus(catalogState!, report).catch(() => {})
+        const said = `AWS roles under ${report.path}: ${report.roles.length}${report.created.length ? `, made ${report.created.join(", ")}` : ""}${report.updated.length ? `, put right ${report.updated.join(", ")}` : ""}${report.removed.length ? `, removed ${report.removed.join(", ")}` : ""}${report.errors.length ? `; refused: ${report.errors.join("; ")}` : ""}${report.skipped.length ? `; left out: ${report.skipped.join("; ")}` : ""}`
+        if (said !== lastRolesSaid || report.created.length || report.updated.length || report.removed.length) say(said)
+        lastRolesSaid = said
+      } catch (cause) {
+        say(`AWS roles for each person were not made: ${text(cause)}`)
+      }
+    })()
+    makingRoles = run.finally(() => {
+      makingRoles = undefined
+      if (rolesAgain) {
+        rolesAgain = false
+        void makeRoles()
+      }
+    })
+    return makingRoles
+  }
+  const rolesEvery = options.rolesEveryMs ?? 600_000
+  const rolesTimer = rolesEvery > 0 && catalogState ? setInterval(() => void makeRoles(), rolesEvery) : undefined
 
   // Telemetry & session search stores + HMAC signing key: pooled warmly in-process.
   const explicitDb = Boolean(options.telemetryDb?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim() || process.env.SBX_TELEMETRY_DATABASE_SECRET?.trim())
@@ -2914,6 +2982,7 @@ export const serve = (options: ServeOptions) => {
       if (useInProcess && getInProcessNitroScheduler() === nitroScheduler) setInProcessNitroScheduler(null)
       nitroScheduler.stop()
       clearInterval(wakes)
+      clearInterval(rolesTimer)
       runs?.stop()
       clearInterval(dashboardSnapshots)
       unsubPerson()

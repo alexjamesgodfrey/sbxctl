@@ -1,7 +1,7 @@
 import { $, api, avatar, date, dialog, empty, esc, heading, icon, toast } from "./ui.js"
 
 export async function team(el, ctx, refresh) {
-  const { members, admin, programs, allowDomain } = await api("/v1/team")
+  const [{ members, admin, programs, allowDomain }, kept] = await Promise.all([api("/v1/team"), api("/v1/team/settings").catch(() => null)])
   if (!el.isConnected) return
   const admins = members.filter((m) => m.admin).length
   el.innerHTML =
@@ -20,7 +20,8 @@ export async function team(el, ctx, refresh) {
     <div class="table-wrap"><table><thead><tr><th>Member</th><th>Role</th><th>Managed by</th><th>Added</th><th></th></tr></thead><tbody id="people"></tbody></table></div>
     <div class="muted inset">${allowDomain ? `Everyone at <b>${esc(allowDomain)}</b> can also sign in. ` : ""}Change file-managed members in the control plane configuration.</div>
     </div>
-    ${programs.length ? `<div class="section-head"><h2>Service accounts</h2></div><div class="grid">${programs.map((p) => `<div class="card profile"><strong class="row">${icon("bot")}${esc(p.name)}</strong><span class="muted">${esc(p.issuer)}</span></div>`).join("")}</div>` : ""}`
+    ${programs.length ? `<div class="section-head"><h2>Service accounts</h2></div><div class="grid">${programs.map((p) => `<div class="card profile"><strong class="row">${icon("bot")}${esc(p.name)}</strong><span class="muted">${esc(p.issuer)}</span></div>`).join("")}</div>` : ""}
+    ${kept ? teamSettings(kept, admin) : ""}`
   const role = (m) => (m.admin ? "Admin" : "Member")
   const self = (m) => m.email.toLowerCase() === ctx.email?.toLowerCase()
   function render() {
@@ -39,6 +40,7 @@ export async function team(el, ctx, refresh) {
   $("find").oninput = $("role").onchange = render
   render()
   if (!admin) return
+  if (kept?.kept) wireSettings(refresh)
   const path = (m) => "/v1/team/" + encodeURIComponent(m.email)
   function edit(member) {
     const form = dialog(
@@ -103,4 +105,65 @@ function invitation(control, email) {
       toast("Invitation copied")
     },
   )
+}
+
+/** The team's settings, kept on the control plane: each the same operation as `sbx team set`. */
+function teamSettings(kept, admin) {
+  const rows = kept.settings
+    .map((s, i) => {
+      const value = typeof s.value === "string" ? s.value : JSON.stringify(s.value)
+      const own = s.from === "control plane"
+      return `<tr><td><code>${esc(s.setting)}</code></td><td class="value"><code>${esc(value.length > 120 ? `${value.slice(0, 120)}…` : value)}</code></td><td>${esc(s.from)}</td>
+        <td class="num">${admin && own && kept.kept ? `<button class="btn" data-set="${i}">Edit</button> <button class="btn btn-ghost" aria-label="Unset ${esc(s.setting)}" data-unset="${i}">${icon("trash-2")}</button>` : ""}</td></tr>`
+    })
+    .join("")
+  const roles = kept.awsRoles
+  return `<div class="section-head"><h2>Settings</h2>${admin && kept.kept ? `<button class="btn" id="add-setting">${icon("plus")} Add setting</button>` : ""}</div>
+    <div class="card">
+    ${kept.kept ? `<div class="muted inset">Every profile on this control plane is on these, kept here since ${esc(date(kept.kept.since))}. Its config file says only where they are kept and how people sign in.</div>` : `<div class="callout warn inset">These are still in the control plane's config file. Move them with <code>sbx team settings import FILE</code> on its machine.</div>`}
+    <div class="table-wrap"><table id="team-settings" data-settings='${esc(JSON.stringify(kept.settings))}'><thead><tr><th>Setting</th><th>Value</th><th>From</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="4">${empty("No settings yet.")}</td></tr>`}</tbody></table></div>
+    ${roles ? `<div class="inset"><strong>AWS roles</strong> under <code>${esc(roles.path)}</code>, ${esc(date(roles.at))}: ${roles.ok ? "as they should be" : "<b>not as they should be</b>"} · ${roles.roles.length} roles${roles.errors.length ? `<ul>${roles.errors.map((e) => `<li class="muted">refused: ${esc(e)}</li>`).join("")}</ul>` : ""}</div>` : ""}
+    </div>`
+}
+
+function wireSettings(refresh) {
+  const table = $("team-settings")
+  if (!table) return
+  const settings = JSON.parse(table.dataset.settings)
+  const path = (key) => "/v1/team/settings/" + encodeURIComponent(key)
+  const valueOf = (text) => {
+    try {
+      return JSON.parse(text)
+    } catch {
+      return text
+    }
+  }
+  function edit(setting) {
+    const current = setting ? (typeof setting.value === "string" ? setting.value : JSON.stringify(setting.value)) : ""
+    dialog(
+      setting ? "Edit setting" : "Add setting",
+      `<label>Setting<input class="input" required name="key" placeholder="sandbox.cpu" value="${esc(setting?.setting)}" ${setting ? "readonly" : ""}></label>
+      <label>Value<input class="input" required name="value" placeholder='8, "text", true, ["a"]' value="${esc(current)}"></label>
+      <div class="callout warn">This changes every profile on this control plane, for every sandbox made after it.</div>`,
+      setting ? "Update" : "Add",
+      async (data) => {
+        await api(path(data.get("key").trim()), "PUT", { value: valueOf(data.get("value")) })
+        toast("Setting saved")
+        refresh()
+      },
+    )
+  }
+  const add = $("add-setting")
+  if (add) add.onclick = () => edit()
+  table.onclick = (e) => {
+    const button = e.target.closest("button")
+    if (!button) return
+    if (button.dataset.set) return edit(settings[button.dataset.set])
+    const setting = settings[button.dataset.unset]
+    dialog("Unset setting", `<p>Take <code>${esc(setting.setting)}</code> out of the team's settings? sbx's own default counts again.</p>`, "Unset", async () => {
+      await api(path(setting.setting), "DELETE")
+      toast("Setting unset")
+      refresh()
+    }, true)
+  }
 }

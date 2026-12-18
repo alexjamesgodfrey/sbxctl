@@ -4,6 +4,7 @@
 import { currentSandboxRequestContext } from "./core/context.ts"
 import { delegationOfContext, sameDelegation } from "./core/delegation.ts"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { hostname } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { parse } from "smol-toml"
 import { parseArgs } from "node:util"
@@ -336,20 +337,56 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
 
   // Who may sign in to a control plane: on it (served), or asked of it from here.
   if (command === "team") {
-    const given = values({ json: { type: "boolean" }, admin: { type: "boolean" }, "not-admin": { type: "boolean" }, name: { type: "string" } })
-    const [action, email, extra] = given.positionals
+    const given = values({ json: { type: "boolean" }, admin: { type: "boolean" }, "not-admin": { type: "boolean" }, name: { type: "string" }, "dry-run": { type: "boolean" } })
+    const [action, first, second, extra] = given.positionals
     const v = given.values
-    const usage = `usage: ${prog} team ls | team add EMAIL [--admin] [--not-admin] [--name NAME] | team rm EMAIL  [--json]`
-    if (!action || !["ls", "add", "rm"].includes(action) || extra !== undefined || (action === "ls") !== (email === undefined)) throw fail(usage)
+    const usage = `usage: ${prog} team ls | add EMAIL [--admin] [--not-admin] [--name NAME] | rm EMAIL | settings | settings import FILE [--dry-run] | set SECTION.KEY VALUE | unset SECTION.KEY | history  [--json]`
+    const people = action === "ls" || action === "add" || action === "rm"
+    const shapes: Record<string, boolean> = {
+      ls: first === undefined,
+      add: first !== undefined && second === undefined,
+      rm: first !== undefined && second === undefined,
+      settings: (first === undefined && second === undefined) || (first === "import" && second !== undefined && extra === undefined),
+      set: first !== undefined && second !== undefined && extra === undefined,
+      unset: first !== undefined && second === undefined,
+      history: first === undefined,
+    }
+    if (!action || !(action in shapes) || !shapes[action] || (people && extra !== undefined)) throw fail(usage)
     if (action !== "add" && (v.admin || v["not-admin"] || v.name !== undefined)) throw fail(`--admin, --not-admin and --name are for \`${prog} team add\``)
+    if (v["dry-run"] && !(action === "settings" && first === "import")) throw fail(`--dry-run is for \`${prog} team settings import FILE\``)
     if (v.admin && v["not-admin"]) throw fail("--admin or --not-admin, not both")
     const manage = await import("./control/manage.ts")
-    if (served()) {
-      return manage.teamServed(await resolveRoot(host), { action, ...(email !== undefined ? { email } : {}), ...(v.admin ? { admin: true } : v["not-admin"] ? { admin: false } : {}), ...(v.name !== undefined ? { name: v.name } : {}), json: v.json ?? false })
+    const importing = action === "settings" && first === "import"
+    const fileText = importing ? (second === "-" ? await readStdin() : existsSync(second!) ? readFileSync(second!, "utf8") : undefined) : undefined
+    if (importing && fileText === undefined) throw fail(`there is no file ${second}`)
+    const run = async (root: Root) =>
+      people
+        ? manage.teamServed(root, { action, ...(first !== undefined ? { email: first } : {}), ...(v.admin ? { admin: true } : v["not-admin"] ? { admin: false } : {}), ...(v.name !== undefined ? { name: v.name } : {}), json: v.json ?? false })
+        : manage.teamSettingsServed(root, {
+            action: importing ? "import" : (action as "settings" | "set" | "unset" | "history"),
+            ...(action === "set" || action === "unset" ? { setting: first! } : {}),
+            ...(action === "set" ? { value: second! } : {}),
+            ...(importing ? { file: { text: fileText!, from: second === "-" ? "stdin" : second! } } : {}),
+            dryRun: v["dry-run"] ?? false,
+            json: v.json ?? false,
+          })
+    if (served()) return run(await resolveRoot(host))
+    // On the control plane's own machine, as its service's user: its configuration is the control
+    // plane's (where its database is, how people sign in), and whoever can read that database is
+    // its operator, an admin.
+    const here = await resolveRoot(host).catch(() => null)
+    const defaults = here?.toml?.defaults
+    if (here && !here.repo && here.path.endsWith(".toml") && defaults?.state?.provider && defaults?.auth?.provider && !defaults?.control?.url) {
+      const { runWithServedContext } = await import("./core/served.ts")
+      // This process's own output, as it is before the request's context redirects it.
+      const out = process.stdout.write.bind(process.stdout)
+      const err = process.stderr.write.bind(process.stderr)
+      return runWithServedContext({ served: true, user: `operator@${hostname().split(".")[0]}`, admin: true, stdout: (chunk) => void out(chunk), stderr: (chunk) => void err(chunk) }, () => run(here))
     }
-    const url = await manage.controlPlaneFor(await resolveRoot(host).catch(() => null), parsed.profile)
+    const url = await manage.controlPlaneFor(here, parsed.profile)
     const { runRemote } = await import("./control/client.ts")
-    return runRemote(url, { argv: ["team", ...rest] }, { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) })
+    const argv = importing ? ["team", "settings", "import", "-", ...(v["dry-run"] ? ["--dry-run"] : []), ...(v.json ? ["--json"] : [])] : ["team", ...rest]
+    return runRemote(url, { argv, ...(importing ? { stdin: fileText! } : {}) }, { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) })
   }
 
   // A new profile of the person's own. Before the configuration is loaded: there may be none yet.
@@ -810,6 +847,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const port = Number(v.port ?? 8321)
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
       const { serve } = await import("./control/server.ts")
+      // Once its settings are kept in its database, it starts from them, not from its file alone.
+      const { servedFileGate } = await import("./control/file-gate.ts")
+      root = (await servedFileGate(root, say)) ?? root
       await Promise.all([root.preloadDefaults?.(), ...root.names.map((n) => root.preloadProfile?.(n))])
       try {
         serve({
