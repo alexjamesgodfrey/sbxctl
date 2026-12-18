@@ -227,6 +227,25 @@ describe("what the control plane hands an edge", () => {
     expect((await answerSecretFetch({ claims: claims(), profile: null, sandbox: awake })).status).toBe(404)
   })
 
+  test("knows the maker by their account name, as the edge token does (jane.doe is jane-doe)", async () => {
+    const got = await answerSecretFetch({ claims: claims({ owner: "jane-doe", secrets: { "sbx-edge-ca": "team", "p.jane-doe.linear": "maker" } }), profile: { ...profile, store: memoryStore({ "sbx-edge-ca": { SBX_CA_KEY: "k" }, "p.jane-doe.linear": { KEY: "j" } }) }, sandbox: { owner: "jane.doe", status: "awake" } })
+    expect(got.status).toBe(200)
+    expect(Object.keys(got.body.secrets!).sort()).toEqual(["p.jane-doe.linear", "sbx-edge-ca"])
+  })
+
+  test("a sandbox no one made: the team's only", async () => {
+    const got = await answerSecretFetch({ claims: claims({ owner: "" }), profile, sandbox: { status: "awake" } })
+    expect(got.status).toBe(200)
+    expect(Object.keys(got.body.secrets!)).toEqual(["sbx-edge-ca"])
+    expect(got.body.refused!["p.ada.linear"]).toContain("made by no one")
+  })
+
+  test("a name is only one the token names as its own, not one an object has by itself", async () => {
+    const got = await answerSecretFetch({ claims: claims(), profile, sandbox: awake, names: ["toString", "constructor", "__proto__"] })
+    expect(got.body.secrets).toEqual({})
+    expect(Object.keys(got.body.refused!)).toEqual(["toString", "constructor", "__proto__"])
+  })
+
   test("says which it does not keep", async () => {
     const got = await answerSecretFetch({ claims: claims({ secrets: { "p.ada.missing": "maker" } }), profile, sandbox: awake })
     expect(got.body).toMatchObject({ secrets: {}, missing: ["p.ada.missing"] })
@@ -401,6 +420,21 @@ describe("sbx secret migrate", () => {
     expect(done.secrets.map((s) => [s.name, s.action])).toEqual([["sbx-edge-ca", "in store"], ["sbx-github-ada", "dropped"], ["sbx-github-bo", "in store"]])
     expect(Object.keys(modal)).toEqual([])
     expect(store.kept["sbx-github-ada"]).toBeUndefined()
+  })
+
+  test("a store where the provider keeps its own: the copy is put back, and nothing is lost", async () => {
+    // The store and the provider are one place (the same prefix).
+    const shared: Record<string, Record<string, string>> = { "sbx-edge-ca": { SBX_CA_KEY: "k" } }
+    const store = memoryStore(shared)
+    const same = { name: "nitro", within: async <A,>(use: (c: import("../src/core/migrate-secrets.ts").ProviderCopies) => Promise<A>) => use({ list: async () => Object.keys(shared), read: async (n) => shared[n]!, remove: async (n) => (delete shared[n], true) }) }
+    const got = await migrateSecrets({ store, providers: [same], whose, dryRun: false })
+    expect(got.secrets[0]).toMatchObject({ name: "sbx-edge-ca", action: "failed", error: expect.stringContaining("in the same place") })
+    expect(shared["sbx-edge-ca"]).toEqual({ SBX_CA_KEY: "k" })
+  })
+
+  test("says which it left alone", async () => {
+    const got = await migrateSecrets({ store: memoryStore(), providers: [provider("modal", { "modal-token": { T: "x" }, "other-app": { A: "1" } }, [])], whose, dryRun: true })
+    expect(got.others).toEqual(["modal-token", "other-app"])
   })
 
   test("a copy that can't be read is left where it was, and said", async () => {

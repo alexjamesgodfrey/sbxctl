@@ -682,6 +682,8 @@ class StoreSecrets:
             log.warning("sandbox secrets are off: no SBX_EDGE_TOKEN to fetch them with")
             self.on = False
         self.secrets: dict[str, dict[str, str]] = {}
+        # Which secret holds its CA (SBX_CA_SECRET): its key and certificate are taken from that one.
+        self.ca_secret = os.environ.get("SBX_CA_SECRET", "")
         self.refresh = 300.0
         self.fetched_at = 0.0
         self.lock = asyncio.Lock()
@@ -695,6 +697,13 @@ class StoreSecrets:
     def secret(self, name: str) -> dict[str, str] | None:
         return self.secrets.get(name)
 
+    def ca(self) -> tuple[str | None, str | None]:
+        """Its CA's key and certificate, from the one secret that holds them."""
+        held = self.secrets.get(self.ca_secret) if self.ca_secret else None
+        if held is None:
+            held = next((f for f in self.secrets.values() if "SBX_CA_KEY" in f and "SBX_CA_CERT" in f), {})
+        return held.get("SBX_CA_KEY"), held.get("SBX_CA_CERT")
+
     async def fetch(self, session: ClientSession, why: str = "") -> None:
         async with self.lock:
             await self._fetch(session, why)
@@ -705,6 +714,14 @@ class StoreSecrets:
             allow_redirects=False, timeout=ClientTimeout(total=20),
         ) as r:
             text = await r.text()
+            if r.status in (401, 403):
+                # Refused (its maker taken off the team, the sandbox gone): nothing it held is used
+                # any more, but the CA it serves with.
+                keep = {self.ca_secret} if self.ca_secret else set()
+                dropped = sorted(n for n in self.secrets if n not in keep)
+                self.secrets = {n: f for n, f in self.secrets.items() if n in keep}
+                self.fetched_at = time.monotonic()
+                raise RuntimeError(f"the control plane refused ({_why(r.status, text)})" + (f"; dropped {', '.join(dropped)}" if dropped else ""))
             if r.status != 200:
                 raise RuntimeError(f"the control plane gave no secrets ({_why(r.status, text)})")
             answer = json.loads(text)
@@ -814,7 +831,10 @@ def headers_of(rules: list[dict]) -> dict[str, str]:
                 if m.group(1) not in fields:
                     raise MissingKey(f"{rule['secret']} has no {m.group(1)}")
                 return fields[m.group(1)]
-            out[name] = HEADER_KEY_RE.sub(fill, template)
+            value = HEADER_KEY_RE.sub(fill, template)
+            if any(c in value for c in "\r\n\0"):
+                raise MissingKey(f"{rule['secret']} holds a value no header can carry")
+            out[name] = value
     return out
 
 
@@ -1058,7 +1078,9 @@ async def main() -> None:
     if STORE.on:
         # Its CA, too, may be in the one store: what it serves with is fetched first.
         await STORE.first(gw.session)  # type: ignore[arg-type]
-    ca_key, ca_cert = secret_value("SBX_CA_KEY"), secret_value("SBX_CA_CERT")
+    ca_key, ca_cert = STORE.ca() if STORE.on else (None, None)
+    if not ca_key or not ca_cert:
+        ca_key, ca_cert = os.environ.get("SBX_CA_KEY"), os.environ.get("SBX_CA_CERT")
     if not ca_key or not ca_cert:
         raise SystemExit("sbx edge: no CA to serve with (SBX_CA_KEY and SBX_CA_CERT): `sbx init` makes it")
     certs = Certs(ca_key, ca_cert)

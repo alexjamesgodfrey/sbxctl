@@ -43,12 +43,16 @@ pub struct RawStore {
     pub token: String,
     pub names: Vec<String>,
     pub headers: Vec<HeaderRule>,
+    /// Which of them holds its CA's key and certificate.
+    #[serde(rename = "caSecret")]
+    pub ca_secret: String,
 }
 
 pub struct StoreSecrets {
     url: String,
     token: String,
     names: Vec<String>,
+    ca_secret: String,
     pub rules: Vec<HeaderRule>,
     held: RwLock<HashMap<String, HashMap<String, String>>>,
     fetched_at: StdMutex<Option<Instant>>,
@@ -97,7 +101,7 @@ impl StoreSecrets {
             rules.push(r);
         }
         Ok(Some(Arc::new(Self {
-            url, token, names: raw.names, rules,
+            url, token, names: raw.names, ca_secret: raw.ca_secret.trim().to_string(), rules,
             held: RwLock::new(HashMap::new()), fetched_at: StdMutex::new(None), refused: StdMutex::new(None),
             refresh: StdMutex::new(Duration::from_secs(300)), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
         })))
@@ -108,6 +112,17 @@ impl StoreSecrets {
     /// A key of the sandbox's secrets, as last fetched.
     pub fn value(&self, key: &str) -> Option<String> {
         self.held.read().unwrap().values().find_map(|f| f.get(key).cloned())
+    }
+
+    /// Its CA's key and certificate, from the one secret that holds them (never one key from one
+    /// secret and the other from another).
+    pub fn ca(&self) -> Option<(String, String)> {
+        let held = self.held.read().unwrap();
+        let both = |f: &HashMap<String, String>| Some((f.get("SBX_CA_CERT")?.clone(), f.get("SBX_CA_KEY")?.clone()));
+        if !self.ca_secret.is_empty() { return held.get(&self.ca_secret).and_then(both); }
+        let mut names: Vec<&String> = held.keys().collect();
+        names.sort();
+        names.into_iter().find_map(|n| both(&held[n]))
     }
 
     pub fn fetched(&self) -> bool { self.fetched_at.lock().unwrap().is_some() }
@@ -139,6 +154,16 @@ impl StoreSecrets {
         let bearer = format!("Bearer {}", self.token);
         let (status, body) = post(&self.url, &[("Content-Type", "application/json"), ("Authorization", &bearer)], b"{}").await
             .map_err(|e| format!("the control plane gave no secrets ({e})"))?;
+        if status == 401 || status == 403 {
+            // Refused (its maker taken off the team, the sandbox gone): nothing it held is used any
+            // more, but the CA it serves with.
+            let mut held = self.held.write().unwrap();
+            let dropped: Vec<String> = held.keys().filter(|n| **n != self.ca_secret).cloned().collect();
+            held.retain(|n, _| *n == self.ca_secret);
+            drop(held);
+            *self.fetched_at.lock().unwrap() = Some(Instant::now());
+            return Err(format!("the control plane refused ({}){}", why(status, &body), if dropped.is_empty() { String::new() } else { format!("; dropped {}", dropped.join(", ")) }));
+        }
         if status != 200 { return Err(format!("the control plane gave no secrets ({})", why(status, &body))); }
         let answer: Value = serde_json::from_slice(&body).map_err(|_| "the control plane answered with no secrets".to_string())?;
         let Some(Value::Object(got)) = answer.get("secrets") else { return Err("the control plane answered with no secrets".into()) };
@@ -266,7 +291,9 @@ mod tests {
     }
 
     /// A control plane that answers the secrets route, and says what it was asked.
-    async fn control_plane(answer: &'static str) -> (String, Arc<StdMutex<Vec<String>>>) {
+    async fn control_plane(answer: &'static str) -> (String, Arc<StdMutex<Vec<String>>>) { control_plane_with(200, answer).await }
+
+    async fn control_plane_with(status: u16, answer: &'static str) -> (String, Arc<StdMutex<Vec<String>>>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let seen = Arc::new(StdMutex::new(Vec::new()));
@@ -277,7 +304,7 @@ mod tests {
                 let mut buf = vec![0u8; 8192];
                 let n = c.read(&mut buf).await.unwrap_or(0);
                 s2.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
-                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+                let resp = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
                 let _ = c.write_all(resp.as_bytes()).await;
             }
         });
@@ -290,6 +317,7 @@ mod tests {
         let store = StoreSecrets::from_raw(RawStore {
             url, token: "edge-tok".into(), names: vec!["p.ada.linear".into(), "sbx-github-ada".into()],
             headers: vec![HeaderRule { domain: "API.linear.app.".into(), headers: HashMap::from([("Authorization".into(), "Bearer $KEY".into())]), secret: "p.ada.linear".into() }],
+            ca_secret: String::new(),
         }).unwrap().unwrap();
         // Nothing fetched: no header is made up.
         assert!(store.headers_for("api.linear.app").unwrap().is_err());
@@ -303,11 +331,29 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
+    #[tokio::test]
+    async fn test_a_refusal_drops_all_but_the_ca() {
+        let (url, _) = control_plane_with(403, r#"{"error":"ada may no longer use profile team"}"#).await;
+        let store = StoreSecrets::from_raw(RawStore { url, token: "t".into(), names: vec!["ca".into(), "sbx-github-ada".into()], headers: vec![], ca_secret: "ca".into() }).unwrap().unwrap();
+        let f = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+        store.held_for_test(HashMap::from([
+            ("ca".to_string(), f(&[("SBX_CA_CERT", "cert"), ("SBX_CA_KEY", "key")])),
+            ("sbx-github-ada".to_string(), f(&[("SBX_GH_TOKEN_ADA", "github_pat_x")])),
+            // Another secret that happens to hold CA keys is never the CA.
+            ("p.ada.x".to_string(), f(&[("SBX_CA_CERT", "other"), ("SBX_CA_KEY", "other")])),
+        ]));
+        assert_eq!(store.ca(), Some(("cert".to_string(), "key".to_string())));
+        *store.fetched_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(60));
+        assert!(!store.again("refused").await);
+        assert_eq!(store.value("SBX_GH_TOKEN_ADA"), None);
+        assert_eq!(store.ca(), Some(("cert".to_string(), "key".to_string())));
+    }
+
     #[test]
     fn test_without_a_url_or_names_there_is_no_store() {
         assert!(StoreSecrets::from_raw(RawStore::default()).unwrap().is_none());
-        assert!(StoreSecrets::from_raw(RawStore { url: "http://x".into(), token: String::new(), names: vec!["a".into()], headers: vec![] }).unwrap().is_none());
-        let bad = RawStore { url: "http://x".into(), token: "t".into(), names: vec!["a".into()], headers: vec![HeaderRule { domain: "x.test".into(), headers: HashMap::from([("Bad Header".into(), "v".into())]), secret: "a".into() }] };
+        assert!(StoreSecrets::from_raw(RawStore { url: "http://x".into(), token: String::new(), names: vec!["a".into()], headers: vec![], ca_secret: String::new() }).unwrap().is_none());
+        let bad = RawStore { url: "http://x".into(), token: "t".into(), names: vec!["a".into()], headers: vec![HeaderRule { domain: "x.test".into(), headers: HashMap::from([("Bad Header".into(), "v".into())]), secret: "a".into() }], ca_secret: String::new() };
         assert!(StoreSecrets::from_raw(bad).is_err());
     }
 }

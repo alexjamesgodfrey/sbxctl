@@ -834,7 +834,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const fetchedByEdge = (sandbox: Sandbox, spec: SandboxSpec, flags: { firstBoot: boolean; planning: boolean }) =>
       Effect.gen(function* () {
         const maker = account(sandbox.owner || me())
-        const delegated = sandbox.plugins.core?.delegation != null
+        // One made for a delegator, or by no one, acts as no person: no one's own secret.
+        const delegated = sandbox.plugins.core?.delegation != null || !sandbox.owner
         const edge = spec.sidecars.find((side) => side.name === "edge")
         for (const side of spec.sidecars) {
           if (side !== edge && side.secrets?.length) {
@@ -3621,7 +3622,6 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       edgeSecretNames: (): Promise<ReadonlyArray<string>> =>
         promise(
           Effect.gen(function* () {
-            if (!profile.secretStore) return []
             const probe: Sandbox = {
               name: "probe-secret-names", profile: profile.name, repo: null, branch: null, workdir: "/work", status: "new",
               instanceId: null, snapshotId: null, snapshotHistory: [], createdAt: 0, wokeAt: null, sleptAt: null, plugins: {},
@@ -3630,7 +3630,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             const spec = yield* sandboxSpec(probe, { firstBoot: true, planning: true })
             edgeHeaderDomains.delete(probe.name)
             const listed = spec.sidecars.find((side) => side.name === "edge")?.env?.SBX_EDGE_SECRETS
-            return listed ? (JSON.parse(listed) as string[]) : []
+            if (listed) return JSON.parse(listed) as string[]
+            // Before the store is on: what its provider would give the sandbox.
+            return [...new Set([...spec.sidecars.flatMap((side) => side.secrets ?? []), ...spec.egress.flatMap((rule) => (rule.secret ? [rule.secret] : []))])]
           }),
         ),
       /** Bring this machine's copy of one sandbox up to date. */

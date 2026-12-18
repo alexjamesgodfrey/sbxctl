@@ -355,6 +355,7 @@ export const buildNodeProxySessionPayload = async (opts: {
               token: merged.SBX_EDGE_TOKEN,
               names: JSON.parse(merged.SBX_EDGE_SECRETS) as string[],
               headers: merged.SBX_EDGE_HEADERS ? (JSON.parse(merged.SBX_EDGE_HEADERS) as unknown[]) : [],
+              ...(merged.SBX_CA_SECRET ? { caSecret: merged.SBX_CA_SECRET } : {}),
             },
           }
         : {}),

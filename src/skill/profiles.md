@@ -243,19 +243,26 @@ plane, whose role may use that prefix (an admin sets that up where the control p
 deployed). `sbx secret set`, `sbx secret github` and the rest then keep their secret in the store,
 once.
 
-Turning it on, and moving what the providers kept, is an admin's, only when the person asks:
+Turning it on, and moving what the providers kept, is an admin's, only when the person asks; on a
+profile that is not used through a control plane (its credentials are on this machine) it is the
+person's own, in their config, and still needs `control.sandbox_url` (a `sbx serve` its sandboxes
+reach). Fill the store before turning it on, or new and woken sandboxes find it empty (no edge CA):
 
 ```sh
-sbx profile set work sandbox_secrets.store aws          # an admin, through the control plane
-sbx secret migrate -p work --dry-run --json             # show the person what would move
-sbx secret migrate -p work --json                       # then, when they say so
+sbx secret migrate -p work --keep-copies --dry-run --json   # show the person what would be copied
+sbx secret migrate -p work --keep-copies --json             # copy into the store; the providers keep theirs
+sbx profile set work sandbox_secrets.store aws              # then turn it on (through a control plane: an admin)
+sbx secret migrate -p work --dry-run --json                 # later: what would be taken away from the providers
+sbx secret migrate -p work --json                           # when they say so
 ```
 
-A sandbox already awake keeps what its provider gave it until it sleeps; new and woken ones fetch.
-`secret migrate` is refused while another profile uses the same provider without the store, since
-its sandboxes still read those copies: turn the store on there first, or meanwhile copy them with
-`--keep-copies`, which leaves the providers' copies. A person's GitHub token that is not a
-fine-grained one is not kept in the store: they keep a new one (below).
+`secret migrate` reads the providers (even with `--dry-run`), so it runs where their credentials
+are: through a control plane it does. A sandbox already awake keeps what its provider gave it until
+it sleeps; new and woken ones fetch. Taking copies away is refused while another profile uses the
+same provider without the store, since its sandboxes still read them: turn the store on there
+first. A person's GitHub token that is not a fine-grained one is not kept in the store: they keep a
+new one (below). `sbx doctor` says where the store is and whether sandboxes can reach their edge's
+source.
 
 With `[github] per_person` each person keeps their own fine-grained personal access token, which
 reaches only the repos and permissions they chose and runs out on a date:

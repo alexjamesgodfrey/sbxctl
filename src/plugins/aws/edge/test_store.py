@@ -45,13 +45,15 @@ class World:
         if request.headers.get("Authorization") != f"Bearer {EDGE_TOKEN}":
             return web.json_response({"error": "not the edge"}, status=401)
         if self.status != 200:
-            return web.json_response({"error": "sandbox asleep"}, status=self.status)
+            return web.json_response({"error": "ada may no longer use profile team"}, status=self.status)
         return web.json_response({
             "secrets": {
                 "sbx-github-ada": {"SBX_GH_TOKEN_ADA": self.token, "SBX_GH_LOGIN_ADA": "ada-gh"},
                 "p.ada.linear": {"LINEAR_KEY": self.key},
+                "sbx-edge-ca": {"SBX_CA_KEY": "ca-key", "SBX_CA_CERT": "ca-cert"},
+                "p.ada.other": {"SBX_CA_KEY": "not-the-ca", "SBX_CA_CERT": "not-the-ca"},
             },
-            "missing": ["sbx-edge-ca"],
+            "missing": ["sbx-gone"],
             "refreshSeconds": 300,
         })
 
@@ -83,6 +85,7 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
             "SBX_EDGE_SECRETS": json.dumps(["sbx-github-ada", "p.ada.linear", "sbx-edge-ca"]),
             "SBX_EDGE_HEADERS": json.dumps([{"domain": "api.linear.app", "headers": {"Authorization": "Bearer $LINEAR_KEY"}, "secret": "p.ada.linear"}]),
             "SBX_AWS_OFF": "1",
+            "SBX_CA_SECRET": "sbx-edge-ca",
         }
         self.env = mock.patch.dict(os.environ, env)
         self.env.start()
@@ -122,7 +125,7 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("SBX_GH_TOKEN_ADA", os.environ)
         said = "\n".join(logs.output)
         self.assertIn("sbx-github-ada", said)
-        self.assertIn("not kept: sbx-edge-ca", said)
+        self.assertIn("not kept: sbx-gone", said)
         self.assertNotIn("github_pat_first", said)
         self.assertNotIn("lin-1", said)
 
@@ -157,6 +160,25 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
         status, _ = await self.send("api.github.com", "Bearer sbx-gh-ada")
         self.assertEqual(status, 401)
         self.assertEqual(len(self.world.asks), asks)
+
+    async def test_the_ca_comes_from_its_own_secret_and_a_refusal_drops_all_else(self) -> None:
+        await self.edge.STORE.first(self.gw.session)
+        self.assertEqual(self.edge.STORE.ca(), ("ca-key", "ca-cert"))
+        # The maker was taken off the team: the control plane refuses, and nothing of theirs is used.
+        self.world.status = 403
+        self.edge.STORE.fetched_at -= 60
+        self.assertFalse(await self.edge.STORE.again(self.gw.session, "refused"))
+        self.assertIsNone(self.edge.secret_value("SBX_GH_TOKEN_ADA"))
+        self.assertEqual(self.edge.STORE.ca(), ("ca-key", "ca-cert"))
+        status, said = await self.send("api.github.com", "Bearer sbx-gh-ada")
+        self.assertEqual(status, 403)
+
+    async def test_a_value_no_header_can_carry_is_refused(self) -> None:
+        await self.edge.STORE.first(self.gw.session)
+        self.edge.STORE.secrets["p.ada.linear"] = {"LINEAR_KEY": "x\r\nX-Evil: 1"}
+        status, said = await self.send("api.linear.app")
+        self.assertEqual(status, 503)
+        self.assertIn("no header can carry", said)
 
     async def test_no_secret_no_header(self) -> None:
         # Nothing fetched yet: the rule's secret is not here, and nothing is sent without it.

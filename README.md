@@ -844,6 +844,9 @@ prefix = "sbx/store/"  # each secret is sbx/store/NAME; the control plane's role
   they change them, Metadata read), and an expiry. A classic token or `gh auth token`'s is refused,
   saying how to make one. Nothing of a person's machine is read. `sbx doctor` says when theirs runs
   out, and the edge logs it as GitHub says so.
+- **Turning it on.** Fill the store first, `sbx secret migrate -p app --keep-copies` (which copies
+  and leaves the providers' copies), then `sbx profile set app sandbox_secrets.store aws`: a sandbox
+  made or woken with the store on and empty would have no edge CA.
 - **Moving what the providers kept.** `sbx secret migrate -p app --dry-run` says what it would move:
   each provider's copy of a person's own secret or one the profile's sandboxes use. Without
   `--dry-run` (an admin) it puts each in the store (keeping the store's value where it has one)

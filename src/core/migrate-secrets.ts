@@ -28,6 +28,8 @@ export interface MigrateInput {
   readonly store: {
     readonly description: string
     readonly has: (name: string) => Promise<boolean>
+    readonly read: (name: string) => Promise<Readonly<Record<string, string>> | null>
+    readonly forget?: (name: string) => void
     readonly put: (name: string, values: Readonly<Record<string, string>>) => Promise<void>
   }
   readonly providers: ReadonlyArray<MigrateProvider>
@@ -66,8 +68,10 @@ export interface MigrateReport {
   readonly dryRun: boolean
   readonly keepCopies: boolean
   readonly secrets: ReadonlyArray<MigratedSecret>
-  /** How many secrets the providers keep that are not sbx's, left as they are. */
+  /** How many secrets the providers keep that this profile does not use, left as they are. */
   readonly leftAlone: number
+  /** Their names (another profile on the same provider may use one: migrating it moves it). */
+  readonly others: ReadonlyArray<string>
   /** Providers that can't list what they keep, so nothing of theirs was moved. */
   readonly unlisted: ReadonlyArray<string>
 }
@@ -118,7 +122,15 @@ export const migrateSecrets = async (input: MigrateInput): Promise<MigrateReport
             one.action ??= "moved"
           } else one.action ??= "in store"
           if (removing && copies.remove) {
+            const kept = dropped ? null : await input.store.read(name)
             await copies.remove(name)
+            // A store where the provider keeps its own (the same prefix): taking the copy away took
+            // the store's. It is put back, and nothing more is taken away.
+            input.store.forget?.(name)
+            if (kept && !(await input.store.has(name))) {
+              await input.store.put(name, kept)
+              throw new Error(`the store and ${provider.name} keep ${name} in the same place (sandbox_secrets.prefix is where ${provider.name} keeps its own): it was put back, and no copy is taken away`)
+            }
             one.removed.push(provider.name)
           }
         } catch (cause) {
@@ -131,5 +143,5 @@ export const migrateSecrets = async (input: MigrateInput): Promise<MigrateReport
   const secrets = [...byName]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([name, one]): MigratedSecret => ({ name, whose: one.whose, action: one.action ?? "failed", providers: one.providers, removed: one.removed, ...(one.error ? { error: one.error } : {}), ...(one.reason ? { reason: one.reason } : {}) }))
-  return { store: input.store.description, dryRun: input.dryRun, keepCopies: input.keepCopies === true, secrets, leftAlone: others.size, unlisted }
+  return { store: input.store.description, dryRun: input.dryRun, keepCopies: input.keepCopies === true, secrets, leftAlone: others.size, others: [...others].sort(), unlisted }
 }

@@ -808,7 +808,9 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const ss = c.sandbox_secrets!
   if (!["", "aws"].includes(ss.store)) refuse(`[sandbox_secrets] store is "aws" (AWS Secrets Manager) or "" (each provider keeps its own copy), not ${JSON.stringify(ss.store)}`)
   if (typeof ss.prefix !== "string") refuse(`[sandbox_secrets] prefix is what each secret's name in the store starts with, such as "sbx/store/", not ${JSON.stringify(ss.prefix)}`)
-  const secretStore = ss.store === "aws" ? checked("[sandbox_secrets]", () => awsSecretStore({ region: String(ss.region || (fromAws ? from.region : "") || "us-west-2"), prefix: ss.prefix })) : undefined
+  // Where the store is, also before it is turned on: `sbx secret migrate --keep-copies` fills it first.
+  const storeAt = checked("[sandbox_secrets]", () => awsSecretStore({ region: String(ss.region || (fromAws ? from.region : "") || "us-west-2"), prefix: ss.prefix }))
+  const secretStore = ss.store === "aws" ? storeAt : undefined
 
   const cr = c.cron!
   if (!["", "modal"].includes(cr.provider)) refuse(`[cron] provider is "modal", not ${JSON.stringify(cr.provider)}`)
@@ -1136,7 +1138,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
       ...(c.preview!.wake_url ? { wakeUrl: c.preview!.wake_url } : {}),
     },
     ...(state ? { state } : {}),
-    ...(secretStore ? { secretStore } : {}),
+    ...(secretStore ? { secretStore } : { secretStoreAt: storeAt }),
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
     ...(Object.keys(delegators).length ? { delegators } : {}),

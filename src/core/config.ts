@@ -53,6 +53,9 @@ export interface ProfileConfig {
    * through the control plane. Where the profile is used through its control plane, it is the
    * control plane's to read and write, and only said here. */
   readonly secretStore?: SandboxSecretStore
+  /** Where that store would be, while the profile does not use it yet: `sbx secret migrate
+   * --keep-copies` fills it before it is turned on, so that no sandbox finds it empty. */
+  readonly secretStoreAt?: SandboxSecretStore
   /** What wakes its sandboxes on their schedules with nobody's machine on: its cron provider. */
   readonly cron?: CronProvider
   /** Who may use it through a control plane (`sbx serve`), and how they sign in: its auth provider. */
@@ -189,6 +192,8 @@ export interface ProfileInput {
    * Each sandbox's edge fetches what it needs from the control plane, which alone reads the store;
    * no provider is given a copy. Needs a control plane. */
   readonly secretStore?: SandboxSecretStore
+  /** Where it would be, before the profile uses it (`sbx secret migrate --keep-copies`). */
+  readonly secretStoreAt?: SandboxSecretStore
   /** Run `sbx wake --due` for the profile every minute, somewhere that is always on:
    * `modalCron({ ... })`. Set up once with `sbx cron setup`; needs a `state`. */
   readonly cron?: CronProvider
@@ -472,6 +477,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     ...(state ? { state } : {}),
     shared: state !== undefined || control !== undefined,
     ...(secretStore ? { secretStore } : {}),
+    ...(!secretStore && (input.secretStoreAt ?? defaults.secretStoreAt) ? { secretStoreAt: (input.secretStoreAt ?? defaults.secretStoreAt)! } : {}),
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
     ...(Object.keys(delegators).length ? { delegators } : {}),

@@ -33,6 +33,8 @@ export interface SandboxSecretStore {
   readonly remove: (name: string) => Promise<boolean>
   /** The names it keeps (for `sbx secret migrate`). */
   readonly list: () => Promise<ReadonlyArray<string>>
+  /** Read it anew next time: something else may have changed it. */
+  readonly forget?: (name: string) => void
 }
 
 /** A secret's name, as sbx names them: letters, digits, `-`, `_` and `.`. */
@@ -205,6 +207,7 @@ export const awsSecretStore = (options: AwsSecretStoreOptions, overrides: AwsSec
     put,
     remove,
     list,
+    forget: (name) => void known.delete(name),
   }
 }
 

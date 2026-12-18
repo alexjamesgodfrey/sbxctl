@@ -13,6 +13,7 @@
  * memory only; nothing of them is logged here or there.
  */
 import { secretOwner } from "../core/plugin.ts"
+import { account } from "../core/shared.ts"
 import type { SandboxSecretStore } from "../secrets/store.ts"
 import { EDGE_USE, type SandboxTokenClaims } from "./sandbox-token.ts"
 
@@ -52,8 +53,8 @@ export interface SecretFetchAnswer {
 
 const NOT_YOURS = "a sandbox acts as its maker only: its edge is given the maker's secrets and the team's, never another person's (everyone in a sandbox has sudo); use a sandbox of your own"
 
-/** Who an account is in a record: its account name, as tokens carry it. */
-const accountOf = (owner: string | undefined) => (owner ?? "").trim().toLowerCase()
+/** Who made a sandbox, as its edge token names them: their account name; "" for no one. */
+const accountOf = (owner: string | undefined) => (owner?.trim() ? account(owner) : "")
 
 /** What the control plane answers an edge that asks for its sandbox's secrets. */
 export const answerSecretFetch = async (input: SecretFetchInput): Promise<SecretFetchAnswer> => {
@@ -68,33 +69,35 @@ export const answerSecretFetch = async (input: SecretFetchInput): Promise<Secret
   if (!sandbox) return refuse(403, `${claims.sandbox} is no longer a sandbox of profile ${claims.profile}`)
   if (sandbox.status !== "awake" && sandbox.status !== "new") return refuse(403, `${claims.sandbox} is ${sandbox.status}: only an awake sandbox's edge is given its secrets`)
   const maker = accountOf(sandbox.owner)
-  if (!claims.owner || claims.owner !== maker) return refuse(403, `this edge token is ${claims.owner || "no one"}'s, and ${claims.sandbox} was made by ${maker || "no one"}: ${NOT_YOURS}`)
+  if (claims.owner !== maker) return refuse(403, `this edge token is ${claims.owner || "no one"}'s, and ${claims.sandbox} was made by ${maker || "no one"}: ${NOT_YOURS}`)
+  // A sandbox no one made (on a control plane without sign-in) is no person's: the team's only.
+  const nobodys = !maker
   if (sandbox.delegator) {
     if (!profile.delegators.includes(sandbox.delegator)) return refuse(403, `${sandbox.delegator} is no longer a delegator of profile ${claims.profile}, so ${claims.sandbox} is given nothing more`)
-  } else if (profile.knows && !profile.knows(maker)) {
+  } else if (!nobodys && profile.knows && !profile.knows(maker)) {
     // An edge token outlives a place on the team: whoever made the sandbox must still be on it.
     return refuse(403, `${maker} may no longer use profile ${claims.profile}, so ${claims.sandbox} is given no secrets`)
   }
   const asked = input.names ?? Object.keys(given)
-  const refused: Record<string, string> = {}
+  const refused = new Map<string, string>()
   const allowed: string[] = []
   for (const name of new Set(asked)) {
-    const whose = given[name]
+    const whose = Object.hasOwn(given, name) ? given[name] : undefined
     if (whose === undefined) {
-      refused[name] = `${claims.sandbox}'s spec gives its edge no secret called ${name}`
+      refused.set(name, `${claims.sandbox}'s spec gives its edge no secret called ${name}`)
       continue
     }
     const actual = secretOwner(name, maker)
+    // One made for a delegator, or by no one, acts as no person: no one's own secret.
+    if (whose === "maker" && (sandbox.delegator || nobodys)) {
+      refused.set(name, sandbox.delegator ? `${claims.sandbox} was made for ${sandbox.delegator} and acts as no person: no one's own secret is given to it` : `${claims.sandbox} was made by no one: no person's own secret is given to it`)
+      continue
+    }
     // Signed by this control plane from the spec, and checked again: a name of a person's is the
     // maker's (`p.<maker>.NAME`, or a plugin's name for them, which ends with their name).
     const notTheirs = typeof actual === "object" || (whose === "team" && actual === "maker") || (whose === "maker" && actual === "team" && !name.endsWith(`-${maker}`))
     if (notTheirs) {
-      refused[name] = `${name} is not ${whose === "team" ? "the team's" : `${maker}'s`}: ${NOT_YOURS}`
-      continue
-    }
-    // One made for a delegator acts as no person: no one's own secret.
-    if (whose === "maker" && sandbox.delegator) {
-      refused[name] = `${claims.sandbox} was made for ${sandbox.delegator} and acts as no person: no one's own secret is given to it`
+      refused.set(name, `${name} is not ${whose === "team" ? "the team's" : `${maker}'s`}: ${NOT_YOURS}`)
       continue
     }
     allowed.push(name)
@@ -108,6 +111,6 @@ export const answerSecretFetch = async (input: SecretFetchInput): Promise<Secret
   }
   return {
     status: 200,
-    body: { secrets, ...(missing.length ? { missing } : {}), ...(Object.keys(refused).length ? { refused } : {}), refreshSeconds: REFRESH_SECONDS },
+    body: { secrets, ...(missing.length ? { missing } : {}), ...(refused.size ? { refused: Object.fromEntries(refused) } : {}), refreshSeconds: REFRESH_SECONDS },
   }
 }

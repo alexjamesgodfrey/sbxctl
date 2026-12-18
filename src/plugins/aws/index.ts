@@ -255,6 +255,14 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             ? { level: "fix", label: `edge CA (does not cover ${missing.join(", ")})`, fix: `sbx init --rotate-ca ${at}` }
             : { level: "ok", label: "edge CA" },
       ]
+      // The one store of sandbox secrets: where they are, and what an edge fetches them from.
+      if (ctx.profile.secretStore) {
+        findings.push(
+          ctx.profile.sandboxUrl
+            ? { level: "ok", label: `sandbox secrets: one store, ${ctx.profile.secretStore}; each edge fetches its own from ${ctx.profile.sandboxUrl}` }
+            : { level: "fix", label: `sandbox secrets: one store, ${ctx.profile.secretStore}`, fix: "an edge fetches its secrets from a control plane, and this profile has none its sandboxes reach: use it through `sbx serve`, or set [control] sandbox_url" },
+        )
+      }
       if (!access) return findings
       if (perPerson && !ctx.profile.sandboxUrl) findings.push({ level: "fix", label: `AWS role per person (${roleFor(ctx)})`, fix: "a role per person needs the profile served by a control plane (`sbx serve`, or [control] sandbox_url): the edge gets each person's identity from it" })
       else if (perPerson) findings.push({ level: "ok", label: `AWS role per person: ${roleFor(ctx)!.split(":role/").pop()}` })
@@ -366,7 +374,12 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       }
       // A CA that can't sign for every domain of the edge: a new sandbox is refused, a wake told.
       if (!ctx.planning && existsSync(caCertificatePath(ctx))) {
-        const missing = uncovered(permittedDomains(readFileSync(caCertificatePath(ctx), "utf8")), edgeDomains(ctx, intercept))
+        let missing: string[] = []
+        try {
+          missing = uncovered(permittedDomains(readFileSync(caCertificatePath(ctx), "utf8")), edgeDomains(ctx, intercept))
+        } catch {
+          // A certificate whose names can't be read constrains nothing that is known here.
+        }
         if (missing.length && ctx.sandbox.firstBoot) throw new Error(rotate(ctx, missing))
         if (missing.length) ctx.say(`warning: ${rotate(ctx, missing)}`)
       }
@@ -413,6 +426,8 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
               ...(perPerson ? (ctx.sandbox.delegated ? {} : { SBX_AWS_ROLE_PER_PERSON: roleFor(ctx)! }) : roleArn ? { AWS_ROLE_ARN: roleFor(ctx)! } : {}),
               // Other services' tokens, by token exchange with the sandbox's identity.
               ...exchangeEnv(ctx, perPerson),
+              // With the one store: which of the secrets it fetches holds its CA.
+              ...(ctx.profile.secretStore ? { SBX_CA_SECRET: caSecret } : {}),
             },
             secrets: [...new Set([caSecret, ...(roleArn || !access ? [] : [secret]), ...more])],
             identityToken: roleArn !== undefined && !perPerson,

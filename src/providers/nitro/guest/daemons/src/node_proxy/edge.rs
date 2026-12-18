@@ -94,7 +94,7 @@ pub async fn handle_mitm_socket(sock: TcpStream, peer_ip: String, state: Arc<Nod
                 // With the one store, its CA is one of the sandbox's secrets: fetched, never in the spec.
                 let Some(ref st) = e.store else { return };
                 if let Err(err) = st.ensure().await { log_line(LOG_P, &format!("sandbox secrets: {err}")); return; }
-                let (Some(cert), Some(key)) = (st.value("SBX_CA_CERT"), st.value("SBX_CA_KEY")) else {
+                let Some((cert, key)) = st.ca() else {
                     log_line(LOG_P, "sandbox secrets: the store gave no CA (SBX_CA_CERT, SBX_CA_KEY): `sbx init` makes it");
                     return;
                 };

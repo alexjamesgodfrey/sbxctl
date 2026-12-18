@@ -3137,8 +3137,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         const given = parseArgs({ args: rest.slice(1), options: { "dry-run": { type: "boolean" }, "keep-copies": { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: false, strict: true })
         const keepCopies = given.values["keep-copies"] === true
         const profile = root.profile(profileName)
-        const store = profile.secretStore
-        if (!store) throw fail(`profile ${profileName} keeps its sandbox secrets with its providers: turn on the one store first (\`${prog} profile set ${profileName} sandbox_secrets.store aws\`), then move them with \`${prog} secret migrate --dry-run\``)
+        // Before the store is turned on, copies may go into it (so that no sandbox finds it empty
+        // when it is); taking them away from the providers waits until it is on.
+        const store = profile.secretStore ?? (keepCopies ? profile.secretStoreAt : undefined)
+        if (!store) {
+          throw fail(
+            profile.secretStoreAt
+              ? `profile ${profileName} does not use the one store of sandbox secrets yet: first copy what its providers keep into it (\`${prog} secret migrate --keep-copies --dry-run\`, then without --dry-run), then turn it on (\`${prog} profile set ${profileName} sandbox_secrets.store aws\`), then move them (\`${prog} secret migrate\`)`
+              : `profile ${profileName} has no one store of sandbox secrets ([sandbox_secrets]): its sandboxes' secrets are its providers'`,
+          )
+        }
         if (served() && !servedAdmin()) throw fail(`moving profile ${profileName}'s secrets is for its admins ([auth] admins)`)
         // A provider another profile uses without the store still gives sandboxes its copies.
         const mine = new Set(providersOf(profile).map((one) => one.description))
@@ -3148,7 +3156,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           let theirs: ProfileConfig
           try {
             theirs = root.profile(other)
-          } catch {
+          } catch (cause) {
+            // One that can't be read here may well use the same provider: its copies stay.
+            if (!keepCopies) throw fail(`profile ${other} can't be read here (${text(cause)}), so whether it still reads these providers' copies is not known: put it right first, or copy them into the store and leave them: \`${prog} secret migrate --keep-copies\``)
             continue
           }
           if (!theirs.secretStore && providersOf(theirs).some((one) => mine.has(one.description))) sharing.push(other)
@@ -3169,13 +3179,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           if (of !== "team") return "person"
           return used.has(name) ? "team" : null
         }
+        // Without the store yet, the providers' own calls are their copies.
         const providers = providersOf(profile).map((def) => ({
           name: def.name,
           within: <A,>(use: (copies: import("./core/migrate-secrets.ts").ProviderCopies) => Promise<A>) =>
             runProvider(
               profileName,
               (provider) => {
-                const copies = provider.providerCopies
+                const copies = provider.providerCopies ?? (provider.secretStore ? undefined : { description: provider.description, ...(provider.listSecrets ? { list: provider.listSecrets } : {}), has: provider.hasSecret, read: provider.readSecret, ...(provider.deleteSecret ? { remove: provider.deleteSecret } : {}) })
                 if (!copies) return Effect.fail(fail(`${def.description} keeps no secrets of its own here`))
                 const run = <B,>(effect: Effect.Effect<B, SbxError>) => Effect.runPromise(effect)
                 return Effect.tryPromise({
@@ -3211,7 +3222,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             }
           }
           if (!report.secrets.length) say(`nothing to move: no provider of ${profileName} keeps a copy of a sandbox secret`)
-          if (report.leftAlone) say(`${report.leftAlone} other secret${report.leftAlone === 1 ? "" : "s"} the providers keep ${report.leftAlone === 1 ? "is" : "are"} not sbx's, and ${verb === "would" ? "would be" : "were"} left as they are`)
+          if (report.leftAlone) say(`${report.leftAlone} other secret${report.leftAlone === 1 ? "" : "s"} the providers keep ${report.leftAlone === 1 ? "is" : "are"} not one this profile uses, and ${verb === "would" ? "would be" : "were"} left as ${report.leftAlone === 1 ? "it is" : "they are"}: ${report.others.join(", ")} (one another profile on the same provider uses is moved by migrating that one)`)
           if (report.unlisted.length) say(`${report.unlisted.join(", ")} can't list what ${report.unlisted.length > 1 ? "they keep" : "it keeps"}: move ${report.unlisted.length > 1 ? "their" : "its"} copies by hand`)
           if (report.dryRun && report.secrets.length) say(`run it without --dry-run to do it`)
         }
