@@ -21,8 +21,11 @@ export interface Layout {
   readonly scale: number
 }
 
-/** The width a tile is drawn at, which the plan's 48 cells have on the stage. */
+/** The size a tile is drawn at, about what the plan's 48 cells have on the stage: a tile is
+ * scaled up only as far as keeps it at least this large where it is drawn, so that its contents
+ * (two rows of marks above a refusal) fit. */
 const TILE_W = 180
+const TILE_H = 131
 /** The most a tile is shown at, however few cells there are. */
 const MOST_W = 320
 
@@ -68,7 +71,7 @@ export const layoutOf = (model: RunModel): Layout => {
       tiles.set(`${p.id}/${s.id}`, { x: bx + pw * tw + gap + (si % cols) * (tw + gap), y: by + Math.floor(si / cols) * (th + gap), w: tw, h: th }),
     )
   })
-  return { tiles, providers: provs, scale: Math.max(1, tw / TILE_W) }
+  return { tiles, providers: provs, scale: Math.max(1, Math.min(tw / TILE_W, th / TILE_H)) }
 }
 
 /** Where a point of the stage is: a cell, a provider, or nothing. */

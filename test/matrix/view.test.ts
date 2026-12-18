@@ -98,4 +98,18 @@ describe("the grid", () => {
         rects.forEach((a, i) => rects.slice(i + 1).forEach((b) => expect(overlap(a, b)).toBe(false)))
       }
   })
+
+  test("a tile scaled up still has the room it is drawn for: two rows of marks above a refusal", () => {
+    for (const providers of [1, 2, 3, 4, 5])
+      for (const stacks of [1, 3, 5, 12]) {
+        const grid = gridOf(providers, stacks)
+        if (grid.scale === 1) continue
+        for (const r of grid.tiles.values()) {
+          expect(r.w / grid.scale).toBeGreaterThanOrEqual(180 - 1e-9)
+          expect(r.h / grid.scale).toBeGreaterThanOrEqual(131 - 1e-9)
+        }
+      }
+    // Two providers' twelve stacks are wide and short: drawn at their size, not scaled.
+    expect(gridOf(2, 12).scale).toBe(1)
+  })
 })
