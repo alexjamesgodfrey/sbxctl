@@ -347,7 +347,8 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
         const me = account()
         const maker = account(sandbox.owner || me)
         // With the one store: the token the maker kept there (`sbx github token`), nothing of a machine.
-        if (inStore(ctx)) return planning || (await ctx.provider.hasSecret(personSecret(maker))) ? [personSecret(maker)] : []
+        // Named whether or not it is kept yet: one kept later reaches a sandbox already awake.
+        if (inStore(ctx)) return [personSecret(maker)]
         // Whoever brings their sandbox up from their own machine keeps their token up to date.
         const stored = !planning && maker === me ? await storeMine(ctx) : null
         const sec = personSecret(maker)

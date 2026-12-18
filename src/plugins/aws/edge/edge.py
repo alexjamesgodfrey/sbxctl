@@ -967,6 +967,8 @@ class Gateway:
             if auth:
                 swapped, person = github_auth(auth)
                 if person and not swapped:
+                    if STORE is not None and STORE.on and person == self.exchanges.owner:
+                        return web.Response(status=403, text=f"sbx edge: you keep no GitHub token for your sandboxes yet: keep a fine-grained one with `sbx github token --stdin` (on your machine); this sandbox picks it up within minutes\n")
                     return web.Response(status=403, text=f"sbx edge: no GitHub token for {person} here: {NOT_YOUR_SANDBOX}\n")
                 if swapped:
                     for k in list(out):

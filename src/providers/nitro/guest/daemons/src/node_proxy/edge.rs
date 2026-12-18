@@ -223,6 +223,10 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
         if !auth.is_empty() {
             let (swapped, person) = edge.github_auth(auth);
             if let (Some(p), None) = (person, &swapped) {
+                if edge.store.is_some() && edge.owner.as_deref() == Some(p.as_str()) {
+                    send_plain(stream, 403, "sbx edge: you keep no GitHub token for your sandboxes yet: keep a fine-grained one with `sbx github token --stdin` (on your machine); this sandbox picks it up within minutes\n").await;
+                    return Err(());
+                }
                 send_plain(stream, 403, &format!("sbx edge: no GitHub token for {p} here: {NOT_YOUR_SANDBOX}\n")).await;
                 return Err(());
             }

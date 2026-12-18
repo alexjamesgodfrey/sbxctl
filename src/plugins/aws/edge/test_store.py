@@ -180,6 +180,17 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 503)
         self.assertIn("no header can carry", said)
 
+    async def test_a_maker_with_no_token_kept_is_told_how_to_keep_one(self) -> None:
+        self.world.token = ""
+        await self.edge.STORE.first(self.gw.session)
+        self.edge.STORE.secrets.pop("sbx-github-ada")
+        status, said = await self.send("api.github.com", "Bearer sbx-gh-ada")
+        self.assertEqual(status, 403)
+        self.assertIn("sbx github token --stdin", said)
+        # Someone else's placeholder is still not theirs to use here.
+        status, said = await self.send("api.github.com", "Bearer sbx-gh-bo")
+        self.assertIn("a sandbox acts as its maker only", said)
+
     async def test_no_secret_no_header(self) -> None:
         # Nothing fetched yet: the rule's secret is not here, and nothing is sent without it.
         status, said = await self.send("api.linear.app")

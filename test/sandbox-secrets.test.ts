@@ -503,7 +503,9 @@ describe("GitHub with the store", () => {
     await store.put("sbx-github-ada", { SBX_GH_TOKEN_ADA: "github_pat_fine" })
     const ask = (ctx.registry.edge.secrets as Array<(s: unknown, p: boolean) => Promise<ReadonlyArray<string>>>)[0]!
     expect(await ask({ name: "api", owner: "ada" }, false)).toEqual(["sbx-github-ada"])
-    expect(await ask({ name: "api", owner: "bo" }, false)).toEqual([])
+    // Named before it is kept, too: one kept later reaches a sandbox already awake (the control
+    // plane says it is missing until then).
+    expect(await ask({ name: "api", owner: "bo" }, false)).toEqual(["sbx-github-bo"])
     expect(await ask({ name: "api", owner: "ada", delegated: "ci" }, false)).toEqual([])
     // doctor: when it runs out.
     await store.put("sbx-github-ada", { SBX_GH_TOKEN_ADA: "x", EXPIRES_AT: "2027-01-05T00:00:00.000Z" })

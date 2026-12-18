@@ -187,10 +187,10 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx update`, `sbx uninstall` | update or remove sbx itself. Only when the person asks |
 
 A profile's plugins add more, there only while the plugin is on (`pluginCommands` in `sbx commands
---json`): `sbx ssh NAME -- COMMAND`, `sbx secret github` and the other credentials,
+--json`): `sbx ssh NAME -- COMMAND`, `sbx secret github` and other credentials, `sbx github token`,
 `sbx sessions search QUERY` (what agents said in earlier sandboxes), `sbx runs ls`, `sbx board`,
 `sbx browse`, `sbx telemetry`, `sbx init`; and `sbx image bake` and `sbx reserve`, which cost
-money and are the person's decision (`sbx skill show images`). Each is in `sbx skill show
+money: the person's decision (`sbx skill show images`). Each is in `sbx skill show
 commands`.
 
 ## Common tasks
