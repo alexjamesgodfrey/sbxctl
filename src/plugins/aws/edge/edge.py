@@ -877,6 +877,12 @@ class Gateway:
             connector=TCPConnector(limit=256, ttl_dns_cache=60),
             timeout=ClientTimeout(total=None, sock_connect=30),
             auto_decompress=False,
+            # Nothing it reads itself (the store, identity tokens, STS, token exchanges) is
+            # decompressed (auto_decompress is off, for what it passes through), so it asks for
+            # none: aiohttp would otherwise send "gzip, deflate", and a CDN in front of the
+            # control plane (CloudFront) answers that compressed, which r.text() can't read. A
+            # request it passes on keeps the Accept-Encoding the sandbox's client sent.
+            headers={"Accept-Encoding": "identity"},
         )
 
     async def handle(self, request: web.Request) -> web.StreamResponse:

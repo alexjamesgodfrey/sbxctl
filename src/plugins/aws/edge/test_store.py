@@ -39,6 +39,8 @@ class World:
         self.seen: list[dict] = []
         self.refuse: set[str] = set()
         self.status = 200
+        # As CloudFront does in front of the control plane: a client that accepts gzip gets it.
+        self.compress = False
 
     async def secrets(self, request: web.Request) -> web.Response:
         self.asks.append({"auth": request.headers.get("Authorization"), "body": await request.json()})
@@ -46,7 +48,7 @@ class World:
             return web.json_response({"error": "not the edge"}, status=401)
         if self.status != 200:
             return web.json_response({"error": "ada may no longer use profile team"}, status=self.status)
-        return web.json_response({
+        answer = web.json_response({
             "secrets": {
                 "sbx-github-ada": {"SBX_GH_TOKEN_ADA": self.token, "SBX_GH_LOGIN_ADA": "ada-gh"},
                 "p.ada.linear": {"LINEAR_KEY": self.key},
@@ -56,6 +58,10 @@ class World:
             "missing": ["sbx-gone"],
             "refreshSeconds": 300,
         })
+        self.asks[-1]["accept_encoding"] = request.headers.get("Accept-Encoding")
+        if self.compress and "gzip" in (request.headers.get("Accept-Encoding") or ""):
+            answer.enable_compression(web.ContentCoding.gzip)
+        return answer
 
     async def upstream(self, request: web.Request) -> web.Response:
         auth = request.headers.get("Authorization")
@@ -128,6 +134,13 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not kept: sbx-gone", said)
         self.assertNotIn("github_pat_first", said)
         self.assertNotIn("lin-1", said)
+
+    async def test_a_control_plane_behind_a_compressing_cdn_is_read(self) -> None:
+        # The edge reads what it fetches itself as text, undecompressed: it must not ask for gzip.
+        self.world.compress = True
+        await self.edge.STORE.first(self.gw.session)
+        self.assertEqual(self.world.asks[0]["accept_encoding"], "identity")
+        self.assertEqual(self.edge.secret_value("SBX_GH_TOKEN_ADA"), "github_pat_first")
 
     async def test_the_makers_github_token_is_swapped_in_and_a_visitors_refused(self) -> None:
         await self.edge.STORE.first(self.gw.session)
