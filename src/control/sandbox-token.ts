@@ -25,12 +25,21 @@ export interface SandboxTokenClaims {
   readonly bootId: string
   /** What the token is for, when not the sandbox's own: "edge" for the edge sidecar's. */
   readonly use?: string
+  /**
+   * An edge token's: the sandbox secrets its edge may fetch from the control plane, each the
+   * maker's own or the team's (`[sandbox_secrets] store`, control/sandbox-secrets.ts). Said by the
+   * control plane at boot, from the sandbox's spec, and signed with the rest.
+   */
+  readonly secrets?: Readonly<Record<string, SecretWhose>>
   readonly iat: number
   readonly exp: number
 }
 
 /** The `use` of the edge sidecar's token. */
 export const EDGE_USE = "edge"
+
+/** Whose a secret an edge may fetch is: the sandbox's maker's own, or the team's. */
+export type SecretWhose = "maker" | "team"
 
 const MIN_KEY_LENGTH = 16
 
@@ -86,8 +95,11 @@ export const signSandboxToken = (
     readonly owner: string
     readonly bootId: string
     readonly use?: string
+    readonly secrets?: Readonly<Record<string, SecretWhose>>
     readonly ttlSeconds?: number
     readonly nowSeconds?: number
+    /** When it runs out, in place of `ttlSeconds` (a token signed again with more claims). */
+    readonly expSeconds?: number
   },
   key?: string,
 ): string => {
@@ -103,8 +115,9 @@ export const signSandboxToken = (
     owner: input.owner,
     bootId: input.bootId,
     ...(input.use ? { use: input.use } : {}),
+    ...(input.secrets ? { secrets: { ...input.secrets } } : {}),
     iat,
-    exp: iat + ttl,
+    exp: input.expSeconds ?? iat + ttl,
   }
   const payload = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url")
   const body = `v1.${payload}`
@@ -154,6 +167,13 @@ export const verifySandboxToken = (token: string, key?: string, nowSeconds?: num
   ) {
     return null
   }
+  const secrets = obj.secrets
+  if (
+    secrets !== undefined &&
+    (typeof secrets !== "object" || secrets === null || Array.isArray(secrets) || Object.values(secrets).some((whose) => whose !== "maker" && whose !== "team"))
+  ) {
+    return null
+  }
 
   const now = nowSeconds ?? Date.now() / 1000
   if (obj.exp <= now) return null
@@ -164,7 +184,18 @@ export const verifySandboxToken = (token: string, key?: string, nowSeconds?: num
     owner: obj.owner,
     bootId: obj.bootId,
     ...(typeof obj.use === "string" ? { use: obj.use } : {}),
+    ...(secrets ? { secrets: secrets as Record<string, SecretWhose> } : {}),
     iat: obj.iat,
     exp: obj.exp,
   }
+}
+
+/**
+ * An edge token signed again with the sandbox secrets its edge may fetch (`secrets`), the rest as
+ * it was. Done where the sandbox's spec is made, which is what says which secrets those are.
+ */
+export const sealEdgeSecrets = (token: string, secrets: Readonly<Record<string, SecretWhose>>, key?: string): string => {
+  const claims = verifySandboxToken(token, key)
+  if (!claims || claims.use !== EDGE_USE) throw new Error("only an edge token is given the secrets its edge may fetch")
+  return signSandboxToken({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner, bootId: claims.bootId, use: EDGE_USE, secrets, nowSeconds: claims.iat, expSeconds: claims.exp }, key)
 }

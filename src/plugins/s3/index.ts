@@ -473,6 +473,8 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     kind: "client",
     register: (ctx) => {
       if (!ctx.registry.clientPorts.some((port) => port.name === "t3")) throw new Error("s3: needs the T3 server in sandboxes: [t3] enabled = true")
+      // Read here, where the credentials are, and given to no sandbox.
+      ;(ctx.registry.usedSecrets ??= []).push(secretName)
       ctx.registry.t3ReleaseBaseUrl = releaseBaseUrl
       // The tunnel S3 Connect gives the sandbox's T3 server: an address any machine reaches it at
       // (plugins/t3-link links T3 servers through it). Its name comes once the tunnel connects,

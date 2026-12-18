@@ -205,6 +205,23 @@ export interface SandboxProviderShape {
   readonly deleteSecret?: (name: string) => Effect.Effect<boolean, SbxError>
   /** Read a named secret back, by running a throwaway instance that has it. */
   readonly readSecret: (name: string) => Effect.Effect<Readonly<Record<string, string>>, SbxError>
+  /** The names of the secrets it keeps (for `sbx secret migrate`). Left out by one that can't say. */
+  readonly listSecrets?: Effect.Effect<ReadonlyArray<string>, SbxError>
+  /** Whether a secret is kept, and when what it holds runs out when it says (its EXPIRES_AT key,
+   * which is not itself secret). Only where the one store keeps sandbox secrets (secrets/store.ts),
+   * and through a control plane that has it. */
+  readonly describeSecret?: (name: string) => Effect.Effect<{ readonly has: boolean; readonly expires?: string }, SbxError>
+  /** The one store of sandbox secrets, when the profile has one (`[sandbox_secrets] store`):
+   * then the secret calls above are the store's, and nothing is kept with the provider. */
+  readonly secretStore?: import("../secrets/store.ts").SandboxSecretStore
+  /** With a store: the provider's own secret calls, for moving what it kept into the store. */
+  readonly providerCopies?: {
+    readonly description: string
+    readonly list?: Effect.Effect<ReadonlyArray<string>, SbxError>
+    readonly has: (name: string) => Effect.Effect<boolean, SbxError>
+    readonly read: (name: string) => Effect.Effect<Readonly<Record<string, string>>, SbxError>
+    readonly remove?: (name: string) => Effect.Effect<boolean, SbxError>
+  }
   /**
    * The identity a sidecar presents to third parties (capability `sidecars.identity`): the OIDC
    * issuer and the subject patterns that match this profile's sidecar named `sidecar`.
@@ -230,6 +247,8 @@ export interface ProviderDefinition {
    * in every way but where they come from, and run on this provider.
    */
   readonly commands?: ReadonlyArray<PluginCommand>
+  /** With the one store of sandbox secrets: the provider as it is without it (secrets/store.ts). */
+  readonly unstored?: ProviderDefinition
 }
 
 export const fail = (message: string, cause?: unknown) => new SbxError({ message, cause })

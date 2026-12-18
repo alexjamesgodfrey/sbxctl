@@ -644,6 +644,12 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             ),
           ),
 
+        // Every secret of the environment, by name (`sbx secret migrate` moves sbx's own into the store).
+        listSecrets: attempt("listing secrets", async () => {
+          const found = await (await client()).cpClient.secretList({ environmentName: environment, pagination: undefined })
+          return found.items.map((item) => item.label).filter(Boolean).sort()
+        }),
+
         // Secrets can't be read through the API: start two small Modal Sandboxes in parallel and
         // diff the variables the secret adds, caching the result for the process's lifetime.
         readSecret: (name) =>

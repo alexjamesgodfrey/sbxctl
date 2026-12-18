@@ -198,7 +198,12 @@ There, `instance.exec` and `instance.connectToken` go through the control plane,
 reachable (`sidecarExec` is refused: it holds the credentials themselves), and
 `ctx.provider.putSecret` keeps a secret only when it is the person's own: a name the plugin
 declared in `registry.personSecrets` (a function from the person's account name to the secret's
-name), or one under `p.<account>.`. On the control plane a hook finds out about the person it acts
+name), or one under `p.<account>.`. With the one store of sandbox secrets
+(`[sandbox_secrets] store`, [README](../README.md#sandbox-secrets-in-one-store)) the same calls
+keep, look for and read the secret in the store, and the provider keeps none: write a plugin the
+same way either way. `ctx.profile.secretStore` says that the profile has one, and
+`ctx.provider.describeSecret(name)` whether one is kept and when it runs out (an `EXPIRES_AT` key in
+it, an ISO time, which is not itself secret). On the control plane a hook finds out about the person it acts
 for from `servedPerson()` (their key and git name, as their machine sent them) and `account()`,
 never from the machine it runs on: `served()` says that it is a control plane's own. So: what
 needs the profile's credentials goes in `admit`, what is this machine's goes in `ready`, and a
@@ -264,8 +269,8 @@ this way, except Tailscale.
 | Field | Merged how | Needs capability |
 | --- | --- | --- |
 | `env` | one object; on a clash the later plugin wins | |
-| `egress` | appended. A rule is `{ domain, headers, secret? }`: set `headers` on HTTPS requests to `domain`. `$NAME` in a header value is a key of the provider secret `secret`. | `egress.headerInjection` (and `secrets`) |
-| `sidecars` | appended. A sidecar is `{ name, image, command, env?, secrets?, identityToken?, memoryMiB, ports? }`: a container next to the sandbox, reachable from it by `name`, with an image of its own (`{ base, steps }`) and secrets only it sees. Name the TCP `ports` the sandbox reaches it on: on exe.dev a sidecar is a VM of its own, and the provider carries the connections to those ports (it refuses a sidecar that names none). | `sidecars`; `sidecars.identity` for `identityToken` |
+| `egress` | appended. A rule is `{ domain, headers, secret? }`: set `headers` on HTTPS requests to `domain`. `$NAME` in a header value is a key of the provider secret `secret`. With the one store of sandbox secrets a rule with a secret is the edge's, which adds its headers itself. | `egress.headerInjection` (and `secrets`) |
+| `sidecars` | appended. A sidecar is `{ name, image, command, env?, secrets?, identityToken?, memoryMiB, ports? }`: a container next to the sandbox, reachable from it by `name`, with an image of its own (`{ base, steps }`) and secrets only it sees (with the one store of sandbox secrets, only the edge is given any: it fetches them from the control plane, and another sidecar that names one is refused). Name the TCP `ports` the sandbox reaches it on: on exe.dev a sidecar is a VM of its own, and the provider carries the connections to those ports (it refuses a sidecar that names none). | `sidecars`; `sidecars.identity` for `identityToken` |
 | `runtime` | `"vm"` wins over anything else | `runtime.vm` |
 | `volumes` | appended. A mount is `{ name, mountPath, readOnly?, subPath? }`: a persistent volume of the provider's, by name, at an absolute path in the sandbox, optionally only one directory of it (`subPath: "users/ada"`). Two volumes at one path are refused, with both plugins named. | `volumes` |
 | `ports`, `inboundCidrs` | appended: ports the provider publishes, and who may connect | `tunnels` |

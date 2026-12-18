@@ -3132,6 +3132,91 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     // A secret kept with the profile's provider: a person's own (`p.<account>.NAME`), or with
     // --team one for everyone. Anything else after `secret` is a plugin's (`secret github`).
     case "secret": {
+      // What each provider kept, moved into the one store of sandbox secrets, and taken away there.
+      if (rest[0] === "migrate") {
+        const given = parseArgs({ args: rest.slice(1), options: { "dry-run": { type: "boolean" }, "keep-copies": { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: false, strict: true })
+        const keepCopies = given.values["keep-copies"] === true
+        const profile = root.profile(profileName)
+        const store = profile.secretStore
+        if (!store) throw fail(`profile ${profileName} keeps its sandbox secrets with its providers: turn on the one store first (\`${prog} profile set ${profileName} sandbox_secrets.store aws\`), then move them with \`${prog} secret migrate --dry-run\``)
+        if (served() && !servedAdmin()) throw fail(`moving profile ${profileName}'s secrets is for its admins ([auth] admins)`)
+        // A provider another profile uses without the store still gives sandboxes its copies.
+        const mine = new Set(providersOf(profile).map((one) => one.description))
+        const sharing: string[] = []
+        for (const other of root.names) {
+          if (other === profileName) continue
+          let theirs: ProfileConfig
+          try {
+            theirs = root.profile(other)
+          } catch {
+            continue
+          }
+          if (!theirs.secretStore && providersOf(theirs).some((one) => mine.has(one.description))) sharing.push(other)
+        }
+        if (sharing.length && !keepCopies) {
+          throw fail(`profile${sharing.length > 1 ? "s" : ""} ${sharing.join(", ")} use${sharing.length > 1 ? "" : "s"} the same provider without the one store, and ${sharing.length > 1 ? "their" : "its"} sandboxes still read the copies this would take away: turn the store on for ${sharing.length > 1 ? "them" : "it"} first (\`${prog} profile set NAME sandbox_secrets.store aws\`), or copy them into the store and leave them there for now: \`${prog} secret migrate --keep-copies\``)
+        }
+        const { migrateSecrets } = await import("./core/migrate-secrets.ts")
+        const { secretOwner } = await import("./core/plugin.ts")
+        const { personSecret } = await import("./plugins/github/index.ts")
+        const { account } = await import("./core/shared.ts")
+        // The team's that sbx uses: what sandboxes are given, and what plugins read where the
+        // credentials are (S3 Connect's link secret).
+        const used = new Set([...(await engine((e) => Effect.promise(() => e.edgeSecretNames()))), ...(await engine((e) => Effect.succeed(e.context.registry.usedSecrets ?? [])))])
+        const personal = await engine((e) => Effect.succeed([...(e.context.registry.personSecrets ?? []), personSecret]))
+        const whose = (name: string): "team" | "person" | null => {
+          const of = secretOwner(name, account(), personal)
+          if (of !== "team") return "person"
+          return used.has(name) ? "team" : null
+        }
+        const providers = providersOf(profile).map((def) => ({
+          name: def.name,
+          within: <A,>(use: (copies: import("./core/migrate-secrets.ts").ProviderCopies) => Promise<A>) =>
+            runProvider(
+              profileName,
+              (provider) => {
+                const copies = provider.providerCopies
+                if (!copies) return Effect.fail(fail(`${def.description} keeps no secrets of its own here`))
+                const run = <B,>(effect: Effect.Effect<B, SbxError>) => Effect.runPromise(effect)
+                return Effect.tryPromise({
+                  try: () =>
+                    use({
+                      ...(copies.list ? { list: () => run(copies.list!) } : {}),
+                      read: (name: string) => run(copies.read(name)),
+                      ...(copies.remove ? { remove: (name: string) => run(copies.remove!(name)) } : {}),
+                    }),
+                  catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
+                })
+              },
+              def.name,
+            ),
+        }))
+        const drops = await engine((e) => Effect.succeed(e.context.registry.migrateDrop ?? []))
+        const drop = { applies: (name: string) => drops.some((one) => one.applies(name)), why: (name: string, values: Readonly<Record<string, string>>) => drops.map((one) => (one.applies(name) ? one.why(name, values) : null)).find(Boolean) ?? null }
+        const report = await migrateSecrets({ store, providers, whose, drop, dryRun: given.values["dry-run"] === true, keepCopies })
+        if (given.values.json) printJson({ profile: profileName, ...report })
+        else {
+          const verb = report.dryRun ? "would" : "did"
+          for (const one of report.secrets) {
+            const where = one.providers.join(", ")
+            if (one.error) say(`${one.name}: left where it was (${where}): ${one.error}`)
+            else {
+              const what =
+                one.action === "moved" ? `moved into the store from ${where}`
+                : one.action === "in store" ? "already in the store"
+                : one.action === "would move" ? `would move into the store from ${where}`
+                : one.action === "would keep the store's" ? "the store already has it; would keep the store's"
+                : `${one.action === "dropped" ? "not kept in the store" : "would not be kept in the store"}: ${one.reason}`
+              say(`${one.name} (${one.whose === "person" ? "a person's" : "the team's"}): ${what}${one.removed.length ? `; ${report.dryRun ? "would take away" : "took away"} the copy with ${one.removed.join(", ")}` : report.keepCopies ? `; the copy with ${where} is left there` : ""}`)
+            }
+          }
+          if (!report.secrets.length) say(`nothing to move: no provider of ${profileName} keeps a copy of a sandbox secret`)
+          if (report.leftAlone) say(`${report.leftAlone} other secret${report.leftAlone === 1 ? "" : "s"} the providers keep ${report.leftAlone === 1 ? "is" : "are"} not sbx's, and ${verb === "would" ? "would be" : "were"} left as they are`)
+          if (report.unlisted.length) say(`${report.unlisted.join(", ")} can't list what ${report.unlisted.length > 1 ? "they keep" : "it keeps"}: move ${report.unlisted.length > 1 ? "their" : "its"} copies by hand`)
+          if (report.dryRun && report.secrets.length) say(`run it without --dry-run to do it`)
+        }
+        return report.secrets.some((one) => one.error) ? 1 : 0
+      }
       if (rest[0] !== "set" && rest[0] !== "has" && rest[0] !== "rm") break
       const given = parseArgs({ args: rest.slice(1), options: { team: { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: true, strict: true })
       const [secretName, ...more] = given.positionals
@@ -3145,12 +3230,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       // reads its secrets where it runs, so one kept with only the first is missing on the others.
       const profile = root.profile(profileName)
       const known = providersOf(profile)
-      const targets = asked !== undefined ? known.filter((p) => p.name === asked) : known
+      // With the one store of sandbox secrets it is kept there, once, whichever provider a sandbox runs on.
+      const store = profile.secretStore
+      const targets = store ? known.slice(0, 1) : asked !== undefined ? known.filter((p) => p.name === asked) : known
       const onEach = async <A>(act: (provider: Engine["context"]["provider"]) => Promise<A>) => {
         const done: Array<{ provider: string; description: string; value: A }> = []
         for (const target of targets) {
           const value = await engine((e) => Effect.tryPromise({ try: () => act(e.context.provider), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }), target.name)
-          done.push({ provider: target.name, description: target.description, value })
+          done.push(store ? { provider: "store", description: store.description, value } : { provider: target.name, description: target.description, value })
         }
         return done
       }

@@ -344,6 +344,12 @@ export interface Registry {
     secrets: Array<(sandbox: SandboxInfo, planning: boolean) => Promise<ReadonlyArray<string>>>
     /** Services whose tokens the edge gets for the sandbox by token exchange (see EdgeExchange). */
     exchanges: EdgeExchange[]
+    /** With the one store of sandbox secrets: of these domains, the ones the edge's CA can't sign
+     * for (set by the plugin that runs the edge). */
+    uncovered?: (domains: ReadonlyArray<string>) => ReadonlyArray<string>
+    /** With the one store of sandbox secrets: the domains of the profile's header rules with a
+     * secret, which the edge then adds itself (set by the engine; its CA must cover them). */
+    headerDomains?: () => Promise<ReadonlyArray<string>>
   }
   /**
    * The provider secrets that are one person's own, by their account name: what a plugin keeps
@@ -352,6 +358,19 @@ export interface Registry {
    * by a registry that names none.
    */
   personSecrets?: Array<(account: string) => string>
+  /**
+   * Secrets the team keeps that a plugin reads itself, where the profile's credentials are (S3
+   * Connect's link secret), and that no sandbox is given: with the one store of sandbox secrets
+   * they are kept there too, and `sbx secret migrate` moves them. A sandbox's own are known from
+   * its spec. A name with `{person}` is each person's.
+   */
+  usedSecrets?: string[]
+  /**
+   * For `sbx secret migrate`: a provider's copy that is not to go into the one store as it is
+   * (a person's GitHub token that is not a fine-grained one, which they replace): why, or null.
+   * `applies` says which names it looks at; those copies are read to decide.
+   */
+  migrateDrop?: Array<{ readonly applies: (name: string) => boolean; readonly why: (name: string, values: Readonly<Record<string, string>>) => string | null }>
   /** Optional GitHub token reader for control-plane/host pre-checks (e.g. live remote SHA lookup).
    * Must resolve quickly or return null without blocking boot. */
   githubToken?: (sandbox: SandboxInfo) => Promise<string | null>
@@ -390,6 +409,23 @@ export const ownSecret = (account: string, name: string) => `p.${account}.${name
  * (`sbx secret set linear`).
  */
 export const secretOf = (name: string, account: string) => name.replaceAll("{person}", account)
+
+/**
+ * Whose a sandbox secret is, for a sandbox `maker` made: "maker" (theirs, `p.<maker>.NAME` or a
+ * name a plugin gives each person, such as their GitHub token's), "team" (no person's), or the
+ * other person whose it is, which no one else's sandbox is ever given.
+ */
+export const secretOwner = (name: string, maker: string, personSecrets: ReadonlyArray<(account: string) => string> = []): "maker" | "team" | { readonly other: string } => {
+  const whose = (person: string) => (person === maker ? "maker" : { other: person })
+  if (name.startsWith("p.")) return whose(name.split(".")[1] ?? "")
+  for (const of of personSecrets) {
+    const prefix = of("")
+    if (!prefix || !name.startsWith(prefix)) continue
+    const person = name.slice(prefix.length)
+    if (person && of(person) === name) return whose(person)
+  }
+  return "team"
+}
 
 // ---------------------------------------------------------------- contexts
 
@@ -526,6 +562,9 @@ export interface ProviderAccess {
   readonly deleteSecret?: (name: string) => Promise<boolean>
   /** Read a named secret back, by running a throwaway instance that has it. */
   readonly readSecret: (name: string) => Promise<Readonly<Record<string, string>>>
+  /** With the one store of sandbox secrets: whether one is kept, and when it runs out when it
+   * says (its EXPIRES_AT key). Never its value. */
+  readonly describeSecret?: (name: string) => Promise<{ readonly has: boolean; readonly expires?: string }>
   /** The identity a sidecar presents to third parties (capability `sidecars.identity`). */
   readonly identity: (sidecar: string) => Promise<{ readonly issuer: string; readonly audience: string; readonly subjects: ReadonlyArray<string>; readonly account: string }>
 }
@@ -561,6 +600,9 @@ export interface ProfileContext {
     /** Where a sandbox's own sbx reaches the control plane (`[control] sandbox_url`, else
      * `[control] url`, else SBX_SANDBOX_CONTROL_URL where it is booted); none: it reaches none. */
     readonly sandboxUrl?: string
+    /** The one store of its sandbox secrets, for people (`[sandbox_secrets] store`): then no
+     * provider keeps a secret, and the edge fetches what its sandbox needs from the control plane. */
+    readonly secretStore?: string
   }
   readonly settings: CoreSettings
   readonly provider: ProviderAccess

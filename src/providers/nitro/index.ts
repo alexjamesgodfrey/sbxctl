@@ -178,6 +178,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     putSecret: (name, values) => attempt(`secret ${name}`, () => aws.putSecret(name, values)),
     deleteSecret: (name) => attempt(`removing secret ${name}`, () => aws.deleteSecret(name)),
     readSecret: (name) => attempt(`reading secret ${name}`, () => aws.readSecret(name)),
+    listSecrets: attempt("listing secrets", () => aws.listSecrets()),
     identity: (sidecar) => attempt("identity", () => cluster.identity(sidecar)),
   }
 

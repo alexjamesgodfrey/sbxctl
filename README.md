@@ -81,7 +81,7 @@ one, and everything that touches credentials or the network comes from it:
 | State provider: where a [shared](#shared-sandboxes) profile keeps its sandboxes, for everyone | `[profiles.P.state] provider` (`"aws"` or `"cloudflare"`); none for a profile whose sandboxes are each machine's own |
 | Plugins | the profile's sections in `config.toml`, or its `plugins` list in `sbxctl.config.ts` |
 | AWS role | `sbx aws-setup -p P --aws-profile X`: Modal OIDC provider + role `sbx-P` in that account |
-| GitHub token, OpenAI key, edge CA key | Modal Secrets in that profile's Modal environment (`sbx secret github -p P`, `sbx init -p P`) |
+| GitHub token, OpenAI key, edge CA key | Modal Secrets in that profile's Modal environment (`sbx secret github -p P`, `sbx init -p P`); or, with [one store](#sandbox-secrets-in-one-store), AWS Secrets Manager only |
 | Network | `[tailscale] enabled` (tag `tag:P-sandbox`, names `P-<name>`) or `[ssh] enabled` (host `sbx-<name>`) |
 | Setup scripts, edge CA certificate | `~/.config/sbx/profiles/P/`: `setup.sh`, one per repo in `repos/<repo>/setup.sh` (optional), `edge-ca.crt` |
 | Repo panes | `[profiles.P.repo.<repo>] panes` (optional) |
@@ -641,6 +641,7 @@ What changes with it:
   admin keeps. Nobody reads a secret back, and the sidecar that holds them at a sandbox's edge is
   not reachable from a person's machine. Inside one sandbox people are still not kept apart: use
   separate sandboxes for that.
+- **All of them in one store, if you like** ([below](#sandbox-secrets-in-one-store)).
 - **Settings change on the control plane, with no file edited and nothing deployed.** `sbx profile
   set NAME SECTION.KEY VALUE`, for a profile that comes from a control plane, is kept there in the
   profile's `[state]`. What is a person's own (their model proxy, their apps, their commit author)
@@ -805,6 +806,52 @@ token() { curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "
 token | sbx login https://sbx.example.com --token-stdin    # once: the control plane hands over its profiles
 SBX_TOKEN=$(token) sbx up nightly -p jobs --no-open --json
 ```
+
+
+### Sandbox secrets in one store
+
+Without it, each of a profile's providers keeps its own copy of every secret its sandboxes use (a
+person's GitHub token, `p.<person>.NAME`, a header rule's secret, the edge's CA) and gives it to the
+sandbox's edge itself: a Modal secret in the profile's Modal environment, an AWS secret
+`sbx/secret/NAME` for Nitro. Anyone who can read the provider's secrets can read them, and each
+has several copies. With the one store they are kept once, in AWS Secrets Manager, and nowhere else:
+
+```toml
+[profiles.app.sandbox_secrets]
+store = "aws"          # "": each provider keeps its own copy, as before
+region = ""            # "": [secrets] region, else us-west-2
+prefix = "sbx/store/"  # each secret is sbx/store/NAME; the control plane's role may use these, and need no other
+```
+
+- **Only the control plane reads or writes it.** `sbx secret set`, `sbx secret github`, `sbx init`
+  and the rest keep their secret there, through the control plane; no provider is given a copy.
+- **The edge fetches what its sandbox needs** when it starts, from the control plane
+  (`POST /v1/sandbox/secrets`), with a token of its own that the control plane signed when it made
+  the sandbox's spec and that names those secrets, each the maker's own or the team's. It keeps
+  them in memory only, never in the sandbox, a file or a log, and fetches them again every few
+  minutes and when a service refuses what it added, so that a rotated one is used. The headers of
+  rules with a secret (GitHub's token for the profile, `[[egress.header]]`, a model key) are added
+  by the edge itself, so the edge's CA must sign for their hosts: `sbx doctor` says when to
+  `sbx init --rotate-ca`. On AWS Nitro the node proxy does the same.
+- **A sandbox acts as its maker only.** On every fetch the control plane checks the edge's token,
+  that the sandbox is still there and awake, that each secret is one its spec named, the maker's
+  own or the team's and never another person's, and that the maker may still use the profile. A
+  sandbox made for a delegator is given none of a person's. Someone let in to another's sandbox is
+  given nothing of their own there, and the edge tells them to use a sandbox of their own.
+- **GitHub per person with fine-grained tokens.** With `[github] per_person`, each person keeps a
+  fine-grained personal access token (`pbpaste | sbx github token --stdin -p app`): only the
+  repos and permissions they chose (Contents, Pull requests and Issues read and write, Workflows if
+  they change them, Metadata read), and an expiry. A classic token or `gh auth token`'s is refused,
+  saying how to make one. Nothing of a person's machine is read. `sbx doctor` says when theirs runs
+  out, and the edge logs it as GitHub says so.
+- **Moving what the providers kept.** `sbx secret migrate -p app --dry-run` says what it would move:
+  each provider's copy of a person's own secret or one the profile's sandboxes use. Without
+  `--dry-run` (an admin) it puts each in the store (keeping the store's value where it has one)
+  and takes the provider's copy away; anything else a provider keeps is left alone. Run it again
+  and it finds nothing. A person's GitHub token that is not a fine-grained one is not kept: they
+  keep a new one. It is refused while another profile uses the same provider without the store,
+  whose sandboxes still read those copies; `--keep-copies` copies them into the store meanwhile and
+  leaves the providers' copies, for a profile turned on before the others.
 
 ### Published ports
 

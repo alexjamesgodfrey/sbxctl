@@ -50,6 +50,7 @@ export const TRANSPORT_ROUTES: Readonly<Record<string, string>> = {
   "/.well-known/jwks.json": "the keys sandbox identity tokens are signed with, for that service to check them",
   "/v1/telemetry/report": "what a sandbox reports of itself, with its own token (not a person's)",
   "/v1/sandbox/identity-token": "a sandbox's identity token, asked for by its edge sidecar with the edge's own token (not a person's, not the sandbox's)",
+  "/v1/sandbox/secrets": "a sandbox's secrets from the one store of them, fetched by its edge sidecar with the edge's own token, which names them: never an operation, which people and models call, since no person is handed a secret",
   "/v1/board/{profile}/*": "a profile's board as the board serves it (its own clients, sandboxes' tokens); its operations are the board_* ones, made from its OpenAPI document",
   "/v1/call": "any command by its words, to its end (each command is an operation of its own too)",
   "/v1/run": "any command by its words, streamed as it runs",

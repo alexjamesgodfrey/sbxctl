@@ -17,6 +17,7 @@ use crate::node_proxy::checkpoint::{
     cleanup_stale_tmps_in_dir, read_checkpoint, unlink_checkpoint_quiet, write_checkpoint_atomic_opts,
 };
 use crate::node_proxy::exchange::{Exchanges, RawExchange};
+use crate::node_proxy::store::{RawStore, StoreSecrets};
 use crate::node_proxy::config::{has_ctl_or_crlf, is_aws_host, is_safe_person_key, NodeProxyConfig, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS};
 use crate::node_proxy::gateway::AgentConnPool;
 use crate::node_proxy::aws_maker::MakerRole;
@@ -73,6 +74,8 @@ struct RawEdge {
     aws: Option<RawAws>,
     github: Option<RawGithub>,
     exchange: Option<RawExchange>,
+    /// The one store of sandbox secrets: where to fetch them, and the rules whose headers it adds.
+    store: Option<RawStore>,
 }
 
 #[derive(Default, Deserialize)]
@@ -106,6 +109,11 @@ pub struct EdgeConfig {
     pub github_people: HashMap<String, GithubPerson>,
     /// Other services' tokens, by token exchange (exchange.rs).
     pub exchanges: Option<Exchanges>,
+    /// The sandbox's secrets, fetched from the control plane (store.rs): its CA, the maker's GitHub
+    /// token, and the values of the header rules. In memory only.
+    pub store: Option<Arc<StoreSecrets>>,
+    /// Whose sandbox it is: the only person whose GitHub token is ever used here.
+    pub owner: Option<String>,
 }
 
 impl EdgeConfig {
@@ -120,6 +128,10 @@ impl EdgeConfig {
         let exchanges = match raw.exchange { Some(x) => Exchanges::from_raw(x)?, None => None };
         if let Some(ref x) = exchanges {
             for d in x.domains() { if !intercept.contains(d) { intercept.push(d.clone()); } }
+        }
+        let store = match raw.store { Some(s) => StoreSecrets::from_raw(s)?, None => None };
+        if let Some(ref st) = store {
+            for d in st.domains() { if !intercept.contains(d) { intercept.push(d.clone()); } }
         }
 
         let (mut placeholder_akid, mut aws_deny, mut aws_creds, mut aws_maker) = (String::new(), Vec::new(), None, None);
@@ -164,7 +176,7 @@ impl EdgeConfig {
                 github_people.insert(person, GithubPerson { token: info.token, login });
             }
         }
-        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_maker, aws_deny, github_domains, github_people, exchanges })
+        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_maker, aws_deny, github_domains, github_people, exchanges, store, owner })
     }
 
     pub fn is_intercepted(&self, host: &str) -> bool {
@@ -187,7 +199,15 @@ impl EdgeConfig {
     pub fn github_auth(&self, auth: &str) -> (Option<String>, Option<String>) {
         let (scheme, value) = auth.trim().split_once(' ').unwrap_or((auth.trim(), ""));
         let scheme_lc = scheme.to_ascii_lowercase();
-        let people = &self.github_people;
+        let mut people = self.github_people.clone();
+        // With the one store: the maker's token as last fetched (the maker's only).
+        if let (Some(st), Some(owner)) = (self.store.as_ref(), self.owner.as_ref()) {
+            let key = owner.to_ascii_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>();
+            if let Some(token) = st.value(&format!("SBX_GH_TOKEN_{key}")).filter(|t| !t.is_empty() && !has_ctl_or_crlf(t)) {
+                let login = st.value(&format!("SBX_GH_LOGIN_{key}")).filter(|l| !l.is_empty() && !has_ctl_or_crlf(l)).unwrap_or_else(|| "x-access-token".into());
+                people.insert(owner.clone(), GithubPerson { token, login });
+            }
+        }
         if scheme_lc == "basic" {
             let Ok(bytes) = B64.decode(value.trim()) else { return (None, None) };
             let Ok(dec) = String::from_utf8(bytes) else { return (None, None) };
@@ -380,6 +400,13 @@ impl NodeProxyState {
         let built = Arc::new(ProxySession::from_spec(
             sid, spec, exp_override, &self.config.identity_token_file, self.config.sts_endpoint.as_deref(), restored, self.config.require_pod_uid,
         )?);
+        // The sandbox's secrets: the same session's, when it is only being rebuilt; fetched now and
+        // every few minutes after (a restart's checkpoint holds none of them).
+        if let Some(st) = built.edge.as_ref().and_then(|e| e.store.as_ref()) {
+            let old = if restored { None } else { self.sessions.read().unwrap().by_id.get(sid).cloned() };
+            if let Some(os) = old.as_ref().and_then(|o| o.edge.as_ref()).and_then(|e| e.store.as_ref()) { st.carry_from(os); }
+            st.start();
+        }
         // Exchanged tokens: the same session's, warm, when it is only being rebuilt; then fresh
         // ones for what it didn't have.
         // (Not for a restart's checkpoint: there is no session before it, and its lock is held.)
@@ -662,6 +689,28 @@ mod tests {
         let plain = EdgeConfig::from_raw(spec(json!({ "roleArn": "arn:aws:iam::123456789012:role/shared" }), Some(identity)), "api", "/nonexistent", None).unwrap();
         assert!(plain.aws_maker.is_none() && plain.aws_creds.is_some());
         assert!(EdgeConfig::from_raw(spec(json!({ "rolePerPerson": "arn:aws:iam::123456789012:role/shared" }), None), "api", "/nonexistent", None).is_err());
+    }
+
+    #[test]
+    fn test_with_the_store_only_the_makers_github_token_is_used() {
+        let spec = json!({
+            "owner": "ada", "caCertPem": "", "caKeyPem": "", "intercept": ["amazonaws.com"],
+            "github": { "domains": ["github.com"], "people": {} },
+            "store": { "url": "http://cp.test/v1/sandbox/secrets", "token": "edge-tok", "names": ["sbx-github-ada", "sbx-github-bo", "p.ada.linear"],
+                "headers": [{ "domain": "api.linear.app", "headers": { "Authorization": "Bearer $KEY" }, "secret": "p.ada.linear" }] },
+        });
+        let raw: RawEdge = serde_json::from_value(spec).unwrap();
+        let edge = EdgeConfig::from_raw(raw, "api", "/nonexistent", None).unwrap();
+        assert!(edge.is_intercepted("api.linear.app"));
+        let st = edge.store.as_ref().unwrap();
+        let f = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+        st.held_for_test(HashMap::from([
+            ("sbx-github-ada".to_string(), f(&[("SBX_GH_TOKEN_ADA", "github_pat_ada"), ("SBX_GH_LOGIN_ADA", "ada-gh")])),
+            // Even were another's there, it is never used: the session acts as its maker only.
+            ("sbx-github-bo".to_string(), f(&[("SBX_GH_TOKEN_BO", "github_pat_bo")])),
+        ]));
+        assert_eq!(edge.github_auth("Bearer sbx-gh-ada"), (Some("Bearer github_pat_ada".into()), Some("ada".into())));
+        assert_eq!(edge.github_auth("Bearer sbx-gh-bo"), (None, Some("bo".into())));
     }
 
     #[test]

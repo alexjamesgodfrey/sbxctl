@@ -27,6 +27,7 @@ import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings } from "./team-settings.ts"
 import { controlProvider, type Control } from "../control/provider.ts"
 import type { StateProvider } from "./state-provider.ts"
+import { withSecretStore, type SandboxSecretStore } from "../secrets/store.ts"
 import { DEFAULT_PLUGIN_POLICY, ensureSelfPlugin, type PluginPolicy } from "./external-plugins.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
 
@@ -47,6 +48,11 @@ export interface ProfileConfig {
   readonly state?: StateProvider
   /** It has a state provider: everyone who uses the profile sees and wakes the same sandboxes. */
   readonly shared: boolean
+  /** The one store of its sandbox secrets (`[sandbox_secrets] store`, secrets/store.ts): where
+   * they are kept in place of a copy with each provider, and fetched from by each sandbox's edge
+   * through the control plane. Where the profile is used through its control plane, it is the
+   * control plane's to read and write, and only said here. */
+  readonly secretStore?: SandboxSecretStore
   /** What wakes its sandboxes on their schedules with nobody's machine on: its cron provider. */
   readonly cron?: CronProvider
   /** Who may use it through a control plane (`sbx serve`), and how they sign in: its auth provider. */
@@ -179,6 +185,10 @@ export interface ProfileInput {
   readonly state?: StateProvider
   /** No longer used: a profile is shared when it has a `state`. `true` without one is refused. */
   readonly shared?: boolean
+  /** Keep every sandbox secret in this one store, and nowhere else: `awsSecretStore({ region })`.
+   * Each sandbox's edge fetches what it needs from the control plane, which alone reads the store;
+   * no provider is given a copy. Needs a control plane. */
+  readonly secretStore?: SandboxSecretStore
   /** Run `sbx wake --due` for the profile every minute, somewhere that is always on:
    * `modalCron({ ... })`. Set up once with `sbx cron setup`; needs a `state`. */
   readonly cron?: CronProvider
@@ -359,10 +369,15 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   if (given !== undefined && typeof given?.url !== "string") refuse('control is where the profile\'s control plane is: { url: "https://..." }')
   // Through its control plane, unless this is the control plane's own sbx, or it is switched off.
   const control = given?.url && !served() && !controlOff() ? given : undefined
-  let providers: ProviderDefinition[] = direct
+  const secretStore: SandboxSecretStore | undefined = input.secretStore ?? defaults.secretStore ?? base?.secretStore
+  if (secretStore !== undefined && secretStore?.kind !== "sandbox-secrets") refuse("secretStore is the one store of sandbox secrets, such as awsSecretStore({ region })")
+  // Where the profile's credentials are, its providers keep no secret: the store does. Through a
+  // control plane, the control plane does that.
+  const stored = secretStore ? direct.map((one) => withSecretStore(one, secretStore)) : direct.map((one) => one.unstored ?? one)
+  let providers: ProviderDefinition[] = stored
   if (control) {
     try {
-      providers = direct.map((one) => controlProvider(one, control, name))
+      providers = direct.map((one) => controlProvider(one.unstored ?? one, control, name))
     } catch (cause) {
       refuse(`[control] url: ${(cause as Error).message}`)
     }
@@ -456,13 +471,14 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     plugins,
     ...(state ? { state } : {}),
     shared: state !== undefined || control !== undefined,
+    ...(secretStore ? { secretStore } : {}),
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
     ...(Object.keys(delegators).length ? { delegators } : {}),
     ...(control ? { control } : {}),
     ...(gateway ? { gateway } : {}),
     ...(browserSignIn?.auth ? { browserSignIn } : {}),
-    direct: { ...(given?.url ? { control: given } : {}), providers: direct },
+    direct: { ...(given?.url ? { control: given } : {}), providers: stored },
     source: origin.source ?? "",
     ...(origin.repo ? { repo: origin.repo } : {}),
     ...(origin.ignored?.length ? { ignored: origin.ignored } : {}),

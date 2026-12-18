@@ -45,6 +45,7 @@ const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   external: "both",
   "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "profile rename": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward", "plugin ls": "forward",
   "welcome show": "forward", "welcome set": "forward", "welcome unset": "forward", "welcome run": "forward",
+  "secret migrate": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", repos: "forward", doctor: "forward", "cron status": "forward", snapshot: "forward",
 }
 
@@ -95,6 +96,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
   command("profiles", "change", "flag", "secret set NAME [--team] [--json]", "keep a secret of your own with each of PROFILE's providers (or the one --provider names), for the sandboxes you make (stdin: KEY=VALUE lines); a profile names it \"p.{person}.NAME\". --team: one for everyone, under NAME as it is (through a control plane: admins only)"),
   command("profiles", "change", "flag", "secret rm NAME [--team] [--json]", "take away a secret kept with `secret set`, from each of PROFILE's providers (--team: the team's, admins only); a sandbox already running keeps what it was given. Not kept is not an error: \"removed\": false"),
+  command("profiles", "change", "flag", "secret migrate [--dry-run] [--keep-copies] [--json]", "move the sandbox secrets each of PROFILE's providers kept a copy of (people's own, and the team's it uses) into its one store ([sandbox_secrets] store), then take the copies away; anything else a provider keeps is left alone. The store's value wins where it has one; a person's GitHub token that is not a fine-grained one is not kept. --keep-copies: copy them and leave the providers' (while another profile on the same provider still reads them). Admins only; run it again and it finds nothing to move"),
   command("profiles", "read", "flag", "secret has NAME [--team] [--json]", "whether that secret is kept with each of PROFILE's providers (exit 1 when one lacks it); a secret is never printed"),
 
   command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),

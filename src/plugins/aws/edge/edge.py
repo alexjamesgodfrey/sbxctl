@@ -33,6 +33,15 @@ header of every request to the exchange's domains, in place of what the sandbox 
 kept in memory only, refreshed before they run out, and never logged. They are the maker's only:
 a request whose header holds a placeholder (an unsigned JWT, `<b64>.<b64>.placeholder`) naming
 anyone else in its `sbx_person` is refused.
+
+With the one store of sandbox secrets (sbxctl's [sandbox_secrets] store), no provider gives this
+process a secret. It fetches what its sandbox is given from the control plane when it starts
+(SBX_SECRETS_URL, with SBX_EDGE_TOKEN, which names them: SBX_EDGE_SECRETS), before it serves
+anything, and again every few minutes and whenever a service refuses what it added, so that a
+rotated value is used. Values are kept in memory only, never written anywhere and never logged:
+its CA, the maker's GitHub token, static AWS keys, and the headers of rules with a secret
+(SBX_EDGE_HEADERS: a domain, its headers with $KEY from the secret, and the secret), which it
+adds to requests to that domain itself, in place of the provider.
 """
 
 from __future__ import annotations
@@ -95,11 +104,21 @@ def on_github(host: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in GITHUB)
 
 
+def secret_value(key: str) -> str | None:
+    """A key of the sandbox's secrets: from the one store (fetched, in memory), else as a provider
+    gave it, in the environment."""
+    if STORE is not None:
+        found = STORE.value(key)
+        if found is not None:
+            return found
+    return os.environ.get(key) or None
+
+
 def person_token(person: str) -> tuple[str | None, str]:
     """The GitHub token of the account a placeholder names: the maker's only (a sandbox acts as
-    its maker), from the environment (SBX_GH_TOKEN_<ACCOUNT>, their provider secret)."""
+    its maker), from their secret (SBX_GH_TOKEN_<ACCOUNT>)."""
     key = re.sub(r"[^A-Z0-9]", "_", person.upper())
-    return os.environ.get(f"SBX_GH_TOKEN_{key}"), os.environ.get(f"SBX_GH_LOGIN_{key}") or "x-access-token"
+    return secret_value(f"SBX_GH_TOKEN_{key}"), secret_value(f"SBX_GH_LOGIN_{key}") or "x-access-token"
 
 
 def github_auth(auth: str) -> tuple[str | None, str | None]:
@@ -298,6 +317,10 @@ class Credentials:
             self.expires = None
 
     async def get(self, session: ClientSession) -> tuple[str, str, str | None]:
+        if not self.role and STORE is not None and STORE.on:
+            # Static keys from the one store: as it holds them now (they may have been rotated).
+            self.akid, self.secret, self.token = (secret_value("AWS_ACCESS_KEY_ID"), secret_value("AWS_SECRET_ACCESS_KEY"),
+                                                  secret_value("AWS_SESSION_TOKEN"))
         if not self.role and not (self.akid and self.secret):
             raise RuntimeError("this sandbox has no AWS access")
         if self.role:
@@ -632,15 +655,202 @@ class Exchanges:
         return self.sources[exchange["id"]]
 
 
+# ---------------------------------------------------------------- the one store of sandbox secrets
+
+# How long a fetch that was asked for because a service refused what was added waits after the
+# last one: a service that keeps refusing doesn't make every request ask the control plane.
+ON_DEMAND_SECONDS = 30.0
+# When GitHub says the maker's token runs out within this many days, it is said here (once in a while).
+GITHUB_WARN_DAYS = 14
+
+
+class StoreSecrets:
+    """The sandbox's secrets from the one store, fetched from the control plane with the edge's
+    token: at start, every `refresh` seconds (the control plane says how often), and when a
+    service refuses what was added. Kept in memory only; what they hold is never logged."""
+
+    def __init__(self) -> None:
+        self.url = os.environ.get("SBX_SECRETS_URL", "")
+        self.token = os.environ.get("SBX_EDGE_TOKEN", "")
+        try:
+            names = json.loads(os.environ.get("SBX_EDGE_SECRETS") or "[]")
+        except ValueError:
+            names = []
+        self.names: list[str] = [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
+        self.on = bool(self.url and self.names)
+        if self.on and not self.token:
+            log.warning("sandbox secrets are off: no SBX_EDGE_TOKEN to fetch them with")
+            self.on = False
+        self.secrets: dict[str, dict[str, str]] = {}
+        self.refresh = 300.0
+        self.fetched_at = 0.0
+        self.lock = asyncio.Lock()
+
+    def value(self, key: str) -> str | None:
+        for fields in self.secrets.values():
+            if key in fields and isinstance(fields[key], str):
+                return fields[key]
+        return None
+
+    def secret(self, name: str) -> dict[str, str] | None:
+        return self.secrets.get(name)
+
+    async def fetch(self, session: ClientSession, why: str = "") -> None:
+        async with self.lock:
+            await self._fetch(session, why)
+
+    async def _fetch(self, session: ClientSession, why: str) -> None:
+        async with session.post(
+            self.url, json={}, headers={"Authorization": f"Bearer {self.token}"},
+            allow_redirects=False, timeout=ClientTimeout(total=20),
+        ) as r:
+            text = await r.text()
+            if r.status != 200:
+                raise RuntimeError(f"the control plane gave no secrets ({_why(r.status, text)})")
+            answer = json.loads(text)
+        got = answer.get("secrets") if isinstance(answer, dict) else None
+        if not isinstance(got, dict):
+            raise RuntimeError("the control plane answered with no secrets")
+        self.secrets = {name: {k: v for k, v in fields.items() if isinstance(v, str)}
+                        for name, fields in got.items() if isinstance(name, str) and isinstance(fields, dict)}
+        self.fetched_at = time.monotonic()
+        every = answer.get("refreshSeconds")
+        if isinstance(every, (int, float)) and every >= 30:
+            self.refresh = float(every)
+        missing = [m for m in answer.get("missing") or [] if isinstance(m, str)]
+        refused = answer.get("refused") if isinstance(answer.get("refused"), dict) else {}
+        # Names only: never what they hold.
+        log.info("sandbox secrets: fetched %s from the control plane%s%s%s", ", ".join(sorted(self.secrets)) or "none",
+                 f" ({why})" if why else "", f"; not kept: {', '.join(missing)}" if missing else "",
+                 f"; refused: {', '.join(f'{k} ({v})' for k, v in refused.items())}" if refused else "")
+
+    async def again(self, session: ClientSession, why: str) -> bool:
+        """Fetch again now, unless that was done moments ago: True when it was."""
+        async with self.lock:
+            if time.monotonic() - self.fetched_at < ON_DEMAND_SECONDS:
+                return False
+            try:
+                await self._fetch(session, why)
+            except Exception as e:  # noqa: BLE001
+                log.warning("sandbox secrets: %s", e)
+                self.fetched_at = time.monotonic()
+                return False
+            return True
+
+    async def first(self, session: ClientSession) -> None:
+        """At start, before anything is served: until the control plane answers (a wake can reach
+        it before its record says the sandbox is awake)."""
+        backoff = 1.0
+        deadline = time.monotonic() + 600
+        while True:
+            try:
+                await self.fetch(session, "at start")
+                return
+            except Exception as e:  # noqa: BLE001
+                if time.monotonic() > deadline:
+                    log.warning("sandbox secrets: %s; going on without them", e)
+                    return
+                log.warning("sandbox secrets: %s (again in %ds)", e, int(backoff))
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 15.0)
+
+    async def run(self, session: ClientSession) -> None:
+        backoff = 5.0
+        while True:
+            wait = self.fetched_at + self.refresh - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(min(wait, 60))
+                continue
+            try:
+                await self.fetch(session)
+                backoff = 5.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("sandbox secrets: %s (again in %ds)", e, int(backoff))
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 120.0)
+
+
+STORE: StoreSecrets | None = None
+
+HEADER_KEY_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def load_header_rules() -> list[dict]:
+    """The rules whose headers the edge adds (SBX_EDGE_HEADERS): a domain, its headers, a secret."""
+    raw = os.environ.get("SBX_EDGE_HEADERS", "").strip()
+    if not raw:
+        return []
+    found = []
+    for one in json.loads(raw):
+        headers = one.get("headers") or {}
+        if not isinstance(headers, dict):
+            continue
+        found.append({"domain": str(one["domain"]).lower().strip("."), "secret": str(one["secret"]),
+                      "headers": {str(k): str(v) for k, v in headers.items()}})
+    return found
+
+
+def header_rule(rules: list[dict], host: str) -> list[dict]:
+    """The rules for this host: its exact domain, as the provider's own rules match."""
+    host = host.rstrip(".").lower()
+    return [r for r in rules if r["domain"] == host]
+
+
+class MissingKey(Exception):
+    """A header's $KEY that the secret does not hold (or the secret is not here)."""
+
+
+def headers_of(rules: list[dict]) -> dict[str, str]:
+    """The headers to send, with each $KEY filled from its rule's secret."""
+    out: dict[str, str] = {}
+    for rule in rules:
+        fields = STORE.secret(rule["secret"]) if STORE is not None else None
+        if fields is None:
+            raise MissingKey(f"{rule['secret']} is not here (the control plane gave it to no edge, or it is not kept)")
+        for name, template in rule["headers"].items():
+            def fill(m: re.Match) -> str:
+                if m.group(1) not in fields:
+                    raise MissingKey(f"{rule['secret']} has no {m.group(1)}")
+                return fields[m.group(1)]
+            out[name] = HEADER_KEY_RE.sub(fill, template)
+    return out
+
+
+def github_expiry(said: str | None, now: float | None = None) -> int | None:
+    """Days until a token runs out, from GitHub's github-authentication-token-expiration header
+    ("2027-03-17 00:00:00 UTC"), or None."""
+    if not said:
+        return None
+    try:
+        at = dt.datetime.fromisoformat(said.replace(" UTC", "+00:00").replace(" ", "T", 1))
+    except ValueError:
+        return None
+    current = dt.datetime.fromtimestamp(now if now is not None else time.time(), dt.timezone.utc)
+    return int((at - current).total_seconds() // 86400)
+
+
 class Gateway:
     def __init__(self) -> None:
         self.creds = Credentials()
         self.maker_role = MakerRole()
         self.session: ClientSession | None = None
         self.exchanges = Exchanges()
+        self.header_rules = load_header_rules()
+        self.github_warned = float("-inf")
 
     def upstream_of(self, host: str) -> str:
         return f"https://{host}"
+
+    def note_github_expiry(self, said: str | None) -> None:
+        """Say, now and then, that the maker's GitHub token runs out soon (GitHub says when)."""
+        days = github_expiry(said)
+        if days is None or days >= GITHUB_WARN_DAYS or time.monotonic() - self.github_warned < 6 * 3600:
+            return
+        self.github_warned = time.monotonic()
+        log.warning("github: the maker's token runs out %s: they keep a new one with `sbx github token --stdin`",
+                    "today" if days <= 0 else f"in {days} day{'s' if days != 1 else ''}")
 
     async def start(self) -> None:
         self.session = ClientSession(
@@ -668,7 +878,37 @@ class Gateway:
         m = AUTH_RE.search(auth)
         exchange = self.exchanges.exchange_for(host)
         retry = None
-        if exchange is not None:
+        rules = header_rule(self.header_rules, host)
+        if rules and exchange is None:
+            # A rule's headers, from its secret in the one store: whatever the sandbox sent in them goes.
+            m = None
+            try:
+                adding = headers_of(rules)
+            except MissingKey as e:
+                return web.Response(status=503, text=f"sbx edge: no headers for {host} here: {e}\n")
+            for k in list(out):
+                if k.lower() in {h.lower() for h in adding}:
+                    del out[k]
+            out.update(adding)
+            retryable = not request.body_exists
+            if request.body_exists and request.content_length is not None and request.content_length <= MAX_RETRY_BODY:
+                body = await request.read()
+                retryable = True
+            if retryable:
+                async def retry() -> bool:
+                    # Refused: the secret may have been rotated since it was fetched.
+                    if STORE is None or not await STORE.again(self.session, f"{host} refused it"):  # type: ignore[arg-type]
+                        return False
+                    try:
+                        fresh = headers_of(rules)
+                    except MissingKey:
+                        return False
+                    if all(out.get(k) == v for k, v in fresh.items()):
+                        return False
+                    out.update(fresh)
+                    return True
+            service = "headers"
+        elif exchange is not None:
             # Another service's token, by exchange: whatever the sandbox put in the header goes,
             # after saying whose it is.
             m = None
@@ -713,6 +953,20 @@ class Gateway:
                         if k.lower() == "authorization":
                             del out[k]
                     out["Authorization"] = swapped
+                    retryable = not request.body_exists
+                    if request.body_exists and request.content_length is not None and request.content_length <= MAX_RETRY_BODY:
+                        body = await request.read()
+                        retryable = True
+                    if retryable and STORE is not None and STORE.on:
+                        async def retry() -> bool:
+                            # Refused: the maker may have kept a new token since it was fetched.
+                            if not await STORE.again(self.session, "GitHub refused the token"):  # type: ignore[union-attr, arg-type]
+                                return False
+                            fresh, _ = github_auth(auth)
+                            if not fresh or fresh == out.get("Authorization"):
+                                return False
+                            out["Authorization"] = fresh
+                            return True
             service = "github"
         elif m and self.maker_role.asked and m.group(1) == VISITOR_AKID:
             # The account of someone let in to another's sandbox: their own role is for their own.
@@ -775,6 +1029,8 @@ class Gateway:
             if up.status == 401 and retry is not None and await retry():
                 up.release()
                 up = await send()
+            if service == "github":
+                self.note_github_expiry(up.headers.get("github-authentication-token-expiration"))
             try:
                 resp = web.StreamResponse(status=up.status, reason=up.reason)
                 for k, v in up.headers.items():
@@ -794,11 +1050,18 @@ class Gateway:
 
 
 async def main() -> None:
+    global STORE
     ip = my_ip()
-    certs = Certs(os.environ["SBX_CA_KEY"], os.environ["SBX_CA_CERT"])
-
+    STORE = StoreSecrets()
     gw = Gateway()
     await gw.start()
+    if STORE.on:
+        # Its CA, too, may be in the one store: what it serves with is fetched first.
+        await STORE.first(gw.session)  # type: ignore[arg-type]
+    ca_key, ca_cert = secret_value("SBX_CA_KEY"), secret_value("SBX_CA_CERT")
+    if not ca_key or not ca_cert:
+        raise SystemExit("sbx edge: no CA to serve with (SBX_CA_KEY and SBX_CA_CERT): `sbx init` makes it")
+    certs = Certs(ca_key, ca_cert)
     app = web.Application(client_max_size=0)
     app.router.add_route("*", "/{tail:.*}", gw.handle)
     # Bodies go on as they came: a compressed one (git sends gzip) is forwarded still compressed.
@@ -833,6 +1096,9 @@ async def main() -> None:
         asyncio.create_task(_warm_role())
     # Exchanged tokens are got now, so the sandbox's first request finds one waiting.
     refreshing = [asyncio.create_task(source.run(gw.session)) for source in gw.exchanges.makers()]  # type: ignore[arg-type]  # noqa: F841
+    # The one store's secrets, fetched again every few minutes: a rotated one is used.
+    if STORE.on:
+        refreshing.append(asyncio.create_task(STORE.run(gw.session)))  # type: ignore[arg-type]
     log.info("ready ip=%s intercept=%s", ip, INTERCEPT)
     await asyncio.Event().wait()
 

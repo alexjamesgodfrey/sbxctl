@@ -87,8 +87,20 @@ pub async fn handle_mitm_socket(sock: TcpStream, peer_ip: String, state: Arc<Nod
     let (ca_fp, ca_cert, ca_key) = match mode {
         MitmMode::Edge => {
             let Some(ref e) = session.edge else { return };
-            if e.intercept.is_empty() || e.ca_cert_pem.is_empty() || e.ca_key_pem.is_empty() { return; }
-            (e.ca_fp.clone(), e.ca_cert_pem.clone(), e.ca_key_pem.clone())
+            if e.intercept.is_empty() { return; }
+            if !e.ca_cert_pem.is_empty() && !e.ca_key_pem.is_empty() {
+                (e.ca_fp.clone(), e.ca_cert_pem.clone(), e.ca_key_pem.clone())
+            } else {
+                // With the one store, its CA is one of the sandbox's secrets: fetched, never in the spec.
+                let Some(ref st) = e.store else { return };
+                if let Err(err) = st.ensure().await { log_line(LOG_P, &format!("sandbox secrets: {err}")); return; }
+                let (Some(cert), Some(key)) = (st.value("SBX_CA_CERT"), st.value("SBX_CA_KEY")) else {
+                    log_line(LOG_P, "sandbox secrets: the store gave no CA (SBX_CA_CERT, SBX_CA_KEY): `sbx init` makes it");
+                    return;
+                };
+                let (cert, key) = (format!("{}\n", cert.trim()), format!("{}\n", key.trim()));
+                (sha256_hex(cert.trim().as_bytes()), cert, key)
+            }
         }
         MitmMode::Egress => {
             if session.egress_routes.is_empty() { return; }
@@ -162,6 +174,28 @@ async fn apply_edge_auth<S: AsyncRead + AsyncWrite + Unpin>(
     state: &NodeProxyState, drop_hdrs: &HashSet<String>, out_headers: &mut Vec<(String, String)>,
 ) -> Result<(Buffered, Option<ExchangeRetry>), ()> {
     if let Some(done) = apply_exchange(stream, client_buf, req, edge, host, state, out_headers).await { return done; }
+    // A rule's headers, from its secret in the one store: whatever the sandbox sent in them goes.
+    if let Some(st) = edge.store.as_ref().filter(|st| st.rules.iter().any(|r| r.domain == host)) {
+        if let Err(e) = st.ensure().await {
+            send_plain(stream, 503, &format!("sbx edge: no headers for {host} here: {e}\n")).await;
+            return Err(());
+        }
+        match st.headers_for(host) {
+            Some(Ok(adding)) => {
+                out_headers.retain(|(k, _)| !adding.iter().any(|(a, _)| a.eq_ignore_ascii_case(k)));
+                out_headers.extend(adding);
+                return Ok((None, None));
+            }
+            Some(Err(e)) => {
+                send_plain(stream, 503, &format!("sbx edge: no headers for {host} here: {e}\n")).await;
+                return Err(());
+            }
+            None => {}
+        }
+    }
+    if edge.on_github(host) {
+        if let Some(st) = edge.store.as_ref() { let _ = st.ensure().await; }
+    }
     apply_signing(stream, client_buf, req, edge, host, state, drop_hdrs, out_headers).await.map(|b| (b, None))
 }
 
@@ -373,6 +407,16 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
             Ok(None) => { send_plain(stream, 502, &format!("sbx {label}: upstream closed before response head\n")).await; break; }
             Err(e) => { send_plain(stream, 502, &format!("sbx {label}: invalid upstream response: {e}\n")).await; break; }
         };
+        // A secret of the one store the service refused (rotated since it was fetched): fetched
+        // again for the next request, in the background.
+        if parsed_resp.status == 401 && mode == MitmMode::Edge && retry.is_none() {
+            if let Some(st) = session.edge.as_ref().and_then(|e| e.store.clone()) {
+                if st.rules.iter().any(|r| r.domain == host) || session.edge.as_ref().is_some_and(|e| e.on_github(&host)) {
+                    let why_now = format!("{host} refused it");
+                    tokio::spawn(async move { st.again(&why_now).await; });
+                }
+            }
+        }
         // An exchanged token the service no longer takes (revoked, or the service restarted): a
         // new one, and the request once more.
         if parsed_resp.status == 401 {
