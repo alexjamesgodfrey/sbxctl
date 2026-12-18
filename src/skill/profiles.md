@@ -206,7 +206,7 @@ provider, issuer, client_id and its first admins). An admin changes one with `sb
 SECTION.KEY VALUE` and takes one out with `sbx team unset SECTION.KEY`; `sbx team history --json`
 has who changed what. Change one only when the person asked for that change: it is every
 profile's. A control plane whose settings are still in its file says so when it starts; `sbx team
-settings import FILE` (once, on its machine as its service's user, or by an admin) moves them,
+settings import FILE` (once, by an admin, through the control plane) moves them,
 and the person then takes them out of the file. Do that only when the person asks.
 
 **Each person's AWS roles.** With `aws_roles.scopes` in the team's settings, the control plane

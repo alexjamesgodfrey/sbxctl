@@ -176,7 +176,12 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
     put: (key, value, opts) =>
       use(async () => {
         try {
-          await call("PutItem", { TableName: table, Item: { ...itemKey(key), v: { S: value } }, ...(opts?.ifAbsent ? { ConditionExpression: "attribute_not_exists(k)" } : {}) })
+          await call("PutItem", {
+            TableName: table,
+            Item: { ...itemKey(key), v: { S: value } },
+            ...(opts?.ifAbsent ? { ConditionExpression: "attribute_not_exists(k)" } : {}),
+            ...(opts?.ifValueEquals !== undefined ? { ConditionExpression: "v = :expected", ExpressionAttributeValues: { ":expected": { S: opts.ifValueEquals } } } : {}),
+          })
           return true
         } catch (cause) {
           if (cause instanceof AwsError && cause.type === "ConditionalCheckFailedException") return false
@@ -196,6 +201,7 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
                       TableName: table,
                       Item: { ...itemKey(item.key), v: { S: item.value } },
                       ...(item.ifAbsent ? { ConditionExpression: "attribute_not_exists(k)" } : {}),
+                      ...(item.ifValueEquals !== undefined ? { ConditionExpression: "v = :expected", ExpressionAttributeValues: { ":expected": { S: item.ifValueEquals } } } : {}),
                     },
                   }
                 : {

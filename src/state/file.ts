@@ -36,10 +36,41 @@ export const fileState = (options: FileStateOptions): StateProvider => {
     get: async (key) => open().query<{ v: string }, [string]>("SELECT v FROM sbx_state WHERE k = ?").get(key)?.v ?? null,
     put: async (key, value, opts) => {
       if (opts?.ifAbsent) return open().query("INSERT INTO sbx_state (k, v) VALUES (?, ?) ON CONFLICT(k) DO NOTHING").run(key, value).changes > 0
+      if (opts?.ifValueEquals !== undefined) return open().query("UPDATE sbx_state SET v = ? WHERE k = ? AND v = ?").run(value, key, opts.ifValueEquals).changes > 0
       open().query("INSERT INTO sbx_state (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(key, value)
       return true
     },
     delete: async (key) => void open().query("DELETE FROM sbx_state WHERE k = ?").run(key),
+    // All or nothing, in one SQLite transaction: a failed condition undoes what came before it.
+    transactWrite: async (ops) => {
+      const db = open()
+      let ok = true
+      const run = db.transaction(() => {
+        for (const op of ops) {
+          const done =
+            op.op === "put"
+              ? op.ifAbsent
+                ? db.query("INSERT INTO sbx_state (k, v) VALUES (?, ?) ON CONFLICT(k) DO NOTHING").run(op.key, op.value).changes > 0
+                : op.ifValueEquals !== undefined
+                  ? db.query("UPDATE sbx_state SET v = ? WHERE k = ? AND v = ?").run(op.value, op.key, op.ifValueEquals).changes > 0
+                  : (db.query("INSERT INTO sbx_state (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(op.key, op.value), true)
+              : op.ifValueEquals !== undefined
+                ? db.query("DELETE FROM sbx_state WHERE k = ? AND v = ?").run(op.key, op.ifValueEquals).changes > 0
+                : (db.query("DELETE FROM sbx_state WHERE k = ?").run(op.key), true)
+          if (!done) {
+            ok = false
+            throw new Error("condition failed")
+          }
+        }
+      })
+      try {
+        run()
+      } catch (cause) {
+        if (!ok) return false
+        throw cause
+      }
+      return ok
+    },
     setup: async () => (open(), { made: false, said: `the file ${options.path} is made when it is first used` }),
   }
 }

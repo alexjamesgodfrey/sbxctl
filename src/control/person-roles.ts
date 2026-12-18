@@ -38,7 +38,7 @@ export const MAX_SESSION_SECONDS = 3600
 const PATH_RE = /^\/([\w+=,.@-]+\/)*$/
 const SCOPE_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 /** A person's name as sbx makes it (core/shared.ts account()): never a dot, which separates the scope. */
-const PERSON_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
+const PERSON_RE = /^[a-z_][a-z0-9_-]{0,31}$/
 const ARN_RE = /^arn:aws[\w-]*:iam::\d{12}:(policy|oidc-provider)\/[\w+=,.@/-]+$/
 const MANAGED_ARN_RE = /^arn:aws[\w-]*:iam::(\d{12}|aws):policy\/[\w+=,.@/-]+$/
 const PROFILE_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
@@ -256,7 +256,7 @@ export const reconcileRoles = async (
   people: ReadonlyArray<string>,
   now: () => Date = () => new Date(),
   /** People not on the team now whose roles stay as they are for the time being (not yet known to be gone). */
-  protect: ReadonlyArray<string> = [],
+  protect: ReadonlyArray<string> | "all" = [],
 ): Promise<ReconcileReport> => {
   const { roles, skipped } = desiredRoles(config, people)
   const created: string[] = []
@@ -338,9 +338,9 @@ export const reconcileRoles = async (
     }
   }
   const wanted = new Set(roles.map((one) => one.name))
-  const kept = new Set(protect)
+  const kept = new Set(protect === "all" ? [] : protect)
   for (const name of there) {
-    if (wanted.has(name)) continue
+    if (wanted.has(name) || protect === "all") continue
     try {
       const state = await iam.getRole(name)
       if (!state || state.tags[MANAGED_TAG] !== MANAGED_VALUE) continue
@@ -381,31 +381,39 @@ const readSeen = async (state: StateProvider): Promise<Seen | undefined> => {
   return parsed
 }
 
-/** Hold the lease for `path`: only one control plane process makes its roles at a time. */
+const leaseKey = (path: string) => `${LEASE_PREFIX}${encodeURIComponent(path)}`
+
+/**
+ * Hold the lease for `path`, one conditional write on one item: written where there is none, or
+ * over exactly the one read when it has expired or is this holder's own. Only one control plane
+ * process makes its roles at a time; a crashed one's lease is taken over once it expires.
+ */
 export const takeLease = async (state: StateProvider, path: string, holder: string, now: Date): Promise<string | undefined> => {
-  const key = `${LEASE_PREFIX}${encodeURIComponent(path)}`
-  const mine = JSON.stringify({ holder, until: now.getTime() + LEASE_MS })
-  if (await state.put(key, mine, { ifAbsent: true })) return mine
+  const key = leaseKey(path)
+  const mine = JSON.stringify({ holder, until: now.getTime() + LEASE_MS, n: Math.random() })
   const there = await state.get(key)
   if (there === null) return (await state.put(key, mine, { ifAbsent: true })) ? mine : undefined
-  let until = 0
+  let lease: { holder?: unknown; until?: unknown } = {}
   try {
-    until = Number((JSON.parse(there) as { until?: unknown }).until ?? 0)
+    lease = JSON.parse(there) as typeof lease
   } catch {
-    // Not a lease: taken over below.
+    // Not a lease: taken over.
   }
-  if (until > now.getTime()) return undefined
-  // Expired: taken over only if it is still the one read (another may have taken it meanwhile).
-  if (state.transactWrite) return (await state.transactWrite([{ op: "delete", key, ifValueEquals: there }, { op: "put", key, value: mine, ifAbsent: true }])) ? mine : undefined
-  if ((await state.get(key)) !== there) return undefined
-  await state.delete(key)
-  return (await state.put(key, mine, { ifAbsent: true })) ? mine : undefined
+  if (lease.holder !== holder && Number(lease.until ?? 0) > now.getTime()) return undefined
+  return (await state.put(key, mine, { ifValueEquals: there })) ? mine : undefined
 }
 
-export const giveLease = async (state: StateProvider, path: string, mine: string) => {
-  const key = `${LEASE_PREFIX}${encodeURIComponent(path)}`
-  if (state.transactWrite) return void (await state.transactWrite([{ op: "delete", key, ifValueEquals: mine }]))
-  if ((await state.get(key)) === mine) await state.delete(key)
+/** Hold it longer, while a run is still going: over exactly the one held. */
+export const renewLease = async (state: StateProvider, path: string, held: string, now: Date): Promise<string | undefined> => {
+  const lease = JSON.parse(held) as { holder: string }
+  const mine = JSON.stringify({ holder: lease.holder, until: now.getTime() + LEASE_MS, n: Math.random() })
+  return (await state.put(leaseKey(path), mine, { ifValueEquals: held })) ? mine : undefined
+}
+
+/** Let it go: it expires at once (written over exactly the one held, so never someone else's). */
+export const giveLease = async (state: StateProvider, path: string, held: string) => {
+  const lease = JSON.parse(held) as { holder: string }
+  await state.put(leaseKey(path), JSON.stringify({ holder: lease.holder, until: 0 }), { ifValueEquals: held })
 }
 
 export interface TeamRead {
@@ -418,9 +426,11 @@ export interface TeamRead {
 }
 
 /**
- * One run: under the lease, from a team read that succeeded, keeping the roles of people who are
- * missing but not yet known to be gone (taken off, or missing from two reads at least
- * GONE_AFTER_MS apart). A read that finds only the first admins where there were more is refused.
+ * One run, under the lease, from a team read that succeeded. Someone missing from the team keeps
+ * their roles until known to be gone: taken off (`sbx team rm`), or missing from two reads at least
+ * GONE_AFTER_MS apart. The first run (nothing seen before) takes nothing away. A read that finds
+ * only the first admins, where others not taken off were there, changes nothing until those have
+ * been missing long enough to be gone by that rule, so that it can't hold forever.
  */
 export const makeTeamRoles = async (options: {
   readonly state: StateProvider
@@ -432,36 +442,47 @@ export const makeTeamRoles = async (options: {
 }): Promise<ReconcileReport | { readonly busy: true }> => {
   const now = options.now ?? (() => new Date())
   const at = now()
-  const lease = await takeLease(options.state, options.config.path, options.holder, at)
+  let lease = await takeLease(options.state, options.config.path, options.holder, at)
   if (!lease) return { busy: true }
+  const renew = setInterval(() => {
+    void renewLease(options.state, options.config.path, lease!, now())
+      .then((next) => {
+        if (next) lease = next
+      })
+      .catch(() => {})
+  }, LEASE_MS / 3)
   try {
     const seen = await readSeen(options.state)
     const people = [...new Set(options.team.people)]
-    const onlyBootstrap = people.every((one) => options.team.bootstrap.includes(one))
-    // Those taken off on purpose are not what makes such a read suspect.
-    if (seen && onlyBootstrap && seen.people.some((one) => !options.team.bootstrap.includes(one) && !options.team.removed.includes(one))) {
-      const report: ReconcileReport = { at: at.toISOString(), ok: false, path: options.config.path, roles: [], created: [], updated: [], removed: [], skipped: [], errors: [`the team read as only its first admins (${people.join(", ") || "none"}) where it had ${seen.people.join(", ")}: nothing was changed, in case that read was wrong`] }
-      await writeRolesStatus(options.state, report)
-      return report
-    }
     const removed = new Set(options.team.removed)
     const missing: Record<string, { since: string; reads: number }> = {}
     const protect: string[] = []
+    const gone: string[] = []
     for (const person of new Set([...(seen?.people ?? []), ...Object.keys(seen?.missing ?? {})])) {
       if (people.includes(person) || removed.has(person)) continue
       const before = seen?.missing[person]
       const entry = { since: before?.since ?? at.toISOString(), reads: (before?.reads ?? 0) + 1 }
-      const gone = entry.reads >= 2 && at.getTime() - Date.parse(entry.since) >= GONE_AFTER_MS
-      if (!gone) {
+      if (entry.reads >= 2 && at.getTime() - Date.parse(entry.since) >= GONE_AFTER_MS) gone.push(person)
+      else {
         missing[person] = entry
         protect.push(person)
       }
     }
-    const report = await reconcileRoles(options.iam, options.config, people, now, protect)
-    await options.state.put(SEEN_KEY, JSON.stringify({ at: at.toISOString(), people, missing } satisfies Seen))
+    const record = () => options.state.put(SEEN_KEY, JSON.stringify({ at: at.toISOString(), people, missing } satisfies Seen))
+    const onlyBootstrap = people.every((one) => options.team.bootstrap.includes(one))
+    if (onlyBootstrap && protect.some((one) => !options.team.bootstrap.includes(one))) {
+      await record()
+      const report: ReconcileReport = { at: at.toISOString(), ok: false, path: options.config.path, roles: [], created: [], updated: [], removed: [], skipped: [], errors: [`the team read as only its first admins (${people.join(", ") || "none"}) where it had ${protect.join(", ")} too: nothing was changed, in case that read was wrong; once they have been missing for ${Math.round(GONE_AFTER_MS / 60_000)} minutes over two reads, their roles are taken away`] }
+      await writeRolesStatus(options.state, report)
+      return report
+    }
+    // The first run takes nothing away: it only learns who is there.
+    const report = await reconcileRoles(options.iam, options.config, people, now, seen ? protect : "all")
+    await record()
     await writeRolesStatus(options.state, report)
     return report
   } finally {
+    clearInterval(renew)
     await giveLease(options.state, options.config.path, lease).catch(() => {})
   }
 }

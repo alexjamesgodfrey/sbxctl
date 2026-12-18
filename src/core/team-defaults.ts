@@ -74,7 +74,7 @@ export const beyondBootstrap = (file: Table): string[] => {
 }
 
 /** Whether the database is found through [secrets]: a Cloudflare one (its token is a secret), or an AWS one whose [state] names no region or sign-in of its own. */
-const secretsFindTheDatabase = (defaults: Table): boolean => {
+export const secretsFindTheDatabase = (defaults: Table): boolean => {
   const state = isTable(defaults.state) ? defaults.state : {}
   const secrets = isTable(defaults.secrets) ? defaults.secrets : {}
   if (state.provider === "cloudflare") return true
@@ -151,22 +151,31 @@ export interface Split {
   readonly profiles: Readonly<Record<string, ProfileSections>>
 }
 
-export const splitFile = (file: Table): Split => {
+/**
+ * `firsts`: the control plane's own first admins (its file's), which are never the team's to keep.
+ * Only those the file lets in become people: [auth.people] names someone it lets in, never lets
+ * someone in by itself.
+ */
+export const splitFile = (file: Table, firsts: ReadonlyArray<string>): Split => {
   const defaults = isTable(file.defaults) ? file.defaults : {}
   const auth = isTable(defaults.auth) ? defaults.auth : {}
   const list = (value: unknown) => (Array.isArray(value) ? value.map((one) => String(one).trim().toLowerCase()).filter(Boolean) : [])
-  const bootstrapAdmins = list(auth.admins)
+  const first = firsts.map((one) => one.toLowerCase())
+  const admins = list(auth.admins)
   const people = isTable(auth.people) ? (auth.people as Record<string, unknown>) : {}
-  const team: Record<string, { admin: boolean; person?: string; removed?: boolean }> = {}
-  for (const email of new Set([...list(auth.allow), ...Object.keys(people).map((one) => one.toLowerCase())])) {
-    if (bootstrapAdmins.includes(email)) continue
+  const nameOf = (email: string) => {
     const named = Object.entries(people).find(([one]) => one.toLowerCase() === email)?.[1]
-    team[email] = { admin: false, ...(typeof named === "string" ? { person: named } : {}) }
+    return typeof named === "string" ? named : undefined
   }
-  // The bootstrap admins stay in the file; their names in sandboxes are the team's to keep.
-  for (const email of bootstrapAdmins) {
-    const named = Object.entries(people).find(([one]) => one.toLowerCase() === email)?.[1]
-    if (typeof named === "string") team[email] = { admin: true, person: named }
+  const team: Record<string, { admin: boolean; person?: string; removed?: boolean }> = {}
+  for (const email of new Set([...list(auth.allow), ...admins])) {
+    const person = nameOf(email)
+    // A first admin stays the file's; only their name in sandboxes is kept with the team.
+    if (first.includes(email)) {
+      if (person) team[email] = { admin: true, person }
+      continue
+    }
+    team[email] = { admin: admins.includes(email), ...(person ? { person } : {}) }
   }
   for (const email of list(auth.removed)) team[email] = { admin: false, removed: true }
   const sections: ProfileSections = {}

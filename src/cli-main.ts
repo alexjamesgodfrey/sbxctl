@@ -359,7 +359,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     const importing = action === "settings" && first === "import"
     const fileText = importing ? (second === "-" ? await readStdin() : existsSync(second!) ? readFileSync(second!, "utf8") : undefined) : undefined
     if (importing && fileText === undefined) throw fail(`there is no file ${second}`)
-    const run = async (root: Root, operator = false) =>
+    const run = async (root: Root) =>
       people
         ? manage.teamServed(root, { action, ...(first !== undefined ? { email: first } : {}), ...(v.admin ? { admin: true } : v["not-admin"] ? { admin: false } : {}), ...(v.name !== undefined ? { name: v.name } : {}), json: v.json ?? false })
         : manage.teamSettingsServed(root, {
@@ -368,16 +368,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             ...(action === "set" ? { value: second! } : {}),
             ...(importing ? { file: { text: fileText!, from: second === "-" ? "stdin" : second! } } : {}),
             dryRun: v["dry-run"] ?? false,
-            operator,
             json: v.json ?? false,
           })
     if (served()) return run(await resolveRoot(host))
-    // On the control plane's own machine, as its service's user: its configuration is the control
-    // plane's (where its database is, how people sign in), and whoever can read that database is
-    // its operator, an admin.
+    // On the control plane's own machine, as its service's user, what it keeps can be read (not
+    // changed: a change is an admin's, signed in, through the control plane).
     const here = await resolveRoot(host).catch(() => null)
     const defaults = here?.toml?.defaults
-    if (here && !here.repo && here.path.endsWith(".toml") && defaults?.state?.provider && defaults?.auth?.provider && !defaults?.control?.url) {
+    const reads = action === "ls" || action === "history" || (action === "settings" && !importing)
+    if (reads && here && !here.repo && here.path.endsWith(".toml") && defaults?.state?.provider && defaults?.auth?.provider && !defaults?.control?.url) {
       // Only its service's user: the one whose state directory it is.
       const { STATE_DIR } = await import("./core/host.ts")
       const { statSync } = await import("node:fs")
@@ -388,13 +387,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         owner = undefined
       }
       if (owner === undefined || owner !== process.getuid?.()) {
-        throw fail(`this machine's configuration (${here.path}) is a control plane's, whose team only its service's user changes here (the owner of ${STATE_DIR}): run it as that user (\`sudo -u <it> …\`), or through the control plane, signed in as an admin`)
+        throw fail(`this machine's configuration (${here.path}) is a control plane's, which only its service's user reads here (the owner of ${STATE_DIR}): run it as that user (\`sudo -u <it> …\`), or through the control plane, signed in`)
       }
       const { runWithServedContext } = await import("./core/served.ts")
       // This process's own output, as it is before the request's context redirects it.
       const out = process.stdout.write.bind(process.stdout)
       const err = process.stderr.write.bind(process.stderr)
-      return runWithServedContext({ served: true, user: `operator@${hostname().split(".")[0]}`, admin: true, stdout: (chunk) => void out(chunk), stderr: (chunk) => void err(chunk) }, () => run(here, true))
+      return runWithServedContext({ served: true, user: `operator@${hostname().split(".")[0]}`, admin: false, stdout: (chunk) => void out(chunk), stderr: (chunk) => void err(chunk) }, () => run(here))
     }
     const url = await manage.controlPlaneFor(here, parsed.profile)
     const { runRemote } = await import("./control/client.ts")

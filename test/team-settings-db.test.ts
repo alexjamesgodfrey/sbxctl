@@ -79,9 +79,9 @@ describe("what stays in a control plane's file", () => {
 
   test("a file splits into the team's settings, its people and its profiles", () => {
     const { parse } = require("smol-toml") as typeof import("smol-toml")
-    const split = splitFile(parse(OLD) as Record<string, unknown>)
+    const split = splitFile(parse(OLD) as Record<string, unknown>, ["ada@example.com"])
     expect(split.defaults).toEqual({ provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true } })
-    expect(split.team).toEqual({ "bo@example.com": { admin: false, person: "bo" }, "bo2@example.com": { admin: false, person: "bo" }, "ada@example.com": { admin: true, person: "ada" } })
+    expect(split.team).toEqual({ "ada@example.com": { admin: true, person: "ada" }, "bo@example.com": { admin: false, person: "bo" }, "bo2@example.com": { admin: false, person: "bo" } })
     expect(Object.keys(split.profiles)).toEqual(["api"])
   })
 
@@ -97,6 +97,13 @@ describe("what stays in a control plane's file", () => {
     for (const one of ["github.secret", "aws.role_arn", "s3.relay_url", "opencode.providers", "egress.allow", "sandbox.visibility", "gateway.domain"]) expect(teamDefaultRefusal(one), one).toBeUndefined()
     for (const one of ["aws_roles.path", "aws_roles.provider_arn", "aws_roles.boundary"]) expect(teamDefaultRefusal(one), one).toContain("deployment")
     expect(profileDefaultsOf({ sandbox: { cpu: 2, visibility: "x" }, aws_roles: { scopes: {} }, state: { table: "x" }, auth: { issuer: "x", allow_domain: "y" }, github: { secret: "s" }, control: { url: "x" } })).toEqual({ sandbox: { cpu: 2, visibility: "x" }, github: { secret: "s" } })
+  })
+
+  test("no team setting moves the database: the file's [secrets] stay where they find it", () => {
+    const { parse } = require("smol-toml") as typeof import("smol-toml")
+    const file = parse(`[defaults.state]\nprovider = "aws"\ntable = "t"\n[defaults.secrets]\nprovider = "aws"\nregion = "us-west-2"\n[defaults.auth]\nprovider = "oidc"\nissuer = "https://i.example"\nclient_id = "c"\n`) as Record<string, any>
+    const { file: merged } = withCatalog(file as never, { profiles: {}, team: {}, defaults: { sections: { secrets: { provider: "aws", region: "eu-west-1" } }, since: "t" } })
+    expect(merged.defaults.secrets.region).toBe("us-west-2")
   })
 
   test("what is kept goes over the file's bootstrap, whose [state] stays", () => {
@@ -132,7 +139,7 @@ describe("moving a control plane's settings into its database", () => {
 
   test("import keeps settings, people and profiles, once; again changes nothing", async () => {
     const dry = await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, dryRun: true, json: true }))
-    expect(JSON.parse(dry.out)).toMatchObject({ settings: ["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled"], people: ["bo@example.com", "bo2@example.com", "ada@example.com"], profiles: ["api"], dryRun: true })
+    expect(JSON.parse(dry.out)).toMatchObject({ settings: ["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled"], people: ["ada@example.com", "bo@example.com", "bo2@example.com"], profiles: ["api"], dryRun: true })
     const state = catalogStateOf(tomlRoot(path).toml!, path)!
     expect((await readCatalog(state)).defaults).toBeUndefined()
     await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, json: true }))
@@ -319,6 +326,28 @@ describe("each person's AWS roles", () => {
     const refused = await run(["ada"])
     expect(refused).toMatchObject({ ok: false, errors: [expect.stringContaining("only its first admins")] })
     expect(iam.roles.has("zed.dev")).toBe(true)
+    // Not forever: once zed has been missing for ten minutes over two reads, the run goes on.
+    clock += GONE_AFTER_MS
+    expect(await run(["ada"])).toMatchObject({ ok: true, removed: ["zed.dev", "zed.fixer"] })
+  })
+
+  test("a first run takes nothing away; a crashed holder's lease is taken over once it expires", async () => {
+    const state = fileState({ path: join(TMP, "roles-first.db") })
+    const iam = fakeIam()
+    const config = rolesConfigOf(ROLES, ENV)!
+    await iam.client.createRole({ name: "old.dev", path: "/sbx-team/", trust: {}, boundary: config.boundary, maxSession: 3600, tags: { [MANAGED_TAG]: MANAGED_VALUE, "sbxctl.dev/person": "old", "sbxctl.dev/scope": "dev" } })
+    let clock = Date.parse("2026-12-18T10:00:00Z")
+    const now = () => new Date(clock)
+    expect(await takeLease(state, config.path, "crashed", now())).toBeDefined()
+    expect(await makeTeamRoles({ state, iam: iam.client, config, team: { people: ["ada", "bo"], removed: [], bootstrap: ["ada"] }, holder: "me", now })).toEqual({ busy: true })
+    clock += 6 * 60_000
+    const first = await makeTeamRoles({ state, iam: iam.client, config, team: { people: ["ada", "bo"], removed: [], bootstrap: ["ada"] }, holder: "me", now })
+    expect(first).toMatchObject({ ok: true, removed: [] })
+    expect(iam.roles.has("old.dev")).toBe(true)
+  })
+
+  test("a name sbx makes with a leading underscore has its roles", () => {
+    expect(desiredRoles(rolesConfigOf(ROLES, ENV)!, ["_ops"]).roles.map((r) => r.name)).toEqual(["_ops.dev", "_ops.fixer"])
   })
 })
 
@@ -429,7 +458,7 @@ describe("`sbx serve` with a control plane's file", () => {
     const said: string[] = []
     expect(await servedFileGate(tomlRoot(path), (line) => void said.push(line))).toBeUndefined()
     expect(said[0]).toContain("WARNING")
-    expect(said[0]).toContain(`sbx team settings import ${path}`)
+    expect(said[0]).toContain("sbx team settings import FILE")
     await runWithServedContext({ served: true, user: "operator", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: old, from: path }, json: false }))
     await expect(servedFileGate(tomlRoot(path), () => {})).rejects.toThrow("take these out of the file")
     writeFileSync(path, BOOTSTRAP.replace(join(TMP, "kept.db"), join(dir, "gate.db")))
@@ -442,31 +471,37 @@ describe("`sbx serve` with a control plane's file", () => {
 describe("what import and a broken database may never do", () => {
   const { readTeamDefaults, DEFAULTS_KEY, readTeam } = require("../src/core/stored-profiles.ts") as typeof import("../src/core/stored-profiles.ts")
   const { servedFileGate, DatabaseUnreadable } = require("../src/control/file-gate.ts") as typeof import("../src/control/file-gate.ts")
-  const run = (path: string, text: string, operator: boolean) =>
-    runWithServedContext({ served: true, user: "operator", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(path), { action: "import", file: { text, from: path }, operator, json: false }))
+  const run = (path: string, text: string) =>
+    runWithServedContext({ served: true, user: "ada", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(path), { action: "import", file: { text, from: path }, json: false }))
 
-  test("never takes off or renames a first admin; takes off someone on the team only when its operator moves its own file; refuses what can't be the team's", async () => {
+  test("never takes off or renames a first admin, never takes off someone on the team, lets in only who the file lets in, refuses what can't be the team's", async () => {
     const dir = join(TMP, "import-rules")
     mkdirSync(dir, { recursive: true })
     const path = join(dir, "config.toml")
     const file = OLD.replace(join(TMP, "kept.db"), join(dir, "rules.db"))
     writeFileSync(path, file)
-    await run(path, file, true)
-    await expect(run(path, `${file}\n`.replace('admins = ["ada@example.com"]', 'admins = ["ada@example.com"]\nremoved = ["ada@example.com"]'), true)).rejects.toThrow("first admins")
-    await expect(run(path, file.replace('"ada@example.com" = "ada"', '"ada@example.com" = "queen"'), true)).rejects.toThrow("would rename them queen")
-    const offBo = file.replace('admins = ["ada@example.com"]', 'admins = ["ada@example.com"]\nremoved = ["bo@example.com"]')
-    await expect(run(path, offBo, false)).rejects.toThrow("only `sbx team rm bo@example.com` does")
-    await run(path, offBo, true)
+    // [auth.people] names someone the file lets in; by itself it lets no one in.
+    await run(path, file.replace('"bo2@example.com" = "bo"', '"bo2@example.com" = "bo"\n"eve@example.com" = "eve"'))
     const state = catalogStateOf(tomlRoot(path).toml!, path)!
-    expect((await readTeam(state))["bo@example.com"]).toMatchObject({ removed: true })
-    await expect(run(path, file.replace("[defaults.sandbox]", "[defaults.control]\nsandbox_url = \"https://x.example\"\n[defaults.sandbox]"), true)).rejects.toThrow("control.sandbox_url")
-    await expect(run(path, `${file}\n[profiles.web.state]\ntable = "x"\n`, true)).rejects.toThrow("[profiles.web]")
+    expect(Object.keys(await readTeam(state)).sort()).toEqual(["ada@example.com", "bo2@example.com", "bo@example.com"])
+    await expect(run(path, `${file}\n`.replace('admins = ["ada@example.com"]', 'admins = ["ada@example.com"]\nremoved = ["ada@example.com"]'))).rejects.toThrow("first admins")
+    await expect(run(path, file.replace('"ada@example.com" = "ada"', '"ada@example.com" = "queen"'))).rejects.toThrow("would rename them queen")
+    const offBo = file.replace('admins = ["ada@example.com"]', 'admins = ["ada@example.com"]\nremoved = ["bo@example.com"]')
+    await expect(run(path, offBo)).rejects.toThrow("only `sbx team rm bo@example.com` does")
+    await expect(run(path, file.replace("[defaults.sandbox]", "[defaults.control]\nsandbox_url = \"https://x.example\"\n[defaults.sandbox]"))).rejects.toThrow("control.sandbox_url")
+    await expect(run(path, `${file}\n[profiles.web.state]\ntable = "x"\n`)).rejects.toThrow("[profiles.web]")
     // Each change is written down: the people and profiles it kept too.
     const history = await new Promise<string>((done) => {
       let out = ""
       void runWithServedContext({ served: true, user: "operator", admin: true, stdout: (chunk) => void (out += chunk) }, () => teamSettingsServed(tomlRoot(path), { action: "history", json: true })).then(() => done(out))
     })
-    expect(JSON.parse(history).changes.map((c: { setting: string }) => c.setting)).toEqual(expect.arrayContaining(["(team) bo@example.com", "sandbox.cpu"]))
+    expect(JSON.parse(history).changes.map((c: { setting: string }) => c.setting)).toEqual(expect.arrayContaining(["(team) bo@example.com", "sandbox.cpu", "(made)"].slice(0, 2)))
+    // A write is only ever over exactly what was read: one made on a stale read changes nothing, also with its record.
+    const kept = (await state.get("control/defaults"))!
+    expect(await state.put("control/defaults", "{}", { ifValueEquals: "not what is there" })).toBe(false)
+    expect(await state.transactWrite!([{ op: "put", key: "team-log/defaults/x", value: "{}" }, { op: "put", key: "control/defaults", value: "{}", ifValueEquals: "stale" }])).toBe(false)
+    expect(await state.get("team-log/defaults/x")).toBeNull()
+    expect(await state.get("control/defaults")).toBe(kept)
   })
 
   test("team settings kept but broken are an error, never \"none kept\"; a database that can't be read is waited for, never answered from the file", async () => {

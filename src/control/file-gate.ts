@@ -32,6 +32,6 @@ export const servedFileGate = async (root: Root, say: (line: string) => void): P
       `${root.path} says more than where the database is and how people sign in, but the team's settings are kept in the database (since ${moved.since}): take these out of the file, then start again: ${list}. They are changed with \`sbx team set\` and \`sbx team add\`; \`sbx team settings import ${root.path} --dry-run\` says whether any differ from what is kept`,
     )
   }
-  say(`WARNING: ${root.path} still holds the team's settings and people (${list}). Move them to the database, as the service's user on this machine: \`sbx team settings import ${root.path}\`, then leave only [defaults.state] and [defaults.auth] provider, issuer, client_id and admins in the file. Until then they are read from the file, as before`)
+  say(`WARNING: ${root.path} still holds the team's settings and people (${list}). Move them to the database: an admin, signed in, runs \`sbx team settings import FILE\` with this file, then leave only [defaults.state] and [defaults.auth] provider, issuer, client_id and admins in the file. Until then they are read from the file, as before`)
   return undefined
 }

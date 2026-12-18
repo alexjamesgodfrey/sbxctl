@@ -9,7 +9,7 @@
  *            <- the repo's [profiles.<name>] <- your own [profiles.<name>], if you have one
  * where <base> is the profile of yours that the repo's profile `extends`.
  */
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { parseEd25519PublicKey } from "../auth/delegated.ts"
 import type { DelegatorConfig } from "./auth.ts"
@@ -28,7 +28,7 @@ import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
-import { profileDefaultsOf } from "./team-defaults.ts"
+import { profileDefaultsOf, secretsFindTheDatabase } from "./team-defaults.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
 import { CODEX_MODEL } from "../plugins/codex/index.ts"
@@ -1307,7 +1307,9 @@ export const withCatalog = (file: Section, catalog: Catalog | undefined): { file
   // bootstrap: where the database is and how people sign in stay the file's.
   const team = catalog.defaults ? (renamed(profileDefaultsOf(catalog.defaults.sections)) as Section) : undefined
   const defaults: Section = team ? (merge(file.defaults ?? {}, team) as Section) : { ...(file.defaults ?? {}) }
+  // What finds the database is the file's alone: no team setting moves it.
   if (team && isTable(file.defaults?.state)) defaults.state = file.defaults!.state
+  if (team && file.defaults && secretsFindTheDatabase(file.defaults) && isTable(file.defaults.secrets)) defaults.secrets = file.defaults.secrets
   if (isTable(defaults.auth) && Object.keys(catalog.team).length) defaults.auth = authWithTeam(merge(DEFAULTS.auth!, defaults.auth), catalog.team)
   return { file: { ...file, defaults, profiles }, stored }
 }
@@ -1617,9 +1619,17 @@ export const preloadRepoTomlPlugins = async (
 }
 
 /** Where a control plane whose configuration is this file keeps the profiles and people made on it: its [defaults]' state provider. */
-export const catalogStateOf = (file: Section, path: string): StateProvider | undefined => {
-  // Found from [defaults.state] alone, so that a control plane's file needs to say no more than
-  // that and how people sign in (core/team-defaults.ts): the rest of its settings are kept there.
+export const catalogStateOf = (given: Section, path: string): StateProvider | undefined => {
+  // Found from the config file itself, never from what is kept in the database (a team setting
+  // must not move the database): its [defaults.state], and its [secrets] where they find it.
+  let file = given
+  if (path.endsWith(".toml") && existsSync(path)) {
+    try {
+      file = read(path)
+    } catch {
+      file = given
+    }
+  }
   const st = { ...DEFAULTS.state, ...(isTable(file.defaults?.state) ? file.defaults!.state : {}) } as Record<string, string>
   if (st.provider === "aws") {
     // As a profile finds it: the secret provider's AWS sign-in and region, unless [state] says another.

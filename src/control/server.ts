@@ -32,7 +32,7 @@ import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.ts"
 import { personOf, type Identity, type SignIn } from "../core/auth.ts"
-import { awsIamClient, makeTeamRoles, rolesConfigOf, type IamClient } from "./person-roles.ts"
+import { awsIamClient, makeTeamRoles, rolesConfigOf, rolesEnv, writeRolesStatus, type IamClient } from "./person-roles.ts"
 import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
 import { SbxError } from "../core/provider.ts"
@@ -516,6 +516,11 @@ export const serve = (options: ServeOptions) => {
   let lastRolesCatalog: Catalog | undefined
   let makingRoles: Promise<void> | undefined
   let rolesAgain = false
+  /** A run that failed is what `sbx team settings` and doctor say, not the last one that worked. */
+  const failedRoles = (why: string) =>
+    catalogState
+      ? writeRolesStatus(catalogState, { at: new Date().toISOString(), ok: false, path: rolesEnv().path ?? "", roles: [], created: [], updated: [], removed: [], skipped: [], errors: [why] }).catch(() => {})
+      : Promise.resolve()
   let lastRolesSaid = ""
   const makeRoles = (catalog: Catalog | undefined = lastRolesCatalog): Promise<void> => {
     lastRolesCatalog = catalog
@@ -535,6 +540,7 @@ export const serve = (options: ServeOptions) => {
           const said = `AWS roles for each person are not made: ${text(cause)}`
           if (said !== lastRolesSaid) say(said)
           lastRolesSaid = said
+          await failedRoles(text(cause))
           return
         }
         if (!config) return
@@ -571,6 +577,7 @@ export const serve = (options: ServeOptions) => {
         lastRolesSaid = said
       } catch (cause) {
         say(`AWS roles for each person were not made: ${text(cause)}`)
+        await failedRoles(text(cause))
       }
     })()
     makingRoles = run.finally(() => {
@@ -592,7 +599,10 @@ export const serve = (options: ServeOptions) => {
               await reload()
               await makeRoles(catalog)
             })
-            .catch((cause) => say(`AWS roles for each person were not made: the team was not read: ${text(cause)}`))
+            .catch((cause) => {
+              say(`AWS roles for each person were not made: the team was not read: ${text(cause)}`)
+              void failedRoles(`the team was not read: ${text(cause)}`)
+            })
         }, rolesEvery)
       : undefined
 
