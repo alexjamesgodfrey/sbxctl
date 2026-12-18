@@ -80,13 +80,13 @@ describe("what a profile made on a control plane may hold", () => {
     expect(sectionsRefusal({ sandbox: { repo: "acme/api" }, aws: { role_arn: "arn:aws:iam::1:role/x" } }, false)).toContain("aws.role_arn")
   })
 
-  test("the team kept there is added to the file's [auth], whose own entries win", () => {
-    const auth = { provider: "oidc", allow: ["ada@example.com"], admins: ["ada@example.com"], people: { "ada@example.com": "ada" } }
-    const team = { "bo@example.com": { admin: true, person: "bob", by: "ada", at: "" }, "ada@example.com": { admin: false, person: "x", by: "ada", at: "" } }
-    expect(authWithTeam(auth, team)).toEqual({ provider: "oidc", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com", "bo@example.com"], people: { "bo@example.com": "bob", "ada@example.com": "ada" } })
+  test("who may sign in is the team kept there, with the file's first admins", () => {
+    const auth = { provider: "oidc", admins: ["ada@example.com"] }
+    const team = { "bo@example.com": { admin: true, person: "bob", by: "ada", at: "" }, "ada@example.com": { admin: true, person: "ada", by: "ada", at: "" } }
+    expect(authWithTeam(auth, team)).toEqual({ provider: "oidc", allow: ["bo@example.com", "ada@example.com"], admins: ["ada@example.com", "bo@example.com"], people: { "bo@example.com": "bob", "ada@example.com": "ada" } })
     // Someone taken off is kept as that: not let in, and named so that nothing of theirs is honoured.
     const off = { ...team, "cy@example.com": { admin: false, removed: true, by: "ada", at: "" } }
-    expect(authWithTeam(auth, off)).toEqual({ provider: "oidc", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com", "bo@example.com"], people: { "bo@example.com": "bob", "ada@example.com": "ada" }, removed: ["cy@example.com"] })
+    expect(authWithTeam(auth, off)).toEqual({ provider: "oidc", allow: ["bo@example.com", "ada@example.com"], admins: ["ada@example.com", "bo@example.com"], people: { "bo@example.com": "bob", "ada@example.com": "ada" }, removed: ["cy@example.com"] })
   })
 
   test("a profile of the file wins over one of the same name made there", () => {

@@ -1091,7 +1091,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   },
   "team rm": {
     title: "No longer let someone sign in",
-    more: "An admin's; ask first. Their sandboxes stay. Only those `team_add` let in: the config file's own are the file's.",
+    more: "An admin's; ask first. Their sandboxes stay. Not one of its first admins (its config file's), so that nobody is locked out.",
     params: { email: "their email" },
     output: open({ removed: str("their email"), kept: str("`control plane`") }, ["removed"]),
     effect: "destroy",

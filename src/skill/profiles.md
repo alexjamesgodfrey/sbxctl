@@ -217,7 +217,7 @@ it for ten minutes). A profile picks one with `aws.role_arn =
 ops = { profiles = ["ops"], inline = '{…}' } }`) and `deny` (statements denied in every role) are
 an admin's, set only when the person asks; where they are made and their permissions boundary are
 the control plane's deployment's. `sbx team settings --json` says under `awsRoles` what it made
-and what IAM refused.
+and what IAM refused, and `sbx doctor` says so for a profile that takes one.
 
 What a team setting can be: any setting a profile has, its credentials and where a secret is
 sent included (only an admin changes one). Not `[auth]` (the file's, and `sbx team add`),
