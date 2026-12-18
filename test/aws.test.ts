@@ -616,6 +616,31 @@ describe("an edge whose domains grow", () => {
     expect((await plain(p.doctor!(ctx)))[0]).toEqual({ level: "ok", label: "edge CA" })
   })
 
+  test("rotating keeps every name the old CA signed for (another profile's), and adds this one's", async () => {
+    const { ctx, put } = served()
+    mkdirSync(ctx.profile.dir, { recursive: true })
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["amazonaws.com", "other.example"])).certificate)
+    ctx.registry.edge.exchanges.push(ACME)
+    await invoke(plugin(), "init", ["--rotate-ca"], ctx)
+    expect(permittedDomains(put[0]!.values.SBX_CA_CERT!)!.sort()).toEqual(["amazonaws.com", "auth.acme.test", "other.example"])
+  })
+
+  test("with the one store, this machine's certificate follows the store's CA (rotated by another profile)", async () => {
+    const { ctx, said } = served()
+    const rotated = (await generateCa(["amazonaws.com", "acme.test"])).certificate
+    const stored: ProfileContext = { ...ctx, profile: { ...ctx.profile, secretStore: "the test's store" }, provider: { ...ctx.provider, readSecret: async () => ({ SBX_CA_CERT: rotated, SBX_CA_KEY: "k" }) } }
+    mkdirSync(ctx.profile.dir, { recursive: true })
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["amazonaws.com"])).certificate)
+    stored.registry.edge.exchanges.push(ACME)
+    const p = plugin()
+    expect((await plain(p.doctor!(stored))).find((f) => f.label.startsWith("edge CA"))).toEqual({ level: "ok", label: "edge CA" })
+    expect(readFileSync(join(ctx.profile.dir, "edge-ca.crt"), "utf8")).toBe(rotated)
+    // Where the store can't be read (a person's machine), the copy here is what there is.
+    const unread: ProfileContext = { ...stored, provider: { ...stored.provider, readSecret: async () => { throw new Error("through the control plane") } } }
+    expect((await plain(p.doctor!(unread))).find((f) => f.label.startsWith("edge CA"))).toEqual({ level: "ok", label: "edge CA" })
+    void said
+  })
+
   test("the permitted names are read from the certificate; one without a constraint covers all", async () => {
     const { certificate } = await generateCa(["amazonaws.com", "github.com"])
     expect(permittedDomains(certificate)).toEqual(["amazonaws.com", "github.com"])

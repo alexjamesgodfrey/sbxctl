@@ -195,6 +195,19 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
   /** The CA certificate, from this machine, else read once from the provider secret and kept. */
   const caCertificate = async (ctx: ProfileContext): Promise<string | undefined> => {
     const path = caCertificatePath(ctx)
+    // With the one store of sandbox secrets every provider's edge uses the store's CA (another
+    // profile may have rotated it there): this machine's copy of its certificate follows it.
+    // Where the store can't be read (a person's machine), the copy is what there is.
+    if (ctx.profile.secretStore) {
+      const kept = await ctx.provider.readSecret(caSecret).then((values) => values.SBX_CA_CERT, () => undefined)
+      if (kept?.includes("BEGIN CERTIFICATE")) {
+        if (!existsSync(path) || readFileSync(path, "utf8") !== kept) {
+          mkdirSync(dirname(path), { recursive: true })
+          writeFileSync(path, kept)
+        }
+        return path
+      }
+    }
     if (existsSync(path)) return path
     if (!(await ctx.provider.hasSecret(caSecret))) return undefined
     ctx.say(`reading the edge CA certificate of ${ctx.profile.base} from ${ctx.provider.description} (once on this machine)`)
@@ -287,11 +300,19 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             ctx.say(`edge CA for ${ctx.profile.base} exists (${path}); --rotate-ca to replace it`)
             return
           }
-          const ca = await generateCa(await caDomains(ctx, intercept))
+          // A new one signs for every name the old one did, too: the CA may be another profile's
+          // as well (the same [edge] ca_secret), whose names this profile does not know.
+          let before: string[] = []
+          try {
+            before = rotating ? [...(permittedDomains(readFileSync(path, "utf8")) ?? [])] : []
+          } catch {
+            // One whose names can't be read: only this profile's.
+          }
+          const ca = await generateCa([...new Set([...before, ...(await caDomains(ctx, intercept))])])
           await ctx.provider.putSecret(caSecret, { SBX_CA_KEY: ca.key, SBX_CA_CERT: ca.certificate })
           mkdirSync(dirname(path), { recursive: true })
           writeFileSync(path, ca.certificate)
-          ctx.say(`edge CA certificate at ${path}; the private key exists only in ${ctx.provider.description} secret ${caSecret}`)
+          ctx.say(`edge CA certificate at ${path}; the private key exists only in ${ctx.profile.secretStore ?? `${ctx.provider.description}`} secret ${caSecret}`)
           // The edge uses the new CA from its next start, and a sandbox trusts it from its next boot.
           if (rotating) ctx.say("sandboxes that are awake keep working with the old CA until they sleep; each picks the new one up on its next wake")
         },
