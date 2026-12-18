@@ -125,6 +125,15 @@ describe("finding a repo's config", () => {
     process.env.SBX_REPO = root
     expect(repo.findRepo(TMP)!.root).toBe(root)
   })
+
+  test("a sandbox's SBX_REPO, the repo's URL, is passed over and the lookup goes on", () => {
+    const root = checkout({ "config.toml": REPO_TOML })
+    for (const url of ["https://github.com/acme/api.git", "git@github.com:acme/api.git", "file:///srv/git/api.git"]) {
+      process.env.SBX_REPO = url
+      expect(repo.findRepo(root)!.root).toBe(root)
+      expect(repo.findRepo(TMP)).toBeNull()
+    }
+  })
 })
 
 // ---------------------------------------------------------------- trust

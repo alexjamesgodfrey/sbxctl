@@ -140,7 +140,8 @@ const carriedEnv = () => {
   for (const name of names) if (process.env[name]) env[name] = process.env[name]!
   for (const [name, value] of Object.entries(process.env)) if (name.startsWith("SBX_") && name !== "SBX_SSH_NO_WAKE" && value) env[name] = value
   const repo = findRepo()
-  if (repo && !env.SBX_REPO) env.SBX_REPO = repo.root
+  // findRepo already followed SBX_REPO when it named a repo; a sandbox's URL there is replaced.
+  if (repo) env.SBX_REPO = repo.root
   return env
 }
 
