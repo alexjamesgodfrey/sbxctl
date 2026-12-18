@@ -85,13 +85,14 @@ function html(body: string, key: string) {
   })
 }
 
-export function identityPage(issuer: string, redirect?: string) {
+/** The device sign-in page, for a control plane without a browser sign-in of its own. */
+export function identityPage(issuer: string) {
   const key = nonce()
   return html(
     signIn
       .replace("__NONCE__", key)
       .replace("/inter.woff2", "/dashboard/assets/inter.woff2")
-      .replace('id="login"', () => `id="login" data-native="true" data-redirect="${Bun.escapeHTML(redirect ?? "")}"`)
+      .replace('id="login"', 'id="login" data-native="true"')
       .replace("__ISSUER__", () => Bun.escapeHTML(issuer)),
     key,
   )

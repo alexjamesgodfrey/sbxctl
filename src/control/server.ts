@@ -2526,7 +2526,8 @@ export const serve = (options: ServeOptions) => {
         } catch (cause) {
           if (cause instanceof Refused && cause.status === 401) {
             const redirect = dashboardHost(request) === hostOf(request) ? await gate.dashboardSignIn(request) : null
-            if (redirect && now.signIn) return identityPage(now.signIn.issuer, redirect.headers.get("location")!)
+            // With a browser sign-in, straight to the issuer: no page of our own to click through.
+            if (redirect && now.signIn) return redirect
             if (device) return identityPage(device.issuer)
             return gatewayPage(
               "Sign in required",

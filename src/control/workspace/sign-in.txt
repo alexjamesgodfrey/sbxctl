@@ -89,7 +89,6 @@ async function post(path) {
 }
 $("reset").onclick = () => location.reload()
 $("login").onclick = async () => {
-  if ($("login").dataset.redirect) return location.assign($("login").dataset.redirect)
   $("login").disabled = true
   $("error").textContent = ""
   try {
