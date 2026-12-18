@@ -206,6 +206,8 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       }
       // The edge's token: the sandbox's maker's, and no one else's (a sandbox acts as its maker).
       ctx.registry.edge.secrets.push(async (sandbox, planning) => {
+        // One made for a delegator acts as no person: no one's token.
+        if (sandbox.delegated) return []
         const me = account()
         const maker = account(sandbox.owner || me)
         // Whoever brings their sandbox up from their own machine keeps their token up to date.

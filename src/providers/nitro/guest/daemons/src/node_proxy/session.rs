@@ -65,6 +65,8 @@ struct RawGithub { domains: Vec<String>, people: HashMap<String, RawGithubPerson
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct RawEdge {
+    /// Whose sandbox it is: the only person whose GitHub token the session holds.
+    owner: Option<String>,
     #[serde(rename = "caCertPem", alias = "ca_cert_pem")] ca_cert_pem: String,
     #[serde(rename = "caKeyPem", alias = "ca_key_pem")] ca_key_pem: String,
     intercept: Vec<String>,
@@ -145,11 +147,16 @@ impl EdgeConfig {
             }
         }
 
+        // A sandbox acts as its maker only: of the GitHub tokens a session spec names, only the
+        // maker's is kept (the session's owner, else whom its edge token is for). A checkpoint from
+        // before that (which names no owner, and may hold visitors' tokens) keeps none.
+        let owner = non_empty_trim(raw.owner.as_deref()).or_else(|| exchanges.as_ref().map(|x| x.identity().1.to_string()).filter(|o| !o.is_empty()));
         let (mut github_domains, mut github_people) = (Vec::new(), HashMap::new());
         if let Some(gh) = raw.github {
             github_domains = clean_doms(gh.domains);
             for (person, info) in gh.people {
                 if !is_safe_person_key(&person) || info.token.is_empty() { continue; }
+                if owner.as_deref() != Some(person.as_str()) { continue; }
                 let login = info.login.filter(|s| !s.is_empty()).unwrap_or_else(|| "x-access-token".into());
                 if has_ctl_or_crlf(&info.token) || has_ctl_or_crlf(&login) {
                     return Err(format!("invalid control characters in GitHub credential for {person}"));
@@ -674,7 +681,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let sf = dir.join("node-proxy.enc").to_string_lossy().to_string();
         let st1 = test_node_proxy_state(&dir, Some(sf.clone()), 19222, true, false);
-        st1.upsert_session("s-one", &json!({ "podName": "pod-1", "podUid": "uid-1", "podIp": "10.77.1.11", "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": { "alice": { "token": "ghp_alice", "login": "alice-gh" } } } } })).unwrap();
+        st1.upsert_session("s-one", &json!({ "podName": "pod-1", "podUid": "uid-1", "podIp": "10.77.1.11", "ttlSeconds": 3600, "edge": { "owner": "alice", "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": { "alice": { "token": "ghp_alice", "login": "alice-gh" } } } } })).unwrap();
         st1.upsert_session("s-two", &json!({ "podName": "pod-2", "podUid": "uid-2", "podIp": "10.77.1.12", "ttlSeconds": 3600 })).unwrap();
         let (shard1, shard2) = (checkpoint_session_path(&sf, "s-one"), checkpoint_session_path(&sf, "s-two"));
         assert!(shard1.exists() && shard2.exists());
@@ -692,6 +699,28 @@ mod tests {
     }
 
     #[test]
+    fn test_a_checkpoint_from_before_keeps_no_visitors_github_token() {
+        let dir = std::env::temp_dir().join(format!("sbx-old-ckpt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sf = dir.join("node-proxy.enc").to_string_lossy().to_string();
+        let st1 = test_node_proxy_state(&dir, Some(sf.clone()), 19222, true, false);
+        let people = json!({ "alice": { "token": "ghp_alice", "login": "alice-gh" }, "bob": { "token": "ghp_bob", "login": "bob-gh" } });
+        // As an older proxy left them: a visitor's token among the maker's, with or without an owner.
+        st1.upsert_session("with-owner", &json!({ "podName": "p1", "podUid": "u1", "podIp": "10.77.6.1", "ttlSeconds": 3600, "edge": { "owner": "alice", "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": people.clone() } } })).unwrap();
+        st1.upsert_session("no-owner", &json!({ "podName": "p2", "podUid": "u2", "podIp": "10.77.6.2", "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": people } } })).unwrap();
+        let st2 = test_node_proxy_state(&dir, Some(sf), 19222, true, false);
+        assert_eq!(st2.load_checkpoint(), 2);
+        let one = st2.lookup_by_ip("10.77.6.1").unwrap();
+        let e = one.edge.as_ref().unwrap();
+        assert_eq!(e.github_auth("token sbx-gh-alice").0.as_deref(), Some("token ghp_alice"));
+        assert_eq!(e.github_auth("token sbx-gh-bob"), (None, Some("bob".to_string())));
+        // No owner named: whose sandbox it is can't be told, so no one's token is kept.
+        let two = st2.lookup_by_ip("10.77.6.2").unwrap();
+        assert!(two.edge.as_ref().unwrap().github_people.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_concurrent_per_sandbox_checkpoints() {
         let dir = std::env::temp_dir().join(format!("sbx-conc-ckpt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -701,7 +730,7 @@ mod tests {
             let st_c = st.clone();
             std::thread::spawn(move || {
                 let sid = format!("sess-{i}");
-                st_c.upsert_session(&sid, &json!({ "podName": format!("pod-{i}"), "podUid": format!("uid-{i}"), "podIp": format!("10.77.5.{}", 10 + i), "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": { "bob": { "token": format!("tok-{i}"), "login": "bob" } } } } })).unwrap();
+                st_c.upsert_session(&sid, &json!({ "podName": format!("pod-{i}"), "podUid": format!("uid-{i}"), "podIp": format!("10.77.5.{}", 10 + i), "ttlSeconds": 3600, "edge": { "owner": "bob", "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": { "bob": { "token": format!("tok-{i}"), "login": "bob" } } } } })).unwrap();
                 if i % 2 == 1 { assert!(st_c.delete_session(&sid)); }
             })
         }).collect();

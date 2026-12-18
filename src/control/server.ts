@@ -812,6 +812,7 @@ export const serve = (options: ServeOptions) => {
       }
     } catch (cause) {
       if (cause instanceof Refused) throw cause
+      if (cause instanceof DelegationRefused) throw new Refused(403, cause.message)
       throw new Refused(401, text(cause))
     }
   }

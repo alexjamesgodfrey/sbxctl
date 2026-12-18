@@ -376,11 +376,15 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
               SBX_INTERCEPT: domains.join(","),
               ...(ctx.registry.edge.domains.length ? { SBX_GITHUB_DOMAINS: ctx.registry.edge.domains.join(",") } : {}),
               SBX_NAME: ctx.sandbox.name,
+              // Whose sandbox it is: the only person whose credentials the edge ever holds.
+              SBX_EDGE_OWNER: account(ctx.sandbox.owner || account()),
               // Without AWS: no AWS credentials at all, and nothing signed with them.
               ...(access ? { AWS_REGION: region, ...(options.bedrock ? {} : { SBX_AWS_DENY: "bedrock" }) } : { SBX_AWS_OFF: "1" }),
               // With a role, the sidecar trades its own identity token for short-lived credentials;
               // with one per person, the control plane's identity of the sandbox for each person.
-              ...(perPerson ? { SBX_AWS_ROLE_PER_PERSON: roleFor(ctx)! } : roleArn ? { AWS_ROLE_ARN: roleFor(ctx)! } : {}),
+              // A sandbox made for a delegator acts as no person: no one's role (the edge answers
+              // that it has no AWS access).
+              ...(perPerson ? (ctx.sandbox.delegated ? {} : { SBX_AWS_ROLE_PER_PERSON: roleFor(ctx)! }) : roleArn ? { AWS_ROLE_ARN: roleFor(ctx)! } : {}),
               // Other services' tokens, by token exchange with the sandbox's identity.
               ...exchangeEnv(ctx, perPerson),
             },

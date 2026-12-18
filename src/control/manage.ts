@@ -317,7 +317,9 @@ const teamOf = async (root: Root, state: StateProvider) => {
       return null
     }
   }
-  const kept = await readTeam(state)
+  const all = await readTeam(state)
+  // Those taken off are kept only as that (a tombstone), and are no one's member.
+  const kept = Object.fromEntries(Object.entries(all).filter(([, one]) => !one.removed))
   const fromFile = [...new Set([...list(auth.allow), ...list(auth.admins)])]
   const members = [
     ...fromFile.map((email) => ({ email, name: nameOf(email), admin: list(auth.admins).includes(email), from: "config file" as const })),
@@ -326,7 +328,7 @@ const teamOf = async (root: Root, state: StateProvider) => {
       .map(([email, one]) => ({ email, name: nameOf(email, one), admin: one.admin, from: "control plane" as const, by: one.by, at: one.at })),
   ]
   const programs = (Array.isArray(auth.also) ? auth.also : []).filter((one: any) => isTable(one) && typeof one.person === "string").map((one: any) => ({ name: String(one.person), issuer: String(one.issuer ?? "") }))
-  return { members, kept, fromFile, ...(auth.allow_domain ? { allowDomain: String(auth.allow_domain) } : {}), programs }
+  return { members, kept, all, fromFile, ...(auth.allow_domain ? { allowDomain: String(auth.allow_domain) } : {}), programs }
 }
 
 export interface TeamGiven {
@@ -356,17 +358,18 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
   const email = (given.email ?? "").trim().toLowerCase()
   if (!EMAIL_RE.test(email)) throw fail(`${JSON.stringify(given.email ?? "")} is not an email: the one the person signs in with`)
   if (team.fromFile.includes(email)) throw fail(`${email} is in the control plane's config file ([defaults.auth]), which says what they are: only that file changes it`)
-  const now = { ...team.kept }
+  const now = { ...team.all }
   if (given.action === "rm") {
-    if (!now[email]) throw fail(`${email} was not let in here (\`sbx team ls\`)`)
-    delete now[email]
+    if (!now[email] || now[email]!.removed) throw fail(`${email} was not let in here (\`sbx team ls\`)`)
+    // Kept as taken off: an edge token or a domain sign-in of theirs is then known to be gone.
+    now[email] = { admin: false, removed: true, by: who.person, at: new Date().toISOString() }
     await writeTeam(state, now)
     say(`${email} can no longer sign in to the control plane (their sandboxes stay: \`sbx ls\`)`)
     if (given.json) printJson({ removed: email, kept: "control plane" })
     return 0
   }
   if (given.name !== undefined && (!PERSON_RE.test(given.name) || given.name === "root" || given.name === "cron")) throw fail(`--name is what they are called in sandboxes: lowercase letters, digits, - and _, starting with a letter, 32 at most (not root or cron)`)
-  const before = now[email]
+  const before = now[email]?.removed ? undefined : now[email]
   const person = given.name ?? before?.person
   let named: string
   try {

@@ -152,9 +152,10 @@ describe("identity tokens", () => {
     // aren't cole's and ada's until they are named so.
     expect(auth.emailsOf!("cole")).toEqual(["cole.christini@acme.example"])
     expect(auth.emailsOf!("alex-godfrey")).toEqual(["alex.godfrey@shv.com"])
-    expect(auth.emailsOf!("ada")).toEqual(["ops@example.com"])
+    // ops@example.com is named "ada" by a line left behind: it may not sign in, so it is no one's.
+    expect(auth.emailsOf!("ada")).toEqual(["ada@example.com"])
     // Named so (one person, two addresses): both.
-    const named = oidc({ issuer: "https://auth.example.com", clientId: "sbx", allow: ["cole@shv.com"], people: { "cole.christini@acme.example": "cole", "cole@shv.com": "cole" } })
+    const named = oidc({ issuer: "https://auth.example.com", clientId: "sbx", allow: ["cole@shv.com", "cole.christini@acme.example"], people: { "cole.christini@acme.example": "cole", "cole@shv.com": "cole" } })
     expect(named.emailsOf!("cole")).toEqual(["cole.christini@acme.example", "cole@shv.com"])
     expect(auth.emailsOf!("cole-christini")).toEqual([])
     expect(auth.emailsOf!("nobody")).toEqual([])

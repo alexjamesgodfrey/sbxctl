@@ -102,7 +102,7 @@ export const DEFAULTS: Record<string, Section> = {
   // whose tokens are taken for the same people (issuer, client_id or audience, require). With
   // person, it is an issuer of programs (a CI system): a token with every require claim is that
   // one name, with no email.
-  auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {}, also: [], delegators: {} },
+  auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {}, also: [], delegators: {}, removed: [] },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
   // Modal workspace for people.
@@ -856,6 +856,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     allow: au.allow.map(String),
     ...(au.allow_domain ? { allowDomain: String(au.allow_domain) } : {}),
     admins: au.admins.map(String),
+    ...(Array.isArray(au.removed) && au.removed.length ? { removed: au.removed.map(String) } : {}),
     people: Object.fromEntries(Object.entries(au.people).map(([email, person]) => [email, String(person)])),
     require: Object.fromEntries(Object.entries(au.require).map(([claim, value]) => [claim, String(value)])),
     ...(au.also.length

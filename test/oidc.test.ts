@@ -163,16 +163,31 @@ describe("the OpenID Connect auth provider", () => {
     expect(() => given.admit!({ email: "1ada@corp.example", subject: "s" })).toThrow("already ada@corp.example's name")
   })
 
+  test("someone taken off the team may not sign in, even at the domain; a line left behind blocks no one", async () => {
+    const key = await makeKey("EdDSA", "k")
+    const from = issuer([key])
+    const auth = provider(from, { allow: [], allowDomain: "corp.example", removed: ["eve@corp.example"], people: { "old@outside.example": "ada" } })
+    expect(await refused(auth.verify(await token(key, claims({ sub: "e", email: "eve@corp.example" }))))).toBe("eve@corp.example was taken off this control plane's team: an admin lets you in again, `sbx team add eve@corp.example`")
+    // old@outside.example may not sign in, so its name "ada" is free for ada@corp.example.
+    expect((await auth.verify(await token(key, claims({ sub: "a", email: "ada@corp.example" })))).person).toBe("ada")
+  })
+
   test("knows by name who may still use the profile", () => {
-    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["bo@corp.example", "ada.l@corp.example", "ada-l@corp.example"], people: { "cy@corp.example": "cy" } })
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["bo@corp.example", "ada.l@corp.example", "ada-l@corp.example", "cy@corp.example"], people: { "cy@corp.example": "cy", "old@corp.example": "dee" } })
     expect(auth.knows!("bo")).toBe(true)
     expect(auth.knows!("cy")).toBe(true)
+    // A line left behind ([auth.people] for an email no longer let in): not known.
+    expect(auth.knows!("dee")).toBe(false)
     // Taken off the team (not listed any more), or a name two emails would make: no.
     expect(auth.knows!("eve")).toBe(false)
     expect(auth.knows!("ada-l")).toBe(false)
-    // Where a whole domain may sign in, a name no one listed holds can't be told from one taken off.
-    const domain = oidc({ issuer: ISSUER, clientId: "sbx", allowDomain: "corp.example", allow: ["bo@corp.example"] })
+    // Where a whole domain may sign in, a name no email listed holds may be anyone's there; not one
+    // taken off (sbx team rm), even inside the domain, nor a line left behind.
+    const domain = oidc({ issuer: ISSUER, clientId: "sbx", allowDomain: "corp.example", allow: ["bo@corp.example"], removed: ["eve@corp.example", "fay@outside.example"], people: { "gil@outside.example": "gil" } })
     expect(domain.knows!("zed")).toBe(true)
+    expect(domain.knows!("eve")).toBe(false)
+    expect(domain.knows!("fay")).toBe(false)
+    expect(domain.knows!("gil")).toBe(false)
   })
 
   test("claims the profile asks for must be there: the value, or a list with it", async () => {

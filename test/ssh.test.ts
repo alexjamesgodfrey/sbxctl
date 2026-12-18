@@ -597,6 +597,13 @@ describe("GitHub as each person", () => {
     expect(secrets.has(personSecret(account()))).toBe(false)
   })
 
+  test("a sandbox made for a delegator gets no one's token, whatever its owner is called", async () => {
+    const secrets = new Map<string, Record<string, string>>([[personSecret("bob"), { SBX_GH_TOKEN_BOB: "ghp_bob" }]])
+    const ctx = context({ owner: "bob", secrets })
+    plugin().register!(ctx)
+    expect(await ctx.registry.edge.secrets[0]!({ ...ctx.sandbox, delegated: "acme-pages" }, false)).toEqual([])
+  })
+
   test("your token is stored once, for your own sandboxes", async () => {
     const secrets = new Map<string, Record<string, string>>()
     const said: string[] = []

@@ -82,6 +82,35 @@ describe("a delegated identity token", () => {
   })
 })
 
+describe("a sandbox made for a delegator is no person's", () => {
+  test("no person's secret is loaded for it, and plugins are told it is a delegator's", async () => {
+    const fake = fakeProvider()
+    const seen: Array<{ sandbox: string; delegated?: string }> = []
+    const personal = {
+      id: "personal",
+      kind: "credential" as const,
+      sandbox: (ctx: { sandbox: { name: string; delegated?: string } }) => {
+        seen.push({ sandbox: ctx.sandbox.name, ...(ctx.sandbox.delegated ? { delegated: ctx.sandbox.delegated } : {}) })
+        return { egress: [{ domain: "api.acme.example", headers: { Authorization: "Bearer $TOKEN" }, secret: "p.{person}.acme" }, { domain: "team.acme.example", headers: { Authorization: "Bearer $TOKEN" }, secret: "acme-team" }] }
+      },
+    }
+    const root = rootFromInput(join(TMP, "engine-personal.ts"), { defaultProfile: "agents", profiles: { agents: { provider: fake.definition, plugins: [personal as never] } } })
+    const store = new state.Store(":memory:")
+    const call = <A>(env: Record<string, string>, fn: (e: Engine) => Effect.Effect<A, SbxErrorType>, requestContext?: Readonly<Record<string, string>>) =>
+      withRequestContext({ env: { ...process.env, ...env }, stdout: [], stderr: [], root, ...(requestContext ? { requestContext } : {}) }, () =>
+        Effect.runPromise(makeEngine(root.profile("agents"), store).pipe(Effect.flatMap(fn), Effect.provide(fake.layer))),
+      )
+    // Named "ada" by its delegator: still no one's.
+    await call({ SBX_SERVED: "1", SBX_USER: "ada" }, (e) => e.up("run-p", { open: false }), delegation.stampContext({}, { ...pages, person: "ada" }))
+    await call({ SBX_SERVED: "1", SBX_USER: "ada" }, (e) => e.up("ada-own", { open: false }), {})
+    const secretsOf = (name: string) => fake.requests.find((r) => r.name.endsWith(name))!.spec.egress.map((rule) => rule.secret)
+    expect(secretsOf("run-p")).toEqual(["acme-team"])
+    expect(secretsOf("ada-own")).toEqual(["p.ada.acme", "acme-team"])
+    expect(seen.find((one) => one.sandbox === "run-p")).toEqual({ sandbox: "run-p", delegated: "acme-pages" })
+    expect(seen.find((one) => one.sandbox === "ada-own")).toEqual({ sandbox: "ada-own" })
+  })
+})
+
 describe("a sandbox made for a delegator", () => {
   test("keeps the delegation; its child inherits it; a person's sandbox and its child have none", async () => {
     const fake = fakeProvider()

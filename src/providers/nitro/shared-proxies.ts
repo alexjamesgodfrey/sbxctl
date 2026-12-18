@@ -321,6 +321,8 @@ export const buildNodeProxySessionPayload = async (opts: {
         : undefined
 
     edge = {
+      // Whose sandbox it is: the node proxy holds no one else's GitHub token for it.
+      ...(opts.edgeSidecar.env?.SBX_EDGE_OWNER ? { owner: opts.edgeSidecar.env.SBX_EDGE_OWNER } : {}),
       caCertPem: merged.SBX_CA_CERT ?? "",
       caKeyPem: merged.SBX_CA_KEY ?? "",
       intercept: splitCsv(opts.edgeSidecar.env?.SBX_INTERCEPT ?? "amazonaws.com"),

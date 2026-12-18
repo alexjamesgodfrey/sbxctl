@@ -1,5 +1,6 @@
 import { createPublicKey, verify, type KeyObject } from "node:crypto"
 import { personOf, type DelegatorConfig, type Identity } from "../core/auth.ts"
+import { DelegationRefused } from "../core/delegation.ts"
 
 export interface DelegatedVerification {
   readonly identity: Identity
@@ -71,8 +72,8 @@ export const verifyDelegatedToken = (
     readonly profile: string
     readonly audiences: ReadonlyArray<string>
     readonly now?: () => number
-    /** The emails the profile gives a name to (AuthProvider.emailsOf): a name made from a token's
-     * email never takes one of these people's. */
+    /** The emails the profile gives a name to (AuthProvider.emailsOf): a delegator names its own
+     * people, never one of these (by its `person` or by a name made from its `email`). */
     readonly emailsOf?: (person: string) => ReadonlyArray<string>
   },
 ): DelegatedVerification | null => {
@@ -148,16 +149,15 @@ export const verifyDelegatedToken = (
   if (!subject) throw new Error("delegated token is missing sub")
   const email = typeof claims.email === "string" && claims.email.trim() ? claims.email.trim() : undefined
   let person = typeof claims.person === "string" ? claims.person.trim() : ""
-  if (!person && email) {
-    person = personOf(email)
-    // A name made from the email that is one of the profile's people's is theirs, not this caller's.
-    const theirs = options.emailsOf?.(person) ?? []
-    if (theirs.length && !theirs.includes(email.toLowerCase())) {
-      throw new Error(`delegated token's email ${email} would be called ${person}, which is already ${theirs[0]}'s name in profile ${options.profile}: the delegator names its caller (person)`)
-    }
-  }
+  if (!person && email) person = personOf(email)
   if (!PERSON_RE.test(person) || person === "root" || person === "cron") {
     throw new Error(`delegated token has invalid person ${JSON.stringify(person)}`)
+  }
+  // A delegator acts for its own callers, never as one of the profile's people: their name would
+  // be theirs in sandboxes (whose credentials are loaded by it).
+  const theirs = options.emailsOf?.(person) ?? []
+  if (theirs.length) {
+    throw new DelegationRefused(`delegator ${delegatorName} names its caller ${person}, which is ${theirs[0]}'s name in profile ${options.profile}: a delegator names its own people (person), never the team's`)
   }
 
   const requestContext = sanitizeRequestContext(claims.context, "token context")

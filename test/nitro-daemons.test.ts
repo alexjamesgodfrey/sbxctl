@@ -464,7 +464,7 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       const sigHeader = (akid: string) => `AWS4-HMAC-SHA256 Credential=${akid}/20261208/us-west-2/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=${"a".repeat(64)}`
       expect((await adminReq(p1.adminPort, hmacKey, "PUT", "/admin/sessions/sess-a", {
         podName: "pod-a", podUid: "uid-a", podIp: "127.0.0.1", sandbox: "sandbox-a", ttlSeconds: 3600,
-        edge: { caCertPem: caA.certPem, caKeyPem: caA.keyPem, intercept: ["amazonaws.com", "github.com"], aws: { region: "us-west-2", placeholderAkid: "AKIASBXAAAAAAAAAAAAA", deny: ["bedrock"], staticKeys: { accessKeyId: "AKIA_REAL_A", secretAccessKey: "secret_a", sessionToken: "tok_a" } }, github: { domains: ["github.com", "api.github.com"], people: { alice: { token: "gho_alice", login: "alice-gh" } } } },
+        edge: { owner: "alice", caCertPem: caA.certPem, caKeyPem: caA.keyPem, intercept: ["amazonaws.com", "github.com"], aws: { region: "us-west-2", placeholderAkid: "AKIASBXAAAAAAAAAAAAA", deny: ["bedrock"], staticKeys: { accessKeyId: "AKIA_REAL_A", secretAccessKey: "secret_a", sessionToken: "tok_a" } }, github: { domains: ["github.com", "api.github.com"], people: { alice: { token: "gho_alice", login: "alice-gh" } } } },
         egress: { routes: { "api.openai.com": [["Authorization", "Bearer sk-secret-a"]] } },
       })).status).toBe(200)
 
@@ -632,7 +632,7 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       const [caA, caB] = [generateTestCa(dir, "multi-a"), generateTestCa(dir, "multi-b")]
       const upstream = await listenHttp(scope, (req, _b, res) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ auth: req.headers.authorization })))
       const pInfo = await startNodeProxy<{ edgePort: number; adminPort: number }>(scope, dir, { hmac_key_file: hmacFile, agent_hmac_key_file: agentFile, ca_dir: join(dir, "ca"), upstream_overrides: { "api.github.com": { host: "127.0.0.1", port: upstream.port, tls: false } } })
-      await adminReq(pInfo.adminPort, hmacKey, "PUT", "/admin/sessions/a", { podName: "pod-a", podUid: "uid-a", podIp: "127.0.0.2", ttlSeconds: 3600, edge: { caCertPem: caA.certPem, caKeyPem: caA.keyPem, intercept: ["github.com"], github: { domains: ["api.github.com"], people: { alice: { token: "gho_a", login: "a" } } } } })
+      await adminReq(pInfo.adminPort, hmacKey, "PUT", "/admin/sessions/a", { podName: "pod-a", podUid: "uid-a", podIp: "127.0.0.2", ttlSeconds: 3600, edge: { owner: "alice", caCertPem: caA.certPem, caKeyPem: caA.keyPem, intercept: ["github.com"], github: { domains: ["api.github.com"], people: { alice: { token: "gho_a", login: "a" } } } } })
       await adminReq(pInfo.adminPort, hmacKey, "PUT", "/admin/sessions/b", { podName: "pod-b", podUid: "uid-b", podIp: "127.0.0.3", ttlSeconds: 3600, edge: { caCertPem: caB.certPem, caKeyPem: caB.keyPem, intercept: ["github.com"], github: { domains: ["api.github.com"], people: {} } } })
       expect((await rawHttp({ port: pInfo.edgePort, localAddress: "127.0.0.2", tls: true, ca: caA.certPem, servername: "api.github.com", path: "/u", headers: { Host: "api.github.com", Authorization: "Bearer sbx-gh-alice" } })).status).toBe(200)
       expect((await rawHttp({ port: pInfo.edgePort, localAddress: "127.0.0.3", tls: true, ca: caB.certPem, servername: "api.github.com", path: "/u", headers: { Host: "api.github.com", Authorization: "Bearer sbx-gh-alice" } })).status).toBe(403)

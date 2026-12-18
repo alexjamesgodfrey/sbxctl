@@ -19,6 +19,7 @@ delete process.env.SBX_SERVED
 delete process.env.SBX_CONTROL
 
 const { parseEd25519PublicKey, sanitizeRequestContext, verifyDelegatedToken } = await import("../src/auth/delegated.ts")
+const { DelegationRefused } = await import("../src/core/delegation.ts")
 const { resolveProfile, rootFromInput } = await import("../src/core/config.ts")
 const { withRequestContext } = await import("../src/core/context.ts")
 const { makeEngine } = await import("../src/core/engine.ts")
@@ -82,11 +83,12 @@ describe("delegated Ed25519 auth & TOML config", () => {
     })
     expect(verified!.requestContext).toEqual({ agent_grant: "spg_secret", depth: "2" })
 
-    // A name made from the token's email that the profile gives someone else is not taken.
-    const emailsOf = (person: string) => (person === "alice" ? ["alice@corp.example"] : [])
-    expect(() => verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf })).toThrow("would be called alice, which is already alice@corp.example's name in profile agents")
-    // Their own address is theirs.
-    expect(verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf: () => ["alice@example.com"] })!.identity.person).toBe("alice")
+    // A delegator names its own people, never the team's: a person (made from its email, or named)
+    // that is one of the profile's people is refused, even with that person's own address.
+    const emailsOf = (person: string) => (person === "alice" || person === "page-service" ? [`${person}@corp.example`] : [])
+    expect(() => verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf })).toThrow("delegator pages names its caller alice, which is alice@corp.example's name in profile agents: a delegator names its own people (person), never the team's")
+    expect(() => verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf: () => ["alice@example.com"] })).toThrow(DelegationRefused)
+    expect(verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf: () => [] })!.identity.person).toBe("alice")
 
     const rawToken = signJwt(pemPriv, {
       iss: "custom-iss",

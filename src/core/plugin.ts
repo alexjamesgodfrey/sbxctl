@@ -592,6 +592,10 @@ export interface SandboxInfo {
   readonly unattended?: boolean
   /** true: this boot was asked not to run the profile's start command (`sbx up NAME --no-start`). */
   readonly skipStart?: boolean
+  /** The delegator it was made for (core/delegation.ts): it acts as no person, so no person's own
+   * credential (a `{person}` secret, a GitHub token, a role per person) is ever loaded for it,
+   * whatever name its owner has. */
+  readonly delegated?: string
 }
 
 /** A plugin's own persistent data for one sandbox (a JSON object in the state database). */

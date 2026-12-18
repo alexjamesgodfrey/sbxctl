@@ -628,7 +628,13 @@ What changes with it:
 - **Who you are is who signed in.** Your name in sandboxes is what stands before the `@` of your
   email (`[auth.people]` says otherwise for someone: `"ada.l@example.com" = "ada"`), whatever your
   machine calls you. An issuer signs in anyone it knows: who may use the profile is `allow`,
-  `allow_domain` and `admins`, read by the control plane.
+  `allow_domain` and `admins`, read by the control plane. A name made from an email never takes
+  one another email has: a sign-in whose made-up name is taken (at `allow_domain` too, and two
+  listed emails that make the same name) is refused, and an admin names them with `sbx team add
+  EMAIL --name NAME`. So a person with two emails has both named in `[auth.people]`, with the same
+  name. Someone taken off with `sbx team rm` may not sign in again, even at `allow_domain`, and what
+  of theirs outlives a sign-in (a sandbox's edge token) is no longer honoured; `sbx team add` lets
+  them in again. A line left in `[auth.people]` for an email no longer let in names no one.
 - **Secrets are kept where only the control plane reads them.** A person keeps the ones that are
   theirs: what a plugin keeps for each person (your GitHub token, with `[github] per_person`), and
   any under `p.<your name>.`. What is the team's (`sbx secret github`, `sbx secret openai`) only an

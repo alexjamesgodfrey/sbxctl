@@ -231,7 +231,7 @@ describe("the plugin", () => {
     const edge = part.sidecars![0]!
     expect(edge.name).toBe("edge")
     expect(edge.command).toEqual(["python3", "/opt/sbx/edge.py"])
-    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com", SBX_NAME: "api", AWS_REGION: "eu-west-1", SBX_AWS_DENY: "bedrock", AWS_ROLE_ARN: ROLE })
+    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com", SBX_NAME: "api", SBX_EDGE_OWNER: expect.any(String), AWS_REGION: "eu-west-1", SBX_AWS_DENY: "bedrock", AWS_ROLE_ARN: ROLE })
     expect(edge.secrets).toEqual(["sbx-edge-ca"])
     expect(edge.identityToken).toBe(true)
     expect(edge.memoryMiB).toBe(768)
@@ -243,7 +243,7 @@ describe("the plugin", () => {
     expect(part.env!.AWS_REGION).toBe("us-west-2")
     expect(Object.keys(part.env!).sort()).toEqual(["AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"])
     const edge = part.sidecars![0]!
-    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com,example.org", SBX_NAME: "api", AWS_REGION: "us-west-2", SBX_AWS_DENY: "bedrock" })
+    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com,example.org", SBX_NAME: "api", SBX_EDGE_OWNER: expect.any(String), AWS_REGION: "us-west-2", SBX_AWS_DENY: "bedrock" })
     expect(edge.secrets).toEqual(["my-ca", "my-keys"])
     expect(edge.identityToken).toBe(false)
     expect(edge.memoryMiB).toBe(512)
@@ -1086,6 +1086,11 @@ describe("a role per person (aws.role_arn with {person})", () => {
     expect(verifySandboxToken(edge.env!.SBX_EDGE_TOKEN!)).toMatchObject({ profile: "work", sandbox: "api", owner: "ada", use: "edge" })
     expect(edge.identityToken).toBe(false)
     expect(edge.secrets).toEqual(["sbx-edge-ca"])
+    expect(edge.env!.SBX_EDGE_OWNER).toBe("ada")
+    // Made for a delegator: no one's role, whatever its owner is called.
+    const delegated = await plain(p.sandbox!({ ...ownedBy(ctx, "ada"), sandbox: { ...ownedBy(ctx, "ada").sandbox, delegated: "acme-pages" } }))
+    expect(delegated.sidecars![0]!.env).not.toHaveProperty("SBX_AWS_ROLE_PER_PERSON")
+    expect(delegated.sidecars![0]!.env).not.toHaveProperty("AWS_ROLE_ARN")
     // A plain role with {profile} gets it filled in, and still needs the sidecar's identity.
     const plainRole = await plain(plugin({ roleArn: "arn:aws:iam::123456789012:role/sbx-{profile}" }).sandbox!(sandboxOf(fakeProfile({ secrets: ["sbx-edge-ca"] }).ctx)))
     expect(plainRole.sidecars![0]!.env!.AWS_ROLE_ARN).toBe("arn:aws:iam::123456789012:role/sbx-work")

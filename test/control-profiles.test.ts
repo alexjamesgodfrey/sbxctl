@@ -84,6 +84,9 @@ describe("what a profile made on a control plane may hold", () => {
     const auth = { provider: "oidc", allow: ["ada@example.com"], admins: ["ada@example.com"], people: { "ada@example.com": "ada" } }
     const team = { "bo@example.com": { admin: true, person: "bob", by: "ada", at: "" }, "ada@example.com": { admin: false, person: "x", by: "ada", at: "" } }
     expect(authWithTeam(auth, team)).toEqual({ provider: "oidc", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com", "bo@example.com"], people: { "bo@example.com": "bob", "ada@example.com": "ada" } })
+    // Someone taken off is kept as that: not let in, and named so that nothing of theirs is honoured.
+    const off = { ...team, "cy@example.com": { admin: false, removed: true, by: "ada", at: "" } }
+    expect(authWithTeam(auth, off)).toEqual({ provider: "oidc", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com", "bo@example.com"], people: { "bo@example.com": "bob", "ada@example.com": "ada" }, removed: ["cy@example.com"] })
   })
 
   test("a profile of the file wins over one of the same name made there", () => {
@@ -237,6 +240,11 @@ describe("a machine signed in to the control plane", () => {
     expect(await document(sbx(["team", "add", "cy@example.com", "--admin", "--json"]))).toMatchObject({ email: "cy@example.com", name: "cy", admin: true, added: true })
     expect((await document(sbx(["team", "ls", "--json"]))).members.map((m: { email: string }) => m.email)).toEqual(["ada@example.com", "cy@example.com"])
     expect(await document(sbx(["team", "add", "cy@example.com", "--not-admin", "--json"]))).toMatchObject({ admin: false, added: false })
+    expect(await document(sbx(["team", "rm", "cy@example.com", "--json"]))).toEqual({ removed: "cy@example.com", kept: "control plane" })
+    // Taken off: no one's member any more, and not taken off twice; let in again, as new.
+    expect((await document(sbx(["team", "ls", "--json"]))).members.map((m: { email: string }) => m.email)).toEqual(["ada@example.com"])
+    expect((await sbx(["team", "rm", "cy@example.com"])).stderr).toContain("was not let in here")
+    expect(await document(sbx(["team", "add", "cy@example.com", "--json"]))).toMatchObject({ email: "cy@example.com", added: true, admin: false })
     expect(await document(sbx(["team", "rm", "cy@example.com", "--json"]))).toEqual({ removed: "cy@example.com", kept: "control plane" })
     // What is about this machine's credentials, and what is for --control only, is said so.
     expect((await sbx(["profile", "add", "x", "--control", "--ssh-key", "k"])).stderr).toContain("credentials on this machine")

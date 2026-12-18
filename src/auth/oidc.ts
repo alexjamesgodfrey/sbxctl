@@ -36,6 +36,9 @@ export interface OidcOptions {
   readonly admins?: ReadonlyArray<string>
   /** A person's name in sbx, by email, where what stands before the `@` is not it. */
   readonly people?: Readonly<Record<string, string>>
+  /** Emails taken off the team (`sbx team rm`): refused, even at allowDomain, and nothing of theirs
+   * that outlives a sign-in (an edge token, by their name) is honoured. */
+  readonly removed?: ReadonlyArray<string>
   /** Claims a token must carry, by name: the value itself, or a list that has it. */
   readonly require?: Readonly<Record<string, string>>
   /**
@@ -197,11 +200,18 @@ export const oidc = (options: OidcOptions): AuthProvider => {
    * email never takes one another email has, so whom a sandbox, a role or a token acts for is
    * never decided by how two addresses happen to spell.
    */
+  const removed = lower(options.removed).filter((email) => !admins.includes(email) && !allow.includes(email))
+  /** Whether a sign-in with this email would be taken (before its name is looked at). */
+  const mayUse = (email: string) => !removed.includes(email) && (admins.includes(email) || allow.includes(email) || Boolean(domain && email.endsWith(`@${domain}`)))
+  // Only emails that may still sign in hold a name: a leftover [auth.people] line, or someone taken
+  // off, holds none and blocks no one else's.
   const holders = new Map<string, Set<string>>()
   for (const email of new Set([...Object.keys(people), ...allow, ...admins])) {
     const name = nameOf(email)
-    if (name !== undefined) holders.set(name, (holders.get(name) ?? new Set()).add(email))
+    if (name !== undefined && mayUse(email)) holders.set(name, (holders.get(name) ?? new Set()).add(email))
   }
+  /** Names of those who may not use the profile any more (taken off, or a line left behind). */
+  const gone = new Set([...removed, ...Object.keys(people)].filter((email) => !mayUse(email)).map(nameOf).filter((name): name is string => name !== undefined))
   /** Why `email` may not have its derived `name`, or undefined when it may. */
   const nameTaken = (email: string, name: string): string | undefined => {
     if (email in people) return undefined
@@ -226,6 +236,7 @@ export const oidc = (options: OidcOptions): AuthProvider => {
   /** Who someone with this (verified) email is among the profile's people; throws when they are none of them. */
   const admitted = (email: string, subject: string): Identity => {
     const admin = admins.includes(email)
+    if (removed.includes(email)) throw new Error(`${email} was taken off this control plane's team: an admin lets you in again, \`sbx team add ${email}\``)
     if (!admin && !allow.includes(email) && !(domain && email.endsWith(`@${domain}`))) throw new Error(`${email} may not use this profile: whoever runs its control plane adds you to [auth] allow`)
     // Someone let in by their domain whose name is a program's would be taken for it.
     if ((options.also ?? []).some((other) => other.person !== undefined && other.person === (people[email] ?? personOf(email)))) {
@@ -241,15 +252,16 @@ export const oidc = (options: OidcOptions): AuthProvider => {
   }
 
   /**
-   * Whether `person` may still use the profile, by name: someone it names (given or derived
-   * without a clash), one of its programs, or, where a whole domain may sign in, anyone not
-   * holding a name that is another's (who they are can't be told from a name alone there).
+   * Whether `person` may still use the profile, by name: one of its programs, or one of its emails
+   * would still sign in as them (allowed, an admin, or at its domain, and not a name another
+   * holds). Where a whole domain may sign in, a name no email it lists holds may be anyone's
+   * there, unless it is the name of someone taken off or of a line left behind.
    */
   const knows = (person: string): boolean => {
     if ((options.also ?? []).some((other) => other.person === person)) return true
     const emails = [...(holders.get(person) ?? [])]
-    if (emails.some((email) => email in people || nameTaken(email, person) === undefined)) return true
-    return Boolean(domain) && emails.length === 0
+    if (emails.length) return emails.some((email) => email in people || nameTaken(email, person) === undefined)
+    return Boolean(domain) && !gone.has(person)
   }
 
   /** A sign-in the control plane made itself from one of this issuer's: the person, by email, as the profile has them now. */
@@ -311,7 +323,7 @@ export const oidc = (options: OidcOptions): AuthProvider => {
   }
   /** Every address the profile names by itself that is `person`'s. */
   const emailsOf = (person: string): string[] =>
-    [...new Set([...allow, ...admins, ...Object.keys(people)])].filter((email) => /^[^@\s*?]+@[^@\s*?]+$/.test(email) && nameOf(email) === person && nameTaken(email, person) === undefined).sort()
+    [...new Set([...allow, ...admins, ...Object.keys(people)])].filter((email) => /^[^@\s*?]+@[^@\s*?]+$/.test(email) && nameOf(email) === person && mayUse(email) && nameTaken(email, person) === undefined).sort()
   return { kind: "auth", name: "oidc", verifyBrowser, admit, emailsOf, knows, description: `OpenID Connect at ${[issuer, ...issuers.slice(1).map((one) => one.issuer)].join(" and ")}`, signIn, verify }
 
   /** One issuer: its keys, and what a token of it says, once its signature is checked. */
