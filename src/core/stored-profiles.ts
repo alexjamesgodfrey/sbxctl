@@ -29,7 +29,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path"
 import { envOf } from "./context.ts"
 import type { StateProvider } from "./state-provider.ts"
-import { teamFileOnly, teamLogPrefix, type TeamChange } from "./team-settings.ts"
+import { teamFileOnly, teamLogKey, teamLogPrefix, type TeamChange } from "./team-settings.ts"
 
 /** As parsed from TOML: { sandbox: { repo: "acme/app" }, provider: "nitro" }. */
 export type ProfileSections = Record<string, unknown>
@@ -183,7 +183,7 @@ export const deleteStoredProfile = async (state: StateProvider, name: string) =>
 /** Write a change to one down with the team's (`sbx profile history`). */
 export const logProfileChange = async (state: StateProvider, name: string, change: Omit<TeamChange, "at">) => {
   const at = new Date().toISOString()
-  await state.put(`${teamLogPrefix(name)}${at}-${randomBytes(4).toString("hex")}`, JSON.stringify({ ...change, at } satisfies TeamChange))
+  await state.put(teamLogKey(name, at), JSON.stringify({ ...change, at } satisfies TeamChange))
 }
 
 /** Top-level keys a profile's sections may have that are not tables. */

@@ -518,3 +518,56 @@ describe("what import and a broken database may never do", () => {
     await expect(servedFileGate(tomlRoot(path), () => {})).rejects.toBeInstanceOf(DatabaseUnreadable)
   })
 })
+
+describe("third review", () => {
+  test("a team [secrets] never moves where any profile's state is: it is pinned from the file", () => {
+    const dir = join(TMP, "pinned")
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, "config.toml")
+    writeFileSync(path, `[defaults.state]\nprovider = "aws"\ntable = "t"\n[defaults.auth]\nprovider = "oidc"\nissuer = "https://i.example"\nclient_id = "c"\nadmins = ["ada@example.com"]\n`)
+    const catalog = { profiles: { api: { sections: { sandbox: { repo: "acme/api" } }, by: "ada", at: "" } }, team: {}, defaults: { sections: { modal: { profile: "team" }, ssh: { enabled: true }, secrets: { provider: "aws", region: "eu-west-1", profile: "elsewhere" } }, since: "t" } }
+    const root = tomlRoot(path, catalog)
+    const state = root.profile("api").state!
+    expect(state.description).toContain("us-west-2")
+    expect(state.description).not.toContain("eu-west-1")
+    expect(catalogStateOf(root.toml!, path)!.description).toBe(state.description)
+  })
+
+  test("a run that loses its lease stops before taking anything away and keeps nothing it saw; a lease is held by one run, not one host", async () => {
+    const state = fileState({ path: join(TMP, "roles-lost.db") })
+    const iam = fakeIam()
+    const config = rolesConfigOf(ROLES, ENV)!
+    let clock = Date.parse("2026-12-18T10:00:00Z")
+    const now = () => new Date(clock)
+    const run = (people: string[]) => makeTeamRoles({ state, iam: iam.client, config, team: { people, removed: [], bootstrap: ["ada"] }, holder: "host:1", now })
+    await run(["ada", "bo", "zed"])
+    clock += 60_000
+    await run(["ada", "zed"])
+    clock += GONE_AFTER_MS
+    // Another takes the lease while this run is listing what is there.
+    const list = iam.client.listRoles
+    iam.client.listRoles = async (prefix: string) => {
+      const key = `control/aws-roles-lease/${encodeURIComponent(config.path)}`
+      await state.put(key, JSON.stringify({ holder: "other", until: clock + 600_000 }))
+      return list(prefix)
+    }
+    const seenBefore = await state.get("control/aws-roles-seen")
+    const lost = await run(["ada", "zed"])
+    iam.client.listRoles = list
+    expect(lost).toMatchObject({ ok: false, errors: [expect.stringContaining("lost its lease")] })
+    expect(iam.roles.has("bo.dev")).toBe(true)
+    expect(await state.get("control/aws-roles-seen")).toBe(seenBefore)
+    // The same host, another run: the lease, not yet expired, is not its own.
+    expect(await takeLease(state, config.path, "other", now())).toBeUndefined()
+  })
+
+  test("an admin's change to a profile's team settings is only over what was read", async () => {
+    const { writeTeamSetting } = await import("../src/core/team-settings.ts")
+    const base = fileState({ path: join(TMP, "team-cas.db") })
+    await writeTeamSetting(base, "api", "ada", "sandbox.cpu", 4)
+    const stale = { ...base, get: async (key: string) => (key === "team/api" ? '{"sandbox":{"cpu":2}}' : base.get(key)) }
+    await expect(writeTeamSetting(stale, "api", "bo", "sandbox.cpu", 8)).rejects.toThrow("changed meanwhile")
+    expect(await base.get("team/api")).toBe('{"sandbox":{"cpu":4}}')
+    expect((await base.list("team-log/api/")).length).toBe(1)
+  })
+})

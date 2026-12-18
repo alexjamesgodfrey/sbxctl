@@ -39,7 +39,7 @@ import {
 import { renamePins } from "../core/rename.ts"
 import { PLUGIN_DECL_NAME_RE } from "../core/external-plugins.ts"
 import { isConfigTagKey } from "../core/tags.ts"
-import { teamKey, teamLogPrefix, withTeamValue, type TeamChange } from "../core/team-settings.ts"
+import { teamKey, teamLogKey, teamLogPrefix, withTeamValue, type TeamChange } from "../core/team-settings.ts"
 import { randomBytes } from "node:crypto"
 import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileWithTeam, todaysName, validateAndPreloadProfilePlugins } from "../core/toml.ts"
 
@@ -450,7 +450,7 @@ const writeRecorded = async (
   writes: ReadonlyArray<{ readonly key: string; readonly value: string; readonly ifAbsent?: boolean; readonly ifValueEquals?: string }>,
 ) => {
   const at = new Date().toISOString()
-  const logs = records.map((one, i) => ({ key: `${teamLogPrefix(one.name)}${at}-${String(i).padStart(4, "0")}-${randomBytes(4).toString("hex")}`, value: JSON.stringify({ ...one.change, at } satisfies TeamChange) }))
+  const logs = records.map((one) => ({ key: teamLogKey(one.name, at), value: JSON.stringify({ ...one.change, at } satisfies TeamChange) }))
   const lost = "nothing was changed: what it would change was changed meanwhile (by another admin?); read it again and try again"
   if (state.transactWrite && logs.length + writes.length <= 25) {
     const ok = await state.transactWrite([

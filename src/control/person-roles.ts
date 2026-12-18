@@ -19,6 +19,7 @@
  * already right. It uses the control plane's own AWS credentials, and says plainly when IAM
  * refuses it (`sbx team settings`).
  */
+import { randomBytes } from "node:crypto"
 import { awsEndpointDomain, exportAwsCredentials, signAwsRequest, type AwsCredentials } from "../core/aws-sigv4.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 
@@ -257,6 +258,8 @@ export const reconcileRoles = async (
   now: () => Date = () => new Date(),
   /** People not on the team now whose roles stay as they are for the time being (not yet known to be gone). */
   protect: ReadonlyArray<string> | "all" = [],
+  /** Whether this run still holds the lease: asked before each role is taken away. */
+  stillHeld: () => Promise<boolean> = async () => true,
 ): Promise<ReconcileReport> => {
   const { roles, skipped } = desiredRoles(config, people)
   const created: string[] = []
@@ -345,6 +348,10 @@ export const reconcileRoles = async (
       const state = await iam.getRole(name)
       if (!state || state.tags[MANAGED_TAG] !== MANAGED_VALUE) continue
       if (kept.has(state.tags[PERSON_TAG] ?? "")) continue
+      if (!(await stillHeld())) {
+        errors.push(`stopped before removing ${name}: this run no longer holds the lease`)
+        break
+      }
       for (const arn of await iam.listAttached(name)) await iam.detach(name, arn)
       for (const policy of await iam.listInline(name)) await iam.deleteInline(name, policy)
       await iam.deleteRole(name)
@@ -399,7 +406,9 @@ export const takeLease = async (state: StateProvider, path: string, holder: stri
   } catch {
     // Not a lease: taken over.
   }
-  if (lease.holder !== holder && Number(lease.until ?? 0) > now.getTime()) return undefined
+  // Taken only once expired, whoever held it: a holder is one run (a random token), never a host.
+  void holder
+  if (Number(lease.until ?? 0) > now.getTime()) return undefined
   return (await state.put(key, mine, { ifValueEquals: there })) ? mine : undefined
 }
 
@@ -442,28 +451,40 @@ export const makeTeamRoles = async (options: {
 }): Promise<ReconcileReport | { readonly busy: true }> => {
   const now = options.now ?? (() => new Date())
   const at = now()
-  let lease = await takeLease(options.state, options.config.path, options.holder, at)
+  // One run's own token: what the lease is held by, so no other run can pass for it.
+  const holder = `${options.holder}#${randomBytes(8).toString("hex")}`
+  let lease = await takeLease(options.state, options.config.path, holder, at)
   if (!lease) return { busy: true }
+  let lost = false
+  // Renewals and the release one after another, so the release lets go of the lease as last held.
+  let leaseOps: Promise<void> = Promise.resolve()
   const renew = setInterval(() => {
-    void renewLease(options.state, options.config.path, lease!, now())
-      .then((next) => {
-        if (next) lease = next
-      })
-      .catch(() => {})
+    leaseOps = leaseOps.then(async () => {
+      if (lost) return
+      const next = await renewLease(options.state, options.config.path, lease!, now()).catch(() => undefined)
+      if (next) lease = next
+      else lost = true
+    })
   }, LEASE_MS / 3)
+  const stillHeld = async () => {
+    await leaseOps
+    if (lost) return false
+    const there = await options.state.get(`${LEASE_PREFIX}${encodeURIComponent(options.config.path)}`).catch(() => null)
+    if (there !== lease) lost = true
+    return !lost
+  }
+  const lostReport = (): ReconcileReport => ({ at: at.toISOString(), ok: false, path: options.config.path, roles: [], created: [], updated: [], removed: [], skipped: [], errors: ["this run lost its lease to another before it was done: nothing it saw was kept"] })
   try {
     const seen = await readSeen(options.state)
     const people = [...new Set(options.team.people)]
     const removed = new Set(options.team.removed)
     const missing: Record<string, { since: string; reads: number }> = {}
     const protect: string[] = []
-    const gone: string[] = []
     for (const person of new Set([...(seen?.people ?? []), ...Object.keys(seen?.missing ?? {})])) {
       if (people.includes(person) || removed.has(person)) continue
       const before = seen?.missing[person]
       const entry = { since: before?.since ?? at.toISOString(), reads: (before?.reads ?? 0) + 1 }
-      if (entry.reads >= 2 && at.getTime() - Date.parse(entry.since) >= GONE_AFTER_MS) gone.push(person)
-      else {
+      if (!(entry.reads >= 2 && at.getTime() - Date.parse(entry.since) >= GONE_AFTER_MS)) {
         missing[person] = entry
         protect.push(person)
       }
@@ -471,18 +492,22 @@ export const makeTeamRoles = async (options: {
     const record = () => options.state.put(SEEN_KEY, JSON.stringify({ at: at.toISOString(), people, missing } satisfies Seen))
     const onlyBootstrap = people.every((one) => options.team.bootstrap.includes(one))
     if (onlyBootstrap && protect.some((one) => !options.team.bootstrap.includes(one))) {
+      if (!(await stillHeld())) return lostReport()
       await record()
       const report: ReconcileReport = { at: at.toISOString(), ok: false, path: options.config.path, roles: [], created: [], updated: [], removed: [], skipped: [], errors: [`the team read as only its first admins (${people.join(", ") || "none"}) where it had ${protect.join(", ")} too: nothing was changed, in case that read was wrong; once they have been missing for ${Math.round(GONE_AFTER_MS / 60_000)} minutes over two reads, their roles are taken away`] }
       await writeRolesStatus(options.state, report)
       return report
     }
     // The first run takes nothing away: it only learns who is there.
-    const report = await reconcileRoles(options.iam, options.config, people, now, seen ? protect : "all")
+    const report = await reconcileRoles(options.iam, options.config, people, now, seen ? protect : "all", stillHeld)
+    // What a run that lost the lease saw is kept nowhere: the one that holds it now decides.
+    if (!(await stillHeld())) return lostReport()
     await record()
     await writeRolesStatus(options.state, report)
     return report
   } finally {
     clearInterval(renew)
+    await leaseOps
     await giveLease(options.state, options.config.path, lease).catch(() => {})
   }
 }

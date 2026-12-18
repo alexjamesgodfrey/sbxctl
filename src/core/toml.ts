@@ -81,7 +81,7 @@ export const DEFAULTS: Record<string, Section> = {
   // database: account_id, database, and secret, a secret of the profile's secret provider with
   // the field api_token) or "file" (a SQLite file, path: for one machine, such as a control plane's
   // own). Made once with `sbx state setup`.
-  state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "", path: "" },
+  state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "", path: "", pinned: false },
   // The one store of the profile's sandbox secrets: store = "aws" keeps every secret its sandboxes
   // use (a person's GitHub token, p.<person>.NAME, a header rule's secret, the edge's CA) in AWS
   // Secrets Manager, under prefix in region, and never with a sandbox provider. Each sandbox's
@@ -795,8 +795,10 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (st.provider === "cloudflare" && !st.account_id) refuse(`[state] provider = "cloudflare" needs the account: account_id = "<the Cloudflare account's id>"`)
   if (st.provider === "cloudflare" && !st.secret) refuse(`[state] provider = "cloudflare" needs its API token: secret = "<a secret of the profile's secret provider, [secrets], with the field api_token>"`)
   /** The aws sign-in is the secret provider's, unless the state provider says another. */
-  const fromAws = from.provider === "aws"
-  const stateProfile = awsProfile(st.profile || (fromAws ? from.profile : ""), "state.profile")
+  // On a control plane, where its database is was fixed from its file alone (withCatalog): no
+  // fallback to [secrets], which a team setting changes.
+  const fromAws = from.provider === "aws" && st.pinned !== true
+  const stateProfile = st.pinned === true ? st.profile : awsProfile(st.profile || (fromAws ? from.profile : ""), "state.profile")
   const state =
     st.provider === "aws"
       ? awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...(stateProfile ? { profile: stateProfile } : {}) })
@@ -1307,11 +1309,27 @@ export const withCatalog = (file: Section, catalog: Catalog | undefined): { file
   // bootstrap: where the database is and how people sign in stay the file's.
   const team = catalog.defaults ? (renamed(profileDefaultsOf(catalog.defaults.sections)) as Section) : undefined
   const defaults: Section = team ? (merge(file.defaults ?? {}, team) as Section) : { ...(file.defaults ?? {}) }
-  // What finds the database is the file's alone: no team setting moves it.
-  if (team && isTable(file.defaults?.state)) defaults.state = file.defaults!.state
+  // What finds the database is the file's alone: no team setting moves it, for the catalog or for
+  // any profile. Its region and AWS sign-in are resolved from the file here and pinned, so that a
+  // [secrets] kept as a team setting changes nothing about where any profile's state is; a
+  // database reached with a secret keeps the file's [secrets] whole.
+  if (team && isTable(file.defaults?.state)) defaults.state = pinnedState(file.defaults!)
   if (team && file.defaults && secretsFindTheDatabase(file.defaults) && isTable(file.defaults.secrets)) defaults.secrets = file.defaults.secrets
   if (isTable(defaults.auth) && Object.keys(catalog.team).length) defaults.auth = authWithTeam(merge(DEFAULTS.auth!, defaults.auth), catalog.team)
   return { file: { ...file, defaults, profiles }, stored }
+}
+
+/** A config file's [state], with what it took from its [secrets] written in, and pinned there. */
+const pinnedState = (defaults: Section): Section => {
+  const st = { ...(defaults.state as Section) }
+  const from = (isTable(defaults.secrets) ? defaults.secrets : {}) as Record<string, string>
+  if (st.provider === "aws") {
+    const fromAws = from.provider === "aws"
+    st.region = st.region || (fromAws ? from.region : "") || "us-west-2"
+    st.profile = st.profile || (fromAws ? from.profile : "") || ""
+    st.pinned = true
+  }
+  return st
 }
 
 const yoursWithDir = (file: Section | undefined, path: string): Yours => ({
