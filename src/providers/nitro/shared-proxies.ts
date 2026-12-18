@@ -346,6 +346,19 @@ export const buildNodeProxySessionPayload = async (opts: {
       ...((merged.SBX_EDGE_EXCHANGES || rolePerPerson) && merged.SBX_EDGE_TOKEN && merged.SBX_IDENTITY_URL
         ? { exchange: { exchanges: merged.SBX_EDGE_EXCHANGES ? (JSON.parse(merged.SBX_EDGE_EXCHANGES) as unknown[]) : [], identityUrl: merged.SBX_IDENTITY_URL, token: merged.SBX_EDGE_TOKEN } }
         : {}),
+      // The one store of sandbox secrets: no value here (this spec is kept on the node), only
+      // where the node proxy fetches them, with the maker's edge token, which names them.
+      ...(merged.SBX_SECRETS_URL && merged.SBX_EDGE_SECRETS && merged.SBX_EDGE_TOKEN
+        ? {
+            store: {
+              url: merged.SBX_SECRETS_URL,
+              token: merged.SBX_EDGE_TOKEN,
+              names: JSON.parse(merged.SBX_EDGE_SECRETS) as string[],
+              headers: merged.SBX_EDGE_HEADERS ? (JSON.parse(merged.SBX_EDGE_HEADERS) as unknown[]) : [],
+              ...(merged.SBX_CA_SECRET ? { caSecret: merged.SBX_CA_SECRET } : {}),
+            },
+          }
+        : {}),
     }
   }
 

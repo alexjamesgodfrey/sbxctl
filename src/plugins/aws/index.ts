@@ -109,6 +109,11 @@ export const caCertificatePath = (ctx: ProfileContext) => join(ctx.profile.provi
 const edgeDomains = (ctx: ProfileContext, intercept: ReadonlyArray<string>) =>
   [...new Set([...intercept, ...ctx.registry.edge.domains, ...ctx.registry.edge.exchanges.flatMap((one) => one.domains)])]
 
+/** Those, and with the one store of sandbox secrets the domains whose headers the edge adds: what
+ * its CA must sign for. */
+const caDomains = async (ctx: ProfileContext, intercept: ReadonlyArray<string>) =>
+  [...new Set([...edgeDomains(ctx, intercept), ...((ctx.profile.secretStore && (await ctx.registry.edge.headerDomains?.())) || [])])]
+
 /** The exchanges plugins asked for, checked: one id each, https endpoints, domains that are names. */
 const exchangesOf = (ctx: ProfileContext): EdgeExchange[] => {
   const seen = new Set<string>()
@@ -141,14 +146,15 @@ const edgeTtl = (ctx: ProfileContext) => (ctx.provider.lifetimeLimit === false ?
 const edgeToken = (ctx: SandboxContext, person: string, bootId: string) =>
   signSandboxToken({ profile: ctx.profile.name, sandbox: ctx.sandbox.name, owner: person, bootId, use: EDGE_USE, ttlSeconds: edgeTtl(ctx) })
 
-/** What the edge needs for its exchanges and a role per person: the exchanges, its own token and
- * where it asks for the sandbox's identity. */
+/** What the edge needs for its exchanges, a role per person and the one store of sandbox secrets:
+ * the exchanges, its own token and where it asks for the sandbox's identity. */
 const exchangeEnv = (ctx: SandboxContext, perPerson: boolean): Record<string, string> => {
   const exchanges = exchangesOf(ctx)
-  if (!exchanges.length && !perPerson) return {}
+  const store = ctx.profile.secretStore !== undefined
+  if (!exchanges.length && !perPerson && !store) return {}
   const url = ctx.profile.sandboxUrl
   if (!url) {
-    const who = [...exchanges.map((one) => one.id), ...(perPerson ? ["a role per person (aws.role_arn with {person})"] : [])]
+    const who = [...exchanges.map((one) => one.id), ...(perPerson ? ["a role per person (aws.role_arn with {person})"] : []), ...(store ? ["the one store of sandbox secrets ([sandbox_secrets] store)"] : [])]
     throw new Error(`profile ${ctx.profile.base}: ${who.join(", ")} ${who.length > 1 ? "need" : "needs"} the sandbox's identity from a control plane, and this profile has none (its sandboxes are made from this machine): use it through \`sbx serve\`, or set [control] sandbox_url`)
   }
   // The maker's: a sandbox acts as its maker only.
@@ -176,8 +182,9 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
   // Without AWS the edge is there only for exchanges, which a profile may not have: what it needs
   // is checked when it has one (needsEdge).
   const requires: Capability[] = access ? ["sidecars", "secrets", ...(roleArn && !perPerson ? (["sidecars.identity"] as const) : [])] : []
-  /** Whether this profile has an edge at all: always with AWS; without, only for an exchange. */
-  const active = (ctx: ProfileContext) => access || ctx.registry.edge.exchanges.length > 0
+  /** Whether this profile has an edge at all: always with AWS; without, only for an exchange, or
+   * to add what the one store of sandbox secrets keeps. */
+  const active = (ctx: ProfileContext) => access || ctx.registry.edge.exchanges.length > 0 || ctx.profile.secretStore !== undefined
   const needsEdge = (ctx: ProfileContext) => {
     const missing = (["sidecars", "secrets"] as const).filter((c) => !ctx.provider.capabilities.has(c))
     if (missing.length) {
@@ -199,9 +206,9 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
   }
 
   /** The edge's domains the profile's CA can't sign for: one made before a plugin added them. */
-  const notCovered = (ctx: ProfileContext, certificate: string): string[] => {
+  const notCovered = async (ctx: ProfileContext, certificate: string): Promise<string[]> => {
     try {
-      return uncovered(permittedDomains(readFileSync(certificate, "utf8")), edgeDomains(ctx, intercept))
+      return uncovered(permittedDomains(readFileSync(certificate, "utf8")), await caDomains(ctx, intercept))
     } catch {
       return []
     }
@@ -213,6 +220,20 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
     id: "aws",
     kind: "credential",
     requires,
+
+    // With the one store of sandbox secrets the edge also adds the headers of rules with a secret:
+    // its CA must sign for their hosts too, which the engine asks of it.
+    register: (ctx) => {
+      ctx.registry.edge.uncovered = (domains) => {
+        const path = caCertificatePath(ctx)
+        if (!existsSync(path)) return []
+        try {
+          return uncovered(permittedDomains(readFileSync(path, "utf8")), domains)
+        } catch {
+          return []
+        }
+      }
+    },
 
     // A machine that never made the CA (a teammate's) reads its certificate from the provider
     // secret once: the image and every boot need it.
@@ -226,7 +247,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       const at = ctx.profile.flags
       const hasCa = await ctx.provider.hasSecret(caSecret)
       const certificate = hasCa ? await caCertificate(ctx).catch(() => undefined) : undefined
-      const missing = certificate ? notCovered(ctx, certificate) : []
+      const missing = certificate ? await notCovered(ctx, certificate) : []
       const findings: Finding[] = [
         !hasCa
           ? { level: "fix", label: "edge CA", fix: `sbx init ${at}` }
@@ -234,6 +255,14 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             ? { level: "fix", label: `edge CA (does not cover ${missing.join(", ")})`, fix: `sbx init --rotate-ca ${at}` }
             : { level: "ok", label: "edge CA" },
       ]
+      // The one store of sandbox secrets: where they are, and what an edge fetches them from.
+      if (ctx.profile.secretStore) {
+        findings.push(
+          ctx.profile.sandboxUrl
+            ? { level: "ok", label: `sandbox secrets: one store, ${ctx.profile.secretStore}; each edge fetches its own from ${ctx.profile.sandboxUrl}` }
+            : { level: "fix", label: `sandbox secrets: one store, ${ctx.profile.secretStore}`, fix: "an edge fetches its secrets from a control plane, and this profile has none its sandboxes reach: use it through `sbx serve`, or set [control] sandbox_url" },
+        )
+      }
       if (!access) return findings
       if (perPerson && !ctx.profile.sandboxUrl) findings.push({ level: "fix", label: `AWS role per person (${roleFor(ctx)})`, fix: "a role per person needs the profile served by a control plane (`sbx serve`, or [control] sandbox_url): the edge gets each person's identity from it" })
       else if (perPerson) findings.push({ level: "ok", label: `AWS role per person: ${roleFor(ctx)!.split(":role/").pop()}` })
@@ -258,7 +287,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             ctx.say(`edge CA for ${ctx.profile.base} exists (${path}); --rotate-ca to replace it`)
             return
           }
-          const ca = await generateCa(edgeDomains(ctx, intercept))
+          const ca = await generateCa(await caDomains(ctx, intercept))
           await ctx.provider.putSecret(caSecret, { SBX_CA_KEY: ca.key, SBX_CA_CERT: ca.certificate })
           mkdirSync(dirname(path), { recursive: true })
           writeFileSync(path, ca.certificate)
@@ -345,9 +374,19 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       }
       // A CA that can't sign for every domain of the edge: a new sandbox is refused, a wake told.
       if (!ctx.planning && existsSync(caCertificatePath(ctx))) {
-        const missing = notCovered(ctx, caCertificatePath(ctx))
+        let missing: string[] = []
+        try {
+          missing = uncovered(permittedDomains(readFileSync(caCertificatePath(ctx), "utf8")), edgeDomains(ctx, intercept))
+        } catch {
+          // A certificate whose names can't be read constrains nothing that is known here.
+        }
         if (missing.length && ctx.sandbox.firstBoot) throw new Error(rotate(ctx, missing))
         if (missing.length) ctx.say(`warning: ${rotate(ctx, missing)}`)
+      }
+      // On Nitro the node proxy is the edge, and static keys are given to it when it is told of the
+      // sandbox: with the one store, it fetches only what it adds to requests itself.
+      if (ctx.profile.secretStore && access && !roleArn && ctx.provider.name === "nitro") {
+        throw new Error(`profile ${ctx.profile.base}: with [sandbox_secrets] store, Nitro's edge takes AWS access from a role only (aws.role_arn), not from static keys (${secret})`)
       }
       const domains = edgeDomains(ctx, intercept)
       const more: string[] = []
@@ -387,6 +426,8 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
               ...(perPerson ? (ctx.sandbox.delegated ? {} : { SBX_AWS_ROLE_PER_PERSON: roleFor(ctx)! }) : roleArn ? { AWS_ROLE_ARN: roleFor(ctx)! } : {}),
               // Other services' tokens, by token exchange with the sandbox's identity.
               ...exchangeEnv(ctx, perPerson),
+              // With the one store: which of the secrets it fetches holds its CA.
+              ...(ctx.profile.secretStore ? { SBX_CA_SECRET: caSecret } : {}),
             },
             secrets: [...new Set([caSecret, ...(roleArn || !access ? [] : [secret]), ...more])],
             identityToken: roleArn !== undefined && !perPerson,

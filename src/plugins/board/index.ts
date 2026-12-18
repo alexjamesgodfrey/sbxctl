@@ -191,6 +191,8 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
     ...(useCli ? { image: () => [{ id: "board", order: 47, commands: ["RUN npm i -g @vercel/board"] }] } : {}),
 
     register: (ctx) => {
+      // Read here, where the credentials are, for the board's own calls.
+      if (secretName) (ctx.registry.usedSecrets ??= []).push(secretName)
       if (useMcp && effectiveUrl(ctx)) ctx.registry.mcpServers.push({ name: "board", command: "python3", args: ["/run/sbx/board/mcp.py"], ...(configuredUrl ? { env: { SBX_BOARD_TOKEN_FILE: "none" } } : {}) })
     },
 

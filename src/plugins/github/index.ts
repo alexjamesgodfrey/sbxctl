@@ -15,6 +15,13 @@
  *   provider account could read those secrets, as they could any other.
  *   With a control plane (core/served.ts) only it can: a person's machine hands their token to
  *   it (`bring`), and the control plane's sbx takes it from the secret, never from a machine.
+ *
+ *   With the one store of sandbox secrets (`[sandbox_secrets] store`, secrets/store.ts), a
+ *   person's token is a fine-grained personal access token they make for this and keep with
+ *   `sbx github token --stdin`: limited to the repos and permissions they choose, and running
+ *   out on a date. It is kept in the store only, never with a provider, and nothing of their
+ *   machine is read (`gh auth token` is not taken). The edge fetches the maker's from the control
+ *   plane when it starts, and `sbx doctor` says when it runs out.
  */
 import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
@@ -26,6 +33,7 @@ import { self } from "../../core/self.ts"
 import { served } from "../../core/served.ts"
 import type { Finding, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
 import { account } from "../../core/shared.ts"
+import { EXPIRES_KEY } from "../../secrets/store.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 
@@ -33,6 +41,10 @@ import person from "./guest/person.sh" with { type: "text" }
 export interface GithubOverrides {
   readonly token?: () => string
   readonly login?: (token: string) => Promise<string>
+  /** Whose a token is, and when it runs out (GitHub's github-authentication-token-expiration). */
+  readonly about?: (token: string) => Promise<{ readonly login: string; readonly expires?: string }>
+  /** The time now, in ms (tests). */
+  readonly now?: () => number
 }
 
 export interface GithubOptions {
@@ -62,6 +74,56 @@ const loginOf = async (token: string) => {
   const user = await fetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${token}`, "User-Agent": "sbxctl" }, signal: AbortSignal.timeout(15_000) })
   if (!user.ok) throw new Error(`GitHub refused this machine's token (HTTP ${user.status}); \`gh auth login\` again`)
   return ((await user.json()) as { login: string }).login
+}
+
+/** Whose a token is and when it runs out, as GitHub says. */
+const aboutToken = async (token: string): Promise<{ login: string; expires?: string }> => {
+  const user = await fetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${token}`, "User-Agent": "sbxctl", "X-GitHub-Api-Version": "2022-11-28" }, signal: AbortSignal.timeout(15_000) })
+  if (!user.ok) throw new Error(`GitHub refused this token (HTTP ${user.status}): make sure it was copied whole, has not run out, and has been approved by the organization if it asks for that`)
+  const login = ((await user.json()) as { login: string }).login
+  // "2027-03-17 00:00:00 UTC", or none for a token that never runs out.
+  const said = user.headers.get("github-authentication-token-expiration")
+  const at = said ? Date.parse(said.replace(" UTC", "Z").replace(" ", "T")) : NaN
+  return { login, ...(Number.isFinite(at) ? { expires: new Date(at).toISOString() } : {}) }
+}
+
+/** How to make what sandboxes take, for a person who gave something else. */
+export const FINE_GRAINED_HOWTO =
+  "make a fine-grained personal access token at https://github.com/settings/personal-access-tokens/new: " +
+  "Resource owner, the organization whose repos you work on (or yourself); " +
+  "Repository access, all of its repositories or only the ones you choose; " +
+  "Repository permissions, Contents, Pull requests and Issues: Read and write, Workflows: Read and write if you change .github/workflows, Metadata: Read (always on); " +
+  "Expiration, a date (90 days, say). An organization may have to approve it. Then keep it: `sbx github token --stdin` with it on stdin (e.g. `pbpaste | sbx github token --stdin`)"
+
+/** What a token is by how it begins: GitHub's prefixes. */
+export const tokenKind = (token: string): "fine-grained" | "classic" | "oauth" | "app" | "unknown" =>
+  token.startsWith("github_pat_") ? "fine-grained" : token.startsWith("ghp_") ? "classic" : token.startsWith("gho_") ? "oauth" : /^gh[usr]_/.test(token) ? "app" : "unknown"
+
+/** Why a token is not one sandboxes take with the one store, or null when it is. */
+export const notFineGrained = (token: string): string | null => {
+  const kind = tokenKind(token)
+  if (kind === "fine-grained") return null
+  const what =
+    kind === "classic" ? "a classic personal access token (ghp_), which reaches everything you can and may never run out"
+    : kind === "oauth" ? "an OAuth token (gho_), what `gh auth token` gives: it reaches everything you can"
+    : kind === "app" ? "a GitHub App's token, not yours"
+    : "not a GitHub token sbx knows"
+  return `that is ${what}. Sandboxes take a fine-grained personal access token only: ${FINE_GRAINED_HOWTO}`
+}
+
+const DAY_MS = 86_400_000
+/** How long before a token runs out its person is told. */
+export const WARN_DAYS = 14
+
+/** For people: when a token runs out, from now. */
+export const expiryLine = (expires: string | undefined, now: number): { readonly text: string; readonly soon: boolean; readonly gone: boolean } => {
+  if (!expires) return { text: "it never runs out", soon: false, gone: false }
+  const left = Date.parse(expires) - now
+  const day = expires.slice(0, 10)
+  if (!Number.isFinite(left)) return { text: `it runs out ${expires}`, soon: false, gone: false }
+  if (left <= 0) return { text: `it ran out on ${day}`, soon: true, gone: true }
+  const days = Math.floor(left / DAY_MS)
+  return { text: `it runs out on ${day} (${days === 0 ? "within a day" : `in ${days} day${days === 1 ? "" : "s"}`})`, soon: days < WARN_DAYS, gone: false }
 }
 
 export const github = (options: GithubOptions = {}, overrides: GithubOverrides = {}): SandboxPlugin => {
@@ -185,15 +247,89 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
     return pending
   }
 
+  const about = overrides.about ?? aboutToken
+  const now = overrides.now ?? Date.now
+  /** With the one store, a person's token is the fine-grained one they keep with `sbx github token`. */
+  const inStore = (ctx: ProfileContext) => ctx.profile.secretStore !== undefined
+  const keyOf = (person: string) => ({ token: `SBX_GH_TOKEN_${envName(person)}`, login: `SBX_GH_LOGIN_${envName(person)}` })
+
   return {
     id: "github",
     kind: "credential",
     requires: ["sidecars", "secrets"],
+    commands: [
+      {
+        name: "github token",
+        summary: "keep your fine-grained GitHub token for your sandboxes (--stdin), say whether one is kept and when it runs out, or take it away (--rm); with [sandbox_secrets] store",
+        // Kept where the store is, by the control plane, and only ever for whoever runs it.
+        remote: true,
+        options: {
+          stdin: { type: "boolean", description: "the token is on stdin: a fine-grained personal access token (github_pat_...)" },
+          rm: { type: "boolean", description: "take your token away" },
+          json: { type: "boolean", description: "print what was done as JSON" },
+        },
+        output: {
+          type: "object",
+          properties: {
+            person: { type: "string", description: "whose token: yours" },
+            secret: { type: "string", description: "its name in the store" },
+            kept: { type: "boolean", description: "whether one is kept" },
+            login: { type: "string", description: "the GitHub account it acts as (when just kept)" },
+            expires: { type: ["string", "null"], description: "when it runs out (ISO), null: never" },
+            removed: { type: "boolean", description: "with --rm: whether there was one to take away" },
+          },
+        },
+        run: async (ctx, { values }) => {
+          if (!inStore(ctx)) {
+            throw new Error(`profile ${ctx.profile.base} keeps no GitHub token of yours: without [sandbox_secrets] store its sandboxes use your \`gh auth token\`, kept when you \`sbx up\` from your machine`)
+          }
+          const me = account()
+          const secret = personSecret(me)
+          const json = values.json === true
+          if (values.stdin === true && values.rm === true) throw new Error("--stdin keeps a token and --rm takes it away: which is it?")
+          if (values.rm === true) {
+            const removed = ctx.provider.deleteSecret ? await ctx.provider.deleteSecret(secret) : false
+            ctx.say(removed ? `took your GitHub token away (${secret}); a sandbox already running keeps it until it sleeps` : "you keep no GitHub token here: nothing to take away")
+            if (json) console.log(JSON.stringify({ person: me, secret, kept: false, removed }))
+            return
+          }
+          if (values.stdin === true) {
+            const token = (await readStdinText()).trim()
+            if (!token) throw new Error(`nothing on stdin: ${FINE_GRAINED_HOWTO}`)
+            if (/\s/.test(token)) throw new Error("what is on stdin is more than one token: give the token alone")
+            const refused = notFineGrained(token)
+            if (refused) throw new Error(refused)
+            const found = await about(token)
+            const keys = keyOf(me)
+            await ctx.provider.putSecret(secret, { [keys.token]: token, [keys.login]: found.login, ...(found.expires ? { [EXPIRES_KEY]: found.expires } : {}) })
+            const when = expiryLine(found.expires, now())
+            ctx.say(`kept your fine-grained GitHub token (${found.login}) for your sandboxes in ${ctx.profile.secretStore}; ${when.text}`)
+            if (!found.expires) ctx.say("note: a token that never runs out stays good until you revoke it; one with a date is safer")
+            ctx.say("a sandbox already awake picks it up within minutes; one that sleeps, when it wakes")
+            if (json) console.log(JSON.stringify({ person: me, secret, kept: true, login: found.login, expires: found.expires ?? null }))
+            return
+          }
+          const kept = ctx.provider.describeSecret ? await ctx.provider.describeSecret(secret) : { has: await ctx.provider.hasSecret(secret) }
+          if (json) console.log(JSON.stringify({ person: me, secret, kept: kept.has, expires: kept.has ? (kept.expires ?? null) : null }))
+          else console.log(kept.has ? `your GitHub token is kept (${secret}); ${expiryLine(kept.expires, now()).text}` : `you keep no GitHub token here: ${FINE_GRAINED_HOWTO}`)
+          if (!kept.has) process.exitCode = 1
+        },
+      },
+    ],
     register: (ctx) => {
       ctx.registry.edge.domains.push(...DOMAINS)
       ctx.registry.edge.hosts.push(...HOSTS)
       // Each person's token is theirs to keep, and nobody else's.
       ;(ctx.registry.personSecrets ??= []).push(personSecret)
+      // Moved into the one store: only a fine-grained token. Another (what `gh auth token` gave)
+      // is not kept there; its person keeps a fine-grained one with `sbx github token --stdin`.
+      ;(ctx.registry.migrateDrop ??= []).push({
+        applies: (name) => name.startsWith(personSecret("")) && name.length > personSecret("").length,
+        why: (name, values) => {
+          const token = Object.entries(values).find(([key]) => key.startsWith("SBX_GH_TOKEN_"))?.[1] ?? ""
+          return tokenKind(token) === "fine-grained" ? null : `${name} holds a ${tokenKind(token)} token, not a fine-grained one: it is not kept in the store, and its person keeps a new one with \`sbx github token --stdin\``
+        },
+      })
       ctx.registry.githubToken = async (sandbox) => {
         const owner = account(sandbox.owner || account())
         if (!served()) return (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || "").trim() || null
@@ -210,6 +346,9 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
         if (sandbox.delegated) return []
         const me = account()
         const maker = account(sandbox.owner || me)
+        // With the one store: the token the maker kept there (`sbx github token`), nothing of a machine.
+        // Named whether or not it is kept yet: one kept later reaches a sandbox already awake.
+        if (inStore(ctx)) return [personSecret(maker)]
         // Whoever brings their sandbox up from their own machine keeps their token up to date.
         const stored = !planning && maker === me ? await storeMine(ctx) : null
         const sec = personSecret(maker)
@@ -218,6 +357,14 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
     },
     doctor: async (ctx): Promise<Finding[]> => {
       const me = account()
+      if (inStore(ctx)) {
+        const kept = ctx.provider.describeSecret ? await ctx.provider.describeSecret(personSecret(me)) : { has: await ctx.provider.hasSecret(personSecret(me)) }
+        if (!kept.has) return [{ level: "fix", label: "your GitHub token", fix: `${FINE_GRAINED_HOWTO.replace("`sbx github token --stdin`", `\`sbx github token --stdin ${ctx.profile.flags}\``)}` }]
+        const when = expiryLine(kept.expires, now())
+        if (when.gone) return [{ level: "fix", label: `your GitHub token (${when.text})`, fix: `make a new fine-grained token and keep it: \`sbx github token --stdin ${ctx.profile.flags}\`` }]
+        if (when.soon) return [{ level: "fix", label: `your GitHub token (${when.text})`, fix: `make a new fine-grained token before then and keep it: \`sbx github token --stdin ${ctx.profile.flags}\`` }]
+        return [{ level: "ok", label: `your GitHub token (fine-grained; ${when.text})` }]
+      }
       if (served()) {
         return (await ctx.provider.hasSecret(personSecret(me)))
           ? [{ level: "ok", label: `your GitHub token (kept for ${me})` }]
@@ -238,8 +385,9 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       steps: [{ kind: "boot", order: 12, name: "github", script: boot }],
     }),
     // What a control plane needs of this person, from their machine: their token, kept as a secret.
+    // With the one store, nothing of their machine: they keep a fine-grained one (`sbx github token`).
     bring: async (ctx) => {
-      await storeMine(ctx)
+      if (!inStore(ctx)) await storeMine(ctx)
     },
   }
 }

@@ -1032,3 +1032,21 @@ describe("MCP servers and browse", () => {
     expect(pAda.settings).not.toBe(pBo.settings)
   })
 })
+
+describe("[sandbox_secrets]", () => {
+  test("store = \"aws\": the profile keeps every sandbox secret in one store, and has an edge to add them even without [aws]", () => {
+    const r = root(`[profiles.work.ssh]\nenabled = true\n[profiles.work.modal]\nprofile = "acme"\n[profiles.work.github]\nenabled = true\n[profiles.work.sandbox_secrets]\nstore = "aws"\nregion = "us-east-2"\nprefix = "team/sbx/"\n`)
+    const profile = r.profile("work")
+    expect(profile.secretStore?.description).toBe("AWS Secrets Manager (us-east-2), under team/sbx/")
+    expect(ids(profile)).toContain("aws")
+    // Its providers keep no secret of their own: the store does.
+    expect(profile.provider.unstored?.name).toBe("modal")
+  })
+
+  test("without it, as before; and a store it doesn't know is refused", () => {
+    const profile = root(`[profiles.work.ssh]\nenabled = true\n[profiles.work.modal]\nprofile = "acme"\n`).profile("work")
+    expect(profile.secretStore).toBeUndefined()
+    expect(profile.provider.unstored).toBeUndefined()
+    expect(() => root(`[profiles.work.ssh]\nenabled = true\n[profiles.work.modal]\nprofile = "acme"\n[profiles.work.sandbox_secrets]\nstore = "vault"\n`).profile("work")).toThrow(/\[sandbox_secrets\] store is "aws"/)
+  })
+})

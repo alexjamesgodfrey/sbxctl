@@ -733,6 +733,41 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     idempotent: true,
     openWorld: true,
   },
+  "secret migrate": {
+    title: "Move the providers' copies of sandbox secrets into the one store",
+    more: "For a profile with the one store of sandbox secrets ([sandbox_secrets] store): each of its providers' copies of a secret its sandboxes use (people's own, and the team's) is put in the store, and then taken away from the provider. Anything else a provider keeps is left alone. Where the store already has one, its value is kept. A person's GitHub token that is not a fine-grained one is not kept: they keep a new one (`sbx github token --stdin`). `keepCopies` leaves the providers' copies, for while another profile on the same provider still reads them. An admin's, and only when the person asks: run it with `dryRun` first and show them what it would do. Running it again finds nothing to move. A secret's value is never printed.",
+    params: { dryRun: "say what it would do, and change nothing", keepCopies: "copy into the store and leave the providers' copies (while another profile on the same provider still reads them)" },
+    output: open(
+      {
+        profile: str("the profile"),
+        store: str("the store, for people"),
+        dryRun: bool("nothing was changed"),
+        keepCopies: bool("the providers' copies were left where they are"),
+        secrets: list(
+          open(
+            {
+              name: str("the secret's name"),
+              whose: str('"team" or "person"'),
+              action: str('"moved", "in store" (the store had it), "dropped" (not kept in the store: see reason), "failed" (left where it was), or with dryRun "would move" / "would keep the store\'s" / "would drop"'),
+              providers: strings("the providers that kept a copy"),
+              removed: strings("the providers whose copy was taken away (with dryRun: would be)"),
+              error: str("what went wrong, when it failed"),
+              reason: str("why it was dropped (a person's GitHub token that is not a fine-grained one)"),
+            },
+            ["name", "whose", "action", "providers", "removed"],
+          ),
+          "each secret of sbx's a provider kept",
+        ),
+        leftAlone: int("how many secrets the providers keep that this profile does not use, left as they are"),
+        others: strings("their names (one another profile on the same provider uses is moved by migrating that profile)"),
+        unlisted: strings("providers that can't list what they keep: their copies are to be moved by hand"),
+      },
+      ["profile", "store", "dryRun", "keepCopies", "secrets", "leftAlone", "others", "unlisted"],
+    ),
+    effect: "destroy",
+    idempotent: true,
+    openWorld: true,
+  },
   "secret has": {
     title: "Whether a secret is kept",
     more: "A secret is never printed. `has` false (one provider lacks it) is an answer, not a failure.",

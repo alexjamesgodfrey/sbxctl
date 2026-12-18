@@ -32,6 +32,9 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "cron.region": "the AWS region it signs in to; \"\" is [secrets] region when the secret provider is AWS",
   "cron.secret": "a secret at the cron's own provider (a Modal secret) whose keys it gets in its environment, for whatever else it needs to sign in with",
 
+  "sandbox_secrets.store": "where every secret its sandboxes use is kept (a person's GitHub token, `sbx secret set`, a header rule's secret, the edge's CA): \"aws\", AWS Secrets Manager, and nowhere else: no sandbox provider is given a copy, and each sandbox's edge fetches what its sandbox needs from the control plane when it starts, keeping it in memory. Needs a control plane (control.sandbox_url on it). Through a control plane, an admin turns it on for a profile (`sbx profile set`) and where the store is (region, prefix) is the file's; a profile used with its own credentials on this machine is the person's, in their config. Fill it first: `sbx secret migrate --keep-copies`. \"\": each provider keeps its own copy, as before; `sbx secret migrate` moves those copies into the store",
+  "sandbox_secrets.region": "for \"aws\": the region of the store; \"\" is secrets.region, else us-west-2",
+  "sandbox_secrets.prefix": "for \"aws\": what each secret's name in Secrets Manager starts with (sbx/store/sbx-github-ada); the control plane's role must be let read and write it, and nothing else need be",
   "control.url": "where the profile's control plane is: an `sbx serve` that runs where the profile's credentials are (https://..., or http://127.0.0.1:PORT on this machine). With it a person's machine needs none of those credentials, only a sign-in there (`sbx login`): the control plane makes, wakes and removes sandboxes, and this machine keeps its own half. \"\": none, and each machine uses the provider itself. Not used on the control plane itself, or with SBX_CONTROL=off",
   "control.sandbox_url": "where a sandbox's own sbx reaches the control plane, to store and search sessions and report telemetry with its own token: \"\" is control.url. Set it on the control plane itself (which has no control.url), to its address as sandboxes reach it; SBX_SANDBOX_CONTROL_URL on that machine does the same for every profile",
 
@@ -177,7 +180,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "github.enabled": "GitHub access: a token added to requests outside the sandbox (`sbx secret github`)",
   "github.secret": "the provider secret holding the token",
-  "github.per_person": "each person's sandboxes act on GitHub as them (their `gh auth token`), swapped in at the edge; a sandbox acts as its maker only, so someone let in to another's has no GitHub there (everyone in a sandbox has sudo); needs [aws]",
+  "github.per_person": "each person's sandboxes act on GitHub as them (their `gh auth token`; with sandbox_secrets.store, a fine-grained token they keep with `sbx github token --stdin`), swapped in at the edge; a sandbox acts as its maker only, so someone let in to another's has no GitHub there (everyone in a sandbox has sudo); needs [aws]",
 
   "git.name": "commit author in sandboxes; \"auto\" is this machine's git config --global (yours, per machine)",
   "git.email": "commit author's email; \"auto\" is this machine's git config --global (yours, per machine)",
@@ -375,6 +378,7 @@ export const BOOLEAN_SETTINGS: ReadonlySet<string> = new Set([
 export const ENUM_SETTINGS: Readonly<Record<string, ReadonlyArray<string>>> = {
   provider: ["modal", "exe", "nitro"],
   "secrets.provider": ["aws", "1password"],
+  "sandbox_secrets.store": ["aws"],
   "state.provider": ["aws", "cloudflare", "file"],
   "cron.provider": ["modal"],
   "auth.provider": ["oidc"],

@@ -115,7 +115,9 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
   the person runs `sbx login -p work` themselves: say so and stop. `... may not use this profile`
   means whoever runs the control plane has to add them: say that.
 - The person's own secrets (their GitHub token, with `[github] per_person`) are handed to the
-  control plane by `sbx up`, and kept where only it reads them. They are used only in that
+  control plane by `sbx up`, and kept where only it reads them; with the one store of sandbox
+  secrets ("Keep every sandbox secret in one store" below) the person keeps a fine-grained token
+  with `sbx github token --stdin` instead, and nothing of their machine is read. They are used only in that
   person's own sandboxes: in a sandbox someone else made, the person has no GitHub (or, with a role
   per person, AWS) of their own, and the edge says so; they use a sandbox of their own for that. A secret that is the team's
   (`sbx secret github`, `sbx secret openai`, ...) is kept only for the profile's admins
@@ -226,6 +228,56 @@ sbx secret has linear -p work --json                                         # y
   Which host the key is for is the person's to say; ask when it is not plain. Changing the
   profile's configuration is a change like any other (`sbx config check --json` after it), and
   reaches sandboxes when they next wake.
+
+## Keep every sandbox secret in one store
+
+Without it, each of a profile's providers keeps its own copy of every secret its sandboxes use (a
+Modal secret, an AWS secret for Nitro), and gives it to the sandbox's edge itself. With
+`sandbox_secrets.store = "aws"`, they are kept in AWS Secrets Manager only (under
+`sandbox_secrets.prefix`, default `sbx/store/`), written and read by the control plane alone; each
+sandbox's edge fetches what its sandbox needs from the control plane when it starts, with a token
+of its own that names those secrets, and keeps them in memory. The control plane hands an edge its
+maker's own secrets and the team's, never another person's: someone let in to another's sandbox
+has none of their own there, and the edge says to use a sandbox of their own. It needs a control
+plane, whose role may use that prefix (an admin sets that up where the control plane is
+deployed). `sbx secret set`, `sbx secret github` and the rest then keep their secret in the store,
+once.
+
+Turning it on, and moving what the providers kept, is an admin's, only when the person asks; on a
+profile that is not used through a control plane (its credentials are on this machine) it is the
+person's own, in their config, and still needs `control.sandbox_url` (a `sbx serve` its sandboxes
+reach). Fill the store before turning it on, or new and woken sandboxes find it empty (no edge CA):
+
+```sh
+sbx secret migrate -p work --keep-copies --dry-run --json   # show the person what would be copied
+sbx secret migrate -p work --keep-copies --json             # copy into the store; the providers keep theirs
+sbx profile set work sandbox_secrets.store aws              # then turn it on (through a control plane: an admin)
+sbx secret migrate -p work --dry-run --json                 # later: what would be taken away from the providers
+sbx secret migrate -p work --json                           # when they say so
+```
+
+`secret migrate` reads the providers (even with `--dry-run`), so it runs where their credentials
+are: through a control plane it does. A sandbox already awake keeps what its provider gave it until
+it sleeps; new and woken ones fetch. Taking copies away is refused while another profile uses the
+same provider without the store, since its sandboxes still read them: turn the store on there
+first. A person's GitHub token that is not a fine-grained one is not kept in the store: they keep a
+new one (below). `sbx doctor` says where the store is and whether sandboxes can reach their edge's
+source.
+
+With `[github] per_person` each person keeps their own fine-grained personal access token, which
+reaches only the repos and permissions they chose and runs out on a date:
+
+```sh
+pbpaste | sbx github token --stdin -p work     # the person runs this, with the token on their clipboard
+sbx github token -p work --json                # you may: { person, secret, kept, expires }
+```
+
+They make it at https://github.com/settings/personal-access-tokens/new: resource owner the
+organization whose repos they work on (or themselves), its repositories (all, or chosen ones),
+Contents, Pull requests and Issues read and write, Workflows read and write if they change
+`.github/workflows`, Metadata read, and an expiration date. A classic token, or what `gh auth
+token` gives, is refused. `sbx doctor` says when theirs runs out; two weeks before, it says to make
+a new one. Never ask for the token's value, and never keep or repeat one you were sent.
 
 ## Share a profile's sandboxes
 

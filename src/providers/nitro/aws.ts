@@ -64,6 +64,8 @@ export interface AwsServices {
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Promise<void>
   readonly deleteSecret: (name: string) => Promise<boolean>
   readonly readSecret: (name: string) => Promise<Readonly<Record<string, string>>>
+  /** The names of the profile's secrets (under `<prefix>/secret/`). */
+  readonly listSecrets: () => Promise<ReadonlyArray<string>>
   readonly resolveEgressRoutes: (rules: ReadonlyArray<EgressRule>) => Promise<Record<string, ReadonlyArray<readonly [string, string]>>>
 }
 
@@ -583,6 +585,20 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     return value
   }
 
+  const listSecrets = async () => {
+    const base = `${config.prefix}/secret/`
+    const names: string[] = []
+    let token: string | undefined
+    do {
+      const body = { MaxResults: 100, Filters: [{ Key: "name", Values: [base] }], ...(token ? { NextToken: token } : {}) }
+      const res = await smCall<{ SecretList?: Array<{ Name?: string; DeletedDate?: unknown }>; NextToken?: string }>("ListSecrets", body, ["secretsmanager", "list-secrets"], JSON.stringify(body))
+      if (!res.ok) throw res.err()
+      for (const one of res.data.SecretList ?? []) if (!one.DeletedDate && one.Name?.startsWith(base)) names.push(one.Name.slice(base.length))
+      token = res.data.NextToken
+    } while (token)
+    return names.sort()
+  }
+
   return {
     awsJson,
     awsText,
@@ -612,6 +628,7 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     putSecret,
     deleteSecret,
     readSecret,
+    listSecrets,
     resolveEgressRoutes: async (rules) => {
       const loaded = new Map(await Promise.all([...new Set(rules.map((r) => r.secret).filter((s): s is string => Boolean(s)))].map(async (s) => [s, await readSecret(s)] as const)))
       const byDomain = new Map<string, Array<readonly [string, string]>>()

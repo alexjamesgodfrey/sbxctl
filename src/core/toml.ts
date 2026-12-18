@@ -39,6 +39,7 @@ import { DEFAULT_SANDBOX_CAN } from "../control/board-token.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
+import { awsSecretStore } from "../secrets/store.ts"
 import { localStore } from "../knowledge/local.ts"
 import { modalVolumeStore } from "../knowledge/modal.ts"
 import { person } from "../knowledge/person.ts"
@@ -80,6 +81,12 @@ export const DEFAULTS: Record<string, Section> = {
   // the field api_token) or "file" (a SQLite file, path: for one machine, such as a control plane's
   // own). Made once with `sbx state setup`.
   state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "", path: "" },
+  // The one store of the profile's sandbox secrets: store = "aws" keeps every secret its sandboxes
+  // use (a person's GitHub token, p.<person>.NAME, a header rule's secret, the edge's CA) in AWS
+  // Secrets Manager, under prefix in region, and never with a sandbox provider. Each sandbox's
+  // edge fetches what it needs from the control plane when it starts, and keeps it in memory.
+  // Needs a control plane. "": each provider keeps its own copy, as before.
+  sandbox_secrets: { store: "", region: "", prefix: "sbx/store/" },
   // The profile's cron provider: what runs `sbx wake --due` every minute with nobody's machine on,
   // so that sandboxes wake when their schedules say (`sbx wake NAME --cron "0 8 * * 1-5"`).
   // provider: "modal" (a Modal function on a schedule, in the workspace and environment of
@@ -798,6 +805,13 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           ? fileState({ path: st.path })
           : undefined
 
+  const ss = c.sandbox_secrets!
+  if (!["", "aws"].includes(ss.store)) refuse(`[sandbox_secrets] store is "aws" (AWS Secrets Manager) or "" (each provider keeps its own copy), not ${JSON.stringify(ss.store)}`)
+  if (typeof ss.prefix !== "string") refuse(`[sandbox_secrets] prefix is what each secret's name in the store starts with, such as "sbx/store/", not ${JSON.stringify(ss.prefix)}`)
+  // Where the store is, also before it is turned on: `sbx secret migrate --keep-copies` fills it first.
+  const storeAt = checked("[sandbox_secrets]", () => awsSecretStore({ region: String(ss.region || (fromAws ? from.region : "") || "us-west-2"), prefix: ss.prefix }))
+  const secretStore = ss.store === "aws" ? storeAt : undefined
+
   const cr = c.cron!
   if (!["", "modal"].includes(cr.provider)) refuse(`[cron] provider is "modal", not ${JSON.stringify(cr.provider)}`)
   if (cr.provider && !st.provider) refuse(`[cron] needs the profile's sandboxes kept where it can read them: a state provider, [profiles.${name}.state] provider = "aws" or "cloudflare"`)
@@ -977,8 +991,10 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
       c.github!.enabled && github({ secret: c.github!.secret, perPerson: c.github!.per_person === true }),
       // Without [aws], the edge still serves exchanges (its own or a plugin's): an edge with no
       // AWS access, which does nothing in a profile that has none.
+      // With the one store of sandbox secrets, the edge also adds the headers of rules with a
+      // secret (GitHub's, [egress] header) and holds the maker's GitHub token.
       !c.aws!.enabled &&
-        (Object.keys((c.edge!.exchanges as Record<string, unknown> | undefined) ?? {}).length > 0 || (isTable(c.plugins) && Object.keys(c.plugins).length > 0)) &&
+        (Object.keys((c.edge!.exchanges as Record<string, unknown> | undefined) ?? {}).length > 0 || (isTable(c.plugins) && Object.keys(c.plugins).length > 0) || ss.store !== "") &&
         aws({ access: false, caSecret: c.edge!.ca_secret, memoryMiB: c.edge!.memory }),
       c.aws!.enabled &&
         aws({
@@ -1122,6 +1138,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
       ...(c.preview!.wake_url ? { wakeUrl: c.preview!.wake_url } : {}),
     },
     ...(state ? { state } : {}),
+    ...(secretStore ? { secretStore } : { secretStoreAt: storeAt }),
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
     ...(Object.keys(delegators).length ? { delegators } : {}),

@@ -54,6 +54,7 @@ import { gateway, gatewayKey, hostOf, SESSION_COOKIE, page as gatewayPage, type 
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
 import { EDGE_USE, resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
+import { answerSecretFetch } from "./sandbox-secrets.ts"
 import { algFor, discoveryOf, jwksOf, normalIssuer, resolveOidcKey, signIdentityToken, identityRefusal, type IdentityAlg } from "./sandbox-identity.ts"
 import { DelegationRefused, delegationFrom, delegationOfIdentity, delegationRefusal, notForDelegation, sameDelegation, stampContext, type Delegation } from "../core/delegation.ts"
 import { ALL_SCOPES, inputOf, operations, OpError, routeOf, SCOPES, type Kit, type OpContext, type Operation } from "./api/index.ts"
@@ -2632,6 +2633,48 @@ export const serve = (options: ServeOptions) => {
       if (profile.auth?.knows && !profile.auth.knows(claims.owner)) throw new Refused(403, `${claims.owner} may no longer use profile ${claims.profile}, so no identity is signed for them`)
       const emails = profile.auth?.emailsOf?.(claims.owner) ?? []
       return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, identityKey))
+    }
+    // A sandbox's secrets, from the one store the profile keeps them in: asked for by the sandbox's
+    // edge with its own token, which names them (control/sandbox-secrets.ts). Never by a person.
+    if (path === "/v1/sandbox/secrets") {
+      if (request.method !== "POST") return json({ error: `${request.method} ${path}: POST only` }, 405)
+      const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
+      if (!token) throw new Refused(401, "a sandbox's secrets are fetched with the edge's token (Authorization: Bearer $SBX_EDGE_TOKEN)")
+      const claims = verifySandboxToken(token, getSigningKey())
+      let names: ReadonlyArray<string> | undefined
+      try {
+        const raw = await request.text()
+        const body = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {}
+        if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error("not an object")
+        if (body.names !== undefined) {
+          if (!Array.isArray(body.names) || body.names.length > 100 || body.names.some((one) => typeof one !== "string")) throw new Error("names")
+          names = body.names as string[]
+        }
+      } catch {
+        return json({ error: 'the body is {} for every secret the edge is given, or { "names": ["<a secret it is given>", ...] }' }, 400)
+      }
+      const profile = claims ? now.profiles.get(claims.profile) : undefined
+      const found = claims && profile?.secretStore ? (await sandboxesOf(profile)).find((one) => one.name === claims.sandbox) : undefined
+      const delegation = found ? delegationOfRecord(found as { plugins?: SandboxPlugins }) : undefined
+      const answer = await answerSecretFetch({
+        claims,
+        profile: profile
+          ? {
+              name: profile.name,
+              ...(profile.secretStore ? { store: profile.secretStore } : {}),
+              ...(profile.auth?.knows ? { knows: profile.auth.knows } : {}),
+              delegators: Object.keys(profile.delegators ?? {}),
+            }
+          : null,
+        sandbox: found ? { ...(found.owner ? { owner: found.owner } : {}), status: found.status, ...(delegation !== undefined && delegation !== null ? { delegator: delegationFrom(delegation)?.delegator ?? "a delegation that can't be read" } : {}) } : null,
+        ...(names ? { names } : {}),
+      })
+      // Which secrets went where, never what they hold.
+      if (claims) {
+        const gave = Object.keys(answer.body.secrets ?? {})
+        say(`sandbox secrets: ${claims.profile}/${claims.sandbox} (${claims.owner || "no one"}'s edge): ${answer.status === 200 ? `gave ${gave.length ? gave.join(", ") : "none"}${answer.body.missing?.length ? `; not kept: ${answer.body.missing.join(", ")}` : ""}${answer.body.refused ? `; refused: ${Object.keys(answer.body.refused).join(", ")}` : ""}` : `refused (${answer.status}): ${answer.body.error}`}`)
+      }
+      return json(answer.body, answer.status)
     }
     // An operation of the API, at its route.
     const routed = routeOf(ops(), request.method, path)

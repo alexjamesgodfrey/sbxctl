@@ -169,7 +169,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx welcome starters`, `sbx welcome show [STARTER]`, `sbx welcome set`, `sbx welcome unset` | built-in welcome starters; show, set (`--starter`, `--file`, `--stdin`) or clear welcome script |
 | `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | check config; print paths; import file (`sbx skill show profiles`); set AWS profile |
 | `sbx doctor` | is the profile ready: credentials, and what each plugin needs |
-| `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |
+| `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME`, `sbx secret migrate` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |
 | `sbx team ls`, `sbx team add EMAIL`, `sbx team rm EMAIL` | who may use a control plane; an admin's to change |
 | `sbx state setup`, `sbx cron setup`, `sbx cron status`, `sbx cron rm` | what a shared profile needs in the team's account. Only `cron status` is yours to run unasked |
 | `sbx whoami`, `sbx login`, `sbx logout` | the sign-in to a control plane. `login` is the person's (rule 10) |
@@ -187,10 +187,10 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx update`, `sbx uninstall` | update or remove sbx itself. Only when the person asks |
 
 A profile's plugins add more, there only while the plugin is on (`pluginCommands` in `sbx commands
---json`): `sbx ssh NAME -- COMMAND`, `sbx secret github` and the other credentials,
+--json`): `sbx ssh NAME -- COMMAND`, `sbx secret github` and other credentials, `sbx github token`,
 `sbx sessions search QUERY` (what agents said in earlier sandboxes), `sbx runs ls`, `sbx board`,
 `sbx browse`, `sbx telemetry`, `sbx init`; and `sbx image bake` and `sbx reserve`, which cost
-money and are the person's decision (`sbx skill show images`). Each is in `sbx skill show
+money: the person's decision (`sbx skill show images`). Each is in `sbx skill show
 commands`.
 
 ## Common tasks

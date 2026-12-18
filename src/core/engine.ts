@@ -19,10 +19,11 @@ import { duration, extraRepos, isRepo, isRepoSpec, repoClash, repoDirname, repoS
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
 import type {
-  Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SpawnChildContribution, SpawnChildRequest,
+  Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SidecarSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
-import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
+import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, secretOwner, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
+import { sealEdgeSecrets, type SecretWhose } from "../control/sandbox-token.ts"
 import { originOf } from "./repo.ts"
 import {
   effectiveResourcesOf,
@@ -358,6 +359,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ...(profile.source ? { source: profile.source } : {}),
         ...(controlUrl ? { controlUrl } : {}),
         ...(sandboxUrl ? { sandboxUrl } : {}),
+        ...(profile.secretStore ? { secretStore: profile.secretStore.description } : {}),
       },
       settings,
       provider: {
@@ -371,6 +373,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         putSecret: (name, values) => promise(provider.putSecret(name, values)),
         ...(provider.deleteSecret ? { deleteSecret: (name: string) => promise(provider.deleteSecret!(name)) } : {}),
         readSecret: (name) => promise(provider.readSecret(name)),
+        ...(provider.describeSecret ? { describeSecret: (name: string) => promise(provider.describeSecret!(name)) } : {}),
         identity: (sidecar) => promise(provider.identity(sidecar)),
       },
       registry,
@@ -803,7 +806,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const maker = account(sandbox.owner || me())
         const delegated = sandbox.plugins.core?.delegation != null
         const personal = (name: string) => name.includes("{person}")
-        return {
+        const resolved: SandboxSpec = {
           ...spec,
           egress: spec.egress
             .filter((rule) => !(delegated && rule.secret && personal(rule.secret)))
@@ -812,12 +815,119 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             sidecar.secrets ? { ...sidecar, secrets: sidecar.secrets.filter((name) => !(delegated && personal(name))).map((name) => secretOf(name, maker)) } : sidecar,
           ),
         }
+        return profile.secretStore ? yield* fetchedByEdge(sandbox, resolved, flags) : resolved
       })
+
+    /** With the one store of sandbox secrets: for each sandbox, the domains whose headers its edge
+     * adds (its spec's), which its boot points at the edge. */
+    const edgeHeaderDomains = new Map<string, ReadonlyArray<string>>()
+
+    /**
+     * A sandbox's spec as it is with the one store of sandbox secrets (`[sandbox_secrets] store`):
+     * nothing in it names a secret for the provider to give. What the edge was to be given, and
+     * the headers of every rule with a secret, the edge fetches from the control plane when it
+     * starts (control/sandbox-secrets.ts), with its edge token, which is signed again here with
+     * the names of those secrets and whose each is: the maker's own or the team's. A secret of
+     * another person's is never one of them (a sandbox acts as its maker only), and one made for a
+     * delegator has no person's at all.
+     */
+    const fetchedByEdge = (sandbox: Sandbox, spec: SandboxSpec, flags: { firstBoot: boolean; planning: boolean }) =>
+      Effect.gen(function* () {
+        const maker = account(sandbox.owner || me())
+        // One made for a delegator, or by no one, acts as no person: no one's own secret.
+        const delegated = sandbox.plugins.core?.delegation != null || !sandbox.owner
+        const edge = spec.sidecars.find((side) => side.name === "edge")
+        for (const side of spec.sidecars) {
+          if (side !== edge && side.secrets?.length) {
+            return yield* fail(`profile ${profile.name}: the sidecar ${side.name} is to be given ${side.secrets.join(", ")}; with the one store of sandbox secrets ([sandbox_secrets] store) a provider is given none, and only the edge fetches them`)
+          }
+        }
+        const rules = spec.egress.filter((rule) => rule.secret)
+        const names = [...new Set([...(edge?.secrets ?? []), ...rules.map((rule) => rule.secret!)])]
+        edgeHeaderDomains.delete(sandbox.name)
+        if (!names.length) return spec
+        if (!edge) {
+          return yield* fail(`profile ${profile.name}: ${names.join(", ")} would be added outside the sandbox by its edge, which this profile has none of; with the one store of sandbox secrets the edge adds them: turn on [aws] (or [edge] with no AWS, which [sandbox_secrets] store gives)`)
+        }
+        if (!pctx.profile.sandboxUrl) {
+          return yield* fail(`profile ${profile.name}: with [sandbox_secrets] store, a sandbox's edge fetches its secrets from the control plane, and this profile has none its sandboxes reach: use it through \`sbx serve\`, or set [control] sandbox_url`)
+        }
+        const whose: Record<string, SecretWhose> = {}
+        for (const name of names) {
+          const of = secretOwner(name, maker, registry.personSecrets)
+          if (typeof of === "object") return yield* fail(`profile ${profile.name}: ${sandbox.name} would be given ${name}, which is ${of.other}'s: a sandbox acts as its maker (${maker}) only`)
+          // One made for a delegator is no person's: no one's own secret is fetched for it.
+          if (of === "maker" && delegated) continue
+          whose[name] = of
+        }
+        const headers = rules
+          .filter((rule) => whose[rule.secret!] !== undefined)
+          .map((rule) => ({ domain: rule.domain.toLowerCase(), headers: { ...rule.headers }, secret: rule.secret! }))
+        const domains = [...new Set(headers.map((rule) => rule.domain))]
+        if (!flags.planning && domains.length && registry.edge.uncovered) {
+          const missing = registry.edge.uncovered(domains)
+          const why = `profile ${profile.base}'s edge CA can't sign for ${missing.join(", ")}, whose headers the edge adds with the one store of sandbox secrets, so TLS to ${missing.length > 1 ? "them" : "it"} would fail in ${sandbox.name}: run \`sbx init --rotate-ca ${pctx.profile.flags}\``
+          if (missing.length && flags.firstBoot) return yield* fail(why)
+          if (missing.length) say(`warning: ${why}`)
+        }
+        edgeHeaderDomains.set(sandbox.name, domains)
+        const env = edge.env ?? {}
+        const token = env.SBX_EDGE_TOKEN
+        if (!token) return yield* fail(`profile ${profile.name}: the edge of ${sandbox.name} has no token to fetch its secrets with`)
+        const sealed = flags.planning ? token : yield* Effect.try({ try: () => sealEdgeSecrets(token, whose), catch: (cause) => fail(`the edge's token: ${cause instanceof Error ? cause.message : String(cause)}`) })
+        const intercept = [...new Set([...(env.SBX_INTERCEPT ?? "").split(",").filter(Boolean), ...domains])]
+        const fetching: SidecarSpec = {
+          ...edge,
+          secrets: [],
+          env: {
+            ...env,
+            SBX_EDGE_TOKEN: sealed,
+            SBX_INTERCEPT: intercept.join(","),
+            SBX_SECRETS_URL: `${pctx.profile.sandboxUrl}/v1/sandbox/secrets`,
+            SBX_EDGE_SECRETS: JSON.stringify(Object.keys(whose)),
+            ...(headers.length ? { SBX_EDGE_HEADERS: JSON.stringify(headers) } : {}),
+          },
+        }
+        // Held to a list of destinations: the hosts whose headers the edge adds are still on it.
+        const outbound = spec.outbound?.only ? { outbound: { ...spec.outbound, allow: [...new Set([...spec.outbound.allow, ...domains])] } } : {}
+        return { ...spec, ...outbound, egress: spec.egress.filter((rule) => !rule.secret), sidecars: spec.sidecars.map((side) => (side === edge ? fetching : side)) }
+      })
+
+    /** The domains whose headers the edge adds, for every sandbox a person would make now. */
+    registry.edge.headerDomains = () =>
+      promise(
+        Effect.gen(function* () {
+          if (!profile.secretStore) return []
+          const probe: Sandbox = {
+            name: "probe-header-domains", profile: profile.name, repo: null, branch: null, workdir: "/work", status: "new",
+            instanceId: null, snapshotId: null, snapshotHistory: [], createdAt: 0, wokeAt: null, sleptAt: null, plugins: {},
+            kind: "dev", owner: me(), rev: 0,
+          }
+          yield* sandboxSpec(probe, { firstBoot: true, planning: true })
+          const domains = edgeHeaderDomains.get(probe.name) ?? []
+          edgeHeaderDomains.delete(probe.name)
+          return domains
+        }),
+      )
 
     const guestBundle = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean; unattended?: boolean; skipStart?: boolean }) =>
       Effect.gen(function* () {
         const part = partOf(sandbox)
-        const parts = yield* eachParallelRaw((p) => (part(p) && p.guest ? () => p.guest!(wctx(p, sandbox, flags)) : undefined))
+        let parts = yield* eachParallelRaw((p) => (part(p) && p.guest ? () => p.guest!(wctx(p, sandbox, flags)) : undefined))
+        // With the one store of sandbox secrets, the hosts whose headers the edge adds are pointed
+        // at it, as the edge's own are (its spec says which; made now when it was not yet).
+        if (profile.secretStore) {
+          if (!edgeHeaderDomains.has(sandbox.name)) yield* sandboxSpec(sandbox, { ...flags, planning: true })
+          const domains = edgeHeaderDomains.get(sandbox.name) ?? []
+          if (domains.length) {
+            const more = (list: string | undefined, sep: string) => [...new Set([...(list ?? "").split(sep).filter(Boolean), ...domains])].join(sep)
+            parts = parts.map((one) =>
+              one.plugin.id === "aws" && one.value
+                ? { ...one, value: { ...one.value, env: { ...one.value.env, SBX_INTERCEPT: more(one.value.env?.SBX_INTERCEPT, ","), SBX_EDGE_HOSTS: more(one.value.env?.SBX_EDGE_HOSTS, " ") } } }
+                : one,
+            )
+          }
+        }
         const core = {
           SBX_NAME: sandbox.name,
           SBX_FIRST_BOOT: flags.firstBoot ? "1" : "0",
@@ -3507,6 +3617,24 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
        */
       mayKeep: (name: string): boolean =>
         !acting || servedAdmin() || name.startsWith(ownSecret(account(), "")) || (registry.personSecrets ?? []).some((of) => of(account()) === name),
+      /** With the one store of sandbox secrets: the secrets a sandbox this person made now would
+       * have its edge fetch (`sbx secret migrate` moves these). */
+      edgeSecretNames: (): Promise<ReadonlyArray<string>> =>
+        promise(
+          Effect.gen(function* () {
+            const probe: Sandbox = {
+              name: "probe-secret-names", profile: profile.name, repo: null, branch: null, workdir: "/work", status: "new",
+              instanceId: null, snapshotId: null, snapshotHistory: [], createdAt: 0, wokeAt: null, sleptAt: null, plugins: {},
+              kind: "dev", owner: me(), rev: 0,
+            }
+            const spec = yield* sandboxSpec(probe, { firstBoot: true, planning: true })
+            edgeHeaderDomains.delete(probe.name)
+            const listed = spec.sidecars.find((side) => side.name === "edge")?.env?.SBX_EDGE_SECRETS
+            if (listed) return JSON.parse(listed) as string[]
+            // Before the store is on: what its provider would give the sandbox.
+            return [...new Set([...spec.sidecars.flatMap((side) => side.secrets ?? []), ...spec.egress.flatMap((rule) => (rule.secret ? [rule.secret] : []))])]
+          }),
+        ),
       /** Bring this machine's copy of one sandbox up to date. */
       refresh: (name: string) => sharing.refresh(name),
       /** What the provider is, for a machine that reaches it through a control plane. */
