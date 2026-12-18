@@ -77,6 +77,12 @@ export interface AuthProvider {
    * For a service that trusts a sandbox's identity (control/sandbox-identity.ts, `sbx_emails`).
    */
   readonly emailsOf?: (person: string) => ReadonlyArray<string>
+  /**
+   * Whether someone the control plane knows only by name (an edge token's owner) may still use
+   * the profile: checked on each identity token it signs, so that someone taken off the team is
+   * cut off there too. Without it, any name is.
+   */
+  readonly knows?: (person: string) => boolean
 }
 
 /** A person's name in sbx from their email: what stands before the `@`, made fit for an account. */

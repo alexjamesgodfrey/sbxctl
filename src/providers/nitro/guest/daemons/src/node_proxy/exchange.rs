@@ -5,15 +5,13 @@
 //! token (with the sandbox's edge token, which the sandbox never sees), trades it at the
 //! service's token endpoint, and puts the service's token in the exchange's header of every
 //! request to its domains, in place of what the sandbox sent. Tokens are kept in memory only,
-//! refreshed in the background at 80% of their life (the maker's), or on use once 80% has passed
-//! (a person let in later, who may have gone), and never logged. A request whose header holds a
-//! person's placeholder (an unsigned JWT, `<b64>.<b64>.placeholder`, whose `sbx_person` names
-//! them) goes with that person's token, got with the edge token they were given when they
-//! connected; anything else with the maker's.
+//! refreshed in the background at 80% of their life, and never logged. A sandbox acts as its
+//! maker only (everyone in it has sudo): a request whose header holds a placeholder (an unsigned
+//! JWT, `<b64>.<b64>.placeholder`) naming anyone else in its `sbx_person` is refused.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
@@ -63,10 +61,8 @@ pub struct RawExchange {
     pub exchanges: Vec<ExchangeSpec>,
     #[serde(rename = "identityUrl")]
     pub identity_url: String,
-    /// The maker's edge token: what the sandbox itself runs acts as them.
+    /// The maker's edge token: what the sandbox acts as.
     pub token: String,
-    /// Edge tokens of the people let in since, by person.
-    pub people: HashMap<String, String>,
 }
 
 pub fn is_person_name(s: &str) -> bool {
@@ -142,18 +138,14 @@ pub(crate) async fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Re
 #[derive(Default, Clone)]
 struct Held { token: Option<String>, expires_at: Option<Instant>, refresh_at: Option<Instant>, margin: Duration }
 
-/// Where a source's edge token comes from: the maker's, fixed, or a person's, which a new
-/// connection replaces.
-enum EdgeTokenOf { Fixed(String), Person(Arc<RwLock<HashMap<String, String>>>) }
-
-/// One exchange's token for one person.
+/// One exchange's token, the maker's.
 pub struct TokenSource {
     pub spec: Arc<ExchangeSpec>,
     identity_url: String,
-    edge_token: EdgeTokenOf,
-    pub person: String,
-    lazy: bool,
+    edge_token: String,
     held: StdMutex<Held>,
+    /// The last refusal: until when, and why.
+    refused: StdMutex<Option<(Instant, String)>>,
     fetching: tokio::sync::Mutex<()>,
     /** A task keeps it fresh (keep_fresh): one, however many sessions it has served. */
     refreshing: AtomicBool,
@@ -162,24 +154,14 @@ pub struct TokenSource {
 impl TokenSource {
     fn good(&self) -> Option<String> {
         let h = self.held.lock().unwrap();
-        let until = if self.lazy { h.refresh_at } else { h.expires_at.map(|e| e - h.margin) };
-        h.token.clone().filter(|_| until.is_some_and(|u| Instant::now() < u))
+        h.token.clone().filter(|_| h.expires_at.is_some_and(|e| Instant::now() < e - h.margin))
     }
 
     fn refresh_at(&self) -> Option<Instant> { self.held.lock().unwrap().refresh_at }
 
-    fn edge_token(&self) -> Result<String, String> {
-        match &self.edge_token {
-            EdgeTokenOf::Fixed(t) => Ok(t.clone()),
-            EdgeTokenOf::Person(people) => people.read().unwrap().get(&self.person).cloned().filter(|t| !t.is_empty())
-                .ok_or_else(|| format!("{} has no edge token here", self.person)),
-        }
-    }
-
     async fn fetch(&self) -> Result<String, String> {
-        let edge_token = self.edge_token()?;
         let ask = serde_json::to_vec(&serde_json::json!({ "audience": self.spec.audience })).unwrap();
-        let bearer = format!("Bearer {edge_token}");
+        let bearer = format!("Bearer {}", self.edge_token);
         let (status, body) = post(&self.identity_url, &[("Content-Type", "application/json"), ("Authorization", &bearer)], &ask).await
             .map_err(|e| format!("the control plane gave no identity token ({e})"))?;
         if status != 200 { return Err(format!("the control plane gave no identity token ({})", why(status, &body))); }
@@ -203,23 +185,39 @@ impl TokenSource {
             h.refresh_at = Some(now + Duration::from_secs_f64(life * 0.8));
             h.margin = Duration::from_secs_f64((life * 0.1).min(15.0));
         }
-        log_line(LOG_P, &format!("exchange {}: token for {} for {}s", self.spec.id, if self.person.is_empty() { "the maker" } else { &self.person }, life as u64));
+        log_line(LOG_P, &format!("exchange {}: token for the maker for {}s", self.spec.id, life as u64));
         Ok(token)
     }
 
-    /// The token, got now when there is none good.
+    /// The token, got now when there is none good. A refusal is remembered (REFUSAL), so every
+    /// request doesn't ask again.
     pub async fn get(&self) -> Result<String, String> {
         if let Some(t) = self.good() { return Ok(t); }
         let _g = self.fetching.lock().await;
         if let Some(t) = self.good() { return Ok(t); }
-        self.fetch().await
+        if let Some((until, why)) = self.refused.lock().unwrap().as_ref() {
+            if Instant::now() < *until { return Err(why.clone()); }
+        }
+        match self.fetch().await {
+            Ok(t) => { *self.refused.lock().unwrap() = None; Ok(t) }
+            Err(e) => {
+                *self.refused.lock().unwrap() = Some((Instant::now() + crate::node_proxy::aws_maker::REFUSAL, e.clone()));
+                Err(e)
+            }
+        }
     }
 
-    /// A new token, unless another was got since `stale` was handed out.
+    /// A new token, unless another was got since `stale` was handed out; with no `stale` (the
+    /// background refresh), unless the one held is not yet due (another got it meanwhile).
     pub async fn renew(&self, stale: Option<&str>) -> Result<String, String> {
         let _g = self.fetching.lock().await;
         if let (Some(s), Some(t)) = (stale, self.good()) { if t != s { return Ok(t); } }
-        self.fetch().await
+        if stale.is_none() {
+            if let (Some(t), Some(r)) = (self.good(), self.refresh_at()) { if Instant::now() < r { return Ok(t); } }
+        }
+        let got = self.fetch().await;
+        if got.is_ok() { *self.refused.lock().unwrap() = None; }
+        got
     }
 }
 
@@ -252,19 +250,19 @@ fn keep_fresh(source: &Arc<TokenSource>) {
     });
 }
 
-/// A person with no edge token here: they have not connected to this sandbox.
+/// A placeholder naming someone other than the sandbox's maker: a visitor, whose own token is
+/// never used in another's sandbox (aws_maker::NOT_YOUR_SANDBOX).
 #[derive(Debug)]
-pub struct NoIdentity(pub String);
+pub struct NotTheMaker(pub String);
 
-/// Every exchange's tokens for one session, one source per (exchange, person).
+/// Every exchange's token for one session: the maker's, one per exchange.
 pub struct Exchanges {
     specs: Vec<Arc<ExchangeSpec>>,
     identity_url: String,
     owner: String,
-    /// The maker's edge token, also what a role per person (aws_people.rs) is assumed with.
+    /// The maker's edge token, also what the maker's own role (aws_maker.rs) is assumed with.
     maker_token: String,
-    pub people: Arc<RwLock<HashMap<String, String>>>,
-    sources: StdMutex<HashMap<(String, String), Arc<TokenSource>>>,
+    sources: StdMutex<HashMap<String, Arc<TokenSource>>>,
 }
 
 impl Exchanges {
@@ -285,14 +283,13 @@ impl Exchanges {
             }
             return Ok(None);
         }
-        // With no exchange it is still the session's identity: a role per person is assumed with it.
-        let people: HashMap<String, String> = raw.people.into_iter().filter(|(p, t)| is_person_name(p) && !t.trim().is_empty()).map(|(p, t)| (p, t.trim().to_string())).collect();
+        // With no exchange it is still the session's identity: the maker's own role is assumed with it.
         let owner = token_owner(&token);
-        let sources: HashMap<(String, String), Arc<TokenSource>> = specs.iter().map(|s| ((s.id.clone(), owner.clone()), Arc::new(TokenSource {
-            spec: s.clone(), identity_url: url.clone(), edge_token: EdgeTokenOf::Fixed(token.clone()), person: owner.clone(), lazy: false,
-            held: StdMutex::new(Held::default()), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
+        let sources: HashMap<String, Arc<TokenSource>> = specs.iter().map(|s| (s.id.clone(), Arc::new(TokenSource {
+            spec: s.clone(), identity_url: url.clone(), edge_token: token.clone(),
+            held: StdMutex::new(Held::default()), refused: StdMutex::new(None), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
         }))).collect();
-        Ok(Some(Self { specs, identity_url: url, owner, maker_token: token, people: Arc::new(RwLock::new(people)), sources: StdMutex::new(sources) }))
+        Ok(Some(Self { specs, identity_url: url, owner, maker_token: token, sources: StdMutex::new(sources) }))
     }
 
     /// Start keeping the maker's tokens fresh (when there is a runtime to do it on).
@@ -305,28 +302,14 @@ impl Exchanges {
     /// token are unchanged is the old one, warm and still kept fresh by its task, so the node does
     /// not trade every token again. Returns how many were carried over.
     pub fn carry_from(&self, old: &Exchanges) -> usize {
-        if self.identity_url != old.identity_url || self.owner != old.owner { return 0; }
-        let (old_sources, old_people, new_people) = (old.sources.lock().unwrap(), old.people.read().unwrap(), self.people.read().unwrap());
-        let mut sources = self.sources.lock().unwrap();
+        if self.identity_url != old.identity_url || self.maker_token != old.maker_token { return 0; }
+        let (old_sources, mut sources) = (old.sources.lock().unwrap(), self.sources.lock().unwrap());
         let mut carried = 0;
-        for ((id, person), src) in old_sources.iter() {
-            let Some(spec) = self.specs.iter().find(|s| &s.id == id) else { continue };
-            if **spec != *src.spec { continue; }
-            let same_token = match (&src.edge_token, person == &self.owner) {
-                (EdgeTokenOf::Fixed(t), true) => sources.get(&(id.clone(), person.clone())).is_some_and(|mine| matches!(&mine.edge_token, EdgeTokenOf::Fixed(n) if n == t)),
-                (EdgeTokenOf::Person(_), false) => old_people.get(person).is_some() && old_people.get(person) == new_people.get(person),
-                _ => false,
-            };
-            if !same_token { continue; }
-            let adopted = if let EdgeTokenOf::Person(_) = src.edge_token {
-                // Reads its person's edge token from this session's people from now on.
-                Arc::new(TokenSource {
-                    spec: spec.clone(), identity_url: self.identity_url.clone(), edge_token: EdgeTokenOf::Person(self.people.clone()), person: person.clone(), lazy: true,
-                    held: StdMutex::new(src.held.lock().unwrap().clone()), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
-                })
-            } else { src.clone() };
-            sources.insert((id.clone(), person.clone()), adopted);
-            carried += 1;
+        for (id, src) in old_sources.iter() {
+            if self.specs.iter().any(|s| &s.id == id && **s == *src.spec) {
+                sources.insert(id.clone(), src.clone());
+                carried += 1;
+            }
         }
         carried
     }
@@ -338,29 +321,11 @@ impl Exchanges {
 
     pub fn exchange_for(&self, host: &str) -> Option<&Arc<ExchangeSpec>> { self.specs.iter().find(|s| s.matches(host)) }
 
-    /// The source for `person` (the maker's when None or the maker). NoIdentity when that person
-    /// has no edge token here.
-    pub fn source(&self, spec: &Arc<ExchangeSpec>, person: Option<&str>) -> Result<Arc<TokenSource>, NoIdentity> {
-        let mut sources = self.sources.lock().unwrap();
-        let who = match person { Some(p) if p != self.owner => p.to_string(), _ => return Ok(sources[&(spec.id.clone(), self.owner.clone())].clone()) };
-        if !self.people.read().unwrap().get(&who).is_some_and(|t| !t.is_empty()) { return Err(NoIdentity(who)); }
-        Ok(sources.entry((spec.id.clone(), who.clone())).or_insert_with(|| Arc::new(TokenSource {
-            spec: spec.clone(), identity_url: self.identity_url.clone(), edge_token: EdgeTokenOf::Person(self.people.clone()), person: who, lazy: true,
-            held: StdMutex::new(Held::default()), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
-        })).clone())
-    }
-
-    /// A person let in (their edge token), or let go (None).
-    pub fn set_person(&self, person: &str, edge_token: Option<&str>) {
-        {
-            let mut people = self.people.write().unwrap();
-            match edge_token.map(str::trim).filter(|t| !t.is_empty()) {
-                Some(t) => { people.insert(person.into(), t.into()); }
-                None => { people.remove(person); }
-            }
-        }
-        // A token got with an edge token that has changed is not kept.
-        self.sources.lock().unwrap().retain(|(_, p), _| p != person || *p == self.owner);
+    /// The maker's source for this exchange. A placeholder naming anyone else is a visitor's:
+    /// NotTheMaker.
+    pub fn source(&self, spec: &Arc<ExchangeSpec>, person: Option<&str>) -> Result<Arc<TokenSource>, NotTheMaker> {
+        if let Some(p) = person { if p != self.owner { return Err(NotTheMaker(p.to_string())); } }
+        Ok(self.sources.lock().unwrap()[&spec.id].clone())
     }
 }
 
@@ -438,19 +403,34 @@ pub mod tests {
         (base, count, seen)
     }
 
-    pub fn raw(base: &str, owner: &str, people: &[(&str, &str)]) -> RawExchange {
+    pub fn raw(base: &str, owner: &str) -> RawExchange {
         RawExchange {
             exchanges: vec![ExchangeSpec { id: "svc".into(), domains: vec!["api.example.com".into()], token_endpoint: format!("{base}/token"), audience: "https://example.com".into(), header: None, format: None }],
             identity_url: format!("{base}/identity"),
             token: jwt(serde_json::json!({ "owner": owner, "use": "edge" })),
-            people: people.iter().map(|(p, o)| (p.to_string(), jwt(serde_json::json!({ "owner": o })))).collect(),
         }
     }
 
     #[tokio::test]
-    async fn test_exchange_cache_people_and_errors() {
+    async fn test_a_refusal_is_remembered() {
+        let (base, _, seen) = stub().await;
+        // The maker's edge token is one the control plane refuses (the stub refuses "nobody").
+        let ex = Exchanges::from_raw(raw(&base, "nobody")).unwrap().unwrap();
+        let spec = ex.exchange_for("api.example.com").unwrap().clone();
+        let asked = || seen.lock().unwrap().iter().filter(|l| l.starts_with("/identity")).count();
+        let src = ex.source(&spec, None).unwrap();
+        assert!(src.get().await.is_err());
+        let first = asked();
+        // Asked again at once: the refusal is remembered, the control plane is not asked.
+        let again = src.get().await.unwrap_err();
+        assert!(again.contains("control plane gave no identity token"), "{again}");
+        assert_eq!(asked(), first);
+    }
+
+    #[tokio::test]
+    async fn test_exchange_cache_the_maker_only_and_errors() {
         let (base, count, seen) = stub().await;
-        let ex = Exchanges::from_raw(raw(&base, "alex", &[("bo", "bo")])).unwrap().unwrap();
+        let ex = Exchanges::from_raw(raw(&base, "alex")).unwrap().unwrap();
         let spec = ex.exchange_for("API.example.com.").unwrap().clone();
         assert!(ex.exchange_for("example.org").is_none());
         let maker = ex.source(&spec, None).unwrap();
@@ -460,32 +440,26 @@ pub mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 1);
         // The maker named in a placeholder is the maker.
         assert!(Arc::ptr_eq(&ex.source(&spec, Some("alex")).unwrap(), &maker));
-        // Another person, with their own edge token.
-        let bo = ex.source(&spec, Some("bo")).unwrap();
-        assert_eq!(bo.get().await.unwrap(), "svc-id-bo-2");
         assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("/identity Bearer ") && l.contains(r#"{"audience":"https://example.com"}"#)));
-        // Someone not let in.
-        assert!(matches!(ex.source(&spec, Some("cy")), Err(NoIdentity(p)) if p == "cy"));
-        ex.set_person("cy", Some(&jwt(serde_json::json!({ "owner": "denied" }))));
-        let cy = ex.source(&spec, Some("cy")).unwrap();
-        let err = cy.get().await.unwrap_err();
-        assert!(err.contains("refused the exchange (HTTP 400: invalid_grant no delegation covers this subject)"), "{err}");
-        ex.set_person("cy", None);
-        assert!(ex.source(&spec, Some("cy")).is_err());
+        // Anyone else is a visitor: never a token of theirs here.
+        assert!(matches!(ex.source(&spec, Some("bo")), Err(NotTheMaker(p)) if p == "bo"));
         // Renew after a 401 gets a new one; a renew of a token already replaced does not.
         let fresh = maker.renew(Some("svc-id-alex-1")).await.unwrap();
-        assert_eq!(fresh, "svc-id-alex-4");
+        assert_eq!(fresh, "svc-id-alex-2");
         assert_eq!(maker.renew(Some("svc-id-alex-1")).await.unwrap(), fresh);
-        // An edge token the control plane refuses.
-        let bad = Exchanges::from_raw(raw(&base, "nobody", &[])).unwrap().unwrap();
+        // An edge token the control plane refuses; one the service won't exchange.
+        let bad = Exchanges::from_raw(raw(&base, "nobody")).unwrap().unwrap();
         let e = bad.source(&bad.exchange_for("api.example.com").unwrap().clone(), None).unwrap().get().await.unwrap_err();
         assert_eq!(e, "the control plane gave no identity token (HTTP 401: bad edge token)");
+        let denied = Exchanges::from_raw(raw(&base, "denied")).unwrap().unwrap();
+        let e = denied.source(&denied.exchange_for("api.example.com").unwrap().clone(), None).unwrap().get().await.unwrap_err();
+        assert!(e.contains("refused the exchange (HTTP 400: invalid_grant no delegation covers this subject)"), "{e}");
     }
 
     #[tokio::test]
     async fn test_keep_fresh_warms_the_maker() {
         let (base, count, _) = stub().await;
-        let ex = Exchanges::from_raw(raw(&base, "alex", &[])).unwrap().unwrap();
+        let ex = Exchanges::from_raw(raw(&base, "alex")).unwrap().unwrap();
         ex.start();
         for _ in 0..100 { if count.load(Ordering::SeqCst) > 0 { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
         assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -496,10 +470,10 @@ pub mod tests {
 
     #[test]
     fn test_off_without_identity() {
-        let mut r = raw("http://127.0.0.1:1", "alex", &[]);
+        let mut r = raw("http://127.0.0.1:1", "alex");
         r.identity_url = String::new();
         assert!(Exchanges::from_raw(r).unwrap().is_none());
-        let mut r = raw("http://127.0.0.1:1", "alex", &[]);
+        let mut r = raw("http://127.0.0.1:1", "alex");
         r.exchanges[0].audience = String::new();
         assert!(Exchanges::from_raw(r).is_err());
     }

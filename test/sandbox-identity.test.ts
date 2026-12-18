@@ -148,9 +148,14 @@ describe("identity tokens", () => {
       admins: ["Ada@Example.com"],
       people: { "cole.christini@acme.example": "cole", "ops@example.com": "ada" },
     })
-    expect(auth.emailsOf!("cole")).toEqual(["cole.christini@acme.example", "cole@shv.com"])
+    // A name made from an email never takes one given to another: cole@shv.com and ada@example.com
+    // aren't cole's and ada's until they are named so.
+    expect(auth.emailsOf!("cole")).toEqual(["cole.christini@acme.example"])
     expect(auth.emailsOf!("alex-godfrey")).toEqual(["alex.godfrey@shv.com"])
-    expect(auth.emailsOf!("ada")).toEqual(["ada@example.com", "ops@example.com"])
+    expect(auth.emailsOf!("ada")).toEqual(["ops@example.com"])
+    // Named so (one person, two addresses): both.
+    const named = oidc({ issuer: "https://auth.example.com", clientId: "sbx", allow: ["cole@shv.com"], people: { "cole.christini@acme.example": "cole", "cole@shv.com": "cole" } })
+    expect(named.emailsOf!("cole")).toEqual(["cole.christini@acme.example", "cole@shv.com"])
     expect(auth.emailsOf!("cole-christini")).toEqual([])
     expect(auth.emailsOf!("nobody")).toEqual([])
   })
@@ -251,6 +256,13 @@ describe("the control plane", () => {
       const r = await fetch(`http://127.0.0.1:${signed.server.port}/v1/sandbox/identity-token`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${edgeToken()}` }, body: JSON.stringify({ audience: "https://auth.example.com" }) })
       expect(r.status).toBe(200)
       expect(parts(((await r.json()) as { token: string }).token).payload).toMatchObject({ sub: "sbx:ada:team/api", sbx_emails: ["ada.l@example.com"] })
+      // Someone the profile no longer lets in (taken off the team): their edge token, though still
+      // good for days, gets no identity, for any audience.
+      for (const audience of ["https://auth.example.com", "sts.amazonaws.com"]) {
+        const gone = await fetch(`http://127.0.0.1:${signed.server.port}/v1/sandbox/identity-token`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${edgeToken({ owner: "eve" })}` }, body: JSON.stringify({ audience }) })
+        expect(gone.status).toBe(403)
+        expect(((await gone.json()) as { error: string }).error).toContain("eve may no longer use profile team")
+      }
     } finally {
       await signed.stop()
     }

@@ -721,7 +721,7 @@ export const serve = (options: ServeOptions) => {
     const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
     if (!token) return false
     try {
-      if (verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile) })) return true
+      if (verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.emailsOf ? { emailsOf: profile.auth.emailsOf } : {}) })) return true
     } catch {
       return false
     }
@@ -763,7 +763,7 @@ export const serve = (options: ServeOptions) => {
     if (!session && !token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
     try {
       if (!session && token) {
-        const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile) })
+        const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.emailsOf ? { emailsOf: profile.auth.emailsOf } : {}) })
         if (delegated) {
           // A delegation a sandbox identity can't carry is refused: never served as a person.
           const why = delegationRefusal(delegated.identity)
@@ -2616,8 +2616,13 @@ export const serve = (options: ServeOptions) => {
         const delegation: Delegation | undefined = delegationFrom(stored)
         if (!delegation) throw new Refused(403, `${claims.sandbox} was made for a delegation its identity can't carry, so it has no identity to sign`)
         if (claims.owner !== account(found.owner || "")) throw new Refused(403, `${claims.sandbox} was made for ${delegation.delegator} (for ${delegation.onBehalfOf}): only that delegation's identity is signed for it, not ${claims.owner}'s`)
+        // A delegator the profile no longer trusts gets nothing more for what it made.
+        if (!Object.keys(profile.delegators ?? {}).includes(delegation.delegator)) throw new Refused(403, `${delegation.delegator} is no longer a delegator of profile ${claims.profile}, so ${claims.sandbox} has no identity to sign`)
         return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, delegation }, identityKey))
       }
+      // The edge token outlives a place on the team (days): whoever it names must still be on the
+      // profile, by the same rule sign-in uses, every time.
+      if (profile.auth?.knows && !profile.auth.knows(claims.owner)) throw new Refused(403, `${claims.owner} may no longer use profile ${claims.profile}, so no identity is signed for them`)
       const emails = profile.auth?.emailsOf?.(claims.owner) ?? []
       return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, identityKey))
     }

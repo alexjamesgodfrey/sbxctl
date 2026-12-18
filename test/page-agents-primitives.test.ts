@@ -82,6 +82,12 @@ describe("delegated Ed25519 auth & TOML config", () => {
     })
     expect(verified!.requestContext).toEqual({ agent_grant: "spg_secret", depth: "2" })
 
+    // A name made from the token's email that the profile gives someone else is not taken.
+    const emailsOf = (person: string) => (person === "alice" ? ["alice@corp.example"] : [])
+    expect(() => verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf })).toThrow("would be called alice, which is already alice@corp.example's name in profile agents")
+    // Their own address is theirs.
+    expect(verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf: () => ["alice@example.com"] })!.identity.person).toBe("alice")
+
     const rawToken = signJwt(pemPriv, {
       iss: "custom-iss",
       sub: "svc-page",

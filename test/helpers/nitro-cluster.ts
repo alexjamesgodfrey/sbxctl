@@ -767,10 +767,6 @@ export const makeStubProxyAndAgentClients = (
       sessions.set(sessionId, { target, payload })
       return ok()
     },
-    patchEdgePerson: async (target: any, sessionId: string, person: string, creds: { token: string; login: string }) => {
-      proxyCalls.push({ op: "patchPerson", target, sessionId, person, body: creds })
-      return ok()
-    },
     bulkSessions: async (target: any, items: ReadonlyArray<Record<string, unknown>>) => {
       proxyCalls.push({ op: "bulk", target, body: safeClone(items) })
       return ok()

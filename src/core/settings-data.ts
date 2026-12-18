@@ -176,14 +176,14 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "github.enabled": "GitHub access: a token added to requests outside the sandbox (`sbx secret github`)",
   "github.secret": "the provider secret holding the token",
-  "github.per_person": "everyone acts on GitHub as themselves (their `gh auth token`), swapped in at the edge; needs [aws]",
+  "github.per_person": "each person's sandboxes act on GitHub as them (their `gh auth token`), swapped in at the edge; a sandbox acts as its maker only, so someone let in to another's has no GitHub there (everyone in a sandbox has sudo); needs [aws]",
 
   "git.name": "commit author in sandboxes; \"auto\" is this machine's git config --global (yours, per machine)",
   "git.email": "commit author's email; \"auto\" is this machine's git config --global (yours, per machine)",
   "git.clone": "how repos are cloned into sandboxes: \"full\" (default: shallow on boot, then full history across all branches and tags in the background), \"thin\" (--depth=1 --single-branch --no-tags, never unshallowed; history, tags and other branches are fetched lazily via git or `sbx git fetch`), or \"blobless\" (commit and tree history of the target branch only, --single-branch --no-tags --filter=blob:none, with historical blobs fetched lazily by git)",
 
   "aws.enabled": "AWS access: an edge sidecar re-signs requests with a role's credentials, so no key is in the sandbox",
-  "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this. With {person} in it (and optionally {profile}), a role per person: everyone acts as their own, assumed with the control plane's identity of the sandbox for them (it must be served by one); each role trusts the control plane's issuer for sub sbx:<person>:*",
+  "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this. With {person} in it (and optionally {profile}), a role per person: each person's sandboxes act as their role, assumed with the control plane's identity of the sandbox (it must be served by one); a sandbox acts as its maker only, so someone let in to another's has no AWS there; each role trusts the control plane's issuer for sub sbx:<person>:*",
   "aws.secret": "the provider secret for static keys, when there is no role (`sbx secret aws`)",
   "aws.region": "the default AWS region in sandboxes",
   "aws.bedrock": "Amazon Bedrock with the profile's AWS credentials; false (the default): the edge refuses Bedrock, so an agent not signed in can't run models on the team's account unasked. Yours too",

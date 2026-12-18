@@ -6,7 +6,7 @@ use std::time::Instant;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rustls::ClientConfig;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::sync::Mutex as StdMutex;
 
 use crate::common::http::build_tls_client_config;
@@ -19,7 +19,7 @@ use crate::node_proxy::checkpoint::{
 use crate::node_proxy::exchange::{Exchanges, RawExchange};
 use crate::node_proxy::config::{has_ctl_or_crlf, is_aws_host, is_safe_person_key, NodeProxyConfig, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS};
 use crate::node_proxy::gateway::AgentConnPool;
-use crate::node_proxy::aws_people::PersonAwsCredentials;
+use crate::node_proxy::aws_maker::MakerRole;
 use crate::node_proxy::sigv4::SandboxAwsCredentials;
 
 const LOG_P: &str = "node-proxy";
@@ -47,7 +47,7 @@ struct RawStaticKeys {
 struct RawAws {
     #[serde(rename = "placeholderAkid")] placeholder_akid: Option<String>,
     #[serde(rename = "roleArn")] role_arn: Option<String>,
-    /// A role per person (an ARN with {person}), assumed with the session's identity (aws_people.rs).
+    /// A role per person (an ARN with {person}): the maker's, assumed with the session's identity (aws_maker.rs).
     #[serde(rename = "rolePerPerson")] role_per_person: Option<String>,
     #[serde(alias = "deniedServices")] deny: Vec<String>,
     region: Option<String>,
@@ -96,11 +96,12 @@ pub struct EdgeConfig {
     pub intercept: Vec<String>,
     pub placeholder_akid: String,
     pub aws_creds: Option<Arc<SandboxAwsCredentials>>,
-    /// Each person's own role, when the session has one per person.
-    pub aws_people: Option<Arc<PersonAwsCredentials>>,
+    /// The maker's own role, when the profile has one per person.
+    pub aws_maker: Option<Arc<MakerRole>>,
     pub aws_deny: Vec<String>,
     pub github_domains: Vec<String>,
-    pub github_people: RwLock<HashMap<String, GithubPerson>>,
+    /// The maker's GitHub token (per person), or the profile's: by the placeholder's account.
+    pub github_people: HashMap<String, GithubPerson>,
     /// Other services' tokens, by token exchange (exchange.rs).
     pub exchanges: Option<Exchanges>,
 }
@@ -119,7 +120,7 @@ impl EdgeConfig {
             for d in x.domains() { if !intercept.contains(d) { intercept.push(d.clone()); } }
         }
 
-        let (mut placeholder_akid, mut aws_deny, mut aws_creds, mut aws_people) = (String::new(), Vec::new(), None, None);
+        let (mut placeholder_akid, mut aws_deny, mut aws_creds, mut aws_maker) = (String::new(), Vec::new(), None, None);
         if let Some(a) = raw.aws {
             placeholder_akid = a.placeholder_akid.as_deref().unwrap_or("AKIASBXPLACEHOLDER00").trim().to_string();
             // A role per person asked for is that or nothing: never a shared role or keys instead.
@@ -130,7 +131,7 @@ impl EdgeConfig {
                     Some(x) => {
                         let (url, owner, token) = x.identity();
                         let reg = a.region.as_deref().unwrap_or("us-east-1");
-                        aws_people = Some(Arc::new(PersonAwsCredentials::new(&template, reg, sandbox, sts_endpoint, url, owner, token, x.people.clone())));
+                        aws_maker = Some(Arc::new(MakerRole::new(&template, reg, sandbox, sts_endpoint, url, owner, token)));
                     }
                     None => log_line("node-proxy", "a role per person is off: the session has no identityUrl or token"),
                 }
@@ -156,7 +157,7 @@ impl EdgeConfig {
                 github_people.insert(person, GithubPerson { token: info.token, login });
             }
         }
-        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_people, aws_deny, github_domains, github_people: RwLock::new(github_people), exchanges })
+        Ok(Self { ca_cert_pem, ca_key_pem, ca_fp, intercept, placeholder_akid, aws_creds, aws_maker, aws_deny, github_domains, github_people, exchanges })
     }
 
     pub fn is_intercepted(&self, host: &str) -> bool {
@@ -179,7 +180,7 @@ impl EdgeConfig {
     pub fn github_auth(&self, auth: &str) -> (Option<String>, Option<String>) {
         let (scheme, value) = auth.trim().split_once(' ').unwrap_or((auth.trim(), ""));
         let scheme_lc = scheme.to_ascii_lowercase();
-        let people = self.github_people.read().unwrap();
+        let people = &self.github_people;
         if scheme_lc == "basic" {
             let Ok(bytes) = B64.decode(value.trim()) else { return (None, None) };
             let Ok(dec) = String::from_utf8(bytes) else { return (None, None) };
@@ -380,10 +381,10 @@ impl NodeProxyState {
             if let Some(ox) = old.as_ref().and_then(|o| o.edge.as_ref()).and_then(|e| e.exchanges.as_ref()) { x.carry_from(ox); }
             x.start();
         }
-        // A role per person: the same session's credentials, when it is only being rebuilt.
-        if let Some(p) = built.edge.as_ref().and_then(|e| e.aws_people.as_ref()) {
+        // The maker's own role: the same session's credentials, when it is only being rebuilt.
+        if let Some(p) = built.edge.as_ref().and_then(|e| e.aws_maker.as_ref()) {
             let old = if restored { None } else { self.sessions.read().unwrap().by_id.get(sid).cloned() };
-            if let Some(op) = old.as_ref().and_then(|o| o.edge.as_ref()).and_then(|e| e.aws_people.as_ref()) { p.carry_from(op); }
+            if let Some(op) = old.as_ref().and_then(|o| o.edge.as_ref()).and_then(|e| e.aws_maker.as_ref()) { p.carry_from(op); }
         }
         Ok(built)
     }
@@ -482,51 +483,6 @@ impl NodeProxyState {
         if let Some(old) = evicted_sid { self.sync_session_checkpoint(&old); }
         if let Some(fps) = active_fps { self.certs.prune_unused_cas(&fps); }
         Ok(count)
-    }
-
-    /// A person's credentials on a session's edge: their GitHub token (and login), their edge
-    /// token for exchanges, or both. Neither takes away both.
-    pub fn patch_person(&self, session_id: &str, person: &str, token: Option<&str>, login: Option<&str>, edge_token: Option<&str>) -> Result<bool, String> {
-        if !is_safe_person_key(person) { return Err("invalid person name".into()); }
-        if token.is_some_and(has_ctl_or_crlf) || login.is_some_and(has_ctl_or_crlf) || edge_token.is_some_and(has_ctl_or_crlf) { return Err("invalid token or login".into()); }
-        let edge_token = edge_token.filter(|s| !s.is_empty());
-        let lk = self.session_locks.get(session_id);
-        let guard = lk.lock().unwrap();
-        let updated = {
-            let inner = self.sessions.read().unwrap();
-            let Some(sess) = inner.by_id.get(session_id).filter(|s| !s.is_expired(now_unix_secs())) else { return Ok(false); };
-            let Some(ref edge) = sess.edge else { return Ok(false) };
-            let (mut people, mut raw) = (edge.github_people.write().unwrap(), sess.raw_spec.write().unwrap());
-            let token = token.filter(|s| !s.is_empty());
-            // Credentials got with an edge token that has changed, or gone, are not kept.
-            if edge_token.is_some() || token.is_none() { if let Some(ref p) = edge.aws_people { p.forget(person); } }
-            if let Some(et) = edge_token {
-                let Some(ref x) = edge.exchanges else { return Ok(false) };
-                x.set_person(person, Some(et));
-                if let Some(root) = raw.as_object_mut() {
-                    ensure_obj(ensure_obj(ensure_obj(root, "edge"), "exchange"), "people").insert(person.into(), json!(et));
-                }
-            } else if token.is_none() {
-                if let Some(ref x) = edge.exchanges { x.set_person(person, None); }
-                if let Some(ppl) = raw.pointer_mut("/edge/exchange/people").and_then(Value::as_object_mut) { ppl.remove(person); }
-            }
-            if edge_token.is_some() && token.is_none() {
-                // Only the edge token was given: GitHub's is left as it is.
-            } else if let Some(tok) = token {
-                let login_str = login.filter(|s| !s.is_empty()).unwrap_or("x-access-token").to_string();
-                people.insert(person.into(), GithubPerson { token: tok.into(), login: login_str.clone() });
-                if let Some(root) = raw.as_object_mut() {
-                    let g = ensure_obj(ensure_obj(root, "edge"), "github");
-                    ensure_obj(g, "people").insert(person.into(), json!({ "token": tok, "login": login_str }));
-                }
-            } else {
-                people.remove(person);
-                if let Some(ppl) = raw.pointer_mut("/edge/github/people").and_then(Value::as_object_mut) { ppl.remove(person); }
-            }
-            true
-        };
-        if updated { self.sync_session_checkpoint_with_lock(session_id, &guard); }
-        Ok(updated)
     }
 
     pub fn bulk_sessions(&self, specs: &[Value], replace: bool) -> Result<(usize, usize), String> {
@@ -655,11 +611,6 @@ impl NodeProxyState {
     }
 }
 
-fn ensure_obj<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
-    if !parent.get(key).is_some_and(Value::is_object) { parent.insert(key.into(), Value::Object(Map::new())); }
-    parent.get_mut(key).unwrap().as_object_mut().unwrap()
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn should_evict_session_for_pod_event(sess_name: &str, sess_uid: &str, sess_ip: &str, event_type: &str, pod_name: &str, pod_uid: &str, norm_ip: &str, phase: &str) -> bool {
     let matches_name = !pod_name.is_empty() && sess_name == pod_name;
@@ -683,26 +634,26 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn test_a_role_per_person_uses_the_session_identity() {
+    fn test_a_role_per_person_is_the_makers_with_the_session_identity() {
         let maker = crate::node_proxy::exchange::tests::jwt(json!({ "owner": "ada" }));
         let spec = |aws: Value, exchange: Option<Value>| {
             let mut edge = json!({ "intercept": ["amazonaws.com"], "aws": aws });
             if let Some(x) = exchange { edge["exchange"] = x; }
             serde_json::from_value::<RawEdge>(edge).unwrap()
         };
-        let identity = json!({ "exchanges": [], "identityUrl": "https://control.example/v1/sandbox/identity-token", "token": maker, "people": {} });
-        // With the session's identity and no exchange: each person's role, no provider identity.
+        let identity = json!({ "exchanges": [], "identityUrl": "https://control.example/v1/sandbox/identity-token", "token": maker });
+        // With the session's identity and no exchange: the maker's own role, no provider identity.
         let e = EdgeConfig::from_raw(spec(json!({ "placeholderAkid": "AKIASBXSESSION000000", "rolePerPerson": "arn:aws:iam::123456789012:role/{person}-dev", "region": "us-west-2" }), Some(identity.clone())), "api", "/nonexistent", None).unwrap();
-        assert!(e.aws_people.is_some() && e.aws_creds.is_none());
-        assert_eq!(e.aws_people.as_ref().unwrap().person_of("AKIASBXSESSION000000", &e.placeholder_akid).as_deref(), Some("ada"));
-        assert_eq!(e.aws_people.as_ref().unwrap().role_of("ada"), "arn:aws:iam::123456789012:role/ada-dev");
+        assert!(e.aws_maker.is_some() && e.aws_creds.is_none());
+        assert_eq!(e.aws_maker.as_ref().unwrap().role(), "arn:aws:iam::123456789012:role/ada-dev");
+        assert_eq!(e.aws_maker.as_ref().unwrap().session_name(), "sbx-ada-api");
         assert!(e.exchanges.as_ref().is_some_and(|x| x.domains().next().is_none()), "an identity with no exchange intercepts nothing more");
         // Without an identity it is off, never the provider's identity in its place.
         let off = EdgeConfig::from_raw(spec(json!({ "rolePerPerson": "arn:aws:iam::123456789012:role/{person}-dev", "roleArn": "arn:aws:iam::123456789012:role/shared", "staticKeys": { "accessKeyId": "AKIDEXAMPLE", "secretAccessKey": "s" } }), None), "api", "/nonexistent", None).unwrap();
-        assert!(off.aws_people.is_none() && off.aws_creds.is_none());
+        assert!(off.aws_maker.is_none() && off.aws_creds.is_none());
         // A plain role is as before.
         let plain = EdgeConfig::from_raw(spec(json!({ "roleArn": "arn:aws:iam::123456789012:role/shared" }), Some(identity)), "api", "/nonexistent", None).unwrap();
-        assert!(plain.aws_people.is_none() && plain.aws_creds.is_some());
+        assert!(plain.aws_maker.is_none() && plain.aws_creds.is_some());
         assert!(EdgeConfig::from_raw(spec(json!({ "rolePerPerson": "arn:aws:iam::123456789012:role/shared" }), None), "api", "/nonexistent", None).is_err());
     }
 
@@ -723,9 +674,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let sf = dir.join("node-proxy.enc").to_string_lossy().to_string();
         let st1 = test_node_proxy_state(&dir, Some(sf.clone()), 19222, true, false);
-        st1.upsert_session("s-one", &json!({ "podName": "pod-1", "podUid": "uid-1", "podIp": "10.77.1.11", "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": {} } } })).unwrap();
+        st1.upsert_session("s-one", &json!({ "podName": "pod-1", "podUid": "uid-1", "podIp": "10.77.1.11", "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": { "alice": { "token": "ghp_alice", "login": "alice-gh" } } } } })).unwrap();
         st1.upsert_session("s-two", &json!({ "podName": "pod-2", "podUid": "uid-2", "podIp": "10.77.1.12", "ttlSeconds": 3600 })).unwrap();
-        assert!(st1.patch_person("s-one", "alice", Some("ghp_alice"), Some("alice-gh"), None).unwrap());
         let (shard1, shard2) = (checkpoint_session_path(&sf, "s-one"), checkpoint_session_path(&sf, "s-two"));
         assert!(shard1.exists() && shard2.exists());
         assert_eq!(fs::metadata(&sf).unwrap().permissions().mode() & 0o777, 0o600);
@@ -735,6 +685,8 @@ mod tests {
         let st2 = test_node_proxy_state(&dir, Some(sf), 19222, true, false);
         assert_eq!(st2.load_checkpoint(), 1);
         assert_eq!(st2.lookup_by_ip("10.77.1.11").unwrap().edge.as_ref().unwrap().github_auth("token sbx-gh-alice").0.as_deref(), Some("token ghp_alice"));
+        // A visitor's placeholder: no token of theirs here (refused by the edge, NOT_YOUR_SANDBOX).
+        assert_eq!(st2.lookup_by_ip("10.77.1.11").unwrap().edge.as_ref().unwrap().github_auth("token sbx-gh-bob"), (None, Some("bob".to_string())));
         assert!(st2.lookup_by_ip("10.77.1.12").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -749,8 +701,7 @@ mod tests {
             let st_c = st.clone();
             std::thread::spawn(move || {
                 let sid = format!("sess-{i}");
-                st_c.upsert_session(&sid, &json!({ "podName": format!("pod-{i}"), "podUid": format!("uid-{i}"), "podIp": format!("10.77.5.{}", 10 + i), "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": {} } } })).unwrap();
-                assert!(st_c.patch_person(&sid, "bob", Some(&format!("tok-{i}")), Some("bob"), None).unwrap());
+                st_c.upsert_session(&sid, &json!({ "podName": format!("pod-{i}"), "podUid": format!("uid-{i}"), "podIp": format!("10.77.5.{}", 10 + i), "ttlSeconds": 3600, "edge": { "intercept": ["github.com"], "github": { "domains": ["api.github.com"], "people": { "bob": { "token": format!("tok-{i}"), "login": "bob" } } } } })).unwrap();
                 if i % 2 == 1 { assert!(st_c.delete_session(&sid)); }
             })
         }).collect();
@@ -779,10 +730,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sbx-sess-carry-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let st = test_node_proxy_state(&dir, None, 19222, true, false);
-        let r = raw(&base, "alex", &[("bo", "bo")]);
+        let r = raw(&base, "alex");
         let spec = |token: &str| json!({ "podName": "p", "podUid": "u", "podIp": "10.77.9.1", "ttlSeconds": 3600, "edge": { "intercept": [], "exchange": {
             "exchanges": serde_json::to_value(&r.exchanges.iter().map(|e| json!({ "id": e.id, "domains": e.domains, "tokenEndpoint": e.token_endpoint, "audience": e.audience })).collect::<Vec<_>>()).unwrap(),
-            "identityUrl": r.identity_url, "token": token, "people": r.people } } });
+            "identityUrl": r.identity_url, "token": token } } });
         let maker = r.token.clone();
         let put = |v: Value| { let st_c = st.clone(); tokio::task::spawn_blocking(move || st_c.upsert_session("s", &v)) };
         put(spec(&maker)).await.unwrap().unwrap();
@@ -793,7 +744,6 @@ mod tests {
             x.source(&spec, who).unwrap()
         };
         assert_eq!(get(None).get().await.unwrap(), "svc-id-alex-1");
-        assert!(get(Some("bo")).get().await.unwrap().starts_with("svc-id-bo-"));
         let before = count.load(Ordering::SeqCst);
         // The same session again, and again by bulk: nothing traded again.
         put(spec(&maker)).await.unwrap().unwrap();
@@ -802,7 +752,6 @@ mod tests {
         let st3 = st.clone();
         tokio::task::spawn_blocking(move || st3.bulk_sessions(&[one], false)).await.unwrap().unwrap();
         assert_eq!(get(None).get().await.unwrap(), "svc-id-alex-1");
-        assert!(get(Some("bo")).get().await.unwrap().starts_with("svc-id-bo-"));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(count.load(Ordering::SeqCst), before);
         // A new maker edge token (a new boot): a new token.

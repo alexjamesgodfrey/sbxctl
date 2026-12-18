@@ -21,7 +21,7 @@ import { orderedSteps } from "./image.ts"
 import type {
   Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
-import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type EdgePersonCreds, type PreparedInstance, type ProviderInstance } from "./provider.ts"
+import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
 import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import {
@@ -170,17 +170,12 @@ const handles = new WeakMap<ProviderInstance, Instance>()
 const handle = (instance: ProviderInstance): Instance => {
   let cached = handles.get(instance)
   if (!cached) {
-    const built: Instance & {
-      admitEdgePerson?: (person: string, creds: EdgePersonCreds) => Promise<void>
-    } = {
+    const built: Instance = {
       id: instance.id,
       exec: (command, options) => promise(instance.exec(command, options)),
       tunnelUrl: (port) => promise(instance.tunnelUrl(port)),
       connectToken: (port, metadata) => promise(instance.connectToken(port, metadata)),
       sidecarExec: (sidecar, command, options) => promise(instance.sidecarExec(sidecar, command, options)),
-      ...(instance.admitEdgePerson
-        ? { admitEdgePerson: (person: string, creds: EdgePersonCreds) => promise(instance.admitEdgePerson!(person, creds)) }
-        : {}),
     }
     cached = built
     handles.set(instance, cached)

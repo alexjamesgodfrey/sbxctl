@@ -10,14 +10,6 @@ import { Context, Data, type Effect, type Layer } from "effect"
 import type { Capability, ExecResult, Finding, ImageSpec, ImageStep, PluginCommand, SandboxSpec } from "./plugin.ts"
 
 /** A failure with a message meant for the person running the command. */
-/** What a shared edge is given for a person let in: their GitHub token and login, and/or the edge
- * token it trades for their identity in token exchanges (EdgeExchange). */
-export interface EdgePersonCreds {
-  readonly token?: string
-  readonly login?: string
-  readonly edgeToken?: string
-}
-
 export class SbxError extends Data.TaggedError("SbxError")<{ readonly message: string; readonly cause?: unknown }> {}
 
 /** The instance's name is still held by one that is shutting down. Worth retrying shortly. */
@@ -112,9 +104,6 @@ export interface ProviderInstance {
   readonly connectToken: (port: number, metadata: string) => Effect.Effect<{ readonly url: string; readonly token: string; readonly header?: string }, SbxError>
   /** Run a shell command in a sidecar of the instance (capability `sidecars`). */
   readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
-  /** Dynamically admit a person into a shared edge proxy (avoids `sidecarExec("edge", ...)`): their
-   * GitHub credentials, their edge token for token exchanges, or both. */
-  readonly admitEdgePerson?: (person: string, creds: EdgePersonCreds) => Effect.Effect<void, SbxError>
   /** Open a direct in-process byte tunnel to `port` (used by `sbx serve` `/v1/carry` to skip spawning `sbx _connect`). Returns `null` when unavailable so callers fall back cleanly. */
   readonly openDirectTunnel?: (port: number) => Promise<DirectTunnel | null>
   /**

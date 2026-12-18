@@ -1,6 +1,7 @@
-"""A role per person (SBX_AWS_ROLE_PER_PERSON): each person's requests, signed with their own
-placeholder access key id, are re-signed with their own role's credentials, assumed at STS with
-the control plane's identity of the sandbox for them; the sandbox's own placeholder is the maker's.
+"""A role per person (SBX_AWS_ROLE_PER_PERSON), which in a sandbox is its maker's only: requests
+signed with the sandbox's placeholder are re-signed with the maker's role's credentials, assumed at
+STS with the control plane's identity of the sandbox; the visitor placeholder (someone let in to
+another's sandbox) is refused, as is any other placeholder.
 
 A control plane, STS and an AWS service stand in, in this process.
 Runs with `python3 -m unittest` (or pytest) in this directory; needs aiohttp and cryptography.
@@ -11,7 +12,6 @@ import importlib
 import json
 import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -71,9 +71,10 @@ class World:
 
 
 class RolesTest(unittest.IsolatedAsyncioTestCase):
+    maker = "ada"
+
     async def asyncSetUp(self) -> None:
         self.world = World()
-        self.people = tempfile.mkdtemp(prefix="edge-people-")
         self.fake = TestServer(self.world.app())
         await self.fake.start_server()
         base = str(self.fake.make_url("")).rstrip("/")
@@ -82,10 +83,9 @@ class RolesTest(unittest.IsolatedAsyncioTestCase):
             "SBX_NAME": "api",
             "AWS_REGION": "us-west-2",
             "SBX_AWS_ROLE_PER_PERSON": "arn:aws:iam::123456789012:role/people/{person}-dev",
-            "SBX_EDGE_TOKEN": edge_token("ada"),
+            "SBX_EDGE_TOKEN": edge_token(self.maker),
             "SBX_IDENTITY_URL": f"{base}/v1/sandbox/identity-token",
             "SBX_STS_ENDPOINT": f"{base}/sts",
-            "SBX_EDGE_PEOPLE_DIR": self.people,
         }
         self.env = mock.patch.dict(os.environ, env)
         self.env.start()
@@ -110,57 +110,56 @@ class RolesTest(unittest.IsolatedAsyncioTestCase):
         await self.fake.close()
         self.env.stop()
 
-    def let_in(self, person: str) -> None:
-        Path(self.people, f"{person}.edge-token").write_text(edge_token(person))
-
     async def ask(self, akid: str):
         auth = f"AWS4-HMAC-SHA256 Credential={akid}/20260101/us-west-2/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=00ab"
         async with self.client.get(self.proxy.make_url("/?Action=GetCallerIdentity"), headers={"Host": "sts.us-west-2.amazonaws.com", "Authorization": auth, "X-Amz-Date": "20260101T000000Z"}) as r:
             return r.status, await r.text()
 
-    async def test_each_person_signs_as_their_own_role(self) -> None:
-        self.assertEqual(self.edge.person_akid("ada"), "AKIASBXA4399D9AD8B97")
-        # The sandbox's own placeholder: the maker's role.
+    async def test_the_sandbox_signs_as_its_makers_role(self) -> None:
         status, _ = await self.ask("AKIASBXPLACEHOLDER00")
         self.assertEqual(status, 200)
         self.assertIn("Credential=ASIAADA/", self.world.seen[-1]["auth"])
         self.assertEqual(self.world.seen[-1]["token"], "session-ada")
-        # Someone let in, with their own placeholder: their role, not the maker's.
-        self.let_in("bo")
-        status, _ = await self.ask(self.edge.person_akid("bo"))
-        self.assertEqual(status, 200)
-        self.assertIn("Credential=ASIABO/", self.world.seen[-1]["auth"])
-        self.assertEqual(self.world.seen[-1]["token"], "session-bo")
-        # The identity is asked for STS, the roles are each person's, the sessions named for them.
         self.assertEqual({a["audience"] for a in self.world.identity_asks}, {"sts.amazonaws.com"})
-        self.assertEqual([(a["RoleArn"], a["RoleSessionName"]) for a in self.world.assumed], [
-            ("arn:aws:iam::123456789012:role/people/ada-dev", "sbx-ada-api"),
-            ("arn:aws:iam::123456789012:role/people/bo-dev", "sbx-bo-api"),
-        ])
-        # Kept: no more STS calls for either.
+        self.assertEqual([(a["RoleArn"], a["RoleSessionName"]) for a in self.world.assumed], [("arn:aws:iam::123456789012:role/people/ada-dev", "sbx-ada-api")])
+        # Kept: no more STS calls.
         await self.ask("AKIASBXPLACEHOLDER00")
-        await self.ask(self.edge.person_akid("bo"))
-        self.assertEqual(len(self.world.assumed), 2)
+        self.assertEqual(len(self.world.assumed), 1)
 
-    async def test_no_one_signs_as_someone_not_here_and_a_refusal_is_said(self) -> None:
-        # A placeholder of someone not let in: refused, and nothing is signed or sent.
-        status, text = await self.ask(self.edge.person_akid("cy"))
+    async def test_a_visitor_never_gets_a_role_here_and_is_told_why(self) -> None:
+        status, text = await self.ask(self.edge.VISITOR_AKID)
+        self.assertEqual(status, 403)
+        self.assertIn("SbxEdgeNotYourSandbox", text)
+        self.assertIn("use a sandbox of your own", text)
+        # Any other placeholder: refused too. Nothing was asked for, signed or sent.
+        status, text = await self.ask("AKIASBXSOMETHINGELSE")
         self.assertEqual(status, 403)
         self.assertIn("InvalidClientTokenId", text)
-        self.assertEqual(self.world.seen, [])
-        # Someone let in whom STS refuses: told why, with nothing secret.
-        self.let_in("eve")
-        status, text = await self.ask(self.edge.person_akid("eve"))
+        self.assertEqual((self.world.identity_asks, self.world.assumed, self.world.seen), ([], [], []))
+        # A key that is not a placeholder (real credentials the sandbox got itself) passes as it is.
+        status, _ = await self.ask("ASIAREALKEY000000000")
+        self.assertEqual(status, 200)
+        self.assertIn("Credential=ASIAREALKEY000000000/", self.world.seen[-1]["auth"])
+
+
+class RefusedRoleTest(RolesTest):
+    """A maker whom STS refuses (eve): told why, with nothing secret, and remembered."""
+
+    maker = "eve"
+
+    async def test_the_sandbox_signs_as_its_makers_role(self) -> None:
+        status, text = await self.ask("AKIASBXPLACEHOLDER00")
         self.assertEqual(status, 403)
         self.assertIn("SbxEdgeNoRole", text)
         self.assertIn("eve has no AWS role here", text)
         self.assertIn("AccessDenied", text)
         self.assertNotIn("jwt-eve", text)
         self.assertEqual(self.world.seen, [])
-        # A key that is not a placeholder (real credentials the sandbox got itself) passes as it is.
-        status, _ = await self.ask("ASIAREALKEY000000000")
-        self.assertEqual(status, 200)
-        self.assertIn("Credential=ASIAREALKEY000000000/", self.world.seen[-1]["auth"])
+        # Asked again at once: remembered, neither the control plane nor STS asked.
+        asked = (len(self.world.identity_asks), len(self.world.assumed))
+        status, _ = await self.ask("AKIASBXPLACEHOLDER00")
+        self.assertEqual(status, 403)
+        self.assertEqual((len(self.world.identity_asks), len(self.world.assumed)), asked)
 
 
 if __name__ == "__main__":

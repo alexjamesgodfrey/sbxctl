@@ -1312,7 +1312,7 @@ describe("Peak-50 Seam: cluster.ts 50-way warm-standby concurrency and standby l
       sessionId: "s-3", podName: "p-3", podUid: "u-3", podIp: "10.0.0.3", sandboxName: "s3", region: "us-west-2", lifetimeSeconds: 0, readSecret: async () => ({}),
       edgeSidecar: { name: "edge", image: "x", command: [], env: { SBX_INTERCEPT: "amazonaws.com,api.svc.test", SBX_EDGE_EXCHANGES: JSON.stringify(exchanges), SBX_EDGE_TOKEN: "edge-tok", SBX_IDENTITY_URL: "https://cp.test/v1/sandbox/identity-token" } } as never,
     })
-    expect((withExchange.edge as Record<string, unknown>).exchange).toEqual({ exchanges, identityUrl: "https://cp.test/v1/sandbox/identity-token", token: "edge-tok", people: {} })
+    expect((withExchange.edge as Record<string, unknown>).exchange).toEqual({ exchanges, identityUrl: "https://cp.test/v1/sandbox/identity-token", token: "edge-tok" })
     expect((withExchange.edge as Record<string, unknown>).intercept).toEqual(["amazonaws.com", "api.svc.test"])
     const without = await buildNodeProxySessionPayload({
       sessionId: "s-4", podName: "p-4", podUid: "u-4", podIp: "10.0.0.4", sandboxName: "s4", region: "us-west-2", lifetimeSeconds: 0, readSecret: async () => ({}),
@@ -1333,7 +1333,7 @@ describe("Peak-50 Seam: cluster.ts 50-way warm-standby concurrency and standby l
       edgeSidecar: { name: "edge", image: "x", command: [], env: { SBX_INTERCEPT: "amazonaws.com", AWS_REGION: "us-west-2", SBX_AWS_ROLE_PER_PERSON: "arn:aws:iam::123456789012:role/{person}-dev", SBX_EDGE_TOKEN: "edge-tok", SBX_IDENTITY_URL: "https://cp.test/v1/sandbox/identity-token" } } as never,
     })
     expect((perPerson.edge as Record<string, any>).aws).toEqual({ region: "us-west-2", placeholderAkid: "AKIASBXSESSION000000", rolePerPerson: "arn:aws:iam::123456789012:role/{person}-dev" })
-    expect((perPerson.edge as Record<string, unknown>).exchange).toEqual({ exchanges: [], identityUrl: "https://cp.test/v1/sandbox/identity-token", token: "edge-tok", people: {} })
+    expect((perPerson.edge as Record<string, unknown>).exchange).toEqual({ exchanges: [], identityUrl: "https://cp.test/v1/sandbox/identity-token", token: "edge-tok" })
 
     // 2. Cold listProxyPodsBySelector discovers ${ns}-system even before loadSharedProxyInfo()
     const srvSys = track(createFakeK8sServer({

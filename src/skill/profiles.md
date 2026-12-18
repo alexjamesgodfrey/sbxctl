@@ -115,7 +115,9 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
   the person runs `sbx login -p work` themselves: say so and stop. `... may not use this profile`
   means whoever runs the control plane has to add them: say that.
 - The person's own secrets (their GitHub token, with `[github] per_person`) are handed to the
-  control plane by `sbx up`, and kept where only it reads them. A secret that is the team's
+  control plane by `sbx up`, and kept where only it reads them. They are used only in that
+  person's own sandboxes: in a sandbox someone else made, the person has no GitHub (or, with a role
+  per person, AWS) of their own, and the edge says so; they use a sandbox of their own for that. A secret that is the team's
   (`sbx secret github`, `sbx secret openai`, ...) is kept only for the profile's admins
   (`admin` in `sbx whoami --json`); for anyone else the command fails and says so.
 - `sbx preview BRANCH` is not made through a control plane yet: `sbx up NAME --branch BRANCH` gives

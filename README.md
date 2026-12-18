@@ -116,7 +116,7 @@ The built-in ones:
 | tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
 | gateway | core | the control plane serves the sandboxes' published ports in the browser to the profile's people, at `https://<sandbox>.<domain>` ([the gateway](#the-gateway)) | `[gateway] enabled = true`, `domain`, `client_id` | `gateway: { domain, clientId, auth }` | `connectTokens` (or a port-forward the control plane holds) |
 | models | credential | tells the agents where your model proxy is: on the tailnet (`tailnet_forwards`), or at a public address with its key added at the egress (`key_secret`, `sbx secret models`) | `[models] anthropic_base_url`, `openai_base_url`, `tailnet_forwards`, `key_secret` | `models({…})` | with a key: `egress.headerInjection`, `secrets` |
-| github | credential | your GitHub token, added to requests at the egress; or, `per_person`, everyone as themselves (their `gh auth token`, added by the edge) | `[github] enabled = true`, `per_person` | `github({ perPerson })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin |
+| github | credential | your GitHub token, added to requests at the egress; or, `per_person`, each person's sandboxes as them (their `gh auth token`, added by the edge; a sandbox acts as its maker only) | `[github] enabled = true`, `per_person` | `github({ perPerson })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin |
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
 | codex | harness | Codex, through the model proxy or with an API key added at the egress | `[codex] enabled` (on), `model`, `auth`, `secret` | `codex({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
@@ -339,7 +339,7 @@ ca_secret = "sbx-app-edge-ca"
 
 [profiles.app.github]
 enabled = true
-per_person = true         # everyone acts on GitHub as themselves
+per_person = true         # each person's sandboxes act on GitHub as them
 
 [profiles.app.sandbox]
 docker = true
@@ -528,7 +528,9 @@ sign-in, say) and the launcher; for one that extends, access to the same provide
 and a profile of their own; and a way into the state provider (below). What they share by using it: the credentials of that account's environment.
 Sandboxes act with the AWS role stored there and, unless GitHub is `per_person`, with the GitHub token
 stored there, so for a team those should be a team's, not one person's. With `per_person`, each person's
-token is kept as a secret in that environment, which everyone who can use it could read.
+token is kept as a secret in that environment, which everyone who can use it could read, and a
+sandbox acts as its maker: someone let in to another's sandbox has no GitHub there (and no AWS, with
+a role per person), since everyone in a sandbox has sudo and nothing there tells people apart.
 
 #### State providers
 
@@ -2073,9 +2075,9 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   `github.com`, `api.github.com`, `uploads.github.com` and `raw.githubusercontent.com`. The token is a
   Modal Secret, resolved outside the container. `git` and `gh` work with no credential helper.
   With `per_person`, the edge sidecar handles GitHub's hosts too (its CA then also covers `github.com`
-  and `githubusercontent.com`): each person's account sends a placeholder of its own (`sbx-gh-<account>`,
-  as `GH_TOKEN` and as git's password), and the edge swaps it for that person's token. What the sandbox
-  itself runs uses its maker's.
+  and `githubusercontent.com`): each account sends a placeholder of its own (`sbx-gh-<account>`, as
+  `GH_TOKEN` and as git's password), and the edge swaps the maker's for their token. A sandbox acts
+  as its maker only: anyone else's placeholder is refused, saying to use a sandbox of their own.
 - **AWS**: a sidecar container (`src/plugins/aws/edge/edge.py`) assumes the profile's role with its Modal
   OIDC token (no stored keys). In the main container `libnss_sbx` (`src/plugins/aws/nss_sbx.c`) resolves
   `*.amazonaws.com` to the sidecar, which terminates TLS with a CA that only the sandbox trusts. The CA is
@@ -2596,10 +2598,11 @@ AWS as a role of their own, and no provider identity is involved: the profile mu
 control plane, which is the OIDC issuer (`<control plane>/.well-known/openid-configuration`; its
 AWS tokens are ES256). Make each role in IAM yourself (`sbx aws-setup` makes one role for a
 profile, not these), trusting that issuer with `<issuer host>:aud` = `sts.amazonaws.com` and
-`<issuer host>:sub` like `sbx:<person>:*` (or `sbx:<person>:<profile>/*`). What a sandbox runs acts
-as its maker; each person in it, in their own account, as themselves (their account signs with a
-placeholder key of their own, which the edge knows them by), and the session name is
-`sbx-<person>-<sandbox>`. A person with no role gets an AWS error that says so.
+`<issuer host>:sub` like `sbx:<person>:*` (or `sbx:<person>:<profile>/*`). A sandbox acts as its
+maker, and only as its maker: everyone in a sandbox has sudo, so nothing there tells people apart,
+and someone let in to another's sandbox gets an AWS error saying their own role is for sandboxes of
+their own. The session name is `sbx-<person>-<sandbox>`; a maker with no role gets an AWS error
+that says so.
 ```toml
 [profiles.work.aws]
 enabled = true

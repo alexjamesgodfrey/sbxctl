@@ -67,7 +67,14 @@ const decodeSegment = (segment: string, label: string): Record<string, unknown> 
 export const verifyDelegatedToken = (
   token: string,
   delegators: Readonly<Record<string, DelegatorConfig>> | undefined,
-  options: { readonly profile: string; readonly audiences: ReadonlyArray<string>; readonly now?: () => number },
+  options: {
+    readonly profile: string
+    readonly audiences: ReadonlyArray<string>
+    readonly now?: () => number
+    /** The emails the profile gives a name to (AuthProvider.emailsOf): a name made from a token's
+     * email never takes one of these people's. */
+    readonly emailsOf?: (person: string) => ReadonlyArray<string>
+  },
 ): DelegatedVerification | null => {
   const parts = token.split(".")
   if (parts.length !== 3) return null
@@ -141,7 +148,14 @@ export const verifyDelegatedToken = (
   if (!subject) throw new Error("delegated token is missing sub")
   const email = typeof claims.email === "string" && claims.email.trim() ? claims.email.trim() : undefined
   let person = typeof claims.person === "string" ? claims.person.trim() : ""
-  if (!person && email) person = personOf(email)
+  if (!person && email) {
+    person = personOf(email)
+    // A name made from the email that is one of the profile's people's is theirs, not this caller's.
+    const theirs = options.emailsOf?.(person) ?? []
+    if (theirs.length && !theirs.includes(email.toLowerCase())) {
+      throw new Error(`delegated token's email ${email} would be called ${person}, which is already ${theirs[0]}'s name in profile ${options.profile}: the delegator names its caller (person)`)
+    }
+  }
   if (!PERSON_RE.test(person) || person === "root" || person === "cron") {
     throw new Error(`delegated token has invalid person ${JSON.stringify(person)}`)
   }

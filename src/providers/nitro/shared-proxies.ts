@@ -338,11 +338,11 @@ export const buildNodeProxySessionPayload = async (opts: {
           }),
       ...(ghDomains.length || Object.keys(people).length ? { github: { domains: ghDomains, people } } : {}),
       // Other services' tokens, by token exchange (EdgeExchange): the node proxy does what the
-      // edge sidecar does elsewhere, with the maker's edge token and those of people let in.
-      // The same identity (the maker's edge token, and those of people let in) is what a role per
-      // person is assumed with, so it is there for that too, with no exchange.
+      // edge sidecar does elsewhere, with the maker's edge token (a sandbox acts as its maker).
+      // The same identity (the maker's edge token) is what the maker's own role is assumed with
+      // (a role per person), so it is there for that too, with no exchange.
       ...((merged.SBX_EDGE_EXCHANGES || rolePerPerson) && merged.SBX_EDGE_TOKEN && merged.SBX_IDENTITY_URL
-        ? { exchange: { exchanges: merged.SBX_EDGE_EXCHANGES ? (JSON.parse(merged.SBX_EDGE_EXCHANGES) as unknown[]) : [], identityUrl: merged.SBX_IDENTITY_URL, token: merged.SBX_EDGE_TOKEN, people: {} } }
+        ? { exchange: { exchanges: merged.SBX_EDGE_EXCHANGES ? (JSON.parse(merged.SBX_EDGE_EXCHANGES) as unknown[]) : [], identityUrl: merged.SBX_IDENTITY_URL, token: merged.SBX_EDGE_TOKEN } }
         : {}),
     }
   }
@@ -1157,30 +1157,6 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     }
   }
 
-  const admitEdgePerson = async (
-    running: { readonly pod: string; readonly boot: string; readonly nodeName?: string },
-    person: string,
-    creds: { readonly token?: string; readonly login?: string; readonly edgeToken?: string },
-  ): Promise<void> => {
-    const nodeName = running.nodeName ?? podRuntimeMeta.get(running.pod)?.nodeName
-    if (!nodeName) throw fail(`cannot admit ${person} on ${running.pod}: hosting node is unknown`)
-    const proxy = await lookupProxyForNode("node-proxy", nodeName, undefined, 5_000)
-    if (!proxy) throw fail(`cannot admit ${person} on ${running.pod}: node-proxy not found on ${nodeName}`)
-    const sid = proxySessionId(running.pod, running.boot)
-    const target = proxyTargetOf(proxy, 8445, sharedProxyMem?.info.systemNamespace)
-    await withProxyAuthRetry("node-proxy", (_info, client) => client.patchEdgePerson(target, sid, person, creds))
-    const edge = activeNodeSessions.get(sid)?.payload.edge as Record<string, any> | undefined
-    if (edge && creds.token) {
-      edge.github ??= { domains: [], people: {} }
-      edge.github.people ??= {}
-      edge.github.people[person] = { token: creds.token, login: creds.login ?? "x-access-token" }
-    }
-    if (edge?.exchange && creds.edgeToken) {
-      edge.exchange.people ??= {}
-      edge.exchange.people[person] = creds.edgeToken
-    }
-  }
-
   const dispose = () => {
     unsubProxyRestart?.()
     unsubPodRemoved?.()
@@ -1227,7 +1203,6 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     openDirectTunnel,
     bridgeAgentTunnelLoopback,
     tryAgentExec,
-    admitEdgePerson,
     dispose,
   }
 }

@@ -1,9 +1,8 @@
-"""The edge's swap of a person's GitHub placeholder for their token (plugins/github)."""
+"""The edge's swap of the maker's GitHub placeholder for their token (plugins/github); anyone
+else's placeholder finds no token here (a sandbox acts as its maker only)."""
 
 import base64
 import importlib
-import json
-import os
 import sys
 from pathlib import Path
 
@@ -52,17 +51,10 @@ def test_a_missing_token_is_said_by_name(monkeypatch):
     assert edge.github_auth("Bearer sbx-gh-carol") == (None, "carol")
 
 
-def test_a_token_given_at_connect_time_wins(monkeypatch, tmp_path):
-    edge = load(monkeypatch, {"SBX_GH_TOKEN_ALICE": "old"})
-    people = tmp_path / "people"
-    people.mkdir()
-    (people / "alice.json").write_text(json.dumps({"token": "new", "login": "alice-gh"}))
-    real_open = open
-
-    def redirected(path, *args, **kwargs):
-        if str(path).startswith("/run/edge/people/"):
-            path = people / os.path.basename(path)
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr("builtins.open", redirected)
-    assert edge.github_auth("Bearer sbx-gh-alice") == ("Bearer new", "alice")
+def test_a_visitor_has_no_token_here_and_is_told_why(monkeypatch):
+    # Only the maker's token is in the edge's environment: a visitor's placeholder finds none, and
+    # the edge refuses it saying a sandbox acts as its maker only.
+    edge = load(monkeypatch, {"SBX_GH_TOKEN_ALICE": "tok-a"})
+    monkeypatch.delenv("SBX_GH_TOKEN_BO", raising=False)
+    assert edge.github_auth("Bearer sbx-gh-bo") == (None, "bo")
+    assert "use a sandbox of your own" in edge.NOT_YOUR_SANDBOX

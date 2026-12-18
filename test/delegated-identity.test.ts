@@ -137,7 +137,8 @@ describe("the control plane's identity route, for a delegated sandbox", () => {
     store.put(sandbox("odd", "p-0b9d", { delegation: { delegator: "Bad Name", onBehalfOf: "x" } }))
     // A maker whose name isn't an account as it is: its edge token names account("ada.l") = "ada-l".
     store.put(sandbox("dotted", "ada.l", { delegation: { delegator: "acme-pages", onBehalfOf: "acme:page:0b9d" } }))
-    const root = rootFromInput(join(TMP, "server.ts"), { profiles: { agents: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096 } } })
+    const delegators = { "acme-pages": { issuer: "https://pages.acme.example", publicKey: "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" } }
+    const root = rootFromInput(join(TMP, "server.ts"), { profiles: { agents: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, delegators } } })
     process.env.SBX_SANDBOX_CONTROL_URL = "https://agents.example.com/"
     srv = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, store, inProcess: true, wakeEveryMs: 0, telemetrySecret: SECRET })
     base = `http://127.0.0.1:${srv.server.port}`
@@ -157,6 +158,22 @@ describe("the control plane's identity route, for a delegated sandbox", () => {
       sbx_on_behalf_of: "acme:page:0b9d",
       sbx_emails: [],
     })
+  })
+
+  test("a delegator the profile no longer has gets nothing for what it made", async () => {
+    const root = rootFromInput(join(TMP, "server-nodelegators.ts"), { profiles: { agents: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096 } } })
+    const other = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, store, inProcess: true, wakeEveryMs: 0, telemetrySecret: SECRET })
+    try {
+      const r = await fetch(`http://127.0.0.1:${other.server.port}/v1/sandbox/identity-token`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${signSandboxToken({ profile: "agents", sandbox: "run-1", owner: "p-0b9d", bootId: "boot-1", use: EDGE_USE }, SECRET)}` },
+        body: JSON.stringify({ audience: "https://auth.example.com" }),
+      })
+      expect(r.status).toBe(403)
+      expect(((await r.json()) as { error: string }).error).toContain("acme-pages is no longer a delegator of profile agents")
+    } finally {
+      await other.stop()
+    }
   })
 
   test("compares the maker as the edge token names it (its account)", async () => {

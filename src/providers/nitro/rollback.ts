@@ -221,27 +221,6 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
         })
       : null
 
-    // C9.3: preserve dynamically admitted GitHub people across in-pod rollbacks.
-    if (edgeSidecar && nodePayload) {
-      const prevPeople = (prevNodeSession?.payload?.edge as Record<string, any> | undefined)?.github?.people as Record<string, { readonly token: string; readonly login: string }> | undefined
-      const nextEdge = nodePayload.edge as Record<string, any> | undefined
-      if (prevPeople && nextEdge) {
-        nextEdge.github ??= { domains: [], people: {} }
-        nextEdge.github.people ??= {}
-        for (const [person, creds] of Object.entries(prevPeople)) {
-          if (!(person in nextEdge.github.people)) nextEdge.github.people[person] = creds
-        }
-      }
-      // And the edge tokens of people let in since, for token exchanges.
-      const prevEdgeTokens = (prevNodeSession?.payload?.edge as Record<string, any> | undefined)?.exchange?.people as Record<string, string> | undefined
-      if (prevEdgeTokens && nextEdge?.exchange) {
-        nextEdge.exchange.people ??= {}
-        for (const [person, token] of Object.entries(prevEdgeTokens)) {
-          if (!(person in nextEdge.exchange.people)) nextEdge.exchange.people[person] = token
-        }
-      }
-    }
-
     const snapTarget = proxyTargetOf(snapProxy, 8081, sharedProxyInfo.systemNamespace)
     const nodeTarget = nodeProxy ? proxyTargetOf(nodeProxy, 8445, sharedProxyInfo.systemNamespace) : null
     const writes = [
