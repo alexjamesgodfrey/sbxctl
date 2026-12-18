@@ -525,13 +525,10 @@ describe("sbx serve --dashboard and /v1/dashboard/* endpoints", () => {
       expect(oidcRes.status).toBe(200)
 
       // 5. Browser OIDC flow for https://sbx.example.com/dashboard
+      // Not signed in: straight to the issuer's sign-in, by way of the start path.
       const r1 = await fetch(`${base}/dashboard?range=24h`, { headers: { host: DOMAIN }, redirect: "manual" })
-      expect(r1.status).toBe(200)
-      const locked = await r1.text()
-      expect(locked).toContain(`OpenID Connect</strong><small>${issuerOrigin}</small>`)
-      expect(locked).not.toContain("dashboard-context")
-      expect(locked).not.toContain("ada@example.com")
-      const startLoc = new URL(locked.match(/data-redirect="([^"]+)"/)![1]!)
+      expect(r1.status).toBe(302)
+      const startLoc = new URL(r1.headers.get("location")!)
       expect(startLoc.pathname).toBe(START_PATH)
       expect(startLoc.searchParams.get("to")).toBe(`https://${DOMAIN}/dashboard?range=24h`)
 
