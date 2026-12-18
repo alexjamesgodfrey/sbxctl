@@ -2666,7 +2666,7 @@ export const serve = (options: ServeOptions) => {
               delegators: Object.keys(profile.delegators ?? {}),
             }
           : null,
-        sandbox: found ? { ...(found.owner ? { owner: found.owner } : {}), status: found.status, ...(delegation !== undefined && delegation !== null ? { delegator: delegationFrom(delegation)?.delegator ?? "a delegation that can't be read" } : {}) } : null,
+        sandbox: found ? { ...(found.owner ? { owner: found.owner } : {}), status: found.status, sleptAt: (found as { sleptAt?: number | null }).sleptAt ?? null, ...(delegation !== undefined && delegation !== null ? { delegator: delegationFrom(delegation)?.delegator ?? "a delegation that can't be read" } : {}) } : null,
         ...(names ? { names } : {}),
       })
       // Which secrets went where, never what they hold.

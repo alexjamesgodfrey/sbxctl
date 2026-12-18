@@ -5,7 +5,8 @@
  * The edge asks with its own token (SBX_EDGE_TOKEN, use "edge", which the sandbox never has),
  * signed at boot with the names of the secrets the sandbox's spec gives its edge and whose each
  * is: the maker's own or the team's (core/engine.ts, `fetchedByEdge`). On every request the
- * control plane checks that the token is good and for a sandbox that is still there and awake,
+ * control plane checks that the token is good and for a sandbox that is still there, signed for
+ * its current boot (see `bootRefusal`),
  * that each secret asked for is one the token names, that one named the maker's is the maker's
  * (never another person's: a sandbox acts as its maker only, and anyone let in to it is not given
  * their own) and that the sandbox was not made for a delegator, and that the maker may still use
@@ -33,7 +34,13 @@ export interface SecretFetchInput {
     readonly delegators: ReadonlyArray<string>
   } | null
   /** The sandbox's record, or null when the profile has no sandbox of that name. */
-  readonly sandbox: { readonly owner?: string; readonly status: string; readonly delegator?: string | null } | null
+  readonly sandbox: {
+    readonly owner?: string
+    readonly status: string
+    readonly delegator?: string | null
+    /** When it last went to sleep (seconds), as its record says; null or left out: never. */
+    readonly sleptAt?: number | null
+  } | null
   /** The names asked for; left out: every one the token names. */
   readonly names?: ReadonlyArray<string>
 }
@@ -53,6 +60,34 @@ export interface SecretFetchAnswer {
 
 const NOT_YOURS = "a sandbox acts as its maker only: its edge is given the maker's secrets and the team's, never another person's (everyone in a sandbox has sudo); use a sandbox of your own"
 
+/** How much earlier than the sandbox's last sleep a token may say it was signed and still be its
+ * current boot's: the clocks of the machine that slept it and the one that signed it. */
+export const SLEEP_SLACK_SECONDS = 5
+
+/**
+ * Why an edge token is not its sandbox's current boot's, or null when it is. By status, and only
+ * these (any other, "crashed" or one this does not know, is refused):
+ *
+ * - "awake" or "new": a token signed since the sandbox last went to sleep, when it ever did.
+ * - "asleep": a wake in flight (there is no "waking": the record says asleep until the provider's
+ *   instance is made, and the edge starts with it and asks meanwhile). Only a token signed since
+ *   the last sleep, and only when the record says when that was.
+ *
+ * Each boot's edge token is signed as the boot begins, after the sandbox last went to sleep; the
+ * token of any boot before that one was signed before it, so it is refused, awake or not.
+ */
+export const bootRefusal = (claims: Pick<SandboxTokenClaims, "sandbox" | "iat">, sandbox: { readonly status: string; readonly sleptAt?: number | null }): string | null => {
+  const slept = typeof sandbox.sleptAt === "number" && Number.isFinite(sandbox.sleptAt) ? sandbox.sleptAt : null
+  const old = `this edge token is of a boot of ${claims.sandbox} before it last went to sleep: each boot's edge has its own, given when the sandbox wakes`
+  const since = (at: number) => claims.iat + SLEEP_SLACK_SECONDS >= at
+  if (sandbox.status === "awake" || sandbox.status === "new") return slept !== null && !since(slept) ? old : null
+  if (sandbox.status === "asleep") {
+    if (slept === null) return `${claims.sandbox} is asleep, and its record says not since when: only an awake or waking sandbox's edge is given its secrets`
+    return since(slept) ? null : old
+  }
+  return `${claims.sandbox} is ${sandbox.status}: only an awake or waking sandbox's edge is given its secrets`
+}
+
 /** Who made a sandbox, as its edge token names them: their account name; "" for no one. */
 const accountOf = (owner: string | undefined) => (owner?.trim() ? account(owner) : "")
 
@@ -67,7 +102,9 @@ export const answerSecretFetch = async (input: SecretFetchInput): Promise<Secret
   const given = claims.secrets
   if (!given) return refuse(403, `the edge token of ${claims.sandbox} names no secrets to fetch: it was made before the profile had the one store, and gets them when the sandbox wakes`)
   if (!sandbox) return refuse(403, `${claims.sandbox} is no longer a sandbox of profile ${claims.profile}`)
-  if (sandbox.status !== "awake" && sandbox.status !== "new") return refuse(403, `${claims.sandbox} is ${sandbox.status}: only an awake sandbox's edge is given its secrets`)
+  // Awake, new, or waking (asleep in its record until the wake is done): a token of its current boot.
+  const old = bootRefusal(claims, sandbox)
+  if (old) return refuse(403, old)
   const maker = accountOf(sandbox.owner)
   if (claims.owner !== maker) return refuse(403, `this edge token is ${claims.owner || "no one"}'s, and ${claims.sandbox} was made by ${maker || "no one"}: ${NOT_YOURS}`)
   // A sandbox no one made (on a control plane without sign-in) is no person's: the team's only.

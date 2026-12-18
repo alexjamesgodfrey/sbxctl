@@ -5,8 +5,14 @@
 //! only where to fetch them (`edge.store.url`), the sandbox's edge token, which names them, and the
 //! rules whose headers it adds. The proxy asks the control plane with that token when the session
 //! is made (and again after a restart, since a checkpoint holds no value), every few minutes after
-//! that, and when a service refuses what it added, so that a rotated value is used. Values are
-//! kept in memory only: never in a checkpoint, never logged.
+//! that, and when a service refuses what it added, so that a rotated value is used. A fetch that
+//! failed (refused, or the control plane out of reach) is tried again soon, with a growing wait,
+//! never only at the next refresh, and why it failed is kept so a request that needs a secret is
+//! told. Values are kept in memory only: never in a checkpoint, never logged.
+//!
+//! The CA a session serves with is the first one fetched, for as long as the session is there:
+//! its sandbox trusts the CA it found at boot, so a CA rotated in the store meanwhile is used from
+//! its next wake (as the edge sidecar does elsewhere), never under a sandbox that is awake.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -24,7 +30,10 @@ const LOG_P: &str = "node-proxy";
 /// How long after the last fetch one asked for because a service refused waits.
 const ON_DEMAND: Duration = Duration::from_secs(30);
 /// How long a failed first fetch is remembered, so every request doesn't ask again.
-const REFUSAL: Duration = Duration::from_secs(10);
+const REFUSAL: Duration = Duration::from_secs(5);
+/// After a failed fetch, how soon it is tried again: quickly at first, then less often.
+const RETRY_FIRST: f64 = 1.0;
+const RETRY_MAX: f64 = 60.0;
 
 /// A rule whose headers the edge adds: its exact domain, its headers with `$KEY` from its secret.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -55,7 +64,14 @@ pub struct StoreSecrets {
     ca_secret: String,
     pub rules: Vec<HeaderRule>,
     held: RwLock<HashMap<String, HashMap<String, String>>>,
+    /// The last fetch that worked.
     fetched_at: StdMutex<Option<Instant>>,
+    /// The last fetch tried, worked or not (what `again` waits after).
+    tried_at: StdMutex<Option<Instant>>,
+    /// Why the last fetch failed; None when it worked.
+    error: StdMutex<Option<String>>,
+    /// The CA this session serves with: the first fetched (cert, key).
+    pinned_ca: std::sync::OnceLock<(String, String)>,
     refused: StdMutex<Option<(Instant, String)>>,
     refresh: StdMutex<Duration>,
     fetching: tokio::sync::Mutex<()>,
@@ -102,7 +118,8 @@ impl StoreSecrets {
         }
         Ok(Some(Arc::new(Self {
             url, token, names: raw.names, ca_secret: raw.ca_secret.trim().to_string(), rules,
-            held: RwLock::new(HashMap::new()), fetched_at: StdMutex::new(None), refused: StdMutex::new(None),
+            held: RwLock::new(HashMap::new()), fetched_at: StdMutex::new(None), tried_at: StdMutex::new(None), error: StdMutex::new(None),
+            pinned_ca: std::sync::OnceLock::new(), refused: StdMutex::new(None),
             refresh: StdMutex::new(Duration::from_secs(300)), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
         })))
     }
@@ -114,9 +131,15 @@ impl StoreSecrets {
         self.held.read().unwrap().values().find_map(|f| f.get(key).cloned())
     }
 
-    /// Its CA's key and certificate, from the one secret that holds them (never one key from one
-    /// secret and the other from another).
+    /// Its CA's certificate and key, from the one secret that holds them (never one key from one
+    /// secret and the other from another): the first fetched, for as long as the session is there.
     pub fn ca(&self) -> Option<(String, String)> {
+        if let Some(ca) = self.pinned_ca.get() { return Some(ca.clone()); }
+        let found = self.ca_held()?;
+        Some(self.pinned_ca.get_or_init(|| found).clone())
+    }
+
+    fn ca_held(&self) -> Option<(String, String)> {
         let held = self.held.read().unwrap();
         let both = |f: &HashMap<String, String>| Some((f.get("SBX_CA_CERT")?.clone(), f.get("SBX_CA_KEY")?.clone()));
         if !self.ca_secret.is_empty() { return held.get(&self.ca_secret).and_then(both); }
@@ -126,6 +149,17 @@ impl StoreSecrets {
     }
 
     pub fn fetched(&self) -> bool { self.fetched_at.lock().unwrap().is_some() }
+
+    /// Why the last fetch failed, when it did.
+    pub fn last_error(&self) -> Option<String> { self.error.lock().unwrap().clone() }
+
+    /// Why a secret is not here: given to no edge, or the last fetch failed.
+    fn why_not(&self, name: &str) -> String {
+        match self.last_error() {
+            Some(e) => format!("{name} is not here: the sandbox's secrets could not be fetched from the control plane ({e}); the edge tries again within a minute"),
+            None => format!("{name} is not here (the control plane gave it to no edge, or it is not kept)"),
+        }
+    }
 
     /// The headers to send to `host`, by its rules, or None when it has none. Err: a secret or a
     /// key is not here.
@@ -137,7 +171,7 @@ impl StoreSecrets {
         let mut out = Vec::new();
         for r in rules {
             let Some(fields) = held.get(&r.secret) else {
-                return Some(Err(format!("{} is not here (the control plane gave it to no edge, or it is not kept)", r.secret)));
+                return Some(Err(self.why_not(&r.secret)));
             };
             for (name, template) in &r.headers {
                 match fill(template, fields) {
@@ -151,6 +185,13 @@ impl StoreSecrets {
     }
 
     async fn fetch(&self, why_now: &str) -> Result<(), String> {
+        *self.tried_at.lock().unwrap() = Some(Instant::now());
+        let got = self.ask(why_now).await;
+        *self.error.lock().unwrap() = got.as_ref().err().cloned();
+        got
+    }
+
+    async fn ask(&self, why_now: &str) -> Result<(), String> {
         let bearer = format!("Bearer {}", self.token);
         let (status, body) = post(&self.url, &[("Content-Type", "application/json"), ("Authorization", &bearer)], b"{}").await
             .map_err(|e| format!("the control plane gave no secrets ({e})"))?;
@@ -161,7 +202,7 @@ impl StoreSecrets {
             let dropped: Vec<String> = held.keys().filter(|n| **n != self.ca_secret).cloned().collect();
             held.retain(|n, _| *n == self.ca_secret);
             drop(held);
-            *self.fetched_at.lock().unwrap() = Some(Instant::now());
+            // Not a fetch: what it held is gone, and it is asked again soon (start).
             return Err(format!("the control plane refused ({}){}", why(status, &body), if dropped.is_empty() { String::new() } else { format!("; dropped {}", dropped.join(", ")) }));
         }
         if status != 200 { return Err(format!("the control plane gave no secrets ({})", why(status, &body))); }
@@ -207,21 +248,23 @@ impl StoreSecrets {
         got
     }
 
-    /// Fetch again now, because a service refused what was added, unless that was done moments ago.
+    /// Fetch again now, because a service refused what was added, unless that was tried moments ago.
     pub async fn again(&self, why_now: &str) -> bool {
         let _g = self.fetching.lock().await;
-        if self.fetched_at.lock().unwrap().is_some_and(|t| t.elapsed() < ON_DEMAND) { return false; }
+        if self.tried_at.lock().unwrap().is_some_and(|t| t.elapsed() < ON_DEMAND) { return false; }
         match self.fetch(why_now).await {
             Ok(()) => true,
             Err(e) => {
                 log_line(LOG_P, &format!("sandbox secrets: {e}"));
-                *self.fetched_at.lock().unwrap() = Some(Instant::now());
                 false
             }
         }
     }
 
+    /// How long until the next fetch: the next refresh after one that worked; none after one that
+    /// failed (the loop in `start` waits its own backoff).
     fn due(&self) -> Duration {
+        if self.error.lock().unwrap().is_some() { return Duration::ZERO; }
         let every = *self.refresh.lock().unwrap();
         self.fetched_at.lock().unwrap().map_or(Duration::ZERO, |t| every.saturating_sub(t.elapsed()))
     }
@@ -232,7 +275,7 @@ impl StoreSecrets {
         if self.refreshing.swap(true, AtomicOrdering::SeqCst) { return; }
         let weak: Weak<StoreSecrets> = Arc::downgrade(self);
         rt.spawn(async move {
-            let mut backoff = 2.0f64;
+            let mut backoff = RETRY_FIRST;
             loop {
                 let Some(s) = weak.upgrade() else { return };
                 let wait = s.due();
@@ -243,12 +286,12 @@ impl StoreSecrets {
                 }
                 let got = { let _g = s.fetching.lock().await; s.fetch("").await };
                 match got {
-                    Ok(()) => backoff = 2.0,
+                    Ok(()) => backoff = RETRY_FIRST,
                     Err(e) => {
                         log_line(LOG_P, &format!("sandbox secrets: {e} (again in {}s)", backoff as u64));
                         drop(s);
                         tokio::time::sleep(Duration::from_secs_f64(backoff)).await;
-                        backoff = (backoff * 2.0).min(120.0);
+                        backoff = (backoff * 2.0).min(RETRY_MAX);
                     }
                 }
             }
@@ -268,6 +311,9 @@ impl StoreSecrets {
         if self.url != old.url || self.token != old.token || self.names != old.names || !old.fetched() { return false; }
         *self.held.write().unwrap() = old.held.read().unwrap().clone();
         *self.fetched_at.lock().unwrap() = *old.fetched_at.lock().unwrap();
+        *self.tried_at.lock().unwrap() = *old.tried_at.lock().unwrap();
+        *self.error.lock().unwrap() = old.error.lock().unwrap().clone();
+        if let Some(ca) = old.pinned_ca.get() { let _ = self.pinned_ca.set(ca.clone()); }
         *self.refresh.lock().unwrap() = *old.refresh.lock().unwrap();
         true
     }
@@ -347,6 +393,38 @@ mod tests {
         assert!(!store.again("refused").await);
         assert_eq!(store.value("SBX_GH_TOKEN_ADA"), None);
         assert_eq!(store.ca(), Some(("cert".to_string(), "key".to_string())));
+    }
+
+    #[tokio::test]
+    async fn test_a_refusal_is_no_fetch_and_is_tried_again_soon() {
+        // A waking sandbox's edge used to be refused at first, and the refusal counted as a fetch:
+        // nothing was asked again until the next refresh, minutes later.
+        let (url, _) = control_plane_with(403, r#"{"error":"api is asleep"}"#).await;
+        let store = StoreSecrets::from_raw(RawStore { url, token: "t".into(), names: vec!["p.ada.linear".into()],
+            headers: vec![HeaderRule { domain: "api.linear.app".into(), headers: HashMap::from([("Authorization".into(), "Bearer $KEY".into())]), secret: "p.ada.linear".into() }],
+            ca_secret: String::new() }).unwrap().unwrap();
+        assert!(store.ensure().await.is_err());
+        assert!(!store.fetched());
+        assert_eq!(store.due(), Duration::ZERO);
+        let said = store.headers_for("api.linear.app").unwrap().unwrap_err();
+        assert!(said.contains("could not be fetched from the control plane"), "{said}");
+        assert!(said.contains("api is asleep"), "{said}");
+        // Remembered for a moment only, so requests don't each ask.
+        assert!(store.ensure().await.is_err());
+        *store.refused.lock().unwrap() = None;
+        assert!(store.ensure().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_the_ca_served_with_is_the_first_fetched() {
+        let (url, _) = control_plane(r#"{"secrets":{"ca":{"SBX_CA_CERT":"cert-2","SBX_CA_KEY":"key-2"}},"refreshSeconds":300}"#).await;
+        let store = StoreSecrets::from_raw(RawStore { url, token: "t".into(), names: vec!["ca".into()], headers: vec![], ca_secret: "ca".into() }).unwrap().unwrap();
+        store.held_for_test(HashMap::from([("ca".to_string(), fields(&[("SBX_CA_CERT", "cert-1"), ("SBX_CA_KEY", "key-1")]))]));
+        assert_eq!(store.ca(), Some(("cert-1".to_string(), "key-1".to_string())));
+        // Rotated in the store meanwhile: the sandbox trusts the one it found at boot, so that one
+        // is kept until it sleeps.
+        assert!(store.again("refresh").await);
+        assert_eq!(store.ca(), Some(("cert-1".to_string(), "key-1".to_string())));
     }
 
     #[test]

@@ -37,8 +37,9 @@ anyone else in its `sbx_person` is refused.
 With the one store of sandbox secrets (sbxctl's [sandbox_secrets] store), no provider gives this
 process a secret. It fetches what its sandbox is given from the control plane when it starts
 (SBX_SECRETS_URL, with SBX_EDGE_TOKEN, which names them: SBX_EDGE_SECRETS), before it serves
-anything, and again every few minutes and whenever a service refuses what it added, so that a
-rotated value is used. Values are kept in memory only, never written anywhere and never logged:
+anything (its CA is one of them; asked again quickly for two minutes at most, then it stops and
+says why), again every few minutes and whenever a service refuses what it added, so that a
+rotated value is used, and again within a minute after a fetch that failed. Values are kept in memory only, never written anywhere and never logged:
 its CA, the maker's GitHub token, static AWS keys, and the headers of rules with a secret
 (SBX_EDGE_HEADERS: a domain, its headers with $KEY from the secret, and the secret), which it
 adds to requests to that domain itself, in place of the provider.
@@ -77,6 +78,7 @@ from urllib.parse import quote, unquote
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 from cryptography import x509
+from yarl import URL
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
@@ -162,6 +164,16 @@ def intercepted(host: str) -> bool:
     if host.endswith((".eks.amazonaws.com", ".eks.amazonaws.com.cn")):
         return False
     return any(host == d or host.endswith("." + d) for d in INTERCEPT)
+
+
+# A host name as the edge sends to it: letters, digits, - and _, in labels (S3 bucket hosts have _).
+HOST_RE = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,62})(?:\.[a-z0-9_](?:[a-z0-9_-]{0,62}))*\.?")
+
+
+def good_target(method: str, raw: str) -> bool:
+    """Only a path is a target here (origin-form), or `OPTIONS *`: never a URL of its own
+    (`GET pany://api.acme.com/...`), which would send what the edge adds to another host."""
+    return raw.startswith("/") or (method == "OPTIONS" and raw == "*")
 
 
 def my_ip() -> str:
@@ -658,8 +670,14 @@ class Exchanges:
 # ---------------------------------------------------------------- the one store of sandbox secrets
 
 # How long a fetch that was asked for because a service refused what was added waits after the
-# last one: a service that keeps refusing doesn't make every request ask the control plane.
+# last try: a service that keeps refusing doesn't make every request ask the control plane.
 ON_DEMAND_SECONDS = 30.0
+# At start, how long the edge keeps asking for its CA (it serves nothing without one) before it
+# gives up and says why. A wake's first ask is answered (control/sandbox-secrets.ts takes a
+# waking sandbox's edge), so this is for a control plane that is briefly out of reach.
+FIRST_SECONDS = 120.0
+# After a failed fetch, how soon it is tried again: quickly at first, then less often.
+RETRY_FIRST, RETRY_MAX = 1.0, 60.0
 # When GitHub says the maker's token runs out within this many days, it is said here (once in a while).
 GITHUB_WARN_DAYS = 14
 
@@ -667,7 +685,10 @@ GITHUB_WARN_DAYS = 14
 class StoreSecrets:
     """The sandbox's secrets from the one store, fetched from the control plane with the edge's
     token: at start, every `refresh` seconds (the control plane says how often), and when a
-    service refuses what was added. Kept in memory only; what they hold is never logged."""
+    service refuses what was added. Kept in memory only; what they hold is never logged.
+
+    A failed fetch is tried again soon, with a growing wait (never only at the next refresh), and
+    what went wrong is kept (`error`) so that a request that needs a secret is told it."""
 
     def __init__(self) -> None:
         self.url = os.environ.get("SBX_SECRETS_URL", "")
@@ -685,7 +706,11 @@ class StoreSecrets:
         # Which secret holds its CA (SBX_CA_SECRET): its key and certificate are taken from that one.
         self.ca_secret = os.environ.get("SBX_CA_SECRET", "")
         self.refresh = 300.0
-        self.fetched_at = 0.0
+        # The last fetch that worked, and the last one tried (worked or not).
+        self.fetched_at: float | None = None
+        self.tried_at = float("-inf")
+        # Why the last fetch failed; None when it worked.
+        self.error: str | None = None
         self.lock = asyncio.Lock()
 
     def value(self, key: str) -> str | None:
@@ -704,11 +729,26 @@ class StoreSecrets:
             held = next((f for f in self.secrets.values() if "SBX_CA_KEY" in f and "SBX_CA_CERT" in f), {})
         return held.get("SBX_CA_KEY"), held.get("SBX_CA_CERT")
 
+    def why_not(self, name: str) -> str:
+        """Why a secret is not here: the control plane gave it to no edge, or the last fetch failed."""
+        if self.error is not None:
+            return f"{name} is not here: the sandbox's secrets could not be fetched from the control plane ({self.error}); the edge tries again within a minute"
+        return f"{name} is not here (the control plane gave it to no edge, or it is not kept)"
+
     async def fetch(self, session: ClientSession, why: str = "") -> None:
         async with self.lock:
             await self._fetch(session, why)
 
     async def _fetch(self, session: ClientSession, why: str) -> None:
+        self.tried_at = time.monotonic()
+        try:
+            await self._ask(session, why)
+        except Exception as e:  # noqa: BLE001
+            self.error = str(e) or type(e).__name__
+            raise
+        self.error = None
+
+    async def _ask(self, session: ClientSession, why: str) -> None:
         async with session.post(
             self.url, json={}, headers={"Authorization": f"Bearer {self.token}"},
             allow_redirects=False, timeout=ClientTimeout(total=20),
@@ -720,7 +760,6 @@ class StoreSecrets:
                 keep = {self.ca_secret} if self.ca_secret else set()
                 dropped = sorted(n for n in self.secrets if n not in keep)
                 self.secrets = {n: f for n, f in self.secrets.items() if n in keep}
-                self.fetched_at = time.monotonic()
                 raise RuntimeError(f"the control plane refused ({_why(r.status, text)})" + (f"; dropped {', '.join(dropped)}" if dropped else ""))
             if r.status != 200:
                 raise RuntimeError(f"the control plane gave no secrets ({_why(r.status, text)})")
@@ -742,51 +781,59 @@ class StoreSecrets:
                  f"; refused: {', '.join(f'{k} ({v})' for k, v in refused.items())}" if refused else "")
 
     async def again(self, session: ClientSession, why: str) -> bool:
-        """Fetch again now, unless that was done moments ago: True when it was."""
+        """Fetch again now, unless that was tried moments ago: True when it was, and worked."""
         async with self.lock:
-            if time.monotonic() - self.fetched_at < ON_DEMAND_SECONDS:
+            if time.monotonic() - self.tried_at < ON_DEMAND_SECONDS:
                 return False
             try:
                 await self._fetch(session, why)
             except Exception as e:  # noqa: BLE001
                 log.warning("sandbox secrets: %s", e)
-                self.fetched_at = time.monotonic()
                 return False
             return True
 
-    async def first(self, session: ClientSession) -> None:
-        """At start, before anything is served: until the control plane answers (a wake can reach
-        it before its record says the sandbox is awake)."""
-        backoff = 1.0
-        deadline = time.monotonic() + 600
+    async def first(self, session: ClientSession, within: float = FIRST_SECONDS) -> bool:
+        """At start: until the control plane answers, quickly and for `within` seconds at most.
+        True when it did."""
+        backoff = RETRY_FIRST
+        deadline = time.monotonic() + within
         while True:
             try:
                 await self.fetch(session, "at start")
-                return
+                return True
             except Exception as e:  # noqa: BLE001
-                if time.monotonic() > deadline:
-                    log.warning("sandbox secrets: %s; going on without them", e)
-                    return
-                log.warning("sandbox secrets: %s (again in %ds)", e, int(backoff))
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 15.0)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    log.warning("sandbox secrets: %s; tried for %ds", e, int(within))
+                    return False
+                wait = min(backoff, left)
+                log.warning("sandbox secrets: %s (again in %ss)", e, f"{wait:.0f}" if wait >= 1 else f"{wait:.1f}")
+                await asyncio.sleep(wait)
+                backoff = min(backoff * 2, 5.0)
+
+    def due(self) -> float:
+        """Seconds until the next fetch: at the next refresh after one that worked; soon after one
+        that failed (run() waits its own backoff)."""
+        if self.error is not None or self.fetched_at is None:
+            return 0.0
+        return self.fetched_at + self.refresh - time.monotonic()
 
     async def run(self, session: ClientSession) -> None:
-        backoff = 5.0
+        backoff = RETRY_FIRST
         while True:
-            wait = self.fetched_at + self.refresh - time.monotonic()
+            wait = self.due()
             if wait > 0:
                 await asyncio.sleep(min(wait, 60))
                 continue
             try:
                 await self.fetch(session)
-                backoff = 5.0
+                backoff = RETRY_FIRST
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
                 log.warning("sandbox secrets: %s (again in %ds)", e, int(backoff))
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 120.0)
+                backoff = min(backoff * 2, RETRY_MAX)
 
 
 STORE: StoreSecrets | None = None
@@ -825,7 +872,7 @@ def headers_of(rules: list[dict]) -> dict[str, str]:
     for rule in rules:
         fields = STORE.secret(rule["secret"]) if STORE is not None else None
         if fields is None:
-            raise MissingKey(f"{rule['secret']} is not here (the control plane gave it to no edge, or it is not kept)")
+            raise MissingKey(STORE.why_not(rule["secret"]) if STORE is not None else f"{rule['secret']} is not here")
         for name, template in rule["headers"].items():
             def fill(m: re.Match) -> str:
                 if m.group(1) not in fields:
@@ -886,12 +933,19 @@ class Gateway:
         )
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
-        host = (request.headers.get("Host") or request.host or "").split(":")[0].lower()
+        host = (request.headers.get("Host") or "").split(":")[0].lower()
+        raw = request.raw_path
+        # Where it goes is the Host's name and the target's path, and nothing else: a URL as the
+        # target, or a Host that is no name (`evil.com?.github.com`), would take what the edge adds
+        # (the maker's GitHub token, a rule's secret) to another host.
+        if not good_target(request.method, raw):
+            return web.Response(status=400, text="sbx edge: a request's target is a path here (origin-form), not a URL\n")
+        if not HOST_RE.fullmatch(host):
+            return web.Response(status=400, text=f"sbx edge: {host!r} is not a host name\n")
         if not intercepted(host):
             return web.Response(status=421, text=f"sbx edge: {host} is not an intercepted host\n")
         if denied(host):
             return aws_error(403, "SbxEdgeServiceOff", f"sbx edge: {host} is off for this sandbox (Amazon Bedrock is used only where a profile sets aws.bedrock = true)")
-        raw = request.raw_path
         raw_path, _, raw_query = raw.partition("?")
         auth = request.headers.get("Authorization", "")
         presigned = PRESIGNED_RE.search(raw_query)
@@ -974,6 +1028,9 @@ class Gateway:
                 swapped, person = github_auth(auth)
                 if person and not swapped:
                     if STORE is not None and STORE.on and person == self.exchanges.owner:
+                        # Not kept, or not fetched: only the first is the maker's to fix.
+                        if STORE.error is not None:
+                            return web.Response(status=503, text=f"sbx edge: your GitHub token is not here: the sandbox's secrets could not be fetched from the control plane ({STORE.error}); the edge tries again within a minute\n")
                         return web.Response(status=403, text=f"sbx edge: you keep no GitHub token for your sandboxes yet: keep a fine-grained one with `sbx github token --stdin` (on your machine); this sandbox picks it up within minutes\n")
                     return web.Response(status=403, text=f"sbx edge: no GitHub token for {person} here: {NOT_YOUR_SANDBOX}\n")
                 if swapped:
@@ -1044,10 +1101,13 @@ class Gateway:
 
         assert self.session is not None
         session = self.session
+        url = URL(f"{self.upstream_of(host)}{raw if raw != '*' else ''}", encoded=True)
+        if url.raw_host != URL(self.upstream_of(host), encoded=True).raw_host:
+            return web.Response(status=400, text=f"sbx edge: {raw[:80]!r} does not go to {host}\n")
 
         async def send():
             return await session.request(
-                request.method, f"{self.upstream_of(host)}{raw}", headers=out, data=body,
+                request.method, url, headers=out, data=body,
                 allow_redirects=False, skip_auto_headers={"Accept-Encoding", "User-Agent", "Content-Type"},
             )
 
@@ -1083,13 +1143,16 @@ async def main() -> None:
     STORE = StoreSecrets()
     gw = Gateway()
     await gw.start()
-    if STORE.on:
-        # Its CA, too, may be in the one store: what it serves with is fetched first.
+    ca_key, ca_cert = os.environ.get("SBX_CA_KEY"), os.environ.get("SBX_CA_CERT")
+    if STORE.on and (not ca_key or not ca_cert):
+        # Its CA is in the one store: nothing is served (no TLS) until it is fetched, which a
+        # wake's first ask is. Asked again quickly for a while, then it says why and stops, so a
+        # sandbox's HTTPS fails (and its boot says so) rather than hanging.
         await STORE.first(gw.session)  # type: ignore[arg-type]
-    ca_key, ca_cert = STORE.ca() if STORE.on else (None, None)
+        ca_key, ca_cert = STORE.ca()
     if not ca_key or not ca_cert:
-        ca_key, ca_cert = os.environ.get("SBX_CA_KEY"), os.environ.get("SBX_CA_CERT")
-    if not ca_key or not ca_cert:
+        if STORE.on and STORE.error is not None:
+            raise SystemExit(f"sbx edge: no CA to serve with: the sandbox's secrets could not be fetched from the control plane ({STORE.error})")
         raise SystemExit("sbx edge: no CA to serve with (SBX_CA_KEY and SBX_CA_CERT): `sbx init` makes it")
     certs = Certs(ca_key, ca_cert)
     app = web.Application(client_max_size=0)

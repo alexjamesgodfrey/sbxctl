@@ -337,6 +337,21 @@ export interface PlanOptions {
   readonly clone?: GitCloneMode
 }
 
+/** Whether an edge may fetch a sandbox's secrets from `url`: https, or plain http to a control
+ * plane on the machine itself (a local provider's sandboxes, tests). */
+export const secretsUrlIsSafe = (url: string): boolean => {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return false
+  }
+  if (parsed.protocol === "https:") return true
+  if (parsed.protocol !== "http:") return false
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase()
+  return host === "localhost" || host.endsWith(".localhost") || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "::1" || host === "host.docker.internal" || host === "host.containers.internal"
+}
+
 export const makeEngine = (profile: ProfileConfig, store: Store) =>
   Effect.gen(function* () {
     const provider = yield* SandboxProvider
@@ -851,6 +866,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         if (!pctx.profile.sandboxUrl) {
           return yield* fail(`profile ${profile.name}: with [sandbox_secrets] store, a sandbox's edge fetches its secrets from the control plane, and this profile has none its sandboxes reach: use it through \`sbx serve\`, or set [control] sandbox_url`)
+        }
+        // The values travel on it: over TLS, unless the control plane is on this machine.
+        if (!secretsUrlIsSafe(pctx.profile.sandboxUrl)) {
+          return yield* fail(`profile ${profile.name}: with [sandbox_secrets] store, a sandbox's edge fetches its secrets from ${pctx.profile.sandboxUrl}, which is not https: set [control] sandbox_url (or SBX_SANDBOX_CONTROL_URL) to the control plane's https address`)
         }
         const whose: Record<string, SecretWhose> = {}
         for (const name of names) {

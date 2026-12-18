@@ -830,12 +830,19 @@ prefix = "sbx/store/"  # each secret is sbx/store/NAME; the control plane's role
   (`POST /v1/sandbox/secrets`), with a token of its own that the control plane signed when it made
   the sandbox's spec and that names those secrets, each the maker's own or the team's. It keeps
   them in memory only, never in the sandbox, a file or a log, and fetches them again every few
-  minutes and when a service refuses what it added, so that a rotated one is used. The headers of
+  minutes and when a service refuses what it added, so that a rotated one is used. A fetch that
+  fails is tried again soon (at start, for two minutes, after which the edge stops and says why:
+  it serves nothing without its CA), and a request that needs a secret it lacks is told why. It
+  fetches over https only (`control.sandbox_url`), or from a control plane on the machine itself.
+  The edge CA is the store's: `sbx init` makes one only when the store has none, and
+  `--rotate-ca` keeps every name the store's one signed for; awake sandboxes keep the old CA
+  until they sleep. The headers of
   rules with a secret (GitHub's token for the profile, `[[egress.header]]`, a model key) are added
   by the edge itself, so the edge's CA must sign for their hosts: `sbx doctor` says when to
   `sbx init --rotate-ca`. On AWS Nitro the node proxy does the same.
 - **A sandbox acts as its maker only.** On every fetch the control plane checks the edge's token,
-  that the sandbox is still there and awake, that each secret is one its spec named, the maker's
+  that the sandbox is still there and the token is its current boot's (signed since it last went
+  to sleep: a waking sandbox's edge is answered before its record says awake), that each secret is one its spec named, the maker's
   own or the team's and never another person's, and that the maker may still use the profile. A
   sandbox made for a delegator is given none of a person's. Someone let in to another's sandbox is
   given nothing of their own there, and the edge tells them to use a sandbox of their own.

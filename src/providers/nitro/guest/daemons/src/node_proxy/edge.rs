@@ -224,6 +224,11 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
             let (swapped, person) = edge.github_auth(auth);
             if let (Some(p), None) = (person, &swapped) {
                 if edge.store.is_some() && edge.owner.as_deref() == Some(p.as_str()) {
+                    // Not kept, or not fetched: only the first is the maker's to fix.
+                    if let Some(e) = edge.store.as_ref().and_then(|st| st.last_error()) {
+                        send_plain(stream, 503, &format!("sbx edge: your GitHub token is not here: the sandbox's secrets could not be fetched from the control plane ({e}); the edge tries again within a minute\n")).await;
+                        return Err(());
+                    }
                     send_plain(stream, 403, "sbx edge: you keep no GitHub token for your sandboxes yet: keep a fine-grained one with `sbx github token --stdin` (on your machine); this sandbox picks it up within minutes\n").await;
                     return Err(());
                 }
