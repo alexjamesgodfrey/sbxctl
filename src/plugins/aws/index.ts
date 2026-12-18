@@ -295,19 +295,47 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
         options: { "rotate-ca": { type: "boolean", description: "replace the CA the profile already has" } },
         run: async (ctx, { values }) => {
           const path = caCertificatePath(ctx)
-          const rotating = existsSync(path)
+          // Whether there is a CA, and what it signs for, is the secret's to say, not this
+          // machine's copy of its certificate: another machine (a replaced server), another
+          // provider of the profile (their own directories) or another profile (the same
+          // [edge] ca_secret, which every profile of a control plane may share) may have made or
+          // rotated it, and a CA made here over it would cover only this profile's names.
+          const kept = await ctx.provider.hasSecret(caSecret)
+          const readKept = async () => {
+            const certificate = (await ctx.provider.readSecret(caSecret)).SBX_CA_CERT
+            if (!certificate?.includes("BEGIN CERTIFICATE")) throw new Error(`${caSecret} holds no CA certificate`)
+            return certificate
+          }
+          let current: string | undefined
+          if (kept && ctx.profile.secretStore) {
+            // With the one store it is always read: never rotated blind.
+            current = await readKept().catch((cause: unknown) => {
+              throw new Error(`profile ${ctx.profile.base}'s edge CA (${caSecret}) is in ${ctx.profile.secretStore}, and could not be read to see what it signs for (${cause instanceof Error ? cause.message : String(cause)}): run \`sbx init\` where the store is read (the control plane), not over it`)
+            })
+          } else if (kept) {
+            current = await readKept().catch(() => (existsSync(path) ? readFileSync(path, "utf8") : undefined))
+          } else if (!ctx.profile.secretStore && existsSync(path)) {
+            current = readFileSync(path, "utf8")
+          }
+          const rotating = kept || current !== undefined
           if (rotating && values["rotate-ca"] !== true) {
-            ctx.say(`edge CA for ${ctx.profile.base} exists (${path}); --rotate-ca to replace it`)
+            // This machine's copy follows the secret's.
+            if (current && current !== (existsSync(path) ? readFileSync(path, "utf8") : undefined)) {
+              mkdirSync(dirname(path), { recursive: true })
+              writeFileSync(path, current)
+            }
+            ctx.say(`edge CA for ${ctx.profile.base} exists (${ctx.profile.secretStore ?? ctx.provider.description} secret ${caSecret}); --rotate-ca to replace it`)
             return
           }
           // A new one signs for every name the old one did, too: the CA may be another profile's
           // as well (the same [edge] ca_secret), whose names this profile does not know.
           let before: string[] = []
           try {
-            before = rotating ? [...(permittedDomains(readFileSync(path, "utf8")) ?? [])] : []
+            before = current ? [...(permittedDomains(current) ?? [])] : []
           } catch {
             // One whose names can't be read: only this profile's.
           }
+          if (rotating && !current) ctx.say(`warning: the names ${caSecret} signed for could not be read: the new CA signs for this profile's only`)
           const ca = await generateCa([...new Set([...before, ...(await caDomains(ctx, intercept))])])
           await ctx.provider.putSecret(caSecret, { SBX_CA_KEY: ca.key, SBX_CA_CERT: ca.certificate })
           mkdirSync(dirname(path), { recursive: true })

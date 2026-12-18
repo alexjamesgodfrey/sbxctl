@@ -713,6 +713,66 @@ describe("init", () => {
     expect(said.join("\n")).toContain("old CA")
   })
 
+  /** A profile with the one store, whose CA secret is `held` (as the store has it). */
+  const withStore = async (held: Record<string, string> | null, readFails = false) => {
+    const made = fakeProfile({ secrets: held ? ["sbx-edge-ca"] : [] })
+    const ctx: ProfileContext = {
+      ...made.ctx,
+      profile: { ...made.ctx.profile, secretStore: "the test's store" },
+      provider: {
+        ...made.ctx.provider,
+        readSecret: async () => {
+          if (readFails || !held) throw new Error("not read here")
+          return held
+        },
+      },
+    }
+    return { ...made, ctx }
+  }
+
+  test("with the one store, a CA there is never made over: not from a machine with no copy, nor from another provider's directory", async () => {
+    const theirs = await generateCa(["amazonaws.com", "other.example"])
+    const { ctx, put, said } = await withStore({ SBX_CA_KEY: theirs.key, SBX_CA_CERT: theirs.certificate })
+    expect(existsSync(join(ctx.profile.dir, "edge-ca.crt"))).toBe(false)
+    await invoke(plugin(), "init", [], ctx)
+    expect(put).toHaveLength(0)
+    expect(said.join("\n")).toContain("--rotate-ca")
+    // This machine's copy is the store's.
+    expect(readFileSync(join(ctx.profile.dir, "edge-ca.crt"), "utf8")).toBe(theirs.certificate)
+  })
+
+  test("with the one store, rotating starts from the store's names, never a stale copy here", async () => {
+    const theirs = await generateCa(["amazonaws.com", "other.example", "later.example"])
+    const { ctx, put } = await withStore({ SBX_CA_KEY: theirs.key, SBX_CA_CERT: theirs.certificate })
+    mkdirSync(ctx.profile.dir, { recursive: true })
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["amazonaws.com", "stale.example"])).certificate)
+    ctx.registry.edge.exchanges.push({ id: "acme", domains: ["auth.acme.test"], tokenEndpoint: "https://auth.acme.test/token", audience: "https://auth.acme.test" })
+    await invoke(plugin(), "init", ["--rotate-ca"], ctx)
+    expect(permittedDomains(put[0]!.values.SBX_CA_CERT!)!.sort()).toEqual(["amazonaws.com", "auth.acme.test", "later.example", "other.example"])
+  })
+
+  test("with the one store, a CA there that can't be read is not rotated blind", async () => {
+    const { ctx, put } = await withStore({ SBX_CA_CERT: "x" }, true)
+    await expect(invoke(plugin(), "init", ["--rotate-ca"], ctx)).rejects.toThrow("could not be read to see what it signs for")
+    expect(put).toHaveLength(0)
+  })
+
+  test("with the one store and no CA in it, one is made, whatever copy this machine has", async () => {
+    const { ctx, put } = await withStore(null)
+    mkdirSync(ctx.profile.dir, { recursive: true })
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), (await generateCa(["amazonaws.com", "stale.example"])).certificate)
+    await invoke(plugin(), "init", [], ctx)
+    expect(put).toHaveLength(1)
+    expect(permittedDomains(put[0]!.values.SBX_CA_CERT!)).toEqual(["amazonaws.com"])
+  })
+
+  test("without the store, a CA the provider keeps is not made over from a machine with no copy", async () => {
+    const { ctx, put, said } = fakeProfile({ secrets: ["sbx-edge-ca"] })
+    await invoke(plugin(), "init", [], ctx)
+    expect(put).toHaveLength(0)
+    expect(said.join("\n")).toContain("--rotate-ca")
+  })
+
   test("writes no certificate when the provider did not take the secret", async () => {
     const { ctx } = fakeProfile({ putSecret: async () => Promise.reject(new Error("provider is down")) })
     await expect(invoke(plugin(), "init", [], ctx)).rejects.toThrow("provider is down")

@@ -24,7 +24,7 @@ const { EDGE_USE, sealEdgeSecrets, signSandboxToken, verifySandboxToken } = awai
 const { answerSecretFetch } = await import("../src/control/sandbox-secrets.ts")
 const { secretOwner } = await import("../src/core/plugin.ts")
 const { migrateSecrets } = await import("../src/core/migrate-secrets.ts")
-const { makeEngine } = await import("../src/core/engine.ts")
+const { makeEngine, secretsUrlIsSafe } = await import("../src/core/engine.ts")
 const { SandboxProvider } = await import("../src/core/provider.ts")
 const { serve } = await import("../src/control/server.ts")
 const { rootFromInput } = await import("../src/core/config.ts")
@@ -217,9 +217,24 @@ describe("what the control plane hands an edge", () => {
     expect(untrusted.body.error).toContain("no longer a delegator")
   })
 
-  test("nothing to a sandbox that is gone or asleep, a token that isn't the edge's, or none", async () => {
+  test("a waking sandbox's edge is answered before its record says it is awake", async () => {
+    // The edge starts with the instance; the wake records it awake only once the provider has
+    // made it. Its token was signed as the wake began, after the last sleep.
+    const waking = await answerSecretFetch({ claims: claims({ iat: 2_010 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000 } })
+    expect(waking.status).toBe(200)
+    expect(Object.keys(waking.body.secrets ?? {}).sort()).toEqual(["p.ada.linear", "sbx-edge-ca", "sbx-github-ada"])
+    // The clocks of the machine that slept it and the one that signed may differ a little.
+    expect((await answerSecretFetch({ claims: claims({ iat: 1_998 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000.5 } })).status).toBe(200)
+    expect((await answerSecretFetch({ claims: claims({ iat: 0 }), profile, sandbox: { owner: "ada", status: "crashed", sleptAt: null } })).status).toBe(200)
+  })
+
+  test("nothing to a sandbox that is gone, a token of a boot before its last sleep, a token that isn't the edge's, or none", async () => {
     expect((await answerSecretFetch({ claims: claims(), profile, sandbox: null })).status).toBe(403)
-    expect((await answerSecretFetch({ claims: claims(), profile, sandbox: { owner: "ada", status: "asleep" } })).status).toBe(403)
+    // Signed for a boot that has since gone to sleep: refused asleep, and awake again too.
+    const old = await answerSecretFetch({ claims: claims({ iat: 1_000 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000 } })
+    expect(old.status).toBe(403)
+    expect(old.body.error).toContain("before it last went to sleep")
+    expect((await answerSecretFetch({ claims: claims({ iat: 1_000 }), profile, sandbox: { owner: "ada", status: "awake", sleptAt: 2_000 } })).status).toBe(403)
     expect((await answerSecretFetch({ claims: claims({ use: undefined }), profile, sandbox: awake })).status).toBe(403)
     expect((await answerSecretFetch({ claims: null, profile, sandbox: awake })).status).toBe(401)
     expect((await answerSecretFetch({ claims: claims({ secrets: undefined }), profile, sandbox: awake })).status).toBe(403)
@@ -269,6 +284,10 @@ describe("the route, on a control plane", () => {
     db.put(sandbox("api", "ada"))
     db.put(sandbox("web", "bo"))
     db.put(sandbox("old", "eve"))
+    // Waking: its record says asleep until the provider has made it, and its edge asks meanwhile.
+    db.put({ ...sandbox("waking", "ada"), status: "asleep", instanceId: null, sleptAt: now - 600 })
+    // Asleep since a boot whose token is old.
+    db.put({ ...sandbox("slept", "ada"), status: "awake", sleptAt: now - 60 })
     const root = rootFromInput(join(TMP, "route.ts"), {
       profiles: { team: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, secretStore: kept, auth: oidc({ issuer: "https://auth.example.com", clientId: "sbx", allow: ["ada@example.com", "bo@example.com"] }) } },
     })
@@ -277,6 +296,15 @@ describe("the route, on a control plane", () => {
   })
   afterAll(async () => {
     await srv?.stop()
+  })
+
+  test("a waking sandbox's edge is answered; a token of a boot before the last sleep is not", async () => {
+    const waking = await ask(sealed({ sandbox: "waking" }))
+    expect(waking.status).toBe(200)
+    const old = sealEdgeSecrets(signSandboxToken({ profile: "team", sandbox: "slept", owner: "ada", bootId: "b", use: EDGE_USE, nowSeconds: now - 3600 }, KEY), { "sbx-github-ada": "maker" }, KEY)
+    const refused = await ask(old)
+    expect(refused.status).toBe(403)
+    expect(((await refused.json()) as { error: string }).error).toContain("before it last went to sleep")
   })
 
   test("hands the edge its sandbox's secrets, and says which (never what they hold)", async () => {
@@ -355,6 +383,19 @@ describe("a sandbox's spec with the store", () => {
   test("refuses a spec that would give a sandbox another person's secret", async () => {
     const { engine } = await engineFor([edgePlugin(["p.someone-else.linear"])])
     expect(Effect.runPromise(engine.up("api"))).rejects.toThrow(/which is someone-else's: a sandbox acts as its maker/)
+  })
+
+  test("the secrets are fetched over https only, or from a control plane on the machine itself", async () => {
+    expect(secretsUrlIsSafe("https://sbx.example.com")).toBe(true)
+    for (const local of ["http://127.0.0.1:8787", "http://localhost:8787", "http://host.docker.internal:8787", "http://[::1]:8787"]) expect(secretsUrlIsSafe(local)).toBe(true)
+    for (const bad of ["http://sbx.example.com", "http://10.0.0.5:8787", "ftp://sbx.example.com", "nonsense"]) expect(secretsUrlIsSafe(bad)).toBe(false)
+    const provider = fakeProvider()
+    process.env.SBX_SANDBOX_CONTROL_URL = "http://sbx.example.com"
+    const engine = await Effect.runPromise(
+      makeEngine({ name: "team", base: "team", dir: join(TMP, "profile-http"), provider: provider.definition, plugins: [edgePlugin(["sbx-edge-ca"])], settings: SETTINGS, shared: false, source: "", secretStore: memoryStore() }, new state.Store(":memory:")).pipe(Effect.provide(provider.layer)),
+    )
+    process.env.SBX_SANDBOX_CONTROL_URL = "https://sbx.example.com"
+    await expect(Effect.runPromise(engine.up("api"))).rejects.toThrow(/which is not https/)
   })
 
   test("refuses a sidecar other than the edge that is to be given a secret, and secrets with no edge", async () => {

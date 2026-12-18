@@ -266,7 +266,13 @@ sbx secret migrate -p work --json                           # when they say so
 
 `secret migrate` reads the providers (even with `--dry-run`), so it runs where their credentials
 are: through a control plane it does. A sandbox already awake keeps what its provider gave it until
-it sleeps; new and woken ones fetch. Taking copies away is refused while another profile uses the
+it sleeps; new and woken ones fetch (over https: `control.sandbox_url` must be one). An edge that
+can't fetch at start tries again for two minutes and then stops, so the sandbox's HTTPS fails and
+its logs (`sbx logs`) say why; a request that needs a secret the edge lost says so too, and the edge
+tries again within a minute. The edge CA in the store is shared by every profile that names the
+same `edge.ca_secret`: `sbx init` makes one only when there is none there, and `sbx init
+--rotate-ca` keeps every name the store's one signed for (run it through the control plane, which
+reads the store; awake sandboxes keep the old CA until they sleep). Taking copies away is refused while another profile uses the
 same provider without the store, since its sandboxes still read them: turn the store on there
 first. A person's GitHub token that is not a fine-grained one is not kept in the store: they keep a
 new one (below). `sbx doctor` says where the store is and whether sandboxes can reach their edge's

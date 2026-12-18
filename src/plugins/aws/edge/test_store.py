@@ -7,6 +7,7 @@ A control plane and an upstream service stand in, in this process.
 Runs with `python3 -m unittest` (or pytest) in this directory; needs aiohttp and cryptography.
 """
 
+import asyncio
 import base64
 import importlib
 import json
@@ -41,11 +42,16 @@ class World:
         self.status = 200
         # As CloudFront does in front of the control plane: a client that accepts gzip gets it.
         self.compress = False
+        # Refusals to give before answering (a control plane that is briefly out of reach).
+        self.fail_first = 0
 
     async def secrets(self, request: web.Request) -> web.Response:
         self.asks.append({"auth": request.headers.get("Authorization"), "body": await request.json()})
         if request.headers.get("Authorization") != f"Bearer {EDGE_TOKEN}":
             return web.json_response({"error": "not the edge"}, status=401)
+        if self.fail_first > 0:
+            self.fail_first -= 1
+            return web.json_response({"error": "not yet"}, status=503)
         if self.status != 200:
             return web.json_response({"error": "ada may no longer use profile team"}, status=self.status)
         answer = web.json_response({
@@ -117,6 +123,16 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
         await self.fake.close()
         self.env.stop()
 
+    async def send_raw(self, target: str, host: str, auth: str | None = None) -> tuple[int, str]:
+        """A request as the sandbox could write it, target and Host as given."""
+        reader, writer = await asyncio.open_connection(self.proxy.host, self.proxy.port)
+        writer.write(f"GET {target} HTTP/1.1\r\nHost: {host}\r\n{f'Authorization: {auth}' + chr(13) + chr(10) if auth else ''}Connection: close\r\n\r\n".encode())
+        await writer.drain()
+        said = (await reader.read()).decode(errors="replace")
+        writer.close()
+        head, _, body = said.partition("\r\n\r\n")
+        return int(head.split(" ")[1]), body
+
     async def send(self, host: str, auth: str | None = None) -> tuple[int, str]:
         headers = {"Host": host, **({"Authorization": auth} if auth else {})}
         async with self.client.get(self.proxy.make_url("/x"), headers=headers) as r:
@@ -161,7 +177,7 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_refused_token_is_fetched_again_once_and_the_request_sent_again(self) -> None:
         await self.edge.STORE.first(self.gw.session)
-        self.edge.STORE.fetched_at -= 60
+        self.edge.STORE.tried_at -= 60
         self.world.refuse.add("Bearer github_pat_first")
         self.world.token = "github_pat_second"
         status, _ = await self.send("api.github.com", "Bearer sbx-gh-ada")
@@ -179,12 +195,13 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.edge.STORE.ca(), ("ca-key", "ca-cert"))
         # The maker was taken off the team: the control plane refuses, and nothing of theirs is used.
         self.world.status = 403
-        self.edge.STORE.fetched_at -= 60
+        self.edge.STORE.tried_at -= 60
         self.assertFalse(await self.edge.STORE.again(self.gw.session, "refused"))
         self.assertIsNone(self.edge.secret_value("SBX_GH_TOKEN_ADA"))
         self.assertEqual(self.edge.STORE.ca(), ("ca-key", "ca-cert"))
         status, said = await self.send("api.github.com", "Bearer sbx-gh-ada")
-        self.assertEqual(status, 403)
+        self.assertEqual(status, 503)
+        self.assertIn("may no longer use profile team", said)
 
     async def test_a_value_no_header_can_carry_is_refused(self) -> None:
         await self.edge.STORE.first(self.gw.session)
@@ -218,6 +235,60 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("runs out today" in line for line in logs.output))
         self.assertEqual(self.edge.github_expiry("2026-01-11 00:00:00 UTC", now=1_767_225_600.0), 10)
         self.assertIsNone(self.edge.github_expiry(None))
+
+    async def test_a_url_as_the_target_or_a_host_that_is_no_name_is_refused(self) -> None:
+        await self.edge.STORE.first(self.gw.session)
+        # aiohttp takes an absolute-form target; sent on, `https://api.github.com` + it would
+        # dial api.github.company with the maker's token.
+        for target, host in [("pany://api.github.com/user", "api.github.com"), ("http://evil.example/user", "api.github.com"),
+                             ("/user", "evil.example?.github.com"), ("/user", "evil.example#.github.com"), ("/user", "evil.example/.github.com")]:
+            status, said = await self.send_raw(target, host, "Bearer sbx-gh-ada")
+            self.assertEqual(status, 400, (target, host, said))
+        self.assertEqual(self.world.seen, [])
+        # A path is sent as it is, to the host it names.
+        status, _ = await self.send_raw("//evil.example/user", "api.github.com", "Bearer sbx-gh-ada")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.world.seen[-1]["auth"], "Bearer github_pat_first")
+        self.assertEqual(self.world.seen[-1]["path"], "/api//evil.example/user")
+
+    async def test_at_start_it_asks_again_quickly_and_gives_up_in_time(self) -> None:
+        self.world.fail_first = 2
+        self.assertTrue(await self.edge.STORE.first(self.gw.session, within=10))
+        self.assertEqual(len(self.world.asks), 3)
+        self.assertIsNone(self.edge.STORE.error)
+        # One that never answers: it gives up when it said, and says why.
+        self.world.fail_first = 1000
+        store = self.edge.StoreSecrets()
+        started = asyncio.get_running_loop().time()
+        self.assertFalse(await store.first(self.gw.session, within=1.5))
+        self.assertLess(asyncio.get_running_loop().time() - started, 3)
+        self.assertIn("HTTP 503", store.error)
+
+    async def test_a_failed_fetch_is_tried_again_soon_not_at_the_next_refresh(self) -> None:
+        await self.edge.STORE.first(self.gw.session)
+        self.assertGreater(self.edge.STORE.due(), 200)
+        self.world.status = 403
+        self.edge.STORE.tried_at -= 60
+        self.assertFalse(await self.edge.STORE.again(self.gw.session, "refused"))
+        self.assertEqual(self.edge.STORE.due(), 0.0)
+        # And a request that needs what it lost is told why.
+        status, said = await self.send("api.linear.app")
+        self.assertEqual(status, 503)
+        self.assertIn("could not be fetched from the control plane", said)
+        status, said = await self.send("api.github.com", "Bearer sbx-gh-ada")
+        self.assertEqual(status, 503)
+        self.assertIn("could not be fetched from the control plane", said)
+        self.assertNotIn("sbx github token --stdin", said)
+        # The control plane takes it again: the next fetch puts everything back.
+        self.world.status = 200
+        task = asyncio.create_task(self.edge.STORE.run(self.gw.session))
+        for _ in range(100):
+            if self.edge.STORE.error is None:
+                break
+            await asyncio.sleep(0.05)
+        task.cancel()
+        self.assertIsNone(self.edge.STORE.error)
+        self.assertEqual(self.edge.secret_value("SBX_GH_TOKEN_ADA"), "github_pat_first")
 
     async def test_without_the_store_it_is_as_before(self) -> None:
         with mock.patch.dict(os.environ, {"SBX_SECRETS_URL": "", "SBX_GH_TOKEN_ADA": "from-env"}):
