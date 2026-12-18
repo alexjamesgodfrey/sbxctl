@@ -60,6 +60,31 @@ describe("sbx profile add", () => {
     expect(JSON.parse(sbx(["profile", "add", "work", "--json"]).stdout).notes).toEqual([])
   })
 
+  test("its plugins: the agents in a terminal and sleep, not T3 or Rex, unless --plugins says which", () => {
+    const { sbx, file } = machine()
+    const plain = JSON.parse(sbx(["profile", "add", "work", "--json"]).stdout)
+    expect(plain.plugins).toEqual(["ssh", "codex", "claude", "lazyvim", "sleep"])
+    // Only what differs from sbx's defaults is written.
+    expect(file().profiles.work).toEqual({ modal: { profile: "me", environment: "main" }, ssh: { enabled: true }, antigravity: { enabled: false }, t3: { enabled: false }, rex: { enabled: false } })
+    const chosen = JSON.parse(sbx(["profile", "add", "app", "--plugins", "claude, t3,rex,ssh", "--json"]).stdout)
+    expect(chosen.plugins).toEqual(["ssh", "claude", "t3", "rex"])
+    expect(file().profiles.app).toMatchObject({ codex: { enabled: false }, editor: { lazyvim: false }, sleep: { enabled: false }, antigravity: { enabled: false } })
+    expect(file().profiles.app.t3).toBeUndefined()
+    const none = JSON.parse(sbx(["profile", "add", "bare", "--plugins", "", "--json"]).stdout)
+    expect(none.plugins).toEqual(["ssh"])
+    const listed = JSON.parse(sbx(["profile", "ls", "--json"]).stdout).profiles.map((p: { name: string; plugins: string[] }) => [p.name, p.plugins])
+    expect(listed).toEqual([["work", ["ssh", "codex", "claude", "lazyvim", "sleep"]], ["app", ["ssh", "claude", "t3", "rex"]], ["bare", ["ssh"]]])
+    expect(JSON.parse(sbx(["config", "check", "--json"]).stdout).ok).toBe(true)
+  })
+
+  test("the file's own [defaults] do not change which it has", () => {
+    const { sbx, home } = machine()
+    mkdirSync(join(home, "config"), { recursive: true })
+    writeFileSync(join(home, "config", "config.toml"), "[defaults.t3]\nenabled = true\n\n[defaults.codex]\nenabled = false\n")
+    expect(JSON.parse(sbx(["profile", "add", "work", "--json"]).stdout).plugins).toEqual(["ssh", "codex", "claude", "lazyvim", "sleep"])
+    expect(JSON.parse(sbx(["profile", "ls", "--json"]).stdout).profiles[0].plugins).toEqual(["ssh", "codex", "claude", "lazyvim", "sleep"])
+  })
+
   test("--dry-run writes nothing", () => {
     const { sbx, home } = machine()
     const r = sbx(["profile", "add", "work", "--dry-run", "--json"])
@@ -77,6 +102,8 @@ describe("sbx profile add", () => {
       [["profile", "add", "x", "--provider", "nitro", "--ssh-key", "k"], 1, "--ssh-key is not for AWS Nitro"],
       [["profile", "add", "x", "--repo", "not a repo"], 1, "--repo is"],
       [["profile", "add", "x", "--bogus"], 2, "Unknown option"],
+      [["profile", "add", "x", "--plugins", "t3,vim"], 1, 'there is no plugin "vim" to choose here: --plugins takes codex, claude'],
+      [["profile", "add", "x", "--control", "--plugins", "t3"], 1, "--plugins is for a profile of your own"],
       [["profile", "add"], 1, "usage: sbx profile add NAME"],
     ]
     for (const [args, code, said] of cases) {
@@ -117,13 +144,18 @@ describe("the TUI's new profile", () => {
   test("asks the provider first, then only what that provider needs", () => {
     const action = newProfile([], found)
     expect(action.asks![0]!.label).toBe("Provider")
-    const modal = walk((label) => ({ Provider: "modal", Name: "dev", "Modal profile": "me", "Modal environment": "main", Repo: "acme/dev" })[label]!)
-    expect(modal.asked).toEqual(["Provider", "Name", "Modal profile", "Modal environment", "Repo"])
-    expect(modal.command).toEqual(["profile", "add", "dev", "--provider", "modal", "--modal-profile", "me", "--environment", "main", "--repo", "acme/dev"])
+    const modal = walk((label) => ({ Provider: "modal", Name: "dev", "Modal profile": "me", "Modal environment": "main", Repo: "acme/dev", Plugins: "codex,claude,lazyvim,sleep" })[label]!)
+    expect(modal.asked).toEqual(["Provider", "Name", "Modal profile", "Modal environment", "Repo", "Plugins"])
+    expect(modal.command).toEqual(["profile", "add", "dev", "--provider", "modal", "--modal-profile", "me", "--environment", "main", "--repo", "acme/dev", "--plugins", "codex,claude,lazyvim,sleep"])
     expect(modal.name).toBe("dev")
-    const nitro = walk((label) => ({ Provider: "nitro", Name: "aws", "AWS region": "us-west-2", "AWS profile": "", Repo: "" })[label]!)
-    expect(nitro.asked).toEqual(["Provider", "Name", "AWS region", "AWS profile", "Repo"])
-    expect(nitro.command).toEqual(["profile", "add", "aws", "--provider", "nitro", "--region", "us-west-2"])
+    const nitro = walk((label) => ({ Provider: "nitro", Name: "aws", "AWS region": "us-west-2", "AWS profile": "", Repo: "", Plugins: "" })[label]!)
+    expect(nitro.asked).toEqual(["Provider", "Name", "AWS region", "AWS profile", "Repo", "Plugins"])
+    expect(nitro.command).toEqual(["profile", "add", "aws", "--provider", "nitro", "--region", "us-west-2", "--plugins", ""])
+  })
+
+  test("its plugins start as sbx profile add has them without --plugins", () => {
+    const plugins = newProfile([], found).asks!.find((a) => a.label === "Plugins")!
+    expect(typeof plugins.choices === "object" && plugins.choices.checked).toEqual(["codex", "claude", "lazyvim", "sleep"])
   })
 
   test("an AWS sign-in named for every profile is the answer already, unless another is picked", () => {

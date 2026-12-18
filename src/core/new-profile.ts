@@ -8,6 +8,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { parse, stringify } from "smol-toml"
 import { CONFIG_DIR } from "./host.ts"
+import { DEFAULTS } from "./toml.ts"
 
 const home = () => process.env.HOME || homedir()
 
@@ -139,11 +140,46 @@ export const NEW_PROVIDERS: ReadonlyArray<NewProvider> = [
 
 export const newProvider = (id: string): NewProvider | undefined => NEW_PROVIDERS.find((p) => p.id === id)
 
+/** A plugin a new profile has on or off: as `--plugins` names it, and the setting that turns it on. */
+export interface NewPlugin {
+  readonly id: string
+  readonly about: string
+  readonly section: string
+  readonly key: string
+  /** On in a new profile when `--plugins` is not given. */
+  readonly on: boolean
+}
+
+/**
+ * What a new profile can have, and what it has unless told otherwise: the agents in a terminal
+ * and sleep, not the apps on this machine (T3, Rex). ssh, its network, is always on.
+ */
+export const NEW_PLUGINS: ReadonlyArray<NewPlugin> = [
+  { id: "codex", about: "OpenAI's Codex CLI", section: "codex", key: "enabled", on: true },
+  { id: "claude", about: "Claude Code", section: "claude", key: "enabled", on: true },
+  { id: "antigravity", about: "Google Antigravity: you sign in to it yourself, in the sandbox", section: "antigravity", key: "enabled", on: false },
+  { id: "opencode", about: "OpenCode, with the model providers you give it ([opencode.providers])", section: "opencode", key: "enabled", on: false },
+  { id: "lazyvim", about: "Neovim with LazyVim, and lazygit", section: "editor", key: "lazyvim", on: true },
+  { id: "t3", about: "a T3 server in the sandbox, paired with T3 Code on this machine", section: "t3", key: "enabled", on: false },
+  { id: "rex", about: "a Rex server in the sandbox, added to Rex on this machine", section: "rex", key: "enabled", on: false },
+  { id: "sleep", about: "it sleeps once nothing uses it, so it is not billed while idle", section: "sleep", key: "enabled", on: true },
+]
+
+/** `--plugins` as typed (comma-separated; empty for none), checked. */
+export const pluginsGiven = (text: string): string[] => {
+  const ids = text.split(/[\s,]+/).filter((id) => id && id !== "ssh")
+  const unknown = ids.find((id) => !NEW_PLUGINS.some((plugin) => plugin.id === id))
+  if (unknown) throw new Error(`there is no plugin ${JSON.stringify(unknown)} to choose here: --plugins takes ${NEW_PLUGINS.map((p) => p.id).join(", ")} (ssh, its network, is always on)`)
+  return NEW_PLUGINS.filter((plugin) => ids.includes(plugin.id)).map((plugin) => plugin.id)
+}
+
 export interface NewProfile {
   readonly name: string
   readonly provider: NewProvider
   /** The provider's section, as written. */
   readonly section: Record<string, string>
+  /** What it has on: ssh, then those of NEW_PLUGINS. */
+  readonly plugins: ReadonlyArray<string>
   readonly repo?: string
   /** What the person still has to do before its sandboxes can be made. */
   readonly notes: ReadonlyArray<string>
@@ -154,9 +190,18 @@ export interface NewProfile {
 /**
  * The profile from the answers given (by flag; a missing one is what this machine has, else the
  * field's fallback). Its network is plain ssh through the provider, which needs nothing more.
- * Throws, saying what to give, when an answer is missing or wrong.
+ * `plugins`: those of NEW_PLUGINS it has on (when not given, those `on`); a setting is written
+ * where it differs from sbx's defaults (the person's own [defaults] are kept out of it when it is
+ * added to their file, by `withImported`). Throws, saying what to give, when an answer is missing
+ * or wrong.
  */
-export const newProfile = (name: string, providerId: string | undefined, given: Record<string, string | undefined>, repo?: string): NewProfile => {
+export const newProfile = (
+  name: string,
+  providerId: string | undefined,
+  given: Record<string, string | undefined>,
+  repo?: string,
+  plugins: ReadonlyArray<string> = NEW_PLUGINS.filter((plugin) => plugin.on).map((plugin) => plugin.id),
+): NewProfile => {
   const provider = providerId === undefined ? NEW_PROVIDERS[0]! : newProvider(providerId)
   if (!provider) throw new Error(`there is no provider ${JSON.stringify(providerId)} to make a profile on: --provider is ${NEW_PROVIDERS.map((p) => p.id).join(", ")}`)
   const section: Record<string, string> = {}
@@ -171,8 +216,14 @@ export const newProfile = (name: string, providerId: string | undefined, given: 
   }
   const other = Object.keys(given).filter((flag) => given[flag] !== undefined && !provider.fields.some((f) => f.flag === flag))
   if (other.length) throw new Error(`--${other[0]} is not for ${provider.label}: it takes ${provider.fields.map((f) => `--${f.flag}`).join(", ")}`)
-  const toml = stringify({ profiles: { [name]: { [provider.id]: section, ssh: { enabled: true }, ...(repo ? { sandbox: { repo } } : {}) } } })
-  return { name, provider, section, ...(repo ? { repo } : {}), notes, toml }
+  const switches: Record<string, Record<string, boolean>> = {}
+  for (const plugin of NEW_PLUGINS) {
+    const on = plugins.includes(plugin.id)
+    if (on !== DEFAULTS[plugin.section]?.[plugin.key]) (switches[plugin.section] ??= {})[plugin.key] = on
+  }
+  const toml = stringify({ profiles: { [name]: { [provider.id]: section, ssh: { enabled: true }, ...switches, ...(repo ? { sandbox: { repo } } : {}) } } })
+  const has = ["ssh", ...NEW_PLUGINS.filter((plugin) => plugins.includes(plugin.id)).map((plugin) => plugin.id)]
+  return { name, provider, section, plugins: has, ...(repo ? { repo } : {}), notes, toml }
 }
 
 /** Every `--FLAG` a provider's field takes. */

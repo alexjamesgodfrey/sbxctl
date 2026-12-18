@@ -48,7 +48,8 @@ which of your AWS profiles (or 1Password accounts) reads the team's credentials;
 profile. A teammate's file whose profile names a control plane (`[control] url`) is signed in to
 right then. Each answer is a command: `sbx config import FILE` adds a teammate's
 profiles to yours, `sbx login URL` signs you in to a control plane (yours to run, in a browser), `sbx profile add NAME --provider exe --ssh-key FILE` makes one of your own
-(Modal when no provider is named; `N` in `sbx tui` does the same), `sbx config aws-profile P`
+(Modal when no provider is named; `N` in `sbx tui` does the same, with its plugins as boxes to check)
+with Codex, Claude, LazyVim and sleep, and T3, Rex and the others only when `--plugins` names them, `sbx config aws-profile P`
 names your AWS profile, once for every profile, `sbx profile default NAME`. A repo's own
 `.sbxctl/config.toml` works with no checkout of the repo: when it names its repo
 (`[profiles.NAME.sandbox] repo`) its sandboxes get that repo and run its `.sbxctl/setup.sh`

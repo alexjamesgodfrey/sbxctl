@@ -4,7 +4,7 @@
  * so nothing here runs anything, and a test can read off the exact arguments.
  */
 import { PROFILE_NAME_RULE, PROFILE_RE } from "../core/names.ts"
-import { type Field, NEW_PROVIDERS } from "../core/new-profile.ts"
+import { type Field, NEW_PLUGINS, NEW_PROVIDERS } from "../core/new-profile.ts"
 import type { Sandbox } from "../core/state.ts"
 import { parseTag, tagKey, tagsLine, tagsOf } from "../core/tags.ts"
 import type { ProfileInfo, Profiles } from "./state.ts"
@@ -37,6 +37,9 @@ export interface Ask {
 export interface Choices {
   options: Choice[]
   selected: string
+  /** Several are taken, not one: these start checked, space checks or unchecks the one under the
+   * cursor, and the answer is the checked values, comma-separated, in the options' order. */
+  checked?: ReadonlyArray<string>
 }
 
 export const choicesOf = (ask: Ask | undefined, answers: string[]): Choices | undefined =>
@@ -51,6 +54,8 @@ export interface Action {
   /** Over its prompts and its output: the label with what it acts on. */
   title: string
   effect: string
+  /** What it does once the answers so far are known, over its prompts; `effect` until then. */
+  effectFor?: (answers: string[]) => string
   confirm: Confirm
   asks?: Ask[]
   /** The CLI's arguments, without the program. */
@@ -113,7 +118,16 @@ const tag = (sandbox: Sandbox): Action => {
   })
 }
 
-const wake = (sandbox: Sandbox): Action =>
+/** What a first boot does: the repos it clones, and T3 only when the profile has it. Its
+ * plugins, when they are known, are named. */
+const firstBoot = (repos: ReadonlyArray<string>, plugins: ReadonlyArray<string> | undefined) =>
+  [
+    "builds its image",
+    repos.length ? `clones ${repos.join(", ")}` : "clones no repo",
+    ...(plugins?.includes("t3") ? ["starts T3 and pairs with T3 Code"] : []),
+  ].join(", ") + (plugins ? `. Its profile's plugins: ${plugins.join(", ") || "none"}` : "")
+
+const wake = (sandbox: Sandbox, plugins: ReadonlyArray<string> | undefined): Action =>
   on(sandbox.name, {
     id: "wake",
     key: "w",
@@ -125,7 +139,7 @@ const wake = (sandbox: Sandbox): Action =>
       : sandbox.status === "new"
         ? {
             label: "Boot",
-            effect: `Builds ${sandbox.name}'s image and boots it for the first time: clones the repo, starts T3 and pairs with T3 Code. It is billed while awake.`,
+            effect: `Boots ${sandbox.name} for the first time: ${firstBoot(sandbox.repo ? [sandbox.repo] : [], plugins)}. It is billed while awake.`,
           }
         : {
             label: "Create again",
@@ -189,8 +203,9 @@ const forceRemove = (name: string): Action =>
   })
 
 /** What can be done to a sandbox as it is now: nothing that its status rules out. */
-export const sandboxActions = (sandbox: Sandbox): Action[] => [
-  ...(sandbox.status === "awake" ? whileAwake(sandbox) : [wake(sandbox)]),
+/** `plugins`: its profile's, when that profile resolves, for what a first boot starts. */
+export const sandboxActions = (sandbox: Sandbox, plugins?: ReadonlyArray<string>): Action[] => [
+  ...(sandbox.status === "awake" ? whileAwake(sandbox) : [wake(sandbox, plugins)]),
   on(sandbox.name, {
     id: "plan",
     key: "a",
@@ -293,12 +308,19 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
   const providers = (profile: string | undefined) => usable.find((p) => p.name === profile)?.providers ?? []
   // Before a profile is chosen: whether any of them would be asked which provider.
   const several = usable.some((p) => p.providers.length > 1)
+  // Before it is chosen, the one the cursor starts on.
+  const chosen = (profile: string | undefined) => usable.find((p) => p.name === profile) ?? first
+  // What is typed, else the profile's own (also before the question is put).
+  const repos = (profile: string | undefined, typed: string | undefined) => (typed?.trim() || chosen(profile).defaultRepo || "").split(/\s+/).filter(Boolean)
+  const effectFor = ([, profile, , typed]: string[]) =>
+    `Creates a sandbox in ${chosen(profile).name} and boots it: ${firstBoot(repos(profile, typed), chosen(profile).plugins)}. It is billed while awake.`
   return {
     id: "new",
     key: "n",
     label: "New sandbox…",
     title: "New sandbox",
-    effect: "Creates a sandbox and boots it: builds its image, clones the repo, starts T3 and pairs with T3 Code. It is billed while awake.",
+    effect: effectFor([]),
+    effectFor,
     confirm: { kind: "yes" },
     asks: [
       {
@@ -340,6 +362,8 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
         label: "Branch",
         hint: "a branch to check out; empty takes the repo's default",
         pattern: /^\S*$/,
+        // No repo, no branch.
+        given: ([, profile, , typed]) => (repos(profile, typed).length ? undefined : ""),
       },
       {
         label: "Tags",
@@ -384,7 +408,7 @@ export const newProfile = (
     key: "N",
     label: "New profile…",
     title: "New profile",
-    effect: "Adds a profile of your own to your config.toml (keeping a copy of the file): where its sandboxes run and the credentials they are made with. Creates nothing with the provider; doctor then says what it still needs.",
+    effect: "Adds a profile of your own to your config.toml (keeping a copy of the file): where its sandboxes run, the credentials they are made with, and the plugins they have. Creates nothing with the provider; doctor then says what it still needs.",
     confirm: { kind: "yes" },
     asks: [
       {
@@ -421,11 +445,21 @@ export const newProfile = (
         hint: "owner/name or a git URL for its sandboxes; empty for none",
         pattern: /^\S*$/,
       },
+      {
+        label: "Plugins",
+        hint: "what its sandboxes have; ssh, how you reach them, is always on",
+        pattern: /^[\w,-]*$/,
+        choices: {
+          options: NEW_PLUGINS.map((plugin) => ({ value: plugin.id, label: `${plugin.id.padEnd(Math.max(...NEW_PLUGINS.map((p) => p.id.length)))}  ${plugin.about}` })),
+          selected: NEW_PLUGINS[0]!.id,
+          checked: NEW_PLUGINS.filter((plugin) => plugin.on).map((plugin) => plugin.id),
+        },
+      },
     ],
     command: ([provider, name, ...rest]) => {
-      const repo = rest.at(-1)!
+      const [repo, plugins] = rest.slice(-2)
       const flags = fields.flatMap(({ provider: of, field }, i) => (of === provider && rest[i] ? [`--${field.flag}`, rest[i]!] : []))
-      return ["profile", "add", name!, "--provider", provider!, ...flags, ...(repo ? ["--repo", repo] : [])]
+      return ["profile", "add", name!, "--provider", provider!, ...flags, ...(repo ? ["--repo", repo] : []), "--plugins", plugins ?? ""]
     },
     createsProfile: ([, name]) => name!,
   }

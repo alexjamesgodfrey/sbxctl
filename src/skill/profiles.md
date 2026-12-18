@@ -64,8 +64,16 @@ profile: give that profile the other provider ("Give a profile another provider"
 sbx profile add work --dry-run --json                 # Modal, with the active profile in ~/.modal.toml
 sbx profile add work --provider exe --ssh-key ~/.ssh/exe_dev_sbx --repo acme/api --json
 sbx profile add aws --provider nitro --region us-west-2 --json   # its AWS sign-in: the one `sbx config aws-profile` names, else one found on the machine
+sbx profile add app --plugins claude,t3,rex --json    # these plugins and ssh, no others
 sbx doctor -p work --json                             # what is still needed
 ```
+
+A new profile has Codex, Claude, LazyVim and sleep (and ssh, its network); T3, Rex, Antigravity
+and OpenCode only when `--plugins` names them. `--plugins` is the whole list, not what is added
+to those four: "with T3" is `--plugins codex,claude,lazyvim,sleep,t3`, and "without Codex"
+`--plugins claude,lazyvim,sleep`. One can be turned on or off later too, `sbx profile set NAME
+t3.enabled true`. `plugins` in the output is what it has. T3 (`t3`) is what puts a sandbox in T3
+Code on this machine, paired on `sbx up`; `t3_link` is something else (`sbx skill show config`).
 
 The first profile becomes the default; `--default` makes a later one the default. `settings` in
 the output is what was written to the provider's section, defaults included. A missing sign-in

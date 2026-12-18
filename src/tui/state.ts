@@ -59,6 +59,8 @@ export interface Modal extends Field {
   answers: string[]
   /** The option under the cursor, where there are options. */
   pick: number
+  /** Where several options are taken: the values checked so far. */
+  checked?: string[]
   error?: string
 }
 
@@ -164,11 +166,17 @@ const creating = (state: TuiState): Action[] => {
 
 const adding = (state: TuiState): Action => newProfile(state.profiles?.profiles.map((p) => p.name) ?? [])
 
+/** A sandbox's actions, with its profile's plugins when that profile resolves. */
+const actionsOf = (state: TuiState, sandbox: Sandbox) => {
+  const profile = state.profiles?.profiles.find((p) => p.name === sandbox.profile)
+  return sandboxActions(sandbox, profile && !("error" in profile) ? profile.plugins : undefined)
+}
+
 /** The actions listed under an open sandbox or profile, for the cursor. */
 export const itemActions = (state: TuiState): Action[] => {
   const sandbox = state.screen.name === "sandbox" ? subject(state) : undefined
   const profile = state.screen.name === "profile" ? subjectProfile(state) : undefined
-  return sandbox ? sandboxActions(sandbox) : profile ? profileActions(profile) : []
+  return sandbox ? actionsOf(state, sandbox) : profile ? profileActions(profile) : []
 }
 
 /** Every action a single key starts on this screen. */
@@ -180,7 +188,7 @@ export const keyActions = (state: TuiState): Action[] => {
       const made = creating(state)
       // With no profile yet to make a sandbox in: the way to one.
       const first = !made.length && state.profiles && state.screen.name === "sandboxes" ? [adding(state)] : []
-      return [...(sandbox ? sandboxActions(sandbox) : []), ...made, ...first]
+      return [...(sandbox ? actionsOf(state, sandbox) : []), ...made, ...first]
     }
     case "profiles":
     case "profile": {
@@ -372,7 +380,8 @@ const begin = (modal: Modal, previous?: string) => {
   modal.buffer = choices ? "" : (previous ?? ask.prefill?.(modal.answers) ?? "")
   modal.caret = modal.buffer.length
   const values = choices?.options.map((option) => option.value) ?? []
-  modal.pick = Math.max(0, values.indexOf(previous ?? choices?.selected ?? ""))
+  modal.checked = choices?.checked ? (previous !== undefined ? previous.split(",").filter(Boolean) : [...choices.checked]) : undefined
+  modal.pick = Math.max(0, values.indexOf(modal.checked ? choices!.selected : (previous ?? choices?.selected ?? "")))
 }
 
 /** Answer, without putting them, the questions that the answers so far leave nothing to ask about. */
@@ -444,7 +453,14 @@ const modalKey = (state: TuiState, modal: Modal, key: Key): Effect => {
           ? 1
           : 0
     modal.pick = (modal.pick + step + options.length) % options.length
-    return key.name === "return" ? answer(state, modal, options[modal.pick]!.value) : NONE
+    const checked = modal.checked
+    if (checked && (key.name === "space" || key.sequence === " ")) {
+      const value = options[modal.pick]!.value
+      modal.checked = checked.includes(value) ? checked.filter((one) => one !== value) : [...checked, value]
+      return NONE
+    }
+    if (key.name !== "return") return NONE
+    return answer(state, modal, checked ? options.flatMap((option) => (checked.includes(option.value) ? [option.value] : [])).join(",") : options[modal.pick]!.value)
   }
   if (ask) {
     if (key.name !== "return") {
