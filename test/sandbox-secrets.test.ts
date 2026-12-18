@@ -536,6 +536,34 @@ describe("sbx secret migrate", () => {
     expect(got.others).toEqual(["modal-token", "other-app"])
   })
 
+  test("a provider that can't list what it keeps is asked, name by name, about every name the store and the others know", async () => {
+    const store = memoryStore({ "sbx-github-ada": { SBX_GH_TOKEN_ADA: "github_pat_new" }, "unused-team-thing": { X: "1" } })
+    const removed: string[] = []
+    const modal = { "p.bo.linear": { KEY: "1" }, "modal-token": { T: "x" } }
+    // exe's vault: no list, only has/read/remove; it keeps one copy only it had.
+    const vault: Record<string, Record<string, string>> = { "sbx-github-ada": { SBX_GH_TOKEN_ADA: "gho_old" }, "p.bo.linear": { KEY: "1" }, "sbx-edge-ca": { SBX_CA_KEY: "k" }, "modal-token": { T: "y" } }
+    const asked: string[] = []
+    const exe = {
+      name: "exe",
+      within: async <A,>(use: (copies: import("../src/core/migrate-secrets.ts").ProviderCopies) => Promise<A>) =>
+        use({ has: async (n) => (asked.push(n), n in vault), read: async (n) => vault[n]!, remove: async (n) => (removed.push(`exe:${n}`), delete vault[n], true) }),
+    }
+    // exe first: it is still asked after the providers that can list.
+    const done = await migrateSecrets({ store, providers: [exe, provider("modal", modal, removed)], whose, dryRun: false })
+    expect(done.unlisted).toEqual([])
+    expect(done.secrets.map((s) => [s.name, s.action, s.providers])).toEqual([
+      ["p.bo.linear", "moved", ["modal", "exe"]],
+      ["sbx-github-ada", "in store", ["exe"]],
+    ])
+    // Only sbx's names are asked about (never another app's), and what it alone had stays unknown.
+    expect(asked.sort()).toEqual(["p.bo.linear", "sbx-github-ada"])
+    expect(Object.keys(vault).sort()).toEqual(["modal-token", "sbx-edge-ca"])
+    expect(store.kept["sbx-github-ada"]).toEqual({ SBX_GH_TOKEN_ADA: "github_pat_new" })
+    // One that can neither list nor say is reported, as before.
+    const mute = { name: "mute", within: async <A,>(use: (c: import("../src/core/migrate-secrets.ts").ProviderCopies) => Promise<A>) => use({ read: async () => ({}) }) }
+    expect((await migrateSecrets({ store, providers: [mute], whose, dryRun: true })).unlisted).toEqual(["mute"])
+  })
+
   test("a copy that can't be read is left where it was, and said", async () => {
     const store = memoryStore()
     const broken = { name: "modal", within: async <A,>(use: (c: import("../src/core/migrate-secrets.ts").ProviderCopies) => Promise<A>) => use({ list: async () => ["p.ada.x"], read: async () => { throw new Error("no access") }, remove: async () => true }) }
