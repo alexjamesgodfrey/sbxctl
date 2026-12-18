@@ -13,6 +13,8 @@
 export interface ProviderCopies {
   /** Every secret it keeps; left out by one that can't say. */
   readonly list?: () => Promise<ReadonlyArray<string>>
+  /** Whether it keeps one: how one that can't list is asked, name by name. */
+  readonly has?: (name: string) => Promise<boolean>
   readonly read: (name: string) => Promise<Readonly<Record<string, string>>>
   /** Left out by one that can't take a secret away. */
   readonly remove?: (name: string) => Promise<boolean>
@@ -31,6 +33,9 @@ export interface MigrateInput {
     readonly read: (name: string) => Promise<Readonly<Record<string, string>> | null>
     readonly forget?: (name: string) => void
     readonly put: (name: string, values: Readonly<Record<string, string>>) => Promise<void>
+    /** What it keeps: the names a provider that can't list is asked about, with the ones the
+     * providers that can listed. */
+    readonly list?: () => Promise<ReadonlyArray<string>>
   }
   readonly providers: ReadonlyArray<MigrateProvider>
   /** Whose a secret is when it is sbx's ("team" or "person"); null: not sbx's, left alone. */
@@ -72,7 +77,9 @@ export interface MigrateReport {
   readonly leftAlone: number
   /** Their names (another profile on the same provider may use one: migrating it moves it). */
   readonly others: ReadonlyArray<string>
-  /** Providers that can't list what they keep, so nothing of theirs was moved. */
+  /** Providers that can neither list what they keep nor say whether they keep one, so nothing of
+   * theirs was moved. (One that can say is asked about every name the store and the other
+   * providers know.) */
   readonly unlisted: ReadonlyArray<string>
 }
 
@@ -85,60 +92,78 @@ export const migrateSecrets = async (input: MigrateInput): Promise<MigrateReport
   // One provider at a time, each while it is open: the first that has a secret fills the store
   // (they hold the same, written together by `sbx secret set`), and every copy is taken away once
   // the store has it.
-  for (const provider of input.providers) {
-    await provider.within(async (copies) => {
-      if (!copies.list) {
-        unlisted.push(provider.name)
-        return
-      }
-      for (const name of await copies.list()) {
-        const whose = input.whose(name)
-        if (whose === null) {
-          others.add(name)
-          continue
+  // A provider that can't list what it keeps (exe's vault) is asked, once the others have been,
+  // about every name the store and they know.
+  const known = new Set<string>()
+  const later: MigrateProvider[] = []
+  for (const [pass, providers] of [[1, input.providers], [2, later]] as const) {
+    for (const provider of providers) {
+      await provider.within(async (copies) => {
+        let names: ReadonlyArray<string>
+        if (copies.list) names = await copies.list()
+        else if (copies.has && pass === 1) {
+          later.push(provider)
+          return
+        } else if (copies.has) {
+          const has = copies.has
+          const asked = [...new Set([...(input.store.list ? await input.store.list() : []), ...known])].filter((name) => input.whose(name) !== null).sort()
+          const kept: string[] = []
+          for (const name of asked) if (await has(name)) kept.push(name)
+          names = kept
+        } else {
+          unlisted.push(provider.name)
+          return
         }
-        const one = byName.get(name) ?? { whose, providers: [], removed: [] }
-        byName.set(name, one)
-        one.providers.push(provider.name)
-        if (one.error) continue
-        try {
-          const inStore = await input.store.has(name)
-          const removing = Boolean(copies.remove) && !input.keepCopies
-          let dropped: string | null = null
-          if (!inStore && input.drop?.applies(name)) {
-            dropped = input.drop.why(name, await copies.read(name))
-            if (dropped) one.reason ??= dropped
-          }
-          if (input.dryRun) {
-            one.action ??= dropped ? "would drop" : inStore ? "would keep the store's" : "would move"
-            if (removing) one.removed.push(provider.name)
+        for (const name of names) {
+          known.add(name)
+          const whose = input.whose(name)
+          if (whose === null) {
+            others.add(name)
             continue
           }
-          if (dropped) one.action ??= "dropped"
-          else if (!inStore) {
-            const values = await copies.read(name)
-            if (!Object.keys(values).length) throw new Error(`${provider.name}'s copy has no keys`)
-            await input.store.put(name, values)
-            one.action ??= "moved"
-          } else one.action ??= "in store"
-          if (removing && copies.remove) {
-            const kept = dropped ? null : await input.store.read(name)
-            await copies.remove(name)
-            // A store where the provider keeps its own (the same prefix): taking the copy away took
-            // the store's. It is put back, and nothing more is taken away.
-            input.store.forget?.(name)
-            if (kept && !(await input.store.has(name))) {
-              await input.store.put(name, kept)
-              throw new Error(`the store and ${provider.name} keep ${name} in the same place (sandbox_secrets.prefix is where ${provider.name} keeps its own): it was put back, and no copy is taken away`)
+          const one = byName.get(name) ?? { whose, providers: [], removed: [] }
+          byName.set(name, one)
+          one.providers.push(provider.name)
+          if (one.error) continue
+          try {
+            const inStore = await input.store.has(name)
+            const removing = Boolean(copies.remove) && !input.keepCopies
+            let dropped: string | null = null
+            if (!inStore && input.drop?.applies(name)) {
+              dropped = input.drop.why(name, await copies.read(name))
+              if (dropped) one.reason ??= dropped
             }
-            one.removed.push(provider.name)
+            if (input.dryRun) {
+              one.action ??= dropped ? "would drop" : inStore ? "would keep the store's" : "would move"
+              if (removing) one.removed.push(provider.name)
+              continue
+            }
+            if (dropped) one.action ??= "dropped"
+            else if (!inStore) {
+              const values = await copies.read(name)
+              if (!Object.keys(values).length) throw new Error(`${provider.name}'s copy has no keys`)
+              await input.store.put(name, values)
+              one.action ??= "moved"
+            } else one.action ??= "in store"
+            if (removing && copies.remove) {
+              const kept = dropped ? null : await input.store.read(name)
+              await copies.remove(name)
+              // A store where the provider keeps its own (the same prefix): taking the copy away took
+              // the store's. It is put back, and nothing more is taken away.
+              input.store.forget?.(name)
+              if (kept && !(await input.store.has(name))) {
+                await input.store.put(name, kept)
+                throw new Error(`the store and ${provider.name} keep ${name} in the same place (sandbox_secrets.prefix is where ${provider.name} keeps its own): it was put back, and no copy is taken away`)
+              }
+              one.removed.push(provider.name)
+            }
+          } catch (cause) {
+            one.action = "failed"
+            one.error = text(cause)
           }
-        } catch (cause) {
-          one.action = "failed"
-          one.error = text(cause)
         }
-      }
-    })
+      })
+    }
   }
   const secrets = [...byName]
     .sort(([a], [b]) => a.localeCompare(b))

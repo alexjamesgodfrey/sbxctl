@@ -3195,6 +3195,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
                   try: () =>
                     use({
                       ...(copies.list ? { list: () => run(copies.list!) } : {}),
+                      ...(copies.has ? { has: (name: string) => run(copies.has!(name)) } : {}),
                       read: (name: string) => run(copies.read(name)),
                       ...(copies.remove ? { remove: (name: string) => run(copies.remove!(name)) } : {}),
                     }),
