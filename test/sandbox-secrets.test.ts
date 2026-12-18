@@ -225,7 +225,22 @@ describe("what the control plane hands an edge", () => {
     expect(Object.keys(waking.body.secrets ?? {}).sort()).toEqual(["p.ada.linear", "sbx-edge-ca", "sbx-github-ada"])
     // The clocks of the machine that slept it and the one that signed may differ a little.
     expect((await answerSecretFetch({ claims: claims({ iat: 1_998 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000.5 } })).status).toBe(200)
-    expect((await answerSecretFetch({ claims: claims({ iat: 0 }), profile, sandbox: { owner: "ada", status: "crashed", sleptAt: null } })).status).toBe(200)
+    expect((await answerSecretFetch({ claims: claims({ iat: 0 }), profile, sandbox: { owner: "ada", status: "new", sleptAt: null } })).status).toBe(200)
+  })
+
+  test("only awake, new or waking: never another status, nor asleep with no time of sleep or an older token", async () => {
+    for (const status of ["failed", "crashed", "gone"]) {
+      const got = await answerSecretFetch({ claims: claims({ iat: 3_000 }), profile, sandbox: { owner: "ada", status, sleptAt: 2_000 } })
+      expect(got.status).toBe(403)
+      expect(got.body.error).toContain(`is ${status}`)
+    }
+    const unknown = await answerSecretFetch({ claims: claims({ iat: 3_000 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: null } })
+    expect(unknown.status).toBe(403)
+    expect(unknown.body.error).toContain("not since when")
+    expect((await answerSecretFetch({ claims: claims({ iat: 3_000 }), profile, sandbox: { owner: "ada", status: "asleep" } })).status).toBe(403)
+    const older = await answerSecretFetch({ claims: claims({ iat: 1_000 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000 } })
+    expect(older.status).toBe(403)
+    expect(older.body.error).toContain("before it last went to sleep")
   })
 
   test("nothing to a sandbox that is gone, a token of a boot before its last sleep, a token that isn't the edge's, or none", async () => {
