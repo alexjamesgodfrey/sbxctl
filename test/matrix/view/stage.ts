@@ -9,10 +9,10 @@
 import type { CellPlugin, CheckResult } from "../events.ts"
 import type { Assets } from "./assets.ts"
 import { isLive, statusWord, type CellTrack, type RunModel } from "./model.ts"
+import { H, W, type Layout, type Rect } from "./layout.ts"
 import { easeInOut, easeOut, filmTime, type Scene, type Timeline } from "./timeline.ts"
 
-export const W = 1920
-export const H = 1080
+export { H, hitTest, layoutOf, W, type Layout, type Rect } from "./layout.ts"
 
 export const SANS = `"Inter Matrix", Inter, system-ui, sans-serif`
 export const MONO = `"Matrix Mono", "SF Mono", Menlo, monospace`
@@ -60,66 +60,6 @@ const ACCENT: Record<string, string> = {
   modal: "#62de61", nitro: "#ff9900", exe: "#e5e7eb",
 }
 const PLATFORM_LAYERS: Record<string, string> = { base: "#3b3b42", node: "#4a4a52", "cli-tools": "#585861", "sbx-nfs": "#3b3b42" }
-
-export interface Rect {
-  readonly x: number
-  readonly y: number
-  readonly w: number
-  readonly h: number
-}
-
-export interface Layout {
-  readonly tiles: ReadonlyMap<string, Rect>
-  readonly providers: ReadonlyMap<string, Rect>
-}
-
-/**
- * Each provider is a block: its name in a narrow column down the left, its stacks four to a row
- * beside it. Two blocks to a row when there are up to four providers.
- */
-export const layoutOf = (model: RunModel): Layout => {
-  const providers = model.info.providers
-  const stacks = model.info.stacks
-  const cols = 4
-  const rowsPerBlock = Math.max(1, Math.ceil(stacks.length / cols))
-  const perRow = providers.length <= 1 ? 1 : providers.length <= 4 ? 2 : 3
-  const blockRows = Math.ceil(providers.length / perRow)
-  const area = { x: 64, y: 158, w: W - 128, h: H - 158 - 46 }
-  const gap = 14
-  const gx = 46
-  const gy = 34
-  /** The provider's column, as a part of a tile's width. */
-  const pw = 0.62
-  let tw = (area.w - perRow * cols * gap - (perRow - 1) * gx) / (perRow * (cols + pw))
-  let th = (area.h - blockRows * (rowsPerBlock - 1) * gap - (blockRows - 1) * gy) / (blockRows * rowsPerBlock)
-  tw = Math.min(tw, th * 1.75)
-  th = Math.min(th, tw / 1.3)
-  const blockW = pw * tw + cols * (tw + gap)
-  const blockH = rowsPerBlock * th + (rowsPerBlock - 1) * gap
-  const gridW = perRow * blockW + (perRow - 1) * gx
-  const gridH = blockRows * blockH + (blockRows - 1) * gy
-  const x0 = area.x + (area.w - gridW) / 2
-  const y0 = area.y + (area.h - gridH) / 2
-  const tiles = new Map<string, Rect>()
-  const provs = new Map<string, Rect>()
-  providers.forEach((p, pi) => {
-    const bx = x0 + (pi % perRow) * (blockW + gx)
-    const by = y0 + Math.floor(pi / perRow) * (blockH + gy)
-    provs.set(p.id, { x: bx, y: by, w: pw * tw, h: blockH })
-    stacks.forEach((s, si) =>
-      tiles.set(`${p.id}/${s.id}`, { x: bx + pw * tw + gap + (si % cols) * (tw + gap), y: by + Math.floor(si / cols) * (th + gap), w: tw, h: th }),
-    )
-  })
-  return { tiles, providers: provs }
-}
-
-/** Where a point of the stage is: a cell, a provider, or nothing. */
-export const hitTest = (layout: Layout, x: number, y: number): { kind: "cell" | "provider"; id: string } | undefined => {
-  const inside = (r: Rect) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
-  for (const [id, r] of layout.tiles) if (inside(r)) return { kind: "cell", id }
-  for (const [id, r] of layout.providers) if (inside(r)) return { kind: "provider", id }
-  return undefined
-}
 
 export interface Draw {
   readonly ctx: CanvasRenderingContext2D
@@ -319,9 +259,12 @@ const drawProviderTile = (d: Draw, providerId: string, r: Rect) => {
   if (!p) return
   const cx = r.x + r.w / 2
   const size = Math.min(54, r.w * 0.5)
-  const top = r.y + r.h / 2 - 34
+  // A run that doesn't know the provider's capabilities (one on a control plane) shows none.
+  const known = p.capabilities.length > 0
+  const top = r.y + r.h / 2 - (known ? 34 : 18)
   chip(d, p.mark, cx, top, size)
   write(ctx, fit(ctx, p.name, r.w, sans(17, 600)), cx, top + size / 2 + 28, sans(17, 600), C.text, "center")
+  if (!known) return
   // The capabilities it has, lit, out of every one there is: two rows, to fit the column.
   const dot = 6
   const gap = 6
@@ -500,17 +443,29 @@ const drawHeader = (d: Draw, scene: Scene) => {
   }
 }
 
+/** Draws a tile at the size it is drawn at, scaled up to where it is on the stage. */
+const scaled = (d: Draw, r: Rect, draw: (d: Draw, r: Rect) => void) => {
+  const k = d.layout.scale
+  if (k === 1) return draw(d, r)
+  d.ctx.save()
+  d.ctx.translate(r.x, r.y)
+  d.ctx.scale(k, k)
+  // Marks are rasterized for the pixels they cover.
+  draw({ ...d, scale: d.scale * k }, { x: 0, y: 0, w: r.w / k, h: r.h / k })
+  d.ctx.restore()
+}
+
 const drawGrid = (d: Draw, scene: Scene) => {
-  for (const [id, r] of d.layout.providers) drawProviderTile(d, id, r)
+  for (const [id, r] of d.layout.providers) scaled(d, r, (dd, rr) => drawProviderTile(dd, id, rr))
   for (const id of d.model.info.ids) {
     const r = d.layout.tiles.get(id)
     const cell = d.model.cells.get(id)
-    if (r && cell) drawTile(d, scene, cell, r)
+    if (r && cell) scaled(d, r, (dd, rr) => drawTile(dd, scene, cell, rr))
   }
   // Tiles of stacks this run doesn't have.
   for (const [id, r] of d.layout.tiles) {
     if (d.model.cells.has(id)) continue
-    round(d.ctx, r, 11)
+    round(d.ctx, r, 11 * d.layout.scale)
     d.ctx.fillStyle = "#0f0f10"
     d.ctx.fill()
   }
