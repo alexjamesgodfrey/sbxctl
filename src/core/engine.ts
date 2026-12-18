@@ -23,7 +23,7 @@ import type {
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type PreparedInstance, type ProviderInstance } from "./provider.ts"
 import { isGitCloneMode, LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, secretOwner, VOLUME_NAME_RE, type EgressRule, type VolumeMountSpec } from "./plugin.ts"
-import { sealEdgeSecrets, type SecretWhose } from "../control/sandbox-token.ts"
+import { EDGE_BOOT_NOTE, sealEdgeSecrets, verifySandboxToken, type SecretWhose } from "../control/sandbox-token.ts"
 import { originOf } from "./repo.ts"
 import {
   effectiveResourcesOf,
@@ -38,7 +38,7 @@ import {
 import { emitControlBootEvent, emitControlCreated, runWithQuietStdout, served, servedAdmin, type PersonInfo } from "./served.ts"
 import { account, finishing, makeSharing, mcpServersFor, me, sandboxVisibleToCurrentCaller } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
-import type { Kind, Sandbox, Store } from "./state.ts"
+import type { Kind, Patch, Sandbox, Store } from "./state.ts"
 import { MAX_TAGS, RESERVED_SYSTEM_TAGS, tagsOf, type Tags } from "./tags.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
@@ -465,6 +465,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const notes = (name: string) => store.plugin(name, "core")
     const clearBoot = (name: string) => {
       if (notes(name).get().boot !== undefined) notes(name).set({ boot: undefined })
+    }
+    /** The sandbox stopped (asleep, crashed, a wake undone): its edge's boot ends with it, and no
+     * edge token of it is answered any more (EDGE_BOOT_NOTE). Null, not left out: a record that
+     * never had one is from before it was kept. */
+    const stopped = (name: string, patch: Patch) => {
+      store.update(name, patch)
+      if (typeof notes(name).get()[EDGE_BOOT_NOTE] === "string") notes(name).set({ [EDGE_BOOT_NOTE]: null })
     }
 
     const seen = new Set<string>()
@@ -1142,14 +1149,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         if ("snapshot" in left) {
           const older = keep(now, left.snapshot)
-          store.update(sandbox.name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
+          stopped(sandbox.name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
           clearBoot(sandbox.name)
           yield* prune(sandbox.name, older)
           say(`${sandbox.name} went to sleep by itself (snapshot ${left.snapshot})`)
         } else {
           const why = left.none ? ` (${left.none})` : ""
           say(`${sandbox.name}: its instance stopped without leaving a snapshot${why}; ${now.snapshotId ? "the last one is what it wakes from" : "there is none to wake from"}`)
-          store.update(sandbox.name, { status: now.snapshotId ? "asleep" : "crashed", instanceId: null })
+          stopped(sandbox.name, { status: now.snapshotId ? "asleep" : "crashed", instanceId: null })
           clearBoot(sandbox.name)
         }
         return store.get(sandbox.name)!
@@ -1658,6 +1665,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const from = !firstBoot ? undefined : (options.scratch?.image ?? (yield* memoizedStartSpec()))
         const spec = yield* sandboxSpec(sandbox, flags)
         const bootId = randomBytes(6).toString("hex")
+        // With the one store of sandbox secrets, the boot its edge's token is for is the sandbox's
+        // current one, recorded (and published) before the provider makes the instance: the
+        // control plane answers that token only, from the moment the edge starts, and no other.
+        if (profile.secretStore) {
+          const edgeToken = spec.sidecars.find((side) => side.name === "edge")?.env?.SBX_EDGE_TOKEN
+          const edgeBoot = edgeToken ? verifySandboxToken(edgeToken)?.bootId : undefined
+          if (edgeBoot) {
+            notes(name).set({ [EDGE_BOOT_NOTE]: edgeBoot })
+            yield* sharing.flush(name)
+          }
+        }
         const useStdinBoot = Boolean(provider.supportsStdinBoot)
         say(`${fresh ? "waking" : firstBoot ? "creating" : "waking"} ${name}${fresh ? " from the profile's image" : ""}`)
         const beforeWake = { status: sandbox.status, instanceId: sandbox.instanceId, wokeAt: sandbox.wokeAt }
@@ -1708,6 +1726,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                     yield* Effect.ignore(firstBoot ? (createdInstance.destroy ?? createdInstance.terminate) : createdInstance.terminate)
                   }
                   if (createdInstance && createdLocally && options.snapshot === undefined) store.delete(name)
+                  // A wake that failed: its edge's boot is not the sandbox's.
+                  else if (store.get(name)) stopped(name, {})
                 }),
           ),
         )
@@ -1825,7 +1845,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                       yield* Effect.ignore(firstBoot ? (instance.destroy ?? instance.terminate) : instance.terminate)
                       const latest = store.get(name)
                       if (latest && latest.instanceId === instance.id) {
-                        store.update(name, { status: latest.snapshotId ? "asleep" : "crashed", instanceId: null })
+                        stopped(name, { status: latest.snapshotId ? "asleep" : "crashed", instanceId: null })
                         clearBoot(name)
                         if (!provider.noExitSnapshotOnTerminate && !firstBoot) {
                           notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
@@ -1856,7 +1876,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               yield* Effect.ignore(firstBoot ? (instance.destroy ?? instance.terminate) : instance.terminate)
               if (createdLocally && options.snapshot === undefined) store.delete(name)
               else {
-                store.update(name, beforeWake)
+                stopped(name, beforeWake)
                 clearBoot(name)
               }
             }),
@@ -2085,7 +2105,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // restores this snapshot and not an older one.
         const older = keep(sandbox, snapshot)
         yield* finishing(trackProgress("stopping instance", () => instance.terminate))
-        store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
+        stopped(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
         notes(name).set({ stopping: undefined })
         clearBoot(name)
         if (!provider.noExitSnapshotOnTerminate) {
@@ -2542,13 +2562,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   if (!provider.noExitSnapshotOnTerminate) {
                     notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
                   }
-                  store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
+                  stopped(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
                   clearBoot(name)
                 } else if (sandbox.status === "awake") {
                   if (sandbox.instanceId && !provider.noExitSnapshotOnTerminate) {
                     notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), sandbox.instanceId] })
                   }
-                  store.update(name, { status: "asleep", instanceId: null })
+                  stopped(name, { status: "asleep", instanceId: null })
                   clearBoot(name)
                 }
                 sandbox = store.get(name)!
@@ -3272,7 +3292,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (!provider.noExitSnapshotOnTerminate && sandbox.snapshotId) {
           notes(sandbox.name).set({ leftovers: [...((notes(sandbox.name).get().leftovers as string[] | undefined) ?? []), stuckId] })
         }
-        store.update(sandbox.name, { status: sandbox.snapshotId ? "asleep" : "crashed", instanceId: null })
+        stopped(sandbox.name, { status: sandbox.snapshotId ? "asleep" : "crashed", instanceId: null })
         clearBoot(sandbox.name)
         const mins = Math.max(1, Math.round((now - boot.at) / 60))
         const reason = `boot timed out after ${mins}m without reaching ready`

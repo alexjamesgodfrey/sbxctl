@@ -841,8 +841,10 @@ prefix = "sbx/store/"  # each secret is sbx/store/NAME; the control plane's role
   by the edge itself, so the edge's CA must sign for their hosts: `sbx doctor` says when to
   `sbx init --rotate-ca`. On AWS Nitro the node proxy does the same.
 - **A sandbox acts as its maker only.** On every fetch the control plane checks the edge's token,
-  that the sandbox is still there and the token is its current boot's (signed since it last went
-  to sleep: a waking sandbox's edge is answered before its record says awake), that each secret is one its spec named, the maker's
+  that the sandbox is still there, awake or waking, and that the token is its current boot's (each
+  wake records its boot before the instance is made, and every way a sandbox stops clears it: an
+  earlier boot's token, a removed sandbox's of the same name or a given-up wake's is refused), that
+  each secret is one its spec named, the maker's
   own or the team's and never another person's, and that the maker may still use the profile. A
   sandbox made for a delegator is given none of a person's. Someone let in to another's sandbox is
   given nothing of their own there, and the edge tells them to use a sandbox of their own.

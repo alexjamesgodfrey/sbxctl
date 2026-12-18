@@ -71,7 +71,7 @@ class World:
 
     async def upstream(self, request: web.Request) -> web.Response:
         auth = request.headers.get("Authorization")
-        self.seen.append({"auth": auth, "path": request.path_qs})
+        self.seen.append({"auth": auth, "path": request.path_qs, "host": request.headers.get("Host")})
         if auth in self.refuse:
             return web.Response(status=401, text="bad credentials")
         return web.json_response({"ok": True}, headers={"github-authentication-token-expiration": "2000-01-01 00:00:00 UTC"})
@@ -245,6 +245,17 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
             status, said = await self.send_raw(target, host, "Bearer sbx-gh-ada")
             self.assertEqual(status, 400, (target, host, said))
         self.assertEqual(self.world.seen, [])
+        # A Host with a port other than the edge's own: refused, not sent on as it was.
+        for host in ["api.github.com:1@evil.example", "api.github.com:8443", "api.github.com:"]:
+            status, said = await self.send_raw("/user", host, "Bearer sbx-gh-ada")
+            self.assertEqual(status, 400, (host, said))
+        self.assertEqual(self.world.seen, [])
+        # :443 is the edge's, and the Host sent on is the one checked.
+        status, _ = await self.send_raw("/user", "API.GitHub.com:443", "Bearer sbx-gh-ada")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.world.seen[-1]["host"], "api.github.com:443")
+        status, _ = await self.send_raw("/user", "api.github.com", "Bearer sbx-gh-ada")
+        self.assertEqual(self.world.seen[-1]["host"], "api.github.com")
         # A path is sent as it is, to the host it names.
         status, _ = await self.send_raw("//evil.example/user", "api.github.com", "Bearer sbx-gh-ada")
         self.assertEqual(status, 200)

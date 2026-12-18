@@ -217,39 +217,70 @@ describe("what the control plane hands an edge", () => {
     expect(untrusted.body.error).toContain("no longer a delegator")
   })
 
-  test("a waking sandbox's edge is answered before its record says it is awake", async () => {
-    // The edge starts with the instance; the wake records it awake only once the provider has
-    // made it. Its token was signed as the wake began, after the last sleep.
-    const waking = await answerSecretFetch({ claims: claims({ iat: 2_010 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000 } })
+  // The claims' boot is "b".
+  test("the token answered is the current boot's, recorded as the wake begins", async () => {
+    // Waking: the edge starts with the instance, and the record says asleep until the provider
+    // has made it; the wake recorded its boot first.
+    const waking = await answerSecretFetch({ claims: claims(), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000, edgeBoot: "b" } })
     expect(waking.status).toBe(200)
     expect(Object.keys(waking.body.secrets ?? {}).sort()).toEqual(["p.ada.linear", "sbx-edge-ca", "sbx-github-ada"])
+    expect((await answerSecretFetch({ claims: claims(), profile, sandbox: { owner: "ada", status: "awake", edgeBoot: "b" } })).status).toBe(200)
+    // Restored to a snapshot it never slept into, then woken: no time of sleep, and its boot.
+    expect((await answerSecretFetch({ claims: claims(), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: null, edgeBoot: "b" } })).status).toBe(200)
+    // An earlier boot's token, awake or waking, whenever it was signed.
+    for (const status of ["awake", "asleep"]) {
+      const old = await answerSecretFetch({ claims: claims({ iat: 9e9 }), profile, sandbox: { owner: "ada", status, sleptAt: 2_000, edgeBoot: "later" } })
+      expect(old.status).toBe(403)
+      expect(old.body.error).toContain("not of api's current boot")
+    }
+  })
+
+  test("a wake given up on (reaped, failed) or a sandbox at rest is given nothing, whenever its record says it slept", async () => {
+    // Reaped while stuck: the record says asleep (with no new time of sleep) and its boot is
+    // cleared, though the old instance may still run.
+    const reaped = await answerSecretFetch({ claims: claims({ iat: 3_000 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000, edgeBoot: null } })
+    expect(reaped.status).toBe(403)
+    expect(reaped.body.error).toContain("no wake in flight")
+    expect((await answerSecretFetch({ claims: claims({ iat: 3_000 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: null, edgeBoot: null } })).status).toBe(403)
+  })
+
+  test("a sandbox removed and made again with the same name does not answer the old one's token", async () => {
+    // Made again, not booted yet: no boot recorded, but made after the token was signed.
+    const remade = await answerSecretFetch({ claims: claims({ iat: 1_000 }), profile, sandbox: { owner: "ada", status: "new", createdAt: 5_000 } })
+    expect(remade.status).toBe(403)
+    expect(remade.body.error).toContain("since removed")
+    // Booted: its own boot.
+    expect((await answerSecretFetch({ claims: claims({ iat: 9e9 }), profile, sandbox: { owner: "ada", status: "awake", createdAt: 5_000, edgeBoot: "new-boot" } })).status).toBe(403)
+  })
+
+  test("only awake, new or waking: never another status", async () => {
+    for (const status of ["failed", "crashed", "gone"]) {
+      for (const edgeBoot of ["b", undefined]) {
+        const got = await answerSecretFetch({ claims: claims({ iat: 3_000 }), profile, sandbox: { owner: "ada", status, sleptAt: 2_000, edgeBoot } })
+        expect(got.status).toBe(403)
+        expect(got.body.error).toContain(`is ${status}`)
+      }
+    }
+  })
+
+  test("a record from before each boot was kept: a token signed since it was made and last slept", async () => {
+    expect((await answerSecretFetch({ claims: claims({ iat: 2_010 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000, createdAt: 100 } })).status).toBe(200)
     // The clocks of the machine that slept it and the one that signed may differ a little.
     expect((await answerSecretFetch({ claims: claims({ iat: 1_998 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000.5 } })).status).toBe(200)
     expect((await answerSecretFetch({ claims: claims({ iat: 0 }), profile, sandbox: { owner: "ada", status: "new", sleptAt: null } })).status).toBe(200)
-  })
-
-  test("only awake, new or waking: never another status, nor asleep with no time of sleep or an older token", async () => {
-    for (const status of ["failed", "crashed", "gone"]) {
-      const got = await answerSecretFetch({ claims: claims({ iat: 3_000 }), profile, sandbox: { owner: "ada", status, sleptAt: 2_000 } })
-      expect(got.status).toBe(403)
-      expect(got.body.error).toContain(`is ${status}`)
-    }
+    // Asleep with no time of sleep, or an older token: refused.
     const unknown = await answerSecretFetch({ claims: claims({ iat: 3_000 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: null } })
     expect(unknown.status).toBe(403)
     expect(unknown.body.error).toContain("not since when")
-    expect((await answerSecretFetch({ claims: claims({ iat: 3_000 }), profile, sandbox: { owner: "ada", status: "asleep" } })).status).toBe(403)
-    const older = await answerSecretFetch({ claims: claims({ iat: 1_000 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000 } })
-    expect(older.status).toBe(403)
-    expect(older.body.error).toContain("before it last went to sleep")
+    for (const status of ["asleep", "awake"]) {
+      const older = await answerSecretFetch({ claims: claims({ iat: 1_000 }), profile, sandbox: { owner: "ada", status, sleptAt: 2_000 } })
+      expect(older.status).toBe(403)
+      expect(older.body.error).toContain("not of api's current boot")
+    }
   })
 
-  test("nothing to a sandbox that is gone, a token of a boot before its last sleep, a token that isn't the edge's, or none", async () => {
+  test("nothing to a sandbox that is gone, a token that isn't the edge's, or none", async () => {
     expect((await answerSecretFetch({ claims: claims(), profile, sandbox: null })).status).toBe(403)
-    // Signed for a boot that has since gone to sleep: refused asleep, and awake again too.
-    const old = await answerSecretFetch({ claims: claims({ iat: 1_000 }), profile, sandbox: { owner: "ada", status: "asleep", sleptAt: 2_000 } })
-    expect(old.status).toBe(403)
-    expect(old.body.error).toContain("before it last went to sleep")
-    expect((await answerSecretFetch({ claims: claims({ iat: 1_000 }), profile, sandbox: { owner: "ada", status: "awake", sleptAt: 2_000 } })).status).toBe(403)
     expect((await answerSecretFetch({ claims: claims({ use: undefined }), profile, sandbox: awake })).status).toBe(403)
     expect((await answerSecretFetch({ claims: null, profile, sandbox: awake })).status).toBe(401)
     expect((await answerSecretFetch({ claims: claims({ secrets: undefined }), profile, sandbox: awake })).status).toBe(403)
@@ -300,9 +331,11 @@ describe("the route, on a control plane", () => {
     db.put(sandbox("web", "bo"))
     db.put(sandbox("old", "eve"))
     // Waking: its record says asleep until the provider has made it, and its edge asks meanwhile.
-    db.put({ ...sandbox("waking", "ada"), status: "asleep", instanceId: null, sleptAt: now - 600 })
-    // Asleep since a boot whose token is old.
-    db.put({ ...sandbox("slept", "ada"), status: "awake", sleptAt: now - 60 })
+    db.put({ ...sandbox("waking", "ada"), status: "asleep", instanceId: null, sleptAt: now - 600, plugins: { core: { edgeBoot: "b" } } })
+    // Awake in a later boot than the token's.
+    db.put({ ...sandbox("slept", "ada"), status: "awake", sleptAt: now - 60, plugins: { core: { edgeBoot: "later" } } })
+    // A wake reaped while stuck: asleep, its boot cleared.
+    db.put({ ...sandbox("reaped", "ada"), status: "asleep", instanceId: null, sleptAt: now - 600, plugins: { core: { edgeBoot: null } } })
     const root = rootFromInput(join(TMP, "route.ts"), {
       profiles: { team: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, secretStore: kept, auth: oidc({ issuer: "https://auth.example.com", clientId: "sbx", allow: ["ada@example.com", "bo@example.com"] }) } },
     })
@@ -313,13 +346,13 @@ describe("the route, on a control plane", () => {
     await srv?.stop()
   })
 
-  test("a waking sandbox's edge is answered; a token of a boot before the last sleep is not", async () => {
+  test("a waking sandbox's edge is answered; another boot's token, or a reaped wake's, is not", async () => {
     const waking = await ask(sealed({ sandbox: "waking" }))
     expect(waking.status).toBe(200)
-    const old = sealEdgeSecrets(signSandboxToken({ profile: "team", sandbox: "slept", owner: "ada", bootId: "b", use: EDGE_USE, nowSeconds: now - 3600 }, KEY), { "sbx-github-ada": "maker" }, KEY)
-    const refused = await ask(old)
+    const refused = await ask(sealed({ sandbox: "slept" }))
     expect(refused.status).toBe(403)
-    expect(((await refused.json()) as { error: string }).error).toContain("before it last went to sleep")
+    expect(((await refused.json()) as { error: string }).error).toContain("not of slept's current boot")
+    expect((await ask(sealed({ sandbox: "reaped" }))).status).toBe(403)
   })
 
   test("hands the edge its sandbox's secrets, and says which (never what they hold)", async () => {
@@ -369,7 +402,7 @@ describe("a sandbox's spec with the store", () => {
     const engine = await Effect.runPromise(
       makeEngine({ name: "team", base: "team", dir: join(TMP, "profile"), provider: provider.definition, plugins, settings: SETTINGS, shared: false, source: "", ...(options.store !== undefined ? { secretStore: options.store } : { secretStore: memoryStore() }) }, db).pipe(Effect.provide(provider.layer)),
     )
-    return { engine, provider }
+    return { engine, provider, db }
   }
   afterAll(() => {
     delete process.env.SBX_SANDBOX_CONTROL_URL
@@ -393,6 +426,16 @@ describe("a sandbox's spec with the store", () => {
     const env = provider.instances[0]!.files.get("/run/sbx/env")!.content
     expect(env).toContain("SBX_INTERCEPT='amazonaws.com,api.linear.app'")
     expect(env).toContain("SBX_EDGE_HOSTS='sts.amazonaws.com api.linear.app'")
+  })
+
+  test("a wake records the boot its edge's token is for, and a sleep clears it", async () => {
+    const { engine, provider, db } = await engineFor([edgePlugin(["sbx-edge-ca"])])
+    await Effect.runPromise(engine.up("api"))
+    const token = provider.instances[0]!.request.spec.sidecars.find((s) => s.name === "edge")!.env!.SBX_EDGE_TOKEN!
+    expect(db.get("api")!.plugins.core?.edgeBoot).toBe(verifySandboxToken(token, KEY)!.bootId)
+    await Effect.runPromise(engine.sleep("api"))
+    expect(db.get("api")!.status).toBe("asleep")
+    expect(db.get("api")!.plugins.core?.edgeBoot).toBeNull()
   })
 
   test("refuses a spec that would give a sandbox another person's secret", async () => {

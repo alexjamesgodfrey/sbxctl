@@ -933,7 +933,9 @@ class Gateway:
         )
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
-        host = (request.headers.get("Host") or "").split(":")[0].lower()
+        said_host = (request.headers.get("Host") or "").strip()
+        host, colon, port = said_host.partition(":")
+        host = host.lower()
         raw = request.raw_path
         # Where it goes is the Host's name and the target's path, and nothing else: a URL as the
         # target, or a Host that is no name (`evil.com?.github.com`), would take what the edge adds
@@ -942,6 +944,9 @@ class Gateway:
             return web.Response(status=400, text="sbx edge: a request's target is a path here (origin-form), not a URL\n")
         if not HOST_RE.fullmatch(host):
             return web.Response(status=400, text=f"sbx edge: {host!r} is not a host name\n")
+        # The edge listens on 443 only: no other port (`api.linear.app:1@evil.com`) is a Host here.
+        if colon and port != "443":
+            return web.Response(status=400, text="sbx edge: the Host's port is 443 here, or none\n")
         if not intercepted(host):
             return web.Response(status=421, text=f"sbx edge: {host} is not an intercepted host\n")
         if denied(host):
@@ -952,7 +957,9 @@ class Gateway:
         if presigned and presigned.group(1) == PLACEHOLDER_AKID:
             return web.Response(status=501, text="sbx edge: presigned URLs made inside the sandbox are not supported yet\n")
 
-        out = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
+        out = {k: v for k, v in request.headers.items() if k.lower() not in HOP and k.lower() != "host"}
+        # The Host it was checked as, and nothing more.
+        out["Host"] = f"{host}:443" if colon else host
         body: object = request.content if request.body_exists else None
 
         m = AUTH_RE.search(auth)
