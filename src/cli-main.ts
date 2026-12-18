@@ -292,6 +292,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     const { NEW_PROFILE_FLAGS } = await import("./core/new-profile.ts")
     const mine = NEW_PROFILE_FLAGS.filter((flag) => flag !== "provider" && rest.some((word) => word === `--${flag}` || word.startsWith(`--${flag}=`)))
     if (mine.length) throw fail(`--${mine[0]} is about the credentials on this machine, and a profile made on a control plane uses the control plane's: leave it out`)
+    if (rest.some((word) => word === "--plugins" || word.startsWith("--plugins="))) throw fail("--plugins is for a profile of your own: on a control plane, turn one on or off with --set (--set t3.enabled=false)")
     const given = parseArgs({
       args: rest.slice(1),
       options: { json: { type: "boolean" }, "dry-run": { type: "boolean" }, default: { type: "boolean" }, control: { type: "boolean" }, repo: { type: "string" }, like: { type: "string" }, set: { type: "string", multiple: true }, settings: { type: "string" } },
@@ -355,16 +356,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
   if (command === "profile" && rest[0] === "add") {
     const control = ["--like", "--set", "--settings"].find((flag) => rest.some((word) => word === flag || word.startsWith(`${flag}=`)))
     if (control) throw fail(`${control} is for a profile made on a control plane: add --control`)
-    const { NEW_PROFILE_FLAGS, newProfile } = await import("./core/new-profile.ts")
+    const { NEW_PROFILE_FLAGS, newProfile, pluginsGiven } = await import("./core/new-profile.ts")
     const given = parseArgs({
       args: rest.slice(1),
-      options: { json: { type: "boolean" }, default: { type: "boolean" }, "dry-run": { type: "boolean" }, repo: { type: "string" }, ...Object.fromEntries(NEW_PROFILE_FLAGS.map((flag) => [flag, { type: "string" as const }])) },
+      options: { json: { type: "boolean" }, default: { type: "boolean" }, "dry-run": { type: "boolean" }, repo: { type: "string" }, plugins: { type: "string" }, ...Object.fromEntries(NEW_PROFILE_FLAGS.map((flag) => [flag, { type: "string" as const }])) },
       allowPositionals: true,
       strict: true,
     })
     const [name, extra] = given.positionals
     const v = given.values as Record<string, string | boolean | undefined>
-    const usage = `usage: ${prog} profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--default] [--dry-run] [--json]`
+    const usage = `usage: ${prog} profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--plugins LIST] [--default] [--dry-run] [--json]`
     if (!name || extra !== undefined) throw fail(usage)
     if (!PROFILE_RE.test(name)) throw fail(`"${name}" is not a profile name: ${PROFILE_NAME_RULE}`)
     const repo = v.repo as string | undefined
@@ -372,7 +373,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     if (existsSync(join(CONFIG_DIR, "sbxctl.config.ts"))) throw fail(`your configuration is code (${join(CONFIG_DIR, "sbxctl.config.ts")}): add the profile to it there`)
     let made: ReturnType<typeof newProfile>
     try {
-      made = newProfile(name, parsed.provider, Object.fromEntries(NEW_PROFILE_FLAGS.map((flag) => [flag, v[flag] as string | undefined])), repo)
+      const plugins = v.plugins === undefined ? undefined : pluginsGiven(v.plugins as string)
+      made = newProfile(name, parsed.provider, Object.fromEntries(NEW_PROFILE_FLAGS.map((flag) => [flag, v[flag] as string | undefined])), repo, plugins)
     } catch (cause) {
       throw fail(text(cause))
     }
@@ -396,11 +398,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       writeFileSync(path, after, { mode: 0o600 })
     }
     const settings = Object.entries(made.section).map(([key, value]) => `${key} ${JSON.stringify(value)}`).join(", ")
-    say(`${dryRun ? "would add" : "added"} ${name}, on ${made.provider.label} (${settings || "its defaults"})${repo ? `, repo ${repo}` : ""}, to ${path}${copy ? `; the old file is ${copy}` : ""}`)
+    say(`${dryRun ? "would add" : "added"} ${name}, on ${made.provider.label} (${settings || "its defaults"})${repo ? `, repo ${repo}` : ""}, with ${made.plugins.join(", ")}, to ${path}${copy ? `; the old file is ${copy}` : ""}`)
     if (defaultProfile === name) say(`${name} ${dryRun ? "would be" : "is"} the default profile`)
     for (const note of made.notes) say(`note: ${note}`)
     if (!dryRun) say(`next: \`${prog} doctor -p ${name}\` says what it still needs`)
-    if (v.json) printJson({ profile: name, provider: made.provider.id, settings: made.section, network: "ssh", repo: repo ?? null, defaultProfile, notes: made.notes, file: path, dryRun, ...(copy ? { copy } : {}) })
+    if (v.json) printJson({ profile: name, provider: made.provider.id, settings: made.section, network: "ssh", plugins: made.plugins, repo: repo ?? null, defaultProfile, notes: made.notes, file: path, dryRun, ...(copy ? { copy } : {}) })
     return 0
   }
 

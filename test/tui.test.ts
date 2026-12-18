@@ -458,6 +458,26 @@ describe("a new sandbox", () => {
     expect(action.asks!.map((ask) => ask.label)).toEqual(["Name", "Profile", "Provider", "Repos", "Branch", "Tags"])
   })
 
+  test("a branch is asked only when there is a repo: typed, or the profile's own", () => {
+    const action = newSandbox(profiles(), [])!
+    const branch = action.asks!.find((ask) => ask.label === "Branch")!
+    expect(branch.given!(["x", "personal", "", ""])).toBe("")
+    expect(branch.given!(["x", "personal", "", "acme/web"])).toBeUndefined()
+    expect(branch.given!(["x", "work", "", ""])).toBeUndefined()
+  })
+
+  test("what it says it does is what the profile chosen has", () => {
+    const action = newSandbox(profiles(), [])!
+    expect(action.effect).toContain("in work")
+    expect(action.effect).toContain("clones acme/api")
+    const none = { defaultProfile: "bare", profiles: [{ name: "bare", provider: "exe.dev", providers: [{ name: "exe", description: "exe.dev" }], plugins: ["ssh", "sleep"], defaultRepo: null }] }
+    const bare = newSandbox(none, [])!.effectFor!(["x", "bare", "", ""])
+    expect(bare).toContain("clones no repo")
+    expect(bare).toContain("Its profile's plugins: ssh, sleep")
+    expect(bare).not.toContain("T3")
+    expect(action.effectFor!(["x", "personal", "", "acme/web acme/api"])).toContain("clones acme/web, acme/api, starts T3")
+  })
+
   test("several repos, separated by spaces, are one --repo each: the main one first", () => {
     const action = newSandbox(profiles(), ["api"])!
     expect(action.command(["multi", "work", "", "acme/web  acme/api acme/shared", "", ""])).toEqual(["up", "multi", "-p", "work", "--repo", "acme/web", "--repo", "acme/api", "--repo", "acme/shared"])
@@ -494,9 +514,10 @@ describe("a new sandbox in a profile with several providers", () => {
   test("a profile with one is not asked, on the way forward or back", async () => {
     const repo = await named("up", "return")
     expect(repo.text).toContain("Repos: █")
-    expect(repo.text).toContain("3 of 6")
+    // personal has no repo, so no branch is asked: name, profile, repos, tags and the confirmation.
+    expect(repo.text).toContain("3 of 5")
     expect((await named("up", "return", "escape")).text).toContain("› (•) personal")
-    expect((await named("up", "return", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "personal"]])
+    expect((await named("up", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "personal"]])
   })
 
   test("esc from the repo comes back to it, keeping the choice", async () => {
@@ -847,7 +868,7 @@ describe("the frame", () => {
 
   test("help lists every key an action has", async () => {
     const { text } = await render("help", [], 120, 40)
-    const actions = [...sandboxes().flatMap(sandboxActions), ...profiles().profiles.flatMap(profileActions), newSandbox(profiles(), [])!]
+    const actions = [...sandboxes().flatMap((sandbox) => sandboxActions(sandbox)), ...profiles().profiles.flatMap(profileActions), newSandbox(profiles(), [])!]
     const forced = actions.flatMap((action) => (action.forced ? [action.forced] : []))
     // The column of keys, without the words beside it.
     const listed = text.split("\n").slice(3, 21).map((row) => row.slice(2, 16)).join("\n")
@@ -1014,9 +1035,25 @@ describe("a new profile", () => {
     withHome(async () => {
       const first = await render(keys("tab", "N"))
       expect(first.text).toContain("› (•) Modal")
-      expect(first.text).toContain("1 of 4")
+      expect(first.text).toContain("1 of 5")
       const { ran } = await render("profile-new-confirm", ["y", WAIT])
-      expect(ran).toEqual([["profile", "add", "dev", "--provider", "modal", "--modal-profile", "me", "--environment", "main", "--repo", "acme/dev"]])
+      expect(ran).toEqual([["profile", "add", "dev", "--provider", "modal", "--modal-profile", "me", "--environment", "main", "--repo", "acme/dev", "--plugins", "codex,claude,lazyvim,t3,sleep"]])
+    }))
+
+  test("its plugins are boxes to check: the agents in a terminal and sleep to start with", () =>
+    withHome(async () => {
+      const box = await render("profile-new-plugins")
+      expect(box.text).toContain("› [x] codex")
+      expect(box.text).toContain("[ ] t3")
+      expect(box.text).toContain("[ ] rex")
+      expect(box.text).toContain("[x] sleep")
+      expect(box.text).toContain("space checks")
+      // Space takes one away as well; esc from the confirmation comes back to the boxes as they were.
+      const none = await render("profile-new-plugins", ["space", "down", "space", "return"])
+      expect(none.app.state.modal?.answers.at(-1)).toBe("lazyvim,sleep")
+      const back = await render("profile-new-plugins", ["space", "return", "escape"])
+      expect(back.text).toContain("› [ ] codex")
+      expect(back.text).toContain("[x] claude")
     }))
 
   test("with no profile yet, the sandbox list says N and offers it", () =>

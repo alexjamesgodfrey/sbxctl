@@ -643,12 +643,15 @@ const modalBox = (state: TuiState, width: number, height: number) => {
   const keys = (text: string) => row(segment(text, COLORS.dim), segment("  "), stage)
   const parts: Part[] = [{ kind: "effect" }, { kind: "gap" }]
   if (ask && choices) {
+    const many = modal.checked
     const options = choices.options.map((option, i): Row => {
       const here = i === modal.pick
+      // Several taken: a box for each, checked or not, wherever the cursor is.
+      const on = many ? many.includes(option.value) : here
       return row(
         segment(here ? "› " : "  ", COLORS.accent, true),
-        segment(here ? "(•) " : "( ) ", here ? COLORS.accent : COLORS.dim, here),
-        segment(option.label, here ? COLORS.text : COLORS.dim, here),
+        segment(many ? (on ? "[x] " : "[ ] ") : on ? "(•) " : "( ) ", on ? COLORS.accent : COLORS.dim, on),
+        segment(option.label, here || (many && on) ? COLORS.text : COLORS.dim, here),
       )
     })
     parts.push(
@@ -657,7 +660,7 @@ const modalBox = (state: TuiState, width: number, height: number) => {
       { kind: "gap" },
       { kind: "list", rows: options, cursor: modal.pick },
       { kind: "gap" },
-      { kind: "rows", rows: [keys("↑↓ choose · enter takes it · esc back")] },
+      { kind: "rows", rows: [keys(many ? "↑↓ move · space checks · enter takes them · esc back" : "↑↓ choose · enter takes it · esc back")] },
     )
   } else if (ask) {
     const label = `${ask.label}: `
@@ -679,7 +682,7 @@ const modalBox = (state: TuiState, width: number, height: number) => {
   if (modal.error) parts.push({ kind: "rows", rows: wrap(modal.error, inner).map((text) => row(segment(text, COLORS.bad))) })
 
   // Short of room, what explains gives way to what must be answered: gaps first, then the text.
-  const effect = wrap(action.effect, inner)
+  const effect = wrap(action.effectFor?.(modal.answers) ?? action.effect, inner)
   const hint = ask ? wrap(ask.hint, inner) : []
   const list = parts.find((part) => part.kind === "list")
   const gaps = parts.filter((part) => part.kind === "gap").length
@@ -762,7 +765,9 @@ const footer = (state: TuiState, width: number): string => {
   if (modal) {
     const back = modal.answers.length > 0 ? "esc back" : "esc close"
     const keys = currentChoices(modal)
-      ? "↑↓ choose · enter ok"
+      ? modal.checked
+        ? "↑↓ move · space check · enter ok"
+        : "↑↓ choose · enter ok"
       : modal.kind === "ask"
         ? "type · enter ok"
         : "enter takes the choice · y yes · n no"

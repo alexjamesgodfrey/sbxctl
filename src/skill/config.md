@@ -152,6 +152,8 @@ Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[
 sleep (`[sleep]`). These are off unless turned on: a start command (`[start] command`), `[github]`, `[aws]`, `[browse]`, the Codex
 desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`), stored sessions (`[sessions]`),
 a cross-agent message board (`[board]`), OpenCode (`[opencode]`), images built ahead of time (`[image]`), the cache (`[cache]`), telemetry (`[telemetry]`).
+A profile made by `sbx profile add` says otherwise for some of these: it turns T3, Rex and
+Antigravity off unless its `--plugins` names them (`sbx skill show profiles`).
 
 The cache (`[cache] enabled = true`) mounts a persistent volume into every sandbox of the
 profile, which keeps what package managers downloaded and bare mirrors of the repos from one sandbox
