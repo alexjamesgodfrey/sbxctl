@@ -16,7 +16,6 @@
  * profile's (TEAM_ONLY: the AWS roles the control plane makes for each person, control/person-roles.ts).
  */
 import type { ProfileSections, TeamMember } from "./stored-profiles.ts"
-import { teamFileOnly } from "./team-settings.ts"
 
 type Table = Record<string, unknown>
 const isTable = (value: unknown): value is Table => typeof value === "object" && value !== null && !Array.isArray(value)
@@ -40,13 +39,7 @@ export const TEAM_ONLY_ABOUT: Readonly<Record<string, string>> = {
 
 /** Sections that are never the team's settings: the control plane's own file's, or not settings of a team at all. */
 const NEVER = new Set(["state", "control", "plugin_policy", "auth", "cron", "locked", "profiles", "default_profile", "defaults", "extends", "shared"])
-/**
- * The team's own by Alex's choice even where a profile made from a sign-in may not set them
- * (team-settings.ts teamFileOnly): the providers and their credentials, and where things are
- * kept. Every other setting a profile has is a team setting when no profile-only rule covers it.
- */
-const PROVIDER_SECTIONS = new Set(["modal", "nitro", "exe", "secrets", "sandbox_secrets", "knowledge", "sessions"])
-const PROVIDER_KEYS = new Set(["edge.ca_secret", "provider"])
+
 
 /**
  * The settings of a control plane's config file that are not the bootstrap, as "section.key"
@@ -101,10 +94,11 @@ export const bootstrapOf = (file: Table): Table => {
 
 /**
  * Why `setting` can't be one of the team's settings (`sbx team set`, `unset`, `team settings
- * import`), or undefined when it can: the providers and their credentials, where things are kept,
- * and the sandboxes' defaults. Not how people sign in or who they are (the file's, `sbx team add`),
- * not where the database is, and not what only a profile may name (a secret, an address a secret
- * is sent to): `sbx profile set NAME` sets those for one profile, as an admin.
+ * import`), or undefined when it can: every setting a profile has, its credentials and the
+ * addresses a secret is sent to included (only an admin changes a team setting, as only an admin
+ * may set those on a profile). Not how people sign in or who they are (the file's, `sbx team
+ * add`), not where the database is, nor what is no team's ([control], [plugin_policy], [cron],
+ * locked) or the path and boundary of people's AWS roles (the deployment's).
  */
 export const teamDefaultRefusal = (setting: string): string | undefined => {
   const at = setting.indexOf(".")
@@ -118,9 +112,6 @@ export const teamDefaultRefusal = (setting: string): string | undefined => {
   if (section === "state") return "[state] is where this very database is: the control plane's config file says it"
   if (NEVER.has(section)) return `${section} is not one of the team's settings: it is the control plane's config file's, or a profile's (\`sbx profile set NAME\`, as an admin)`
   if (TEAM_ONLY.includes(section)) return key !== undefined && `${section}.${key}` in TEAM_ONLY_ABOUT ? undefined : `${setting} is not a team setting: ${Object.keys(TEAM_ONLY_ABOUT).join(", ")} are (the path, provider and boundary are the control plane's deployment's)`
-  if (PROVIDER_SECTIONS.has(section) || PROVIDER_KEYS.has(setting) || (key === undefined && PROVIDER_KEYS.has(section))) return undefined
-  const why = teamFileOnly(key === undefined ? setting : `${section}.${key}`)
-  if (why) return `${setting} is set for one profile only, by an admin (\`sbx profile set NAME ${setting} VALUE\`), never for every profile at once: ${why}`
   return undefined
 }
 

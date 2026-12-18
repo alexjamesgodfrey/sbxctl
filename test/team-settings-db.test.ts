@@ -85,7 +85,7 @@ describe("what stays in a control plane's file", () => {
     expect(Object.keys(split.profiles)).toEqual(["api"])
   })
 
-  test("the team's settings are the providers, where things are kept and the sandboxes' defaults; nothing else", () => {
+  test("the team's settings are every setting a profile has; never how people sign in, where the database is, or what is no team's", () => {
     expect(teamDefaultRefusal("state.table")).toContain("this very database")
     expect(teamDefaultRefusal("auth.issuer")).toContain("how people sign in")
     expect(teamDefaultRefusal("auth.allow")).toContain("sbx team add")
@@ -93,10 +93,10 @@ describe("what stays in a control plane's file", () => {
     for (const never of ["control.url", "plugin_policy.enabled", "locked", "cron.provider"]) expect(teamDefaultRefusal(never), never).toBeDefined()
     // Alex's list: providers and their credentials, where things are kept.
     for (const ok of ["modal.secret", "exe.secret", "nitro.aws_profile", "secrets.provider", "sandbox_secrets.prefix", "knowledge.bucket", "sessions.enabled", "edge.ca_secret", "provider", "sandbox.cpu", "sleep.idle_minutes", "aws_roles.scopes", "aws_roles.deny"]) expect(teamDefaultRefusal(ok), ok).toBeUndefined()
-    // What only a profile names, by an admin.
-    for (const one of ["github.secret", "aws.role_arn", "s3.relay_url", "opencode.providers", "egress.allow", "sandbox.visibility"]) expect(teamDefaultRefusal(one), one).toContain("sbx profile set NAME")
+    // Credentials and the addresses a secret is sent to too: only an admin changes a team setting.
+    for (const one of ["github.secret", "aws.role_arn", "s3.relay_url", "opencode.providers", "egress.allow", "sandbox.visibility", "gateway.domain"]) expect(teamDefaultRefusal(one), one).toBeUndefined()
     for (const one of ["aws_roles.path", "aws_roles.provider_arn", "aws_roles.boundary"]) expect(teamDefaultRefusal(one), one).toContain("deployment")
-    expect(profileDefaultsOf({ sandbox: { cpu: 2, visibility: "x" }, aws_roles: { scopes: {} }, state: { table: "x" }, auth: { issuer: "x", allow_domain: "y" }, github: { secret: "s" } })).toEqual({ sandbox: { cpu: 2 } })
+    expect(profileDefaultsOf({ sandbox: { cpu: 2, visibility: "x" }, aws_roles: { scopes: {} }, state: { table: "x" }, auth: { issuer: "x", allow_domain: "y" }, github: { secret: "s" }, control: { url: "x" } })).toEqual({ sandbox: { cpu: 2, visibility: "x" }, github: { secret: "s" } })
   })
 
   test("what is kept goes over the file's bootstrap, whose [state] stays", () => {
@@ -459,7 +459,7 @@ describe("what import and a broken database may never do", () => {
     await run(path, offBo, true)
     const state = catalogStateOf(tomlRoot(path).toml!, path)!
     expect((await readTeam(state))["bo@example.com"]).toMatchObject({ removed: true })
-    await expect(run(path, file.replace("[defaults.sandbox]", "[defaults.github]\nsecret = \"x\"\n[defaults.sandbox]"), true)).rejects.toThrow("github.secret")
+    await expect(run(path, file.replace("[defaults.sandbox]", "[defaults.control]\nsandbox_url = \"https://x.example\"\n[defaults.sandbox]"), true)).rejects.toThrow("control.sandbox_url")
     await expect(run(path, `${file}\n[profiles.web.state]\ntable = "x"\n`, true)).rejects.toThrow("[profiles.web]")
     // Each change is written down: the people and profiles it kept too.
     const history = await new Promise<string>((done) => {

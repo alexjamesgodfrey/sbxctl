@@ -219,12 +219,9 @@ an admin's, set only when the person asks; where they are made and their permiss
 the control plane's deployment's. `sbx team settings --json` says under `awsRoles` what it made
 and what IAM refused.
 
-What a team setting can be: the providers and their credentials (`modal.*`, `nitro.*`, `exe.*`,
-`secrets.*`), where things are kept (`edge.ca_secret`, `sandbox_secrets.*`, `knowledge.*`,
-`sessions.*`) and the sandboxes' defaults. Not `[auth]`, `[state]`, `[control]`,
-`[plugin_policy]`, `[cron]` or `locked`, and not what names a secret or where one is sent
-(`github.secret`, `aws.role_arn`, `models.*`, `egress.*`, …): an admin sets those for one profile,
-`sbx profile set NAME`. The command says which and why.
+What a team setting can be: any setting a profile has, its credentials and where a secret is
+sent included (only an admin changes one). Not `[auth]` (the file's, and `sbx team add`),
+`[state]`, `[control]`, `[plugin_policy]`, `[cron]` or `locked`. The command says why.
 
 A program that has a sign-in reaches the same as HTTP: `GET /v1/profiles`, `POST /v1/profiles`
 (`{ name, provider, repo, like, settings, dryRun }`), `GET`, `PATCH` (`{ set: { "section.key":
