@@ -164,21 +164,21 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | --- | --- |
 | `sbx profile ls`, `sbx profile show NAME`, `sbx profile settings NAME` | the profiles; one, resolved; its settings, each with what it is for |
 | `sbx profile set NAME SECTION.KEY VALUE`, `sbx profile unset NAME SECTION.KEY` | change one setting ("Change a setting" below) |
-| `sbx profile add NAME [--control]`, `sbx profile default NAME`, `sbx profile rename NAME NEW_NAME`, `sbx profile rm NAME`, `sbx profile history NAME` | make a profile (`--control`: team control plane), set default, rename (only when asked), remove, or view history (`sbx skill show profiles`) |
-| `sbx plugin add SOURCE`, `sbx plugin ls`, `sbx plugin update`, `sbx plugin rm NAME` | external plugins in `config.toml`; add/update runs host code: only when asked |
-| `sbx welcome starters`, `sbx welcome show [STARTER]`, `sbx welcome set`, `sbx welcome unset` | built-in welcome starters; show, set (`--starter`, `--file`, `--stdin`) or clear welcome script |
-| `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | check config; print paths; import file (`sbx skill show profiles`); set AWS profile |
+| `sbx profile add NAME [--control]`, `sbx profile default NAME`, `sbx profile rename NAME NEW_NAME`, `sbx profile rm NAME`, `sbx profile history NAME` | make (`--control`: on the control plane), set default, rename (when asked), remove, history (`sbx skill show profiles`) |
+| `sbx plugin add SOURCE`, `sbx plugin ls`, `sbx plugin update`, `sbx plugin rm NAME` | external plugins; add/update runs host code: only when asked |
+| `sbx welcome starters`, `sbx welcome show [STARTER]`, `sbx welcome set`, `sbx welcome unset` | welcome starters; show, set (`--starter`, `--file`, `--stdin`) or clear the script |
+| `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | check; paths; import (`sbx skill show profiles`); AWS profile |
 | `sbx doctor` | is the profile ready: credentials, and what each plugin needs |
 | `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME`, `sbx secret migrate` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |
-| `sbx team ls`, `sbx team add EMAIL`, `sbx team rm EMAIL` | who may use a control plane; an admin's to change |
-| `sbx state setup`, `sbx cron setup`, `sbx cron status`, `sbx cron rm` | what a shared profile needs in the team's account. Only `cron status` is yours to run unasked |
+| `sbx team ls`, `sbx team add EMAIL`, `sbx team rm EMAIL`, `sbx team settings`, `sbx team settings import FILE`, `sbx team set`, `sbx team unset`, `sbx team history` | a control plane's people and settings: an admin's |
+| `sbx state setup`, `sbx cron setup`, `sbx cron status`, `sbx cron rm` | a shared profile's setup in the team's account. Only `cron status` is yours unasked |
 | `sbx whoami`, `sbx login`, `sbx logout` | the sign-in to a control plane. `login` is the person's (rule 10) |
 | `sbx trust` | use a repo's own config. The person's decision, never yours (rule 6) |
 
 | for agents, and the rest | |
 | --- | --- |
 | `sbx commands`, `sbx version`, `sbx skill show [TOPIC]` | every command (with the plugins'); which sbxctl this is; this guide and its topics |
-| `sbx external` | the commands of external plugins (a team's own), run only as `sbx external NAME ...` |
+| `sbx external` | external plugins' commands, run only as `sbx external NAME ...` |
 | `sbx skill status`, `sbx skill setup`, `sbx skill remove` | the skill in the person's coding agents. Only when asked (rule 11) |
 | `sbx bridge` | JSON-RPC over stdin and stdout, for programs. Not for a task |
 | `sbx tui`, `sbx config setup` | screens for a person. Never run them |

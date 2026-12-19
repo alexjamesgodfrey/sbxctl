@@ -18,7 +18,7 @@ import { Effect } from "effect"
 import { SbxError } from "./provider.ts"
 
 export type StateWriteOp =
-  | { readonly op: "put"; readonly key: string; readonly value: string; readonly ifAbsent?: boolean }
+  | { readonly op: "put"; readonly key: string; readonly value: string; readonly ifAbsent?: boolean; readonly ifValueEquals?: string }
   | { readonly op: "delete"; readonly key: string; readonly ifValueEquals?: string }
 
 export interface StateProvider {
@@ -30,8 +30,8 @@ export interface StateProvider {
   /** Every key that starts with `prefix`, with its value. */
   readonly list: (prefix: string) => Promise<ReadonlyArray<{ readonly key: string; readonly value: string }>>
   readonly get: (key: string) => Promise<string | null>
-  /** Write it; with `ifAbsent`, only when the key doesn't exist yet, and say whether it wrote. */
-  readonly put: (key: string, value: string, options?: { readonly ifAbsent?: boolean }) => Promise<boolean>
+  /** Write it; with `ifAbsent`, only when the key doesn't exist yet; with `ifValueEquals`, only when it holds exactly that (compare and swap). Says whether it wrote. */
+  readonly put: (key: string, value: string, options?: { readonly ifAbsent?: boolean; readonly ifValueEquals?: string }) => Promise<boolean>
   readonly delete: (key: string) => Promise<void>
   /** Atomically apply puts and conditional/unconditional deletes together when supported. Returns false if a condition failed. */
   readonly transactWrite?: (ops: ReadonlyArray<StateWriteOp>) => Promise<boolean>

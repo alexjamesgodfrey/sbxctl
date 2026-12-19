@@ -9,7 +9,7 @@
  *            <- the repo's [profiles.<name>] <- your own [profiles.<name>], if you have one
  * where <base> is the profile of yours that the repo's profile `extends`.
  */
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { parseEd25519PublicKey } from "../auth/delegated.ts"
 import type { DelegatorConfig } from "./auth.ts"
@@ -28,6 +28,7 @@ import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
+import { profileDefaultsOf, secretsFindTheDatabase } from "./team-defaults.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
 import { CODEX_MODEL } from "../plugins/codex/index.ts"
@@ -80,7 +81,7 @@ export const DEFAULTS: Record<string, Section> = {
   // database: account_id, database, and secret, a secret of the profile's secret provider with
   // the field api_token) or "file" (a SQLite file, path: for one machine, such as a control plane's
   // own). Made once with `sbx state setup`.
-  state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "", path: "" },
+  state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "", path: "", pinned: false },
   // The one store of the profile's sandbox secrets: store = "aws" keeps every secret its sandboxes
   // use (a person's GitHub token, p.<person>.NAME, a header rule's secret, the edge's CA) in AWS
   // Secrets Manager, under prefix in region, and never with a sandbox provider. Each sandbox's
@@ -794,8 +795,10 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (st.provider === "cloudflare" && !st.account_id) refuse(`[state] provider = "cloudflare" needs the account: account_id = "<the Cloudflare account's id>"`)
   if (st.provider === "cloudflare" && !st.secret) refuse(`[state] provider = "cloudflare" needs its API token: secret = "<a secret of the profile's secret provider, [secrets], with the field api_token>"`)
   /** The aws sign-in is the secret provider's, unless the state provider says another. */
-  const fromAws = from.provider === "aws"
-  const stateProfile = awsProfile(st.profile || (fromAws ? from.profile : ""), "state.profile")
+  // On a control plane, where its database is was fixed from its file alone (withCatalog): no
+  // fallback to [secrets], which a team setting changes.
+  const fromAws = from.provider === "aws" && st.pinned !== true
+  const stateProfile = st.pinned === true ? st.profile : awsProfile(st.profile || (fromAws ? from.profile : ""), "state.profile")
   const state =
     st.provider === "aws"
       ? awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...(stateProfile ? { profile: stateProfile } : {}) })
@@ -1297,14 +1300,36 @@ export const withSetting = (text: string, profile: string, key: string, literal:
  * its team in [defaults.auth]. `stored` names the profiles that came from there.
  */
 export const withCatalog = (file: Section, catalog: Catalog | undefined): { file: Section; stored: string[] } => {
-  if (!catalog || (!Object.keys(catalog.profiles).length && !Object.keys(catalog.team).length)) return { file, stored: [] }
+  if (!catalog || (!Object.keys(catalog.profiles).length && !Object.keys(catalog.team).length && !catalog.defaults)) return { file, stored: [] }
   const own = file.profiles ?? {}
   const stored = Object.keys(catalog.profiles).filter((name) => !(name in own) && PROFILE_RE.test(name) && name !== DEFAULTS_PROFILE).sort()
   const profiles: Section = { ...own }
   for (const name of stored) profiles[name] = renamed(structuredClone(catalog.profiles[name]!.sections) as Section)
-  const defaults: Section = { ...(file.defaults ?? {}) }
+  // The team's settings, once moved to the database (core/team-defaults.ts), over the file's
+  // bootstrap: where the database is and how people sign in stay the file's.
+  const team = catalog.defaults ? (renamed(profileDefaultsOf(catalog.defaults.sections)) as Section) : undefined
+  const defaults: Section = team ? (merge(file.defaults ?? {}, team) as Section) : { ...(file.defaults ?? {}) }
+  // What finds the database is the file's alone: no team setting moves it, for the catalog or for
+  // any profile. Its region and AWS sign-in are resolved from the file here and pinned, so that a
+  // [secrets] kept as a team setting changes nothing about where any profile's state is; a
+  // database reached with a secret keeps the file's [secrets] whole.
+  if (team && isTable(file.defaults?.state)) defaults.state = pinnedState(file.defaults!)
+  if (team && file.defaults && secretsFindTheDatabase(file.defaults) && isTable(file.defaults.secrets)) defaults.secrets = file.defaults.secrets
   if (isTable(defaults.auth) && Object.keys(catalog.team).length) defaults.auth = authWithTeam(merge(DEFAULTS.auth!, defaults.auth), catalog.team)
   return { file: { ...file, defaults, profiles }, stored }
+}
+
+/** A config file's [state], with what it took from its [secrets] written in, and pinned there. */
+const pinnedState = (defaults: Section): Section => {
+  const st = { ...(defaults.state as Section) }
+  const from = (isTable(defaults.secrets) ? defaults.secrets : {}) as Record<string, string>
+  if (st.provider === "aws") {
+    const fromAws = from.provider === "aws"
+    st.region = st.region || (fromAws ? from.region : "") || "us-west-2"
+    st.profile = st.profile || (fromAws ? from.profile : "") || ""
+    st.pinned = true
+  }
+  return st
 }
 
 const yoursWithDir = (file: Section | undefined, path: string): Yours => ({
@@ -1612,7 +1637,32 @@ export const preloadRepoTomlPlugins = async (
 }
 
 /** Where a control plane whose configuration is this file keeps the profiles and people made on it: its [defaults]' state provider. */
-export const catalogStateOf = (file: Section, path: string): StateProvider | undefined => defaultsProfileOf(file, path).state
+export const catalogStateOf = (given: Section, path: string): StateProvider | undefined => {
+  // Found from the config file itself, never from what is kept in the database (a team setting
+  // must not move the database): its [defaults.state], and its [secrets] where they find it.
+  let file = given
+  if (path.endsWith(".toml") && existsSync(path)) {
+    try {
+      file = read(path)
+    } catch {
+      file = given
+    }
+  }
+  const st = { ...DEFAULTS.state, ...(isTable(file.defaults?.state) ? file.defaults!.state : {}) } as Record<string, string>
+  if (st.provider === "aws") {
+    // As a profile finds it: the secret provider's AWS sign-in and region, unless [state] says another.
+    const from = (isTable(file.defaults?.secrets) ? file.defaults!.secrets : {}) as Record<string, string>
+    const fromAws = from.provider === "aws"
+    const profile = st.profile || (fromAws ? from.profile : "") || ""
+    return awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...(profile ? { profile } : {}) })
+  }
+  if (st.provider === "file") {
+    if (!st.path) throw new SbxError({ message: `[defaults.state] provider = "file" needs the SQLite file: path = "/var/lib/sbx/state.db"` })
+    return fileState({ path: st.path })
+  }
+  // One that needs a secret to be reached (cloudflare) is found as the profile it is in finds it.
+  return st.provider ? defaultsProfileOf(file, path).state : undefined
+}
 
 /** The file's [defaults] resolved as a profile of their own: what a control plane with no profile yet signs people in with. */
 export const defaultsProfileOf = (file: Section, path: string) =>

@@ -23,6 +23,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "state.profile": "for \"aws\": the local AWS profile that reaches it, for this profile only; \"\" is [secrets] profile when the secret provider is AWS, else your aws_profile (`sbx config aws-profile NAME`), else the aws CLI's default sign-in (yours, per machine)",
   "state.account_id": "for \"cloudflare\": the Cloudflare account's id",
   "state.database": "for \"cloudflare\": the D1 database, by name",
+  "state.pinned": "set by a control plane, never by hand: its database was found from its config file alone, so the region and AWS sign-in here are all there is (no [secrets] fallback)",
   "state.path": "for \"file\": the SQLite file, made when it is first used. Not on a network share: its locks don't hold there",
   "state.secret": "for \"cloudflare\": the API token, a secret of the profile's secret provider ([secrets]) with the field api_token; it needs \"D1: Edit\"",
 
@@ -321,6 +322,7 @@ export const SETTABLE: ReadonlyArray<string> = [...Object.keys(ABOUT).filter((ke
 
 /** Every setting in DEFAULTS whose value is a boolean (checked against DEFAULTS in tests). */
 export const BOOLEAN_SETTINGS: ReadonlySet<string> = new Set([
+  "state.pinned",
   "sandbox.docker",
   "sandbox.repo_setup",
   "sandbox.fresh",

@@ -29,7 +29,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path"
 import { envOf } from "./context.ts"
 import type { StateProvider } from "./state-provider.ts"
-import { teamFileOnly, teamLogPrefix, type TeamChange } from "./team-settings.ts"
+import { teamFileOnly, teamLogKey, teamLogPrefix, type TeamChange } from "./team-settings.ts"
 
 /** As parsed from TOML: { sandbox: { repo: "acme/app" }, provider: "nitro" }. */
 export type ProfileSections = Record<string, unknown>
@@ -60,10 +60,25 @@ export interface Catalog {
   readonly profiles: Readonly<Record<string, StoredProfile>>
   /** By email, as the issuer verifies it. */
   readonly team: Readonly<Record<string, TeamMember>>
+  /**
+   * The team's settings, which every profile made here is on (`sbx team set`): what a config.toml's
+   * [defaults] would say, kept here instead. Undefined until a control plane's settings were moved
+   * here (`sbx team settings import`): until then its file says them, as before.
+   */
+  readonly defaults?: TeamDefaults
+}
+
+/** The team's settings as kept (`control/defaults`). */
+export interface TeamDefaults {
+  readonly sections: ProfileSections
+  /** When they were first moved here, and from where (`sbx team settings import`). */
+  readonly since: string
+  readonly from?: string
 }
 
 export const EMPTY_CATALOG: Catalog = { profiles: {}, team: {} }
 export const TEAM_KEY = "control/team"
+export const DEFAULTS_KEY = "control/defaults"
 
 export const storedKey = (name: string) => `profile/${name}`
 const PREFIX = "profile/"
@@ -84,10 +99,28 @@ export const readStoredProfiles = async (state: StateProvider): Promise<Record<s
   return found
 }
 
-/** Profiles and people, as kept. */
+/** Profiles, people and the team's settings, as kept. */
 export const readCatalog = async (state: StateProvider): Promise<Catalog> => {
-  const [profiles, team] = await Promise.all([readStoredProfiles(state), readTeam(state)])
-  return { profiles, team }
+  const [profiles, team, defaults] = await Promise.all([readStoredProfiles(state), readTeam(state), readTeamDefaults(state)])
+  return { profiles, team, ...(defaults ? { defaults } : {}) }
+}
+
+/** The team's settings, or undefined when none were ever kept here; what is there but can't be read is an error, never "none". */
+export const readTeamDefaults = async (state: StateProvider): Promise<TeamDefaults | undefined> => {
+  const text = await state.get(DEFAULTS_KEY)
+  if (!text) return undefined
+  let parsed: TeamDefaults
+  try {
+    parsed = JSON.parse(text) as TeamDefaults
+  } catch (cause) {
+    throw new Error(`the team's settings kept in ${state.description} (${DEFAULTS_KEY}) are not JSON: ${cause instanceof Error ? cause.message : String(cause)}`)
+  }
+  if (!isTable(parsed) || !isTable(parsed.sections) || typeof parsed.since !== "string") throw new Error(`the team's settings kept in ${state.description} (${DEFAULTS_KEY}) are not what they should be`)
+  return parsed
+}
+
+export const writeTeamDefaults = async (state: StateProvider, defaults: TeamDefaults) => {
+  await state.put(DEFAULTS_KEY, JSON.stringify(defaults))
 }
 
 export const readTeam = async (state: StateProvider): Promise<Record<string, TeamMember>> => {
@@ -150,7 +183,7 @@ export const deleteStoredProfile = async (state: StateProvider, name: string) =>
 /** Write a change to one down with the team's (`sbx profile history`). */
 export const logProfileChange = async (state: StateProvider, name: string, change: Omit<TeamChange, "at">) => {
   const at = new Date().toISOString()
-  await state.put(`${teamLogPrefix(name)}${at}-${randomBytes(4).toString("hex")}`, JSON.stringify({ ...change, at } satisfies TeamChange))
+  await state.put(teamLogKey(name, at), JSON.stringify({ ...change, at } satisfies TeamChange))
 }
 
 /** Top-level keys a profile's sections may have that are not tables. */
@@ -197,12 +230,17 @@ export const sectionsRefusal = (sections: ProfileSections, admin: boolean, isSet
 export const servedCatalog = (): Catalog | undefined => {
   const path = envOf(STORED_ENV)
   if (!path) return undefined
+  // What the control plane read for this request, or nothing at all: never the file alone instead.
+  let parsed: Partial<Catalog>
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Catalog>
-    return isTable(parsed) ? { profiles: isTable(parsed.profiles) ? parsed.profiles : {}, team: isTable(parsed.team) ? parsed.team : {} } : undefined
-  } catch {
-    return undefined
+    parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Catalog>
+  } catch (cause) {
+    throw new Error(`what the control plane read of its database for this request (${path}) can't be read: ${cause instanceof Error ? cause.message : String(cause)}`)
   }
+  if (!isTable(parsed)) throw new Error(`what the control plane read of its database for this request (${path}) is not what it should be`)
+  const defaults = parsed.defaults === undefined ? undefined : isTable(parsed.defaults) && isTable(parsed.defaults.sections) && typeof parsed.defaults.since === "string" ? parsed.defaults : null
+  if (defaults === null) throw new Error(`the team's settings the control plane read for this request (${path}) are not what they should be`)
+  return { profiles: isTable(parsed.profiles) ? parsed.profiles : {}, team: isTable(parsed.team) ? parsed.team : {}, ...(defaults ? { defaults } : {}) }
 }
 
 /**

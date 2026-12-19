@@ -30,6 +30,10 @@ export type TeamSections = Record<string, unknown>
 export const teamKey = (profile: string) => `team/${profile}`
 export const teamLogPrefix = (profile: string) => `team-log/${profile}/`
 
+/** A history entry's key: when, then this process's count (one millisecond holds many in order), then a random part (other processes). */
+let logCount = 0
+export const teamLogKey = (profile: string, at: string) => `${teamLogPrefix(profile)}${at}-${String(++logCount).padStart(10, "0")}-${randomBytes(4).toString("hex")}`
+
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 
 /**
@@ -150,15 +154,33 @@ export interface TeamChange {
  * change down. Says what it was before and whether it changed.
  */
 export const writeTeamSetting = async (state: StateProvider, profile: string, person: string, setting: string, value: unknown): Promise<{ changed: boolean; before: unknown }> => {
+  // Written only over exactly what was read, with its record in the same write where the store
+  // can: two admins can't lose a change while the record says it happened.
+  const read = await state.get(teamKey(profile))
   const now = await readTeamSettings(state, profile)
   const before = teamValue(now, setting)
   if (JSON.stringify(before) === JSON.stringify(value)) return { changed: false, before }
   const next = withTeamValue(now, setting, value)
-  if (Object.keys(next).length) await state.put(teamKey(profile), JSON.stringify(next))
-  else await state.delete(teamKey(profile))
   const at = new Date().toISOString()
   const change: TeamChange = { person, setting, before: before ?? null, after: value ?? null, at }
-  await state.put(`${teamLogPrefix(profile)}${at}-${randomBytes(4).toString("hex")}`, JSON.stringify(change))
+  const log = { key: teamLogKey(profile, at), value: JSON.stringify(change) }
+  const empty = !Object.keys(next).length
+  const lost = new Error(`${setting} was not changed: the team's settings of ${profile} were changed meanwhile (by another admin?); try again`)
+  if (state.transactWrite) {
+    const ok = await state.transactWrite([
+      empty
+        ? { op: "delete" as const, key: teamKey(profile), ...(read !== null ? { ifValueEquals: read } : {}) }
+        : { op: "put" as const, key: teamKey(profile), value: JSON.stringify(next), ...(read === null ? { ifAbsent: true } : { ifValueEquals: read }) },
+      { op: "put" as const, key: log.key, value: log.value },
+    ])
+    if (!ok) throw lost
+  } else {
+    if (empty) {
+      if ((await state.get(teamKey(profile))) !== read) throw lost
+      await state.delete(teamKey(profile))
+    } else if (!(await state.put(teamKey(profile), JSON.stringify(next), read === null ? { ifAbsent: true } : { ifValueEquals: read }))) throw lost
+    await state.put(log.key, log.value)
+  }
   for (const listener of teamWriteListeners) listener(state, profile)
   return { changed: true, before }
 }

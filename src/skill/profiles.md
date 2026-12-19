@@ -199,10 +199,36 @@ Who may sign in is kept there too: `sbx team ls --json`. Letting someone in (`sb
 EMAIL`), making them an admin (`--admin`) or taking them out (`sbx team rm EMAIL`) is only ever
 what the person asked for, and only an admin's.
 
+The settings every profile there is on are kept there as well, the team's settings: `sbx team
+settings --json` lists them and says where each comes from. The control plane's own config file
+says only where they are kept (`[defaults.state]`) and how people sign in (`[defaults.auth]`
+provider, issuer, client_id and its first admins). An admin changes one with `sbx team set
+SECTION.KEY VALUE` and takes one out with `sbx team unset SECTION.KEY`; `sbx team history --json`
+has who changed what. Change one only when the person asked for that change: it is every
+profile's. A control plane whose settings are still in its file says so when it starts; `sbx team
+settings import FILE` (once, by an admin, through the control plane) moves them,
+and the person then takes them out of the file. Do that only when the person asks.
+
+**Each person's AWS roles.** With `aws_roles.scopes` in the team's settings, the control plane
+makes every person of the team their own AWS roles (`<path><person>.<scope>`), trusting only its
+own tokens for that person, and takes away the roles of people taken off the team (or missing from
+it for ten minutes). A profile picks one with `aws.role_arn =
+"arn:aws:iam::ACCOUNT:role<path>{person}.<scope>"`. `scopes` (`{ dev = { managed = ["arn:…"] },
+ops = { profiles = ["ops"], inline = '{…}' } }`) and `deny` (statements denied in every role) are
+an admin's, set only when the person asks; where they are made and their permissions boundary are
+the control plane's deployment's. `sbx team settings --json` says under `awsRoles` what it made
+and what IAM refused.
+
+What a team setting can be: any setting a profile has, its credentials and where a secret is
+sent included (only an admin changes one). Not `[auth]` (the file's, and `sbx team add`),
+`[state]`, `[control]`, `[plugin_policy]`, `[cron]` or `locked`. The command says why.
+
 A program that has a sign-in reaches the same as HTTP: `GET /v1/profiles`, `POST /v1/profiles`
 (`{ name, provider, repo, like, settings, dryRun }`), `GET`, `PATCH` (`{ set: { "section.key":
 value }, unset: [...] }`) and `DELETE /v1/profiles/NAME`, `GET /v1/profiles/NAME/history`,
-`GET /v1/team`, `POST /v1/team` (`{ email, admin, name }`), `PUT` and `DELETE /v1/team/EMAIL`.
+`GET /v1/team`, `POST /v1/team` (`{ email, admin, name }`), `PUT` and `DELETE /v1/team/EMAIL`;
+the team's settings are the operations `team_settings`, `team_set`, `team_unset`, `team_history`
+and `team_settings_import`.
 Each answers with the document the command prints, or `{ error }`.
 
 ## Keep a secret of the person's own

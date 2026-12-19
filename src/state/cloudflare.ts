@@ -116,6 +116,7 @@ export const cloudflareState = (options: CloudflareStateOptions, overrides: Clou
     },
     get: async (key) => text((await query(`SELECT v FROM ${TABLE} WHERE k = ?`, [key])).results?.[0]?.v),
     put: async (key, value, opts) => {
+      if (opts?.ifValueEquals !== undefined) return ((await query(`UPDATE ${TABLE} SET v = ? WHERE k = ? AND v = ?`, [value, key, opts.ifValueEquals])).meta?.changes ?? 0) > 0
       const out = await query(
         opts?.ifAbsent ? `INSERT INTO ${TABLE} (k, v) VALUES (?, ?) ON CONFLICT(k) DO NOTHING` : `INSERT INTO ${TABLE} (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
         [key, value],

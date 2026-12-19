@@ -280,7 +280,7 @@ describe("the command table", () => {
   test("says where each command runs for a profile with a control plane", () => {
     const where = (kind: string) => COMMANDS.filter((c) => c.control === kind).map((c) => c.name)
     expect(where("both")).toEqual(["up", "sleep", "rm", "restore", "resize", "ls", "preview ls", "preview rm", "external"])
-    expect(where("forward")).toEqual(["spawn", "children", "snapshot", "inspect", "activity", "logs", "plan", "run", "setup", "wake", "repos", "tag", "secret migrate", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "plugin ls", "welcome show", "welcome set", "welcome unset", "welcome run", "team ls", "team add", "team rm", "doctor", "cron status"])
+    expect(where("forward")).toEqual(["spawn", "children", "snapshot", "inspect", "activity", "logs", "plan", "run", "setup", "wake", "repos", "tag", "secret migrate", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "plugin ls", "welcome show", "welcome set", "welcome unset", "welcome run", "team ls", "team add", "team rm", "team settings", "team settings import", "team set", "team unset", "team history", "doctor", "cron status"])
     // What is about the machine it is typed on, or sets up a cloud account, stays there.
     for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
       expect(COMMANDS.find((c) => c.name === name)!.control, name).toBe("local")
