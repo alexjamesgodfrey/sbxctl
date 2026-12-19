@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>sbxctl</title>
-  <meta name="description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with sbxctl.">
+  <title>slopboxes</title>
+  <link rel="icon" href="slopbox.svg" type="image/svg+xml" sizes="any">
+  <meta name="description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
   <link rel="alternate" type="text/plain" href="/llms.txt" title="Guide for coding agents">
   <style>
     body { font-family: "Times New Roman", Times, serif; margin: 0; display: grid; place-items: center; min-height: 100svh; text-align: center; }
@@ -12,6 +13,7 @@
     button, code { font-family: inherit; }
     h1 { margin: .5em 0; }
     #install { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: .65rem; }
+    #install code { font-size: clamp(.9rem, 3.9vw, 1rem); }
     #install button { width: 4.7em; }
     nav { display: flex; justify-content: space-between; max-width: 21rem; margin: 2rem auto; }
     nav img { display: block; object-fit: contain; }
@@ -20,14 +22,20 @@
     #prompt { max-width: 21rem; margin-inline: auto; }
     dialog { width: min(21rem, 100% - 4rem); }
     input { display: block; width: 100%; box-sizing: border-box; margin-top: .5rem; font: inherit; }
+
+    /* Give the fork room to rise without moving the rest of the page. */
+    #slopbox { margin-top: -32px; }
   </style>
 </head>
 <body>
   <main>
-    <img src="slopbox.svg" width="190" height="232" alt="Slopbox, a takeout carton stamped with a terminal prompt and overflowing with gravy, a fried egg and a drumstick.">
-    <h1>sbxctl</h1>
+    <object id="slopbox" data="slopbox.svg" type="image/svg+xml" width="190" height="264"
+            role="img" tabindex="-1" aria-label="Slopbox, a takeout carton stamped with a terminal prompt and overflowing with gravy, a fried egg and a drumstick.">
+      <img src="slopbox.svg" width="190" height="232" alt="Slopbox">
+    </object>
+    <h1>slopboxes</h1>
     <div id="install">
-      <code>curl -fsSL https://sbxctl.dev/install | bash</code>
+      <code>curl -fsSL https://slopboxes.com/install | bash</code>
       <button type="button" aria-live="polite" title="Copy install command">Copy</button>
     </div>
     <nav aria-label="Clients and harnesses">
@@ -47,7 +55,7 @@
       <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#agents" title="Claude Code">
         <img width="24" height="24" src="logos/claude.svg" alt="Claude Code">
       </a>
-      <a id="chatgpt" href="https://chatgpt.com/plugins" title="Add sbxctl to ChatGPT" aria-haspopup="dialog">
+      <a id="chatgpt" href="https://chatgpt.com/plugins" title="Add slopboxes to ChatGPT" aria-haspopup="dialog">
         <img width="24" height="24" src="logos/codex.svg" alt="ChatGPT">
       </a>
       <a href="opencode://new-session" title="Open a new OpenCode session">
@@ -61,14 +69,14 @@
       <button type="button" aria-live="polite">Copy setup prompt</button>
       <a href="https://github.com/alexjamesgodfrey/sbxctl">GitHub</a>
     </footer>
-    <p id="prompt" hidden>Set up sbxctl on this machine. Read https://sbxctl.dev/llms.txt first. If sbx is missing, run `curl -fsSL https://sbxctl.dev/install | SBX_NO_SETUP=1 bash`. Follow `sbx skill show`, keep my existing profiles, and ask for any missing team or provider details. Run `sbx doctor --json` and tell me what still needs attention. Leave agent settings alone and do not start a sandbox.</p>
+    <p id="prompt" hidden>Set up slopboxes on this machine using the sbx CLI. Read https://slopboxes.com/llms.txt first. If sbx is missing, run `curl -fsSL https://slopboxes.com/install | SBX_NO_SETUP=1 bash`. Follow `sbx skill show`, keep my existing profiles, and ask for any missing team or provider details. Run `sbx doctor --json` and tell me what still needs attention. Leave agent settings alone and do not start a sandbox.</p>
   </main>
-  <dialog aria-label="Add sbxctl to ChatGPT">
+  <dialog aria-label="Add slopboxes to ChatGPT">
     <form method="dialog">
-      <label>sbxctl control plane URL
+      <label>slopboxes control plane URL
         <input type="url" required autofocus placeholder="https://sbx.example.com">
       </label>
-      <p>In <a href="https://chatgpt.com/plugins">ChatGPT Plugins</a>, choose <b>+ → Add custom MCP server</b>. Name it <b>sbxctl</b>, paste the URL and select <b>OAuth</b>.</p>
+      <p>In <a href="https://chatgpt.com/plugins">ChatGPT Plugins</a>, choose <b>+ → Add custom MCP server</b>. Name it <b>slopboxes</b>, paste the URL and select <b>OAuth</b>.</p>
       <p role="status" hidden>Copy the selected URL manually before continuing.</p>
       <button>Copy URL and open Plugins</button>
       <button value="cancel" formnovalidate>Cancel</button>
@@ -122,7 +130,7 @@
       const url = new URL(control.value);
       if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
           !["/", "/mcp", "/mcp/"].includes(url.pathname)) {
-        control.setCustomValidity("Enter the HTTPS address of your sbxctl control plane, with or without /mcp.");
+        control.setCustomValidity("Enter the HTTPS address of your slopboxes control plane, with or without /mcp.");
         control.reportValidity();
         return;
       }
