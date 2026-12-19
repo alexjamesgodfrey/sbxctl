@@ -595,9 +595,14 @@ export const fetchConfig = async (given: string, timeoutMs = 15_000, options: { 
   const found = (await (await authorized(url, "/v1/config", { signal: AbortSignal.timeout(timeoutMs) }, options)).json()) as {
     defaultProfile?: unknown
     profiles?: unknown
+    person?: unknown
     providerFacts?: Readonly<Record<string, Readonly<Record<string, ProviderFacts>>>>
   }
   if (typeof found.profiles !== "object" || found.profiles === null) throw fail(`the control plane at ${url} handed over no profiles`)
+  // Who it takes this machine's person to be now: another name after an admin merged two people
+  // into one (`sbx team merge`), which this machine then goes by from its next command.
+  const kept = typeof found.person === "string" && found.person && !envOf("SBX_TOKEN") ? readKept(url) : null
+  if (kept?.person && kept.person !== found.person) writeKept({ ...kept, person: found.person as string })
   const handed: HandedConfig = {
     url,
     at: Math.floor(Date.now() / 1000),

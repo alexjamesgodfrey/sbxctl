@@ -80,7 +80,10 @@ const incoming = (harness: string, got: Exported): IncomingSession | null => {
   }
 }
 
-export const sessions = (options: SessionsOptions): SandboxPlugin => {
+/** The plugin, with the stores it keeps sessions in: what `sbx team merge` moves to the new name (core/merge-sessions.ts). */
+export type SessionsPlugin = SandboxPlugin & { readonly stores: () => ReadonlyArray<SessionStore> }
+
+export const sessions = (options: SessionsOptions): SessionsPlugin => {
   const me = () => (options.person ? options.person() : Promise.resolve(account()))
   /** Whose a sandbox's sessions are: the person who made it. For one's own, the name one has in the stores. */
   const personOf = async (owner: string) => (!owner || account(owner) === account() ? me() : account(owner))
@@ -282,6 +285,7 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
   return {
     id: "sessions",
     kind: "tool",
+    stores: options.stores,
     register: (ctx) => {
       // One MCP server, which is the sandbox's own sbx: for an agent that looks for tools there.
       if (options.inSandbox !== false) ctx.registry.mcpServers.push({ name: "sessions", command: "/usr/local/bin/sbx", args: ["mcp"] })

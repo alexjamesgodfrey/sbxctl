@@ -74,6 +74,10 @@ const reserveSpawnSlot = <A>(parentKey: string, work: () => Effect.Effect<A, Sbx
     }
   }).pipe(Effect.flatMap((releaseGate) => work().pipe(Effect.ensuring(Effect.sync(releaseGate)))))
 
+/** The accounts a sandbox's maker had in it before it was given to them, oldest first (`reown`). */
+export const ownerWasOf = (core: Readonly<Record<string, unknown>>): string[] =>
+  Array.isArray(core.ownerWas) ? core.ownerWas.filter((one): one is string => typeof one === "string" && /^[a-z_][a-z0-9_-]{0,31}$/.test(one)) : []
+
 const bootOf = (kept: unknown): { readonly id: string; readonly at: number; readonly unattended?: boolean } | null => {
   if (typeof kept !== "object" || kept === null) return null
   const b = kept as Record<string, unknown>
@@ -965,6 +969,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           SBX_WELCOME: settings.welcome.enabled && sandbox.kind !== "preview" ? "1" : "0",
           SBX_KIND: sandbox.kind,
           SBX_OWNER: sandbox.owner,
+          // The accounts its maker had here before it was given to them (`sbx team merge`), oldest
+          // first: the one its snapshot still has is renamed to theirs on this boot.
+          SBX_OWNER_WAS: ownerWasOf(notes(sandbox.name).get()).join(" "),
           // The repos whose own .sbxctl/setup.sh may run here: the one whose config this profile
           // comes from, which is the one that was trusted. A repo that is merely cloned into a
           // sandbox runs nothing by itself.
@@ -3231,6 +3238,30 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         )
         .pipe(Effect.map((done) => done ?? { repos: [], added: [], removed: [], cloned: null }))
 
+    /**
+     * Give a sandbox to another person (`sbx team merge`): its maker becomes `to`, and the account
+     * its snapshot has for the one before is renamed to theirs on its next boot (SBX_OWNER_WAS).
+     * Only one that is not awake: a running one carries its maker's tokens until it sleeps. Says
+     * whether it changed anything ("busy" while someone else is changing it).
+     */
+    const reown = (name: string, to: string): Effect.Effect<"given" | "theirs" | "busy", SbxError> =>
+      sharing
+        .exclusive(
+          name,
+          "giving to another person",
+          Effect.gen(function* () {
+            const sandbox = yield* need(name)
+            if (account(sandbox.owner) === account(to)) return "theirs" as const
+            if (sandbox.status === "awake") return yield* fail(`${name} is awake: put it to sleep (\`sbx sleep ${name} -p ${profile.name}\`), then run the merge again`)
+            const was = ownerWasOf(notes(name).get())
+            store.put({ ...sandbox, owner: to })
+            notes(name).set({ ownerWas: [...was.filter((one) => one !== account(sandbox.owner)), account(sandbox.owner)] })
+            return "given" as const
+          }),
+          { skipIfBusy: true },
+        )
+        .pipe(Effect.map((done) => done ?? "busy"))
+
     const tag = (name: string, set: Tags, remove: ReadonlyArray<string>): Effect.Effect<Tags, SbxError> =>
       sharing
         .exclusive(
@@ -3646,7 +3677,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     })
 
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, inspect, check, activity, plan, planned, doctor, finish, sync, pull: sharing.pull, schedule, tag, repos, wakeDue, scheduledRuns, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, inspect, check, activity, plan, planned, doctor, finish, sync, pull: sharing.pull, schedule, tag, reown, repos, wakeDue, scheduledRuns, lastRun,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

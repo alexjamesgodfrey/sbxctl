@@ -23,6 +23,7 @@ export async function team(el, ctx, refresh) {
     ${programs.length ? `<div class="section-head"><h2>Service accounts</h2></div><div class="grid">${programs.map((p) => `<div class="card profile"><strong class="row">${icon("bot")}${esc(p.name)}</strong><span class="muted">${esc(p.issuer)}</span></div>`).join("")}</div>` : ""}
     ${kept ? teamSettings(kept, admin) : ""}`
   const role = (m) => (m.admin ? "Admin" : "Member")
+  const names = [...new Set(members.map((m) => m.name).filter(Boolean))]
   const self = (m) => m.email.toLowerCase() === ctx.email?.toLowerCase()
   function render() {
     const q = $("find").value.toLowerCase().trim()
@@ -30,10 +31,10 @@ export async function team(el, ctx, refresh) {
       members
         .map((m, i) => {
           if (!`${m.name} ${m.email}`.toLowerCase().includes(q) || ($("role").value && $("role").value !== role(m))) return ""
-          return `<tr><td><div class="row">${avatar(m.name || m.email, self(m) ? ctx.picture : null)}<div><strong>${esc(m.name || m.email)}</strong>${self(m) ? " · You" : ""}<div class="muted">${esc(m.email)}</div></div></div></td>
+          return `<tr><td><div class="row">${avatar(m.name || m.email, self(m) ? ctx.picture : null)}<div><strong>${esc(m.name || m.email)}</strong>${self(m) ? " · You" : ""}<div class="muted">${esc(m.email)}${m.formerly?.length ? ` · was ${esc(m.formerly.join(", "))}` : ""}</div></div></div></td>
         <td><span class="badge ${m.admin ? "active" : ""}">${role(m)}</span></td>
         <td>${esc(m.from)}</td><td>${esc(date(m.at))}${m.by ? `<div class="muted">by ${esc(m.by)}</div>` : ""}</td>
-        <td class="num">${admin && !self(m) && m.from === "control plane" ? `<button class="btn" data-edit="${i}">Edit</button> <button class="btn btn-ghost" aria-label="Remove ${esc(m.email)}" data-remove="${i}">${icon("trash-2")}</button>` : ""}</td></tr>`
+        <td class="num">${admin && m.name && names.some((n) => n !== m.name) ? `<button class="btn" data-merge="${i}">Merge into…</button> ` : ""}${admin && !self(m) && m.from === "control plane" ? `<button class="btn" data-edit="${i}">Edit</button> <button class="btn btn-ghost" aria-label="Remove ${esc(m.email)}" data-remove="${i}">${icon("trash-2")}</button>` : ""}</td></tr>`
         })
         .join("") || `<tr><td colspan="5">${empty("No matching members.")}</td></tr>`
   }
@@ -74,9 +75,45 @@ export async function team(el, ctx, refresh) {
     explain()
   }
   $("invite").onclick = () => edit()
+  // One person with two emails (two names) made one: what `sbx team merge` does, shown first as a dry run.
+  function merge(member) {
+    const others = names.filter((n) => n !== member.name)
+    dialog(
+      "Merge into another person",
+      `<p>Everyone who signs in as <b>${esc(member.name)}</b> (${esc(members.filter((m) => m.name === member.name).map((m) => m.email).join(", "))}) will sign in as the person you choose, and their sandboxes, settings, secrets and sessions become that person's. Their sandboxes must be asleep.</p>
+      <label>Merge into<select class="select" name="into">${others.map((n) => `<option>${esc(n)}</option>`).join("")}</select></label>`,
+      "Show what it would do",
+      async (data) => {
+        const into = data.get("into")
+        const url = path(member) + "/merge"
+        const plan = await api(url, "POST", { into, dryRun: true })
+        const given = plan.profiles.flatMap((p) => p.sandboxes.given.map((s) => `${s} (${p.profile})`))
+        const settings = plan.profiles.flatMap((p) => p.settings?.moved ?? [])
+        setTimeout(
+          () =>
+            dialog(
+              `Merge ${esc(plan.from)} into ${esc(plan.into)}`,
+              `<p>${esc(plan.emails.join(", "))} will sign in as <b>${esc(plan.into)}</b>.</p>
+              ${plan.awake.length ? `<div class="callout warn">Awake, so it can't be done yet: ${esc(plan.awake.join(", "))}. Put them to sleep first.</div>` : ""}
+              <p>Sandboxes given: ${esc(given.join(", ") || "none")}<br>Settings moved: ${esc(settings.join(", ") || "none")}<br>Also changed: ${esc(plan.changed.join(", ") || "nothing else")}</p>
+              <p class="muted">Their secrets, sessions and board scopes move too. The package cache in their sandboxes starts empty under the new name.</p>`,
+              "Merge",
+              async () => {
+                const done = await api(url, "POST", { into })
+                toast(done.done ? `${done.from} is now ${done.into}` : "Merged in part: run it again once what it said is put right")
+                refresh()
+              },
+              true,
+            ),
+          0,
+        )
+      },
+    )
+  }
   $("people").onclick = (e) => {
     const button = e.target.closest("button")
     if (!button) return
+    if (button.dataset.merge) return merge(members[button.dataset.merge])
     if (button.dataset.edit) return edit(members[button.dataset.edit])
     const member = members[button.dataset.remove]
     dialog(

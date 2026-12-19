@@ -632,8 +632,13 @@ What changes with it:
   `allow_domain` and `admins`, read by the control plane. A name made from an email never takes
   one another email has: a sign-in whose made-up name is taken (at `allow_domain` too, and two
   listed emails that make the same name) is refused, and an admin names them with `sbx team add
-  EMAIL --name NAME`. So a person with two emails has both named in `[auth.people]`, with the same
-  name. Someone taken off with `sbx team rm` may not sign in again, even at `allow_domain`, and what
+  EMAIL --name NAME`. A person with two emails is one person: `sbx team merge EMAIL --into NAME`
+  makes every email the person EMAIL signs in as sign in as NAME, and gives NAME what was theirs
+  under the old name: their sandboxes (asleep; each renames the old account in it, home and all, on
+  its next boot), their own settings, secrets and sessions, the board scopes and profiles they
+  made, and the team's settings that name them. The old name is kept with them (`formerly`): nobody
+  signs in as it again, and its AWS roles go. `--dry-run` says what it would do; a merge that
+  stopped half way (a sandbox that woke meanwhile) is finished by running it again. Someone taken off with `sbx team rm` may not sign in again, even at `allow_domain`, and what
   of theirs outlives a sign-in (a sandbox's edge token) is no longer honoured; `sbx team add` lets
   them in again. A line left in `[auth.people]` for an email no longer let in names no one.
 - **Secrets are kept where only the control plane reads them.** A person keeps the ones that are
@@ -666,9 +671,11 @@ What changes with it:
   or JSON) give its settings. Anyone signed in makes one; what names credentials or a secret, or
   who may use it, only an admin. Its maker and the admins change it with `sbx profile set` and
   remove it with `sbx profile rm`. Who may sign in is kept the same way: `sbx team ls`, and for an
-  admin `sbx team add EMAIL [--admin] [--name NAME]` and `sbx team rm EMAIL`. Programs have the
+  admin `sbx team add EMAIL [--admin] [--name NAME]`, `sbx team rm EMAIL` and `sbx team merge EMAIL
+  --into NAME`. Programs have the
   same as HTTP: `/v1/profiles` (GET, POST), `/v1/profiles/NAME` (GET, PATCH, DELETE),
-  `/v1/profiles/NAME/history`, `/v1/team` (GET, POST) and `/v1/team/EMAIL` (PUT, DELETE), each
+  `/v1/profiles/NAME/history`, `/v1/team` (GET, POST), `/v1/team/EMAIL` (PUT, DELETE) and
+  `/v1/team/EMAIL/merge` (POST), each
   answering with what the command prints.
 - **And the team's settings.** What every profile on it is on (its provider and credentials,
   sandbox defaults, where things are kept) is kept on the control plane too: `sbx team settings`,

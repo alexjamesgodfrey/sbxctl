@@ -81,7 +81,8 @@ const HOSTS = ["github.com", "api.github.com", "uploads.github.com", "codeload.g
 
 /** The provider secret holding one person's token. */
 export const personSecret = (person: string) => `sbx-github-${person}`
-const envName = (person: string) => person.toUpperCase().replace(/[^A-Z0-9]/g, "_")
+/** A person as their secret's keys name them (`SBX_GH_TOKEN_<this>`): `sbx team merge` renames them. */
+export const envName = (person: string) => person.toUpperCase().replace(/[^A-Z0-9]/g, "_")
 
 /** This machine's GitHub token: gh's, else GH_TOKEN or GITHUB_TOKEN. Never printed. */
 const localToken = (): string => {

@@ -74,3 +74,44 @@ export const servedSettings = (profile: string): Sections | undefined => {
     return undefined
   }
 }
+
+/** Each text in a setting's value that names one of `from`'s own secrets (`p.<from>.NAME`), named as `to`'s. */
+const renamedSecrets = (value: unknown, from: string, to: string): unknown => {
+  if (typeof value === "string") return value.startsWith(`p.${from}.`) ? `p.${to}.${value.slice(`p.${from}.`.length)}` : value
+  if (Array.isArray(value)) return value.map((one) => renamedSecrets(one, from, to))
+  if (isTable(value)) return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, renamedSecrets(one, from, to)]))
+  return value
+}
+
+/**
+ * Give what is kept for `from` in `profile` to `to` (`sbx team merge`): their settings join `to`'s,
+ * with `to`'s own kept where both set one, and a secret of `from`'s they name (`p.<from>.NAME`)
+ * named as `to`'s, as the merge moves those too. `from` and `to` are accounts. Says which settings
+ * moved and which of `to`'s were kept; with `dryRun`, what would be, and nothing is written.
+ */
+export const movePersonSettings = async (state: StateProvider, profile: string, from: string, to: string, dryRun: boolean): Promise<{ readonly moved: string[]; readonly keptTheirs: string[] }> => {
+  if (from === to || !(await state.get(settingsKey(profile, from)))) return { moved: [], keptTheirs: [] }
+  const old = await readPersonSettings(state, profile, from)
+  const next: Sections = structuredClone(await readPersonSettings(state, profile, to))
+  const moved: string[] = []
+  const keptTheirs: string[] = []
+  for (const [section, table] of Object.entries(old)) {
+    for (const [key, value] of Object.entries(table)) {
+      if (next[section] && key in next[section]!) keptTheirs.push(`${section}.${key}`)
+      else {
+        ;(next[section] ??= {})[key] = renamedSecrets(value, from, to)
+        moved.push(`${section}.${key}`)
+      }
+    }
+  }
+  if (!dryRun) {
+    // Theirs first, then the old taken away: a merge that stops between the two loses nothing.
+    if (moved.length) await state.put(settingsKey(profile, to), JSON.stringify(next))
+    await state.delete(settingsKey(profile, from))
+    for (const listener of writeListeners) {
+      listener(state, profile, to)
+      listener(state, profile, from)
+    }
+  }
+  return { moved, keptTheirs }
+}

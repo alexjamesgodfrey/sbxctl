@@ -103,6 +103,83 @@ export const allEntries = async (store: KnowledgeStore, folder: string, repo?: s
   return lists.flat().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
 
+/** What `copyPerson` did (with `dryRun`: would do). */
+export interface PersonCopy {
+  /** Keys written to the new person's place: transcripts, records, files a folder keeps. */
+  readonly copied: number
+  /** Index lines added to the new person's indexes. */
+  readonly entries: number
+  /** Keys and index lines the new person already had, and different: theirs is kept. */
+  readonly kept: number
+}
+
+/**
+ * Copy what one person keeps in the store to another person's place (`sbx team merge`): every key
+ * under any repo's `people/<from>/`, put under `people/<to>/`, with each index line's person, and
+ * the keys it points at, changed to match. Where `to` already has something at a key, theirs is
+ * kept. The items go first and the indexes after, so that a line never points at what isn't there
+ * yet. The store can't take anything away, so the old copy stays where it was, and nothing reads
+ * it under the new name. Running it again copies nothing.
+ */
+export const copyPerson = async (store: KnowledgeStore, from: ReadonlyArray<string>, to: string, options: { readonly dryRun?: boolean } = {}): Promise<PersonCopy> => {
+  const target = part(to)
+  const olds = new Set(from.map(part).filter((one) => one !== target))
+  if (!olds.size) return { copied: 0, entries: 0, kept: 0 }
+  // v1/repos/<owner>/<name>/people/<person>/...: the same key, in the new person's place.
+  const moved = (key: string): string | null => {
+    const names = key.split("/")
+    if (names.length < 7 || names[0] !== "v1" || names[1] !== "repos" || names[4] !== "people" || !olds.has(names[5]!)) return null
+    return [...names.slice(0, 5), target, ...names.slice(6)].join("/")
+  }
+  const all = await store.list("v1/repos/")
+  const there = new Set(all)
+  const theirs = all.filter((key) => moved(key) !== null)
+  const isIndex = (key: string) => {
+    const names = key.split("/")
+    return names.length === 9 && names[7] === "_index" && key.endsWith(".jsonl")
+  }
+  let copied = 0
+  let entries = 0
+  let kept = 0
+  for (const key of theirs.filter((one) => !isIndex(one))) {
+    const to_ = moved(key)!
+    const body = await store.get(key)
+    if (body === null) continue
+    if (there.has(to_)) {
+      if ((await store.get(to_)) !== body) kept++
+      continue
+    }
+    copied++
+    if (!options.dryRun) await store.put(to_, body)
+  }
+  for (const key of theirs.filter(isIndex)) {
+    const to_ = moved(key)!
+    const rewritten = parse(await store.get(key)).map((entry): Entry => {
+      const nativeKey = entry.extra?.nativeKey
+      return {
+        ...entry,
+        person: to,
+        bodyKey: moved(entry.bodyKey) ?? entry.bodyKey,
+        ...(entry.extra ? { extra: { ...entry.extra, ...(nativeKey ? { nativeKey: moved(nativeKey) ?? nativeKey } : {}) } } : {}),
+      }
+    })
+    const had = there.has(to_) ? parse(await store.get(to_)) : []
+    const id = (entry: Entry) => `${entry.extra?.harness ?? ""}\0${entry.id}`
+    const byId = new Map(had.map((entry) => [id(entry), entry]))
+    const added: Entry[] = []
+    for (const entry of rewritten) {
+      const before = byId.get(id(entry))
+      if (!before) {
+        added.push(entry)
+        byId.set(id(entry), entry)
+      } else if (JSON.stringify(before) !== JSON.stringify(entry)) kept++
+    }
+    entries += added.length
+    if (added.length && !options.dryRun) await store.put(to_, [...had, ...added].map((entry) => JSON.stringify(entry)).join("\n") + "\n")
+  }
+  return { copied, entries, kept }
+}
+
 /**
  * Where a harness keeps its sessions, said by the harness's own plugin (`registry.sessionSources`).
  *

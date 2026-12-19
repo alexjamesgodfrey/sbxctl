@@ -8,7 +8,7 @@ import { board, type Board, type Middleware } from "@vercel/board"
 import { CAN_MAX, compileAccess, parseCan, type HostPrincipal } from "@vercel/board/access"
 import { local, type LocalBackend } from "@vercel/board/backend-local"
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { STATE_DIR } from "../core/host.ts"
 import { DEFAULT_SANDBOX_CAN, NON_ADMIN_USER_CAN, narrowCanHeader, sanitizeBoardProfile } from "./board-token.ts"
@@ -69,6 +69,8 @@ interface MountedBoard {
   readonly backend: LocalBackend
   readonly scopes: Map<string, ChannelScopeRule>
   readonly scopesPath: string | null
+  /** The scopes file as this process last read or wrote it: another process's write is read again. */
+  scopesStamp: string | null
   scopeLock: Promise<void>
 }
 
@@ -82,6 +84,29 @@ const boardError = (status: number, code: string, message: string): Response =>
 
 const safePrincipalId = (who: string): string =>
   `sbx:user:${who.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 120) || "user"}`
+
+/** A person's actor on the board: `sbx:user:<person>`, made fit for an id. */
+export const boardPrincipalOf = (person: string): string => safePrincipalId(person)
+
+/** How a channel scope a person made says who made it (`createdBy`). */
+export const boardScopeMakerOf = (person: string): string => `user:${safePrincipalId(person)}`
+
+/** Where the control plane keeps its boards: `dir`, else SBX_BOARD_DIR, else `<state>/board`. */
+export const boardDirOf = (dir?: string): string => dir?.trim() || process.env.SBX_BOARD_DIR?.trim() || join(STATE_DIR, "board")
+
+/** A profile's channel scopes, which sbx keeps next to its board. */
+export const boardScopesPath = (dir: string, profileName: string): string => join(dir, profileName, "sbx-scopes.json")
+
+/** What says a file was written again: a write (here, or by another sbx) puts a new file in its place. */
+const fileStamp = (path: string | null): string | null => {
+  if (!path) return null
+  try {
+    const at = statSync(path)
+    return `${at.ino}:${at.size}:${at.mtimeMs}`
+  } catch {
+    return null
+  }
+}
 
 const safeHandle = (who: string): string => who.trim().replace(/\s+/g, "-").slice(0, 64) || "user"
 
@@ -313,12 +338,32 @@ const saveScopes = (scopesPath: string | null, scopes: ReadonlyMap<string, Chann
   renameSync(tmp, scopesPath)
 }
 
+/** Keep a board's scopes, and note the file as written here. */
+const persistScopes = (entry: MountedBoard): void => {
+  saveScopes(entry.scopesPath, entry.scopes)
+  entry.scopesStamp = fileStamp(entry.scopesPath)
+}
+
+/**
+ * Read a board's scopes again when another process wrote the file since (`sbx team merge`, run by
+ * a command the control plane started, gives a person's scopes to the one they were merged into),
+ * so that what this process keeps neither hides that change nor writes over it.
+ */
+const freshScopes = (entry: MountedBoard): void => {
+  const stamp = fileStamp(entry.scopesPath)
+  if (stamp === entry.scopesStamp) return
+  entry.scopes.clear()
+  for (const [path, rule] of loadScopes(entry.scopesPath)) entry.scopes.set(path, rule)
+  entry.scopesStamp = stamp
+}
+
 const withScopeLock = async <T>(entry: MountedBoard, fn: () => Promise<T>): Promise<T> => {
   const prev = entry.scopeLock
   let release!: () => void
   entry.scopeLock = new Promise<void>((r) => (release = r))
   await prev
   try {
+    freshScopes(entry)
     return await fn()
   } finally {
     release()
@@ -368,9 +413,12 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
 
   const getOrMount = (profileName: string, requestUrl: string): MountedBoard => {
     const existing = mounted.get(profileName)
-    if (existing) return existing
+    if (existing) {
+      freshScopes(existing)
+      return existing
+    }
     const basePath = `/v1/board/${profileName}`
-    const scopesPath = memory ? null : join(baseDir, profileName, "sbx-scopes.json")
+    const scopesPath = memory ? null : boardScopesPath(baseDir, profileName)
     const backend: LocalBackend = memory
       ? local({ memory: true })
       : (mkdirSync(join(baseDir, profileName), { recursive: true }), local({ dir: join(baseDir, profileName) }))
@@ -404,7 +452,8 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         return p
       },
     })
-    const entry: MountedBoard = { board: b, backend, scopes: loadScopes(scopesPath), scopesPath, scopeLock: Promise.resolve() }
+    const scopesStamp = fileStamp(scopesPath)
+    const entry: MountedBoard = { board: b, backend, scopes: loadScopes(scopesPath), scopesPath, scopesStamp, scopeLock: Promise.resolve() }
     mounted.set(profileName, entry)
     return entry
   }
@@ -561,7 +610,7 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
               !(auth.kind === "sandbox" && matchesMember(auth.claims.sandbox, m)),
           )
           entry.scopes.set(path, updated)
-          saveScopes(entry.scopesPath, entry.scopes)
+          persistScopes(entry)
           return { updated, newlyAdded }
         })
         if (updatedRes instanceof Response) return updatedRes
@@ -595,7 +644,7 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
           const rule = checkEditableScope(entry, path, auth, sandboxes)
           if (rule instanceof Response) return rule
           entry.scopes.delete(path)
-          saveScopes(entry.scopesPath, entry.scopes)
+          persistScopes(entry)
           return jsonResponse({ removed: path })
         })
       }
@@ -685,7 +734,7 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
           const members = dedupeMembers(auth.kind === "sandbox" ? [auth.claims.sandbox, ...rawMembers] : rawMembers)
           const rule: ChannelScopeRule = { path, pattern: `${path}/`, createdBy: callerKey(auth), members, createdAt: new Date().toISOString() }
           entry.scopes.set(path, rule)
-          saveScopes(entry.scopesPath, entry.scopes)
+          persistScopes(entry)
           return { createJson, status: createRes.status, rule }
         })
         if (createdRes instanceof Response) return createdRes
