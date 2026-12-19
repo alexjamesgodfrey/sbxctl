@@ -639,7 +639,7 @@ describe("Rust sbx-node-daemon node-proxy", () => {
     },
   )
   test.skipIf(!DAEMON_BIN)(
-    "Edge token exchange (RFC 8693): the maker's token only, 403 for anyone else's placeholder, 503 with the service's reason, the sandbox's header thrown away",
+    "Edge token exchange (RFC 8693): the maker's token only, 403 for anyone else's placeholder, 403 with the service's reason, the sandbox's header thrown away, resource and basicUser",
     async () => {
       const dir = scope.mkTmpDir("sbx-np-exchange-")
       const [hmacKey, agentKey] = [randomBytes(32).toString("hex"), randomBytes(32).toString("hex")]
@@ -651,6 +651,7 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       // The control plane's identity route and the service's token endpoint.
       const asked: string[] = []
       let exchanged = 0
+      const resources: string[] = []
       const auth = await listenHttp(scope, (req, body, res) => {
         const text = body.toString("utf8")
         if (req.url === "/v1/sandbox/identity-token") {
@@ -661,11 +662,14 @@ describe("Rust sbx-node-daemon node-proxy", () => {
         const subject = new URLSearchParams(text).get("subject_token")
         if (new URLSearchParams(text).get("grant_type") !== "urn:ietf:params:oauth:grant-type:token-exchange") return res.writeHead(400).end("{}")
         if (req.url === "/token-deny") return res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "invalid_grant", error_description: "no delegation covers this subject" }))
-        exchanged += 1
+        // The svc exchange's (the gh one, which asks for resource github, is counted apart).
+        const resource = new URLSearchParams(text).get("resource")
+        if (resource === null) exchanged += 1
+        else resources.push(resource)
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ access_token: `svc-${subject}`, expires_in: 900, token_type: "Bearer" }))
       })
       const upstream = await listenHttp(scope, (req, _b, res) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ auth: req.headers.authorization })))
-      const p = await startNodeProxy<{ edgePort: number; adminPort: number }>(scope, dir, { hmac_key_file: hmacFile, agent_hmac_key_file: agentFile, ca_dir: join(dir, "ca"), upstream_overrides: { "api.svc.test": { host: "127.0.0.1", port: upstream.port, tls: false }, "api.deny.test": { host: "127.0.0.1", port: upstream.port, tls: false } } })
+      const p = await startNodeProxy<{ edgePort: number; adminPort: number }>(scope, dir, { hmac_key_file: hmacFile, agent_hmac_key_file: agentFile, ca_dir: join(dir, "ca"), upstream_overrides: { "api.svc.test": { host: "127.0.0.1", port: upstream.port, tls: false }, "api.deny.test": { host: "127.0.0.1", port: upstream.port, tls: false }, "api.gh.test": { host: "127.0.0.1", port: upstream.port, tls: false } } })
       const base = `http://127.0.0.1:${auth.port}`
       expect((await adminReq(p.adminPort, hmacKey, "PUT", "/admin/sessions/x", {
         podName: "pod-x", podUid: "uid-x", podIp: "127.0.0.1", ttlSeconds: 3600,
@@ -674,10 +678,21 @@ describe("Rust sbx-node-daemon node-proxy", () => {
             { id: "svc", domains: ["svc.test"], tokenEndpoint: `${base}/token`, audience: "https://svc.test", header: "Authorization", format: "Bearer {token}" },
             // A service that won't give the maker a token.
             { id: "deny", domains: ["deny.test"], tokenEndpoint: `${base}/token-deny`, audience: "https://deny.test", header: "Authorization", format: "Bearer {token}" },
+            // GitHub from an identity broker: resource, and the placeholder's form kept.
+            { id: "gh", domains: ["gh.test"], tokenEndpoint: `${base}/token`, audience: "https://broker.test", header: "Authorization", format: "Bearer {token}", resource: "github", basicUser: "x-access-token" },
           ],
           identityUrl: `${base}/v1/sandbox/identity-token`, token: jwt({ owner: "ada", use: "edge" }),
         } },
       })).status).toBe(200)
+      // It says what its exchanges can do (sbxctl hands a broker exchange only to one that does),
+      // and refuses a field of an exchange it doesn't know rather than drop it.
+      expect(JSON.parse((await adminReq(p.adminPort, hmacKey, "GET", "/admin/health")).body.toString()).features).toEqual(expect.arrayContaining(["exchange.resource", "exchange.basicUser", "exchange.strict"]))
+      const unknown = await adminReq(p.adminPort, hmacKey, "PUT", "/admin/sessions/y", {
+        podName: "pod-y", podUid: "uid-y", podIp: "127.0.0.9", ttlSeconds: 60,
+        edge: { caCertPem: ca.certPem, caKeyPem: ca.keyPem, intercept: [], exchange: { exchanges: [{ id: "z", domains: ["z.test"], tokenEndpoint: `${base}/token`, audience: "z", someday: true }], identityUrl: `${base}/v1/sandbox/identity-token`, token: jwt({ owner: "ada", use: "edge" }) } },
+      })
+      expect(unknown.status).toBe(400)
+      expect(unknown.body.toString()).toContain("someday")
       const call = (authorization: string) => rawHttp({ port: p.edgePort, tls: true, ca: ca.certPem, servername: "api.svc.test", path: "/v1/me", headers: { Host: "api.svc.test", Authorization: authorization } })
       const maker = await call("Bearer whatever-the-sandbox-had")
       expect(maker.status).toBe(200)
@@ -691,11 +706,22 @@ describe("Rust sbx-node-daemon node-proxy", () => {
       expect(bo.body.toString()).toContain("use a sandbox of your own")
       expect(asked.every((one) => one.startsWith("ada "))).toBe(true)
       expect((await adminReq(p.adminPort, hmacKey, "PATCH", "/admin/sessions/x/people/bo", { edgeToken: jwt({ owner: "bo", use: "edge" }) })).status).toBe(404)
-      // A service that won't give the maker a token: 503 with its reason.
+      // A service that won't give the maker a token: 403 with its reason (the person's to act on).
       const cy = await rawHttp({ port: p.edgePort, tls: true, ca: ca.certPem, servername: "api.deny.test", path: "/v1/me", headers: { Host: "api.deny.test", Authorization: "Bearer x" } })
-      expect(cy.status).toBe(503)
+      expect(cy.status).toBe(403)
       expect(cy.body.toString()).toContain("no deny token for this sandbox")
       expect(cy.body.toString()).toContain("invalid_grant no delegation covers this subject")
+      const gh = (authorization: string) => rawHttp({ port: p.edgePort, tls: true, ca: ca.certPem, servername: "api.gh.test", path: "/user", headers: { Host: "api.gh.test", Authorization: authorization } })
+      const viaGh = await gh("token sbx-gh-ada")
+      expect(viaGh.status).toBe(200)
+      expect(JSON.parse(viaGh.body.toString()).auth).toBe("token svc-id-ada")
+      // Warmed when the session came, and cached since.
+      expect(resources).toEqual(["github"])
+      const viaGit = await gh(`Basic ${Buffer.from("x-access-token:sbx-gh-ada").toString("base64")}`)
+      expect(JSON.parse(viaGit.body.toString()).auth).toBe(`Basic ${Buffer.from("x-access-token:svc-id-ada").toString("base64")}`)
+      // No placeholder: as it was.
+      expect(JSON.parse((await gh("token ghs_its_own")).body.toString()).auth).toBe("token ghs_its_own")
+      expect((await gh("token sbx-gh-bo")).status).toBe(403)
     },
   )
 })

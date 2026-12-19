@@ -47,6 +47,8 @@ class World:
         self.seen: list[dict] = []
         self.refuse: set[str] = set()
         self.issued = 0
+        # What the token endpoint says to every exchange instead of a token (a broker's refusal).
+        self.refusal: dict | None = None
 
     async def identity(self, request: web.Request) -> web.Response:
         self.identity_asks.append({"auth": request.headers.get("Authorization"), "body": await request.json()})
@@ -61,6 +63,8 @@ class World:
         self.exchanges.append(form)
         if form.get("grant_type") != "urn:ietf:params:oauth:grant-type:token-exchange" or form.get("subject_token_type") != "urn:ietf:params:oauth:token-type:jwt":
             return web.json_response({"error": "invalid_request"}, status=400)
+        if self.refusal is not None:
+            return web.json_response(self.refusal, status=400)
         self.issued += 1
         person = form["subject_token"].split("-")[1]
         prefix = "agent" if person == "ada" else f"agent-{person}"
@@ -82,15 +86,19 @@ class World:
         return app
 
 
-class ExchangeTest(unittest.IsolatedAsyncioTestCase):
+class Base(unittest.IsolatedAsyncioTestCase):
+    # The exchange the edge is given, with the token endpoint's address filled in.
+    exchange = {"id": "acme", "domains": ["acme.test"], "audience": "https://auth.acme.test"}
+    intercept = "amazonaws.com,acme.test"
+
     async def asyncSetUp(self) -> None:
         self.world = World()
         self.fake = TestServer(self.world.app())
         await self.fake.start_server()
         base = str(self.fake.make_url("")).rstrip("/")
         env = {
-            "SBX_INTERCEPT": "amazonaws.com,acme.test",
-            "SBX_EDGE_EXCHANGES": json.dumps([{"id": "acme", "domains": ["acme.test"], "tokenEndpoint": f"{base}/token", "audience": "https://auth.acme.test"}]),
+            "SBX_INTERCEPT": self.intercept,
+            "SBX_EDGE_EXCHANGES": json.dumps([{**self.exchange, "tokenEndpoint": f"{base}/token"}]),
             "SBX_EDGE_TOKEN": EDGE_TOKEN,
             "SBX_IDENTITY_URL": f"{base}/v1/sandbox/identity-token",
             "AWS_ACCESS_KEY_ID": "AKIDEXAMPLE",
@@ -122,6 +130,8 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
         async with self.client.request(method, self.proxy.make_url("/x?y=1"), headers={"Host": host, **kwargs.pop("headers", {})}, **kwargs) as r:
             return r.status, await r.text()
 
+
+class ExchangeTest(Base):
     async def test_the_sandbox_header_is_replaced_by_the_exchanged_token(self) -> None:
         status, _ = await self.ask(headers={"Authorization": "Bearer sbx-placeholder"})
         self.assertEqual(status, 200)
@@ -183,6 +193,38 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 401)
         self.assertEqual(len(self.world.exchanges), 2)
 
+    async def test_401s_dont_trade_again_and_again(self) -> None:
+        await self.ask()
+        self.world.refuse.update({"Bearer agent-1", "Bearer agent-2", "Bearer agent-3"})
+        await self.ask()
+        self.assertEqual(len(self.world.exchanges), 2)
+        # Another 401 at once: no new exchange, and the request is not sent again.
+        seen = len(self.world.seen)
+        status, _ = await self.ask()
+        self.assertEqual(status, 401)
+        self.assertEqual(len(self.world.exchanges), 2)
+        self.assertEqual(len(self.world.seen), seen + 1)
+
+    async def test_the_same_token_again_is_not_sent_again(self) -> None:
+        await self.ask()
+        self.world.refuse.add("Bearer agent-1")
+        # The token endpoint gives the token it gave before.
+        self.world.issued = 0
+        seen = len(self.world.seen)
+        status, _ = await self.ask()
+        self.assertEqual(status, 401)
+        self.assertEqual(len(self.world.exchanges), 2)
+        self.assertEqual(len(self.world.seen), seen + 1)
+
+    async def test_a_remembered_refusal_holds_after_a_401(self) -> None:
+        await self.ask()
+        source = self.gw.exchanges.sources["acme"]
+        source.refused = (float("inf"), self.edge.ExchangeRefused("no"))
+        self.world.refuse.add("Bearer agent-1")
+        status, _ = await self.ask()
+        self.assertEqual(status, 401)
+        self.assertEqual(len(self.world.exchanges), 1)
+
     async def test_a_body_too_big_to_keep_is_not_sent_again(self) -> None:
         await self.ask()
         self.world.refuse.add("Bearer agent-1")
@@ -220,6 +262,84 @@ class ExchangeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sig-", said)
         self.assertNotIn(EDGE_TOKEN, said)
         self.assertEqual(self.gw.exchanges.owner, "ada")
+
+
+def basic(user: str, password: str) -> str:
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
+class GithubBrokerTest(Base):
+    """GitHub from an identity broker (plugins/github `broker`): the exchange asks for resource
+    github, and the placeholders git and gh send are rebuilt as GitHub takes them."""
+
+    exchange = {"id": "github", "domains": ["github.com", "githubusercontent.com"], "audience": "https://auth.example.com",
+                "resource": "github", "basicUser": "x-access-token"}
+    intercept = "amazonaws.com,github.com,githubusercontent.com"
+
+    async def test_git_basic_is_rebuilt_with_the_brokers_token(self) -> None:
+        status, _ = await self.ask(host="github.com", headers={"Authorization": basic("x-access-token", "sbx-gh-ada")})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.world.seen[-1]["all"], [basic("x-access-token", "agent-1")])
+        self.assertEqual(self.world.exchanges[0]["resource"], "github")
+        self.assertEqual(self.world.identity_asks[0]["body"], {"audience": "https://auth.example.com"})
+
+    async def test_gh_keeps_its_scheme(self) -> None:
+        await self.ask(host="api.github.com", headers={"Authorization": "token sbx-gh-ada"})
+        self.assertEqual(self.world.seen[-1]["auth"], "token agent-1")
+        await self.ask(host="api.github.com", headers={"Authorization": "Bearer sbx-gh-ada"})
+        self.assertEqual(self.world.seen[-1]["auth"], "Bearer agent-1")
+        # One exchange for both: cached for the maker.
+        self.assertEqual(len(self.world.exchanges), 1)
+
+    async def test_without_a_placeholder_the_request_goes_as_it_was(self) -> None:
+        await self.ask(host="raw.githubusercontent.com")
+        self.assertIsNone(self.world.seen[-1]["auth"])
+        await self.ask(host="api.github.com", headers={"Authorization": "Bearer ghs_its_own"})
+        self.assertEqual(self.world.seen[-1]["auth"], "Bearer ghs_its_own")
+        self.assertEqual(self.world.exchanges, [])
+
+    async def test_a_visitor_gets_nothing(self) -> None:
+        status, text = await self.ask(host="github.com", headers={"Authorization": basic("x-access-token", "sbx-gh-bo")})
+        self.assertEqual(status, 403)
+        self.assertIn("no github token for bo here", text)
+        self.assertEqual(self.world.seen, [])
+        self.assertEqual(self.world.exchanges, [])
+
+    async def test_the_brokers_refusal_reaches_the_sandbox_and_is_not_kept_long(self) -> None:
+        self.world.refusal = {"error": "invalid_grant", "error_description": "ada has not linked a GitHub account: link it at https://auth.example.com/settings"}
+        status, text = await self.ask(host="api.github.com", headers={"Authorization": "token sbx-gh-ada"})
+        self.assertEqual(status, 403)
+        self.assertIn("invalid_grant ada has not linked a GitHub account: link it at https://auth.example.com/settings", text)
+        self.assertEqual(self.world.seen, [])
+        # Remembered for a while only: once it has passed, the next request asks again and,
+        # linked now, is served.
+        asked = len(self.world.exchanges)
+        await self.ask(host="api.github.com", headers={"Authorization": "token sbx-gh-ada"})
+        self.assertEqual(len(self.world.exchanges), asked)
+        self.world.refusal = None
+        source = self.gw.exchanges.sources["github"]
+        source.refused = (0.0, source.refused[1])
+        status, _ = await self.ask(host="api.github.com", headers={"Authorization": "token sbx-gh-ada"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.world.seen[-1]["auth"], "token agent-1")
+
+    async def test_a_401_from_github_gets_a_new_token_in_the_same_form(self) -> None:
+        await self.ask(host="github.com", headers={"Authorization": basic("x-access-token", "sbx-gh-ada")})
+        self.world.refuse.add(basic("x-access-token", "agent-1"))
+        status, _ = await self.ask("POST", host="github.com", headers={"Authorization": basic("x-access-token", "sbx-gh-ada")}, data=b"pack")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.world.seen[-1]["auth"], basic("x-access-token", "agent-2"))
+
+    async def test_placeholder_forms(self) -> None:
+        pa = self.edge.placeholder_auth
+        self.assertEqual(pa(basic("x-access-token", "sbx-gh-ada")), ("Basic", "ada"))
+        self.assertEqual(pa(basic("sbx-gh-ada", "")), ("Basic", "ada"))
+        self.assertEqual(pa("token sbx-gh-ada"), ("token", "ada"))
+        self.assertEqual(pa(placeholder("ada")), ("Bearer", "ada"))
+        self.assertEqual(pa("token ghp_real"), (None, None))
+        self.assertEqual(pa(basic("x-access-token", "ghp_real")), (None, None))
+        self.assertEqual(pa("Basic !!notbase64"), (None, None))
+        self.assertEqual(pa(""), (None, None))
 
 
 class Parsing(unittest.TestCase):

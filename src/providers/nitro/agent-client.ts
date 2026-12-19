@@ -272,6 +272,32 @@ export class PortForwardPool {
 
 // ---------------------------------------------------------------- SharedProxyClient
 
+/**
+ * What a node-proxy session's edge exchanges need of the node proxy beyond the first exchanges:
+ * `resource` and `basicUser` (the github plugin's broker). A node proxy built before them drops
+ * those fields and would act on the exchange without them (the broker's default token on every
+ * GitHub request, a visitor's placeholder not seen as anyone's), so such a session goes only to
+ * one whose `/admin/health` says it has them (`features`).
+ */
+export const exchangeFeaturesNeeded = (payload: Readonly<Record<string, unknown>>): string[] => {
+  const edge = payload.edge as { exchange?: { exchanges?: ReadonlyArray<Record<string, unknown>> } } | undefined
+  const need = new Set<string>()
+  for (const one of edge?.exchange?.exchanges ?? []) {
+    if (one.resource !== undefined) need.add("exchange.resource")
+    if (one.basicUser !== undefined) need.add("exchange.basicUser")
+  }
+  return [...need].sort()
+}
+
+/** The exchanges of a session that need a feature, by id: for saying which. */
+const exchangesNeeding = (payload: Readonly<Record<string, unknown>>): string[] => {
+  const edge = payload.edge as { exchange?: { exchanges?: ReadonlyArray<Record<string, unknown>> } } | undefined
+  return (edge?.exchange?.exchanges ?? []).filter((one) => one.resource !== undefined || one.basicUser !== undefined).map((one) => String(one.id))
+}
+
+/** How long what a node proxy said it can do is believed. */
+const FEATURES_TTL_MS = 60_000
+
 export class SharedProxyClient {
   private readonly adminKey: Buffer
   private readonly portForwardFn?: AgentPortForwardFn
@@ -284,6 +310,8 @@ export class SharedProxyClient {
   private readonly pfPool: PortForwardPool
 
   private readonly directByIp = new Map<string, { readonly state: "reachable" | "unreachable"; readonly until: number }>()
+  /** What each node proxy pod said it can do (`features` of /admin/health), for a while. */
+  private readonly featuresByPod = new Map<string, { readonly features: ReadonlySet<string>; readonly until: number }>()
   private readonly failedDirectIps = new Map<string, number>()
   private clusterDirectUnreachableUntil = 0
 
@@ -466,12 +494,51 @@ export class SharedProxyClient {
     throw new SharedProxyError(`shared proxy ${label} failed (HTTP ${res.status}): ${res.body.trim().slice(0, 300)}`, res.status, res.body, res.transport)
   }
 
-  putSession(target: SharedProxyTarget, sessionId: string, payload: Record<string, unknown>, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) {
+  /** What this node proxy can do, as its /admin/health says (none: one built before `features`). */
+  private async featuresOf(target: SharedProxyTarget, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }): Promise<ReadonlySet<string>> {
+    const key = `${target.namespace ?? ""}/${target.podName}`
+    const known = this.featuresByPod.get(key)
+    if (known && known.until > Date.now()) return known.features
+    const res = await this.checked<{ readonly features?: unknown }>(target, "GET", "/admin/health", "GET health", opts)
+    const said = res.data?.features
+    const features = new Set(Array.isArray(said) ? said.filter((one): one is string => typeof one === "string") : [])
+    this.featuresByPod.set(key, { features, until: Date.now() + FEATURES_TTL_MS })
+    return features
+  }
+
+  /** Why this node proxy can't take a session that needs `need`, or null when it can. */
+  private async lacking(target: SharedProxyTarget, payload: Readonly<Record<string, unknown>>, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }): Promise<string | null> {
+    const need = exchangeFeaturesNeeded(payload)
+    if (!need.length) return null
+    const has = await this.featuresOf(target, opts)
+    const missing = need.filter((one) => !has.has(one))
+    if (!missing.length) return null
+    return (
+      `the node-proxy pod ${target.podName} runs an sbx-node-daemon image without ${missing.join(", ")}, which the edge exchange ${exchangesNeeding(payload).join(", ")} needs ` +
+      `(GitHub from an identity broker, [github] broker): build the sbx-node-daemon image from this sbxctl (src/providers/nitro/guest/daemons) and roll the node-proxy DaemonSet to it ` +
+      `(it updates OnDelete: delete pod ${target.podName} after setting the image). Until then a sandbox with that exchange is not made on this node`
+    )
+  }
+
+  async putSession(target: SharedProxyTarget, sessionId: string, payload: Record<string, unknown>, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) {
+    // Never to a node proxy that would drop what the session's exchanges need and run them without it.
+    const why = await this.lacking(target, payload, opts)
+    if (why) throw new SharedProxyError(why, 412, "", "none")
     return this.checked(target, "PUT", `/admin/sessions/${encodeURIComponent(sessionId)}`, `PUT session ${sessionId}`, { body: payload, ...opts })
   }
 
-  bulkSessions(target: SharedProxyTarget, sessions: ReadonlyArray<Record<string, unknown>> | Record<string, unknown>, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) {
-    return this.checked(target, "POST", "/admin/sessions/bulk", "POST bulk sessions", { body: Array.isArray(sessions) ? { sessions } : sessions, ...opts })
+  async bulkSessions(target: SharedProxyTarget, sessions: ReadonlyArray<Record<string, unknown>> | Record<string, unknown>, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) {
+    const list = Array.isArray(sessions) ? sessions : ((sessions as { sessions?: ReadonlyArray<Record<string, unknown>> }).sessions ?? [])
+    // A session a node proxy can't take as it is is left out (it serves that sandbox nothing):
+    // never given to it to run without what its exchanges need.
+    const kept: Array<Record<string, unknown>> = []
+    for (const one of list) {
+      const why = await this.lacking(target, one, opts).catch((cause: unknown) => (cause instanceof Error ? cause.message : String(cause)))
+      if (why) console.error(`sbx: left session ${String(one.sessionId ?? "")} out of node proxy ${target.podName}: ${why}`)
+      else kept.push(one)
+    }
+    const body = Array.isArray(sessions) ? { sessions: kept } : { ...sessions, sessions: kept }
+    return this.checked(target, "POST", "/admin/sessions/bulk", "POST bulk sessions", { body, ...opts })
   }
 
   deleteSession(target: SharedProxyTarget, sessionId: string, opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }) {

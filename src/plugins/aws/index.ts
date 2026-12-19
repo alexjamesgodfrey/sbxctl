@@ -128,6 +128,11 @@ const exchangesOf = (ctx: ProfileContext): EdgeExchange[] => {
     if (!/^https:\/\//.test(one.tokenEndpoint ?? "")) refuse(`needs an https token endpoint, not ${JSON.stringify(one.tokenEndpoint)}`)
     if (!one.audience) refuse("needs an audience")
     if (one.format !== undefined && !one.format.includes("{token}")) refuse(`has a format without {token}: ${JSON.stringify(one.format)}`)
+    if (one.resource !== undefined && !/^[\x21-\x7e]{1,200}$/.test(one.resource)) refuse(`has a resource that is not one word of printable characters: ${JSON.stringify(one.resource)}`)
+    if (one.basicUser !== undefined) {
+      if (!/^[\x21-\x39\x3b-\x7e]{1,100}$/.test(one.basicUser)) refuse(`has a basicUser that is not one word without ":": ${JSON.stringify(one.basicUser)}`)
+      if ((one.header ?? "Authorization").toLowerCase() !== "authorization") refuse("has a basicUser, which is for the Authorization header only")
+    }
     return {
       id: one.id,
       domains: one.domains.map((d) => d.toLowerCase().replace(/^\.+|\.+$/g, "")),
@@ -135,6 +140,9 @@ const exchangesOf = (ctx: ProfileContext): EdgeExchange[] => {
       audience: one.audience,
       header: one.header ?? "Authorization",
       format: one.format ?? "Bearer {token}",
+      ...(one.resource !== undefined ? { resource: one.resource } : {}),
+      ...(one.basicUser !== undefined ? { basicUser: one.basicUser } : {}),
+      ...(one.personOnly ? { personOnly: true } : {}),
     }
   })
 }
@@ -149,7 +157,10 @@ const edgeToken = (ctx: SandboxContext, person: string, bootId: string) =>
 /** What the edge needs for its exchanges, a role per person and the one store of sandbox secrets:
  * the exchanges, its own token and where it asks for the sandbox's identity. */
 const exchangeEnv = (ctx: SandboxContext, perPerson: boolean): Record<string, string> => {
+  // A sandbox made for a delegator acts as no person: no person's own token (personOnly).
   const exchanges = exchangesOf(ctx)
+    .filter((one) => !(one.personOnly && ctx.sandbox.delegated))
+    .map(({ personOnly: _, ...one }) => one)
   const store = ctx.profile.secretStore !== undefined
   if (!exchanges.length && !perPerson && !store) return {}
   const url = ctx.profile.sandboxUrl
@@ -514,9 +525,9 @@ export const aws = (options: AwsOptions = {}): SandboxPlugin => awsWith(options,
  */
 export const edgeExchanges = (table: Readonly<Record<string, Readonly<Record<string, unknown>>>>): SandboxPlugin => {
   const list: EdgeExchange[] = Object.entries(table).map(([id, one]) => {
-    const known = new Set(["domains", "token_endpoint", "audience", "header", "format"])
+    const known = new Set(["domains", "token_endpoint", "audience", "header", "format", "resource", "basic_user"])
     const extra = Object.keys(one ?? {}).filter((k) => !known.has(k))
-    if (extra.length) throw new Error(`${id}: ${extra.join(", ")} ${extra.length > 1 ? "are not settings" : "is not a setting"} of an exchange (domains, token_endpoint, audience, header, format)`)
+    if (extra.length) throw new Error(`${id}: ${extra.join(", ")} ${extra.length > 1 ? "are not settings" : "is not a setting"} of an exchange (domains, token_endpoint, audience, header, format, resource, basic_user)`)
     const str = (k: string) => (typeof one[k] === "string" ? (one[k] as string) : undefined)
     if (!Array.isArray(one.domains) || one.domains.some((d) => typeof d !== "string")) throw new Error(`${id}: domains is a list of host names`)
     return {
@@ -526,6 +537,8 @@ export const edgeExchanges = (table: Readonly<Record<string, Readonly<Record<str
       audience: str("audience") ?? "",
       ...(str("header") ? { header: str("header")! } : {}),
       ...(str("format") ? { format: str("format")! } : {}),
+      ...(str("resource") ? { resource: str("resource")! } : {}),
+      ...(str("basic_user") ? { basicUser: str("basic_user")! } : {}),
     }
   })
   return {

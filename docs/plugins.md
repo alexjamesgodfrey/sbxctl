@@ -573,6 +573,8 @@ export const acme = () =>
         tokenEndpoint: "https://auth.acme.example/token", // RFC 8693, https
         audience: "https://auth.acme.example",            // the identity token's aud
         // header: "Authorization", format: "Bearer {token}"   (the defaults)
+        // resource: "acme",           sent as RFC 8693's `resource`: which of its tokens
+        // basicUser: "x-access-token" for a service that takes the token as a Basic password too
       }
       ctx.registry.edge.exchanges.push(exchange)
     },
@@ -610,8 +612,10 @@ What the edge does for it, on every boot:
    delegator, same behalf): any other is refused, 403 where the control plane answers itself, and a
    delegated token whose sub can't be carried is refused outright.
 2. It posts that to `tokenEndpoint` as a form: `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
-   `subject_token=<jwt>`, `subject_token_type=urn:ietf:params:oauth:token-type:jwt`, and keeps the
-   `access_token` it gets, in memory only, for its `expires_in`.
+   `subject_token=<jwt>`, `subject_token_type=urn:ietf:params:oauth:token-type:jwt` (and `resource`, when
+   the exchange names one), and keeps the `access_token` it gets, in memory only, for its `expires_in`.
+   A refusal (a 4xx, its `error` and `error_description`) is what the sandbox's request is answered
+   with, 403; another failure, 503.
 3. Every request to the exchange's domains leaves with `header` set to `format` (`{token}` replaced),
    whatever the sandbox put there, unless it holds a placeholder (an unsigned JWT, `<b64>.<b64>.placeholder`)
    naming anyone but the maker in its `sbx_person`: that is refused (403), saying a sandbox acts as its
@@ -619,6 +623,19 @@ What the edge does for it, on every boot:
    remembered for 45 seconds, so every request doesn't ask again. The token is got again in the background at 80% of its life, and at
    once when the service answers 401 to one the edge attached; then the request goes once more if its
    body was at most 1 MiB (or it had none). Redirects are never followed, and no token is logged.
+
+   With `basicUser` (the header is then Authorization), the token goes only on a request whose
+   Authorization holds a placeholder: an unsigned JWT one, or the github plugin's `sbx-gh-<account>`
+   (as a Basic password or user, or as the token), which names its person the same way. One sent as
+   Basic leaves as Basic base64(`<basicUser>:<token>`), one sent with another scheme (`token`,
+   `Bearer`) keeps it; a request with no placeholder goes as it was. That is how the github plugin's
+   `broker` gets git and gh their maker's token from an identity broker.
+
+   `personOnly: true` says the token is a person's own: a sandbox made for a delegator (which acts as
+   no person) is not given the exchange at all. After a 401 the token is got again at most once every
+   30 seconds, not while a refusal is remembered, and a token the same as the refused one is not sent
+   again. On Nitro, an exchange with `resource` or `basicUser` goes only to a node proxy that says it
+   handles them (`features` in `/admin/health`): one with an older image is refused, with that said.
 
 The edge starts on it when the sandbox boots, so the first request finds a token waiting. An exchange
 needs a control plane (the profile's sandboxes are made by `sbx serve`, or `[control] sandbox_url` says
@@ -638,6 +655,7 @@ domains = ["api.acme.example"]
 token_endpoint = "https://auth.acme.example/token"
 audience = "https://auth.acme.example"
 # header = "Authorization", format = "Bearer {token}"   (the defaults)
+# resource = "acme", basic_user = "x-access-token"        (see above)
 ```
 
 ### MCP servers

@@ -22,6 +22,12 @@
  *   out on a date. It is kept in the store only, never with a provider, and nothing of their
  *   machine is read (`gh auth token` is not taken). The edge fetches the maker's from the control
  *   plane when it starts, and `sbx doctor` says when it runs out.
+ *
+ *   With an identity broker (`broker`), no token is kept at all: each person links their GitHub
+ *   account at the broker once, and the edge trades the sandbox's identity from the control plane
+ *   there (RFC 8693, `resource`) for its maker's GitHub token, kept in memory and got again before
+ *   it runs out (an EdgeExchange with `basicUser`, so git's Basic auth is rebuilt with it). The
+ *   placeholders and git's setup inside are the same.
  */
 import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
@@ -52,6 +58,20 @@ export interface GithubOptions {
   readonly secret?: string
   /** Each person acts as themselves (needs the aws plugin's edge sidecar). */
   readonly perPerson?: boolean
+  /** Each person acts as themselves with the token an identity broker gives for them: no token is
+   * kept anywhere by sbx. The edge trades the sandbox's identity (from the control plane) at the
+   * broker's RFC 8693 token endpoint for its maker's GitHub token. Implies `perPerson`. */
+  readonly broker?: GithubBroker
+}
+
+/** An identity broker that gives each person's GitHub token for a sandbox's identity. */
+export interface GithubBroker {
+  /** Its RFC 8693 token endpoint (https). */
+  readonly tokenEndpoint: string
+  /** The `aud` it expects of the sandbox identity token: who it says it is. */
+  readonly audience: string
+  /** The `resource` it gives GitHub's tokens for. Default "github". */
+  readonly resource?: string
 }
 
 /** GitHub's hosts, as the edge routes them: these domains and their subdomains. */
@@ -126,11 +146,22 @@ export const expiryLine = (expires: string | undefined, now: number): { readonly
   return { text: `it runs out on ${day} (${days === 0 ? "within a day" : `in ${days} day${days === 1 ? "" : "s"}`})`, soon: days < WARN_DAYS, gone: false }
 }
 
+/** Where a broker is, for people: its token endpoint's origin. */
+const brokerOrigin = (broker: GithubBroker) => {
+  try {
+    return new URL(broker.tokenEndpoint).origin
+  } catch {
+    return broker.tokenEndpoint
+  }
+}
+const BROKER_WHY = (broker: GithubBroker) => `each person's GitHub token comes from the identity broker at ${brokerOrigin(broker)}, for each sandbox, and is never kept by sbx`
+
 export const github = (options: GithubOptions = {}, overrides: GithubOverrides = {}): SandboxPlugin => {
   const secret = options.secret ?? "sbx-github"
   const tokenHere = overrides.token ?? localToken
   const login = overrides.login ?? loginOf
-  if (!options.perPerson) {
+  const broker = options.broker
+  if (!options.perPerson && !broker) {
     return {
       id: "github",
       kind: "credential",
@@ -256,7 +287,8 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
   return {
     id: "github",
     kind: "credential",
-    requires: ["sidecars", "secrets"],
+    // With a broker nothing is kept: only the edge is needed.
+    requires: broker ? ["sidecars"] : ["sidecars", "secrets"],
     commands: [
       {
         name: "github token",
@@ -277,9 +309,16 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
             login: { type: "string", description: "the GitHub account it acts as (when just kept)" },
             expires: { type: ["string", "null"], description: "when it runs out (ISO), null: never" },
             removed: { type: "boolean", description: "with --rm: whether there was one to take away" },
+            broker: { type: "string", description: "with an identity broker ([github] broker): where GitHub tokens come from; none is kept" },
           },
         },
         run: async (ctx, { values }) => {
+          if (broker) {
+            if (values.stdin === true) throw new Error(`profile ${ctx.profile.base} keeps no GitHub token: ${BROKER_WHY(broker)}. Link your GitHub account there instead`)
+            if (values.json === true) console.log(JSON.stringify({ person: account(), kept: false, broker: brokerOrigin(broker), ...(values.rm === true ? { removed: false } : {}) }))
+            else ctx.say(`profile ${ctx.profile.base} keeps no GitHub token: ${BROKER_WHY(broker)}`)
+            return
+          }
           if (!inStore(ctx)) {
             throw new Error(`profile ${ctx.profile.base} keeps no GitHub token of yours: without [sandbox_secrets] store its sandboxes use your \`gh auth token\`, kept when you \`sbx up\` from your machine`)
           }
@@ -317,6 +356,22 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       },
     ],
     register: (ctx) => {
+      if (broker) {
+        // The maker's token, from the broker for the sandbox's identity: nothing kept anywhere.
+        ctx.registry.edge.exchanges.push({
+          id: "github",
+          domains: DOMAINS,
+          tokenEndpoint: broker.tokenEndpoint,
+          audience: broker.audience,
+          resource: broker.resource || "github",
+          // git sends Basic x-access-token:<placeholder>; gh sends `token <placeholder>`.
+          basicUser: "x-access-token",
+          // The maker's own: a sandbox made for a delegator gets none.
+          personOnly: true,
+        })
+        ctx.registry.edge.hosts.push(...HOSTS)
+        return
+      }
       ctx.registry.edge.domains.push(...DOMAINS)
       ctx.registry.edge.hosts.push(...HOSTS)
       // Each person's token is theirs to keep, and nobody else's.
@@ -357,6 +412,12 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
     },
     doctor: async (ctx): Promise<Finding[]> => {
       const me = account()
+      if (broker) {
+        // Whether a person has linked their account is the broker's to say, for a sandbox's
+        // identity only: a sandbox's edge is told why when it hasn't (and its request is refused).
+        if (!ctx.profile.sandboxUrl) return [{ level: "fix", label: "GitHub from the identity broker", fix: `the edge trades the sandbox's identity from a control plane at the broker, and profile ${ctx.profile.base} has none: use it through \`sbx serve\`, or set [control] sandbox_url` }]
+        return [{ level: "ok", label: `GitHub as you, from the identity broker at ${brokerOrigin(broker)} (no token kept; link your GitHub account there once)` }]
+      }
       if (inStore(ctx)) {
         const kept = ctx.provider.describeSecret ? await ctx.provider.describeSecret(personSecret(me)) : { has: await ctx.provider.hasSecret(personSecret(me)) }
         if (!kept.has) return [{ level: "fix", label: "your GitHub token", fix: `${FINE_GRAINED_HOWTO.replace("`sbx github token --stdin`", `\`sbx github token --stdin ${ctx.profile.flags}\``)}` }]
@@ -387,7 +448,7 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
     // What a control plane needs of this person, from their machine: their token, kept as a secret.
     // With the one store, nothing of their machine: they keep a fine-grained one (`sbx github token`).
     bring: async (ctx) => {
-      if (!inStore(ctx)) await storeMine(ctx)
+      if (!broker && !inStore(ctx)) await storeMine(ctx)
     },
   }
 }

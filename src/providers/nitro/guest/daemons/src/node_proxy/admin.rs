@@ -44,7 +44,7 @@ where
 
 async fn route_authenticated(state: &Arc<NodeProxyState>, method: &str, path: &str, raw_body: &[u8]) -> (u16, Value) {
     if method == "GET" && path == "/admin/health" {
-        return (200, json!({ "ok": true, "bootId": state.boot_id, "sessions": state.active_count(), "egressCaSha256": state.egress_ca_fp }));
+        return (200, json!({ "ok": true, "bootId": state.boot_id, "sessions": state.active_count(), "egressCaSha256": state.egress_ca_fp, "features": crate::node_proxy::exchange::FEATURES }));
     }
     if method == "POST" && path == "/admin/sessions/bulk" {
         let body = match parse_json_obj_or_empty(raw_body) { Ok(v) => v, Err(r) => return r };
@@ -74,7 +74,7 @@ async fn route_authenticated(state: &Arc<NodeProxyState>, method: &str, path: &s
             if !body.is_object() { return (400, json!({ "error": "body must be object" })); }
             let (st_c, sid_c) = (state.clone(), sid.clone());
             match spawn_blocking_res(move || st_c.upsert_session(&sid_c, &body)).await {
-                Ok(count) => (200, json!({ "ok": true, "sessionId": sid, "sessions": count })),
+                Ok(count) => (200, json!({ "ok": true, "sessionId": sid, "sessions": count, "features": crate::node_proxy::exchange::FEATURES })),
                 Err(e) => (400, json!({ "error": e })),
             }
         }

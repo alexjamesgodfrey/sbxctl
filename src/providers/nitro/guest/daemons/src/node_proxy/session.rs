@@ -229,7 +229,7 @@ impl EdgeConfig {
     }
 }
 
-fn parse_gh_person(raw: &str) -> Option<&str> {
+pub(crate) fn parse_gh_person(raw: &str) -> Option<&str> {
     let p = raw.strip_prefix("sbx-gh-")?;
     let b = p.as_bytes();
     (!p.is_empty() && p.len() <= 32 && (b[0].is_ascii_lowercase() || b[0] == b'_')
