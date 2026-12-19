@@ -1,5 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "outputDirectory": ".",
+  "installCommand": "",
   "buildCommand": "curl -fsSL --retry 3 https://www.alexgodfrey.com/fonts/berkeley.woff2 -o berkeley.woff2 && echo 'fe5c24e7ea42952069ba8a47d9328eed7ca8b8015408670d3530bc708502b2da  berkeley.woff2' | sha256sum -c -",
   "cleanUrls": false,
   "rewrites": [{ "source": "/install", "destination": "/install.sh" }],
