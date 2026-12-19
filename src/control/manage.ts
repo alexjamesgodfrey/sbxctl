@@ -306,14 +306,14 @@ export const setStoredServed = async (root: Root, name: string, key: string, val
   return 0
 }
 
-/** Who may sign in to the control plane: its file's [defaults.auth] and the team kept on it. */
+/** Who may sign in to the control plane: its first admins (its file's) and the team kept on it. */
 const teamOf = async (root: Root, state: StateProvider) => {
-  const auth = (ownFile(root).defaults?.auth ?? {}) as Record<string, any>
+  const file = (ownFile(root).defaults?.auth ?? {}) as Record<string, any>
+  const auth = (root.toml?.defaults?.auth ?? {}) as Record<string, any>
   const list = (value: unknown) => (Array.isArray(value) ? value.map((one) => String(one).toLowerCase()) : [])
-  const people = (isTable(auth.people) ? auth.people : {}) as Record<string, string>
   const nameOf = (email: string, kept?: TeamMember) => {
     try {
-      return people[email] ?? kept?.person ?? personOf(email)
+      return kept?.person ?? personOf(email)
     } catch {
       return null
     }
@@ -321,9 +321,9 @@ const teamOf = async (root: Root, state: StateProvider) => {
   const all = await readTeam(state)
   // Those taken off are kept only as that (a tombstone), and are no one's member.
   const kept = Object.fromEntries(Object.entries(all).filter(([, one]) => !one.removed))
-  const fromFile = [...new Set([...list(auth.allow), ...list(auth.admins)])]
+  const fromFile = list(file.admins)
   const members = [
-    ...fromFile.map((email) => ({ email, name: nameOf(email, all[email]), admin: list(auth.admins).includes(email), from: "config file" as const })),
+    ...fromFile.map((email) => ({ email, name: nameOf(email, all[email]), admin: true, from: "config file" as const })),
     ...Object.entries(kept)
       .filter(([email]) => !fromFile.includes(email))
       .map(([email, one]) => ({ email, name: nameOf(email, one), admin: one.admin, from: "control plane" as const, by: one.by, at: one.at })),
@@ -363,7 +363,8 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
   if (!who.admin) throw fail(`only an admin of the control plane ${given.action === "add" ? "lets people in" : "takes people out"}: \`sbx team ls\` says who the admins are`)
   const email = (given.email ?? "").trim().toLowerCase()
   if (!EMAIL_RE.test(email)) throw fail(`${JSON.stringify(given.email ?? "")} is not an email: the one the person signs in with`)
-  if (team.fromFile.includes(email)) throw fail(`${email} is in the control plane's config file ([defaults.auth]), which says what they are: only that file changes it`)
+  // A first admin (the file's) stays one and stays on the team, so that nobody is locked out; their name in sandboxes is the team's.
+  if (team.fromFile.includes(email) && (given.action === "rm" || given.admin === false)) throw fail(`${email} is one of the control plane's first admins, in its config file ([defaults.auth] admins), so that nobody is locked out: only that file changes it`)
   const now = { ...team.all }
   if (given.action === "rm") {
     if (!now[email] || now[email]!.removed) throw fail(`${email} was not let in here (\`sbx team ls\`)`)
@@ -388,7 +389,7 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
   const taken = team.members.find((one) => one.email !== email && one.name === named)
   if (taken) throw fail(`${taken.email} is called ${named} in sandboxes already: give ${email} another, --name NAME`)
   // An admin stays one, and someone else stays not one, unless --admin or --not-admin says otherwise.
-  const admin = given.admin === undefined ? (before?.admin ?? false) : given.admin
+  const admin = team.fromFile.includes(email) || (given.admin === undefined ? (before?.admin ?? false) : given.admin)
   if (!admin && before?.admin && email === (servedEmail() ?? "").toLowerCase()) throw fail("you can't take back your own admin: another admin does that")
   const was = now[email]
   now[email] = { admin, ...(person ? { person } : {}), by: who.person, at: before?.at ?? new Date().toISOString() }
@@ -506,7 +507,7 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
       printJson({ settings: rows, kept: kept ? { since: kept.since, ...(kept.from ? { from: kept.from } : {}) } : null, teamOnly: TEAM_ONLY_ABOUT, awsRoles: roles ?? null })
       return 0
     }
-    if (!kept) say(`the team's settings are not kept on the control plane yet: they are its config file's (${root.path}) until \`sbx team settings import FILE\``)
+    if (!kept) say(`no team settings are kept on the control plane yet: \`sbx team settings import FILE\` puts a config file's there`)
     for (const row of rows) console.log(`${row.setting.padEnd(34)} ${literal(row.value).slice(0, 80).padEnd(40)} ${row.from}`)
     if (roles) {
       console.log(`\nAWS roles under ${roles.path} (${roles.at}): ${roles.ok ? "as they should be" : "NOT as they should be"}; ${roles.roles.length} roles${roles.created.length ? `, made ${roles.created.join(", ")}` : ""}${roles.removed.length ? `, removed ${roles.removed.join(", ")}` : ""}`)
@@ -618,15 +619,16 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
   const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : [setting, undefined]
   const known = TEAM_ONLY.includes(section) ? `${section}.${key}` in TEAM_ONLY_ABOUT : key === undefined ? setting in PROFILE_KEYS : isSetting(section, key) || SETTABLE.includes(setting)
   if (given.action === "set" && !known) throw fail(`there is no setting ${setting}: \`sbx profile settings NAME\` lists them (\`sbx skill show config\` says what each does)`)
-  if (!kept) throw fail(`the team's settings are still its config file's: move them first, \`sbx team settings import ${root.path}\` (an admin, signed in to the control plane), then change them here`)
   const value = given.action === "set" ? valueOf(given.value ?? "") : undefined
-  const before = key === undefined ? kept.sections[section] : isTable(kept.sections[section]) ? (kept.sections[section] as Record<string, unknown>)[key] : undefined
+  // None kept yet (a new control plane): this is the first.
+  const current = kept ?? { sections: {}, since: new Date().toISOString(), from: "sbx team set" }
+  const before = key === undefined ? current.sections[section] : isTable(current.sections[section]) ? (current.sections[section] as Record<string, unknown>)[key] : undefined
   if (JSON.stringify(before) === JSON.stringify(value)) {
     say(`${setting} was already ${value === undefined ? "unset" : literal(value)}`)
     if (given.json) printJson({ setting, value: value ?? null, changed: false, kept: "control plane", layer: "team" })
     return 0
   }
-  const sections = withTeamValue(kept.sections, setting, value)
+  const sections = withTeamValue(current.sections, setting, value)
   if (section === "aws_roles") {
     try {
       teamRolesOf(sections)
@@ -638,15 +640,21 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
     const problems = lockedProblems(value, "defaults")
     if (problems.length) throw fail(problems[0]!.message)
   }
-  try {
-    const team = await readTeam(state)
-    const candidate = withCatalog(file as never, { profiles: {}, team, defaults: { sections, since: kept.since } })
-    defaultsProfileOf(candidate.file, root.path)
-  } catch (cause) {
-    throw fail(`${setting} was not changed: the team's settings would not resolve: ${text(cause)}`)
+  // A change that leaves settings that resolved unresolved is refused; ones that do not resolve
+  // yet (a new team, filled in one setting at a time) may be changed.
+  const team = await readTeam(state)
+  const resolves = (of: ProfileSections) => {
+    try {
+      defaultsProfileOf(withCatalog(file as never, { profiles: {}, team, defaults: { sections: of, since: current.since } }).file, root.path)
+      return undefined
+    } catch (cause) {
+      return text(cause)
+    }
   }
+  const after = resolves(sections)
+  if (after && !resolves(current.sections)) throw fail(`${setting} was not changed: the team's settings would not resolve: ${after}`)
   const { DEFAULTS_KEY } = await import("../core/stored-profiles.ts")
-  await writeRecorded(state, [{ name: DEFAULTS_PROFILE, change: { person: who.person, setting, before: before ?? null, after: value ?? null } }], [{ key: DEFAULTS_KEY, value: JSON.stringify({ ...kept, sections }), ifValueEquals: keptText! }])
+  await writeRecorded(state, [{ name: DEFAULTS_PROFILE, change: { person: who.person, setting, before: before ?? null, after: value ?? null } }], [{ key: DEFAULTS_KEY, value: JSON.stringify({ ...current, sections }), ...(keptText === null ? { ifAbsent: true } : { ifValueEquals: keptText }) }])
   say(value === undefined ? `${setting} unset (the team's, for every profile, kept by the control plane)` : `${setting} = ${literal(value)} (the team's, for every profile, kept by the control plane)`)
   if (given.json) printJson({ setting, value: value ?? null, changed: true, kept: "control plane", layer: "team" })
   return 0

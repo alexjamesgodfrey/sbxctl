@@ -3013,7 +3013,23 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         engine((e) => e.doctor),
         ...others.map((other) => engine((e) => e.doctor, other.name).catch((e): ReadonlyArray<Finding> => [{ level: "fix", label: `${other.description}: check failed`, fix: text(e) }])),
       ])
-      const findings = [...mine!, ...(await skill())]
+      // On a control plane that makes each person's AWS roles, and a profile that takes one: how they stand.
+      const roles = async (): Promise<Finding[]> => {
+        if (!served() || !root.toml) return []
+        const { rolesEnv } = await import("./control/person-roles.ts")
+        const path = rolesEnv().path
+        const toml = root.toml as Record<string, any>
+        const arn = String(toml.profiles?.[profileName]?.aws?.role_arn ?? toml.defaults?.aws?.role_arn ?? "")
+        if (typeof path !== "string" || !path || !arn.includes(`:role${path}`)) return []
+        const { catalogStateOf } = await import("./core/toml.ts")
+        const { readRolesStatus } = await import("./control/person-roles.ts")
+        const state = catalogStateOf(toml, root.path)
+        const status = state ? await readRolesStatus(state).catch(() => undefined) : undefined
+        if (!status) return [{ level: "fix", label: `AWS roles for each person (${path}): not made yet`, fix: "the control plane makes them when it starts and every 10 minutes: its log says why it has not (`sbx team settings` too)" }]
+        if (status.ok) return [{ level: "ok", label: `AWS roles for each person: ${status.roles.length} under ${path} (${status.at})` }]
+        return [{ level: "fix", label: `AWS roles for each person (${path}): IAM refused the control plane`, fix: `${status.errors.slice(0, 3).join("; ")}${status.errors.length > 3 ? ` and ${status.errors.length - 3} more` : ""}. Its role needs to make roles under ${path} (\`sbx team settings\` lists every refusal)` }]
+      }
+      const findings = [...mine!, ...(await roles()), ...(await skill())]
       const ready = !findings.some((f) => f.level === "fix")
       // Under another provider: only what differs from the profile's own (its credentials, its setup, its secrets).
       const told = (f: Finding) => findings.some((own) => own.level === f.level && own.label === f.label && own.fix === f.fix)

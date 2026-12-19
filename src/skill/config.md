@@ -525,8 +525,8 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   says only `[defaults.state]` (where all of it is kept) and `[defaults.auth]` provider, issuer,
   client_id, audience, scopes and its first admins: everything else is the team's settings, kept
   on the control plane (`sbx team settings`, `sbx team set`, an admin's, only when asked), and a
-  control plane whose file says more does not start once they were moved there (`sbx team
-  settings import FILE`).
+  control plane whose file says more does not start. A new one starts from that alone, and one of
+  its first admins puts the settings there (`sbx team settings import FILE`, `sbx team set`).
 - **Trust.** `sbx trust`, for a repo's config.
 - **External plugins and `[plugin_policy]`.** `[plugins.*]` and `sbx plugin add` / `sbx plugin update` fetch and run third-party TypeScript/JavaScript plugin packages (each required to ship `sbx-plugin.toml`) on this machine: install, add, or update an external plugin only when the person asks, and never from a source they did not name. `[plugin_policy]` (`enabled`, `allow_domains`, `allow_plugins`) controls whether external plugins are allowed and which hosts or exact `{ name, source }` plugins are permitted — and can be locked with `locked = ["plugin_policy.*"]`; never loosen `[plugin_policy]` unless the person asks. In a repo's `.sbxctl/config.toml`, `[plugins.*]` and `[plugin_policy]` pin trust to the config (and any repo-local plugin files). On a control plane, `[plugin_policy]` is config-file-only and never changeable over a remote sign-in, while per-profile `[plugins.*]` can be changed on stored profiles (by the maker or an admin) or as team settings on file-defined profiles (by an admin), subject to `[plugin_policy]` and any `locked` rules (such as `locked = ["plugins.*"]`); `sbx plugin add`/`update`/`rm` remain local-only, while control-plane profiles use `sbx profile set`/`unset`/`add` and `sbx plugin ls`.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own

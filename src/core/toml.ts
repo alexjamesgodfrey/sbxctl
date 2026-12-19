@@ -1684,6 +1684,15 @@ export const catalogStateOf = (given: Section, path: string): StateProvider | un
 export const defaultsProfileOf = (file: Section, path: string) =>
   resolveProfile(DEFAULTS_PROFILE, profileInput(DEFAULTS_PROFILE, layered({ ...file, profiles: {} }, DEFAULTS_PROFILE), yoursWithDir(file, path)), {}, { source: path })
 
+/**
+ * A control plane's sign-in alone, for one whose file is only its bootstrap and that keeps no team
+ * settings yet: its [defaults] name no provider whose credentials it has, so they are no profile.
+ * It signs its first admins in, who then put the team's settings there (`sbx team settings
+ * import`); nothing is made with it (a request that needs a profile is refused: none yet).
+ */
+export const signInProfileOf = (file: Section, path: string) =>
+  defaultsProfileOf({ ...file, defaults: { ...(file.defaults ?? {}), provider: "nitro", nitro: { region: "us-east-1" }, ssh: { enabled: true }, tailscale: { enabled: false } } }, path)
+
 /** Where `sbx profile settings` says the settings of a profile made on its control plane come from. */
 export const STORED_LAYER = "profile (control plane)"
 

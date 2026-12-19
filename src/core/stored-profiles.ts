@@ -18,8 +18,8 @@
  * change is written down with the team's (`sbx profile history`).
  *
  * The team is kept there the same way (`control/team`, `sbx team add EMAIL`): who may sign in,
- * who of them is an admin and what each is called in sandboxes, over what the file's [defaults.auth]
- * says. An admin changes it; what the file says stays, and only the file changes that.
+ * who of them is an admin and what each is called in sandboxes. Only its first admins are its
+ * file's ([defaults.auth] admins), so that nobody is locked out.
  *
  * The control plane reads both as it runs (control/server.ts) and hands them to each command it
  * starts as a file (SBX_STORED_PROFILES), which config.toml's reader adds to the file's own.
@@ -144,21 +144,21 @@ export const EMAIL_RE = /^[^\s@]{1,100}@[^\s@]{1,100}\.[^\s@]{1,50}$/
 export const PERSON_RE = /^[a-z][a-z0-9_-]{0,31}$/
 
 /**
- * The file's [auth] (as parsed, with its defaults filled in) with the team kept on the control
- * plane added: the file's own entries stay as they are, and win.
+ * The control plane's [auth] as people sign in to it: its file's sign-in and first admins, and the
+ * team kept on it (`sbx team add`), which is who may sign in, who else is an admin, what each is
+ * called in sandboxes, and who was taken off.
  */
 export const authWithTeam = (auth: Record<string, unknown>, team: Readonly<Record<string, TeamMember>>): Record<string, unknown> => {
   const removed = Object.keys(team).filter((email) => team[email]!.removed)
   const emails = Object.keys(team).filter((email) => !team[email]!.removed)
   if (!emails.length && !removed.length) return auth
   const list = (value: unknown) => (Array.isArray(value) ? value.map(String) : [])
-  const people = isTable(auth.people) ? (auth.people as Record<string, string>) : {}
   return {
     ...auth,
-    allow: [...new Set([...list(auth.allow), ...emails])],
+    allow: emails,
     admins: [...new Set([...list(auth.admins), ...emails.filter((email) => team[email]!.admin)])],
-    people: { ...Object.fromEntries(emails.filter((email) => team[email]!.person).map((email) => [email, team[email]!.person!])), ...people },
-    ...(removed.length ? { removed: [...new Set([...list(auth.removed), ...removed])] } : {}),
+    people: Object.fromEntries(emails.filter((email) => team[email]!.person).map((email) => [email, team[email]!.person!])),
+    ...(removed.length ? { removed } : {}),
   }
 }
 
