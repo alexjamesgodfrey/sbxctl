@@ -124,4 +124,51 @@ describe("the run keys", () => {
     expect(keysOf(k("a"), { ...config, profiles: [config.profiles[0]!] })("matrix-agents")).toBe(k("a"))
     expect(() => keysOf(JSON.stringify({ "matrix-agents": "secret" }), config)).toThrow("not a run key")
   })
+
+  test("or the fields of the key secret, by profile", async () => {
+    const { keysOf } = await import("./control.ts")
+    const keys = keysOf({ "matrix-agents": k("a"), "matrix-bare": k("b") }, config)
+    expect(keys("matrix-bare")).toBe(k("b"))
+    expect(() => keysOf({ "matrix-agents": "secret" }, config)).toThrow("not a run key")
+  })
+})
+
+describe("making run keys (keys.ts)", () => {
+  type Sent = { method: string; path: string; body?: unknown }
+  const controlPlane = (answer: (s: Sent) => { status: number; error?: string } = () => ({ status: 200 })) => {
+    const sent: Sent[] = []
+    const call = async (method: "PUT" | "DELETE", path: string, body?: unknown) => {
+      const s = { method, path, ...(body === undefined ? {} : { body }) }
+      sent.push(s)
+      const a = answer(s)
+      return { ok: a.status < 300, status: a.status, ...(a.error ? { error: a.error } : {}) }
+    }
+    return { sent, call }
+  }
+
+  test("a new key for each profile, registered by its digest only", async () => {
+    const { makeKeys } = await import("./keys.ts")
+    const { isRunKey } = await import("./control.ts")
+    const { createHash } = await import("node:crypto")
+    const cp = controlPlane()
+    const keys = await makeKeys(config, "people", cp.call)
+    expect(Object.keys(keys)).toEqual(config.profiles.map((p) => p.profile))
+    for (const key of Object.values(keys)) expect(isRunKey(key)).toBe(true)
+    expect(new Set(Object.values(keys)).size).toBe(config.profiles.length)
+    expect(cp.sent.map((s) => `${s.method} ${s.path}`)).toEqual(config.profiles.map((p) => `PUT /v1/profiles/${p.profile}/run-keys/people`))
+    cp.sent.forEach((s, i) => {
+      const key = keys[config.profiles[i]!.profile]!
+      expect(s.body).toEqual({ sha256: createHash("sha256").update(key).digest("hex") })
+      expect(JSON.stringify(s.body)).not.toContain(key)
+    })
+  })
+
+  test("--rotate revokes the name's keys first; a name in use without it says so", async () => {
+    const { makeKeys } = await import("./keys.ts")
+    const cp = controlPlane()
+    await makeKeys(config, "people", cp.call, { rotate: true })
+    expect(cp.sent.map((s) => s.method)).toEqual([...config.profiles.map(() => "DELETE"), ...config.profiles.map(() => "PUT")])
+    const busy = controlPlane((s) => (s.path.includes("matrix-bare") ? { status: 409, error: "This name is in use. Revoke the old key or use another name." } : { status: 200 }))
+    await expect(makeKeys(config, "people", busy.call)).rejects.toThrow(/\(--rotate replaces people's keys\); matrix-agents already have a new key/)
+  })
 })

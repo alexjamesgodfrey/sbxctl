@@ -9,9 +9,12 @@
  *
  * --sbxctl: the commit or branch each run takes children.ts from, over the config's.
  *
- * Nothing here holds a provider's credentials, nor a person's: only the run key, which can do no
- * more than start that one task on those profiles. Which profiles, on which providers, with which
- * plugins, is the config's (`defineMatrix`), kept wherever the control plane's setup is.
+ * Nothing here holds a provider's credentials, nor a person's: only the run keys, which can do no
+ * more than start that one task on those profiles. They come from the variable the config names
+ * (`keyEnv`, as a CI job has them), or else from the AWS secret it names (`keySecret`), which a
+ * person's machine and their sandboxes read with their own AWS sign-in. keys.ts makes them.
+ * Which profiles, on which providers, with which plugins, is the config's (`defineMatrix`), kept
+ * wherever the control plane's setup is.
  */
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
@@ -45,6 +48,12 @@ export interface MatrixConfig {
    * key, for a config of one profile.
    */
   readonly keyEnv?: string
+  /**
+   * Where the run keys are kept when that variable isn't set: an AWS Secrets Manager secret whose
+   * value is the same JSON object, read with this machine's AWS sign-in (`profile`, or the
+   * default one; in a sandbox, its role). keys.ts writes it.
+   */
+  readonly keySecret?: { readonly name: string; readonly region?: string; readonly profile?: string }
   /** The sbxctl commit or branch each run takes children.ts from; default main. */
   readonly sbxctl?: string
   readonly profiles: ReadonlyArray<MatrixProfile>
@@ -171,15 +180,19 @@ export const mergeRuns = (
   ]
 }
 
+/** A run key: `sbxrun_` and 43 more characters. */
+export const isRunKey = (key: unknown): key is string => typeof key === "string" && /^sbxrun_[A-Za-z0-9_-]{43}$/.test(key)
+
 /**
  * Each profile's run key, from what the key variable holds: a JSON object by profile, or one key
- * for a config of one profile. A key is `sbxrun_` and 43 more characters; anything else is refused.
+ * for a config of one profile; or from the fields of the key secret. Anything but a run key is
+ * refused.
  */
-export const keysOf = (value: string, config: MatrixConfig): ((profile: string) => string | undefined) => {
-  const good = (key: unknown): key is string => typeof key === "string" && /^sbxrun_[A-Za-z0-9_-]{43}$/.test(key)
-  const text = value.trim()
-  if (text.startsWith("{")) {
-    const map = JSON.parse(text) as Record<string, unknown>
+export const keysOf = (value: string | Readonly<Record<string, unknown>>, config: MatrixConfig): ((profile: string) => string | undefined) => {
+  const good = isRunKey
+  const text = typeof value === "string" ? value.trim() : ""
+  if (typeof value !== "string" || text.startsWith("{")) {
+    const map = typeof value === "string" ? (JSON.parse(text) as Record<string, unknown>) : value
     for (const [profile, key] of Object.entries(map)) if (!good(key)) throw new Error(`the key for ${profile} is not a run key (sbxrun_…)`)
     return (profile) => map[profile] as string | undefined
   }
@@ -198,8 +211,12 @@ const loadConfig = async (file: string): Promise<MatrixConfig> => {
   for (const p of c.profiles) {
     if (!p || typeof p.profile !== "string" || typeof p.stack !== "string" || !Array.isArray(p.providers) || !Array.isArray(p.plugins)) throw new Error(`${file}: each profile has profile, stack, providers and plugins`)
   }
+  if (c.keySecret !== undefined && (typeof c.keySecret !== "object" || typeof c.keySecret.name !== "string" || !c.keySecret.name)) throw new Error(`${file}: keySecret is { name, region?, profile? }`)
   return c as MatrixConfig
 }
+
+/** A matrix config from a file: JSON, or a module whose default export is one (defineMatrix). */
+export const readConfig = loadConfig
 
 if (import.meta.main) {
   const { values } = parseArgs({
@@ -220,16 +237,26 @@ if (import.meta.main) {
   }
   const config: MatrixConfig = values.sbxctl ? { ...loaded, sbxctl: values.sbxctl } : loaded
   const keyEnv = config.keyEnv ?? "SBX_MATRIX_RUN_KEY"
+  const fromEnv = (process.env[keyEnv] ?? "").trim()
+  const secret = config.keySecret
+  const where = fromEnv || !secret ? keyEnv : `the secret ${secret.name}`
   let keys: (profile: string) => string | undefined
   try {
-    keys = keysOf(process.env[keyEnv] ?? "", config)
+    if (fromEnv || !secret) keys = keysOf(fromEnv, config)
+    else {
+      const { awsSecrets } = await import("../../src/secrets/aws.ts")
+      const read = awsSecrets({ ...(secret.region ? { region: secret.region } : {}), ...(secret.profile ? { profile: secret.profile } : {}) })
+      keys = keysOf(await read.read(secret.name), config)
+      say(`run keys from ${read.description}, ${secret.name}`)
+    }
   } catch (cause) {
-    say(`${keyEnv}: ${cause instanceof Error ? cause.message : String(cause)}`)
+    say(`${where}: ${cause instanceof Error ? cause.message : String(cause)}`)
     process.exit(1)
   }
   const missing = config.profiles.filter((p) => !keys(p.profile)).map((p) => p.profile)
   if (missing.length) {
-    say(`no run key for ${missing.join(", ")}: set ${keyEnv} to {"<profile>": "sbxrun_…", …}, each key the one whose digest that profile's admin registered`)
+    const how = secret ? `set ${keyEnv}, or keep them in the secret ${secret.name} (keys.ts --to secret)` : `set ${keyEnv} to {"<profile>": "sbxrun_…", …}`
+    say(`no run key for ${missing.join(", ")} in ${where}: ${how}, each key the one whose digest that profile's admin registered`)
     process.exit(1)
   }
   say(`${config.profiles.length} profile runs on ${config.url}`)
