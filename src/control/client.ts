@@ -253,6 +253,12 @@ const signIn = (url: string, token: string | undefined): Record<string, string> 
   return { authorization: `Bearer ${token}`, ...(access ? { "x-sbx-access-token": access } : {}) }
 }
 
+/**
+ * The headers that say who this is, as every command sends them (renewed when about to end), for
+ * a program on this machine that calls the control plane's routes itself. Empty when not signed in.
+ */
+export const signInHeaders = async (given: string): Promise<Record<string, string>> => signIn(controlUrl(given), await bearer(given))
+
 const authorized = async (url: string, path: string, init: RequestInit = {}, options: { readonly renew?: boolean } = {}): Promise<Response> => {
   const token = await bearer(url, options)
   const headers = { ...(init.headers as Record<string, string> | undefined), ...signIn(url, token) }

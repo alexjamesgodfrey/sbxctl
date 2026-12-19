@@ -91,6 +91,20 @@ which control plane, which profiles, on which providers, with which plugins:
 SBX_MATRIX_RUN_KEY=sbxrun_… bun test/matrix/control.ts --config matrix.json --out live.html
 ```
 
+The run keys come from the variable the config names (`keyEnv`, as a CI job has them), or else
+from the AWS secret it names (`keySecret: { name, region }`), read with the machine's own AWS
+sign-in: a person's, or in one of their sandboxes, its role. A key can only start its profile's
+runs, so the same command works on a laptop and in a sandbox, with nothing else to hand over.
+`test/matrix/keys.ts`, signed in to the control plane as an admin, makes them: one key for each of
+the config's profiles under a name, so that each holder's keys are revoked on their own.
+
+```sh
+bun test/matrix/keys.ts --config matrix.json --name people --to secret                  # into keySecret
+bun test/matrix/keys.ts --config matrix.json --name ci --to stdout | gh secret set SBX_MATRIX_RUN_KEY --repo acme/infra
+bun test/matrix/keys.ts --config matrix.json --name people --rotate --to secret         # new keys; the old ones stop working
+bun test/matrix/keys.ts --config matrix.json --name people --revoke
+```
+
 A profile for it needs `[sandbox] max_depth = 1` (its run sandbox spawns the children), the repo
 `alexjamesgodfrey/sbxctl`, and an endpoint whose command takes children.ts from the commit the
 input names, keeping `events.jsonl`:
