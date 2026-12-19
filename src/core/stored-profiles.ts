@@ -51,9 +51,46 @@ export interface TeamMember {
   readonly removed?: boolean
   /** Their name in sandboxes, where the start of their email is not it. */
   readonly person?: string
+  /**
+   * The names this email signed in as before it was merged into `person` (`sbx team merge`),
+   * oldest first: nobody signs in as them any more, and what was made for them (an AWS role) goes.
+   */
+  readonly formerly?: ReadonlyArray<string>
   readonly by: string
   readonly at: string
 }
+
+/**
+ * One person merged into another (`sbx team merge`), kept at `control/merge/<from>` while what was
+ * theirs is moved, so that a merge that stopped half way is taken up again where it stopped.
+ */
+export interface PersonMerge {
+  readonly from: string
+  readonly into: string
+  /** The emails that signed in as `from`, now `into`'s. */
+  readonly emails: ReadonlyArray<string>
+  readonly by: string
+  readonly at: string
+  /** The team was changed: these emails sign in as `into`. */
+  readonly named?: boolean
+  /** Each profile whose part of it is done, with what was moved there. */
+  readonly profiles?: Readonly<Record<string, unknown>>
+  /** When everything was moved. */
+  readonly done?: string
+}
+
+export const MERGE_PREFIX = "control/merge/"
+export const mergeKey = (from: string) => `${MERGE_PREFIX}${from}`
+
+export const readMerges = async (state: StateProvider): Promise<PersonMerge[]> =>
+  (await state.list(MERGE_PREFIX)).flatMap(({ value }) => {
+    try {
+      const one = JSON.parse(value) as PersonMerge
+      return isTable(one) && typeof one.from === "string" && typeof one.into === "string" && Array.isArray(one.emails) ? [one] : []
+    } catch {
+      return []
+    }
+  })
 
 /** What a control plane keeps of profiles and people, as it read it. */
 export interface Catalog {
@@ -153,12 +190,15 @@ export const authWithTeam = (auth: Record<string, unknown>, team: Readonly<Recor
   const emails = Object.keys(team).filter((email) => !team[email]!.removed)
   if (!emails.length && !removed.length) return auth
   const list = (value: unknown) => (Array.isArray(value) ? value.map(String) : [])
+  // Names merged into another's (`sbx team merge`): nobody's any more.
+  const formerly = [...new Set(emails.flatMap((email) => team[email]!.formerly ?? []))]
   return {
     ...auth,
     allow: emails,
     admins: [...new Set([...list(auth.admins), ...emails.filter((email) => team[email]!.admin)])],
     people: Object.fromEntries(emails.filter((email) => team[email]!.person).map((email) => [email, team[email]!.person!])),
     ...(removed.length ? { removed } : {}),
+    ...(formerly.length ? { formerly } : {}),
   }
 }
 

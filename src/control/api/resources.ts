@@ -22,6 +22,7 @@ export const COMMAND_ROUTES: Readonly<Record<string, ReadonlyArray<HttpBinding>>
     { method: "PUT", path: "/v1/team/{email}" },
   ],
   team_rm: [{ method: "DELETE", path: "/v1/team/{email}" }],
+  team_merge: [{ method: "POST", path: "/v1/team/{email}/merge" }],
   team_settings: [{ method: "GET", path: "/v1/team/settings" }],
   team_history: [{ method: "GET", path: "/v1/team/settings/history" }],
   team_set: [{ method: "PUT", path: "/v1/team/settings/{key}" }],

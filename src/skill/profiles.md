@@ -197,8 +197,9 @@ sbx up api-1 -p api --no-open --json
   remove it with `sbx profile rm`; `sbx profile history NAME --json` has who made and changed it.
 
 Who may sign in is kept there too: `sbx team ls --json`. Letting someone in (`sbx team add
-EMAIL`), making them an admin (`--admin`) or taking them out (`sbx team rm EMAIL`) is only ever
-what the person asked for, and only an admin's.
+EMAIL`), making them an admin (`--admin`), taking them out (`sbx team rm EMAIL`) or making two
+names one person (`sbx team merge EMAIL --into NAME`, `--dry-run` first) is only ever what the
+person asked for, and only an admin's.
 
 The settings every profile there is on are kept there as well, the team's settings: `sbx team
 settings --json` lists them and says where each comes from. The control plane's own config file

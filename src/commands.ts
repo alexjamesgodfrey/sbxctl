@@ -43,15 +43,18 @@ const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   spawn: "forward", children: "forward",
   // The control plane lists the external commands of the plugins it loads; this machine adds those it loads.
   external: "both",
-  "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "profile rename": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "team settings": "forward", "team settings import": "forward", "team set": "forward", "team unset": "forward", "team history": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward", "plugin ls": "forward",
+  "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "profile rename": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "team merge": "forward", "team settings": "forward", "team settings import": "forward", "team set": "forward", "team unset": "forward", "team history": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward", "plugin ls": "forward",
   "welcome show": "forward", "welcome set": "forward", "welcome unset": "forward", "welcome run": "forward",
   "secret migrate": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", repos: "forward", doctor: "forward", "cron status": "forward", snapshot: "forward",
 }
 
 /** The options a usage line names: `[--repo URL]` takes a value, `[--pair]` is a switch. */
-const optionsOf = (args: string): CommandInfo["options"] =>
-  [...args.matchAll(/\[(--?[A-Za-z][A-Za-z0-9-]*)(?: ("[^"]*"|[^\]\s[]+(?:\[[^\]]*\])?))?\]/g)].map((found) => ({ name: found[1]!, value: found[2] ?? null }))
+const optionsOf = (args: string): CommandInfo["options"] => [
+  ...[...args.matchAll(/\[(--?[A-Za-z][A-Za-z0-9-]*)(?: ("[^"]*"|[^\]\s[]+(?:\[[^\]]*\])?))?\]/g)].map((found) => ({ name: found[1]!, value: found[2] ?? null })),
+  // One that must be given, out of brackets: `--into NAME`.
+  ...[...args.matchAll(/(?:^|\s)(--[a-z][a-z0-9-]*) ([A-Z][A-Z_]*)(?=\s|$)/g)].map((found) => ({ name: found[1]!, value: found[2]! })),
+]
 
 const GROUPS: ReadonlyArray<{ readonly id: Group; readonly title: string }> = [
   { id: "sandboxes", title: "sandboxes" },
@@ -121,6 +124,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "flag", "team ls [--json]", "through a control plane: who may sign in to it, who of them is an admin, and what each is called in sandboxes"),
   command("profiles", "change", "flag", "team add EMAIL [--admin] [--not-admin] [--name NAME] [--json]", "through a control plane, as an admin: let someone sign in to it, or change them: --admin makes them an admin and --not-admin no longer one, --name is what they are called in sandboxes"),
   command("profiles", "change", "flag", "team rm EMAIL [--json]", "through a control plane, as an admin: no longer let someone sign in to it (not one of its first admins, its config file's)"),
+  command("profiles", "change", "flag", "team merge EMAIL --into NAME [--dry-run] [--json]", "through a control plane, as an admin: the person EMAIL signs in as is NAME's from now on (one person, two emails): each email of theirs signs in as NAME, and their sandboxes (asleep; each renames its account on its next boot), own settings, secrets, sessions and board are NAME's. Refused while one of their sandboxes is awake; run it again to finish one that stopped half way"),
   command("profiles", "read", "flag", "team settings [--json]", "through a control plane: the team's settings, which every profile made there is on (kept on the control plane; its config file says only where that is and how people sign in), where each comes from, and how its AWS roles for each person stand"),
   command("profiles", "change", "flag", "team settings import FILE [--dry-run] [--json]", "through a control plane, as an admin: move a control plane's config file's settings, people and profiles into the control plane, once (FILE - reads stdin); the file then keeps only [defaults.state] and [defaults.auth] provider, issuer, client_id and admins"),
   command("profiles", "change", "flag", "team set SECTION.KEY VALUE [--json]", "through a control plane, as an admin: change one of the team's settings, for every profile made there (VALUE as TOML: 8, \"x\", true, [\"a\"], { a = 1 }); where the database is and how people sign in stay in its config file, people are `team add`"),

@@ -160,7 +160,7 @@ export interface ServeOptions {
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
-const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|rm|set|unset|settings))$/
+const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|rm|set|unset|settings|merge))$/
 const CHANGES_SANDBOXES = /^(up|sleep|rm|wake|image|restore|resize)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
@@ -571,12 +571,20 @@ export const serve = (options: ServeOptions) => {
           const name = nameOf(email)
           if (name && (signIn?.emailsOf?.(name) ?? []).includes(email) && (signIn?.knows?.(name) ?? true)) names.add(account(name))
         }
-        // Those taken off, by the name they had (kept with them on the team).
-        const removed = Object.entries(catalog.team)
-          .filter(([, one]) => one.removed)
-          .map(([email, one]) => one.person ?? nameOf(email))
-          .filter((name): name is string => !!name)
-          .map((name) => account(name))
+        // Those taken off, by the name they had (kept with them on the team), and the names people
+        // had before they were merged into another's (`sbx team merge`): nobody's any more.
+        const removed = [
+          ...Object.entries(catalog.team)
+            .filter(([, one]) => one.removed)
+            .map(([email, one]) => one.person ?? nameOf(email))
+            .filter((name): name is string => !!name)
+            .map((name) => account(name)),
+          ...Object.values(catalog.team)
+            .filter((one) => !one.removed)
+            .flatMap((one) => one.formerly ?? [])
+            .map((name) => account(name))
+            .filter((name) => !names.has(name)),
+        ]
         const file = tomlPath ? (parse(readFileSync(tomlPath, "utf8")) as { defaults?: { auth?: { admins?: unknown } } }) : {}
         const bootstrap = list(file.defaults?.auth?.admins).map(nameOf).filter((name): name is string => !!name).map((name) => account(name))
         const done = await makeTeamRoles({ state: catalogState!, iam: options.iam ?? awsIamClient(), config, team: { people: [...names], removed, bootstrap }, holder: `${hostname()}:${process.pid}` })

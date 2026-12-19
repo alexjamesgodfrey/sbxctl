@@ -97,7 +97,10 @@ export const paramsOf = (info: Pick<CommandInfo, "name" | "args">, doc: CommandD
     if (option && token.replace(/^\[/, "").startsWith("-")) {
       const flag = option[1]!
       if (ALWAYS.has(flag)) continue
-      const placeholder = option[2]?.replace(/"/g, "")
+      // One that must be given is written out of brackets, its value next to it: `--into NAME`.
+      const required = !token.startsWith("[") && option[2] === undefined && /^[A-Z][A-Z_]*$/.test(tokens[i + 1] ?? "")
+      if (required) i++
+      const placeholder = (required ? tokens[i] : option[2])?.replace(/"/g, "")
       const key = flag === "-n" ? "lines" : camel(flag)
       const repeated = REPEATED.has(`${info.name} ${flag}`)
       const enumMatch = placeholder && /^[a-z]+(\|[a-z]+)+$/.test(placeholder) ? placeholder.split("|") : undefined
@@ -107,7 +110,7 @@ export const paramsOf = (info: Pick<CommandInfo, "name" | "args">, doc: CommandD
         key,
         // Given more than once: one value, or a list of them.
         schema: repeated ? { anyOf: [base, { type: "array", items: base }], description } : { ...base, description },
-        required: false,
+        required,
         positional: false,
         emit: (value, words) => {
           if (placeholder === undefined) {

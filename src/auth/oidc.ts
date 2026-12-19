@@ -39,6 +39,9 @@ export interface OidcOptions {
   /** Emails taken off the team (`sbx team rm`): refused, even at allowDomain, and nothing of theirs
    * that outlives a sign-in (an edge token, by their name) is honoured. */
   readonly removed?: ReadonlyArray<string>
+  /** Names people had before they were merged into another (`sbx team merge`): nobody's now, so no
+   * email takes one by what stands before its `@`, and nothing of theirs by name is honoured. */
+  readonly formerly?: ReadonlyArray<string>
   /** Claims a token must carry, by name: the value itself, or a list that has it. */
   readonly require?: Readonly<Record<string, string>>
   /**
@@ -210,8 +213,9 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     const name = nameOf(email)
     if (name !== undefined && mayUse(email)) holders.set(name, (holders.get(name) ?? new Set()).add(email))
   }
-  /** Names of those who may not use the profile any more (taken off, or a line left behind). */
-  const gone = new Set([...removed, ...Object.keys(people)].filter((email) => !mayUse(email)).map(nameOf).filter((name): name is string => name !== undefined))
+  /** Names of those who may not use the profile any more (taken off, a line left behind, or merged into another's). */
+  const formerly = new Set((options.formerly ?? []).map(String).filter((name) => !holders.has(name)))
+  const gone = new Set([...[...removed, ...Object.keys(people)].filter((email) => !mayUse(email)).map(nameOf).filter((name): name is string => name !== undefined), ...formerly])
   /** Why `email` may not have its derived `name`, or undefined when it may. */
   const nameTaken = (email: string, name: string): string | undefined => {
     if (email in people) return undefined
@@ -243,6 +247,10 @@ export const oidc = (options: OidcOptions): AuthProvider => {
       throw new Error(`${email} would be called ${people[email] ?? personOf(email)} in sandboxes, which is a program's name in this profile: whoever runs its control plane names you, [auth.people] "${email}" = "<name>"`)
     }
     const person = people[email] ?? personOf(email)
+    // A name merged into another's is nobody's: one made from an email does not take it up again.
+    if (!(email in people) && formerly.has(person)) {
+      throw new Error(`${email} would be called ${person} in sandboxes, which is the name of someone who was merged into another person: an admin gives you a name of your own, \`sbx team add ${email} --name NAME\``)
+    }
     // A name made from this email that another email has (given or made the same way) is theirs.
     const holder = nameTaken(email, person)
     if (holder !== undefined) {

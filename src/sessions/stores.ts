@@ -110,6 +110,14 @@ export interface SessionStore {
   readonly deleteBySandbox?: (profile: string, sandbox: string) => Promise<number>
   /** The harness's own record of a session, where the store keeps one. */
   readonly native?: (session: SessionSummary) => Promise<string | null>
+  /**
+   * A database's: give one person's sessions of a profile to another (`sbx team merge`), saying
+   * how many (with `dryRun`, how many it would). The knowledge store has none: its sessions are
+   * kept under the person's name in their keys, and are copied (`knowledge`, merge-sessions.ts).
+   */
+  readonly reown?: (profile: string, from: ReadonlyArray<string>, to: string, options?: { readonly dryRun?: boolean }) => Promise<number>
+  /** The knowledge store's: the store itself, for what is kept in it under a person's name. */
+  readonly knowledge?: KnowledgeStore
   readonly close: () => Promise<void>
 }
 
@@ -166,6 +174,7 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
     name: "knowledge",
     description: store.description,
     indexed: false,
+    knowledge: store,
     known: async (target) => {
       const out: Record<string, Record<string, string>> = {}
       for (const e of await readIndex(store, target.repo, target.person, FOLDER, target.sandbox)) (out[e.extra?.harness ?? ""] ??= {})[e.id] = e.updatedAt
@@ -402,6 +411,7 @@ export const sqlSessions = (options: { readonly url?: string; readonly stateDir?
         ...(filter.harness ? { harness: filter.harness } : {}),
       }),
     deleteBySandbox: (profile, sandbox) => open().deleteBySandbox(profile, sandbox),
+    reown: (profile, from, to, options) => open().reown(profile, from, to, options),
     close: async () => {
       borrowed = undefined
       const db = owned

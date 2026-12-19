@@ -13,7 +13,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "f52fda738d",
+      "/run/sbx/env": "3d60422982",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/lazyvim.sh": "888b2dde96",
       "/run/sbx/mcp.json": "ee6d40164e",
@@ -56,7 +56,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDITOR_COMMAND", "SBX_EDITOR_LABEL", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LAZYGIT_VERSION", "SBX_LAZYVIM", "SBX_NAME", "SBX_NVIM_VERSION", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDITOR_COMMAND", "SBX_EDITOR_LABEL", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LAZYGIT_VERSION", "SBX_LAZYVIM", "SBX_NAME", "SBX_NVIM_VERSION", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -69,7 +69,7 @@
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "7c0b147a85",
+      "/run/sbx/env": "34be2136c9",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/post.d/01-guest.sh": "963178e9c7",
@@ -98,7 +98,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -115,7 +115,7 @@
       "/run/sbx/boot.d/61-image.sh": "6e68233f03",
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/cache-clone.sh": "f3f5cae53a",
-      "/run/sbx/env": "ef6555544f",
+      "/run/sbx/env": "a3c7019a97",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/image/update-repos.sh": "9da2eee3f1",
       "/run/sbx/mcp.json": "ee6d40164e",
@@ -148,7 +148,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["BUN_INSTALL_CACHE_DIR", "GIT_TERMINAL_PROMPT", "GOMODCACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "PIP_CACHE_DIR", "SBX_AGENTS", "SBX_BRANCH", "SBX_CACHE_DIR", "SBX_CACHE_GIT_MIRRORS", "SBX_CACHE_PKG", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_MIRROR_DIR", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR", "UV_CACHE_DIR", "UV_LINK_MODE", "npm_config_cache", "pnpm_config_store_dir"],
+    "env": ["BUN_INSTALL_CACHE_DIR", "GIT_TERMINAL_PROMPT", "GOMODCACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "PIP_CACHE_DIR", "SBX_AGENTS", "SBX_BRANCH", "SBX_CACHE_DIR", "SBX_CACHE_GIT_MIRRORS", "SBX_CACHE_PKG", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_MIRROR_DIR", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR", "UV_CACHE_DIR", "UV_LINK_MODE", "npm_config_cache", "pnpm_config_store_dir"],
     "egress": [],
     "sidecars": [],
     "volumes": ["/mnt/sbx-cache"]
@@ -166,7 +166,7 @@
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.d/62-gateway.sh": "62b03d775b",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "0e7427f615",
+      "/run/sbx/env": "d639428e19",
       "/run/sbx/gateway/forward.py": "6225e963b7",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
@@ -202,7 +202,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GATEWAY_PORTS", "SBX_GATEWAY_SECRET", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_START_COMMAND", "SBX_START_SKIP", "SBX_START_TIMEOUT_SECONDS", "SBX_START_UNATTENDED", "SBX_SYNC", "SBX_TAILNET_FORWARDS", "SBX_TS2_HOSTNAME", "SBX_TS2_NAME", "SBX_TS2_SSH", "SBX_TS2_TAG", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GATEWAY_PORTS", "SBX_GATEWAY_SECRET", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_START_COMMAND", "SBX_START_SKIP", "SBX_START_TIMEOUT_SECONDS", "SBX_START_UNATTENDED", "SBX_SYNC", "SBX_TAILNET_FORWARDS", "SBX_TS2_HOSTNAME", "SBX_TS2_NAME", "SBX_TS2_SSH", "SBX_TS2_TAG", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -232,7 +232,7 @@
       "/run/sbx/boot.d/28-antigravity.sh": "7eea52fa11",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "765fbe136e",
+      "/run/sbx/env": "53a7d05c19",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/antigravity.sh": "311490c306",
@@ -275,7 +275,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENCODE_RELEASE", "SBX_OPENCODE_VERSION", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENCODE_RELEASE", "SBX_OPENCODE_VERSION", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -303,7 +303,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "42e6b959f6",
+      "/run/sbx/env": "65db0b4793",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/claude.sh": "41d16b88e7",
@@ -357,7 +357,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -376,7 +376,7 @@
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.d/80-t3.sh": "ba93057e7c",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "6632dc02ba",
+      "/run/sbx/env": "36a5577eb1",
       "/run/sbx/guest.d/sessions.json": "16cde26e86",
       "/run/sbx/guest.d/telemetry.json": "4ad19c765c",
       "/run/sbx/guest.json": "078fcabec9",
@@ -418,7 +418,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["BOARD_PROFILE", "GIT_TERMINAL_PROMPT", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BOARD_CHANNELS", "SBX_BOARD_PROFILE", "SBX_BOARD_URL", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_PSP_SOCKET", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_RELEASE_BASE_URL", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_RELAY_URL", "T3CODE_RELEASE_BASE_URL", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["BOARD_PROFILE", "GIT_TERMINAL_PROMPT", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BOARD_CHANNELS", "SBX_BOARD_PROFILE", "SBX_BOARD_URL", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_PSP_SOCKET", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_RELEASE_BASE_URL", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_RELAY_URL", "T3CODE_RELEASE_BASE_URL", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -440,7 +440,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "973d9e2c90",
+      "/run/sbx/env": "5be3cc0dcf",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/lazyvim.sh": "888b2dde96",
       "/run/sbx/mcp.json": "ee6d40164e",
@@ -483,7 +483,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDITOR_COMMAND", "SBX_EDITOR_LABEL", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LAZYGIT_VERSION", "SBX_LAZYVIM", "SBX_NAME", "SBX_NVIM_VERSION", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDITOR_COMMAND", "SBX_EDITOR_LABEL", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LAZYGIT_VERSION", "SBX_LAZYVIM", "SBX_NAME", "SBX_NVIM_VERSION", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -496,7 +496,7 @@
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "7c0b147a85",
+      "/run/sbx/env": "34be2136c9",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/post.d/01-guest.sh": "963178e9c7",
@@ -525,7 +525,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -546,7 +546,7 @@
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.d/62-gateway.sh": "62b03d775b",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "0e7427f615",
+      "/run/sbx/env": "d639428e19",
       "/run/sbx/gateway/forward.py": "6225e963b7",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
@@ -582,7 +582,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GATEWAY_PORTS", "SBX_GATEWAY_SECRET", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_START_COMMAND", "SBX_START_SKIP", "SBX_START_TIMEOUT_SECONDS", "SBX_START_UNATTENDED", "SBX_SYNC", "SBX_TAILNET_FORWARDS", "SBX_TS2_HOSTNAME", "SBX_TS2_NAME", "SBX_TS2_SSH", "SBX_TS2_TAG", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GATEWAY_PORTS", "SBX_GATEWAY_SECRET", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_START_COMMAND", "SBX_START_SKIP", "SBX_START_TIMEOUT_SECONDS", "SBX_START_UNATTENDED", "SBX_SYNC", "SBX_TAILNET_FORWARDS", "SBX_TS2_HOSTNAME", "SBX_TS2_NAME", "SBX_TS2_SSH", "SBX_TS2_TAG", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -604,7 +604,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "3761db475b",
+      "/run/sbx/env": "0109bf97b0",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "3ce0ffd108",
       "/run/sbx/off.d/claude.sh": "41d16b88e7",
@@ -642,7 +642,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_API_KEY", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "OPENAI_API_KEY", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["ANTHROPIC_API_KEY", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "OPENAI_API_KEY", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": ["api.anthropic.com", "api.example.com", "api.openai.com", "mcp.example.com"],
     "sidecars": [],
     "volumes": []
@@ -666,7 +666,7 @@
       "/run/sbx/boot.d/28-antigravity.sh": "7eea52fa11",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "f18500ed11",
+      "/run/sbx/env": "532b96dda2",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/antigravity.sh": "311490c306",
@@ -709,7 +709,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENCODE_RELEASE", "SBX_OPENCODE_VERSION", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENCODE_RELEASE", "SBX_OPENCODE_VERSION", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -720,7 +720,7 @@
       "/run/sbx/activity.sh": "6a14286111",
       "/run/sbx/agents.json": "9d9e5a6e38",
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
-      "/run/sbx/boot.d/21-ssh.sh": "4392c6d760",
+      "/run/sbx/boot.d/21-ssh.sh": "8f9dca023a",
       "/run/sbx/boot.d/28-browse.sh": "c38f349a12",
       "/run/sbx/boot.d/29-coauthors.sh": "3f5c7f1afe",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
@@ -728,7 +728,7 @@
       "/run/sbx/browse/browse.py": "50f2d84b63",
       "/run/sbx/coauthors/git.sh": "75c5350680",
       "/run/sbx/coauthors/hook.sh": "64b61c7894",
-      "/run/sbx/env": "dddb9b2b77",
+      "/run/sbx/env": "a583d0b285",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "4c880d9a38",
       "/run/sbx/off.d/browse.sh": "5cf89da00a",
@@ -740,7 +740,7 @@
       "/run/sbx/run-setup.sh": "d2e364bc25",
       "/run/sbx/run-welcome.sh": "f30b35c521",
       "/run/sbx/sleep.sh": "18e60d61b3",
-      "/run/sbx/ssh/person.sh": "10d4087dc9",
+      "/run/sbx/ssh/person.sh": "3aaebe28d3",
       "/run/sbx/ssh/relay.py": "a6df175b70",
       "/run/sbx/stop.d/05-guest.sh": "bf6bf1fc3d",
       "/run/sbx/stop.sh": "76292eed02",
@@ -761,7 +761,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_BROWSE_OWNER", "SBX_BROWSE_VERSION", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LENDS", "SBX_NAME", "SBX_NETWORK", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SSH_RELAY_PORT", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_BROWSE_OWNER", "SBX_BROWSE_VERSION", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LENDS", "SBX_NAME", "SBX_NETWORK", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SSH_OWNER", "SBX_SSH_RELAY_PORT", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -786,7 +786,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "e77b2adafc",
+      "/run/sbx/env": "dcceaa78ab",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/claude.sh": "41d16b88e7",
@@ -840,7 +840,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -859,7 +859,7 @@
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.d/80-t3.sh": "ba93057e7c",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "6632dc02ba",
+      "/run/sbx/env": "36a5577eb1",
       "/run/sbx/guest.d/sessions.json": "16cde26e86",
       "/run/sbx/guest.d/telemetry.json": "4ad19c765c",
       "/run/sbx/guest.json": "078fcabec9",
@@ -901,7 +901,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["BOARD_PROFILE", "GIT_TERMINAL_PROMPT", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BOARD_CHANNELS", "SBX_BOARD_PROFILE", "SBX_BOARD_URL", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_PSP_SOCKET", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_RELEASE_BASE_URL", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_RELAY_URL", "T3CODE_RELEASE_BASE_URL", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["BOARD_PROFILE", "GIT_TERMINAL_PROMPT", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BOARD_CHANNELS", "SBX_BOARD_PROFILE", "SBX_BOARD_URL", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_PSP_SOCKET", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_RELEASE_BASE_URL", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_RELAY_URL", "T3CODE_RELEASE_BASE_URL", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -930,7 +930,7 @@
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
       "/run/sbx/docker.sh": "9d77aceb12",
-      "/run/sbx/env": "84097ea097",
+      "/run/sbx/env": "7e16efa37e",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/aws.sh": "160c71cc3a",
@@ -986,7 +986,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "REQUESTS_CA_BUNDLE", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDGE_HOSTS", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_INTERCEPT", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "SSL_CERT_FILE", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "REQUESTS_CA_BUNDLE", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDGE_HOSTS", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_INTERCEPT", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "SSL_CERT_FILE", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": ["api.github.com", "github.com", "raw.githubusercontent.com", "uploads.github.com"],
     "sidecars": ["edge"],
     "volumes": []
@@ -1005,7 +1005,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "f52fda738d",
+      "/run/sbx/env": "3d60422982",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/lazyvim.sh": "888b2dde96",
       "/run/sbx/mcp.json": "ee6d40164e",
@@ -1048,7 +1048,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDITOR_COMMAND", "SBX_EDITOR_LABEL", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LAZYGIT_VERSION", "SBX_LAZYVIM", "SBX_NAME", "SBX_NVIM_VERSION", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDITOR_COMMAND", "SBX_EDITOR_LABEL", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LAZYGIT_VERSION", "SBX_LAZYVIM", "SBX_NAME", "SBX_NVIM_VERSION", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1061,7 +1061,7 @@
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "7c0b147a85",
+      "/run/sbx/env": "34be2136c9",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/post.d/01-guest.sh": "963178e9c7",
@@ -1090,7 +1090,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1111,7 +1111,7 @@
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.d/62-gateway.sh": "62b03d775b",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "0e7427f615",
+      "/run/sbx/env": "d639428e19",
       "/run/sbx/gateway/forward.py": "6225e963b7",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
@@ -1147,7 +1147,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GATEWAY_PORTS", "SBX_GATEWAY_SECRET", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_START_COMMAND", "SBX_START_SKIP", "SBX_START_TIMEOUT_SECONDS", "SBX_START_UNATTENDED", "SBX_SYNC", "SBX_TAILNET_FORWARDS", "SBX_TS2_HOSTNAME", "SBX_TS2_NAME", "SBX_TS2_SSH", "SBX_TS2_TAG", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GATEWAY_PORTS", "SBX_GATEWAY_SECRET", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_START_COMMAND", "SBX_START_SKIP", "SBX_START_TIMEOUT_SECONDS", "SBX_START_UNATTENDED", "SBX_SYNC", "SBX_TAILNET_FORWARDS", "SBX_TS2_HOSTNAME", "SBX_TS2_NAME", "SBX_TS2_SSH", "SBX_TS2_TAG", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1169,7 +1169,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "3761db475b",
+      "/run/sbx/env": "0109bf97b0",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "3ce0ffd108",
       "/run/sbx/off.d/claude.sh": "41d16b88e7",
@@ -1207,7 +1207,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_API_KEY", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "OPENAI_API_KEY", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["ANTHROPIC_API_KEY", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "OPENAI_API_KEY", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": ["api.anthropic.com", "api.example.com", "api.openai.com", "mcp.example.com"],
     "sidecars": [],
     "volumes": []
@@ -1220,7 +1220,7 @@
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "7c0b147a85",
+      "/run/sbx/env": "34be2136c9",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/post.d/01-guest.sh": "963178e9c7",
@@ -1249,7 +1249,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GH_TOKEN", "GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GH_TOKEN", "GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": ["api.github.com", "github.com", "raw.githubusercontent.com", "uploads.github.com"],
     "sidecars": [],
     "volumes": []
@@ -1270,7 +1270,7 @@
       "/run/sbx/boot.d/28-antigravity.sh": "7eea52fa11",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "765fbe136e",
+      "/run/sbx/env": "53a7d05c19",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/antigravity.sh": "311490c306",
@@ -1313,7 +1313,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENCODE_RELEASE", "SBX_OPENCODE_VERSION", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENCODE_RELEASE", "SBX_OPENCODE_VERSION", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1324,7 +1324,7 @@
       "/run/sbx/activity.sh": "6a14286111",
       "/run/sbx/agents.json": "9d9e5a6e38",
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
-      "/run/sbx/boot.d/21-ssh.sh": "4392c6d760",
+      "/run/sbx/boot.d/21-ssh.sh": "8f9dca023a",
       "/run/sbx/boot.d/28-browse.sh": "c38f349a12",
       "/run/sbx/boot.d/29-coauthors.sh": "3f5c7f1afe",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
@@ -1332,7 +1332,7 @@
       "/run/sbx/browse/browse.py": "50f2d84b63",
       "/run/sbx/coauthors/git.sh": "75c5350680",
       "/run/sbx/coauthors/hook.sh": "64b61c7894",
-      "/run/sbx/env": "dddb9b2b77",
+      "/run/sbx/env": "a583d0b285",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "4c880d9a38",
       "/run/sbx/off.d/browse.sh": "5cf89da00a",
@@ -1344,7 +1344,7 @@
       "/run/sbx/run-setup.sh": "d2e364bc25",
       "/run/sbx/run-welcome.sh": "f30b35c521",
       "/run/sbx/sleep.sh": "18e60d61b3",
-      "/run/sbx/ssh/person.sh": "10d4087dc9",
+      "/run/sbx/ssh/person.sh": "3aaebe28d3",
       "/run/sbx/ssh/relay.py": "a6df175b70",
       "/run/sbx/stop.d/05-guest.sh": "bf6bf1fc3d",
       "/run/sbx/stop.sh": "76292eed02",
@@ -1365,7 +1365,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_BROWSE_OWNER", "SBX_BROWSE_VERSION", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LENDS", "SBX_NAME", "SBX_NETWORK", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SSH_RELAY_PORT", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_BROWSE_OWNER", "SBX_BROWSE_VERSION", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LENDS", "SBX_NAME", "SBX_NETWORK", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SSH_OWNER", "SBX_SSH_RELAY_PORT", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1390,7 +1390,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "42e6b959f6",
+      "/run/sbx/env": "65db0b4793",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/claude.sh": "41d16b88e7",
@@ -1444,7 +1444,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1463,7 +1463,7 @@
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.d/80-t3.sh": "ba93057e7c",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "6632dc02ba",
+      "/run/sbx/env": "36a5577eb1",
       "/run/sbx/guest.d/sessions.json": "16cde26e86",
       "/run/sbx/guest.d/telemetry.json": "4ad19c765c",
       "/run/sbx/guest.json": "078fcabec9",
@@ -1505,7 +1505,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["BOARD_PROFILE", "GIT_TERMINAL_PROMPT", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BOARD_CHANNELS", "SBX_BOARD_PROFILE", "SBX_BOARD_URL", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_PSP_SOCKET", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_RELEASE_BASE_URL", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_RELAY_URL", "T3CODE_RELEASE_BASE_URL", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["BOARD_PROFILE", "GIT_TERMINAL_PROMPT", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BOARD_CHANNELS", "SBX_BOARD_PROFILE", "SBX_BOARD_URL", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_PSP_SOCKET", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_RELEASE_BASE_URL", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_RELAY_URL", "T3CODE_RELEASE_BASE_URL", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1534,7 +1534,7 @@
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
       "/run/sbx/docker.sh": "9d77aceb12",
-      "/run/sbx/env": "b12718653f",
+      "/run/sbx/env": "2ecce50904",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/aws.sh": "160c71cc3a",
@@ -1590,7 +1590,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "REQUESTS_CA_BUNDLE", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDGE_HOSTS", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_INTERCEPT", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "SSL_CERT_FILE", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "REQUESTS_CA_BUNDLE", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDGE_HOSTS", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_INTERCEPT", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "SSL_CERT_FILE", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": ["api.github.com", "github.com", "raw.githubusercontent.com", "uploads.github.com"],
     "sidecars": ["edge"],
     "volumes": []
@@ -1609,7 +1609,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "f52fda738d",
+      "/run/sbx/env": "3d60422982",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/lazyvim.sh": "888b2dde96",
       "/run/sbx/mcp.json": "ee6d40164e",
@@ -1652,7 +1652,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDITOR_COMMAND", "SBX_EDITOR_LABEL", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LAZYGIT_VERSION", "SBX_LAZYVIM", "SBX_NAME", "SBX_NVIM_VERSION", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDITOR_COMMAND", "SBX_EDITOR_LABEL", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LAZYGIT_VERSION", "SBX_LAZYVIM", "SBX_NAME", "SBX_NVIM_VERSION", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1665,7 +1665,7 @@
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "7c0b147a85",
+      "/run/sbx/env": "34be2136c9",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/post.d/01-guest.sh": "963178e9c7",
@@ -1694,7 +1694,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1715,7 +1715,7 @@
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.d/62-gateway.sh": "62b03d775b",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "0e7427f615",
+      "/run/sbx/env": "d639428e19",
       "/run/sbx/gateway/forward.py": "6225e963b7",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
@@ -1751,7 +1751,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GATEWAY_PORTS", "SBX_GATEWAY_SECRET", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_START_COMMAND", "SBX_START_SKIP", "SBX_START_TIMEOUT_SECONDS", "SBX_START_UNATTENDED", "SBX_SYNC", "SBX_TAILNET_FORWARDS", "SBX_TS2_HOSTNAME", "SBX_TS2_NAME", "SBX_TS2_SSH", "SBX_TS2_TAG", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GATEWAY_PORTS", "SBX_GATEWAY_SECRET", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_START_COMMAND", "SBX_START_SKIP", "SBX_START_TIMEOUT_SECONDS", "SBX_START_UNATTENDED", "SBX_SYNC", "SBX_TAILNET_FORWARDS", "SBX_TS2_HOSTNAME", "SBX_TS2_NAME", "SBX_TS2_SSH", "SBX_TS2_TAG", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1773,7 +1773,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "3761db475b",
+      "/run/sbx/env": "0109bf97b0",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "3ce0ffd108",
       "/run/sbx/off.d/claude.sh": "41d16b88e7",
@@ -1811,7 +1811,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_API_KEY", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "OPENAI_API_KEY", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["ANTHROPIC_API_KEY", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "OPENAI_API_KEY", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": ["api.anthropic.com", "api.example.com", "api.openai.com", "mcp.example.com"],
     "sidecars": [],
     "volumes": []
@@ -1824,7 +1824,7 @@
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "7c0b147a85",
+      "/run/sbx/env": "34be2136c9",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/post.d/01-guest.sh": "963178e9c7",
@@ -1853,7 +1853,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GH_TOKEN", "GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GH_TOKEN", "GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": ["api.github.com", "github.com", "raw.githubusercontent.com", "uploads.github.com"],
     "sidecars": [],
     "volumes": []
@@ -1874,7 +1874,7 @@
       "/run/sbx/boot.d/28-antigravity.sh": "7eea52fa11",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "765fbe136e",
+      "/run/sbx/env": "53a7d05c19",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/antigravity.sh": "311490c306",
@@ -1917,7 +1917,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENCODE_RELEASE", "SBX_OPENCODE_VERSION", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OPENCODE_RELEASE", "SBX_OPENCODE_VERSION", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1928,7 +1928,7 @@
       "/run/sbx/activity.sh": "6a14286111",
       "/run/sbx/agents.json": "9d9e5a6e38",
       "/run/sbx/boot.d/03-guest.sh": "62d957093f",
-      "/run/sbx/boot.d/21-ssh.sh": "4392c6d760",
+      "/run/sbx/boot.d/21-ssh.sh": "8f9dca023a",
       "/run/sbx/boot.d/28-browse.sh": "c38f349a12",
       "/run/sbx/boot.d/29-coauthors.sh": "3f5c7f1afe",
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
@@ -1936,7 +1936,7 @@
       "/run/sbx/browse/browse.py": "50f2d84b63",
       "/run/sbx/coauthors/git.sh": "75c5350680",
       "/run/sbx/coauthors/hook.sh": "64b61c7894",
-      "/run/sbx/env": "dddb9b2b77",
+      "/run/sbx/env": "a583d0b285",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "4c880d9a38",
       "/run/sbx/off.d/browse.sh": "5cf89da00a",
@@ -1948,7 +1948,7 @@
       "/run/sbx/run-setup.sh": "d2e364bc25",
       "/run/sbx/run-welcome.sh": "f30b35c521",
       "/run/sbx/sleep.sh": "18e60d61b3",
-      "/run/sbx/ssh/person.sh": "10d4087dc9",
+      "/run/sbx/ssh/person.sh": "3aaebe28d3",
       "/run/sbx/ssh/relay.py": "a6df175b70",
       "/run/sbx/stop.d/05-guest.sh": "bf6bf1fc3d",
       "/run/sbx/stop.sh": "76292eed02",
@@ -1969,7 +1969,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_BROWSE_OWNER", "SBX_BROWSE_VERSION", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LENDS", "SBX_NAME", "SBX_NETWORK", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SSH_RELAY_PORT", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
+    "env": ["GIT_TERMINAL_PROMPT", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_BROWSE_OWNER", "SBX_BROWSE_VERSION", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_LENDS", "SBX_NAME", "SBX_NETWORK", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SSH_OWNER", "SBX_SSH_RELAY_PORT", "SBX_SYNC", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WORKDIR"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -1994,7 +1994,7 @@
       "/run/sbx/boot.sh": "b3af2e5f1a",
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
-      "/run/sbx/env": "42e6b959f6",
+      "/run/sbx/env": "65db0b4793",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/claude.sh": "41d16b88e7",
@@ -2048,7 +2048,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -2067,7 +2067,7 @@
       "/run/sbx/boot.d/60-repos.sh": "b18a253735",
       "/run/sbx/boot.d/80-t3.sh": "ba93057e7c",
       "/run/sbx/boot.sh": "b3af2e5f1a",
-      "/run/sbx/env": "6632dc02ba",
+      "/run/sbx/env": "36a5577eb1",
       "/run/sbx/guest.d/sessions.json": "16cde26e86",
       "/run/sbx/guest.d/telemetry.json": "4ad19c765c",
       "/run/sbx/guest.json": "078fcabec9",
@@ -2109,7 +2109,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["BOARD_PROFILE", "GIT_TERMINAL_PROMPT", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BOARD_CHANNELS", "SBX_BOARD_PROFILE", "SBX_BOARD_URL", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_PSP_SOCKET", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_RELEASE_BASE_URL", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_RELAY_URL", "T3CODE_RELEASE_BASE_URL", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["BOARD_PROFILE", "GIT_TERMINAL_PROMPT", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "SBX_AGENTS", "SBX_BOARD_CHANNELS", "SBX_BOARD_PROFILE", "SBX_BOARD_URL", "SBX_BRANCH", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_KIND", "SBX_NAME", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PROFILE", "SBX_PSP_SOCKET", "SBX_REPO", "SBX_REPO_DIRS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_RELEASE_BASE_URL", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "T3CODE_RELAY_URL", "T3CODE_RELEASE_BASE_URL", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": [],
     "sidecars": [],
     "volumes": []
@@ -2138,7 +2138,7 @@
       "/run/sbx/claude/mcp.sh": "98a2c1ca55",
       "/run/sbx/codex/mcp.sh": "79aa446238",
       "/run/sbx/docker.sh": "9d77aceb12",
-      "/run/sbx/env": "b12718653f",
+      "/run/sbx/env": "2ecce50904",
       "/run/sbx/guest.json": "078fcabec9",
       "/run/sbx/mcp.json": "ee6d40164e",
       "/run/sbx/off.d/aws.sh": "160c71cc3a",
@@ -2194,7 +2194,7 @@
       "/usr/local/lib/sbx/sessions.ts": "sbx",
       "/usr/local/lib/sbx/telemetry.ts": "sbx"
     },
-    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "REQUESTS_CA_BUNDLE", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDGE_HOSTS", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_INTERCEPT", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "SSL_CERT_FILE", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
+    "env": ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "GIT_TERMINAL_PROMPT", "IS_SANDBOX", "NODE_COMPILE_CACHE", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "REQUESTS_CA_BUNDLE", "SBX_AGENTS", "SBX_BRANCH", "SBX_CODEX_AUTH", "SBX_EDGE_HOSTS", "SBX_EXTRA_REPOS", "SBX_FIRST_BOOT", "SBX_GIT_CLONE", "SBX_GIT_EMAIL", "SBX_GIT_NAME", "SBX_INTERCEPT", "SBX_KIND", "SBX_NAME", "SBX_NETWORK", "SBX_ONE_SHOT", "SBX_OPENAI_BASE_URL", "SBX_OWNER", "SBX_OWNER_WAS", "SBX_OWN_SETUP", "SBX_PORTS", "SBX_PROFILE", "SBX_REPO", "SBX_REPO_DIRS", "SBX_REX", "SBX_REX_CHANNEL", "SBX_REX_LOOPBACK_PORT", "SBX_REX_PORT", "SBX_SLEEP_CHECK_SECONDS", "SBX_SLEEP_IDLE_SECONDS", "SBX_SLEEP_IGNORE", "SBX_SLEEP_LIFETIME_SECONDS", "SBX_SYNC", "SBX_T3_BG_READY", "SBX_T3_DIRECT_SERVE", "SBX_T3_LABEL", "SBX_T3_PROVIDERS", "SBX_T3_STRIP_CLIENT", "SBX_T3_VERSION", "SBX_T3_WANT_PAIR", "SBX_TAILNET_FORWARDS", "SBX_TS_HOSTNAME", "SBX_TS_TAG", "SBX_WELCOME", "SBX_WELCOME_PROMPT", "SBX_WELCOME_SOURCE", "SBX_WELCOME_STARTER", "SBX_WELCOME_THREADS", "SBX_WORKDIR", "SSL_CERT_FILE", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_SHELL_ENVIRONMENT_PREPARED"],
     "egress": ["api.github.com", "github.com", "raw.githubusercontent.com", "uploads.github.com"],
     "sidecars": ["edge"],
     "volumes": []

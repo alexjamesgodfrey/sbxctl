@@ -716,6 +716,9 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           SBX_PORTS: published.map((p) => `${p.name}:${p.port}:0:${p.local ?? p.port}`).join(" "),
           // What people's machines may lend this sandbox: each gets a directory for their sockets.
           SBX_LENDS: ctx.registry.lends.map((l) => l.name).join(" "),
+          // Its maker's account: a sandbox given to them (`sbx team merge`, SBX_OWNER_WAS) has the
+          // account they had here before renamed to this one as it boots.
+          ...(ctx.sandbox.owner ? { SBX_SSH_OWNER: account(ctx.sandbox.owner) } : {}),
         },
         files,
         steps: [

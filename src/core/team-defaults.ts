@@ -25,7 +25,7 @@ export const SIGN_IN_KEYS = ["provider", "issuer", "client_id", "audience", "sco
 /** [defaults.auth] keys the file keeps besides the sign-in and its first admins: who else signs in how (programs, a whole domain, claims a sign-in must carry, delegated callers). */
 export const BOOTSTRAP_AUTH_KEYS = [...SIGN_IN_KEYS, "admins", "allow_domain", "also", "require", "delegators"] as const
 /** [defaults.auth] keys that are the team, kept with `sbx team add` / `rm`. */
-export const TEAM_KEYS = ["allow", "people", "admins", "removed"] as const
+export const TEAM_KEYS = ["allow", "people", "admins", "removed", "formerly"] as const
 
 /** Sections of the team's settings that are no profile's: read by the control plane itself. */
 export const TEAM_ONLY: ReadonlyArray<string> = ["aws_roles"]
@@ -106,7 +106,7 @@ export const teamDefaultRefusal = (setting: string): string | undefined => {
   const key = at < 0 ? undefined : setting.slice(at + 1).split(".")[0]!
   if (section === "auth") {
     if (key !== undefined && (SIGN_IN_KEYS as ReadonlyArray<string>).includes(key)) return `auth.${key} is how people sign in, which the control plane's config file says (it is read before the database is)`
-    if (key !== undefined && (TEAM_KEYS as ReadonlyArray<string>).includes(key)) return `auth.${key} is the team: \`sbx team add EMAIL [--admin] [--name NAME]\` and \`sbx team rm EMAIL\``
+    if (key !== undefined && (TEAM_KEYS as ReadonlyArray<string>).includes(key)) return `auth.${key} is the team: \`sbx team add EMAIL [--admin] [--name NAME]\`, \`sbx team rm EMAIL\` and \`sbx team merge EMAIL --into NAME\``
     return "[auth] is who may use the control plane: only its config file and `sbx team add` say that"
   }
   if (section === "state") return "[state] is where this very database is: the control plane's config file says it"

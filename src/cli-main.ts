@@ -337,15 +337,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
 
   // Who may sign in to a control plane: on it (served), or asked of it from here.
   if (command === "team") {
-    const given = values({ json: { type: "boolean" }, admin: { type: "boolean" }, "not-admin": { type: "boolean" }, name: { type: "string" }, "dry-run": { type: "boolean" } })
+    const given = values({ json: { type: "boolean" }, admin: { type: "boolean" }, "not-admin": { type: "boolean" }, name: { type: "string" }, into: { type: "string" }, "dry-run": { type: "boolean" } })
     const [action, first, second, extra] = given.positionals
     const v = given.values
-    const usage = `usage: ${prog} team ls | add EMAIL [--admin] [--not-admin] [--name NAME] | rm EMAIL | settings | settings import FILE [--dry-run] | set SECTION.KEY VALUE | unset SECTION.KEY | history  [--json]`
+    const usage = `usage: ${prog} team ls | add EMAIL [--admin] [--not-admin] [--name NAME] | rm EMAIL | merge EMAIL --into NAME [--dry-run] | settings | settings import FILE [--dry-run] | set SECTION.KEY VALUE | unset SECTION.KEY | history  [--json]`
     const people = action === "ls" || action === "add" || action === "rm"
     const shapes: Record<string, boolean> = {
       ls: first === undefined,
       add: first !== undefined && second === undefined,
       rm: first !== undefined && second === undefined,
+      merge: first !== undefined && second === undefined && extra === undefined,
       settings: (first === undefined && second === undefined) || (first === "import" && second !== undefined && extra === undefined),
       set: first !== undefined && second !== undefined && extra === undefined,
       unset: first !== undefined && second === undefined,
@@ -353,9 +354,34 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     }
     if (!action || !(action in shapes) || !shapes[action] || (people && extra !== undefined)) throw fail(usage)
     if (action !== "add" && (v.admin || v["not-admin"] || v.name !== undefined)) throw fail(`--admin, --not-admin and --name are for \`${prog} team add\``)
-    if (v["dry-run"] && !(action === "settings" && first === "import")) throw fail(`--dry-run is for \`${prog} team settings import FILE\``)
+    if (v["dry-run"] && !(action === "settings" && first === "import") && action !== "merge") throw fail(`--dry-run is for \`${prog} team settings import FILE\` and \`${prog} team merge\``)
+    if ((action === "merge") !== (v.into !== undefined)) throw fail(action === "merge" ? `--into NAME says whom to merge them into: \`${prog} team merge EMAIL --into NAME\`` : `--into is for \`${prog} team merge EMAIL --into NAME\``)
     if (v.admin && v["not-admin"]) throw fail("--admin or --not-admin, not both")
     const manage = await import("./control/manage.ts")
+    // One person merged into another: their emails, and what was kept under their old name.
+    if (action === "merge" && served()) {
+      const root = await resolveRoot(host)
+      const store = host?.store ?? currentRequestContext()?.store ?? new Store()
+      const { mergeServed } = await import("./control/person-merge.ts")
+      return mergeServed(
+        root,
+        { email: first!, into: v.into!, dryRun: v["dry-run"] ?? false, json: v.json ?? false },
+        {
+          store,
+          runEngine: (pName, use, on) => (host ? host.runWithEngine(pName, use, on) : execute(withEngine(root, store, pName, use, on))),
+          runProvider: (pName, use, on) =>
+            host
+              ? host.runWithProvider(pName, use, on)
+              : execute(
+                  Effect.gen(function* () {
+                    const provider = yield* SandboxProvider
+                    return yield* use(provider)
+                  }).pipe(Effect.provide(onProvider(root.profile(pName), on).provider.layer)),
+                ),
+          providerOf: (name) => madeOn(root, store, name),
+        },
+      )
+    }
     const importing = action === "settings" && first === "import"
     const fileText = importing ? (second === "-" ? await readStdin() : existsSync(second!) ? readFileSync(second!, "utf8") : undefined) : undefined
     if (importing && fileText === undefined) throw fail(`there is no file ${second}`)

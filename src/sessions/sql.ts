@@ -140,6 +140,13 @@ export interface SessionSearchStore {
     options?: { readonly sandbox?: string; readonly harness?: string },
   ) => Promise<number>
   readonly deleteBySandbox: (profile: string, sandbox: string) => Promise<number>
+  /**
+   * Give one person's sessions of a profile to another (`sbx team merge`): every row whose owner is
+   * one of `from` gets `to` as its owner, and nothing else changes. How many rows that is (with
+   * `dryRun`, how many it would be, and nothing is written). Ingesting them again would not do it:
+   * the owner is not part of what tells a session that changed from one that did not.
+   */
+  readonly reown: (profile: string, from: ReadonlyArray<string>, to: string, options?: { readonly dryRun?: boolean }) => Promise<number>
   readonly close: () => Promise<void>
 }
 
@@ -919,6 +926,22 @@ export const openSessionSearchStore = (options: {
         }
       })
       return deleted
+    },
+
+    reown: async (profile, from, to, opts = {}) => {
+      const owners = [...new Set(from)].filter((one) => one && one !== to)
+      if (!owners.length) return 0
+      await setup()
+      // Numbered in the order they stand in the statement: SQLite's binding goes by that order.
+      const where = (first: number) => `profile = $${first} AND owner IN (${owners.map((_, i) => `$${first + 1 + i}`).join(", ")})`
+      let count = 0
+      await db().begin(async (tx) => {
+        const rows = (await tx.unsafe(`SELECT COUNT(*) AS total FROM sandbox_session_transcripts WHERE ${where(1)}`, [profile, ...owners])) as Record<string, unknown>[]
+        count = rows[0] ? num(rows[0].total) : 0
+        if (!count || opts.dryRun) return
+        await tx.unsafe(`UPDATE sandbox_session_transcripts SET owner = $1 WHERE ${where(2)}`, [to, profile, ...owners])
+      })
+      return count
     },
 
     close: async () => {

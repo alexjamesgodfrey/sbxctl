@@ -1096,6 +1096,44 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     output: open({ removed: str("their email"), kept: str("`control plane`") }, ["removed"]),
     effect: "destroy",
   },
+  "team merge": {
+    title: "Merge one person into another",
+    more:
+      "An admin's, and only when the person asks: one person with two emails (say `ada@corp.example` signs in as `ada`, `ada.l@home.example` as `ada-l`) becomes one. Every email the person EMAIL signs in as signs in as `into`, and what was theirs under the old name is `into`'s: their sandboxes, which must be asleep (each renames the old account in it on its next boot, home and files with it), their own settings and secrets, their sessions, the board scopes and profiles they made, and the team's settings that name them. `into` must be someone's name on the team (`team_ls`), and the emails must agree on admin. Run it with `dryRun` first and show them what it would do. Refused while one of their sandboxes is awake (`awake` says which): put them to sleep first, with the person's leave. One that stopped half way (`done` false) is finished by running it again; once done, running it again finds nothing. Not moved: the package cache in sandboxes (it starts empty under the new name), and messages they wrote on the board.",
+    params: { email: "an email of the person to merge, as they sign in", into: "the person they become: their name in sandboxes (`team_ls` names), or one of their emails. Which name stays is the person's to say", dryRun: "say what it would do, and change nothing" },
+    output: open(
+      {
+        email: str("the email given"),
+        from: str("the name they signed in as"),
+        into: str("the name they sign in as now"),
+        emails: strings("every email that signed in as `from`"),
+        dryRun: bool("nothing was changed"),
+        named: bool("those emails sign in as `into` now"),
+        renamed: strings("the emails this run gave `into`'s name (with dryRun: would)"),
+        awake: strings("their sandboxes that are awake, as NAME (PROFILE): what stops it until they sleep"),
+        changed: strings("what the control plane keeps for everyone that named `from` and names `into` now: the team's settings, the profiles made there"),
+        profiles: list(
+          open(
+            {
+              profile: str("the profile"),
+              sandboxes: open({ given: strings("theirs now (with dryRun: would be)"), awake: strings("awake: left as they were"), busy: strings("being changed by someone else: left"), failed: list(open({ sandbox: str("its name"), error: str("why") }, ["sandbox", "error"]), "not given") }, ["given", "awake", "busy", "failed"]),
+              settings: { ...open({ moved: strings("the settings moved"), keptTheirs: strings("set by both: `into`'s kept") }, ["moved", "keptTheirs"]), type: ["object", "null"] },
+              teamSettings: strings("the profile's team settings that named them"),
+              secrets: { type: ["object", "null"], description: "their own secrets: `moved` (\"OLD -> NEW (place)\"), `keptTheirs`, `left`, `failed`, `unchecked` (a provider that can't list them)" },
+              sessions: { type: ["object", "null"], description: "their sessions: `sessions` (rows re-owned), `knowledge` (files copied), `notes`" },
+              board: { type: ["object", "null"], description: "the board scopes they made, now `into`'s: `scopes`, and what stays under the old name (`left`)" },
+              errors: list(open({ step: str("what it was doing"), error: str("what went wrong") }, ["step", "error"]), "what stopped a step"),
+              done: bool("nothing is left to move in this profile"),
+            },
+            ["profile", "sandboxes", "errors", "done"],
+          ),
+          "each profile served there",
+        ),
+        done: bool("everything was moved: running it again finds nothing"),
+      },
+      ["email", "from", "into", "emails", "dryRun", "named", "profiles", "done"],
+    ),
+  },
   "team settings": {
     title: "The team's settings",
     more: "Every setting the team's profiles are on, kept on the control plane (`from` says where each is: its config file says only where that is and how people sign in), and how the AWS roles it makes for each person stand.",

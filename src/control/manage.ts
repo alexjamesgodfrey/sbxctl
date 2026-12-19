@@ -94,15 +94,15 @@ export const withSets = (sections: ProfileSections, sets: ReadonlyArray<string>)
 
 // ---------------------------------------------------------------- served: on the control plane
 
-interface Asker {
+export interface Asker {
   readonly person: string
   readonly admin: boolean
 }
 
-const asker = (): Asker => ({ person: servedUser() ?? "", admin: servedAdmin() })
+export const asker = (): Asker => ({ person: servedUser() ?? "", admin: servedAdmin() })
 
 /** Where this control plane keeps what is made on it. */
-const catalogOf = (root: Root): StateProvider => {
+export const catalogOf = (root: Root): StateProvider => {
   if (!root.toml || !root.path.endsWith(".toml")) throw fail("this control plane's configuration is code, so profiles and people are not made on it: add them to the code")
   let state: StateProvider | undefined
   try {
@@ -307,7 +307,7 @@ export const setStoredServed = async (root: Root, name: string, key: string, val
 }
 
 /** Who may sign in to the control plane: its first admins (its file's) and the team kept on it. */
-const teamOf = async (root: Root, state: StateProvider) => {
+export const teamOf = async (root: Root, state: StateProvider) => {
   const file = (ownFile(root).defaults?.auth ?? {}) as Record<string, any>
   const auth = (root.toml?.defaults?.auth ?? {}) as Record<string, any>
   const list = (value: unknown) => (Array.isArray(value) ? value.map((one) => String(one).toLowerCase()) : [])
@@ -323,10 +323,10 @@ const teamOf = async (root: Root, state: StateProvider) => {
   const kept = Object.fromEntries(Object.entries(all).filter(([, one]) => !one.removed))
   const fromFile = list(file.admins)
   const members = [
-    ...fromFile.map((email) => ({ email, name: nameOf(email, all[email]), admin: true, from: "config file" as const })),
+    ...fromFile.map((email) => ({ email, name: nameOf(email, all[email]), admin: true, from: "config file" as const, ...(all[email]?.formerly?.length ? { formerly: all[email]!.formerly! } : {}) })),
     ...Object.entries(kept)
       .filter(([email]) => !fromFile.includes(email))
-      .map(([email, one]) => ({ email, name: nameOf(email, one), admin: one.admin, from: "control plane" as const, by: one.by, at: one.at })),
+      .map(([email, one]) => ({ email, name: nameOf(email, one), admin: one.admin, from: "control plane" as const, by: one.by, at: one.at, ...(one.formerly?.length ? { formerly: one.formerly } : {}) })),
   ]
   const programs = (Array.isArray(auth.also) ? auth.also : []).filter((one: any) => isTable(one) && typeof one.person === "string").map((one: any) => ({ name: String(one.person), issuer: String(one.issuer ?? "") }))
   return { members, kept, all, fromFile, ...(auth.allow_domain ? { allowDomain: String(auth.allow_domain) } : {}), programs }
@@ -386,13 +386,16 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
   } catch {
     throw fail(`${email} gives no name to use in sandboxes: --name NAME`)
   }
-  const taken = team.members.find((one) => one.email !== email && one.name === named)
-  if (taken) throw fail(`${taken.email} is called ${named} in sandboxes already: give ${email} another, --name NAME`)
+  // A name another email has is refused only as a new one: one this email has already (given to
+  // both on purpose, `sbx team merge`) stays as it is when something else of theirs changes.
+  const taken = named === before?.person ? undefined : team.members.find((one) => one.email !== email && one.name === named)
+  if (taken) throw fail(`${taken.email} is called ${named} in sandboxes already: give ${email} another, --name NAME, or, when they are the same person, \`sbx team merge ${email} --into ${named}\``)
   // An admin stays one, and someone else stays not one, unless --admin or --not-admin says otherwise.
   const admin = team.fromFile.includes(email) || (given.admin === undefined ? (before?.admin ?? false) : given.admin)
   if (!admin && before?.admin && email === (servedEmail() ?? "").toLowerCase()) throw fail("you can't take back your own admin: another admin does that")
   const was = now[email]
-  now[email] = { admin, ...(person ? { person } : {}), by: who.person, at: before?.at ?? new Date().toISOString() }
+  // The names they had before a merge stay theirs (`sbx team merge`): nobody else takes one up.
+  now[email] = { admin, ...(person ? { person } : {}), ...(before?.formerly?.length ? { formerly: before.formerly } : {}), by: who.person, at: before?.at ?? new Date().toISOString() }
   await keep(email, was, now[email]!, now)
   say(`${email} ${before ? "is now" : "can sign in to the control plane, as"} ${named}${now[email]!.admin ? ", an admin" : ""}`)
   if (given.json) printJson({ email, name: named, admin: now[email]!.admin, added: !before, kept: "control plane" })
@@ -445,7 +448,7 @@ const literal = (value: unknown) => stringify({ v: value }).replace(/^v = /, "")
  * them down: one write where the store can; else the changes first and their records after, so
  * that nothing is recorded that did not happen. A change made meanwhile by someone else fails it.
  */
-const writeRecorded = async (
+export const writeRecorded = async (
   state: StateProvider,
   records: ReadonlyArray<{ readonly name: string; readonly change: Omit<TeamChange, "at"> }>,
   writes: ReadonlyArray<{ readonly key: string; readonly value: string; readonly ifAbsent?: boolean; readonly ifValueEquals?: string }>,

@@ -20,6 +20,17 @@ compgen -G '/usr/local/lib/python*/site-packages/websockets' >/dev/null || compg
    [ -e /run/sbx/stopping ] || sleep 1
  done) &
 getent group sbx >/dev/null || groupadd sbx
+# A sandbox given to another person (`sbx team merge`): the account its maker had here before is
+# renamed to theirs now, before anyone's account is made, so that they land in the same home.
+if [ -n "${SBX_OWNER_WAS:-}" ] && [ -n "${SBX_SSH_OWNER:-}" ]; then
+  # shellcheck disable=SC2086
+  if _reown=$(/run/sbx/ssh/person.sh "$SBX_SSH_OWNER" --reown $SBX_OWNER_WAS 2>&1); then
+    [ -z "$_reown" ] || printf '%s\n' "$_reown" | tee -a /var/log/sbx-people.log
+  else
+    printf '%s\n' "$_reown" >>/var/log/sbx-people.log
+    echo "[sbx] warning: the account its maker had before ($SBX_OWNER_WAS) could not be made $SBX_SSH_OWNER's (see /var/log/sbx-people.log)"
+  fi
+fi
 # Everyone in group sbx can work in /work, whoever made a file there (the sandbox itself runs as
 # root): directories hand their group on (setgid), and the umask above, here and in people's
 # sessions, keeps files open to it. The default ACL does the same for a root process with another
