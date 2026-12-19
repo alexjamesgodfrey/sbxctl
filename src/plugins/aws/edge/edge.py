@@ -32,7 +32,14 @@ service's RFC 8693 token endpoint for the service's own short-lived token, and p
 header of every request to the exchange's domains, in place of what the sandbox sent. Tokens are
 kept in memory only, refreshed before they run out, and never logged. They are the maker's only:
 a request whose header holds a placeholder (an unsigned JWT, `<b64>.<b64>.placeholder`) naming
-anyone else in its `sbx_person` is refused.
+anyone else in its `sbx_person` is refused. An exchange may name a `resource` (RFC 8693's, sent
+with the exchange: which of the service's tokens) and a `basicUser`, for a service that takes the
+token as a Basic password too (GitHub, from an identity broker, plugins/github `broker`): only a
+request whose Authorization holds a placeholder (`sbx-gh-<account>` as git's password or gh's
+token, or an unsigned JWT one) gets the token, as Basic <basicUser>:<token> when it sent Basic and
+with the scheme it sent (`token`, `Bearer`) otherwise; anything else goes as it was. When the
+service refuses the exchange, the sandbox's request is answered 403 with its error_description
+(what the person should do, such as link their account), and asked again within a minute.
 
 With the one store of sandbox secrets (sbxctl's [sandbox_secrets] store), no provider gives this
 process a secret. It fetches what its sandbox is given from the control plane when it starts
@@ -526,6 +533,8 @@ def load_exchanges() -> list[dict]:
             "audience": str(one["audience"]),
             "header": str(one.get("header") or "Authorization"),
             "format": str(one.get("format") or "Bearer {token}"),
+            "resource": str(one["resource"]) if one.get("resource") else None,
+            "basicUser": str(one["basicUser"]) if one.get("basicUser") else None,
         })
     return found
 
@@ -538,8 +547,46 @@ def _why(status: int, text: str) -> str:
         return f"HTTP {status}"
     if not isinstance(body, dict):
         return f"HTTP {status}"
-    said = [str(body[k])[:200] for k in ("error", "error_description") if isinstance(body.get(k), str)]
+    said = [str(body[k])[:500] for k in ("error", "error_description") if isinstance(body.get(k), str)]
     return f"HTTP {status}" + (f": {' '.join(said)}" if said else "")
+
+
+class ExchangeRefused(RuntimeError):
+    """The service refused the exchange (a 4xx, such as invalid_grant): what it said is for the
+    person to act on, and is not asked again in a hurry."""
+
+
+# After a refusal, how long the background refresh waits at most before asking again: a person who
+# hasn't linked their account doesn't make every sandbox ask each minute. A request asks again once
+# REFUSAL_SECONDS have passed, so one who just linked theirs is served within a minute.
+REFUSED_BACKOFF_MAX = 300.0
+
+
+def placeholder_auth(value: str) -> tuple[str | None, str | None]:
+    """For an exchange with basicUser: how the sandbox sent a placeholder in Authorization ("Basic",
+    or the word before a token: "token", "Bearer") and whose it is (None for an unsigned JWT
+    placeholder naming no one). (None, None) when it sent no placeholder."""
+    scheme, _, rest = (value or "").strip().partition(" ")
+    rest = rest.strip()
+    if not scheme or not rest:
+        return None, None
+    if scheme.lower() == "basic":
+        try:
+            user, _, password = base64.b64decode(rest, validate=True).decode().partition(":")
+        except ValueError:
+            return None, None
+        m = PERSON_RE.fullmatch(password) or PERSON_RE.fullmatch(user)
+        if m:
+            return "Basic", m.group(1)
+        if PLACEHOLDER_RE.search(password):
+            return "Basic", placeholder_person(password)
+        return None, None
+    m = PERSON_RE.fullmatch(rest)
+    if m:
+        return scheme, m.group(1)
+    if PLACEHOLDER_RE.search(rest) and " " not in rest:
+        return scheme, placeholder_person(rest)
+    return None, None
 
 
 class TokenSource:
@@ -557,10 +604,17 @@ class TokenSource:
         # How long before it runs out a token is no longer handed out.
         self.margin = 15.0
         self.lock = asyncio.Lock()
-        # The last refusal: (until, why), so a request doesn't ask again.
-        self.refused: tuple[float, str] | None = None
+        # The last refusal: (until, what was raised), so a request doesn't ask again.
+        self.refused: tuple[float, Exception] | None = None
 
-    def header_value(self, token: str) -> str:
+    def header_value(self, token: str, form: str | None = None) -> str:
+        """The header for this token: as the sandbox sent its placeholder (`form`, with basicUser),
+        else the exchange's format."""
+        user = self.exchange.get("basicUser")
+        if user and form:
+            if form.lower() == "basic":
+                return "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()
+            return f"{form} {token}"
         return self.exchange["format"].replace("{token}", token)
 
     def _good(self) -> bool:
@@ -577,13 +631,16 @@ class TokenSource:
                 raise RuntimeError(f"the control plane gave no identity token ({_why(r.status, text)})")
             identity = json.loads(text)["token"]
         form = {"grant_type": TOKEN_EXCHANGE, "subject_token": identity, "subject_token_type": JWT_TYPE}
+        if self.exchange.get("resource"):
+            form["resource"] = self.exchange["resource"]
         async with session.post(self.exchange["tokenEndpoint"], data=form, allow_redirects=False, timeout=ClientTimeout(total=20)) as r:
             text = await r.text()
             if r.status != 200:
-                raise RuntimeError(f"{self.exchange['tokenEndpoint']} refused the exchange ({_why(r.status, text)})")
+                why = f"{self.exchange['tokenEndpoint']} refused the exchange ({_why(r.status, text)})"
+                raise (ExchangeRefused if 400 <= r.status < 500 else RuntimeError)(why)
             answer = json.loads(text)
         token = answer.get("access_token")
-        if not isinstance(token, str) or not token:
+        if not isinstance(token, str) or not token or any(c in token for c in "\r\n\0"):
             raise RuntimeError(f"{self.exchange['tokenEndpoint']} answered with no access_token")
         life = float(answer.get("expires_in") or 300)
         now = time.monotonic()
@@ -599,11 +656,11 @@ class TokenSource:
         async with self.lock:
             if not self._good():
                 if self.refused and time.monotonic() < self.refused[0]:
-                    raise RuntimeError(self.refused[1])
+                    raise self.refused[1]
                 try:
                     await self._fetch(session)
                 except Exception as e:  # noqa: BLE001
-                    self.refused = (time.monotonic() + REFUSAL_SECONDS, str(e))
+                    self.refused = (time.monotonic() + REFUSAL_SECONDS, e)
                     raise
                 self.refused = None
             return self.token  # type: ignore[return-value]
@@ -616,7 +673,11 @@ class TokenSource:
                 return self.token  # type: ignore[return-value]
             if stale is None and self._good() and time.monotonic() < self.refresh_at:
                 return self.token  # type: ignore[return-value]
-            await self._fetch(session)
+            try:
+                await self._fetch(session)
+            except Exception as e:  # noqa: BLE001
+                self.refused = (time.monotonic() + REFUSAL_SECONDS, e)
+                raise
             self.refused = None
             return self.token  # type: ignore[return-value]
 
@@ -636,7 +697,7 @@ class TokenSource:
             except Exception as e:  # noqa: BLE001
                 log.warning("exchange %s: %s (again in %ds)", self.id, e, int(backoff))
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60.0)
+                backoff = min(backoff * 2, REFUSED_BACKOFF_MAX if isinstance(e, ExchangeRefused) else 60.0)
 
 
 class Exchanges:
@@ -964,6 +1025,13 @@ class Gateway:
 
         m = AUTH_RE.search(auth)
         exchange = self.exchanges.exchange_for(host)
+        # With basicUser, only a request that sent a placeholder gets the token (as GitHub's swap
+        # does): a token of the sandbox's own, or none, goes as it was.
+        form = None
+        if exchange is not None and exchange.get("basicUser"):
+            form, _ = placeholder_auth(request.headers.get(exchange["header"], ""))
+            if form is None:
+                exchange = None
         retry = None
         rules = header_rule(self.header_rules, host)
         if rules and exchange is None:
@@ -1000,7 +1068,7 @@ class Gateway:
             # after saying whose it is.
             m = None
             name = exchange["header"]
-            person = placeholder_person(request.headers.get(name, ""))
+            person = placeholder_auth(request.headers.get(name, ""))[1] if form else placeholder_person(request.headers.get(name, ""))
             try:
                 source = self.exchanges.source(exchange, person)
             except NotTheMaker:
@@ -1010,10 +1078,14 @@ class Gateway:
                     del out[k]
             try:
                 attached = await source.get(self.session)  # type: ignore[arg-type]
+            except ExchangeRefused as e:
+                # Refused: what the service said (link your account, say) is the person's to act on.
+                log.warning("exchange %s: %s", source.id, e)
+                return web.Response(status=403, text=f"sbx edge: no {source.id} token for this sandbox: {e}\n")
             except Exception as e:  # noqa: BLE001
                 log.warning("exchange %s: %s", source.id, e)
                 return web.Response(status=503, text=f"sbx edge: no {source.id} token for this sandbox: {e}\n")
-            out[name] = source.header_value(attached)
+            out[name] = source.header_value(attached, form)
             # A body small enough to keep is kept, so the request can go again after a 401.
             retryable = not request.body_exists
             if request.body_exists and request.content_length is not None and request.content_length <= MAX_RETRY_BODY:
@@ -1026,7 +1098,7 @@ class Gateway:
                     except Exception as e:  # noqa: BLE001
                         log.warning("exchange %s: %s", source.id, e)
                         return False
-                    out[name] = source.header_value(fresh)
+                    out[name] = source.header_value(fresh, form)
                     return True
             service = f"exchange:{source.id}"
         elif on_github(host):

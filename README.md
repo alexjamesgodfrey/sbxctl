@@ -117,7 +117,7 @@ The built-in ones:
 | tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
 | gateway | core | the control plane serves the sandboxes' published ports in the browser to the profile's people, at `https://<sandbox>.<domain>` ([the gateway](#the-gateway)) | `[gateway] enabled = true`, `domain`, `client_id` | `gateway: { domain, clientId, auth }` | `connectTokens` (or a port-forward the control plane holds) |
 | models | credential | tells the agents where your model proxy is: on the tailnet (`tailnet_forwards`), or at a public address with its key added at the egress (`key_secret`, `sbx secret models`) | `[models] anthropic_base_url`, `openai_base_url`, `tailnet_forwards`, `key_secret` | `models({…})` | with a key: `egress.headerInjection`, `secrets` |
-| github | credential | your GitHub token, added to requests at the egress; or, `per_person`, each person's sandboxes as them (their `gh auth token`, added by the edge; a sandbox acts as its maker only) | `[github] enabled = true`, `per_person` | `github({ perPerson })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin |
+| github | credential | your GitHub token, added to requests at the egress; or, `per_person`, each person's sandboxes as them (their `gh auth token`, added by the edge; a sandbox acts as its maker only); or, `broker`, each person as them with no token kept (the edge gets the maker's from an identity broker) | `[github] enabled = true`, `per_person`, `broker` | `github({ perPerson, broker })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin; with a broker: `sidecars` and a control plane |
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
 | codex | harness | Codex, through the model proxy or with an API key added at the egress | `[codex] enabled` (on), `model`, `auth`, `secret` | `codex({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
@@ -854,6 +854,10 @@ prefix = "sbx/store/"  # each secret is sbx/store/NAME; the control plane's role
   they change them, Metadata read), and an expiry. A classic token or `gh auth token`'s is refused,
   saying how to make one. Nothing of a person's machine is read. `sbx doctor` says when theirs runs
   out, and the edge logs it as GitHub says so.
+- **GitHub with no token kept.** With `[github] broker = { token_endpoint, audience }`, no GitHub
+  token is kept anywhere: each person links their GitHub account at an identity broker once, and
+  the edge gets the maker's token there for each sandbox ([GitHub from an identity
+  broker](#github-from-an-identity-broker)).
 - **Turning it on.** Fill the store first, `sbx secret migrate -p app --keep-copies` (which copies
   and leaves the providers' copies), then `sbx profile set app sandbox_secrets.store aws`: a sandbox
   made or woken with the store on and empty would have no edge CA.
@@ -2145,6 +2149,24 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   and `githubusercontent.com`): each account sends a placeholder of its own (`sbx-gh-<account>`, as
   `GH_TOKEN` and as git's password), and the edge swaps the maker's for their token. A sandbox acts
   as its maker only: anyone else's placeholder is refused, saying to use a sandbox of their own.
+- **GitHub from an identity broker**: with `[github] broker`, no GitHub token is kept by sbx at all.<a id="github-from-an-identity-broker"></a>
+  Each person links their GitHub account once at a broker that keeps (and refreshes) their GitHub
+  token, and trusts the control plane as an OpenID Connect issuer (below). The edge trades the
+  sandbox's identity token at the broker's RFC 8693 token endpoint, with `resource=github`, for its
+  maker's GitHub token, holds it in memory, and gets it again at 80% of its life (and once more
+  when GitHub answers 401). Inside, nothing changes: the same placeholders (`sbx-gh-<account>` as
+  `GH_TOKEN` and as git's password) go out, and the edge rebuilds them with the token: git's Basic
+  as `x-access-token:<token>`, gh's `token`/`Bearer` with the token. A request that carries no
+  placeholder goes as it was. When the broker refuses (the maker has not linked an account, say),
+  the request is answered 403 with the broker's `error_description`, and asked again within a
+  minute. A sandbox acts as its maker only, and one made for a delegator gets none.
+
+  ```toml
+  [profiles.app.github]
+  enabled = true
+  broker = { token_endpoint = "https://auth.example.com/oauth2/token", audience = "https://auth.example.com" }
+  # resource = "github"   (the default)
+  ```
 - **AWS**: a sidecar container (`src/plugins/aws/edge/edge.py`) assumes the profile's role with its Modal
   OIDC token (no stored keys). In the main container `libnss_sbx` (`src/plugins/aws/nss_sbx.c`) resolves
   `*.amazonaws.com` to the sidecar, which terminates TLS with a CA that only the sandbox trusts. The CA is

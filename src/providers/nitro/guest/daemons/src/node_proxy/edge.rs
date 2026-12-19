@@ -17,7 +17,7 @@ use crate::common::http::{
 };
 use crate::common::{ct_eq_str, log_line, sha256_hex};
 use crate::node_proxy::certs::peek_client_hello_sni;
-use crate::node_proxy::exchange::{placeholder_person, NotTheMaker, TokenSource, MAX_RETRY_BODY};
+use crate::node_proxy::exchange::{placeholder_auth, placeholder_person, NotTheMaker, TokenSource, MAX_RETRY_BODY};
 use crate::node_proxy::config::{is_aws_host, is_valid_sni_host, NodeProxyConfig, HOP_BY_HOP_HEADERS, MAX_SIGV4_BUFFER};
 use crate::node_proxy::session::{EdgeConfig, NodeProxyState, ProxySession};
 use crate::node_proxy::aws_maker::{RoleError, NOT_YOUR_SANDBOX, VISITOR_AKID};
@@ -121,7 +121,7 @@ pub async fn handle_mitm_socket(sock: TcpStream, peer_ip: String, state: Arc<Nod
 }
 
 /// How to send an exchanged request again after the service answers 401: with a new token.
-struct ExchangeRetry { source: Arc<TokenSource>, sent: String, header: String }
+struct ExchangeRetry { source: Arc<TokenSource>, sent: String, header: String, form: Option<String> }
 
 type Buffered = Option<(Vec<u8>, OwnedSemaphorePermit)>;
 
@@ -135,7 +135,14 @@ async fn apply_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let x = edge.exchanges.as_ref()?;
     let spec = x.exchange_for(host)?.clone();
     let name = spec.header_name().to_string();
-    let person = req.header_first(&name).and_then(placeholder_person);
+    // With basicUser, only a request that sent a placeholder gets the token (as GitHub's swap
+    // does): a token of the sandbox's own, or none, goes as it was.
+    let (form, person) = if spec.basic_user.is_some() {
+        let (form, person) = placeholder_auth(req.header_first(&name).unwrap_or(""))?;
+        (Some(form), person)
+    } else {
+        (None, req.header_first(&name).and_then(placeholder_person))
+    };
     let source = match x.source(&spec, person.as_deref()) {
         Ok(s) => s,
         Err(NotTheMaker(p)) => {
@@ -148,11 +155,12 @@ async fn apply_exchange<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(t) => t,
         Err(e) => {
             log_line(LOG_P, &format!("exchange {}: {e}", spec.id));
-            send_plain(stream, 503, &format!("sbx edge: no {} token for this sandbox: {e}\n", spec.id)).await;
+            // Refused by the service: what it said (link your account, say) is the person's to act on.
+            send_plain(stream, if e.refused { 403 } else { 503 }, &format!("sbx edge: no {} token for this sandbox: {e}\n", spec.id)).await;
             return Some(Err(()));
         }
     };
-    out_headers.push((name.clone(), spec.header_value(&attached)));
+    out_headers.push((name.clone(), spec.header_value(&attached, form.as_deref())));
     let size = req.content_length.unwrap_or(0);
     if req.has_chunked || size > MAX_RETRY_BODY as u64 { return Some(Ok((None, None))); }
     let mut buffered = None;
@@ -166,7 +174,7 @@ async fn apply_exchange<S: AsyncRead + AsyncWrite + Unpin>(
         out_headers.push(("Content-Length".into(), body.len().to_string()));
         buffered = Some((body, permit));
     }
-    Some(Ok((buffered, Some(ExchangeRetry { source, sent: attached, header: name }))))
+    Some(Ok((buffered, Some(ExchangeRetry { source, sent: attached, header: name, form }))))
 }
 
 async fn apply_edge_auth<S: AsyncRead + AsyncWrite + Unpin>(
@@ -434,7 +442,7 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
                     Err(e) => log_line(LOG_P, &format!("exchange {}: {e}", again.source.spec.id)),
                     Ok(fresh) => {
                         out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&again.header));
-                        out_headers.push((again.header.clone(), again.source.spec.header_value(&fresh)));
+                        out_headers.push((again.header.clone(), again.source.spec.header_value(&fresh, again.form.as_deref())));
                         let head = format_http_head(&format!("{} {} HTTP/1.1", req.method, req.target), &out_headers);
                         let resent = async {
                             let mut up2 = open_upstream_for_host(&state.config, &host, &state.default_upstream_tls, &state.gateway_tls).await?;
@@ -465,6 +473,7 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use crate::node_proxy::certs::{ensure_egress_ca, CertManager};
     use crate::node_proxy::config::default_k8s_watch;
     use rustls::ServerConfig;
@@ -605,6 +614,27 @@ mod tests {
         // The maker named in a placeholder is the maker.
         let out = through(&state, format!("GET /v1/me HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {}\r\n\r\n", crate::node_proxy::exchange::tests::placeholder("alex"))).await;
         assert!(out.starts_with("HTTP/1.1 200") && out.contains("Bearer svc-id-alex-"), "{out}");
+
+        // With basicUser (GitHub from a broker): the placeholder's form is kept, Basic rebuilt with
+        // the user, and a request with no placeholder goes as it was.
+        state.upsert_session("s1", &serde_json::json!({
+            "podIp": "127.0.0.1", "podName": "p", "podUid": "u", "ttlSeconds": 600,
+            "edge": { "caCertPem": cert, "caKeyPem": key, "intercept": [], "exchange": serde_json::to_value(serde_json::json!({
+                "exchanges": [{ "id": "github", "domains": ["api.example.com"], "tokenEndpoint": format!("{base}/token"), "audience": "https://example.com", "resource": "github", "basicUser": "x-access-token" }],
+                "identityUrl": format!("{base}/identity"), "token": raw.token
+            })).unwrap() }
+        })).unwrap();
+        let out = through(&state, "GET /user HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: token sbx-gh-alex\r\n\r\n".into()).await;
+        assert!(out.starts_with("HTTP/1.1 200") && out.contains("token svc-id-alex-"), "{out}");
+        let basic = B64.encode("x-access-token:sbx-gh-alex");
+        let out = through(&state, format!("GET /info/refs HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Basic {basic}\r\n\r\n")).await;
+        let got = out.split("\r\n\r\n").nth(1).unwrap_or("").split('|').next().unwrap_or("").to_string();
+        let dec = String::from_utf8(B64.decode(got.strip_prefix("Basic ").unwrap_or("")).unwrap()).unwrap();
+        assert!(dec.starts_with("x-access-token:svc-id-alex-"), "{out}");
+        let out = through(&state, "GET /user HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: token ghp_its_own\r\n\r\n".into()).await;
+        assert!(out.contains("token ghp_its_own|"), "{out}");
+        let out = through(&state, "GET /user HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: token sbx-gh-bo\r\n\r\n".into()).await;
+        assert!(out.starts_with("HTTP/1.1 403") && out.contains("no github token for bo here"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

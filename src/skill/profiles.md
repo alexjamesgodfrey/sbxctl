@@ -125,7 +125,8 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
 - The person's own secrets (their GitHub token, with `[github] per_person`) are handed to the
   control plane by `sbx up`, and kept where only it reads them; with the one store of sandbox
   secrets ("Keep every sandbox secret in one store" below) the person keeps a fine-grained token
-  with `sbx github token --stdin` instead, and nothing of their machine is read. They are used only in that
+  with `sbx github token --stdin` instead, and nothing of their machine is read; with `[github] broker`
+  there is no GitHub token to keep at all (below). They are used only in that
   person's own sandboxes: in a sandbox someone else made, the person has no GitHub (or, with a role
   per person, AWS) of their own, and the edge says so; they use a sandbox of their own for that. A secret that is the team's
   (`sbx secret github`, `sbx secret openai`, ...) is kept only for the profile's admins
@@ -292,6 +293,20 @@ Contents, Pull requests and Issues read and write, Workflows read and write if t
 `.github/workflows`, Metadata read, and an expiration date. A classic token, or what `gh auth
 token` gives, is refused. `sbx doctor` says when theirs runs out; two weeks before, it says to make
 a new one. Never ask for the token's value, and never keep or repeat one you were sent.
+
+With `[github] broker` (an identity broker that gives each person's GitHub token for a sandbox's
+identity) sbx keeps no GitHub token at all, and `sbx github token` keeps nothing. Each person links
+their GitHub account at the broker once, in its own page (the person does that, not you). A
+sandbox's git and gh then act as its maker; when the broker refuses (the maker has not linked an
+account, say), a GitHub request in the sandbox is answered 403 with the broker's reason, which says
+what to do: tell the person. `sbx doctor -p work` says GitHub comes from the broker. Setting it is
+the profile's admin's call:
+
+```toml
+[profiles.work.github]
+enabled = true
+broker = { token_endpoint = "https://auth.example.com/oauth2/token", audience = "https://auth.example.com" }
+```
 
 ## Share a profile's sandboxes
 

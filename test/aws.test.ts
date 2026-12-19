@@ -15,6 +15,7 @@ import type { Awaitable, Capability, CommandContext, Finding, ProfileContext, Sa
 import { constrainedDomains, generateCa, permittedDomains, uncovered } from "../src/plugins/aws/ca.ts"
 import { aws, awsStaticHosts, awsWith, edgeExchanges, rolePerPerson, VISITOR_AKID, type AwsOptions } from "../src/plugins/aws/index.ts"
 import { trustPolicy, type Exec } from "../src/plugins/aws/setup.ts"
+import { github } from "../src/plugins/github/index.ts"
 import { verifySandboxToken } from "../src/control/sandbox-token.ts"
 
 const scratch = mkdtempSync(join(tmpdir(), "sbx-aws-test-"))
@@ -327,6 +328,39 @@ print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazon
     expect(JSON.stringify(guest)).not.toContain(edge.env!.SBX_EDGE_TOKEN!)
     // A plan holds no real token.
     expect((await plain(p.sandbox!(sandboxOf(served, { planning: true })))).sidecars![0]!.env!.SBX_EDGE_TOKEN).toBe("<the edge's token for this boot>")
+  })
+
+  test("GitHub from an identity broker: an exchange with resource and basicUser, and no secret of anyone's", async () => {
+    const { ctx } = fakeProfile()
+    const served: ProfileContext = { ...ctx, profile: { ...ctx.profile, sandboxUrl: "https://sbx.example.com" } }
+    const gh = github({ broker: { tokenEndpoint: "https://auth.example.com/oauth2/token", audience: "https://auth.example.com" } })
+    expect(gh.requires).toEqual(["sidecars"])
+    gh.register!(served)
+    expect(served.registry.edge.exchanges).toEqual([
+      { id: "github", domains: ["github.com", "githubusercontent.com"], tokenEndpoint: "https://auth.example.com/oauth2/token", audience: "https://auth.example.com", resource: "github", basicUser: "x-access-token" },
+    ])
+    // Nothing kept: no person's secret, no store path, and GitHub's domains are the exchange's, not the swap's.
+    expect(served.registry.edge.secrets).toEqual([])
+    expect(served.registry.personSecrets ?? []).toEqual([])
+    expect(served.registry.edge.domains).toEqual([])
+    expect(served.registry.edge.hosts).toContain("api.github.com")
+    const sbx = { ...sandboxOf(served), sandbox: { ...sandboxOf(served).sandbox, owner: "ada" } }
+    const edge = (await plain(plugin({ region: "us-west-2" }).sandbox!(sbx))).sidecars![0]!
+    expect(edge.env!.SBX_GITHUB_DOMAINS).toBeUndefined()
+    expect(edge.env!.SBX_INTERCEPT).toBe("amazonaws.com,github.com,githubusercontent.com")
+    expect(JSON.parse(edge.env!.SBX_EDGE_EXCHANGES!)).toEqual([
+      { id: "github", domains: ["github.com", "githubusercontent.com"], tokenEndpoint: "https://auth.example.com/oauth2/token", audience: "https://auth.example.com", header: "Authorization", format: "Bearer {token}", resource: "github", basicUser: "x-access-token" },
+    ])
+    expect(edge.secrets).toEqual(["sbx-edge-ca", "sbx-aws"])
+    // Inside, the same placeholders as without a broker.
+    expect((await plain(gh.sandbox!(sbx))).env).toEqual({ GH_TOKEN: "sbx-gh-ada" })
+    // The doctor says where GitHub comes from, and that nothing is kept.
+    const said = await plain(gh.doctor!(served))
+    expect(said).toEqual([{ level: "ok", label: expect.stringContaining("from the identity broker at https://auth.example.com (no token kept") }])
+    expect((await plain(gh.doctor!(ctx)))[0]!.level).toBe("fix")
+    // An exchange's resource and basicUser are checked.
+    const bad: ProfileContext = { ...served, registry: { ...served.registry, edge: { ...served.registry.edge, exchanges: [{ ...served.registry.edge.exchanges[0]!, header: "X-Token" }] } } }
+    await expect(plain(plugin().sandbox!(sandboxOf(bad)))).rejects.toThrow(/basicUser, which is for the Authorization header only/)
   })
 
   test("exchanges need a control plane, and are checked", async () => {
@@ -662,6 +696,9 @@ describe("an edge whose domains grow", () => {
     expect(ctx.registry.edge.hosts).toContain("api.acme.test")
     expect(() => edgeExchanges({ acme: { domains: "api.acme.test" } })).toThrow("acme: domains is a list of host names")
     expect(() => edgeExchanges({ acme: { domains: ["a.test"], tokenendpoint: "x" } })).toThrow("acme: tokenendpoint is not a setting of an exchange")
+    const more = served().ctx
+    edgeExchanges({ gh: { domains: ["github.com"], token_endpoint: "https://auth.acme.test/token", audience: "a", resource: "github", basic_user: "x-access-token" } }).register!(more)
+    expect(more.registry.edge.exchanges[0]).toMatchObject({ resource: "github", basicUser: "x-access-token" })
   })
 })
 

@@ -801,6 +801,23 @@ describe("configuration", () => {
     expect(() => profileInput("p", sections({ modal: { profile: "acme" }, provider: "exe" }))).toThrow("needs exe.dev credentials")
     expect(() => profileInput("p", sections({ exe: { ssh_key: "/dev/null", llm: "no" } }))).toThrow('[exe] llm is true, false or ""')
   })
+
+  test("config.toml: [github] broker is each person as themselves with no token kept, and needs no [aws]", () => {
+    const broker = { token_endpoint: "https://auth.example.com/oauth2/token", audience: "https://auth.example.com" }
+    const input = profileInput("p", sections({ exe: { ssh_key: "/dev/null" }, github: { enabled: true, broker } }))
+    const plugins = (input.plugins ?? []).filter((one): one is SandboxPlugin => Boolean(one))
+    const ids = plugins.map((one) => one.id)
+    expect(ids).toContain("github")
+    // An edge without AWS is there for it.
+    expect(ids).toContain("aws")
+    const gh = plugins.find((one) => one.id === "github")!
+    expect(gh.requires).toEqual(["sidecars"])
+    expect(() => profileInput("p", sections({ exe: { ssh_key: "/dev/null" }, github: { enabled: true, broker: { audience: "a" } } }))).toThrow("[github] broker needs token_endpoint")
+    expect(() => profileInput("p", sections({ exe: { ssh_key: "/dev/null" }, github: { enabled: true, broker: { ...broker, tokenEndpoint: "x" } } }))).toThrow("tokenEndpoint is not a setting of it")
+    expect(() => profileInput("p", sections({ exe: { ssh_key: "/dev/null" }, github: { enabled: true, broker: { token_endpoint: broker.token_endpoint } } }))).toThrow("[github] broker needs audience")
+    // Without it, per_person still needs [aws].
+    expect(() => profileInput("p", sections({ exe: { ssh_key: "/dev/null" }, github: { enabled: true, per_person: true } }))).toThrow("per_person = true needs [aws]")
+  })
 })
 
 // ---------------------------------------------------------------- the engine on it

@@ -225,8 +225,10 @@ export const DEFAULTS: Record<string, Section> = {
   preview: { idle_minutes: 0, repo: {}, wake_url: "" },
   welcome: { enabled: true, prompt: "hello world", threads: false, starter: "default", script: "" },
   // per_person: each person acts on GitHub as themselves (their `gh auth token`), swapped in at
-  // the edge (needs [aws]); otherwise everyone acts with the token in secret.
-  github: { enabled: false, secret: "sbx-github", per_person: false },
+  // the edge (needs [aws]); otherwise everyone acts with the token in secret. broker: an identity
+  // broker that gives each person's GitHub token for a sandbox's identity ({ token_endpoint,
+  // audience, resource }): each person as themselves, with no token kept by sbx.
+  github: { enabled: false, secret: "sbx-github", per_person: false, broker: {} },
   git: { name: "auto", email: "auto", clone: "full" },
   aws: { enabled: false, role_arn: "", secret: "sbx-aws", region: "us-west-2", intercept: ["amazonaws.com"], bedrock: false },
   edge: { ca_secret: "sbx-edge-ca", memory: 512, exchanges: {} },
@@ -323,6 +325,19 @@ export const DEFAULTS: Record<string, Section> = {
 }
 
 const isTable = (v: unknown): v is Section => typeof v === "object" && v !== null && !Array.isArray(v)
+
+/** [github] broker, checked: undefined when it is not set (an empty table). */
+const githubBroker = (raw: unknown, refuse: (why: string) => never): { tokenEndpoint: string; audience: string; resource?: string } | undefined => {
+  if (raw === undefined || (isTable(raw) && Object.keys(raw).length === 0)) return undefined
+  if (!isTable(raw)) refuse(`[github] broker is a table: broker = { token_endpoint = "https://auth.example.com/oauth2/token", audience = "https://auth.example.com" }`)
+  const b = raw as Record<string, unknown>
+  const extra = Object.keys(b).filter((k) => !["token_endpoint", "audience", "resource"].includes(k))
+  if (extra.length) refuse(`[github] broker: ${extra.join(", ")} ${extra.length > 1 ? "are not settings" : "is not a setting"} of it (token_endpoint, audience, resource)`)
+  if (typeof b.token_endpoint !== "string" || !/^https:\/\/[^\s]+$/.test(b.token_endpoint)) refuse(`[github] broker needs token_endpoint, the broker's RFC 8693 token endpoint (https), not ${JSON.stringify(b.token_endpoint)}`)
+  if (typeof b.audience !== "string" || !b.audience) refuse("[github] broker needs audience: the `aud` the broker expects of a sandbox's identity token (its origin, usually)")
+  if (b.resource !== undefined && (typeof b.resource !== "string" || !/^[\x21-\x7e]{1,200}$/.test(b.resource))) refuse(`[github] broker: resource is one word (default "github"), not ${JSON.stringify(b.resource)}`)
+  return { tokenEndpoint: b.token_endpoint as string, audience: b.audience as string, ...(typeof b.resource === "string" ? { resource: b.resource } : {}) }
+}
 
 /**
  * Settings that moved to a section of their own, as [old section, old key, section, key]. The old
@@ -776,7 +791,8 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (!isTable(servers)) refuse("[mcp] servers is a table of servers: [mcp.servers.NAME]")
   const ownMcp = yours.mcpServers ?? {}
   if (!isTable(ownMcp)) refuse("[mcp] servers of yours is a table of servers: [mcp.servers.NAME]")
-  if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
+  const ghBroker = githubBroker(c.github!.broker, refuse)
+  if (c.github!.per_person && !ghBroker && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
   const panesOf = (repos: Section | undefined) => {
     const panes: Record<string, Array<{ label: string; command: string }>> = {}
     for (const [repo, settings] of Object.entries(repos ?? {})) if (settings?.panes) panes[repo] = settings.panes
@@ -988,13 +1004,13 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           forwards: models.tailnet_forwards,
           ...(models.key_secret ? { keySecret: models.key_secret } : {}),
         }),
-      c.github!.enabled && github({ secret: c.github!.secret, perPerson: c.github!.per_person === true }),
+      c.github!.enabled && github({ secret: c.github!.secret, perPerson: c.github!.per_person === true || ghBroker !== undefined, ...(ghBroker ? { broker: ghBroker } : {}) }),
       // Without [aws], the edge still serves exchanges (its own or a plugin's): an edge with no
       // AWS access, which does nothing in a profile that has none.
       // With the one store of sandbox secrets, the edge also adds the headers of rules with a
       // secret (GitHub's, [egress] header) and holds the maker's GitHub token.
       !c.aws!.enabled &&
-        (Object.keys((c.edge!.exchanges as Record<string, unknown> | undefined) ?? {}).length > 0 || (isTable(c.plugins) && Object.keys(c.plugins).length > 0) || ss.store !== "") &&
+        (Object.keys((c.edge!.exchanges as Record<string, unknown> | undefined) ?? {}).length > 0 || (isTable(c.plugins) && Object.keys(c.plugins).length > 0) || ss.store !== "" || (c.github!.enabled && ghBroker !== undefined)) &&
         aws({ access: false, caSecret: c.edge!.ca_secret, memoryMiB: c.edge!.memory }),
       c.aws!.enabled &&
         aws({
