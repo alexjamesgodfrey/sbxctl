@@ -137,8 +137,9 @@ export function start({ ctx, loadAll, state }) {
   if ($("logout"))
     $("logout").onclick = async () => {
       try {
-        await api("/sign-out", "POST")
-        location.reload()
+        const out = await api("/sign-out", "POST")
+        if (out.to) location.assign(out.to)
+        else location.reload()
       } catch (e) {
         toast(e.message)
       }

@@ -593,10 +593,19 @@ describe("sbx serve --dashboard and /v1/dashboard/* endpoints", () => {
       })
       expect(crossSite.status).toBe(401)
 
-      // Sign-out clears the session cookie
-      const signOut = await fetch(`${base}/dashboard/sign-out`, { headers: { host: DOMAIN, cookie: sessionCookie } })
-      expect(signOut.status).toBe(200)
+      // Sign-out clears the session cookie and goes on to the issuer, which asks again
+      const signOut = await fetch(`${base}/dashboard/sign-out`, { headers: { host: DOMAIN, cookie: sessionCookie }, redirect: "manual" })
+      expect(signOut.status).toBe(302)
       expect(signOut.headers.get("set-cookie")).toContain(`${SESSION_COOKIE}=;`)
+      const again = new URL(signOut.headers.get("location")!)
+      expect(again.pathname).toBe(START_PATH)
+      expect(again.searchParams.get("to")).toBe(`https://${DOMAIN}/dashboard`)
+      expect(again.searchParams.get("prompt")).toBe("login")
+      const posted = await fetch(`${base}/dashboard/sign-out`, { method: "POST", headers: { host: DOMAIN, cookie: sessionCookie, origin: `https://${DOMAIN}`, "content-type": "application/json" }, body: "{}" })
+      expect(((await posted.json()) as { to?: string }).to).toBe(again.toString())
+      const asked = await fetch(`${base}${again.pathname}${again.search}`, { headers: { host: DOMAIN }, redirect: "manual" })
+      expect(new URL(asked.headers.get("location")!).searchParams.get("prompt")).toBe("login")
+      expect(new URL(r2.headers.get("location")!).searchParams.get("prompt")).toBeNull()
       expect((await fetch(workspace + "/repositories", { headers: authHeaders })).status).toBe(401)
     } finally {
       served.stop()
