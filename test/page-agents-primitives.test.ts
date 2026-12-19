@@ -353,12 +353,23 @@ describe("spawn hierarchy, depth/child limits, owner visibility, and requestCont
     // `beforeRemove` blocks removal of a leaf before parent removal when not forced.
     await expect(engineCall(aliceEnv, (e) => e.rmTree("agent-root", { force: false }), { blockRemove: "agent-g1" })).rejects.toThrow("refused by plugin")
 
+    // A child on another of the profile's providers (`spawn --provider`) is handed to that
+    // provider's engine, in its place in the order; without that hand-off it is refused here.
+    store.plugin("agent-c2", "core").set({ provider: "elsewhere" })
+    const handed: string[] = []
+    const elsewhere = (name: string, provider: string) =>
+      Effect.sync(() => {
+        handed.push(`${name}@${provider}`)
+        store.delete(name)
+      })
+
     // Bottom-up removal order removes grandchild before child before root.
-    const removed = await engineCall(aliceEnv, (e) => e.rmTree("agent-root", { force: true }))
+    const removed = await engineCall(aliceEnv, (e) => e.rmTree("agent-root", { force: true, elsewhere }))
     expect(removed.indexOf("agent-g1")).toBeLessThan(removed.indexOf("agent-c1"))
     expect(removed.indexOf("agent-c1")).toBeLessThan(removed.indexOf("agent-root"))
     expect(removed.indexOf("agent-c2")).toBeLessThan(removed.indexOf("agent-root"))
-    expect(removeOrder).toEqual([...removed])
+    expect(handed).toEqual(["agent-c2@elsewhere"])
+    expect(removeOrder).toEqual(removed.filter((n) => n !== "agent-c2"))
     expect(await lsViaCli(adminEnv)).toEqual([])
   })
 
