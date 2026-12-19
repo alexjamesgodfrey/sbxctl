@@ -490,6 +490,8 @@ export const gateway = (deps: GatewayDeps) => {
     at.searchParams.set("nonce", nonce)
     at.searchParams.set("code_challenge", pkceChallenge(verifier))
     at.searchParams.set("code_challenge_method", "S256")
+    // After signing out: the issuer asks again (and goes on to Google) rather than answering from its own session.
+    if (url.searchParams.get("prompt") === "login") at.searchParams.set("prompt", "login")
     return new Response(null, { status: 302, headers: { location: at.toString(), "set-cookie": setCookie(SIGN_IN_COOKIE, signIn, SIGN_IN_SECONDS), "cache-control": "no-store" } })
   }
 
@@ -870,15 +872,16 @@ export const gateway = (deps: GatewayDeps) => {
     return controlSignIn(request, `${url.pathname}${url.search}`)
   }
 
-  /** Redirect a browser on the control plane's own host to sign in, and back to `back` there; null without a browser sign-in. */
-  const controlSignIn = async (request: Request, back: string): Promise<Response | null> => {
+  /** Redirect a browser on the control plane's own host to sign in, and back to `back` there; null without a browser sign-in.
+   * `again`: the issuer asks again, even with a session of its own (after signing out). */
+  const controlSignIn = async (request: Request, back: string, again = false): Promise<Response | null> => {
     const host = hostOf(request)
     const domain = await domainOf(host)
     if (!domain) return null
     const where = hostTarget(host, domain)
     if (!where || !("control" in where)) return null
     const to = `https://${domain}${back.startsWith("/") ? back : new URL(back).pathname + new URL(back).search}`
-    return new Response(null, { status: 302, headers: { location: `https://${domain}${START_PATH}?to=${encodeURIComponent(to)}`, "cache-control": "no-store" } })
+    return new Response(null, { status: 302, headers: { location: `https://${domain}${START_PATH}?to=${encodeURIComponent(to)}${again ? "&prompt=login" : ""}`, "cache-control": "no-store" } })
   }
 
   const dashboardSignOut = (request: Request): Response => {

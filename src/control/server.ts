@@ -2510,8 +2510,13 @@ export const serve = (options: ServeOptions) => {
       if (path.startsWith("/dashboard/workspace/")) return workspaceApi(request, path.slice("/dashboard/workspace".length), url)
       if (path === "/dashboard/sign-out" && (request.method === "GET" || request.method === "POST")) {
         sessions.end(request)
-        if (request.method === "POST") return Response.json({}, { headers: { "set-cookie": gate.dashboardSignOut(request).headers.get("set-cookie")! } })
-        return gate.dashboardSignOut(request)
+        const out = gate.dashboardSignOut(request)
+        // With a browser sign-in: on to the issuer, which asks again, instead of signing straight back in.
+        const again = dashboardHost(request) === hostOf(request) ? await gate.controlSignIn(request, "/dashboard", true) : null
+        const to = again?.headers.get("location") ?? null
+        if (request.method === "POST") return Response.json(to ? { to } : {}, { headers: { "set-cookie": out.headers.get("set-cookie")! } })
+        if (to) return new Response(null, { status: 302, headers: { location: to, "set-cookie": out.headers.get("set-cookie")!, "cache-control": "no-store" } })
+        return out
       }
       if (path.startsWith("/dashboard/api/")) {
         const sub = path.slice("/dashboard/api".length)
