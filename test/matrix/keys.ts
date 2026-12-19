@@ -30,12 +30,13 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("hex
 /** One request to the control plane's run-key routes, as the signed-in admin. */
 export type KeyCall = (method: "PUT" | "DELETE", path: string, body?: unknown) => Promise<{ readonly ok: boolean; readonly status: number; readonly error?: string }>
 
+/** A caller of the control plane with the headers of this machine's sign-in (client.ts). */
 export const callerOf =
-  (url: string, token: string, http: typeof fetch = fetch): KeyCall =>
+  (url: string, signIn: Readonly<Record<string, string>>, http: typeof fetch = fetch): KeyCall =>
   async (method, path, body) => {
     const res = await http(`${url.replace(/\/+$/, "")}${path}`, {
       method,
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { ...signIn, "content-type": "application/json" },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
     const doc = (await res.json().catch(() => ({}))) as { error?: unknown }
@@ -129,10 +130,10 @@ if (import.meta.main) {
     if (values.to === "stdout" && process.stdout.isTTY) fail("--to stdout writes the keys only into a pipe, as | gh secret set NAME --repo OWNER/REPO: they are never shown", 2)
     if (values.to === "secret" && !config.keySecret) fail(`${values.config} names no keySecret to keep them in`, 2)
   }
-  const { bearer } = await import("../../src/control/client.ts")
-  const token = await bearer(config.url).catch(() => undefined)
-  if (!token) fail(`not signed in to ${config.url}: sbx login ${config.url}, as an admin of these profiles`)
-  const call = callerOf(config.url, token!)
+  const { signInHeaders } = await import("../../src/control/client.ts")
+  const signIn = await signInHeaders(config.url).catch(() => ({}) as Record<string, string>)
+  if (!signIn.authorization) fail(`not signed in to ${config.url}: sbx login ${config.url}, as an admin of these profiles`)
+  const call = callerOf(config.url, signIn)
   const profiles = config.profiles.map((p) => p.profile).join(", ")
   try {
     if (values.revoke) {
