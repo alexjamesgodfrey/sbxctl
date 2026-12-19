@@ -45,6 +45,11 @@ export interface AwsOptions {
    * act as their role, assumed with the control plane's identity of the sandbox (the profile
    * must be served by one); a sandbox acts as its maker only. */
   readonly roleArn?: string
+  /** Whose identity the role is assumed with: "provider" (the default, the sidecar's identity from
+   * the provider, as `sbx aws-setup` makes the role trust) or "control-plane": the control
+   * plane's identity of the sandbox's maker (`sub` `sbx:<person>:<profile>/<sandbox>`), as a role
+   * per person is, for one role the profile's sandboxes share. Implied by {person} in the role. */
+  readonly identity?: "provider" | "control-plane"
   /** Without a role: the provider secret holding static keys (`sbx secret aws`). */
   readonly secret?: string
   readonly region?: string
@@ -183,7 +188,9 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
   const roleArn = access ? options.roleArn || undefined : undefined
   // A role per person: the maker's, with the control plane's identity of the sandbox, never the
   // provider's; so no sidecar identity is needed.
-  const perPerson = rolePerPerson(roleArn)
+  // With the control plane's identity of the sandbox's maker: a role per person, or one role the
+  // profile's sandboxes share whose trust names the profile (`identity = "control-plane"`).
+  const perPerson = rolePerPerson(roleArn) || (roleArn !== undefined && options.identity === "control-plane")
   const roleFor = (ctx: ProfileContext) => roleArn?.replaceAll("{profile}", ctx.profile.base)
   const secret = options.secret ?? "sbx-aws"
   const region = options.region ?? "us-west-2"
