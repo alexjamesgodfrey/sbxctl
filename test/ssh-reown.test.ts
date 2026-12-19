@@ -74,7 +74,9 @@ beforeEach(() => {
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
-describe("a sandbox given to another person", () => {
+// The script runs in Linux sandboxes and uses GNU sed (`sed -i EXPR FILE`); BSD sed, on a Mac
+// (the release runner), reads EXPR as -i's backup suffix. Linux CI runs these.
+describe.skipIf(process.platform !== "linux")("a sandbox given to another person", () => {
   test("the account its maker had becomes theirs: name, group, home and its files, sudo, what other steps kept", () => {
     const done = run("kim", "--reown", "kim-l")
     expect({ status: done.status, stderr: done.stderr }).toEqual({ status: 0, stderr: "" })
