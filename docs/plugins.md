@@ -631,6 +631,12 @@ What the edge does for it, on every boot:
    `Bearer`) keeps it; a request with no placeholder goes as it was. That is how the github plugin's
    `broker` gets git and gh their maker's token from an identity broker.
 
+   `personOnly: true` says the token is a person's own: a sandbox made for a delegator (which acts as
+   no person) is not given the exchange at all. After a 401 the token is got again at most once every
+   30 seconds, not while a refusal is remembered, and a token the same as the refused one is not sent
+   again. On Nitro, an exchange with `resource` or `basicUser` goes only to a node proxy that says it
+   handles them (`features` in `/admin/health`): one with an older image is refused, with that said.
+
 The edge starts on it when the sandbox boots, so the first request finds a token waiting. An exchange
 needs a control plane (the profile's sandboxes are made by `sbx serve`, or `[control] sandbox_url` says
 where they reach one); without one the sandbox is refused, with that said. Its domains go into the

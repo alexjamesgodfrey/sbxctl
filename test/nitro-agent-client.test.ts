@@ -7,6 +7,7 @@ import {
   SharedProxyClient,
   SharedProxyError,
   derivePodAgentToken,
+  exchangeFeaturesNeeded,
   signSbxAdminRequest,
 } from "../src/providers/nitro/agent-client.ts"
 import { createTestScope, waitUntil } from "./helpers/nitro-guest.ts"
@@ -93,6 +94,41 @@ describe("SharedProxyClient", () => {
       "PUT /admin/sessions/sbx-a%3A1",
       "POST /admin/sessions/bulk", "DELETE /admin/sessions/sbx-a%3A1", "DELETE /admin/sessions/missing", "GET /admin/health",
     ])
+  })
+
+  test("a session whose exchanges need resource or basicUser goes only to a node proxy that says it has them", async () => {
+    const adminKey = randomBytes(32)
+    const recorded: string[] = []
+    let features: string[] | undefined
+    const srv = startHmacMock((req, pwq, body) => {
+      if (!verifyHmac(adminKey, req.method, pwq, body, req.headers)) return new Response("invalid hmac", { status: 403 })
+      recorded.push(`${req.method} ${pwq} ${body}`)
+      if (pwq === "/admin/health") return Response.json({ ok: true, bootId: "b1", ...(features ? { features } : {}) })
+      return Response.json({ ok: true })
+    })
+    const client = mkProxyClient({ adminKey })
+    const target = { podName: "sbx-node-proxy-old", podIp: "127.0.0.1", port: srv.port! }
+    const broker = { id: "github", domains: ["github.com"], tokenEndpoint: "https://auth.example.com/t", audience: "a", resource: "github", basicUser: "x-access-token" }
+    const session = (id: string, exchanges: unknown[]) => ({ sessionId: id, edge: { exchange: { exchanges, identityUrl: "u", token: "t" } } })
+    expect(exchangeFeaturesNeeded(session("s", [broker]))).toEqual(["exchange.basicUser", "exchange.resource"])
+    expect(exchangeFeaturesNeeded(session("s", [{ id: "acme" }]))).toEqual([])
+    // A node daemon from before (no features): refused, saying which image to roll, and nothing is PUT.
+    const refused = await client.putSession(target, "s1", session("s1", [broker])).catch((e: unknown) => e as SharedProxyError)
+    expect(refused).toBeInstanceOf(SharedProxyError)
+    expect((refused as SharedProxyError).status).toBe(412)
+    expect((refused as SharedProxyError).message).toContain("sbx-node-daemon image without exchange.basicUser, exchange.resource")
+    expect((refused as SharedProxyError).message).toContain("roll the node-proxy DaemonSet")
+    expect(recorded.filter((one) => one.startsWith("PUT"))).toEqual([])
+    // A session without such an exchange is not held up.
+    expect((await client.putSession(target, "s2", session("s2", [{ id: "acme" }]))).ok).toBe(true)
+    // A bulk resync leaves out what it can't take.
+    await client.bulkSessions(target, [session("s1", [broker]), session("s2", [{ id: "acme" }])])
+    const bulk = recorded.find((one) => one.startsWith("POST /admin/sessions/bulk"))!
+    expect(bulk).toContain('"sessionId":"s2"')
+    expect(bulk).not.toContain('"sessionId":"s1"')
+    // One that says it has them (another pod: what it said is kept per pod for a minute).
+    features = ["exchange.resource", "exchange.basicUser", "exchange.strict"]
+    expect((await client.putSession({ ...target, podName: "sbx-node-proxy-new" }, "s1", session("s1", [broker]))).ok).toBe(true)
   })
 
   test("falls back to portForwardFn with per-IP cooldown isolation, reuses tunnel, and fails closed on daemon HMAC 403", async () => {

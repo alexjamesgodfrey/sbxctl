@@ -337,7 +337,7 @@ print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazon
     expect(gh.requires).toEqual(["sidecars"])
     gh.register!(served)
     expect(served.registry.edge.exchanges).toEqual([
-      { id: "github", domains: ["github.com", "githubusercontent.com"], tokenEndpoint: "https://auth.example.com/oauth2/token", audience: "https://auth.example.com", resource: "github", basicUser: "x-access-token" },
+      { id: "github", domains: ["github.com", "githubusercontent.com"], tokenEndpoint: "https://auth.example.com/oauth2/token", audience: "https://auth.example.com", resource: "github", basicUser: "x-access-token", personOnly: true },
     ])
     // Nothing kept: no person's secret, no store path, and GitHub's domains are the exchange's, not the swap's.
     expect(served.registry.edge.secrets).toEqual([])
@@ -352,6 +352,15 @@ print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazon
       { id: "github", domains: ["github.com", "githubusercontent.com"], tokenEndpoint: "https://auth.example.com/oauth2/token", audience: "https://auth.example.com", header: "Authorization", format: "Bearer {token}", resource: "github", basicUser: "x-access-token" },
     ])
     expect(edge.secrets).toEqual(["sbx-edge-ca", "sbx-aws"])
+    // A sandbox made for a delegator acts as no person: no broker exchange for it at all.
+    const delegated = { ...sbx, sandbox: { ...sbx.sandbox, delegated: "acme-ci" } }
+    const dEdge = (await plain(plugin({ region: "us-west-2" }).sandbox!(delegated))).sidecars![0]!
+    expect(dEdge.env!.SBX_EDGE_EXCHANGES).toBeUndefined()
+    expect(dEdge.env!.SBX_EDGE_TOKEN).toBeUndefined()
+    // Another exchange still goes to it; only the person's is left out.
+    const both: ProfileContext = { ...served, registry: { ...served.registry, edge: { ...served.registry.edge, exchanges: [...served.registry.edge.exchanges, { id: "acme", domains: ["api.acme.test"], tokenEndpoint: "https://auth.acme.test/t", audience: "a" }] } } }
+    const dBoth = (await plain(plugin({ region: "us-west-2" }).sandbox!({ ...delegated, ...both, sandbox: delegated.sandbox }))).sidecars![0]!
+    expect(JSON.parse(dBoth.env!.SBX_EDGE_EXCHANGES!).map((one: { id: string }) => one.id)).toEqual(["acme"])
     // Inside, the same placeholders as without a broker.
     expect((await plain(gh.sandbox!(sbx))).env).toEqual({ GH_TOKEN: "sbx-gh-ada" })
     // The doctor says where GitHub comes from, and that nothing is kept.

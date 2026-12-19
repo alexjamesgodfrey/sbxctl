@@ -684,6 +684,15 @@ describe("Rust sbx-node-daemon node-proxy", () => {
           identityUrl: `${base}/v1/sandbox/identity-token`, token: jwt({ owner: "ada", use: "edge" }),
         } },
       })).status).toBe(200)
+      // It says what its exchanges can do (sbxctl hands a broker exchange only to one that does),
+      // and refuses a field of an exchange it doesn't know rather than drop it.
+      expect(JSON.parse((await adminReq(p.adminPort, hmacKey, "GET", "/admin/health")).body.toString()).features).toEqual(expect.arrayContaining(["exchange.resource", "exchange.basicUser", "exchange.strict"]))
+      const unknown = await adminReq(p.adminPort, hmacKey, "PUT", "/admin/sessions/y", {
+        podName: "pod-y", podUid: "uid-y", podIp: "127.0.0.9", ttlSeconds: 60,
+        edge: { caCertPem: ca.certPem, caKeyPem: ca.keyPem, intercept: [], exchange: { exchanges: [{ id: "z", domains: ["z.test"], tokenEndpoint: `${base}/token`, audience: "z", someday: true }], identityUrl: `${base}/v1/sandbox/identity-token`, token: jwt({ owner: "ada", use: "edge" }) } },
+      })
+      expect(unknown.status).toBe(400)
+      expect(unknown.body.toString()).toContain("someday")
       const call = (authorization: string) => rawHttp({ port: p.edgePort, tls: true, ca: ca.certPem, servername: "api.svc.test", path: "/v1/me", headers: { Host: "api.svc.test", Authorization: authorization } })
       const maker = await call("Bearer whatever-the-sandbox-had")
       expect(maker.status).toBe(200)

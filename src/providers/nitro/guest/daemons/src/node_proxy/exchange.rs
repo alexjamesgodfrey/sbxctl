@@ -37,7 +37,15 @@ const JWT_TYPE: &str = "urn:ietf:params:oauth:token-type:jwt";
 /// A request whose body is at most this is kept whole, so it can be sent again after a 401.
 pub const MAX_RETRY_BODY: usize = 1 << 20;
 
+/// What this node proxy's exchanges can do beyond the first ones, as `/admin/health` and a session
+/// PUT answer say (`features`): sbxctl hands an exchange that needs one only to a node proxy that
+/// says it. An older one, which would drop the field and act on the exchange without it, is refused.
+pub const FEATURES: &[&str] = &["exchange.resource", "exchange.basicUser", "exchange.strict"];
+
+/// Unknown fields are refused (`exchange.strict`): a field this proxy does not know is never dropped
+/// silently, so the session is refused rather than run without it.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ExchangeSpec {
     pub id: String,
     pub domains: Vec<String>,
@@ -61,6 +69,10 @@ pub struct ExchangeSpec {
 /// again: a person who hasn't linked their account doesn't make every sandbox ask each minute. A
 /// request asks again once REFUSAL has passed.
 const REFUSED_BACKOFF_MAX: f64 = 300.0;
+
+/// How soon after a 401 made the proxy get a new token another 401 may: a service that keeps
+/// refusing does not make every request trade the identity again.
+pub const RENEW_AFTER_401: Duration = Duration::from_secs(30);
 
 /// Why there is no token: `refused` when the service said no (a 4xx: the person's to act on).
 #[derive(Clone, Debug, PartialEq)]
@@ -96,7 +108,7 @@ impl ExchangeSpec {
 
 /// What a session spec says under `edge.exchange`.
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RawExchange {
     pub exchanges: Vec<ExchangeSpec>,
     #[serde(rename = "identityUrl")]
@@ -213,6 +225,8 @@ pub struct TokenSource {
     fetching: tokio::sync::Mutex<()>,
     /** A task keeps it fresh (keep_fresh): one, however many sessions it has served. */
     refreshing: AtomicBool,
+    /// When a 401 last made it get a new token.
+    renewed_for_401: StdMutex<Option<Instant>>,
 }
 
 impl TokenSource {
@@ -280,13 +294,32 @@ impl TokenSource {
 
     /// A new token, unless another was got since `stale` was handed out; with no `stale` (the
     /// background refresh), unless the one held is not yet due (another got it meanwhile).
+    ///
+    /// After a 401 (`stale`): a refusal still remembered is that refusal, a token got for a 401
+    /// moments ago (RENEW_AFTER_401) is not got again, and a new one that is the same as `stale`
+    /// is no new token: each an error, so the request is not sent again.
     pub async fn renew(&self, stale: Option<&str>) -> Result<String, ExchangeError> {
         let _g = self.fetching.lock().await;
         if let (Some(s), Some(t)) = (stale, self.good()) { if t != s { return Ok(t); } }
         if stale.is_none() {
             if let (Some(t), Some(r)) = (self.good(), self.refresh_at()) { if Instant::now() < r { return Ok(t); } }
         }
+        if stale.is_some() {
+            if let Some((until, e)) = self.refused.lock().unwrap().as_ref() {
+                if Instant::now() < *until { return Err(e.clone()); }
+            }
+            let mut last = self.renewed_for_401.lock().unwrap();
+            if last.is_some_and(|at| at.elapsed() < RENEW_AFTER_401) {
+                return Err("a new token was got for a 401 moments ago; not again yet".into());
+            }
+            *last = Some(Instant::now());
+        }
         let got = self.fetch().await;
+        if let (Some(s), Ok(t)) = (stale, &got) {
+            if t == s {
+                return Err(format!("{} gave the same token again", self.spec.token_endpoint).into());
+            }
+        }
         *self.refused.lock().unwrap() = match &got {
             Ok(_) => None,
             Err(e) => Some((Instant::now() + crate::node_proxy::aws_maker::REFUSAL, e.clone())),
@@ -361,7 +394,7 @@ impl Exchanges {
         let owner = token_owner(&token);
         let sources: HashMap<String, Arc<TokenSource>> = specs.iter().map(|s| (s.id.clone(), Arc::new(TokenSource {
             spec: s.clone(), identity_url: url.clone(), edge_token: token.clone(),
-            held: StdMutex::new(Held::default()), refused: StdMutex::new(None), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false),
+            held: StdMutex::new(Held::default()), refused: StdMutex::new(None), fetching: tokio::sync::Mutex::new(()), refreshing: AtomicBool::new(false), renewed_for_401: StdMutex::new(None),
         }))).collect();
         Ok(Some(Self { specs, identity_url: url, owner, maker_token: token, sources: StdMutex::new(sources) }))
     }
@@ -499,6 +532,9 @@ pub mod tests {
         let again = src.get().await.unwrap_err();
         assert!(again.why.contains("control plane gave no identity token"), "{again}");
         assert_eq!(asked(), first);
+        // Nor after a 401: the remembered refusal, no new ask.
+        assert!(src.renew(Some("stale")).await.unwrap_err().why.contains("control plane gave no identity token"));
+        assert_eq!(asked(), first);
     }
 
     #[tokio::test]
@@ -521,6 +557,17 @@ pub mod tests {
         let fresh = maker.renew(Some("svc-id-alex-1")).await.unwrap();
         assert_eq!(fresh, "svc-id-alex-2");
         assert_eq!(maker.renew(Some("svc-id-alex-1")).await.unwrap(), fresh);
+        // Another 401 at once: not got again (and not sent again).
+        let e = maker.renew(Some(&fresh)).await.unwrap_err();
+        assert!(e.why.contains("moments ago"), "{e}");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // Later, a service that gives the same token again: no new token. (The stub numbers its
+        // tokens: the held one is made to look like the next it gives.)
+        *maker.renewed_for_401.lock().unwrap() = None;
+        maker.held.lock().unwrap().token = Some("svc-id-alex-3".into());
+        let e = maker.renew(Some("svc-id-alex-3")).await.unwrap_err();
+        assert!(e.why.contains("gave the same token again"), "{e}");
+        assert_eq!(count.load(Ordering::SeqCst), 3);
         // An edge token the control plane refuses; one the service won't exchange.
         let bad = Exchanges::from_raw(raw(&base, "nobody")).unwrap().unwrap();
         let e = bad.source(&bad.exchange_for("api.example.com").unwrap().clone(), None).unwrap().get().await.unwrap_err();
@@ -572,6 +619,16 @@ pub mod tests {
         let spec = ex.exchange_for("api.example.com").unwrap().clone();
         ex.source(&spec, None).unwrap().get().await.unwrap();
         assert!(seen.lock().unwrap().iter().any(|l| l.starts_with("/token") && l.contains("&resource=github")), "{:?}", seen.lock().unwrap());
+    }
+
+    #[test]
+    fn test_unknown_fields_are_refused() {
+        let ok: Result<RawExchange, _> = serde_json::from_value(serde_json::json!({ "exchanges": [{ "id": "a", "domains": ["a.test"], "tokenEndpoint": "https://a.test/t", "audience": "a", "resource": "github", "basicUser": "x" }], "identityUrl": "u", "token": "t" }));
+        assert!(ok.is_ok());
+        let bad: Result<RawExchange, _> = serde_json::from_value(serde_json::json!({ "exchanges": [{ "id": "a", "domains": ["a.test"], "tokenEndpoint": "https://a.test/t", "audience": "a", "someday": 1 }] }));
+        assert!(bad.err().unwrap().to_string().contains("unknown field `someday`"));
+        let bad: Result<RawExchange, _> = serde_json::from_value(serde_json::json!({ "exchanges": [], "someday": 1 }));
+        assert!(bad.is_err());
     }
 
     #[test]

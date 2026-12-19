@@ -560,6 +560,9 @@ class ExchangeRefused(RuntimeError):
 # hasn't linked their account doesn't make every sandbox ask each minute. A request asks again once
 # REFUSAL_SECONDS have passed, so one who just linked theirs is served within a minute.
 REFUSED_BACKOFF_MAX = 300.0
+# How soon after a 401 made the edge get a new token another 401 may: a service that keeps
+# refusing does not make every request trade the identity again.
+RENEW_AFTER_401 = 30.0
 
 
 def placeholder_auth(value: str) -> tuple[str | None, str | None]:
@@ -606,6 +609,8 @@ class TokenSource:
         self.lock = asyncio.Lock()
         # The last refusal: (until, what was raised), so a request doesn't ask again.
         self.refused: tuple[float, Exception] | None = None
+        # When a 401 last made it get a new token.
+        self.renewed_for_401 = float("-inf")
 
     def header_value(self, token: str, form: str | None = None) -> str:
         """The header for this token: as the sandbox sent its placeholder (`form`, with basicUser),
@@ -667,18 +672,30 @@ class TokenSource:
 
     async def renew(self, session: ClientSession, stale: str | None = None) -> str:
         """A new token, unless another was got since `stale` was handed out; with no `stale` (the
-        background refresh), unless the one held is not yet due (another got it meanwhile)."""
+        background refresh), unless the one held is not yet due (another got it meanwhile).
+
+        After a 401 (`stale`): a refusal still remembered is that refusal, a token got for a 401
+        moments ago (RENEW_AFTER_401) is not got again, and a new one the same as `stale` is no new
+        token: each raises, so the request is not sent again."""
         async with self.lock:
             if stale is not None and self.token != stale and self._good():
                 return self.token  # type: ignore[return-value]
             if stale is None and self._good() and time.monotonic() < self.refresh_at:
                 return self.token  # type: ignore[return-value]
+            if stale is not None:
+                if self.refused and time.monotonic() < self.refused[0]:
+                    raise self.refused[1]
+                if time.monotonic() - self.renewed_for_401 < RENEW_AFTER_401:
+                    raise RuntimeError("a new token was got for a 401 moments ago; not again yet")
+                self.renewed_for_401 = time.monotonic()
             try:
                 await self._fetch(session)
             except Exception as e:  # noqa: BLE001
                 self.refused = (time.monotonic() + REFUSAL_SECONDS, e)
                 raise
             self.refused = None
+            if stale is not None and self.token == stale:
+                raise RuntimeError(f"{self.exchange['tokenEndpoint']} gave the same token again")
             return self.token  # type: ignore[return-value]
 
     async def run(self, session: ClientSession) -> None:

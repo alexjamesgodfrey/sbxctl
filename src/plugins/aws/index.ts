@@ -142,6 +142,7 @@ const exchangesOf = (ctx: ProfileContext): EdgeExchange[] => {
       format: one.format ?? "Bearer {token}",
       ...(one.resource !== undefined ? { resource: one.resource } : {}),
       ...(one.basicUser !== undefined ? { basicUser: one.basicUser } : {}),
+      ...(one.personOnly ? { personOnly: true } : {}),
     }
   })
 }
@@ -156,7 +157,10 @@ const edgeToken = (ctx: SandboxContext, person: string, bootId: string) =>
 /** What the edge needs for its exchanges, a role per person and the one store of sandbox secrets:
  * the exchanges, its own token and where it asks for the sandbox's identity. */
 const exchangeEnv = (ctx: SandboxContext, perPerson: boolean): Record<string, string> => {
+  // A sandbox made for a delegator acts as no person: no person's own token (personOnly).
   const exchanges = exchangesOf(ctx)
+    .filter((one) => !(one.personOnly && ctx.sandbox.delegated))
+    .map(({ personOnly: _, ...one }) => one)
   const store = ctx.profile.secretStore !== undefined
   if (!exchanges.length && !perPerson && !store) return {}
   const url = ctx.profile.sandboxUrl

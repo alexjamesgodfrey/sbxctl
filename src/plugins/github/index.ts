@@ -366,6 +366,8 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
           resource: broker.resource || "github",
           // git sends Basic x-access-token:<placeholder>; gh sends `token <placeholder>`.
           basicUser: "x-access-token",
+          // The maker's own: a sandbox made for a delegator gets none.
+          personOnly: true,
         })
         ctx.registry.edge.hosts.push(...HOSTS)
         return

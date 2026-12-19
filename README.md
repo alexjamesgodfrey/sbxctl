@@ -2159,7 +2159,10 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   as `x-access-token:<token>`, gh's `token`/`Bearer` with the token. A request that carries no
   placeholder goes as it was. When the broker refuses (the maker has not linked an account, say),
   the request is answered 403 with the broker's `error_description`, and asked again within a
-  minute. A sandbox acts as its maker only, and one made for a delegator gets none.
+  minute. A sandbox acts as its maker only, and one made for a delegator is not given the exchange
+  at all. On Nitro the node's proxy does this; a sandbox with the broker is made only on a node whose
+  proxy says it can (`features` in its `/admin/health`), and on one with an older sbx-node-daemon
+  image it is refused, saying to roll the node-proxy DaemonSet to a new one.
 
   ```toml
   [profiles.app.github]

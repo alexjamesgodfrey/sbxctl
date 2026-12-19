@@ -406,6 +406,9 @@ export interface EdgeExchange {
    * Authorization. A placeholder of the github plugin's (`sbx-gh-<account>`, as the Basic password
    * or user, or the token) names its person as an unsigned JWT placeholder does. */
   readonly basicUser?: string
+  /** The token is a person's own (the maker's GitHub, say): a sandbox made for a delegator, which
+   * acts as no person, is not given this exchange at all. */
+  readonly personOnly?: boolean
 }
 
 /** The provider secrets a person keeps for themselves under names of their own choosing: the

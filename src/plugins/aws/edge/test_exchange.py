@@ -193,6 +193,38 @@ class ExchangeTest(Base):
         self.assertEqual(status, 401)
         self.assertEqual(len(self.world.exchanges), 2)
 
+    async def test_401s_dont_trade_again_and_again(self) -> None:
+        await self.ask()
+        self.world.refuse.update({"Bearer agent-1", "Bearer agent-2", "Bearer agent-3"})
+        await self.ask()
+        self.assertEqual(len(self.world.exchanges), 2)
+        # Another 401 at once: no new exchange, and the request is not sent again.
+        seen = len(self.world.seen)
+        status, _ = await self.ask()
+        self.assertEqual(status, 401)
+        self.assertEqual(len(self.world.exchanges), 2)
+        self.assertEqual(len(self.world.seen), seen + 1)
+
+    async def test_the_same_token_again_is_not_sent_again(self) -> None:
+        await self.ask()
+        self.world.refuse.add("Bearer agent-1")
+        # The token endpoint gives the token it gave before.
+        self.world.issued = 0
+        seen = len(self.world.seen)
+        status, _ = await self.ask()
+        self.assertEqual(status, 401)
+        self.assertEqual(len(self.world.exchanges), 2)
+        self.assertEqual(len(self.world.seen), seen + 1)
+
+    async def test_a_remembered_refusal_holds_after_a_401(self) -> None:
+        await self.ask()
+        source = self.gw.exchanges.sources["acme"]
+        source.refused = (float("inf"), self.edge.ExchangeRefused("no"))
+        self.world.refuse.add("Bearer agent-1")
+        status, _ = await self.ask()
+        self.assertEqual(status, 401)
+        self.assertEqual(len(self.world.exchanges), 1)
+
     async def test_a_body_too_big_to_keep_is_not_sent_again(self) -> None:
         await self.ask()
         self.world.refuse.add("Bearer agent-1")
