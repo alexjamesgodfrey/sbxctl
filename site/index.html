@@ -1,62 +1,81 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>sbxctl: sleepable cloud dev sandboxes</title>
-<meta name="description" content="sbxctl (sbx) makes cloud dev sandboxes that sleep when idle, wake in seconds, and show up in T3 Code and Rex. Credentials stay at the network edge.">
-<style>
-  :root { color-scheme: light dark; --fg: #1a1a1a; --muted: #666; --bg: #fff; --code: #f4f4f2; --line: #e4e4e0; --accent: #2f6f4f; }
-  @media (prefers-color-scheme: dark) { :root { --fg: #e8e8e6; --muted: #9a9a96; --bg: #111; --code: #1c1c1b; --line: #2c2c2a; --accent: #7cc49a; } }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
-  main { max-width: 680px; margin: 0 auto; padding: 72px 24px 96px; }
-  h1 { font: 600 28px/1.2 ui-monospace, "SF Mono", Menlo, monospace; margin: 0 0 8px; letter-spacing: -0.01em; }
-  h2 { font-size: 17px; margin: 48px 0 8px; }
-  p { margin: 8px 0; }
-  .lede { color: var(--muted); font-size: 18px; margin-bottom: 32px; }
-  a { color: var(--accent); }
-  code, pre { font: 14px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
-  p code, li code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
-  pre { background: var(--code); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin: 12px 0; overflow-x: auto; }
-  .install { position: relative; }
-  .install pre { padding-right: 80px; font-size: 15px; }
-  .install button { position: absolute; top: 9px; right: 9px; font: 13px ui-sans-serif, system-ui, sans-serif; padding: 5px 10px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 6px; cursor: pointer; }
-  .note { color: var(--muted); font-size: 14px; }
-  ul { padding-left: 20px; }
-  li { margin: 4px 0; }
-  footer { margin-top: 64px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sbxctl</title>
+  <meta name="description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with sbxctl.">
+  <link rel="alternate" type="text/plain" href="/llms.txt" title="Guide for coding agents">
+  <style>
+    body { font-family: "Times New Roman", Times, serif; margin: 0; display: grid; place-items: center; min-height: 100svh; text-align: center; }
+    main { max-width: 100%; box-sizing: border-box; padding: 2rem 1rem; }
+    button, code { font-family: inherit; }
+    button { width: 4.7em; }
+    h1 { margin: .5em 0; }
+    #install { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: .65rem; }
+    nav { display: flex; justify-content: space-between; max-width: 21rem; margin: 2rem auto; }
+    nav img { display: block; object-fit: contain; }
+    footer { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem 1rem; }
+  </style>
 </head>
 <body>
-<main>
-  <h1>sbxctl</h1>
-  <p class="lede">Cloud dev sandboxes that sleep when nobody uses them, wake in seconds with everything on disk, and show up in T3 Code and Rex. Credentials stay at the network edge, never inside a sandbox.</p>
-
-  <div class="install">
-    <pre id="cmd">curl -fsSL https://sbxctl.dev/install | bash</pre>
-    <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('cmd').textContent).then(()=>{this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1500)})">Copy</button>
-  </div>
-  <p class="note">macOS and Linux. It installs <code>sbx</code> (and <code>sbxctl</code>, the same command) into <code>~/.sbx/bin</code> and adds that to your PATH. Run it again to update. <a href="/install">Read the script</a>.</p>
-
-  <h2>Your team's configuration</h2>
-  <p>A team keeps its sandbox setup in a profile. Right after installing, sbx asks for the file a teammate sent you (or your team's control plane, to sign in to), which of your sign-ins reads the team's credentials, and your default profile. <code>sbx config setup</code> asks again any time. Without the questions:</p>
-<pre>sbx config import team.toml     # adds its profiles to your configuration
-sbx doctor                      # what is still needed: usually a sign-in of your own</pre>
-  <p>A repo's own <code>.sbxctl/config.toml</code> works without a checkout of the repo.</p>
-  <p>Or hand the file to a coding agent and say “set up sbx with this”. An agent without sbx yet can start from <a href="/llms.txt">sbxctl.dev/llms.txt</a>. Agents learn sbx from the guide it ships with (<code>sbx skill show</code>), and <code>sbx skill setup</code> points the agents on your machine at it, when you want that.</p>
-
-  <h2>Then</h2>
-<pre>sbx up api --repo acme/app     # a sandbox, made or woken
-sbx ls                         # every sandbox, awake or asleep
-sbx sleep api                  # stop paying for it; its disk is kept
-sbx tui                        # all of it on one screen</pre>
-
-  <footer>
-    <a href="https://github.com/alexjamesgodfrey/sbxctl">github.com/alexjamesgodfrey/sbxctl</a> ·
-    <a href="https://github.com/alexjamesgodfrey/sbxctl#readme">documentation</a> ·
-    <a href="https://github.com/alexjamesgodfrey/sbxctl/releases">releases</a>
-  </footer>
-</main>
+  <main>
+    <img src="slopbox.svg" width="190" height="232" alt="Slopbox, a takeout carton stamped with a terminal prompt and overflowing with gravy, a fried egg and a drumstick.">
+    <h1>sbxctl</h1>
+    <div id="install">
+      <code>curl -fsSL https://sbxctl.dev/install | bash</code>
+      <button type="button" aria-live="polite" title="Copy install command">Copy</button>
+    </div>
+    <nav aria-label="Clients and harnesses">
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#rex" title="Rex">
+        <img width="24" height="24" src="logos/rex.png" alt="Rex">
+      </a>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#s3-connect" title="slop3">
+        <img width="24" height="24" src="logos/slop3.png" alt="slop3">
+      </a>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#t3-pairing" title="T3 Code">
+        <img width="24" height="24" src="logos/t3.png" alt="T3 Code">
+      </a>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#the-codex-app" title="Codex app">
+        <img width="24" height="24" src="logos/codex-app.svg" alt="Codex app">
+      </a>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#agents" title="Claude Code">
+        <img width="24" height="24" src="logos/claude.svg" alt="Claude Code">
+      </a>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#agents" title="Codex">
+        <img width="24" height="24" src="logos/codex.svg" alt="Codex">
+      </a>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#opencode" title="OpenCode">
+        <img width="24" height="24" src="logos/opencode.svg" alt="OpenCode">
+      </a>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#antigravity" title="Antigravity">
+        <img width="24" height="24" src="logos/antigravity.svg" alt="Antigravity">
+      </a>
+    </nav>
+    <footer>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md">Docs</a>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl">GitHub</a>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#plugins">Integrations</a>
+      <a href="/install">Install script</a>
+    </footer>
+  </main>
+  <script>
+    const button = document.querySelector("button");
+    const command = document.querySelector("code");
+    let timer;
+    button.onclick = async () => {
+      clearTimeout(timer);
+      try {
+        await navigator.clipboard.writeText(command.textContent);
+        button.textContent = "Copied";
+      } catch {
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.selectAllChildren(command);
+        button.textContent = "Selected";
+      }
+      timer = setTimeout(() => button.textContent = "Copy", 1600);
+    };
+  </script>
 </body>
 </html>
