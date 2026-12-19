@@ -306,7 +306,22 @@ const headless = async (query: string, timeoutMs = 300_000): Promise<Job> => {
   const profile = mkdtempSync(join(tmpdir(), "sbx-matrix-chrome-"))
   const url = `http://127.0.0.1:${server.port}/?${query}`
   const browser = Bun.spawn(
-    [chrome(), "--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check", "--force-device-scale-factor=1", `--user-data-dir=${profile}`, "--window-size=1920,1080", url],
+    [
+      chrome(),
+      "--headless=new",
+      "--disable-gpu",
+      "--hide-scrollbars",
+      "--mute-audio",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--force-device-scale-factor=1",
+      // A container's /dev/shm is small; Chrome as root (`sbx run` in a sandbox) won't start with its sandbox on.
+      "--disable-dev-shm-usage",
+      ...(process.getuid?.() === 0 ? ["--no-sandbox"] : []),
+      `--user-data-dir=${profile}`,
+      "--window-size=1920,1080",
+      url,
+    ],
     { stdout: "ignore", stderr: "ignore" },
   )
   try {
