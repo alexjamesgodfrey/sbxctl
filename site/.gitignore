@@ -1,2 +1,4 @@
 .vercel
 .env*
+# The deployment fetches the licensed webfont at build time.
+berkeley.woff2

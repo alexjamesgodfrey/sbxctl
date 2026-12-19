@@ -4,40 +4,47 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>slopboxes</title>
+  <link rel="preload" href="berkeley.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="icon" href="slopbox.svg" type="image/svg+xml" sizes="any">
   <meta name="description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://slopboxes.com/">
   <meta property="og:title" content="slopboxes">
   <meta property="og:description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
-  <meta property="og:image" content="https://slopboxes.com/og.png">
+  <meta property="og:image" content="https://slopboxes.com/og.png?v=2">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="A steaming takeout carton stamped with a terminal prompt above the word slopboxes.">
-  <meta property="og:video" content="https://slopboxes.com/og.mp4">
-  <meta property="og:video:secure_url" content="https://slopboxes.com/og.mp4">
+  <meta property="og:video" content="https://slopboxes.com/og.mp4?v=2">
+  <meta property="og:video:secure_url" content="https://slopboxes.com/og.mp4?v=2">
   <meta property="og:video:type" content="video/mp4">
   <meta property="og:video:width" content="1200">
   <meta property="og:video:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="slopboxes">
   <meta name="twitter:description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
-  <meta name="twitter:image" content="https://slopboxes.com/og.png">
+  <meta name="twitter:image" content="https://slopboxes.com/og.png?v=2">
   <meta name="twitter:image:alt" content="A steaming takeout carton stamped with a terminal prompt above the word slopboxes.">
   <link rel="alternate" type="text/plain" href="/llms.txt" title="Guide for coding agents">
   <style>
-    body { font-family: "Times New Roman", Times, serif; margin: 0; display: grid; place-items: center; min-height: 100svh; text-align: center; }
-    main { max-width: 100%; box-sizing: border-box; padding: 2rem 1rem; }
+    @font-face {
+      font-family: "Berkeley Mono";
+      src: url("berkeley.woff2") format("woff2");
+      font-weight: 400 700;
+      font-display: swap;
+    }
+    body { font-family: "Berkeley Mono", ui-monospace, monospace; margin: 0; display: grid; place-items: center; min-height: 100svh; text-align: center; }
+    main { max-width: 100%; box-sizing: border-box; padding: 2rem .625rem; }
     button, code { font-family: inherit; }
     h1 { margin: .5em 0; }
     #install { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: .65rem; }
-    #install code { font-size: clamp(.9rem, 3.9vw, 1rem); }
-    #install button { width: 4.7em; }
+    #install code { font-size: clamp(.75rem, 3.25vw, 1rem); }
+    #install button { min-width: calc(8ch + 1.5em); }
     nav { display: flex; justify-content: space-between; max-width: 21rem; margin: 2rem auto; }
     nav img { display: block; object-fit: contain; }
     footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .5rem 1rem; }
-    footer button { min-width: 9em; }
+    footer button { min-width: calc(17ch + 1.5em); }
     #prompt { max-width: 21rem; margin-inline: auto; }
     dialog { width: min(21rem, 100% - 4rem); }
     input { display: block; width: 100%; box-sizing: border-box; margin-top: .5rem; font: inherit; }
