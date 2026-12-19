@@ -6,6 +6,20 @@
   <title>slopboxes</title>
   <link rel="icon" href="slopbox.svg" type="image/svg+xml" sizes="any">
   <meta name="description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://slopboxes.com/">
+  <meta property="og:title" content="slopboxes">
+  <meta property="og:description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
+  <meta property="og:image" content="https://slopboxes.com/og.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="A steaming takeout carton stamped with a terminal prompt above the word slopboxes.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="slopboxes">
+  <meta name="twitter:description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
+  <meta name="twitter:image" content="https://slopboxes.com/og.png">
+  <meta name="twitter:image:alt" content="A steaming takeout carton stamped with a terminal prompt above the word slopboxes.">
   <link rel="alternate" type="text/plain" href="/llms.txt" title="Guide for coding agents">
   <style>
     body { font-family: "Times New Roman", Times, serif; margin: 0; display: grid; place-items: center; min-height: 100svh; text-align: center; }
@@ -83,6 +97,20 @@
     </form>
   </dialog>
   <script>
+    const slopbox = document.querySelector("#slopbox");
+    let inView = true;
+    function updateMotion() {
+      slopbox.contentDocument?.documentElement.classList.toggle("paused", document.hidden || !inView);
+    }
+    slopbox.addEventListener("load", updateMotion);
+    document.addEventListener("visibilitychange", updateMotion);
+    if ("IntersectionObserver" in window) {
+      new IntersectionObserver(([entry]) => {
+        inView = entry.isIntersecting;
+        updateMotion();
+      }).observe(slopbox);
+    }
+
     const setup = document.querySelector("#prompt");
     for (const link of document.querySelectorAll("[data-prompt]")) {
       link.search = "?prompt=" + encodeURIComponent(setup.textContent);
