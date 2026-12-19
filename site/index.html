@@ -6,16 +6,16 @@
   <title>slopboxes</title>
   <link rel="preload" href="berkeley.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="icon" href="slopbox.svg" type="image/svg+xml" sizes="any">
-  <meta name="description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
+  <meta name="description" content="start a cloud sandbox from a git repo and connect it to your coding tools with slopboxes.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://slopboxes.com/">
   <meta property="og:title" content="slopboxes">
-  <meta property="og:description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
+  <meta property="og:description" content="start a cloud sandbox from a git repo and connect it to your coding tools with slopboxes.">
   <meta property="og:image" content="https://slopboxes.com/og.png?v=2">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="A steaming takeout carton stamped with a terminal prompt above the word slopboxes.">
+  <meta property="og:image:alt" content="a steaming takeout carton stamped with a terminal prompt above the word slopboxes.">
   <meta property="og:video" content="https://slopboxes.com/og.mp4?v=2">
   <meta property="og:video:secure_url" content="https://slopboxes.com/og.mp4?v=2">
   <meta property="og:video:type" content="video/mp4">
@@ -23,10 +23,10 @@
   <meta property="og:video:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="slopboxes">
-  <meta name="twitter:description" content="Start a cloud sandbox from a Git repo and connect it to your coding tools with slopboxes.">
+  <meta name="twitter:description" content="start a cloud sandbox from a git repo and connect it to your coding tools with slopboxes.">
   <meta name="twitter:image" content="https://slopboxes.com/og.png?v=2">
-  <meta name="twitter:image:alt" content="A steaming takeout carton stamped with a terminal prompt above the word slopboxes.">
-  <link rel="alternate" type="text/plain" href="/llms.txt" title="Guide for coding agents">
+  <meta name="twitter:image:alt" content="a steaming takeout carton stamped with a terminal prompt above the word slopboxes.">
+  <link rel="alternate" type="text/plain" href="/llms.txt" title="guide for coding agents">
   <style>
     @font-face {
       font-family: "Berkeley Mono";
@@ -36,17 +36,38 @@
     }
     body { font-family: "Berkeley Mono", ui-monospace, monospace; margin: 0; display: grid; place-items: center; min-height: 100svh; text-align: center; }
     main { max-width: 100%; box-sizing: border-box; padding: 2rem .625rem; }
-    button, code { font-family: inherit; }
+    code { font-family: inherit; }
     h1 { margin: .5em 0; }
+    a { color: inherit; text-underline-offset: .2em; }
+    button {
+      font: inherit; font-size: .875rem; line-height: 1.25; cursor: pointer;
+      padding: .5em .8em; border: 1px solid #ccc; border-radius: .35rem;
+      color: #161513; background: white;
+    }
+    button:hover { border-color: #161513; }
+    button:focus-visible { outline: 2px solid #161513; outline-offset: 3px; }
+    button.copied { background: #161513; border-color: #161513; color: white; }
+    button.copied::before {
+      content: ""; display: inline-block; width: .6em; height: .3em;
+      margin-right: .45em; vertical-align: .2em;
+      border: solid currentColor; border-width: 0 0 2px 2px; transform: rotate(-45deg);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      button { transition: background-color .15s, border-color .15s, color .15s; }
+    }
     #install { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: .65rem; }
-    #install code { font-size: clamp(.75rem, 3.25vw, 1rem); }
-    #install button { min-width: calc(8ch + 1.5em); }
+    #install code { font-size: clamp(.8125rem, 3.8vw, .9375rem); text-wrap: balance; }
+    main button { box-sizing: content-box; min-width: 8.5ch; }
     nav { display: flex; justify-content: space-between; max-width: 21rem; margin: 2rem auto; }
     nav img { display: block; object-fit: contain; }
     footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .5rem 1rem; }
-    footer button { min-width: calc(17ch + 1.5em); }
+    footer button { min-width: 18ch; }
+    footer a { font-size: .875rem; }
     #prompt { max-width: 21rem; margin-inline: auto; }
     dialog { width: min(21rem, 100% - 4rem); }
+    form { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem; }
+    form label { width: 100%; }
+    form p { margin: .5rem 0; }
     input { display: block; width: 100%; box-sizing: border-box; margin-top: .5rem; font: inherit; }
 
     /* Give the fork room to rise without moving the rest of the page. */
@@ -56,56 +77,56 @@
 <body>
   <main>
     <object id="slopbox" data="slopbox.svg" type="image/svg+xml" width="190" height="264"
-            role="img" tabindex="-1" aria-label="Slopbox, a takeout carton stamped with a terminal prompt and overflowing with gravy, a fried egg and a drumstick.">
-      <img src="slopbox.svg" width="190" height="232" alt="Slopbox">
+            role="img" tabindex="-1" aria-label="slopbox, a takeout carton stamped with a terminal prompt and overflowing with gravy, a fried egg and a drumstick.">
+      <img src="slopbox.svg" width="190" height="232" alt="slopbox">
     </object>
     <h1>slopboxes</h1>
     <div id="install">
-      <code>curl -fsSL https://slopboxes.com/install | bash</code>
-      <button type="button" aria-live="polite" title="Copy install command">Copy</button>
+      <code>curl -fs --show-error --location https://slopboxes.com/install | bash</code>
+      <button type="button" aria-live="polite" title="copy install command">copy</button>
     </div>
-    <nav aria-label="Clients and harnesses">
-      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#rex" title="Rex">
-        <img width="24" height="24" src="logos/rex.png" alt="Rex">
+    <nav aria-label="clients and harnesses">
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#rex" title="rex">
+        <img width="24" height="24" src="logos/rex.png" alt="rex">
       </a>
       <!-- Both apps register both schemes. Separate links let the OS route them independently. -->
-      <a href="t3code://new" data-prompt title="Open setup prompt in slop3">
+      <a href="t3code://new" data-prompt title="open setup prompt in slop3">
         <img width="24" height="24" src="logos/slop3.png" alt="slop3">
       </a>
-      <a href="t3code-dev://new" data-prompt title="Open setup prompt in T3 Code">
-        <img width="24" height="24" src="logos/t3.png" alt="T3 Code">
+      <a href="t3code-dev://new" data-prompt title="open setup prompt in t3 code">
+        <img width="24" height="24" src="logos/t3.png" alt="t3 code">
       </a>
-      <a href="codex://new" data-prompt title="Open setup prompt in Codex">
-        <img width="24" height="24" src="logos/codex-app.svg" alt="Codex app">
+      <a href="codex://new" data-prompt title="open setup prompt in codex">
+        <img width="24" height="24" src="logos/codex-app.svg" alt="codex app">
       </a>
-      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#agents" title="Claude Code">
-        <img width="24" height="24" src="logos/claude.svg" alt="Claude Code">
+      <a href="https://github.com/alexjamesgodfrey/sbxctl/blob/main/README.md#agents" title="claude code">
+        <img width="24" height="24" src="logos/claude.svg" alt="claude code">
       </a>
-      <a id="chatgpt" href="https://chatgpt.com/plugins" title="Add slopboxes to ChatGPT" aria-haspopup="dialog">
-        <img width="24" height="24" src="logos/codex.svg" alt="ChatGPT">
+      <a id="chatgpt" href="https://chatgpt.com/plugins" title="add slopboxes to chatgpt" aria-haspopup="dialog">
+        <img width="24" height="24" src="logos/codex.svg" alt="chatgpt">
       </a>
-      <a href="opencode://new-session" title="Open a new OpenCode session">
-        <img width="24" height="24" src="logos/opencode.svg" alt="OpenCode">
+      <a href="opencode://new-session" title="open a new opencode session">
+        <img width="24" height="24" src="logos/opencode.svg" alt="opencode">
       </a>
-      <a href="antigravity://open" data-prompt title="Open setup prompt in Antigravity">
-        <img width="24" height="24" src="logos/antigravity.svg" alt="Antigravity">
+      <a href="antigravity://open" data-prompt title="open setup prompt in antigravity">
+        <img width="24" height="24" src="logos/antigravity.svg" alt="antigravity">
       </a>
     </nav>
     <footer>
-      <button type="button" aria-live="polite">Copy setup prompt</button>
-      <a href="https://github.com/alexjamesgodfrey/sbxctl">GitHub</a>
+      <button type="button" aria-live="polite">copy setup prompt</button>
+      <a href="https://github.com/alexjamesgodfrey/sbxctl">github</a>
     </footer>
-    <p id="prompt" hidden>Set up slopboxes on this machine using the sbx CLI. Read https://slopboxes.com/llms.txt first. If sbx is missing, run `curl -fsSL https://slopboxes.com/install | SBX_NO_SETUP=1 bash`. Follow `sbx skill show`, keep my existing profiles, and ask for any missing team or provider details. Run `sbx doctor --json` and tell me what still needs attention. Leave agent settings alone and do not start a sandbox.</p>
+    <p id="prompt" hidden>set up slopboxes on this machine using the sbx cli. read https://slopboxes.com/llms.txt first. if sbx is missing, run `curl -fs --show-error --location https://slopboxes.com/install | SBX_NO_SETUP=1 bash`. follow `sbx skill show`, keep my existing profiles, and ask for any missing team or provider details. run `sbx doctor --json` and tell me what still needs attention. leave agent settings alone and do not start a sandbox.</p>
   </main>
-  <dialog aria-label="Add slopboxes to ChatGPT">
+  <dialog aria-label="add slopboxes to chatgpt">
     <form method="dialog">
-      <label>slopboxes control plane URL
+      <label>slopboxes control plane url
         <input type="url" required autofocus placeholder="https://sbx.example.com">
       </label>
-      <p>In <a href="https://chatgpt.com/plugins">ChatGPT Plugins</a>, choose <b>+ → Add custom MCP server</b>. Name it <b>slopboxes</b>, paste the URL and select <b>OAuth</b>.</p>
-      <p role="status" hidden>Copy the selected URL manually before continuing.</p>
-      <button>Copy URL and open Plugins</button>
-      <button value="cancel" formnovalidate>Cancel</button>
+      <p>in <a href="https://chatgpt.com/plugins">chatgpt plugins</a>, choose <b>+ → add custom mcp server</b>. name it <b>slopboxes</b>, paste the url and select <b>oauth</b>.</p>
+      <p role="status" hidden>copy the selected url manually before continuing.</p>
+      <button>copy url and open plugins</button>
+      <button value="cancel" formnovalidate>cancel</button>
     </form>
   </dialog>
   <script>
@@ -132,16 +153,21 @@
       const label = button.textContent;
       let timer;
       button.onclick = async () => {
-        clearTimeout(timer);
+        let copied = false;
         try {
           await navigator.clipboard.writeText(source.textContent);
-          button.textContent = "Copied";
+          copied = true;
         } catch {
           source.hidden = false;
           getSelection().selectAllChildren(source);
-          button.textContent = "Selected";
         }
-        timer = setTimeout(() => button.textContent = label, 1600);
+        clearTimeout(timer);
+        button.classList.toggle("copied", copied);
+        button.textContent = copied ? "copied" : "selected";
+        timer = setTimeout(() => {
+          button.classList.remove("copied");
+          button.textContent = label;
+        }, 1600);
       };
     }
     copyButton(document.querySelector("#install button"), document.querySelector("code"));
@@ -170,7 +196,7 @@
       const url = new URL(control.value);
       if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
           !["/", "/mcp", "/mcp/"].includes(url.pathname)) {
-        control.setCustomValidity("Enter the HTTPS address of your slopboxes control plane, with or without /mcp.");
+        control.setCustomValidity("enter the https address of your slopboxes control plane, with or without /mcp.");
         control.reportValidity();
         return;
       }
@@ -182,7 +208,7 @@
           control.focus();
           control.select();
           manual.hidden = false;
-          submit.textContent = "Open Plugins";
+          submit.textContent = "open plugins";
           return;
         }
       }

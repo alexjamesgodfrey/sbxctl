@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 206 251" preserveAspectRatio="xMidYMax meet" fill="none" stroke="#161513" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.34">
-<title>Slopbox</title><desc>A steaming carton of food with gravy dripping past a terminal prompt.</desc>
+<title>slopbox</title><desc>a steaming carton of food with gravy dripping past a terminal prompt.</desc>
 <style><![CDATA[
   /* Keep the outlines legible at favicon sizes. */
   @media (max-width: 96px) {
