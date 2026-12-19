@@ -26,6 +26,19 @@ Nothing of it is about one sandbox provider. A profile whose sandboxes run on Mo
 to read one secret; one on the nitro provider needs that stack's `usersPolicy` and an entry on the
 cluster.
 
+## In the dashboard
+
+Open **Infrastructure** to see the release's stack. Pick a service for its role and
+Alchemy resource names. **Stack inputs** shows the options used at deploy time.
+It shows counts for policies, secrets, security groups and environment variables.
+The diagram also shows the sign-in service and providers in your visible profiles.
+
+The stack passes this description to `sbx serve` as `SBX_CONTROL_STACK` through the
+release parameter. Leave that variable to the stack. No extra AWS permissions are
+needed. The diagram describes the deployment and does no live AWS discovery.
+An older release, a host outside this stack or a release without room for the
+description in its 8 KiB parameter shows runtime connections alone.
+
 ## Deploy
 
 You need Bun, AWS credentials that can make an instance, a role and a distribution, a region
@@ -41,12 +54,15 @@ SBX_CONTROL_CONFIG=../../team/config.toml bun alchemy deploy --stage sbx   # abo
 | --- | --- | --- |
 | `SBX_CONTROL_CONFIG` | (needed) | the profile's configuration, as a file on this machine: a `config.toml`, or config as code. It holds no secret, and becomes the instance's own. Its profiles need an auth provider (`[auth]`): one without is not served |
 | `SBX_CONTROL_SBXCTL` | `main` | which sbxctl it runs: a commit, a tag or a branch |
+| `SBX_CONTROL_SBXCTL_REPO` | upstream sbxctl | Git repository to fetch the revision from |
+| `SBX_CONTROL_BUN` | `1.4.4` | version of Bun installed at boot |
 | `SBX_CONTROL_POLICIES` | none | managed policies for its role, by ARN, with commas between |
 | `SBX_CONTROL_READ_SECRETS` | none | Secrets Manager secrets its role may read, by name, with commas between: what the profile's secret provider holds for a sandbox provider (a Modal token) |
 | `SBX_CONTROL_ENV` | none | environment for `sbx serve`, `NAME=VALUE` with commas between: what the configuration reads from its environment. Never a secret |
 | `SBX_BOARD_DIR`, `SBX_BOARD_SECRET` | `<stateDir>/board`, auto-generated `0600` file | optional SQLite storage directory (`--board-dir`) and HMAC signing key for `[board]` hosted alongside `sbx serve` under `/v1/board/<profile>` |
 | `SBX_CONTROL_SUBNET`, `SBX_CONTROL_VPC` | a small network of its own, with a NAT gateway | a private subnet that has a way out, and its VPC: to run it in a network there is already. The VPC needs an internet gateway, which CloudFront asks of a VPC it reaches into |
-| `SBX_CONTROL_LET_IN` | none | security groups that have to let the instance in on 443, by id, with commas between. For a cluster whose address is a private one inside the VPC the instance is in (an EKS cluster with private access): the cluster's security group |
+| `SBX_CONTROL_LET_IN` | none | security groups that let the instance in on 443, the agent gateway port and admin ports 8445 and 8081, by ID with commas between. For a cluster whose address is a private one inside the VPC the instance is in (an EKS cluster with private access): the cluster's security group |
+| `SBX_CONTROL_AGENT_PORT` | `8082` | TCP port for the agent gateway on those security groups. Use `0` to disable the gateway rule or `443` to share the HTTPS rule |
 | `SBX_CONTROL_DOMAIN` | none: CloudFront's own name | a name of your own for its address, such as `sbx.example.com`. It needs a public Route 53 zone in the account that has the name (a subdomain delegated to it is enough): the certificate is validated there and the record made there. CloudFront's own name keeps working |
 | `SBX_CONTROL_INSTANCE` | `t4g.medium` | arm64 by default: the nitro provider's nodes are, and it builds their images |
 | `SBX_CONTROL_DISK_GIB` | `80` | its data disk: the images Docker builds, and what sbx notes |

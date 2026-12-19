@@ -8,7 +8,7 @@ const icons =
     " ",
   )
 const brands =
-  "aws-cloudfront aws-dynamodb aws-ec2 aws-elb aws-rds aws-s3 aws-secrets-manager aws-systems-manager".split(
+  "aws-cloudfront aws-ec2 aws-elb aws-secrets-manager aws-systems-manager aws-certificate-manager aws-route53 aws-iam aws-vpc".split(
     " ",
   )
 for (const { asset } of Object.values(marks)) {

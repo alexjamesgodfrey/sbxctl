@@ -1,5 +1,5 @@
 import { $, api, avatar, skeleton, empty, errorBox, esc, github, heading, icon, slug, toast } from "./ui.js"
-import { overview, bindMap } from "./map.js"
+import { overview } from "./map.js"
 import { configuration } from "./settings.js"
 import { team } from "./team.js"
 
@@ -198,8 +198,8 @@ export function start({ ctx, loadAll, state }) {
         extra: repos[p.name]?.extra ?? [],
       }))
       if (page === "repos") return repositories(el, profiles, inventory.sandboxes || [], warnings)
-      el.innerHTML = warnings.map(errorBox).join("") + overview(ctx, profiles)
-      cleanup = bindMap()
+      el.innerHTML = warnings.map(errorBox).join("")
+      cleanup = overview(el, ctx, profiles)
     } catch (err) {
       el.innerHTML = errorBox(err) + '<button class="btn">Retry</button>'
       el.querySelector("button").onclick = route
