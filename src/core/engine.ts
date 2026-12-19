@@ -2164,7 +2164,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       return ordered
     }
 
-    const rmTree = (name: string, options: { keepSnapshot?: boolean; force?: boolean } = {}): Effect.Effect<ReadonlyArray<string>, SbxError> =>
+    /**
+     * A sandbox and its descendants, children first. A child spawned on another of the profile's
+     * providers (`spawn --provider`) is that provider's to remove: `elsewhere` removes it there, in
+     * its place in the order (the command gives it the other provider's engine); without it, such a
+     * child is refused as any command on it here is.
+     */
+    const rmTree = (
+      name: string,
+      options: { keepSnapshot?: boolean; force?: boolean; elsewhere?: (sandbox: string, provider: string) => Effect.Effect<unknown, SbxError> } = {},
+    ): Effect.Effect<ReadonlyArray<string>, SbxError> =>
       control
         ? Effect.gen(function* () {
             const target = yield* need(name)
@@ -2186,7 +2195,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             if (denied) return yield* fail(denied)
             const removed: string[] = []
             for (const node of nodes) {
-              yield* sharing.exclusive(node.name, "removing", removing(node.name, options))
+              const made = madeElsewhere(node)
+              if (made && options.elsewhere) yield* options.elsewhere(node.name, made)
+              else yield* sharing.exclusive(node.name, "removing", removing(node.name, options))
               removed.push(node.name)
             }
             return removed

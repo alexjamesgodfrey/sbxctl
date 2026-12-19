@@ -2317,7 +2317,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       if (v.values.tree) {
         if (v.positionals.length !== 1) throw fail(`usage: ${prog} rm NAME --tree`)
         const targetName = v.positionals[0]!
-        const removed = await quietly(v.values.json, () => engine((e) => e.rmTree(targetName, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false }), providerFor(targetName)))
+        const options = { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false }
+        // A child spawned on another of the profile's providers is removed by that provider's engine.
+        const elsewhere = (sandbox: string, provider: string) =>
+          Effect.tryPromise({ try: () => runEngine(profileName, (e) => e.rm(sandbox, options), provider), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) })
+        const removed = await quietly(v.values.json, () => engine((e) => e.rmTree(targetName, { ...options, elsewhere }), providerFor(targetName)))
         if (v.values.json) printJson({ removed })
         return 0
       }
