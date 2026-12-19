@@ -27,9 +27,12 @@ grep -Eq '^hosts:.*\bsbx\b' /etc/nsswitch.conf || sed -i -E 's/^hosts:.*/hosts: 
 # token exchanges) the first name it intercepts.
 EDGE_PROBE=sts.amazonaws.com
 if [ -n "${SBX_AWS_OFF:-}" ]; then
-  EDGE_PROBE=$(tr ',' '\n' <<<"$SBX_INTERCEPT" | grep -v '^!' | sed 's/^\.//' | grep . | head -n1)
-  [ -n "$EDGE_PROBE" ] || fail "the edge intercepts no names"
+  EDGE_PROBE=$(tr ',' '\n' <<<"$SBX_INTERCEPT" | grep -v '^!' | sed 's/^\.//' | grep . | head -n1 || true)
 fi
+# No AWS and no name to intercept: the edge is there for the one store of sandbox secrets only, and
+# nothing the sandbox sends goes through it, so there is nothing to check or trust.
+EDGE_NONE=
+[ -n "$EDGE_PROBE" ] || EDGE_NONE=1
 _aws_write_nss() {
   EDGE_IP=""
   for _ in $(seq 1 2000); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}'); [ -n "$EDGE_IP" ] && break; sleep 0.01; done
@@ -44,6 +47,10 @@ _aws_write_nss() {
   } > /run/sbx/nss.tmp && mv /run/sbx/nss.tmp /run/sbx/nss
   chmod 644 /run/sbx/nss
   [ -n "${SBX_EDGE_HOSTS:-}" ] && printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
+  if [ -n "$EDGE_NONE" ]; then
+    echo "[sbx] the edge intercepts no names: nothing goes through it"
+    return 0
+  fi
   got=$(getent ahostsv4 "$EDGE_PROBE" | awk '{print $1; exit}')
   [ "$got" = "$EDGE_IP" ] || fail "$EDGE_PROBE does not resolve to the edge ($got != $EDGE_IP)"
   echo "[sbx] ${SBX_AWS_OFF:+edge (no AWS) }traffic via edge $EDGE_IP"
@@ -68,6 +75,7 @@ fi
   fail() { [ -f /run/sbx/failed ] || echo "$1" > /run/sbx/failed; exit 1; }
   trap 'rm -f /run/sbx/aws-edge-wait' EXIT
   _aws_write_nss
+  [ -n "$EDGE_NONE" ] && exit 0
   EDGE_CA=/run/sbx/aws/edge-ca.crt
   # Wait for a real TLS handshake returning a certificate chain rather than curl != 7 (fail-closed resets exit 52).
   rm -f /run/sbx/aws/edge-ca.live

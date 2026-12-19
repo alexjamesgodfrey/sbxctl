@@ -1119,6 +1119,22 @@ describe("an edge without AWS (exchanges only)", () => {
     const on = run({ SBX_INTERCEPT: "amazonaws.com,api.svc.test" })
     expect(on.status).toBe(1)
     expect(on.stderr).toContain("FAIL:sts.amazonaws.com does not resolve to the edge (32.1.2.3 != 172.20.99.9)")
+
+    // No AWS and nothing intercepted (an edge only for the one store's secrets): nothing goes
+    // through it, so the boot neither checks a name nor fails.
+    const runDir = join(root, "run-sbx")
+    mkdirSync(runDir, { recursive: true })
+    const hosts = join(root, "hosts")
+    writeFileSync(hosts, "127.0.0.1 localhost\n")
+    const fn = bootSrc.slice(bootSrc.indexOf("_aws_write_nss() {"), bootSrc.indexOf("mkdir -p /run/sbx/bg")).replaceAll("/run/sbx", runDir).replaceAll("/etc/hosts", hosts)
+    const none = spawnSync("bash", ["-euo", "pipefail", "-c", `fail() { echo "FAIL:$1" >&2; exit 1; }\n${probe}\n${fn}\n_aws_write_nss\necho "none=$EDGE_NONE"`], {
+      encoding: "utf8",
+      env: { PATH: `${binDir}:${process.env.PATH ?? ""}`, SBX_AWS_OFF: "1", SBX_INTERCEPT: "!.eks.amazonaws.com" },
+    })
+    expect({ status: none.status, err: none.stderr }).toEqual({ status: 0, err: "" })
+    expect(none.stdout).toContain("the edge intercepts no names: nothing goes through it")
+    expect(none.stdout).toContain("none=1")
+    expect(bootSrc).toContain('[ -n "$EDGE_NONE" ] && exit 0')
   })
 
   test("with one, on a provider that can't run the edge: refused, saying why", async () => {
