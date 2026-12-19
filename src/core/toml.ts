@@ -231,7 +231,7 @@ export const DEFAULTS: Record<string, Section> = {
   // audience, resource }): each person as themselves, with no token kept by sbx.
   github: { enabled: false, secret: "sbx-github", per_person: false, broker: {} },
   git: { name: "auto", email: "auto", clone: "full" },
-  aws: { enabled: false, role_arn: "", secret: "sbx-aws", region: "us-west-2", intercept: ["amazonaws.com"], bedrock: false },
+  aws: { enabled: false, role_arn: "", identity: "provider", secret: "sbx-aws", region: "us-west-2", intercept: ["amazonaws.com"], bedrock: false },
   edge: { ca_secret: "sbx-edge-ca", memory: 512, exchanges: {} },
   rex: {
     enabled: true,
@@ -1019,6 +1019,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
       c.aws!.enabled &&
         aws({
           ...(c.aws!.role_arn ? { roleArn: c.aws!.role_arn } : {}),
+          ...(c.aws!.identity === "control-plane" ? { identity: "control-plane" as const } : {}),
           secret: c.aws!.secret,
           region: c.aws!.region,
           intercept: c.aws!.intercept,

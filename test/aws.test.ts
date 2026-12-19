@@ -1210,6 +1210,24 @@ describe("a role per person (aws.role_arn with {person})", () => {
     expect(() => plugin({ roleArn: "arn:aws:iam::123456789012:role/{who}" })).toThrow(/only \{person\}/)
   })
 
+  test("one shared role with the control plane's identity: no sidecar identity, the maker's sessions, nothing for a delegator", async () => {
+    const { ctx } = served()
+    const shared = "arn:aws:iam::123456789012:role/sbx-profiles/{profile}"
+    const p = plugin({ roleArn: shared, identity: "control-plane" })
+    expect(p.requires).toEqual(["sidecars", "secrets"])
+    const edge = (await plain(p.sandbox!(ownedBy(ctx, "ada")))).sidecars![0]!
+    expect(edge.env!.SBX_AWS_ROLE_PER_PERSON).toBe("arn:aws:iam::123456789012:role/sbx-profiles/work")
+    expect(edge.env).not.toHaveProperty("AWS_ROLE_ARN")
+    expect(edge.identityToken).toBe(false)
+    expect(edge.env!.SBX_IDENTITY_URL).toBe("https://sbx.example.com/v1/sandbox/identity-token")
+    const delegated = await plain(p.sandbox!({ ...ownedBy(ctx, "ada"), sandbox: { ...ownedBy(ctx, "ada").sandbox, delegated: "acme-pages" } }))
+    expect(delegated.sidecars![0]!.env).not.toHaveProperty("SBX_AWS_ROLE_PER_PERSON")
+    // The default stays the provider's identity.
+    const provider = await plain(plugin({ roleArn: shared }).sandbox!(sandboxOf(fakeProfile({ secrets: ["sbx-edge-ca"] }).ctx)))
+    expect(provider.sidecars![0]!.identityToken).toBe(true)
+    expect(provider.sidecars![0]!.env!.AWS_ROLE_ARN).toBe("arn:aws:iam::123456789012:role/sbx-profiles/work")
+  })
+
   test("the visitor placeholder is the same everywhere (edge.py, the node proxy, person.sh)", () => {
     expect(VISITOR_AKID).toBe("AKIASBXVISITOR000000")
     expect(VISITOR_AKID).toHaveLength(20)

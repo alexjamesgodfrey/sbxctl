@@ -191,6 +191,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "aws.enabled": "AWS access: an edge sidecar re-signs requests with a role's credentials, so no key is in the sandbox",
   "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this. With {person} in it (and optionally {profile}), a role per person: each person's sandboxes act as their role, assumed with the control plane's identity of the sandbox (it must be served by one); a sandbox acts as its maker only, so someone let in to another's has no AWS there; each role trusts the control plane's issuer for sub sbx:<person>:*",
+  "aws.identity": "whose identity aws.role_arn is assumed with: \"provider\" (the default: the edge's identity from the provider, as `sbx aws-setup` makes the role trust) or \"control-plane\" (the control plane's identity of the sandbox's maker, sub sbx:<person>:<profile>/<sandbox>, aud sts.amazonaws.com): one role the profile's sandboxes share, trusting only that profile, with each person named in its sessions. A role with {person} always uses the control plane's",
   "aws.secret": "the provider secret for static keys, when there is no role (`sbx secret aws`)",
   "aws.region": "the default AWS region in sandboxes",
   "aws.bedrock": "Amazon Bedrock with the profile's AWS credentials; false (the default): the edge refuses Bedrock, so an agent not signed in can't run models on the team's account unasked. Yours too",
