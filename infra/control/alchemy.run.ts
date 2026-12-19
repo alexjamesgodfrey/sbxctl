@@ -21,6 +21,7 @@
  *
  * sbxctl itself does not depend on Alchemy: `sbx serve` runs on any machine that is always on.
  */
+import type { ControlStack } from "../../src/control/stack.ts"
 import * as AWS from "@alchemy.run/aws"
 import * as Alchemy from "alchemy"
 import * as Output from "alchemy/Output"
@@ -30,46 +31,41 @@ import { readFileSync } from "node:fs"
 import { basename, resolve } from "node:path"
 import { gzipSync } from "node:zlib"
 
-/** What its resources are called, and tagged with. */
-const NAME = Config.String("SBX_CONTROL_NAME").pipe(Config.withDefault("sbx-control"))
-/** The profile's configuration, as a file on this machine: a `config.toml`, or config as code
- * (`sbxctl.config.ts`, or a repo's `.sbxctl/config.ts`). It becomes the instance's own. */
-const CONFIG = Config.String("SBX_CONTROL_CONFIG")
-/** Which sbxctl it runs: a commit, a tag or a branch of SBX_CONTROL_SBXCTL_REPO. */
-const SBXCTL = Config.String("SBX_CONTROL_SBXCTL").pipe(Config.withDefault("main"))
-const SBXCTL_REPO = Config.String("SBX_CONTROL_SBXCTL_REPO").pipe(Config.withDefault("https://github.com/alexjamesgodfrey/sbxctl.git"))
-/** Managed policies for the instance's role, by ARN, with commas between: what the profile's
- * provider does in the account (for the nitro provider, the `usersPolicy` of infra/nitro). */
-const POLICIES = Config.String("SBX_CONTROL_POLICIES").pipe(Config.withDefault(""))
-/** Secrets of Secrets Manager it may read, by name, with commas between: what the profile's own
- * secret provider holds for its sandbox providers (a Modal token, say). */
-const READ_SECRETS = Config.String("SBX_CONTROL_READ_SECRETS").pipe(Config.withDefault(""))
-/** Environment for `sbx serve`, as NAME=VALUE with commas between: what the profile's
- * configuration reads from its environment, if anything. Never a secret. */
-const ENVIRONMENT = Config.String("SBX_CONTROL_ENV").pipe(Config.withDefault(""))
-/** A private subnet (one with a way out, such as a NAT gateway) and its VPC, to run it in a
- * network there is already. Without them the stack makes a small network of its own. */
-const SUBNET = Config.String("SBX_CONTROL_SUBNET").pipe(Config.withDefault(""))
-const VPC = Config.String("SBX_CONTROL_VPC").pipe(Config.withDefault(""))
-/** Security groups that have to let the instance in on 443 and node daemon ports (8082/8445/8081),
- * by id, with commas between: a cluster's own, where the cluster's address is a private one inside
- * the VPC the instance is in. */
-const LET_IN = Config.String("SBX_CONTROL_LET_IN").pipe(Config.withDefault(""))
-/** Node-proxy agent gateway TCP port opened alongside 443 on SBX_CONTROL_LET_IN security groups
- * (0 disables it). */
-const AGENT_PORT = Config.Number("SBX_CONTROL_AGENT_PORT").pipe(Config.withDefault(8082))
+// The Effect input and its dashboard entry share a key. A display function
+// sees only the public facts below, never the raw configuration.
+type Facts = Omit<ControlStack, "inputs">
+const inputs: Array<{ key: string; label: string; show: (s: Facts) => string | number }> = []
+function input(key: string, label: string, show: (s: Facts) => string | number) {
+  inputs.push({ key, label, show })
+  return key
+}
+function text(key: string, label: string, show: (s: Facts) => string | number, fallback?: string) {
+  const option = Config.String(input(key, label, show))
+  return fallback === undefined ? option : option.pipe(Config.withDefault(fallback))
+}
+function number(key: string, label: string, show: (s: Facts) => string | number, fallback: number) {
+  return Config.Number(input(key, label, show)).pipe(Config.withDefault(fallback))
+}
+
+const defaultRepo = "https://github.com/alexjamesgodfrey/sbxctl.git"
+const NAME = text("SBX_CONTROL_NAME", "Stack name", s => s.name, "sbx-control")
+const DOMAIN = text("SBX_CONTROL_DOMAIN", "Address", s => s.domain || "CloudFront default", "")
+const VPC = text("SBX_CONTROL_VPC", "Network", s => s.newVpc ? "New VPC with NAT" : "Existing VPC", "")
+const SUBNET = text("SBX_CONTROL_SUBNET", "Private subnet", s => s.newVpc ? "Created by stack" : "Existing subnet", "")
+const INSTANCE = text("SBX_CONTROL_INSTANCE", "Instance", s => `${s.instance} · ${s.architecture}`, "t4g.medium")
+const DISK_GIB = number("SBX_CONTROL_DISK_GIB", "Data disk", s => `${s.diskGiB} GiB`, 80)
+const BUN = text("SBX_CONTROL_BUN", "Bun", s => s.bun, "1.4.4")
+const SBXCTL = text("SBX_CONTROL_SBXCTL", "sbxctl revision", s => s.ref, "main")
+const SBXCTL_REPO = text("SBX_CONTROL_SBXCTL_REPO", "Source repository", s => s.customRepo ? "Custom" : "Default", defaultRepo)
+const CONFIG = text("SBX_CONTROL_CONFIG", "Configuration", s => s.config)
+const ENVIRONMENT = text("SBX_CONTROL_ENV", "Environment variables", s => s.variables, "")
+const POLICIES = text("SBX_CONTROL_POLICIES", "Additional IAM policies", s => s.policies, "")
+const READ_SECRETS = text("SBX_CONTROL_READ_SECRETS", "Readable secrets", s => s.secrets, "")
+const LET_IN = text("SBX_CONTROL_LET_IN", "Allowed security groups", s => s.groups, "")
+const AGENT_PORT = number("SBX_CONTROL_AGENT_PORT", "Agent gateway", s =>
+  !s.agentPort ? "Disabled" : s.groups ? `TCP ${s.agentPort}` : `${s.agentPort} · no groups`, 8082)
 const NODE_PROXY_ADMIN_PORT = 8445
 const SNAPSHOT_ADMIN_PORT = 8081
-/** A name of your own for its address, such as "sbx.example.com": in a Route 53 zone of this
- * account that has it (the zone is found by name), where its certificate is validated and its
- * record made. "" keeps CloudFront's own name, which works all the same. */
-const DOMAIN = Config.String("SBX_CONTROL_DOMAIN").pipe(Config.withDefault(""))
-/** arm64 by default: it builds sandbox images for the nitro provider's nodes, which are arm64. */
-const INSTANCE = Config.String("SBX_CONTROL_INSTANCE").pipe(Config.withDefault("t4g.medium"))
-const BUN = Config.String("SBX_CONTROL_BUN").pipe(Config.withDefault("1.4.4"))
-
-/** GiB of its data disk: Docker's images, and what sbx notes. */
-const DISK_GIB = Config.Number("SBX_CONTROL_DISK_GIB").pipe(Config.withDefault(80))
 
 /** The port `sbx serve` listens on, inside the VPC only. */
 const PORT = 8321
@@ -96,25 +92,39 @@ export default Alchemy.Stack(
     const environment = list(yield* ENVIRONMENT)
     for (const line of environment) if (!/^[A-Za-z_][A-Za-z0-9_]*=[^\s"'\\$`]*$/.test(line)) return yield* Effect.die(new Error(`SBX_CONTROL_ENV: ${line} is not NAME=VALUE (no spaces or quotes)`))
 
+    // Record the logical names as Alchemy gets them. Each service names the
+    // caller that reaches it. No resource properties or AWS outputs are serialized.
+    type Node = ControlStack["nodes"][number]
+    const nodes: Node[] = []
+    function service(kind: Node["kind"], parent: Node["parent"]) {
+      const resources: string[] = []
+      nodes.push({ kind, parent, resources })
+      return (id: string) => {
+        resources.push(id)
+        return id
+      }
+    }
+
     // ---------------------------------------------------------------- where it runs
 
     const subnet = yield* SUBNET
     const vpc = yield* VPC
     if (Boolean(subnet) !== Boolean(vpc)) return yield* Effect.die(new Error("SBX_CONTROL_SUBNET and SBX_CONTROL_VPC go together: a private subnet, and the VPC it is in"))
-    const network = subnet ? undefined : yield* AWS.EC2.Network("Network", { cidrBlock: "10.78.0.0/24", availabilityZones: 1, nat: "single" })
+    const vpcResource = service("network", "balancer")
+    const network = subnet ? undefined : yield* AWS.EC2.Network(vpcResource("Network"), { cidrBlock: "10.78.0.0/24", availabilityZones: 1, nat: "single" })
     const vpcId = network ? network.vpcId : (vpc as AWS.EC2.VpcId)
     const subnetId = network ? network.privateSubnetIds[0]! : (subnet as AWS.EC2.SubnetId)
 
     // Only CloudFront reaches it, and only on the one port: CloudFront reaches the load balancer,
     // and the load balancer the instance. Out, the instance reaches what sbx needs.
-    const front = yield* AWS.EC2.SecurityGroup("Front", {
+    const front = yield* AWS.EC2.SecurityGroup(vpcResource("Front"), {
       vpcId,
       description: `${name}: the way in, from CloudFront only`,
       ingress: [{ ipProtocol: "tcp", fromPort: PORT, toPort: PORT, prefixListId: AWS.EC2.managedPrefixListId("com.amazonaws.global.cloudfront.origin-facing"), description: "CloudFront" }],
       egress: [{ ipProtocol: "tcp", fromPort: PORT, toPort: PORT, cidrIpv4: "0.0.0.0/0", description: "the instance" }],
       tags,
     })
-    const group = yield* AWS.EC2.SecurityGroup("Access", {
+    const group = yield* AWS.EC2.SecurityGroup(vpcResource("Access"), {
       vpcId,
       description: `${name}: sbx serve, reached through its load balancer only`,
       ingress: [{ ipProtocol: "tcp", fromPort: PORT, toPort: PORT, referencedGroupId: front.groupId, description: "its load balancer" }],
@@ -127,68 +137,47 @@ export default Alchemy.Stack(
     if (!Number.isInteger(agentPort) || agentPort < 0 || agentPort > 65535) {
       return yield* Effect.die(new Error(`SBX_CONTROL_AGENT_PORT must be an integer between 0 and 65535, not ${agentPort}`))
     }
-    for (const [index, groupId] of list(yield* LET_IN).entries()) {
-      yield* AWS.EC2.SecurityGroupRule(`LetIn${index}`, {
-        groupId: groupId as AWS.EC2.SecurityGroupId,
-        type: "ingress",
-        ipProtocol: "tcp",
-        fromPort: 443,
-        toPort: 443,
-        referencedGroupId: group.groupId,
-        description: `${name} (sbxctl control plane)`,
-      })
-      if (agentPort > 0 && agentPort !== 443) {
-        yield* AWS.EC2.SecurityGroupRule(`LetInAgentGw${index}`, {
-          groupId: groupId as AWS.EC2.SecurityGroupId,
-          type: "ingress",
-          ipProtocol: "tcp",
-          fromPort: agentPort,
-          toPort: agentPort,
-          referencedGroupId: group.groupId,
-          description: `${name} (sbxctl agent gateway)`,
-        })
+    const groups = list(yield* LET_IN)
+    const ports = new Set<number>()
+    if (groups.length) {
+      const rule = service("access", "host")
+      const rules = [
+        { prefix: "LetIn", port: 443, label: "sbxctl control plane" },
+        ...(agentPort > 0 && agentPort !== 443 ? [{ prefix: "LetInAgentGw", port: agentPort, label: "sbxctl agent gateway" }] : []),
+        { prefix: "LetInNodeProxyAdmin", port: NODE_PROXY_ADMIN_PORT, label: "sbxctl node-proxy admin" },
+        { prefix: "LetInSnapshotAdmin", port: SNAPSHOT_ADMIN_PORT, label: "sbxctl snapshot-proxy admin" },
+      ]
+      for (const [index, groupId] of groups.entries()) {
+        for (const { prefix, port, label } of rules) {
+          ports.add(port)
+          yield* AWS.EC2.SecurityGroupRule(rule(`${prefix}${index}`), {
+            groupId: groupId as AWS.EC2.SecurityGroupId,
+            type: "ingress",
+            ipProtocol: "tcp",
+            fromPort: port,
+            toPort: port,
+            referencedGroupId: group.groupId,
+            description: `${name} (${label})`,
+          })
+        }
       }
-      yield* AWS.EC2.SecurityGroupRule(`LetInNodeProxyAdmin${index}`, {
-        groupId: groupId as AWS.EC2.SecurityGroupId,
-        type: "ingress",
-        ipProtocol: "tcp",
-        fromPort: NODE_PROXY_ADMIN_PORT,
-        toPort: NODE_PROXY_ADMIN_PORT,
-        referencedGroupId: group.groupId,
-        description: `${name} (sbxctl node-proxy admin)`,
-      })
-      yield* AWS.EC2.SecurityGroupRule(`LetInSnapshotAdmin${index}`, {
-        groupId: groupId as AWS.EC2.SecurityGroupId,
-        type: "ingress",
-        ipProtocol: "tcp",
-        fromPort: SNAPSHOT_ADMIN_PORT,
-        toPort: SNAPSHOT_ADMIN_PORT,
-        referencedGroupId: group.groupId,
-        description: `${name} (sbxctl snapshot-proxy admin)`,
-      })
     }
 
     // What it runs: which sbxctl, and the profile's configuration. The instance looks at this
     // every minute and brings itself to it, so that a new version or a changed configuration
     // takes a deploy of seconds and a restart of the service, not a new instance.
     const releaseName = `/${name}/release`
-    yield* AWS.SSM.Parameter("Release", {
-      name: releaseName,
-      description: `${name}: which sbxctl it runs, and the profile's configuration`,
-      value: JSON.stringify({ sbxctl, repo, configName, config: gzipSync(config).toString("base64"), environment }),
-      // More than 4 KB of it is kept all the same (a long configuration).
-      tier: "Intelligent-Tiering",
-      tags,
-    })
-
     // What it may do in the account: what the profile's provider needs, as the profile says;
     // reading what it is to run; and Session Manager, which is how an operator gets a shell on it.
     const readSecrets = list(yield* READ_SECRETS)
-    const role = yield* AWS.IAM.Role("Role", {
+    const policies = list(yield* POLICIES)
+    const iam = service("role", "host")
+    if (readSecrets.length) service("secrets", "role")
+    const role = yield* AWS.IAM.Role(iam("Role"), {
       roleName: name,
       description: "sbxctl's control plane: what sbx does in the account for the people signed in to it",
       assumeRolePolicyDocument: { Version: "2012-10-17", Statement: [{ Effect: "Allow", Principal: { Service: "ec2.amazonaws.com" }, Action: ["sts:AssumeRole"] }] },
-      managedPolicyArns: ["arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore", ...list(yield* POLICIES)],
+      managedPolicyArns: ["arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore", ...policies],
       inlinePolicies: {
         ...(readSecrets.length
           ? {
@@ -224,7 +213,7 @@ export default Alchemy.Stack(
       },
       tags,
     })
-    const profile = yield* AWS.IAM.InstanceProfile("Profile", { instanceProfileName: name, roleName: role.roleName, tags })
+    const profile = yield* AWS.IAM.InstanceProfile(iam("Profile"), { instanceProfileName: name, roleName: role.roleName, tags })
 
     // What the instance does on its first boot: the tools, its data disk, and the two things
     // that keep it going (below). A change here makes a new instance, which is given the same
@@ -338,10 +327,12 @@ export default Alchemy.Stack(
       "/usr/local/bin/sbx-control-apply || true",
     ].join("\n")
 
-    const instance = yield* AWS.EC2.Instance("Instance", {
+    const instanceType = yield* INSTANCE
+    const architecture = /^[a-z]+\d+g[a-z]*\./.test(instanceType) ? "arm64" : "x86_64"
+    const instance = yield* AWS.EC2.Instance(service("host", "balancer")("Instance"), {
       // The latest Amazon Linux 2023, for the instance type's architecture.
-      imageId: `resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-${/^[a-z]+\d+g[a-z]*\./.test(yield* INSTANCE) ? "arm64" : "x86_64"}`,
-      instanceType: yield* INSTANCE,
+      imageId: `resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-${architecture}`,
+      instanceType,
       subnetId,
       securityGroupIds: [group.groupId],
       instanceProfileName: profile.instanceProfileName,
@@ -356,14 +347,16 @@ export default Alchemy.Stack(
     // instance's own small disk holds, and kept when the instance is made anew.
     // The instance attaches it itself when it starts (above): a new instance takes it from the
     // one it replaces, which no stack can do in the order stacks do things.
-    yield* AWS.EC2.Volume("Disk", { availabilityZone: instance.availabilityZone as unknown as string, size: yield* DISK_GIB, volumeType: "gp3", encrypted: true, tags: { ...tags, Name: `${name}-data` } })
+    const diskGiB = yield* DISK_GIB
+    yield* AWS.EC2.Volume(service("disk", "host")("Disk"), { availabilityZone: instance.availabilityZone as unknown as string, size: diskGiB, volumeType: "gp3", encrypted: true, tags: { ...tags, Name: `${name}-data` } })
 
     // ---------------------------------------------------------------- how it is reached
 
     // The one address inside the VPC that CloudFront reaches, whichever instance is behind it.
     // The instance puts itself there when it starts (the `apply` script above).
-    const balancer = yield* AWS.ELBv2.LoadBalancer("Balancer", { name, scheme: "internal", type: "network", subnets: [subnetId], securityGroups: [front.groupId], tags })
-    const targets = yield* AWS.ELBv2.TargetGroup("Targets", {
+    const nlb = service("balancer", "edge")
+    const balancer = yield* AWS.ELBv2.LoadBalancer(nlb("Balancer"), { name, scheme: "internal", type: "network", subnets: [subnetId], securityGroups: [front.groupId], tags })
+    const targets = yield* AWS.ELBv2.TargetGroup(nlb("Targets"), {
       name,
       vpcId,
       port: PORT,
@@ -377,16 +370,17 @@ export default Alchemy.Stack(
       tags,
     })
     // A connection that says nothing for an hour is still someone's ssh session.
-    yield* AWS.ELBv2.Listener("Listener", { loadBalancerArn: balancer.loadBalancerArn, targetGroupArn: targets.targetGroupArn, port: PORT, protocol: "TCP", attributes: { "tcp.idle_timeout.seconds": "3600" } })
+    yield* AWS.ELBv2.Listener(nlb("Listener"), { loadBalancerArn: balancer.loadBalancerArn, targetGroupArn: targets.targetGroupArn, port: PORT, protocol: "TCP", attributes: { "tcp.idle_timeout.seconds": "3600" } })
 
     // Its own name: a certificate for it (CloudFront takes one from us-east-1 only), validated
     // in the zone that has the name.
     const domain = (yield* DOMAIN).trim().toLowerCase().replace(/\.$/, "")
     if (domain && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) return yield* Effect.die(new Error(`SBX_CONTROL_DOMAIN is a DNS name, not ${JSON.stringify(domain)}`))
-    const certificate = domain ? yield* AWS.ACM.Certificate("Certificate", { domainName: domain, validationMethod: "DNS", region: "us-east-1", tags }) : undefined
+    const certificate = domain ? yield* AWS.ACM.Certificate(service("certificate", "edge")("Certificate"), { domainName: domain, validationMethod: "DNS", region: "us-east-1", tags }) : undefined
 
-    const origin = yield* AWS.CloudFront.VpcOrigin("Entrance", { name: `${name}-entrance`, arn: balancer.loadBalancerArn, httpPort: PORT, originProtocolPolicy: "http-only", tags })
-    const distribution = yield* AWS.CloudFront.Distribution("Address", {
+    const edge = service("edge", "clients")
+    const origin = yield* AWS.CloudFront.VpcOrigin(edge("Entrance"), { name: `${name}-entrance`, arn: balancer.loadBalancerArn, httpPort: PORT, originProtocolPolicy: "http-only", tags })
+    const distribution = yield* AWS.CloudFront.Distribution(edge("Address"), {
       comment: `${name}: sbxctl's control plane`,
       origins: [
         {
@@ -417,10 +411,37 @@ export default Alchemy.Stack(
     // The name, pointing at CloudFront: in the zone that has it (found by name, as for the
     // certificate). An alias, and for IPv6 too.
     if (domain) {
+      const dns = service("dns", "edge")
       for (const type of ["A", "AAAA"] as const) {
-        yield* AWS.Route53.Record(`Name${type}`, { name: domain, type, aliasTarget: { hostedZoneId: distribution.hostedZoneId, dnsName: distribution.domainName } })
+        yield* AWS.Route53.Record(dns(`Name${type}`), { name: domain, type, aliasTarget: { hostedZoneId: distribution.hostedZoneId, dnsName: distribution.domainName } })
       }
     }
+
+    // Ship a small, public description with the existing release. This also
+    // updates running hosts without changing their boot scripts or IAM grants.
+    const parameter = service("release", "host")("Release")
+    const facts: Facts = {
+      version: 1, name, region, instance: instanceType, architecture, diskGiB, port: PORT, domain, newVpc: !subnet,
+      bun, ref: sbxctl, customRepo: repo !== defaultRepo, config: configName, variables: environment.length,
+      policies: policies.length, secrets: readSecrets.length, groups: groups.length, agentPort, ports: [...ports], nodes,
+    }
+    const stack: ControlStack = {
+      ...facts,
+      inputs: inputs.map(({ key, label, show }) => ({ key, label, value: String(show(facts)) })),
+    }
+    const description = `SBX_CONTROL_STACK=${gzipSync(JSON.stringify(stack)).toString("base64url")}`
+    const release = { sbxctl, repo, configName, config: gzipSync(config).toString("base64"), environment }
+    const withStack = JSON.stringify({ ...release, environment: [...environment, description] })
+    // Preserve the full 8 KiB SSM allowance for existing large configurations.
+    const value = Buffer.byteLength(withStack) <= 8192 ? withStack : JSON.stringify(release)
+    yield* AWS.SSM.Parameter(parameter, {
+      name: releaseName,
+      description: `${name}: which sbxctl it runs, and the profile's configuration`,
+      value,
+      // More than 4 KB of it is kept all the same (a long configuration).
+      tier: "Intelligent-Tiering",
+      tags,
+    })
 
     return {
       /** `[profiles.P.control] url`: what a person's machine is given. */

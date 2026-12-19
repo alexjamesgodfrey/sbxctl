@@ -1,3 +1,4 @@
+import { controlStack } from "./stack.ts"
 import type { ProfileConfig } from "../core/config.ts"
 import { collectPluginUiCatalog, marks } from "./marks.ts"
 import { accountPhoto, nonce, sessionCookie, type Tokens } from "./dashboard-login.ts"
@@ -100,7 +101,7 @@ export function identityPage(issuer: string) {
 
 export function workspacePage(context: Record<string, unknown>) {
   const key = nonce()
-  const data = JSON.stringify({ ...context, version: pkg.version, workspace: true, signedIn: true, apiBase: "/dashboard/api" }).replaceAll(
+  const data = JSON.stringify({ stack: controlStack(), ...context, version: pkg.version, workspace: true, signedIn: true, apiBase: "/dashboard/api" }).replaceAll(
     "<",
     "\\u003c",
   )

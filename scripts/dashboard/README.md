@@ -22,8 +22,10 @@ bun scripts/dashboard-dev.ts https://sbx.example.com https://YOUR-HOST.trycloudf
 The preview accepts just the supplied host. It serves the existing sandbox
 monitor with additional pages. It makes no deployment and changes no sign-in
 redirects. Visitors see only the sign-in page and the OpenID Connect issuer
-until the control plane confirms access. The dashboard's reference diagram
-illustrates one way to run the service. It does no cloud discovery or secret lookup.
+until the control plane confirms access. The preview shows runtime connections for
+the signed-in user. The dashboard on the control plane also shows the resources
+and inputs its [Alchemy stack](../../infra/control/README.md) supplied at deploy time.
+Neither view queries AWS or looks up secrets.
 
 Each viewer signs in with the control plane's CLI client. Check the code on
 the issuer's page against the one displayed here. The preview keeps tokens
