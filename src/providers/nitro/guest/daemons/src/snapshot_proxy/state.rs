@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 use url::Url;
@@ -17,8 +17,8 @@ use crate::common::checkpoint::{
 };
 use crate::common::http::{
     build_tls_client_config, dial_upstream, format_http_head, parse_http_status_and_headers,
-    read_http_head_bytes, stream_decoded_body, BodyReadError, ConnPool, HttpHeaders,
-    ParsedHttpResponse, UpstreamConn,
+    read_http_head_bytes, stream_decoded_body, BodyReadError, ConnPool, FramedBodyReader,
+    HttpHeaders, ParsedHttpResponse, UpstreamConn,
 };
 use crate::common::k8s_watch::{
     live_pod_tuples, should_evict_session_for_pod_event, spawn_k8s_pod_watch_generic, K8sPod,
@@ -246,6 +246,7 @@ pub struct TenantSession {
     pub bucket: String,
     pub region: String,
     pub token: String,
+    pub nfs_abi: String,
     pub exit_id: String,
     pub expires_at: f64,
     pub created_mono: Option<Instant>,
@@ -283,23 +284,40 @@ impl TenantSession {
         for tx in st.upload_aborts.values() {
             let _ = tx.send(true);
         }
+        let committing = st.committing.clone();
         let mut out = Vec::new();
-        for (_, pm) in st.pending.drain() {
-            for (_, e) in pm {
-                out.push(AbortEntry {
-                    data_key: e.data_key,
-                    upload_id: e.upload_id,
-                    local_or_wt: e.local_flushed,
-                });
+        let pending_keys: Vec<String> = st
+            .pending
+            .keys()
+            .filter(|sid| !committing.contains(*sid))
+            .cloned()
+            .collect();
+        for sid in pending_keys {
+            if let Some(pm) = st.pending.remove(&sid) {
+                for (_, e) in pm {
+                    out.push(AbortEntry {
+                        data_key: e.data_key,
+                        upload_id: e.upload_id,
+                        local_or_wt: e.local_flushed,
+                    });
+                }
             }
         }
-        for (_, p) in st.presigned.drain() {
-            let local_wt = p.mode == "local-write-through";
-            out.push(AbortEntry {
-                data_key: p.data_key,
-                upload_id: p.upload_id,
-                local_or_wt: local_wt,
-            });
+        let presigned_keys: Vec<(String, String)> = st
+            .presigned
+            .keys()
+            .filter(|(sid, _)| !committing.contains(sid))
+            .cloned()
+            .collect();
+        for k in presigned_keys {
+            if let Some(p) = st.presigned.remove(&k) {
+                let local_wt = p.mode == "local-write-through";
+                out.push(AbortEntry {
+                    data_key: p.data_key,
+                    upload_id: p.upload_id,
+                    local_or_wt: local_wt,
+                });
+            }
         }
         let active_keys: HashSet<(String, String)> = st.upload_aborts.keys().cloned().collect();
         st.uploading.retain(|k| active_keys.contains(k));
@@ -446,6 +464,37 @@ struct CachePodState {
     cache_url: Option<String>,
     local_ip: Option<String>,
     local_pod: Option<String>,
+    local_pods: HashMap<String, (String, bool)>,
+}
+
+impl CachePodState {
+    fn reselect_local(&mut self) {
+        let mut active: Vec<(&String, &String)> = self
+            .local_pods
+            .iter()
+            .filter(|(_, (_, term))| !*term)
+            .map(|(n, (ip, _))| (n, ip))
+            .collect();
+        active.sort_by(|a, b| a.0.cmp(b.0));
+        if let Some((n, ip)) = active.first() {
+            self.local_pod = (!n.is_empty()).then(|| (*n).clone());
+            self.local_ip = Some((*ip).clone());
+            return;
+        }
+        let mut term: Vec<(&String, &String)> = self
+            .local_pods
+            .iter()
+            .map(|(n, (ip, _))| (n, ip))
+            .collect();
+        term.sort_by(|a, b| a.0.cmp(b.0));
+        if let Some((n, ip)) = term.first() {
+            self.local_pod = (!n.is_empty()).then(|| (*n).clone());
+            self.local_ip = Some((*ip).clone());
+        } else {
+            self.local_pod = None;
+            self.local_ip = None;
+        }
+    }
 }
 
 pub enum CacheBlobMissing {
@@ -457,6 +506,7 @@ pub struct DaemonState {
     pub config: SnapshotProxyConfig,
     pub creds: Arc<CredentialProvider>,
     pub boot_id: String,
+    pub stream_sem: Arc<Semaphore>,
     s3_clients: Mutex<HashMap<(String, String), Arc<S3Client>>>,
     sessions: RwLock<SessionsIndex>,
     writebacks: Mutex<WritebackState>,
@@ -476,6 +526,7 @@ impl DaemonState {
             config,
             creds,
             boot_id: random_hex(8),
+            stream_sem: Arc::new(Semaphore::new(8)),
             s3_clients: Mutex::new(HashMap::new()),
             sessions: RwLock::new(SessionsIndex::new()),
             writebacks: Mutex::new(WritebackState {
@@ -498,6 +549,7 @@ impl DaemonState {
                 cache_url,
                 local_ip: None,
                 local_pod: None,
+                local_pods: HashMap::new(),
             }),
             blob_cache_pool: ConnPool::new(Duration::from_secs(60), 8, 8, 16),
         }
@@ -606,25 +658,23 @@ impl DaemonState {
         let p_name = pod.metadata.name.trim();
         let p_ip = pod.status.pod_ip.trim();
         let p_phase = pod.status.phase.trim();
+        let is_term = !pod.metadata.deletion_timestamp.trim().is_empty();
         let mut st = self.cache_pod.lock().unwrap();
-        if ev_type == "DELETED" || p_phase == "Succeeded" || p_phase == "Failed" {
-            let match_name = !p_name.is_empty() && st.local_pod.as_deref() == Some(p_name);
-            let match_ip = st.local_pod.is_none() && !p_ip.is_empty() && st.local_ip.as_deref() == Some(p_ip);
-            if match_name || match_ip {
-                st.local_ip = None;
-                st.local_pod = None;
-            }
-        } else if !p_ip.is_empty() {
-            st.local_ip = Some(p_ip.to_string());
+        if ev_type == "DELETED" || p_phase == "Succeeded" || p_phase == "Failed" || p_ip.is_empty() {
             if !p_name.is_empty() {
-                st.local_pod = Some(p_name.to_string());
+                st.local_pods.remove(p_name);
+            } else if !p_ip.is_empty() {
+                st.local_pods.retain(|_, (ip, _)| ip != p_ip);
             }
+        } else {
+            let key = if !p_name.is_empty() { p_name.to_string() } else { p_ip.to_string() };
+            st.local_pods.insert(key, (p_ip.to_string(), is_term));
         }
+        st.reselect_local();
     }
 
     pub fn reconcile_local_blob_cache_pods(&self, pods: &[K8sPod]) {
-        let mut chosen: Option<(Option<String>, String)> = None;
-        let mut fallback: Option<(Option<String>, String)> = None;
+        let mut next: HashMap<String, (String, bool)> = HashMap::new();
         for pod in pods {
             if !self.pod_matches_node(pod) {
                 continue;
@@ -635,24 +685,13 @@ impl DaemonState {
             if p_phase == "Succeeded" || p_phase == "Failed" || p_ip.is_empty() {
                 continue;
             }
-            let name_opt = (!p_name.is_empty()).then(|| p_name.to_string());
-            if pod.metadata.deletion_timestamp.trim().is_empty() {
-                chosen = Some((name_opt, p_ip.to_string()));
-                break;
-            }
-            if fallback.is_none() {
-                fallback = Some((name_opt, p_ip.to_string()));
-            }
+            let key = if !p_name.is_empty() { p_name.to_string() } else { p_ip.to_string() };
+            let is_term = !pod.metadata.deletion_timestamp.trim().is_empty();
+            next.insert(key, (p_ip.to_string(), is_term));
         }
-        let picked = chosen.or(fallback);
         let mut st = self.cache_pod.lock().unwrap();
-        if let Some((n, ip)) = picked {
-            st.local_pod = n;
-            st.local_ip = Some(ip);
-        } else {
-            st.local_pod = None;
-            st.local_ip = None;
-        }
+        st.local_pods = next;
+        st.reselect_local();
     }
 
     pub fn sign_cache_route(
@@ -977,7 +1016,7 @@ impl DaemonState {
         &self,
         key: &str,
         timeout: Duration,
-    ) -> Result<(UpstreamConn, Vec<u8>, Option<u64>), CacheBlobMissing> {
+    ) -> Result<(UpstreamConn, Vec<u8>, Option<u64>, bool), CacheBlobMissing> {
         let (mut conn, parsed, mut buf, _) = self
             .cache_http("GET", "blobs", "GET", key, "", "", None, timeout, false)
             .await
@@ -1006,7 +1045,7 @@ impl DaemonState {
                 Err(CacheBlobMissing::Other(format!("blob-cache GET {key} returned HTTP {}: {text}", parsed.status)))
             };
         }
-        Ok((conn, buf, parsed.content_length))
+        Ok((conn, buf, parsed.content_length, parsed.has_chunked))
     }
 
     pub fn is_writeback_pending(&self, key: &str) -> bool {
@@ -1121,18 +1160,18 @@ impl DaemonState {
         let s3 = self.get_s3(&item.bucket, &item.region).map_err(FlushErr::Other)?;
         let ct = if item.content_type.is_empty() { "application/octet-stream" } else { &item.content_type };
         let read_to = Duration::from_secs_f64(self.config.read_timeout_seconds.max(30.0));
-        let (mut conn, mut buf, expected_len) = self
+        let (mut conn, mut buf, expected_len, has_chunked) = self
             .open_cache_blob_stream(&item.key, read_to)
             .await
             .map_err(|e| match e {
                 CacheBlobMissing::Missing(m) => FlushErr::Missing(m),
                 CacheBlobMissing::Other(m) => FlushErr::Other(m),
             })?;
-        if expected_len == Some(0) {
+        if expected_len == Some(0) && !has_chunked {
             return Err(FlushErr::Other(format!("empty blob from cache: {}", item.key)));
         }
         if let Some(exp) = expected_len {
-            if exp <= self.config.writeback_multipart_threshold_bytes as u64 {
+            if !has_chunked && exp <= self.config.writeback_multipart_threshold_bytes as u64 {
                 return s3
                     .put_object_stream(&item.key, &mut conn, buf, exp, ct, Duration::from_secs(120), true)
                     .await
@@ -1140,74 +1179,89 @@ impl DaemonState {
             }
         }
 
-        // Pipelined concurrent multipart write-back (up to WRITEBACK_PART_CONCURRENCY in flight).
-        let part_size = self.config.writeback_part_size_bytes;
+        // Pipelined concurrent multipart write-back (up to WRITEBACK_PART_CONCURRENCY in flight),
+        // respecting HTTP Content-Length / chunked framing and scaling part_size past 10k parts.
+        let min_part = expected_len
+            .map_or(0, |exp| exp.div_ceil(10_000) as usize);
+        let part_size = self.config.writeback_part_size_bytes.max(min_part).max(1);
         let mut upload_id: Option<String> = None;
         let mut next_part_num: u32 = 0;
         let mut total_bytes: u64 = 0;
         let mut first_part_buf: Option<Vec<u8>> = None;
         let mut part_buf = Vec::with_capacity(part_size.min(WRITEBACK_STREAM_CHUNK * 8));
-        if !buf.is_empty() {
-            part_buf.extend_from_slice(&buf);
-            buf.clear();
-        }
-        let mut tmp = vec![0u8; WRITEBACK_STREAM_CHUNK];
+        let mut decoder = FramedBodyReader::new(
+            &mut conn,
+            &mut buf,
+            has_chunked,
+            if has_chunked { None } else { expected_len },
+            read_to,
+        );
         let mut join_set: JoinSet<Result<(u32, String), S3Error>> = JoinSet::new();
         let part_sem = Arc::new(Semaphore::new(WRITEBACK_PART_CONCURRENCY));
         let mut parts: Vec<(u32, String)> = Vec::new();
-        let mut eof = false;
 
         let res: Result<u64, FlushErr> = async {
-            while !eof {
-                while part_buf.len() < part_size {
-                    let want = (part_size - part_buf.len()).min(tmp.len());
-                    let n = tokio::time::timeout(read_to, conn.read(&mut tmp[..want]))
-                        .await
-                        .map_err(|_| FlushErr::Other(format!("cache read timeout for {}", item.key)))?
-                        .map_err(|e| FlushErr::Other(format!("cache read failed for {}: {e}", item.key)))?;
-                    if n == 0 {
-                        eof = true;
-                        break;
+            loop {
+                match decoder.next_chunk(WRITEBACK_STREAM_CHUNK).await {
+                    Ok(Some(chunk)) => {
+                        total_bytes += chunk.len() as u64;
+                        part_buf.extend_from_slice(&chunk);
                     }
-                    part_buf.extend_from_slice(&tmp[..n]);
+                    Ok(None) => break,
+                    Err(e) => return Err(FlushErr::Other(format!("cache read failed for {}: {e}", item.key))),
                 }
-                if part_buf.is_empty() {
-                    break;
+                while part_buf.len() >= part_size {
+                    let chunk: Vec<u8> = part_buf.drain(..part_size).collect();
+                    if upload_id.is_none() {
+                        let uid = s3.create_multipart(&item.key, ct).await.map_err(FlushErr::S3)?;
+                        upload_id = Some(uid);
+                    }
+                    next_part_num += 1;
+                    let pnum = next_part_num;
+                    let uid_c = upload_id.as_ref().unwrap().clone();
+                    let s3_c = s3.clone();
+                    let key_c = item.key.clone();
+                    let permit = part_sem.clone().acquire_owned().await.map_err(|_| FlushErr::Other("part sem closed".into()))?;
+                    while let Some(done) = join_set.try_join_next() {
+                        let pair = done.map_err(|e| FlushErr::Other(format!("part join: {e}")))?.map_err(FlushErr::S3)?;
+                        parts.push(pair);
+                    }
+                    join_set.spawn(async move {
+                        let _p = permit;
+                        let etag = s3_c.upload_part(&key_c, &uid_c, pnum, &chunk).await?;
+                        Ok((pnum, etag))
+                    });
                 }
-                total_bytes += part_buf.len() as u64;
-                if eof && upload_id.is_none() && first_part_buf.is_none() {
+            }
+
+            if !part_buf.is_empty() {
+                if upload_id.is_none() && first_part_buf.is_none() {
                     first_part_buf = Some(std::mem::take(&mut part_buf));
-                    break;
+                } else {
+                    let chunk = std::mem::take(&mut part_buf);
+                    next_part_num += 1;
+                    let pnum = next_part_num;
+                    let uid_c = upload_id.as_ref().unwrap().clone();
+                    let s3_c = s3.clone();
+                    let key_c = item.key.clone();
+                    let permit = part_sem.clone().acquire_owned().await.map_err(|_| FlushErr::Other("part sem closed".into()))?;
+                    while let Some(done) = join_set.try_join_next() {
+                        let pair = done.map_err(|e| FlushErr::Other(format!("part join: {e}")))?.map_err(FlushErr::S3)?;
+                        parts.push(pair);
+                    }
+                    join_set.spawn(async move {
+                        let _p = permit;
+                        let etag = s3_c.upload_part(&key_c, &uid_c, pnum, &chunk).await?;
+                        Ok((pnum, etag))
+                    });
                 }
-                let chunk = std::mem::replace(&mut part_buf, Vec::with_capacity(part_size.min(WRITEBACK_STREAM_CHUNK * 8)));
-                if upload_id.is_none() {
-                    let uid = s3.create_multipart(&item.key, ct).await.map_err(FlushErr::S3)?;
-                    upload_id = Some(uid);
-                }
-                next_part_num += 1;
-                let pnum = next_part_num;
-                let uid_c = upload_id.as_ref().unwrap().clone();
-                let s3_c = s3.clone();
-                let key_c = item.key.clone();
-                let sem_c = part_sem.clone();
-                let permit = sem_c.acquire_owned().await.map_err(|_| FlushErr::Other("part sem closed".into()))?;
-                // Reap any completed/failed part eagerly.
-                while let Some(done) = join_set.try_join_next() {
-                    let pair = done.map_err(|e| FlushErr::Other(format!("part join: {e}")))?.map_err(FlushErr::S3)?;
-                    parts.push(pair);
-                }
-                join_set.spawn(async move {
-                    let _p = permit;
-                    let etag = s3_c.upload_part(&key_c, &uid_c, pnum, &chunk).await?;
-                    Ok((pnum, etag))
-                });
             }
 
             if total_bytes == 0 {
                 return Err(FlushErr::Other(format!("empty blob from cache: {}", item.key)));
             }
             if let Some(exp) = expected_len {
-                if total_bytes != exp {
+                if !has_chunked && total_bytes != exp {
                     return Err(FlushErr::Other(format!("truncated cache read for {}: {total_bytes}/{exp}", item.key)));
                 }
             }
@@ -1220,8 +1274,9 @@ impl DaemonState {
                 parts.push(pair);
             }
             parts.sort_by_key(|(p, _)| *p);
-            let uid = upload_id.take().ok_or_else(|| FlushErr::Other("missing upload_id".into()))?;
-            s3.complete_multipart(&item.key, &uid, &parts).await.map_err(FlushErr::S3)?;
+            let uid_ref = upload_id.as_deref().ok_or_else(|| FlushErr::Other("missing upload_id".into()))?;
+            s3.complete_multipart(&item.key, uid_ref, &parts).await.map_err(FlushErr::S3)?;
+            upload_id = None;
             Ok(total_bytes)
         }
         .await;
@@ -1254,6 +1309,19 @@ impl DaemonState {
     }
 
     pub async fn run_s3_writeback(&self, key: &str) {
+        struct RunningGuard<'a> {
+            state: &'a DaemonState,
+            key: &'a str,
+            active: bool,
+        }
+        impl Drop for RunningGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.state.writebacks.lock().unwrap().running.remove(self.key);
+                }
+            }
+        }
+        let mut _running_guard = RunningGuard { state: self, key, active: true };
         let t0 = Instant::now();
         let max_attempts = 6u32;
         let mut last_err = String::new();
@@ -1262,6 +1330,7 @@ impl DaemonState {
                 let mut st = self.writebacks.lock().unwrap();
                 let Some(cur) = st.pending.get_mut(key) else {
                     st.running.remove(key);
+                    _running_guard.active = false;
                     return;
                 };
                 cur.attempts = attempt;
@@ -1270,6 +1339,7 @@ impl DaemonState {
             match self.flush_blob_once(&item).await {
                 Ok(written) => {
                     let unpinned = self.unpin_cache_blob(key, "pending_s3", Duration::from_secs(5)).await;
+                    _running_guard.active = false;
                     self.finish_writeback(key, true, None);
                     log_line(
                         LOG_P,
@@ -1283,6 +1353,7 @@ impl DaemonState {
                 }
                 Err(FlushErr::Missing(msg)) => {
                     log_line(LOG_P, &format!("ERROR: s3_writeback dropping permanently missing blob {key}: {msg}"));
+                    _running_guard.active = false;
                     self.finish_writeback(key, true, None);
                     log_line(
                         LOG_P,
@@ -1299,6 +1370,7 @@ impl DaemonState {
                         Ok(s3) => match s3.head_object(key, true).await {
                             Ok(Some(existing_sz)) if expected_sz == 0 || existing_sz == expected_sz => {
                                 let unpinned = self.unpin_cache_blob(key, "pending_s3", Duration::from_secs(5)).await;
+                                _running_guard.active = false;
                                 self.finish_writeback(key, true, None);
                                 log_line(
                                     LOG_P,
@@ -1315,12 +1387,23 @@ impl DaemonState {
                                     LOG_P,
                                     &format!("ERROR: s3_writeback size conflict for {key}: expected={expected_sz} existing={existing_sz:?}"),
                                 );
+                                _running_guard.active = false;
                                 self.finish_writeback(key, true, None);
                                 return;
                             }
                             Err(he) => {
                                 last_err = format!("412 verify failed ({se}): {he}");
                                 log_line(LOG_P, &format!("s3_writeback conflict HEAD check failed for {key}: {he}"));
+                                {
+                                    let mut st = self.writebacks.lock().unwrap();
+                                    if let Some(cur) = st.pending.get_mut(key) {
+                                        cur.last_error = Some(last_err.clone());
+                                    }
+                                }
+                                if attempt < max_attempts {
+                                    let wait_s = (self.config.writeback_retry_base_seconds * (1u64 << (attempt - 1)) as f64).min(16.0);
+                                    tokio::time::sleep(Duration::from_secs_f64(wait_s)).await;
+                                }
                             }
                         },
                         Err(e) => last_err = e,
@@ -1342,6 +1425,7 @@ impl DaemonState {
                 }
             }
         }
+        _running_guard.active = false;
         self.finish_writeback(key, false, Some(last_err.clone()));
         log_line(
             LOG_P,
@@ -1383,6 +1467,7 @@ impl DaemonState {
                 }
                 still_running = !st.running.is_empty();
             }
+            let spawned_any = !to_spawn.is_empty();
             for key in to_spawn {
                 let s = self.clone();
                 tokio::spawn(async move {
@@ -1390,9 +1475,7 @@ impl DaemonState {
                     s.run_s3_writeback(&key).await;
                 });
             }
-            if (!still_running && self.writebacks.lock().unwrap().pending.values().all(|i| i.staged))
-                || tokio::time::Instant::now() >= deadline
-            {
+            if (!still_running && !spawned_any) || tokio::time::Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1489,6 +1572,7 @@ impl DaemonState {
             bucket,
             region,
             token,
+            nfs_abi: str_field(spec, &["nfsAbi", "nfs_abi"], ""),
             exit_id: str_field(spec, &["exitId", "exit_id"], ""),
             expires_at,
             created_mono: (!restored).then(Instant::now),
@@ -2107,6 +2191,7 @@ mod tests {
     use super::*;
     use crate::common::bind_tcp_listener;
     use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn test_sharded_checkpoint_isolation_and_ttl_limit() {
@@ -2250,5 +2335,51 @@ mod tests {
             status: crate::common::k8s_watch::K8sPodStatus { phase: "Succeeded".into(), ..Default::default() },
         });
         assert_eq!(ds.internal_cache_base_url().as_deref(), Some("http://198.51.100.10:8081"));
+    }
+
+    #[tokio::test]
+    async fn test_drain_pending_uploads_exits_quickly_on_failed_writeback() {
+        let (listener, addr) = bind_tcp_listener("127.0.0.1", 0).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if s.read(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom").await;
+                });
+            }
+        });
+        let ds = test_daemon_state(None, "b");
+        {
+            let mut cp = ds.cache_pod.lock().unwrap();
+            cp.cache_url = Some(format!("http://{addr}"));
+        }
+        // Enable async writeback path by directly staging with cache_key configured.
+        let mut cfg = ds.config.clone();
+        cfg.cache_key = Some(b"test-cache-key".to_vec());
+        cfg.cache_url = Some(format!("http://{addr}"));
+        cfg.async_s3_writeback = true;
+        cfg.writeback_retry_base_seconds = 0.001;
+        let ds2 = Arc::new(DaemonState::new(cfg, ds.creds.clone()));
+        ds2.stage_s3_writebacks(vec![WritebackItem {
+            key: "snapshots/fail-wb.tar.zst".into(),
+            bucket: "b".into(),
+            region: "us-west-2".into(),
+            content_type: "application/zstd".into(),
+            size_bytes: 5,
+            enqueued_at: now_unix_secs(),
+            attempts: 0,
+            staged: true,
+            next_retry_at: 0.0,
+            last_error: None,
+        }]);
+        ds2.start_s3_writebacks(&["snapshots/fail-wb.tar.zst".into()]);
+        let t0 = Instant::now();
+        let rem = ds2.drain_pending_uploads(Duration::from_secs(5)).await;
+        assert_eq!(rem, 1);
+        assert!(t0.elapsed() < Duration::from_secs(2), "drain burned too long: {:?}", t0.elapsed());
     }
 }

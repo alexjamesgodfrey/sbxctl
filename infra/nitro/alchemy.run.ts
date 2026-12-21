@@ -490,6 +490,8 @@ export default Alchemy.Stack(
 
     // Shared per-node snapshot proxy DaemonSet (Rust sbx-node-daemon).
     const snapshotProxyName = `${prefix}-snapshot-proxy`
+    // Versioned ConfigMap name so OnDelete Python pods keep their scripts across restarts during upgrades.
+    const snapshotProxyConfigName = `${snapshotProxyName}-cfg-v2`
     const snapshotProxyConfigJson = JSON.stringify({
       listen: "0.0.0.0",
       port: 8080,
@@ -515,7 +517,7 @@ export default Alchemy.Stack(
     yield* manifest("SnapshotProxyConfig", {
       apiVersion: "v1",
       kind: "ConfigMap",
-      metadata: { name: snapshotProxyName, namespace: systemNamespace, labels: systemLabels },
+      metadata: { name: snapshotProxyConfigName, namespace: systemNamespace, labels: systemLabels },
       data: {
         "config.json": snapshotProxyConfigJson,
       },
@@ -570,11 +572,11 @@ export default Alchemy.Stack(
                   { name: "state", mountPath: "/run/sbx-proxy-state" },
                   { name: "tmp", mountPath: "/tmp" },
                 ],
-                resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "768Mi" } },
+                resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "1536Mi" } },
               },
             ],
             volumes: [
-              { name: "config", configMap: { name: snapshotProxyName, defaultMode: 0o644 } },
+              { name: "config", configMap: { name: snapshotProxyConfigName, defaultMode: 0o644 } },
               { name: "auth", secret: { secretName: `${prefix}-snapshot-proxy-auth`, defaultMode: 0o440 } },
               ...(cacheMaxGb > 0 ? [{ name: "cache-auth", secret: { secretName: `${prefix}-blob-cache-auth`, defaultMode: 0o440 } }] : []),
               { name: "state", emptyDir: { medium: "Memory", sizeLimit: "32Mi" } },

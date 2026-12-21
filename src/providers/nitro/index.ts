@@ -46,7 +46,7 @@ import {
 } from "./types.ts"
 
 export { dockerfileOf, imageHash, type ImageBuilder } from "./images.ts"
-export { SBX_NFS_IMAGE_STEP } from "./nfs-image.ts"
+export { SBX_NFS_ABI, SBX_NFS_IMAGE_STEP } from "./nfs-image.ts"
 export { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroScheduler } from "./scheduler.ts"
 export {
   AGENT_NONCE_ANN,

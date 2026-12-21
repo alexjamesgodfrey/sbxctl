@@ -640,6 +640,18 @@ fn run_runtime(args: DaemonArgs, initial: HashMap<String, LayerConfig>, ready_wf
 pub(crate) fn emit_timing(line: &str) {
     eprintln!("{line}");
     if std::process::id() != 1 {
+        let same_as_fd2 = unsafe {
+            let mut st2: libc::stat = std::mem::zeroed();
+            let mut st1: libc::stat = std::mem::zeroed();
+            let p1 = std::ffi::CString::new("/proc/1/fd/2").unwrap();
+            libc::fstat(2, &mut st2) == 0
+                && libc::stat(p1.as_ptr(), &mut st1) == 0
+                && st2.st_dev == st1.st_dev
+                && st2.st_ino == st1.st_ino
+        };
+        if same_as_fd2 {
+            return;
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/proc/1/fd/2") {
             use std::io::Write;
             let _ = writeln!(f, "{line}");

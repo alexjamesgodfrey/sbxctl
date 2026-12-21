@@ -43,7 +43,7 @@ async fn async_main(config: SnapshotProxyConfig) -> Result<(), String> {
         if !ok {
             log_line(LOG_P, &format!("creds warmup warning: {err}"));
         }
-        st_warm.resolve_cache_url();
+        let _ = tokio::task::spawn_blocking(move || st_warm.resolve_cache_url()).await;
     });
 
     // Periodic TTL reaper and stalled write-back requeuer.
@@ -54,7 +54,8 @@ async fn async_main(config: SnapshotProxyConfig) -> Result<(), String> {
         while !*reap_stop.borrow() {
             tokio::select! {
                 _ = tokio::time::sleep(reaper_interval) => {
-                    st_reap.reap_expired();
+                    let sr = st_reap.clone();
+                    let _ = tokio::task::spawn_blocking(move || sr.reap_expired()).await;
                     st_reap.requeue_stalled_writebacks();
                 }
                 _ = reap_stop.changed() => if *reap_stop.borrow() { break; }

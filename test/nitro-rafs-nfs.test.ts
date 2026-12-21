@@ -593,7 +593,7 @@ _sbx_wait_snapshot_health "http://127.0.0.1:${deadPort}" "tok" 2 || echo "WAIT_F
     }
   })
 
-  if (hasPython && hasCurl && hasJq) {
+  if (hasPython && hasCurl && hasJq && NFS_BIN) {
     test("launch.sh handles NFS unavailable cleanly (uses .tar.zst/.tar.gz fallback URL when present, fails explicitly without fallback)", async () => {
       const work = scope.mkTmpDir("sbx-nonfs-fb-")
       const fbExt = `tar.${EXT}`

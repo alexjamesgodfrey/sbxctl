@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::Hash;
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -274,16 +274,49 @@ pub async fn dial_upstream(
     label: &str,
 ) -> Result<UpstreamConn, String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let addr = match pinned_ip {
-        Some(ip) => SocketAddr::new(ip, port),
-        None => resolve_socket_addr(host, port).await?,
+    let addrs: Vec<SocketAddr> = match pinned_ip {
+        Some(ip) => vec![SocketAddr::new(ip, port)],
+        None => {
+            let clean = host.trim_matches(|c| c == '[' || c == ']');
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, port)]
+            } else {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let resolved = tokio::time::timeout(rem, tokio::net::lookup_host((clean, port)))
+                    .await
+                    .map_err(|_| format!("{label} DNS timeout ({clean}:{port})"))?
+                    .map_err(|e| format!("{label} DNS lookup failed ({clean}:{port}): {e}"))?;
+                let list: Vec<SocketAddr> = resolved.collect();
+                if list.is_empty() {
+                    return Err(format!("{label} DNS returned no addresses for {clean}:{port}"));
+                }
+                list
+            }
+        }
     };
-    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let tcp = tokio::time::timeout(rem, TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("{label} connect timeout ({addr})"))?
-        .map_err(|e| format!("{label} connect failed ({addr}): {e}"))?;
-    let _ = tcp.set_nodelay(true);
+    let mut last_err = String::new();
+    let mut connected: Option<TcpStream> = None;
+    for addr in addrs {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            if last_err.is_empty() {
+                last_err = format!("{label} connect timeout ({addr})");
+            }
+            break;
+        }
+        match tokio::time::timeout(rem, TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                connected = Some(tcp);
+                break;
+            }
+            Ok(Err(e)) => last_err = format!("{label} connect failed ({addr}): {e}"),
+            Err(_) => last_err = format!("{label} connect timeout ({addr})"),
+        }
+    }
+    let Some(tcp) = connected else {
+        return Err(last_err);
+    };
     let Some((cfg, sni_host)) = tls else {
         return Ok(UpstreamConn::Plain(tcp));
     };
@@ -718,8 +751,14 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<u64, BodyReadError> {
         return Err(BodyReadError::BadRequest("missing CRLF on chunk size line".into()));
     }
     let no_crlf = &line[..line.len() - 2];
+    if no_crlf.contains(&b'\r') || no_crlf.contains(&b'\0') {
+        return Err(BodyReadError::BadRequest("bare CR/NUL in chunk size line".into()));
+    }
     let semi = no_crlf.iter().position(|&b| b == b';').unwrap_or(no_crlf.len());
-    let s = std::str::from_utf8(&no_crlf[..semi]).map_err(|_| BodyReadError::BadRequest("invalid chunk size".into()))?.trim();
+    let raw_sz = &no_crlf[..semi];
+    let s = std::str::from_utf8(raw_sz)
+        .map_err(|_| BodyReadError::BadRequest("invalid chunk size".into()))?
+        .trim_matches(|c| c == ' ' || c == '\t');
     if s.is_empty() || s.len() > 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(BodyReadError::BadRequest("invalid chunk size".into()));
     }
@@ -1097,16 +1136,178 @@ pub fn build_tls_client_config(cafile: Option<&str>, skip_verify: bool) -> Resul
     Ok(cfg)
 }
 
-pub async fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+/// Incremental HTTP/1.1 body decoder supporting fixed Content-Length, Transfer-Encoding: chunked
+/// (with strict hex/OWS/CRLF and bare CR/NUL validation plus a total line deadline), and
+/// close-delimited response bodies.
+pub struct FramedBodyReader<'a, R> {
+    reader: &'a mut R,
+    buf: &'a mut Vec<u8>,
+    chunked: bool,
+    remaining_cl: Option<u64>,
+    chunk_rem: u64,
+    need_crlf: bool,
+    done: bool,
+    timeout: Duration,
+}
+
+impl<'a, R: AsyncRead + Unpin> FramedBodyReader<'a, R> {
+    pub fn new(
+        reader: &'a mut R,
+        buf: &'a mut Vec<u8>,
+        chunked: bool,
+        content_length: Option<u64>,
+        timeout: Duration,
+    ) -> Self {
+        let done = !chunked && content_length == Some(0);
+        Self {
+            reader,
+            buf,
+            chunked,
+            remaining_cl: if chunked { None } else { content_length },
+            chunk_rem: 0,
+            need_crlf: false,
+            done,
+            timeout,
+        }
     }
-    let addr_str = format!("{host}:{port}");
-    tokio::task::spawn_blocking(move || {
-        addr_str.to_socket_addrs().map_err(|e| format!("resolve {addr_str} failed: {e}"))?.next().ok_or_else(|| format!("no address for {addr_str}"))
-    })
-    .await
-    .map_err(|e| format!("resolve join error: {e}"))?
+
+    async fn read_line(&mut self) -> Result<Vec<u8>, String> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(pos) = find_subslice(self.buf, b"\n") {
+                let end = pos + 1;
+                if end > 8192 {
+                    return Err("chunk line too long".into());
+                }
+                return Ok(self.buf.drain(..end).collect());
+            }
+            if self.buf.len() > 8192 {
+                return Err("chunk line too long".into());
+            }
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err("timed out reading chunk line".into());
+            }
+            let n = tokio::time::timeout(rem, self.reader.read(&mut tmp))
+                .await
+                .map_err(|_| "timed out reading chunk line".to_string())?
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("unexpected EOF in chunked body".into());
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    async fn read_exact_2(&mut self) -> Result<[u8; 2], String> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        while self.buf.len() < 2 {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err("timed out reading chunk CRLF".into());
+            }
+            let mut tmp = [0u8; 64];
+            let n = tokio::time::timeout(rem, self.reader.read(&mut tmp))
+                .await
+                .map_err(|_| "timed out reading chunk CRLF".to_string())?
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("unexpected EOF after chunk".into());
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok([self.buf.remove(0), self.buf.remove(0)])
+    }
+
+    pub async fn next_chunk(&mut self, max_len: usize) -> Result<Option<Vec<u8>>, String> {
+        if self.done {
+            return Ok(None);
+        }
+        if !self.chunked {
+            let want = match self.remaining_cl {
+                Some(cl) => (cl as usize).min(max_len),
+                None => max_len,
+            };
+            let out = if !self.buf.is_empty() {
+                let take = want.min(self.buf.len());
+                self.buf.drain(..take).collect::<Vec<u8>>()
+            } else {
+                let mut tmp = vec![0u8; want];
+                let n = tokio::time::timeout(self.timeout, self.reader.read(&mut tmp))
+                    .await
+                    .map_err(|_| "timed out reading body".to_string())?
+                    .map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return if self.remaining_cl.is_some() {
+                        Err("unexpected EOF inside body".into())
+                    } else {
+                        self.done = true;
+                        Ok(None)
+                    };
+                }
+                tmp.truncate(n);
+                tmp
+            };
+            if let Some(ref mut rem) = self.remaining_cl {
+                *rem = rem.saturating_sub(out.len() as u64);
+                if *rem == 0 {
+                    self.done = true;
+                }
+            }
+            return Ok(Some(out));
+        }
+
+        loop {
+            if self.need_crlf {
+                let crlf = self.read_exact_2().await?;
+                if crlf != *b"\r\n" {
+                    return Err("missing CRLF after chunk".into());
+                }
+                self.need_crlf = false;
+            }
+            if self.chunk_rem == 0 {
+                let line = self.read_line().await?;
+                let sz = parse_chunk_size_line(&line).map_err(BodyReadError::into_string)?;
+                if sz == 0 {
+                    for _ in 0..=MAX_TRAILERS {
+                        let tr = self.read_line().await?;
+                        if !tr.ends_with(b"\r\n") {
+                            return Err("invalid chunk trailers".into());
+                        }
+                        if tr == b"\r\n" {
+                            self.done = true;
+                            return Ok(None);
+                        }
+                        validate_chunk_trailer_line(&tr)?;
+                    }
+                    return Err("too many chunk trailers".into());
+                }
+                self.chunk_rem = sz;
+            }
+            let want = (self.chunk_rem as usize).min(max_len);
+            let out = if !self.buf.is_empty() {
+                let take = want.min(self.buf.len());
+                self.buf.drain(..take).collect::<Vec<u8>>()
+            } else {
+                let mut tmp = vec![0u8; want];
+                let n = tokio::time::timeout(self.timeout, self.reader.read(&mut tmp))
+                    .await
+                    .map_err(|_| "timed out reading chunk data".to_string())?
+                    .map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("unexpected EOF inside chunk data".into());
+                }
+                tmp.truncate(n);
+                tmp
+            };
+            self.chunk_rem -= out.len() as u64;
+            if self.chunk_rem == 0 {
+                self.need_crlf = true;
+            }
+            return Ok(Some(out));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1140,5 +1341,31 @@ mod tests {
         let mut buf2 = Vec::new();
         let resp2 = read_non100_response_head(&mut r2, &mut buf2, 8192, Some(Duration::from_secs(2))).await.unwrap().unwrap();
         assert_eq!(resp2.status, 101);
+    }
+
+    #[tokio::test]
+    async fn chunk_size_rejects_bare_cr_nul_and_framed_reader_detects_truncation() {
+        assert!(parse_chunk_size_line(b"4;ext=a\rb\r\n").is_err());
+        assert!(parse_chunk_size_line(b"4;ext=a\0b\r\n").is_err());
+        assert_eq!(parse_chunk_size_line(b"4 \t;ext=ok\r\n").unwrap(), 4);
+
+        let (mut w, mut r) = duplex(1024);
+        w.write_all(b"5\r\nhello\r\n0\r\n\r\n").await.unwrap();
+        drop(w);
+        let mut buf = Vec::new();
+        let mut fr = FramedBodyReader::new(&mut r, &mut buf, true, None, Duration::from_secs(2));
+        let mut out = Vec::new();
+        while let Some(c) = fr.next_chunk(1024).await.unwrap() {
+            out.extend_from_slice(&c);
+        }
+        assert_eq!(out, b"hello");
+
+        let (mut w2, mut r2) = duplex(1024);
+        w2.write_all(b"5\r\nhel").await.unwrap();
+        drop(w2);
+        let mut buf2 = Vec::new();
+        let mut fr2 = FramedBodyReader::new(&mut r2, &mut buf2, true, None, Duration::from_secs(2));
+        assert_eq!(fr2.next_chunk(1024).await.unwrap().as_deref(), Some(&b"hel"[..]));
+        assert!(fr2.next_chunk(1024).await.is_err());
     }
 }

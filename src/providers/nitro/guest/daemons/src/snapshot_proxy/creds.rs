@@ -37,8 +37,16 @@ fn parse_iso_epoch(raw: Option<&str>) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    let normalized = if s.ends_with('Z') || s.contains('+') || s.len() > 19 && s[19..].contains('-') {
-        s.to_string()
+    let has_tz = s.ends_with('Z')
+        || s.ends_with('z')
+        || s.contains('+')
+        || (s.is_char_boundary(19) && s.get(19..).is_some_and(|t| t.contains('-')));
+    let normalized = if has_tz {
+        if s.ends_with('z') {
+            format!("{}Z", &s[..s.len() - 1])
+        } else {
+            s.to_string()
+        }
     } else {
         format!("{s}Z")
     };
@@ -76,7 +84,7 @@ pub fn validate_pod_identity_uri(uri: &str) -> Result<Url, String> {
 
 struct CachedCreds {
     creds: Option<AwsCreds>,
-    last_fetch: Instant,
+    last_fetch: Option<Instant>,
     generation: u64,
 }
 
@@ -95,7 +103,7 @@ impl CredentialProvider {
             region,
             state: Mutex::new(CachedCreds {
                 creds: None,
-                last_fetch: Instant::now() - Duration::from_secs(3600),
+                last_fetch: None,
                 generation: 0,
             }),
             fetch_lock: tokio::sync::Mutex::new(()),
@@ -112,7 +120,7 @@ impl CredentialProvider {
             region: region.to_string(),
             state: Mutex::new(CachedCreds {
                 creds: None,
-                last_fetch: Instant::now() - Duration::from_secs(3600),
+                last_fetch: None,
                 generation: 0,
             }),
             fetch_lock: tokio::sync::Mutex::new(()),
@@ -123,7 +131,7 @@ impl CredentialProvider {
     #[cfg(test)]
     pub fn rewind_last_fetch(&self, secs: u64) {
         let mut st = self.state.lock().unwrap();
-        st.last_fetch = Instant::now() - Duration::from_secs(secs);
+        st.last_fetch = Instant::now().checked_sub(Duration::from_secs(secs));
     }
 
     pub fn has_source(&self) -> bool {
@@ -171,7 +179,11 @@ impl CredentialProvider {
             let need_refresh = force_refresh && refresh_if_generation.is_none_or(|g| g == st.generation);
             if let Some(ref c) = st.creds {
                 let fresh = c.expires_at.is_none_or(|exp| exp - now > min_ttl);
-                if fresh && (!need_refresh || (force_cooldown > 0.0 && st.last_fetch.elapsed().as_secs_f64() < force_cooldown)) {
+                if fresh
+                    && (!need_refresh
+                        || (force_cooldown > 0.0
+                            && st.last_fetch.is_some_and(|t| t.elapsed().as_secs_f64() < force_cooldown)))
+                {
                     return Ok((c.clone(), st.generation));
                 }
             }
@@ -184,7 +196,11 @@ impl CredentialProvider {
             let need_refresh = force_refresh && refresh_if_generation.is_none_or(|g| g == st.generation);
             if let Some(ref c) = st.creds {
                 let fresh = c.expires_at.is_none_or(|exp| exp - now > min_ttl);
-                if fresh && (!need_refresh || (force_cooldown > 0.0 && st.last_fetch.elapsed().as_secs_f64() < force_cooldown)) {
+                if fresh
+                    && (!need_refresh
+                        || (force_cooldown > 0.0
+                            && st.last_fetch.is_some_and(|t| t.elapsed().as_secs_f64() < force_cooldown)))
+                {
                     return Ok((c.clone(), st.generation));
                 }
             }
@@ -196,7 +212,7 @@ impl CredentialProvider {
         };
         let mut st = self.state.lock().unwrap();
         st.creds = Some(creds.clone());
-        st.last_fetch = Instant::now();
+        st.last_fetch = Some(Instant::now());
         st.generation += 1;
         Ok((creds, st.generation))
     }
@@ -341,6 +357,9 @@ impl CredentialProvider {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("https://sts.{}.amazonaws.com/", self.region));
         let parsed = Url::parse(&sts_raw).map_err(|e| format!("invalid STS URL: {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!("STS endpoint scheme not allowed: {}", parsed.scheme()));
+        }
         let form = form_urlencoded::Serializer::new(String::new())
             .append_pair("Action", "AssumeRoleWithWebIdentity")
             .append_pair("Version", "2011-06-15")
@@ -406,5 +425,29 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert_eq!(cp.get_versioned(true, None, 300.0, 0.0).await.unwrap().1, 2);
         assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_creds_initial_last_fetch_none_iso_lower_z_and_irsa_scheme() {
+        let cp = CredentialProvider::with_fetcher("us-west-2", |_| {
+            Ok(AwsCreds { akid: "ak".into(), secret: "sk".into(), session_token: None, expires_at: None })
+        });
+        assert!(cp.state.lock().unwrap().last_fetch.is_none());
+        cp.rewind_last_fetch(u64::MAX);
+        assert!(cp.state.lock().unwrap().last_fetch.is_none());
+        assert_eq!(parse_iso_epoch(Some("2026-12-01T00:00:00z")), parse_iso_epoch(Some("2026-12-01T00:00:00Z")));
+
+        let tmp = std::env::temp_dir().join(format!("sbx-irsa-tok-{}", std::process::id()));
+        fs::write(&tmp, "dummy-web-token").unwrap();
+        let prev = env::var("AWS_STS_ENDPOINT_URL").ok();
+        env::set_var("AWS_STS_ENDPOINT_URL", "file:///etc/passwd");
+        let err = cp.fetch_irsa(tmp.to_str().unwrap(), "arn:aws:iam::123456789012:role/r").await.unwrap_err();
+        if let Some(v) = prev {
+            env::set_var("AWS_STS_ENDPOINT_URL", v);
+        } else {
+            env::remove_var("AWS_STS_ENDPOINT_URL");
+        }
+        let _ = fs::remove_file(&tmp);
+        assert!(err.contains("scheme"), "unexpected error: {err}");
     }
 }

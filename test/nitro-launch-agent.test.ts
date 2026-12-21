@@ -167,7 +167,7 @@ sleep 0.2
     },
   )
 
-  test.skipIf(!hasPython || !hasCurl || !hasJq)(
+  test.skipIf(!hasPython || !hasCurl || !hasJq || !NFS_BIN)(
     "retries HTTP 503 from shared snapshot-proxy on /health and /presign/restore, and fails fast on 403",
     async () => {
       const dir = scope.mkTmpDir("sbx-la-503-")

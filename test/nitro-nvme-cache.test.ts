@@ -175,7 +175,7 @@ describe("Rust sbx-node-daemon blob-cache pinned tier, HEAD, stats, HMAC, and pe
       expect(await waitForStdout(nodeB.stdout, "source=peer")).toContain("source=peer")
       expect((await nodeB.head(hitKey)).status).toBe(200)
 
-      if (hasPython && hasCurl && hasJq) {
+      if (hasPython && hasCurl && hasJq && NFS_BIN) {
         const disk = join(dir, "disk")
         mkdirSync(disk, { recursive: true })
         const [restoreJson, directJson, tok] = [join(dir, "r.json"), join(dir, "d.json"), join(dir, "tok")]

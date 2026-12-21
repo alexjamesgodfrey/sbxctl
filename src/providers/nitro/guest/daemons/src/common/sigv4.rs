@@ -314,30 +314,49 @@ pub fn xml_escape(s: &str) -> String {
     out
 }
 
+fn xml_local_tag_name(inner: &str) -> Option<&str> {
+    let trimmed = inner.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('?') || trimmed.starts_with('!') {
+        return None;
+    }
+    let raw_name = trimmed.split_whitespace().next()?;
+    let raw_name = raw_name.trim_end_matches('/');
+    if raw_name.is_empty() {
+        return None;
+    }
+    Some(raw_name.rsplit(':').next().unwrap_or(raw_name))
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 pub fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let mut pos = 0;
     while let Some(lt) = xml[pos..].find('<') {
-        let start = pos + lt + 1;
+        let abs_lt = pos + lt;
+        if xml[abs_lt..].starts_with("<!--") {
+            let end = xml[abs_lt + 4..].find("-->")?;
+            pos = abs_lt + 4 + end + 3;
+            continue;
+        }
+        let start = abs_lt + 1;
         let Some(gt) = xml[start..].find('>') else { break };
-        let name = &xml[start..start + gt];
-        let local = name.rsplit(':').next().unwrap_or(name).split_whitespace().next().unwrap_or("");
-        if local == tag && !name.starts_with('/') {
+        let inner = &xml[start..start + gt];
+        let is_self_closing = inner.trim_end().ends_with('/');
+        if !is_self_closing && xml_local_tag_name(inner) == Some(tag) {
             let val_start = start + gt + 1;
             let mut search = val_start;
             while let Some(c_idx) = xml[search..].find("</") {
                 let cs = search + c_idx + 2;
                 let Some(cgt) = xml[cs..].find('>') else { break };
-                if xml[cs..cs + cgt].rsplit(':').next().unwrap_or("").trim() == tag {
-                    return Some(
-                        xml[val_start..search + c_idx]
-                            .replace("&amp;", "&")
-                            .replace("&lt;", "<")
-                            .replace("&gt;", ">")
-                            .replace("&quot;", "\"")
-                            .replace("&apos;", "'")
-                            .trim()
-                            .to_string(),
-                    );
+                let close_name = xml[cs..cs + cgt].trim().split_whitespace().next().unwrap_or("");
+                if close_name.rsplit(':').next().unwrap_or(close_name) == tag {
+                    return Some(xml_unescape(&xml[val_start..search + c_idx]).trim().to_string());
                 }
                 search = cs + cgt + 1;
             }
@@ -351,16 +370,23 @@ pub fn extract_xml_error_codes(xml: &str) -> Vec<String> {
     let mut codes = Vec::new();
     let mut pos = 0;
     while let Some(lt) = xml[pos..].find('<') {
-        let start = pos + lt + 1;
+        let abs_lt = pos + lt;
+        if xml[abs_lt..].starts_with("<!--") {
+            let Some(end) = xml[abs_lt + 4..].find("-->") else { break };
+            pos = abs_lt + 4 + end + 3;
+            continue;
+        }
+        let start = abs_lt + 1;
         let Some(gt) = xml[start..].find('>') else { break };
-        let name = &xml[start..start + gt];
-        let local = name.rsplit(':').next().unwrap_or(name).split_whitespace().next().unwrap_or("");
-        if local == "Code" && !name.starts_with('/') {
+        let inner = &xml[start..start + gt];
+        let is_self_closing = inner.trim_end().ends_with('/');
+        if !is_self_closing && xml_local_tag_name(inner) == Some("Code") {
             let val_start = start + gt + 1;
             if let Some(c_idx) = xml[val_start..].find("</") {
-                let val = xml[val_start..val_start + c_idx].trim();
-                if !val.is_empty() {
-                    codes.push(val.to_string());
+                let val = xml_unescape(&xml[val_start..val_start + c_idx]);
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    codes.push(trimmed.to_string());
                 }
                 pos = val_start + c_idx + 2;
                 continue;
@@ -374,14 +400,17 @@ pub fn extract_xml_error_codes(xml: &str) -> Vec<String> {
 pub fn xml_has_error_element(xml: &str) -> bool {
     let mut pos = 0;
     while let Some(lt) = xml[pos..].find('<') {
-        let start = pos + lt + 1;
+        let abs_lt = pos + lt;
+        if xml[abs_lt..].starts_with("<!--") {
+            let Some(end) = xml[abs_lt + 4..].find("-->") else { break };
+            pos = abs_lt + 4 + end + 3;
+            continue;
+        }
+        let start = abs_lt + 1;
         let Some(gt) = xml[start..].find('>') else { break };
-        let name = &xml[start..start + gt];
-        if !name.starts_with('/') && !name.starts_with('?') && !name.starts_with('!') {
-            let local = name.rsplit(':').next().unwrap_or(name).split_whitespace().next().unwrap_or("");
-            if local == "Error" {
-                return true;
-            }
+        let inner = &xml[start..start + gt];
+        if xml_local_tag_name(inner) == Some("Error") {
+            return true;
         }
         pos = start + gt + 1;
     }
@@ -398,7 +427,10 @@ pub struct StsCredentials {
 
 pub fn parse_assume_role_xml(xml: &str) -> Result<StsCredentials, String> {
     let block = extract_xml_tag(xml, "Credentials")
-        .ok_or_else(|| format!("no credentials in STS response: {}", &xml[..xml.len().min(300)]))?;
+        .ok_or_else(|| {
+            let snippet: String = xml.chars().take(300).collect();
+            format!("no credentials in STS response: {snippet}")
+        })?;
     let (akid, secret) = (
         extract_xml_tag(&block, "AccessKeyId").unwrap_or_default(),
         extract_xml_tag(&block, "SecretAccessKey").unwrap_or_default(),
@@ -453,5 +485,12 @@ mod tests {
         assert!(xml_has_error_element(err_xml));
         assert_eq!(extract_xml_error_codes(err_xml), vec!["PreconditionFailed"]);
         assert_eq!(xml_escape("a<b>&\"'"), "a&lt;b&gt;&amp;&quot;&apos;");
+        let ns_err = r#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>InternalError</Code><Message>&amp;lt;boom&amp;gt;</Message></Error>"#;
+        assert!(xml_has_error_element(ns_err));
+        assert_eq!(extract_xml_error_codes(ns_err), vec!["InternalError"]);
+        assert_eq!(extract_xml_tag(ns_err, "Message").as_deref(), Some("&lt;boom&gt;"));
+        let multibyte = "é".repeat(400);
+        let err = parse_assume_role_xml(&multibyte).unwrap_err();
+        assert!(err.contains("no credentials"));
     }
 }

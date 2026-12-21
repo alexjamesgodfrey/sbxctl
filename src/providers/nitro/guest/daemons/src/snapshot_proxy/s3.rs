@@ -286,8 +286,11 @@ impl S3Client {
                 .await
                 .map_err(|e| S3Error::new(502, e))?;
             let mut hdrs = self.signed_headers(method, &uri, query, extra_headers, &payload_hash, &creds);
-            if !body.is_empty() {
+            if !body.is_empty() || matches!(method, "PUT" | "POST" | "PATCH") {
                 hdrs.push(("Content-Length".into(), body.len().to_string()));
+            }
+            if !use_pool {
+                hdrs.push(("Connection".into(), "close".into()));
             }
             let head = format_http_head(&format!("{method} {target} HTTP/1.1"), &hdrs);
             let (mut conn, reused) = self
@@ -353,13 +356,16 @@ impl S3Client {
             };
 
             if matches!(parsed.status, 500 | 502 | 503 | 504) && attempt < 2 {
+                if let Some(a) = amb.as_deref_mut() {
+                    *a = true;
+                }
                 let _ = drain_body_quiet(&mut conn, &mut buf, &parsed, method, timeout).await;
                 tokio::time::sleep(Duration::from_secs_f64(0.25 * (1u64 << attempt) as f64)).await;
                 attempt += 1;
                 continue;
             }
             if parsed.status == 403 && !refreshed {
-                let err_body = read_resp_body(&mut conn, &mut buf, &parsed, method, timeout)
+                let err_body = read_resp_body(&mut conn, &mut buf, &parsed, method, timeout, Some(1024 * 1024))
                     .await
                     .unwrap_or_default();
                 let text = String::from_utf8_lossy(&err_body);
@@ -379,9 +385,11 @@ impl S3Client {
                         }
                     }
                 }
-                return Err(S3Error::new(
+                return Err(S3Error::from_body(
                     403,
-                    format!("S3 {method} {key} HTTP 403: {}", &text[..text.len().min(250)]),
+                    &format!("S3 {method} {key} HTTP 403"),
+                    &err_body,
+                    250,
                 ));
             }
             return Ok((conn, parsed, buf));
@@ -418,7 +426,7 @@ impl S3Client {
                     allow_head_403_refresh,
                 )
                 .await?;
-            match read_resp_body(&mut conn, &mut buf, &parsed, method, timeout).await {
+            match read_resp_body(&mut conn, &mut buf, &parsed, method, timeout, Some(1024 * 1024)).await {
                 Ok(data) => {
                     let will_close = Self::should_close(&parsed);
                     self.return_conn(conn, true, will_close, buf.is_empty());
@@ -485,7 +493,7 @@ impl S3Client {
             .await?;
         let want = if start_byte > 0 { 206 } else { 200 };
         if parsed.status != want {
-            let body = read_resp_body(&mut conn, &mut buf, &parsed, "GET", read_timeout)
+            let body = read_resp_body(&mut conn, &mut buf, &parsed, "GET", read_timeout, Some(1024 * 1024))
                 .await
                 .unwrap_or_default();
             let st = if parsed.status != 200 { parsed.status } else { 502 };
@@ -506,6 +514,9 @@ impl S3Client {
         end: u64,
         read_timeout: Duration,
     ) -> Result<(Vec<u8>, usize), S3Error> {
+        if end < start {
+            return Err(S3Error::new(400, format!("invalid S3 range {start}-{end}")));
+        }
         let expected = (end - start + 1) as usize;
         let range_hdr = vec![("Range".into(), format!("bytes={start}-{end}"))];
         let mut last_err = String::new();
@@ -514,11 +525,15 @@ impl S3Client {
                 .open("GET", key, &[], &[], &range_hdr, read_timeout, true, false, None, true)
                 .await?;
             if parsed.status != 200 && parsed.status != 206 {
-                let err_body = read_resp_body(&mut conn, &mut buf, &parsed, "GET", read_timeout)
-                    .await
-                    .unwrap_or_default();
-                let will_close = Self::should_close(&parsed);
-                self.return_conn(conn, true, will_close, buf.is_empty());
+                let err_res = read_resp_body(&mut conn, &mut buf, &parsed, "GET", read_timeout, Some(1024 * 1024)).await;
+                let err_body = match err_res {
+                    Ok(b) => {
+                        let will_close = Self::should_close(&parsed);
+                        self.return_conn(conn, true, will_close, buf.is_empty());
+                        b
+                    }
+                    Err(_) => Vec::new(),
+                };
                 if matches!(parsed.status, 500 | 502 | 503 | 504) && attempt < 3 {
                     tokio::time::sleep(Duration::from_secs_f64(0.2 * (1u64 << attempt) as f64)).await;
                     continue;
@@ -530,7 +545,7 @@ impl S3Client {
                     200,
                 ));
             }
-            match read_resp_body(&mut conn, &mut buf, &parsed, "GET", read_timeout).await {
+            match read_resp_body(&mut conn, &mut buf, &parsed, "GET", read_timeout, None).await {
                 Ok(mut data) => {
                     let will_close = Self::should_close(&parsed);
                     self.return_conn(conn, true, will_close, buf.is_empty());
@@ -653,7 +668,7 @@ impl S3Client {
                 .map_err(|e| S3Error::new(502, format!("S3 PUT {key} stream failed: {e}")))?;
             sent += n as u64;
         }
-        let _ = conn.flush().await;
+        let _ = tokio::time::timeout(timeout, conn.flush()).await;
         let mut buf = Vec::with_capacity(4096);
         let he = read_http_head_bytes(&mut conn, &mut buf, 131_072, Some(timeout))
             .await
@@ -664,7 +679,7 @@ impl S3Client {
         let parsed = parse_http_status_and_headers(&buf[..he])
             .map_err(|e| S3Error::new(502, format!("S3 PUT {key} invalid response: {e}")))?;
         buf.drain(..he);
-        let body = read_resp_body(&mut conn, &mut buf, &parsed, "PUT", timeout)
+        let body = read_resp_body(&mut conn, &mut buf, &parsed, "PUT", timeout, Some(1024 * 1024))
             .await
             .unwrap_or_default();
         if parsed.status == 403 {
@@ -672,9 +687,11 @@ impl S3Client {
             if is_expired_token(&text) {
                 let _ = self.creds.get(true, 300.0, 0.0).await;
             }
-            return Err(S3Error::new(
+            return Err(S3Error::from_body(
                 403,
-                format!("S3 PUT {key} HTTP 403: {}", &text[..text.len().min(250)]),
+                &format!("S3 PUT {key} HTTP 403"),
+                &body,
+                250,
             ));
         }
         if parsed.status == 409 || parsed.status == 412 {
@@ -807,6 +824,14 @@ impl S3Client {
                     250,
                 ));
             }
+            if !text.contains("<CompleteMultipartUploadResult") && extract_xml_tag(&text, "ETag").is_none() {
+                return Err(S3Error::from_body(
+                    502,
+                    &format!("S3 CompleteMultipartUpload {key} missing result XML"),
+                    &body,
+                    250,
+                ));
+            }
         }
         Ok(())
     }
@@ -851,6 +876,7 @@ async fn read_resp_body(
     parsed: &ParsedHttpResponse,
     method: &str,
     timeout: Duration,
+    max_bytes: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     if method == "HEAD" || (100..200).contains(&parsed.status) || parsed.status == 204 || parsed.status == 304 {
         return Ok(Vec::new());
@@ -861,7 +887,7 @@ async fn read_resp_body(
         buf,
         parsed.has_chunked,
         parsed.content_length,
-        None,
+        max_bytes,
         65_536,
         Some(timeout),
         true,
@@ -882,7 +908,7 @@ async fn drain_body_quiet(
     method: &str,
     timeout: Duration,
 ) {
-    let _ = read_resp_body(conn, buf, parsed, method, timeout).await;
+    let _ = read_resp_body(conn, buf, parsed, method, timeout, Some(1024 * 1024)).await;
 }
 
 #[cfg(test)]
@@ -891,6 +917,7 @@ mod tests {
     use crate::common::bind_tcp_listener;
     use crate::snapshot_proxy::creds::AwsCreds;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -1004,5 +1031,63 @@ mod tests {
         let s3 = S3Client::new("b".into(), "us-west-2".into(), creds, Some(&format!("http://{addr}")), None).unwrap();
         let err = s3.complete_multipart("k", "uid", &[(1, "\"e1\"".into())]).await.unwrap_err();
         assert!(err.conflict && err.status == 409);
+    }
+
+    #[tokio::test]
+    async fn test_empty_put_post_sends_cl0_close_and_complete_checks_result() {
+        let (listener, addr) = bind_tcp_listener("127.0.0.1", 0).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode2 = mode.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let (seen, mode) = (seen2.clone(), mode2.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen.lock().unwrap().push(req.clone());
+                    let m = mode.load(Ordering::SeqCst);
+                    let body: &[u8] = if req.starts_with("POST ") && req.contains("uploadId=") {
+                        if m == 1 {
+                            b"<html>proxy ok</html>"
+                        } else {
+                            br#"<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>InternalError</Code></Error>"#
+                        }
+                    } else if req.starts_with("POST ") && req.contains("uploads") {
+                        b"<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>"
+                    } else {
+                        b""
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                });
+            }
+        });
+        let creds = Arc::new(CredentialProvider::with_fetcher("us-west-2", |_| {
+            Ok(AwsCreds { akid: "ak".into(), secret: "sk".into(), session_token: None, expires_at: None })
+        }));
+        let s3 = S3Client::new("b".into(), "us-west-2".into(), creds, Some(&format!("http://{addr}")), Some(false)).unwrap();
+        s3.put_object("refs/b/s", b"", "application/octet-stream", false).await.unwrap();
+        assert_eq!(s3.create_multipart("k", "application/zstd").await.unwrap(), "u1");
+        let _ = s3.open_get_stream("k", 0, Duration::from_secs(5)).await.unwrap();
+        let reqs = seen.lock().unwrap().clone();
+        assert!(reqs[0].to_ascii_lowercase().contains("content-length: 0"));
+        assert!(reqs[1].to_ascii_lowercase().contains("content-length: 0"));
+        assert!(reqs[2].to_ascii_lowercase().contains("connection: close"));
+
+        mode.store(1, Ordering::SeqCst);
+        let e1 = s3.complete_multipart("k", "u1", &[(1, "\"e1\"".into())]).await.unwrap_err();
+        assert!(e1.message.contains("missing result XML"), "got: {e1:?}");
+
+        mode.store(2, Ordering::SeqCst);
+        let e2 = s3.complete_multipart("k", "u1", &[(1, "\"e1\"".into())]).await.unwrap_err();
+        assert!(e2.message.contains("InternalError"), "got: {e2:?}");
     }
 }

@@ -140,16 +140,7 @@ struct K8sPodList {
 struct K8sWatchEvent {
     #[serde(rename = "type")]
     event_type: String,
-    object: K8sWatchObj,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct K8sWatchObj {
-    metadata: K8sMeta,
-    spec: K8sPodSpec,
-    status: K8sPodStatus,
-    code: Option<i64>,
+    object: serde_json::Value,
 }
 
 pub type PodEventFn = Arc<dyn Fn(&str, &K8sPod) + Send + Sync>;
@@ -239,7 +230,11 @@ async fn open_k8s_get(
         "k8s",
     )
     .await?;
-    let host_hdr = format!("{}:{}", kw.host, kw.port);
+    let host_hdr = if kw.host.contains(':') && !kw.host.starts_with('[') {
+        format!("[{}]:{}", kw.host, kw.port)
+    } else {
+        format!("{}:{}", kw.host, kw.port)
+    };
     let bearer = format!("Bearer {tok}");
     let mut hdrs = vec![
         ("Host", host_hdr.as_str()),
@@ -344,7 +339,6 @@ async fn run_watch_loop(opts: K8sWatchOptions, stop_rx: &mut watch::Receiver<boo
                         on_list(&pods, listed_before);
                     }
                     need_list = false;
-                    backoff = 0.5;
                 }
                 Err(e) => {
                     log_line(opts.log_prefix, &format!("k8s pod list error: {e}"));
@@ -365,11 +359,15 @@ async fn run_watch_loop(opts: K8sWatchOptions, stop_rx: &mut watch::Receiver<boo
         let watch_path = format!(
             "{base_path}?fieldSelector={field_sel}{label_q}&watch=true&allowWatchBookmarks=true&timeoutSeconds=240{rv_q}"
         );
+        let watch_started = Instant::now();
+        let mut saw_event = false;
+        let mut expired_410 = false;
         match async {
             let (mut conn, head, init_buf) = open_k8s_get(kw, &watch_path, &tok).await?;
             if head.status == 410 {
                 need_list = true;
                 rv.clear();
+                expired_410 = true;
                 return Ok::<(), String>(());
             }
             if head.status != 200 {
@@ -386,36 +384,39 @@ async fn run_watch_loop(opts: K8sWatchOptions, stop_rx: &mut watch::Receiver<boo
                     }
                     let Ok(evt) = serde_json::from_str::<K8sWatchEvent>(tr) else { continue };
                     if evt.event_type == "ERROR" {
-                        if evt.object.code == Some(410) {
+                        let code = evt.object.get("code").and_then(serde_json::Value::as_i64);
+                        if code == Some(410) {
                             log_line(opts.log_prefix, "k8s pod-watch resourceVersion expired (410), re-listing");
                             need_list = true;
                             rv.clear();
+                            expired_410 = true;
                             return Ok(());
                         }
-                        log_line(opts.log_prefix, "k8s pod-watch error event");
-                        need_list = true;
-                        if sleep_or_stop(stop_rx, Duration::from_secs_f64(backoff)).await {
-                            return Ok(());
-                        }
-                        backoff = (backoff * 2.0).min(10.0);
-                        return Ok(());
+                        return Err("k8s pod-watch error event".into());
                     }
+                    let obj_rv = evt
+                        .object
+                        .get("metadata")
+                        .and_then(|m| m.get("resourceVersion"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if !obj_rv.is_empty() {
+                        rv = obj_rv.to_string();
+                    }
+                    saw_event = true;
                     backoff = 0.5;
-                    if !evt.object.metadata.resource_version.is_empty() {
-                        rv = evt.object.metadata.resource_version.clone();
-                    }
                     if evt.event_type != "BOOKMARK" {
-                        if let Some(ref on_evt) = opts.on_pod_event {
-                            let pod = K8sPod {
-                                metadata: evt.object.metadata,
-                                spec: evt.object.spec,
-                                status: evt.object.status,
-                            };
-                            on_evt(&evt.event_type, &pod);
+                        if let Ok(pod) = serde_json::from_value::<K8sPod>(evt.object) {
+                            if let Some(ref on_evt) = opts.on_pod_event {
+                                on_evt(&evt.event_type, &pod);
+                            }
                         }
                     }
                 }
                 if dec.done {
+                    if watch_started.elapsed() >= Duration::from_secs(30) {
+                        backoff = 0.5;
+                    }
                     return Ok(());
                 }
                 let n = tokio::select! {
@@ -427,6 +428,12 @@ async fn run_watch_loop(opts: K8sWatchOptions, stop_rx: &mut watch::Receiver<boo
                     _ = stop_rx.changed() => if *stop_rx.borrow() { return Ok(()); } else { continue; }
                 };
                 if n == 0 {
+                    if head.has_chunked && !dec.done {
+                        return Err("truncated k8s chunked watch stream".into());
+                    }
+                    if watch_started.elapsed() >= Duration::from_secs(30) {
+                        backoff = 0.5;
+                    }
                     return Ok(());
                 }
                 dec.feed(&tmp[..n])?;
@@ -434,7 +441,14 @@ async fn run_watch_loop(opts: K8sWatchOptions, stop_rx: &mut watch::Receiver<boo
         }
         .await
         {
-            Ok(()) => {}
+            Ok(()) => {
+                if !expired_410 && !saw_event && watch_started.elapsed() < Duration::from_secs(5) && !*stop_rx.borrow() {
+                    if sleep_or_stop(stop_rx, Duration::from_secs_f64(backoff)).await {
+                        break;
+                    }
+                    backoff = (backoff * 2.0).min(10.0);
+                }
+            }
             Err(e) => {
                 need_list = true;
                 log_line(opts.log_prefix, &format!("k8s pod watch error: {e}"));
@@ -479,6 +493,9 @@ impl ChunkedOrRawLineReader {
                 if self.raw.len() < 2 {
                     break;
                 }
+                if &self.raw[..2] != b"\r\n" {
+                    return Err("missing CRLF after k8s chunk".into());
+                }
                 self.raw.drain(..2);
                 self.need_crlf = false;
             }
@@ -495,12 +512,15 @@ impl ChunkedOrRawLineReader {
                     break;
                 }
             } else if let Some(pos) = self.raw.windows(2).position(|w| w == b"\r\n") {
+                if pos > MAX_LINE_LEN {
+                    return Err("k8s chunk size line too long".into());
+                }
                 let sz = usize::from_str_radix(
                     String::from_utf8_lossy(&self.raw[..pos])
                         .split(';')
                         .next()
                         .unwrap_or("")
-                        .trim(),
+                        .trim_matches(|c| c == ' ' || c == '\t'),
                     16,
                 )
                 .map_err(|_| "invalid k8s chunk size".to_string())?;
@@ -510,6 +530,8 @@ impl ChunkedOrRawLineReader {
                 } else {
                     self.chunk_rem = Some(sz);
                 }
+            } else if self.raw.len() > MAX_LINE_LEN {
+                return Err("k8s chunk size line too long".into());
             } else {
                 break;
             }
@@ -526,5 +548,52 @@ impl ChunkedOrRawLineReader {
         };
         let bytes: Vec<u8> = self.decoded.drain(..pos + 1).collect();
         Ok(Some(String::from_utf8_lossy(&bytes).to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn test_k8s_error_410_status_and_truncated_chunk() {
+        let raw = r#"{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","status":"Failure","message":"too old resource version","reason":"Expired","code":410}}"#;
+        let evt: K8sWatchEvent = serde_json::from_str(raw).unwrap();
+        assert_eq!(evt.event_type, "ERROR");
+        assert_eq!(evt.object.get("code").and_then(serde_json::Value::as_i64), Some(410));
+
+        let mut dec = ChunkedOrRawLineReader::new(true);
+        dec.feed(b"5\r\nhello").unwrap();
+        assert!(!dec.done);
+        dec.feed(b"\r\n0\r\n\r\n").unwrap();
+        assert!(dec.done);
+    }
+
+    #[tokio::test]
+    async fn test_open_k8s_get_brackets_ipv6_host() {
+        let Ok((listener, addr)) = crate::common::bind_tcp_listener("::1", 0) else {
+            return;
+        };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let s2 = seen.clone();
+        let srv = tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            *s2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+        });
+        let kw = K8sWatchConfig {
+            scheme: "http".into(),
+            host: "::1".into(),
+            port: addr.port(),
+            ..default_k8s_watch()
+        };
+        let (_conn, head, _buf) = open_k8s_get(&kw, "/api/v1/pods", "tok").await.unwrap();
+        assert_eq!(head.status, 200);
+        let _ = srv.await;
+        let req = seen.lock().unwrap().clone();
+        assert!(req.contains(&format!("Host: [::1]:{}", addr.port())), "unexpected headers: {req}");
     }
 }

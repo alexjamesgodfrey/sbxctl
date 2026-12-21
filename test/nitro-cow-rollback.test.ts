@@ -1,7 +1,7 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { encodeCompactPayload } from "../src/core/guest.ts"
 import { base as basePlugin } from "../src/plugins/base/index.ts"
@@ -91,7 +91,7 @@ describe("Track 2: Base image xfsprogs + websockets", () => {
 })
 
 describe("Track 2: Non-freezing live snapshot (sbx-skip-exit fix, CoW probe, throttling, retention)", () => {
-  test.skipIf(!hasPython)(
+  test.skipIf(!hasPython || !NFS_BIN)(
     "live --snapshot (stop_first=0) does NOT create sbx-skip-exit or call global sync and caps zstd to -T2; --stop-first --snapshot DOES create sbx-skip-exit and uses zstd -T0",
     async () => {
       const dir = scope.mkTmpDir("sbx-cow-live-")
@@ -128,7 +128,7 @@ describe("Track 2: Non-freezing live snapshot (sbx-skip-exit fix, CoW probe, thr
     },
   )
 
-  test.skipIf(!hasPython)(
+  test.skipIf(!hasPython || !NFS_BIN)(
     "_sbx_init_disk probes xfs -> ext4 with overlay smoke-test fallback, keeps archive root upper/, and enforces Tier-1 retention cap & 20% free disk guard",
     async () => {
       const dir = scope.mkTmpDir("sbx-cow-probe-")
@@ -207,9 +207,9 @@ describe("Track 2: sbx-nfs merge hardlink & mode preservation", () => {
       expect(readFileSync(join(dir, "stage1", "upper", "a.txt"), "utf8")).toBe("from-base\n")
       expect(readFileSync(join(dir, "stage1", "upper", "b.txt"), "utf8")).toBe("from-upper\n")
       expect(readFileSync(bytesFile, "utf8").trim()).toBe("21")
-      // Base file is hardlinked into stage1.
-      const baseStat = Bun.file(join(d1, "base", "upper", "a.txt"))
-      expect(baseStat.size).toBe(10)
+      // Base file is hardlinked into stage1 preserving mode.
+      expect(statSync(join(dir, "stage1", "upper", "a.txt")).mode & 0o777).toBe(0o640)
+      expect(statSync(join(dir, "stage1", "upper", "a.txt")).ino).toBe(statSync(join(d1, "base", "upper", "a.txt")).ino)
     },
   )
 })
@@ -293,7 +293,7 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
     },
   )
 
-  test.skipIf(!hasPython || !hasCurl || !hasJq)(
+  test.skipIf(!hasPython || !hasCurl || !hasJq || !NFS_BIN)(
     "full PID 1 launch.sh + agent.py in-pod rollback: survives Tier-1 CoW swap & Tier-2 same-base delta skip without exiting or uploading exit snapshot, and streams S:failed on error",
     async () => {
       const dir = scope.mkTmpDir("sbx-e2e-rb-")
@@ -621,26 +621,28 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
     }
 
     // PR #99: snapshot propagates live zstd failures (invoked once) and launch.sh --in preserves $ROOT across claim env
-    const compBin = join(dir, "comp-fail-bin")
-    const compLog = join(dir, "comp-calls.log")
-    mkdirSync(compBin, { recursive: true })
-    writeFileSync(join(compBin, "zstd"), `#!/usr/bin/env bash\necho "called:$*" >> ${JSON.stringify(compLog)}\necho "called:$*" >&2\nexit 1\n`, { mode: 0o755 })
-    const compSrv = await listenHttp(scope, (req, _b, res) => {
-      const p = new URL(req.url ?? "/", "http://127.0.0.1").pathname
-      if (p === "/health") return void res.writeHead(200).end("ok\n")
-      if (p === "/abort") return void res.writeHead(200).end('{"aborted":true}')
-      return void res.writeHead(404, { "Content-Type": "application/json" }).end('{"error":"not found"}')
-    })
-    const compSb = makeLaunchSandbox(dir, "comp-fail-snap", { stageRuntime: false })
-    writeFileSync(join(compSb.runDir, "sbx-root-ready"), "")
-    writeFileSync(join(compSb.runDir, "sbx-disk-fs"), "ext4\n")
-    writeFileSync(join(compSb.diskDir, "upper", "f.txt"), "payload\n")
-    writeFileSync(join(compSb.nitroDir, "disk-mode"), "ephemeral")
-    writeFileSync(join(compSb.nitroDir, "snapshot-url"), `http://127.0.0.1:${compSrv.port}`)
-    writeFileSync(join(compSb.snapDir, "token"), "tok-comp-fail")
-    const compRes = await runCmd("bash", [LAUNCH_SH, "--snapshot", "s-comp-fail"], { env: { ...compSb.env, PATH: `${compBin}:${compSb.env.PATH ?? "/usr/bin:/bin"}` }, timeoutMs: 8000 })
-    expect(compRes.status).not.toBe(0)
-    expect(readFileSync(compLog, "utf8").trim().split("\n")).toHaveLength(1)
+    if (NFS_BIN) {
+      const compBin = join(dir, "comp-fail-bin")
+      const compLog = join(dir, "comp-calls.log")
+      mkdirSync(compBin, { recursive: true })
+      writeFileSync(join(compBin, "zstd"), `#!/usr/bin/env bash\necho "called:$*" >> ${JSON.stringify(compLog)}\necho "called:$*" >&2\nexit 1\n`, { mode: 0o755 })
+      const compSrv = await listenHttp(scope, (req, _b, res) => {
+        const p = new URL(req.url ?? "/", "http://127.0.0.1").pathname
+        if (p === "/health") return void res.writeHead(200).end("ok\n")
+        if (p === "/abort") return void res.writeHead(200).end('{"aborted":true}')
+        return void res.writeHead(404, { "Content-Type": "application/json" }).end('{"error":"not found"}')
+      })
+      const compSb = makeLaunchSandbox(dir, "comp-fail-snap", { stageRuntime: false })
+      writeFileSync(join(compSb.runDir, "sbx-root-ready"), "")
+      writeFileSync(join(compSb.runDir, "sbx-disk-fs"), "ext4\n")
+      writeFileSync(join(compSb.diskDir, "upper", "f.txt"), "payload\n")
+      writeFileSync(join(compSb.nitroDir, "disk-mode"), "ephemeral")
+      writeFileSync(join(compSb.nitroDir, "snapshot-url"), `http://127.0.0.1:${compSrv.port}`)
+      writeFileSync(join(compSb.snapDir, "token"), "tok-comp-fail")
+      const compRes = await runCmd("bash", [LAUNCH_SH, "--snapshot", "s-comp-fail"], { env: { ...compSb.env, PATH: `${compBin}:${compSb.env.PATH ?? "/usr/bin:/bin"}` }, timeoutMs: 8000 })
+      expect(compRes.status).not.toBe(0)
+      expect(readFileSync(compLog, "utf8").trim().split("\n")).toHaveLength(1)
+    }
 
     const inSb = makeLaunchSandbox(dir, "in-root-preserve", { stageRuntime: false, shims: { simpleChroot: true } })
     writeFileSync(join(inSb.runDir, "sbx-root-ready"), "")

@@ -14,7 +14,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
-const FICLONE_IOCTL: libc::c_ulong = 0x4004_9409;
+const FICLONE_IOCTL: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
 
 pub fn has_xattr_y(path: &Path, attr: &[u8]) -> bool {
     if attr.is_empty() {
@@ -46,18 +46,29 @@ pub fn is_whiteout(path: &Path, st: &libc::stat, whiteout_xattr: &[u8]) -> bool 
 fn copy_xattrs(src: &Path, dst: &Path) {
     let Ok(csrc) = CString::new(src.as_os_str().as_bytes()) else { return };
     let Ok(cdst) = CString::new(dst.as_os_str().as_bytes()) else { return };
-    #[cfg(target_os = "linux")]
-    let need = unsafe { libc::llistxattr(csrc.as_ptr(), std::ptr::null_mut(), 0) };
-    #[cfg(target_os = "macos")]
-    let need = unsafe { libc::listxattr(csrc.as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
-    if need <= 0 {
-        return;
+    let mut names_buf: Vec<u8> = Vec::new();
+    let mut got: isize = 0;
+    for _ in 0..8 {
+        #[cfg(target_os = "linux")]
+        let need = unsafe { libc::llistxattr(csrc.as_ptr(), std::ptr::null_mut(), 0) };
+        #[cfg(target_os = "macos")]
+        let need = unsafe { libc::listxattr(csrc.as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
+        if need <= 0 {
+            return;
+        }
+        names_buf.resize(need as usize, 0);
+        #[cfg(target_os = "linux")]
+        let n = unsafe { libc::llistxattr(csrc.as_ptr(), names_buf.as_mut_ptr().cast(), names_buf.len()) };
+        #[cfg(target_os = "macos")]
+        let n = unsafe { libc::listxattr(csrc.as_ptr(), names_buf.as_mut_ptr().cast(), names_buf.len(), libc::XATTR_NOFOLLOW) };
+        if n >= 0 {
+            got = n;
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+            return;
+        }
     }
-    let mut names_buf = vec![0u8; need as usize];
-    #[cfg(target_os = "linux")]
-    let got = unsafe { libc::llistxattr(csrc.as_ptr(), names_buf.as_mut_ptr().cast(), names_buf.len()) };
-    #[cfg(target_os = "macos")]
-    let got = unsafe { libc::listxattr(csrc.as_ptr(), names_buf.as_mut_ptr().cast(), names_buf.len(), libc::XATTR_NOFOLLOW) };
     if got <= 0 {
         return;
     }
@@ -67,23 +78,37 @@ fn copy_xattrs(src: &Path, dst: &Path) {
             continue;
         }
         let Ok(cname) = CString::new(name) else { continue };
-        #[cfg(target_os = "linux")]
-        let vneed = unsafe { libc::lgetxattr(csrc.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
-        #[cfg(target_os = "macos")]
-        let vneed = unsafe { libc::getxattr(csrc.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0, 0, libc::XATTR_NOFOLLOW) };
-        if vneed < 0 {
-            continue;
-        }
-        let mut val = vec![0u8; vneed as usize];
-        if vneed > 0 {
+        let mut val: Vec<u8> = Vec::new();
+        let mut ok_val = false;
+        for _ in 0..8 {
+            #[cfg(target_os = "linux")]
+            let vneed = unsafe { libc::lgetxattr(csrc.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+            #[cfg(target_os = "macos")]
+            let vneed = unsafe { libc::getxattr(csrc.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0, 0, libc::XATTR_NOFOLLOW) };
+            if vneed < 0 {
+                break;
+            }
+            if vneed == 0 {
+                val.clear();
+                ok_val = true;
+                break;
+            }
+            val.resize(vneed as usize, 0);
             #[cfg(target_os = "linux")]
             let vgot = unsafe { libc::lgetxattr(csrc.as_ptr(), cname.as_ptr(), val.as_mut_ptr().cast(), val.len()) };
             #[cfg(target_os = "macos")]
             let vgot = unsafe { libc::getxattr(csrc.as_ptr(), cname.as_ptr(), val.as_mut_ptr().cast(), val.len(), 0, libc::XATTR_NOFOLLOW) };
-            if vgot < 0 {
-                continue;
+            if vgot >= 0 {
+                val.truncate(vgot as usize);
+                ok_val = true;
+                break;
             }
-            val.truncate(vgot as usize);
+            if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+                break;
+            }
+        }
+        if !ok_val {
+            continue;
         }
         #[cfg(target_os = "linux")]
         unsafe {
@@ -185,6 +210,32 @@ fn try_hardlink(src: &Path, dst: &Path) -> bool {
     fs::hard_link(src, dst).is_ok()
 }
 
+pub(crate) fn copy_reg_nofollow(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut src_f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)?;
+    let mut fst: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(src_f.as_raw_fd(), &mut fst) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (fst.st_mode as libc::mode_t & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "source changed to non-regular file"));
+    }
+    let mut dst_f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)?;
+    if let Err(e) = io::copy(&mut src_f, &mut dst_f) {
+        drop(dst_f);
+        let _ = fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn copy_entry(
     src: &Path,
     dst: &Path,
@@ -220,7 +271,7 @@ fn copy_entry(
                 return Ok(());
             }
         }
-        fs::copy(src, dst)?;
+        copy_reg_nofollow(src, dst)?;
         copy_meta(src, dst, st, false, true);
         return Ok(());
     }
@@ -259,7 +310,7 @@ pub fn merge_layers(
     let mut dir_stats: HashMap<PathBuf, libc::stat> = HashMap::new();
     let mut hardlink_map: HashMap<(u64, u64), PathBuf> = HashMap::new();
     let mut tracked_bytes: HashMap<PathBuf, ((u64, u64), u64)> = HashMap::new();
-    let mut ficlone_supported = cfg!(target_os = "linux");
+    let mut ficlone_supported: bool;
     let opaque_b = opaque_xattr.as_bytes();
     let whiteout_b = whiteout_xattr.as_bytes();
 
@@ -270,6 +321,7 @@ pub fn merge_layers(
         rel_prefix: &[u8],
         layer_tag: u64,
         prefer_link: bool,
+        is_base: bool,
         opaque_b: &[u8],
         whiteout_b: &[u8],
         dir_stats: &mut HashMap<PathBuf, libc::stat>,
@@ -277,11 +329,19 @@ pub fn merge_layers(
         tracked_bytes: &mut HashMap<PathBuf, ((u64, u64), u64)>,
         ficlone_supported: &mut bool,
     ) -> Result<(), String> {
-        let Ok(rd) = fs::read_dir(src_dir) else { return Ok(()) };
-        let mut names: Vec<Vec<u8>> = rd
-            .flatten()
-            .map(|e| e.file_name().as_bytes().to_vec())
-            .collect();
+        let rd = match fs::read_dir(src_dir) {
+            Ok(r) => r,
+            Err(e) if !is_base && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("read_dir {}: {e}", src_dir.display())),
+        };
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for ent_res in rd {
+            match ent_res {
+                Ok(ent) => names.push(ent.file_name().as_bytes().to_vec()),
+                Err(e) if !is_base && e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("readdir {}: {e}", src_dir.display())),
+            }
+        }
         names.sort();
         for name in names {
             let rel = if rel_prefix.is_empty() {
@@ -299,11 +359,19 @@ pub fn merge_layers(
             let name_os = std::ffi::OsStr::from_bytes(&name);
             let src = src_dir.join(name_os);
             let dst = dst_dir.join(name_os);
-            let Ok(st) = lstat_raw(&src) else { continue };
+            let st = match lstat_raw(&src) {
+                Ok(s) => s,
+                Err(e) if !is_base && e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("lstat {}: {e}", src.display())),
+            };
             let fmt = st.st_mode as libc::mode_t & libc::S_IFMT;
             if is_whiteout(&src, &st, whiteout_b) || fmt == libc::S_IFLNK {
                 remove_path_and_track(&dst, tracked_bytes);
-                let _ = copy_entry(&src, &dst, &st, prefer_link, ficlone_supported);
+                match copy_entry(&src, &dst, &st, prefer_link, ficlone_supported) {
+                    Ok(()) => {}
+                    Err(e) if !is_base && e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("copy {} -> {}: {e}", src.display(), dst.display())),
+                }
                 continue;
             }
             if fmt == libc::S_IFDIR {
@@ -329,7 +397,7 @@ pub fn merge_layers(
                     continue;
                 }
                 apply_layer_dir(
-                    &src, &dst, &rel, layer_tag, prefer_link, opaque_b, whiteout_b,
+                    &src, &dst, &rel, layer_tag, prefer_link, is_base, opaque_b, whiteout_b,
                     dir_stats, hardlink_map, tracked_bytes, ficlone_supported,
                 )?;
             } else {
@@ -347,7 +415,7 @@ pub fn merge_layers(
                                 hardlink_map.insert(src_key, dst.clone());
                             }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) if !is_base && e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(format!("copy {} -> {}: {e}", src.display(), dst.display())),
                     }
                 }
@@ -364,16 +432,18 @@ pub fn merge_layers(
     // Immutable base: prefer hardlink (zero data copy, no extra inode/extent overhead).
     if eff_base.is_dir() {
         hardlink_map.clear();
+        ficlone_supported = cfg!(target_os = "linux");
         apply_layer_dir(
-            &eff_base, &out_upper, b"", 0, true, opaque_b, whiteout_b,
+            &eff_base, &out_upper, b"", 0, true, true, opaque_b, whiteout_b,
             &mut dir_stats, &mut hardlink_map, &mut tracked_bytes, &mut ficlone_supported,
         )?;
     }
-    // Mutable upper: prefer FICLONE reflink (safe against concurrent mutations).
+    // Mutable upper: reset ficlone probe per pass so EXDEV on lazy-NFS base never disables FICLONE on XFS upper.
     if eff_upper.is_dir() {
         hardlink_map.clear();
+        ficlone_supported = cfg!(target_os = "linux");
         apply_layer_dir(
-            &eff_upper, &out_upper, b"", 1, false, opaque_b, whiteout_b,
+            &eff_upper, &out_upper, b"", 1, false, false, opaque_b, whiteout_b,
             &mut dir_stats, &mut hardlink_map, &mut tracked_bytes, &mut ficlone_supported,
         )?;
     }

@@ -13,7 +13,7 @@ import type { AgentClaimSessionResult, AgentClaimStreamResult, AgentClient } fro
 import { createAwsServices } from "../src/providers/nitro/aws.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
-import { imageHash, nitroWith, resolveNitroOptions, setInProcessNitroScheduler } from "../src/providers/nitro/index.ts"
+import { imageHash, nitroWith, resolveNitroOptions, SBX_NFS_ABI, setInProcessNitroScheduler } from "../src/providers/nitro/index.ts"
 import { AGENT_NONCE_ANN, s3SnapshotId } from "../src/providers/nitro/types.ts"
 import { generateSelfSignedCa, x509SubjectHash } from "../src/providers/nitro/x509.ts"
 import { fakeNitro } from "./fake-nitro.ts"
@@ -623,6 +623,7 @@ describe("Item 2B: unpackedBytes metadata, disk fit preflight, and ENOSPC fail-f
       const ordRes = await runCmd(NFS_BIN!, ["restore", "--disk", ordDisk, "--direct-json", ordJson, "--phase", "sync"])
       expect(ordRes.status, ordRes.stderr).toBe(0)
       expect(order.indexOf("/delta.tar")).toBeLessThan(order.indexOf("/custom.tar"))
+      expect(readFileSync(join(ordDisk, "upper", "sibling.txt"), "utf8")).toBe("keep")
       expect(readFileSync(join(ordDisk, "upper", "d.txt"), "utf8")).toBe("d")
       expect(readFileSync(join(ordDisk, "upper", "app", "c.txt"), "utf8")).toBe("c")
     },
@@ -752,7 +753,7 @@ describe("Cross-track integration: Seam C (engine -> Nitro warm-standby -> launc
         dataKey: "snapshots/delta-d1.tar.zst", sizeBytes: deltaBlob.length,
         base: { id: "base-d1", dataKey: "snapshots/base-d1.tar.zst", compression: COMP, sizeBytes: baseBlob.length },
         dockerKey: "snapshots/docker-d1.tar.zst", dockerCompression: COMP, dockerSizeBytes: dockerBlob.length,
-        sandbox: "sbx-seam-d", createdAt: new Date().toISOString(),
+        sandbox: "sbx-seam-d", nfsAbi: SBX_NFS_ABI, createdAt: new Date().toISOString(),
       }
       let capturedDirectRestoreJson = ""
       const { sharedProxyClient } = makeStubProxyAndAgentClients()

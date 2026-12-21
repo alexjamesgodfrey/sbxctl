@@ -23,8 +23,8 @@ import { ssh } from "../src/plugins/ssh/index.ts"
 import { createAwsServices, generateEphemeralCa } from "../src/providers/nitro/aws.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
-import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
-import { RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
+import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, SBX_NFS_ABI, SBX_NFS_IMAGE_STEP, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
+import { NFS_ABI, RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import { BASE_SNAPSHOT_ANN, NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
 import { collectProxyPodsByNode, projectPod } from "../src/providers/nitro/scheduling.ts"
@@ -3122,6 +3122,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
                   compression: "zstd",
                   dataKey: "snapshots/snap-wake1.tar.zst",
                   sizeBytes: 1234,
+                  nfsAbi: SBX_NFS_ABI,
                   sandbox: "sbx-api",
                   createdAt: new Date().toISOString(),
                 }),
@@ -3659,10 +3660,10 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       const initSnapId = "sbx-rb-init-1"
       const crossBaseId = "sbx-rb-base-2"
       const manifests = new Map<string, any>([
-        [initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, createdAt: "2026-12-09T00:00:00Z" }],
-        [snapId, { version: 2, id: snapId, kind: "delta", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-delta-2.tar.zst", compression: "zstd", sizeBytes: 2048, base: { id: "sbx-rb-base-1", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192 }, createdAt: "2026-12-09T00:00:00Z" }],
-        [crossBaseId, { version: 2, id: crossBaseId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-2.tar.zst", compression: "zstd", sizeBytes: 8192, createdAt: "2026-12-09T00:00:00Z" }],
-        ["snap-wrong-arch", { version: 2, id: "snap-wrong-arch", kind: "base", image: h.imgUri, arch: "amd64", dataKey: "snapshots/amd64.tar.zst", compression: "zstd", sizeBytes: 1024, createdAt: "2026-12-09T00:00:00Z" }],
+        [initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }],
+        [snapId, { version: 2, id: snapId, kind: "delta", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-delta-2.tar.zst", compression: "zstd", sizeBytes: 2048, nfsAbi: SBX_NFS_ABI, base: { id: "sbx-rb-base-1", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192 }, createdAt: "2026-12-09T00:00:00Z" }],
+        [crossBaseId, { version: 2, id: crossBaseId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-2.tar.zst", compression: "zstd", sizeBytes: 8192, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }],
+        ["snap-wrong-arch", { version: 2, id: "snap-wrong-arch", kind: "base", image: h.imgUri, arch: "amd64", dataKey: "snapshots/amd64.tar.zst", compression: "zstd", sizeBytes: 1024, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }],
       ])
       const origFetch = h.transport.fetch!
       const transport: NitroTransport = {
@@ -3679,7 +3680,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       await Effect.runPromise(service.validateRestoreSnapshot!(s3SnapshotId(initSnapId)))
       manifests.delete(initSnapId)
       expect(Exit.isFailure(await Effect.runPromiseExit(service.validateRestoreSnapshot!(s3SnapshotId(initSnapId))))).toBe(true)
-      manifests.set(initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, createdAt: "2026-12-09T00:00:00Z" })
+      manifests.set(initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" })
       expect(Exit.isFailure(await Effect.runPromiseExit(service.validateRestoreSnapshot!(diskSnapshotId("sbx-old-disk"))))).toBe(true)
 
       const inst = await Effect.runPromise(service.create(pr5Req(h, "sbx-rb-fast", "H4sIAAAAAAAA/init", { image: { snapshot: s3SnapshotId(initSnapId) } }), { announceBuild: () => {} }))
@@ -3772,7 +3773,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       } as SharedProxyClient
 
       const restoreSnapId = "snap-cs-restore-1"
-      const restoreManifest = { version: 2, kind: "delta", id: restoreSnapId, image: h.imgUri, arch: "arm64", compression: "zstd", dataKey: "snapshots/cs-delta.tar.zst", sizeBytes: 1024, base: { id: "base-cs-1", dataKey: "snapshots/cs-base.tar.zst", compression: "zstd", sizeBytes: 4096 }, createdAt: new Date().toISOString() }
+      const restoreManifest = { version: 2, kind: "delta", id: restoreSnapId, image: h.imgUri, arch: "arm64", compression: "zstd", dataKey: "snapshots/cs-delta.tar.zst", sizeBytes: 1024, nfsAbi: SBX_NFS_ABI, base: { id: "base-cs-1", dataKey: "snapshots/cs-base.tar.zst", compression: "zstd", sizeBytes: 4096 }, createdAt: new Date().toISOString() }
       const origFetch = h.transport.fetch!
       const service = await provideSvc(h, {
         ...h.transport, sharedProxyClient: wrappedProxyClient, agentClient: realClient,
@@ -3968,7 +3969,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     const h = await makePr5Harness({ sharedNamespace: "sbx-system" })
     try {
       const snapId = "snap-rb-pr100"
-      const manifest = { version: 2, id: snapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-pr100.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z" }
+      const manifest = { version: 2, id: snapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-pr100.tar.zst", compression: "zstd", sizeBytes: 4096, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }
       const origFetch = h.transport.fetch!
       let failDeleteSessionOnce = false
       const baseProxy = h.transport.sharedProxyClient!
@@ -4032,7 +4033,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     try {
       const snapId = "snap-rb-cert-pin"
       const expectedCert = "ab".repeat(32)
-      const manifest = { version: 2, id: snapId, kind: "base", image: hPin.imgUri, arch: "arm64", dataKey: "snapshots/rb-pin.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z" }
+      const manifest = { version: 2, id: snapId, kind: "base", image: hPin.imgUri, arch: "arm64", dataKey: "snapshots/rb-pin.tar.zst", compression: "zstd", sizeBytes: 4096, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }
       const origFetchPin = hPin.transport.fetch!
       const seenTargets: AgentTarget[] = []
       const baseAgent = hPin.transport.agentClient!
@@ -4296,7 +4297,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       const peerKey = "snapshots/preview-base.tar.zst"
       const baseManifest = {
         version: 2, id: baseSnapId, kind: "base", image: h.imgUri, arch: "arm64",
-        dataKey: peerKey, compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z",
+        dataKey: peerKey, compression: "zstd", sizeBytes: 4096, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z",
       }
       const edgeCa = generateEphemeralCa("preview-edge-ca")
       const previewSecrets = new Map<string, Record<string, string>>([
@@ -4498,5 +4499,54 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     } finally {
       h.cleanup()
     }
+  })
+
+  test("rolling upgrade: derives SBX_NFS_IMAGE_STEP only when S3 manifest or legacy PVC lacks current nfsAbi", async () => {
+    const { fake, service } = await makeService()
+    const bucket = fake.s3Buckets.get("sbx-snapshots-123456789012-us-west-2")!
+    const oldImg = "123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:pre-v2"
+    bucket.set("snapshots/old-s3.json", JSON.stringify({
+      version: 2, kind: "base", id: "old-s3", image: oldImg, arch: "arm64",
+      compression: "zstd", dataKey: "snapshots/old-s3.tar.zst", sizeBytes: 12, createdAt: "2026-12-01T00:00:00Z",
+    }))
+    bucket.set("snapshots/cur-s3.json", JSON.stringify({
+      version: 2, kind: "base", id: "cur-s3", image: oldImg, arch: "arm64",
+      compression: "zstd", dataKey: "snapshots/cur-s3.tar.zst", sizeBytes: 12, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-01T00:00:00Z",
+    }))
+
+    // S3 manifest with current nfsAbi builds nothing.
+    const curWoken = await create(service, { name: "sbx-cur-s3", image: { snapshot: s3SnapshotId("cur-s3") } })
+    expect(fake.dockerBuilds).toHaveLength(0)
+    expect(fake.the("pod", "sbx-cur-s3")!.spec.containers[0].image).toBe(oldImg)
+    await run(curWoken.terminate)
+
+    // Pre-upgrade S3 manifest without nfsAbi derives SBX_NFS_IMAGE_STEP.
+    const oldWoken = await create(service, { name: "sbx-old-s3", image: { snapshot: s3SnapshotId("old-s3") } })
+    expect(fake.dockerBuilds).toHaveLength(1)
+    expect(fake.dockerBuilds[0]!.dockerfile).toContain(SBX_NFS_IMAGE_STEP.commands[0]!.slice(0, 24))
+    expect(fake.the("pod", "sbx-old-s3")!.spec.containers[0].image).not.toBe(oldImg)
+    await run(oldWoken.terminate)
+
+    // Legacy PVC annotated with current NFS_ABI builds nothing.
+    fake.objects.set("pvc/sbx/sbx-cur-pvc", {
+      kind: "PersistentVolumeClaim",
+      metadata: { name: "sbx-cur-pvc", namespace: "sbx", annotations: { "sbxctl.dev/image": oldImg, "sbxctl.dev/arch": "arm64", [NFS_ABI]: SBX_NFS_ABI } },
+      spec: {},
+    })
+    const curPvcWoken = await create(service, { name: "sbx-cur-pvc", image: { snapshot: diskSnapshotId("sbx-cur-pvc") } })
+    expect(fake.dockerBuilds).toHaveLength(1)
+    await run(curPvcWoken.terminate)
+
+    // Legacy PVC without NFS_ABI derives SBX_NFS_IMAGE_STEP (unique base URI so a new build runs).
+    const oldPvcImg = "123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:pre-v2-pvc"
+    fake.objects.set("pvc/sbx/sbx-old-pvc", {
+      kind: "PersistentVolumeClaim",
+      metadata: { name: "sbx-old-pvc", namespace: "sbx", annotations: { "sbxctl.dev/image": oldPvcImg, "sbxctl.dev/arch": "arm64" } },
+      spec: {},
+    })
+    const oldPvcWoken = await create(service, { name: "sbx-old-pvc", image: { snapshot: diskSnapshotId("sbx-old-pvc") } })
+    expect(fake.dockerBuilds).toHaveLength(2)
+    expect(fake.the("pod", "sbx-old-pvc")!.spec.containers[0].image).not.toBe(oldPvcImg)
+    await run(oldPvcWoken.terminate)
   })
 })

@@ -1,74 +1,137 @@
 //! Internal path, metadata, and attribute helpers plus `sbx-nfs sync-ca`.
 
 use crate::plan::{load_json_dict, lstat_raw};
-use std::ffi::CString;
+use std::collections::VecDeque;
+use std::ffi::{CString, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn normalize_lex(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut segs: Vec<OsString> = Vec::new();
     for c in path.components() {
         match c {
+            Component::RootDir => {
+                has_root = true;
+                segs.clear();
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push(c.as_os_str());
+                if let Some(last) = segs.last() {
+                    if last != ".." {
+                        segs.pop();
+                    } else if !has_root {
+                        segs.push(OsString::from(".."));
+                    }
+                } else if !has_root {
+                    segs.push(OsString::from(".."));
                 }
             }
-            other => out.push(other.as_os_str()),
+            Component::Normal(s) => segs.push(s.to_os_string()),
+            Component::Prefix(p) => segs.push(p.as_os_str().to_os_string()),
         }
     }
+    let mut out = PathBuf::new();
+    if has_root {
+        out.push("/");
+    }
+    for s in segs {
+        out.push(s);
+    }
     if out.as_os_str().is_empty() {
-        PathBuf::from("/")
+        if has_root { PathBuf::from("/") } else { PathBuf::from(".") }
     } else {
         out
     }
 }
 
-/// Resolve symlinks along existing prefixes while preserving non-existent trailing segments
-/// (matching Python's `os.path.realpath`).
-pub fn realpath_lex(path: &Path) -> PathBuf {
+/// Resolve symlinks left-to-right (including dangling symlinks and `..` segments),
+/// returning `Err` on symlink loops (>40 hops). Matches Python's `posixpath._joinrealpath`.
+pub fn realpath_lex_checked(path: &Path) -> Result<PathBuf, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
     };
-    let mut cur = abs.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(real) = fs::canonicalize(cur) {
-            let mut out = real;
-            for seg in tail.into_iter().rev() {
-                out.push(seg);
-            }
-            return normalize_lex(&out);
-        }
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        match cur.parent() {
-            Some(p) if p != cur => cur = p,
-            _ => return normalize_lex(&abs),
+    let mut resolved = PathBuf::from("/");
+    let mut rest: VecDeque<OsString> = VecDeque::new();
+    for c in abs.components() {
+        match c {
+            Component::RootDir => {}
+            Component::CurDir => {}
+            Component::ParentDir => rest.push_back(OsString::from("..")),
+            Component::Normal(s) => rest.push_back(s.to_os_string()),
+            Component::Prefix(p) => rest.push_back(p.as_os_str().to_os_string()),
         }
     }
+    let mut hops = 0u32;
+    while let Some(seg) = rest.pop_front() {
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            resolved.pop();
+            continue;
+        }
+        let cand = resolved.join(&seg);
+        match fs::symlink_metadata(&cand) {
+            Ok(md) if md.file_type().is_symlink() => {
+                if hops >= 40 {
+                    return Err(format!("symlink loop resolving {}", path.display()));
+                }
+                hops += 1;
+                let target = fs::read_link(&cand).map_err(|e| format!("read_link {}: {e}", cand.display()))?;
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                let mut push_front: Vec<OsString> = Vec::new();
+                for tc in target.components() {
+                    match tc {
+                        Component::RootDir | Component::CurDir => {}
+                        Component::ParentDir => push_front.push(OsString::from("..")),
+                        Component::Normal(s) => push_front.push(s.to_os_string()),
+                        Component::Prefix(p) => push_front.push(p.as_os_str().to_os_string()),
+                    }
+                }
+                for item in push_front.into_iter().rev() {
+                    rest.push_front(item);
+                }
+            }
+            _ => {
+                resolved = cand;
+            }
+        }
+    }
+    Ok(normalize_lex(&resolved))
+}
+
+/// Resolve symlinks along existing prefixes while preserving non-existent trailing segments
+/// (matching Python's `os.path.realpath`).
+pub fn realpath_lex(path: &Path) -> PathBuf {
+    realpath_lex_checked(path).unwrap_or_else(|_| normalize_lex(path))
 }
 
 pub fn resolve_target_dir(base_dir: &Path, raw_target: &str) -> Result<PathBuf, String> {
-    let base_real = realpath_lex(base_dir);
+    let base_real = realpath_lex_checked(base_dir)?;
     let clean = raw_target.trim();
     if clean.is_empty() || clean == "/" || clean == "." {
         return Ok(base_real);
     }
-    let joined_abs = normalize_lex(&base_real.join(clean.trim_start_matches('/')));
+    let rel = clean.trim_start_matches('/');
+    if Path::new(rel).components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("targetDir must not contain '..': {raw_target}"));
+    }
+    let joined_abs = normalize_lex(&base_real.join(rel));
     if joined_abs != base_real && !joined_abs.starts_with(&base_real) {
         return Err(format!("targetDir escapes root: {raw_target}"));
     }
-    let joined_real = realpath_lex(&joined_abs);
+    let joined_real = realpath_lex_checked(&joined_abs)?;
     if joined_real != base_real && !joined_real.starts_with(&base_real) {
         return Err(format!("targetDir escapes root via symlink: {raw_target}"));
     }
@@ -113,7 +176,8 @@ pub fn copy_prefix_attrs(fb_root: &Path, rel_prefix: &str, lazy_base: &Path, eag
     {
         cur_rel.push(seg);
         let dst = fb_root.join(&cur_rel);
-        if !dst.is_dir() {
+        let Ok(dst_st) = lstat_raw(&dst) else { break };
+        if (dst_st.st_mode as libc::mode_t & libc::S_IFMT) != libc::S_IFDIR {
             break;
         }
         for sr in [lazy_base, eager_base, Path::new("/")] {
@@ -163,10 +227,8 @@ fn write_atomic_nofollow_0644(root_real: &Path, dst: &Path, content: &str) -> Re
             Ok(mut f) => {
                 let res = (|| -> std::io::Result<()> {
                     f.write_all(content.as_bytes())?;
+                    unsafe { libc::fchmod(f.as_raw_fd(), 0o644); }
                     drop(f);
-                    if let Ok(ct) = CString::new(tmp.as_os_str().as_bytes()) {
-                        unsafe { libc::chmod(ct.as_ptr(), 0o644); }
-                    }
                     fs::rename(&tmp, dst)
                 })();
                 if let Err(e) = res {
@@ -218,7 +280,7 @@ fn split_pem_certs(pem: &str) -> Vec<String> {
     certs
 }
 
-fn strip_egress_block(raw: &str) -> String {
+pub(crate) fn strip_egress_block(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(b_pos) = rest.find("# BEGIN sbx-nitro-egress") {
@@ -239,6 +301,7 @@ fn strip_egress_block(raw: &str) -> String {
             out.push('\n');
             rest = &after_begin[next..];
         } else {
+            out.push_str(after_begin);
             rest = "";
         }
     }
@@ -254,11 +317,10 @@ pub fn run_sync_ca(args: &[String]) -> Result<(), (i32, String)> {
     let src = args.get(1).map(String::as_str).unwrap_or("");
     let pre_hash = args.get(2).map(String::as_str).unwrap_or("").trim().to_ascii_lowercase();
 
-    let root_real = realpath_lex(root);
+    let root_real = realpath_lex_checked(root).map_err(|_| (2, String::new()))?;
     let root_abs = normalize_lex(root);
     let in_root = |p: &Path| {
-        let r = realpath_lex(p);
-        r == root_real || r.starts_with(&root_real)
+        realpath_lex_checked(p).is_ok_and(|r| r == root_real || r.starts_with(&root_real))
     };
     let has_escape = |p: &Path, check_leaf: bool| -> bool {
         let cur = normalize_lex(p);

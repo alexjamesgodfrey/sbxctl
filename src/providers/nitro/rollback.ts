@@ -7,6 +7,7 @@ import { AgentRequestError, AgentUnavailableError, SharedProxyError } from "./ag
 import type { AwsServices } from "./aws.ts"
 import { createBootStream } from "./claim.ts"
 import type { K8sClient } from "./k8s.ts"
+import { SBX_NFS_ABI } from "./nfs-image.ts"
 import { BASE_SNAPSHOT_ANN, type NitroSchedulerClient } from "./scheduler.ts"
 import {
   buildNodeProxySessionPayload,
@@ -203,6 +204,7 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
       token: snapshotToken,
       exitId,
       lifetimeSeconds: remainingLifetimeSeconds,
+      nfsAbi: SBX_NFS_ABI,
       restore: manifest,
     })
     const nodePayload = needsNodeProxy

@@ -9,7 +9,6 @@ use crate::pack::{
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -236,7 +235,7 @@ async fn finish_upload_part(
 async fn put_bytes_with_retry(
     client: &reqwest::Client,
     url: &str,
-    data: Vec<u8>,
+    data: &[u8],
     content_type: &str,
     timeout: Duration,
     expect_etag: bool,
@@ -253,7 +252,7 @@ async fn put_bytes_with_retry(
         for (k, v) in extra_headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        req = req.body(data.clone());
+        req = req.body(data.to_vec());
         match req.send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
@@ -361,7 +360,8 @@ fn proxy_upload_blocking(
     }
     let (st, body) = writer.finish().map_err(|e| format!("PUT /upload finish failed: {e}"))?;
     if !(200..300).contains(&st) {
-        return Err(format!("PUT /upload returned HTTP {st}: {}", &body[..body.len().min(250)]));
+        let snippet: String = body.chars().take(250).collect();
+        return Err(format!("PUT /upload returned HTTP {st}: {snippet}"));
     }
     Ok(total)
 }
@@ -369,6 +369,8 @@ fn proxy_upload_blocking(
 enum LocalWtResult {
     Ok(u64),
     Empty,
+    /// Unrecoverable source reader I/O failure (must not fall back to partial upload).
+    ReadError(String),
     /// Failed while the entire stream read so far fits in `replay_buf` (transparent S3 fallback).
     Fallback { replay: Vec<u8>, eof: bool, reason: String },
     /// Failed after exceeding `part_size_bytes` replay budget (caller must exit 75).
@@ -383,11 +385,13 @@ fn try_local_write_through_blocking(
     timeout: Duration,
 ) -> LocalWtResult {
     let mut tmp = vec![0u8; STREAM_CHUNK];
-    // Read first non-empty chunk first so we never open a PUT for an empty stream.
-    let first_n = match read_src_chunk(reader, &mut tmp) {
+    let first_cap = STREAM_CHUNK.min(part_size_bytes.max(1));
+    // Read first non-empty chunk bounded by `part_size_bytes` so we never open a PUT for an empty
+    // stream or overflow the replay budget on the initial read.
+    let first_n = match read_src_chunk(reader, &mut tmp[..first_cap]) {
         Ok(0) => return LocalWtResult::Empty,
         Ok(n) => n,
-        Err(e) => return LocalWtResult::Fallback { replay: Vec::new(), eof: true, reason: format!("stdin read: {e}") },
+        Err(e) => return LocalWtResult::ReadError(format!("stdin read: {e}")),
     };
 
     let mut replay = Vec::with_capacity(part_size_bytes.min(STREAM_CHUNK * 4));
@@ -400,7 +404,13 @@ fn try_local_write_through_blocking(
 
     let put_parsed = match parse_http_url(cache_put_url) {
         Ok(u) => u,
-        Err(e) => return LocalWtResult::Fallback { replay, eof: false, reason: e },
+        Err(e) => {
+            return if replay_active {
+                LocalWtResult::Fallback { replay, eof: false, reason: e }
+            } else {
+                LocalWtResult::RetrySyncS3(e)
+            };
+        }
     };
     let mut writer = match open_chunked_put(
         &put_parsed,
@@ -410,7 +420,11 @@ fn try_local_write_through_blocking(
     ) {
         Ok(w) => w,
         Err((_, e)) => {
-            return LocalWtResult::Fallback { replay, eof: false, reason: e };
+            return if replay_active {
+                LocalWtResult::Fallback { replay, eof: false, reason: e }
+            } else {
+                LocalWtResult::RetrySyncS3(e)
+            };
         }
     };
 
@@ -432,11 +446,7 @@ fn try_local_write_through_blocking(
             }
             Ok(n) => n,
             Err(e) => {
-                return if replay_active {
-                    LocalWtResult::Fallback { replay, eof: false, reason: format!("stdin read: {e}") }
-                } else {
-                    LocalWtResult::RetrySyncS3(format!("stdin read failed: {e}"))
-                };
+                return LocalWtResult::ReadError(format!("stdin read: {e}"));
             }
         };
         total += n as u64;
@@ -461,7 +471,8 @@ fn try_local_write_through_blocking(
     match writer.finish() {
         Ok((200 | 201, _)) => LocalWtResult::Ok(total),
         Ok((st, body)) => {
-            let msg = format!("local PUT returned HTTP {st}: {}", &body[..body.len().min(250)]);
+            let snippet: String = body.chars().take(250).collect();
+            let msg = format!("local PUT returned HTTP {st}: {snippet}");
             if replay_active {
                 LocalWtResult::Fallback { replay, eof, reason: msg }
             } else {
@@ -531,6 +542,8 @@ pub(crate) async fn run_upload_stream(
         return Err((1, "empty snapshot token file".into()));
     }
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(Duration::from_secs(5))
         .pool_max_idle_per_host(args.workers.max(4))
         .build()
@@ -586,6 +599,10 @@ pub(crate) async fn run_upload_stream(
                     LocalWtResult::Empty => {
                         abort_part_best_effort(&client, &args.url, &token, &args.snap_id, &args.part).await;
                         return Err((1, "empty snapshot upload".into()));
+                    }
+                    LocalWtResult::ReadError(reason) => {
+                        abort_part_best_effort(&client, &args.url, &token, &args.snap_id, &args.part).await;
+                        return Err((1, reason));
                     }
                     LocalWtResult::Fallback { replay, eof, reason } => {
                         eprintln!("sbx: local blob-cache write-through failed ({reason}), falling back to S3");
@@ -679,7 +696,7 @@ pub(crate) async fn run_upload_stream(
             }
         }
         let sz = first_chunk.len() as u64;
-        match put_bytes_with_retry(&client, put_url, first_chunk.clone(), &ct, timeout, false, 3, &extra_hdrs).await {
+        match put_bytes_with_retry(&client, put_url, &first_chunk, &ct, timeout, false, 3, &extra_hdrs).await {
             Ok((_, retries)) => {
                 let mut fin = serde_json::Map::new();
                 fin.insert("sizeBytes".into(), json!(sz));
@@ -753,174 +770,224 @@ pub(crate) async fn run_upload_stream(
         .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_str()?.to_string())))
         .collect();
 
+    struct FallbackState {
+        s3_reachable: bool,
+        fell_back: bool,
+        parts: Vec<Arc<Vec<u8>>>,
+    }
+
     let sem = Arc::new(Semaphore::new(args.workers.max(1)));
-    let s3_reachable = Arc::new(AtomicBool::new(false));
-    let fallback_parts = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let fb_state = Arc::new(Mutex::new(FallbackState {
+        s3_reachable: false,
+        fell_back: false,
+        parts: Vec::new(),
+    }));
     let mut join_set: JoinSet<(u32, Result<(String, usize), String>)> = JoinSet::new();
     let mut total_bytes = (part1.len() + carry.len()) as u64;
     let mut total_retries = 0usize;
     let mut uploaded_parts: Vec<(u32, String)> = Vec::new();
+    let mut next_pnum: u32 = 2;
 
-    macro_rules! ensure_part_url {
-        ($pnum:expr) => {{
-            if !part_urls.contains_key(&$pnum) {
-                let mq = format!("/presign/upload/parts?id={q_id}&part={}&start={}&count=16", args.part, $pnum);
-                let (mst, more) = sidecar_json(&client, &args.url, &mq, &token, None, Duration::from_secs(15))
-                    .await
-                    .map_err(|e| (1, e))?;
-                let Some(map) = more.get("partUrls").and_then(Value::as_object).filter(|_| mst == 200) else {
-                    return Err((1, format!("POST /presign/upload/parts returned HTTP {mst}: {more}")));
+    let mp_outcome: Result<Option<Vec<Vec<u8>>>, String> = async {
+        macro_rules! get_url {
+            ($pnum:expr) => {{
+                if !part_urls.contains_key(&$pnum) {
+                    let mq = format!("/presign/upload/parts?id={q_id}&part={}&start={}&count=16", args.part, $pnum);
+                    let (mst, more) = sidecar_json(&client, &args.url, &mq, &token, None, Duration::from_secs(15)).await?;
+                    let Some(map) = more.get("partUrls").and_then(Value::as_object).filter(|_| mst == 200) else {
+                        return Err(format!("POST /presign/upload/parts returned HTTP {mst}: {more}"));
+                    };
+                    for (k, v) in map {
+                        if let (Ok(n), Some(u)) = (k.parse::<u32>(), v.as_str()) {
+                            part_urls.insert(n, u.to_string());
+                        }
+                    }
+                }
+                part_urls
+                    .get(&$pnum)
+                    .cloned()
+                    .ok_or_else(|| format!("missing presigned URL for part {}", $pnum))?
+            }};
+        }
+
+        let submit = |js: &mut JoinSet<(u32, Result<(String, usize), String>)>,
+                      pnum: u32,
+                      purl: String,
+                      pdata: Vec<u8>,
+                      permit: tokio::sync::OwnedSemaphorePermit| {
+            let pdata = Arc::new(pdata);
+            {
+                let mut st = fb_state.lock().unwrap();
+                if !st.s3_reachable && !st.fell_back {
+                    st.parts.push(Arc::clone(&pdata));
+                }
+            }
+            let c = client.clone();
+            let ct_c = ct.clone();
+            let fb_c = fb_state.clone();
+            js.spawn(async move {
+                let _p = permit;
+                let res = put_bytes_with_retry(&c, &purl, &pdata, &ct_c, timeout, true, 3, &[]).await;
+                if res.is_ok() {
+                    let mut st = fb_c.lock().unwrap();
+                    if !st.fell_back {
+                        st.s3_reachable = true;
+                        st.parts.clear();
+                    }
+                }
+                (pnum, res)
+            });
+        };
+
+        let p1_url = get_url!(1u32);
+        let p1_perm = sem.clone().acquire_owned().await.map_err(|_| "upload semaphore closed".to_string())?;
+        submit(&mut join_set, 1, p1_url, part1, p1_perm);
+        next_pnum = 2u32;
+
+        let mut failed_err: Option<String> = None;
+
+        macro_rules! handle_done {
+            ($res:expr) => {
+                match $res {
+                    Ok((pnum, Ok((etag, r)))) => {
+                        total_retries += r;
+                        uploaded_parts.push((pnum, etag));
+                    }
+                    Ok((_, Err(e))) => {
+                        failed_err = Some(e);
+                        break;
+                    }
+                    Err(e) => return Err(format!("part join: {e}")),
+                }
+            };
+        }
+
+        loop {
+            while let Some(res) = join_set.try_join_next() {
+                handle_done!(res);
+            }
+            if failed_err.is_some() {
+                break;
+            }
+            // Keep at most 2 buffered parts before S3 reachability is proven (bounds fallback RAM).
+            let gate_wait = {
+                let st = fb_state.lock().unwrap();
+                !st.s3_reachable && st.parts.len() >= 2 && !join_set.is_empty()
+            };
+            if gate_wait {
+                if let Some(res) = join_set.join_next().await {
+                    handle_done!(res);
+                }
+                if failed_err.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if carry.len() >= part_size {
+                let pdata: Vec<u8> = carry.drain(..part_size).collect();
+                let purl = get_url!(next_pnum);
+                let perm = sem.clone().acquire_owned().await.map_err(|_| "upload semaphore closed".to_string())?;
+                submit(&mut join_set, next_pnum, purl, pdata, perm);
+                next_pnum += 1;
+                continue;
+            }
+            if stdin_eof {
+                break;
+            }
+            let rd_c = reader.clone();
+            let more = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; STREAM_CHUNK];
+                let n = read_src_chunk(&rd_c, &mut buf)?;
+                buf.truncate(n);
+                Ok::<_, io::Error>(buf)
+            })
+            .await
+            .map_err(|e| format!("stdin join: {e}"))?
+            .map_err(|e| format!("stdin read: {e}"))?;
+            if more.is_empty() {
+                stdin_eof = true;
+                break;
+            }
+            total_bytes += more.len() as u64;
+            carry.extend_from_slice(&more);
+        }
+
+        if failed_err.is_none() {
+            while carry.len() >= part_size {
+                let gate_wait = {
+                    let st = fb_state.lock().unwrap();
+                    !st.s3_reachable && st.parts.len() >= 2 && !join_set.is_empty()
                 };
-                for (k, v) in map {
-                    if let (Ok(n), Some(u)) = (k.parse::<u32>(), v.as_str()) {
-                        part_urls.insert(n, u.to_string());
+                if gate_wait {
+                    if let Some(res) = join_set.join_next().await {
+                        handle_done!(res);
                     }
-                }
-            }
-            part_urls.get(&$pnum).cloned().ok_or_else(|| (1, format!("missing presigned URL for part {}", $pnum)))?
-        }};
-    }
-
-    let submit = |js: &mut JoinSet<(u32, Result<(String, usize), String>)>,
-                  pnum: u32,
-                  purl: String,
-                  pdata: Vec<u8>,
-                  permit: tokio::sync::OwnedSemaphorePermit| {
-        if !s3_reachable.load(Ordering::Acquire) {
-            fallback_parts.lock().unwrap().push(pdata.clone());
-        }
-        let c = client.clone();
-        let ct_c = ct.clone();
-        let reach = s3_reachable.clone();
-        let fb = fallback_parts.clone();
-        js.spawn(async move {
-            let _p = permit;
-            let res = put_bytes_with_retry(&c, &purl, pdata, &ct_c, timeout, true, 3, &[]).await;
-            if res.is_ok() && !reach.swap(true, Ordering::AcqRel) {
-                fb.lock().unwrap().clear();
-            }
-            (pnum, res)
-        });
-    };
-
-    let p1_url = ensure_part_url!(1u32);
-    let p1_perm = sem.clone().acquire_owned().await.unwrap();
-    submit(&mut join_set, 1, p1_url, part1, p1_perm);
-    let mut next_pnum = 2u32;
-
-    let mut fallback_err: Option<String> = None;
-    let mut fatal_err: Option<String> = None;
-
-    let drain_ready = |js: &mut JoinSet<(u32, Result<(String, usize), String>)>,
-                       uploaded: &mut Vec<(u32, String)>,
-                       retries: &mut usize,
-                       reach: &AtomicBool|
-     -> (Option<String>, Option<String>) {
-        while let Some(res) = js.try_join_next() {
-            match res {
-                Ok((pnum, Ok((etag, r)))) => {
-                    *retries += r;
-                    uploaded.push((pnum, etag));
-                }
-                Ok((_, Err(e))) => {
-                    if !reach.load(Ordering::Acquire) {
-                        return (Some(e), None);
+                    if failed_err.is_some() {
+                        break;
                     }
-                    return (None, Some(e));
+                    continue;
                 }
-                Err(e) => return (None, Some(format!("part join: {e}"))),
+                let pdata: Vec<u8> = carry.drain(..part_size).collect();
+                let purl = get_url!(next_pnum);
+                let perm = sem.clone().acquire_owned().await.map_err(|_| "upload semaphore closed".to_string())?;
+                submit(&mut join_set, next_pnum, purl, pdata, perm);
+                next_pnum += 1;
             }
         }
-        (None, None)
-    };
-
-    loop {
-        let (fe, ft) = drain_ready(&mut join_set, &mut uploaded_parts, &mut total_retries, &s3_reachable);
-        if fe.is_some() || ft.is_some() {
-            fallback_err = fe;
-            fatal_err = ft;
-            break;
-        }
-        if carry.len() >= part_size {
-            let pdata: Vec<u8> = carry.drain(..part_size).collect();
-            let purl = ensure_part_url!(next_pnum);
-            let perm = sem.clone().acquire_owned().await.unwrap();
-            submit(&mut join_set, next_pnum, purl, pdata, perm);
-            next_pnum += 1;
-            continue;
-        }
-        if stdin_eof {
-            break;
-        }
-        let rd_c = reader.clone();
-        let more = tokio::task::spawn_blocking(move || {
-            let mut buf = vec![0u8; STREAM_CHUNK];
-            let n = read_src_chunk(&rd_c, &mut buf)?;
-            buf.truncate(n);
-            Ok::<_, io::Error>(buf)
-        })
-        .await
-        .map_err(|e| (1, format!("stdin join: {e}")))?
-        .map_err(|e| (1, format!("stdin read: {e}")))?;
-        if more.is_empty() {
-            stdin_eof = true;
-            break;
-        }
-        total_bytes += more.len() as u64;
-        carry.extend_from_slice(&more);
-    }
-
-    if fallback_err.is_none() && fatal_err.is_none() {
-        while carry.len() >= part_size {
-            let pdata: Vec<u8> = carry.drain(..part_size).collect();
-            let purl = ensure_part_url!(next_pnum);
-            let perm = sem.clone().acquire_owned().await.unwrap();
-            submit(&mut join_set, next_pnum, purl, pdata, perm);
-            next_pnum += 1;
-        }
-        if !carry.is_empty() {
+        if failed_err.is_none() && !carry.is_empty() {
             let pdata = std::mem::take(&mut carry);
-            let purl = ensure_part_url!(next_pnum);
-            let perm = sem.clone().acquire_owned().await.unwrap();
+            let purl = get_url!(next_pnum);
+            let perm = sem.clone().acquire_owned().await.map_err(|_| "upload semaphore closed".to_string())?;
             submit(&mut join_set, next_pnum, purl, pdata, perm);
         }
-        while let Some(res) = join_set.join_next().await {
-            match res {
-                Ok((pnum, Ok((etag, r)))) => {
-                    total_retries += r;
-                    uploaded_parts.push((pnum, etag));
-                }
-                Ok((_, Err(e))) => {
-                    if !s3_reachable.load(Ordering::Acquire) {
-                        fallback_err = Some(e);
-                    } else {
-                        fatal_err = Some(e);
-                    }
-                    break;
-                }
-                Err(e) => {
-                    fatal_err = Some(format!("part join: {e}"));
-                    break;
-                }
+        if failed_err.is_none() {
+            while let Some(res) = join_set.join_next().await {
+                handle_done!(res);
             }
         }
-    }
 
-    if fallback_err.is_some() && !s3_reachable.load(Ordering::Acquire) {
-        join_set.abort_all();
-        while join_set.join_next().await.is_some() {}
-        abort_part_best_effort(&client, &args.url, &token, &args.snap_id, &args.part).await;
-        let mut buffered = std::mem::take(&mut *fallback_parts.lock().unwrap());
-        if !carry.is_empty() {
-            buffered.push(carry);
+        if let Some(err) = failed_err {
+            // Atomically check reachability and claim fallback buffers BEFORE calling abort_all(),
+            // so a racing worker finishing during abort cannot clear Parts 1..N.
+            let taken = {
+                let mut st = fb_state.lock().unwrap();
+                if !st.s3_reachable {
+                    st.fell_back = true;
+                    Some(std::mem::take(&mut st.parts))
+                } else {
+                    None
+                }
+            };
+            if let Some(arc_parts) = taken {
+                let mut buffered: Vec<Vec<u8>> = arc_parts
+                    .into_iter()
+                    .map(|p| Arc::try_unwrap(p).unwrap_or_else(|a| (*a).clone()))
+                    .collect();
+                if !carry.is_empty() {
+                    buffered.push(std::mem::take(&mut carry));
+                }
+                return Ok(Some(buffered));
+            }
+            return Err(err);
         }
-        return do_proxy(buffered, !stdin_eof, 0).await;
+        Ok(None)
     }
-    if let Some(err) = fatal_err.or(fallback_err) {
-        join_set.abort_all();
-        while join_set.join_next().await.is_some() {}
-        abort_part_best_effort(&client, &args.url, &token, &args.snap_id, &args.part).await;
-        return Err((1, err));
+    .await;
+
+    match mp_outcome {
+        Ok(Some(buffered)) => {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            abort_part_best_effort(&client, &args.url, &token, &args.snap_id, &args.part).await;
+            return do_proxy(buffered, !stdin_eof, 0).await;
+        }
+        Err(err) => {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            abort_part_best_effort(&client, &args.url, &token, &args.snap_id, &args.part).await;
+            return Err((1, err));
+        }
+        Ok(None) => {}
     }
 
     uploaded_parts.sort_by_key(|(p, _)| *p);

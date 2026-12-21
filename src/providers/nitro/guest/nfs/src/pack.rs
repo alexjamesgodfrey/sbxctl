@@ -622,12 +622,23 @@ unsafe fn sys_lgetxattr(p: *const libc::c_char, n: *const libc::c_char, v: *mut 
 
 fn read_xattrs(path: &Path) -> Vec<XattrEntry> {
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else { return Vec::new() };
-    let need = unsafe { sys_llistxattr(cpath.as_ptr(), std::ptr::null_mut(), 0) };
-    if need <= 0 {
-        return Vec::new();
+    let mut list_buf: Vec<u8> = Vec::new();
+    let mut got: isize = 0;
+    for _ in 0..8 {
+        let need = unsafe { sys_llistxattr(cpath.as_ptr(), std::ptr::null_mut(), 0) };
+        if need <= 0 {
+            return Vec::new();
+        }
+        list_buf.resize(need as usize, 0);
+        let n = unsafe { sys_llistxattr(cpath.as_ptr(), list_buf.as_mut_ptr().cast(), list_buf.len()) };
+        if n >= 0 {
+            got = n;
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+            return Vec::new();
+        }
     }
-    let mut list_buf = vec![0u8; need as usize];
-    let got = unsafe { sys_llistxattr(cpath.as_ptr(), list_buf.as_mut_ptr().cast(), list_buf.len()) };
     if got <= 0 {
         return Vec::new();
     }
@@ -651,17 +662,31 @@ fn read_xattrs(path: &Path) -> Vec<XattrEntry> {
             continue;
         }
         let Ok(cname) = CString::new(raw_name) else { continue };
-        let vneed = unsafe { sys_lgetxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
-        if vneed < 0 || vneed > u16::MAX as isize {
-            continue;
-        }
-        let mut value = vec![0u8; vneed as usize];
-        if vneed > 0 {
-            let vgot = unsafe { sys_lgetxattr(cpath.as_ptr(), cname.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
-            if vgot < 0 {
-                continue;
+        let mut value: Vec<u8> = Vec::new();
+        let mut ok_val = false;
+        for _ in 0..8 {
+            let vneed = unsafe { sys_lgetxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+            if vneed < 0 || vneed > u16::MAX as isize {
+                break;
             }
-            value.truncate(vgot as usize);
+            if vneed == 0 {
+                value.clear();
+                ok_val = true;
+                break;
+            }
+            value.resize(vneed as usize, 0);
+            let vgot = unsafe { sys_lgetxattr(cpath.as_ptr(), cname.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+            if vgot >= 0 {
+                value.truncate(vgot as usize);
+                ok_val = true;
+                break;
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+                break;
+            }
+        }
+        if !ok_val {
+            continue;
         }
         entries.push(XattrEntry { name_index, suffix: suffix.to_vec(), value });
     }
@@ -787,10 +812,10 @@ impl TreeBuilder {
         idx
     }
 
-    fn read_dir_names(&self, dir_path: &Path) -> Result<Vec<Vec<u8>>, String> {
+    fn read_dir_names(&self, dir_path: &Path, is_base: bool) -> Result<Vec<Vec<u8>>, String> {
         let rd = match fs::read_dir(dir_path) {
             Ok(r) => r,
-            Err(e) if self.live && is_transient_live_err(&e) => return Ok(Vec::new()),
+            Err(e) if !is_base && self.live && is_transient_live_err(&e) => return Ok(Vec::new()),
             Err(e) => return Err(format!("read_dir {}: {e}", dir_path.display())),
         };
         let mut names = Vec::new();
@@ -802,7 +827,7 @@ impl TreeBuilder {
                         names.push(b);
                     }
                 }
-                Err(e) if self.live && is_transient_live_err(&e) => continue,
+                Err(e) if !is_base && self.live && is_transient_live_err(&e) => continue,
                 Err(e) => return Err(format!("readdir entry {}: {e}", dir_path.display())),
             }
         }
@@ -818,10 +843,10 @@ impl TreeBuilder {
     ) -> Result<(), String> {
         let mut names = Vec::new();
         if let Some(bd) = base_dir {
-            names.extend(self.read_dir_names(bd)?);
+            names.extend(self.read_dir_names(bd, true)?);
         }
         if let Some(ud) = upper_dir {
-            names.extend(self.read_dir_names(ud)?);
+            names.extend(self.read_dir_names(ud, false)?);
         }
         names.sort();
         names.dedup();
@@ -836,7 +861,8 @@ impl TreeBuilder {
             let upper_st = match upper_path.as_ref() {
                 Some(up) => match lstat_path(up) {
                     Ok(s) => Some(s),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound || (self.live && is_transient_live_err(&e)) => None,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) if self.live && is_transient_live_err(&e) => continue,
                     Err(e) => return Err(format!("lstat {}: {e}", up.display())),
                 },
                 None => None,
@@ -853,9 +879,15 @@ impl TreeBuilder {
                     let bc = if is_opaque {
                         None
                     } else {
-                        base_path.as_ref().filter(|bp| {
-                            lstat_path(bp).is_ok_and(|bs| (bs.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR)
-                        }).cloned()
+                        match base_path.as_ref() {
+                            Some(bp) => match lstat_path(bp) {
+                                Ok(bs) if (bs.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR => Some(bp.clone()),
+                                Ok(_) => None,
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                                Err(e) => return Err(format!("lstat {}: {e}", bp.display())),
+                            },
+                            None => None,
+                        }
                     };
                     (up.clone(), us, FileSource::Upper, bc, Some(up.clone()), false)
                 } else {
@@ -865,7 +897,7 @@ impl TreeBuilder {
                 let Some(bp) = base_path.as_ref() else { continue };
                 let bs = match lstat_path(bp) {
                     Ok(s) => s,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound || (self.live && is_transient_live_err(&e)) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(format!("lstat {}: {e}", bp.display())),
                 };
                 let base_is_wo = crate::merge::is_whiteout(bp, &bs, &self.whiteout_xattr);
@@ -1683,7 +1715,12 @@ pub fn run_pack_with_sink(
                     };
                     match open_reg_under_root(fd, rel) {
                         Ok(f) => Ok(Some(f)),
-                        Err(e) if is_live && (is_transient_live_err(&e) || matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::ENXIO))) => {
+                        Err(e)
+                            if source == FileSource::Upper
+                                && is_live
+                                && (is_transient_live_err(&e)
+                                    || matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::ENXIO))) =>
+                        {
                             drops.push(ino_idx);
                             Ok(None)
                         }
@@ -1736,8 +1773,10 @@ pub fn run_pack_with_sink(
                             let mut buf = Vec::new();
                             read_up_to(&mut f, &mut buf, chunk_size).map_err(|e| format!("read {}: {e}", rel.display()))?;
                             if buf.is_empty() { break; }
+                            let is_last = buf.len() < chunk_size;
                             total_read += buf.len() as u64;
                             send(seq, buf, WorkKind::SingleChunk { ino_idx })?;
+                            if is_last { break; }
                         }
                         updates.push((ino_idx, total_read));
                     }

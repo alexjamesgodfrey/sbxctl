@@ -200,10 +200,12 @@ _sbx_build_lowerdir() {
 }
 
 _sbx_direct_has_sync() {
-  local direct_json="$1" lb=""
+  local direct_json="$1" lb="" rc=0
   [ -s "$direct_json" ] || return 1
   lb=$(_sbx_layer_bin 2>/dev/null || true)
-  [ -n "$lb" ] && [ -x "$lb" ] && "$lb" restore --has-sync --direct-json "$direct_json" 2>/dev/null
+  [ -n "$lb" ] && [ -x "$lb" ] || return 0
+  "$lb" restore --has-sync --direct-json "$direct_json" 2>/dev/null || rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -ge 2 ]
 }
 
 _sbx_required_disk_bytes() {
@@ -421,7 +423,7 @@ _sbx_do_rollback() {
     [ -f "${stage_dir}/${nf}" ] && { _sbx_atomic_stage_file "${stage_dir}/${nf}" "${NITRO_DIR}/${nf}" || { _sbx_rollback_fail "failed updating $nf"; return 1; }; }
   done
   _sbx_hup_lazy_mounts
-  if [ "$tier1_ok" = "1" ] && [ "${tier1_mode:-}" = "delta" ] && [ -s "${SNAPSHOT_DIR}/direct-restore.json" ]; then
+  if [ "$tier1_ok" = "1" ] && [ "${tier1_mode:-}" = "delta" ] && _sbx_direct_has_sync "${SNAPSHOT_DIR}/direct-restore.json"; then
     local custom_rc=0 lb_custom=""
     lb_custom=$(_sbx_layer_bin 2>/dev/null || true)
     if [ -n "$lb_custom" ] && [ -x "$lb_custom" ]; then

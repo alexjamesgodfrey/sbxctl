@@ -45,6 +45,53 @@ fn default_range_workers() -> usize {
     env_usize("SBX_RANGE_WORKERS", 8)
 }
 
+struct RestoreClients {
+    local: reqwest::Client,
+    remote: reqwest::Client,
+}
+
+impl RestoreClients {
+    fn build(pool_size: usize) -> Result<Self, String> {
+        let local = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(500))
+            .pool_max_idle_per_host(pool_size.max(4))
+            .build()
+            .map_err(|e| format!("build local HTTP client: {e}"))?;
+        let remote = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .pool_max_idle_per_host(pool_size.max(4))
+            .build()
+            .map_err(|e| format!("build remote HTTP client: {e}"))?;
+        Ok(Self { local, remote })
+    }
+}
+
+async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize, timeout: Duration) -> Vec<u8> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() || out.len() >= max_bytes {
+            break;
+        }
+        match tokio::time::timeout(rem, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let take = (max_bytes - out.len()).min(chunk.len());
+                out.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 #[derive(Debug)]
 enum RestoreErr {
     DiskFull(String),
@@ -186,8 +233,8 @@ fn tar_xattr_args() -> &'static [&'static str] {
 }
 
 struct ExtractPipeline {
-    decomp: Child,
-    tar: Child,
+    decomp: Option<Child>,
+    tar: Option<Child>,
     decomp_err_t: Option<JoinHandle<Vec<u8>>>,
     tar_err_t: Option<JoinHandle<Vec<u8>>>,
     writer_tx: Option<mpsc::Sender<Vec<u8>>>,
@@ -248,8 +295,8 @@ impl ExtractPipeline {
             drop(decomp_stdin);
         });
         Ok(Self {
-            decomp,
-            tar,
+            decomp: Some(decomp),
+            tar: Some(tar),
             decomp_err_t,
             tar_err_t,
             writer_tx: Some(tx),
@@ -269,16 +316,38 @@ impl ExtractPipeline {
         !self.broken_pipe.load(Ordering::Acquire)
     }
 
+    async fn finish_async(self, label: &str) -> Result<(), RestoreErr> {
+        let label_owned = label.to_string();
+        tokio::task::spawn_blocking(move || self.finish(&label_owned))
+            .await
+            .map_err(|e| RestoreErr::Other {
+                message: format!("extract join ({label}): {e}"),
+                no_extract: false,
+            })?
+    }
+
+    async fn kill_quiet_async(self) {
+        let _ = tokio::task::spawn_blocking(move || self.kill_quiet()).await;
+    }
+
     fn finish(mut self, label: &str) -> Result<(), RestoreErr> {
         drop(self.writer_tx.take());
         if let Some(wt) = self.writer_t.take() {
             let _ = wt.join();
         }
-        let tar_status = self.tar.wait().map_err(|e| RestoreErr::Other {
+        let mut tar = self.tar.take().ok_or_else(|| RestoreErr::Other {
+            message: format!("missing tar child ({label})"),
+            no_extract: false,
+        })?;
+        let mut decomp = self.decomp.take().ok_or_else(|| RestoreErr::Other {
+            message: format!("missing decomp child ({label})"),
+            no_extract: false,
+        })?;
+        let tar_status = tar.wait().map_err(|e| RestoreErr::Other {
             message: format!("wait tar ({label}): {e}"),
             no_extract: false,
         })?;
-        let decomp_status = self.decomp.wait().map_err(|e| RestoreErr::Other {
+        let decomp_status = decomp.wait().map_err(|e| RestoreErr::Other {
             message: format!("wait decomp ({label}): {e}"),
             no_extract: false,
         })?;
@@ -315,11 +384,19 @@ impl ExtractPipeline {
     }
 
     fn kill_quiet(mut self) {
+        self.abort_children();
+    }
+
+    fn abort_children(&mut self) {
         drop(self.writer_tx.take());
-        let _ = self.tar.kill();
-        let _ = self.decomp.kill();
-        let _ = self.tar.wait();
-        let _ = self.decomp.wait();
+        if let Some(mut tar) = self.tar.take() {
+            let _ = tar.kill();
+            let _ = tar.wait();
+        }
+        if let Some(mut decomp) = self.decomp.take() {
+            let _ = decomp.kill();
+            let _ = decomp.wait();
+        }
         if let Some(wt) = self.writer_t.take() {
             let _ = wt.join();
         }
@@ -329,6 +406,12 @@ impl ExtractPipeline {
         if let Some(h) = self.tar_err_t.take() {
             let _ = h.join();
         }
+    }
+}
+
+impl Drop for ExtractPipeline {
+    fn drop(&mut self) {
+        self.abort_children();
     }
 }
 
@@ -438,7 +521,7 @@ async fn fetch_url_range(
                 });
             }
         } else {
-            let body = resp.bytes().await.unwrap_or_default();
+            let body = read_body_capped(resp, 64 * 1024, Duration::from_secs(5)).await;
             if matches!(status, 500 | 502 | 503 | 504) && attempt < 3 {
                 tokio::time::sleep(Duration::from_millis(200 * (1u64 << attempt))).await;
                 continue;
@@ -538,8 +621,12 @@ async fn restore_url_ranged(
     let mut ranges = Vec::new();
     let mut s = 0u64;
     while s < size_bytes {
-        ranges.push((s, (s + chunk_bytes - 1).min(size_bytes - 1)));
-        s += chunk_bytes;
+        let end = s.saturating_add(chunk_bytes - 1).min(size_bytes - 1);
+        ranges.push((s, end));
+        if end == size_bytes - 1 {
+            break;
+        }
+        s = end + 1;
     }
     let max_workers = workers.max(1).min(ranges.len());
     let window = (max_workers + 2).max(2);
@@ -607,7 +694,7 @@ async fn restore_url_ranged(
                 {
                     cancel.store(true, Ordering::Release);
                     for (_, f) in futures { f.abort(); }
-                    pipe.kill_quiet();
+                    pipe.kill_quiet_async().await;
                     return Err(e);
                 }
             }
@@ -615,7 +702,7 @@ async fn restore_url_ranged(
         cancel.store(true, Ordering::Release);
         for (_, f) in futures { f.abort(); }
         let dl_ms = t0.elapsed().as_millis() as u64;
-        pipe.finish(label)?;
+        pipe.finish_async(label).await?;
         return Ok((d0_len, 1, total_retries, ttfb_ms, dl_ms));
     }
 
@@ -627,13 +714,13 @@ async fn restore_url_ranged(
             Ok(Err(e)) => {
                 cancel.store(true, Ordering::Release);
                 for (_, f) in futures { f.abort(); }
-                pipe.kill_quiet();
+                pipe.kill_quiet_async().await;
                 return Err(e);
             }
             Err(e) => {
                 cancel.store(true, Ordering::Release);
                 for (_, f) in futures { f.abort(); }
-                pipe.kill_quiet();
+                pipe.kill_quiet_async().await;
                 return Err(RestoreErr::Other { message: format!("range join: {e}"), no_extract: false });
             }
         };
@@ -641,7 +728,7 @@ async fn restore_url_ranged(
         if !etag0.is_empty() && !chunk_etag.is_empty() && chunk_etag != etag0 {
             cancel.store(true, Ordering::Release);
             for (_, f) in futures { f.abort(); }
-            pipe.kill_quiet();
+            pipe.kill_quiet_async().await;
             return Err(RestoreErr::Other { message: "origin ETag changed across ranges".into(), no_extract: false });
         }
         fill(&mut next_submit, &mut futures, &etag0);
@@ -652,7 +739,7 @@ async fn restore_url_ranged(
         }
     }
     let dl_ms = t0.elapsed().as_millis() as u64;
-    pipe.finish(label)?;
+    pipe.finish_async(label).await?;
     Ok((size_bytes, ranges.len(), total_retries, ttfb_ms, dl_ms))
 }
 
@@ -663,7 +750,7 @@ async fn stream_url_to_tar(
     compression: &str,
     target_dir: &Path,
     headers: &[(String, String)],
-    connect_timeout: Duration,
+    _connect_timeout: Duration,
     read_timeout: Duration,
     max_retries: usize,
     label: &str,
@@ -684,7 +771,9 @@ async fn stream_url_to_tar(
         if sent > 0 {
             req = req.header("Range", format!("bytes={sent}-"));
         }
-        let resp_res = tokio::time::timeout(connect_timeout.min(read_timeout).max(Duration::from_millis(250)), req.send()).await;
+        // Connect timeout is enforced on the reqwest::Client builder (500ms local / 5s remote);
+        // req.send() TTFB is bounded by read_timeout so pull-through cache misses can finish.
+        let resp_res = tokio::time::timeout(read_timeout, req.send()).await;
         let mut resp = match resp_res {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
@@ -694,7 +783,7 @@ async fn stream_url_to_tar(
                     continue;
                 }
                 let no_ext = pipe.is_none();
-                if let Some(p) = pipe.take() { p.kill_quiet(); }
+                if let Some(p) = pipe.take() { p.kill_quiet_async().await; }
                 return Err(RestoreErr::Other {
                     message: format!("GET {label} stalled/failed after {retries} retries: {e}"),
                     no_extract: no_ext,
@@ -707,23 +796,23 @@ async fn stream_url_to_tar(
                     continue;
                 }
                 let no_ext = pipe.is_none();
-                if let Some(p) = pipe.take() { p.kill_quiet(); }
+                if let Some(p) = pipe.take() { p.kill_quiet_async().await; }
                 return Err(RestoreErr::Other {
-                    message: format!("GET {label} connect timeout after {retries} retries"),
+                    message: format!("GET {label} response timeout after {retries} retries"),
                     no_extract: no_ext,
                 });
             }
         };
         let status = resp.status().as_u16();
         if (sent == 0 && status != 200) || (sent > 0 && status != 200 && status != 206) {
-            let err_body = resp.bytes().await.unwrap_or_default();
+            let err_body = read_body_capped(resp, 64 * 1024, Duration::from_secs(5)).await;
             if matches!(status, 500 | 502 | 503 | 504) && retries < max_retries && (sent == 0 || status != 500) {
                 retries += 1;
                 tokio::time::sleep(Duration::from_millis(200 * (1u64 << (retries - 1)))).await;
                 continue;
             }
             let no_ext = pipe.is_none();
-            if let Some(p) = pipe.take() { p.kill_quiet(); }
+            if let Some(p) = pipe.take() { p.kill_quiet_async().await; }
             let tag = if sent == 0 { format!("GET {label}") } else { format!("GET {label} (resume {sent})") };
             return Err(RestoreErr::Http {
                 status,
@@ -736,14 +825,14 @@ async fn stream_url_to_tar(
             initial_etag = resp_etag;
         } else if !initial_etag.is_empty() && !resp_etag.is_empty() && resp_etag != initial_etag {
             let no_ext = pipe.is_none();
-            if let Some(p) = pipe.take() { p.kill_quiet(); }
+            if let Some(p) = pipe.take() { p.kill_quiet_async().await; }
             return Err(RestoreErr::Other { message: format!("GET {label} ETag changed during resume"), no_extract: no_ext });
         }
         if sent > 0 && status == 206 {
             if let Some(cr) = resp.headers().get("content-range").and_then(|v| v.to_str().ok()) {
                 if !cr.trim().to_ascii_lowercase().starts_with(&format!("bytes {sent}-")) {
                     let no_ext = pipe.is_none();
-                    if let Some(p) = pipe.take() { p.kill_quiet(); }
+                    if let Some(p) = pipe.take() { p.kill_quiet_async().await; }
                     return Err(RestoreErr::Other {
                         message: format!("GET {label} (resume {sent}) unexpected Content-Range: {cr}"),
                         no_extract: no_ext,
@@ -818,14 +907,14 @@ async fn stream_url_to_tar(
                 tokio::time::sleep(Duration::from_millis(200 * (1u64 << (retries - 1)))).await;
                 continue;
             }
-            if let Some(p) = pipe.take() { p.kill_quiet(); }
+            if let Some(p) = pipe.take() { p.kill_quiet_async().await; }
             return Err(RestoreErr::Other {
                 message: format!("GET {label} stalled/failed after {retries} retries: {err}"),
                 no_extract: false,
             });
         }
         let dl_ms = t0.elapsed().as_millis() as u64;
-        pipe.take().unwrap().finish(label)?;
+        pipe.take().unwrap().finish_async(label).await?;
         return Ok((sent, retries, ttfb_ms.unwrap_or(0), dl_ms));
     }
 }
@@ -1173,7 +1262,7 @@ async fn restore_direct_url_async(
 }
 
 async fn restore_direct_layer_async(
-    client: &reqwest::Client,
+    clients: &RestoreClients,
     layer: DirectLayer,
     range_threshold: u64,
     range_chunk: u64,
@@ -1198,7 +1287,7 @@ async fn restore_direct_layer_async(
             pull_through: false,
             ..layer
         };
-        return Box::pin(restore_direct_layer_async(client, fb, range_threshold, range_chunk, range_workers, read_timeout)).await;
+        return Box::pin(restore_direct_layer_async(clients, fb, range_threshold, range_chunk, range_workers, read_timeout)).await;
     }
     fs::create_dir_all(&layer.target_dir).map_err(|e| RestoreErr::Other {
         message: format!("mkdir {}: {e}", layer.target_dir.display()),
@@ -1222,7 +1311,7 @@ async fn restore_direct_layer_async(
         };
         let step_to = if mode_label == "pull_through" { read_timeout.max(Duration::from_secs(180)) } else { read_timeout };
         match stream_url_to_tar(
-            client, &fetch_url, &layer.compression, &layer.target_dir, &[],
+            &clients.local, &fetch_url, &layer.compression, &layer.target_dir, &[],
             Duration::from_millis(500), step_to, 0, &format!("{mode_label}:{}", layer.name),
         )
         .await
@@ -1253,7 +1342,7 @@ async fn restore_direct_layer_async(
             });
         }
         restore_direct_url_async(
-            client, &layer.s3_url, &layer.compression, &layer.target_dir, &layer.owned_dir,
+            &clients.remote, &layer.s3_url, &layer.compression, &layer.target_dir, &layer.owned_dir,
             &layer.name, layer.size_bytes, if tried_pt { "" } else { &layer.cache_warm_url },
             range_threshold, range_chunk, range_workers, read_timeout,
         )
@@ -1345,12 +1434,9 @@ pub fn run_restore_url(args: &[String]) -> Result<(), (i32, String)> {
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| (1, e.to_string()))?;
     rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(ro.workers.max(4))
-            .build()
-            .map_err(|e| (1, e.to_string()))?;
+        let clients = RestoreClients::build(ro.workers.max(4)).map_err(|e| (1, e))?;
         restore_direct_url_async(
-            &client, &url, &comp, Path::new(&target_dir), Path::new(&owned_dir), &part, size_bytes,
+            &clients.remote, &url, &comp, Path::new(&target_dir), Path::new(&owned_dir), &part, size_bytes,
             &cache_warm_url, ro.threshold, ro.chunk, ro.workers, ro.read_timeout,
         )
         .await
@@ -1401,35 +1487,40 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 async fn unix_ctrl_post(sock_path: &Path, endpoint: &str, body: &str) -> Result<(u16, String), String> {
-    let mut stream = UnixStream::connect(sock_path)
-        .await
-        .map_err(|e| format!("connect {}: {e}", sock_path.display()))?;
-    let path = format!("/{}", endpoint.trim_start_matches('/'));
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("write ctrl {path}: {e}"))?;
-    let mut resp = Vec::new();
-    stream
-        .read_to_end(&mut resp)
-        .await
-        .map_err(|e| format!("read ctrl {path}: {e}"))?;
-    let text = String::from_utf8_lossy(&resp);
-    let (head, rbody) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(500);
-    Ok((status, rbody.to_string()))
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut stream = UnixStream::connect(sock_path)
+            .await
+            .map_err(|e| format!("connect {}: {e}", sock_path.display()))?;
+        let path = format!("/{}", endpoint.trim_start_matches('/'));
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("write ctrl {path}: {e}"))?;
+        let mut resp = Vec::new();
+        stream
+            .take(1024 * 1024)
+            .read_to_end(&mut resp)
+            .await
+            .map_err(|e| format!("read ctrl {path}: {e}"))?;
+        let text = String::from_utf8_lossy(&resp);
+        let (head, rbody) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(500);
+        Ok((status, rbody.to_string()))
+    })
+    .await
+    .map_err(|_| format!("unix ctrl {endpoint} timed out"))?
 }
 
-async fn ensure_lazy_daemon(run_dir: &Path, lazy_root: &Path, layers_file: &Path) -> Result<String, String> {
+async fn ensure_lazy_daemon(run_dir: &Path, lazy_root: &Path, layers_file: &Path) -> Result<(String, bool), String> {
     let pid_file = run_dir.join("sbx-nfs.pid");
     let port_file = run_dir.join("sbx-nfs.port");
     let ctrl_sock = run_dir.join("sbx-nfs.sock");
@@ -1438,20 +1529,30 @@ async fn ensure_lazy_daemon(run_dir: &Path, lazy_root: &Path, layers_file: &Path
         let port_s = fs::read_to_string(&port_file).unwrap_or_default();
         if let Ok(pid) = pid_s.trim().parse::<u32>() {
             if is_pid_alive(pid) && !port_s.trim().is_empty() {
-                if layers_file.is_file() {
-                    let reloaded = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        unix_ctrl_post(&ctrl_sock, "/reload", "{}"),
-                    )
-                    .await
-                    .is_ok_and(|r| matches!(r, Ok((200, _))));
-                    if !reloaded {
-                        unsafe {
-                            libc::kill(pid as i32, libc::SIGHUP);
-                        }
+                let probe_ep = if layers_file.is_file() { "/reload" } else { "/health" };
+                let responsive = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    unix_ctrl_post(&ctrl_sock, probe_ep, "{}"),
+                )
+                .await
+                .is_ok_and(|r| matches!(r, Ok((200, _))));
+                if responsive {
+                    return Ok((port_s.trim().to_string(), false));
+                }
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGTERM);
+                }
+                for _ in 0..20 {
+                    if !is_pid_alive(pid) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                if is_pid_alive(pid) {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
                     }
                 }
-                return Ok(port_s.trim().to_string());
             }
         }
     }
@@ -1493,7 +1594,7 @@ async fn ensure_lazy_daemon(run_dir: &Path, lazy_root: &Path, layers_file: &Path
     if port.trim().is_empty() {
         return Err("sbx-nfs daemon did not write port file".into());
     }
-    Ok(port.trim().to_string())
+    Ok((port.trim().to_string(), true))
 }
 
 pub(crate) fn direct_has_sync(path: &Path) -> bool {
@@ -1549,6 +1650,7 @@ fn read_trimmed(path: &Path) -> String {
 
 enum LayerOutcome {
     Eager,
+    EagerBase(PathBuf),
     Lazy { pid: String, mount: String, is_base: bool },
     FallbackDir(PathBuf),
 }
@@ -1569,8 +1671,9 @@ struct LazyEnv {
 
 #[allow(clippy::too_many_arguments)]
 async fn restore_rafs_layer_async(
-    client: &reqwest::Client,
+    clients: &RestoreClients,
     disk: &Path,
+    eff_upper_dir: &Path,
     idx: usize,
     mountpoint: &str,
     layer: DirectLayer,
@@ -1578,11 +1681,20 @@ async fn restore_rafs_layer_async(
     ro: &RangeOpts,
 ) -> Result<LayerOutcome, RestoreErr> {
     let is_base = layer.name == "base";
-    let prefix = if !is_base && !matches!(layer.raw_target.as_str(), "" | "." | "/") {
-        layer.raw_target.trim_start_matches('/')
+    let prefix_owned = if !is_base {
+        let eff_real = realpath_lex(eff_upper_dir);
+        layer
+            .target_dir
+            .strip_prefix(&eff_real)
+            .or_else(|_| layer.target_dir.strip_prefix(eff_upper_dir))
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
     } else {
-        ""
+        String::new()
     };
+    let prefix = prefix_owned.as_str();
     let pt = if layer.pull_through {
         build_pull_through_url(
             &layer.cache_url,
@@ -1677,7 +1789,7 @@ async fn restore_rafs_layer_async(
         let fb = DirectLayer {
             format: "tar".into(),
             target_dir: base_dir.clone(),
-            owned_dir: base_dir,
+            owned_dir: base_dir.clone(),
             cache_url: fb_cache,
             s3_url: fb_s3,
             cache_warm_url: String::new(),
@@ -1687,8 +1799,8 @@ async fn restore_rafs_layer_async(
             pull_through: false,
             ..layer
         };
-        restore_direct_layer_async(client, fb, ro.threshold, ro.chunk, ro.workers, ro.read_timeout).await?;
-        Ok(LayerOutcome::Eager)
+        restore_direct_layer_async(clients, fb, ro.threshold, ro.chunk, ro.workers, ro.read_timeout).await?;
+        Ok(LayerOutcome::EagerBase(base_dir))
     } else {
         let fb_root = disk.join("lazy-fallback").join(idx.to_string());
         let fb_dest = if prefix.is_empty() {
@@ -1717,7 +1829,7 @@ async fn restore_rafs_layer_async(
             pull_through: false,
             ..layer
         };
-        restore_direct_layer_async(client, fb, ro.threshold, ro.chunk, ro.workers, ro.read_timeout).await?;
+        restore_direct_layer_async(clients, fb, ro.threshold, ro.chunk, ro.workers, ro.read_timeout).await?;
         Ok(LayerOutcome::FallbackDir(fb_root))
     }
 }
@@ -1764,7 +1876,7 @@ async fn poll_sidecar_for_restore(
         match resp_res {
             Ok(Ok(resp)) => {
                 let st = resp.status().as_u16();
-                let raw = resp.bytes().await.unwrap_or_default();
+                let raw = read_body_capped(resp, 64 * 1024, Duration::from_secs(5)).await;
                 match st {
                     200 => {
                         if poll_base {
@@ -1807,7 +1919,7 @@ async fn poll_sidecar_for_restore(
 }
 
 async fn restore_direct_inner(
-    client: &reqwest::Client,
+    clients: &RestoreClients,
     opts: &UnifiedOpts,
     direct_path: &Path,
     lazy_ok: bool,
@@ -1815,9 +1927,14 @@ async fn restore_direct_inner(
     let raw = fs::read_to_string(direct_path).map_err(|e| (1, format!("read {}: {e}", direct_path.display())))?;
     let spec: Value = serde_json::from_str(&raw).map_err(|e| (1, format!("parse {}: {e}", direct_path.display())))?;
     let eff_up_s = opts.upper_parent.to_string_lossy();
+    let eff_upper_dir = opts.upper_parent.join("upper");
     let all = normalize_direct_layers(&spec, &opts.disk, opts.root.as_deref(), &eff_up_s)
         .map_err(|e| (1, e))?;
     if all.is_empty() {
+        // When all core parts are skipped (e.g. Tier-1 delta rollback with `{}`), nothing to do.
+        if ["base", "delta", "docker"].iter().all(|p| opts.skip_parts.contains(*p)) {
+            return Ok(true);
+        }
         // Empty manifest: let caller try --restore-json fallback if available.
         return Ok(false);
     }
@@ -1861,6 +1978,7 @@ async fn restore_direct_inner(
         daemon_ready: false,
     };
 
+    let mut spawned_daemon = false;
     if has_rafs && lazy.lazy_ok {
         let tok_s = lazy.token_file.to_string_lossy();
         if sync_lazy_layers_inner(
@@ -1872,9 +1990,10 @@ async fn restore_direct_inner(
         )
         .is_ok()
         {
-            lazy.daemon_ready = ensure_lazy_daemon(&lazy.run_dir, &lazy.lazy_root, &lazy.layers_file)
-                .await
-                .is_ok();
+            if let Ok((_, spawned)) = ensure_lazy_daemon(&lazy.run_dir, &lazy.lazy_root, &lazy.layers_file).await {
+                lazy.daemon_ready = true;
+                spawned_daemon = spawned;
+            }
         }
     }
 
@@ -1919,21 +2038,24 @@ async fn restore_direct_inner(
                      idx: usize,
                      l: DirectLayer,
                      mp: String| {
-        let c = client.clone();
+        let c_local = clients.local.clone();
+        let c_remote = clients.remote.clone();
         let s = sem.clone();
         let lz = lazy_arc.clone();
         let disk_c = opts.disk.clone();
+        let eff_up_dir_c = eff_upper_dir.clone();
         let thr = opts.ro.threshold;
         let chk = opts.ro.chunk;
         let wrk = opts.ro.workers;
         let rto = opts.ro.read_timeout;
         set.spawn(async move {
             let _p = s.acquire().await.unwrap();
+            let cs = RestoreClients { local: c_local, remote: c_remote };
             let outcome = if l.format == "rafs" {
                 let ro_l = RangeOpts { threshold: thr, chunk: chk, workers: wrk, read_timeout: rto };
-                restore_rafs_layer_async(&c, &disk_c, idx, &mp, l, &lz, &ro_l).await?
+                restore_rafs_layer_async(&cs, &disk_c, &eff_up_dir_c, idx, &mp, l, &lz, &ro_l).await?
             } else {
-                restore_direct_layer_async(&c, l, thr, chk, wrk, rto).await?;
+                restore_direct_layer_async(&cs, l, thr, chk, wrk, rto).await?;
                 LayerOutcome::Eager
             };
             Ok((idx, outcome))
@@ -1942,6 +2064,11 @@ async fn restore_direct_inner(
 
     let mut outcomes: Vec<(usize, LayerOutcome)> = Vec::new();
     let mut first_err: Option<RestoreErr> = None;
+    let record_err = |slot: &mut Option<RestoreErr>, e: RestoreErr| {
+        if matches!(e, RestoreErr::DiskFull(_)) || slot.is_none() {
+            *slot = Some(e);
+        }
+    };
 
     if order_delta_first {
         let mut delta_set = JoinSet::new();
@@ -1956,58 +2083,77 @@ async fn restore_direct_inner(
         while let Some(res) = delta_set.join_next().await {
             match res {
                 Ok(Ok(o)) => outcomes.push(o),
-                Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
-                Err(e) if first_err.is_none() => first_err = Some(RestoreErr::Other { message: e.to_string(), no_extract: true }),
-                _ => {}
+                Ok(Err(e)) => record_err(&mut first_err, e),
+                Err(e) => record_err(&mut first_err, RestoreErr::Other { message: e.to_string(), no_extract: true }),
             }
         }
         let mut custom_set = JoinSet::new();
         if first_err.is_none() {
-            for (idx, l, mp) in custom {
-                spawn_one(&mut custom_set, idx, l, mp);
+            // Re-validate custom targetDir after delta extraction to prevent symlink-escape TOCTOU.
+            for (idx, mut l, mp) in custom {
+                match resolve_target_dir(&eff_upper_dir, &l.raw_target) {
+                    Ok(revalidated) => {
+                        l.target_dir = revalidated;
+                        spawn_one(&mut custom_set, idx, l, mp);
+                    }
+                    Err(msg) => {
+                        record_err(&mut first_err, RestoreErr::Other { message: msg, no_extract: true });
+                        break;
+                    }
+                }
             }
         }
         for set in [&mut other_core, &mut custom_set] {
             while let Some(res) = set.join_next().await {
                 match res {
                     Ok(Ok(o)) => outcomes.push(o),
-                    Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
-                    Err(e) if first_err.is_none() => first_err = Some(RestoreErr::Other { message: e.to_string(), no_extract: true }),
-                    _ => {}
+                    Ok(Err(e)) => record_err(&mut first_err, e),
+                    Err(e) => record_err(&mut first_err, RestoreErr::Other { message: e.to_string(), no_extract: true }),
                 }
             }
         }
     } else {
         let mut set = JoinSet::new();
-        for (idx, l, mp) in core.into_iter().chain(custom) {
+        for (idx, mut l, mp) in core.into_iter().chain(custom) {
+            if !is_core(&l.name) {
+                match resolve_target_dir(&eff_upper_dir, &l.raw_target) {
+                    Ok(revalidated) => l.target_dir = revalidated,
+                    Err(msg) => {
+                        record_err(&mut first_err, RestoreErr::Other { message: msg, no_extract: true });
+                        continue;
+                    }
+                }
+            }
             spawn_one(&mut set, idx, l, mp);
         }
         while let Some(res) = set.join_next().await {
             match res {
                 Ok(Ok(o)) => outcomes.push(o),
-                Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
-                Err(e) if first_err.is_none() => first_err = Some(RestoreErr::Other { message: e.to_string(), no_extract: true }),
-                _ => {}
+                Ok(Err(e)) => record_err(&mut first_err, e),
+                Err(e) => record_err(&mut first_err, RestoreErr::Other { message: e.to_string(), no_extract: true }),
             }
         }
     }
 
     if let Some(err) = first_err {
+        // Check disk pressure BEFORE removing extracted dirs so ENOSPC isn't masked as exit 1.
+        let is_disk_full = matches!(err, RestoreErr::DiskFull(_))
+            || disk_nearly_full(&opts.disk)
+            || (!opts.backing.is_empty() && disk_nearly_full(Path::new(&opts.backing)));
         // Roll back only layers mounted in THIS invocation (preserve pre-existing lazy base!).
         for (_, o) in &outcomes {
             match o {
                 LayerOutcome::Lazy { mount, .. } => {
-                    let base_name = Path::new(mount)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("");
-                    if !base_name.is_empty() {
-                        let body = serde_json::to_string(&json!({ "mountpoint": format!("/{base_name}") })).unwrap();
+                    if !mount.is_empty() {
+                        let body = serde_json::to_string(&json!({ "mountpoint": mount })).unwrap();
                         let _ = unix_ctrl_post(&lazy_arc.ctrl_sock, "/unmount-part", &body).await;
                     }
                 }
                 LayerOutcome::FallbackDir(fb) => {
                     let _ = fs::remove_dir_all(fb);
+                }
+                LayerOutcome::EagerBase(b) => {
+                    clean_owned_dir(b);
                 }
                 LayerOutcome::Eager => {}
             }
@@ -2015,10 +2161,19 @@ async fn restore_direct_inner(
         for od in &owned_dirs {
             clean_owned_dir(od);
         }
-        if matches!(err, RestoreErr::DiskFull(_))
-            || disk_nearly_full(&opts.disk)
-            || (!opts.backing.is_empty() && disk_nearly_full(Path::new(&opts.backing)))
-        {
+        if spawned_daemon {
+            let _ = unix_ctrl_post(&lazy_arc.ctrl_sock, "/shutdown", "{}").await;
+            let pid_file = lazy_arc.run_dir.join("sbx-nfs.pid");
+            if let Ok(pid) = read_trimmed(&pid_file).parse::<u32>() {
+                if is_pid_alive(pid) {
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                }
+            }
+            let _ = fs::remove_file(&pid_file);
+            let _ = fs::remove_file(lazy_arc.run_dir.join("sbx-nfs.port"));
+            let _ = fs::remove_file(&lazy_arc.ctrl_sock);
+        }
+        if is_disk_full {
             return Err((EXIT_DISK_FULL, err.into_exit().1));
         }
         return Err(err.into_exit());
@@ -2034,11 +2189,12 @@ async fn restore_direct_inner(
                 pid_lines.push(format!("{pid}|{mount}|{}", u8::from(is_base)));
                 if is_base {
                     base_is_lazy = true;
-                    let _ = write_atomic(
+                    write_atomic(
                         &opts.run_dir.join("sbx-base-lazy-mount").to_string_lossy(),
                         format!("{mount}\n").as_bytes(),
                         None,
-                    );
+                    )
+                    .map_err(|e| (1, format!("write sbx-base-lazy-mount: {e}")))?;
                 } else {
                     overlay_lines.push(mount);
                 }
@@ -2046,7 +2202,7 @@ async fn restore_direct_inner(
             LayerOutcome::FallbackDir(fb) => {
                 overlay_lines.push(fb.to_string_lossy().into_owned());
             }
-            LayerOutcome::Eager => {}
+            LayerOutcome::Eager | LayerOutcome::EagerBase(_) => {}
         }
     }
     if !pid_lines.is_empty() {
@@ -2059,13 +2215,16 @@ async fn restore_direct_inner(
             let _ = writeln!(f, "{line}");
         }
     }
+    let ovl_path = opts.run_dir.join("sbx-lazy-overlay-mounts");
     if !overlay_lines.is_empty() {
-        let ovl_path = opts.run_dir.join("sbx-lazy-overlay-mounts");
-        let _ = write_atomic(
+        write_atomic(
             &ovl_path.to_string_lossy(),
             format!("{}\n", overlay_lines.join("\n")).as_bytes(),
             None,
-        );
+        )
+        .map_err(|e| (1, format!("write sbx-lazy-overlay-mounts: {e}")))?;
+    } else {
+        let _ = fs::remove_file(&ovl_path);
     }
     if !base_is_lazy && names.contains("base") && (opts.phase == "sync" || opts.phase == "all") {
         finalize_base_dir(&opts.disk, !names.contains("docker") && !opts.skip_parts.contains("docker"));
@@ -2075,7 +2234,7 @@ async fn restore_direct_inner(
 
 #[allow(clippy::too_many_arguments)]
 async fn restore_sidecar_inner(
-    client: &reqwest::Client,
+    clients: &RestoreClients,
     opts: &UnifiedOpts,
     restore_path: &Path,
     lazy_ok: bool,
@@ -2109,21 +2268,32 @@ async fn restore_sidecar_inner(
     let _ = fs::create_dir_all(opts.disk.join("docker"));
 
     let mut tasks = Vec::new();
+    let mut agg_bytes = 0u64;
     for p in ["base", "delta", "docker"] {
         if opts.skip_parts.contains(p) {
             continue;
         }
         if let Some(ps) = spec.get(p).and_then(Value::as_object) {
+            let pfmt = ps.get("format").and_then(Value::as_str).unwrap_or("tar").trim().to_string();
+            if pfmt.eq_ignore_ascii_case("rafs") && !lazy_ok {
+                return Err((
+                    1,
+                    format!("cannot eagerly restore RAFS layer {p:?} without sbx-nfs or .tar.zst fallback"),
+                ));
+            }
             if let Some(comp) = ps.get("compression").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 let (tgt, own) = match p {
                     "base" => (opts.disk.join("base"), opts.disk.join("base")),
                     "delta" => (opts.upper_parent.clone(), eff_upper_dir.clone()),
                     _ => (opts.disk.clone(), opts.disk.join("docker")),
                 };
-                let pfmt = ps.get("format").and_then(Value::as_str).unwrap_or("tar").to_string();
+                agg_bytes = agg_bytes.saturating_add(val_u64(&Value::Object(ps.clone()), "unpackedBytes").max(val_u64(&Value::Object(ps.clone()), "sizeBytes")));
                 tasks.push((p.to_string(), comp.to_string(), tgt, own, pfmt));
             }
         }
+    }
+    if agg_bytes > 0 {
+        check_disk_fit(&opts.disk, agg_bytes, &opts.backing)?;
     }
     let has_base = tasks.iter().any(|(p, ..)| p == "base");
     if has_base {
@@ -2134,7 +2304,7 @@ async fn restore_sidecar_inner(
     }
 
     let prefetched_base = if !opts.proxy_only {
-        poll_sidecar_for_restore(client, &opts.url, &token, has_base).await?
+        poll_sidecar_for_restore(&clients.remote, &opts.url, &token, has_base).await?
     } else {
         None
     };
@@ -2142,7 +2312,8 @@ async fn restore_sidecar_inner(
     let sem = Arc::new(Semaphore::new(opts.workers.max(1).min(tasks.len())));
     let mut set = JoinSet::new();
     for (part, comp, tgt, own, pfmt) in tasks {
-        let c = client.clone();
+        let c_local = clients.local.clone();
+        let c_remote = clients.remote.clone();
         let u = opts.url.clone();
         let t = token.clone();
         let s = sem.clone();
@@ -2155,8 +2326,9 @@ async fn restore_sidecar_inner(
         let pre = if part == "base" { prefetched_base.clone() } else { None };
         set.spawn(async move {
             let _p = s.acquire().await.unwrap();
+            let cs = RestoreClients { local: c_local, remote: c_remote };
             let ro_l = RangeOpts { threshold: thr, chunk: chk, workers: wrk, read_timeout: rto };
-            restore_one_legacy(&c, &u, &t, &part, &comp, &tgt, &own, &pfmt, proxy_only, &ro_l, pre, &backing).await
+            restore_one_legacy(&cs, &u, &t, &part, &comp, &tgt, &own, &pfmt, proxy_only, &ro_l, pre, &backing).await
         });
     }
     while let Some(res) = set.join_next().await {
@@ -2170,7 +2342,7 @@ async fn restore_sidecar_inner(
 
 #[allow(clippy::too_many_arguments)]
 async fn restore_one_legacy(
-    client: &reqwest::Client,
+    clients: &RestoreClients,
     base_url: &str,
     token: &str,
     part: &str,
@@ -2233,36 +2405,50 @@ async fn restore_one_legacy(
             );
         } else {
             let pres_url = format!("{}/presign/restore?part={part}", base_url.trim_end_matches('/'));
-            let resp_res = client
-                .get(&pres_url)
-                .timeout(Duration::from_secs(15))
-                .header("X-Sbx-Snapshot-Token", token)
-                .send()
-                .await;
-            if let Ok(resp) = resp_res {
-                let st = resp.status().as_u16();
-                let raw = resp.bytes().await.unwrap_or_default();
-                let info: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
-                if st == 200 {
-                    apply_presign(
-                        &info, &mut s3_url, &mut cache_url, &mut cache_warm_url,
-                        &mut size_bytes, &mut unpacked_bytes, &mut eff_comp, &mut eff_fmt,
-                    );
-                } else if st == 404 {
-                    let err_msg = info.get("error").and_then(Value::as_str).unwrap_or("");
-                    if !err_msg.is_empty() && err_msg != "not found" {
-                        return Err(RestoreErr::Http {
-                            status: 404,
-                            message: format!("GET /presign/restore?part={part} returned HTTP 404: {err_msg}"),
-                            no_extract: true,
-                        });
+            for attempt in 0..3 {
+                let resp_res = clients
+                    .remote
+                    .get(&pres_url)
+                    .timeout(Duration::from_secs(15))
+                    .header("X-Sbx-Snapshot-Token", token)
+                    .send()
+                    .await;
+                match resp_res {
+                    Ok(resp) => {
+                        let st = resp.status().as_u16();
+                        let raw = read_body_capped(resp, 64 * 1024, Duration::from_secs(5)).await;
+                        let info: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+                        if st == 200 {
+                            apply_presign(
+                                &info, &mut s3_url, &mut cache_url, &mut cache_warm_url,
+                                &mut size_bytes, &mut unpacked_bytes, &mut eff_comp, &mut eff_fmt,
+                            );
+                            break;
+                        } else if matches!(st, 500 | 502 | 503 | 504) && attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(150 * (1u64 << attempt))).await;
+                            continue;
+                        } else if st == 404 {
+                            let err_msg = info.get("error").and_then(Value::as_str).unwrap_or("");
+                            if !err_msg.is_empty() && err_msg != "not found" {
+                                return Err(RestoreErr::Http {
+                                    status: 404,
+                                    message: format!("GET /presign/restore?part={part} returned HTTP 404: {err_msg}"),
+                                    no_extract: true,
+                                });
+                            }
+                            break;
+                        } else {
+                            return Err(RestoreErr::Http {
+                                status: st,
+                                message: format!("GET /presign/restore?part={part} returned HTTP {st}: {info}"),
+                                no_extract: true,
+                            });
+                        }
                     }
-                } else {
-                    return Err(RestoreErr::Http {
-                        status: st,
-                        message: format!("GET /presign/restore?part={part} returned HTTP {st}: {info}"),
-                        no_extract: true,
-                    });
+                    Err(_) if attempt < 2 => {
+                        tokio::time::sleep(Duration::from_millis(150 * (1u64 << attempt))).await;
+                    }
+                    Err(_) => break,
                 }
             }
         }
@@ -2284,7 +2470,7 @@ async fn restore_one_legacy(
 
     if !cache_url.is_empty() {
         match stream_url_to_tar(
-            client, &cache_url, &eff_comp, target_dir, &[], Duration::from_secs(2), ro.read_timeout, 0, &format!("cache:{part}"),
+            &clients.local, &cache_url, &eff_comp, target_dir, &[], Duration::from_secs(2), ro.read_timeout, 0, &format!("cache:{part}"),
         )
         .await
         {
@@ -2302,17 +2488,17 @@ async fn restore_one_legacy(
     }
 
     if !s3_url.is_empty() {
-        let warm_jh = if cache_missed { spawn_warm_task(client, &cache_warm_url, &s3_url) } else { None };
+        let warm_jh = if cache_missed { spawn_warm_task(&clients.local, &cache_warm_url, &s3_url) } else { None };
         let t_dl = Instant::now();
         let s3_res = if size_bytes > ro.threshold && ro.chunk > 0 {
             restore_url_ranged(
-                client, &s3_url, size_bytes, &eff_comp, target_dir, ro.chunk, ro.workers, ro.read_timeout, &format!("s3:{part}"),
+                &clients.remote, &s3_url, size_bytes, &eff_comp, target_dir, ro.chunk, ro.workers, ro.read_timeout, &format!("s3:{part}"),
             )
             .await
             .map(|(b, c, r, ttfb, dl)| (b, c, r, ttfb, "presigned_range", dl))
         } else {
             stream_url_to_tar(
-                client, &s3_url, &eff_comp, target_dir, &[], DEFAULT_CONNECT_TIMEOUT, ro.read_timeout, 3, &format!("s3:{part}"),
+                &clients.remote, &s3_url, &eff_comp, target_dir, &[], DEFAULT_CONNECT_TIMEOUT, ro.read_timeout, 3, &format!("s3:{part}"),
             )
             .await
             .map(|(b, r, ttfb, dl)| (b, 1, r, ttfb, "presigned_single", dl))
@@ -2343,8 +2529,8 @@ async fn restore_one_legacy(
 
     let t_proxy = Instant::now();
     let proxy_url = format!("{}/restore?part={part}", base_url.trim_end_matches('/'));
-    let (b, r, ttfb, dl) = stream_url_to_tar(
-        client,
+    let (b, r, ttfb, dl) = match stream_url_to_tar(
+        &clients.remote,
         &proxy_url,
         comp,
         target_dir,
@@ -2354,7 +2540,16 @@ async fn restore_one_legacy(
         2,
         &format!("proxy:{part}"),
     )
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if !e.no_extract() {
+                clean_owned_dir(owned_dir);
+            }
+            return Err(e);
+        }
+    };
     emit_restore_timing(part, "proxy", comp, t0, t_proxy, b, 1, r, ttfb, dl);
     Ok(())
 }
@@ -2535,14 +2730,11 @@ pub fn run_restore_cmd(args: &[String]) -> Result<(), (i32, String)> {
         .build()
         .map_err(|e| (1, e.to_string()))?;
     rt.block_on(async {
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(opts.ro.workers.max(opts.workers).max(4))
-            .build()
-            .map_err(|e| (1, e.to_string()))?;
+        let clients = RestoreClients::build(opts.ro.workers.max(opts.workers).max(4)).map_err(|e| (1, e))?;
 
         let mut direct_err: Option<(i32, String)> = None;
         if let Some(ref dp) = opts.direct_json {
-            match restore_direct_inner(&client, &opts, dp, lazy_ok).await {
+            match restore_direct_inner(&clients, &opts, dp, lazy_ok).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err((EXIT_DISK_FULL, m)) => return Err((EXIT_DISK_FULL, m)),
@@ -2552,14 +2744,14 @@ pub fn run_restore_cmd(args: &[String]) -> Result<(), (i32, String)> {
 
         if let Some(ref rp) = opts.restore_json {
             if restore_json_can_fallback(rp, lazy_ok) && !opts.url.is_empty() && opts.token_file.is_file() {
-                return restore_sidecar_inner(&client, &opts, rp, lazy_ok).await;
+                return restore_sidecar_inner(&clients, &opts, rp, lazy_ok).await;
             }
         }
         if let Some(e) = direct_err {
             return Err(e);
         }
         if let Some(ref rp) = opts.restore_json {
-            return restore_sidecar_inner(&client, &opts, rp, lazy_ok).await;
+            return restore_sidecar_inner(&clients, &opts, rp, lazy_ok).await;
         }
         Err((1, "could not restore snapshot from S3".into()))
     })
@@ -2675,4 +2867,91 @@ pub fn run_sync_lazy_layers(args: &[String]) -> Result<(), (i32, String)> {
     }
     sync_lazy_layers_inner(&direct_json, &out_path, &snap_url, &token_file, keep_existing)
         .map_err(|e| (1, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_stream_url_to_tar_allows_ttfb_over_connect_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            // Delay HTTP headers past 500ms connect_timeout to ensure read_timeout governs TTFB.
+            std::thread::sleep(Duration::from_millis(700));
+            let tmp = std::env::temp_dir().join(format!("sbx-ttfb-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(&tmp).unwrap();
+            fs::write(tmp.join("ok.txt"), b"ttfb-ok").unwrap();
+            let out = Command::new("tar")
+                .args(["-cf", "-", "-C"])
+                .arg(&tmp)
+                .arg("ok.txt")
+                .output()
+                .unwrap();
+            let gz = Command::new("gzip")
+                .arg("-c")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            gz.stdin.as_ref().unwrap().write_all(&out.stdout).unwrap();
+            let body = gz.wait_with_output().unwrap().stdout;
+            let _ = fs::remove_dir_all(&tmp);
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(&body);
+        });
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(500))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let dst = std::env::temp_dir().join(format!("sbx-ttfb-dst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dst);
+        fs::create_dir_all(&dst).unwrap();
+        stream_url_to_tar(
+            &client,
+            &format!("http://127.0.0.1:{port}/blob.tar.gz"),
+            "gzip",
+            &dst,
+            &[],
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+            1,
+            "test:ttfb",
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(dst.join("ok.txt")).unwrap(), "ttfb-ok");
+        let _ = fs::remove_dir_all(&dst);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn test_extract_pipeline_drop_reaps_children() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let pipe = ExtractPipeline {
+            decomp: Some(child),
+            tar: None,
+            decomp_err_t: None,
+            tar_err_t: None,
+            writer_tx: None,
+            writer_t: None,
+            broken_pipe: Arc::new(AtomicBool::new(false)),
+        };
+        drop(pipe);
+        // After Drop, waitpid should report ECHILD (already reaped).
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        assert_eq!(rc, -1, "expected child {pid} to be reaped by Drop");
+    }
 }

@@ -1470,3 +1470,140 @@ fn test_upload_zero_stall_507_small_fallback_and_large_exit_75() {
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
 }
+
+#[test]
+fn test_pr189_helpers_merge_and_small_part_fallback_regressions() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+
+    let tmp = TempDir::new("pr189-reg");
+
+    // 1. realpath_lex_checked rejects dangling symlink loops and handles trailing ".." after symlink.
+    let real_a = tmp.join("a");
+    let real_b = real_a.join("b");
+    std::fs::create_dir_all(&real_b).unwrap();
+    let sym_b = tmp.join("sym_b");
+    std::os::unix::fs::symlink(&real_b, &sym_b).unwrap();
+    assert_eq!(crate::helpers::realpath_lex_checked(&sym_b.join("..")).unwrap(), real_a);
+    let loop_p = tmp.join("loop");
+    std::os::unix::fs::symlink(&loop_p, &loop_p).unwrap();
+    assert!(crate::helpers::realpath_lex_checked(&loop_p).is_err());
+
+    // 2. resolve_target_dir rejects ".." traversal components.
+    assert!(crate::helpers::resolve_target_dir(&tmp, "app/../escape").is_err());
+    assert_eq!(crate::helpers::resolve_target_dir(&tmp, "/app/sub").unwrap(), tmp.join("app/sub"));
+
+    // 3. strip_egress_block preserves remainder after unterminated "# BEGIN".
+    let hosts_raw = "127.0.0.1 localhost\n# BEGIN sbx-egress\n10.0.0.1 foo\n10.0.0.2 bar\n";
+    let stripped = crate::helpers::strip_egress_block(hosts_raw);
+    assert!(stripped.contains("10.0.0.2 bar"), "unterminated block dropped lines: {stripped:?}");
+
+    // 4. copy_reg_nofollow copies regular files, refuses symlinks/FIFOs, and enforces O_EXCL.
+    let reg_src = tmp.join("reg.txt");
+    let reg_dst = tmp.join("reg-copy.txt");
+    std::fs::write(&reg_src, b"hello").unwrap();
+    crate::merge::copy_reg_nofollow(&reg_src, &reg_dst).unwrap();
+    assert_eq!(std::fs::read(&reg_dst).unwrap(), b"hello");
+    assert!(crate::merge::copy_reg_nofollow(&reg_src, &reg_dst).is_err());
+    let sym_src = tmp.join("sym-reg");
+    std::os::unix::fs::symlink(&reg_src, &sym_src).unwrap();
+    assert!(crate::merge::copy_reg_nofollow(&sym_src, &tmp.join("sym-dst")).is_err());
+    let fifo_src = tmp.join("fifo-src");
+    let fifo_c = CString::new(fifo_src.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    assert!(crate::merge::copy_reg_nofollow(&fifo_src, &tmp.join("fifo-dst")).is_err());
+
+    // 5. Signal-killed tar maps to 128 + signal and fails even when allow_warn is true.
+    let killed = std::process::Command::new("sh").args(["-c", "kill -9 $$"]).status().unwrap();
+    let killed_rc = crate::snapshot::exit_status_to_rc(killed);
+    assert_eq!(killed_rc, 137);
+    assert!(!crate::snapshot::tar_exit_ok(killed_rc, true));
+    assert!(crate::snapshot::tar_exit_ok(1, true));
+    assert!(!crate::snapshot::tar_exit_ok(1, false));
+    assert!(!crate::snapshot::tar_exit_ok(2, true));
+
+    // 5. part_size_bytes < 256 KiB with invalid cachePutUrl falls back preserving exact bytes (no dropped first_n).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let got_body = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let gb2 = got_body.clone();
+    let srv = std::thread::spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if r.read_line(&mut req_line).unwrap_or(0) == 0 { continue; }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let target = parts.next().unwrap_or("").to_string();
+                    let (mut clen, mut chunked) = (0usize, false);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() { break; }
+                        if let Some((k, v)) = line.trim().split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") { clen = v.trim().parse().unwrap_or(0); }
+                            if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") { chunked = true; }
+                        }
+                    }
+                    let mut body = Vec::new();
+                    if chunked {
+                        loop {
+                            line.clear();
+                            if r.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                            let sz = usize::from_str_radix(line.trim(), 16).unwrap_or(0);
+                            if sz == 0 { let mut c = [0u8; 2]; let _ = r.read_exact(&mut c); break; }
+                            let old = body.len();
+                            body.resize(old + sz, 0);
+                            let _ = r.read_exact(&mut body[old..]);
+                            let mut c = [0u8; 2]; let _ = r.read_exact(&mut c);
+                        }
+                    } else if clen > 0 {
+                        body.resize(clen, 0);
+                        let _ = r.read_exact(&mut body);
+                    }
+                    drop(r);
+                    let send = |sock: &mut std::net::TcpStream, st: u16, b: &str| {
+                        let h = format!("HTTP/1.1 {st} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                        let _ = sock.write_all(h.as_bytes());
+                    };
+                    if method == "POST" && target.starts_with("/presign/upload/local") {
+                        send(&mut s, 200, r#"{"cachePutUrl":"ftp://invalid.local/k","key":"snapshots/s.tar.zst","contentType":"application/zstd"}"#);
+                    } else if method == "POST" && target.starts_with("/presign/upload/init") {
+                        send(&mut s, 200, &serde_json::json!({
+                            "mode": "single",
+                            "url": format!("http://127.0.0.1:{port}/s3-put/k"),
+                            "contentType": "application/zstd",
+                        }).to_string());
+                    } else if method == "PUT" && target.starts_with("/s3-put/") {
+                        *gb2.lock().unwrap() = body;
+                        send(&mut s, 200, "");
+                    } else if method == "POST" && target.starts_with("/presign/upload/finish") {
+                        send(&mut s, 200, r#"{"ok":true}"#);
+                    } else {
+                        send(&mut s, 404, r#"{"error":"nf"}"#);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+    let tok_file = tmp.join("tok");
+    std::fs::write(&tok_file, "tok-small").unwrap();
+    let payload: Vec<u8> = (0..10000).map(|i| (i % 251) as u8).collect();
+    let args: Vec<String> = [
+        "--url", &format!("http://127.0.0.1:{port}"), "--token-file", tok_file.to_str().unwrap(),
+        "--id", "p-small", "--compression", "zstd", "--part", "upper", "--part-size-bytes", "65536",
+    ].iter().map(|s| s.to_string()).collect();
+    crate::upload::run_upload_with_reader(&args, Box::new(std::io::Cursor::new(payload.clone()))).unwrap();
+    assert_eq!(*got_body.lock().unwrap(), payload);
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}

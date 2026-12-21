@@ -3,14 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::common::http::{
-    find_subslice, format_http_head, parse_url_query_map, read_body_bytes, read_next_http_request,
-    send_json_with_headers, send_response_with_headers, HttpHeaders, ParsedHttpRequest,
+    format_http_head, parse_url_query_map, read_body_bytes, read_next_http_request,
+    send_json_with_headers, send_response_with_headers, FramedBodyReader, HttpHeaders,
+    ParsedHttpRequest,
 };
 use crate::common::{log_line, now_unix_secs, utc_timestamp_now};
 use crate::snapshot_proxy::config::{
@@ -27,6 +28,17 @@ use crate::snapshot_proxy::state::{
 
 const MAX_HEAD_BYTES: usize = 65_536;
 
+pub async fn graceful_close(stream: &mut TcpStream) {
+    let _ = stream.shutdown().await;
+    let mut drain = [0u8; 4096];
+    for _ in 0..8 {
+        match stream.try_read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 pub async fn handle_data_conn(mut stream: TcpStream, peer_ip: String, state: Arc<DaemonState>) {
     let mut buf = Vec::with_capacity(8192);
     loop {
@@ -36,7 +48,7 @@ pub async fn handle_data_conn(mut stream: TcpStream, peer_ip: String, state: Arc
         let keep_alive = req.is_keep_alive(req.is_http10);
         let close = handle_request(&mut stream, &mut buf, &req, &peer_ip, &state, !keep_alive).await;
         if close || !keep_alive {
-            let _ = stream.shutdown().await;
+            graceful_close(&mut stream).await;
             return;
         }
     }
@@ -79,44 +91,46 @@ async fn handle_request(
 ) -> bool {
     let (path_str, qs) = parse_url_query_map(&req.target);
     let path = path_str.to_string();
+    let has_unread_body = req.has_chunked || req.content_length.is_some_and(|n| n > 0);
+    let bodyless_close = default_close || has_unread_body;
     match req.method.as_str() {
         "GET" => match path.as_str() {
             "/livez" => {
-                let _ = send_response_with_headers(stream, 200, b"ok\n", "text/plain; charset=utf-8", &[], default_close).await;
-                default_close
+                let _ = send_response_with_headers(stream, 200, b"ok\n", "text/plain; charset=utf-8", &[], bodyless_close).await;
+                bodyless_close
             }
             "/readyz" => {
                 if !state.creds.has_source() {
-                    return fail(stream, 503, "no AWS credentials configured (Pod Identity, IRSA, or env)", default_close, &[]).await;
+                    return fail(stream, 503, "no AWS credentials configured (Pod Identity, IRSA, or env)", bodyless_close, &[]).await;
                 }
-                let _ = send_response_with_headers(stream, 200, b"ok\n", "text/plain; charset=utf-8", &[], default_close).await;
-                default_close
+                let _ = send_response_with_headers(stream, 200, b"ok\n", "text/plain; charset=utf-8", &[], bodyless_close).await;
+                bodyless_close
             }
             "/health" => {
                 let ua = req.header_first("User-Agent").unwrap_or("").to_ascii_lowercase();
                 if qp(&qs, "probe") == "1" || ua.starts_with("kube-probe/") {
-                    let _ = send_response_with_headers(stream, 200, b"ok\n", "text/plain; charset=utf-8", &[], default_close).await;
-                    return default_close;
+                    let _ = send_response_with_headers(stream, 200, b"ok\n", "text/plain; charset=utf-8", &[], bodyless_close).await;
+                    return bodyless_close;
                 }
                 let tok = req.header_first("X-Sbx-Snapshot-Token").unwrap_or("");
                 let (st, msg) = state.check_health_session(tok, peer_ip);
                 if st == 200 {
-                    let _ = send_response_with_headers(stream, 200, msg.as_bytes(), "text/plain; charset=utf-8", &[], default_close).await;
-                    default_close
+                    let _ = send_response_with_headers(stream, 200, msg.as_bytes(), "text/plain; charset=utf-8", &[], bodyless_close).await;
+                    bodyless_close
                 } else {
                     let extra: &[(&str, &str)] = if st == 503 { &[("Retry-After", "1")] } else { &[] };
-                    fail(stream, st, msg, default_close, extra).await
+                    fail(stream, st, msg, bodyless_close, extra).await
                 }
             }
             "/presign/restore" => {
                 let Some(sess) = auth_sandbox(stream, req, peer_ip, state, true).await else { return true };
-                handle_presign_restore(stream, state, &sess, &qs, default_close).await
+                handle_presign_restore(stream, state, &sess, &qs, bodyless_close).await
             }
             "/restore" => {
                 let Some(sess) = auth_sandbox(stream, req, peer_ip, state, true).await else { return true };
-                handle_proxy_restore(stream, state, &sess, &qs, default_close).await
+                handle_proxy_restore(stream, state, &sess, &qs, bodyless_close).await
             }
-            _ => fail(stream, 404, "not found", default_close, &[]).await,
+            _ => fail(stream, 404, "not found", bodyless_close, &[]).await,
         },
         "PUT" => {
             let Some(sess) = auth_sandbox(stream, req, peer_ip, state, false).await else { return true };
@@ -141,9 +155,9 @@ async fn handle_request(
                 return fail(stream, st, msg, true, &[]).await;
             }
             match path.as_str() {
-                "/abort" => handle_abort(stream, state, &sess, &snap_id, &qs, default_close).await,
-                "/presign/upload/init" => handle_presign_upload_init(stream, state, &sess, &snap_id, &qs, default_close).await,
-                "/presign/upload/parts" => handle_presign_upload_parts(stream, &sess, &snap_id, &qs, default_close).await,
+                "/abort" => handle_abort(stream, state, &sess, &snap_id, &qs, bodyless_close).await,
+                "/presign/upload/init" => handle_presign_upload_init(stream, state, &sess, &snap_id, &qs, bodyless_close).await,
+                "/presign/upload/parts" => handle_presign_upload_parts(stream, &sess, &snap_id, &qs, bodyless_close).await,
                 "/presign/upload/finish" => handle_presign_upload_finish(stream, buf, req, state, &sess, &snap_id, &qs, default_close).await,
                 "/commit" => handle_commit(stream, buf, req, state, &sess, &snap_id, &qs, default_close).await,
                 _ => fail(stream, 404, "not found", true, &[]).await,
@@ -278,6 +292,10 @@ async fn handle_proxy_restore(
         Ok(v) => v,
         Err((st, msg)) => return fail(stream, st, &msg, default_close, &[]).await,
     };
+    let _stream_permit = match state.stream_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return fail(stream, 503, "snapshot proxy shutting down", default_close, &[]).await,
+    };
     let read_to = Duration::from_secs_f64(state.config.read_timeout_seconds);
     let mut headers_sent = false;
 
@@ -363,7 +381,7 @@ async fn handle_proxy_restore(
             }
         };
         if !headers_sent {
-            expected_len = parsed.content_length;
+            expected_len = if parsed.has_chunked { None } else { parsed.content_length };
             let force_close = default_close || expected_len.is_none();
             if send_restore_head(stream, &restore_comp, expected_len, force_close).await.is_err() {
                 return true;
@@ -372,32 +390,28 @@ async fn handle_proxy_restore(
         }
         let mut failed = false;
         let mut err_msg = String::new();
-        if !buf.is_empty() {
-            if stream.write_all(&buf).await.is_err() {
-                return true;
-            }
-            sent += buf.len() as u64;
-            buf.clear();
-        }
-        let mut tmp = vec![0u8; STREAM_CHUNK];
-        loop {
-            match tokio::time::timeout(read_to, conn.read(&mut tmp)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => {
-                    if stream.write_all(&tmp[..n]).await.is_err() {
-                        return true;
+        {
+            let mut decoder = FramedBodyReader::new(
+                &mut conn,
+                &mut buf,
+                parsed.has_chunked,
+                if parsed.has_chunked { None } else { parsed.content_length },
+                read_to,
+            );
+            loop {
+                match decoder.next_chunk(STREAM_CHUNK).await {
+                    Ok(None) => break,
+                    Ok(Some(chunk)) => {
+                        if stream.write_all(&chunk).await.is_err() {
+                            return true;
+                        }
+                        sent += chunk.len() as u64;
                     }
-                    sent += n as u64;
-                }
-                Ok(Err(e)) => {
-                    failed = true;
-                    err_msg = e.to_string();
-                    break;
-                }
-                Err(_) => {
-                    failed = true;
-                    err_msg = "read timeout".into();
-                    break;
+                    Err(e) => {
+                        failed = true;
+                        err_msg = e;
+                        break;
+                    }
                 }
             }
         }
@@ -431,7 +445,9 @@ fn claim_upload_slot(
     if st.evicted {
         return Err((410, "Session Unknown"));
     }
-    if st.presigned.len() >= MAX_PRESIGNED_PER_SESSION {
+    if st.presigned.len() + st.uploading.len() >= MAX_PRESIGNED_PER_SESSION
+        || st.pending.len() >= MAX_PRESIGNED_PER_SESSION
+    {
         return Err((429, "too many active presigned uploads in session"));
     }
     if check_local_limit {
@@ -489,154 +505,24 @@ async fn read_required_json_body(
     parse_json_obj(&raw).map_err(|e| (400, e))
 }
 
-struct BodyStreamDecoder<'a, R> {
-    reader: &'a mut R,
-    buf: &'a mut Vec<u8>,
-    chunked: bool,
-    remaining_cl: u64,
-    chunk_rem: u64,
-    need_crlf: bool,
-    done: bool,
-}
+struct BodyStreamDecoder<'a, R>(FramedBodyReader<'a, R>);
 
 impl<'a, R: AsyncRead + Unpin> BodyStreamDecoder<'a, R> {
     fn new(reader: &'a mut R, buf: &'a mut Vec<u8>, req: &ParsedHttpRequest) -> Result<Self, (u16, String)> {
         if !req.has_chunked && req.content_length.is_none() {
             return Err((411, "Content-Length or chunked Transfer-Encoding required".into()));
         }
-        let cl = req.content_length.unwrap_or(0);
-        Ok(Self {
+        Ok(Self(FramedBodyReader::new(
             reader,
             buf,
-            chunked: req.has_chunked,
-            remaining_cl: cl,
-            chunk_rem: 0,
-            need_crlf: false,
-            done: !req.has_chunked && cl == 0,
-        })
-    }
-
-    async fn read_line(&mut self) -> Result<Vec<u8>, String> {
-        let mut tmp = [0u8; 4096];
-        loop {
-            if let Some(pos) = find_subslice(self.buf, b"\n") {
-                let end = pos + 1;
-                if end > 8192 {
-                    return Err("chunk line too long".into());
-                }
-                return Ok(self.buf.drain(..end).collect());
-            }
-            if self.buf.len() > 8192 {
-                return Err("chunk line too long".into());
-            }
-            let n = tokio::time::timeout(Duration::from_secs(60), self.reader.read(&mut tmp))
-                .await
-                .map_err(|_| "timed out reading chunk line".to_string())?
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("unexpected EOF in chunked body".into());
-            }
-            self.buf.extend_from_slice(&tmp[..n]);
-        }
-    }
-
-    async fn read_exact_2(&mut self) -> Result<[u8; 2], String> {
-        while self.buf.len() < 2 {
-            let mut tmp = [0u8; 64];
-            let n = tokio::time::timeout(Duration::from_secs(60), self.reader.read(&mut tmp))
-                .await
-                .map_err(|_| "timed out reading chunk CRLF".to_string())?
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("unexpected EOF after chunk".into());
-            }
-            self.buf.extend_from_slice(&tmp[..n]);
-        }
-        Ok([self.buf.remove(0), self.buf.remove(0)])
+            req.has_chunked,
+            if req.has_chunked { None } else { req.content_length },
+            Duration::from_secs(60),
+        )))
     }
 
     async fn next_chunk(&mut self, max_len: usize) -> Result<Option<Vec<u8>>, String> {
-        if self.done {
-            return Ok(None);
-        }
-        if !self.chunked {
-            let want = (self.remaining_cl as usize).min(max_len);
-            let out = if !self.buf.is_empty() {
-                let take = want.min(self.buf.len());
-                self.buf.drain(..take).collect::<Vec<u8>>()
-            } else {
-                let mut tmp = vec![0u8; want];
-                let n = tokio::time::timeout(Duration::from_secs(60), self.reader.read(&mut tmp))
-                    .await
-                    .map_err(|_| "timed out reading body".to_string())?
-                    .map_err(|e| e.to_string())?;
-                if n == 0 {
-                    return Err("unexpected EOF inside body".into());
-                }
-                tmp.truncate(n);
-                tmp
-            };
-            self.remaining_cl -= out.len() as u64;
-            if self.remaining_cl == 0 {
-                self.done = true;
-            }
-            return Ok(Some(out));
-        }
-
-        loop {
-            if self.need_crlf {
-                let crlf = self.read_exact_2().await?;
-                if crlf != *b"\r\n" {
-                    return Err("missing CRLF after chunk".into());
-                }
-                self.need_crlf = false;
-            }
-            if self.chunk_rem == 0 {
-                let line = self.read_line().await?;
-                if !line.ends_with(b"\r\n") {
-                    return Err("missing CRLF on chunk size line".into());
-                }
-                let no_crlf = &line[..line.len() - 2];
-                let semi = no_crlf.iter().position(|&b| b == b';').unwrap_or(no_crlf.len());
-                let s = std::str::from_utf8(&no_crlf[..semi]).map_err(|_| "invalid chunk size".to_string())?.trim();
-                let sz = u64::from_str_radix(s, 16).map_err(|_| "invalid chunk size".to_string())?;
-                if sz == 0 {
-                    for _ in 0..=64 {
-                        let tr = self.read_line().await?;
-                        if !tr.ends_with(b"\r\n") {
-                            return Err("invalid chunk trailers".into());
-                        }
-                        if tr == b"\r\n" {
-                            self.done = true;
-                            return Ok(None);
-                        }
-                    }
-                    return Err("too many chunk trailers".into());
-                }
-                self.chunk_rem = sz;
-            }
-            let want = (self.chunk_rem as usize).min(max_len);
-            let out = if !self.buf.is_empty() {
-                let take = want.min(self.buf.len());
-                self.buf.drain(..take).collect::<Vec<u8>>()
-            } else {
-                let mut tmp = vec![0u8; want];
-                let n = tokio::time::timeout(Duration::from_secs(60), self.reader.read(&mut tmp))
-                    .await
-                    .map_err(|_| "timed out reading chunk data".to_string())?
-                    .map_err(|e| e.to_string())?;
-                if n == 0 {
-                    return Err("unexpected EOF inside chunk data".into());
-                }
-                tmp.truncate(n);
-                tmp
-            };
-            self.chunk_rem -= out.len() as u64;
-            if self.chunk_rem == 0 {
-                self.need_crlf = true;
-            }
-            return Ok(Some(out));
-        }
+        self.0.next_chunk(max_len).await
     }
 }
 
@@ -669,6 +555,31 @@ async fn handle_put_upload(
     if let Err((st, msg)) = claim_upload_slot(sess, &snap_id, &part, Some(abort_tx.clone()), false) {
         return fail(stream, st, msg, true, &[]).await;
     }
+    let _stream_permit = tokio::select! {
+        p = state.stream_sem.clone().acquire_owned() => match p {
+            Ok(p) => p,
+            Err(_) => {
+                {
+                    let mut st = sess.inner.lock().unwrap();
+                    if st.upload_aborts.get(&upload_key).is_some_and(|tx| tx.same_channel(&abort_tx)) {
+                        st.upload_aborts.remove(&upload_key);
+                        st.uploading.remove(&upload_key);
+                    }
+                }
+                return fail(stream, 503, "snapshot proxy shutting down", true, &[]).await;
+            }
+        },
+        _ = abort_rx.changed() => {
+            {
+                let mut st = sess.inner.lock().unwrap();
+                if st.upload_aborts.get(&upload_key).is_some_and(|tx| tx.same_channel(&abort_tx)) {
+                    st.upload_aborts.remove(&upload_key);
+                    st.uploading.remove(&upload_key);
+                }
+            }
+            return fail(stream, 409, "upload aborted", true, &[]).await;
+        }
+    };
 
     let (data_key, content_type) = upload_target(&snap_id, &part, &compression, &fmt);
     let mut upload_id: Option<String> = None;
@@ -767,7 +678,12 @@ async fn handle_put_upload(
                 let s3_c = sess.s3.clone();
                 let dk_c = data_key.clone();
                 let tail = std::mem::take(&mut acc);
-                let permit = part_sem.clone().acquire_owned().await.map_err(|_| (502, "sem closed".into()))?;
+                let permit = tokio::select! {
+                    p = part_sem.clone().acquire_owned() => p.map_err(|_| (502, "sem closed".into()))?,
+                    _ = abort_rx.changed() => {
+                        return Err(check_aborted(&abort_rx).err().unwrap_or((409, "upload aborted".into())));
+                    }
+                };
                 join_set.spawn(async move {
                     let _p = permit;
                     let etag = s3_c.upload_part(&dk_c, &uid_c, pnum, &tail).await?;
@@ -869,53 +785,61 @@ async fn handle_abort(
     }
     let mut to_abort = Vec::new();
     let mut had_inflight = false;
-    {
+    let committing = {
         let mut st = sess.inner.lock().unwrap();
-        let targets: Vec<&str> = if !part_filter.is_empty() {
-            vec![part_filter]
+        if st.committing.contains(snap_id) {
+            true
         } else {
-            vec!["upper", "docker"]
-        };
-        if !part_filter.is_empty() {
-            let mut drop_snap = false;
-            if let Some(pm) = st.pending.get_mut(snap_id) {
-                if let Some(e) = pm.remove(part_filter) {
+            let targets: Vec<&str> = if !part_filter.is_empty() {
+                vec![part_filter]
+            } else {
+                vec!["upper", "docker"]
+            };
+            if !part_filter.is_empty() {
+                let mut drop_snap = false;
+                if let Some(pm) = st.pending.get_mut(snap_id) {
+                    if let Some(e) = pm.remove(part_filter) {
+                        to_abort.push(AbortEntry {
+                            data_key: e.data_key,
+                            upload_id: e.upload_id,
+                            local_or_wt: e.local_flushed,
+                        });
+                    }
+                    drop_snap = pm.is_empty();
+                }
+                if drop_snap {
+                    st.pending.remove(snap_id);
+                }
+            } else if let Some(pm) = st.pending.remove(snap_id) {
+                for (_, e) in pm {
                     to_abort.push(AbortEntry {
                         data_key: e.data_key,
                         upload_id: e.upload_id,
                         local_or_wt: e.local_flushed,
                     });
                 }
-                drop_snap = pm.is_empty();
             }
-            if drop_snap {
-                st.pending.remove(snap_id);
+            for p in targets {
+                let key = (snap_id.to_string(), p.to_string());
+                if let Some(pe) = st.presigned.remove(&key) {
+                    to_abort.push(AbortEntry {
+                        data_key: pe.data_key,
+                        upload_id: pe.upload_id,
+                        local_or_wt: pe.mode == "local-write-through",
+                    });
+                }
+                if let Some(tx) = st.upload_aborts.get(&key) {
+                    let _ = tx.send(true);
+                    had_inflight = true;
+                } else {
+                    st.uploading.remove(&key);
+                }
             }
-        } else if let Some(pm) = st.pending.remove(snap_id) {
-            for (_, e) in pm {
-                to_abort.push(AbortEntry {
-                    data_key: e.data_key,
-                    upload_id: e.upload_id,
-                    local_or_wt: e.local_flushed,
-                });
-            }
+            false
         }
-        for p in targets {
-            let key = (snap_id.to_string(), p.to_string());
-            if let Some(pe) = st.presigned.remove(&key) {
-                to_abort.push(AbortEntry {
-                    data_key: pe.data_key,
-                    upload_id: pe.upload_id,
-                    local_or_wt: pe.mode == "local-write-through",
-                });
-            }
-            if let Some(tx) = st.upload_aborts.get(&key) {
-                let _ = tx.send(true);
-                had_inflight = true;
-            } else {
-                st.uploading.remove(&key);
-            }
-        }
+    };
+    if committing {
+        return fail(stream, 409, "snapshot commit in progress", default_close, &[]).await;
     }
     let aborted = !to_abort.is_empty() || had_inflight;
     abort_upload_entries(state, &sess.s3, to_abort, "abort error:").await;
@@ -980,21 +904,44 @@ async fn handle_presign_upload_local(
     ) else {
         return fail(stream, 501, "local write-through cache not configured", default_close, &[]).await;
     };
-    if let Err((st, msg)) = claim_upload_slot(sess, &snap_id, &part, None, true) {
-        return fail(stream, st, msg, default_close, &[]).await;
-    }
-    {
+    let slot_res: Result<(), (u16, &'static str)> = {
+        let upload_key = (snap_id.clone(), part.clone());
         let mut st = sess.inner.lock().unwrap();
-        st.presigned.insert(
-            (snap_id.clone(), part.clone()),
-            PresignedEntry {
-                mode: "local-write-through".into(),
-                compression,
-                format: fmt,
-                data_key: data_key.clone(),
-                upload_id: None,
-            },
-        );
+        if st.evicted {
+            Err((410, "Session Unknown"))
+        } else if st.presigned.len() + st.uploading.len() >= MAX_PRESIGNED_PER_SESSION
+            || st.pending.len() >= MAX_PRESIGNED_PER_SESSION
+        {
+            Err((429, "too many active presigned uploads in session"))
+        } else {
+            let local_inflight = st.presigned.values().filter(|e| e.mode == "local-write-through").count()
+                + st.pending.values().flat_map(|pm| pm.values()).filter(|e| e.local_flushed).count();
+            if local_inflight >= MAX_PENDING_LOCAL_PER_SESSION {
+                Err((429, "too many uncommitted local uploads in session"))
+            } else if st.committed.contains_key(&snap_id)
+                || st.committing.contains(&snap_id)
+                || st.uploading.contains(&upload_key)
+                || st.pending.get(&snap_id).is_some_and(|pm| pm.contains_key(&part))
+                || st.presigned.contains_key(&upload_key)
+            {
+                Err((409, "snapshot id already exists"))
+            } else {
+                st.presigned.insert(
+                    upload_key,
+                    PresignedEntry {
+                        mode: "local-write-through".into(),
+                        compression,
+                        format: fmt,
+                        data_key: data_key.clone(),
+                        upload_id: None,
+                    },
+                );
+                Ok(())
+            }
+        }
+    };
+    if let Err((st, msg)) = slot_res {
+        return fail(stream, st, msg, default_close, &[]).await;
     }
     let _ = send_json_with_headers(
         stream,
@@ -1050,7 +997,8 @@ async fn handle_presign_upload_init(
     };
 
     let upload_key = (snap_id.to_string(), part.clone());
-    if let Err((st, msg)) = claim_upload_slot(sess, snap_id, &part, None, false) {
+    let (abort_tx, abort_rx) = watch::channel(false);
+    if let Err((st, msg)) = claim_upload_slot(sess, snap_id, &part, Some(abort_tx.clone()), false) {
         return fail(stream, st, msg, default_close, &[]).await;
     }
     let (data_key, content_type) = upload_target(snap_id, &part, &compression, &fmt);
@@ -1098,13 +1046,24 @@ async fn handle_presign_upload_init(
 
     match res {
         Ok(val) => {
-            let was_evicted = {
+            let fail_opt = {
                 let mut st = sess.inner.lock().unwrap();
+                let owned = st.upload_aborts.get(&upload_key).is_some_and(|tx| tx.same_channel(&abort_tx));
                 if st.evicted {
-                    st.presigned.remove(&upload_key);
-                    st.uploading.remove(&upload_key);
-                    true
+                    if owned {
+                        st.upload_aborts.remove(&upload_key);
+                        st.uploading.remove(&upload_key);
+                    }
+                    Some((410u16, "Session Unknown"))
+                } else if *abort_rx.borrow() || !owned {
+                    if owned {
+                        st.upload_aborts.remove(&upload_key);
+                        st.uploading.remove(&upload_key);
+                    }
+                    Some((409u16, "upload aborted"))
                 } else {
+                    st.upload_aborts.remove(&upload_key);
+                    st.uploading.remove(&upload_key);
                     st.presigned.insert(
                         upload_key,
                         PresignedEntry {
@@ -1115,12 +1074,12 @@ async fn handle_presign_upload_init(
                             upload_id: upload_id.clone(),
                         },
                     );
-                    false
+                    None
                 }
             };
-            if was_evicted {
+            if let Some((status, msg)) = fail_opt {
                 abort_s3_multipart_quiet(&sess.s3, &data_key, upload_id.as_deref()).await;
-                return fail(stream, 410, "Session Unknown", default_close, &[]).await;
+                return fail(stream, status, msg, default_close, &[]).await;
             }
             let _ = send_json_with_headers(stream, 200, val, &[], default_close).await;
             default_close
@@ -1129,8 +1088,10 @@ async fn handle_presign_upload_init(
             abort_s3_multipart_quiet(&sess.s3, &data_key, upload_id.as_deref()).await;
             {
                 let mut st = sess.inner.lock().unwrap();
-                st.presigned.remove(&upload_key);
-                st.uploading.remove(&upload_key);
+                if st.upload_aborts.get(&upload_key).is_some_and(|tx| tx.same_channel(&abort_tx)) {
+                    st.upload_aborts.remove(&upload_key);
+                    st.uploading.remove(&upload_key);
+                }
             }
             fail(stream, s3_err_status(&e), &e.message, default_close, &[]).await
         }
@@ -1277,17 +1238,18 @@ async fn handle_presign_upload_finish(
             if !ok {
                 return fail(stream, 400, "uploaded object missing in local cache", default_close, &[]).await;
             }
-            if let Some(a) = actual_sz {
-                if a == 0 || a != size_bytes {
-                    return fail(
-                        stream,
-                        400,
-                        &format!("sizeBytes mismatch with local cache object ({size_bytes} != {a})"),
-                        default_close,
-                        &[],
-                    )
-                    .await;
-                }
+            let Some(a) = actual_sz else {
+                return fail(stream, 400, "missing Content-Length from local cache", default_close, &[]).await;
+            };
+            if a == 0 || a != size_bytes {
+                return fail(
+                    stream,
+                    400,
+                    &format!("sizeBytes mismatch with local cache object ({size_bytes} != {a})"),
+                    default_close,
+                    &[],
+                )
+                .await;
             }
         }
         _ => match sess.s3.head_object(&entry.data_key, true).await {
@@ -1421,6 +1383,9 @@ fn build_commit_manifest(
     }
     if !state.config.node_name.is_empty() {
         m.insert("cacheNode".into(), json!(state.config.node_name));
+    }
+    if !sess.nfs_abi.is_empty() {
+        m.insert("nfsAbi".into(), json!(sess.nfs_abi));
     }
 
     let mut base_id = String::new();
@@ -1681,7 +1646,9 @@ async fn handle_commit_inner(
                     st.pending.remove(snap_id);
                     TenantSession::record_committed_locked(&mut st, snap_id, resume_res.clone(), MAX_COMMITTED_PER_SESSION);
                 }
-                state.sync_session_checkpoint(&sess.session_id);
+                let st_ck = state.clone();
+                let sid_ck = sess.session_id.clone();
+                let _ = tokio::task::spawn_blocking(move || st_ck.sync_session_checkpoint(&sid_ck)).await;
                 let _ = send_json_with_headers(stream, 200, resume_res, &[], default_close).await;
                 default_close
             }
@@ -2067,5 +2034,134 @@ async fn handle_commit_inner(
             }
             fail(stream, status, &msg, default_close, &[]).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::bind_tcp_listener;
+    use crate::snapshot_proxy::config::SnapshotProxyConfig;
+    use crate::snapshot_proxy::creds::{AwsCreds, CredentialProvider};
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn test_proxy_restore_keep_alive_cl_and_chunked() {
+        let (s3_listener, s3_addr) = bind_tcp_listener("127.0.0.1", 0).unwrap();
+        let seen_ranges = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sr2 = seen_ranges.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = s3_listener.accept().await else { break };
+                let sr = sr2.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        for line in req.lines() {
+                            if line.to_ascii_lowercase().starts_with("range:") {
+                                sr.lock().unwrap().push(line.to_string());
+                            }
+                        }
+                        if req.contains("cl.tar.zst") {
+                            // Keep-alive S3 response with Content-Length (connection stays open).
+                            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\nhello-fixed";
+                            if s.write_all(resp).await.is_err() {
+                                return;
+                            }
+                        } else if req.contains("ch.tar.zst") {
+                            // Keep-alive S3 response with Transfer-Encoding: chunked.
+                            let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nhello\r\n8\r\n-chunked\r\n0\r\n\r\n";
+                            if s.write_all(resp).await.is_err() {
+                                return;
+                            }
+                        } else {
+                            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cfg = SnapshotProxyConfig {
+            listen: "127.0.0.1".into(),
+            port: 0,
+            admin_listen: "127.0.0.1".into(),
+            admin_port: 0,
+            hmac_key: b"k".to_vec(),
+            region: "us-west-2".into(),
+            bucket: "b".into(),
+            s3_endpoint: Some(format!("http://{s3_addr}")),
+            unsigned_payload: None,
+            allow_any_peer_ip: true,
+            require_pod_uid: false,
+            state_file: None,
+            part_size_bytes: 16 * 1024 * 1024,
+            writeback_multipart_threshold_bytes: 16 * 1024 * 1024,
+            writeback_part_size_bytes: 8 * 1024 * 1024,
+            read_timeout_seconds: 10.0,
+            range_threshold_bytes: 32 * 1024 * 1024,
+            range_chunk_bytes: 16 * 1024 * 1024,
+            cache_key: None,
+            cache_url: None,
+            node_name: "node-1".into(),
+            async_s3_writeback: false,
+            writeback_retry_base_seconds: 0.05,
+            writeback_requeue_seconds: 30.0,
+            reaper_interval_seconds: 30.0,
+            drain_timeout_seconds: 10.0,
+            ready_file: None,
+            k8s_watch: crate::common::k8s_watch::default_k8s_watch(),
+        };
+        let creds = Arc::new(CredentialProvider::with_fetcher("us-west-2", |_| {
+            Ok(AwsCreds { akid: "ak".into(), secret: "sk".into(), session_token: None, expires_at: None })
+        }));
+        let ds = Arc::new(DaemonState::new(cfg, creds));
+        let tok_cl = format!("tok-cl-{}", "a".repeat(32));
+        let tok_ch = format!("tok-ch-{}", "b".repeat(32));
+        ds.upsert_session("p-cl:b1", &json!({
+            "podName": "p-cl", "podIp": "127.0.0.2", "boot": "b1", "token": tok_cl,
+            "restoreBase": { "id": "b-cl", "dataKey": "snapshots/cl.tar.zst", "compression": "zstd", "sizeBytes": 11 }
+        })).unwrap();
+        ds.upsert_session("p-ch:b1", &json!({
+            "podName": "p-ch", "podIp": "127.0.0.3", "boot": "b1", "token": tok_ch,
+            "restoreBase": { "id": "b-ch", "dataKey": "snapshots/ch.tar.zst", "compression": "zstd", "sizeBytes": 13 }
+        })).unwrap();
+
+        let (proxy_listener, proxy_addr) = bind_tcp_listener("127.0.0.1", 0).unwrap();
+        let ds2 = ds.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = proxy_listener.accept().await else { break };
+                let d = ds2.clone();
+                tokio::spawn(async move { handle_data_conn(s, "127.0.0.1".into(), d).await });
+            }
+        });
+
+        let fetch_restore = |tok: String| async move {
+            let mut c = TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!("GET /restore?part=base HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Sbx-Snapshot-Token: {tok}\r\nConnection: close\r\n\r\n");
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), c.read_to_end(&mut raw)).await.unwrap().unwrap();
+            let txt = String::from_utf8_lossy(&raw).to_string();
+            let (head, body) = txt.split_once("\r\n\r\n").unwrap();
+            (head.to_string(), body.to_string())
+        };
+
+        let (h_cl, b_cl) = fetch_restore(tok_cl).await;
+        assert!(h_cl.starts_with("HTTP/1.1 200 OK"), "cl head: {h_cl}");
+        assert_eq!(b_cl, "hello-fixed");
+
+        let (h_ch, b_ch) = fetch_restore(tok_ch).await;
+        assert!(h_ch.starts_with("HTTP/1.1 200 OK"), "ch head: {h_ch}");
+        assert_eq!(b_ch, "hello-chunked");
+        assert!(seen_ranges.lock().unwrap().is_empty(), "unexpected range retry: {:?}", *seen_ranges.lock().unwrap());
     }
 }

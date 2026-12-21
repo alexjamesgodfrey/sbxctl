@@ -300,6 +300,16 @@ _sbx_http_health_code() {
     [ -n "$token" ] && h=(-H "X-Sbx-Snapshot-Token: $token")
     code=$(curl -s --connect-timeout 1 --max-time 3 ${h[@]+"${h[@]}"} -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || true)
     printf '%s\n' "${code:-000}"
+  elif command -v python3 >/dev/null 2>&1; then
+    code=$(python3 -c '
+import sys, urllib.error, urllib.request
+req = urllib.request.Request(sys.argv[1], headers={"X-Sbx-Snapshot-Token": sys.argv[2]} if sys.argv[2] else {})
+try:
+    with urllib.request.urlopen(req, timeout=3) as r: print(r.status)
+except urllib.error.HTTPError as e: print(e.code)
+except Exception: print("000")
+' "$url" "$token" 2>/dev/null || true)
+    printf '%s\n' "${code:-000}"
   else
     echo "000"
   fi
@@ -971,7 +981,7 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
           [ "$disk_mode" != "ephemeral" ] && sync
         fi
         exit_id=$(cat "${NITRO_DIR}/exit-id" 2>/dev/null || true)
-        [ -n "$exit_id" ] && { _sbx_upload_snapshot "$exit_id" 1 0 1 || echo "sbx: warning: exit snapshot upload failed" >&2; }
+        [ -n "$exit_id" ] && { _sbx_upload_snapshot "$exit_id" 1 0 0 || echo "sbx: warning: exit snapshot upload failed" >&2; }
       else
         echo "sbx: warning: skipping exit snapshot (snapshot sidecar unhealthy)" >&2
       fi

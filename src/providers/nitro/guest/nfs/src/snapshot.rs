@@ -19,6 +19,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -321,6 +322,14 @@ impl Read for ChildReader {
     }
 }
 
+pub(crate) fn exit_status_to_rc(s: std::process::ExitStatus) -> i32 {
+    s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(1))
+}
+
+pub(crate) fn tar_exit_ok(tar_rc: i32, allow_warn: bool) -> bool {
+    tar_rc == 0 || (allow_warn && tar_rc == 1)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_tar_part_once(
     url: &str,
@@ -388,14 +397,19 @@ async fn upload_tar_part_once(
         let _ = comp_child.kill();
         let _ = tar_child.kill();
     }
-    let comp_rc = comp_child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
-    let tar_rc = tar_child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    let (comp_rc, tar_rc) = tokio::task::spawn_blocking(move || {
+        let c = comp_child.wait().ok().map(exit_status_to_rc).unwrap_or(1);
+        let t = tar_child.wait().ok().map(exit_status_to_rc).unwrap_or(1);
+        (c, t)
+    })
+    .await
+    .unwrap_or((1, 1));
 
     if let Err((75, msg)) = up_res {
         return Err((LOCAL_WRITE_THROUGH_RETRY_EXIT, msg));
     }
     let put_rc = if up_res.is_ok() { 0 } else { 1 };
-    let tar_ok = tar_rc == 0 || (allow_warn && tar_rc == 1);
+    let tar_ok = tar_exit_ok(tar_rc, allow_warn);
     if tar_ok && comp_rc == 0 && up_res.is_ok() {
         return Ok(up_res.unwrap());
     }
@@ -456,6 +470,30 @@ fn make_rafs_pack_args(
     args
 }
 
+fn make_cloexec_pipe() -> io::Result<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok((fds[0], fds[1]));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            }
+        }
+        Ok((fds[0], fds[1]))
+    }
+}
+
 async fn upload_rafs_pipe_once(
     url: &str,
     token_file: &Path,
@@ -466,11 +504,8 @@ async fn upload_rafs_pipe_once(
     allow_warn: bool,
     sync_s3: bool,
 ) -> Result<(Option<String>, Option<PackMeta>), (i32, String)> {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err((1, format!("pipe failed: {}", io::Error::last_os_error())));
-    }
-    let (rfd, wfd) = (fds[0], fds[1]);
+    let (rfd, wfd) = make_cloexec_pipe()
+        .map_err(|e| (1, format!("pipe failed: {e}")))?;
     let rfile = unsafe { File::from_raw_fd(rfd) };
     let wfile = unsafe { File::from_raw_fd(wfd) };
 
@@ -487,8 +522,9 @@ async fn upload_rafs_pipe_once(
     // Drop reader fd before joining pack thread so early upload failures unblock the packer via EPIPE.
     drop(reader);
 
-    let pack_res = pack_jh
-        .join()
+    let pack_res = tokio::task::spawn_blocking(move || pack_jh.join())
+        .await
+        .map_err(|e| (1, format!("snapshot rafs pack join failed: {e}")))?
         .map_err(|_| (1, "snapshot rafs pack thread panicked".to_string()))?;
 
     match (up_res, pack_res) {
@@ -539,7 +575,7 @@ async fn upload_rafs_part(
                     .map_err(|(_, m)| m);
             }
             Err(e) if e.exit_code == 76 => {
-                skip_local = false;
+                skip_local = true;
             }
             Err(e) => {
                 let tail = e.message.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(&e.message);
@@ -613,9 +649,6 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
     }
     let t_total = Instant::now();
     let is_live = !args.is_exit && !args.stop_first;
-    if is_live {
-        apply_live_bg_priority();
-    }
 
     let enc_snap_id = url_encode(&args.snap_id);
     let url = read_trimmed(&args.nitro_dir.join("snapshot-url"));
@@ -634,6 +667,8 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
     };
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| (1, format!("build HTTP client: {e}")))?;
@@ -786,52 +821,42 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
 
     let upper_src_dir = upper_src.join("upper");
     if plan.docker_mode == "new" {
-        let (u_out, d_out) = tokio::join!(
-            async {
-                let t0 = Instant::now();
-                let res = if upper_fmt == "rafs" {
-                    upload_rafs_part(
-                        &url,
-                        &token_file,
-                        &args.snap_id,
-                        &upper_src_dir,
-                        rafs_base_dir.as_deref(),
-                        is_live,
-                        allow_upper_warn,
-                    )
-                    .await
-                } else {
-                    upload_tar_part(
-                        &url,
-                        &token_file,
-                        &args.snap_id,
-                        comp,
-                        "upper",
-                        &upper_src,
-                        is_live,
-                        allow_upper_warn,
-                    )
+        let (u_url, u_tok, u_id, u_src, u_src_dir, u_base, u_fmt, u_comp) = (
+            url.clone(),
+            token_file.clone(),
+            args.snap_id.clone(),
+            upper_src.clone(),
+            upper_src_dir.clone(),
+            rafs_base_dir.clone(),
+            upper_fmt,
+            comp,
+        );
+        let u_jh = tokio::spawn(async move {
+            let t0 = Instant::now();
+            let res = if u_fmt == "rafs" {
+                upload_rafs_part(&u_url, &u_tok, &u_id, &u_src_dir, u_base.as_deref(), is_live, allow_upper_warn).await
+            } else {
+                upload_tar_part(&u_url, &u_tok, &u_id, u_comp, "upper", &u_src, is_live, allow_upper_warn)
                     .await
                     .map(|k| (k, None))
-                };
-                (res, t0.elapsed().as_millis())
-            },
-            async {
-                let t0 = Instant::now();
-                let res = upload_tar_part(
-                    &url,
-                    &token_file,
-                    &args.snap_id,
-                    comp,
-                    "docker",
-                    &cow.docker_parent,
-                    is_live,
-                    allow_docker_warn,
-                )
-                .await;
-                (res, t0.elapsed().as_millis())
-            }
+            };
+            (res, t0.elapsed().as_millis())
+        });
+        let (d_url, d_tok, d_id, d_parent, d_comp) = (
+            url.clone(),
+            token_file.clone(),
+            args.snap_id.clone(),
+            cow.docker_parent.clone(),
+            comp,
         );
+        let d_jh = tokio::spawn(async move {
+            let t0 = Instant::now();
+            let res = upload_tar_part(&d_url, &d_tok, &d_id, d_comp, "docker", &d_parent, is_live, allow_docker_warn).await;
+            (res, t0.elapsed().as_millis())
+        });
+        let (u_join, d_join) = tokio::join!(u_jh, d_jh);
+        let u_out = u_join.unwrap_or_else(|e| (Err(format!("upper upload task failed: {e}")), 0));
+        let d_out = d_join.unwrap_or_else(|e| (Err(format!("docker upload task failed: {e}")), 0));
         upload_upper_ms = u_out.1;
         upload_docker_ms = d_out.1;
         match (u_out.0, d_out.0) {
@@ -978,7 +1003,11 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
                         "fs": disk_fs,
                         "createdAt": utc_iso_now(),
                     });
-                    let _ = fs::write(cow_dir.join("meta.json"), serde_json::to_vec(&meta).unwrap());
+                    let _ = crate::fetcher::write_atomic(
+                        &cow_dir.join("meta.json").to_string_lossy(),
+                        &serde_json::to_vec(&meta).unwrap(),
+                        Some(0o644),
+                    );
                     prune_local_snapshots(&args.disk, max_keep, min_free);
                 }
             }
@@ -1019,6 +1048,10 @@ pub fn run_snapshot(args: &[String]) -> Result<(), (i32, String)> {
         _ => {}
     }
     let parsed = parse_snapshot_args(args)?;
+    // Apply nice 19 / idle I/O priority before spawning Tokio workers & RAFS compression threads.
+    if !parsed.is_exit && !parsed.stop_first {
+        apply_live_bg_priority();
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

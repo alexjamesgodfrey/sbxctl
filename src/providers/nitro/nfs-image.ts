@@ -71,6 +71,9 @@ const SBX_NFS_TAR_GZ_B64 = buildDeterministicTarGzBase64([
   ["src/vfs_impl.rs", nfsVfsRs],
 ])
 
+/** CLI/contract version between `launch*.sh` and `sbx-nfs`; bump only when that contract changes. */
+export const SBX_NFS_ABI = "v2"
+
 const SBX_NFS_B64_CHUNKS = (() => {
   const chunks: string[] = []
   for (let i = 0; i < SBX_NFS_TAR_GZ_B64.length; i += 24000) {

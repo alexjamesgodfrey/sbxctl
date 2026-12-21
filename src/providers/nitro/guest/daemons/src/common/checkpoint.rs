@@ -1,4 +1,6 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
@@ -86,14 +88,32 @@ pub fn write_checkpoint_atomic_opts(
 }
 
 pub fn read_checkpoint(path: &Path, hmac_key: &[u8]) -> Option<Value> {
-    let raw = fs::read(path).ok()?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw).ok()?;
     if raw.len() < 8 + NONCE_LEN + 16 || &raw[..8] != MAGIC_V2 {
         return None;
     }
     let key = derive_v2_key(hmac_key).ok()?;
-    let nonce = Nonce::try_assume_unique_for_key(&raw[8..8 + NONCE_LEN]).ok()?;
-    let mut ct = raw[8 + NONCE_LEN..].to_vec();
-    let pt = key.open_in_place(nonce, Aad::from(&raw[..8 + NONCE_LEN]), &mut ct).ok()?;
+    let aad_bytes = &raw[..8 + NONCE_LEN];
+    let nonce_bytes = &raw[8..8 + NONCE_LEN];
+    // Primary format: MAGIC_V2 || nonce || ct || tag (used by node_proxy and Rust writer).
+    let mut ct_tag = raw[8 + NONCE_LEN..].to_vec();
+    if let Ok(nonce) = Nonce::try_assume_unique_for_key(nonce_bytes) {
+        if let Ok(pt) = key.open_in_place(nonce, Aad::from(aad_bytes), &mut ct_tag) {
+            return serde_json::from_slice(pt).ok();
+        }
+    }
+    // Legacy Python compatibility format: MAGIC_V2 || nonce || tag (16B) || ct.
+    let mut legacy = Vec::with_capacity(raw.len() - (8 + NONCE_LEN));
+    legacy.extend_from_slice(&raw[8 + NONCE_LEN + 16..]);
+    legacy.extend_from_slice(&raw[8 + NONCE_LEN..8 + NONCE_LEN + 16]);
+    let nonce = Nonce::try_assume_unique_for_key(nonce_bytes).ok()?;
+    let pt = key.open_in_place(nonce, Aad::from(aad_bytes), &mut legacy).ok()?;
     serde_json::from_slice(pt).ok()
 }
 
@@ -124,6 +144,29 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 0xff;
         fs::write(&p, &bytes).unwrap();
         assert!(read_checkpoint(&p, key).is_none());
+
+        // Legacy Python SBXCHK2 layout: MAGIC_V2 || nonce || tag (16B) || ct.
+        let derived = derive_v2_key(key).unwrap();
+        let nonce_bytes = random_bytes(NONCE_LEN);
+        let mut aad_bytes = [0u8; 8 + NONCE_LEN];
+        aad_bytes[..8].copy_from_slice(MAGIC_V2);
+        aad_bytes[8..].copy_from_slice(&nonce_bytes);
+        let mut ct_tag = serde_json::to_vec(&doc).unwrap();
+        let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes).unwrap();
+        derived.seal_in_place_append_tag(nonce, Aad::from(&aad_bytes[..]), &mut ct_tag).unwrap();
+        let tag_start = ct_tag.len() - 16;
+        let mut legacy = Vec::with_capacity(aad_bytes.len() + ct_tag.len());
+        legacy.extend_from_slice(&aad_bytes);
+        legacy.extend_from_slice(&ct_tag[tag_start..]);
+        legacy.extend_from_slice(&ct_tag[..tag_start]);
+        let legacy_path = dir.join("legacy.enc");
+        fs::write(&legacy_path, &legacy).unwrap();
+        assert_eq!(read_checkpoint(&legacy_path, key).unwrap(), doc);
+
+        // Symlink refusal (O_NOFOLLOW).
+        let link_path = dir.join("link.enc");
+        std::os::unix::fs::symlink(&legacy_path, &link_path).unwrap();
+        assert!(read_checkpoint(&link_path, key).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -422,6 +422,8 @@ describe("infra/nitro/alchemy.run.ts & infra/control/alchemy.run.ts wiring regre
       "buildSystemControlRoleRules", "CONTROL_PRINCIPALS", "systemNamespace: systemNamespaceName",
       "node-proxy-auth", "snapshot-proxy-auth", "agent-master", "egress-ca", "egress-ca-pub", "agent-gateway",
       "sandbox-isolation", "runAsNonRoot: true", 'updateStrategy: { type: "OnDelete" }',
+      'const snapshotProxyConfigName = `${snapshotProxyName}-cfg-v2`',
+      'limits: { memory: "1536Mi" }',
       'internalTrafficPolicy: "Local"', 'const VPC_CIDR = "10.77.0.0/16"',
       "snapshotPodIdentity.associationId",
       "vpcId: network.vpcId", "privateSubnetIds: network.privateSubnetIds",
