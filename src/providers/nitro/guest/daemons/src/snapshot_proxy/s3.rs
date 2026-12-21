@@ -550,6 +550,14 @@ impl S3Client {
                     200,
                 ));
             }
+            if parsed.status == 200 && start > 0 {
+                last_err = format!("S3 GET {key} range {start}-{end} returned HTTP 200 instead of 206");
+                drop(conn);
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_secs_f64(0.2 * (1u64 << attempt) as f64)).await;
+                }
+                continue;
+            }
             let max_range_bytes = (parsed.status == 206).then(|| expected_u64.saturating_add(1));
             match read_resp_body(&mut conn, &mut buf, &parsed, "GET", read_timeout, max_range_bytes).await {
                 Ok(mut data) => {
@@ -1133,5 +1141,30 @@ mod tests {
         assert!(s3.complete_multipart("k", "u1", &[(1, "\"e1\"".into())]).await.is_err());
         mode.store(2, Ordering::SeqCst);
         assert!(s3.complete_multipart("k", "u1", &[(1, "\"e1\"".into())]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_get_range_rejects_200_for_nonzero_start() {
+        let (listener, addr) = bind_tcp_listener("127.0.0.1", 0).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = b"0123";
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                });
+            }
+        });
+        let creds = Arc::new(CredentialProvider::with_fetcher("us-west-2", |_| {
+            Ok(AwsCreds { akid: "ak".into(), secret: "sk".into(), session_token: None, expires_at: None })
+        }));
+        let s3 = S3Client::new("b".into(), "us-west-2".into(), creds, Some(&format!("http://{addr}")), Some(false)).unwrap();
+        let err = s3.get_range("k", 4, 7, Duration::from_secs(5)).await.unwrap_err();
+        assert_eq!(err.status, 502);
+        assert!(err.message.contains("200 instead of 206"), "got: {err:?}");
     }
 }

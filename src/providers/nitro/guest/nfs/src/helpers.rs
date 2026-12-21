@@ -103,8 +103,14 @@ pub fn realpath_lex_checked(path: &Path) -> Result<PathBuf, String> {
                     rest.push_front(item);
                 }
             }
-            _ => {
+            Ok(_) => {
                 resolved = cand;
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                resolved = cand;
+            }
+            Err(e) => {
+                return Err(format!("lstat {}: {e}", cand.display()));
             }
         }
     }

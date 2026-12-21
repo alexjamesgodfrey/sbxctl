@@ -365,10 +365,10 @@ async fn handle_proxy_restore(
                 }
             };
             if !headers_sent {
-                if tokio::time::timeout(read_to, send_restore_head(stream, &restore_comp, Some(size_bytes), default_close))
-                    .await
-                    .is_err_and(|_| true)
-                {
+                if !matches!(
+                    tokio::time::timeout(read_to, send_restore_head(stream, &restore_comp, Some(size_bytes), default_close)).await,
+                    Ok(Ok(()))
+                ) {
                     for (_, f) in futures { f.abort(); }
                     return true;
                 }
@@ -1691,11 +1691,13 @@ async fn handle_commit_inner(
                 }
             };
             if !aborts.is_empty() {
-                let state = self.state.clone();
-                let s3 = self.sess.s3.clone();
-                tokio::spawn(async move {
-                    abort_upload_entries(&state, &s3, aborts, "evicted commit drop cleanup:").await;
-                });
+                if let Ok(h) = tokio::runtime::Handle::try_current() {
+                    let state = self.state.clone();
+                    let s3 = self.sess.s3.clone();
+                    h.spawn(async move {
+                        abort_upload_entries(&state, &s3, aborts, "evicted commit drop cleanup:").await;
+                    });
+                }
             }
         }
     }
@@ -2152,14 +2154,12 @@ async fn handle_commit_inner(
                             });
                         }
                     }
-                    if evicted_now {
-                        if let Some(disc) = discarded_docker {
-                            to_abort.push(AbortEntry {
-                                data_key: disc.data_key,
-                                upload_id: disc.upload_id,
-                                local_or_wt: disc.local_flushed,
-                            });
-                        }
+                    if let Some(disc) = discarded_docker {
+                        to_abort.push(AbortEntry {
+                            data_key: disc.data_key,
+                            upload_id: disc.upload_id,
+                            local_or_wt: disc.local_flushed,
+                        });
                     }
                 }
                 if !to_abort.is_empty() {
@@ -2175,10 +2175,14 @@ fn drain_snap_aborts_locked(st: &mut SessionMutable, snap_id: &str) -> Vec<Abort
     let mut out = Vec::new();
     if let Some(pm) = st.pending.remove(snap_id) {
         for e in pm.into_values() {
+            let local_or_wt = e.local_flushed && !e.manifest_written;
+            if e.upload_id.is_none() && !local_or_wt {
+                continue;
+            }
             out.push(AbortEntry {
                 data_key: e.data_key,
                 upload_id: e.upload_id,
-                local_or_wt: e.local_flushed && !e.manifest_written,
+                local_or_wt,
             });
         }
     }
@@ -2188,11 +2192,14 @@ fn drain_snap_aborts_locked(st: &mut SessionMutable, snap_id: &str) -> Vec<Abort
             let _ = tx.send(true);
         }
         if let Some(pe) = st.presigned.remove(&k) {
-            out.push(AbortEntry {
-                data_key: pe.data_key,
-                upload_id: pe.upload_id,
-                local_or_wt: pe.mode == "local-write-through",
-            });
+            let local_or_wt = pe.mode == "local-write-through";
+            if pe.upload_id.is_some() || local_or_wt {
+                out.push(AbortEntry {
+                    data_key: pe.data_key,
+                    upload_id: pe.upload_id,
+                    local_or_wt,
+                });
+            }
         }
         st.uploading.remove(&k);
     }

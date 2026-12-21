@@ -1656,18 +1656,21 @@ pub(crate) fn direct_has_sync(path: &Path) -> Result<bool, (i32, String)> {
     Ok(has_core || has_layer)
 }
 
-fn restore_json_can_fallback(path: &Path, _lazy_ok: bool) -> bool {
+fn restore_json_can_fallback(path: &Path, skip_parts: &HashSet<String>, _lazy_ok: bool) -> bool {
     if !path.is_file() || fs::metadata(path).is_ok_and(|m| m.len() == 0) {
         return false;
     }
     let d = load_json_dict(&path.to_string_lossy());
     let has_any = ["base", "delta", "docker"]
         .iter()
-        .any(|k| d.get(*k).is_some_and(|v| !v.is_null()));
+        .any(|k| !skip_parts.contains(*k) && d.get(*k).is_some_and(|v| !v.is_null()));
     if !has_any {
         return false;
     }
     for k in ["base", "delta", "docker"] {
+        if skip_parts.contains(k) {
+            continue;
+        }
         if let Some(fmt) = d.get(k).and_then(Value::as_object).and_then(|o| o.get("format")).and_then(Value::as_str) {
             if fmt.trim().eq_ignore_ascii_case("rafs") {
                 return false;
@@ -2276,9 +2279,12 @@ async fn restore_sidecar_inner(
     restore_path: &Path,
     lazy_ok: bool,
 ) -> Result<(), (i32, String)> {
-    if !restore_json_can_fallback(restore_path, lazy_ok) {
+    if !restore_json_can_fallback(restore_path, &opts.skip_parts, lazy_ok) {
         let spec = load_json_dict(&restore_path.to_string_lossy());
         for k in ["base", "delta", "docker"] {
+            if opts.skip_parts.contains(k) {
+                continue;
+            }
             if let Some(fmt) = spec.get(k).and_then(Value::as_object).and_then(|o| o.get("format")).and_then(Value::as_str) {
                 if fmt.trim().eq_ignore_ascii_case("rafs") {
                     return Err((
@@ -2392,7 +2398,7 @@ async fn restore_sidecar_inner(
     if first_err.is_some() || disk_full_err.is_some() {
         let full_msg = if let Some(m) = disk_full_err {
             Some(m)
-        } else if disk_nearly_full(&opts.disk) {
+        } else if disk_nearly_full(&opts.disk) || (!opts.backing.is_empty() && disk_nearly_full(Path::new(&opts.backing))) {
             Some("disk filled while restoring snapshot".into())
         } else {
             None
@@ -2815,7 +2821,7 @@ pub fn run_restore_cmd(args: &[String]) -> Result<(), (i32, String)> {
         }
 
         if let Some(ref rp) = opts.restore_json {
-            if restore_json_can_fallback(rp, lazy_ok) && !opts.url.is_empty() && opts.token_file.is_file() {
+            if restore_json_can_fallback(rp, &opts.skip_parts, lazy_ok) && !opts.url.is_empty() && opts.token_file.is_file() {
                 return restore_sidecar_inner(&clients, &opts, rp, lazy_ok).await;
             }
         }
@@ -2949,6 +2955,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_url_to_tar_allows_ttfb_over_connect_timeout() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
@@ -3031,6 +3039,8 @@ mod tests {
     async fn test_ensure_lazy_daemon_uses_get_health_and_sidecar_rejects_rafs() {
         use tokio::io::AsyncReadExt;
         use tokio::net::UnixListener;
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
 
         let tmp = std::env::temp_dir().join(format!("sbx-p2-restore-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -3039,7 +3049,11 @@ mod tests {
         // 1. restore_json_can_fallback and restore_sidecar_inner reject RAFS even without compression / when lazy_ok is true.
         let rjson = tmp.join("restore.json");
         fs::write(&rjson, r#"{"base":{"format":"rafs"}}"#).unwrap();
-        assert!(!restore_json_can_fallback(&rjson, true));
+        assert!(!restore_json_can_fallback(&rjson, &HashSet::new(), true));
+        let rjson_skip = tmp.join("restore-skip.json");
+        fs::write(&rjson_skip, r#"{"base":{"format":"rafs"},"delta":{"compression":"zstd"}}"#).unwrap();
+        assert!(!restore_json_can_fallback(&rjson_skip, &HashSet::new(), true));
+        assert!(restore_json_can_fallback(&rjson_skip, &HashSet::from(["base".to_string()]), true));
         let tok_file = tmp.join("tok");
         fs::write(&tok_file, "tok").unwrap();
         let opts = UnifiedOpts {
