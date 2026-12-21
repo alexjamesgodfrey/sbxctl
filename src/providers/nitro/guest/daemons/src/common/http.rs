@@ -592,12 +592,25 @@ pub async fn read_signed_body<W: AsyncRead + AsyncWrite + Unpin>(
     Some(raw_body)
 }
 
+pub fn parse_url_query_map(target: &str) -> (&str, HashMap<String, Vec<String>>) {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    if !query.is_empty() {
+        for (k, v) in form_urlencoded::parse(query.as_bytes()) {
+            map.entry(k.into_owned()).or_default().push(v.into_owned());
+        }
+    }
+    (path, map)
+}
+
 pub fn status_reason(code: u16) -> &'static str {
     match code {
-        200 => "OK", 202 => "Accepted", 206 => "Partial Content", 400 => "Bad Request",
-        401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
-        409 => "Conflict", 410 => "Gone", 411 => "Length Required", 413 => "Payload Too Large",
-        416 => "Range Not Satisfiable", 500 => "Internal Server Error", 502 => "Bad Gateway",
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 409 => "Conflict", 410 => "Gone", 411 => "Length Required",
+        412 => "Precondition Failed", 413 => "Payload Too Large", 416 => "Range Not Satisfiable",
+        421 => "Misdirected Request", 429 => "Too Many Requests",
+        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway",
         503 => "Service Unavailable", 504 => "Gateway Timeout", 507 => "Insufficient Storage",
         _ => "Error",
     }
@@ -617,13 +630,30 @@ pub fn format_http_head<K: AsRef<str>, V: AsRef<str>>(start_line: &str, headers:
     s.into_bytes()
 }
 
-pub async fn send_response<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, body: &[u8], content_type: &str, close: bool) -> io::Result<()> {
+pub async fn send_response_with_headers<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    status: u16,
+    body: &[u8],
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    close: bool,
+) -> io::Result<()> {
     let cl = body.len().to_string();
     let conn = if close { "close" } else { "keep-alive" };
-    let head = format_http_head(
-        &format!("HTTP/1.1 {status} {}", status_reason(status)),
-        &[("Content-Type", content_type), ("Content-Length", cl.as_str()), ("Connection", conn)],
-    );
+    let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(3 + extra_headers.len());
+    hdrs.push(("Content-Type", content_type));
+    hdrs.push(("Content-Length", cl.as_str()));
+    let mut has_connection = false;
+    for &(k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("connection") {
+            has_connection = true;
+        }
+        hdrs.push((k, v));
+    }
+    if !has_connection {
+        hdrs.push(("Connection", conn));
+    }
+    let head = format_http_head(&format!("HTTP/1.1 {status} {}", status_reason(status)), &hdrs);
     writer.write_all(&head).await?;
     if !body.is_empty() {
         writer.write_all(body).await?;
@@ -631,9 +661,23 @@ pub async fn send_response<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, b
     writer.flush().await
 }
 
-pub async fn send_json<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, obj: serde_json::Value, close: bool) -> io::Result<()> {
+pub async fn send_response<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, body: &[u8], content_type: &str, close: bool) -> io::Result<()> {
+    send_response_with_headers(writer, status, body, content_type, &[], close).await
+}
+
+pub async fn send_json_with_headers<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    status: u16,
+    obj: serde_json::Value,
+    extra_headers: &[(&str, &str)],
+    close: bool,
+) -> io::Result<()> {
     let body = serde_json::to_vec(&obj).unwrap_or_else(|_| b"{}".to_vec());
-    send_response(writer, status, &body, "application/json", close).await
+    send_response_with_headers(writer, status, &body, "application/json", extra_headers, close).await
+}
+
+pub async fn send_json<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, obj: serde_json::Value, close: bool) -> io::Result<()> {
+    send_json_with_headers(writer, status, obj, &[], close).await
 }
 
 pub async fn send_head_status<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, headers: &[(&str, &str)], close: bool) -> io::Result<()> {

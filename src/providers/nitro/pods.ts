@@ -11,9 +11,7 @@ import agentPy from "./guest/agent.py" with { type: "text" }
 import egressAllowlistPy from "./guest/egress-allowlist.py" with { type: "text" }
 import launchDiskSh from "./guest/launch-disk.sh" with { type: "text" }
 import launchRestoreSh from "./guest/launch-restore.sh" with { type: "text" }
-import launchSnapshotSh from "./guest/launch-snapshot.sh" with { type: "text" }
 import launchSh from "./guest/launch.sh" with { type: "text" }
-import layerPy from "./guest/layer.py" with { type: "text" }
 import { BASE_SNAPSHOT_ANN, buildLocalityNodeAffinity, buildRequiredNodeAffinity } from "./scheduling.ts"
 import { AGENT_NONCE_ANN, RESERVATION_KEY, SHARED_PROXY_ANN, type NitroConfig } from "./types.ts"
 import { k8sName, type KubeObject } from "./util.ts"
@@ -104,8 +102,8 @@ export const POD_ANNOTATIONS = {
   "sandbox.amazonaws.com/overlay-disk-iops": "6000",
 } as const
 
-export const RUNTIME_CFG_HASH = createHash("sha256").update(`${launchSh}\0${launchDiskSh}\0${launchSnapshotSh}\0${launchRestoreSh}\0${layerPy}\0${agentPy}`).digest("hex").slice(0, 12)
-export const LEGACY_STANDBY_CFG_HASH = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
+export const RUNTIME_CFG_HASH = createHash("sha256").update(`${launchSh}\0${launchDiskSh}\0${launchRestoreSh}\0${agentPy}`).digest("hex").slice(0, 12)
+export const LEGACY_STANDBY_CFG_HASH = createHash("sha256").update(launchSh).digest("hex").slice(0, 12)
 
 const warmInitContainers = (initImages?: ReadonlyArray<string>) =>
   (initImages ?? []).map((img, idx) => ({
@@ -391,9 +389,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
           data: {
             "launch.sh": launchSh,
             "launch-disk.sh": launchDiskSh,
-            "launch-snapshot.sh": launchSnapshotSh,
             "launch-restore.sh": launchRestoreSh,
-            "layer.py": layerPy,
             "agent.py": agentPy,
           },
         },

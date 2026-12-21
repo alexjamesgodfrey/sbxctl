@@ -1,10 +1,16 @@
 //! `sbx-nfs` daemon: RAFS v6 NFSv3 server + UNIX control socket + streaming `pack`.
 
 mod fetcher;
+mod helpers;
+mod merge;
 mod nfs3;
 mod pack;
+mod plan;
 mod rafs;
+mod restore;
+mod snapshot;
 mod toc;
+mod upload;
 mod vfs_impl;
 
 #[cfg(test)]
@@ -103,7 +109,7 @@ struct AppCtx {
 
 fn usage() {
     eprintln!(
-        "usage: sbx-nfs <daemon|pack> ...\n  sbx-nfs daemon --control-sock PATH --port-file PATH --pid-file PATH [options]\n  sbx-nfs pack --src DIR -o FILE|--output FILE [options]"
+        "usage: sbx-nfs <daemon|snapshot|restore|pack|sync-ca> ...\n  sbx-nfs daemon --control-sock PATH --port-file PATH --pid-file PATH [options]\n  sbx-nfs snapshot --id ID [--disk DIR] [--exit] [--stop-first] [--skip-health] | --plan|--merge|--docker-digest ...\n  sbx-nfs restore --disk DIR [--direct-json FILE] [--restore-json FILE] [options] | --url URL --target-dir DIR ... | --check-fit|--sync-lazy|--has-sync ...\n  sbx-nfs pack --src DIR [--base-dir DIR] -o FILE|--output FILE [options]\n  sbx-nfs sync-ca ROOT [SRC] [CA_HASH]"
     );
 }
 
@@ -127,6 +133,9 @@ fn parse_pack_args(args: &[String]) -> Result<PackArgs, (i32, String)> {
         let a = arg.as_str();
         match a {
             "--src" => out.src = next_val(&mut it, a)?,
+            "--base-dir" => out.base_dir = next_val(&mut it, a)?,
+            "--opaque-xattr" => out.opaque_xattr = next_val(&mut it, a)?,
+            "--whiteout-xattr" => out.whiteout_xattr = next_val(&mut it, a)?,
             "-o" | "--output" => out.output = next_val(&mut it, a)?,
             "--prefix" => out.prefix = next_val(&mut it, a)?,
             "--meta-out" => out.meta_out = next_val(&mut it, a)?,
@@ -658,13 +667,44 @@ fn main() {
         println!("sbx-nfs 0.1.0");
         std::process::exit(0);
     }
-    if argv.first().map(String::as_str) == Some("pack") {
-        let pack_args = parse_pack_args(&argv).unwrap_or_else(|(c, m)| { eprintln!("{m}"); std::process::exit(c); });
-        if let Err(e) = run_pack(pack_args) {
-            eprintln!("sbx: {e}");
-            std::process::exit(e.exit_code);
+    if let Some(cmd) = argv.first().map(String::as_str) {
+        if cmd == "pack" {
+            let pack_args = parse_pack_args(&argv).unwrap_or_else(|(c, m)| { eprintln!("{m}"); std::process::exit(c); });
+            if let Err(e) = run_pack(pack_args) {
+                eprintln!("sbx: {e}");
+                std::process::exit(e.exit_code);
+            }
+            std::process::exit(0);
         }
-        std::process::exit(0);
+        let rest = &argv[1..];
+        let res = match cmd {
+            "sync-ca" => Some(helpers::run_sync_ca(rest)),
+            "snapshot" | "restore" => {
+                #[allow(deprecated)]
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                Some(match cmd {
+                    "snapshot" => snapshot::run_snapshot(rest),
+                    "restore" => restore::run_restore_cmd(rest),
+                    _ => unreachable!(),
+                })
+            }
+            "--help" | "-h" => {
+                usage();
+                std::process::exit(0);
+            }
+            _ => None,
+        };
+        if let Some(r) = res {
+            match r {
+                Ok(()) => std::process::exit(0),
+                Err((code, msg)) => {
+                    if !msg.is_empty() {
+                        eprintln!("sbx: {msg}");
+                    }
+                    std::process::exit(code);
+                }
+            }
+        }
     }
     let args = parse_args(&argv).unwrap_or_else(|(c, m)| { eprintln!("{m}"); std::process::exit(c); });
     let initial = load_initial_layers(&args).unwrap_or_else(|e| { eprintln!("sbx: {e}"); std::process::exit(1); });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { join } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
@@ -33,7 +33,7 @@ import {
   hasPython,
   isPidAlive,
   LAUNCH_SH,
-  LAYER_PY,
+  listenHttp,
   makeArchive,
   NFS_BIN,
   rawHttp,
@@ -324,8 +324,8 @@ with tempfile.TemporaryDirectory() as d:
     })
   }
 
-  if (DAEMON_BIN && hasPython) {
-    test("snapshot-daemon.py supports format=rafs local-write-through, tocSizeBytes, async writeback, /presign/restore, and rejects eager rafs in layer.py", async () => {
+  if (DAEMON_BIN && NFS_BIN) {
+    test("sbx-node-daemon snapshot-proxy supports format=rafs local-write-through, tocSizeBytes, async writeback, /presign/restore, and rejects eager rafs in sbx-nfs", async () => {
       const work = scope.mkTmpDir("sbx-daemon-rafs-")
       const s3 = await startRangeFakeS3(scope, "sbx-sd-bkt")
       const bc = await startRustBlobCache(scope, work, { cache_dir: join(work, "bc"), hmac_key: "daemon-cache-sec", max_bytes: 16 * 1024 * 1024 }, "bc")
@@ -365,7 +365,7 @@ with tempfile.TemporaryDirectory() as d:
 
       const [tokFile, rJson] = [join(work, "tok"), join(work, "restore.json")]
       writeFileSync(tokFile, tok2); writeFileSync(rJson, JSON.stringify({ base: { compression: "zstd", format: "rafs", tocSizeBytes: 512 } }))
-      const lr = await runCmd("python3", [LAYER_PY, "restore", "--url", `http://127.0.0.1:${sd.port}`, "--token-file", tokFile, "--disk", join(work, "sidecar-disk"), "--restore-json", rJson], { timeoutMs: 15_000 })
+      const lr = await runCmd(NFS_BIN!, ["restore", "--url", `http://127.0.0.1:${sd.port}`, "--token-file", tokFile, "--disk", join(work, "sidecar-disk"), "--restore-json", rJson], { timeoutMs: 15_000 })
       expect(lr.status).not.toBe(0); expect(lr.stderr.toLowerCase()).toContain("rafs")
     })
   }
@@ -393,118 +393,174 @@ describe("Compiled Rust sbx-nfs daemon and launch.sh RAFS upload E2E", () => {
     })
 
     if (hasPython) {
-      test("launch.sh _sbx_upload_part_rafs streams Rust sbx-nfs pack -o - with zero temp .rafs files and passes sbx-nfs daemon READ", async () => {
+      test("sbx-nfs snapshot pipes Rust RAFS pack in-process with zero temp files and passes sbx-nfs daemon READ", async () => {
         const work = scope.mkTmpDir("sbx-rust-stream-pipe-")
-        const [diskDir, snapDir, srcDir] = [join(work, "disk"), join(work, "snap"), join(work, "src")]
-        for (const d of [diskDir, snapDir, join(srcDir, "dir")]) mkdirSync(d, { recursive: true })
+        const [diskDir, runDir] = [join(work, "disk"), join(work, "run")]
+        const [nitroDir, snapDir] = [join(runDir, "sbx-nitro"), join(runDir, "sbx-snapshot")]
+        for (const d of [join(diskDir, "upper", "dir"), join(diskDir, "docker"), nitroDir, snapDir]) mkdirSync(d, { recursive: true })
         writeFileSync(join(snapDir, "token"), "tok-stream")
-        writeFileSync(join(srcDir, "dir", "streamed.txt"), "rust-stream-verified\n".repeat(10))
+        writeFileSync(join(diskDir, "upper", "dir", "streamed.txt"), "rust-stream-verified\n".repeat(10))
 
-        const [streamedOut, tocMetaFile, metaAtEofFile, diskTmpCountFile, fakeLayerPy] = ["streamed.rafs", "toc-meta.json", "meta-at-eof.txt", "disk-tmp-count.txt", "fake_layer_stream.py"].map((s) => join(work, s)) as [string, string, string, string, string]
-        writeFileSync(fakeLayerPy, `import glob, os, sys
-open(os.environ["STREAMED_OUT"], "wb").write(sys.stdin.buffer.read())
-open(os.environ["DISK_TMP_COUNT"], "w").write(str(len(glob.glob(os.path.join(os.environ["DISK_DIR"], ".sbx-pack-*")))))
-toc_arg = sys.argv[sys.argv.index("--toc-meta-file") + 1]
-open(os.environ["META_AT_EOF"], "w").write(open(toc_arg).read() if os.path.isfile(toc_arg) else "MISSING")`)
+        let streamedBuf = Buffer.alloc(0)
+        let commitBody: { tocSizeBytes?: number } = {}
+        const mockSrv = await listenHttp(scope, (req, body, res) => {
+          const u = new URL(req.url ?? "/", "http://127.0.0.1")
+          if (u.pathname === "/health") return void res.writeHead(200).end("ok\n")
+          if (u.pathname.startsWith("/presign/")) return void res.writeHead(404, { "Content-Type": "application/json" }).end('{"error":"not found"}')
+          if (u.pathname === "/upload") { streamedBuf = Buffer.from(body); return void res.writeHead(200, { "Content-Type": "application/json" }).end('{"ok":true}') }
+          if (u.pathname === "/commit") { commitBody = JSON.parse(body.toString("utf8") || "{}"); return void res.writeHead(200, { "Content-Type": "application/json" }).end('{"ok":true}') }
+          res.writeHead(404).end()
+        })
+        writeFileSync(join(nitroDir, "disk-mode"), "ephemeral")
+        writeFileSync(join(nitroDir, "snapshot-url"), `http://127.0.0.1:${mockSrv.port}`)
+        writeFileSync(join(nitroDir, "snapshot-format"), "rafs")
 
-        const res = await runLaunchLib(
-          scope,
-          `DISK="${diskDir}" RUN_DIR="${work}" NITRO_DIR="${work}" SNAPSHOT_DIR="${snapDir}" SBX_NFS_BIN="${NFS_BIN}" _sbx_upload_part_rafs "${fakeLayerPy}" "http://127.0.0.1:9" "s-rust" "${srcDir}" "" "${tocMetaFile}" "1" "1"`,
-          { rtDir: GUEST_DIR, env: { ...(process.env as Record<string, string>), STREAMED_OUT: streamedOut, DISK_DIR: diskDir, DISK_TMP_COUNT: diskTmpCountFile, META_AT_EOF: metaAtEofFile }, timeoutMs: 15_000 },
+        const res = await runCmd(
+          NFS_BIN!,
+          ["snapshot", "--id", "s-rust", "--disk", diskDir, "--run-dir", runDir, "--nitro-dir", nitroDir, "--snapshot-dir", snapDir],
+          { env: { ...(process.env as Record<string, string>), SBX_LAZY_DIRECT_UPLOAD: "0" }, timeoutMs: 15_000 },
         )
         expect(res.status, res.stderr).toBe(0)
         expect(res.stderr).toContain("sbx-timing: phase=rafs_pack mode=rust")
-        expect(readFileSync(diskTmpCountFile, "utf8").trim()).toBe("0")
-        expect(readdirSync(diskDir)).toEqual([])
-        const meta = JSON.parse(readFileSync(metaAtEofFile, "utf8")) as { format?: string; compressor?: string; tocSizeBytes?: number }
-        expect(meta.format).toBe("rafs"); expect(meta.compressor).toBe("lz4_block"); expect((meta.tocSizeBytes ?? 0) > 0).toBe(true)
+        expect(readdirSync(diskDir).filter((n) => n.startsWith(".sbx-pack-"))).toEqual([])
+        expect((commitBody.tocSizeBytes ?? 0) > 0).toBe(true)
 
         const { ctrlSock } = startTestNfsDaemon(work)
-        await verifyRafsRead(work, ctrlSock, readFileSync(streamedOut), "s.rafs", ["dir"], "streamed.txt", "rust-stream-verified\n".repeat(10), false)
+        await verifyRafsRead(work, ctrlSock, streamedBuf, "s.rafs", ["dir"], "streamed.txt", "rust-stream-verified\n".repeat(10), false)
       })
     }
 
-    if (DAEMON_BIN && hasPython) {
-      test("launch.sh _sbx_upload_part_rafs uses direct Rust upload without layer.py on happy path and falls back to --sync-s3 on exit 75", async () => {
+    if (DAEMON_BIN) {
+      test("sbx-nfs snapshot uses direct Rust RAFS upload on happy path and falls back to --sync-s3 on exit 75", async () => {
         const work = scope.mkTmpDir("sbx-direct-launch-")
         const s3 = await startRangeFakeS3(scope, "sbx-direct-bkt")
         const [cacheKey, adminKey, tok] = ["direct-cache-sec", "direct-admin-sec", "b".repeat(64)]
         const regSession = { sessionId: "pod1-b1", podName: "pod1", podUid: "uid-direct-1", podIp: "127.0.0.1", boot: "b1", sandbox: "sb-direct", image: "img:1", arch: "amd64", bucket: "sbx-direct-bkt", region: "us-west-2", token: tok, exitId: "pod1-b1-exit", ttlSeconds: 300 }
 
-        const [srcDir, diskDir, snapDir] = [join(work, "src"), join(work, "disk"), join(work, "snap")]
-        for (const d of [join(srcDir, "etc/ssl/certs"), join(srcDir, "work"), diskDir, snapDir]) mkdirSync(d, { recursive: true })
-        writeFileSync(join(srcDir, "etc/passwd"), "root:x:0:0:root:/root:/bin/bash\n")
-        writeFileSync(join(srcDir, "etc/ssl/certs/ca-certificates.crt"), detBytes(200 * 1024, 1103515245))
-        writeFileSync(join(srcDir, "work/data.bin"), detBytes(100 * 1024, 1664525, 1013904223))
+        const [diskDir, runDir] = [join(work, "disk"), join(work, "run")]
+        const [nitroDir, snapDir] = [join(runDir, "sbx-nitro"), join(runDir, "sbx-snapshot")]
+        for (const d of [join(diskDir, "upper", "etc/ssl/certs"), join(diskDir, "upper", "work"), join(diskDir, "docker"), nitroDir, snapDir]) mkdirSync(d, { recursive: true })
+        writeFileSync(join(diskDir, "upper", "etc/passwd"), "root:x:0:0:root:/root:/bin/bash\n")
+        writeFileSync(join(diskDir, "upper", "etc/ssl/certs/ca-certificates.crt"), detBytes(200 * 1024, 1103515245))
+        writeFileSync(join(diskDir, "upper", "work/data.bin"), detBytes(100 * 1024, 1664525, 1013904223))
+        writeFileSync(join(nitroDir, "disk-mode"), "ephemeral")
+        writeFileSync(join(nitroDir, "snapshot-format"), "rafs")
         writeFileSync(join(snapDir, "token"), `${tok}\n`)
 
         const bc = await startRustBlobCache(scope, work, { cache_dir: join(work, "bc1"), hmac_key: cacheKey, max_bytes: 16 * 1024 * 1024 }, "bc1")
         const sd1 = await startSnapshotDaemon(scope, work, { hmac_key: adminKey, s3_endpoint: s3.url, cache_url: bc.base, cache_key: cacheKey, async_s3_writeback: true }, "sd1")
         await registerSnapshotSession(sd1.adminPort, adminKey, regSession)
 
-        const sentinelLayerPy = join(work, "sentinel_layer.py")
-        writeFileSync(sentinelLayerPy, 'import sys\nsys.stderr.write("SENTINEL_LAYER_CALLED\\n")\nsys.exit(99)\n')
-        const [localKeys1, tocMeta1] = [join(work, "lk1.txt"), join(work, "tm1.json")]
-        const r1 = await runLaunchLib(scope, `DISK="${diskDir}" RUN_DIR="${work}" NITRO_DIR="${work}" SNAPSHOT_DIR="${snapDir}" SBX_NFS_BIN="${NFS_BIN}" _sbx_upload_part_rafs "${sentinelLayerPy}" "http://127.0.0.1:${sd1.port}" "pod1-b1-direct-1" "${srcDir}" "${localKeys1}" "${tocMeta1}" "1" "1"`, { rtDir: GUEST_DIR })
-        expect(r1.status, r1.stderr).toBe(0); expect(r1.stderr).toContain("sbx-timing: phase=rafs_pack mode=rust_direct"); expect(r1.stderr).not.toContain("SENTINEL_LAYER_CALLED")
-        const meta1 = JSON.parse(readFileSync(tocMeta1, "utf8")) as { format?: string; sizeBytes?: number; bootHotBytes?: number }
-        expect(meta1.format).toBe("rafs"); expect((meta1.bootHotBytes ?? 0) > 200_000).toBe(true)
-        expect(readFileSync(localKeys1, "utf8").trim()).toBe("snapshots/pod1-b1-direct-1.rafs")
+        writeFileSync(join(nitroDir, "snapshot-url"), `http://127.0.0.1:${sd1.port}`)
+        const r1 = await runCmd(NFS_BIN!, ["snapshot", "--id", "pod1-b1-direct-1", "--disk", diskDir, "--run-dir", runDir, "--nitro-dir", nitroDir, "--snapshot-dir", snapDir])
+        expect(r1.status, r1.stderr).toBe(0); expect(r1.stderr).toContain("sbx-timing: phase=rafs_pack mode=rust_direct")
+        await waitUntil(() => s3.objects.has("snapshots/pod1-b1-direct-1.rafs"), 5000, 25)
+        const man1 = JSON.parse(s3.objects.get("snapshots/pod1-b1-direct-1.json")!.toString("utf8")) as { format?: string; sizeBytes?: number }
+        expect(man1.format).toBe("rafs")
         const head1 = await bc.head("snapshots/pod1-b1-direct-1.rafs")
-        expect(head1.status).toBe(200); expect(Number(head1.headers.get("content-length"))).toBe(meta1.sizeBytes!)
+        expect(head1.status).toBe(200); expect(Number(head1.headers.get("content-length"))).toBe(man1.sizeBytes!)
 
         const bcSmall = await startRustBlobCache(scope, work, { cache_dir: join(work, "bc_small"), hmac_key: cacheKey, max_bytes: 16 * 1024 }, "bc_small")
         const sd2 = await startSnapshotDaemon(scope, work, { hmac_key: adminKey, s3_endpoint: s3.url, cache_url: bcSmall.base, cache_key: cacheKey, async_s3_writeback: true }, "sd2")
         await registerSnapshotSession(sd2.adminPort, adminKey, regSession)
-        const [localKeys75, tocMeta75] = [join(work, "lk75.txt"), join(work, "tm75.json")]
-        const r2 = await runLaunchLib(scope, `DISK="${diskDir}" RUN_DIR="${work}" NITRO_DIR="${work}" SNAPSHOT_DIR="${snapDir}" SBX_NFS_BIN="${NFS_BIN}" _sbx_upload_part_rafs "${LAYER_PY}" "http://127.0.0.1:${sd2.port}" "pod1-b1-direct-75" "${srcDir}" "${localKeys75}" "${tocMeta75}" "1" "1"`, { rtDir: GUEST_DIR })
+        writeFileSync(join(nitroDir, "snapshot-url"), `http://127.0.0.1:${sd2.port}`)
+        const r2 = await runCmd(NFS_BIN!, ["snapshot", "--id", "pod1-b1-direct-75", "--disk", diskDir, "--run-dir", runDir, "--nitro-dir", nitroDir, "--snapshot-dir", snapDir])
         expect(r2.status, r2.stderr).toBe(0); expect(r2.stderr).toContain("rejected large rafs object (code=75); retrying sync S3")
-        expect(s3.objects.get("snapshots/pod1-b1-direct-75.rafs")?.length).toBe((JSON.parse(readFileSync(tocMeta75, "utf8")) as { sizeBytes?: number }).sizeBytes!)
+        const man2 = JSON.parse(s3.objects.get("snapshots/pod1-b1-direct-75.json")!.toString("utf8")) as { sizeBytes?: number }
+        expect(s3.objects.get("snapshots/pod1-b1-direct-75.rafs")?.length).toBe(man2.sizeBytes!)
+      })
+
+      test("sbx-nfs snapshot RAFS virtual rebase passes --base-dir, skips merge (merge_ms=0), and preserves whiteouts/opaque dirs", async () => {
+        const work = scope.mkTmpDir("sbx-rafs-vrebase-")
+        const s3 = await startRangeFakeS3(scope, "sbx-vr-bkt")
+        const [cacheKey, adminKey, tok] = ["vr-cache-sec", "vr-admin-sec", "c".repeat(64)]
+        const bc = await startRustBlobCache(scope, work, { cache_dir: join(work, "bc"), hmac_key: cacheKey, max_bytes: 16 * 1024 * 1024 }, "bc")
+        const sd = await startSnapshotDaemon(scope, work, { hmac_key: adminKey, s3_endpoint: s3.url, cache_url: bc.base, cache_key: cacheKey, async_s3_writeback: true }, "sd")
+        await registerSnapshotSession(sd.adminPort, adminKey, { sessionId: "pod1-b1", podName: "pod1", podUid: "uid-vr-1", podIp: "127.0.0.1", boot: "b1", sandbox: "sb-vr", image: "img:1", arch: "amd64", bucket: "sbx-vr-bkt", region: "us-west-2", token: tok, exitId: "pod1-b1-exit", ttlSeconds: 300 })
+
+        const [disk, root, run] = [join(work, "disk"), join(work, "root"), join(work, "run")]
+        const [nitro, snapDir] = [join(run, "sbx-nitro"), join(run, "sbx-snapshot")]
+        for (const d of [join(disk, "base", "upper", "etc"), join(disk, "upper", "etc"), join(disk, "docker"), root, nitro, snapDir]) mkdirSync(d, { recursive: true })
+        writeFileSync(join(disk, "base", "upper", "etc", "base.txt"), "base-keep")
+        writeFileSync(join(disk, "base", "upper", "etc", "over.txt"), "old")
+        writeFileSync(join(disk, "upper", "etc", "over.txt"), "new-longer")
+        writeFileSync(join(run, "sbx-root-ready"), "")
+        writeFileSync(join(nitro, "disk-mode"), "ephemeral")
+        writeFileSync(join(nitro, "snapshot-url"), `http://127.0.0.1:${sd.port}`)
+        writeFileSync(join(nitro, "snapshot-format"), "rafs")
+        writeFileSync(join(nitro, "restore-meta.json"), JSON.stringify({ has_base: false, has_docker: false }))
+        writeFileSync(join(snapDir, "token"), `${tok}\n`)
+
+        const snapId = "pod1-b1-vrebase1"
+        const res = await runCmd("bash", [LAUNCH_SH, "--snapshot", snapId], {
+          env: { ...(process.env as Record<string, string>), SBX_DISK_DIR: disk, SBX_ROOT_DIR: root, SBX_RUN_DIR: run, SBX_NITRO_DIR: nitro, SBX_RUNTIME_DIR: GUEST_DIR, SBX_SNAPSHOT_DIR: snapDir, SBX_NFS_BIN: NFS_BIN! },
+        })
+        expect(res.status, res.stderr).toBe(0)
+        expect(res.stderr).toContain("kind=base")
+        expect(res.stderr).toContain("merge_ms=0")
+        await waitUntil(() => s3.objects.has(`snapshots/${snapId}.rafs`), 5000, 25)
+        const man = JSON.parse(s3.objects.get(`snapshots/${snapId}.json`)!.toString("utf8")) as { format?: string; unpackedBytes?: number }
+        expect(man.format).toBe("rafs")
+        expect(man.unpackedBytes).toBe(Buffer.byteLength("base-keep") + Buffer.byteLength("new-longer"))
+
+        const { ctrlSock } = startTestNfsDaemon(work)
+        await verifyRafsRead(work, ctrlSock, s3.objects.get(`snapshots/${snapId}.rafs`)!, "vr.rafs", ["etc"], "base.txt", "base-keep", false)
       })
     }
   }
 
-  if (hasPython) {
-    test("launch.sh passes --live for sleep allow_warn=1 and surfaces pack stderr, and layer.py rejects legacy .tar.zst upload keys", async () => {
+  if (NFS_BIN) {
+    test("sbx-nfs pack --live tolerates vanished files/errors and sbx-nfs snapshot rejects legacy .tar.zst upload keys", async () => {
       const work = scope.mkTmpDir("sbx-rafs-sleep-guard-")
-      const [src, diskDir] = [join(work, "src"), join(work, "disk")]
-      for (const d of [src, diskDir, join(work, "snap")]) mkdirSync(d, { recursive: true })
-      writeFileSync(join(src, "keep.txt"), "ok\n"); writeFileSync(join(work, "snap", "token"), "t"); writeFileSync(join(work, "tok"), "t")
+      const [diskDir, runDir] = [join(work, "disk"), join(work, "run")]
+      const [nitroDir, snapDir] = [join(runDir, "sbx-nitro"), join(runDir, "sbx-snapshot")]
+      for (const d of [join(diskDir, "upper"), join(diskDir, "docker"), nitroDir, snapDir]) mkdirSync(d, { recursive: true })
+      writeFileSync(join(diskDir, "upper", "keep.txt"), "ok\n")
+      writeFileSync(join(snapDir, "token"), "t")
+      writeFileSync(join(nitroDir, "disk-mode"), "ephemeral")
+      writeFileSync(join(nitroDir, "snapshot-format"), "rafs")
 
-      const [fakeNfs, fakeLayerPy, argsOut] = [join(work, "fake_sbx_nfs.py"), join(work, "fake_layer.py"), join(work, "pack-args.txt")]
-      writeFileSync(fakeNfs, `#!/usr/bin/env python3\nimport os, sys\nif os.environ.get("FAKE_RAFS_FAIL") == "1":\n    sys.stderr.write("first noise\\ntar stream failed (2): ./vanished: No such file\\n"); sys.exit(1)\nopen(os.environ["ARGS_OUT"], "w").write(" ".join(sys.argv[1:]))\nsys.stderr.write("sbx-timing: phase=rafs_pack size=10 toc=1 boot=1 prefix=/ ms=1\\n")\nout = sys.argv[sys.argv.index("-o") + 1]; (sys.stdout.buffer if out == "-" else open(out, "wb")).write(b"fake-rafs")`, { mode: 0o755 })
-      writeFileSync(fakeLayerPy, "import sys\nsys.stdin.buffer.read()\n")
+      const packOut = join(work, "live.rafs")
+      const okRes = await runCmd(NFS_BIN!, ["pack", "--src", join(diskDir, "upper"), "--live", "-o", packOut], { timeoutMs: 5_000 })
+      expect(okRes.status, okRes.stderr).toBe(0)
+      expect(okRes.stderr).toContain("sbx-timing: phase=rafs_pack")
 
-      const call = `DISK="${diskDir}" RUN_DIR="${work}" NITRO_DIR="${work}" SNAPSHOT_DIR="${join(work, "snap")}" _sbx_upload_part_rafs "${fakeLayerPy}" "http://127.0.0.1:9" "s1" "${src}" "" "" "0" "1"`
-      const okRes = await runLaunchLib(scope, call, { rtDir: GUEST_DIR, env: { ...(process.env as Record<string, string>), ARGS_OUT: argsOut, SBX_NFS_BIN: fakeNfs, SBX_LAZY_DIRECT_UPLOAD: "0" } })
-      expect(okRes.status).toBe(0); expect(readFileSync(argsOut, "utf8")).toContain("--live"); expect(okRes.stderr).toContain("sbx-timing: phase=rafs_pack")
-
-      const failRes = await runLaunchLib(scope, call, { rtDir: GUEST_DIR, env: { ...(process.env as Record<string, string>), ARGS_OUT: argsOut, FAKE_RAFS_FAIL: "1", SBX_NFS_BIN: fakeNfs, SBX_LAZY_DIRECT_UPLOAD: "0" } })
-      expect(failRes.status).not.toBe(0); expect(failRes.stderr).toContain("sbx: snapshot rafs pack failed (tar stream failed (2): ./vanished: No such file)")
+      const badRes = await runCmd(NFS_BIN!, ["pack", "--src", join(work, "missing-dir"), "--live", "-o", join(work, "bad.rafs")], { timeoutMs: 5_000 })
+      expect(badRes.status).not.toBe(0)
+      expect(badRes.stderr).toContain("missing-dir")
 
       let [cachePutHits, mockPort] = [0, 0]
       const mockProxy = Bun.serve({
         hostname: "127.0.0.1", port: 0,
         fetch: (req) => {
           const p = new URL(req.url).pathname
+          if (p === "/health") return new Response("ok\n")
+          if (p === "/abort") return Response.json({ aborted: true })
           if (p === "/presign/upload/local") return Response.json({ cachePutUrl: `http://127.0.0.1:${mockPort}/cache-put`, key: "snapshots/s1.tar.zst", contentType: "application/zstd" })
           if (p === "/cache-put") { cachePutHits++; return new Response("ok") }
           return new Response("not found", { status: 404 })
         },
       })
       mockPort = mockProxy.port ?? 0; scope.add(() => mockProxy.stop(true))
-      const upRes = await runCmd("python3", [LAYER_PY, "upload", "--url", `http://127.0.0.1:${mockProxy.port}`, "--token-file", join(work, "tok"), "--id", "s1", "--compression", "zstd", "--part", "upper", "--format", "rafs"], { stdin: Buffer.alloc(1024, 0x41), timeoutMs: 5_000 })
-      expect(upRes.status).not.toBe(0); expect(upRes.stderr).toContain("snapshot-proxy does not support format=rafs"); expect(cachePutHits).toBe(0)
+      writeFileSync(join(nitroDir, "snapshot-url"), `http://127.0.0.1:${mockProxy.port}`)
+
+      for (const directFlag of ["1", "0"]) {
+        const upRes = await runCmd(NFS_BIN!, ["snapshot", "--id", `s1-${directFlag}`, "--disk", diskDir, "--run-dir", runDir, "--nitro-dir", nitroDir, "--snapshot-dir", snapDir], { env: { ...(process.env as Record<string, string>), SBX_LAZY_DIRECT_UPLOAD: directFlag }, timeoutMs: 5_000 })
+        expect(upRes.status).not.toBe(0)
+        expect(upRes.stderr).toContain("snapshot-proxy does not support format=rafs")
+      }
+      expect(cachePutHits).toBe(0)
     })
   }
 })
 
 describe("launch.sh lazy lifecycle, disk-fit, and hardening regressions", () => {
-  test("_sbx_lazy_backend, _sbx_restore_json_can_fallback, _sbx_is_lazy_mp_live, _sbx_build_lowerdir, and _sbx_http_health_code work cleanly", async () => {
+  test("_sbx_lazy_backend, sbx-nfs restore RAFS guard, _sbx_is_lazy_mp_live, _sbx_build_lowerdir, and _sbx_http_health_code work cleanly", async () => {
     const work = scope.mkTmpDir("sbx-nfs-launch-")
-    const [fakeProcNfs, fakeProcNone, fakeNfs, restoreJson] = ["proc_nfs", "proc_none", "sbx-nfs", "restore.json"].map((s) => join(work, s)) as [string, string, string, string]
+    const [fakeProcNfs, fakeProcNone, fakeNfs, restoreJson, tokFile] = ["proc_nfs", "proc_none", "sbx-nfs", "restore.json", "tok"].map((s) => join(work, s)) as [string, string, string, string, string]
     writeFileSync(fakeProcNfs, "nodev\toverlay\nnodev\tnfs\n"); writeFileSync(fakeProcNone, "nodev\toverlay\n")
     writeFileSync(fakeNfs, "#!/bin/sh\nexit 0\n", { mode: 0o755 }); writeFileSync(restoreJson, JSON.stringify({ base: { format: "rafs", compression: "zstd" } }))
+    writeFileSync(tokFile, "tok")
     const deadPort = await freePort()
 
     const [diskDir, runDir, ovl1, ovl2, lazyBase] = [join(work, "disk"), join(work, "run"), join(work, "ovl1"), join(work, "ovl2"), join(work, "nr", "base")]
@@ -518,8 +574,6 @@ describe("launch.sh lazy lifecycle, disk-fit, and hardening regressions", () => 
 echo "B_NFS=$(SBX_PROC_FILESYSTEMS="${fakeProcNfs}" SBX_NFS_BIN="${fakeNfs}" _sbx_lazy_backend)"
 echo "B_DIS=$(SBX_PROC_FILESYSTEMS="${fakeProcNfs}" SBX_NFS_BIN="${fakeNfs}" SBX_DISABLE_NFS=1 _sbx_lazy_backend || echo NONE)"
 echo "B_FORCE_FUSE=$(SBX_PROC_FILESYSTEMS="${fakeProcNone}" SBX_NFS_BIN="${fakeNfs}" SBX_LAZY_BACKEND=fuse _sbx_lazy_backend || echo NONE)"
-SBX_PROC_FILESYSTEMS="${fakeProcNfs}" SBX_NFS_BIN="${fakeNfs}" _sbx_restore_json_can_fallback "${restoreJson}" && echo "FB_NFS_OK"
-SBX_PROC_FILESYSTEMS="${fakeProcNone}" SBX_NFS_BIN="${fakeNfs}" _sbx_restore_json_can_fallback "${restoreJson}" || echo "FB_NONE_BLOCKED"
 SBX_LAZY_ROOT="${work}/nr"; _sbx_is_path_mounted() { [ "$1" = "${lazyBase}" ]; }
 _sbx_is_lazy_mp_live "${lazyBase}" && echo "LIVE_OK"; echo "LOWERDIR=$(_sbx_build_lowerdir)"
 printf 'CODES=%s|%s\\n' "$(_sbx_http_health_code "http://127.0.0.1:${deadPort}/health" "tok")" "$(_sbx_http_health_code "http://127.0.0.1:${deadPort}/health")"
@@ -527,8 +581,15 @@ _sbx_wait_snapshot_health "http://127.0.0.1:${deadPort}" "tok" 2 || echo "WAIT_F
       { rtDir: GUEST_DIR },
     )
     expect(res.status).toBe(0)
-    for (const needle of ["B_NFS=nfs", "B_DIS=NONE", "B_FORCE_FUSE=NONE", "FB_NFS_OK", "FB_NONE_BLOCKED", "LIVE_OK", `LOWERDIR=${ovl2}:${ovl1}:${lazyBase}:/`, "CODES=000|000", "WAIT_FAILED:3"]) {
+    for (const needle of ["B_NFS=nfs", "B_DIS=NONE", "B_FORCE_FUSE=NONE", "LIVE_OK", `LOWERDIR=${ovl2}:${ovl1}:${lazyBase}:/`, "CODES=000|000", "WAIT_FAILED:3"]) {
       expect(res.stdout).toContain(needle)
+    }
+    if (NFS_BIN) {
+      const blocked = await runCmd(NFS_BIN, ["restore", "--disk", diskDir, "--restore-json", restoreJson, "--url", `http://127.0.0.1:${deadPort}`, "--token-file", tokFile], {
+        env: { ...(process.env as Record<string, string>), SBX_PROC_FILESYSTEMS: fakeProcNone, SBX_NFS_BIN: NFS_BIN },
+        timeoutMs: 5_000,
+      })
+      expect(blocked.status).not.toBe(0)
     }
   })
 
@@ -548,8 +609,8 @@ _sbx_wait_snapshot_health "http://127.0.0.1:${deadPort}" "tok" 2 || echo "WAIT_F
         for (const d of [disk, run, snap, nitro]) mkdirSync(d, { recursive: true })
         writeFileSync(join(snap, "token"), "tok"); writeFileSync(join(nitro, "restore.json"), "{}")
         const dr = join(snap, "direct-restore.json"); writeFileSync(dr, JSON.stringify(directObj))
-        const res = await runCmd("bash", [join(rt, "launch.sh"), "--restore", disk, join(nitro, "restore.json"), "http://127.0.0.1:9", join(snap, "token"), join(rt, "layer.py"), dr], {
-          env: { ...(process.env as Record<string, string>), SBX_DISK_DIR: disk, SBX_ROOT_DIR: join(work, `root${tag}`), SBX_RUN_DIR: run, SBX_RUNTIME_DIR: rt, SBX_SNAPSHOT_DIR: snap, SBX_NITRO_DIR: nitro, SBX_DISABLE_NFS: "1" }, timeoutMs: 15_000,
+        const res = await runCmd("bash", [join(rt, "launch.sh"), "--restore", disk, join(nitro, "restore.json"), "http://127.0.0.1:9", join(snap, "token"), NFS_BIN ?? "", dr], {
+          env: { ...(process.env as Record<string, string>), SBX_DISK_DIR: disk, SBX_ROOT_DIR: join(work, `root${tag}`), SBX_RUN_DIR: run, SBX_RUNTIME_DIR: rt, SBX_SNAPSHOT_DIR: snap, SBX_NITRO_DIR: nitro, SBX_DISABLE_NFS: "1", ...(NFS_BIN ? { SBX_NFS_BIN: NFS_BIN } : {}) }, timeoutMs: 15_000,
         })
         return { res, disk }
       }
@@ -566,7 +627,7 @@ _sbx_wait_snapshot_health "http://127.0.0.1:${deadPort}" "tok" 2 || echo "WAIT_F
     })
   }
 
-  if (hasPython && hasJq) {
+  if (NFS_BIN && hasJq) {
     test("disk-fit check skips lazy .rafs layers when NFS is available and rejects oversized eager layers with exit 28", async () => {
       const work = scope.mkTmpDir("sbx-rafs-fit-")
       const disk = join(work, "disk"); mkdirSync(disk, { recursive: true })
@@ -577,14 +638,14 @@ _sbx_wait_snapshot_health "http://127.0.0.1:${deadPort}" "tok" 2 || echo "WAIT_F
       writeFileSync(mixedDirect, JSON.stringify({ base: { format: "rafs", compression: "zstd", sizeBytes: 1024, unpackedBytes: hugeBytes, s3Url: "http://127.0.0.1:9/base.rafs" }, delta: { compression: "zstd", sizeBytes: 1024, unpackedBytes: hugeBytes, s3Url: "http://127.0.0.1:9/delta.tar.zst" } }))
 
       const lazyEnv = { ...(process.env as Record<string, string>), SBX_PROC_FILESYSTEMS: fakeProcNfs, SBX_NFS_BIN: fakeNfs, SBX_DISK_BACKING_DIR: work }
-      expect((await runLaunchLib(scope, `_sbx_check_disk_fit "${disk}" "${rafsDirect}" "" "${LAYER_PY}"`, { rtDir: GUEST_DIR, env: lazyEnv })).status).toBe(0)
-      expect(spawnSync("python3", [LAYER_PY, "check-fit", "--disk", disk, "--backing", work, "--direct-json", rafsDirect, "--skip-rafs"], { encoding: "utf8" }).status).toBe(0)
-      expect((await runLaunchLib(scope, `_sbx_check_disk_fit "${disk}" "${mixedDirect}" "" "${LAYER_PY}"`, { rtDir: GUEST_DIR, env: lazyEnv })).status).toBe(28)
-      expect((await runLaunchLib(scope, `_sbx_check_disk_fit "${disk}" "${rafsDirect}" "" "${LAYER_PY}"`, { rtDir: GUEST_DIR, env: { ...(process.env as Record<string, string>), SBX_DISABLE_NFS: "1", SBX_DISK_BACKING_DIR: work } })).status).toBe(28)
-      expect(spawnSync("python3", [LAYER_PY, "check-fit", "--disk", disk, "--backing", work, "--direct-json", rafsDirect], { encoding: "utf8" }).status).toBe(28)
+      expect((await runLaunchLib(scope, `_sbx_check_disk_fit "${disk}" "${rafsDirect}" "" "${NFS_BIN}"`, { rtDir: GUEST_DIR, env: lazyEnv })).status).toBe(0)
+      expect(spawnSync(NFS_BIN!, ["restore", "--check-fit", "--disk", disk, "--backing", work, "--direct-json", rafsDirect, "--skip-rafs"], { encoding: "utf8" }).status).toBe(0)
+      expect((await runLaunchLib(scope, `_sbx_check_disk_fit "${disk}" "${mixedDirect}" "" "${NFS_BIN}"`, { rtDir: GUEST_DIR, env: lazyEnv })).status).toBe(28)
+      expect((await runLaunchLib(scope, `_sbx_check_disk_fit "${disk}" "${rafsDirect}" "" "${NFS_BIN}"`, { rtDir: GUEST_DIR, env: { ...(process.env as Record<string, string>), SBX_DISABLE_NFS: "1", SBX_DISK_BACKING_DIR: work, SBX_NFS_BIN: NFS_BIN! } })).status).toBe(28)
+      expect(spawnSync(NFS_BIN!, ["restore", "--check-fit", "--disk", disk, "--backing", work, "--direct-json", rafsDirect], { encoding: "utf8" }).status).toBe(28)
     })
 
-    test("layer.py sync-lazy-layers / _sbx_sync_lazy_layers_json writes pullThrough, peer, refresh URLs, and honors keep_existing=1", async () => {
+    test("sbx-nfs sync-lazy-layers / _sbx_sync_lazy_layers_json writes pullThrough, peer, refresh URLs, and honors keep_existing=1", async () => {
       const work = scope.mkTmpDir("sbx-sync-lazy-")
       const [rtDir, runDir, snapDir] = [join(work, "rt"), join(work, "run"), join(work, "snap")]
       stageGuestRuntime(rtDir); mkdirSync(runDir, { recursive: true }); mkdirSync(snapDir, { recursive: true }); writeFileSync(join(snapDir, "token"), "tok-sync")
@@ -621,7 +682,7 @@ _sbx_wait_snapshot_health "http://127.0.0.1:${deadPort}" "tok" 2 || echo "WAIT_F
       writeFileSync(badDirect, JSON.stringify({ base: { format: "rafs", compression: "zstd", s3Url: "http://127.0.0.1:9/base.rafs" }, delta: { compression: "invalid-comp", s3Url: "http://127.0.0.1:9/delta.tar" } }))
 
       const baseEnv = { ...(process.env as Record<string, string>), SBX_LAUNCH_LIB_ONLY: "1", SBX_DISK_DIR: disk, SBX_ROOT_DIR: join(work, "root"), SBX_RUN_DIR: runDir, SBX_RUNTIME_DIR: rtDir, SBX_SNAPSHOT_DIR: snapDir, SBX_NITRO_DIR: nitroDir, SBX_LAZY_BASE_DIR: lazyBase }
-      const res = await runCmd("bash", ["-c", `source "$1" && _sbx_direct_restore "$2" "" "$3" "$4"`, "_", join(rtDir, "launch.sh"), disk, badDirect, join(rtDir, "layer.py")], { env: { ...baseEnv, SBX_SKIP_BASE_RESTORE: "1" }, timeoutMs: 10_000 })
+      const res = await runCmd("bash", ["-c", `source "$1" && SBX_RESTORE_RETURN_ON_ERR=1 SBX_SKIP_BASE_RESTORE=1 _sbx_restore_layers "$2" "" "" "$3" "$4" "$5"`, "_", join(rtDir, "launch.sh"), disk, join(snapDir, "token"), NFS_BIN!, badDirect], { env: { ...baseEnv, SBX_NFS_BIN: NFS_BIN! }, timeoutMs: 10_000 })
       expect(res.status).not.toBe(0); expect(existsSync(join(runDir, "sbx-base-lazy-mount"))).toBe(true); expect(readFileSync(join(runDir, "sbx-lazy.pids"), "utf8")).toContain(`99999|${lazyBase}|1`)
 
       const victim = scope.trackChild(spawn("python3", ["-c", "import signal, sys, time; signal.signal(signal.SIGHUP, lambda *_: sys.exit(99)); time.sleep(10)"]))

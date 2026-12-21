@@ -4,7 +4,7 @@
 #   launch.sh --in COMMAND...        run COMMAND inside the mounted filesystem
 #   launch.sh [--stop-first] --snapshot ID
 #   launch.sh --claim [--stream]     claim a standby pod cleanly
-#   launch.sh --restore DISK RESTORE_JSON SNAP_URL TOKEN_FILE [LAYER_PY] [DIRECT_JSON]
+#   launch.sh --restore DISK RESTORE_JSON SNAP_URL TOKEN_FILE [LAYER_BIN] [DIRECT_JSON]
 #   launch.sh --unmount-lazy [SKIP_BASE] | --standby TTL [GIB] | --cold-agent [GIB] | --sync-ca ROOT [SRC] [HASH]
 set -u
 
@@ -52,6 +52,8 @@ _sbx_bundle_installed=0
 _sbx_rollback_requested=0
 _sbx_term_requested=0
 _sbx_lock_held=0
+_SBX_BG_INIT_DONE=0
+_sbx_bg_cmd=()
 child=""
 code=0
 timeout_pid=""
@@ -93,6 +95,19 @@ _sbx_runtime_file() {
     if [ -n "$d" ] && [ -f "${d}/${name}" ]; then printf '%s\n' "${d}/${name}"; return 0; fi
   done
   printf '%s\n' "${NITRO_DIR}/${name}"
+}
+
+_sbx_layer_bin() {
+  if [ -n "${SBX_NFS_BIN:-}" ] && [ -x "$SBX_NFS_BIN" ]; then
+    printf '%s\n' "$SBX_NFS_BIN"; return 0
+  fi
+  local cand
+  for cand in "${RUNTIME_DIR}/sbx-nfs" "${RUN_DIR}/sbx-nfs" "/usr/local/bin/sbx-nfs" "/usr/bin/sbx-nfs"; do
+    [ -x "$cand" ] && { printf '%s\n' "$cand"; return 0; }
+  done
+  cand=$(command -v sbx-nfs 2>/dev/null || true)
+  [ -n "$cand" ] && [ -x "$cand" ] && { printf '%s\n' "$cand"; return 0; }
+  return 1
 }
 
 _sbx_agent_py() {
@@ -178,13 +193,13 @@ sync_egress_ca() {
     fi
   fi
 
-  local layer_py
-  layer_py=$(_sbx_runtime_file layer.py)
-  if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$layer_py" ]; then
+  local lb
+  lb=$(_sbx_layer_bin || true)
+  if [ -z "$lb" ]; then
     [ "$ca_safe" -eq 0 ] && return 2
     return 1
   fi
-  python3 "$layer_py" sync-ca "$root" "$src" "$ca_hash"
+  "$lb" sync-ca "$root" "$src" "$ca_hash"
 }
 
 if [ "${1:-}" = "--sync-ca" ]; then
@@ -208,8 +223,19 @@ _sbx_source_lib() {
   [ -f "$p" ] && . "$p"
 }
 _sbx_source_lib launch-disk.sh
-_sbx_source_lib launch-snapshot.sh
 _sbx_source_lib launch-restore.sh
+
+_sbx_upload_snapshot() {
+  local snap_id="$1" is_exit="${2:-0}" stop_first_flag="${3:-0}" skip_health="${4:-0}" layer_bin
+  _sbx_refresh_disk_vars
+  layer_bin=$(_sbx_layer_bin 2>/dev/null || true)
+  [ -n "$layer_bin" ] && [ -x "$layer_bin" ] || { echo "sbx: sbx-nfs binary not found" >&2; return 1; }
+  local -a args=(snapshot --id "$snap_id" --disk "$DISK" --nitro-dir "$NITRO_DIR" --snapshot-dir "$SNAPSHOT_DIR" --run-dir "$RUN_DIR")
+  [ "$is_exit" = "1" ] && args+=(--exit)
+  [ "$stop_first_flag" = "1" ] && args+=(--stop-first)
+  [ "$skip_health" = "1" ] && args+=(--skip-health)
+  "$layer_bin" "${args[@]}"
+}
 
 _sbx_kill_grace() {
   local pid="${1:-}" max_tries="${2:-20}" interval="${3:-0.02}" tries=0
@@ -275,7 +301,7 @@ _sbx_http_health_code() {
     code=$(curl -s --connect-timeout 1 --max-time 3 ${h[@]+"${h[@]}"} -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || true)
     printf '%s\n' "${code:-000}"
   else
-    _sbx_py layer.py http-code "$url" "$token" 2>/dev/null || echo "000"
+    echo "000"
   fi
 }
 
@@ -306,45 +332,6 @@ _sbx_poll_snap_endpoint() {
 
 _sbx_wait_snapshot_health() { _sbx_poll_snap_endpoint "${1}/health" "${2:-}" "${3:-3600}" && return 0 || return 1; }
 
-_sbx_http_post() {
-  local url="$1" token="$2" json_body="${3:-}"
-  if command -v curl >/dev/null 2>&1; then
-    local -a ct=()
-    [ -n "$json_body" ] && ct=(-H "Content-Type: application/json")
-    curl -fsS --connect-timeout 5 -H "X-Sbx-Snapshot-Token: $token" ${ct[@]+"${ct[@]}"} -X POST -d "$json_body" "$url"
-  else
-    _sbx_py layer.py http-post "$url" "$token" "$json_body"
-  fi
-}
-
-_sbx_pick_compression() { command -v zstd >/dev/null 2>&1 && echo zstd || echo gzip; }
-
-_sbx_compress() {
-  local comp="$1" is_live="${2:-0}"
-  if [ "$comp" = "zstd" ]; then
-    if [ "$is_live" = "1" ]; then _sbx_run_bg 1 zstd -T2 -1 -c; else zstd -T0 -1 -c; fi
-  elif command -v pigz >/dev/null 2>&1; then
-    if [ "$is_live" = "1" ]; then _sbx_run_bg 1 pigz -p 2 -1 -c; else pigz -1 -c; fi
-  else
-    _sbx_run_bg "$is_live" gzip -1 -c
-  fi
-}
-
-_sbx_decompress() {
-  [ "$1" = "zstd" ] && { zstd -d -T0 -c; return; }
-  command -v pigz >/dev/null 2>&1 && pigz -d -c || gzip -d -c
-}
-
-_SBX_TAR_XATTRS=(--xattrs --xattrs-include='*' --xattrs-exclude='security.selinux')
-_SBX_TAR_WARN=(--warning=no-file-changed --warning=no-file-removed)
-case "${OSTYPE:-}" in
-  darwin*) tar --version 2>&1 | grep -q "GNU tar" || { _SBX_TAR_XATTRS=(); _SBX_TAR_WARN=(); } ;;
-esac
-
-_sbx_tar_extract() {
-  tar ${_SBX_TAR_XATTRS[@]+"${_SBX_TAR_XATTRS[@]}"} --numeric-owner -xf - -C "$1"
-}
-
 _sbx_find_bin() {
   local name="$1" cand
   for cand in "$name" "/sbin/${name}" "/usr/sbin/${name}" "/bin/${name}" "/usr/bin/${name}"; do
@@ -355,9 +342,11 @@ _sbx_find_bin() {
 }
 
 _sbx_bg_prefix_init() {
+  [ "${_SBX_BG_INIT_DONE:-0}" = "1" ] && return 0
   _sbx_bg_cmd=()
   command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1 && _sbx_bg_cmd+=(ionice -c3)
   command -v nice >/dev/null 2>&1 && nice -n 19 true >/dev/null 2>&1 && _sbx_bg_cmd+=(nice -n 19)
+  _SBX_BG_INIT_DONE=1
 }
 
 _sbx_run_bg() {
@@ -380,11 +369,6 @@ _sbx_lock_acquire() {
 
 _sbx_lock_release() {
   [ "$_sbx_lock_held" = "1" ] && { { exec 8>&-; } 2>/dev/null || true; _sbx_lock_held=0; }
-}
-
-_sbx_url_encode() {
-  if [[ "$1" =~ ^[A-Za-z0-9_.-]+$ ]]; then printf '%s' "$1"
-  else _sbx_py layer.py url-encode "$1" 2>/dev/null || printf '%s' "$1"; fi
 }
 
 _sbx_claim_cleanup() {
@@ -816,7 +800,7 @@ case "${1:-}" in
   --claim) shift; _sbx_claim "$@"; exit $? ;;
   --restore)
     shift
-    _sbx_restore_layers "${1:?missing disk}" "${2:?missing restore.json}" "${3:-}" "${4:?missing token_file}" "${5:-$(_sbx_runtime_file layer.py)}" "${6:-${SNAPSHOT_DIR}/direct-restore.json}"
+    _sbx_restore_layers "${1:?missing disk}" "${2:?missing restore.json}" "${3:-}" "${4:?missing token_file}" "${5:-$(_sbx_layer_bin 2>/dev/null || true)}" "${6:-${SNAPSHOT_DIR}/direct-restore.json}"
     exit $?
     ;;
   --unmount-lazy) _sbx_umount_lazy_mounts "${2:-0}"; exit $? ;;
@@ -834,10 +818,9 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
   mkdir -p "$NITRO_DIR" "$SNAPSHOT_DIR" "$DISK" "$ROOT" "$RUN_DIR" || die "cannot initialize standby runtime"
   printf '%s\n' "$$" > "${RUN_DIR}/sbx-launcher.pid" 2>/dev/null || true
   chmod 700 "$SNAPSHOT_DIR"
-  for f in launch.sh launch-disk.sh launch-snapshot.sh launch-restore.sh; do
+  for f in launch.sh launch-disk.sh launch-restore.sh; do
     _sbx_copy_runtime_bin "$f" 755 "$([ "$f" = launch.sh ] && echo 1 || echo 0)" || die "missing $f in runtime directory"
   done
-  _sbx_copy_runtime_bin "layer.py" 644 1 || die "missing layer.py in runtime directory"
   _sbx_copy_runtime_bin "agent.py" 644 0 || true
   rm -f "${RUN_DIR}/sbx-claim-fifo" && mkfifo -m 600 "${RUN_DIR}/sbx-claim-fifo" || die "cannot create standby claim fifo"
   _sbx_start_agent
@@ -908,13 +891,13 @@ if [ "$needs_sync_restore" -eq 1 ] && [ -e "${RUN_DIR}/sbx-standby-premounted" ]
 fi
 
 lowerdir="/"
-_sbx_layer_py=$(_sbx_runtime_file layer.py)
+_sbx_layer_bin_path=$(_sbx_layer_bin 2>/dev/null || true)
 if [ "$needs_sync_restore" -eq 1 ]; then
   snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
   if [ -s "${NITRO_DIR}/restore.json" ] && [ ! -s "${SNAPSHOT_DIR}/direct-restore.json" ]; then
     [ -e "${SNAPSHOT_DIR}/token" ] && [ -n "$snap_url" ] || die "snapshot sidecar config missing for restore"
   fi
-  _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "$_sbx_layer_py" "${SNAPSHOT_DIR}/direct-restore.json"
+  _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "$_sbx_layer_bin_path" "${SNAPSHOT_DIR}/direct-restore.json"
   _sbx_record_base_id "${SNAPSHOT_DIR}/direct-restore.json" "${NITRO_DIR}/restore-meta.json"
   lowerdir=$(_sbx_build_lowerdir)
 fi
@@ -988,7 +971,7 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
           [ "$disk_mode" != "ephemeral" ] && sync
         fi
         exit_id=$(cat "${NITRO_DIR}/exit-id" 2>/dev/null || true)
-        [ -n "$exit_id" ] && { _sbx_upload_snapshot "$exit_id" 1 0 || echo "sbx: warning: exit snapshot upload failed" >&2; }
+        [ -n "$exit_id" ] && { _sbx_upload_snapshot "$exit_id" 1 0 1 || echo "sbx: warning: exit snapshot upload failed" >&2; }
       else
         echo "sbx: warning: skipping exit snapshot (snapshot sidecar unhealthy)" >&2
       fi

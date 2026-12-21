@@ -7,12 +7,18 @@ import type { ImageStep } from "../../core/plugin.ts"
 import nfsCargoLock from "./guest/nfs/Cargo.lock" with { type: "text" }
 import nfsCargoToml from "./guest/nfs/Cargo.toml" with { type: "text" }
 import nfsFetcherRs from "./guest/nfs/src/fetcher.rs" with { type: "text" }
+import nfsHelpersRs from "./guest/nfs/src/helpers.rs" with { type: "text" }
 import nfsMainRs from "./guest/nfs/src/main.rs" with { type: "text" }
+import nfsMergeRs from "./guest/nfs/src/merge.rs" with { type: "text" }
 import nfs3Rs from "./guest/nfs/src/nfs3.rs" with { type: "text" }
 import nfsPackRs from "./guest/nfs/src/pack.rs" with { type: "text" }
+import nfsPlanRs from "./guest/nfs/src/plan.rs" with { type: "text" }
 import nfsRafsRs from "./guest/nfs/src/rafs.rs" with { type: "text" }
+import nfsRestoreRs from "./guest/nfs/src/restore.rs" with { type: "text" }
+import nfsSnapshotRs from "./guest/nfs/src/snapshot.rs" with { type: "text" }
 import nfsTestsRs from "./guest/nfs/src/tests.rs" with { type: "text" }
 import nfsTocRs from "./guest/nfs/src/toc.rs" with { type: "text" }
+import nfsUploadRs from "./guest/nfs/src/upload.rs" with { type: "text" }
 import nfsVfsRs from "./guest/nfs/src/vfs_impl.rs" with { type: "text" }
 
 const buildDeterministicTarGzBase64 = (entries: ReadonlyArray<readonly [string, string]>): string => {
@@ -50,12 +56,18 @@ const SBX_NFS_TAR_GZ_B64 = buildDeterministicTarGzBase64([
   ["Cargo.lock", nfsCargoLock],
   ["Cargo.toml", nfsCargoToml],
   ["src/fetcher.rs", nfsFetcherRs],
+  ["src/helpers.rs", nfsHelpersRs],
   ["src/main.rs", nfsMainRs],
+  ["src/merge.rs", nfsMergeRs],
   ["src/nfs3.rs", nfs3Rs],
   ["src/pack.rs", nfsPackRs],
+  ["src/plan.rs", nfsPlanRs],
   ["src/rafs.rs", nfsRafsRs],
+  ["src/restore.rs", nfsRestoreRs],
+  ["src/snapshot.rs", nfsSnapshotRs],
   ["src/tests.rs", nfsTestsRs],
   ["src/toc.rs", nfsTocRs],
+  ["src/upload.rs", nfsUploadRs],
   ["src/vfs_impl.rs", nfsVfsRs],
 ])
 

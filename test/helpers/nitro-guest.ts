@@ -19,10 +19,8 @@ export { createTestScope, isPidAlive, stopProc, waitUntil, type CleanupFn, type 
 export const REPO_ROOT = resolve(import.meta.dir, "..", "..")
 export const GUEST_DIR = join(REPO_ROOT, "src", "providers", "nitro", "guest")
 export const LAUNCH_SH = join(GUEST_DIR, "launch.sh")
-export const LAUNCH_LIB_FILES = ["launch.sh", "launch-disk.sh", "launch-snapshot.sh", "launch-restore.sh"] as const
-export const LAYER_PY = join(GUEST_DIR, "layer.py")
+export const LAUNCH_LIB_FILES = ["launch.sh", "launch-disk.sh", "launch-restore.sh"] as const
 export const AGENT_PY = join(GUEST_DIR, "agent.py")
-export const SNAPSHOT_DAEMON_PY = join(GUEST_DIR, "snapshot-daemon.py")
 
 export const DAEMON_BIN = ensureNodeDaemonBin()
 export const NFS_BIN = ensureSbxNfsBin()
@@ -130,8 +128,11 @@ export async function runLaunchLib(
 ) {
   const rtDir = opts.rtDir ?? scope.mkTmpDir("sbx-launch-lib-")
   if (!opts.rtDir) stageGuestRuntime(rtDir, ["launch.sh"])
+  const env = opts.env
+    ? { ...(NFS_BIN && !("SBX_NFS_BIN" in opts.env) ? { SBX_NFS_BIN: NFS_BIN } : {}), ...opts.env }
+    : { ...(process.env as Record<string, string>), ...(NFS_BIN ? { SBX_NFS_BIN: NFS_BIN } : {}) }
   return await runCmd("bash", ["-c", `SBX_LAUNCH_LIB_ONLY=1 source ${JSON.stringify(join(rtDir, "launch.sh"))}\n${script}`], {
-    env: opts.env,
+    env,
     stdin: opts.stdin,
     timeoutMs: opts.timeoutMs,
   })
@@ -317,7 +318,7 @@ export function makeLaunchSandbox(
   for (const d of [runDir, nitroDir, snapDir, diskDir, rootDir, runtimeDir, backingDir]) mkdirSync(d, { recursive: true })
   for (const rel of opts.diskSubdirs ?? ["upper", "docker"]) mkdirSync(join(diskDir, rel), { recursive: true })
   if (opts.stageRuntime !== false) {
-    stageGuestRuntime(runtimeDir, opts.agentMode === "mock" ? ["launch.sh", "layer.py"] : ["launch.sh", "layer.py", "agent.py"])
+    stageGuestRuntime(runtimeDir, opts.agentMode === "mock" ? ["launch.sh"] : ["launch.sh", "agent.py"])
     if (opts.agentMode === "mock") {
       writeFileSync(
         join(runtimeDir, "agent.py"),
@@ -339,6 +340,7 @@ export function makeLaunchSandbox(
     SBX_ROOT_DIR: rootDir,
     SBX_RUNTIME_DIR: opts.stageRuntime === false ? GUEST_DIR : runtimeDir,
     SBX_DISK_BACKING_DIR: backingDir,
+    ...(NFS_BIN ? { SBX_NFS_BIN: NFS_BIN } : {}),
     ...(opts.chrootLog ? { SBX_TEST_CHROOT_LOG: opts.chrootLog } : {}),
     ...(opts.extraEnv ?? {}),
   }
@@ -379,7 +381,7 @@ export async function startAgentFixture(
   return { runDir, nitroDir, snapDir, rootDir, token, port, base: `http${opts.tls ? "s" : ""}://127.0.0.1:${port}`, proc }
 }
 
-export function stageGuestRuntime(rtDir: string, files: ReadonlyArray<string> = ["launch.sh", "layer.py"]): void {
+export function stageGuestRuntime(rtDir: string, files: ReadonlyArray<string> = ["launch.sh"]): void {
   mkdirSync(rtDir, { recursive: true })
   const expanded = new Set<string>(files)
   if (expanded.has("launch.sh")) {
@@ -697,9 +699,10 @@ export async function startSnapshotDaemon(
   cfg: Record<string, unknown>,
   name = "sd",
 ): Promise<{ port: number; adminPort: number; proc: ChildProcess; readyPath: string; stderr: () => string }> {
+  if (!DAEMON_BIN) throw new Error("sbx-node-daemon binary unavailable")
   const [cfgPath, readyPath] = [join(dir, `${name}-cfg.json`), join(dir, `${name}-ready.json`)]
   const { child, stderr } = spawnConfiguredDaemon(
-    scope, "python3", [SNAPSHOT_DAEMON_PY, cfgPath], cfgPath,
+    scope, DAEMON_BIN, ["snapshot-proxy", cfgPath], cfgPath,
     { listen: "127.0.0.1", port: 0, admin_port: 0, allow_any_peer_ip: true, unsigned_payload: true, ready_file: readyPath, region: "us-west-2", ...cfg },
     readyPath,
     { ...process.env, AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE", AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", AWS_REGION: "us-west-2" },

@@ -4,7 +4,7 @@
  * 2. `control/server.ts` `gateway` routes post-cutover pods through `inProcess.openDirectTunnel`
  *    (zero `_connect` spawns, `X-Sbx-Bridge-Auth` stripped across keep-alive + WS via real `forward.py`),
  *    and seamlessly falls back to `_connect` for legacy pre-cutover pods before migrating on wake.
- * 3. `snapshot-daemon.py` fails `/readyz` (503) without Pod Identity, commits to S3 & presigns restore
+ * 3. Rust `sbx-node-daemon snapshot-proxy` fails `/readyz` (503) without Pod Identity, commits to S3 & presigns restore
  *    with a real EKS Pod Identity endpoint, and `sbx doctor` detects uninjected `snapshot-proxy` pods.
  * 4. Multi-app coexistence (`sbx` + `sbx-previews` on `sbx-system`) ignores orphaned legacy `sbx/sbx-blob-cache`
  *    and handles `SystemControlRole` `403`s on `sbx-system` ServiceAccounts.
@@ -21,7 +21,6 @@ import { Effect } from "effect"
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const CLI_TS = join(REPO_ROOT, "src", "cli.ts")
 const FORWARD_PY = join(REPO_ROOT, "src", "plugins", "gateway", "guest", "forward.py")
-const SNAPSHOT_DAEMON_PY = join(REPO_ROOT, "src", "providers", "nitro", "guest", "snapshot-daemon.py")
 
 const { SandboxProvider } = await import("../src/core/provider.ts")
 const { defineConfig } = await import("../src/index.ts")
@@ -647,8 +646,8 @@ await import(${JSON.stringify(CLI_TS)})
     },
   )
 
-  test.skipIf(!hasPython)(
-    "snapshot-daemon.py fails /readyz (503) & commit without Pod Identity, succeeds with EKS Pod Identity HTTP endpoint, and doctor detects missing pod credentials",
+  test.skipIf(!DAEMON_BIN)(
+    "sbx-node-daemon snapshot-proxy fails /readyz (503) & commit without Pod Identity, succeeds with EKS Pod Identity HTTP endpoint, and doctor detects missing pod credentials",
     async () => {
       // 3a. Missing Pod Identity credentials
       const dirMissing = scope.mkTmpDir("sbx-co-snap-miss-")
@@ -676,7 +675,7 @@ await import(${JSON.stringify(CLI_TS)})
         }),
       )
       const sdMissing = scope.trackChild(
-        spawn("python3", [SNAPSHOT_DAEMON_PY, cfgMissing], {
+        spawn(DAEMON_BIN!, ["snapshot-proxy", cfgMissing], {
           env: { PATH: process.env.PATH ?? "", HOME: dirMissing, TMPDIR: dirMissing, NODE_NAME: "node-1", POD_NAMESPACE: "sbx-system" },
           stdio: ["ignore", "pipe", "pipe"],
         }),
@@ -787,7 +786,7 @@ await import(${JSON.stringify(CLI_TS)})
         }),
       )
       scope.trackChild(
-        spawn("python3", [SNAPSHOT_DAEMON_PY, cfgOk], {
+        spawn(DAEMON_BIN!, ["snapshot-proxy", cfgOk], {
           env: {
             PATH: process.env.PATH ?? "",
             HOME: dirOk,

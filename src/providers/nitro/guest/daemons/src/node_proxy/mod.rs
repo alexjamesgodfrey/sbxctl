@@ -1,6 +1,5 @@
 pub mod admin;
 pub mod certs;
-pub mod checkpoint;
 pub mod config;
 pub mod edge;
 pub mod exchange;

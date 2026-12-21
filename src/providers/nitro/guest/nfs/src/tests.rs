@@ -1148,3 +1148,325 @@ fn test_pr101_nfs3_auth_sys_access_and_rafs_hardening() {
         let _ = root_fid;
     });
 }
+
+#[test]
+fn test_pack_virtual_overlay_base_dir_and_unpacked_bytes() {
+    let tmp = TempDir::new("sbx-pack-basedir");
+    let base = tmp.join("base");
+    let upper = tmp.join("upper");
+    for d in ["etc", "keep", "opaq", "tmp", "del_dir", "was_opaq"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    for d in ["etc", "opaq", "tmp", "was_opaq"] {
+        std::fs::create_dir_all(upper.join(d)).unwrap();
+    }
+    std::fs::write(base.join("etc/a.txt"), b"base-a").unwrap();
+    std::fs::write(base.join("etc/b.txt"), b"base-b").unwrap();
+    std::fs::write(base.join("etc/del.txt"), b"base-del").unwrap();
+    std::fs::write(base.join("keep/k.txt"), b"kept-from-base").unwrap();
+    std::fs::write(base.join("opaq/old.txt"), b"hidden-by-opaque").unwrap();
+    std::fs::write(base.join("tmp/skip.txt"), b"throwaway-base").unwrap();
+    std::fs::write(base.join("del_dir/nested.txt"), b"should-be-masked").unwrap();
+    std::fs::write(base.join("was_opaq/keep.txt"), b"was-opaq-keep").unwrap();
+
+    std::fs::write(upper.join("etc/a.txt"), b"upper-a-new").unwrap();
+    std::fs::write(upper.join("opaq/new.txt"), b"fresh-upper").unwrap();
+    std::fs::write(upper.join("tmp/skip2.txt"), b"throwaway-upper").unwrap();
+    std::fs::write(upper.join("was_opaq/added.txt"), b"was-opaq-added").unwrap();
+
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let set_xa = |p: &Path, k: &str, v: &[u8]| unsafe {
+        sys_lsetxattr(&CString::new(p.as_os_str().as_bytes()).unwrap(), &CString::new(k).unwrap(), v)
+    };
+    let (opaque_attr, whiteout_attr) = if is_root {
+        set_xa(&upper.join("opaq"), "trusted.overlay.opaque", b"y");
+        set_xa(&base.join("was_opaq"), "trusted.overlay.opaque", b"y");
+        for wo_path in [upper.join("etc/del.txt"), upper.join("del_dir"), base.join("base_wo.txt")] {
+            let wo = CString::new(wo_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mknod(wo.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(0, 0)) }, 0);
+        }
+        ("trusted.overlay.opaque".to_string(), String::new())
+    } else {
+        set_xa(&upper.join("opaq"), "user.test.opaque", b"y");
+        set_xa(&base.join("was_opaq"), "user.test.opaque", b"y");
+        for wo_path in [upper.join("etc/del.txt"), upper.join("del_dir"), base.join("base_wo.txt")] {
+            std::fs::write(&wo_path, b"").unwrap();
+            set_xa(&wo_path, "user.test.whiteout", b"y");
+        }
+        ("user.test.opaque".to_string(), "user.test.whiteout".to_string())
+    };
+
+    let out_rafs = tmp.join("rebased.rafs");
+    let meta_out = tmp.join("rebased.meta.json");
+    run_pack(PackArgs {
+        src: upper.to_string_lossy().into_owned(),
+        base_dir: base.to_string_lossy().into_owned(),
+        opaque_xattr: opaque_attr,
+        whiteout_xattr: whiteout_attr,
+        output: out_rafs.to_string_lossy().into_owned(),
+        meta_out: meta_out.to_string_lossy().into_owned(),
+        compressor: CompAlgo::Lz4Block,
+        threads: 2,
+        exclude_throwaway: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let meta_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&meta_out).unwrap()).unwrap();
+    let expected_unpacked = (b"upper-a-new".len()
+        + b"base-b".len()
+        + b"kept-from-base".len()
+        + b"fresh-upper".len()
+        + b"was-opaq-keep".len()
+        + b"was-opaq-added".len()) as u64;
+    assert_eq!(meta_json["unpackedBytes"].as_u64(), Some(expected_unpacked));
+
+    mt_rt().block_on(async {
+        let mut init = HashMap::new();
+        init.insert("rb".into(), LayerConfig { local_file: out_rafs.to_string_lossy().into_owned(), ..Default::default() });
+        let reg = LayerRegistry::new(init, None).unwrap();
+        let (boot, bmeta, _, _) = reg.extract_boot("rb", 0).await.unwrap();
+        let img = RafsImage::from_boot(boot, bmeta).unwrap();
+        if is_root {
+            let was_opaq_nid = img.lookup_child(img.root_nid, b"was_opaq").unwrap().unwrap().nid;
+            assert!(img.has_opaque_xattr(was_opaq_nid), "base opaque xattr must survive directory merge");
+        }
+        let vfs = NfsVfs::new(ChunkFetcher::new(reg, 16), false);
+        vfs.mount_part("rb".into(), "/tmp/rb".into(), img, Some(0));
+
+        let read_str = |p: &[u8]| {
+            let v = &vfs;
+            let fid = v.path_to_fid(p).unwrap();
+            async move { String::from_utf8(v.read(fid, 0, 1024).await.unwrap().0).unwrap() }
+        };
+        let assert_whiteout = |p: &[u8]| {
+            let fid = vfs.path_to_fid(p).unwrap();
+            let a = vfs.getattr(fid).unwrap();
+            assert_eq!((a.ftype, a.rdev_major, a.rdev_minor), (4, 0, 0), "expected whiteout at {}", String::from_utf8_lossy(p));
+        };
+        assert_eq!(read_str(b"/rb/etc/a.txt").await, "upper-a-new");
+        assert_eq!(read_str(b"/rb/etc/b.txt").await, "base-b");
+        assert_whiteout(b"/rb/etc/del.txt");
+        assert_whiteout(b"/rb/del_dir");
+        assert!(vfs.path_to_fid(b"/rb/del_dir/nested.txt").is_err());
+        assert_whiteout(b"/rb/base_wo.txt");
+        assert_eq!(read_str(b"/rb/keep/k.txt").await, "kept-from-base");
+        assert_eq!(read_str(b"/rb/opaq/new.txt").await, "fresh-upper");
+        assert!(vfs.path_to_fid(b"/rb/opaq/old.txt").is_err());
+        assert_eq!(read_str(b"/rb/was_opaq/keep.txt").await, "was-opaq-keep");
+        assert_eq!(read_str(b"/rb/was_opaq/added.txt").await, "was-opaq-added");
+        assert!(vfs.path_to_fid(b"/rb/tmp/skip.txt").is_err());
+        assert!(vfs.path_to_fid(b"/rb/tmp/skip2.txt").is_err());
+    });
+}
+
+#[test]
+fn test_plan_merge_and_helpers_parity() {
+    let tmp = TempDir::new("sbx-plan-merge");
+    let disk = tmp.join("disk");
+    let base = disk.join("base/upper");
+    let upper = disk.join("upper");
+    let docker = disk.join("docker");
+    for d in [&base, &upper, &docker] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(base.join("f1.txt"), b"from-base").unwrap();
+    std::fs::write(base.join("f2.txt"), b"old-f2").unwrap();
+    std::fs::write(upper.join("f2.txt"), b"new-f2-longer").unwrap();
+    std::fs::write(docker.join("img.bin"), b"docker-layer").unwrap();
+    std::fs::create_dir_all(upper.join("tmp")).unwrap();
+    std::fs::write(upper.join("tmp/junk"), b"x".repeat(10_000)).unwrap();
+
+    let (dig1, dk_bytes) = crate::plan::compute_docker_digest_and_bytes(&docker);
+    assert_eq!(dig1.len(), 64);
+    assert_eq!(dk_bytes, b"docker-layer".len() as u64);
+    assert_eq!(crate::plan::measure_upper_bytes(&upper), b"new-f2-longer".len() as u64);
+
+    let dest = tmp.join("merged");
+    let (out_upper, merged_bytes) = crate::merge::merge_layers(&disk, &dest, None, None, "trusted.overlay.opaque", "").unwrap();
+    assert_eq!(std::fs::read(out_upper.join("f1.txt")).unwrap(), b"from-base");
+    assert_eq!(std::fs::read(out_upper.join("f2.txt")).unwrap(), b"new-f2-longer");
+    assert!(!out_upper.join("tmp/junk").exists());
+    assert_eq!(merged_bytes, (b"from-base".len() + b"new-f2-longer".len()) as u64);
+
+    // safe-target-dir rejects escapes
+    assert!(crate::helpers::resolve_target_dir(&disk, "/sub/ok").unwrap().ends_with("sub/ok"));
+    assert!(crate::helpers::resolve_target_dir(&disk, "../../etc").is_err());
+    std::os::unix::fs::symlink("/etc", disk.join("esc")).unwrap();
+    assert!(crate::helpers::resolve_target_dir(&disk, "esc/passwd").is_err());
+}
+
+#[test]
+fn test_snapshot_and_restore_helpers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("sbx-snap-rest-helpers");
+    let disk = tmp.join("disk");
+    std::fs::create_dir_all(disk.join(".snapshots/s1")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::create_dir_all(disk.join(".snapshots/s2")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::create_dir_all(disk.join(".snapshots/s3")).unwrap();
+    std::fs::create_dir_all(disk.join(".rb-trash.stale")).unwrap();
+
+    // disk_free_pct honors SBX_TEST_DISK_FREE_PCT and prune_local_snapshots caps oldest first
+    let pct_prev = std::env::var("SBX_TEST_DISK_FREE_PCT").ok();
+    unsafe { std::env::set_var("SBX_TEST_DISK_FREE_PCT", "80"); }
+    assert_eq!(crate::plan::disk_free_pct(&disk), 80);
+    crate::snapshot::prune_local_snapshots(&disk, 2, 20);
+    assert!(!disk.join(".snapshots/s1").exists());
+    assert!(disk.join(".snapshots/s2").exists());
+    assert!(disk.join(".snapshots/s3").exists());
+    assert!(disk.join(".rb-trash.stale").exists());
+
+    // Below min_free_pct prunes snapshots and stale trash
+    unsafe { std::env::set_var("SBX_TEST_DISK_FREE_PCT", "5"); }
+    crate::snapshot::prune_local_snapshots(&disk, 2, 20);
+    assert!(!disk.join(".snapshots/s2").exists());
+    assert!(!disk.join(".snapshots/s3").exists());
+    assert!(!disk.join(".rb-trash.stale").exists());
+    match pct_prev {
+        Some(v) => unsafe { std::env::set_var("SBX_TEST_DISK_FREE_PCT", v); },
+        None => unsafe { std::env::remove_var("SBX_TEST_DISK_FREE_PCT"); },
+    }
+
+    // direct_has_sync + normalize_direct_layers keeps root base before custom overlays
+    let direct_path = tmp.join("direct.json");
+    let spec = serde_json::json!({
+        "base": { "format": "rafs", "s3Url": "https://example.com/base.rafs", "sizeBytes": 100 },
+        "layers": [{ "name": "repo", "phase": "sync", "targetDir": "/work/repo", "s3Url": "https://example.com/repo.tar.zst", "compression": "zstd" }]
+    });
+    std::fs::write(&direct_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    assert!(crate::restore::direct_has_sync(&direct_path));
+    let empty_path = tmp.join("empty.json");
+    std::fs::write(&empty_path, "{}").unwrap();
+    assert!(!crate::restore::direct_has_sync(&empty_path));
+    let layers = crate::restore::normalize_direct_layers(&spec, &disk, None, "").unwrap();
+    assert_eq!(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["base", "repo"]);
+    assert_eq!(layers[1].raw_target, "/work/repo");
+
+    // copy_prefix_attrs copies directory mode from eager base
+    let eager_base = disk.join("base/upper");
+    let fb_root = disk.join("fb");
+    std::fs::create_dir_all(eager_base.join("work/sub")).unwrap();
+    std::fs::set_permissions(eager_base.join("work"), std::fs::Permissions::from_mode(0o750)).unwrap();
+    std::fs::create_dir_all(fb_root.join("work/sub")).unwrap();
+    crate::helpers::copy_prefix_attrs(&fb_root, "work/sub", Path::new(""), &eager_base);
+    assert_eq!(std::fs::metadata(fb_root.join("work")).unwrap().permissions().mode() & 0o777, 0o750);
+}
+
+#[test]
+fn test_upload_zero_stall_507_small_fallback_and_large_exit_75() {
+    let tmp = TempDir::new("sbx-upload-507");
+    let tok_file = tmp.join("tok");
+    std::fs::write(&tok_file, "tok-u\n").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s3_puts = Arc::new(AtomicUsize::new(0));
+    let fin_modes = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let (sc, sp, fm) = (stop.clone(), s3_puts.clone(), fin_modes.clone());
+
+    let srv = std::thread::spawn(move || {
+        let send = |s: &mut std::net::TcpStream, code: u16, body: &str| {
+            let msg = format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = s.write_all(msg.as_bytes()).and_then(|_| s.flush());
+        };
+        while !sc.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut r = std::io::BufReader::new(&mut s);
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 { continue; }
+                    let mut parts = line.split_whitespace();
+                    let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+                    let (mut clen, mut chunked) = (0usize, false);
+                    loop {
+                        line.clear();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() { break; }
+                        if let Some((k, v)) = line.trim().split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") { clen = v.trim().parse().unwrap_or(0); }
+                            if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") { chunked = true; }
+                        }
+                    }
+                    let mut body = Vec::new();
+                    if chunked {
+                        loop {
+                            line.clear();
+                            if r.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                            let sz = usize::from_str_radix(line.trim(), 16).unwrap_or(0);
+                            if sz == 0 { let mut c = [0u8; 2]; let _ = r.read_exact(&mut c); break; }
+                            let old = body.len();
+                            body.resize(old + sz, 0);
+                            let _ = r.read_exact(&mut body[old..]);
+                            let mut c = [0u8; 2]; let _ = r.read_exact(&mut c);
+                        }
+                    } else if clen > 0 {
+                        body.resize(clen, 0);
+                        let _ = r.read_exact(&mut body);
+                    }
+                    drop(r);
+                    if method == "POST" && target.starts_with("/presign/upload/local") {
+                        send(&mut s, 200, &serde_json::json!({
+                            "cachePutUrl": format!("http://127.0.0.1:{port}/cache-507/k"),
+                            "key": "snapshots/s1.tar.zst",
+                            "contentType": "application/zstd",
+                        }).to_string());
+                    } else if method == "PUT" && target.starts_with("/cache-507/") {
+                        send(&mut s, 507, r#"{"error":"full"}"#);
+                    } else if method == "POST" && target.starts_with("/presign/upload/init") {
+                        send(&mut s, 200, &serde_json::json!({
+                            "mode": "single",
+                            "url": format!("http://127.0.0.1:{port}/s3-put/k"),
+                            "contentType": "application/zstd",
+                            "headers": { "If-None-Match": "*" },
+                        }).to_string());
+                    } else if method == "PUT" && target.starts_with("/s3-put/") {
+                        sp.fetch_add(1, Ordering::Relaxed);
+                        send(&mut s, 200, "");
+                    } else if method == "POST" && target.starts_with("/presign/upload/finish") {
+                        fm.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+                        send(&mut s, 200, r#"{"ok":true}"#);
+                    } else if method == "POST" && target.starts_with("/abort") {
+                        send(&mut s, 200, r#"{"aborted":true}"#);
+                    } else {
+                        send(&mut s, 404, r#"{"error":"nf"}"#);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Small payload (<= part_size_bytes) transparently falls back to presigned_single without writing local_keys.
+    let keys_small = tmp.join("keys-small");
+    let a1: Vec<String> = [
+        "--url", &format!("http://127.0.0.1:{port}"), "--token-file", tok_file.to_str().unwrap(),
+        "--id", "p1", "--compression", "zstd", "--part", "upper", "--part-size-bytes", "65536",
+        "--local-keys-file", keys_small.to_str().unwrap(),
+    ].iter().map(|s| s.to_string()).collect();
+    crate::upload::run_upload_with_reader(&a1, Box::new(std::io::Cursor::new(vec![b'a'; 1024]))).unwrap();
+    assert_eq!(s3_puts.load(Ordering::Relaxed), 1);
+    assert!(!keys_small.exists());
+    assert_eq!(fin_modes.lock().unwrap().len(), 1);
+    assert!(fin_modes.lock().unwrap()[0].get("localFlushed").is_none());
+
+    // Large payload (> part_size_bytes) exits 75 so caller retries with --sync-s3.
+    let keys_big = tmp.join("keys-big");
+    let a2: Vec<String> = [
+        "--url", &format!("http://127.0.0.1:{port}"), "--token-file", tok_file.to_str().unwrap(),
+        "--id", "p2", "--compression", "zstd", "--part", "upper", "--part-size-bytes", "4096",
+        "--local-keys-file", keys_big.to_str().unwrap(),
+    ].iter().map(|s| s.to_string()).collect();
+    let err2 = crate::upload::run_upload_with_reader(&a2, Box::new(std::io::Cursor::new(vec![b'b'; 300 * 1024]))).unwrap_err();
+    assert_eq!(err2.0, 75);
+    assert!(!keys_big.exists());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}

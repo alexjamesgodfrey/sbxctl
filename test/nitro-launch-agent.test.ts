@@ -10,7 +10,7 @@ import {
   COMP,
   GUEST_DIR,
   LAUNCH_SH,
-  LAYER_PY,
+  NFS_BIN,
   createTestScope,
   hasCurl,
   hasJq,
@@ -195,12 +195,11 @@ sleep 0.2
 
       const [disk1, run1, nitro1] = [join(dir, "disk1"), join(dir, "run1"), join(dir, "nitro1")]
       for (const d of [disk1, run1, nitro1]) mkdirSync(d, { recursive: true })
-      writeFileSync(join(nitro1, "layer.py"), readFileSync(LAYER_PY))
       const [restoreJson, tokenFile] = [join(dir, "restore.json"), join(dir, "token")]
       writeFileSync(restoreJson, JSON.stringify({ base: { compression: COMP } }))
       writeFileSync(tokenFile, "tok-503-test")
 
-      const r1 = await runCmd("bash", [LAUNCH_SH, "--restore", disk1, restoreJson, `http://127.0.0.1:${snapSrv.port}`, tokenFile, "", join(dir, "no-direct.json")], { env: { ...(process.env as Record<string, string>), SBX_RUN_DIR: run1, SBX_NITRO_DIR: nitro1, SBX_RUNTIME_DIR: join(dir, "missing-runtime-dir") }, timeoutMs: 10_000 })
+      const r1 = await runCmd("bash", [LAUNCH_SH, "--restore", disk1, restoreJson, `http://127.0.0.1:${snapSrv.port}`, tokenFile, "", join(dir, "no-direct.json")], { env: { ...(process.env as Record<string, string>), SBX_RUN_DIR: run1, SBX_NITRO_DIR: nitro1, SBX_RUNTIME_DIR: join(dir, "missing-runtime-dir"), ...(NFS_BIN ? { SBX_NFS_BIN: NFS_BIN } : {}) }, timeoutMs: 10_000 })
       expect(r1.status).toBe(0)
       expect(presignAttempts).toBe(3)
       expect(readFileSync(join(disk1, "base", "upper", "restored.txt"), "utf8")).toBe("from-503-retry\n")

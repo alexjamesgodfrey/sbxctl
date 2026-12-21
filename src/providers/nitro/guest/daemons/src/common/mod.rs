@@ -1,4 +1,7 @@
+pub mod checkpoint;
 pub mod http;
+pub mod k8s_watch;
+pub mod sigv4;
 
 use aws_lc_rs::{hmac, rand::{SecureRandom, SystemRandom}};
 use serde::de::DeserializeOwned;
