@@ -52,51 +52,54 @@ const buildDeterministicTarGzBase64 = (entries: ReadonlyArray<readonly [string, 
   return gz.toString("base64")
 }
 
-const SBX_NFS_TAR_GZ_B64 = buildDeterministicTarGzBase64([
-  ["Cargo.lock", nfsCargoLock],
-  ["Cargo.toml", nfsCargoToml],
-  ["src/fetcher.rs", nfsFetcherRs],
-  ["src/helpers.rs", nfsHelpersRs],
-  ["src/main.rs", nfsMainRs],
-  ["src/merge.rs", nfsMergeRs],
-  ["src/nfs3.rs", nfs3Rs],
-  ["src/pack.rs", nfsPackRs],
-  ["src/plan.rs", nfsPlanRs],
-  ["src/rafs.rs", nfsRafsRs],
-  ["src/restore.rs", nfsRestoreRs],
-  ["src/snapshot.rs", nfsSnapshotRs],
-  ["src/tests.rs", nfsTestsRs],
-  ["src/toc.rs", nfsTocRs],
-  ["src/upload.rs", nfsUploadRs],
-  ["src/vfs_impl.rs", nfsVfsRs],
-])
-
 /** CLI/contract version between `launch*.sh` and `sbx-nfs`; bump only when that contract changes. */
 export const SBX_NFS_ABI = "v2"
 
-const SBX_NFS_B64_CHUNKS = (() => {
-  const chunks: string[] = []
-  for (let i = 0; i < SBX_NFS_TAR_GZ_B64.length; i += 24000) {
-    chunks.push(SBX_NFS_TAR_GZ_B64.slice(i, i + 24000))
-  }
-  return chunks
-})()
+let cachedBuildCommands: ReadonlyArray<string> | null = null
 
-const SBX_NFS_BUILD_COMMANDS = [
-  ...SBX_NFS_B64_CHUNKS.map((chunk, idx) => `RUN printf '%s' '${chunk}' ${idx === 0 ? ">" : ">>"} /tmp/.sbx-nfs.tgz.b64`),
-  'RUN tmp=$(mktemp -d) && trap \'rm -rf "$tmp" /tmp/.sbx-nfs.tgz.b64\' EXIT' +
-    ' && mkdir -p "$tmp/nfs/src"' +
-    ' && base64 -d /tmp/.sbx-nfs.tgz.b64 | tar -xz -C "$tmp/nfs"' +
-    ' && RUSTUP_HOME="$tmp/rustup" CARGO_HOME="$tmp/cargo" curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs' +
-    ' | RUSTUP_HOME="$tmp/rustup" CARGO_HOME="$tmp/cargo" sh -s -- -y --profile minimal --default-toolchain 1.88.0 --no-modify-path' +
-    ' && RUSTUP_HOME="$tmp/rustup" CARGO_HOME="$tmp/cargo" PATH="$tmp/cargo/bin:$PATH"' +
-    ' cargo build --manifest-path "$tmp/nfs/Cargo.toml" --release --locked' +
-    ' && install -m 755 "$tmp/nfs/target/release/sbx-nfs" /usr/local/bin/sbx-nfs',
-]
+const getSbxNfsBuildCommands = (): ReadonlyArray<string> => {
+  if (cachedBuildCommands) return cachedBuildCommands
+  const tarGzB64 = buildDeterministicTarGzBase64([
+    ["Cargo.lock", nfsCargoLock],
+    ["Cargo.toml", nfsCargoToml],
+    ["src/fetcher.rs", nfsFetcherRs],
+    ["src/helpers.rs", nfsHelpersRs],
+    ["src/main.rs", nfsMainRs],
+    ["src/merge.rs", nfsMergeRs],
+    ["src/nfs3.rs", nfs3Rs],
+    ["src/pack.rs", nfsPackRs],
+    ["src/plan.rs", nfsPlanRs],
+    ["src/rafs.rs", nfsRafsRs],
+    ["src/restore.rs", nfsRestoreRs],
+    ["src/snapshot.rs", nfsSnapshotRs],
+    ["src/tests.rs", nfsTestsRs],
+    ["src/toc.rs", nfsTocRs],
+    ["src/upload.rs", nfsUploadRs],
+    ["src/vfs_impl.rs", nfsVfsRs],
+  ])
+  const chunks: string[] = []
+  for (let i = 0; i < tarGzB64.length; i += 24000) {
+    chunks.push(tarGzB64.slice(i, i + 24000))
+  }
+  cachedBuildCommands = [
+    ...chunks.map((chunk, idx) => `RUN printf '%s' '${chunk}' ${idx === 0 ? ">" : ">>"} /tmp/.sbx-nfs.tgz.b64`),
+    'RUN tmp=$(mktemp -d) && trap \'rm -rf "$tmp" /tmp/.sbx-nfs.tgz.b64\' EXIT' +
+      ' && mkdir -p "$tmp/nfs/src"' +
+      ' && base64 -d /tmp/.sbx-nfs.tgz.b64 | tar -xz -C "$tmp/nfs"' +
+      ' && RUSTUP_HOME="$tmp/rustup" CARGO_HOME="$tmp/cargo" curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs' +
+      ' | RUSTUP_HOME="$tmp/rustup" CARGO_HOME="$tmp/cargo" sh -s -- -y --profile minimal --default-toolchain 1.88.0 --no-modify-path' +
+      ' && RUSTUP_HOME="$tmp/rustup" CARGO_HOME="$tmp/cargo" PATH="$tmp/cargo/bin:$PATH"' +
+      ' cargo build --manifest-path "$tmp/nfs/Cargo.toml" --release --locked' +
+      ' && install -m 755 "$tmp/nfs/target/release/sbx-nfs" /usr/local/bin/sbx-nfs',
+  ]
+  return cachedBuildCommands
+}
 
 /** Image layer that builds and installs `sbx-nfs` into Nitro guest images. */
 export const SBX_NFS_IMAGE_STEP: ImageStep = {
   id: "sbx-nfs",
   order: 86,
-  commands: SBX_NFS_BUILD_COMMANDS,
+  get commands() {
+    return getSbxNfsBuildCommands()
+  },
 }
