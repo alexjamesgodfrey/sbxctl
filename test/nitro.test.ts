@@ -23,7 +23,7 @@ import { ssh } from "../src/plugins/ssh/index.ts"
 import { createAwsServices, generateEphemeralCa } from "../src/providers/nitro/aws.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
-import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, SBX_NFS_ABI, SBX_NFS_IMAGE_STEP, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
+import { dockerfileOf, imageHasCurrentNfsAbi, imageHash, imageTagFor, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, SBX_NFS_ABI, SBX_NFS_IMAGE_STEP, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
 import { NFS_ABI, RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import { BASE_SNAPSHOT_ANN, NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
@@ -4548,5 +4548,78 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     expect(fake.dockerBuilds).toHaveLength(2)
     expect(fake.the("pod", "sbx-old-pvc")!.spec.containers[0].image).not.toBe(oldPvcImg)
     await run(oldPvcWoken.terminate)
+
+    // Image tag encoding prevents I0 -> I1 -> I2 rebuild loops when an unrolled Python daemon omits nfsAbi.
+    const taggedSpec = { base: oldImg, prebuilt: oldImg, steps: [SBX_NFS_IMAGE_STEP] }
+    const taggedName = imageTagFor(taggedSpec, "linux/arm64")
+    expect(taggedName).toStartWith(`sbx-${SBX_NFS_ABI}-`)
+    const taggedUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:${taggedName}`
+    expect(imageHasCurrentNfsAbi(taggedUri)).toBe(true)
+    expect(imageHasCurrentNfsAbi(`${taggedUri}@sha256:${"a".repeat(64)}`)).toBe(true)
+    expect(imageHasCurrentNfsAbi(oldImg)).toBe(false)
+    bucket.set("snapshots/v2-no-field.json", JSON.stringify({
+      version: 2, kind: "base", id: "v2-no-field", image: taggedUri, arch: "arm64",
+      compression: "zstd", dataKey: "snapshots/v2-no-field.tar.zst", sizeBytes: 12, createdAt: "2026-12-01T00:00:00Z",
+    }))
+    const v2NoFieldWoken = await create(service, { name: "sbx-v2-nofield", image: { snapshot: s3SnapshotId("v2-no-field") } })
+    expect(fake.dockerBuilds).toHaveLength(2)
+    expect(fake.the("pod", "sbx-v2-nofield")!.spec.containers[0].image).toBe(taggedUri)
+    await run(v2NoFieldWoken.terminate)
+  })
+
+  test("rolling upgrade: rollbackInPlace and prepare() return null for pre-PR-#189 v1 pods lacking NFS_ABI", async () => {
+    const h = await makePr5Harness({ sharedNamespace: "sbx-system" })
+    try {
+      const snapId = "snap-v1-guard"
+      const v1Img = "123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-legacyv1"
+      const manifest = { version: 2, id: snapId, kind: "base", image: v1Img, arch: "arm64", dataKey: "snapshots/v1-guard.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-01T00:00:00Z" }
+      const origFetch = h.transport.fetch!
+      const svc = await provideSvc(h, {
+        ...h.transport,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetch(url, init),
+      })
+      const podName = "sbx-v1-live"
+      const boot = "v1boot12"
+      h.srv.pods.set(podName, {
+        apiVersion: "v1",
+        kind: "Pod",
+        metadata: {
+          name: podName,
+          namespace: "sbx",
+          uid: "uid-v1-live",
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox", "sbxctl.dev/sandbox": podName, "sbxctl.dev/boot": boot },
+          annotations: { [AGENT_NONCE_ANN]: "nonce-v1", [SHARED_PROXY_ANN]: "1" },
+        },
+        spec: { nodeName: "node-w2", nodeSelector: { "kubernetes.io/arch": "arm64" }, containers: [{ name: "sandbox", image: v1Img }] },
+        status: { phase: "Running", podIP: "10.77.2.210", containerStatuses: [{ name: "sandbox", ready: true, state: { running: {} } }] },
+      })
+      const found = await Effect.runPromise(svc.find(`nitro:pod:${podName}:${boot}`))
+      expect(found).not.toBeNull()
+      expect(await Effect.runPromise(found!.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: { env: {}, sidecars: [], egress: [] }, getCompactBundle: async () => "H4sIAAAAAAAA/v1" }))).toBeNull()
+      expect(h.proxyCalls.some((c) => c.op === "put" && c.target.port === 8081)).toBe(false)
+
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName })
+      const aws = createAwsServices(cfg, {
+        ...h.transport,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetch(url, init),
+      })
+      const cluster = createCluster(cfg, aws, createImageBuilder(cfg, aws, h.transport), h.transport)
+      const prepared = await cluster.prepare!({
+        name: podName,
+        currentInstanceId: `nitro:pod:${podName}:${boot}`,
+        baseSnapshotId: s3SnapshotId(snapId),
+        cpu: 2,
+        memoryMiB: 4096,
+        timeoutSeconds: 3600,
+        spec: { env: {}, sidecars: [], egress: [] },
+      }, () => {})
+      expect(prepared).toBeNull()
+    } finally {
+      h.cleanup()
+    }
   })
 })

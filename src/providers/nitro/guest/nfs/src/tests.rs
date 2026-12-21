@@ -1337,10 +1337,10 @@ fn test_snapshot_and_restore_helpers() {
         "layers": [{ "name": "repo", "phase": "sync", "targetDir": "/work/repo", "s3Url": "https://example.com/repo.tar.zst", "compression": "zstd" }]
     });
     std::fs::write(&direct_path, serde_json::to_vec(&spec).unwrap()).unwrap();
-    assert!(crate::restore::direct_has_sync(&direct_path));
+    assert!(crate::restore::direct_has_sync(&direct_path).unwrap());
     let empty_path = tmp.join("empty.json");
     std::fs::write(&empty_path, "{}").unwrap();
-    assert!(!crate::restore::direct_has_sync(&empty_path));
+    assert!(!crate::restore::direct_has_sync(&empty_path).unwrap());
     let layers = crate::restore::normalize_direct_layers(&spec, &disk, None, "").unwrap();
     assert_eq!(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["base", "repo"]);
     assert_eq!(layers[1].raw_target, "/work/repo");
@@ -1494,10 +1494,18 @@ fn test_pr189_helpers_merge_and_small_part_fallback_regressions() {
     assert!(crate::helpers::resolve_target_dir(&tmp, "app/../escape").is_err());
     assert_eq!(crate::helpers::resolve_target_dir(&tmp, "/app/sub").unwrap(), tmp.join("app/sub"));
 
-    // 3. strip_egress_block preserves remainder after unterminated "# BEGIN".
-    let hosts_raw = "127.0.0.1 localhost\n# BEGIN sbx-egress\n10.0.0.1 foo\n10.0.0.2 bar\n";
+    // 3. strip_egress_block preserves preceding newline on unterminated "# BEGIN sbx-nitro-egress" and removes terminated block.
+    let hosts_raw = "-----END CERTIFICATE-----\n# BEGIN sbx-nitro-egress\n10.0.0.1 foo\n10.0.0.2 bar\n";
     let stripped = crate::helpers::strip_egress_block(hosts_raw);
-    assert!(stripped.contains("10.0.0.2 bar"), "unterminated block dropped lines: {stripped:?}");
+    assert_eq!(stripped, hosts_raw);
+    let term_raw = "127.0.0.1 localhost\n# BEGIN sbx-nitro-egress\n10.0.0.1 foo\n# END sbx-nitro-egress\n::1 localhost\n";
+    let term_out = crate::helpers::strip_egress_block(term_raw);
+    assert_eq!(term_out, "127.0.0.1 localhost\n::1 localhost\n");
+
+    // 3b. direct_has_sync returns exit 2 on corrupt JSON.
+    let corrupt_json = tmp.join("corrupt.json");
+    std::fs::write(&corrupt_json, "{not-json").unwrap();
+    assert_eq!(crate::restore::direct_has_sync(&corrupt_json).unwrap_err().0, 2);
 
     // 4. copy_reg_nofollow copies regular files, refuses symlinks/FIFOs, and enforces O_EXCL.
     let reg_src = tmp.join("reg.txt");

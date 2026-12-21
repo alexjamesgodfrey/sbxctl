@@ -296,7 +296,8 @@ pub async fn dial_upstream(
     };
     let mut last_err = String::new();
     let mut connected: Option<TcpStream> = None;
-    for addr in addrs {
+    let total_addrs = addrs.len();
+    for (idx, addr) in addrs.into_iter().enumerate() {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
             if last_err.is_empty() {
@@ -304,7 +305,9 @@ pub async fn dial_upstream(
             }
             break;
         }
-        match tokio::time::timeout(rem, TcpStream::connect(addr)).await {
+        let left = (total_addrs - idx) as u32;
+        let attempt_to = (rem / left).max(Duration::from_millis(500)).min(rem);
+        match tokio::time::timeout(attempt_to, TcpStream::connect(addr)).await {
             Ok(Ok(tcp)) => {
                 let _ = tcp.set_nodelay(true);
                 connected = Some(tcp);
@@ -320,7 +323,8 @@ pub async fn dial_upstream(
     let Some((cfg, sni_host)) = tls else {
         return Ok(UpstreamConn::Plain(tcp));
     };
-    let sni = ServerName::try_from(sni_host.to_string()).map_err(|_| format!("invalid {label} TLS host: {sni_host}"))?;
+    let sni_clean = sni_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(sni_host);
+    let sni = ServerName::try_from(sni_clean.to_string()).map_err(|_| format!("invalid {label} TLS host: {sni_host}"))?;
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
     let tls_stream = tokio::time::timeout(rem, TlsConnector::from(cfg.clone()).connect(sni, tcp))
         .await
@@ -449,15 +453,18 @@ pub fn parse_transfer_encoding(vals: &[&str]) -> Result<bool, String> {
     if vals.is_empty() {
         return Ok(false);
     }
-    if vals.iter().any(|v| v.trim().is_empty()) {
-        return Err("empty Transfer-Encoding header".into());
+    let mut codings: Vec<String> = Vec::new();
+    for h in vals {
+        let parts: Vec<String> = h
+            .split(',')
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Err("empty Transfer-Encoding header".into());
+        }
+        codings.extend(parts);
     }
-    let codings: Vec<String> = vals
-        .iter()
-        .flat_map(|h| h.split(','))
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
     if codings != ["chunked"] {
         return Err("unsupported Transfer-Encoding".into());
     }
@@ -965,7 +972,8 @@ pub async fn copy_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Err("unexpected EOF inside chunked body".into());
         }
         let size = parse_chunk_size_line(&line).map_err(BodyReadError::into_string)?;
-        writer.write_all(&line).await.map_err(|e| format!("write error: {e}"))?;
+        let canon = format!("{size:x}\r\n");
+        writer.write_all(canon.as_bytes()).await.map_err(|e| format!("write error: {e}"))?;
         if size == 0 {
             for _ in 0..=MAX_TRAILERS {
                 let tr = read_line_from_buf(reader, buf, Some(io_to)).await.map_err(BodyReadError::into_string)?;
@@ -1029,10 +1037,14 @@ pub async fn stream_parsed_http_response<R: AsyncRead + Unpin, W: AsyncWrite + U
     let mut keep_alive = parsed.is_keep_alive(is_http10);
 
     let mut out_headers = Vec::with_capacity(parsed.headers.len() + extra_headers.len() + 1);
+    let mut emitted_te = false;
     for (k, v) in &parsed.headers {
         let kl = k.to_ascii_lowercase();
         if kl == "transfer-encoding" && is_chunked {
-            out_headers.push((k.clone(), "chunked".to_string()));
+            if !emitted_te {
+                out_headers.push((k.clone(), "chunked".to_string()));
+                emitted_te = true;
+            }
         } else if !drop_headers.contains(&kl) {
             out_headers.push((k.clone(), v.clone()));
         }
@@ -1221,12 +1233,13 @@ impl<'a, R: AsyncRead + Unpin> FramedBodyReader<'a, R> {
     }
 
     pub async fn next_chunk(&mut self, max_len: usize) -> Result<Option<Vec<u8>>, String> {
+        let max_len = max_len.max(1);
         if self.done {
             return Ok(None);
         }
         if !self.chunked {
             let want = match self.remaining_cl {
-                Some(cl) => (cl as usize).min(max_len),
+                Some(cl) => cl.min(max_len as u64) as usize,
                 None => max_len,
             };
             let out = if !self.buf.is_empty() {
@@ -1285,7 +1298,7 @@ impl<'a, R: AsyncRead + Unpin> FramedBodyReader<'a, R> {
                 }
                 self.chunk_rem = sz;
             }
-            let want = (self.chunk_rem as usize).min(max_len);
+            let want = self.chunk_rem.min(max_len as u64) as usize;
             let out = if !self.buf.is_empty() {
                 let take = want.min(self.buf.len());
                 self.buf.drain(..take).collect::<Vec<u8>>()
@@ -1367,5 +1380,13 @@ mod tests {
         let mut fr2 = FramedBodyReader::new(&mut r2, &mut buf2, true, None, Duration::from_secs(2));
         assert_eq!(fr2.next_chunk(1024).await.unwrap().as_deref(), Some(&b"hel"[..]));
         assert!(fr2.next_chunk(1024).await.is_err());
+    }
+
+    #[test]
+    fn transfer_encoding_rejects_comma_only_duplicate() {
+        assert!(parse_transfer_encoding(&["chunked"]).unwrap());
+        assert!(parse_transfer_encoding(&["chunked", ","]).is_err());
+        assert!(parse_transfer_encoding(&[",", "chunked"]).is_err());
+        assert!(parse_transfer_encoding(&["chunked", "chunked"]).is_err());
     }
 }

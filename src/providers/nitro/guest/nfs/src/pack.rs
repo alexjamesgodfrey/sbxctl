@@ -948,7 +948,7 @@ impl TreeBuilder {
                     }
                     libc::S_IFLNK => match fs::read_link(&chosen_path) {
                         Ok(t) => InodeKind::Symlink { target: t.into_os_string().into_vec() },
-                        Err(e) if self.live && is_transient_live_err(&e) => continue,
+                        Err(e) if source == FileSource::Upper && self.live && is_transient_live_err(&e) => continue,
                         Err(e) => return Err(format!("readlink {}: {e}", chosen_path.display())),
                     },
                     libc::S_IFCHR | libc::S_IFBLK => {

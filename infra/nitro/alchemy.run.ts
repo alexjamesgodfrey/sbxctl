@@ -514,7 +514,7 @@ export default Alchemy.Stack(
     )
     const { nodeSelector: snapNodeSel, securityContext: snapPodSec, roleLabel: snapshotProxyLabels } = daemonBasePodSpec("snapshot-proxy")
 
-    yield* manifest("SnapshotProxyConfig", {
+    yield* manifest("SnapshotProxyConfigV2", {
       apiVersion: "v1",
       kind: "ConfigMap",
       metadata: { name: snapshotProxyConfigName, namespace: systemNamespace, labels: systemLabels },

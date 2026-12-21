@@ -209,7 +209,9 @@ fn path_lexists(p: &Path) -> bool {
 
 fn write_atomic_nofollow_0644(root_real: &Path, dst: &Path, content: &str) -> Result<bool, String> {
     let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let pr = realpath_lex(parent);
+    let Ok(pr) = realpath_lex_checked(parent) else {
+        return Ok(false);
+    };
     if pr != root_real && !pr.starts_with(root_real) {
         return Ok(false);
     }
@@ -259,7 +261,11 @@ fn openssl_subject_hash(cert_pem: &str) -> Result<String, String> {
     if !out.status.success() {
         return Err("openssl x509 -subject_hash failed".into());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let h = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if h.len() != 8 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid openssl subject_hash: {h:?}"));
+    }
+    Ok(h)
 }
 
 fn split_pem_certs(pem: &str) -> Vec<String> {
@@ -284,13 +290,13 @@ pub(crate) fn strip_egress_block(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(b_pos) = rest.find("# BEGIN sbx-nitro-egress") {
-        let mut prefix_end = b_pos;
-        if prefix_end > 0 && rest.as_bytes()[prefix_end - 1] == b'\n' {
-            prefix_end -= 1;
-        }
-        out.push_str(&rest[..prefix_end]);
         let after_begin = &rest[b_pos..];
         if let Some(e_pos) = after_begin.find("# END sbx-nitro-egress") {
+            let mut prefix_end = b_pos;
+            if prefix_end > 0 && rest.as_bytes()[prefix_end - 1] == b'\n' {
+                prefix_end -= 1;
+            }
+            out.push_str(&rest[..prefix_end]);
             let mut next = e_pos + "# END sbx-nitro-egress".len();
             if after_begin.as_bytes().get(next) == Some(&b'\r') {
                 next += 1;
@@ -301,8 +307,9 @@ pub(crate) fn strip_egress_block(raw: &str) -> String {
             out.push('\n');
             rest = &after_begin[next..];
         } else {
-            out.push_str(after_begin);
+            out.push_str(rest);
             rest = "";
+            break;
         }
     }
     out.push_str(rest);

@@ -6,6 +6,7 @@ use crate::pack::{
     connect_tcp_url, join_url_path, parse_http_url, url_encode, write_slices_all,
     HttpChunkedWriter, PackMeta, ParsedHttpUrl,
 };
+use bytes::Bytes;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -235,7 +236,7 @@ async fn finish_upload_part(
 async fn put_bytes_with_retry(
     client: &reqwest::Client,
     url: &str,
-    data: &[u8],
+    data: Bytes,
     content_type: &str,
     timeout: Duration,
     expect_etag: bool,
@@ -252,7 +253,7 @@ async fn put_bytes_with_retry(
         for (k, v) in extra_headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        req = req.body(data.to_vec());
+        req = req.body(data.clone());
         match req.send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
@@ -315,7 +316,7 @@ fn proxy_upload_blocking(
     compression: &str,
     part: &str,
     fmt: &str,
-    initial: Vec<Vec<u8>>,
+    initial: Vec<Bytes>,
     read_remaining_stdin: bool,
     timeout: Duration,
 ) -> Result<u64, String> {
@@ -641,7 +642,7 @@ pub(crate) async fn run_upload_stream(
         return Err((1, "empty snapshot upload".into()));
     }
 
-    let do_proxy = |initial: Vec<Vec<u8>>, read_rest: bool, parts_cnt: usize| {
+    let do_proxy = |initial: Vec<Bytes>, read_rest: bool, parts_cnt: usize| {
         let url = args.url.clone();
         let tok = token.clone();
         let sid = args.snap_id.clone();
@@ -666,8 +667,9 @@ pub(crate) async fn run_upload_stream(
 
     // 3. Single-shot upload when total fits in `part_size_bytes`.
     if first_chunk.len() <= args.part_size_bytes {
+        let first_bytes = Bytes::from(first_chunk);
         if args.proxy_only {
-            return do_proxy(vec![first_chunk], false, 1).await;
+            return do_proxy(vec![first_bytes], false, 1).await;
         }
         let init_q = format!(
             "/presign/upload/init?id={q_id}&compression={}&part={}&mode=single{fmt_q}",
@@ -677,7 +679,7 @@ pub(crate) async fn run_upload_stream(
             .await
             .map_err(|e| (1, e))?;
         if st == 404 && init.get("error").and_then(Value::as_str) == Some("not found") {
-            return do_proxy(vec![first_chunk], false, 1).await;
+            return do_proxy(vec![first_bytes], false, 1).await;
         }
         let Some(put_url) = init.get("url").and_then(Value::as_str).filter(|_| st == 200) else {
             return Err((1, format!("POST /presign/upload/init returned HTTP {st}: {init}")));
@@ -695,8 +697,8 @@ pub(crate) async fn run_upload_stream(
                 }
             }
         }
-        let sz = first_chunk.len() as u64;
-        match put_bytes_with_retry(&client, put_url, &first_chunk, &ct, timeout, false, 3, &extra_hdrs).await {
+        let sz = first_bytes.len() as u64;
+        match put_bytes_with_retry(&client, put_url, first_bytes.clone(), &ct, timeout, false, 3, &extra_hdrs).await {
             Ok((_, retries)) => {
                 let mut fin = serde_json::Map::new();
                 fin.insert("sizeBytes".into(), json!(sz));
@@ -706,7 +708,7 @@ pub(crate) async fn run_upload_stream(
             }
             Err(_) => {
                 abort_part_best_effort(&client, &args.url, &token, &args.snap_id, &args.part).await;
-                return do_proxy(vec![first_chunk], false, 1).await;
+                return do_proxy(vec![first_bytes], false, 1).await;
             }
         }
     }
@@ -716,7 +718,7 @@ pub(crate) async fn run_upload_stream(
     let mut carry = first_chunk.split_off(part_size);
     let mut part1 = first_chunk;
     if args.proxy_only {
-        return do_proxy(vec![part1, carry], !stdin_eof, 0).await;
+        return do_proxy(vec![Bytes::from(part1), Bytes::from(carry)], !stdin_eof, 0).await;
     }
 
     let init_q = format!(
@@ -727,7 +729,7 @@ pub(crate) async fn run_upload_stream(
         .await
         .map_err(|e| (1, e))?;
     if st == 404 && init.get("error").and_then(Value::as_str) == Some("not found") {
-        return do_proxy(vec![part1, carry], !stdin_eof, 0).await;
+        return do_proxy(vec![Bytes::from(part1), Bytes::from(carry)], !stdin_eof, 0).await;
     }
     let Some(raw_part_urls) = init.get("partUrls").and_then(Value::as_object).filter(|_| st == 200) else {
         return Err((1, format!("POST /presign/upload/init (multipart) returned HTTP {st}: {init}")));
@@ -745,10 +747,17 @@ pub(crate) async fn run_upload_stream(
             if !stdin_eof && rebuf.len() < part_size + 1 {
                 let need = part_size + 1 - rebuf.len();
                 let rd_c = reader.clone();
-                let more = tokio::task::spawn_blocking(move || read_up_to_from_src(&rd_c, need))
-                    .await
-                    .map_err(|e| (1, format!("stdin join: {e}")))?
-                    .map_err(|e| (1, format!("stdin read: {e}")))?;
+                let more = match tokio::task::spawn_blocking(move || read_up_to_from_src(&rd_c, need)).await {
+                    Ok(Ok(m)) => m,
+                    Ok(Err(e)) => {
+                        abort_part_best_effort(&client, &args.url, &token, &args.snap_id, &args.part).await;
+                        return Err((1, format!("stdin read: {e}")));
+                    }
+                    Err(e) => {
+                        abort_part_best_effort(&client, &args.url, &token, &args.snap_id, &args.part).await;
+                        return Err((1, format!("stdin join: {e}")));
+                    }
+                };
                 if more.len() < need {
                     stdin_eof = true;
                 }
@@ -773,7 +782,7 @@ pub(crate) async fn run_upload_stream(
     struct FallbackState {
         s3_reachable: bool,
         fell_back: bool,
-        parts: Vec<Arc<Vec<u8>>>,
+        parts: Vec<Bytes>,
     }
 
     let sem = Arc::new(Semaphore::new(args.workers.max(1)));
@@ -788,7 +797,7 @@ pub(crate) async fn run_upload_stream(
     let mut uploaded_parts: Vec<(u32, String)> = Vec::new();
     let mut next_pnum: u32 = 2;
 
-    let mp_outcome: Result<Option<Vec<Vec<u8>>>, String> = async {
+    let mp_outcome: Result<Option<Vec<Bytes>>, String> = async {
         macro_rules! get_url {
             ($pnum:expr) => {{
                 if !part_urls.contains_key(&$pnum) {
@@ -815,11 +824,11 @@ pub(crate) async fn run_upload_stream(
                       purl: String,
                       pdata: Vec<u8>,
                       permit: tokio::sync::OwnedSemaphorePermit| {
-            let pdata = Arc::new(pdata);
+            let pdata = Bytes::from(pdata);
             {
                 let mut st = fb_state.lock().unwrap();
                 if !st.s3_reachable && !st.fell_back {
-                    st.parts.push(Arc::clone(&pdata));
+                    st.parts.push(pdata.clone());
                 }
             }
             let c = client.clone();
@@ -827,7 +836,7 @@ pub(crate) async fn run_upload_stream(
             let fb_c = fb_state.clone();
             js.spawn(async move {
                 let _p = permit;
-                let res = put_bytes_with_retry(&c, &purl, &pdata, &ct_c, timeout, true, 3, &[]).await;
+                let res = put_bytes_with_retry(&c, &purl, pdata, &ct_c, timeout, true, 3, &[]).await;
                 if res.is_ok() {
                     let mut st = fb_c.lock().unwrap();
                     if !st.fell_back {
@@ -958,13 +967,9 @@ pub(crate) async fn run_upload_stream(
                     None
                 }
             };
-            if let Some(arc_parts) = taken {
-                let mut buffered: Vec<Vec<u8>> = arc_parts
-                    .into_iter()
-                    .map(|p| Arc::try_unwrap(p).unwrap_or_else(|a| (*a).clone()))
-                    .collect();
+            if let Some(mut buffered) = taken {
                 if !carry.is_empty() {
-                    buffered.push(std::mem::take(&mut carry));
+                    buffered.push(Bytes::from(std::mem::take(&mut carry)));
                 }
                 return Ok(Some(buffered));
             }

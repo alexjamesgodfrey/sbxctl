@@ -444,7 +444,7 @@ async fn handle_ctrl_conn(mut sock: UnixStream, ctx: Arc<AppCtx>) {
     }
 
     let (status, json_resp) = match (method, path) {
-        ("GET", "/health") => (200, serde_json::json!({
+        ("GET" | "POST", "/health") => (200, serde_json::json!({
             "ok": true, "mode": "nfs", "port": ctx.nfs_port, "nfsPort": ctx.nfs_port, "pid": std::process::id(),
         })),
         ("POST", "/reload") => {

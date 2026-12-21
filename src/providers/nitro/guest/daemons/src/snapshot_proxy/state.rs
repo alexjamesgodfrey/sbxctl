@@ -129,7 +129,7 @@ pub fn parse_restore_layers(v: Option<&Value>) -> HashMap<String, RestoreLayer> 
     out
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresignedEntry {
     pub mode: String,
     pub compression: String,
@@ -255,6 +255,7 @@ pub struct TenantSession {
     pub restore_delta: Option<RestoreLayer>,
     pub restore_docker: Option<RestoreDocker>,
     pub restore_layers: HashMap<String, RestoreLayer>,
+    pub stream_sem: Arc<Semaphore>,
     pub inner: Mutex<SessionMutable>,
 }
 
@@ -556,6 +557,7 @@ impl DaemonState {
     }
 
     pub fn begin_shutdown(&self) {
+        self.stream_sem.close();
         let mut st = self.commit_state.lock().unwrap();
         st.shutting_down = true;
         drop(st);
@@ -1054,46 +1056,105 @@ impl DaemonState {
     }
 
     pub async fn safe_unpin_cache_blob(&self, key: &str, kind: &str, timeout: Duration) -> bool {
-        if self.is_writeback_pending(key) {
+        if self.config.cache_key.is_none() || self.cache_base_url().is_none() {
             return false;
         }
-        self.unpin_cache_blob(key, kind, timeout).await
-    }
-
-    pub fn stage_s3_writebacks(&self, items: Vec<WritebackItem>) -> Vec<String> {
-        let mut staged = Vec::new();
-        {
-            let mut st = self.writebacks.lock().unwrap();
-            for mut item in items {
-                if !st.pending.contains_key(&item.key) {
-                    item.staged = true;
-                    let k = item.key.clone();
-                    st.order.push_back(k.clone());
-                    st.pending.insert(k.clone(), item);
-                    staged.push(k);
-                }
+        let extra = if kind.is_empty() {
+            String::new()
+        } else {
+            format!("kind={}", crate::common::sigv4::aws_percent_encode(kind))
+        };
+        let op = format!("UNPIN:{}", if kind.is_empty() { "all" } else { kind });
+        for attempt in 0..3 {
+            if self.is_writeback_pending(key) {
+                return false;
+            }
+            match self
+                .cache_call_status("unpin", "DELETE", "pin", &op, key, "", &extra, None, timeout)
+                .await
+            {
+                Some((200, _)) => return true,
+                Some((st, _)) => log_line(LOG_P, &format!("cache unpin status: {key} {st}")),
+                None => {}
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_secs_f64(0.15 * (1u64 << attempt) as f64)).await;
             }
         }
+        false
+    }
+
+    fn stage_s3_writebacks_locked(&self, items: Vec<WritebackItem>) -> Vec<String> {
+        let mut staged = Vec::new();
+        let mut st = self.writebacks.lock().unwrap();
+        for mut item in items {
+            if !st.pending.contains_key(&item.key) {
+                item.staged = true;
+                let k = item.key.clone();
+                st.order.push_back(k.clone());
+                st.pending.insert(k.clone(), item);
+                staged.push(k);
+            }
+        }
+        staged
+    }
+
+    #[cfg(test)]
+    pub fn stage_s3_writebacks(&self, items: Vec<WritebackItem>) -> Vec<String> {
+        let staged = self.stage_s3_writebacks_locked(items);
         for key in &staged {
             self.sync_pending_checkpoint(key);
         }
         staged
     }
 
-    pub fn rollback_s3_writebacks(&self, keys: &[String]) {
-        let mut removed = Vec::new();
-        {
-            let mut st = self.writebacks.lock().unwrap();
-            for k in keys {
-                if !st.running.contains(k) && st.pending.remove(k).is_some() {
-                    st.order.retain(|x| x != k);
-                    removed.push(k.clone());
+    pub async fn stage_s3_writebacks_async(self: &Arc<Self>, items: Vec<WritebackItem>) -> Vec<String> {
+        let staged = self.stage_s3_writebacks_locked(items);
+        if !staged.is_empty() {
+            let s = self.clone();
+            let keys = staged.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for key in &keys {
+                    s.sync_pending_checkpoint(key);
                 }
+            })
+            .await;
+        }
+        staged
+    }
+
+    fn rollback_s3_writebacks_locked(&self, keys: &[String]) -> Vec<String> {
+        let mut removed = Vec::new();
+        let mut st = self.writebacks.lock().unwrap();
+        for k in keys {
+            if !st.running.contains(k) && st.pending.remove(k).is_some() {
+                st.order.retain(|x| x != k);
+                removed.push(k.clone());
             }
         }
-        for key in &removed {
-            self.sync_pending_checkpoint(key);
+        removed
+    }
+
+    pub async fn rollback_s3_writebacks_async(self: &Arc<Self>, keys: &[String]) {
+        let removed = self.rollback_s3_writebacks_locked(keys);
+        if !removed.is_empty() {
+            let s = self.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for key in &removed {
+                    s.sync_pending_checkpoint(key);
+                }
+            })
+            .await;
         }
+    }
+
+    fn spawn_writeback_task(self: &Arc<Self>, key: String) {
+        let guard = OwnedRunningGuard { state: self.clone(), key: key.clone(), active: true };
+        let s = self.clone();
+        tokio::spawn(async move {
+            let _permit = s.writeback_sem.acquire().await.ok();
+            s.run_s3_writeback_guarded(&key, guard).await;
+        });
     }
 
     pub fn start_s3_writebacks(self: &Arc<Self>, keys: &[String]) {
@@ -1113,11 +1174,7 @@ impl DaemonState {
             }
         }
         for key in to_spawn {
-            let s = self.clone();
-            tokio::spawn(async move {
-                let _permit = s.writeback_sem.acquire().await.ok();
-                s.run_s3_writeback(&key).await;
-            });
+            self.spawn_writeback_task(key);
         }
     }
 
@@ -1144,11 +1201,7 @@ impl DaemonState {
         }
         let n = to_spawn.len();
         for key in to_spawn {
-            let s = self.clone();
-            tokio::spawn(async move {
-                let _permit = s.writeback_sem.acquire().await.ok();
-                s.run_s3_writeback(&key).await;
-            });
+            self.spawn_writeback_task(key);
         }
         if n > 0 {
             log_line(LOG_P, &format!("requeued {n} stalled s3_writeback job(s)"));
@@ -1181,8 +1234,8 @@ impl DaemonState {
 
         // Pipelined concurrent multipart write-back (up to WRITEBACK_PART_CONCURRENCY in flight),
         // respecting HTTP Content-Length / chunked framing and scaling part_size past 10k parts.
-        let min_part = expected_len
-            .map_or(0, |exp| exp.div_ceil(10_000) as usize);
+        let est_len = expected_len.or_else(|| (item.size_bytes > 0).then_some(item.size_bytes));
+        let min_part = est_len.map_or(0, |exp| exp.div_ceil(10_000) as usize);
         let part_size = self.config.writeback_part_size_bytes.max(min_part).max(1);
         let mut upload_id: Option<String> = None;
         let mut next_part_num: u32 = 0;
@@ -1260,8 +1313,8 @@ impl DaemonState {
             if total_bytes == 0 {
                 return Err(FlushErr::Other(format!("empty blob from cache: {}", item.key)));
             }
-            if let Some(exp) = expected_len {
-                if !has_chunked && total_bytes != exp {
+            if let Some(exp) = est_len {
+                if total_bytes != exp {
                     return Err(FlushErr::Other(format!("truncated cache read for {}: {total_bytes}/{exp}", item.key)));
                 }
             }
@@ -1291,9 +1344,9 @@ impl DaemonState {
         res
     }
 
-    fn finish_writeback(&self, key: &str, pop_pending: bool, last_err: Option<String>) {
+    async fn finish_writeback_async(self: &Arc<Self>, key: &str, pop_pending: bool, last_err: Option<String>) {
         {
-            let mut st = self.writebacks.lock().unwrap();
+            let mut st = self.writebacks.lock().unwrap_or_else(|e| e.into_inner());
             if pop_pending {
                 st.pending.remove(key);
                 st.order.retain(|x| x != key);
@@ -1305,23 +1358,12 @@ impl DaemonState {
             }
             st.running.remove(key);
         }
-        self.sync_pending_checkpoint(key);
+        let s = self.clone();
+        let k = key.to_string();
+        let _ = tokio::task::spawn_blocking(move || s.sync_pending_checkpoint(&k)).await;
     }
 
-    pub async fn run_s3_writeback(&self, key: &str) {
-        struct RunningGuard<'a> {
-            state: &'a DaemonState,
-            key: &'a str,
-            active: bool,
-        }
-        impl Drop for RunningGuard<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    self.state.writebacks.lock().unwrap().running.remove(self.key);
-                }
-            }
-        }
-        let mut _running_guard = RunningGuard { state: self, key, active: true };
+    async fn run_s3_writeback_guarded(self: &Arc<Self>, key: &str, mut _running_guard: OwnedRunningGuard) {
         let t0 = Instant::now();
         let max_attempts = 6u32;
         let mut last_err = String::new();
@@ -1340,7 +1382,7 @@ impl DaemonState {
                 Ok(written) => {
                     let unpinned = self.unpin_cache_blob(key, "pending_s3", Duration::from_secs(5)).await;
                     _running_guard.active = false;
-                    self.finish_writeback(key, true, None);
+                    self.finish_writeback_async(key, true, None).await;
                     log_line(
                         LOG_P,
                         &format!(
@@ -1354,7 +1396,7 @@ impl DaemonState {
                 Err(FlushErr::Missing(msg)) => {
                     log_line(LOG_P, &format!("ERROR: s3_writeback dropping permanently missing blob {key}: {msg}"));
                     _running_guard.active = false;
-                    self.finish_writeback(key, true, None);
+                    self.finish_writeback_async(key, true, None).await;
                     log_line(
                         LOG_P,
                         &format!(
@@ -1371,7 +1413,7 @@ impl DaemonState {
                             Ok(Some(existing_sz)) if expected_sz == 0 || existing_sz == expected_sz => {
                                 let unpinned = self.unpin_cache_blob(key, "pending_s3", Duration::from_secs(5)).await;
                                 _running_guard.active = false;
-                                self.finish_writeback(key, true, None);
+                                self.finish_writeback_async(key, true, None).await;
                                 log_line(
                                     LOG_P,
                                     &format!(
@@ -1388,7 +1430,7 @@ impl DaemonState {
                                     &format!("ERROR: s3_writeback size conflict for {key}: expected={expected_sz} existing={existing_sz:?}"),
                                 );
                                 _running_guard.active = false;
-                                self.finish_writeback(key, true, None);
+                                self.finish_writeback_async(key, true, None).await;
                                 return;
                             }
                             Err(he) => {
@@ -1426,7 +1468,7 @@ impl DaemonState {
             }
         }
         _running_guard.active = false;
-        self.finish_writeback(key, false, Some(last_err.clone()));
+        self.finish_writeback_async(key, false, Some(last_err.clone())).await;
         log_line(
             LOG_P,
             &format!(
@@ -1469,11 +1511,7 @@ impl DaemonState {
             }
             let spawned_any = !to_spawn.is_empty();
             for key in to_spawn {
-                let s = self.clone();
-                tokio::spawn(async move {
-                    let _permit = s.writeback_sem.acquire().await.ok();
-                    s.run_s3_writeback(&key).await;
-                });
+                self.spawn_writeback_task(key);
             }
             if (!still_running && !spawned_any) || tokio::time::Instant::now() >= deadline {
                 break;
@@ -1581,6 +1619,7 @@ impl DaemonState {
             restore_delta: RestoreLayer::from_value(spec.get("restoreDelta").or_else(|| spec.get("restore_delta"))),
             restore_docker: RestoreDocker::from_value(spec.get("restoreDocker").or_else(|| spec.get("restore_docker"))),
             restore_layers: parse_restore_layers(spec.get("restoreLayers").or_else(|| spec.get("restore_layers"))),
+            stream_sem: Arc::new(Semaphore::new(4)),
             inner: Mutex::new(SessionMutable {
                 evicted: false,
                 uploading: HashSet::new(),
@@ -2030,7 +2069,12 @@ impl DaemonState {
             return Err((403, "forbidden"));
         }
         if expired_match {
-            self.reap_expired();
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                let sr = self.clone();
+                h.spawn_blocking(move || sr.reap_expired());
+            } else {
+                self.reap_expired();
+            }
             return Err((410, "Session Unknown"));
         }
         if self.was_evicted(token) || !cold_retryable {
@@ -2074,26 +2118,38 @@ pub fn spawn_k8s_watches(
             namespace_override: None,
             label_selector: None,
             on_pod_event: Some(Arc::new(move |ev_type, pod| {
-                st_evt.evict_for_pod_event(
-                    ev_type,
-                    &pod.metadata.name,
-                    &pod.metadata.uid,
-                    &pod.status.pod_ip,
-                    &pod.status.phase,
-                );
+                let st_c = st_evt.clone();
+                let ev = ev_type.to_string();
+                let p = pod.clone();
+                if let Ok(h) = tokio::runtime::Handle::try_current() {
+                    h.spawn_blocking(move || {
+                        st_c.evict_for_pod_event(&ev, &p.metadata.name, &p.metadata.uid, &p.status.pod_ip, &p.status.phase);
+                    });
+                } else {
+                    st_c.evict_for_pod_event(&ev, &p.metadata.name, &p.metadata.uid, &p.status.pod_ip, &p.status.phase);
+                }
             })),
             on_pod_list: Some(Arc::new(move |pods, listed_before| {
-                for pod in pods {
-                    st_list.evict_for_pod_event(
-                        "MODIFIED",
-                        &pod.metadata.name,
-                        &pod.metadata.uid,
-                        &pod.status.pod_ip,
-                        &pod.status.phase,
-                    );
+                let st_c = st_list.clone();
+                let pods_owned = pods.to_vec();
+                let run = move || {
+                    for pod in &pods_owned {
+                        st_c.evict_for_pod_event(
+                            "MODIFIED",
+                            &pod.metadata.name,
+                            &pod.metadata.uid,
+                            &pod.status.pod_ip,
+                            &pod.status.phase,
+                        );
+                    }
+                    let live = live_pod_tuples(&pods_owned);
+                    st_c.reconcile_live_pods(&live, Some(listed_before));
+                };
+                if let Ok(h) = tokio::runtime::Handle::try_current() {
+                    h.spawn_blocking(run);
+                } else {
+                    run();
                 }
-                let live = live_pod_tuples(pods);
-                st_list.reconcile_live_pods(&live, Some(listed_before));
             })),
         },
         stop_rx.clone(),
@@ -2125,6 +2181,25 @@ pub fn spawn_k8s_watches(
         }
     }
     handles
+}
+
+struct OwnedRunningGuard {
+    state: Arc<DaemonState>,
+    key: String,
+    active: bool,
+}
+
+impl Drop for OwnedRunningGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.state
+                .writebacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .running
+                .remove(&self.key);
+        }
+    }
 }
 
 enum FlushErr {

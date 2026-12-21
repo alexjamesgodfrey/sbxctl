@@ -92,46 +92,62 @@ pub fn build_k8s_watch_config(raw: Option<RawK8sWatchConfig>) -> K8sWatchConfig 
     }
 }
 
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct K8sMeta {
+    #[serde(deserialize_with = "de_null_default")]
     pub name: String,
+    #[serde(deserialize_with = "de_null_default")]
     pub uid: String,
-    #[serde(rename = "resourceVersion")]
+    #[serde(rename = "resourceVersion", deserialize_with = "de_null_default")]
     pub resource_version: String,
-    #[serde(rename = "deletionTimestamp")]
+    #[serde(rename = "deletionTimestamp", deserialize_with = "de_null_default")]
     pub deletion_timestamp: String,
-    #[serde(rename = "continue")]
+    #[serde(rename = "continue", deserialize_with = "de_null_default")]
     pub cont: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct K8sPodSpec {
-    #[serde(rename = "nodeName")]
+    #[serde(rename = "nodeName", deserialize_with = "de_null_default")]
     pub node_name: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct K8sPodStatus {
-    #[serde(rename = "podIP")]
+    #[serde(rename = "podIP", deserialize_with = "de_null_default")]
     pub pod_ip: String,
+    #[serde(deserialize_with = "de_null_default")]
     pub phase: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct K8sPod {
+    #[serde(deserialize_with = "de_null_default")]
     pub metadata: K8sMeta,
+    #[serde(deserialize_with = "de_null_default")]
     pub spec: K8sPodSpec,
+    #[serde(deserialize_with = "de_null_default")]
     pub status: K8sPodStatus,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct K8sPodList {
+    #[serde(deserialize_with = "de_null_default")]
     metadata: K8sMeta,
+    #[serde(deserialize_with = "de_null_default")]
     items: Vec<K8sPod>,
 }
 
@@ -245,11 +261,13 @@ async fn open_k8s_get(
         hdrs.push(("Authorization", bearer.as_str()));
     }
     let req = format_http_head(&format!("GET {path} HTTP/1.1"), &hdrs);
-    tokio::time::timeout(Duration::from_secs(15), conn.write_all(&req))
-        .await
-        .map_err(|_| "k8s write timeout".to_string())?
-        .map_err(|e| format!("k8s write failed: {e}"))?;
-    let _ = conn.flush().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        conn.write_all(&req).await?;
+        conn.flush().await
+    })
+    .await
+    .map_err(|_| "k8s write timeout".to_string())?
+    .map_err(|e| format!("k8s write failed: {e}"))?;
     let mut buf = Vec::with_capacity(4096);
     let he = read_http_head_bytes(&mut conn, &mut buf, 131_072, Some(Duration::from_secs(30))).await?;
     if he == 0 {
@@ -406,9 +424,14 @@ async fn run_watch_loop(opts: K8sWatchOptions, stop_rx: &mut watch::Receiver<boo
                     saw_event = true;
                     backoff = 0.5;
                     if evt.event_type != "BOOKMARK" {
-                        if let Ok(pod) = serde_json::from_value::<K8sPod>(evt.object) {
-                            if let Some(ref on_evt) = opts.on_pod_event {
-                                on_evt(&evt.event_type, &pod);
+                        match serde_json::from_value::<K8sPod>(evt.object) {
+                            Ok(pod) => {
+                                if let Some(ref on_evt) = opts.on_pod_event {
+                                    on_evt(&evt.event_type, &pod);
+                                }
+                            }
+                            Err(e) => {
+                                log_line(opts.log_prefix, &format!("k8s pod-watch decode error ({}): {e}", evt.event_type));
                             }
                         }
                     }
@@ -595,5 +618,16 @@ mod tests {
         let _ = srv.await;
         let req = seen.lock().unwrap().clone();
         assert!(req.contains(&format!("Host: [::1]:{}", addr.port())), "unexpected headers: {req}");
+    }
+
+    #[test]
+    fn test_k8s_pod_and_list_accept_explicit_null_fields() {
+        let raw_list = r#"{"metadata":{"resourceVersion":null,"continue":null},"items":null}"#;
+        let list: K8sPodList = serde_json::from_str(raw_list).unwrap();
+        assert!(list.items.is_empty());
+        let raw_pod = r#"{"metadata":{"name":"p1","uid":null,"deletionTimestamp":null},"spec":{"nodeName":null},"status":{"podIP":null,"phase":null}}"#;
+        let pod: K8sPod = serde_json::from_str(raw_pod).unwrap();
+        assert_eq!(pod.metadata.name, "p1");
+        assert_eq!(pod.status.pod_ip, "");
     }
 }

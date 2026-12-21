@@ -517,7 +517,12 @@ impl S3Client {
         if end < start {
             return Err(S3Error::new(400, format!("invalid S3 range {start}-{end}")));
         }
-        let expected = (end - start + 1) as usize;
+        let expected_u64 = end
+            .saturating_sub(start)
+            .checked_add(1)
+            .ok_or_else(|| S3Error::new(400, format!("S3 range overflow {start}-{end}")))?;
+        let expected = usize::try_from(expected_u64)
+            .map_err(|_| S3Error::new(400, format!("S3 range too large {start}-{end}")))?;
         let range_hdr = vec![("Range".into(), format!("bytes={start}-{end}"))];
         let mut last_err = String::new();
         for attempt in 0..4 {
@@ -545,7 +550,8 @@ impl S3Client {
                     200,
                 ));
             }
-            match read_resp_body(&mut conn, &mut buf, &parsed, "GET", read_timeout, None).await {
+            let max_range_bytes = (parsed.status == 206).then(|| expected_u64.saturating_add(1));
+            match read_resp_body(&mut conn, &mut buf, &parsed, "GET", read_timeout, max_range_bytes).await {
                 Ok(mut data) => {
                     let will_close = Self::should_close(&parsed);
                     self.return_conn(conn, true, will_close, buf.is_empty());
@@ -668,7 +674,10 @@ impl S3Client {
                 .map_err(|e| S3Error::new(502, format!("S3 PUT {key} stream failed: {e}")))?;
             sent += n as u64;
         }
-        let _ = tokio::time::timeout(timeout, conn.flush()).await;
+        tokio::time::timeout(timeout, conn.flush())
+            .await
+            .map_err(|_| S3Error::new(502, format!("S3 PUT {key} flush timeout")))?
+            .map_err(|e| S3Error::new(502, format!("S3 PUT {key} flush failed: {e}")))?;
         let mut buf = Vec::with_capacity(4096);
         let he = read_http_head_bytes(&mut conn, &mut buf, 131_072, Some(timeout))
             .await
@@ -810,28 +819,29 @@ impl S3Client {
                 250,
             ));
         }
-        if !body.iter().all(|b| b.is_ascii_whitespace()) {
-            let text = String::from_utf8_lossy(&body);
-            if xml_has_error_element(&text) {
-                let codes = extract_xml_error_codes(&text);
-                if codes.iter().any(|c| c == "PreconditionFailed" || c == "ConditionalRequestConflict") {
-                    return Err(S3Error::conflict(409, format!("S3 key already exists: {key}")));
-                }
-                return Err(S3Error::from_body(
-                    502,
-                    &format!("S3 CompleteMultipartUpload {key} failed"),
-                    &body,
-                    250,
-                ));
+        let text = String::from_utf8_lossy(&body);
+        if xml_has_error_element(&text) {
+            let codes = extract_xml_error_codes(&text);
+            if codes.iter().any(|c| c == "PreconditionFailed" || c == "ConditionalRequestConflict") {
+                return Err(S3Error::conflict(409, format!("S3 key already exists: {key}")));
             }
-            if !text.contains("<CompleteMultipartUploadResult") && extract_xml_tag(&text, "ETag").is_none() {
-                return Err(S3Error::from_body(
-                    502,
-                    &format!("S3 CompleteMultipartUpload {key} missing result XML"),
-                    &body,
-                    250,
-                ));
-            }
+            return Err(S3Error::from_body(
+                502,
+                &format!("S3 CompleteMultipartUpload {key} failed"),
+                &body,
+                250,
+            ));
+        }
+        if extract_xml_tag(&text, "ETag").is_none()
+            && !text.contains("</CompleteMultipartUploadResult>")
+            && !text.contains("<CompleteMultipartUploadResult/>")
+        {
+            return Err(S3Error::from_body(
+                502,
+                &format!("S3 CompleteMultipartUpload {key} missing result XML"),
+                &body,
+                250,
+            ));
         }
         Ok(())
     }
@@ -1089,5 +1099,39 @@ mod tests {
         mode.store(2, Ordering::SeqCst);
         let e2 = s3.complete_multipart("k", "u1", &[(1, "\"e1\"".into())]).await.unwrap_err();
         assert!(e2.message.contains("InternalError"), "got: {e2:?}");
+    }
+
+    #[tokio::test]
+    async fn test_complete_multipart_rejects_empty_and_whitespace_200() {
+        let (listener, addr) = bind_tcp_listener("127.0.0.1", 0).unwrap();
+        let mode = Arc::new(AtomicUsize::new(0));
+        let m2 = mode.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let mode = m2.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body: &[u8] = match mode.load(Ordering::SeqCst) {
+                        0 => b"",
+                        1 => b"   \n\t  ",
+                        _ => b"<CompleteMultipartUploadResult><ETag>\"ok\"</ETag></CompleteMultipartUploadResult>",
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                });
+            }
+        });
+        let creds = Arc::new(CredentialProvider::with_fetcher("us-west-2", |_| {
+            Ok(AwsCreds { akid: "ak".into(), secret: "sk".into(), session_token: None, expires_at: None })
+        }));
+        let s3 = S3Client::new("b".into(), "us-west-2".into(), creds, Some(&format!("http://{addr}")), None).unwrap();
+        assert!(s3.complete_multipart("k", "u1", &[(1, "\"e1\"".into())]).await.is_err());
+        mode.store(1, Ordering::SeqCst);
+        assert!(s3.complete_multipart("k", "u1", &[(1, "\"e1\"".into())]).await.is_err());
+        mode.store(2, Ordering::SeqCst);
+        assert!(s3.complete_multipart("k", "u1", &[(1, "\"e1\"".into())]).await.is_ok());
     }
 }

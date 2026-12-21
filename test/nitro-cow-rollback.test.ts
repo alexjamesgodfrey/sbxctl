@@ -522,7 +522,7 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
       }
 
       // PR #99 Tier-2: force sync wipe when free bytes < req_bytes even if >=1 GiB policy threshold
-      {
+      if (NFS_BIN) {
         const blob = makeArchive({ "upper/fit.txt": "fit-sync\n" })
         const fitSrv = await listenHttp(scope, (_req, _b, res) => res.writeHead(200, { "Content-Length": String(blob.length) }).end(blob))
         const sbFit = makeLaunchSandbox(dir, "t2-req-sync", {

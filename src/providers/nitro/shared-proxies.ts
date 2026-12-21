@@ -109,6 +109,7 @@ export interface PodRuntimeMeta {
   readonly baseSnapshotKey?: string
   readonly sharedProxy?: boolean
   readonly hasCustomSidecars?: boolean
+  readonly nfsAbi?: string
 }
 
 export const metaToRunning = (
@@ -128,6 +129,7 @@ export const metaToRunning = (
   ...(meta.baseSnapshotKey ? { baseSnapshotKey: meta.baseSnapshotKey } : {}),
   ...(meta.sharedProxy ? { sharedProxy: true } : {}),
   ...(meta.hasCustomSidecars ? { hasCustomSidecars: true } : {}),
+  ...(meta.nfsAbi ? { nfsAbi: meta.nfsAbi } : {}),
   companions: extra?.companions ?? ([] as ReadonlyArray<string>),
   ...(extra?.legacyDisk ? { legacyDisk: extra.legacyDisk } : {}),
   ...(extra?.bundleDelivered ? { bundleDelivered: true } : {}),

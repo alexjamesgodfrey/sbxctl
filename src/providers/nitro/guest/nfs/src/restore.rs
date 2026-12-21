@@ -343,11 +343,13 @@ impl ExtractPipeline {
             message: format!("missing decomp child ({label})"),
             no_extract: false,
         })?;
-        let tar_status = tar.wait().map_err(|e| RestoreErr::Other {
+        let tar_res = tar.wait();
+        let decomp_res = decomp.wait();
+        let tar_status = tar_res.map_err(|e| RestoreErr::Other {
             message: format!("wait tar ({label}): {e}"),
             no_extract: false,
         })?;
-        let decomp_status = decomp.wait().map_err(|e| RestoreErr::Other {
+        let decomp_status = decomp_res.map_err(|e| RestoreErr::Other {
             message: format!("wait decomp ({label}): {e}"),
             no_extract: false,
         })?;
@@ -1203,7 +1205,7 @@ fn finalize_base_dir(disk: &Path, promote_docker: bool) {
 
 #[allow(clippy::too_many_arguments)]
 async fn restore_direct_url_async(
-    client: &reqwest::Client,
+    clients: &RestoreClients,
     s3_url: &str,
     compression: &str,
     target_dir: &Path,
@@ -1220,11 +1222,11 @@ async fn restore_direct_url_async(
         message: format!("mkdir {}: {e}", target_dir.display()),
         no_extract: true,
     })?;
-    let warm_jh = spawn_warm_task(client, cache_warm_url, s3_url);
+    let warm_jh = spawn_warm_task(&clients.local, cache_warm_url, s3_url);
     let t0 = Instant::now();
     let res = if size_bytes > range_threshold && range_chunk > 0 {
         match restore_url_ranged(
-            client, s3_url, size_bytes, compression, target_dir, range_chunk, range_workers, read_timeout, &format!("s3:{part}"),
+            &clients.remote, s3_url, size_bytes, compression, target_dir, range_chunk, range_workers, read_timeout, &format!("s3:{part}"),
         )
         .await
         {
@@ -1232,7 +1234,7 @@ async fn restore_direct_url_async(
             Err(RestoreErr::RangeNotSupported { no_extract: true, .. }) => {
                 clean_owned_dir(owned_dir);
                 stream_url_to_tar(
-                    client, s3_url, compression, target_dir, &[], DEFAULT_CONNECT_TIMEOUT, read_timeout, 3, &format!("s3:{part}"),
+                    &clients.remote, s3_url, compression, target_dir, &[], DEFAULT_CONNECT_TIMEOUT, read_timeout, 3, &format!("s3:{part}"),
                 )
                 .await
                 .map(|(b, r, ttfb, dl)| (b, 1, r, ttfb, "direct_single", dl))
@@ -1241,7 +1243,7 @@ async fn restore_direct_url_async(
         }
     } else {
         stream_url_to_tar(
-            client, s3_url, compression, target_dir, &[], DEFAULT_CONNECT_TIMEOUT, read_timeout, 3, &format!("s3:{part}"),
+            &clients.remote, s3_url, compression, target_dir, &[], DEFAULT_CONNECT_TIMEOUT, read_timeout, 3, &format!("s3:{part}"),
         )
         .await
         .map(|(b, r, ttfb, dl)| (b, 1, r, ttfb, "direct_single", dl))
@@ -1342,7 +1344,7 @@ async fn restore_direct_layer_async(
             });
         }
         restore_direct_url_async(
-            &clients.remote, &layer.s3_url, &layer.compression, &layer.target_dir, &layer.owned_dir,
+            clients, &layer.s3_url, &layer.compression, &layer.target_dir, &layer.owned_dir,
             &layer.name, layer.size_bytes, if tried_pt { "" } else { &layer.cache_warm_url },
             range_threshold, range_chunk, range_workers, read_timeout,
         )
@@ -1436,7 +1438,7 @@ pub fn run_restore_url(args: &[String]) -> Result<(), (i32, String)> {
     rt.block_on(async {
         let clients = RestoreClients::build(ro.workers.max(4)).map_err(|e| (1, e))?;
         restore_direct_url_async(
-            &clients.remote, &url, &comp, Path::new(&target_dir), Path::new(&owned_dir), &part, size_bytes,
+            &clients, &url, &comp, Path::new(&target_dir), Path::new(&owned_dir), &part, size_bytes,
             &cache_warm_url, ro.threshold, ro.chunk, ro.workers, ro.read_timeout,
         )
         .await
@@ -1486,16 +1488,20 @@ fn is_pid_alive(pid: u32) -> bool {
     true
 }
 
-async fn unix_ctrl_post(sock_path: &Path, endpoint: &str, body: &str) -> Result<(u16, String), String> {
+async fn unix_ctrl_req(sock_path: &Path, method: &str, endpoint: &str, body: &str) -> Result<(u16, String), String> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut stream = UnixStream::connect(sock_path)
             .await
             .map_err(|e| format!("connect {}: {e}", sock_path.display()))?;
         let path = format!("/{}", endpoint.trim_start_matches('/'));
-        let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let req = if method == "GET" {
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
         stream
             .write_all(req.as_bytes())
             .await
@@ -1520,39 +1526,60 @@ async fn unix_ctrl_post(sock_path: &Path, endpoint: &str, body: &str) -> Result<
     .map_err(|_| format!("unix ctrl {endpoint} timed out"))?
 }
 
+async fn unix_ctrl_post(sock_path: &Path, endpoint: &str, body: &str) -> Result<(u16, String), String> {
+    unix_ctrl_req(sock_path, "POST", endpoint, body).await
+}
+
+async fn kill_pid_quiet(pid: u32) {
+    if !is_pid_alive(pid) {
+        return;
+    }
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        if !is_pid_alive(pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if is_pid_alive(pid) {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+}
+
 async fn ensure_lazy_daemon(run_dir: &Path, lazy_root: &Path, layers_file: &Path) -> Result<(String, bool), String> {
+    use std::os::unix::fs::FileTypeExt;
     let pid_file = run_dir.join("sbx-nfs.pid");
     let port_file = run_dir.join("sbx-nfs.port");
     let ctrl_sock = run_dir.join("sbx-nfs.sock");
-    if pid_file.is_file() && ctrl_sock.exists() && port_file.is_file() {
+    let sock_ok = fs::symlink_metadata(&ctrl_sock).is_ok_and(|m| m.file_type().is_socket());
+    if pid_file.is_file() {
         let pid_s = fs::read_to_string(&pid_file).unwrap_or_default();
-        let port_s = fs::read_to_string(&port_file).unwrap_or_default();
         if let Ok(pid) = pid_s.trim().parse::<u32>() {
-            if is_pid_alive(pid) && !port_s.trim().is_empty() {
-                let probe_ep = if layers_file.is_file() { "/reload" } else { "/health" };
-                let responsive = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    unix_ctrl_post(&ctrl_sock, probe_ep, "{}"),
-                )
-                .await
-                .is_ok_and(|r| matches!(r, Ok((200, _))));
-                if responsive {
-                    return Ok((port_s.trim().to_string(), false));
-                }
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-                for _ in 0..20 {
-                    if !is_pid_alive(pid) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                if is_pid_alive(pid) {
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGKILL);
+            if is_pid_alive(pid) {
+                if sock_ok && port_file.is_file() {
+                    let port_s = fs::read_to_string(&port_file).unwrap_or_default();
+                    if !port_s.trim().is_empty() {
+                        let (probe_method, probe_ep, probe_body) = if layers_file.is_file() {
+                            ("POST", "/reload", "{}")
+                        } else {
+                            ("GET", "/health", "")
+                        };
+                        let responsive = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            unix_ctrl_req(&ctrl_sock, probe_method, probe_ep, probe_body),
+                        )
+                        .await
+                        .is_ok_and(|r| matches!(r, Ok((200, _))));
+                        if responsive {
+                            return Ok((port_s.trim().to_string(), false));
+                        }
                     }
                 }
+                kill_pid_quiet(pid).await;
             }
         }
     }
@@ -1569,24 +1596,32 @@ async fn ensure_lazy_daemon(run_dir: &Path, lazy_root: &Path, layers_file: &Path
         .or_else(|| std::env::current_exe().ok())
         .ok_or_else(|| "cannot locate sbx-nfs executable".to_string())?;
 
-    let status = Command::new(&bin)
-        .args([
-            "daemon",
-            "--control-sock",
-            &ctrl_sock.to_string_lossy(),
-            "--config-file",
-            &layers_file.to_string_lossy(),
-            "--port-file",
-            &port_file.to_string_lossy(),
-            "--pid-file",
-            &pid_file.to_string_lossy(),
-            "--daemon",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| format!("spawn sbx-nfs daemon: {e}"))?;
+    let ctrl_s = ctrl_sock.to_string_lossy().into_owned();
+    let layers_s = layers_file.to_string_lossy().into_owned();
+    let port_s = port_file.to_string_lossy().into_owned();
+    let pid_s = pid_file.to_string_lossy().into_owned();
+    let status = tokio::task::spawn_blocking(move || {
+        Command::new(&bin)
+            .args([
+                "daemon",
+                "--control-sock",
+                &ctrl_s,
+                "--config-file",
+                &layers_s,
+                "--port-file",
+                &port_s,
+                "--pid-file",
+                &pid_s,
+                "--daemon",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .status()
+    })
+    .await
+    .map_err(|e| format!("spawn sbx-nfs daemon join: {e}"))?
+    .map_err(|e| format!("spawn sbx-nfs daemon: {e}"))?;
     if !status.success() {
         return Err(format!("sbx-nfs daemon exited with {status}"));
     }
@@ -1597,11 +1632,15 @@ async fn ensure_lazy_daemon(run_dir: &Path, lazy_root: &Path, layers_file: &Path
     Ok((port.trim().to_string(), true))
 }
 
-pub(crate) fn direct_has_sync(path: &Path) -> bool {
+pub(crate) fn direct_has_sync(path: &Path) -> Result<bool, (i32, String)> {
     if !path.is_file() || fs::metadata(path).is_ok_and(|m| m.len() == 0) {
-        return false;
+        return Ok(false);
     }
-    let d = load_json_dict(&path.to_string_lossy());
+    let raw = fs::read_to_string(path).map_err(|e| (2, format!("sbx: read {}: {e}", path.display())))?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| (2, format!("sbx: invalid JSON in {}: {e}", path.display())))?;
+    let Some(d) = val.as_object() else {
+        return Err((2, format!("sbx: {} must be a JSON object", path.display())));
+    };
     let has_core = ["base", "delta", "docker"]
         .iter()
         .any(|k| d.get(*k).is_some_and(|v| !v.is_null()));
@@ -1614,10 +1653,10 @@ pub(crate) fn direct_has_sync(path: &Path) -> bool {
                     == "sync"
         })
     });
-    has_core || has_layer
+    Ok(has_core || has_layer)
 }
 
-fn restore_json_can_fallback(path: &Path, lazy_ok: bool) -> bool {
+fn restore_json_can_fallback(path: &Path, _lazy_ok: bool) -> bool {
     if !path.is_file() || fs::metadata(path).is_ok_and(|m| m.len() == 0) {
         return false;
     }
@@ -1628,12 +1667,10 @@ fn restore_json_can_fallback(path: &Path, lazy_ok: bool) -> bool {
     if !has_any {
         return false;
     }
-    if !lazy_ok {
-        for k in ["base", "delta"] {
-            if let Some(fmt) = d.get(k).and_then(Value::as_object).and_then(|o| o.get("format")).and_then(Value::as_str) {
-                if fmt.trim().eq_ignore_ascii_case("rafs") {
-                    return false;
-                }
+    for k in ["base", "delta", "docker"] {
+        if let Some(fmt) = d.get(k).and_then(Value::as_object).and_then(|o| o.get("format")).and_then(Value::as_str) {
+            if fmt.trim().eq_ignore_ascii_case("rafs") {
+                return false;
             }
         }
     }
@@ -2240,16 +2277,14 @@ async fn restore_sidecar_inner(
     lazy_ok: bool,
 ) -> Result<(), (i32, String)> {
     if !restore_json_can_fallback(restore_path, lazy_ok) {
-        if !lazy_ok {
-            let spec = load_json_dict(&restore_path.to_string_lossy());
-            for k in ["base", "delta"] {
-                if let Some(fmt) = spec.get(k).and_then(Value::as_object).and_then(|o| o.get("format")).and_then(Value::as_str) {
-                    if fmt.trim().eq_ignore_ascii_case("rafs") {
-                        return Err((
-                            1,
-                            format!("cannot eagerly restore RAFS layer {k:?} without sbx-nfs or .tar.zst fallback"),
-                        ));
-                    }
+        let spec = load_json_dict(&restore_path.to_string_lossy());
+        for k in ["base", "delta", "docker"] {
+            if let Some(fmt) = spec.get(k).and_then(Value::as_object).and_then(|o| o.get("format")).and_then(Value::as_str) {
+                if fmt.trim().eq_ignore_ascii_case("rafs") {
+                    return Err((
+                        1,
+                        format!("cannot eagerly restore RAFS layer {k:?} without sbx-nfs or .tar.zst fallback"),
+                    ));
                 }
             }
         }
@@ -2275,7 +2310,7 @@ async fn restore_sidecar_inner(
         }
         if let Some(ps) = spec.get(p).and_then(Value::as_object) {
             let pfmt = ps.get("format").and_then(Value::as_str).unwrap_or("tar").trim().to_string();
-            if pfmt.eq_ignore_ascii_case("rafs") && !lazy_ok {
+            if pfmt.eq_ignore_ascii_case("rafs") {
                 return Err((
                     1,
                     format!("cannot eagerly restore RAFS layer {p:?} without sbx-nfs or .tar.zst fallback"),
@@ -2309,6 +2344,7 @@ async fn restore_sidecar_inner(
         None
     };
 
+    let owned_dirs: Vec<PathBuf> = tasks.iter().map(|(_, _, _, own, _)| own.clone()).collect();
     let sem = Arc::new(Semaphore::new(opts.workers.max(1).min(tasks.len())));
     let mut set = JoinSet::new();
     for (part, comp, tgt, own, pfmt) in tasks {
@@ -2331,8 +2367,44 @@ async fn restore_sidecar_inner(
             restore_one_legacy(&cs, &u, &t, &part, &comp, &tgt, &own, &pfmt, proxy_only, &ro_l, pre, &backing).await
         });
     }
+    let mut first_err: Option<(i32, String)> = None;
+    let mut disk_full_err: Option<String> = None;
     while let Some(res) = set.join_next().await {
-        res.map_err(|e| (1, e.to_string()))?.map_err(RestoreErr::into_exit)?;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(RestoreErr::DiskFull(m))) => {
+                if disk_full_err.is_none() {
+                    disk_full_err = Some(m);
+                }
+            }
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e.into_exit());
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some((1, e.to_string()));
+                }
+            }
+        }
+    }
+    if first_err.is_some() || disk_full_err.is_some() {
+        let full_msg = if let Some(m) = disk_full_err {
+            Some(m)
+        } else if disk_nearly_full(&opts.disk) {
+            Some("disk filled while restoring snapshot".into())
+        } else {
+            None
+        };
+        for own in &owned_dirs {
+            clean_owned_dir(own);
+        }
+        return if let Some(m) = full_msg {
+            Err((EXIT_DISK_FULL, m))
+        } else {
+            Err(first_err.unwrap())
+        };
     }
     if has_base {
         finalize_base_dir(&opts.disk, !spec.contains_key("docker") && !opts.skip_parts.contains("docker"));
@@ -2452,7 +2524,7 @@ async fn restore_one_legacy(
                 }
             }
         }
-        if eff_fmt == "rafs" {
+        if eff_fmt.eq_ignore_ascii_case("rafs") {
             return Err(RestoreErr::Other {
                 message: format!("cannot eagerly restore RAFS layer {part:?} without sbx-nfs or .tar.zst fallback"),
                 no_extract: true,
@@ -2461,7 +2533,7 @@ async fn restore_one_legacy(
         if let Err((_, msg)) = check_disk_fit(target_dir, unpacked_bytes.max(size_bytes), backing) {
             return Err(RestoreErr::DiskFull(msg));
         }
-    } else if eff_fmt == "rafs" {
+    } else if eff_fmt.eq_ignore_ascii_case("rafs") {
         return Err(RestoreErr::Other {
             message: format!("cannot eagerly restore RAFS layer {part:?} without sbx-nfs or .tar.zst fallback"),
             no_extract: true,
@@ -2607,10 +2679,10 @@ pub fn run_restore_cmd(args: &[String]) -> Result<(), (i32, String)> {
                 Some(p) if !p.starts_with('-') => p,
                 _ => return Err((2, "usage: sbx-nfs restore --has-sync --direct-json PATH".into())),
             };
-            return if direct_has_sync(Path::new(path)) {
-                Ok(())
-            } else {
-                Err((1, String::new()))
+            return match direct_has_sync(Path::new(path)) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err((1, String::new())),
+                Err(e) => Err(e),
             };
         }
         _ => {}
@@ -2953,5 +3025,74 @@ mod tests {
         let mut status: libc::c_int = 0;
         let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         assert_eq!(rc, -1, "expected child {pid} to be reaped by Drop");
+    }
+
+    #[tokio::test]
+    async fn test_ensure_lazy_daemon_uses_get_health_and_sidecar_rejects_rafs() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixListener;
+
+        let tmp = std::env::temp_dir().join(format!("sbx-p2-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. restore_json_can_fallback and restore_sidecar_inner reject RAFS even without compression / when lazy_ok is true.
+        let rjson = tmp.join("restore.json");
+        fs::write(&rjson, r#"{"base":{"format":"rafs"}}"#).unwrap();
+        assert!(!restore_json_can_fallback(&rjson, true));
+        let tok_file = tmp.join("tok");
+        fs::write(&tok_file, "tok").unwrap();
+        let opts = UnifiedOpts {
+            disk: tmp.clone(),
+            direct_json: None,
+            restore_json: Some(rjson.clone()),
+            upper_parent: tmp.join("upper-parent"),
+            root: None,
+            run_dir: tmp.clone(),
+            nitro_dir: tmp.clone(),
+            backing: tmp.to_string_lossy().into_owned(),
+            token_file: tok_file,
+            url: "http://127.0.0.1:1".into(),
+            skip_parts: HashSet::new(),
+            ro: RangeOpts::default(),
+            workers: 1,
+            phase: "sync".into(),
+            proxy_only: true,
+        };
+        let clients = RestoreClients::build(1).unwrap();
+        let err = restore_sidecar_inner(&clients, &opts, &rjson, true).await.unwrap_err();
+        assert!(err.1.to_ascii_lowercase().contains("rafs"), "unexpected err: {err:?}");
+
+        // 2. ensure_lazy_daemon sends GET /health (not POST) and keeps healthy running PID alive.
+        let sock = tmp.join("sbx-nfs.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let seen_method = Arc::new(std::sync::Mutex::new(String::new()));
+        let sm2 = seen_method.clone();
+        let srv = tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("").to_string();
+            *sm2.lock().unwrap() = first.clone();
+            let resp = if first.starts_with("GET /health ") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            };
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        fs::write(tmp.join("sbx-nfs.pid"), format!("{}\n", child.id())).unwrap();
+        fs::write(tmp.join("sbx-nfs.port"), "20491\n").unwrap();
+        let (port, spawned) = ensure_lazy_daemon(&tmp, &tmp.join("lazy"), &tmp.join("missing-layers.json")).await.unwrap();
+        assert_eq!(port, "20491");
+        assert!(!spawned);
+        assert!(is_pid_alive(child.id()));
+        assert!(seen_method.lock().unwrap().starts_with("GET /health "));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = srv.await;
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

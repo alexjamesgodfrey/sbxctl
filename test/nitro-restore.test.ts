@@ -719,7 +719,7 @@ describe("Cross-track integration: Seam C (engine -> Nitro warm-standby -> launc
     },
   )
 
-  test.skipIf(!DAEMON_BIN || !hasPython || !hasCurl || !hasJq || !hasOpenssl)(
+  test.skipIf(!DAEMON_BIN || !NFS_BIN || !hasPython || !hasCurl || !hasJq || !hasOpenssl)(
     "Seam D: cluster.ts direct-restore.json -> launch.sh --restore pull-through passes Rust blob-cache Mode 2 HMAC and extracts base/delta/docker to exact overlay dirs",
     async () => {
       setInProcessNitroScheduler(null)
