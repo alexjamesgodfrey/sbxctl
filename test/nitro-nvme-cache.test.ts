@@ -379,13 +379,13 @@ describe("sbx-node-daemon snapshot-proxy + Rust blob-cache + sbx-nfs write-throu
       let [abortHits, failPort] = [0, 0]
       const failProxy = Bun.serve({
         hostname: "127.0.0.1", port: 0,
-        fetch(req) {
+        async fetch(req) {
           const u = new URL(req.url)
           if (u.pathname === "/health") return new Response("ok\n")
           if (u.pathname === "/abort") { abortHits++; return Response.json({ aborted: true }) }
           if (u.pathname === "/presign/upload/local" && u.searchParams.get("part") === "docker") return new Response("boom", { status: 400 })
           if (u.pathname === "/presign/upload/local") return Response.json({ cachePutUrl: `http://127.0.0.1:${failPort}/put-ok`, key: "snapshots/ok.tar.zst", contentType: "application/zstd" })
-          if (u.pathname === "/put-ok") return new Response("ok")
+          if (u.pathname === "/put-ok") { await req.arrayBuffer(); return new Response("ok") }
           if (u.pathname === "/presign/upload/finish") return Response.json({ ok: true })
           return new Response("no", { status: 404 })
         },

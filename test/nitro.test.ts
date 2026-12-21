@@ -1800,6 +1800,10 @@ describe("guest boot speedups and reserve preemption", () => {
   })
 
   test("launch.sh --sync-ca surgically installs, rotates, and removes CA with openssl -CAfile and -CApath verification", () => {
+    const { ensureSbxNfsBin } = require("./helpers/daemon-bin.ts") as typeof import("./helpers/daemon-bin.ts")
+    const nfsBin = ensureSbxNfsBin()
+    if (!nfsBin) return
+    const env = { ...process.env, SBX_NFS_BIN: nfsBin }
     const dir = mkdtempSync(join(tmpdir(), "sbx-sync-ca-"))
     try {
       const root = join(dir, "root")
@@ -1822,19 +1826,19 @@ describe("guest boot speedups and reserve preemption", () => {
       const leaf2 = signLeaf(ca2, "c2")
       const launchPath = resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh")
 
-      const r1 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "c1-ca.crt")], { encoding: "utf8" })
+      const r1 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "c1-ca.crt")], { encoding: "utf8", env })
       expect(r1.status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf1], { encoding: "utf8" }).status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CApath", join(root, "etc/ssl/certs"), leaf1], { encoding: "utf8" }).status).toBe(0)
 
-      const r2 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "c2-ca.crt")], { encoding: "utf8" })
+      const r2 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "c2-ca.crt")], { encoding: "utf8", env })
       expect(r2.status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf2], { encoding: "utf8" }).status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CApath", join(root, "etc/ssl/certs"), leaf2], { encoding: "utf8" }).status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf1], { encoding: "utf8" }).status).not.toBe(0)
       expect(readFileSync(join(root, "etc/ssl/certs/ca-certificates.crt"), "utf8")).not.toContain(ca1.caCert.trim())
 
-      const r3 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "missing.crt")], { encoding: "utf8" })
+      const r3 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "missing.crt")], { encoding: "utf8", env })
       expect(r3.status).toBe(0)
       expect(existsSync(join(root, "usr/local/share/ca-certificates/sbx-nitro-egress.crt"))).toBe(false)
       expect(existsSync(join(root, "etc/ssl/certs/sbx-nitro-egress.pem"))).toBe(false)
@@ -1842,7 +1846,7 @@ describe("guest boot speedups and reserve preemption", () => {
       expect(readFileSync(join(root, "etc/ssl/certs/ca-certificates.crt"), "utf8")).toContain(baseCa.caCert.trim())
 
       writeFileSync(join(dir, "multi-ca.crt"), `${ca1.caCert.trim()}\n${ca2.caCert.trim()}\n`)
-      const rMulti = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "multi-ca.crt")], { encoding: "utf8" })
+      const rMulti = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "multi-ca.crt")], { encoding: "utf8", env })
       expect(rMulti.status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf1], { encoding: "utf8" }).status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf2], { encoding: "utf8" }).status).toBe(0)
