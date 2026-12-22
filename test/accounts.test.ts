@@ -334,6 +334,8 @@ describe("a profile open to some of them", () => {
     expect((await p.call("GET", "/v1/profiles/few", BO)).status).toBe(200)
     for (const argv of [["profile", "settings", "few"], ["profile", "history", "few"], ["profile", "set", "few", "git.name", "x"], ["profile", "rm", "few"], ["profile", "rename", "few", "mine"]]) {
       expect((await p.call("POST", "/v1/call", dee, { argv })).body.stderr, argv.join(" ")).toContain("no profile called few")
+      const named = await p.call("POST", "/v1/call", dee, { profile: "few", argv })
+      expect([named.status, named.body.error], argv.join(" ")).toEqual([404, expect.stringContaining("no profile called few")])
     }
     expect((await p.call("POST", "/v1/profiles", dee, { name: "like", like: "few" })).body.error).toContain("no profile called few")
 

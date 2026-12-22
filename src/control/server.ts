@@ -888,7 +888,7 @@ export const serve = (options: ServeOptions) => {
   /**
    * Who asks for a command. One about the profile it names (`profile settings NAME`, `set`, ...) is
    * asked of the control plane when that profile is not open to them: an admin manages it all the
-   * same, and the command itself tells anyone else that there is none of that name.
+   * same, and anyone else is told that there is none of that name.
    */
   const askingFor = async (argv: ReadonlyArray<string>, profile: unknown, ask: (profile: unknown) => Promise<Caller>): Promise<Caller> => {
     try {
@@ -896,8 +896,10 @@ export const serve = (options: ServeOptions) => {
     } catch (cause) {
       const [command, action, ...rest] = argv
       const about = command === "profile" && /^(settings|set|unset|history|rename|rm)$/.test(action ?? "") && rest.find((word) => !word.startsWith("-")) === profile
-      if (cause instanceof Barred && about) return ask(undefined)
-      throw cause
+      if (!(cause instanceof Barred && about)) throw cause
+      const who = await ask(undefined)
+      if (!who.identity?.admin) throw new Refused(404, `there is no profile called ${String(profile)} here (\`sbx profile ls\`)`)
+      return who
     }
   }
 

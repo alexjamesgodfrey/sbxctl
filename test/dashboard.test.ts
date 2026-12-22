@@ -664,7 +664,7 @@ people = ["someone"]
     })
     expect(otherPort.status).toBe(401)
     expect(await (await send("/workspace/repositories")).json()).toEqual({ open: { primary: "org/app", extra: ["org/design#next"] } })
-    expect((await send("/workspace/v1/profiles/other")).status).toBe(403)
+    expect((await send("/workspace/v1/profiles/other")).status).toBe(404)
     expect((await send("/workspace/release")).status).toBe(403)
     expect((await send("/workspace/v1/team", "POST", { email: "friend@example.com" })).status).toBe(403)
     const saved = await send("/workspace/v1/profiles/open", "PATCH", { set: { "git.name": "Ada" } })
