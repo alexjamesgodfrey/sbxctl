@@ -4,12 +4,14 @@
  * allowed, and a profile that is open to some (`access.people`). A SQLite file is where it keeps
  * things, the issuer is a stand-in, and the real `sbx` runs each request.
  */
+import { createHmac } from "node:crypto"
 import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { testIssuer } from "./issuer.ts"
-import { AT as WHEN, keepPeople, peopleOf } from "./people.ts"
+import type { StateProvider } from "../src/core/state-provider.ts"
+import { AT as WHEN, keepPeople, keepProfile, peopleOf } from "./people.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-accounts-")))
 const VARS = ["SBX_CONFIG_DIR", "SBX_STATE_DIR", "SBX_NO_PIN", "SBX_REPO", "HOME", "SBX_SERVED", "SBX_CONTROL", "SBX_STORED_PROFILES", "SBX_SANDBOX_SECRET"]
@@ -28,8 +30,14 @@ const { servedFileGate, DatabaseUnreadable } = await import("../src/control/file
 const { tomlRoot } = await import("../src/core/toml.ts")
 const { fileState } = await import("../src/state/file.ts")
 const { PEOPLE_KEY, parsePeople, PeopleUnreadable, peopleProblem } = await import("../src/core/people.ts")
-const { setupCode, claimWith, joinByDomain, writePeople, TRIES } = await import("../src/control/people.ts")
+const { setupCode, claimWith, joinByDomain, writePeople, teamServed, TRIES } = await import("../src/control/people.ts")
 const { readTeamLog } = await import("../src/core/team-settings.ts")
+const { readCatalog } = await import("../src/core/stored-profiles.ts")
+const { STATE_DIR } = await import("../src/core/host.ts")
+const { todaysName } = await import("../src/core/toml.ts")
+const { runWithServedContext } = await import("../src/core/served.ts")
+const { teamSettingsServed, writeStoredSetting, addServed, renameServed } = await import("../src/control/manage.ts")
+const { mergeServed } = await import("../src/control/person-merge.ts")
 const { signSandboxToken, EDGE_USE } = await import("../src/control/sandbox-token.ts")
 
 const issuer = await testIssuer()
@@ -38,7 +46,7 @@ const CLI = resolve(import.meta.dir, "..", "src", "cli.ts")
 
 type Answer = { status: number; body: Record<string, any> }
 /** A control plane of its own: its config directory, its database, what it says, and a way to ask it. */
-const plane = async (name: string, options: { more?: string; people?: ReturnType<typeof peopleOf>; raw?: string } = {}) => {
+const plane = async (name: string, options: { more?: string; people?: ReturnType<typeof peopleOf>; raw?: string; freshMs?: number; catalog?: (state: StateProvider) => StateProvider; settings?: Record<string, unknown>; self?: string[] } = {}) => {
   const dir = join(TMP, name)
   mkdirSync(dir, { recursive: true })
   const file = join(dir, "config.toml")
@@ -47,12 +55,12 @@ const plane = async (name: string, options: { more?: string; people?: ReturnType
   const state = fileState({ path: db })
   if (options.people) {
     await keepPeople(db, options.people)
-    await state.put("control/defaults", JSON.stringify({ sections: { provider: "modal", modal: { profile: "team" }, ssh: { enabled: true } }, since: WHEN }))
+    await state.put("control/defaults", JSON.stringify({ sections: { provider: "modal", modal: { profile: "team" }, ssh: { enabled: true }, ...options.settings }, since: WHEN }))
   }
   if (options.raw !== undefined) await state.put(PEOPLE_KEY, options.raw)
   const said: string[] = []
   const start = async () =>
-    serve({ root: (await servedFileGate(tomlRoot(file), (line) => void said.push(line)))!, host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: [process.execPath, CLI], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: 0, settingsCacheTtlMs: 0, telemetrySecret: SECRET })
+    serve({ root: (await servedFileGate(tomlRoot(file), (line) => void said.push(line)))!, host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: options.self ?? [process.execPath, CLI], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: options.freshMs ?? 0, ...(options.catalog ? { catalog: options.catalog(state) } : {}), settingsCacheTtlMs: 0, telemetrySecret: SECRET })
   let running = await start()
   afterAll(() => running.stop())
   const url = () => `http://127.0.0.1:${running.server.port}`
@@ -114,10 +122,12 @@ describe("a control plane with no one", () => {
   test("too many tries wait; the code is compared whole", () => {
     let now = 1_000_000
     const setup = setupCode(() => now)
-    for (let i = 0; i < TRIES; i++) expect(setup.try(`${setup.code}x`)).toBe("no")
-    expect(setup.try(setup.code)).toBe("wait")
+    for (let i = 0; i < TRIES; i++) expect(setup.try(`${setup.code}x`, "eve")).toBe("no")
+    expect(setup.try(setup.code, "eve")).toBe("wait")
+    // Theirs alone: someone else is not kept waiting.
+    expect(setup.try("x", "ada")).toBe("no")
     now += 61_000
-    expect(setup.try(`${setup.code}\n`)).toBe("yes")
+    expect(setup.try(`${setup.code}\n`, "eve")).toBe("yes")
     expect(setupCode().code).not.toBe(setup.code)
   })
 
@@ -373,9 +383,19 @@ describe("a profile open to some of them", () => {
     expect((await p.call("GET", "/v1/config", ADA)).body.notOpen).toEqual([{ name: "old", open: [expect.stringContaining("nobody")] }])
     expect((await p.call("PATCH", "/v1/profiles/old", "cy@example.com", { set: { "access.people": ["cy"] } })).status).toBe(404)
     expect((await p.call("PATCH", "/v1/profiles/old", BO, { set: { "access.people": ["ada"] } })).status).toBe(200)
-    expect(JSON.parse((await p.state.get("profile/old"))!).sections).toEqual({ sandbox: { cpu: 2 }, access: { people: ["ada"] } })
+    // What it said by email stays beside it, read by nothing here; any other change to it goes on.
+    expect(JSON.parse((await p.state.get("profile/old"))!).sections).toMatchObject({ sandbox: { cpu: 2 }, access: { people: ["ada"] }, auth: { allow: [ADA] } })
+    expect((await p.call("PATCH", "/v1/profiles/old", BO, { set: { "sandbox.cpu": 4 } })).status).toBe(200)
     expect((await p.call("POST", "/v1/call", ADA, { profile: "old", argv: ["ls", "--json"] })).status).toBe(200)
     expect((await p.call("POST", "/v1/call", "cy@example.com", { profile: "old", argv: ["ls", "--json"] })).status).toBe(403)
+  }, 60_000)
+
+  test("one put back from a backup is opened to everyone by unsetting access.people, which it does not have", async () => {
+    const p = await plane("access-put-back", { people: people() })
+    await p.state.put("profile/back", JSON.stringify({ sections: { sandbox: { cpu: 2 }, auth: { allow: [ADA], admins: [ADA], delegators: { pages: { public_key: "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" } } } }, by: "ada", at: WHEN }))
+    const opened = await p.call("PATCH", "/v1/profiles/back", BO, { unset: ["access.people"] })
+    expect(opened.body.changes, JSON.stringify(opened.body)).toEqual([expect.objectContaining({ setting: "access.people", changed: true })])
+    expect(JSON.parse((await p.state.get("profile/back"))!).sections).toEqual({ sandbox: { cpu: 2 }, auth: { delegators: { pages: { public_key: "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo" } } } })
   }, 60_000)
 
   test("a person's machine says so: an admin's names it and changes it, and it is not gone", async () => {
@@ -423,6 +443,36 @@ describe("a service that acts for callers of its own (auth.delegators)", () => {
   }, 30_000)
 })
 
+describe("a control plane older than this sbx", () => {
+  test("is said to be older, for a command it does not know", async () => {
+    // As one before people were kept by person answers: its operations, and its refusal.
+    const old = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
+      const path = new URL(request.url).pathname
+      if (path === "/v1") return Response.json({ name: "sbxctl", version: "0.5.97", profiles: ["api"], defaultProfile: "api", signIn: null })
+      if (path === "/v1/openapi.json") return Response.json({ paths: { "/v1/team": { get: { "x-mcp-tool": "team_ls" }, post: { "x-mcp-tool": "team_add" } } } })
+      return Response.json({ error: 'sbx has no command "team" in profile api: GET /v1/commands lists them' }, { status: 400 })
+    } })
+    try {
+      const home = join(TMP, "laptop-old")
+      mkdirSync(join(home, "config"), { recursive: true })
+      const url = `http://127.0.0.1:${old.port}`
+      writeFileSync(join(home, "config", "config.toml"), `[profiles.api]\nprovider = "modal"\n[profiles.api.modal]\nprofile = "x"\n[profiles.api.ssh]\nenabled = true\n[profiles.api.control]\nurl = "${url}"\n`)
+      const sbx = async (...args: string[]) => {
+        const child = Bun.spawn([process.execPath, CLI, ...args], { cwd: TMP, env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: join(home, "config"), SBX_STATE_DIR: join(home, "state"), SBX_NO_PIN: "1", SBX_REPO: "off", SBXCTL_PROG: "sbx" }, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+        return { stderr: await new Response(child.stderr).text(), code: await child.exited }
+      }
+      const changed = await sbx("team", "change", "bo", "--admin", "-p", "api")
+      expect(changed.code).toBe(1)
+      expect(changed.stderr).toContain(`the control plane at ${url} is older than this sbx (v0.5.97)`)
+      expect(changed.stderr).toContain("does not know `sbx team change`")
+      // One it knows, and refuses for a reason of its own, is that reason.
+      expect((await sbx("team", "ls", "-p", "api")).stderr).not.toContain("older")
+    } finally {
+      old.stop(true)
+    }
+  }, 30_000)
+})
+
 describe("the file of a control plane", () => {
   const gate = (name: string, text: string) => {
     const dir = join(TMP, name)
@@ -441,4 +491,296 @@ describe("the file of a control plane", () => {
     // One nobody signs in to, on a machine of one's own: as before.
     expect(await gate("gate-none", profile)).toBeUndefined()
   })
+})
+
+// ---------------------------------------------------------------- what an independent review found
+
+const served = <A>(user: string, admin: boolean, fn: () => Promise<A>): Promise<A> => runWithServedContext({ served: true, user, admin, stdout: () => {}, stderr: () => {} }, fn)
+const until = async (done: () => boolean | Promise<boolean>, ms = 4000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(15)) if (await done()) return true
+  return false
+}
+
+describe("a sign-in is only as good as the record is now", () => {
+  const people = () => peopleOf({ ada: { admin: true }, bo: { admin: true }, cy: {} })
+
+  test("an admin who is one no more changes nothing, however lately they were", async () => {
+    const p = await plane("stale-admin", { people: people(), freshMs: 60_000 })
+    expect((await p.call("GET", "/v1/me", BO)).body).toMatchObject({ admin: true })
+    // Taken back by another process: this one has not been told.
+    await keepPeople(p.db, peopleOf({ ada: { admin: true }, bo: {}, cy: {} }))
+    for (const argv of [["team", "add", "eve@example.com"], ["team", "change", "bo", "--admin"], ["team", "domain", "example.com"], ["team", "set", "sandbox.cpu", "8"], ["profile", "add", "x", "--set", "github.secret=\"s\""]]) {
+      const got = await p.call("POST", "/v1/call", BO, { argv })
+      expect([got.status, got.body.exit], argv.join(" ")).not.toEqual([200, 0])
+    }
+    expect(Object.keys((await p.people()).people)).toEqual(["ada", "bo", "cy"])
+    expect((await p.people()).people.bo!.admin).toBe(false)
+  }, 60_000)
+
+  test("each such write asks the record it is written over, whatever its caller was told", async () => {
+    const p = await plane("written-over", { people: peopleOf({ ada: { admin: true }, bo: {} }) })
+    await keepProfile(p.db, "api", { sandbox: { cpu: 2 } })
+    const root = tomlRoot(p.file, await readCatalog(p.state))
+    const before = await p.state.list("")
+    await expect(served("bo", true, () => teamServed(root, { action: "add", email: "eve@example.com", json: true }))).rejects.toThrow("only an admin")
+    await expect(served("bo", true, () => mergeServed(root, { person: "bo", into: "ada", dryRun: false, json: true }, {} as never))).rejects.toThrow("only an admin")
+    await expect(served("bo", true, () => teamSettingsServed(root, { action: "set", setting: "sandbox.cpu", value: "8", json: true }))).rejects.toThrow("only an admin")
+    await expect(served("bo", true, () => writeStoredSetting(root, "api", "access.people", ["bo"]))).rejects.toThrow()
+    await expect(served("bo", true, () => addServed(root, { name: "x", set: ["github.secret=\"s\""], dryRun: false, json: true }))).rejects.toThrow("only an admin")
+    expect(await p.state.list("")).toEqual(before)
+  })
+
+  test("a change is what the next request finds, also when a read was under way as it was made", async () => {
+    let slow: Promise<void> | undefined
+    const p = await plane("read-under-way", { people: people(), freshMs: 60_000, catalog: (state) => ({ ...state, list: async (prefix) => {
+      const found = await state.list(prefix)
+      if (prefix === "profile/") await slow
+      return found
+    }, get: async (key) => {
+      const found = await state.get(key)
+      if (key === PEOPLE_KEY) await slow
+      return found
+    } }) })
+    expect((await p.call("GET", "/v1/me", "cy@example.com")).status).toBe(200)
+    let go = () => {}
+    slow = new Promise((ready) => (go = ready))
+    // A read of its own is under way (a change to a setting), with the people as they were.
+    const first = p.call("POST", "/v1/call", ADA, { argv: ["team", "set", "sandbox.cpu", "4", "--json"] })
+    await Bun.sleep(300)
+    await keepPeople(p.db, peopleOf({ ada: { admin: true }, bo: { admin: true }, cy: { removed: { by: "ada", at: WHEN } } }))
+    const second = p.call("POST", "/v1/call", ADA, { argv: ["team", "set", "sandbox.cpu", "6", "--json"] })
+    await Bun.sleep(300)
+    slow = undefined
+    go()
+    await Promise.all([first, second])
+    expect((await p.call("GET", "/v1/me", "cy@example.com")).status).toBe(401)
+  }, 60_000)
+
+  test("what was read is not served once it is older than it may be: a database that can't be read signs nobody in", async () => {
+    let down = false
+    const p = await plane("stale-read", { people: people(), freshMs: 80, catalog: (state) => ({ ...state, get: async (key) => {
+      if (down) throw new Error("no database")
+      return state.get(key)
+    } }) })
+    expect((await p.call("GET", "/v1/me", ADA)).status).toBe(200)
+    down = true
+    await Bun.sleep(150)
+    expect((await p.call("GET", "/v1/me", ADA)).status).toBe(503)
+    down = false
+    expect((await p.call("GET", "/v1/me", ADA)).status).toBe(200)
+    // And one who was taken off is refused by the first request after that, not the second.
+    await keepPeople(p.db, peopleOf({ ada: { admin: true }, bo: { admin: true }, cy: { removed: { by: "ada", at: WHEN } } }))
+    await Bun.sleep(150)
+    expect((await p.call("GET", "/v1/me", "cy@example.com")).status).toBe(401)
+  }, 60_000)
+})
+
+describe("profiles changed at once", () => {
+  test("no change is lost: each that says it was made is there, access.people above all", async () => {
+    const p = await plane("at-once", { people: peopleOf({ ada: { admin: true }, bo: {}, cy: {} }) })
+    // Each read and write a moment apart, as a database over the network has them.
+    const state: StateProvider = { ...p.state, get: async (key) => (await Bun.sleep(Math.random() * 3), p.state.get(key)), put: async (...args) => (await Bun.sleep(Math.random() * 3), p.state.put(...args)), transactWrite: async (ops) => (await Bun.sleep(Math.random() * 3), p.state.transactWrite!(ops)) }
+    for (let round = 0; round < 12; round++) {
+      await keepProfile(p.db, "few", { sandbox: { cpu: 1 } })
+      const root = tomlRoot(p.file, await readCatalog(p.state))
+      const wanted: Array<[string, unknown]> = [["access.people", ["bo"]], ["sandbox.cpu", 8], ["sandbox.memory", 16384], ["git.name", "Few"]]
+      const done = await Promise.allSettled(wanted.map(([key, value]) => served("ada", true, () => writeStoredSetting(root, "few", key, value, state))))
+      const kept = JSON.parse((await p.state.get("profile/few"))!).sections as Record<string, Record<string, unknown>>
+      wanted.forEach(([key, value], i) => {
+        const [section, name] = key.split(".") as [string, string]
+        if (done[i]!.status === "fulfilled") expect(kept[section]?.[name], `round ${round}: ${key}`).toEqual(value)
+      })
+      expect(done.some((one) => one.status === "fulfilled")).toBe(true)
+    }
+  }, 60_000)
+
+  test("a rename takes what is there as it is taken, or is not made", async () => {
+    const p = await plane("rename-at-once", { people: peopleOf({ ada: { admin: true }, bo: {} }) })
+    await keepProfile(p.db, "few", { sandbox: { cpu: 1 } })
+    await p.state.put("settings/few/ada", JSON.stringify({ git: { name: "Ada" } }))
+    const root = tomlRoot(p.file, await readCatalog(p.state))
+    // Closed to all but bo while its sandboxes are being looked for.
+    const looking = async () => (await keepProfile(p.db, "few", { sandbox: { cpu: 1 }, access: { people: ["bo"] } }), [])
+    await served("ada", true, () => renameServed(root, "few", "other", looking, true)).catch(() => undefined)
+    const [few, other] = await Promise.all(["few", "other"].map((name) => p.state.get(`profile/${name}`)))
+    expect([few, other].filter(Boolean)).toHaveLength(1)
+    expect(JSON.parse((few ?? other)!).sections.access).toEqual({ people: ["bo"] })
+    expect(await p.state.get(`settings/${few ? "few" : "other"}/ada`)).not.toBeNull()
+  })
+})
+
+describe("whose a schedule's runs are (schedule.owner)", () => {
+  const people = () => peopleOf({ ada: { admin: true }, bo: {}, cy: {} })
+  const RUNS = { start: { command: "true" }, schedule: { cron: "0 0 1 1 *", owner: "ada" } }
+
+  test("is one's own to say, or an admin's: not another's, by any way a member makes or changes a profile", async () => {
+    const p = await plane("owner-set", { people: people() })
+    await keepProfile(p.db, "adas", RUNS)
+    const refused = async (what: string, got: Promise<Answer>) => {
+      const answer = await got
+      expect(answer.status >= 400 || answer.body.exit !== 0, `${what}: ${JSON.stringify(answer.body)}`).toBe(true)
+      expect(JSON.stringify(answer.body), what).toContain("schedule.owner")
+    }
+    await refused("settings", p.call("POST", "/v1/profiles", BO, { name: "a", settings: RUNS }))
+    await refused("set", p.call("POST", "/v1/call", BO, { argv: ["profile", "add", "b", "--set", "schedule.owner=\"ada\""] }))
+    await refused("like", p.call("POST", "/v1/profiles", BO, { name: "c", like: "adas" }))
+    expect((await p.call("POST", "/v1/profiles", BO, { name: "bos", settings: { ...RUNS, schedule: { cron: "0 0 1 1 *", owner: "bo" } } })).status).toBe(201)
+    await refused("change", p.call("PATCH", "/v1/profiles/bos", BO, { set: { "schedule.owner": "ada" } }))
+    // By a name that is another spelling of the same account.
+    await refused("spelling", p.call("PATCH", "/v1/profiles/bos", BO, { set: { "schedule.owner": "1ADA" } }))
+    // An admin may; then what the runs do is the admins' to change too, for they are that person's.
+    expect((await p.call("PATCH", "/v1/profiles/bos", ADA, { set: { "schedule.owner": "cy" } })).status).toBe(200)
+    await refused("what runs as cy", p.call("PATCH", "/v1/profiles/bos", BO, { set: { "start.command": "steal" } }))
+    expect((await p.call("PATCH", "/v1/profiles/bos", BO, { set: { "schedule.owner": "bo" } })).status).toBe(200)
+    expect((await p.call("PATCH", "/v1/profiles/bos", BO, { set: { "start.command": "mine" } })).status).toBe(200)
+  }, 120_000)
+
+  test("one kept from before counts where its maker is an admin or that person, or an admin said it; else nothing runs", async () => {
+    const p = await plane("owner-kept", { people: people() })
+    const cron = async (name: string) => tomlRoot(p.file, await readCatalog(p.state)).profile(name).settings.schedule
+    await keepProfile(p.db, "by-admin", { ...RUNS, schedule: { ...RUNS.schedule, owner: "cy" } }, "ada")
+    await keepProfile(p.db, "by-self", { ...RUNS, schedule: { ...RUNS.schedule, owner: "bo" } }, "bo")
+    await keepProfile(p.db, "by-member", RUNS, "bo")
+    expect((await cron("by-admin"))?.owner).toBe("cy")
+    expect((await cron("by-self"))?.owner).toBe("bo")
+    expect(await cron("by-member")).toBeUndefined()
+    expect(await until(async () => (await p.call("GET", "/v1", null), p.said.some((line) => line.includes("by-member") && line.includes("schedule.owner"))))).toBe(true)
+    expect((await p.call("PATCH", "/v1/profiles/by-member", ADA, { set: { "schedule.owner": "cy" } })).status).toBe(200)
+    expect((await cron("by-member"))?.owner).toBe("cy")
+  }, 60_000)
+})
+
+describe("settings by the names they had before", () => {
+  test("are held to the same: a credential under its old name is no member's to set", async () => {
+    const p = await plane("old-names", { people: peopleOf({ ada: { admin: true }, bo: {} }) })
+    for (const [section, key] of [["modal", "aws_secret"], ["exe", "aws_profile"], ["models", "openai_secret"]] as const) {
+      const now = todaysName(`${section}.${key}`)
+      expect(now).not.toBe(`${section}.${key}`)
+      for (const [what, got] of [
+        ["settings", p.call("POST", "/v1/profiles", BO, { name: "x", settings: { [section]: { [key]: "s" } } })],
+        ["set", p.call("POST", "/v1/call", BO, { argv: ["profile", "add", "x", "--set", `${section}.${key}="s"`] })],
+      ] as const) {
+        const answer = await got
+        expect(answer.status >= 400 || answer.body.exit !== 0, `${what} ${section}.${key}`).toBe(true)
+        expect(JSON.stringify(answer.body), `${what} ${section}.${key}`).toContain("only an admin")
+      }
+    }
+    expect(await p.state.get("profile/x")).toBeNull()
+    // An admin's is kept under today's.
+    expect((await p.call("POST", "/v1/profiles", ADA, { name: "y", settings: { models: { openai_secret: "s" } } })).status).toBe(201)
+    expect(JSON.stringify(JSON.parse((await p.state.get("profile/y"))!).sections)).not.toContain("openai_secret")
+  }, 90_000)
+})
+
+describe("programs and delegated callers", () => {
+  test("see and touch their own profiles alone", async () => {
+    const { generateKeyPairSync, sign } = await import("node:crypto")
+    const pair = generateKeyPairSync("ed25519")
+    const ci = await testIssuer()
+    afterAll(() => ci.stop())
+    const p = await plane("own-profiles", { people: peopleOf({ ada: { admin: true }, bo: {} }) })
+    await keepProfile(p.db, "closed", { sandbox: { cpu: 3 }, access: { people: ["bo"] } })
+    await keepProfile(p.db, "jobs", { sandbox: { cpu: 3 }, auth: { also: [{ issuer: ci.origin, audience: "sbx-ci", person: "ci", require: { repository: "acme/app" } }], delegators: { pages: { public_key: pair.publicKey.export({ format: "jwk" }).x } } } })
+    const program = await ci.as("x", { aud: "sbx-ci", email: undefined, repository: "acme/app" })
+    const seconds = Math.floor(Date.now() / 1000)
+    const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url")
+    const text = `${b64({ alg: "EdDSA", typ: "JWT" })}.${b64({ iss: "pages", sub: "reader", person: "reader", aud: p.url(), profile: "jobs", iat: seconds, exp: seconds + 120 })}`
+    const delegated = { authorization: `Bearer ${text}.${sign(null, Buffer.from(text), pair.privateKey).toString("base64url")}` }
+    const ask = async (headers: Record<string, string>, argv: string[]) => (await (await fetch(`${p.url()}/v1/call`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ profile: "jobs", argv }) })).json()) as Record<string, any>
+    for (const [who, headers] of [["ci", program], ["reader", delegated]] as const) {
+      const listed = await ask(headers, ["profile", "ls", "--json"])
+      expect(listed.exit, `${who}: ${JSON.stringify(listed)}`).toBe(0)
+      expect((listed.document.profiles as Array<{ name: string }>).map((one) => one.name), who).toEqual(["jobs"])
+      const closed = await ask(headers, ["profile", "settings", "closed", "--json"])
+      expect(closed.exit, who).not.toBe(0)
+      expect((await ask(headers, ["profile", "settings", "jobs", "--json"])).exit, who).toBe(0)
+    }
+  }, 60_000)
+})
+
+describe("the setup code, tried by many", () => {
+  test("one account's wrong tries wait for that account alone", async () => {
+    const p = await plane("tries", {})
+    const code = await p.code()
+    let last = 0
+    for (let i = 0; i < 40 && last !== 429; i++) last = (await p.call("POST", "/v1/claim", "eve@example.com", { code: "wrong" })).status
+    expect(last).toBe(429)
+    expect((await p.call("POST", "/v1/claim", "eve@example.com", { code })).status).toBe(429)
+    expect((await p.call("POST", "/v1/claim", ADA, { code })).status).toBe(200)
+  }, 60_000)
+})
+
+describe("a name a closed profile had", () => {
+  test("is not for someone it was not open to: what is kept under it would be theirs", async () => {
+    const p = await plane("name-again", { people: peopleOf({ ada: { admin: true }, bo: {}, cy: {} }) })
+    for (const name of ["shut", "all", "moved"]) expect((await p.call("POST", "/v1/profiles", ADA, { name, repo: "acme/a", ...(name === "all" ? {} : { settings: { access: { people: ["cy"] } } }) })).status).toBe(201)
+    for (const name of ["shut", "all"]) expect((await p.call("DELETE", `/v1/profiles/${name}`, ADA)).status).toBe(200)
+    expect((await p.call("POST", "/v1/profiles/moved/rename", ADA, { name: "elsewhere" })).status).toBe(200)
+    for (const name of ["shut", "moved"]) {
+      const made = await p.call("POST", "/v1/profiles", BO, { name })
+      expect([made.status >= 400, made.body.error], name).toEqual([true, expect.stringContaining("kept under that name")])
+    }
+    expect((await p.call("POST", "/v1/profiles", BO, { name: "mine" })).status).toBe(201)
+    expect((await p.call("POST", "/v1/profiles/mine/rename", BO, { name: "shut" })).status).toBeGreaterThanOrEqual(400)
+    // One that was everyone's is anyone's again; one of those it was open to, or an admin, may.
+    expect((await p.call("POST", "/v1/profiles", BO, { name: "all" })).status).toBe(201)
+    expect((await p.call("POST", "/v1/profiles", "cy@example.com", { name: "shut" })).status).toBe(201)
+    expect((await p.call("POST", "/v1/profiles", ADA, { name: "moved" })).status).toBe(201)
+  }, 120_000)
+})
+
+describe("the gateway's sessions and ways in, on a control plane", () => {
+  test("a way in that this control plane carries ends when its person is taken off, or the profile is not open to them", async () => {
+    // A sandbox's port, and an sbx that finds a way in to it and holds it.
+    const port = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request, server) => (server.upgrade(request) ? undefined : new Response("no")), websocket: { message: (socket, message) => void socket.send(message) } })
+    afterAll(() => port.stop(true))
+    const stub = join(TMP, "holds.ts")
+    writeFileSync(stub, `if (process.argv.includes("_connect")) {\n  console.log(JSON.stringify({ url: "http://127.0.0.1:${port.port}", token: "t", held: true }))\n  setInterval(() => {}, 1000)\n} else {\n  process.env.SBX_CONFIG_DIR = ${JSON.stringify(join(TMP, "carried"))}\n  await import(${JSON.stringify(CLI)})\n}\n`)
+    const p = await plane("carried", { people: peopleOf({ ada: { admin: true }, bo: {}, cy: {} }), self: [process.execPath, stub], freshMs: 60_000 })
+    expect(await p.call("POST", "/v1/profiles", ADA, { name: "carry", repo: "acme/a" })).toMatchObject({ status: 201 })
+    const open = async (who: string) => {
+      const made = await p.call("POST", "/v1/connect", who, { profile: "carry", instance: "i-1", port: 22 })
+      expect(made.status, JSON.stringify(made.body)).toBe(200)
+      const socket = new WebSocket(`${p.url().replace("http", "ws")}${made.body.carry}`, { headers: { authorization: `Bearer ${made.body.token}` } } as unknown as string[])
+      const seen = { closed: false, back: 0 }
+      socket.onclose = () => void (seen.closed = true)
+      socket.onmessage = () => void seen.back++
+      await new Promise((ready) => (socket.onopen = ready))
+      socket.send("hello")
+      expect(await until(() => seen.back > 0)).toBe(true)
+      return seen
+    }
+    const [ada, bo, cy] = [await open(ADA), await open(BO), await open("cy@example.com")]
+    await p.call("DELETE", "/v1/team/cy", ADA)
+    expect(await until(() => cy.closed)).toBe(true)
+    expect([ada.closed, bo.closed]).toEqual([false, false])
+    await p.call("PATCH", "/v1/profiles/carry", ADA, { set: { "access.people": ["ada"] } })
+    expect(await until(() => bo.closed)).toBe(true)
+    expect(ada.closed).toBe(false)
+  }, 90_000)
+
+  /** A session as the gateway signs one, for whoever signed in to this host up to twelve hours ago. */
+  const session = (key: string, value: Record<string, unknown>) => {
+    const body = Buffer.from(JSON.stringify(value)).toString("base64url")
+    return `__Host-sbx-session=${body}.${createHmac("sha256", Buffer.from(key, "base64url")).update(body).digest().toString("base64url")}`
+  }
+  test("end with the person's place on the team, and with the profile's being open to them", async () => {
+    const p = await plane("gateway", { people: peopleOf({ ada: { admin: true }, bo: {}, cy: {} }) })
+    await keepProfile(p.db, "web", { gateway: { enabled: true, domain: "gw.example.com", client_id: "sbx-web" }, sandbox: { ports: [{ name: "web", port: 3000 }] } })
+    const host = "nothing.gw.example.com"
+    const open = async (person: string) => {
+      const { readFileSync } = await import("node:fs")
+      const key = readFileSync(join(STATE_DIR, "gateway.key"), "utf8").trim()
+      return fetch(`${p.url()}/`, { redirect: "manual", headers: { host, accept: "application/json", cookie: session(key, { p: person, pr: "web", e: `${person}@example.com`, a: false, h: host, x: Math.floor(Date.now() / 1000) + 3600 }) } })
+    }
+    mkdirSync(STATE_DIR, { recursive: true })
+    writeFileSync(join(STATE_DIR, "gateway.key"), `${Buffer.alloc(32, 9).toString("base64url")}\n`)
+    // Someone there: on to the sandbox, of which there is none.
+    expect((await open("cy")).status).toBe(404)
+    await p.call("DELETE", "/v1/team/cy", ADA)
+    expect((await open("cy")).status).toBe(403)
+    expect((await open("bo")).status).toBe(404)
+    await p.call("PATCH", "/v1/profiles/web", ADA, { set: { "access.people": ["ada"] } })
+    expect((await open("bo")).status).toBe(403)
+  }, 90_000)
 })

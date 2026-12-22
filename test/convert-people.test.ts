@@ -61,7 +61,8 @@ describe("what the team becomes", () => {
     expect(made.notes.join("\n")).toContain("bo is an admin by every email now")
     // Only the profile that named people changes; programs and delegators are none.
     expect(Object.keys(made.profiles)).toEqual(["infra"])
-    expect(made.profiles.infra!.sections).toEqual({ sandbox: { cpu: 4 }, access: { people: ["ada"] } })
+    // What it said by email stays beside it: an older sbx, put back, reads that.
+    expect(made.profiles.infra!.sections).toEqual({ ...PROFILES.infra, access: { people: ["ada"] } })
     for (const email of ["ada.l@example.com", "e2e-roles@example.com"]) expect(() => whoIs(made.people, email), email).toThrow("taken off")
   })
 
@@ -91,7 +92,14 @@ describe("what the team becomes", () => {
     expect(convert({ ...base, profiles: { x: { auth: { allow: ["cy@example.com"] } } } }).profiles.x!.people).toEqual(["ada", "bo", "cy"])
     expect(convert({ ...base, profiles: { x: { auth: { allow: ["cy@example.com"], admins: [] } } } }).profiles.x!.people).toEqual(["cy"])
     // With admins only it was everyone's, and is.
-    expect(convert({ ...base, profiles: { x: { auth: { admins: ["cy@example.com"] } } } }).profiles.x!.people).toBeUndefined()
+    const everyones = convert({ ...base, profiles: { x: { sandbox: { cpu: 1 }, auth: { admins: ["cy@example.com"] } } } }).profiles.x!
+    expect(everyones.people).toBeUndefined()
+    expect(everyones.sections).toEqual({ sandbox: { cpu: 1 } })
+    // A list with no one in it was the admins' alone, never everyone's.
+    expect(convert({ ...base, profiles: { x: { auth: { allow: [] } } } }).profiles.x!.people).toEqual(["ada", "bo"])
+    expect(convert({ ...base, profiles: { x: { auth: { allow: [], admins: ["cy@example.com"] } } } }).profiles.x!.people).toEqual(["cy"])
+    expect(() => convert({ ...base, profiles: { x: { auth: { allow: [], admins: [] } } } })).toThrow("open to nobody")
+    expect(() => convert({ ...base, profiles: { x: { auth: { allow: "ada@example.com" } } } })).toThrow("not a list")
     expect(() => convert({ team: { "cy@example.com": member() }, auth: {}, profiles: {}, at: AT })).toThrow("nobody would be an admin")
   })
 })
@@ -114,7 +122,7 @@ describe("done once, in the database", () => {
     expect(await state.list("")).toEqual(before)
     expect(await convertPeople(state, FILE)).toBeDefined()
     expect(Object.keys((await people(state)).people)).toEqual(["ada", "bo", "cy", "e2etest"])
-    expect(await infra(state)).toEqual({ sandbox: { cpu: 4 }, access: { people: ["ada"] } })
+    expect(await infra(state)).toEqual({ ...PROFILES.infra, access: { people: ["ada"] } })
     expect(await state.get("control/team")).toBe(JSON.stringify(TEAM))
     const log = await readTeamLog(state, "defaults")
     expect(log.map((one) => one.setting).sort()).toEqual(["(profile infra) access.people", "(team) made into people"])
@@ -125,7 +133,7 @@ describe("done once, in the database", () => {
   })
 
   test("stopped after any write, in a store that has no transactions, nobody signs in and the next start finishes it", async () => {
-    for (const stopAt of [1, 2]) {
+    for (const stopAt of [1, 2, 3, 4, 5]) {
       const state = await seeded(`stopped-${stopAt}`)
       let writes = 0
       const { transactWrite: _, ...plain } = state
@@ -137,6 +145,8 @@ describe("done once, in the database", () => {
       // No people yet: no one is let in, and a profile that was some people's never is everyone's.
       expect(await state.get(PEOPLE_KEY)).toBeNull()
       const now = await infra(state)
+      // What it is going to do is written down before any of it is done.
+      if (stopAt > 2) expect((await readTeamLog(state, "defaults")).map((one) => one.setting)).toContain("(team) made into people")
       expect(Boolean(now.access?.people?.length || now.auth?.allow?.length), JSON.stringify(now)).toBe(true)
       expect(await convertPeople(plain, FILE)).toBeDefined()
       expect((await people(state)).people.ada).toBeDefined()
@@ -156,6 +166,61 @@ describe("done once, in the database", () => {
     expect(said.map((one) => one.code), JSON.stringify(said)).toEqual([0, 0, 0])
     expect(said.filter((one) => one.out === "did it")).toHaveLength(1)
     expect((await readTeamLog(state, "defaults")).filter((one) => one.setting === "(team) made into people")).toHaveLength(1)
+  })
+
+  test("a hundred keys at once where the store can; more, or in one that can't, one after another", async () => {
+    const state = await seeded("many")
+    for (let i = 0; i < 60; i++) await state.put(`profile/p${i}`, JSON.stringify({ sections: PROFILES.infra, by: "ada", at: AT }))
+    const sizes: number[] = []
+    const counted: StateProvider = { ...state, transactWrite: async (ops) => (sizes.push(ops.length), state.transactWrite!(ops)) }
+    expect(await convertPeople(counted, FILE)).toBeDefined()
+    // 61 profiles, their 61 entries and more: too many for one.
+    expect(sizes).toEqual([])
+    const fewer = await seeded("fewer")
+    for (let i = 0; i < 40; i++) await fewer.put(`profile/p${i}`, JSON.stringify({ sections: PROFILES.infra, by: "ada", at: AT }))
+    expect(await convertPeople({ ...fewer, transactWrite: async (ops) => (sizes.push(ops.length), fewer.transactWrite!(ops)) }, FILE)).toBeDefined()
+    expect(sizes).toHaveLength(1)
+    expect(sizes[0]).toBeGreaterThan(25)
+    expect(sizes[0]).toBeLessThanOrEqual(100)
+  })
+
+  test("a team an older sbx changed since stops it, naming what, until it is said which counts", async () => {
+    const changes: Array<[string, (state: StateProvider) => Promise<unknown>, string]> = [
+      ["people", (state) => state.put("control/team", JSON.stringify({ ...TEAM, "dee@example.com": member() })), "its people"],
+      ["profile", (state) => state.put("profile/infra", JSON.stringify({ sections: { ...PROFILES.infra, access: { people: ["ada"] }, auth: { allow: ["ada@example.com", "cy@example.com"] } }, by: "ada", at: AT })), "profile infra"],
+    ]
+    for (const [what, change, said] of changes) {
+      const state = await seeded(`changed-${what}`)
+      await convertPeople(state, FILE)
+      expect(await convertPeople(state, FILE)).toBeUndefined()
+      await change(state)
+      const before = await state.list("")
+      const stopped = await convertPeople(state, FILE).catch((cause) => cause)
+      expect(stopped, what).toBeInstanceOf(ConvertStopped)
+      expect(stopped.message).toContain(said)
+      expect(stopped.message).toContain("--keep")
+      expect((await convertPeople(state, FILE, { again: true, dryRun: true }))!.people.version).toBe(1)
+      expect(await state.list("")).toEqual(before)
+      // Made anew from it, or left as it is; then there is nothing more to say.
+      const other = await seeded(`changed-${what}-kept`)
+      await convertPeople(other, FILE)
+      await change(other)
+      expect(await convertPeople(other, FILE, { keep: true })).toBeUndefined()
+      expect(Object.keys((await people(other)).people)).toEqual(["ada", "bo", "cy", "e2etest"])
+      expect(await convertPeople(other, FILE)).toBeUndefined()
+      expect(await convertPeople(state, FILE, { again: true })).toBeDefined()
+      if (what === "people") expect((await people(state)).people.dee).toBeDefined()
+      else expect((await infra(state)).access).toEqual({ people: ["ada", "bo", "cy"] })
+      expect(await convertPeople(state, FILE)).toBeUndefined()
+    }
+  })
+
+  test("what is changed here, by person, is no change of that team's", async () => {
+    const state = await seeded("changed-here")
+    await convertPeople(state, FILE)
+    await state.put("profile/infra", JSON.stringify({ sections: { sandbox: { cpu: 4 } }, by: "ada", at: AT }))
+    await state.put(PEOPLE_KEY, JSON.stringify({ ...(await people(state)), domain: "example.org" }))
+    expect(await convertPeople(state, FILE)).toBeUndefined()
   })
 
   test("nothing kept and nobody named: nothing to do, and the setup code is what comes next", async () => {
@@ -178,7 +243,8 @@ describe("when `sbx serve` starts", () => {
   test("it converts, says what it made, and says that the file's admins are not read any more", async () => {
     const one = await start("whole", await seeded("serve-whole"), '["ada@example.com"]')
     expect(await one.root()).toBeDefined()
-    expect(one.said.join("\n")).toContain("made the team into people: ada (admin): ada@example.com")
+    // Each person by each address, and whether they are an admin: one whose admin was only the file's is seen.
+    for (const line of ["ada@example.com is ada, an admin", "bo.b@home.example is bo, an admin", "cy@example.com is cy, not an admin", "ada.l@example.com stays taken off ada", "e2e-roles@example.com is e2etest, taken off"]) expect(one.said.join("\n")).toContain(line)
     expect(one.said.join("\n")).toContain("admins in")
   })
 
@@ -193,6 +259,10 @@ describe("when `sbx serve` starts", () => {
     mkdirSync(ENV.SBX_STATE_DIR, { recursive: true })
     const sbx = (...args: string[]) => Bun.spawnSync([process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts"), "team", "convert", ...args, "--json"], { env: { ...process.env, SBX_CONFIG_DIR: one.dir }, stdout: "pipe", stderr: "pipe" })
     expect(sbx("--dry-run").stderr.toString()).toContain("--same bo@corp.example=bo")
+    // Looked at on that machine meanwhile, the team is not an empty one.
+    const listed = Bun.spawnSync([process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts"), "team", "ls"], { env: { ...process.env, SBX_CONFIG_DIR: one.dir }, stdout: "pipe", stderr: "pipe" })
+    expect(listed.exitCode).toBe(1)
+    expect(listed.stderr.toString()).toContain("`sbx team convert`")
     const dry = sbx("--dry-run", "--same", "bo@corp.example=bo")
     expect(dry.exitCode, dry.stderr.toString()).toBe(0)
     expect(JSON.parse(dry.stdout.toString())).toMatchObject({ converted: false, dryRun: true, profiles: { infra: { people: ["ada"] } } })

@@ -90,6 +90,13 @@ describe("delegated Ed25519 auth & TOML config", () => {
     expect(() => verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], nameOf })).toThrow(DelegationRefused)
     expect(verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], nameOf: () => undefined })!.identity.person).toBe("alice")
 
+    // By the account a name makes, too: 1ada is ada's; and one that is only cut or dotted is its own.
+    const as = (person: string, taken: string[]) => () => verifyDelegatedToken(signJwt(pemPriv, { iss: "pages", sub: "u", person, aud: "https://agents.sbx.test", profile: "agents", exp: nowSec + 60 }), delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], nameOf: (name) => (taken.includes(name) ? name : undefined) })!.identity.person
+    for (const taken of [["ada"], []]) expect(as("1ada", taken), String(taken)).toThrow(DelegationRefused)
+    expect(as("ada.l", ["ada-l"])).toThrow("ada-l, as its account")
+    const page = `p-page_${"a1".repeat(16)}`
+    expect(as(page, ["ada"])()).toBe(page)
+
     const rawToken = signJwt(pemPriv, {
       iss: "custom-iss",
       sub: "svc-page",

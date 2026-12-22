@@ -126,7 +126,13 @@ describe("the OpenID Connect auth provider", () => {
     // Taken off, as a person or one email of theirs.
     expect(await refused(as("eve@example.com"))).toContain("it was taken off its team")
     expect(await refused(as("old@example.com"))).toContain("it was taken off its team")
-    expect(await refused(auth.verify(await token(key, claims({ sub: "not verified", email_verified: false }))))).toBe(`ada@example.com is not verified at ${ISSUER}`)
+    // Only an email the issuer says is verified: missing, or anything but true, is no one's word for it.
+    for (const said of [false, "false", "no", 0, null, undefined]) expect(await refused(auth.verify(await token(key, claims({ sub: `said ${String(said)}`, email_verified: said })))), String(said)).toContain("is not verified at")
+    // A letter that folds to another (a Kelvin sign to k) is not that letter: no one else's address.
+    const folded = oidc({ issuer: ISSUER, clientId: "sbx", people: peopleOf({ kay: {} }, { domain: "k.example.com" }), fetch: from.fetch, now: () => NOW })
+    for (const email of ["\u212Aay@example.com", "x@\u212A.example.com"]) expect(await refused(folded.verify(await token(key, claims({ sub: email, email })))), email).toContain("ASCII")
+    // Nor is a name every object has someone who is there.
+    for (const name of ["constructor", "__proto__", "toString"]) expect([auth.knows!(name), auth.nameOf!(name), auth.emailsOf!(name)], name).toEqual([false, undefined, []])
     // The same where a sign-in made here is taken again (MCP clients' tokens): admit.
     expect(auth.admit!({ email: "bo@example.com", subject: "s" })).toMatchObject({ person: "robert", admin: false })
     expect(() => auth.admit!({ email: "eve@example.com", subject: "s" })).toThrow("taken off")
@@ -152,7 +158,7 @@ describe("the OpenID Connect auth provider", () => {
     await expect(auth.verify(await token(key, claims()))).rejects.toThrow(Unclaimed)
     expect(await auth.signsIn!(await token(key, claims()))).toEqual({ email: "ada@example.com", subject: "user-1" })
     // Not said to be verified, or said not to be: not enough to be the first admin.
-    expect(await refused(auth.signsIn!(await token(key, claims({ email_verified: undefined }))))).toContain("does not say that ada@example.com is verified")
+    expect(await refused(auth.signsIn!(await token(key, claims({ email_verified: undefined }))))).toContain("says nothing of it")
     expect(await refused(auth.signsIn!(await token(key, claims({ email_verified: false }))))).toContain("is not verified")
     expect(await refused(auth.signsIn!(await token(key, claims({ aud: "other-app" }))))).toContain("not for this profile's client")
   })
