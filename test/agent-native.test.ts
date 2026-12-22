@@ -249,11 +249,10 @@ describe("the CLI, as an agent runs it", () => {
   const write = (text: string) => writeFileSync(join(config, "config.toml"), text)
   const GOOD = 'default_profile = "work"\n\n[profiles.work.modal]\nprofile = "m"\n\n[profiles.work.ssh]\nenabled = true\n\n[profiles.work.sandbox]\nrepo = "acme/app"\n'
   write(GOOD)
+  const env = { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: config, SBX_STATE_DIR: join(home, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx" }
+  const exitOf = (...args: string[]) => Bun.spawn([process.execPath, join(SRC, "cli.ts"), ...args], { cwd: home, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited
   const sbx = (...args: string[]) => {
-    const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], {
-      cwd: home, encoding: "utf8",
-      env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: config, SBX_STATE_DIR: join(home, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx" },
-    })
+    const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], { cwd: home, encoding: "utf8", env })
     return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: <T = any>(): T => JSON.parse(r.stdout) as T }
   }
 
@@ -587,11 +586,16 @@ describe("the CLI, as an agent runs it", () => {
     expect([ls.code, ls.stderr]).toEqual([2, expect.stringContaining("sbx: ls takes no --provider")])
   })
 
-  test("--help on a command says how that command is used", () => {
+  test("--help on a command says how that command is used", async () => {
     expect(sbx("profile", "settings", "--help").stdout).toBe("usage: sbx profile settings NAME [--json]\n  every setting, where it comes from, and which are yours to change\n")
     expect(sbx("up", "-h").stdout).toStartWith("usage: sbx up NAME [--repo URL]")
     expect(sbx("profile", "--help").stdout).toContain("  profile set NAME SECTION.KEY VALUE [--team] [--json]")
-    for (const c of COMMANDS) expect(sbx(...c.name.split(" "), "--help").code, c.name).toBe(0)
+    // Every command, a few at a time: one after another they take longer than a test may.
+    const waiting = [...COMMANDS]
+    const helped = async () => {
+      for (let c = waiting.shift(); c; c = waiting.shift()) expect(await exitOf(...c.name.split(" "), "--help"), c.name).toBe(0)
+    }
+    await Promise.all(Array.from({ length: 8 }, helped))
     // A plugin's command too, without running it.
     const plugin = (JSON.parse(sbx("commands", "--json").stdout).pluginCommands as Array<{ name: string; summary: string }>)[0]!
     const help = sbx(...plugin.name.split(" "), "--help")
