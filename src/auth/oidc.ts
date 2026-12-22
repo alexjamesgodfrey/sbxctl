@@ -234,9 +234,10 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     const { email, verified: said, claims } = await by.identify(token, accessToken)
     if (by.person === undefined) {
       if (!email) throw new Error("your sign-in names no email, which is how this control plane knows its people (sign in again with the scope email: `sbx login`)")
-      if (said === false || said === "false") throw new Error(`${email} is not verified at ${by.issuer}`)
+      // Said, and said to be so: a claim that is missing, or anything but true, is no one's word for it.
+      if (said !== true && said !== "true") throw new Error(`${email} is not verified at ${by.issuer}${said === undefined ? " (its sign-in says nothing of it: email_verified)" : ""}`)
     }
-    return { by, email, claims, verified: said === true || said === "true", subject: `${by.issuer === issuer ? "" : `${by.issuer}#`}${String(claims.sub ?? email)}` }
+    return { by, email, claims, subject: `${by.issuer === issuer ? "" : `${by.issuer}#`}${String(claims.sub ?? email)}` }
   }
 
   /** Who each token was found to be, until it ends: the issuer is not asked about every request. */
@@ -265,7 +266,6 @@ export const oidc = (options: OidcOptions): AuthProvider => {
   const signsIn: AuthProvider["signsIn"] = async (token, more = {}) => {
     const who = await verified(token, more.accessToken)
     if (who.by.person !== undefined || !who.email) throw new Error("that is a program's sign-in, not a person's")
-    if (!who.verified) throw new Error(`${who.by.issuer} does not say that ${who.email} is verified, which the first admin's email has to be`)
     return { email: who.email, subject: who.subject }
   }
 
@@ -388,7 +388,7 @@ export const oidc = (options: OidcOptions): AuthProvider => {
         }
       }
     }
-    return { email: email.trim().toLowerCase(), verified, claims }
+    return { email: normalEmail(email), verified, claims }
   }
 
   return { issuer, identify }

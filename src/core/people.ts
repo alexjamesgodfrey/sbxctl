@@ -48,22 +48,29 @@ export interface People {
   readonly domain?: string
 }
 
-export const EMAIL_RE = /^[^\s@*?]{1,100}@[^\s@*?]{1,100}\.[^\s@*?]{1,50}$/
+/** ASCII alone: another letter that folds to one of its (a Kelvin sign to k) would be someone else's address. */
+export const EMAIL_RE = /^(?=[\x21-\x7e]+$)[^\s@*?]{1,100}@[^\s@*?]{1,100}\.[^\s@*?]{1,50}$/
 /** A name a new person may be given. */
 export const PERSON_RE = /^[a-z][a-z0-9_-]{0,31}$/
 /** A name someone may have: also one that an email starting with an underscore once gave. */
 const KEPT_NAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/
 export const DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/
-const RESERVED = new Set(["root", "cron"])
+const RESERVED = new Set(["root", "cron", "__proto__"])
 
 export const NAME_RULE = "lowercase letters, digits, - and _, starting with a letter, 32 at most (not root or cron)"
 export const isPersonName = (name: string): boolean => PERSON_RE.test(name) && !RESERVED.has(name)
-export const normalEmail = (given: string): string => given.trim().toLowerCase()
+export const normalEmail = (given: string): string => given.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase())
 
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 
 /** The record is there and can't be used: nobody is signed in by it, and nobody is taken to be missing. */
 export class PeopleUnreadable extends Error {}
+
+/** The entry of this name, there now or not: only one of its own, never what every object has ("constructor"). */
+export const personOfName = (all: People | undefined, name: string): Person | undefined => (all && Object.hasOwn(all.people, name) ? all.people[name] : undefined)
+
+/** Whether a name is an admin's who is there now. */
+export const isAdmin = (all: People | undefined, name: string): boolean => ((one) => one !== undefined && !one.removed && one.admin)(personOfName(all, name))
 
 /** The active people: those not taken off. */
 export const activePeople = (all: People): Array<[string, Person]> => Object.entries(all.people).filter(([, one]) => !one.removed)
@@ -82,7 +89,7 @@ export const peopleProblem = (all: People): string | undefined => {
       const other = emails.get(email)
       if (other !== undefined) return `${email} is both ${other}'s and ${name}'s`
       emails.set(email, name)
-      if (email in all.removedEmails) return `${email} is ${name}'s and also taken off`
+      if (Object.hasOwn(all.removedEmails, email)) return `${email} is ${name}'s and also taken off`
     }
   }
   const former = formerNames(all)
@@ -128,12 +135,12 @@ export const holderOf = (all: People, email: string): [string, Person] | undefin
 export const personNamed = (all: People, given: string): string | undefined => {
   const text = given.trim()
   const name = text.includes("@") ? holderOf(all, normalEmail(text))?.[0] : text
-  return name !== undefined && all.people[name] && !all.people[name]!.removed ? name : undefined
+  return name !== undefined && isActive(all, name) ? name : undefined
 }
 
 /** Why a name can't be given to someone new, or undefined when it can. `programs`: names of what signs in and is no person. */
 export const nameTaken = (all: People, name: string, programs: ReadonlyArray<string> = []): string | undefined => {
-  const has = all.people[name]
+  const has = personOfName(all, name)
   if (has && !has.removed) return `${name} is ${has.emails.join(" and ")} already`
   if (has) return `${name} is someone who was taken off (${has.emails.join(", ") || "no email"}), and what they made is still under that name`
   const into = Object.entries(all.people).find(([, one]) => one.formerly?.includes(name))
@@ -163,24 +170,25 @@ export class Unclaimed extends Error {
 export const whoIs = (all: People | undefined, given: string): { readonly person: string; readonly admin: boolean } => {
   if (!all) throw new Unclaimed()
   const email = normalEmail(given)
+  if (!EMAIL_RE.test(email)) throw new Error(`${JSON.stringify(given)} is not an email this control plane takes (letters of ASCII alone)`)
   const held = holderOf(all, email)
   if (held && !held[1].removed) return { person: held[0], admin: held[1].admin }
-  if (held || email in all.removedEmails) throw new Error(`${email} may not use this control plane: it was taken off its team, and an admin lets it in again (\`sbx team add\`, or \`sbx team email add\` for someone who is there)`)
+  if (held || Object.hasOwn(all.removedEmails, email)) throw new Error(`${email} may not use this control plane: it was taken off its team, and an admin lets it in again (\`sbx team add\`, or \`sbx team email add\` for someone who is there)`)
   if (all.domain !== undefined && email.endsWith(`@${all.domain}`)) throw new MayJoin(email)
   throw new Error(`${email} may not use this control plane: an admin adds you to its team (\`sbx team add ${email}\`, or \`sbx team email add NAME ${email}\` when you are there by another email)`)
 }
 
 /** The emails of someone who is there now. */
 export const emailsOf = (all: People | undefined, person: string): string[] => {
-  const one = all?.people[person]
+  const one = personOfName(all, person)
   return one && !one.removed ? [...one.emails].sort() : []
 }
 
 /** Whether a name is someone's who is there now. */
-export const isActive = (all: People | undefined, person: string): boolean => Boolean(all?.people[person] && !all.people[person]!.removed)
+export const isActive = (all: People | undefined, person: string): boolean => ((one) => one !== undefined && !one.removed)(personOfName(all, person))
 
 /** Whether a name was someone's here and is not now: taken off, or merged into another's. */
-export const isGone = (all: People | undefined, person: string): boolean => Boolean(all && (all.people[person]?.removed || formerNames(all).has(person)))
+export const isGone = (all: People | undefined, person: string): boolean => Boolean(all && (personOfName(all, person)?.removed || formerNames(all).has(person)))
 
 /** The name a new person gets from their email, when it gives one that may be given. */
 export const nameFrom = (email: string): string | undefined => {

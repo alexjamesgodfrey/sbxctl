@@ -25,6 +25,7 @@ import type { ProfileConfig } from "./config.ts"
 import type { McpServer } from "./plugin.ts"
 import { currentRequestContext, envOf } from "./context.ts"
 import { duration, say } from "./host.ts"
+import { accountOf } from "./names.ts"
 import { fail, SbxError } from "./provider.ts"
 import { stateStore, type StateProvider, type StateWriteOp } from "./state-provider.ts"
 import type { Sandbox, Store } from "./state.ts"
@@ -33,11 +34,7 @@ import type { Sandbox, Store } from "./state.ts"
 export const me = (): string => envOf("SBX_USER") || userInfo().username
 
 /** A person's account name inside sandboxes (a Linux user name): `me()` made fit for one. */
-export const account = (who: string = me()): string => {
-  let name = who.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z_]+/, "").slice(0, 32)
-  if (!name || name === "root") name = `u-${name || "person"}`
-  return name
-}
+export const account = (who: string = me()): string => accountOf(who)
 
 export const canonicalOwner = (who: string): string => who.trim().toLowerCase()
 

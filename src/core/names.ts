@@ -26,3 +26,10 @@ export const fitName = (name: string, max: number): string => {
   const hash = createHash("sha256").update(name).digest("hex").slice(0, 8)
   return `${name.slice(0, max - hash.length - 1).replace(/[-_.]+$/, "")}-${hash}`
 }
+
+/** A person's account in sandboxes (a Linux user name), made of their name (core/shared.ts, `account`). */
+export const accountOf = (who: string): string => {
+  let name = who.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z_]+/, "").slice(0, 32)
+  if (!name || name === "root") name = `u-${name || "person"}`
+  return name
+}

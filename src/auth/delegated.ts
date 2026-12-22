@@ -1,6 +1,7 @@
 import { createPublicKey, verify, type KeyObject } from "node:crypto"
 import { personOf, type DelegatorConfig, type Identity } from "../core/auth.ts"
 import { DelegationRefused } from "../core/delegation.ts"
+import { accountOf } from "../core/names.ts"
 
 export interface DelegatedVerification {
   readonly identity: Identity
@@ -153,10 +154,16 @@ export const verifyDelegatedToken = (
   if (!PERSON_RE.test(person) || person === "root" || person === "cron") {
     throw new Error(`delegated token has invalid person ${JSON.stringify(person)}`)
   }
+  // Everything of theirs goes by the account their name makes (cut to 32 characters, a dot as a
+  // dash). One whose start is taken away is another name (`1ada` makes ada's), and is refused.
+  const theirs = accountOf(person)
+  if (!/^[a-z_]/.test(person)) {
+    throw new DelegationRefused(`delegator ${delegatorName} names its caller ${person}, whose account in sandboxes would be ${theirs}: a caller's name starts with a letter`)
+  }
   // A delegator acts for its own callers, never as one of the profile's people: their name would
   // be theirs in sandboxes (whose credentials are loaded by it).
-  if (options.nameOf?.(person) !== undefined) {
-    throw new DelegationRefused(`delegator ${delegatorName} names its caller ${person}, which is or was a person's name on this control plane: a delegator names its own people (person), never the team's`)
+  if (options.nameOf?.(theirs) !== undefined) {
+    throw new DelegationRefused(`delegator ${delegatorName} names its caller ${person}, which is or was a person's name on this control plane${theirs === person ? "" : ` (${theirs}, as its account)`}: a delegator names its own people (person), never the team's`)
   }
 
   const requestContext = sanitizeRequestContext(claims.context, "token context")
