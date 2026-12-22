@@ -271,6 +271,7 @@ export async function configuration(el, listing, name, reload, ctx, view) {
     content.innerHTML = `<div class="card summary">
       <div class="row spread"><div class="row">${icon("box")}<h2>${esc(profile)}</h2>
       ${profile === listing.defaultProfile ? '<span class="badge">Default</span>' : ""}
+      ${info?.access ? `<span class="badge${info.open ? "" : " warn"}" title="access.people">Open to ${esc(info.access.join(", "))}${info.open ? "" : ", not to you"}</span>` : ""}
       <span class="muted">${made ? "Created by " + esc(made) : "Config file"}</span></div>
       <div class="row"><button class="btn" id="changes">${icon("history")} History</button>
       ${made && (data.admin || entries.some((e) => e.scope === "profile")) ? `<button class="btn" id="rename">Rename</button><button class="btn btn-ghost" id="delete">${icon("trash-2")} Remove</button>` : ""}</div></div>

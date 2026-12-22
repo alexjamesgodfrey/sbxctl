@@ -42,6 +42,10 @@ p,small {font-size:0.8125rem;color:var(--muted);margin:0;overflow-wrap:anywhere}
 section {margin:22px 0;padding:14px 13px;gap:12px;background:var(--muted-bg);border:1px solid var(--line);border-radius:var(--ui-radius)}
 section div {min-width:0}
 section small {display:block;font-size:0.75rem;margin-top:2px}
+label {display:block;font-size:0.8125rem;font-weight:500;margin:0 0 14px}
+label small {display:block;font-weight:400;font-size:0.75rem;margin-top:4px}
+input {display:block;width:100%;margin-top:6px;padding:9px 11px;font:0.875rem var(--ui-font-mono);color:var(--ink);background:var(--surface);border:1px solid var(--input);border-radius:var(--ui-radius)}
+input:focus-visible {border-color:var(--ring-border);outline:3px solid var(--ring)}
 button,a {justify-content:center;text-decoration:none;width:100%;cursor:pointer;font:500 0.875rem var(--ui-font-sans);background:var(--primary);color:var(--primary-fg);border:1px solid var(--primary);padding:10px 14px;border-radius:var(--ui-radius);transition:opacity .12s ease}
 button:hover,a:hover {opacity:.88}
 button:focus-visible,a:focus-visible {border-color:var(--ring-border);outline:3px solid var(--ring)}
@@ -67,6 +71,10 @@ output {display:block;text-align:center;font:600 22px var(--ui-font-mono);letter
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12a10 10 0 0 1 18-6M22 12v3M5 18c1-2 1-4 1-6a6 6 0 1 1 12 0c0 3 0 5 1 7M8 21c2-4 2-6 2-9a2 2 0 0 1 4 0c0 4 0 6-2 10M16 18l.5 3"/></svg>
     <div><strong>OpenID Connect</strong><small>__ISSUER__</small></div>
   </section>
+  <div id="setup" hidden>
+    <label>Setup code<input id="setup-code" type="password" autocomplete="off" spellcheck="false"><small>This control plane has no one on its team yet. The code is in its log, and makes you its first admin.</small></label>
+    <label>Your name in sandboxes (optional)<input id="setup-name" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="from your email"></label>
+  </div>
   <p id="error" role="alert"></p>
   <button id="login">Sign in with SSO <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
   <div id="pending" hidden aria-live="polite">
@@ -81,14 +89,22 @@ output {display:block;text-align:center;font:600 22px var(--ui-font-mono);letter
 const savedTheme = localStorage.getItem("sbx-dashboard-theme")
 if (savedTheme === "dark" || savedTheme === "light") document.documentElement.style.colorScheme = savedTheme
 const $ = id => document.getElementById(id)
-async function post(path) {
-  const response = await fetch(($("login").dataset.native ? "/dashboard" : "") + path, { method:"POST", headers:{"content-type":"application/json"}, body:"{}" })
+const unclaimed = $("login").dataset.unclaimed === "true"
+$("setup").hidden = !unclaimed
+async function post(path, body = {}) {
+  const response = await fetch(($("login").dataset.native ? "/dashboard" : "") + path, { method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body) })
   const result = await response.json()
   if (!response.ok) throw Error(response.status === 401 ? "Sign-in expired. Try again." : result.error)
   return result
 }
 $("reset").onclick = () => location.reload()
 $("login").onclick = async () => {
+  const setup = unclaimed ? { code:$("setup-code").value.trim(), name:$("setup-name").value.trim() } : {}
+  if (unclaimed && !setup.code) {
+    $("error").textContent = "Enter the setup code first."
+    $("setup-code").focus()
+    return
+  }
   $("login").disabled = true
   $("error").textContent = ""
   try {
@@ -96,16 +112,18 @@ $("login").onclick = async () => {
     $("verify").href = device.url
     $("code").textContent = device.code || ""
     $("login").hidden = true
+    $("setup").hidden = true
     $("pending").hidden = false
     $("verify").focus()
     while (!device.ready) {
       await new Promise(resolve => setTimeout(resolve,device.interval * 1000))
-      device = await post("/poll")
+      device = await post("/poll", setup)
     }
     location.reload()
   } catch (error) {
     $("pending").hidden = true
     $("login").hidden = false
+    $("setup").hidden = !unclaimed
     $("login").disabled = false
     $("error").textContent = error.message || "Sign-in failed. Try again."
   }

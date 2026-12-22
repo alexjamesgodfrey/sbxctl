@@ -1,107 +1,154 @@
 import { $, api, avatar, date, dialog, empty, esc, heading, icon, toast } from "./ui.js"
 
 export async function team(el, ctx, refresh) {
-  const [{ members, admin, programs, allowDomain }, kept] = await Promise.all([api("/v1/team"), api("/v1/team/settings").catch(() => null)])
+  const [{ people, removed, admin, programs, domain }, kept] = await Promise.all([api("/v1/team"), api("/v1/team/settings").catch(() => null)])
   if (!el.isConnected) return
-  const admins = members.filter((m) => m.admin).length
+  const admins = people.filter((p) => p.admin).length
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`
   el.innerHTML =
     heading(
       "Team",
-      `${members.length} listed members · ${admins} admins · ${programs.length} service accounts`,
+      `${count(people.length, "person", "people")} · ${count(admins, "admin", "admins")} · ${count(programs.length, "service account", "service accounts")}`,
       admin
-        ? `<button class="btn primary" id="invite">${icon("user-round-plus")} Invite member</button>`
+        ? `<button class="btn primary" id="add-person">${icon("user-round-plus")} Add person</button>`
         : '<span class="badge">View only</span>',
     ) +
     `<div class="card">
     <div class="row spread inset">
-      <input class="input" type="search" id="find" placeholder="Search name or email…" aria-label="Search members">
+      <input class="input" type="search" id="find" placeholder="Search name or email…" aria-label="Search people">
       <select class="select" id="role" aria-label="Filter role"><option value="">All roles</option><option>Admin</option><option>Member</option></select>
     </div>
-    <div class="table-wrap"><table><thead><tr><th>Member</th><th>Role</th><th>Managed by</th><th>Added</th><th></th></tr></thead><tbody id="people"></tbody></table></div>
-    <div class="muted inset">${allowDomain ? `Everyone at <b>${esc(allowDomain)}</b> can also sign in. ` : ""}Change file-managed members in the control plane configuration.</div>
+    <ul id="people" class="people"></ul>
+    ${domain ? `<div class="muted inset">Anyone at <b>${esc(domain)}</b> joins as a member when they first sign in.</div>` : ""}
+    ${removed.length ? `<details class="inset removed"><summary>Removed (${removed.length})</summary><ul>${removed.map((r) => `<li><span>${r.name ? `<strong>${esc(r.name)}</strong> ${esc(r.emails.join(", "))}` : `${esc(r.emails.join(", "))}, from ${esc(r.person)}`}</span><span class="muted">${esc(date(r.at))} by ${esc(r.by)}</span></li>`).join("")}</ul></details>` : ""}
     </div>
     ${programs.length ? `<div class="section-head"><h2>Service accounts</h2></div><div class="grid">${programs.map((p) => `<div class="card profile"><strong class="row">${icon("bot")}${esc(p.name)}</strong><span class="muted">${esc(p.issuer)}</span></div>`).join("")}</div>` : ""}
     ${kept ? teamSettings(kept, admin) : ""}`
-  const role = (m) => (m.admin ? "Admin" : "Member")
-  const names = [...new Set(members.map((m) => m.name).filter(Boolean))]
-  const self = (m) => m.email.toLowerCase() === ctx.email?.toLowerCase()
+  const role = (p) => (p.admin ? "Admin" : "Member")
+  function row(p, i) {
+    const emails = p.emails
+      .map(
+        (email) =>
+          `<li>${esc(email)}${admin && p.emails.length > 1 ? `<button class="btn btn-ghost" aria-label="Remove ${esc(email)} from ${esc(p.name)}" title="Remove this email" data-do="unmail" data-i="${i}" data-email="${esc(email)}">${icon("x")}</button>` : ""}</li>`,
+      )
+      .join("")
+    const actions = admin
+      ? `<button class="btn" data-do="mail" data-i="${i}">Add email</button>
+        ${p.you ? "" : `<button class="btn" data-do="role" data-i="${i}">${p.admin ? "Make member" : "Make admin"}</button>`}
+        ${people.length > 1 ? `<button class="btn" data-do="merge" data-i="${i}">Merge into…</button>` : ""}
+        ${p.you ? "" : `<button class="btn btn-ghost" aria-label="Remove ${esc(p.name)}" title="Remove ${esc(p.name)}" data-do="remove" data-i="${i}">${icon("trash-2")}</button>`}`
+      : ""
+    return `<li class="person">${avatar(p.name, p.you ? ctx.picture : null)}
+      <div class="who"><div class="row"><strong>${esc(p.name)}</strong>${p.you ? '<span class="badge">You</span>' : ""}<span class="badge ${p.admin ? "active" : ""}">${role(p)}</span></div>
+        <ul class="emails">${emails}</ul>
+        <div class="muted">${p.formerly?.length ? `Was ${esc(p.formerly.join(", "))} · ` : ""}${esc(date(p.at))} by ${esc(p.by)}</div></div>
+      <div class="row person-actions">${actions}</div></li>`
+  }
   function render() {
     const q = $("find").value.toLowerCase().trim()
     $("people").innerHTML =
-      members
-        .map((m, i) => {
-          if (!`${m.name} ${m.email}`.toLowerCase().includes(q) || ($("role").value && $("role").value !== role(m))) return ""
-          return `<tr><td><div class="row">${avatar(m.name || m.email, self(m) ? ctx.picture : null)}<div><strong>${esc(m.name || m.email)}</strong>${self(m) ? " · You" : ""}<div class="muted">${esc(m.email)}${m.formerly?.length ? ` · was ${esc(m.formerly.join(", "))}` : ""}</div></div></div></td>
-        <td><span class="badge ${m.admin ? "active" : ""}">${role(m)}</span></td>
-        <td>${esc(m.from)}</td><td>${esc(date(m.at))}${m.by ? `<div class="muted">by ${esc(m.by)}</div>` : ""}</td>
-        <td class="num">${admin && m.name && names.some((n) => n !== m.name) ? `<button class="btn" data-merge="${i}">Merge into…</button> ` : ""}${admin && !self(m) && m.from === "control plane" ? `<button class="btn" data-edit="${i}">Edit</button> <button class="btn btn-ghost" aria-label="Remove ${esc(m.email)}" data-remove="${i}">${icon("trash-2")}</button>` : ""}</td></tr>`
-        })
-        .join("") || `<tr><td colspan="5">${empty("No matching members.")}</td></tr>`
+      people
+        .map((p, i) => (`${p.name} ${p.emails.join(" ")}`.toLowerCase().includes(q) && (!$("role").value || $("role").value === role(p)) ? row(p, i) : ""))
+        .join("") || `<li>${empty("No one matches.")}</li>`
   }
   $("find").oninput = $("role").onchange = render
   render()
   if (!admin) return
   if (kept?.kept) wireSettings(refresh)
-  const path = (m) => "/v1/team/" + encodeURIComponent(m.email)
-  function edit(member) {
-    const form = dialog(
-      member ? "Edit member" : "Invite member",
-      `<label>Email address<input class="input" required type="email" name="email" placeholder="alex@example.com" value="${esc(member?.email)}" ${member ? "readonly" : ""}></label>
-      <label>Sandbox username<input class="input" name="name" pattern="[a-z][a-z0-9_\\-]{0,31}" placeholder="Derived from email" value="${esc(member?.name)}" ${member ? "required" : ""}></label>
-      <label>Role<select class="select" name="role"><option>Member</option><option ${member?.admin ? "selected" : ""}>Admin</option></select></label>
-      <p class="muted" id="permission"></p><div class="callout warn">This changes live access to ${esc(new URL(ctx.control).host)}.${member ? "" : " Access starts immediately. No email is sent. You can copy an invitation after adding them."}</div>`,
-      member ? "Update access" : "Grant access",
+  const path = (p) => "/v1/team/" + encodeURIComponent(p.name)
+  const done = (text) => {
+    toast(text)
+    refresh()
+  }
+  $("add-person").onclick = () =>
+    dialog(
+      "Add person",
+      `<label>Email address<input class="input" required type="email" name="email" placeholder="ada@example.com"></label>
+      <label>Name in sandboxes<input class="input" name="name" pattern="[a-z][a-z0-9_\\-]{0,31}" placeholder="From their email" autocapitalize="none" spellcheck="false"></label>
+      <label>Role<select class="select" name="role"><option>Member</option><option>Admin</option></select></label>
+      <p class="muted">Members sign in and use the profiles open to them. Admins also change people and shared settings.</p>
+      <div class="callout warn">Access to ${esc(new URL(ctx.control).host)} starts immediately. No email is sent: you can copy an invitation next. Someone who is here by another email gets this one with “Add email” instead.</div>`,
+      "Add person",
       async (data) => {
         const email = data.get("email").trim().toLowerCase()
-        if (!member && (await api("/v1/team")).members.some((m) => m.email.toLowerCase() === email))
-          throw Error("Already on the team. Edit their access instead.")
         const name = data.get("name").trim()
-        await api(member ? path(member) : "/v1/team", member ? "PUT" : "POST", {
-          email,
-          admin: data.get("role") === "Admin",
-          ...(name ? { name } : {}),
-        })
-        toast(member ? "Access updated" : "Member added")
-        refresh()
-        if (!member) setTimeout(() => invitation(ctx.control, email), 0)
+        await api("/v1/team", "POST", { email, ...(name ? { name } : {}), ...(data.get("role") === "Admin" ? { admin: true } : {}) })
+        done("Person added")
+        setTimeout(() => invitation(ctx.control, email), 0)
       },
     )
-    const explain = () =>
-      ($("permission").textContent =
-        form.elements.namedItem("role").value === "Admin"
-          ? "Admins can grant access and change shared configuration."
-          : "Members can sign in and use the profiles that admit them.")
-    form.onchange = explain
-    explain()
+  const acts = {
+    mail: (p) =>
+      dialog(
+        "Add email",
+        `<p>Whoever signs in with this email is <b>${esc(p.name)}</b>, with everything of theirs.</p>
+        <label>Email address<input class="input" required type="email" name="email" placeholder="ada@example.com"></label>`,
+        "Add email",
+        async (data) => {
+          await api(path(p) + "/emails", "POST", { email: data.get("email").trim().toLowerCase() })
+          done("Email added")
+        },
+      ),
+    unmail: (p, email) =>
+      dialog(
+        "Remove email",
+        `<p><b>${esc(email)}</b> will no longer sign in as ${esc(p.name)}. They still sign in with ${esc(p.emails.filter((e) => e !== email).join(", "))}.</p>`,
+        "Remove email",
+        async () => {
+          await api("/v1/team/emails/" + encodeURIComponent(email), "DELETE")
+          done("Email removed")
+        },
+        true,
+      ),
+    role: (p) =>
+      dialog(
+        p.admin ? "Make member" : "Make admin",
+        p.admin ? `<p><b>${esc(p.name)}</b> will no longer change people and shared settings.</p>` : `<p><b>${esc(p.name)}</b> will be able to add and remove people, and change every shared setting and secret.</p>`,
+        p.admin ? "Make member" : "Make admin",
+        async () => {
+          await api(path(p), "PUT", { admin: !p.admin })
+          done(p.admin ? `${p.name} is a member now` : `${p.name} is an admin now`)
+        },
+      ),
+    remove: (p) =>
+      dialog(
+        "Remove person",
+        `<p><b>${esc(p.name)}</b> (${esc(p.emails.join(", "))}) will no longer sign in. Their sandboxes stay in place.</p>`,
+        "Remove person",
+        async () => {
+          await api(path(p), "DELETE")
+          done(`${p.name} removed`)
+        },
+        true,
+      ),
+    merge,
   }
-  $("invite").onclick = () => edit()
-  // One person with two emails (two names) made one: what `sbx team merge` does, shown first as a dry run.
-  function merge(member) {
-    const others = names.filter((n) => n !== member.name)
+  // Two people there who are one: what `sbx team merge` does, shown first as a dry run.
+  function merge(person) {
+    const others = people.filter((p) => p !== person).map((p) => p.name)
     dialog(
       "Merge into another person",
-      `<p>Everyone who signs in as <b>${esc(member.name)}</b> (${esc(members.filter((m) => m.name === member.name).map((m) => m.email).join(", "))}) will sign in as the person you choose, and their sandboxes, settings, secrets and sessions become that person's. Their sandboxes must be asleep.</p>
+      `<p>Everyone who signs in as <b>${esc(person.name)}</b> (${esc(person.emails.join(", "))}) will sign in as the person you choose, and their sandboxes, settings, secrets and sessions become that person's. Their sandboxes must be asleep.</p>
       <label>Merge into<select class="select" name="into">${others.map((n) => `<option>${esc(n)}</option>`).join("")}</select></label>`,
       "Show what it would do",
       async (data) => {
         const into = data.get("into")
-        const url = path(member) + "/merge"
+        const url = path(person) + "/merge"
         const plan = await api(url, "POST", { into, dryRun: true })
         const given = plan.profiles.flatMap((p) => p.sandboxes.given.map((s) => `${s} (${p.profile})`))
         const settings = plan.profiles.flatMap((p) => p.settings?.moved ?? [])
         setTimeout(
           () =>
             dialog(
-              `Merge ${esc(plan.from)} into ${esc(plan.into)}`,
+              `Merge ${plan.from} into ${plan.into}`,
               `<p>${esc(plan.emails.join(", "))} will sign in as <b>${esc(plan.into)}</b>.</p>
               ${plan.awake.length ? `<div class="callout warn">Awake, so it can't be done yet: ${esc(plan.awake.join(", "))}. Put them to sleep first.</div>` : ""}
               <p>Sandboxes given: ${esc(given.join(", ") || "none")}<br>Settings moved: ${esc(settings.join(", ") || "none")}<br>Also changed: ${esc(plan.changed.join(", ") || "nothing else")}</p>
               <p class="muted">Their secrets, sessions and board scopes move too. The package cache in their sandboxes starts empty under the new name.</p>`,
               "Merge",
               async () => {
-                const done = await api(url, "POST", { into })
-                toast(done.done ? `${done.from} is now ${done.into}` : "Merged in part: run it again once what it said is put right")
-                refresh()
+                const merged = await api(url, "POST", { into })
+                done(merged.done ? `${merged.from} is now ${merged.into}` : "Merged in part: run it again once what it said is put right")
               },
               true,
             ),
@@ -112,21 +159,7 @@ export async function team(el, ctx, refresh) {
   }
   $("people").onclick = (e) => {
     const button = e.target.closest("button")
-    if (!button) return
-    if (button.dataset.merge) return merge(members[button.dataset.merge])
-    if (button.dataset.edit) return edit(members[button.dataset.edit])
-    const member = members[button.dataset.remove]
-    dialog(
-      "Remove member",
-      `<p>Remove ${esc(member.email)} from the live team? Their sandboxes stay in place.${allowDomain ? " Domain access still applies." : ""}</p>`,
-      "Remove member",
-      async () => {
-        await api(path(member), "DELETE")
-        toast("Team entry removed")
-        refresh()
-      },
-      true,
-    )
+    if (button) acts[button.dataset.do](people[button.dataset.i], button.dataset.email)
   }
 }
 
@@ -157,7 +190,7 @@ function teamSettings(kept, admin) {
   const roles = kept.awsRoles
   return `<div class="section-head"><h2>Settings</h2>${admin && kept.kept ? `<button class="btn" id="add-setting">${icon("plus")} Add setting</button>` : ""}</div>
     <div class="card">
-    ${kept.kept ? `<div class="muted inset">Every profile on this control plane is on these, kept here since ${esc(date(kept.kept.since))}. Its config file says only where they are kept and how people sign in.</div>` : `<div class="callout warn inset">No team settings are kept here yet: <code>sbx team settings import FILE</code> on the control plane's machine puts them here.</div>`}
+    ${kept.kept ? `<div class="muted inset">Every profile on this control plane is on these, kept here since ${esc(date(kept.kept.since))}. Its config file says only where they are kept and how people sign in.</div>` : `<div class="callout warn inset">No team settings are kept here yet: <code>sbx team settings import FILE</code>, run by an admin, puts them here.</div>`}
     <div class="table-wrap"><table id="team-settings" data-settings='${esc(JSON.stringify(kept.settings))}'><thead><tr><th>Setting</th><th>Value</th><th>From</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="4">${empty("No settings yet.")}</td></tr>`}</tbody></table></div>
     ${roles ? `<div class="inset"><strong>AWS roles</strong> under <code>${esc(roles.path)}</code>, ${esc(date(roles.at))}: ${roles.ok ? "as they should be" : "<b>not as they should be</b>"} · ${roles.roles.length} roles${roles.errors.length ? `<ul>${roles.errors.map((e) => `<li class="muted">refused: ${esc(e)}</li>`).join("")}</ul>` : ""}</div>` : ""}
     </div>`
