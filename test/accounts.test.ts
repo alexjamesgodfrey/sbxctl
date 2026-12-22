@@ -352,6 +352,10 @@ describe("a profile open to some of them", () => {
     await p.call("DELETE", "/v1/team/cy", ADA)
     expect((await fetch(`${p.url()}/v1/sandbox/identity-token`, { method: "POST", headers: token("cy", EDGE_USE), body: JSON.stringify({ audience: "https://api.example.com" }) })).status).toBe(403)
 
+    // It stays closed to the rest, and can still be changed.
+    expect((await p.call("PATCH", "/v1/profiles/few", ADA, { set: { "sandbox.cpu": 6 } })).status).toBe(200)
+    expect(await names(dee)).toEqual(["open"])
+
     // The only profile there is, not open to them: they are still someone, and see the team.
     await p.call("DELETE", "/v1/profiles/open", ADA)
     expect((await p.call("GET", "/v1/me", dee)).body).toMatchObject({ person: "dee" })

@@ -138,7 +138,10 @@ const checkSections = async (
   if (access !== undefined) {
     if (!Array.isArray(access) || !access.length || access.some((one) => typeof one !== "string")) throw fail(`access.people is a list of names (\`sbx team ls\`), with someone in it: \`sbx profile unset ${name} access.people\` opens ${name} to everyone on the team`)
     const people = await readPeople(catalogOf(root))
-    const nobody = access.filter((one) => !isActive(people, one as string))
+    // Someone it named before and who was taken off since stops no other change to it.
+    const were = (root.toml?.profiles?.[name] as ProfileSections | undefined)?.access as { people?: unknown } | undefined
+    const before = Array.isArray(were?.people) ? were.people : []
+    const nobody = access.filter((one) => !isActive(people, one as string) && !before.includes(one))
     if (nobody.length) throw fail(`access.people names ${nobody.join(", ")}, who ${nobody.length > 1 ? "are" : "is"} nobody on the team (\`sbx team ls\` has the names)`)
   }
   const candidate = { ...root.toml, profiles: { ...(root.toml?.profiles ?? {}), [name]: sections } }
