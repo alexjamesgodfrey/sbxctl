@@ -119,6 +119,8 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
   the profile's `sandboxes` count in `sbx profile ls --json`, are then only what this machine last
   saw. Say that, not "there are none". A count that is `null` means this machine has never read
   them (just after `sbx login`, say): `sbx ls -p NAME --json` reads them.
+- "Our control plane", and this machine knows none (`sbx team ls` says it is signed in to none): ask
+  the person for its address and have them run `sbx login URL`. That is all it takes; edit no config.
 - When a command fails with `not signed in to the control plane ...` or `your sign-in has expired`,
   the person runs `sbx login -p work` themselves: say so and stop. `... may not use this profile`
   means whoever runs the control plane has to add them: say that.
@@ -203,15 +205,26 @@ an admin (`sbx team change NAME --admin`), taking them off (`sbx team rm NAME`),
 there one (`sbx team merge NAME --into NAME`, `--dry-run` first) or letting in a whole domain
 (`sbx team domain example.com`) is only ever what the person asked for, and only an admin's. Someone
 taken off can come back through a team domain by another verified address there, as someone new and
-no admin: say so when both are asked for. No config file names anyone. A new control plane has no one: whoever runs it signs in with the setup
-code from its log (`sbx login URL --setup-code-stdin`), which is theirs to do and never yours.
+no admin: say so when both are asked for. No config file names anyone. A new control plane has no
+one: whoever runs it signs in with its setup code, which is theirs to do and never yours.
+
+- What later commands take is the name: `sbx team add EMAIL --name ada` sets it, then `sbx team email add
+  ada EMAIL`, `access.people`. A merge needs both to be admins, or neither: else an admin runs `sbx
+  team change NAME --admin` (or `--not-admin`) first, as the person decides.
+- **The setup code** is in the log of `sbx serve`: `sudo journalctl -u sbx-serve` where it is a service,
+  else the terminal it runs in. A restart makes a new one, and none works once someone is there. The
+  person runs `sbx login URL --setup-code-stdin` and pastes it, then Enter (or pipes it in).
+- **No admin can sign in**: whoever runs the control plane runs `sbx team recover EMAIL` on its machine,
+  as its service's user. EMAIL may be new to the team: with `--name NAME` it becomes one more email of
+  NAME, who is there, or a new person of that name. No restart: it counts within seconds.
 
 **Who may use a profile.** Everyone on the team, unless it says who:
-`sbx profile set NAME access.people '["ada", "bo"]'` (names from `sbx team ls`), an admin's, and only
-when the person asks; `sbx profile unset NAME access.people` opens it to everyone again. Someone
-who is not among them is told there is no such profile; an admin who is not sees that it is open to
-others (`sbx profile ls`: `notOpen`), may change its settings and does not use it. Their
-sandboxes there are not woken by a schedule any more, and stay.
+`sbx profile set NAME access.people '["ada", "bo"]'`, an admin's, and only when the person asks; a
+name that is not in `sbx team ls` is refused. `sbx profile unset NAME access.people` opens it to
+everyone again. Someone who is not among them is told there is no such profile; an admin who is not
+sees that it is open to others (`sbx profile ls`: `notOpen`), may change its settings and does not
+use it. Schedules go on as before, but for the sandboxes there of someone it is not open to: those
+stay, and are not woken.
 
 The settings every profile there is on are kept there as well, the team's settings: `sbx team
 settings --json` lists them and says where each comes from. The control plane's own config file

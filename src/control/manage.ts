@@ -420,7 +420,7 @@ export const controlPlaneFor = async (root: Root | null, named: string | undefin
   const { signedInUrls } = await import("./client.ts")
   const urls = signedInUrls()
   if (urls.length === 1) return urls[0]!
-  throw fail(urls.length ? `this machine is signed in to several control planes (${urls.join(", ")}): -p PROFILE, one of the profiles of the one to use` : "this machine is signed in to no control plane: `sbx login URL` first")
+  throw fail(urls.length ? `this machine is signed in to several control planes (${urls.join(", ")}): -p PROFILE, one of the profiles of the one to use` : "this machine is signed in to no control plane: the person runs `sbx login URL` first, with the address of theirs (it signs them in in a browser, and needs no config here)")
 }
 
 // ---------------------------------------------------------------- the team's settings, kept on the control plane

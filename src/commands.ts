@@ -189,11 +189,24 @@ export const rowsFor = (words: ReadonlyArray<string>): ReadonlyArray<CommandInfo
   // `sbx external acme auth` is an external plugin's command, not a row of this table.
   if (words[0] === "external" && words.length > 1) return []
   const exact = COMMANDS.filter((c) => c.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)
-  return exact.length ? [exact[0]!] : COMMANDS.filter((c) => c.name.split(" ")[0] === words[0])
+  if (exact.length) return [exact[0]!]
+  // Else those that begin with as many of the words as any does: `team email` is its two, not all of `team`.
+  for (let many = words.length; many > 1; many--) {
+    const found = COMMANDS.filter((c) => words.slice(0, many).every((word, i) => c.name.split(" ")[i] === word))
+    if (found.length) return found
+  }
+  return COMMANDS.filter((c) => c.name.split(" ")[0] === words[0])
+}
+
+/** The words all of these begin with: "team email " for its two. */
+const sharedWords = (rows: ReadonlyArray<CommandInfo>): string => {
+  const [first = [], ...others] = rows.map((one) => one.name.split(" "))
+  const differ = first.findIndex((word, i) => others.some((other) => other[i] !== word))
+  return first.slice(0, differ < 0 ? first.length : differ).map((word) => `${word} `).join("")
 }
 
 /** How a command is used, as its own help and as what follows an option it does not have. */
 export const usageText = (prog: string, words: ReadonlyArray<string>): string => {
   const rows = rowsFor(words)
-  return rows.length === 0 ? "" : rows.length === 1 ? `usage: ${prog} ${rows[0]!.name}${rows[0]!.args ? ` ${rows[0]!.args}` : ""}\n  ${rows[0]!.summary}\n` : `usage: ${prog} ...\n${rows.map(commandLine).join("\n")}\n`
+  return rows.length === 0 ? "" : rows.length === 1 ? `usage: ${prog} ${rows[0]!.name}${rows[0]!.args ? ` ${rows[0]!.args}` : ""}\n  ${rows[0]!.summary}\n` : `usage: ${prog} ${sharedWords(rows)}...\n${rows.map(commandLine).join("\n")}\n`
 }

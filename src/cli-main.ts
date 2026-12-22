@@ -831,9 +831,21 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     }
     if (command === "login") {
       const { run } = await import("./core/host.ts")
+      /** One line of it at a terminal (pasted, then Enter); all of stdin from a program. */
+      const setupCode = async (): Promise<string> => {
+        if (host || !process.stdin.isTTY) return (await readStdin()).trim()
+        say("the setup code (from the control plane's log), then Enter:")
+        const decoder = new TextDecoder()
+        let given = ""
+        for await (const chunk of Bun.stdin.stream()) {
+          given += decoder.decode(chunk, { stream: true })
+          if (given.includes("\n")) break
+        }
+        return given.split("\n")[0]!.trim()
+      }
       const me = await client.login(url, {
         ...(v["token-stdin"] ? { token: await readStdin() } : {}),
-        ...(v["setup-code-stdin"] ? { setup: { code: (await readStdin()).trim(), ...(v.name !== undefined ? { name: v.name } : {}) } } : {}),
+        ...(v["setup-code-stdin"] ? { setup: { code: await setupCode(), ...(v.name !== undefined ? { name: v.name } : {}) } } : {}),
         say,
         // Opened for a person at a terminal; a program reads the address from stderr.
         ...(!v["no-open"] && process.stderr.isTTY && process.platform === "darwin" ? { open: (address: string) => void run("open", [address]) } : {}),

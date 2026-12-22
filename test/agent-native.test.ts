@@ -15,7 +15,7 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { COMMANDS, helpText } from "../src/commands.ts"
+import { COMMANDS, helpText, usageText } from "../src/commands.ts"
 import { sandboxReport } from "../src/core/report.ts"
 import { meantSetting } from "../src/core/check.ts"
 import { ABOUT, BEYOND_DEFAULTS, defaultKeys, SETTABLE } from "../src/core/settings.ts"
@@ -55,6 +55,14 @@ describe("the command table", () => {
     for (const internal of ["ssh-proxy", "ssh-forward", "_export-secret", "help", "_records", "_instance", "_provider", "_connect", "_secret"]) handled.delete(internal)
     const listed = new Set(COMMANDS.map((c) => c.name.split(" ")[0]!))
     expect([...handled].sort()).toEqual([...listed].sort())
+  })
+
+  test("help for the first words of several commands is those commands' alone", () => {
+    const help = usageText("sbx", ["team", "email"])
+    expect(help).toStartWith("usage: sbx team email ...\n")
+    expect(help.trim().split("\n").slice(1).map((line) => line.trim().split(" ").slice(0, 3).join(" "))).toEqual(["team email add", "team email rm"])
+    // Words that begin nothing: all of the first one's, as before.
+    expect(usageText("sbx", ["team", "nope"])).toContain("team merge")
   })
 
   test("a command that reads prints JSON, and says so in its usage", () => {

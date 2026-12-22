@@ -473,6 +473,18 @@ describe("a control plane older than this sbx", () => {
   }, 30_000)
 })
 
+describe("a machine signed in to no control plane", () => {
+  test("says that the person signs in, for the team and for a profile it does not know", () => {
+    const home = join(TMP, "laptop-none")
+    mkdirSync(join(home, "config"), { recursive: true })
+    const sbx = (...args: string[]) => Bun.spawnSync([process.execPath, CLI, ...args], { cwd: TMP, env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: join(home, "config"), SBX_STATE_DIR: join(home, "state"), SBX_NO_PIN: "1", SBX_REPO: "off", SBXCTL_PROG: "sbx" }, stderr: "pipe" }).stderr.toString()
+    expect(sbx("team", "ls")).toContain("the person runs `sbx login URL` first")
+    expect(sbx("profile", "ls")).toContain("the person signs in to it, `sbx login URL`")
+    writeFileSync(join(home, "config", "config.toml"), `[profiles.own]\nprovider = "modal"\n[profiles.own.modal]\nprofile = "x"\n[profiles.own.ssh]\nenabled = true\n`)
+    expect(sbx("up", "x", "-p", "payroll")).toContain("this machine is signed in to none: the person runs `sbx login URL`")
+  })
+})
+
 describe("the file of a control plane", () => {
   const gate = (name: string, text: string) => {
     const dir = join(TMP, name)

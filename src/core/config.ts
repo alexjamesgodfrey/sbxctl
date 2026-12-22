@@ -551,8 +551,9 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   }
 }
 
-const unknown = (name: string, names: ReadonlyArray<string>) =>
-  new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
+/** `apart`: this machine is signed in to no control plane, so a profile of one is not known here. */
+const unknown = (name: string, names: ReadonlyArray<string>, apart = false) =>
+  new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)${apart ? ". If it is a control plane's, this machine is signed in to none: the person runs `sbx login URL`, with its address" : ""}` })
 
 /**
  * Profiles from config as code. For a repo's config, `user` is your own configuration, where
@@ -651,7 +652,7 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
   for (const name of handed.keys()) notOpen.delete(name)
   if (!user && !here && !handed.size && !notOpen.size) {
     const also = untrusted ? `, or trust this repo's config (${untrusted.file}) with \`sbx trust\`` : ""
-    throw new SbxError({ message: `no configuration: create ${join(CONFIG_DIR, "config.toml")} or ${join(CONFIG_DIR, "sbxctl.config.ts")} (see the README)${also}` })
+    throw new SbxError({ message: `no configuration: create ${join(CONFIG_DIR, "config.toml")} or ${join(CONFIG_DIR, "sbxctl.config.ts")} (see the README)${also}. To use a control plane's profiles neither is needed: the person signs in to it, \`sbx login URL\`` })
   }
 
   // Profiles of other repos you trust, read when one of them is asked for.
@@ -695,7 +696,7 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
     if (user?.names.includes(name)) return user.profile(name)
     const closed = notOpen.get(name)
     if (closed) throw new SbxError({ message: `profile ${name} is open to ${closed.open.join(", ")} only, not to you. As an admin you may change that: \`sbx profile set ${name} access.people '["NAME"]'\`, or \`sbx profile unset ${name} access.people\` for everyone on the team` })
-    throw unknown(name, names)
+    throw unknown(name, names, !handed.size && !notOpen.size && !served())
   })
   for (const name of names) notOpen.delete(name)
   return {
