@@ -46,10 +46,10 @@ import type { About, Me } from "./client.ts"
 import { BRIDGE_AUTH_HEADER, bridgeDirectTunnelLoopback } from "../core/loopback-bridge.ts"
 import { onPersonSettingsWritten, readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { onTeamSettingsWritten, readTeamSettings, type TeamSections } from "../core/team-settings.ts"
-import { catalogStateOf, defaultsProfileOf, preloadProfilePlugins, profileWithTeam, sectionsForClient, signInProfileOf, tomlRoot } from "../core/toml.ts"
+import { catalogStateOf, defaultsProfileOf, preloadProfilePlugins, profileWithTeam, scheduleRefusal, sectionsForClient, signInProfileOf, tomlRoot } from "../core/toml.ts"
 import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
-import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
+import { catalogSnapshot, readCatalog, readPeople, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
 import { createInProcessRunner, directProvidersOf, profileCommands } from "./in-process.ts"
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
@@ -172,6 +172,8 @@ const FINISHES_ALONE = /^(sleep|rm|resize)$/
 /** A command's words, after `--provider P` (which of the profile's providers), which may come first. */
 const wordsOf = (options: ReadonlyArray<string>) =>
   options[0] === "--provider" ? options.slice(2) : options[0]?.startsWith("--provider=") ? options.slice(1) : options
+/** What sandboxes send of themselves, and often: no person asks for it. */
+const NOT_ASKED_BY_PEOPLE = /^\/v1\/(telemetry|board)\//
 const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
 /** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
 const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by/
@@ -341,6 +343,9 @@ interface Carry {
   readonly metadata?: string
   readonly child?: { kill: (signal?: number | NodeJS.Signals) => void }
   readonly close?: () => void
+  /** Whose it is, for the profile it leads into: it ends when they may no longer use that (cutClosed). */
+  readonly of: { readonly profile: string; readonly identity: Identity | null }
+  readonly sockets: Set<{ close: (code?: number, reason?: string) => void }>
   connections: number
   idle?: ReturnType<typeof setTimeout>
 }
@@ -480,8 +485,12 @@ export const serve = (options: ServeOptions) => {
   // What is kept here, read again when a request finds it older than this, and as soon as a
   // command changed it.
   const freshMs = options.freshMs ?? 15_000
-  let loadedAt = 0
+  /** When the last read that was answered began: what is served is at least as new as that. */
+  let readAt = 0
+  /** The last read failed: what is served is only as good as `readAt` says. */
+  let failed = false
   let lastCatalog = ""
+  let lastPeople: string | undefined
   let loading: Promise<void> | undefined
   /** Why the people can't be read, while they can't: nobody is signed in by what was read before. */
   let unreadable: string | undefined
@@ -490,9 +499,13 @@ export const serve = (options: ServeOptions) => {
   const reload = (): Promise<void> => {
     if (!catalogState) return Promise.resolve()
     loading ??= (async () => {
+      const began = Date.now()
       try {
         const catalog = await readCatalog(catalogState!)
         unreadable = undefined
+        readAt = began
+        failed = false
+        lastPeople = JSON.stringify(catalog.people)
         // Made again only when it changed: what each sign-in verified stays known until then.
         const seen = JSON.stringify(catalog)
         if (seen !== lastCatalog) {
@@ -502,6 +515,11 @@ export const serve = (options: ServeOptions) => {
           now = build(catalog, made)
           inProcess?.invalidateAll()
           void makeRoles(catalog)
+          void cutClosed().catch((cause) => say(`open connections were not looked at again: ${text(cause)}`))
+          for (const name of Object.keys(catalog.profiles)) {
+            const why = scheduleRefusal(catalog, name, now.root.toml?.defaults ?? {})
+            if (why) note(`schedule ${name}`, `the schedule of ${name} makes no runs: ${why}`)
+          }
           const after = [...now.profiles.keys()].join(", ")
           if (after !== before) say(`serving ${after || "no profile"}`)
         }
@@ -515,29 +533,57 @@ export const serve = (options: ServeOptions) => {
         }
       } catch (cause) {
         if (cause instanceof PeopleUnreadable) {
+          readAt = began
+          failed = false
           if (unreadable !== cause.message) say(cause.message)
           unreadable = cause.message
           setup = undefined
           return
         }
-        say(`what is kept in ${catalogState!.description} was not read, so the profiles and people as they were are served: ${text(cause)}`)
+        failed = true
+        say(`what is kept in ${catalogState!.description} was not read: until it is, nobody is signed in by what was read more than ${Math.round(freshMs / 1000)}s ago: ${text(cause)}`)
       } finally {
-        loadedAt = Date.now()
         loading = undefined
       }
     })()
     return loading
   }
-  const fresh = (): Promise<void> | undefined => {
+  let again: Promise<void> | undefined
+  /** Read from now on: one that is under way began before what is asked about, so it is waited out first. */
+  const reread = (): Promise<void> => {
+    if (!loading) return reload()
+    again ??= loading.then(() => {
+      again = undefined
+      return reload()
+    })
+    return again
+  }
+  const old = () => Date.now() - readAt > freshMs
+  /** What is served is no older than `freshMs`, or it is read before anything is answered by it. */
+  const fresh = async (): Promise<void> => {
     if (!catalogState) return loading
-    if (freshMs === 0) return reload()
-    if (Date.now() - loadedAt > freshMs) void reload()
-    return loadedAt > 0 || !loading ? undefined : loading
+    if (freshMs === 0) return reread()
+    if (old()) await reload()
+    // One that failed is tried once more before anyone is turned away.
+    if (failed && old()) await reload()
+  }
+  /** Too old to sign anyone in by: the database can't be read. */
+  const stale = () => catalogState !== undefined && failed && (freshMs === 0 || old())
+  /** For a request that changes something: the people exactly as they are now, whatever was read lately. */
+  const current = async (): Promise<void> => {
+    if (!catalogState || freshMs === 0) return
+    let people: string | undefined
+    try {
+      people = JSON.stringify(await readPeople(catalogState))
+    } catch {
+      return reread()
+    }
+    if (people !== lastPeople) await reread()
   }
   const changes = (argv: ReadonlyArray<string>) => CHANGES_CATALOG.test(argv.filter((word) => !word.startsWith("-")).slice(0, 2).join(" "))
   /** Reload catalog (or single-user local config.toml when no auth/catalog is configured) after a mutating command. */
   const reloadAfterChange = async (who: Caller): Promise<void> => {
-    if (catalogState) return reload()
+    if (catalogState) return reread()
     if (!who.identity && tomlPath && existsSync(tomlPath)) {
       try {
         const reloaded = tomlRoot(tomlPath)
@@ -690,6 +736,26 @@ export const serve = (options: ServeOptions) => {
     if (carry.idle) clearTimeout(carry.idle)
     carry.child?.kill()
     carry.close?.()
+    for (const socket of carry.sockets) socket.close(1008, "not open to you any more")
+  }
+
+  /** Someone let in before, as the record and the profile have them now; undefined when they are not any more. */
+  const still = (name: string, identity: Identity): Identity | undefined => {
+    const profile = now.profiles.get(name)
+    if (!profile) return undefined
+    // A delegator's caller is let in by the delegator, for as long as the profile trusts it.
+    if (identity.delegatedBy) return profile.delegators?.[identity.delegatedBy] ? identity : undefined
+    if (!profile.auth?.admit) return identity
+    try {
+      return profile.auth.admit({ subject: identity.subject, person: identity.person, ...(identity.email ? { email: identity.email } : {}) })
+    } catch {
+      return undefined
+    }
+  }
+  /** End the connections of whoever may no longer have them: taken off, or not one the profile is open to. */
+  const cutClosed = async (): Promise<void> => {
+    for (const [id, carry] of [...carries]) if (carry.of.identity && !still(carry.of.profile, carry.of.identity)) dropCarry(id)
+    await gate.recheck()
   }
 
   // Dashboard UI + optional DynamoDB tracking table + 15-minute SQLite history store.
@@ -805,8 +871,7 @@ export const serve = (options: ServeOptions) => {
       } catch (why) {
         throw new Refused(403, text(why))
       }
-      await loading
-      await reload()
+      await reread()
       return attempt()
     }
   }
@@ -854,11 +919,11 @@ export const serve = (options: ServeOptions) => {
    * the database has no people at all, and once (control/people.ts, claimWith).
    */
   const claim = async (login: { readonly token: string; readonly accessToken?: string }, code: string, name: string | undefined): Promise<{ person: string; email: string; admin: true }> => {
-    await reload()
+    await reread()
     const taken = () => new Refused(409, "this control plane has its people already: an admin of theirs adds you (`sbx team add EMAIL`)")
     if (!setup || !catalogState || unreadable) throw taken()
     if (!now.plane.auth?.signsIn) throw new Refused(403, "nobody signs in to this control plane")
-    let who: { readonly email: string }
+    let who: { readonly email: string; readonly subject: string }
     try {
       who = await now.plane.auth.signsIn(login.token, login.accessToken ? { accessToken: login.accessToken } : {})
     } catch (cause) {
@@ -866,7 +931,7 @@ export const serve = (options: ServeOptions) => {
     }
     // Someone else's was taken while the issuer was asked about this one.
     if (!setup) throw taken()
-    const is = setup.try(code)
+    const is = setup.try(code, who.subject)
     if (is === "wait") throw new Refused(429, "too many setup codes tried: wait a minute")
     if (is === "no") {
       say(`a wrong setup code was given by ${who.email}`)
@@ -875,11 +940,11 @@ export const serve = (options: ServeOptions) => {
     try {
       const { person } = await claimWith(catalogState, who.email, name, programsIn(now.root.toml).map((one) => one.name))
       setup = undefined
-      await reload()
+      await reread()
       say(`${who.email} is the first admin, as ${person}`)
       return { person, email: who.email, admin: true }
     } catch (cause) {
-      await reload()
+      await reread()
       if (!setup) throw new Refused(409, "someone else was just made the first admin")
       throw new Refused(400, text(cause))
     }
@@ -1490,6 +1555,8 @@ export const serve = (options: ServeOptions) => {
           header: BRIDGE_AUTH_HEADER,
           metadata,
           close: bridge.close,
+          of: { profile: who.profile.name, identity: who.identity },
+          sockets: new Set(),
           connections: 0,
         }
         carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
@@ -1507,7 +1574,7 @@ export const serve = (options: ServeOptions) => {
     const { made, child } = await wayIn(who, { provFlag, instance, port, metadata })
     if (!made.held) return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }
     const id = randomBytes(18).toString("base64url")
-    const carry: Carry = { token: randomBytes(32).toString("base64url"), target: made.url, targetToken: made.token, header: made.header ?? "Authorization", child, connections: 0 }
+    const carry: Carry = { token: randomBytes(32).toString("base64url"), target: made.url, targetToken: made.token, header: made.header ?? "Authorization", child, of: { profile: who.profile.name, identity: who.identity }, sockets: new Set(), connections: 0 }
     carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
     carries.set(id, carry)
     void child.exited.then(() => dropCarry(id))
@@ -1606,6 +1673,8 @@ export const serve = (options: ServeOptions) => {
 
   /** A person, for a command run as them (gateway and inbox wakes). */
   const callerFor = async (profile: ProfileConfig, identity: Identity): Promise<Caller> => {
+    const why = (now.profiles.get(profile.name)?.auth ?? profile.auth)?.barred?.(identity.person)
+    if (why) throw new Refused(403, `nothing is done in ${profile.name} for ${identity.person}: ${why}`)
     const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
     return { profile, identity, person: {}, settings, team }
   }
@@ -1717,7 +1786,7 @@ export const serve = (options: ServeOptions) => {
     }
   }
   const wakeDue = (profile: ProfileConfig): Promise<void> => {
-    if (stopped || unreadable || wakingNow.has(profile.name)) return Promise.resolve()
+    if (stopped || unreadable || stale() || wakingNow.has(profile.name)) return Promise.resolve()
     const task = (async () => {
       let profileTeam: TeamSections = {}
       if (profile.state) {
@@ -1773,6 +1842,9 @@ export const serve = (options: ServeOptions) => {
     wakingNow.set(profile.name, task)
     return task
   }
+  // A connection that is open asks nothing more: what changed about whose it is has to be looked for.
+  const watching = catalogState ? setInterval(() => void ((carries.size || gate.connections()) && !stopped && reload()), Math.max(freshMs, 1_000)) : undefined
+  watching?.unref?.()
   // Profiles made here later are acted on too, from the next minute on.
   const wakes = wakeEvery > 0 && (now.scheduled.length || catalogState) ? setInterval(() => now.scheduled.forEach((profile) => void wakeDue(profile)), wakeEvery) : undefined
 
@@ -1811,6 +1883,13 @@ export const serve = (options: ServeOptions) => {
       const { made, child } = await wayIn(who, { provider: request.provider, instance: request.instance, port: request.port, from: "gateway" })
       return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(made.held ? { held: true, close: () => child.kill() } : {}) }
     },
+    // A cookie says who signed in, up to twelve hours ago: who they are here is the record's to say, each time.
+    admit: (name, who) => {
+      const identity = still(name, { ...who, admin: false })
+      if (!identity) throw new Refused(403, `${who.email ?? who.person} may not use profile ${name}, or this control plane, any more: ask an admin of it`)
+      return identity
+    },
+    barred: (name, person) => now.profiles.get(name)?.auth?.barred?.(person),
     keyPath: join(STATE_DIR, "gateway.key"),
     dashboard: dashboardEnabled,
     // The control plane's own pages sign people in with the default profile's browser client (or any profile's).
@@ -2708,9 +2787,12 @@ export const serve = (options: ServeOptions) => {
       })
     }
     await fresh()
+    // Anything but a read is done on the word of the people as they are now, not as they lately were
+    // (what a sandbox reports of itself, and its board, are not a person's to be asked about).
+    if (request.method !== "GET" && request.method !== "HEAD" && !NOT_ASKED_BY_PEOPLE.test(path)) await current()
     // The people can't be read: nobody is taken to be anyone, by what was read before either. Why
     // is in the log: it may name someone, and whoever asks may be anyone.
-    if (unreadable && now.signIn) return new Response(JSON.stringify({ error: "the control plane's team can't be read, so nobody is signed in until that is put right: its log says why" }), { status: 503, headers: { "content-type": "application/json", "retry-after": "30" } })
+    if ((unreadable || stale()) && now.signIn) return new Response(JSON.stringify({ error: unreadable ? "the control plane's team can't be read, so nobody is signed in until that is put right: its log says why" : "the control plane's database can't be read just now, so nobody is signed in until it can: try again in a moment" }), { status: 503, headers: { "content-type": "application/json", "retry-after": "30" } })
     if (path === "/v1/claim") {
       if (request.method !== "POST") return json({ error: `${request.method} ${path}: POST only` }, 405)
       const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
@@ -3113,6 +3195,7 @@ export const serve = (options: ServeOptions) => {
         if (!carry) return carried.close(1011, "gone")
         if (carry.idle) clearTimeout(carry.idle)
         carry.connections++
+        carry.sockets.add(carried)
         carried.data.waiting = []
         carried.data.waitingBytes = 0
         const upstreamHeaders: Record<string, string> = {
@@ -3163,6 +3246,7 @@ export const serve = (options: ServeOptions) => {
         }
         const carry = carries.get(carried.data.id)
         if (!carry) return
+        carry.sockets.delete(carried)
         // A connection that never opened is tried again with the same way in: it stays a little.
         if (--carry.connections <= 0) carry.idle = setTimeout(() => dropCarry(carried.data.id), CARRY_IDLE_MS / 4)
       },
@@ -3181,6 +3265,7 @@ export const serve = (options: ServeOptions) => {
       if (useInProcess && getInProcessNitroScheduler() === nitroScheduler) setInProcessNitroScheduler(null)
       nitroScheduler.stop()
       clearInterval(wakes)
+      clearInterval(watching)
       clearInterval(rolesTimer)
       runs?.stop()
       clearInterval(dashboardSnapshots)

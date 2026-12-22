@@ -336,6 +336,13 @@ export interface GatewayDeps {
   readonly runAs: (profile: ProfileConfig, identity: Identity, argv: ReadonlyArray<string>) => Promise<{ readonly exit: number; readonly stdout: string; readonly stderr: string }>
   /** A way in to a port of a running instance, for the person. */
   readonly wayIn: (profile: ProfileConfig, identity: Identity, request: { readonly provider?: string; readonly instance: string; readonly port: number }) => Promise<WayIn>
+  /**
+   * Who signed in, as the control plane has them now for this profile: their name, and whether they
+   * are an admin. Throws, in words for them, when they are not there any more or it is not open to them.
+   */
+  readonly admit: (profile: string, who: { readonly person: string; readonly email?: string; readonly subject: string }) => Identity
+  /** Why nothing is woken for this person in the profile any more, or undefined. */
+  readonly barred: (profile: string, person: string) => string | undefined
   /** Where the key that signs the gateway's cookies is kept. */
   readonly keyPath: string
   readonly say: (line: string) => void
@@ -358,6 +365,15 @@ export interface GatewaySocket {
   readonly gateway: true
   readonly upstream: WebSocket
   pending?: Array<string | ArrayBuffer>
+  /** Whose it is: undefined for a public visit, which is nobody's. */
+  readonly of: Held
+}
+
+/** What an open connection was let through for, to be asked again when that may have changed. */
+interface Held {
+  readonly profile: string
+  readonly owner?: string
+  readonly who?: { readonly person: string; readonly email?: string; readonly subject: string }
 }
 
 interface Target {
@@ -685,6 +701,7 @@ export const gateway = (deps: GatewayDeps) => {
     if (!secret) return failed(`Can't reach ${what}`, `${target.sandbox.name} was started by an older sbx, without the gateway's secret: put it to sleep (\`sbx sleep ${target.sandbox.name}\`) and open it again`)
     const url = new URL(request.url)
     const isSocket = request.headers.get("upgrade")?.toLowerCase() === "websocket"
+    const held: Held = { profile: target.profile.name, ...(target.sandbox.owner ? { owner: target.sandbox.owner } : {}), ...(visit ? {} : { who: { person: identity.person, ...(identity.email ? { email: identity.email } : {}), subject: identity.subject } }) }
     const appDown = () => failed(`${what} is not running`, `nothing listens on port ${appPort} in the sandbox: is the app running?`)
     const once = async (): Promise<Response | undefined | "again"> => {
       const way = await wayIn(target, identity, secret)
@@ -710,7 +727,7 @@ export const gateway = (deps: GatewayDeps) => {
           }
           return "again"
         }
-        const data: GatewaySocket = { gateway: true, upstream, pending: [] }
+        const data: GatewaySocket = { gateway: true, upstream, pending: [], of: held }
         upstream.onmessage = (event) => void data.pending?.push(event.data as string | ArrayBuffer)
         return upgrade(data, upstream.protocol ? { "sec-websocket-protocol": upstream.protocol } : {}) ? undefined : plain("this is a WebSocket", 426)
       }
@@ -741,7 +758,8 @@ export const gateway = (deps: GatewayDeps) => {
         }
       }
       // A public app redirects to its own public origin: its Location goes back as it is.
-      return new Response(answer.body, { status: answer.status, statusText: answer.statusText, headers: downstreamHeaders(answer.headers, origin, visit ? [] : appPorts(target.port)) })
+      const streamed = answer.body && (answer.headers.get("content-type") ?? "").includes("text/event-stream") ? following(answer.body, held) : answer.body
+      return new Response(streamed, { status: answer.status, statusText: answer.statusText, headers: downstreamHeaders(answer.headers, origin, visit ? [] : appPorts(target.port)) })
     }
     try {
       const first = await once()
@@ -777,6 +795,11 @@ export const gateway = (deps: GatewayDeps) => {
       return wantsPage(request) ? page(`${target.sandbox.name} did not wake`, `<p>Try again in a moment.</p><p><a href="${origin}/">Try again</a></p>`, 502) : plain(`${target.sandbox.name} did not wake`, 502)
     }
     if (state || target.sandbox.status !== "awake" || !target.sandbox.instanceId) {
+      const why = deps.barred(target.profile.name, maker)
+      if (why) {
+        deps.say(`gateway: ${host}: ${target.sandbox.name} is not woken for a public visit: ${why}`)
+        return plain(`${host} is not served`, 404)
+      }
       const entry = state ?? wake(target, identity, `for a public visit to ${host}, as ${maker}`)
       if (!wantsPage(request)) return new Response(`${target.sandbox.name} is waking\n`, { status: 503, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "retry-after": "5" } })
       const seconds = Math.round((Date.now() - entry.since) / 1000)
@@ -812,7 +835,14 @@ export const gateway = (deps: GatewayDeps) => {
       return new Response(null, { status: 302, headers: { location: `https://${domain}${START_PATH}?to=${encodeURIComponent(`${origin}${url.pathname}${url.search}`)}`, "cache-control": "no-store" } })
     }
     if (!session) return signIn()
-    const identity: Identity = { subject: `gateway:${session.e ?? session.p}`, person: session.p, ...(session.e ? { email: session.e } : {}), admin: session.a }
+    // The cookie says who signed in; who they are now, and whether this is open to them, is asked each time.
+    let identity: Identity
+    try {
+      identity = deps.admit(session.pr ?? "", { subject: `gateway:${session.e ?? session.p}`, person: session.p, ...(session.e ? { email: session.e } : {}) })
+    } catch (cause) {
+      const why = cause instanceof Error ? cause.message : String(cause)
+      return wantsPage(request) ? page("Not open to you", `<p>${escape(why)}.</p><p><a href="${origin}${OWN}sign-out">Sign out</a></p>`, 403) : plain(why, 403)
+    }
     const target = await resolve(where.labels, domain)
     if ("missing" in target) return wantsPage(request) ? page("No such sandbox", `<p>${escape(target.missing)}.</p>`, 404) : plain(target.missing, 404)
     if ("ambiguous" in target) return page("More than one sandbox", `<p>${escape(target.ambiguous)}.</p>`, 409)
@@ -837,9 +867,66 @@ export const gateway = (deps: GatewayDeps) => {
     return proxy(request, target, identity, origin, upgrade)
   }
 
+  /** What is open now, with what ends each. */
+  const connections = new Map<object, { readonly of: Held; readonly end: () => void }>()
+  /** An answer that goes on for as long as it is listened to: ended, too, when it is no longer theirs. */
+  const following = (body: ReadableStream<Uint8Array>, of: Held): ReadableStream<Uint8Array> => {
+    const key = {}
+    const reader = body.getReader()
+    const over = () => void connections.delete(key)
+    return new ReadableStream<Uint8Array>({
+      start: (to) =>
+        void connections.set(key, {
+          of,
+          end: () => {
+            over()
+            void reader.cancel().catch(() => undefined)
+            try {
+              to.close()
+            } catch {
+              // Over already.
+            }
+          },
+        }),
+      pull: async (to) => {
+        const next = await reader.read().catch(() => ({ done: true as const, value: undefined }))
+        if (!connections.has(key)) return
+        if (next.done) {
+          over()
+          to.close()
+        } else to.enqueue(next.value)
+      },
+      cancel: () => {
+        over()
+        return reader.cancel()
+      },
+    })
+  }
+  /** End what is no longer for whoever has it: they were taken off, the profile is not open to them, or it shows a sandbox to its owner alone now. */
+  const recheck = async (): Promise<void> => {
+    if (!connections.size) return
+    profilesSeen = undefined
+    const all = await profiles().catch(() => undefined)
+    for (const { of, end } of [...connections.values()]) {
+      const profile = all?.find((one) => one.name === of.profile)
+      if (all && !profile) end()
+      else if (!of.who) {
+        if (profile && profile.gateway?.public !== true) end()
+      } else {
+        try {
+          const now = deps.admit(of.profile, of.who)
+          if (!now.admin && profile?.settings.visibility === "owner" && !sameOwner(of.owner, now.person)) end()
+        } catch {
+          end()
+        }
+      }
+    }
+  }
+
   /** What a carried WebSocket does, for the server's own handlers. */
   const socket = {
     open(client: ServerWebSocket<GatewaySocket>) {
+      connections.set(client.data, { of: client.data.of, end: () => client.close(1008, "not open to you any more") })
       const { upstream } = client.data
       for (const message of client.data.pending ?? []) client.send(message)
       delete client.data.pending
@@ -855,6 +942,7 @@ export const gateway = (deps: GatewayDeps) => {
       }
     },
     close(client: ServerWebSocket<GatewaySocket>) {
+      connections.delete(client.data)
       try {
         client.data.upstream.close()
       } catch {
@@ -891,5 +979,5 @@ export const gateway = (deps: GatewayDeps) => {
     return new Response(page("Signed out", `<p>This browser is signed out of ${escape(host)}/dashboard. <a href="/dashboard">Sign in again</a>.</p>`).body, { headers })
   }
 
-  return { handle, socket, claims, dashboardSignIn, controlSignIn, dashboardSignOut, stop: () => (clearInterval(sweep), [...ways.keys()].forEach(dropWay)) }
+  return { handle, socket, recheck, connections: () => connections.size, claims, dashboardSignIn, controlSignIn, dashboardSignOut, stop: () => (clearInterval(sweep), [...ways.keys()].forEach(dropWay)) }
 }
