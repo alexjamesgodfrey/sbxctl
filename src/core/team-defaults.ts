@@ -4,28 +4,25 @@
  * a config.toml's [defaults] says for a machine of one's own.
  *
  * Only what the control plane needs before it can read its database stays in its file, the
- * bootstrap: where the database is ([defaults.state]), how people sign in ([defaults.auth]
- * provider, issuer, client_id, audience, scopes, and allow_domain, also, require, delegators) and
- * its first admins ([defaults.auth] admins, who are always admins and can't be taken off from a
- * sign-in, so nobody is locked out). Once the
- * settings were moved (`sbx team settings import FILE`), a control plane whose file says anything
- * else does not start, and says what to take out.
+ * bootstrap: where the database is ([defaults.state]) and how people sign in ([defaults.auth]
+ * provider, issuer, client_id, audience, scopes, and also, require, delegators, which are about
+ * programs and tokens). It names no person. A control plane whose file says anything else does not
+ * start, and says what to take out.
  *
- * Who may sign in (allow, people, admins beyond the first, those taken off) is the team, kept
- * beside them (`sbx team add`, `control/team`). A few settings are the team's alone and are no
+ * Who may sign in is the people, kept beside them (core/people.ts, `sbx team`). A few settings are the team's alone and are no
  * profile's (TEAM_ONLY: the AWS roles the control plane makes for each person, control/person-roles.ts).
  */
-import type { ProfileSections, TeamMember } from "./stored-profiles.ts"
+import type { ProfileSections } from "./stored-profiles.ts"
 
 type Table = Record<string, unknown>
 const isTable = (value: unknown): value is Table => typeof value === "object" && value !== null && !Array.isArray(value)
 
 /** [defaults.auth] keys that say how people sign in: the file's, before the database can be read. */
 export const SIGN_IN_KEYS = ["provider", "issuer", "client_id", "audience", "scopes"] as const
-/** [defaults.auth] keys the file keeps besides the sign-in and its first admins: who else signs in how (programs, a whole domain, claims a sign-in must carry, delegated callers). */
-export const BOOTSTRAP_AUTH_KEYS = [...SIGN_IN_KEYS, "admins", "allow_domain", "also", "require", "delegators"] as const
-/** [defaults.auth] keys that are the team, kept with `sbx team add` / `rm`. */
-export const TEAM_KEYS = ["allow", "people", "admins", "removed", "formerly"] as const
+/** [defaults.auth] keys the file keeps besides the sign-in, which name no person: other issuers (programs), claims a sign-in must carry, delegated callers. */
+export const BOOTSTRAP_AUTH_KEYS = [...SIGN_IN_KEYS, "also", "require", "delegators"] as const
+/** [defaults.auth] keys that named people before they were kept in the database: read once, to convert them (control/convert-people.ts). */
+export const CONVERTED_AUTH_KEYS = ["admins", "allow_domain"] as const
 
 /** Sections of the team's settings that are no profile's: read by the control plane itself. */
 export const TEAM_ONLY: ReadonlyArray<string> = ["aws_roles"]
@@ -38,7 +35,7 @@ export const TEAM_ONLY_ABOUT: Readonly<Record<string, string>> = {
 }
 
 /** Sections that are never the team's settings: the control plane's own file's, or not settings of a team at all. */
-const NEVER = new Set(["state", "control", "plugin_policy", "auth", "cron", "locked", "profiles", "default_profile", "defaults", "extends", "shared"])
+const NEVER = new Set(["state", "access", "control", "plugin_policy", "auth", "cron", "locked", "profiles", "default_profile", "defaults", "extends", "shared"])
 
 
 /**
@@ -63,7 +60,7 @@ export const beyondBootstrap = (file: Table): string[] => {
       // A database found through the secret provider (its sign-in, its region, or a secret) needs the file to say that, too.
       if (section === "secrets" && needsSecrets) continue
       if (section === "auth" && isTable(settings)) {
-        for (const auth of Object.keys(settings)) if (!(BOOTSTRAP_AUTH_KEYS as ReadonlyArray<string>).includes(auth)) out.push(`auth.${auth}`)
+        for (const auth of Object.keys(settings)) if (!([...BOOTSTRAP_AUTH_KEYS, ...CONVERTED_AUTH_KEYS] as ReadonlyArray<string>).includes(auth)) out.push(`auth.${auth}`)
         continue
       }
       if (!isTable(settings)) out.push(section)
@@ -106,9 +103,9 @@ export const teamDefaultRefusal = (setting: string): string | undefined => {
   const key = at < 0 ? undefined : setting.slice(at + 1).split(".")[0]!
   if (section === "auth") {
     if (key !== undefined && (SIGN_IN_KEYS as ReadonlyArray<string>).includes(key)) return `auth.${key} is how people sign in, which the control plane's config file says (it is read before the database is)`
-    if (key !== undefined && (TEAM_KEYS as ReadonlyArray<string>).includes(key)) return `auth.${key} is the team: \`sbx team add EMAIL [--admin] [--name NAME]\`, \`sbx team rm EMAIL\` and \`sbx team merge EMAIL --into NAME\``
-    return "[auth] is who may use the control plane: only its config file and `sbx team add` say that"
+    return "[auth] is how people sign in, which the control plane's config file says; who they are is its team: `sbx team ls`, `sbx team add EMAIL`"
   }
+  if (section === "access") return "access.people says who of the team may use one profile: `sbx profile set NAME access.people`, as an admin"
   if (section === "state") return "[state] is where this very database is: the control plane's config file says it"
   if (NEVER.has(section)) return `${section} is not one of the team's settings: it is the control plane's config file's, or a profile's (\`sbx profile set NAME\`, as an admin)`
   if (TEAM_ONLY.includes(section)) return key !== undefined && `${section}.${key}` in TEAM_ONLY_ABOUT ? undefined : `${setting} is not a team setting: ${Object.keys(TEAM_ONLY_ABOUT).join(", ")} are (the path, provider and boundary are the control plane's deployment's)`
@@ -145,46 +142,19 @@ export const profileDefaultsOf = (sections: ProfileSections): ProfileSections =>
 export interface Split {
   /** The team's settings: its [defaults] without the bootstrap and the team. */
   readonly defaults: ProfileSections
-  /** Its team, by email: allow, admins beyond the bootstrap ones, people's names, those taken off. */
-  readonly team: Readonly<Record<string, Pick<TeamMember, "admin" | "person" | "removed">>>
   /** Its profiles, as [profiles.NAME] has them. */
   readonly profiles: Readonly<Record<string, ProfileSections>>
 }
 
-/**
- * `firsts`: the control plane's own first admins (its file's), which are never the team's to keep.
- * Only those the file lets in become people: [auth.people] names someone it lets in, never lets
- * someone in by itself.
- */
-export const splitFile = (file: Table, firsts: ReadonlyArray<string>): Split => {
+export const splitFile = (file: Table): Split => {
   const defaults = isTable(file.defaults) ? file.defaults : {}
-  const auth = isTable(defaults.auth) ? defaults.auth : {}
-  const list = (value: unknown) => (Array.isArray(value) ? value.map((one) => String(one).trim().toLowerCase()).filter(Boolean) : [])
-  const first = firsts.map((one) => one.toLowerCase())
-  const admins = list(auth.admins)
-  const people = isTable(auth.people) ? (auth.people as Record<string, unknown>) : {}
-  const nameOf = (email: string) => {
-    const named = Object.entries(people).find(([one]) => one.toLowerCase() === email)?.[1]
-    return typeof named === "string" ? named : undefined
-  }
-  const team: Record<string, { admin: boolean; person?: string; removed?: boolean }> = {}
-  for (const email of new Set([...list(auth.allow), ...admins])) {
-    const person = nameOf(email)
-    // A first admin stays the file's; only their name in sandboxes is kept with the team.
-    if (first.includes(email)) {
-      if (person) team[email] = { admin: true, person }
-      continue
-    }
-    team[email] = { admin: admins.includes(email), ...(person ? { person } : {}) }
-  }
-  for (const email of list(auth.removed)) team[email] = { admin: false, removed: true }
   const sections: ProfileSections = {}
   for (const [section, value] of Object.entries(defaults)) {
     if (section === "state") continue
-    // [auth] is the file's (how people sign in) or the team (`sbx team add`), never a team setting.
+    // [auth] is the file's (how people sign in), never a team setting; people are `sbx team add`'s.
     if (section === "auth") continue
     sections[section] = structuredClone(value)
   }
   const profiles = isTable(file.profiles) ? Object.fromEntries(Object.entries(file.profiles).filter(([, one]) => isTable(one)).map(([name, one]) => [name, structuredClone(one) as ProfileSections])) : {}
-  return { defaults: sections, team, profiles }
+  return { defaults: sections, profiles }
 }

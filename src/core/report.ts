@@ -50,9 +50,9 @@ const switchesOf = (root: Root, name: string) => {
 }
 
 /** Each profile resolved on its own, so one that is broken shows its error beside the others. */
-export const profilesOf = (root: Root): Profiles => ({
+export const profilesOf = (root: Root, names: ReadonlyArray<string> = root.names): Profiles => ({
   defaultProfile: root.defaultProfile,
-  profiles: root.names.map((name) => {
+  profiles: names.map((name) => {
     try {
       const profile = root.profile(name)
       return {

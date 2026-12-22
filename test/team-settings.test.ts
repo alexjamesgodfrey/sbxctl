@@ -46,8 +46,6 @@ table = "sbx-state"
 provider = "oidc"
 issuer = "https://auth.example.com"
 client_id = "sbx"
-allow = ["ada@example.com"]
-admins = ["ada@example.com"]
 `,
 )
 

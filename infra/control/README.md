@@ -42,7 +42,7 @@ description in its 8 KiB parameter shows runtime connections alone.
 ## Deploy
 
 You need Bun, AWS credentials that can make an instance, a role and a distribution, a region
-(`AWS_REGION`, or your AWS profile's), and the profile's configuration as a file.
+(`AWS_REGION`, or your AWS profile's), and the control plane's configuration as a file.
 
 ```sh
 bun install
@@ -52,7 +52,7 @@ SBX_CONTROL_CONFIG=../../team/config.toml bun alchemy deploy --stage sbx   # abo
 
 | Input | Default | |
 | --- | --- | --- |
-| `SBX_CONTROL_CONFIG` | (needed) | the profile's configuration, as a file on this machine: a `config.toml`, or config as code. It holds no secret, and becomes the instance's own. Its profiles need an auth provider (`[auth]`): one without is not served |
+| `SBX_CONTROL_CONFIG` | (needed) | the control plane's own `config.toml`, as a file on this machine: `[defaults.state]` (where its database is) and `[defaults.auth]` (provider, issuer, client_id), and nothing else. It holds no secret and names no person, and becomes the instance's own. Who signs in, the team's settings and the profiles are kept in that database: the first admin signs in with the setup code in its log |
 | `SBX_CONTROL_SBXCTL` | `main` | which sbxctl it runs: a commit, a tag or a branch |
 | `SBX_CONTROL_SBXCTL_REPO` | upstream sbxctl | Git repository to fetch the revision from |
 | `SBX_CONTROL_BUN` | `1.4.4` | version of Bun installed at boot |
@@ -75,7 +75,10 @@ It prints three things:
 - `role`: what the instance is in the account. Give it what the profile's provider asks of a
   person. For the nitro provider: add it to `SBX_USERS` and deploy that stack again.
 - `instance`: `aws ssm start-session --target <instance>` is a shell on it, where `sbx` is the
-  service's own (`sbx doctor`, `sudo journalctl -u sbx-serve`).
+  service's own (`sbx doctor`, `sudo journalctl -u sbx-serve`). It reads the control plane's profiles
+  from its database, as the service's user: the commands that only read, and `sbx init`, `sbx sessions
+  setup` and `sbx telemetry setup`. `default_profile` in the file picks the one meant without `-p`.
+  People, profiles and settings are changed through the control plane, signed in.
 
 A change to the configuration, to which sbxctl it runs or to its environment is a deploy of
 seconds: the instance takes it up within a minute and restarts the service, which stops what it
@@ -83,6 +86,16 @@ was doing for anyone at that moment. A change to the instance itself (its type, 
 setup) makes a new instance in place of the old one, which takes a few minutes during which
 nobody can wake a sandbox. What is worth keeping is on the data disk, which the new instance is
 given: the images Docker built. The sandboxes themselves are in the profile's state provider.
+
+With its database in DynamoDB, the role needs these on that table: `dynamodb:GetItem`, `PutItem`,
+`DeleteItem`, `ConditionCheckItem`, `Scan` and `DescribeTable`. Without `ConditionCheckItem` people sign
+in and use sandboxes, and every change to a profile or a setting is refused. The nitro stack
+gives them to whoever `SBX_USERS` names, from this version on: deploy it first.
+
+While the database does not answer, the control plane goes on with what it read last until that is two
+minutes old, and then signs nobody in (503) until it can read it again. It tries by itself, at most 15
+seconds apart, and its log says when that began and when it was over. No schedule is acted
+on while nobody can sign in. After a change made here nothing is answered until that change was read.
 
 To take it away: `bun alchemy destroy --stage sbx`. Sandboxes stay; nobody reaches them through
 it any more.

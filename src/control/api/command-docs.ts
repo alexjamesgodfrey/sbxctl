@@ -86,9 +86,10 @@ export const STDIN = {
       stdin.text = text(value)
     },
   },
-  /** `team add --admin | --not-admin`. */
+  /** `team change --admin | --not-admin`. */
   admin: {
-    schema: { type: "boolean", description: "true: make them an admin; false: no longer one; leave it out to keep what they are" },
+    schema: { type: "boolean", description: "true: make them an admin; false: no longer one" },
+    required: true,
     emit: (value: unknown, words: string[]) => {
       if (value === true) words.push("--admin")
       else if (value === false) words.push("--not-admin")
@@ -277,6 +278,13 @@ const SETTING_CHANGE: JsonSchema = open(
   },
   ["profile", "setting", "value", "changed"],
 )
+
+/** What a change to one of the team's people prints. */
+const PERSON_CHANGE = (more: Record<string, JsonSchema> = {}) =>
+  open(
+    { name: str("what they are called in sandboxes"), admin: bool("an admin"), emails: strings("the emails they sign in with"), changed: bool("false: it was so already"), ...more, kept: str("`control plane`") },
+    ["name", "changed"],
+  )
 
 /** What `team set` and `team unset` print. */
 const TEAM_SETTING_CHANGE: JsonSchema = open(
@@ -1051,65 +1059,93 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     ),
   },
   "team ls": {
-    title: "Who may sign in to the control plane",
-    list: { items: "members", key: ["email"], text: ["email", "name", "from"] },
+    title: "The control plane's people",
+    more: "Each person once, with every email they sign in with. Their name is what sandboxes call them, and what the other team operations take.",
+    list: { items: "people", key: ["name"], text: ["name"] },
     output: open(
       {
-        members: list(
+        people: list(
           open(
             {
-              email: str("the email they sign in with"),
-              name: strOrNull("what they are called in sandboxes"),
-              admin: bool("an admin"),
-              from: str("what says so: the control plane's config file, or the control plane (`team_add`)", { enum: ["config file", "control plane"] }),
-              by: str("for the control plane's: who let them in"),
-              at: time("for the control plane's: when"),
+              name: str("what they are called in sandboxes"),
+              admin: bool("an admin: they change people, profiles and the team's settings"),
+              emails: strings("every email they sign in with"),
+              formerly: strings("names of those merged into them"),
+              by: str("who let them in (`domain`: their email's domain; `setup code`: the first admin)"),
+              at: time("when that, or the last change to them, was"),
+              you: bool("this is you"),
             },
-            ["email", "name", "admin", "from"],
+            ["name", "admin", "emails", "by", "at", "you"],
           ),
-          "the people",
+          "the people who may sign in",
         ),
-        allowDomain: strOrNull("a domain whose people are all let in; null for none"),
+        removed: list(
+          open({ name: strOrNull("a person taken off; null for one email of someone who is still there"), emails: strings("the emails that no longer sign in"), person: strOrNull("for one email: whose it was"), by: str("who took it off"), at: time("when") }, ["name", "emails", "person", "by", "at"]),
+          "who, and which emails, were taken off",
+        ),
+        domain: strOrNull("the domain whose people join when they first sign in; null for none"),
         programs: list(open({ name: str("its name"), issuer: str("who vouches for it") }, ["name", "issuer"]), "programs that may call it"),
         you: str("who you are there"),
         admin: bool("whether you are an admin"),
       },
-      ["members", "allowDomain", "programs", "you", "admin"],
+      ["people", "removed", "domain", "programs", "you", "admin"],
     ),
   },
   "team add": {
     title: "Let someone sign in to the control plane",
-    more: "An admin's, and only when the person asks: it lets someone use the team's accounts.",
-    params: { email: "the email they sign in with", name: "what they are called in sandboxes, where the start of their email is not it" },
-    output: open(
-      { email: str("their email"), name: str("what they are called in sandboxes"), admin: bool("an admin"), added: bool("false: they were there, and were changed"), kept: str("`control plane`") },
-      ["email", "name", "admin", "added"],
-    ),
+    more: "An admin's, and only when the person asks: it lets someone use the team's accounts. They are a person of their own: another email of someone who is there is `team_email_add`. Someone who was taken off comes back as who they were.",
+    params: { email: "the email they sign in with", name: "what they are called in sandboxes, where the start of their email is not it", admin: "make them an admin" },
+    output: PERSON_CHANGE({ added: bool("they may sign in now") }),
+  },
+  "team change": {
+    title: "Make someone an admin, or no longer one",
+    more: "An admin's, and only when the person asks. Nobody takes back their own, so there is always an admin.",
+    params: { name: "the person: their name (`team_ls`)" },
+    output: PERSON_CHANGE(),
     stdin: { admin: STDIN.admin },
     drop: ["notAdmin"],
     idempotent: true,
   },
   "team rm": {
-    title: "No longer let someone sign in",
-    more: "An admin's; ask first. Their sandboxes stay. Not one of its first admins (its config file's), so that nobody is locked out.",
-    params: { email: "their email" },
-    output: open({ removed: str("their email"), kept: str("`control plane`") }, ["removed"]),
+    title: "Take someone off the team",
+    more: "An admin's; ask first. None of their emails signs in any more, what sandboxes of theirs ask of the control plane is refused, and their sandboxes stay. Not yourself, nor the last admin.",
+    params: { name: "the person: their name (`team_ls`)" },
+    output: PERSON_CHANGE({ removed: bool("they were taken off") }),
     effect: "destroy",
+  },
+  "team email add": {
+    title: "Another email someone signs in with",
+    more: "An admin's, and only when the person asks: whoever signs in with that email is that person, with everything of theirs. Refused for an email that is someone's already: two people who are one are `team_merge`.",
+    params: { name: "the person: their name (`team_ls`)", email: "the email to add" },
+    output: PERSON_CHANGE(),
+    idempotent: true,
+  },
+  "team email rm": {
+    title: "An email someone no longer signs in with",
+    more: "An admin's; ask first. Not someone's only email: `team_rm` takes the person off.",
+    params: { email: "the email to take away" },
+    output: PERSON_CHANGE(),
+    effect: "destroy",
+  },
+  "team domain": {
+    title: "The domain whose people join by themselves",
+    more: "Without `domain` or `off`, says which it is. Setting it is an admin's, and only when the person asks: everyone whose email is at the domain may sign in from then on, as no admin.",
+    params: { domain: "everyone whose email is at this domain joins at their first sign-in (example.com)", off: "only those who are added sign in" },
+    output: open({ domain: strOrNull("the domain now; null for none"), changed: bool("it was changed"), kept: str("`control plane`") }, ["domain", "changed"]),
+    idempotent: true,
   },
   "team merge": {
     title: "Merge one person into another",
     more:
-      "An admin's, and only when the person asks: one person with two emails (say `ada@corp.example` signs in as `ada`, `ada.l@home.example` as `ada-l`) becomes one. Every email the person EMAIL signs in as signs in as `into`, and what was theirs under the old name is `into`'s: their sandboxes, which must be asleep (each renames the old account in it on its next boot, home and files with it), their own settings and secrets, their sessions, the board scopes and profiles they made, and the team's settings that name them. `into` must be someone's name on the team (`team_ls`), and the emails must agree on admin. Run it with `dryRun` first and show them what it would do. Refused while one of their sandboxes is awake (`awake` says which): put them to sleep first, with the person's leave. One that stopped half way (`done` false) is finished by running it again; once done, running it again finds nothing. Not moved: the package cache in sandboxes (it starts empty under the new name), and messages they wrote on the board.",
-    params: { email: "an email of the person to merge, as they sign in", into: "the person they become: their name in sandboxes (`team_ls` names), or one of their emails. Which name stays is the person's to say", dryRun: "say what it would do, and change nothing" },
+      "An admin's, and only when the person asks: two people there who are one (say `ada`, by `ada@corp.example`, and `ada-l`, by `ada.l@home.example`) become one. Every email of `name` signs in as `into`, and what was theirs under the old name is `into`'s: their sandboxes, which must be asleep (each renames the old account in it on its next boot, home and files with it), their own settings and secrets, their sessions, the board scopes and profiles they made, and the team's settings that name them. `into` must be someone's name on the team (`team_ls`), and both must be admins, or neither. Run it with `dryRun` first and show them what it would do. Refused while one of their sandboxes is awake (`awake` says which): put them to sleep first, with the person's leave. One that stopped half way (`done` false) is finished by running it again; once done, running it again finds nothing. Not moved: the package cache in sandboxes (it starts empty under the new name), and messages they wrote on the board.",
+    params: { name: "the person to merge: their name (`team_ls`), or one of their emails", into: "the person they become: their name in sandboxes (`team_ls` names), or one of their emails. Which name stays is the person's to say", dryRun: "say what it would do, and change nothing" },
     output: open(
       {
-        email: str("the email given"),
         from: str("the name they signed in as"),
         into: str("the name they sign in as now"),
         emails: strings("every email that signed in as `from`"),
         dryRun: bool("nothing was changed"),
         named: bool("those emails sign in as `into` now"),
-        renamed: strings("the emails this run gave `into`'s name (with dryRun: would)"),
         awake: strings("their sandboxes that are awake, as NAME (PROFILE): what stops it until they sleep"),
         changed: strings("what the control plane keeps for everyone that named `from` and names `into` now: the team's settings, the profiles made there"),
         profiles: list(
@@ -1131,7 +1167,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
         ),
         done: bool("everything was moved: running it again finds nothing"),
       },
-      ["email", "from", "into", "emails", "dryRun", "named", "profiles", "done"],
+      ["from", "into", "emails", "dryRun", "named", "profiles", "done"],
     ),
   },
   "team settings": {
@@ -1149,17 +1185,16 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   },
   "team settings import": {
     title: "Move a config file's settings into the control plane",
-    more: "Once, as an admin: a control plane's config file's settings, people and profiles are kept on the control plane, and the file keeps only where that is and how people sign in. Ask first; `dryRun` first says what would change.",
+    more: "Once, as an admin: a control plane's config file's settings and profiles are kept on the control plane, and the file keeps only where that is and how people sign in. Ask first; `dryRun` first says what would change.",
     params: { dryRun: "say what it would do, and change nothing" },
     output: open(
       {
         settings: strings("the settings kept (changed or new)"),
-        people: strings("the emails added to the team"),
         profiles: strings("the profiles kept"),
         profilesKeptAsTheyAre: strings("profiles already kept, which the file says otherwise"),
         dryRun: bool("nothing was changed"),
       },
-      ["settings", "people", "profiles", "dryRun"],
+      ["settings", "profiles", "dryRun"],
     ),
     stdin: { content: STDIN.content },
     drop: ["file"],
@@ -1357,7 +1392,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       ["url", "person", "email", "admin", "signedIn", "profiles"],
     ),
     stdin: { token: STDIN.token },
-    drop: ["tokenStdin"],
+    drop: ["tokenStdin", "setupCodeStdin", "name"],
     openWorld: true,
     long: true,
   },

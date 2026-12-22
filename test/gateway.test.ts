@@ -400,6 +400,10 @@ interface WorldOptions {
   name?: string
   owner?: string | null
   ports?: PublishedPort[]
+  /** Who the control plane says signed in, now; throws for someone who is not there any more. */
+  admit?: () => Identity
+  barred?: (person: string) => string | undefined
+  visibility?: "owner"
 }
 
 const world = (options: WorldOptions = {}) => {
@@ -407,7 +411,7 @@ const world = (options: WorldOptions = {}) => {
   const profile = {
     name: "team",
     auth: { kind: "auth" },
-    settings: { ports: options.ports ?? [port], preview: {} },
+    settings: { ports: options.ports ?? [port], preview: {}, ...(options.visibility ? { visibility: options.visibility } : {}) },
     gateway: {
       domain: DOMAIN,
       clientId: options.public ? "" : "sbx-control",
@@ -463,6 +467,8 @@ const world = (options: WorldOptions = {}) => {
       if (options.noWay) throw new Error(options.noWay)
       return { url: "https://way-in.example", token: options.held ? "port-forward" : "modal-token", ...(options.held ? { held: true } : {}) }
     },
+    admit: options.admit ?? (() => ada),
+    barred: (_profile, person) => options.barred?.(person),
     keyPath: join(TMP, "state", `key-${Math.random()}`),
     say: () => undefined,
     fetch: fetches,
@@ -630,6 +636,90 @@ describe("a request's whole way through the gateway", () => {
     const { ask } = world()
     expect(await ask("https://elsewhere.example.org/v1")).toBe("not-mine")
     expect(await ask(`https://${DOMAIN}/v1`)).toBe("not-mine")
+  })
+})
+
+describe("a session, after what let it in changed", () => {
+  const gone = (): Identity => {
+    throw new Error("ada@example.com may not use this any more")
+  }
+
+  test("someone taken off is refused by the next request, and nothing is woken for them", async () => {
+    let who = (): Identity => ada
+    const { ask, signIn, upstream, ran } = world({ admit: () => who() })
+    const session = await signIn()
+    expect(((await ask(`https://app.${DOMAIN}/`, { cookie: session })) as Response).status).toBe(200)
+    who = gone
+    const refused = (await ask(`https://app.${DOMAIN}/`, { cookie: session })) as Response
+    expect(refused.status).toBe(403)
+    expect(await refused.text()).toContain("may not use this any more")
+    expect(upstream.length).toBe(1)
+    const asleep = world({ status: "asleep", admit: gone })
+    expect(((await asleep.ask(`https://app.${DOMAIN}/`, { cookie: await asleep.signIn() })) as Response).status).toBe(403)
+    expect([...ran, ...asleep.ran]).toEqual([])
+  })
+
+  test("an admin who is one no more sees only their own sandboxes, where each is its owner's", async () => {
+    let admin = true
+    const { ask, signIn } = world({ visibility: "owner", owner: "bo", admit: () => ({ ...ada, admin }) })
+    const session = await signIn()
+    expect(((await ask(`https://app.${DOMAIN}/`, { cookie: session })) as Response).status).toBe(200)
+    admin = false
+    expect(((await ask(`https://app.${DOMAIN}/`, { cookie: session })) as Response).status).toBe(404)
+  })
+
+  test("what is open is ended when it is no longer theirs, and left alone while it is", async () => {
+    let who = (): Identity => ada
+    let more: ReadableStreamDefaultController<Uint8Array> | undefined
+    const { ask, signIn, gate } = world({ admit: () => who(), app: () => new Response(new ReadableStream<Uint8Array>({ start: (to) => void ((more = to), to.enqueue(new TextEncoder().encode("data: 1\n\n"))) }), { headers: { "content-type": "text/event-stream" } }) })
+    const answer = (await ask(`https://app.${DOMAIN}/events`, { cookie: await signIn() })) as Response
+    const reader = answer.body!.getReader()
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: 1\n\n")
+    // A WebSocket the gateway carries, as the server opens it.
+    const closed: number[] = []
+    const upstream = { close: () => undefined, send: () => undefined } as unknown as WebSocket
+    const client = { data: { gateway: true as const, upstream, of: { profile: "team", who: { person: "ada", email: "ada@example.com", subject: "s" } } }, send: () => 1, close: (code?: number) => void closed.push(code ?? 0) }
+    gate.socket.open(client as never)
+    expect(gate.connections()).toBe(2)
+    await gate.recheck()
+    more!.enqueue(new TextEncoder().encode("data: 2\n\n"))
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: 2\n\n")
+    expect(closed).toEqual([])
+    who = gone
+    await gate.recheck()
+    expect(closed).toEqual([1008])
+    expect((await reader.read()).done).toBe(true)
+    gate.socket.close(client as never)
+    expect(gate.connections()).toBe(0)
+  })
+
+  test("one still being made as they are taken off is not theirs either", async () => {
+    let who = (): Identity => ada
+    const { ask, signIn, gate } = world({ admit: () => who(), app: () => ((who = gone), new Response("data: 1\n\n", { headers: { "content-type": "text/event-stream" } })) })
+    const session = await signIn()
+    expect(((await ask(`https://app.${DOMAIN}/events`, { cookie: session })) as Response).status).toBe(403)
+    // A WebSocket that opens after what is open was looked at: nothing it had waiting is sent.
+    const [closed, sent]: [number[], unknown[]] = [[], []]
+    const upstream = { close: () => undefined, send: () => undefined } as unknown as WebSocket
+    const client = { data: { gateway: true as const, upstream, pending: ["secret"], of: { profile: "team", who: { person: "ada", email: "ada@example.com", subject: "s" } } }, send: (one: unknown) => sent.push(one), close: (code?: number) => void closed.push(code ?? 0) }
+    gate.socket.open(client as never)
+    expect([closed, sent, gate.connections()]).toEqual([[1008], [], 0])
+    // Nor one to a profile that is not there any more, or shows each sandbox to its owner alone now.
+    who = () => ada
+    for (const of of [{ ...client.data.of, profile: "removed" }]) {
+      gate.socket.open({ ...client, data: { ...client.data, of } } as never)
+      await Bun.sleep(5)
+    }
+    expect(closed).toEqual([1008, 1008])
+  })
+
+  test("a public visit wakes nothing of someone who was taken off", async () => {
+    const ports: PublishedPort[] = [{ name: "auth", port: 3000 }]
+    const { ask, ran } = world({ public: true, hosts: "subdomain", name: "pr-12", ports, status: "asleep", barred: (person) => (person === "ada" ? "ada is no longer on the team" : undefined) })
+    const answer = (await ask(`https://auth.pr-12.${DOMAIN}/`)) as Response
+    expect(answer.status).toBe(404)
+    expect(await answer.text()).not.toContain("ada")
+    expect(ran).toEqual([])
   })
 })
 

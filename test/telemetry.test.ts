@@ -2,6 +2,7 @@
  * Tests for the telemetry daemon, Program Status Protocol (OSC 7501), HMAC bearer tokens,
  * central PostgreSQL/SQLite store, control-plane endpoints, plugin lifecycle, and CLI commands.
  */
+import { peopleOf } from "./people.ts"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -860,7 +861,7 @@ describe("end-to-end daemon -> control plane -> database", () => {
         team: {
           provider: fake.definition,
           plugins: [telemetry()],
-          auth: oidc({ issuer: issuerOrigin, clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] }),
+          auth: oidc({ issuer: issuerOrigin, clientId: "sbx", people: peopleOf({ ada: { admin: true }, bo: {} }) }),
         },
       },
     })

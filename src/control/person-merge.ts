@@ -1,12 +1,12 @@
 /**
- * `sbx team merge EMAIL --into NAME`, as a control plane runs it: the person EMAIL signs in as is
- * one with NAME from now on. Every email that signed in as them signs in as NAME, and what was
+ * `sbx team merge PERSON --into NAME`, as a control plane runs it: PERSON (their name, or one of
+ * their emails) is one with NAME from now on. Every email of theirs signs in as NAME, and what was
  * kept under their old name becomes NAME's:
  *
- *   - on the control plane: the team (`control/team`, each email named NAME, the old name kept in
- *     `formerly`, so that nobody signs in as it again and its AWS roles go), the team's settings
- *     and each profile's that name them (`endpoint.submitters`, `schedule.owner`, `s3.accounts`),
- *     and the profiles they made there;
+ *   - on the control plane: the people (core/people.ts: their emails become NAME's, the old name is
+ *     kept in NAME's `formerly`, so that nobody is called it again and its AWS roles go), the
+ *     team's settings and each profile's that name them (`access.people`, `endpoint.submitters`,
+ *     `schedule.owner`, `s3.accounts`), and the profiles they made there;
  *   - in each profile: their sandboxes (asleep; each renames their old account to the new one on
  *     its next boot), their own settings, their own secrets, their sessions, and the board scopes
  *     they made.
@@ -17,12 +17,12 @@
  * is taken up where it stopped by running it again. Running it again after it is done finds nothing.
  */
 import type { Effect } from "effect"
-import { personOf } from "../core/auth.ts"
 import type { Root } from "../core/config.ts"
 import type { Engine } from "../core/engine.ts"
 import { say } from "../core/host.ts"
 import { movePersonSettings, readPersonSettings } from "../core/person-settings.ts"
 import { fail, type SandboxProviderShape, type SbxError } from "../core/provider.ts"
+import { holderOf, isAdmin, normalEmail, personNamed, type People } from "../core/people.ts"
 import { servedEmail } from "../core/served.ts"
 import { account } from "../core/shared.ts"
 import type { Store } from "../core/state.ts"
@@ -30,26 +30,25 @@ import type { StateProvider } from "../core/state-provider.ts"
 import {
   DEFAULTS_KEY,
   DEFAULTS_PROFILE,
-  EMAIL_RE,
   mergeKey,
-  PERSON_RE,
   readMerges,
   readStoredProfiles,
+  readStoredText,
   storedKey,
-  TEAM_KEY,
   type PersonMerge,
   type ProfileSections,
-  type TeamMember,
 } from "../core/stored-profiles.ts"
 import { readTeamSettings, teamValue, withTeamValue, writeTeamSetting } from "../core/team-settings.ts"
-import { asker, catalogOf, teamOf, writeRecorded } from "./manage.ts"
+import { asker, catalogOf, writeRecorded } from "./manage.ts"
+import { programsIn, readPeopleText, writePeople } from "./people.ts"
 
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!
 
 export interface MergeGiven {
-  readonly email: string
+  /** Who is merged: their name, or one of their emails. */
+  readonly person: string
   readonly into: string
   readonly dryRun: boolean
   readonly json: boolean
@@ -89,16 +88,16 @@ interface Ref {
 }
 
 /**
- * The settings of these sections that name `from` as a person: who may submit runs
- * (`endpoint.submitters`), whose a schedule's sandboxes are (`schedule.owner`), and a person's S3
+ * The settings of these sections that name `from` as a person: who may use the profile
+ * (`access.people`), who may submit runs (`endpoint.submitters`), whose a schedule's sandboxes are (`schedule.owner`), and a person's S3
  * account (`s3.accounts`), each with `to` in their place.
  */
 export const personRefs = (sections: ProfileSections, from: string, to: string): Ref[] => {
   const was = (name: unknown) => typeof name === "string" && name !== "" && account(name) === account(from)
   const refs: Ref[] = []
-  const submitters = teamValue(sections, "endpoint.submitters")
-  if (Array.isArray(submitters) && submitters.some(was)) {
-    refs.push({ setting: "endpoint.submitters", before: submitters, after: [...new Set(submitters.map((one) => (was(one) ? to : one)))] })
+  for (const setting of ["access.people", "endpoint.submitters"]) {
+    const names = teamValue(sections, setting)
+    if (Array.isArray(names) && names.some(was)) refs.push({ setting, before: names, after: [...new Set(names.map((one) => (was(one) ? to : one)))] })
   }
   const owner = teamValue(sections, "schedule.owner")
   if (was(owner)) refs.push({ setting: "schedule.owner", before: owner, after: to })
@@ -192,56 +191,40 @@ export const mergeServed = async (root: Root, given: MergeGiven, runners: MergeR
   const who = asker()
   if (!who.admin) throw fail("only an admin of the control plane merges people: `sbx team ls` says who the admins are")
   const state = catalogOf(root)
-  const email = given.email.trim().toLowerCase()
-  if (!EMAIL_RE.test(email)) throw fail(`${JSON.stringify(given.email)} is not an email: one that the person signs in with`)
-  const read = await state.get(TEAM_KEY)
-  const team = await teamOf(root, state)
-  // The person to merge into, by their name or by one of their emails.
-  const intoGiven = given.into.trim()
-  const named = intoGiven.includes("@") ? team.members.find((one) => one.email === intoGiven.toLowerCase())?.name : intoGiven
-  if (intoGiven.includes("@") && !named) throw fail(`${intoGiven} is nobody on the team (\`sbx team ls\`): --into is the name to keep, or an email of the person who has it`)
-  const into = named!
-  if (!PERSON_RE.test(into) || into === "root" || into === "cron") throw fail(`--into is the name in sandboxes of the person to merge into, as \`sbx team ls\` shows it, or one of their emails, not ${JSON.stringify(given.into)}`)
-  const member = team.members.find((one) => one.email === email)
-  const atDomain = Boolean(team.allowDomain && email.endsWith(`@${team.allowDomain.replace(/^@/, "").toLowerCase()}`))
-  if (!member && !atDomain) throw fail(`${email} does not sign in to this control plane (\`sbx team ls\`): let them in first, \`sbx team add ${email}\``)
-  let now: string | null
-  try {
-    now = member ? member.name : personOf(email)
-  } catch {
-    now = null
-  }
+  const read = await readPeopleText(state)
+  const all = read.people
+  if (!all) throw fail("the control plane has no one on its team yet")
+  if (!isAdmin(all, who.person)) throw fail("only an admin of the control plane merges people, and you are none now: `sbx team ls` says who they are")
+  const into = personNamed(all, given.into)
+  if (!into) throw fail(`--into is whom they become: the name to keep, as \`sbx team ls\` shows it, or one of that person's emails; ${JSON.stringify(given.into)} is nobody on the team`)
+  const asked = given.person.trim()
+  const name = asked.includes("@") ? holderOf(all, normalEmail(asked))?.[0] : asked
   // One that stopped half way is taken up again: the emails already sign in as `into`.
-  const merges = await readMerges(state)
-  const pending = merges.find((one) => !one.done && one.into === into && one.emails.includes(email))
-  const from = pending?.from ?? now
-  if (!from) throw fail(`${email} has no name in sandboxes yet, so there is nothing of theirs to merge: \`sbx team add ${email} --name ${into}\``)
+  const pending = (await readMerges(state)).find((one) => !one.done && one.into === into && (one.from === asked || one.emails.includes(normalEmail(asked))))
+  const from = pending?.from ?? name
+  if (!from) throw fail(`${asked} is nobody on the team (\`sbx team ls\`)`)
   if (from === into) {
-    say(`${email} signs in as ${into} already: nothing to merge`)
-    if (given.json) printJson({ email, from: into, into, emails: [email], dryRun: given.dryRun, named: false, team: [], settings: [], profiles: [], done: true })
+    say(`${asked} is ${into} already: nothing to merge`)
+    if (given.json) printJson({ from: into, into, emails: [...all.people[into]!.emails], dryRun: given.dryRun, named: false, profiles: [], done: true })
     return 0
   }
-  if (team.programs.some((one) => one.name === into || one.name === from)) throw fail(`${team.programs.some((one) => one.name === into) ? into : from} is a program's name here, not a person's: only people are merged`)
-  const intoEmails = team.members.filter((one) => one.name === into).map((one) => one.email)
-  if (!intoEmails.length) throw fail(`nobody on the team is called ${into} (\`sbx team ls\`): merge into the name of someone listed there, or give ${email} a name of their own with \`sbx team add ${email} --name ${into}\``)
-  const fromEmails = pending ? [...pending.emails] : [...new Set([...team.members.filter((one) => one.name === from).map((one) => one.email), email])]
-
-  if (!pending?.named) {
-    // Either email gives the same rights, or signing in one way would be an admin and the other not.
-    const adminOf = (address: string) => team.members.find((one) => one.email === address)?.admin ?? false
-    const all = [...fromEmails, ...intoEmails]
-    if (new Set(all.map(adminOf)).size > 1) {
-      const admins = all.filter(adminOf)
-      const others = all.filter((one) => !adminOf(one))
-      throw fail(`${admins.join(", ")} ${admins.length > 1 ? "are admins" : "is an admin"} and ${others.join(", ")} ${others.length > 1 ? "are" : "is"} not: make them the same first (\`sbx team add EMAIL --admin\`, or \`--not-admin\`), so that signing in either way gives the same rights`)
-    }
+  if (programsIn(root.toml).some((one) => one.name === from)) throw fail(`${from} is a program's name here, not a person's: only people are merged`)
+  const theirs = all.people[from]
+  // Their emails are `into`'s already: said so, or stopped right after it was done and before it was.
+  const named = pending !== undefined && (pending.named === true || (!theirs && Boolean(all.people[into]!.formerly?.includes(from))))
+  if (!named) {
+    if (!theirs) throw fail(all.people[into]!.formerly?.includes(from) ? `${from} was merged into ${into} already` : `${from} is nobody on the team (\`sbx team ls\`)`)
+    if (theirs.removed) throw fail(`${from} was taken off the team: let them in again first (\`sbx team add ${theirs.emails[0] ?? "EMAIL"}\`), then merge`)
+    // What they may do is one thing for one person: nobody becomes an admin, or stops being one, by a merge.
+    if (theirs.admin !== all.people[into]!.admin) throw fail(`${theirs.admin ? from : into} is an admin and ${theirs.admin ? into : from} is not: make them the same first (\`sbx team change NAME --admin\`, or \`--not-admin\`)`)
   }
+  const fromEmails = pending ? [...pending.emails] : [...theirs!.emails]
 
   // Each profile this control plane serves, and what of theirs is awake there.
   const steps = runners.profileSteps ?? profileSteps(root, runners)
   const names = [...root.names]
   const awake: string[] = []
-  if (!pending?.named) {
+  if (!named) {
     for (const name of names) {
       try {
         await runners.runEngine(name, (engine) => engine.sync)
@@ -256,7 +239,7 @@ export const mergeServed = async (root: Root, given: MergeGiven, runners: MergeR
   }
 
   const at = new Date().toISOString()
-  let record: PersonMerge = pending ?? { from, into, emails: fromEmails, by: who.person, at }
+  let record: PersonMerge = pending ? { ...pending, ...(named ? { named } : {}) } : { from, into, emails: fromEmails, by: who.person, at }
   const keep = async (next: PersonMerge) => {
     record = next
     if (!given.dryRun) await state.put(mergeKey(from), JSON.stringify(record))
@@ -264,36 +247,25 @@ export const mergeServed = async (root: Root, given: MergeGiven, runners: MergeR
   if (!pending && !given.dryRun) {
     if (!(await state.put(mergeKey(from), JSON.stringify(record), { ifAbsent: true }))) {
       const other = (await readMerges(state)).find((one) => one.from === from)
-      if (other && !other.done) throw fail(`a merge of ${from} into ${other.into} is under way (by ${other.by}, ${other.at}): run \`sbx team merge ${other.emails[0]} --into ${other.into}\` to take it up`)
+      if (other && !other.done) throw fail(`a merge of ${from} into ${other.into} is under way (by ${other.by}, ${other.at}): run \`sbx team merge ${other.from} --into ${other.into}\` to take it up`)
       await state.put(mergeKey(from), JSON.stringify(record))
     }
   }
 
-  // The team: every email of theirs signs in as `into`, and those of `into` that have the name only
-  // by their email's spelling are given it outright (an email whose name is only made from it never
-  // keeps a name another email is given).
-  const renamed: string[] = []
+  // The people: every email of theirs is `into`'s, and their old name nobody's.
   if (!record.named) {
-    const next: Record<string, TeamMember> = { ...team.all }
-    const entry = (address: string, formerly: ReadonlyArray<string>): TeamMember => {
-      const before = next[address] && !next[address]!.removed ? next[address] : undefined
-      const kept = [...(before?.formerly ?? []), ...formerly].filter((name, i, all) => name !== into && all.indexOf(name) === i)
-      return { admin: before?.admin ?? team.fromFile.includes(address), person: into, ...(kept.length ? { formerly: kept } : {}), by: before?.by ?? who.person, at: before?.at ?? at }
+    const kept = all.people[into]!
+    const { [from]: gone, ...people } = all.people
+    const next: People = {
+      ...all,
+      people: { ...people, [into]: { ...kept, emails: [...kept.emails, ...gone!.emails], formerly: [...new Set([...(kept.formerly ?? []), ...(gone!.formerly ?? []), from])], by: who.person, at } },
+      removedEmails: Object.fromEntries(Object.entries(all.removedEmails).map(([email, one]) => [email, one.person === from ? { ...one, person: into } : one])),
     }
-    for (const address of fromEmails) {
-      next[address] = entry(address, [from])
-      renamed.push(address)
-    }
-    for (const address of intoEmails) if (next[address]?.person !== into) next[address] = entry(address, [])
     if (!given.dryRun) {
-      await writeRecorded(
-        state,
-        [{ name: DEFAULTS_PROFILE, change: { person: who.person, setting: `(team) merge ${from} into ${into}`, before: { person: from, emails: fromEmails }, after: { person: into, emails: [...new Set([...intoEmails, ...fromEmails])] } } }],
-        [{ key: TEAM_KEY, value: JSON.stringify(next), ...(read === null ? { ifAbsent: true } : { ifValueEquals: read }) }],
-      )
+      await writePeople(state, read, next, who.person, [{ setting: `(team) merge ${from} into ${into}`, before: { [from]: gone, [into]: kept }, after: { [into]: next.people[into] } }])
       await keep({ ...record, named: true })
     }
-    say(`${given.dryRun ? "would sign in" : "signs in"} as ${into}: ${fromEmails.join(", ")} (was ${from})${email === (servedEmail() ?? "").toLowerCase() ? "; sign in again (`sbx login`) to be called that here" : ""}`)
+    say(`${given.dryRun ? "would sign in" : "signs in"} as ${into}: ${fromEmails.join(", ")} (was ${from})${fromEmails.includes(normalEmail(servedEmail() ?? "")) ? "; sign in again (`sbx login`) to be called that here" : ""}`)
   }
 
   // What the control plane keeps for everyone that names them: the team's settings, and the
@@ -314,19 +286,29 @@ export const mergeServed = async (root: Root, given: MergeGiven, runners: MergeR
       }
     }
   }
-  for (const [name, stored] of Object.entries(await readStoredProfiles(state))) {
-    const refs = personRefs(stored.sections, from, into)
-    const maker = account(stored.by) === account(from)
-    if (!refs.length && !maker) continue
-    changed.push(...(maker ? [`profile ${name} (made by)`] : []), ...refs.map((ref) => `profile ${name} ${ref.setting}`))
-    if (given.dryRun) continue
-    const before = await state.get(storedKey(name))
-    if (!before) continue
-    await writeRecorded(
-      state,
-      [...(maker ? [{ name, change: { person: who.person, setting: "(made by)", before: stored.by, after: into } }] : []), ...refs.map((ref) => ({ name, change: { person: who.person, setting: ref.setting, before: ref.before, after: ref.after } }))],
-      [{ key: storedKey(name), value: JSON.stringify({ ...stored, ...(maker ? { by: into } : {}), sections: withRefs(stored.sections, refs), changedAt: new Date().toISOString() }), ifValueEquals: before }],
-    )
+  for (const name of Object.keys(await readStoredProfiles(state))) {
+    // Over exactly what was read, and read again when someone else changed it in between.
+    for (let tries = 0; ; tries++) {
+      const found = await readStoredText(state, name)
+      if (!found) break
+      const { text: as, stored } = found
+      const refs = personRefs(stored.sections, from, into)
+      const maker = account(stored.by) === account(from)
+      const chosen = stored.scheduleOwner !== undefined && account(stored.scheduleOwner) === account(from)
+      if (!refs.length && !maker && !chosen) break
+      if (!tries) changed.push(...(maker ? [`profile ${name} (made by)`] : []), ...refs.map((ref) => `profile ${name} ${ref.setting}`))
+      if (given.dryRun) break
+      try {
+        await writeRecorded(
+          state,
+          [...(maker ? [{ name, change: { person: who.person, setting: "(made by)", before: stored.by, after: into } }] : []), ...refs.map((ref) => ({ name, change: { person: who.person, setting: ref.setting, before: ref.before, after: ref.after } }))],
+          [{ key: storedKey(name), value: JSON.stringify({ ...stored, ...(maker ? { by: into } : {}), ...(chosen ? { scheduleOwner: into } : {}), sections: withRefs(stored.sections, refs), changedAt: new Date().toISOString() }), ifValueEquals: as }],
+        )
+        break
+      } catch (cause) {
+        if (tries >= 4 || (await state.get(storedKey(name))) === as) throw cause
+      }
+    }
   }
   for (const one of changed) say(`${given.dryRun ? "would name" : "names"} ${into} in place of ${from}: ${one}`)
 
@@ -360,16 +342,14 @@ export const mergeServed = async (root: Root, given: MergeGiven, runners: MergeR
   if (finished && !given.dryRun) await keep({ ...record, done: new Date().toISOString() })
   if (given.dryRun) say(`nothing was changed (--dry-run)${awake.length ? `; first put to sleep: ${awake.join(", ")}` : ""}`)
   else if (finished) say(`${from} is merged into ${into}: ${from}'s sandboxes boot as ${into}, and the package cache in them starts empty under the new name`)
-  else say(`not all of ${from}'s was moved: what is said above is left; run \`sbx team merge ${email} --into ${into}\` again once it is put right`)
+  else say(`not all of ${from}'s was moved: what is said above is left; run \`sbx team merge ${from} --into ${into}\` again once it is put right`)
   if (given.json) {
     printJson({
-      email,
       from,
       into,
       emails: fromEmails,
       dryRun: given.dryRun,
       named: given.dryRun ? false : (record.named ?? false),
-      renamed,
       awake,
       changed,
       profiles,

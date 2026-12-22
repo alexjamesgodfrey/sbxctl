@@ -4,6 +4,7 @@
  * profiles, handed client configs, and HTTP endpoints), repo configs (shared and non-shared),
  * repo trust pinning, CLI commands, and `withImported`.
  */
+import { keepPeople, peopleOf } from "./people.ts"
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -159,8 +160,6 @@ table = "sbx-state"
 provider = "oidc"
 issuer = "https://auth.example.com"
 client_id = "sbx"
-allow = ["ada@example.com", "bo@example.com"]
-admins = ["ada@example.com"]
 [profiles.team.aws]
 enabled = true
 bedrock = false
@@ -184,7 +183,6 @@ table = "sbx-state"
 provider = "oidc"
 issuer = "https://auth.example.com"
 client_id = "sbx"
-allow = ["ada@example.com"]
 `,
   )
 
@@ -344,8 +342,6 @@ path = "${dbPath}"
 provider = "oidc"
 issuer = "${origin}"
 client_id = "sbx"
-allow = ["ada@example.com", "bo@example.com"]
-admins = ["ada@example.com"]
 
 [profiles.fixed]
 locked = ["git.name"]
@@ -358,6 +354,7 @@ name = "Fixed Bot"
     const { fileState } = await import("../src/state/file.ts")
     const { writePersonSetting } = await import("../src/core/person-settings.ts")
     const state = fileState({ path: dbPath })
+    await keepPeople(dbPath, peopleOf({ ada: { admin: true }, bo: {} }))
     await writePersonSetting(state, "fixed", "bo", "git.name", "Stale Bob")
 
     process.env.SBX_CONFIG_DIR = PLANE_DIR

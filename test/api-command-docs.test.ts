@@ -8,6 +8,7 @@
  * awake from one command to the next; and one with a config.toml, for what only a config.toml
  * has (a profile's settings, `profile set`, `config import`).
  */
+import { keepPeople, peopleOf } from "./people.ts"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -400,22 +401,21 @@ path = ${JSON.stringify(join(dir, "kept.db"))}
 provider = "oidc"
 issuer = "http://127.0.0.1:9"
 client_id = "sbx"
-allow = ["ada@example.com"]
-admins = ["ada@example.com"]
 
 [profiles.work.sandbox]
 repo = "acme/app"
 `,
   )
+  void keepPeople(join(dir, "kept.db"), peopleOf({ ada: { admin: true } }))
   const env = { SBX_SERVED: "1", SBX_USER: "ada", SBX_EMAIL: "ada@example.com", SBX_PERSON_ADMIN: "1" }
   const ran = runInOne(
     dir,
     [
       ["team", "ls", "--json"],
       ["team", "add", "bo@example.com", "--name", "bob", "--json"],
-      ["team", "add", "bo@example.com", "--admin", "--json"],
+      ["team", "change", "bob", "--admin", "--json"],
       ["team", "ls", "--json"],
-      ["team", "rm", "bo@example.com", "--json"],
+      ["team", "rm", "bob", "--json"],
       ["profile", "add", "made", "--repo", "acme/api", "--set", "sandbox.cpu=8", "--json"],
       ["profile", "add", "dry", "--dry-run", "--json"],
       ["profile", "set", "work", "sandbox.cpu", "4", "--json"],
@@ -429,7 +429,7 @@ repo = "acme/app"
   }
 
   test("is what was asked: the team's, kept there", () => {
-    expect((asDone(ran[3]!).document as { members: Array<{ from: string }> }).members.map((m) => m.from)).toEqual(["config file", "control plane"])
+    expect((asDone(ran[3]!).document as { people: Array<{ name: string; admin: boolean }> }).people.map((one) => [one.name, one.admin])).toEqual([["ada", true], ["bob", true]])
     expect(asDone(ran[7]!).document).toMatchObject({ layer: "team", kept: "control plane" })
     expect((asDone(ran[8]!).document as { changes: unknown[] }).changes).toHaveLength(1)
   })

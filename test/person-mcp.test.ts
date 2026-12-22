@@ -44,7 +44,6 @@ table = "sbx-state"
 provider = "oidc"
 issuer = "https://auth.example.com"
 client_id = "sbx"
-allow = ["ada@example.com", "bo@example.com"]
 [profiles.team.mcp.servers.docs]
 url = "https://docs.example.com/mcp"
 [profiles.team.mcp.servers.linear]

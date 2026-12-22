@@ -8,6 +8,7 @@
  * What the server starts for a command is a stand-in for `sbx` that says what it was asked and as
  * whom; the issuer people sign in at is a stand-in in this process. Nothing leaves the machine.
  */
+import { peopleOf } from "./people.ts"
 import { afterAll, describe, expect, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -132,8 +133,6 @@ writeFileSync(
     'provider = "oidc"',
     `issuer = "${issuerOrigin}"`,
     'client_id = "sbx"',
-    'allow = ["ada@example.com", "bob@example.com"]',
-    'admins = ["ada@example.com"]',
     "[profiles.team.endpoint]",
     "enabled = true",
     'command = "true"',
@@ -143,7 +142,8 @@ writeFileSync(
   ].join("\n"),
 )
 const said: string[] = []
-const team = serve({ runsDb: ":memory:", root: tomlRoot(teamConfig), host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: SELF, wakeEveryMs: 0 })
+const PEOPLE = peopleOf({ ada: { admin: true }, bob: {}, cy: {} })
+const team = serve({ runsDb: ":memory:", root: tomlRoot(teamConfig, { profiles: {}, people: PEOPLE }), host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: SELF, wakeEveryMs: 0 })
 afterAll(() => team.stop())
 const TEAM = `http://127.0.0.1:${team.server.port}`
 /** As a browser or client reaches it: at its own name, over https (CloudFront, in front of it). */
@@ -428,7 +428,7 @@ describe("REST: the same operations, at their routes", () => {
     const document = (await (await fetch(`${LOCAL}/v1/openapi.json`)).json()) as any
     expect(document.openapi).toBe("3.1.0")
     expect(document.paths["/v1/profiles/{name}"].patch.operationId).toBe("profile_update")
-    expect(document.paths["/v1/team/{email}"].put["x-mcp-tool"]).toBe("team_add")
+    expect(document.paths["/v1/team/{name}"].put["x-mcp-tool"]).toBe("team_change")
   })
 })
 
@@ -745,7 +745,7 @@ describe("MCP and OAuth, on a team's control plane", () => {
       body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: await idToken("eve@example.com"), subject_token_type: "urn:ietf:params:oauth:token-type:id_token" }),
     })
     expect(response.status).toBe(400)
-    expect((await response.json() as any).error_description).toContain("may not use this profile")
+    expect((await response.json() as any).error_description).toContain("may not use this control plane")
     // Nor a browser sign-in: the profile refuses it where it comes back.
     const refused = await signInAs("eve@example.com")
     expect(refused).toBeInstanceOf(Response)
@@ -755,6 +755,26 @@ describe("MCP and OAuth, on a team's control plane", () => {
   test("the REST API still takes a sign-in of the issuer", async () => {
     const response = await at("/v1/me", { headers: { authorization: `Bearer ${await idToken("ada@example.com")}` } })
     expect(await response.json() as any).toMatchObject({ person: "ada", admin: true, signedIn: true })
+  })
+
+  test("someone taken off the team has nothing left of what a client of theirs was given: no access, no refresh", async () => {
+    signedIn.set("cy@example.com", (await signInAs("cy@example.com")) as string)
+    const consent = /name="consent" value="([^"]+)"/.exec(await (await at(authorizeUrl(), { headers: { cookie: session("cy@example.com") } })).text())![1]!
+    const code = new URL((await at("/oauth/authorize", { method: "POST", headers: { cookie: session("cy@example.com"), origin: ORIGIN }, body: new URLSearchParams({ consent, decision: "allow" }) })).headers.get("location")!).searchParams.get("code")!
+    const given = async (params: Record<string, string>) => await (await at("/oauth/token", { method: "POST", body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, ...params }) })).json() as Record<string, string>
+    const tokens = await given({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: verifier })
+    const asked = (token: string) => rpc(`${TEAM}/mcp`, "tools/call", { name: "me", arguments: {} }, { host: "sbx.test", authorization: `Bearer ${token}` })
+    expect((await asked(tokens.access_token!)).body.result.structuredContent).toMatchObject({ person: "cy" })
+    const removed = PEOPLE.people as Record<string, unknown>
+    const was = removed.cy
+    removed.cy = { ...(was as object), removed: { by: "ada", at: "" } }
+    try {
+      const after = await asked(tokens.access_token!)
+      expect(after.body.result?.structuredContent?.person).toBeUndefined()
+      expect(await given({ grant_type: "refresh_token", refresh_token: tokens.refresh_token! })).toMatchObject({ error: "invalid_grant" })
+    } finally {
+      removed.cy = was
+    }
   })
 })
 

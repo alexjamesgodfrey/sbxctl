@@ -332,11 +332,20 @@ export const logout = (given: string): boolean => {
 }
 
 /**
+ * The setup code of a control plane that has no one yet, given with the sign-in just made: whoever
+ * signed in is its first admin.
+ */
+const claim = async (url: string, setup: { readonly code: string; readonly name?: string }): Promise<void> => {
+  if (!setup.code) throw fail("no setup code given: it is in the control plane's log, on stdin here")
+  await authorized(url, "/v1/claim", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(setup), signal: AbortSignal.timeout(30_000) })
+}
+
+/**
  * Sign in. With `token`, that is the sign-in, kept as it is. Otherwise with a device code: the
  * address and the code are said (`say`), and this waits until the person has signed in there, or
  * the code ends. Nothing is asked on this terminal.
  */
-export const login = async (given: string, options: { readonly token?: string; readonly say: (line: string) => void; readonly open?: (address: string) => void }): Promise<Me & { readonly url: string }> => {
+export const login = async (given: string, options: { readonly token?: string; readonly setup?: { readonly code: string; readonly name?: string }; readonly say: (line: string) => void; readonly open?: (address: string) => void }): Promise<Me & { readonly url: string }> => {
   const url = controlUrl(given)
   const found = await about(url)
   if (options.token !== undefined) {
@@ -389,6 +398,7 @@ export const login = async (given: string, options: { readonly token?: string; r
     if (!answer) throw fail("nobody signed in before the code ended: run `sbx login` again")
     keep(url, signIn, answer, undefined, config.token_endpoint)
   }
+  if (options.setup) await claim(url, options.setup)
   // Without a sign-in to do (one on this machine): only say who it takes this machine to be.
   const me = await whoami(url)
   const kept = readKept(url)
@@ -572,6 +582,8 @@ export interface HandedConfig {
   readonly defaultProfile: string
   /** Each profile's sections, as a config.toml has them. */
   readonly profiles: Readonly<Record<string, Record<string, unknown>>>
+  /** For an admin: the profiles there that are open to others only, and to whom. */
+  readonly notOpen?: ReadonlyArray<{ readonly name: string; readonly open: ReadonlyArray<string> }>
   /** Optional static provider capabilities per profile -> provider. */
   readonly providerFacts?: Readonly<Record<string, Readonly<Record<string, ProviderFacts>>>>
 }
@@ -595,6 +607,7 @@ export const fetchConfig = async (given: string, timeoutMs = 15_000, options: { 
   const found = (await (await authorized(url, "/v1/config", { signal: AbortSignal.timeout(timeoutMs) }, options)).json()) as {
     defaultProfile?: unknown
     profiles?: unknown
+    notOpen?: HandedConfig["notOpen"]
     person?: unknown
     providerFacts?: Readonly<Record<string, Readonly<Record<string, ProviderFacts>>>>
   }
@@ -608,6 +621,7 @@ export const fetchConfig = async (given: string, timeoutMs = 15_000, options: { 
     at: Math.floor(Date.now() / 1000),
     defaultProfile: String(found.defaultProfile ?? ""),
     profiles: found.profiles as HandedConfig["profiles"],
+    ...(Array.isArray(found.notOpen) && found.notOpen.length ? { notOpen: found.notOpen } : {}),
     ...(found.providerFacts ? { providerFacts: found.providerFacts } : {}),
   }
   writeConfigAtomic(handedPath(url), `${JSON.stringify(handed, null, 2)}\n`)

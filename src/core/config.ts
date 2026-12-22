@@ -14,19 +14,21 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { CONFIG_DIR, gitGlobal, isRepo, isRepoSpec } from "./host.ts"
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./names.ts"
-import { envOf } from "./context.ts"
+import { currentSandboxRequestContext, envOf } from "./context.ts"
+import { delegationOfContext } from "./delegation.ts"
 import { isGitCloneMode, type CoreSettings, type GitCloneMode, type ProfileSchedule, type PublishedPort, type SandboxPlugin } from "./plugin.ts"
 import { validateConfigTags, type Tags } from "./tags.ts"
 import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcome/starters.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import type { AuthProvider, DelegatorConfig } from "./auth.ts"
 import type { CronProvider } from "./cron-provider.ts"
-import { controlOff, served } from "./served.ts"
+import { controlOff, served, servedUser } from "./served.ts"
 import { me } from "./shared.ts"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings } from "./team-settings.ts"
 import { controlProvider, type Control } from "../control/provider.ts"
 import type { StateProvider } from "./state-provider.ts"
+import type { Catalog } from "./stored-profiles.ts"
 import { withSecretStore, type SandboxSecretStore } from "../secrets/store.ts"
 import { DEFAULT_PLUGIN_POLICY, ensureSelfPlugin, type PluginPolicy } from "./external-plugins.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
@@ -123,6 +125,8 @@ export interface ExternalPluginEntry {
 export interface LoadOptions {
   /** `"none"` (default): preload lazily via `root.preloadProfile(name)`; `"cached"`: load only local + already-cached remote plugins (no network/writes); `"all"`: preload every profile's plugins. */
   readonly preload?: "none" | "cached" | "all"
+  /** On a control plane's own machine: what its database keeps, over the file (control/host-catalog.ts). */
+  readonly kept?: Catalog
 }
 
 export interface Root {
@@ -149,6 +153,8 @@ export interface Root {
   readonly describe?: (name: string) => ProfileSettings
   /** Profiles a control plane handed this machine (`sbx login`), by name: the control plane's address. */
   readonly handed?: Readonly<Record<string, string>>
+  /** Profiles of a control plane that this person, an admin of it, manages and may not use: open to others only. */
+  readonly notOpen?: Readonly<Record<string, { readonly url: string; readonly open: ReadonlyArray<string> }>>
 }
 
 export { PROFILE_RE } from "./names.ts"
@@ -548,8 +554,9 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   }
 }
 
-const unknown = (name: string, names: ReadonlyArray<string>) =>
-  new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
+/** `apart`: this machine is signed in to no control plane, so a profile of one is not known here. */
+const unknown = (name: string, names: ReadonlyArray<string>, apart = false) =>
+  new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)${apart ? ". If it is a control plane's, this machine is signed in to none: the person runs `sbx login URL`, with its address" : ""}` })
 
 /**
  * Profiles from config as code. For a repo's config, `user` is your own configuration, where
@@ -610,7 +617,7 @@ export const loadUser = async (options: LoadOptions = {}): Promise<Root | null> 
   const { preloadTomlPlugins, tomlRoot } = await import("./toml.ts")
   const mode = options.preload ?? "none"
   if (mode !== "none") await preloadTomlPlugins(toml, { cachedOnly: mode === "cached" })
-  return tomlRoot(toml, undefined, { allowUncachedPlugins: mode === "cached" })
+  return tomlRoot(toml, options.kept, { allowUncachedPlugins: mode === "cached", ...(options.kept ? { onHost: true } : {}) })
 }
 
 /** A repo's config, on top of yours. Call only for a config that is trusted (repo.ts). */
@@ -629,7 +636,7 @@ export const loadRepo = async (source: RepoSource, user: Root | null, options: L
  */
 export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions & { readonly freshHanded?: boolean } = {}): Promise<Root> => {
   const mode = options.preload ?? "none"
-  const user = await loadUser({ preload: mode })
+  const user = await loadUser({ preload: mode, ...(options.kept ? { kept: options.kept } : {}) })
   const found = findRepo(cwd)
   const here = found && trustOf(found) === "trusted" ? await loadRepo(found, user, { preload: mode }) : null
   const untrusted = found && !here ? found : undefined
@@ -638,14 +645,17 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
   const { handedConfigs } = await import("../control/client.ts")
   const { controlledProfile } = await import("./toml.ts")
   const handed = new Map<string, { readonly url: string; readonly sections: Record<string, unknown> }>()
+  const notOpen = new Map<string, { readonly url: string; readonly open: ReadonlyArray<string> }>()
   let handedDefault = ""
   for (const config of await handedConfigs({ fresh: options.freshHanded ?? false })) {
     for (const [name, sections] of Object.entries(config.profiles)) if (!handed.has(name)) handed.set(name, { url: config.url, sections })
+    for (const one of config.notOpen ?? []) if (!notOpen.has(one.name)) notOpen.set(one.name, { url: config.url, open: one.open })
     handedDefault ||= config.defaultProfile
   }
-  if (!user && !here && !handed.size) {
+  for (const name of handed.keys()) notOpen.delete(name)
+  if (!user && !here && !handed.size && !notOpen.size) {
     const also = untrusted ? `, or trust this repo's config (${untrusted.file}) with \`sbx trust\`` : ""
-    throw new SbxError({ message: `no configuration: create ${join(CONFIG_DIR, "config.toml")} or ${join(CONFIG_DIR, "sbxctl.config.ts")} (see the README)${also}` })
+    throw new SbxError({ message: `no configuration: create ${join(CONFIG_DIR, "config.toml")} or ${join(CONFIG_DIR, "sbxctl.config.ts")} (see the README)${also}. To use a control plane's profiles neither is needed: the person signs in to it, \`sbx login URL\`` })
   }
 
   // Profiles of other repos you trust, read when one of them is asked for.
@@ -687,10 +697,13 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
     if (other instanceof SbxError) throw other
     if (other) return other.profile(name)
     if (user?.names.includes(name)) return user.profile(name)
-    throw unknown(name, names)
+    const closed = notOpen.get(name)
+    if (closed) throw new SbxError({ message: `profile ${name} is open to ${closed.open.join(", ")} only, not to you. As an admin you may change that: \`sbx profile set ${name} access.people '["NAME"]'\`, or \`sbx profile unset ${name} access.people\` for everyone on the team` })
+    throw unknown(name, names, !handed.size && !notOpen.size && !served())
   })
+  for (const name of names) notOpen.delete(name)
   return {
-    path: here?.path ?? user?.path ?? [...handed.values()][0]!.url,
+    path: here?.path ?? user?.path ?? [...handed.values(), ...notOpen.values()][0]!.url,
     // In a repo, its profile is the one you mean.
     defaultProfile: here?.defaultProfile || user?.defaultProfile || handedDefault || "",
     names,
@@ -719,6 +732,42 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
     ...(user?.toml ? { toml: user.toml } : {}),
     ...(here?.repo ? { repo: here.repo } : {}),
     ...(handed.size ? { handed: Object.fromEntries([...handed].filter(([name]) => fromControl(name)).map(([name, one]) => [name, one.url])) } : {}),
+    ...(notOpen.size ? { notOpen: Object.fromEntries(notOpen) } : {}),
     ...(untrusted ? { untrusted } : {}),
   }
+}
+
+/** On a control plane: the people a profile is open to (`access.people`), when it is not to everyone on the team. */
+export const accessOf = (root: Root, name: string): ReadonlyArray<string> | undefined => {
+  const people = (root.toml?.profiles?.[name] as { access?: { people?: unknown } } | undefined)?.access?.people
+  return Array.isArray(people) && people.length ? people.map(String) : undefined
+}
+
+/**
+ * Whom a profile is for, when that is not whoever asks; undefined off a control plane, and for a
+ * profile they may use. A program that signs in to some profiles, and a delegator's caller, is for
+ * those alone, whether the profile is open to everyone on the team or not: neither is on it.
+ */
+export const closedTo = (root: Root, name: string): ReadonlyArray<string> | undefined => {
+  if (!served()) return undefined
+  const open = accessOf(root, name)
+  const who = servedUser() ?? ""
+  // A delegator's token is for one profile: the one the request is about.
+  if (delegationOfContext(currentSandboxRequestContext())) return servedSettings(name) !== undefined ? undefined : (open ?? ["the team"])
+  if (open?.includes(who)) return undefined
+  if (programNames(root).has(who)) {
+    try {
+      if (root.profile(name).auth?.knows?.(who)) return undefined
+    } catch {
+      // One that does not resolve is no program's.
+    }
+    return open ?? ["the team"]
+  }
+  return open
+}
+
+/** The names of the programs that sign in here (`[[auth.also]]` with person), to whichever profiles. */
+const programNames = (root: Root): Set<string> => {
+  const sections = [root.toml?.defaults, ...Object.values(root.toml?.profiles ?? {})] as Array<{ auth?: { also?: unknown } } | undefined>
+  return new Set(sections.flatMap((one) => (Array.isArray(one?.auth?.also) ? (one.auth.also as Array<{ person?: unknown } | null>) : [])).flatMap((one) => (typeof one?.person === "string" ? [one.person] : [])))
 }

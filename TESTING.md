@@ -315,26 +315,60 @@ as() { (cd /tmp/sbx-try/repo && SBX_USER=$1 SBX_CONFIG_DIR=/tmp/sbx-try/$1/confi
 | `sqlite3 /tmp/sbx-try/shared.db 'select k from sbx_state'` | `sandbox/box`: its one entry |
 | `as dana rm box`, then `as eli ls` | `box was removed by dana`, and the list is empty |
 
-### A control plane, and two people signed in to it
-A control plane is `sbx serve` where the credentials are; here that is this machine and its Docker
-daemon. It needs an issuer to sign people in at. `test/control-issuer.ts` is a stand-in for one,
-for this only: it signs in whoever asks as `ISSUER_EMAIL`, and `/mint?email=` gives a token for
-anyone.
+### A control plane's people
+Who may sign in to a control plane is kept in its database, and its config file names nobody. This
+needs no Docker: a SQLite file is the database, and `test/control-issuer.ts` a stand-in for an
+issuer, for this only: it signs in whoever asks as `ISSUER_EMAIL`, and `/mint?email=` gives a token
+for anyone.
 
 ```sh
 ISSUER_PORT=8399 ISSUER_EMAIL=ada@example.com bun test/control-issuer.ts &     # the stand-in issuer
+mkdir -p /tmp/sbx-try/{keeper,ada2,bo2}/{config,state}
+cat > /tmp/sbx-try/keeper/config/config.toml <<'CONFIG'
+[defaults.state]
+provider = "file"
+path = "/tmp/sbx-try/keeper/kept.db"
+[defaults.auth]
+provider = "oidc"
+issuer = "http://127.0.0.1:8399"
+client_id = "sbx"
+CONFIG
+at() { SBX_CONFIG_DIR=/tmp/sbx-try/$1/config SBX_STATE_DIR=/tmp/sbx-try/$1/state SBX_REPO=off sbx "${@:2}"; }
+mint() { curl -s "127.0.0.1:8399/mint?email=$1"; }
+at keeper serve --port 8322 2> /tmp/sbx-try/keeper/log &
+```
+
+| Command | Expect |
+| --- | --- |
+| `cat /tmp/sbx-try/keeper/log` | `this control plane has no one on its team yet`, and its setup code |
+| `mint ada@example.com \| at ada2 login http://127.0.0.1:8322 --token-stdin` | refused: `no one on its team yet` |
+| `echo wrong \| at ada2 login http://127.0.0.1:8322 --setup-code-stdin --no-open` | `that is not the setup code` |
+| `sed -n 's/.*process ends: //p' /tmp/sbx-try/keeper/log \| at ada2 login http://127.0.0.1:8322 --setup-code-stdin --no-open` | `signed in ... as ada (ada@example.com), an admin` |
+| the same again | refused: the control plane `has its people already` |
+| `at ada2 team add bo@example.com`, `at ada2 team email add bo bo@home.example`, `at ada2 team ls` | two people, `bo` with two emails |
+| `mint bo@home.example \| at bo2 login http://127.0.0.1:8322 --token-stdin` | `signed in ... as bo (bo@home.example)` |
+| `at bo2 team add eve@example.com`, `at bo2 team recover bo@example.com` | `only an admin`; `runs on the control plane's own machine only` |
+| `at ada2 team rm ada`, `at ada2 team change ada --not-admin` | refused: not yourself, not your own |
+| `at ada2 team email rm bo@home.example`, then `at bo2 whoami http://127.0.0.1:8322` | taken away; `it was taken off its team` |
+| `at keeper team recover bo@example.com`, then `at ada2 team ls` | Bo is an admin: written on the control plane's own machine |
+| stop `at keeper serve` and start it again | no setup code in the log, and the same people |
+
+### A control plane, and two people signed in to it
+A control plane is `sbx serve` where the credentials are; here that is this machine and its Docker
+daemon, which is a provider of configurations in code only. `test/control-plane.ts` serves one, with
+Ada (an admin) and Bo as its people, at the stand-in issuer above.
+
+```sh
 mkdir -p /tmp/sbx-try/{plane,ada,bo}/config
 cat > /tmp/sbx-try/plane/config/sbxctl.config.ts <<'CONFIG'
-import { defineConfig, dockerLocal, oidc, sleep } from "sbxctl"
+import { defineConfig, dockerLocal, sleep } from "sbxctl"
 
 export default defineConfig({ profiles: { team: {
   provider: dockerLocal(), plugins: [sleep({ idleMinutes: 30 })], cpu: 2, memoryMiB: 4096,
-  auth: oidc({ issuer: "http://127.0.0.1:8399", clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] }),
 } } })
 CONFIG
-for who in ada bo; do sed 's|auth: oidc.*|control: { url: "http://127.0.0.1:8321" },|' /tmp/sbx-try/plane/config/sbxctl.config.ts > /tmp/sbx-try/$who/config/sbxctl.config.ts; done
-at() { SBX_CONFIG_DIR=/tmp/sbx-try/$1/config SBX_STATE_DIR=/tmp/sbx-try/$1/state sbx "${@:2}"; }
-at plane serve &                                       # the control plane, on 127.0.0.1:8321
+for who in ada bo; do sed 's|cpu: 2,|control: { url: "http://127.0.0.1:8321" }, cpu: 2,|' /tmp/sbx-try/plane/config/sbxctl.config.ts > /tmp/sbx-try/$who/config/sbxctl.config.ts; done
+SBX_CONFIG_DIR=/tmp/sbx-try/plane/config SBX_STATE_DIR=/tmp/sbx-try/plane/state bun test/control-plane.ts &    # on 127.0.0.1:8321
 ```
 
 | Command | Expect |
@@ -347,7 +381,7 @@ at plane serve &                                       # the control plane, on 1
 | `at bo ls` | `box`, `awake`, by `ada` |
 | `at bo run box -- id -un`, `at bo inspect box --json` | run on the control plane, printed here; `run` ends with the command's own status |
 | `at bo sleep box`, then `at ada up box --no-open` | asleep for both; woken by Ada from the snapshot Bo's sleep took |
-| `curl -s -H "authorization: Bearer $(curl -s '127.0.0.1:8399/mint?email=eve@example.com')" 127.0.0.1:8321/v1/me` | `eve@example.com may not use this profile` |
+| `curl -s -H "authorization: Bearer $(curl -s '127.0.0.1:8399/mint?email=eve@example.com')" 127.0.0.1:8321/v1/me` | `eve@example.com may not use this control plane` |
 | the same with `email=ada@example.com&aud=other` | `that token is for other, not for this profile's client (sbx)` |
 | `at bo rm box --force`, then `at ada ls` | gone for both |
 

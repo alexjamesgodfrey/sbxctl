@@ -7,6 +7,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { keepPeople, peopleOf } from "./people.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-team-db-")))
 const CONFIG = join(TMP, "config")
@@ -66,22 +67,21 @@ path = "${join(TMP, "kept.db")}"
 provider = "oidc"
 issuer = "https://issuer.example"
 client_id = "sbx"
-admins = ["ada@example.com"]
 `
 
 describe("what stays in a control plane's file", () => {
-  test("only where its database is, how people sign in and its first admins", () => {
+  test("only where its database is and how people sign in: it names nobody", () => {
     const { parse } = require("smol-toml") as typeof import("smol-toml")
     expect(beyondBootstrap(parse(BOOTSTRAP) as Record<string, unknown>)).toEqual([])
     expect(beyondBootstrap(parse(OLD) as Record<string, unknown>)).toEqual(["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled", "auth.allow", "auth.people", "[profiles]"])
-    expect(bootstrapOf(parse(OLD) as Record<string, unknown>)).toEqual({ ...(parse(BOOTSTRAP) as Record<string, any>), defaults: { ...(parse(BOOTSTRAP) as Record<string, any>).defaults, auth: { ...(parse(BOOTSTRAP) as Record<string, any>).defaults.auth, allow_domain: "example.org" } } })
+    expect(bootstrapOf(parse(OLD) as Record<string, unknown>)).toEqual({ ...(parse(BOOTSTRAP) as Record<string, any>), defaults: { ...(parse(BOOTSTRAP) as Record<string, any>).defaults, auth: { ...(parse(BOOTSTRAP) as Record<string, any>).defaults.auth } } })
   })
 
-  test("a file splits into the team's settings, its people and its profiles", () => {
+  test("a file splits into the team's settings and its profiles; its people are not moved", () => {
     const { parse } = require("smol-toml") as typeof import("smol-toml")
-    const split = splitFile(parse(OLD) as Record<string, unknown>, ["ada@example.com"])
+    const split = splitFile(parse(OLD) as Record<string, unknown>)
     expect(split.defaults).toEqual({ provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true } })
-    expect(split.team).toEqual({ "ada@example.com": { admin: true, person: "ada" }, "bo@example.com": { admin: false, person: "bo" }, "bo2@example.com": { admin: false, person: "bo" } })
+    expect(Object.keys(split).sort()).toEqual(["defaults", "profiles"])
     expect(Object.keys(split.profiles)).toEqual(["api"])
   })
 
@@ -89,9 +89,9 @@ describe("what stays in a control plane's file", () => {
     expect(teamDefaultRefusal("state.table")).toContain("this very database")
     expect(teamDefaultRefusal("auth.issuer")).toContain("how people sign in")
     expect(teamDefaultRefusal("auth.allow")).toContain("sbx team add")
-    expect(teamDefaultRefusal("auth.allow_domain")).toContain("who may use the control plane")
+    expect(teamDefaultRefusal("auth.allow_domain")).toContain("sbx team add")
     for (const never of ["control.url", "plugin_policy.enabled", "locked", "cron.provider"]) expect(teamDefaultRefusal(never), never).toBeDefined()
-    // Alex's list: providers and their credentials, where things are kept.
+    // Providers and their credentials, where things are kept.
     for (const ok of ["modal.secret", "exe.secret", "nitro.aws_profile", "secrets.provider", "sandbox_secrets.prefix", "knowledge.bucket", "sessions.enabled", "edge.ca_secret", "provider", "sandbox.cpu", "sleep.idle_minutes", "aws_roles.scopes", "aws_roles.deny"]) expect(teamDefaultRefusal(ok), ok).toBeUndefined()
     // Credentials and the addresses a secret is sent to too: only an admin changes a team setting.
     for (const one of ["github.secret", "aws.role_arn", "s3.relay_url", "opencode.providers", "egress.allow", "sandbox.visibility", "gateway.domain"]) expect(teamDefaultRefusal(one), one).toBeUndefined()
@@ -102,13 +102,13 @@ describe("what stays in a control plane's file", () => {
   test("no team setting moves the database: the file's [secrets] stay where they find it", () => {
     const { parse } = require("smol-toml") as typeof import("smol-toml")
     const file = parse(`[defaults.state]\nprovider = "aws"\ntable = "t"\n[defaults.secrets]\nprovider = "aws"\nregion = "us-west-2"\n[defaults.auth]\nprovider = "oidc"\nissuer = "https://i.example"\nclient_id = "c"\n`) as Record<string, any>
-    const { file: merged } = withCatalog(file as never, { profiles: {}, team: {}, defaults: { sections: { secrets: { provider: "aws", region: "eu-west-1" } }, since: "t" } })
+    const { file: merged } = withCatalog(file as never, { profiles: {}, defaults: { sections: { secrets: { provider: "aws", region: "eu-west-1" } }, since: "t" } })
     expect(merged.defaults.secrets.region).toBe("us-west-2")
   })
 
   test("what is kept goes over the file's bootstrap, whose [state] stays", () => {
     const { parse } = require("smol-toml") as typeof import("smol-toml")
-    const { file } = withCatalog(parse(BOOTSTRAP) as never, { profiles: {}, team: {}, defaults: { sections: { sandbox: { cpu: 8 }, state: { table: "evil" } }, since: "t" } })
+    const { file } = withCatalog(parse(BOOTSTRAP) as never, { profiles: {}, defaults: { sections: { sandbox: { cpu: 8 }, state: { table: "evil" } }, since: "t" } })
     expect(file.defaults.sandbox.cpu).toBe(8)
     expect(file.defaults.state.provider).toBe("file")
     expect(file.defaults.state.table).toBeUndefined()
@@ -133,18 +133,19 @@ describe("moving a control plane's settings into its database", () => {
   }
   const quiet = <A>(fn: () => Promise<A>) => as("operator", true, fn)
 
-  test("import keeps settings, people and profiles, once; again changes nothing", async () => {
+  test("import keeps settings and profiles, once; again changes nothing", async () => {
     const dry = await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, dryRun: true, json: true }))
-    expect(JSON.parse(dry.out)).toMatchObject({ settings: ["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled"], people: ["ada@example.com", "bo@example.com", "bo2@example.com"], profiles: ["api"], dryRun: true })
+    expect(JSON.parse(dry.out)).toMatchObject({ settings: ["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled"], profiles: ["api"], dryRun: true })
     const state = catalogStateOf(tomlRoot(path).toml!, path)!
     expect((await readCatalog(state)).defaults).toBeUndefined()
     await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, json: true }))
     const kept = await readCatalog(state)
     expect(kept.defaults?.sections).toEqual({ provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true } })
-    expect(Object.keys(kept.team).sort()).toEqual(["ada@example.com", "bo2@example.com", "bo@example.com"])
+    // Who people are is never a file's to say.
+    expect(kept.people).toBeUndefined()
     expect(kept.profiles.api?.sections).toMatchObject({ sandbox: { repo: "acme/api" } })
     const again = await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, json: true }))
-    expect(JSON.parse(again.out)).toMatchObject({ settings: [], people: [], profiles: [] })
+    expect(JSON.parse(again.out)).toMatchObject({ settings: [], profiles: [] })
   })
 
   test("with only the bootstrap left in the file, profiles read the team's settings from the database", async () => {
@@ -154,9 +155,7 @@ describe("moving a control plane's settings into its database", () => {
     expect(root.names).toEqual(["api"])
     const toml = root.toml as Record<string, any>
     expect(toml.defaults.modal).toEqual({ profile: "team", workspace: "acme", environment: "dev" })
-    expect(toml.defaults.auth.allow).toEqual(expect.arrayContaining(["bo@example.com", "bo2@example.com", "ada@example.com"]))
-    expect(toml.defaults.auth.people).toMatchObject({ "bo@example.com": "bo", "ada@example.com": "ada" })
-    expect(toml.defaults.auth.admins).toEqual(["ada@example.com"])
+    expect(toml.defaults.auth).toEqual({ provider: "oidc", issuer: "https://issuer.example", client_id: "sbx" })
   })
 
   test("an admin sets and unsets; each change is written down; refusals say why", async () => {
@@ -294,13 +293,13 @@ describe("each person's AWS roles", () => {
     expect(report.errors).toEqual(["bo.dev: AccessDenied: CreateRole on bo.dev"])
   })
 
-  test("one run at a time; someone missing loses their roles only when taken off, or missing from two reads ten minutes apart; a team read as only its first admins changes nothing", async () => {
+  test("one run at a time; someone missing loses their roles only when taken off, or missing from two reads ten minutes apart", async () => {
     const state = fileState({ path: join(TMP, "roles.db") })
     const iam = fakeIam()
     const config = rolesConfigOf(ROLES, ENV)!
     let clock = Date.parse("2026-12-18T10:00:00Z")
     const now = () => new Date(clock)
-    const run = (people: string[], removed: string[] = []) => makeTeamRoles({ state, iam: iam.client, config, team: { people, removed, bootstrap: ["ada"] }, holder: "test", now })
+    const run = (people: string[], removed: string[] = []) => makeTeamRoles({ state, iam: iam.client, config, team: { people, removed }, holder: "test", now })
     // Someone else holds the lease: nothing is done.
     const held = await takeLease(state, config.path, "other", now())
     expect(held).toBeDefined()
@@ -318,11 +317,9 @@ describe("each person's AWS roles", () => {
     clock += GONE_AFTER_MS
     await run(["ada", "zed"], ["cy"])
     expect([...iam.roles.keys()].filter((name) => name.endsWith(".dev")).sort()).toEqual(["ada.dev", "zed.dev"])
-    // A read of only the first admins, where there were more: refused, nothing changed.
-    const refused = await run(["ada"])
-    expect(refused).toMatchObject({ ok: false, errors: [expect.stringContaining("only its first admins")] })
+    // One read without someone takes nothing of theirs away.
+    expect(await run(["ada"])).toMatchObject({ ok: true, removed: [] })
     expect(iam.roles.has("zed.dev")).toBe(true)
-    // Not forever: once zed has been missing for ten minutes over two reads, the run goes on.
     clock += GONE_AFTER_MS
     expect(await run(["ada"])).toMatchObject({ ok: true, removed: ["zed.dev", "zed.fixer"] })
   })
@@ -335,9 +332,9 @@ describe("each person's AWS roles", () => {
     let clock = Date.parse("2026-12-18T10:00:00Z")
     const now = () => new Date(clock)
     expect(await takeLease(state, config.path, "crashed", now())).toBeDefined()
-    expect(await makeTeamRoles({ state, iam: iam.client, config, team: { people: ["ada", "bo"], removed: [], bootstrap: ["ada"] }, holder: "me", now })).toEqual({ busy: true })
+    expect(await makeTeamRoles({ state, iam: iam.client, config, team: { people: ["ada", "bo"], removed: [] }, holder: "me", now })).toEqual({ busy: true })
     clock += 6 * 60_000
-    const first = await makeTeamRoles({ state, iam: iam.client, config, team: { people: ["ada", "bo"], removed: [], bootstrap: ["ada"] }, holder: "me", now })
+    const first = await makeTeamRoles({ state, iam: iam.client, config, team: { people: ["ada", "bo"], removed: [] }, holder: "me", now })
     expect(first).toMatchObject({ ok: true, removed: [] })
     expect(iam.roles.has("old.dev")).toBe(true)
   })
@@ -385,12 +382,13 @@ describe("a control plane whose settings are in its database", async () => {
   mkdirSync(dir, { recursive: true })
   const file = join(dir, "config.toml")
   const db = join(dir, "kept.db")
-  const full = `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n[defaults.sandbox]\ncpu = 4\n[defaults.state]\nprovider = "file"\npath = "${db}"\n[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\nadmins = ["ada@example.com"]\n[defaults.auth.people]\n"bo@example.com" = "bob"\n[profiles.api.sandbox]\nrepo = "acme/api"\n`
-  const bootstrap = `[defaults.state]\nprovider = "file"\npath = "${db}"\n[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nadmins = ["ada@example.com"]\n`
+  const full = `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n[defaults.sandbox]\ncpu = 4\n[defaults.state]\nprovider = "file"\npath = "${db}"\n[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n[profiles.api.sandbox]\nrepo = "acme/api"\n`
+  const bootstrap = `[defaults.state]\nprovider = "file"\npath = "${db}"\n[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n`
   writeFileSync(file, full)
   // Moved on its machine, as its operator would; then the file is only the bootstrap.
   await runWithServedContext({ served: true, user: "operator", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(file), { action: "import", file: { text: full, from: file }, json: false }))
   writeFileSync(file, bootstrap)
+  await keepPeople(db, peopleOf({ ada: { admin: true }, bob: { emails: ["bo@example.com"] } }))
   const iam = fakeIam()
   const state = catalogStateOf(tomlRoot(file).toml!, file)!
   const plane = serve({ root: tomlRoot(file, await readCatalog(state)), host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: 0, iam: iam.client })
@@ -452,7 +450,7 @@ describe("`sbx serve` with a control plane's file", () => {
     const old = OLD.replace(join(TMP, "kept.db"), join(dir, "gate.db"))
     const bootstrap = BOOTSTRAP.replace(join(TMP, "kept.db"), join(dir, "gate.db"))
     writeFileSync(path, old)
-    await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("Start it from that, then, as one of its first admins")
+    await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("Start it from that, then, as an admin")
     await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("modal.workspace")
     writeFileSync(path, bootstrap)
     expect((await servedFileGate(tomlRoot(path)))?.names).toEqual([])
@@ -501,9 +499,10 @@ describe("a new control plane, its file only the bootstrap", async () => {
   const dir = join(TMP, "fresh")
   mkdirSync(dir, { recursive: true })
   const file = join(dir, "config.toml")
-  writeFileSync(file, `[defaults.state]\nprovider = "file"\npath = "${join(dir, "fresh.db")}"\n[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nadmins = ["ada@example.com"]\n`)
+  writeFileSync(file, `[defaults.state]\nprovider = "file"\npath = "${join(dir, "fresh.db")}"\n[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n`)
+  const said: string[] = []
   const root = (await servedFileGate(tomlRoot(file)))!
-  const plane = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: 0 })
+  const plane = serve({ root, host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: 0 })
   afterAll(() => plane.stop())
   const AT = `http://127.0.0.1:${plane.server.port}`
   const call = async (method: string, path: string, who: string, body?: unknown) => {
@@ -511,7 +510,10 @@ describe("a new control plane, its file only the bootstrap", async () => {
     return { status: response.status, body: (await response.json()) as Record<string, any> }
   }
 
-  test("starts with no team settings, signs its first admin in, who puts them there one at a time", async () => {
+  test("starts with no team settings, makes whoever has its setup code its first admin, who puts them there one at a time", async () => {
+    expect((await call("GET", "/v1/me", "ada@example.com")).body.error).toContain("no one on its team yet")
+    const code = said.join("\n").match(/until this process ends: (\S+)/)![1]!
+    expect((await call("POST", "/v1/claim", "ada@example.com", { code })).body).toEqual({ person: "ada", email: "ada@example.com", admin: true })
     expect((await call("GET", "/v1/me", "ada@example.com")).body).toMatchObject({ person: "ada", admin: true })
     expect((await call("GET", "/v1/me", "bo@example.com")).status).toBe(401)
     for (const [key, value] of [["modal.profile", "team"], ["ssh.enabled", true], ["sandbox.cpu", 4]] as const) {
@@ -525,33 +527,28 @@ describe("a new control plane, its file only the bootstrap", async () => {
 })
 
 describe("what import and a broken database may never do", () => {
-  const { readTeamDefaults, DEFAULTS_KEY, readTeam } = require("../src/core/stored-profiles.ts") as typeof import("../src/core/stored-profiles.ts")
+  const { readTeamDefaults, DEFAULTS_KEY } = require("../src/core/stored-profiles.ts") as typeof import("../src/core/stored-profiles.ts")
   const { servedFileGate, DatabaseUnreadable } = require("../src/control/file-gate.ts") as typeof import("../src/control/file-gate.ts")
   const run = (path: string, text: string) =>
     runWithServedContext({ served: true, user: "ada", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(path), { action: "import", file: { text, from: path }, json: false }))
 
-  test("never takes off or renames a first admin, never takes off someone on the team, lets in only who the file lets in, refuses what can't be the team's", async () => {
+  test("lets nobody in, and refuses what can't be the team's", async () => {
     const dir = join(TMP, "import-rules")
     mkdirSync(dir, { recursive: true })
     const path = join(dir, "config.toml")
     const file = OLD.replace(join(TMP, "kept.db"), join(dir, "rules.db"))
     writeFileSync(path, file)
-    // [auth.people] names someone the file lets in; by itself it lets no one in.
-    await run(path, file.replace('"bo2@example.com" = "bo"', '"bo2@example.com" = "bo"\n"eve@example.com" = "eve"'))
+    await run(path, file)
     const state = catalogStateOf(tomlRoot(path).toml!, path)!
-    expect(Object.keys(await readTeam(state)).sort()).toEqual(["ada@example.com", "bo2@example.com", "bo@example.com"])
-    await expect(run(path, `${file}\n`.replace('admins = ["ada@example.com"]', 'admins = ["ada@example.com"]\nremoved = ["ada@example.com"]'))).rejects.toThrow("first admins")
-    await expect(run(path, file.replace('"ada@example.com" = "ada"', '"ada@example.com" = "queen"'))).rejects.toThrow("would rename them queen")
-    const offBo = file.replace('admins = ["ada@example.com"]', 'admins = ["ada@example.com"]\nremoved = ["bo@example.com"]')
-    await expect(run(path, offBo)).rejects.toThrow("only `sbx team rm bo@example.com` does")
+    expect(await state.get("control/people")).toBeNull()
     await expect(run(path, file.replace("[defaults.sandbox]", "[defaults.control]\nsandbox_url = \"https://x.example\"\n[defaults.sandbox]"))).rejects.toThrow("control.sandbox_url")
     await expect(run(path, `${file}\n[profiles.web.state]\ntable = "x"\n`)).rejects.toThrow("[profiles.web]")
-    // Each change is written down: the people and profiles it kept too.
+    // Each change is written down.
     const history = await new Promise<string>((done) => {
       let out = ""
       void runWithServedContext({ served: true, user: "operator", admin: true, stdout: (chunk) => void (out += chunk) }, () => teamSettingsServed(tomlRoot(path), { action: "history", json: true })).then(() => done(out))
     })
-    expect(JSON.parse(history).changes.map((c: { setting: string }) => c.setting)).toEqual(expect.arrayContaining(["(team) bo@example.com", "sandbox.cpu", "(made)"].slice(0, 2)))
+    expect(JSON.parse(history).changes.map((c: { setting: string }) => c.setting)).toEqual(expect.arrayContaining(["sandbox.cpu", "modal.workspace"]))
     // A write is only ever over exactly what was read: one made on a stale read changes nothing, also with its record.
     const kept = (await state.get("control/defaults"))!
     expect(await state.put("control/defaults", "{}", { ifValueEquals: "not what is there" })).toBe(false)
@@ -580,8 +577,8 @@ describe("third review", () => {
     const dir = join(TMP, "pinned")
     mkdirSync(dir, { recursive: true })
     const path = join(dir, "config.toml")
-    writeFileSync(path, `[defaults.state]\nprovider = "aws"\ntable = "t"\n[defaults.auth]\nprovider = "oidc"\nissuer = "https://i.example"\nclient_id = "c"\nadmins = ["ada@example.com"]\n`)
-    const catalog = { profiles: { api: { sections: { sandbox: { repo: "acme/api" } }, by: "ada", at: "" } }, team: {}, defaults: { sections: { modal: { profile: "team" }, ssh: { enabled: true }, secrets: { provider: "aws", region: "eu-west-1", profile: "elsewhere" } }, since: "t" } }
+    writeFileSync(path, `[defaults.state]\nprovider = "aws"\ntable = "t"\n[defaults.auth]\nprovider = "oidc"\nissuer = "https://i.example"\nclient_id = "c"\n`)
+    const catalog = { profiles: { api: { sections: { sandbox: { repo: "acme/api" } }, by: "ada", at: "" } }, defaults: { sections: { modal: { profile: "team" }, ssh: { enabled: true }, secrets: { provider: "aws", region: "eu-west-1", profile: "elsewhere" } }, since: "t" } }
     const root = tomlRoot(path, catalog)
     const state = root.profile("api").state!
     expect(state.description).toContain("us-west-2")
@@ -595,7 +592,7 @@ describe("third review", () => {
     const config = rolesConfigOf(ROLES, ENV)!
     let clock = Date.parse("2026-12-18T10:00:00Z")
     const now = () => new Date(clock)
-    const run = (people: string[]) => makeTeamRoles({ state, iam: iam.client, config, team: { people, removed: [], bootstrap: ["ada"] }, holder: "host:1", now })
+    const run = (people: string[]) => makeTeamRoles({ state, iam: iam.client, config, team: { people, removed: [] }, holder: "host:1", now })
     await run(["ada", "bo", "zed"])
     clock += 60_000
     await run(["ada", "zed"])

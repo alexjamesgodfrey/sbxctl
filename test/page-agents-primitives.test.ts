@@ -84,11 +84,18 @@ describe("delegated Ed25519 auth & TOML config", () => {
     expect(verified!.requestContext).toEqual({ agent_grant: "spg_secret", depth: "2" })
 
     // A delegator names its own people, never the team's: a person (made from its email, or named)
-    // that is one of the profile's people is refused, even with that person's own address.
-    const emailsOf = (person: string) => (person === "alice" || person === "page-service" ? [`${person}@corp.example`] : [])
-    expect(() => verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf })).toThrow("delegator pages names its caller alice, which is alice@corp.example's name in profile agents: a delegator names its own people (person), never the team's")
-    expect(() => verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf: () => ["alice@example.com"] })).toThrow(DelegationRefused)
-    expect(verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], emailsOf: () => [] })!.identity.person).toBe("alice")
+    // that is, or was, one of the control plane's people is refused, even with that person's own address.
+    const nameOf = (person: string) => (person === "alice" ? person : undefined)
+    expect(() => verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], nameOf })).toThrow("delegator pages names its caller alice, which is or was a person's name on this control plane: a delegator names its own people (person), never the team's")
+    expect(() => verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], nameOf })).toThrow(DelegationRefused)
+    expect(verifyDelegatedToken(token, delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], nameOf: () => undefined })!.identity.person).toBe("alice")
+
+    // By the account a name makes, too: 1ada is ada's; and one that is only cut or dotted is its own.
+    const as = (person: string, taken: string[]) => () => verifyDelegatedToken(signJwt(pemPriv, { iss: "pages", sub: "u", person, aud: "https://agents.sbx.test", profile: "agents", exp: nowSec + 60 }), delegators, { profile: "agents", audiences: ["https://agents.sbx.test"], nameOf: (name) => (taken.includes(name) ? name : undefined) })!.identity.person
+    for (const taken of [["ada"], []]) expect(as("1ada", taken), String(taken)).toThrow(DelegationRefused)
+    expect(as("ada.l", ["ada-l"])).toThrow("ada-l, as its account")
+    const page = `p-page_${"a1".repeat(16)}`
+    expect(as(page, ["ada"])()).toBe(page)
 
     const rawToken = signJwt(pemPriv, {
       iss: "custom-iss",

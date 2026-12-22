@@ -9,7 +9,8 @@
  */
 import { AwsExportError, exportAwsCredentials, invalidateAwsCredentials, readAwsCaBundle, signAwsRequest } from "../core/aws-sigv4.ts"
 import type { RunResult } from "../core/host.ts"
-import type { StateProvider } from "../core/state-provider.ts"
+import { MAYBE_WRITTEN, type StateProvider } from "../core/state-provider.ts"
+import { within } from "../core/within.ts"
 import { signIn as signInHelp } from "../secrets/aws.ts"
 
 export interface AwsStateOptions {
@@ -31,9 +32,17 @@ interface Credentials {
 /** Stand-ins for what it does on this machine and at AWS (tests). */
 export interface AwsStateOverrides {
   readonly run?: (command: string, args: ReadonlyArray<string>, options?: { timeoutMs?: number }) => Promise<RunResult>
-  readonly fetch?: (url: string, init: { method: string; headers: Record<string, string>; body: string; tls?: { readonly ca?: string } }) => Promise<{ status: number; text: () => Promise<string> }>
+  readonly fetch?: (url: string, init: { method: string; headers: Record<string, string>; body: string; tls?: { readonly ca?: string }; signal?: AbortSignal }) => Promise<{ status: number; text: () => Promise<string> }>
   readonly now?: () => Date
+  /** How long one call may take. */
+  readonly timeoutMs?: number
 }
+
+/** How long one call to DynamoDB may take: it answers in milliseconds, or something is wrong between. */
+const CALL_MS = 4_000
+/** How often a write that ran into another of the same item at the same moment is made. */
+const TRIES = 5
+const READS = new Set(["GetItem", "Scan", "DescribeTable"])
 
 const lastLine = (text: string) => text.trim().split("\n").pop()?.slice(0, 300).replace(/\.$/, "") ?? ""
 
@@ -103,33 +112,54 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
       now: now(),
     })
     const ca = readAwsCaBundle()
-    let response: { status: number; text: () => Promise<string> }
+    let status: number
+    let text: string
     try {
-      response = await send(`https://${host}/`, {
-        method: "POST",
-        headers,
-        body: payload,
-        ...(ca ? { tls: { ca } } : {}),
-      })
+      ;({ status, text } = await within(overrides.timeoutMs ?? CALL_MS, "it did not answer", async (signal) => {
+        const response = await send(`https://${host}/`, {
+          method: "POST",
+          headers,
+          body: payload,
+          signal,
+          ...(ca ? { tls: { ca } } : {}),
+        })
+        return { status: response.status, text: await response.text() }
+      }))
     } catch (cause) {
-      throw new Error(`could not reach DynamoDB in ${region} (${cause instanceof Error ? cause.message : String(cause)})`)
+      throw new Error(`could not reach DynamoDB in ${region} (${cause instanceof Error ? cause.message : String(cause)})${READS.has(action) ? "" : `: ${MAYBE_WRITTEN}`}`)
     }
-    const text = await response.text()
     let parsed: Record<string, any> = {}
     try {
       parsed = text ? JSON.parse(text) : {}
     } catch {
       parsed = {}
     }
-    if (response.status === 200) return parsed as A
-    const type = String(parsed.__type ?? "").split("#").pop() || `HTTP ${response.status}`
-    const message = String(parsed.message ?? parsed.Message ?? "").replace(/\.$/, "")
+    if (status === 200) return parsed as A
+    const type = String(parsed.__type ?? "").split("#").pop() || `HTTP ${status}`
+    const message = [String(parsed.message ?? parsed.Message ?? "").replace(/\.$/, ""), status >= 500 && !READS.has(action) ? MAYBE_WRITTEN : ""].filter(Boolean).join(": ")
     // Credentials that ran out in the middle of a command: ask for them again next time.
     if (/ExpiredToken|UnrecognizedClient|InvalidSignature/.test(type)) {
       if (customRun) credentials = undefined
       else invalidateAwsCredentials(options.profile)
     }
     throw new AwsError(type, message, Array.isArray(parsed.CancellationReasons) ? parsed.CancellationReasons : undefined)
+  }
+
+  /** A write, made again a few times when it was refused only because another wrote the same item at that moment. */
+  const write = async (action: string, body: Record<string, unknown>): Promise<void> => {
+    for (let tries = 1; ; tries++) {
+      try {
+        await call(action, body)
+        return
+      } catch (cause) {
+        const conflict =
+          cause instanceof AwsError &&
+          (cause.type === "TransactionConflictException" ||
+            (cause.type === "TransactionCanceledException" && cause.reasons?.some((one) => one.Code === "TransactionConflict") && !cause.reasons.some((one) => one.Code === "ConditionalCheckFailed")))
+        if (!conflict || tries >= TRIES) throw cause
+        await Bun.sleep(25 * 2 ** tries * (0.5 + Math.random() / 2))
+      }
+    }
   }
 
   /** What went wrong, and what to do about it, for people. */
@@ -176,7 +206,7 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
     put: (key, value, opts) =>
       use(async () => {
         try {
-          await call("PutItem", {
+          await write("PutItem", {
             TableName: table,
             Item: { ...itemKey(key), v: { S: value } },
             ...(opts?.ifAbsent ? { ConditionExpression: "attribute_not_exists(k)" } : {}),
@@ -188,14 +218,16 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
           throw cause
         }
       }),
-    delete: (key) => use(async () => void (await call("DeleteItem", { TableName: table, Key: itemKey(key) }))),
+    delete: (key) => use(async () => write("DeleteItem", { TableName: table, Key: itemKey(key) })),
     transactWrite: (ops) =>
       use(async () => {
         if (!ops.length) return true
         try {
-          await call("TransactWriteItems", {
+          await write("TransactWriteItems", {
             TransactItems: ops.map((item) =>
-              item.op === "put"
+              item.op === "check"
+                ? { ConditionCheck: { TableName: table, Key: itemKey(item.key), ConditionExpression: "v = :expected", ExpressionAttributeValues: { ":expected": { S: item.ifValueEquals } } } }
+                : item.op === "put"
                 ? {
                     Put: {
                       TableName: table,

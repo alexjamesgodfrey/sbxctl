@@ -86,14 +86,14 @@ function html(body: string, key: string) {
   })
 }
 
-/** The device sign-in page, for a control plane without a browser sign-in of its own. */
-export function identityPage(issuer: string) {
+/** The device sign-in page; `unclaimed`: the control plane has no one yet, and asks for its setup code. */
+export function identityPage(issuer: string, unclaimed = false) {
   const key = nonce()
   return html(
     signIn
       .replace("__NONCE__", key)
       .replace("/inter.woff2", "/dashboard/assets/inter.woff2")
-      .replace('id="login"', 'id="login" data-native="true"')
+      .replace('id="login"', `id="login" data-native="true"${unclaimed ? ' data-unclaimed="true"' : ""}`)
       .replace("__ISSUER__", () => Bun.escapeHTML(issuer)),
     key,
   )

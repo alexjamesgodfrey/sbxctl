@@ -12,7 +12,8 @@
  * and its table.
  */
 import { describeSecret, forgetSecret, secretFields, type SecretRef } from "../core/secrets.ts"
-import type { StateProvider } from "../core/state-provider.ts"
+import { MAYBE_WRITTEN, type StateProvider } from "../core/state-provider.ts"
+import { within } from "../core/within.ts"
 
 export interface CloudflareStateOptions {
   /** The Cloudflare account's id (in the dashboard's URL, or on the Workers overview). */
@@ -25,11 +26,16 @@ export interface CloudflareStateOptions {
 
 /** Stand-ins for Cloudflare (tests). */
 export interface CloudflareStateOverrides {
-  readonly fetch?: (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => Promise<{ status: number; text: () => Promise<string> }>
+  readonly fetch?: (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }) => Promise<{ status: number; text: () => Promise<string> }>
+  /** How long one call may take. */
+  readonly timeoutMs?: number
 }
 
 const API = "https://api.cloudflare.com/client/v4"
 const TABLE = "sbx_state"
+/** How long one call may take; making the database takes longer. */
+const CALL_MS = 4_000
+const MAKE_MS = 30_000
 
 interface Answer<A> {
   readonly success?: boolean
@@ -50,24 +56,27 @@ export const cloudflareState = (options: CloudflareStateOptions, overrides: Clou
   const account = `${API}/accounts/${encodeURIComponent(options.accountId)}`
 
   const token = async () => (await secretFields(options.token, "the Cloudflare API token", ["api_token"])).api_token
-  const request = async <A>(method: string, url: string, body?: unknown): Promise<A> => {
+  const request = async <A>(method: string, url: string, body?: unknown, ms = overrides.timeoutMs ?? CALL_MS): Promise<A> => {
     const key = await token()
-    let response: { status: number; text: () => Promise<string> }
+    let status: number
+    let text: string
     try {
-      response = await send(url, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+      ;({ status, text } = await within(ms, "it did not answer", async (signal) => {
+        const response = await send(url, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, signal, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+        return { status: response.status, text: await response.text() }
+      }))
     } catch (cause) {
       throw new Error(`could not reach Cloudflare (${cause instanceof Error ? cause.message : String(cause)})`)
     }
-    const text = await response.text()
     let answer: Answer<A> = {}
     try {
       answer = JSON.parse(text) as Answer<A>
     } catch {
       answer = {}
     }
-    if (response.status >= 200 && response.status < 300 && answer.success !== false) return answer.result as A
-    const why = (answer.errors ?? []).map((e) => e.message).filter(Boolean).join("; ") || `HTTP ${response.status}`
-    if (response.status === 401 || response.status === 403) {
+    if (status >= 200 && status < 300 && answer.success !== false) return answer.result as A
+    const why = (answer.errors ?? []).map((e) => e.message).filter(Boolean).join("; ") || `HTTP ${status}`
+    if (status === 401 || status === 403) {
       // A token that was rotated: read it again next time.
       forgetSecret(options.token)
       throw new Error(`Cloudflare refused the API token in ${describeSecret(options.token)} (${why}); it needs "D1: Edit" on account ${options.accountId}`)
@@ -96,7 +105,10 @@ export const cloudflareState = (options: CloudflareStateOptions, overrides: Clou
     try {
       const out = await request<ReadonlyArray<QueryResult>>("POST", `${account}/d1/database/${uuid}/query`, { sql, params })
       return out?.[0] ?? {}
-    } catch (cause) {
+    } catch (given) {
+      // Sent, and no answer to it: only a refusal of D1's own says that nothing was written.
+      const unsure = given instanceof Error && !sql.startsWith("SELECT") && /^could not reach|^HTTP 5/.test(given.message)
+      const cause = unsure ? new Error(`${given.message}: ${MAYBE_WRITTEN}`) : given
       if (cause instanceof Error && cause.message.includes(`no such table: ${TABLE}`)) {
         throw new Error(`the D1 database ${database} has no table ${TABLE} yet. Make it once: sbx state setup`)
       }
@@ -127,7 +139,7 @@ export const cloudflareState = (options: CloudflareStateOptions, overrides: Clou
     setup: async () => {
       let made = false
       if (!(await lookUp())) {
-        await request("POST", `${account}/d1/database`, { name: database })
+        await request("POST", `${account}/d1/database`, { name: database }, MAKE_MS)
         made = true
       }
       id = undefined

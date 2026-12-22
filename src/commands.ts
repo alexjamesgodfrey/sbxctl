@@ -43,7 +43,7 @@ const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   spawn: "forward", children: "forward",
   // The control plane lists the external commands of the plugins it loads; this machine adds those it loads.
   external: "both",
-  "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "profile rename": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "team merge": "forward", "team settings": "forward", "team settings import": "forward", "team set": "forward", "team unset": "forward", "team history": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward", "plugin ls": "forward",
+  "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "profile rename": "forward", "team ls": "forward", "team add": "forward", "team change": "forward", "team rm": "forward", "team email add": "forward", "team email rm": "forward", "team merge": "forward", "team domain": "forward", "team settings": "forward", "team settings import": "forward", "team set": "forward", "team unset": "forward", "team history": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward", "plugin ls": "forward",
   "welcome show": "forward", "welcome set": "forward", "welcome unset": "forward", "welcome run": "forward",
   "secret migrate": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", repos: "forward", doctor: "forward", "cron status": "forward", snapshot: "forward",
@@ -121,12 +121,18 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "change", "flag", "welcome set [--starter NAME] [--file FILE] [--stdin] [--team] [--json]", "set the profile's first-boot welcome script to a built-in starter, a file, or stdin (yours; --team for admins on a control plane)"),
   command("profiles", "change", "flag", "welcome unset [--team] [--json]", "clear your custom welcome script and starter, reverting to default (or a trusted repo's .sbxctl/welcome.sh)"),
   command("sandboxes", "change", "flag", "welcome run NAME [--reset] [--json]", "upload and run the current welcome script on a running sandbox (--reset kills its Rex session first)"),
-  command("profiles", "read", "flag", "team ls [--json]", "through a control plane: who may sign in to it, who of them is an admin, and what each is called in sandboxes"),
-  command("profiles", "change", "flag", "team add EMAIL [--admin] [--not-admin] [--name NAME] [--json]", "through a control plane, as an admin: let someone sign in to it, or change them: --admin makes them an admin and --not-admin no longer one, --name is what they are called in sandboxes"),
-  command("profiles", "change", "flag", "team rm EMAIL [--json]", "through a control plane, as an admin: no longer let someone sign in to it (not one of its first admins, its config file's)"),
-  command("profiles", "change", "flag", "team merge EMAIL --into NAME [--dry-run] [--json]", "through a control plane, as an admin: the person EMAIL signs in as is NAME's from now on (one person, two emails): each email of theirs signs in as NAME, and their sandboxes (asleep; each renames its account on its next boot), own settings, secrets, sessions and board are NAME's. Refused while one of their sandboxes is awake; run it again to finish one that stopped half way"),
+  command("profiles", "read", "flag", "team ls [--json]", "through a control plane: its people, each with their name in sandboxes, the emails they sign in with and whether they are an admin; who was taken off, and the programs that may call it"),
+  command("profiles", "change", "flag", "team add EMAIL [--name NAME] [--admin] [--json]", "through a control plane, as an admin: let someone sign in to it, as a person of their own (--name is what they are called in sandboxes), or let someone who was taken off in again"),
+  command("profiles", "change", "flag", "team change NAME [--admin] [--not-admin] [--json]", "through a control plane, as an admin: make someone an admin, or no longer one"),
+  command("profiles", "change", "flag", "team rm NAME [--json]", "through a control plane, as an admin: take someone off its team: none of their emails signs in any more, and their sandboxes stay (the last admin can't be, nor yourself)"),
+  command("profiles", "change", "flag", "team email add NAME EMAIL [--json]", "through a control plane, as an admin: another email someone signs in with, as the same person"),
+  command("profiles", "change", "flag", "team email rm EMAIL [--json]", "through a control plane, as an admin: an email someone no longer signs in with (not their only one)"),
+  command("profiles", "change", "flag", "team merge NAME --into NAME [--dry-run] [--json]", "through a control plane, as an admin: two people there who are one: each email of the first signs in as the second, and their sandboxes (asleep; each renames its account on its next boot), own settings, secrets, sessions and board are the second's. Refused while one of their sandboxes is awake; run it again to finish one that stopped half way"),
+  command("profiles", "change", "flag", "team domain [DOMAIN] [--off] [--json]", "through a control plane: the domain whose people join the team when they first sign in, as no admin; as an admin, set it, or (--off) let in only those who are added"),
+  command("profiles", "change", "flag", "team recover EMAIL [--name NAME] [--json]", "on a control plane's own machine, as its service's user: when no admin can sign in, make the person with EMAIL one, straight in its database (never through the control plane)"),
+  command("profiles", "change", "flag", "team convert [--dry-run] [--same EMAIL=NAME]... [--keep] [--again] [--json]", "on a control plane's own machine, as its service's user: make the team kept by email before into people, which `sbx serve` does by itself when nothing is in doubt; --same says whose an email is. Where an older sbx changed that team since: --keep goes on with the people as they are, --again makes them anew from it"),
   command("profiles", "read", "flag", "team settings [--json]", "through a control plane: the team's settings, which every profile made there is on (kept on the control plane; its config file says only where that is and how people sign in), where each comes from, and how its AWS roles for each person stand"),
-  command("profiles", "change", "flag", "team settings import FILE [--dry-run] [--json]", "through a control plane, as an admin: move a control plane's config file's settings, people and profiles into the control plane, once (FILE - reads stdin); the file then keeps only [defaults.state] and [defaults.auth] provider, issuer, client_id and admins"),
+  command("profiles", "change", "flag", "team settings import FILE [--dry-run] [--json]", "through a control plane, as an admin: move a control plane's config file's settings and profiles into the control plane, once (FILE - reads stdin); the file then keeps only [defaults.state] and [defaults.auth] provider, issuer and client_id"),
   command("profiles", "change", "flag", "team set SECTION.KEY VALUE [--json]", "through a control plane, as an admin: change one of the team's settings, for every profile made there (VALUE as TOML: 8, \"x\", true, [\"a\"], { a = 1 }); where the database is and how people sign in stay in its config file, people are `team add`"),
   command("profiles", "change", "flag", "team unset SECTION.KEY [--json]", "through a control plane, as an admin: take one of the team's settings out (sbx's own default counts again)"),
   command("profiles", "read", "flag", "team history [--json]", "through a control plane: every change to the team's settings, the newest first, with who made it"),
@@ -141,7 +147,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "flag", "cron status [--json]", "whether it is set up, and when `wake --due` last ran for the profile"),
   command("profiles", "change", "flag", "cron rm [--json]", "take it away; schedules stay, and nothing acts on them"),
   command("profiles", "change", "no", "trust [--base PROFILE] [--revoke]", "use this repo's sandbox config (.sbxctl/) on this machine"),
-  command("profiles", "change", "flag", "login [URL] [--token-stdin] [--no-open] [--json]", "sign in to PROFILE's control plane ([control] url), or to the one at URL: prints where to sign in and waits until you have; --token-stdin takes a token instead"),
+  command("profiles", "change", "flag", "login [URL] [--token-stdin] [--setup-code-stdin] [--name NAME] [--no-open] [--json]", "sign in to PROFILE's control plane ([control] url), or to the one at URL: prints where to sign in and waits until you have; --token-stdin takes a token instead; --setup-code-stdin takes the setup code of a new control plane (in its log), which makes you its first admin, called NAME in sandboxes"),
   command("profiles", "change", "flag", "logout [URL] [--json]", "forget this machine's sign-in to it"),
   command("profiles", "read", "flag", "whoami [URL] [--json]", "who the control plane takes you to be, and whether this machine is signed in to it"),
 
@@ -183,11 +189,24 @@ export const rowsFor = (words: ReadonlyArray<string>): ReadonlyArray<CommandInfo
   // `sbx external acme auth` is an external plugin's command, not a row of this table.
   if (words[0] === "external" && words.length > 1) return []
   const exact = COMMANDS.filter((c) => c.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)
-  return exact.length ? [exact[0]!] : COMMANDS.filter((c) => c.name.split(" ")[0] === words[0])
+  if (exact.length) return [exact[0]!]
+  // Else those that begin with as many of the words as any does: `team email` is its two, not all of `team`.
+  for (let many = words.length; many > 1; many--) {
+    const found = COMMANDS.filter((c) => words.slice(0, many).every((word, i) => c.name.split(" ")[i] === word))
+    if (found.length) return found
+  }
+  return COMMANDS.filter((c) => c.name.split(" ")[0] === words[0])
+}
+
+/** The words all of these begin with: "team email " for its two. */
+const sharedWords = (rows: ReadonlyArray<CommandInfo>): string => {
+  const [first = [], ...others] = rows.map((one) => one.name.split(" "))
+  const differ = first.findIndex((word, i) => others.some((other) => other[i] !== word))
+  return first.slice(0, differ < 0 ? first.length : differ).map((word) => `${word} `).join("")
 }
 
 /** How a command is used, as its own help and as what follows an option it does not have. */
 export const usageText = (prog: string, words: ReadonlyArray<string>): string => {
   const rows = rowsFor(words)
-  return rows.length === 0 ? "" : rows.length === 1 ? `usage: ${prog} ${rows[0]!.name}${rows[0]!.args ? ` ${rows[0]!.args}` : ""}\n  ${rows[0]!.summary}\n` : `usage: ${prog} ...\n${rows.map(commandLine).join("\n")}\n`
+  return rows.length === 0 ? "" : rows.length === 1 ? `usage: ${prog} ${rows[0]!.name}${rows[0]!.args ? ` ${rows[0]!.args}` : ""}\n  ${rows[0]!.summary}\n` : `usage: ${prog} ${sharedWords(rows)}...\n${rows.map(commandLine).join("\n")}\n`
 }

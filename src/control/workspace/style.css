@@ -92,6 +92,17 @@ body:has(.architecture.expanded) {overflow:hidden}
 .stack-inputs>div {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:19px 18px;box-shadow:0 1px var(--border),1px 0 var(--border);font-size:13px;overflow-wrap:anywhere}
 .stack-inputs strong {text-align:right;font-weight:500}
 .stack-inputs small {display:block;font-size:11px;margin-top:2px}
+.section-head {margin:28px 0 12px}
+.people,.people ul,.removed ul {list-style:none;margin:0;padding:0}
+.person {display:grid;grid-template-columns:max-content minmax(0,1fr) auto;gap:4px 14px;align-items:start;padding:16px 18px;border-top:1px solid var(--border)}
+.person .who {display:grid;gap:5px;overflow-wrap:anywhere}
+.person .who .row {gap:8px}
+.emails li {display:flex;align-items:center;gap:4px;min-height:24px;font-size:0.8125rem}
+.emails .btn {min-height:0;height:24px;width:24px;padding:0}
+.emails i {width:13px;height:13px;color:var(--muted)}
+.person-actions {flex-wrap:wrap;justify-content:flex-end;gap:6px}
+.removed summary {font-size:0.8125rem;color:var(--muted)}
+.removed li {display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 14px;padding:9px 0 0;font-size:0.8125rem;overflow-wrap:anywhere}
 dialog {background:var(--surface);border:1px solid var(--border);color:inherit;border-radius:calc(var(--radius) * 1.5);box-shadow:var(--shadow);width:min(520px,94vw);padding:22px}
 dialog::backdrop {background:rgba(10,10,10,.5);backdrop-filter:blur(2px)}
 dialog form,dialog label {display:flex;flex-direction:column;gap:16px;font-size:0.8125rem;overflow-wrap:anywhere}
@@ -124,6 +135,15 @@ dialog .callout {margin:0}
  .resource-ids:empty {display:none}
 }
 @media(max-width:760px){
+ #team-settings,#team-settings tbody {display:block}
+ #team-settings thead {display:none}
+ #team-settings tr {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;padding:12px 14px;border-top:1px solid var(--border)}
+ #team-settings td {display:block;padding:0;border:0;min-width:0;overflow-wrap:anywhere}
+ #team-settings td.value {grid-column:1/-1;grid-row:2;padding:6px 8px;max-height:none}
+ #team-settings td:nth-child(3) {color:var(--muted);font-size:0.75rem;text-align:right}
+ #team-settings td.num:not(:empty) {grid-column:1/-1;text-align:left}
+ .person {grid-template-columns:34px minmax(0,1fr);column-gap:12px}
+ .person-actions {grid-column:2;min-width:0;justify-content:flex-start;margin-top:8px}
  .wrap,.shell {padding-left:1.25rem;padding-right:1.25rem}
  .wrap {padding-top:1.5rem}
  .brand-line {min-height:56px}
@@ -162,10 +182,8 @@ dialog .callout {margin:0}
 
 .inset,.summary,.field,.change {padding:16px 20px}
 .avatar {display:grid;place-items:center;height:33px;width:33px;font-weight:600;font-size:12px;border-radius:50%;background:var(--surface-2);color:var(--text);border:1px solid var(--border)}
-#people td {padding:13px 20px}
-#people .row {flex-wrap:nowrap}
-#people tr:nth-child(3n+2) .avatar {color:var(--chart-7);background:color-mix(in oklab,var(--chart-7) 12%,transparent);border-color:color-mix(in oklab,var(--chart-7) 28%,transparent)}
-#people tr:nth-child(3n) .avatar {color:var(--chart-1);background:color-mix(in oklab,var(--chart-1) 12%,transparent);border-color:color-mix(in oklab,var(--chart-1) 28%,transparent)}
+#people>li:nth-child(3n+2) .avatar {color:var(--chart-7);background:color-mix(in oklab,var(--chart-7) 12%,transparent);border-color:color-mix(in oklab,var(--chart-7) 28%,transparent)}
+#people>li:nth-child(3n) .avatar {color:var(--chart-1);background:color-mix(in oklab,var(--chart-1) 12%,transparent);border-color:color-mix(in oklab,var(--chart-1) 28%,transparent)}
 .specs {display:grid;grid-template-columns:1fr 1fr 1fr 1fr 2fr;gap:15px;border-top:1px solid var(--border);margin-top:14px;padding-top:15px;font-weight:500;font-size:0.875rem}
 .specs small {font-weight:400;display:block;margin-bottom:5px}
 .summary .row>i {color:var(--ui-foreground);width:20px;height:20px}

@@ -4,6 +4,7 @@
  * edge, with its token of `use` "edge"; and the sandbox's own token may not). The tokens are
  * checked with WebCrypto against the JWKS the server answers, not with the code that signed them.
  */
+import { peopleOf } from "./people.ts"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto"
 import { mkdtempSync, realpathSync, statSync } from "node:fs"
@@ -135,30 +136,17 @@ describe("identity tokens", () => {
 
   test("name the person's emails, lowercased, and leave sbx_emails out when there are none", () => {
     const key = identity.resolveOidcKey({ stateDir: join(TMP, "keys") })
-    const base = { issuer: "https://x", audience: "a", person: "cole", profile: "team", sandbox: "api", boot: "b" }
-    expect(parts(identity.signIdentityToken({ ...base, emails: ["Cole@SHV.com", "cole.christini@acme.example"] }, key).token).payload.sbx_emails).toEqual(["cole@shv.com", "cole.christini@acme.example"])
+    const base = { issuer: "https://x", audience: "a", person: "bo", profile: "team", sandbox: "api", boot: "b" }
+    expect(parts(identity.signIdentityToken({ ...base, emails: ["Bo@Corp.example", "bo.b@acme.example"] }, key).token).payload.sbx_emails).toEqual(["bo@corp.example", "bo.b@acme.example"])
     expect(parts(identity.signIdentityToken({ ...base, emails: [] }, key).token).payload).not.toHaveProperty("sbx_emails")
   })
 
-  test("the emails are each address the auth config names by itself that is that person's; no domain or pattern", () => {
-    const auth = oidc({
-      issuer: "https://auth.example.com", clientId: "sbx",
-      allow: ["alex.godfrey@shv.com", "cole@shv.com", "cole.christini@acme.example", "*@wild.example"],
-      allowDomain: "acme.example",
-      admins: ["Ada@Example.com"],
-      people: { "cole.christini@acme.example": "cole", "ops@example.com": "ada" },
-    })
-    // A name made from an email never takes one given to another: cole@shv.com and ada@example.com
-    // aren't cole's and ada's until they are named so.
-    expect(auth.emailsOf!("cole")).toEqual(["cole.christini@acme.example"])
-    expect(auth.emailsOf!("alex-godfrey")).toEqual(["alex.godfrey@shv.com"])
-    // ops@example.com is named "ada" by a line left behind: it may not sign in, so it is no one's.
+  test("the emails are every one the person signs in with, and none of someone taken off", () => {
+    const people = peopleOf({ bo: { emails: ["bo@corp.example", "bo.b@acme.example"] }, ada: { formerly: ["ada-l"] }, eve: { removed: { by: "ada", at: "" } } }, { domain: "acme.example", removedEmails: { "old@corp.example": { person: "bo", by: "ada", at: "" } } })
+    const auth = oidc({ issuer: "https://auth.example.com", clientId: "sbx", people })
+    expect(auth.emailsOf!("bo")).toEqual(["bo.b@acme.example", "bo@corp.example"])
     expect(auth.emailsOf!("ada")).toEqual(["ada@example.com"])
-    // Named so (one person, two addresses): both.
-    const named = oidc({ issuer: "https://auth.example.com", clientId: "sbx", allow: ["cole@shv.com", "cole.christini@acme.example"], people: { "cole.christini@acme.example": "cole", "cole@shv.com": "cole" } })
-    expect(named.emailsOf!("cole")).toEqual(["cole.christini@acme.example", "cole@shv.com"])
-    expect(auth.emailsOf!("cole-christini")).toEqual([])
-    expect(auth.emailsOf!("nobody")).toEqual([])
+    for (const nobody of ["eve", "ada-l", "zed"]) expect(auth.emailsOf!(nobody), nobody).toEqual([])
   })
 
   test("are refused for names a subject can't carry, and without an audience", () => {
@@ -250,7 +238,7 @@ describe("the control plane", () => {
 
   test("with sign-in, the token names the emails the control plane knows the person by", async () => {
     const root = rootFromInput(join(TMP, "identity-auth.ts"), {
-      profiles: { team: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, auth: oidc({ issuer: "https://auth.example.com", clientId: "sbx", allow: ["ada.l@example.com", "bo@example.com"], people: { "ada.l@example.com": "ada" } }) } },
+      profiles: { team: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, auth: oidc({ issuer: "https://auth.example.com", clientId: "sbx", people: peopleOf({ ada: { emails: ["ada.l@example.com"] }, bo: {} }) }) } },
     })
     const signed = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, store, inProcess: true, wakeEveryMs: 0, telemetrySecret: SECRET })
     try {
@@ -262,7 +250,7 @@ describe("the control plane", () => {
       for (const audience of ["https://auth.example.com", "sts.amazonaws.com"]) {
         const gone = await fetch(`http://127.0.0.1:${signed.server.port}/v1/sandbox/identity-token`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${edgeToken({ owner: "eve" })}` }, body: JSON.stringify({ audience }) })
         expect(gone.status).toBe(403)
-        expect(((await gone.json()) as { error: string }).error).toContain("eve may no longer use profile team")
+        expect(((await gone.json()) as { error: string }).error).toContain("eve may not use profile team")
       }
     } finally {
       await signed.stop()

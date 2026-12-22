@@ -501,10 +501,10 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   role. A role per person (`aws.role_arn` with `{person}`) is made in IAM by the person, one role
   each, trusting the control plane's issuer: do not make or change those roles yourself. The tailnet's policy and OAuth client are set up in Tailscale's console.
 - **A control plane and who may use it.** `[control] url` says that a profile's sandboxes are
-  made by an `sbx` that runs elsewhere with the team's credentials; `[auth]` says who may use the
-  profile through it. Both decide whose credentials are used and who gets in: change them only
-  when the person asks, and never add someone to `auth.allow` or `auth.admins` on your own. The
-  sign-in itself is the person's (`sbx login`): you never run it, and never handle a token. In a
+  made by an `sbx` that runs elsewhere with the team's credentials; `[auth]` says how people sign in
+  to it, and `access.people` who of its team may use the profile. They decide whose credentials are
+  used and who gets in: change them only when the person asks, and never let anyone in on your own
+  (`sbx team add`, `team email add`, `team domain`, `access.people`). The sign-in itself is the person's (`sbx login`): you never run it, and never handle a token. In a
   repo's config either section makes the config trusted only as it is, so say that.
 - **The team's settings on a control plane.** For a profile from a control plane, an admin's
   `sbx profile set` changes the team's settings for everyone, with no file edited: do that only
@@ -523,10 +523,11 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   only when the person asks for it, with the name and repo they gave. `sbx team add EMAIL` lets
   someone in: only when the person asks, and only an admin can. A control plane's own config file
   says only `[defaults.state]` (where all of it is kept) and `[defaults.auth]` provider, issuer,
-  client_id, audience, scopes and its first admins: everything else is the team's settings, kept
+  client_id, audience and scopes, and names no person (`auth.also`, `auth.require` and
+  `auth.delegators`, about programs and tokens, are there too): everything else is the team's settings, kept
   on the control plane (`sbx team settings`, `sbx team set`, an admin's, only when asked), and a
-  control plane whose file says more does not start. A new one starts from that alone, and one of
-  its first admins puts the settings there (`sbx team settings import FILE`, `sbx team set`).
+  control plane whose file says more does not start. A new one starts from that alone: whoever runs
+  it signs in with the setup code in its log, and as its first admin puts the settings there (`sbx team settings import FILE`, `sbx team set`).
 - **Trust.** `sbx trust`, for a repo's config.
 - **External plugins and `[plugin_policy]`.** `[plugins.*]` and `sbx plugin add` / `sbx plugin update` fetch and run third-party TypeScript/JavaScript plugin packages (each required to ship `sbx-plugin.toml`) on this machine: install, add, or update an external plugin only when the person asks, and never from a source they did not name. `[plugin_policy]` (`enabled`, `allow_domains`, `allow_plugins`) controls whether external plugins are allowed and which hosts or exact `{ name, source }` plugins are permitted — and can be locked with `locked = ["plugin_policy.*"]`; never loosen `[plugin_policy]` unless the person asks. In a repo's `.sbxctl/config.toml`, `[plugins.*]` and `[plugin_policy]` pin trust to the config (and any repo-local plugin files). On a control plane, `[plugin_policy]` is config-file-only and never changeable over a remote sign-in, while per-profile `[plugins.*]` can be changed on stored profiles (by the maker or an admin) or as team settings on file-defined profiles (by an admin), subject to `[plugin_policy]` and any `locked` rules (such as `locked = ["plugins.*"]`); `sbx plugin add`/`update`/`rm` remain local-only, while control-plane profiles use `sbx profile set`/`unset`/`add` and `sbx plugin ls`.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own

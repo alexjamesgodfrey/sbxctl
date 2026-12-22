@@ -31,7 +31,9 @@ import { asset, markCatalog, availableRelease, browserId, browserSessions, dashb
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.ts"
-import { personOf, type Identity, type SignIn } from "../core/auth.ts"
+import { NotOpen, type Identity, type SignIn } from "../core/auth.ts"
+import { activePeople, formerNames, MayJoin, PeopleUnreadable, Unclaimed } from "../core/people.ts"
+import { claimWith, joinByDomain, programsIn, setupCode, type SetupCode } from "./people.ts"
 import { awsIamClient, makeTeamRoles, rolesConfigOf, rolesEnv, writeRolesStatus, type IamClient } from "./person-roles.ts"
 import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
@@ -44,10 +46,12 @@ import type { About, Me } from "./client.ts"
 import { BRIDGE_AUTH_HEADER, bridgeDirectTunnelLoopback } from "../core/loopback-bridge.ts"
 import { onPersonSettingsWritten, readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { onTeamSettingsWritten, readTeamSettings, type TeamSections } from "../core/team-settings.ts"
-import { catalogStateOf, defaultsProfileOf, preloadProfilePlugins, profileWithTeam, sectionsForClient, signInProfileOf, tomlRoot } from "../core/toml.ts"
+import { catalogStateOf, defaultsProfileOf, preloadProfilePlugins, profileWithTeam, read as readConfig, scheduleRefusal, sectionsForClient, signInProfileOf, tomlRoot } from "../core/toml.ts"
 import { STATE_DIR } from "../core/host.ts"
-import type { StateProvider } from "../core/state-provider.ts"
-import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
+import { MAYBE_WRITTEN, type StateProvider } from "../core/state-provider.ts"
+import { within } from "../core/within.ts"
+import { oneAtATime, reader } from "./reader.ts"
+import { catalogSnapshot, readCatalogParts, readPeople, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
 import { createInProcessRunner, directProvidersOf, profileCommands } from "./in-process.ts"
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
@@ -120,6 +124,8 @@ export interface ServeOptions {
   readonly catalog?: StateProvider | null
   /** How long what was read of them is used before it is read again, for a request. */
   readonly freshMs?: number
+  /** How long the last good read is used while reads fail, how long one may take, and the wait before the first is tried again (tests). */
+  readonly reads?: { readonly staleMs?: number; readonly deadlineMs?: number; readonly retryMs?: number }
   /** How often it makes each person's AWS roles as the team's settings say (`aws_roles`), besides
    * whenever the team or those settings change; 0: only then. Ten minutes. */
   readonly rolesEveryMs?: number
@@ -160,7 +166,7 @@ export interface ServeOptions {
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
-const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|rm|set|unset|settings|merge))$/
+const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|change|rm|email (add|rm)|set|unset|settings import|merge|domain))( |$)/
 const CHANGES_SANDBOXES = /^(up|sleep|rm|wake|image|restore|resize)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
@@ -170,11 +176,15 @@ const FINISHES_ALONE = /^(sleep|rm|resize)$/
 /** A command's words, after `--provider P` (which of the profile's providers), which may come first. */
 const wordsOf = (options: ReadonlyArray<string>) =>
   options[0] === "--provider" ? options.slice(2) : options[0]?.startsWith("--provider=") ? options.slice(1) : options
+/** What sandboxes send of themselves, and often: no person asks for it. */
+const NOT_ASKED_BY_PEOPLE = /^\/v1\/(telemetry|board)\//
+/** How long what was read waits for the external plugins of its profiles before it is served without them. */
+const PLUGINS_MS = 3_000
 const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
 /** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
-const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by|a program's name/
-/** What a request may ask of a control plane that has no profile yet: to make one, and its team. */
-const BARE = new Set(["profile add", "profile ls", "team ls", "team add", "team rm", "team settings", "team settings import", "team set", "team unset", "team history"])
+const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by/
+/** What a request may ask that is about no profile it runs in (there is none yet, or none is open to who asks): profiles by their name, and the team. */
+const BARE = new Set(["profile add", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "team ls", "team add", "team change", "team rm", "team email add", "team email rm", "team merge", "team domain", "team settings", "team settings import", "team set", "team unset", "team history"])
 
 /** Commands the control plane runs for a client's own half, which are not in the table. */
 const INTERNAL = new Set(["_records", "_instance", "_provider"])
@@ -288,6 +298,12 @@ class Refused extends Error {
     super(message)
   }
 }
+/** Someone who is signed in, and whom the profile they asked about is not open to. */
+class Barred extends Refused {
+  constructor(message: string) {
+    super(403, message)
+  }
+}
 
 /** A list that what a command says on stderr is kept in, and that hands each whole line to `progress` as it comes. */
 const linesTo = (progress?: (line: string) => void): string[] => {
@@ -333,6 +349,9 @@ interface Carry {
   readonly metadata?: string
   readonly child?: { kill: (signal?: number | NodeJS.Signals) => void }
   readonly close?: () => void
+  /** Whose it is, for the profile it leads into: it ends when they may no longer use that (cutClosed). */
+  readonly of: { readonly profile: string; readonly identity: Identity | null }
+  readonly sockets: Set<{ close: (code?: number, reason?: string) => void }>
   connections: number
   idle?: ReturnType<typeof setTimeout>
 }
@@ -374,6 +393,8 @@ export const serve = (options: ServeOptions) => {
     readonly defaultProfile: string | undefined
     /** Who a request that names no profile is asked of: the default profile, or with none yet, the file's [defaults]. */
     readonly home: ProfileConfig
+    /** The control plane itself, apart from any profile: who signs in, whichever profiles are open to them. */
+    readonly plane: ProfileConfig
     readonly signIn: SignIn | null
     /** A command reads what is kept here from this file (core/stored-profiles.ts). */
     readonly snapshot?: string
@@ -388,12 +409,12 @@ export const serve = (options: ServeOptions) => {
     let current = root
     if (catalog && tomlPath) {
       const made = prebuilt ?? tomlRoot(tomlPath, catalog)
-      const names = [...new Set([...root.names, ...made.names])]
       current = {
         ...root,
-        names,
+        // Not `root`'s: it has the profiles that were made here as this process started.
+        names: made.names,
         toml: made.toml!,
-        profile: (name) => (made.names.includes(name) ? made.profile(name) : root.profile(name)),
+        profile: made.profile,
         ...(made.describe ? { describe: made.describe } : {}),
         ...(made.preloadProfile ? { preloadProfile: made.preloadProfile } : {}),
         ...(made.externalPlugins ? { externalPlugins: made.externalPlugins } : {}),
@@ -416,32 +437,47 @@ export const serve = (options: ServeOptions) => {
       noted.delete(name)
       profiles.set(name, profile)
     }
-    const defaultProfile = profiles.has(current.defaultProfile) ? current.defaultProfile : [...profiles.keys()][0]
+    let defaultProfile = profiles.has(current.defaultProfile) ? current.defaultProfile : [...profiles.keys()][0]
     let home = defaultProfile ? profiles.get(defaultProfile) : undefined
-    if (!home && catalogState && tomlPath && current.toml) {
+    let plane: ProfileConfig | undefined
+    if (catalogState && tomlPath && current.toml) {
       try {
         const bare = defaultsProfileOf(current.toml, tomlPath)
-        if (bare.auth || local) home = bare
+        if (bare.auth || local) plane = bare
       } catch (cause) {
-        // No team settings yet (a new control plane, its file only the bootstrap): it signs its
-        // first admins in, and nothing else, until they are put there.
+        // No team settings yet (a new control plane, its file only the bootstrap): it signs people
+        // in, and nothing else, until an admin puts them there.
         try {
           const bare = signInProfileOf(current.toml, tomlPath)
           if (bare.auth) {
-            home = bare
-            note("", `the team's settings do not make a profile yet (${text(cause)}): signing people in only, until an admin puts them here (\`sbx team settings import FILE\`, \`sbx team set\`)`)
+            plane = bare
+            if (!home) note("", `the team's settings do not make a profile yet (${text(cause)}): signing people in only, until an admin puts them here (\`sbx team settings import FILE\`, \`sbx team set\`)`)
           }
         } catch {
-          note("", `the configuration's [defaults] do not resolve: ${text(cause)}`)
+          if (!home) note("", `the configuration's [defaults] do not resolve: ${text(cause)}`)
         }
       }
     }
+    home ??= plane
     if (!home) {
       throw new Error(
         local ? "no profile to serve: the configuration has none that resolves" : `no profile to serve on ${options.host}: one that is reached from other machines needs an auth provider, [profiles.NAME.auth] provider = "oidc" (or, for profiles made on it, [defaults.auth] and [defaults.state])`,
       )
     }
-    // One sign-in for all of it: a client keeps one for the address, not one for each profile.
+    // One sign-in for all of it: a client keeps one for the address, not one for each profile. One
+    // made here that has another is left out, and takes nothing else with it.
+    if (catalog && plane?.auth) {
+      const theirs = JSON.stringify(plane.auth.signIn())
+      for (const [name, profile] of [...profiles]) {
+        if (JSON.stringify(profile.auth?.signIn() ?? null) === theirs || !(name in catalog.profiles)) continue
+        note(`sign-in ${name}`, `not serving profile ${name}: its [auth] signs people in differently from the control plane`)
+        profiles.delete(name)
+      }
+      if (defaultProfile && !profiles.has(defaultProfile)) {
+        defaultProfile = [...profiles.keys()][0]
+        home = (defaultProfile ? profiles.get(defaultProfile) : undefined) ?? plane
+      }
+    }
     const signIns = [...new Set([home, ...profiles.values()].map((profile) => JSON.stringify(profile.auth?.signIn() ?? null)))]
     if (signIns.length > 1) throw new Error("the profiles here sign people in differently (their [auth] sections name different issuers or clients, or only some have one): a control plane has one sign-in, so serve them apart")
     withTeams.clear()
@@ -450,6 +486,7 @@ export const serve = (options: ServeOptions) => {
       profiles,
       defaultProfile,
       home,
+      plane: plane ?? home,
       signIn: JSON.parse(signIns[0]!) as SignIn | null,
       ...(catalog ? { snapshot: catalogSnapshot(join(STATE_DIR, "served-profiles"), catalog) } : {}),
       // A profile with a cron provider of its own ([cron]) has that act on its schedules instead.
@@ -467,46 +504,150 @@ export const serve = (options: ServeOptions) => {
   // What is kept here, read again when a request finds it older than this, and as soon as a
   // command changed it.
   const freshMs = options.freshMs ?? 15_000
-  let loadedAt = 0
   let lastCatalog = ""
-  let loading: Promise<void> | undefined
-  const reload = (): Promise<void> => {
-    if (!catalogState) return Promise.resolve()
-    loading ??= (async () => {
+  let lastServed = ""
+  let lastPeople: string | undefined
+  /** The config file's text, while part of what is served is what it last was: another text is tried. */
+  let brokenBy: string | undefined
+  const configText = (): string => {
+    try {
+      return tomlPath ? readFileSync(tomlPath, "utf8") : ""
+    } catch {
+      return ""
+    }
+  }
+  /** What was last made of a read that worked: what goes on being served where a later one does not. */
+  let worked: { readonly file: ReturnType<typeof readConfig>; readonly defaults: Catalog["defaults"] } | undefined
+  /** Why the people can't be read, while they can't: nobody is signed in by what was read before. */
+  let unreadable: string | undefined
+  /** The setup code, while the control plane has no one: made when that was read, gone once someone is there. */
+  let setup: SetupCode | undefined
+
+  /**
+   * Serve what was read. The people and the profiles always as they are now: where the config file
+   * or the team's settings make no control plane any more, with those as they last did. Throws
+   * when nothing does, and then nobody is signed in.
+   */
+  const take = async (catalog: Catalog, bad: Error | undefined, left: number): Promise<void> => {
+    // Made again only when it changed: what each sign-in verified stays known until then.
+    const seen = JSON.stringify([catalog, bad?.message ?? null])
+    if (seen === lastCatalog && (brokenBy === undefined || brokenBy === configText())) return
+    const before = [...now.profiles.keys()].join(", ")
+    const { defaults: _, ...rest } = catalog
+    const ways: Array<{ readonly catalog: Catalog; readonly file?: ReturnType<typeof readConfig> }> = [
+      ...(bad ? [] : [{ catalog }, ...(worked ? [{ catalog, file: worked.file }] : [])]),
+      ...(worked ? [{ catalog: { ...rest, ...(worked.defaults ? { defaults: worked.defaults } : {}) }, file: worked.file }] : []),
+    ]
+    let why: unknown = bad
+    let served: Catalog | undefined
+    for (const way of ways) {
       try {
-        const catalog = await readCatalog(catalogState!)
-        // Made again only when it changed: what each sign-in verified stays known until then.
-        const seen = JSON.stringify(catalog)
-        if (seen !== lastCatalog) {
-          const before = [...now.profiles.keys()].join(", ")
-          const made = tomlPath ? tomlRoot(tomlPath, catalog) : undefined
-          if (made) await Promise.all(made.names.map((n) => made.preloadProfile?.(n)))
-          now = build(catalog, made)
-          inProcess?.invalidateAll()
-          void makeRoles(catalog)
-          const after = [...now.profiles.keys()].join(", ")
-          if (after !== before) say(`serving ${after || "no profile"}`)
+        const file = tomlPath ? (way.file ?? readConfig(tomlPath)) : undefined
+        const made = tomlPath ? tomlRoot(tomlPath, way.catalog, { file: file! }) : undefined
+        if (made) {
+          // One that takes long to load goes on by itself: its profile is made again once it is there.
+          const plugins = Promise.all(made.names.map((name) => made.preloadProfile?.(name)))
+          await within(Math.min(left, PLUGINS_MS), "the plugins were not loaded", () => plugins).catch(() => void plugins.finally(() => ((lastCatalog = ""), void reads.reread())).catch(() => {}))
         }
-        lastCatalog = seen
+        now = build(way.catalog, made)
+        served = way.catalog
+        if (file) worked = { file, defaults: way.catalog.defaults }
+        break
       } catch (cause) {
-        say(`what is kept in ${catalogState!.description} was not read, so the profiles and people as they were are served: ${text(cause)}`)
-      } finally {
-        loadedAt = Date.now()
-        loading = undefined
+        why ??= cause
       }
-    })()
-    return loading
+    }
+    if (!served) throw why
+    if (why) note("serving", `what is kept in ${catalogState!.description}, with ${tomlPath}, makes no control plane (${text(why)}): its people and profiles are served as they are now, and the rest as it last was`)
+    else noted.delete("serving")
+    inProcess?.invalidateAll()
+    const kept = JSON.stringify(served)
+    if (kept !== lastServed) void makeRoles(served)
+    lastServed = kept
+    void cutClosed().catch((cause) => say(`open connections were not looked at again: ${text(cause)}`))
+    for (const name of Object.keys(served.profiles)) {
+      const refused = scheduleRefusal(served, name, now.root.toml?.defaults ?? {})
+      if (refused) note(`schedule ${name}`, `the schedule of ${name} makes no runs: ${refused}`)
+      else noted.delete(`schedule ${name}`)
+    }
+    const after = [...now.profiles.keys()].join(", ")
+    if (after !== before) say(`serving ${after || "no profile"}`)
+    // As it last was, in part: made again when what is kept changes, or the config file does.
+    brokenBy = why ? configText() : undefined
+    lastCatalog = seen
   }
-  const fresh = (): Promise<void> | undefined => {
-    if (!catalogState) return loading
-    if (freshMs === 0) return reload()
-    if (Date.now() - loadedAt > freshMs) void reload()
-    return loadedAt > 0 || !loading ? undefined : loading
+  /** Nobody is signed in until it is put right: by what was read before either. */
+  const notReadable = (why: string) => {
+    if (unreadable !== why) say(why)
+    unreadable = why
   }
-  const changes = (argv: ReadonlyArray<string>) => CHANGES_CATALOG.test(argv.filter((word) => !word.startsWith("-")).slice(0, 2).join(" "))
+  const reads = reader({
+    freshMs,
+    ...options.reads,
+    from: catalogState?.description ?? "",
+    say,
+    read: async () => {
+      let kept: Awaited<ReturnType<typeof readCatalogParts>>
+      try {
+        kept = await readCatalogParts(catalogState!)
+      } catch (cause) {
+        if (!(cause instanceof PeopleUnreadable)) throw cause
+        return async () => {
+          notReadable(cause.message)
+          setup = undefined
+        }
+      }
+      const { catalog, badDefaults } = kept
+      return async (left) => {
+        lastPeople = JSON.stringify(catalog.people)
+        try {
+          await take(catalog, badDefaults, left)
+          unreadable = undefined
+        } catch (cause) {
+          notReadable(`what is kept in ${catalogState!.description}, with ${tomlPath}, makes no control plane, so nobody is signed in: ${text(cause)}`)
+        }
+        // Only a record that is not there at all is "no one yet"; one that can't be read is not.
+        if (catalog.people) setup = undefined
+        else if (!setup && now.signIn) {
+          setup = setupCode()
+          say(`this control plane has no one on its team yet. Its first admin signs in with this setup code, which works once and until this process ends: ${setup.code}`)
+          say("  `sbx login URL --setup-code-stdin` (the code on stdin), or its dashboard's sign-in page")
+        }
+      }
+    },
+  })
+  /** Before a request is answered; says which read it goes by, whatever is changed after it was asked. */
+  const fresh = async (need = reads.need()): Promise<number> => {
+    if (catalogState) await reads.fresh(need)
+    return need
+  }
+  /** Too old to sign anyone in by: the database can't be read. */
+  const stale = (need?: number) => catalogState !== undefined && reads.stale(need)
+  /** The people as they are now: one read for all who ask while the last one is under way, begun after they did. */
+  const peopleNow = oneAtATime(() => within(options.reads?.deadlineMs ?? 5_000, "the people were not read", () => readPeople(catalogState!)))
+  /** For a request that changes something: the people exactly as they are now, whatever was read lately. Says which read it goes by. */
+  const current = async (need: number): Promise<number> => {
+    if (!catalogState || freshMs === 0 || reads.failing()) return need
+    let people: string | undefined
+    try {
+      people = JSON.stringify(await peopleNow())
+    } catch {
+      await reads.reread()
+      return need
+    }
+    // Known to be others now: nobody is let in by those before them, also when they can't be read.
+    if (people === lastPeople) return need
+    return reads.changed()
+  }
+  const changes = (argv: ReadonlyArray<string>) => {
+    const words = argv.filter((word) => !word.startsWith("-"))
+    if (argv.includes("--dry-run") || !CHANGES_CATALOG.test(words.slice(0, 3).join(" "))) return false
+    // `team domain` alone says which it is.
+    return words[1] !== "domain" || words.length > 2 || argv.includes("--off")
+  }
   /** Reload catalog (or single-user local config.toml when no auth/catalog is configured) after a mutating command. */
   const reloadAfterChange = async (who: Caller): Promise<void> => {
-    if (catalogState) return reload()
+    if (catalogState) return void (await reads.changed())
     if (!who.identity && tomlPath && existsSync(tomlPath)) {
       try {
         const reloaded = tomlRoot(tomlPath)
@@ -519,7 +660,22 @@ export const serve = (options: ServeOptions) => {
       }
     }
   }
-  void reload()
+  /** One that changes the people or a profile too: stopped half-way, nobody would know what it did. */
+  const finishesAlone = (argv: ReadonlyArray<string>) => FINISHES_ALONE.test(wordsOf(argv)[0] ?? "") || changes(argv)
+  /**
+   * After a command, however it was asked for: what it changed is what the next request finds. One
+   * that failed is read after too, and is taken for a change only where it may have written: a
+   * command that was refused takes nothing from anyone while the database can't be read.
+   */
+  const settled = async (who: Caller, argv: ReadonlyArray<string>, exit: number | null, stderr: string): Promise<void> => {
+    if (changes(argv)) {
+      if (exit === 0) await reloadAfterChange(who)
+      // 1 and 2 are its own; anything else is a process that was stopped somewhere.
+      else if (catalogState) await (stderr.includes(MAYBE_WRITTEN) || (exit !== 1 && exit !== 2) ? reads.changed() : reads.reread())
+    }
+    if (exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
+  }
+  if (catalogState) void reads.refresh()
 
   // Each person's own AWS roles, as the team's settings say (control/person-roles.ts): when the
   // team or those settings change, and every so often, so that what was changed by hand is put back.
@@ -554,40 +710,13 @@ export const serve = (options: ServeOptions) => {
           return
         }
         if (!config) return
-        // The team exactly as sign-in has it now, by the names sandboxes' identity tokens carry.
-        const auth = (now.root.toml?.defaults?.auth ?? {}) as Record<string, unknown>
-        const signIn = now.home.auth
-        const list = (value: unknown) => (Array.isArray(value) ? value.map((one) => String(one).toLowerCase()) : [])
-        const people = (typeof auth.people === "object" && auth.people !== null ? auth.people : {}) as Record<string, string>
-        const nameOf = (email: string) => {
-          try {
-            return people[email] ?? personOf(email)
-          } catch {
-            return undefined
-          }
-        }
-        const names = new Set<string>()
-        for (const email of new Set([...list(auth.allow), ...list(auth.admins), ...Object.keys(people).map((one) => one.toLowerCase())])) {
-          const name = nameOf(email)
-          if (name && (signIn?.emailsOf?.(name) ?? []).includes(email) && (signIn?.knows?.(name) ?? true)) names.add(account(name))
-        }
-        // Those taken off, by the name they had (kept with them on the team), and the names people
-        // had before they were merged into another's (`sbx team merge`): nobody's any more.
-        const removed = [
-          ...Object.entries(catalog.team)
-            .filter(([, one]) => one.removed)
-            .map(([email, one]) => one.person ?? nameOf(email))
-            .filter((name): name is string => !!name)
-            .map((name) => account(name)),
-          ...Object.values(catalog.team)
-            .filter((one) => !one.removed)
-            .flatMap((one) => one.formerly ?? [])
-            .map((name) => account(name))
-            .filter((name) => !names.has(name)),
-        ]
-        const file = tomlPath ? (parse(readFileSync(tomlPath, "utf8")) as { defaults?: { auth?: { admins?: unknown } } }) : {}
-        const bootstrap = list(file.defaults?.auth?.admins).map(nameOf).filter((name): name is string => !!name).map((name) => account(name))
-        const done = await makeTeamRoles({ state: catalogState!, iam: options.iam ?? awsIamClient(), config, team: { people: [...names], removed, bootstrap }, holder: `${hostname()}:${process.pid}` })
+        // The people as sign-in has them, by the names sandboxes' identity tokens carry.
+        const people = catalog.people
+        if (!people) return
+        const names = activePeople(people).map(([name]) => account(name))
+        // Those taken off, and the names of those merged into another: nobody's any more.
+        const removed = [...Object.entries(people.people).filter(([, one]) => one.removed).map(([name]) => name), ...formerNames(people)].map((name) => account(name)).filter((name) => !names.includes(name))
+        const done = await makeTeamRoles({ state: catalogState!, iam: options.iam ?? awsIamClient(), config, team: { people: names, removed }, holder: `${hostname()}:${process.pid}` })
         if ("busy" in done) return
         const report = done
         const said = `AWS roles under ${report.path}: ${report.roles.length}${report.created.length ? `, made ${report.created.join(", ")}` : ""}${report.updated.length ? `, put right ${report.updated.join(", ")}` : ""}${report.removed.length ? `, removed ${report.removed.join(", ")}` : ""}${report.errors.length ? `; refused: ${report.errors.join("; ")}` : ""}${report.skipped.length ? `; left out: ${report.skipped.join("; ")}` : ""}`
@@ -612,15 +741,7 @@ export const serve = (options: ServeOptions) => {
   const rolesTimer =
     rolesEvery > 0 && catalogState
       ? setInterval(() => {
-          void readCatalog(catalogState!)
-            .then(async (catalog) => {
-              await reload()
-              await makeRoles(catalog)
-            })
-            .catch((cause) => {
-              say(`AWS roles for each person were not made: the team was not read: ${text(cause)}`)
-              void failedRoles(`the team was not read: ${text(cause)}`)
-            })
+          void reads.reread().then(() => (reads.failing() || unreadable ? failedRoles("the team was not read") : makeRoles()))
         }, rolesEvery)
       : undefined
 
@@ -686,6 +807,28 @@ export const serve = (options: ServeOptions) => {
     if (carry.idle) clearTimeout(carry.idle)
     carry.child?.kill()
     carry.close?.()
+    for (const socket of carry.sockets) socket.close(1008, "not open to you any more")
+  }
+
+  /** Someone let in before, as the record and the profile have them now; undefined when they are not any more. */
+  const still = (name: string, identity: Identity): Identity | undefined => {
+    const profile = now.profiles.get(name)
+    if (!profile) return undefined
+    // A delegator's caller is let in by the delegator, for as long as the profile trusts it.
+    if (identity.delegatedBy) return profile.delegators?.[identity.delegatedBy] ? identity : undefined
+    if (!profile.auth?.admit) return identity
+    try {
+      return profile.auth.admit({ subject: identity.subject, person: identity.person, ...(identity.email ? { email: identity.email } : {}) })
+    } catch {
+      return undefined
+    }
+  }
+  /** The same as an answer, for a connection that is being made: whose it is may have been taken off meanwhile. */
+  const stillTheirs = (of: Carry["of"]): boolean => !of.identity || still(of.profile, of.identity) !== undefined
+  /** End the connections of whoever may no longer have them: taken off, or not one the profile is open to. */
+  const cutClosed = async (): Promise<void> => {
+    for (const [id, carry] of [...carries]) if (!stillTheirs(carry.of)) dropCarry(id)
+    await gate.recheck()
   }
 
   // Dashboard UI + optional DynamoDB tracking table + 15-minute SQLite history store.
@@ -785,18 +928,41 @@ export const serve = (options: ServeOptions) => {
     readonly freshSettings?: boolean
   }
 
+  /** What someone whom a profile is not open to is told: who it is open to only when they may change that. */
+  const notOpenTo = (name: string, cause: NotOpen): string =>
+    `you may not use profile ${name}${cause.admin ? `: it is open to ${cause.open.join(", ")} only (as an admin you may change that: \`sbx profile set ${name} access.people '["NAME"]'\`, or \`unset\` for everyone)` : ": ask an admin of the control plane"}`
+
+  /** Someone the team's domain lets in, signing in for the first time, joins it; then it is asked again. */
+  const joining = async <A>(attempt: () => Promise<A>): Promise<A> => {
+    try {
+      return await attempt()
+    } catch (cause) {
+      if (!(cause instanceof MayJoin) || !catalogState) throw cause
+      try {
+        const name = await joinByDomain(catalogState, cause.email, programsIn(now.root.toml).map((one) => one.name))
+        if (name) say(`${cause.email} joined the team as ${name}, by their domain`)
+      } catch (why) {
+        throw new Refused(403, text(why))
+      }
+      await reads.changed()
+      return attempt()
+    }
+  }
+
   /**
    * Who a request is from, for the profile it names. One that names none (who am I, what do you
    * serve) is asked of the default profile first and then of the others: a profile can let in
    * someone the default one does not know, such as a program that only it is for.
    */
-  const caller = async (request: Request, named: unknown, opts: CallerOpts = {}): Promise<Caller> => {
+  const caller = async (request: Request, named: unknown, opts: CallerOpts = {}): Promise<Caller> => joining(() => callerNow(request, named, opts))
+  const callerNow = async (request: Request, named: unknown, opts: CallerOpts): Promise<Caller> => {
     if (typeof named === "string" && named) return callerOf(request, named, opts)
     const { defaultProfile, home, profiles } = now
     try {
       return await callerAt(request, home, opts)
     } catch (first) {
-      if (!(first instanceof Refused) || first.status !== 401 || (!request.headers.get("authorization") && !browser.has(request))) throw first
+      const barred = first instanceof Barred
+      if (!(first instanceof Refused) || (first.status !== 401 && !barred) || (!request.headers.get("authorization") && !browser.has(request))) throw first
       for (const name of profiles.keys()) {
         if (name === defaultProfile) continue
         try {
@@ -805,6 +971,8 @@ export const serve = (options: ServeOptions) => {
           // Not this one's either: the next.
         }
       }
+      // Someone of the team whom no profile here is open to is still someone: they see the team.
+      if (barred) return callerAt(request, now.plane, opts)
       throw first
     }
   }
@@ -817,6 +985,60 @@ export const serve = (options: ServeOptions) => {
     if (auth.verifyBrowser) return auth.verifyBrowser(session.clientId, session.token, more)
     if (profile.gateway?.clientId === session.clientId && profile.gateway.auth) return profile.gateway.auth.verify(session.token, more)
     throw new Refused(403, "This profile does not accept browser sign-in.")
+  }
+
+  /**
+   * The setup code given with a sign-in: whoever signed in is the first person, an admin. Only while
+   * the database has no people at all, and once (control/people.ts, claimWith).
+   */
+  const claim = async (login: { readonly token: string; readonly accessToken?: string }, code: string, name: string | undefined): Promise<{ person: string; email: string; admin: true }> => {
+    await reads.reread()
+    const taken = () => new Refused(409, "this control plane has its people already: an admin of theirs adds you (`sbx team add EMAIL`)")
+    if (!setup || !catalogState || unreadable) throw taken()
+    if (!now.plane.auth?.signsIn) throw new Refused(403, "nobody signs in to this control plane")
+    let who: { readonly email: string; readonly subject: string }
+    try {
+      who = await now.plane.auth.signsIn(login.token, login.accessToken ? { accessToken: login.accessToken } : {})
+    } catch (cause) {
+      throw new Refused(401, text(cause))
+    }
+    // Someone else's was taken while the issuer was asked about this one.
+    if (!setup) throw taken()
+    const is = setup.try(code, who.subject)
+    if (is === "wait") throw new Refused(429, "too many setup codes tried: wait a minute")
+    if (is === "no") {
+      say(`a wrong setup code was given by ${who.email}`)
+      throw new Refused(403, "that is not the setup code: it is in the control plane's log, and is a new one each time it starts")
+    }
+    try {
+      const { person } = await claimWith(catalogState, who.email, name, programsIn(now.root.toml).map((one) => one.name))
+      setup = undefined
+      await reads.changed()
+      say(`${who.email} is the first admin, as ${person}`)
+      return { person, email: who.email, admin: true }
+    } catch (cause) {
+      await reads.reread()
+      if (!setup) throw new Refused(409, "someone else was just made the first admin")
+      throw new Refused(400, text(cause))
+    }
+  }
+
+  /**
+   * Who asks for a command. One about the profile it names (`profile settings NAME`, `set`, ...) is
+   * asked of the control plane when that profile is not open to them: an admin manages it all the
+   * same, and anyone else is told that there is none of that name.
+   */
+  const askingFor = async (argv: ReadonlyArray<string>, profile: unknown, ask: (profile: unknown) => Promise<Caller>): Promise<Caller> => {
+    try {
+      return await ask(profile)
+    } catch (cause) {
+      const [command, action, ...rest] = argv
+      const about = command === "profile" && /^(settings|set|unset|history|rename|rm)$/.test(action ?? "") && rest.find((word) => !word.startsWith("-")) === profile
+      if (!(cause instanceof Barred && about)) throw cause
+      const who = await ask(undefined)
+      if (!who.identity?.admin) throw new Refused(404, `there is no profile called ${String(profile)} here (\`sbx profile ls\`)`)
+      return who
+    }
   }
 
   /** Whether a profile lets in whoever sent the request (the profile's own word, not the default's). */
@@ -844,7 +1066,7 @@ export const serve = (options: ServeOptions) => {
     const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
     if (!token) return false
     try {
-      if (verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.emailsOf ? { emailsOf: profile.auth.emailsOf } : {}) })) return true
+      if (verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.nameOf ? { nameOf: profile.auth.nameOf } : {}) })) return true
     } catch {
       return false
     }
@@ -855,7 +1077,7 @@ export const serve = (options: ServeOptions) => {
       (cause) => {
         // Not theirs: left out. Not known (the issuer did not answer): the request fails, so that
         // a machine keeps the profiles it had rather than losing one it may use.
-        if (REFUSED.test(text(cause))) return false
+        if (REFUSED.test(text(cause)) || cause instanceof MayJoin || cause instanceof Unclaimed) return false
         throw new Refused(503, `could not tell whether you may use ${name}: ${text(cause)}`)
       },
     )
@@ -886,7 +1108,7 @@ export const serve = (options: ServeOptions) => {
     if (!session && !token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
     try {
       if (!session && token) {
-        const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.emailsOf ? { emailsOf: profile.auth.emailsOf } : {}) })
+        const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.nameOf ? { nameOf: profile.auth.nameOf } : {}) })
         if (delegated) {
           // A delegation a sandbox identity can't carry is refused: never served as a person.
           const why = delegationRefusal(delegated.identity)
@@ -936,6 +1158,9 @@ export const serve = (options: ServeOptions) => {
     } catch (cause) {
       if (cause instanceof Refused) throw cause
       if (cause instanceof DelegationRefused) throw new Refused(403, cause.message)
+      if (cause instanceof MayJoin) throw cause
+      if (cause instanceof Unclaimed) throw new Refused(403, cause.message)
+      if (cause instanceof NotOpen) throw new Barred(notOpenTo(profile.name, cause))
       throw new Refused(401, text(cause))
     }
   }
@@ -1131,7 +1356,7 @@ export const serve = (options: ServeOptions) => {
     // Before a profile is made, only that, and the team.
     if (bare(who.profile)) {
       if (found && BARE.has(found.name)) return
-      throw new Refused(400, `this control plane has no profile yet, so \`sbx ${found?.name ?? command}\` has none to run in: make one first, \`sbx profile add NAME --control\` (POST /v1/profiles)`)
+      throw new Refused(400, now.profiles.size ? `no profile is open to you here, so \`sbx ${found?.name ?? command}\` has none to run in: an admin of the control plane says who uses which` : `this control plane has no profile yet, so \`sbx ${found?.name ?? command}\` has none to run in: make one first, \`sbx profile add NAME --control\` (POST /v1/profiles)`)
     }
     if (INTERNAL.has(command)) return
     if (found) {
@@ -1183,8 +1408,11 @@ export const serve = (options: ServeOptions) => {
    */
   const run = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, signal: AbortSignal, more: Record<string, string> = {}): Response => {
     takes(who, argv)
-    const alone = FINISHES_ALONE.test(wordsOf(argv)[0] ?? "")
+    const alone = finishesAlone(argv)
     const encoder = new TextEncoder()
+    // The end of what it says on stderr: whether it may have written is said there.
+    let erred = ""
+    const hear = (chunk: string) => void (erred = (erred + chunk).slice(-8_000))
     let closed = false
     if (inProcess?.canHandle(who, argv)) {
       const ac = new AbortController()
@@ -1207,7 +1435,7 @@ export const serve = (options: ServeOptions) => {
           void inProcess!
             .run(who, argv, stdin, {
               stdout: (chunk) => send({ out: chunk }),
-              stderr: (chunk) => send({ err: chunk }),
+              stderr: (chunk) => (hear(chunk), send({ err: chunk })),
               onEvent: (event) => send({ event }),
               onCreated: (sandbox, firstBoot) => send({ created: sandbox, firstBoot }),
               onResult: (res) => send({ sandbox: res.sandbox, firstBoot: res.firstBoot, ...(res.urls ? { urls: res.urls } : {}) }),
@@ -1215,8 +1443,7 @@ export const serve = (options: ServeOptions) => {
               ...(Object.keys(more).length ? { env: more } : {}),
             })
             .then(async (exit) => {
-              if (exit === 0 && changes(argv)) await reloadAfterChange(who)
-              if (exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
+              await settled(who, argv, exit, erred)
               send({ exit })
             })
             .catch((cause) => send({ error: text(cause) }))
@@ -1256,7 +1483,11 @@ export const serve = (options: ServeOptions) => {
         const beat = setInterval(() => send({}), HEARTBEAT_MS)
         const pump = async (stream: ReadableStream<Uint8Array>, key: "out" | "err") => {
           const decoder = new TextDecoder()
-          for await (const chunk of stream as unknown as AsyncIterable<Uint8Array>) send({ [key]: decoder.decode(chunk, { stream: true }) })
+          for await (const chunk of stream as unknown as AsyncIterable<Uint8Array>) {
+            const said = decoder.decode(chunk, { stream: true })
+            if (key === "err") hear(said)
+            send({ [key]: said })
+          }
           const rest = decoder.decode()
           if (rest) send({ [key]: rest })
         }
@@ -1271,8 +1502,7 @@ export const serve = (options: ServeOptions) => {
           // What it changed is served before it is said to be done: the next request has it.
           .then(async ([, , exit]) => {
             if (exit === 0 && invalidateAfter) invalidateAfterSubprocess(who.profile.name, who.identity?.person, argv)
-            if (exit === 0 && changes(argv)) await reloadAfterChange(who)
-            if (exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
+            await settled(who, argv, exit, erred)
             send({ exit })
           })
           .catch((cause) => send({ error: text(cause) }))
@@ -1302,10 +1532,9 @@ export const serve = (options: ServeOptions) => {
   /** One command to its end: what it printed, and the document that was, when it printed one. */
   const finish = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, opts?: CompleteOpts) => {
     takes(who, argv)
-    const effOpts = typeof opts === "function" ? opts : opts?.signal && FINISHES_ALONE.test(wordsOf(argv)[0] ?? "") ? { ...(opts.progress ? { progress: opts.progress } : {}) } : opts
+    const effOpts = typeof opts === "function" ? opts : opts?.signal && finishesAlone(argv) ? { ...(opts.progress ? { progress: opts.progress } : {}) } : opts
     const done = await complete(who, argv, stdin, {}, effOpts)
-    if (done.exit === 0 && changes(argv)) await reloadAfterChange(who)
-    if (done.exit === 0 && CHANGES_SANDBOXES.test(wordsOf(argv)[0] ?? "")) invalidateSandboxCache(who.profile.name)
+    await settled(who, argv, done.exit, done.stderr)
     return done
   }
 
@@ -1363,6 +1592,22 @@ export const serve = (options: ServeOptions) => {
     return ["--provider", named]
   }
 
+  /** Who asked for a way in may have been taken off while it was made: then it is not given. */
+  const theirsStill = (who: Caller): void => {
+    if (!stillTheirs({ profile: who.profile.name, identity: who.identity })) throw new Refused(403, `you may not use profile ${who.profile.name}, or this control plane, any more: ask an admin of it`)
+  }
+  const keepCarry = (id: string, who: Caller, carry: Carry) => {
+    carries.set(id, carry)
+    try {
+      theirsStill(who)
+    } catch (cause) {
+      dropCarry(id)
+      throw cause
+    }
+    carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
+    return { carry: `/v1/carry/${id}`, token: carry.token }
+  }
+
   /**
    * A way in to a port of a running sandbox. Where the provider has a proxy of its own, the
    * token leads there and this process is out of it. Where the way in lives and ends with the
@@ -1403,11 +1648,11 @@ export const serve = (options: ServeOptions) => {
           header: BRIDGE_AUTH_HEADER,
           metadata,
           close: bridge.close,
+          of: { profile: who.profile.name, identity: who.identity },
+          sockets: new Set(),
           connections: 0,
         }
-        carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
-        carries.set(id, carry)
-        return { carry: `/v1/carry/${id}`, token: carry.token }
+        return keepCarry(id, who, carry)
       }
       const sandboxProvider = typeof foundSandbox.plugins.core?.provider === "string" ? foundSandbox.plugins.core.provider : requestedProvider
       const tok = await inProcess.connectToken(who, instance, port, metadata, sandboxProvider).catch((cause) => {
@@ -1415,16 +1660,18 @@ export const serve = (options: ServeOptions) => {
         if (cause instanceof SbxError) throw new Refused(404, text(cause))
         return null
       })
+      if (tok) theirsStill(who)
       if (tok) return { url: tok.url, token: tok.token, ...(tok.header ? { header: tok.header } : {}) }
     }
     const { made, child } = await wayIn(who, { provFlag, instance, port, metadata })
-    if (!made.held) return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }
+    if (!made.held) {
+      theirsStill(who)
+      return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }
+    }
     const id = randomBytes(18).toString("base64url")
-    const carry: Carry = { token: randomBytes(32).toString("base64url"), target: made.url, targetToken: made.token, header: made.header ?? "Authorization", child, connections: 0 }
-    carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
-    carries.set(id, carry)
+    const carry: Carry = { token: randomBytes(32).toString("base64url"), target: made.url, targetToken: made.token, header: made.header ?? "Authorization", child, of: { profile: who.profile.name, identity: who.identity }, sockets: new Set(), connections: 0 }
     void child.exited.then(() => dropCarry(id))
-    return { carry: `/v1/carry/${id}`, token: carry.token }
+    return keepCarry(id, who, carry)
   }
 
   /** The way in itself, and the process that holds it (for one that lives with it). */
@@ -1519,6 +1766,8 @@ export const serve = (options: ServeOptions) => {
 
   /** A person, for a command run as them (gateway and inbox wakes). */
   const callerFor = async (profile: ProfileConfig, identity: Identity): Promise<Caller> => {
+    const why = (now.profiles.get(profile.name)?.auth ?? profile.auth)?.barred?.(identity.person)
+    if (why) throw new Refused(403, `nothing is done in ${profile.name} for ${identity.person}: ${why}`)
     const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
     return { profile, identity, person: {}, settings, team }
   }
@@ -1596,6 +1845,11 @@ export const serve = (options: ServeOptions) => {
           wakingBoardSandboxes.add(key)
           try {
             const maker = s.owner ? account(s.owner) : ""
+            const why = maker ? profile.auth?.barred?.(maker) : undefined
+            if (why) {
+              note(`wake ${profile.name} ${maker}`, `board wakes in ${profile.name}: ${maker}'s sandboxes are not woken: ${why}`)
+              return
+            }
             const who: Caller =
               profile.auth && maker
                 ? await callerFor(profile, { subject: `sbx-board:${maker}`, person: maker, admin: false }).catch((cause) => {
@@ -1624,8 +1878,15 @@ export const serve = (options: ServeOptions) => {
       // Registry refresh failures never surface as HTTP errors to the posting sandbox.
     }
   }
+  /** Every schedule here, once, by the people and profiles as they are now; none while those can't be known. */
+  const wakesDue = async (): Promise<void> => {
+    if (catalogState) await reads.refresh()
+    const need = await fresh()
+    if (stopped || unreadable || stale(need)) return
+    for (const profile of now.scheduled) void wakeDue(profile)
+  }
   const wakeDue = (profile: ProfileConfig): Promise<void> => {
-    if (stopped || wakingNow.has(profile.name)) return Promise.resolve()
+    if (wakingNow.has(profile.name)) return Promise.resolve()
     const task = (async () => {
       let profileTeam: TeamSections = {}
       if (profile.state) {
@@ -1662,6 +1923,11 @@ export const serve = (options: ServeOptions) => {
               say(`scheduled wakes in ${profile.name}: ${maker}'s own settings were not read, so their sandboxes wake with the team's: ${text(cause)}`)
             }
             if (stopped) return
+            const why = now.profiles.get(profile.name)?.auth?.barred?.(maker)
+            if (why) {
+              note(`wake ${profile.name} ${maker}`, `scheduled wakes in ${profile.name}: ${maker}'s sandboxes are not woken: ${why}`)
+              continue
+            }
             who = { profile: effective, identity: { subject: `sbx-wake:${maker}`, person: maker, admin: false }, person: {}, settings, team: profileTeam }
           }
           const done = await complete(who, ["wake", "--due", "--json"], undefined, { [WAKE_FOR]: maker })
@@ -1676,8 +1942,11 @@ export const serve = (options: ServeOptions) => {
     wakingNow.set(profile.name, task)
     return task
   }
+  // A connection that is open asks nothing more: what changed about whose it is has to be looked for.
+  const watching = catalogState ? setInterval(() => void ((carries.size || gate.connections()) && !stopped && reads.refresh()), Math.max(freshMs, 1_000)) : undefined
+  watching?.unref?.()
   // Profiles made here later are acted on too, from the next minute on.
-  const wakes = wakeEvery > 0 && (now.scheduled.length || catalogState) ? setInterval(() => now.scheduled.forEach((profile) => void wakeDue(profile)), wakeEvery) : undefined
+  const wakes = wakeEvery > 0 && (now.scheduled.length || catalogState) ? setInterval(() => void wakesDue(), wakeEvery) : undefined
 
   const gate = gateway({
     profiles: async () => {
@@ -1714,6 +1983,13 @@ export const serve = (options: ServeOptions) => {
       const { made, child } = await wayIn(who, { provider: request.provider, instance: request.instance, port: request.port, from: "gateway" })
       return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(made.held ? { held: true, close: () => child.kill() } : {}) }
     },
+    // A cookie says who signed in, up to twelve hours ago: who they are here is the record's to say, each time.
+    admit: (name, who) => {
+      const identity = still(name, { ...who, admin: false })
+      if (!identity) throw new Refused(403, `${who.email ?? who.person} may not use profile ${name}, or this control plane, any more: ask an admin of it`)
+      return identity
+    },
+    barred: (name, person) => now.profiles.get(name)?.auth?.barred?.(person),
     keyPath: join(STATE_DIR, "gateway.key"),
     dashboard: dashboardEnabled,
     // The control plane's own pages sign people in with the default profile's browser client (or any profile's).
@@ -1989,7 +2265,15 @@ export const serve = (options: ServeOptions) => {
   const askerOf = (ctx: OpContext, profile: string | undefined, opts: CallerOpts = {}): Promise<Caller> =>
     ctx.asked.identity === undefined ? caller(ctx.asked.request!, profile, opts) : callerByIdentity(ctx.asked.identity, profile, opts)
   const callerByIdentity = async (identity: Identity | null, name: string | undefined, opts: CallerOpts = {}): Promise<Caller> => {
-    const profile = name ? now.profiles.get(name) : now.home
+    try {
+      return await callerNamed(identity, name ? now.profiles.get(name) : now.home, name, opts)
+    } catch (cause) {
+      // One that asks about no profile in particular, whom the default one is not open to.
+      if (cause instanceof Barred && !name) return callerNamed(identity, now.plane, undefined, opts)
+      throw cause
+    }
+  }
+  const callerNamed = async (identity: Identity | null, profile: ProfileConfig | undefined, name: string | undefined, opts: CallerOpts): Promise<Caller> => {
     if (!profile) throw new Refused(404, `this control plane has no profile called ${name}: ${now.profiles.size ? `it serves ${[...now.profiles.keys()].join(", ")}` : "it has none yet (`sbx profile add NAME --control`)"}`)
     const hasDelegators = Boolean(profile.delegators && Object.keys(profile.delegators).length)
     if ((!profile.auth && !hasDelegators) || identity === null) return { profile, identity: null, person: {} }
@@ -2006,7 +2290,8 @@ export const serve = (options: ServeOptions) => {
       try {
         admitted = profile.auth.admit({ ...(identity.email ? { email: identity.email } : {}), subject: identity.subject, person: identity.person })
       } catch (cause) {
-        throw new Refused(403, `you may not use profile ${profile.name}: ${text(cause)}`)
+        if (cause instanceof NotOpen) throw new Barred(notOpenTo(profile.name, cause))
+        throw new Refused(403, `you may not use ${bare(profile) ? "this control plane" : `profile ${profile.name}`}: ${text(cause)}`)
       }
     }
     if (bare(profile)) return { profile, identity: admitted, person: {} }
@@ -2102,7 +2387,8 @@ export const serve = (options: ServeOptions) => {
     webhookFile: process.env.SBX_RUN_WEBHOOKS_FILE,
     say,
     resolve: async (name, identity) => {
-      await fresh()
+      const need = await fresh()
+      if (unreadable || stale(need)) throw new Refused(503, "The control plane's database can't be read just now: try again in a moment.")
       const profile = now.profiles.get(name)
       const hasAuth = Boolean(profile?.auth || (profile?.delegators && Object.keys(profile.delegators).length))
       if (Boolean(identity) !== hasAuth) throw new Refused(403, "Profile authentication changed.")
@@ -2140,7 +2426,7 @@ export const serve = (options: ServeOptions) => {
     profiles: () => [...now.profiles.keys()],
     signsIn: () => now.signIn !== null,
     command: async (ctx, profile, argv, stdin) => {
-      const who = await askerOf(ctx, profile)
+      const who = await askingFor(argv, profile, (one) => askerOf(ctx, one as string | undefined))
       // A person in a browser or through MCP sees, and copies, only the profiles they may use.
       const personal = ctx.asked.identity !== undefined ? ctx.asked.identity !== null : browser.has(ctx.asked.request!)
       const words = argv.filter((word) => !word.startsWith("-"))
@@ -2150,9 +2436,9 @@ export const serve = (options: ServeOptions) => {
       }
       const done = await finish(who, argv, stdin, ctx.progress)
       if (personal && done.exit === 0 && words[0] === "profile" && words[1] === "ls" && done.document) {
-        const listing = done.document as { profiles: Array<{ name: string }>; defaultProfile: string }
+        const listing = done.document as { profiles: Array<{ name: string; open?: boolean }>; defaultProfile: string }
         const profiles = []
-        for (const row of listing.profiles ?? []) if (await mayUse(ctx, row.name)) profiles.push(row)
+        for (const row of listing.profiles ?? []) if (row.open === false || (await mayUse(ctx, row.name))) profiles.push(row)
         const document = { ...listing, profiles, defaultProfile: profiles.some((one) => one.name === listing.defaultProfile) ? listing.defaultProfile : (profiles[0]?.name ?? null) }
         return { ...done, document, stdout: JSON.stringify(document) }
       }
@@ -2194,7 +2480,11 @@ export const serve = (options: ServeOptions) => {
       }
       const providerFacts = inProcess ? await inProcess.providerFactsFor(teamed, teamKeys).catch(() => undefined) : undefined
       const all = Object.fromEntries(entries)
-      return { defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, person: who.identity?.person ?? me(), ...(providerFacts ? { providerFacts } : {}) }
+      // What an admin may manage without using it: said, so that it is not taken to be gone.
+      const notOpen = who.identity?.admin
+        ? [...profiles.keys()].filter((name) => !visible.has(name)).map((name) => ({ name, open: [...((root.toml!.profiles?.[name]?.access?.people as string[] | undefined) ?? [])] })).filter((one) => one.open.length)
+        : []
+      return { defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, ...(notOpen.length ? { notOpen } : {}), person: who.identity?.person ?? me(), ...(providerFacts ? { providerFacts } : {}) }
     },
     commands: async (ctx, profile) => {
       const who = await askerOf(ctx, profile)
@@ -2461,19 +2751,20 @@ export const serve = (options: ServeOptions) => {
     // sign-in), as the default profile takes that sign-in now.
     session: async (request) => {
       const session = sessions.read(request, false)
-      return session ? verifyLogin(now.home, session) : null
+      return session ? joining(async () => verifyLogin(now.plane, session)) : null
     },
     signIn: (request, to) => gate.controlSignIn(request, to),
     admit: (who) => {
-      const signIn = now.home.auth
+      const signIn = now.plane.auth
       if (!signIn?.admit) throw new Error("this control plane's sign-in can't say who someone is without their own sign-in")
       return signIn.admit(who)
     },
-    exchange: async (token, accessToken) => {
-      const signIn = now.home.auth
-      if (!signIn) throw new Error("nobody signs in to this control plane")
-      return signIn.verify(token, accessToken ? { accessToken } : {})
-    },
+    exchange: async (token, accessToken) =>
+      joining(async () => {
+        const signIn = now.plane.auth
+        if (!signIn) throw new Error("nobody signs in to this control plane")
+        return signIn.verify(token, accessToken ? { accessToken } : {})
+      }),
     say,
   })
   const mcpServer = mcp({
@@ -2596,10 +2887,42 @@ export const serve = (options: ServeOptions) => {
         headers: { "content-type": "application/json", "cache-control": "public, max-age=300", "access-control-allow-origin": "*", "x-content-type-options": "nosniff" },
       })
     }
-    await fresh()
+    // Anything but a read is done on the word of the people as they are now, not as they lately were
+    // (what a sandbox reports of itself, and its board, are not a person's to be asked about).
+    // A sandbox's address is the gateway's, which asks who someone is at each request by itself.
+    const changing = request.method !== "GET" && request.method !== "HEAD" && !NOT_ASKED_BY_PEOPLE.test(path)
+    const sandboxes = gate.claims(hostOf(request))
+    let need = reads.need()
+    if (changing && !sandboxes) need = await current(need)
+    await fresh(need)
+    // The people can't be read: nobody is taken to be anyone, by what was read before either. Why
+    // is in the log: it may name someone, and whoever asks may be anyone.
+    const nobody = () => ((unreadable || stale(need)) && now.signIn ? new Response(JSON.stringify({ error: unreadable ? "the control plane's team can't be read, so nobody is signed in until that is put right: its log says why" : "the control plane's database can't be read just now, so nobody is signed in until it can: try again in a moment" }), { status: 503, headers: { "content-type": "application/json", "retry-after": "30" } }) : undefined)
+    const refused = nobody()
+    if (refused) return refused
+    if (path === "/v1/claim") {
+      if (request.method !== "POST") return json({ error: `${request.method} ${path}: POST only` }, 405)
+      const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
+      if (!token) throw new Refused(401, "not signed in: the first admin signs in at the issuer first (`sbx login URL --setup-code-stdin` does both)")
+      let body: Record<string, unknown>
+      try {
+        body = (await request.json()) as Record<string, unknown>
+        if (typeof body?.code !== "string" || (body.name !== undefined && typeof body.name !== "string")) throw new Error("not that")
+      } catch {
+        return json({ error: 'the body is { "code": "<the setup code>", "name": "<what you are called in sandboxes>" }, name only where your email gives none' }, 400)
+      }
+      const accessToken = request.headers.get("x-sbx-access-token")?.trim()
+      return json(await claim({ token, ...(accessToken ? { accessToken } : {}) }, body.code as string, body.name as string | undefined))
+    }
     // A sandbox's address, or the sign-in for one: the gateway's.
     const gated = await gate.handle(request, upgrade, client)
     if (gated !== "not-mine") return gated
+    // Not a sandbox's address after all.
+    if (changing && sandboxes) {
+      need = await fresh(await current(need))
+      const refused = nobody()
+      if (refused) return refused
+    }
     // The MCP server, and (where people sign in) the OAuth server its clients sign them in with.
     if (path === MCP_PATH) return mcpServer.handle(request, url)
     if (now.signIn !== null) {
@@ -2614,7 +2937,13 @@ export const serve = (options: ServeOptions) => {
           (request.headers.get("sec-fetch-site") ?? "same-origin") !== "same-origin" ||
           request.headers.get("content-type") !== "application/json")) throw new Refused(403, "Open the dashboard on its own host.")
       if (device && request.method === "POST" && (path === "/dashboard/sign-in" || path === "/dashboard/poll")) {
+        // While the control plane has no one: the setup code its page asks for, sent with the poll.
+        const asked = setup ? ((await request.json().catch(() => ({}))) as { code?: unknown; name?: unknown } | null) : null
+        if (setup && path === "/dashboard/poll" && (typeof asked?.code !== "string" || !asked.code.trim())) throw new Refused(403, "This control plane has no one on its team yet: enter the setup code from its log.")
         return login(path.slice("/dashboard".length), browserId(request), device, async (tokens, endpoint) => {
+          if (setup && typeof asked?.code === "string") {
+            await claim({ token: (tokens.id_token || tokens.access_token)!, ...(tokens.access_token ? { accessToken: tokens.access_token } : {}) }, asked.code, typeof asked.name === "string" && asked.name.trim() ? asked.name.trim() : undefined)
+          }
           const headers = new Headers({ authorization: "Bearer " + (tokens.id_token || tokens.access_token) })
           if (tokens.access_token) headers.set("x-sbx-access-token", tokens.access_token)
           const who = await caller(new Request(request.url, { headers }), undefined)
@@ -2651,10 +2980,12 @@ export const serve = (options: ServeOptions) => {
           access = await dashboardAccess(request, false)
         } catch (cause) {
           if (cause instanceof Refused && cause.status === 401) {
+            // With no one yet, the page that asks for the setup code, which the issuer's does not.
+            if (device && setup) return identityPage(device.issuer, true)
             const redirect = dashboardHost(request) === hostOf(request) ? await gate.dashboardSignIn(request) : null
             // With a browser sign-in, straight to the issuer: no page of our own to click through.
             if (redirect && now.signIn) return redirect
-            if (device) return identityPage(device.issuer)
+            if (device) return identityPage(device.issuer, setup !== undefined)
             return gatewayPage(
               "Sign in required",
               "<p>This dashboard requires authentication. Configure <code>[gateway] domain</code> and <code>client_id</code> on the control plane for browser sign-in, or query <code>/v1/dashboard/sandboxes</code> with <code>Authorization: Bearer</code>.</p>",
@@ -2684,6 +3015,10 @@ export const serve = (options: ServeOptions) => {
       const given = Buffer.from(/^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1] ?? "")
       const wanted = Buffer.from(carry?.token ?? "")
       if (!carry || given.length !== wanted.length || !timingSafeEqual(given, wanted)) return json({ error: "there is no such way in (it was not used in time, or its sandbox went away): ask for it again" }, 404)
+      if (!stillTheirs(carry.of)) {
+        dropCarry(carried[1]!)
+        return json({ error: "this way in is not open to you any more" }, 403)
+      }
       return upgrade({ id: carried[1]! }) ? undefined : json({ error: "this is a WebSocket" }, 426)
     }
     // What a sandbox reports of itself, with its own token.
@@ -2763,7 +3098,7 @@ export const serve = (options: ServeOptions) => {
       }
       // The edge token outlives a place on the team (days): whoever it names must still be on the
       // profile, by the same rule sign-in uses, every time.
-      if (profile.auth?.knows && !profile.auth.knows(claims.owner)) throw new Refused(403, `${claims.owner} may no longer use profile ${claims.profile}, so no identity is signed for them`)
+      if (profile.auth?.knows && !profile.auth.knows(claims.owner)) throw new Refused(403, `${claims.owner} may not use profile ${claims.profile}${((why) => (why ? ` (${why})` : ""))(profile.auth.barred?.(claims.owner))}, so no identity is signed for them`)
       const emails = profile.auth?.emailsOf?.(claims.owner) ?? []
       return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, identityKey))
     }
@@ -2847,6 +3182,8 @@ export const serve = (options: ServeOptions) => {
         if (claims.profile !== profileName) {
           throw new Refused(403, `sandbox board token is for profile ${claims.profile}, not ${profileName}`)
         }
+        const why = claims.owner ? profile.auth?.barred?.(claims.owner) : undefined
+        if (why) throw new Refused(403, `${claims.sandbox} has no board here any more: ${why}`)
         const can = boardSettingsOf(profile.plugins)?.can ?? DEFAULT_SANDBOX_CAN
         return getBoardHost().handleRequest(profileName, request, { kind: "sandbox", claims: { ...claims, can } })
       }
@@ -2896,6 +3233,8 @@ export const serve = (options: ServeOptions) => {
       const profile = now.profiles.get(claims.profile)
       if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
       if (body.profile !== undefined && body.profile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} runs commands in its own profile only`)
+      const why = claims.owner ? profile.auth?.barred?.(claims.owner) : undefined
+      if (why) throw new Refused(403, `${claims.sandbox} runs nothing here any more: ${why}`)
       const team = await teamOf(profile)
       const resolvedProfile = await withTeamOf(profile, team)
       const who: Caller = { profile: resolvedProfile, identity: null, person: {} }
@@ -2940,7 +3279,7 @@ export const serve = (options: ServeOptions) => {
       return json(done)
     }
     const skipPerson = (path === "/v1/run" || path === "/v1/call") && NO_SETTINGS_COMMANDS.has(leadingCommand(body))
-    const baseWho = await caller(request, body.profile, { needPersonSettings: !skipPerson, needTeamSettings: true })
+    const baseWho = await askingFor(argv(), body.profile, (one) => caller(request, one, { needPersonSettings: !skipPerson, needTeamSettings: true }))
     const reqCtx = body.context !== undefined && body.context !== null ? parseContext(body.context, "request context") : undefined
     if (reqCtx && baseWho.identity && !baseWho.identity.admin && !baseWho.identity.delegatedBy) {
       throw new Refused(403, "Only admins or trusted delegators may pass request context.")
@@ -2971,8 +3310,13 @@ export const serve = (options: ServeOptions) => {
         const carried = socket as ServerWebSocket<Carried>
         const carry = carries.get(carried.data.id)
         if (!carry) return carried.close(1011, "gone")
+        if (!stillTheirs(carry.of)) {
+          dropCarry(carried.data.id)
+          return carried.close(1008, "not open to you any more")
+        }
         if (carry.idle) clearTimeout(carry.idle)
         carry.connections++
+        carry.sockets.add(carried)
         carried.data.waiting = []
         carried.data.waitingBytes = 0
         const upstreamHeaders: Record<string, string> = {
@@ -3023,6 +3367,7 @@ export const serve = (options: ServeOptions) => {
         }
         const carry = carries.get(carried.data.id)
         if (!carry) return
+        carry.sockets.delete(carried)
         // A connection that never opened is tried again with the same way in: it stays a little.
         if (--carry.connections <= 0) carry.idle = setTimeout(() => dropCarry(carried.data.id), CARRY_IDLE_MS / 4)
       },
@@ -3041,6 +3386,8 @@ export const serve = (options: ServeOptions) => {
       if (useInProcess && getInProcessNitroScheduler() === nitroScheduler) setInProcessNitroScheduler(null)
       nitroScheduler.stop()
       clearInterval(wakes)
+      clearInterval(watching)
+      reads.stop()
       clearInterval(rolesTimer)
       runs?.stop()
       clearInterval(dashboardSnapshots)

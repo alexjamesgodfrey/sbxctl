@@ -599,20 +599,23 @@ your machine:  sbx up api          the control plane:  sbx up api, as you, with 
 ```
 
 ```toml
-# .sbxctl/config.toml, the same file on your machine and on the control plane
-[profiles.app.control]
-url = "https://sbx.example.com"       # where it is
+# config.toml on the control plane: where what it keeps is, and how people sign in. Nothing else.
+[defaults.state]
+provider = "aws"                      # a DynamoDB table; or "cloudflare", or "file" with a path (SQLite)
+region = "us-east-1"
 
-[profiles.app.auth]                   # who may use it, and how they sign in: read by the control plane
+[defaults.auth]
 provider = "oidc"
 issuer = "https://auth.example.com"   # your company's sign-in: any OpenID Connect issuer
 client_id = "sbx"                     # a public client there, with the device authorization grant
-allow_domain = "example.com"          # and/or: allow = ["ada@example.com"]
-admins = ["ada@example.com"]          # who may also keep what is the team's
 ```
 
+It starts with no one. Its log has a setup code, and whoever signs in with it is the first admin:
+`pbpaste | sbx login https://sbx.example.com --setup-code-stdin`, or on its dashboard's sign-in page. From
+there on people are added on it, and nothing on your machine but the sign-in is needed:
+
 ```
-$ sbx login
+$ sbx login https://sbx.example.com
 sbx: to sign in, open https://auth.example.com/device?user_code=WDJB-MJHT
 sbx: signed in to https://sbx.example.com as ada (ada@example.com)
 $ sbx up api                          # as before; no AWS, no Modal token, no kubectl on this machine
@@ -626,21 +629,40 @@ What changes with it:
   host entry and key, its forwards, T3 Code and Rex. `sbx ls`, `sbx up`, `sbx sleep` and `sbx rm`
   work as they did; `inspect`, `activity`, `logs`, `run`, `setup`, `plan`, `wake`, `tag`, `cron status` and
   `doctor` run on the control plane and print here.
-- **Who you are is who signed in.** Your name in sandboxes is what stands before the `@` of your
-  email (`[auth.people]` says otherwise for someone: `"ada.l@example.com" = "ada"`), whatever your
-  machine calls you. An issuer signs in anyone it knows: who may use the profile is `allow`,
-  `allow_domain` and `admins`, read by the control plane. A name made from an email never takes
-  one another email has: a sign-in whose made-up name is taken (at `allow_domain` too, and two
-  listed emails that make the same name) is refused, and an admin names them with `sbx team add
-  EMAIL --name NAME`. A person with two emails is one person: `sbx team merge EMAIL --into NAME`
-  makes every email the person EMAIL signs in as sign in as NAME, and gives NAME what was theirs
-  under the old name: their sandboxes (asleep; each renames the old account in it, home and all, on
-  its next boot), their own settings, secrets and sessions, the board scopes and profiles they
-  made, and the team's settings that name them. The old name is kept with them (`formerly`): nobody
-  signs in as it again, and its AWS roles go. `--dry-run` says what it would do; a merge that
-  stopped half way (a sandbox that woke meanwhile) is finished by running it again. Someone taken off with `sbx team rm` may not sign in again, even at `allow_domain`, and what
-  of theirs outlives a sign-in (a sandbox's edge token) is no longer honoured; `sbx team add` lets
-  them in again. A line left in `[auth.people]` for an email no longer let in names no one.
+- **Who you are is who signed in.** An issuer signs in anyone it knows; who of them are people here is
+  kept on the control plane, in its database, and in no file. A person is one entry: their name in
+  sandboxes (what stands before the `@` of their email, unless they are given another), every email
+  they sign in with, and whether they are an admin. `sbx team ls` lists them, and an admin changes
+  them, there or on the dashboard's Team page:
+
+  | | |
+  | --- | --- |
+  | `sbx team add EMAIL [--name NAME] [--admin]` | someone new |
+  | `sbx team email add NAME EMAIL`, `sbx team email rm EMAIL` | another email of someone who is there; one they no longer have |
+  | `sbx team change NAME --admin`, `--not-admin` | an admin, or no longer one |
+  | `sbx team rm NAME` | taken off: none of their emails signs in, and what of theirs outlives a sign-in (a sandbox's edge token) is no longer honoured. The connections this control plane carries for them end; one that goes straight to the provider (`POST /v1/connect` gave its token) lasts until that token expires |
+  | `sbx team domain example.com`, `--off` | everyone at the domain joins when they first sign in, as no admin |
+  | `sbx team merge NAME --into NAME` | two entries that are one person |
+
+  An email is one person's at most, a name is never given to someone else once it was someone's, and
+  there is always an admin: the last can't be taken off. Being taken off is of the emails that person had:
+  with a team domain set, someone who has another address there, verified at the issuer, can join again
+  by it, as someone new and no admin, with none of what was theirs (close the domain, or take that one off
+  too). What is open is ended when its person is taken off or the profile is not open to them any more:
+  their browser's sessions, and the connections this control plane carries. One that goes straight to the
+  provider's own proxy (Modal, exe.dev) lives as long as its token there. If no admin can sign in all the same (their
+  emails are gone, say), whoever runs the control plane says who is one, on its machine and as its
+  service's user: `sbx team recover EMAIL`.
+- **Two people who are one can be merged.** `sbx team merge ada-l --into ada` makes every email of
+  `ada-l` sign in as `ada`, and gives `ada` what was theirs under the old name: their sandboxes
+  (asleep; each renames the old account in it, home and all, on its next boot), their own settings,
+  secrets and sessions, the board scopes and profiles they made, and the settings that name them.
+  The old name is kept with them (`formerly`): nobody signs in as it again, and its AWS roles go.
+  `--dry-run` says what it would do; a merge that stopped half way (a sandbox that woke meanwhile)
+  is finished by running it again.
+- **A profile can be for some of them.** `sbx profile set api access.people '["ada", "bo"]'`, an
+  admin's: anyone else is refused, and an admin who is not named may change its settings and not use
+  it. Without it, a profile is everyone's.
 - **Secrets are kept where only the control plane reads them.** A person keeps the ones that are
   theirs: what a plugin keeps for each person (your GitHub token, with `[github] per_person`), and
   any under `p.<your name>.`. What is the team's (`sbx secret github`, `sbx secret openai`) only an
@@ -670,21 +692,18 @@ What changes with it:
   `--like web` starts from another profile, `--set SECTION.KEY=VALUE` and `--settings FILE` (TOML
   or JSON) give its settings. Anyone signed in makes one; what names credentials or a secret, or
   who may use it, only an admin. Its maker and the admins change it with `sbx profile set` and
-  remove it with `sbx profile rm`. Who may sign in is kept the same way: `sbx team ls`, and for an
-  admin `sbx team add EMAIL [--admin] [--name NAME]`, `sbx team rm EMAIL` and `sbx team merge EMAIL
-  --into NAME`. Programs have the
+  remove it with `sbx profile rm`. Programs have the
   same as HTTP: `/v1/profiles` (GET, POST), `/v1/profiles/NAME` (GET, PATCH, DELETE),
-  `/v1/profiles/NAME/history`, `/v1/team` (GET, POST), `/v1/team/EMAIL` (PUT, DELETE) and
-  `/v1/team/EMAIL/merge` (POST), each
+  `/v1/profiles/NAME/history`, `/v1/team` (GET, POST), `/v1/team/NAME` (PUT, DELETE),
+  `/v1/team/NAME/emails` (POST), `/v1/team/emails/EMAIL` (DELETE) and `/v1/team/NAME/merge` (POST), each
   answering with what the command prints.
 - **And the team's settings.** What every profile on it is on (its provider and credentials,
   sandbox defaults, where things are kept) is kept on the control plane too: `sbx team settings`,
   and for an admin `sbx team set SECTION.KEY VALUE`, `sbx team unset` and `sbx team history`
   (`/v1/team/settings`, also on the dashboard's Team page). Its own file says only where all of it
-  is kept (`[defaults.state]`) and how people sign in (`[defaults.auth]` provider, issuer,
-  client_id and its first admins), and it does not start with more. A new one starts from that
-  alone and signs its first admins in; one of them puts the settings there with `sbx team settings
-  import FILE` or `sbx team set`.
+  is kept (`[defaults.state]`) and how people sign in (`[defaults.auth]` provider, issuer and
+  client_id), and it does not start with more. A new one starts from that alone, and its first admin
+  puts the settings there with `sbx team settings import FILE` or `sbx team set`.
   With `aws_roles.scopes` set there, the control plane makes each person of the team their own AWS
   roles (`<path><person>.<scope>`, only that person's tokens trusted), under the path, identity
   provider and permissions boundary its deployment gives it (`SBX_AWS_ROLES_PATH`,
@@ -705,8 +724,8 @@ What changes with it:
   control plane.
 
 **Running one.** `sbx serve --host 0.0.0.0 --port 8321`, on a machine that is always on and has the
-profile's configuration and what its provider signs in with, behind HTTPS. Only profiles with
-`[auth]` are served to other machines. It adds nothing of its own: a request is one sbx command, run
+configuration above and what its providers sign in with, behind HTTPS. Only one with a sign-in
+(`[defaults.auth]`) is served to other machines. It adds nothing of its own: a request is one sbx command, run
 as a process of its own as the person who signed in, and answered with what it printed, so the
 control plane always does exactly what that sbx does. [infra/control](infra/control/README.md) is the
 recommended setup on AWS (one small EC2 instance behind CloudFront); nothing in it is about one
@@ -783,7 +802,7 @@ On a team's control plane, an MCP client signs the person in by itself: the cont
 OAuth 2.1 server for its own MCP endpoint (`/.well-known/oauth-protected-resource/mcp`,
 `/.well-known/oauth-authorization-server`). A client says who it is with a Client ID Metadata
 Document or registers (`/oauth/register`); the person signs in in the browser with the profile's
-own `[auth]` provider (through `[gateway] domain` and `client_id`, the same sign-in the gateway and
+own sign-in (through `[gateway] domain` and `client_id`, the same sign-in the gateway and
 the dashboard use, whether or not the gateway is on), is asked whether the app may act for them,
 and the app gets a token for the MCP endpoint alone (an hour), with a refresh token that changes
 each time it is used. Scopes: `sbx:read`, and `sbx:write` for anything that changes something. Who
@@ -799,15 +818,16 @@ On your own machine, `sbx serve` (loopback, no `[auth]`) is an MCP server for yo
 and only for pages on this machine: `claude mcp add --transport http sbx http://127.0.0.1:8321/mcp`.
 
 **A program as a caller.** A workflow has no email to be let in by. An issuer that signs in
-programs is named as one more issuer, with the name everything it signs for goes by:
+programs is named as one more issuer, with the name everything it signs for goes by. An admin gives it to
+the profile it is for, `sbx profile add jobs --control --settings jobs.toml`:
 
 ```toml
-[[profiles.jobs.auth.also]]
+[[auth.also]]
 issuer = "https://token.actions.githubusercontent.com"     # GitHub Actions
 audience = "https://sbx.example.com"                       # what the workflow asks its token for
 person = "ci"                                              # its name in sbx: no email, never an admin
 
-[profiles.jobs.auth.also.require]                          # which of the issuer's programs: it signs for anyone's
+[auth.also.require]                          # which of the issuer's programs: it signs for anyone's
 repository = "acme/app"
 ref = "refs/heads/main"
 ```
@@ -910,7 +930,7 @@ port counts as use. Over [ssh](#networks-tailscale-or-ssh) each port is forwarde
 With `[gateway]` on, a profile's control plane serves its sandboxes' published ports in the browser, so
 a phone or a teammate opens a dev server with nothing on their machine: `https://<sandbox>.<domain>` is
 the sandbox's first port, `https://<sandbox>--<port>.<domain>` the others. Opening one signs the browser
-in at the profile's issuer, and whoever the profile lets in ([auth]) gets in: **turning it on shares
+in at the profile's issuer, and whoever may use the profile (everyone on the team, or its `access.people`) gets in: **turning it on shares
 every sandbox's published ports with all of the profile's people**, not only with whoever made the
 sandbox. A sleeping sandbox is woken by opening its address. It is off unless a profile turns it on.
 
@@ -1009,7 +1029,7 @@ starts a new one from the latest snapshot.
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx secret set NAME [--team]`, `sbx secret has NAME [--team]`, `sbx secret rm NAME [--team]` | keep a secret of your own with each of the profile's providers, since a sandbox reads its secrets where it runs (`KEY=VALUE` lines on stdin; `--provider P`: that one alone), or with `--team` one for everyone; say whether it is kept; take it away (on AWS, Secrets Manager holds it 7 days, and `secret set` brings it back). A setting names yours `p.{person}.NAME`: in each sandbox, the secret of whoever made it |
-| `sbx login [URL] [--token-stdin] [--no-open]`, `sbx logout [URL]`, `sbx whoami [URL]` | sign in to a profile's [control plane](#a-control-plane), forget the sign-in, say who it takes you to be |
+| `sbx login [URL] [--token-stdin] [--setup-code-stdin] [--no-open]`, `sbx logout [URL]`, `sbx whoami [URL]` | sign in to a profile's [control plane](#a-control-plane), forget the sign-in, say who it takes you to be |
 | `sbx serve [--host H] [--port N] [--telemetry-db URL] [--sessions-db URL] [--board-dir DIR]` | sbx's commands and agent board over HTTP: for programs on this machine, as a team's [control plane](#a-control-plane), and for [sandboxes' own sbx](#the-sandboxs-own-sbx) |
 | `sbx board status\|channels\|read\|post\|reply\|tasks\|actors\|grants\|inbox [--json]` | read, post, scope channels to member sandboxes, and follow channels/inboxes on the profile's cross-agent message board (`[board] enabled = true`) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
@@ -2203,7 +2223,7 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   service's own token, got for each sandbox and never stored (`EdgeExchange`,
   [docs/plugins.md](docs/plugins.md#the-edge)). The control plane is then an OpenID Connect issuer:
   it signs each sandbox a five-minute identity token (`sub` = `sbx:<person>:<profile>/<sandbox>`,
-  `sbx_emails` the addresses `[auth]` lists for that person, EdDSA, keys at
+  `sbx_emails` every address that person signs in to the control plane with, EdDSA, keys at
   `<issuer>/.well-known/jwks.json`), which only the sandbox's edge sidecar can ask
   for (`POST /v1/sandbox/identity-token`, with a token of its own that the sandbox never has). The
   edge trades it at the service (RFC 8693) for a short-lived token, and puts that on the sandbox's

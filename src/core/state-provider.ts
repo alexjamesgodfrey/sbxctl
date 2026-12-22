@@ -17,9 +17,17 @@
 import { Effect } from "effect"
 import { SbxError } from "./provider.ts"
 
+/**
+ * What an error says when a write may have been made all the same: it was sent, and its answer did
+ * not come. A control plane that reads it takes the write as made until it has read otherwise.
+ */
+export const MAYBE_WRITTEN = "it may have been written all the same"
+
 export type StateWriteOp =
   | { readonly op: "put"; readonly key: string; readonly value: string; readonly ifAbsent?: boolean; readonly ifValueEquals?: string }
   | { readonly op: "delete"; readonly key: string; readonly ifValueEquals?: string }
+  /** Nothing written: the others only when this key holds exactly that. */
+  | { readonly op: "check"; readonly key: string; readonly ifValueEquals: string }
 
 export interface StateProvider {
   readonly kind: "state"
