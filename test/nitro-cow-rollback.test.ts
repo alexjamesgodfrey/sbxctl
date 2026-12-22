@@ -1,7 +1,7 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { encodeCompactPayload } from "../src/core/guest.ts"
 import { base as basePlugin } from "../src/plugins/base/index.ts"
@@ -10,7 +10,6 @@ import {
   COMP,
   GUEST_DIR,
   LAUNCH_SH,
-  NFS_BIN,
   createTestScope,
   freePort,
   hasCurl,
@@ -91,7 +90,7 @@ describe("Track 2: Base image xfsprogs + websockets", () => {
 })
 
 describe("Track 2: Non-freezing live snapshot (sbx-skip-exit fix, CoW probe, throttling, retention)", () => {
-  test.skipIf(!hasPython || !NFS_BIN)(
+  test.skipIf(!hasPython)(
     "live --snapshot (stop_first=0) does NOT create sbx-skip-exit or call global sync and caps zstd to -T2; --stop-first --snapshot DOES create sbx-skip-exit and uses zstd -T0",
     async () => {
       const dir = scope.mkTmpDir("sbx-cow-live-")
@@ -128,7 +127,7 @@ describe("Track 2: Non-freezing live snapshot (sbx-skip-exit fix, CoW probe, thr
     },
   )
 
-  test.skipIf(!hasPython || !NFS_BIN)(
+  test.skipIf(!hasPython)(
     "_sbx_init_disk probes xfs -> ext4 with overlay smoke-test fallback, keeps archive root upper/, and enforces Tier-1 retention cap & 20% free disk guard",
     async () => {
       const dir = scope.mkTmpDir("sbx-cow-probe-")
@@ -190,26 +189,43 @@ describe("Track 2: Non-freezing live snapshot (sbx-skip-exit fix, CoW probe, thr
   )
 })
 
-describe("Track 2: sbx-nfs merge hardlink & mode preservation", () => {
-  test.skipIf(!NFS_BIN)(
-    "merges base + upper preserving modes, hardlinks, and exact deduped byte count",
+describe("Track 2: layer.py merge FICLONE reflink & fallback", () => {
+  test.skipIf(!hasPython)(
+    "attempts FICLONE ioctl (0x40049409) for regular files and falls back cleanly on EOPNOTSUPP/EXDEV",
     async () => {
-      const dir = scope.mkTmpDir("sbx-merge-rs-")
-      const d1 = join(dir, "case1")
-      mkdirSync(join(d1, "base", "upper"), { recursive: true })
-      mkdirSync(join(d1, "upper"), { recursive: true })
-      writeFileSync(join(d1, "base", "upper", "a.txt"), "from-base\n")
-      chmodSync(join(d1, "base", "upper", "a.txt"), 0o640)
-      writeFileSync(join(d1, "upper", "b.txt"), "from-upper\n")
-      const bytesFile = join(dir, "stage1.bytes")
-      const res = await runCmd(NFS_BIN!, ["snapshot", "--merge", "--disk", d1, "--dest", join(dir, "stage1"), "--bytes-file", bytesFile], { timeoutMs: 8000 })
+      const dir = scope.mkTmpDir("sbx-ficlone-")
+      const res = await runPyModule(
+        `import errno, layer, os, shutil, sys
+root = sys.argv[1]; d1 = os.path.join(root, "case1")
+os.makedirs(os.path.join(d1, "base", "upper"), exist_ok=True); os.makedirs(os.path.join(d1, "upper"), exist_ok=True)
+open(os.path.join(d1, "base", "upper", "a.txt"), "w").write("from-base\\n"); os.chmod(os.path.join(d1, "base", "upper", "a.txt"), 0o640)
+open(os.path.join(d1, "upper", "b.txt"), "w").write("from-upper\\n")
+ioctl_calls, copy2_calls = [], []
+orig_ioctl, orig_copy2, orig_link = layer.fcntl.ioctl, shutil.copy2, os.link
+def fake_ficlone_ok(dst_fd, req, src_fd):
+    ioctl_calls.append(req); assert req == 0x40049409
+    os.write(dst_fd, os.pread(src_fd, 1024 * 1024, 0)); return 0
+def spy_copy2(*a, **kw): copy2_calls.append(a); return orig_copy2(*a, **kw)
+layer.fcntl.ioctl, shutil.copy2 = fake_ficlone_ok, spy_copy2
+try:
+    out1 = layer.merge_layers(d1, os.path.join(root, "stage1"))
+    assert len(ioctl_calls) == 2 and len(copy2_calls) == 0 and (os.stat(os.path.join(out1, "a.txt")).st_mode & 0o777) == 0o640
+finally: layer.fcntl.ioctl, shutil.copy2 = orig_ioctl, orig_copy2
+ioctl_calls.clear(); copy2_calls.clear()
+def fake_eop(dst_fd, req, src_fd): ioctl_calls.append(req); raise OSError(errno.EOPNOTSUPP, "unsupported")
+def fake_exdev(src, dst, **kw): raise OSError(errno.EXDEV, "exdev")
+layer.fcntl.ioctl, os.link, shutil.copy2 = fake_eop, fake_exdev, spy_copy2
+try:
+    layer.merge_layers(d1, os.path.join(root, "stage2"), upper_dir=os.path.join(d1, "upper"))
+    assert len(ioctl_calls) == 1 and len(copy2_calls) == 2
+finally: layer.fcntl.ioctl, os.link, shutil.copy2 = orig_ioctl, orig_link, orig_copy2
+out3 = layer.merge_layers(d1, os.path.join(root, "stage3"))
+assert open(os.path.join(out3, "a.txt")).read() == "from-base\\n" and open(os.path.join(out3, "b.txt")).read() == "from-upper\\n"
+print("FICLONE_OK")`,
+        { args: [dir], timeoutMs: 8000 },
+      )
       expect(res.status, res.stderr).toBe(0)
-      expect(readFileSync(join(dir, "stage1", "upper", "a.txt"), "utf8")).toBe("from-base\n")
-      expect(readFileSync(join(dir, "stage1", "upper", "b.txt"), "utf8")).toBe("from-upper\n")
-      expect(readFileSync(bytesFile, "utf8").trim()).toBe("21")
-      // Base file is hardlinked into stage1 preserving mode.
-      expect(statSync(join(dir, "stage1", "upper", "a.txt")).mode & 0o777).toBe(0o640)
-      expect(statSync(join(dir, "stage1", "upper", "a.txt")).ino).toBe(statSync(join(d1, "base", "upper", "a.txt")).ino)
+      expect(res.stdout.trim()).toBe("FICLONE_OK")
     },
   )
 })
@@ -293,7 +309,7 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
     },
   )
 
-  test.skipIf(!hasPython || !hasCurl || !hasJq || !NFS_BIN)(
+  test.skipIf(!hasPython || !hasCurl || !hasJq)(
     "full PID 1 launch.sh + agent.py in-pod rollback: survives Tier-1 CoW swap & Tier-2 same-base delta skip without exiting or uploading exit snapshot, and streams S:failed on error",
     async () => {
       const dir = scope.mkTmpDir("sbx-e2e-rb-")
@@ -522,7 +538,7 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
       }
 
       // PR #99 Tier-2: force sync wipe when free bytes < req_bytes even if >=1 GiB policy threshold
-      if (NFS_BIN) {
+      {
         const blob = makeArchive({ "upper/fit.txt": "fit-sync\n" })
         const fitSrv = await listenHttp(scope, (_req, _b, res) => res.writeHead(200, { "Content-Length": String(blob.length) }).end(blob))
         const sbFit = makeLaunchSandbox(dir, "t2-req-sync", {
@@ -620,29 +636,13 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
       else expect(lastOvl).not.toContain(",volatile")
     }
 
-    // PR #99: snapshot propagates live zstd failures (invoked once) and launch.sh --in preserves $ROOT across claim env
-    if (NFS_BIN) {
-      const compBin = join(dir, "comp-fail-bin")
-      const compLog = join(dir, "comp-calls.log")
-      mkdirSync(compBin, { recursive: true })
-      writeFileSync(join(compBin, "zstd"), `#!/usr/bin/env bash\necho "called:$*" >> ${JSON.stringify(compLog)}\necho "called:$*" >&2\nexit 1\n`, { mode: 0o755 })
-      const compSrv = await listenHttp(scope, (req, _b, res) => {
-        const p = new URL(req.url ?? "/", "http://127.0.0.1").pathname
-        if (p === "/health") return void res.writeHead(200).end("ok\n")
-        if (p === "/abort") return void res.writeHead(200).end('{"aborted":true}')
-        return void res.writeHead(404, { "Content-Type": "application/json" }).end('{"error":"not found"}')
-      })
-      const compSb = makeLaunchSandbox(dir, "comp-fail-snap", { stageRuntime: false })
-      writeFileSync(join(compSb.runDir, "sbx-root-ready"), "")
-      writeFileSync(join(compSb.runDir, "sbx-disk-fs"), "ext4\n")
-      writeFileSync(join(compSb.diskDir, "upper", "f.txt"), "payload\n")
-      writeFileSync(join(compSb.nitroDir, "disk-mode"), "ephemeral")
-      writeFileSync(join(compSb.nitroDir, "snapshot-url"), `http://127.0.0.1:${compSrv.port}`)
-      writeFileSync(join(compSb.snapDir, "token"), "tok-comp-fail")
-      const compRes = await runCmd("bash", [LAUNCH_SH, "--snapshot", "s-comp-fail"], { env: { ...compSb.env, PATH: `${compBin}:${compSb.env.PATH ?? "/usr/bin:/bin"}` }, timeoutMs: 8000 })
-      expect(compRes.status).not.toBe(0)
-      expect(readFileSync(compLog, "utf8").trim().split("\n")).toHaveLength(1)
-    }
+    // PR #99: _sbx_compress propagates live zstd/pigz failures and launch.sh --in preserves $ROOT across claim env
+    const compBin = join(dir, "comp-fail-bin")
+    mkdirSync(compBin, { recursive: true })
+    writeFileSync(join(compBin, "zstd"), "#!/usr/bin/env bash\necho \"called:$*\" >&2\nexit 1\n", { mode: 0o755 })
+    const compRes = await runLaunchLib(scope, 'printf payload | _sbx_compress zstd 1', { rtDir: GUEST_DIR, env: { ...process.env as Record<string, string>, PATH: `${compBin}:${process.env.PATH ?? "/usr/bin:/bin"}` }, timeoutMs: 5000 })
+    expect(compRes.status).not.toBe(0)
+    expect(compRes.stderr.trim().split("\n")).toHaveLength(1)
 
     const inSb = makeLaunchSandbox(dir, "in-root-preserve", { stageRuntime: false, shims: { simpleChroot: true } })
     writeFileSync(join(inSb.runDir, "sbx-root-ready"), "")

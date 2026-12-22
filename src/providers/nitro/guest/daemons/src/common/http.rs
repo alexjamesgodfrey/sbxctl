@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::Hash;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -274,57 +274,20 @@ pub async fn dial_upstream(
     label: &str,
 ) -> Result<UpstreamConn, String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let addrs: Vec<SocketAddr> = match pinned_ip {
-        Some(ip) => vec![SocketAddr::new(ip, port)],
-        None => {
-            let clean = host.trim_matches(|c| c == '[' || c == ']');
-            if let Ok(ip) = clean.parse::<IpAddr>() {
-                vec![SocketAddr::new(ip, port)]
-            } else {
-                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let resolved = tokio::time::timeout(rem, tokio::net::lookup_host((clean, port)))
-                    .await
-                    .map_err(|_| format!("{label} DNS timeout ({clean}:{port})"))?
-                    .map_err(|e| format!("{label} DNS lookup failed ({clean}:{port}): {e}"))?;
-                let list: Vec<SocketAddr> = resolved.collect();
-                if list.is_empty() {
-                    return Err(format!("{label} DNS returned no addresses for {clean}:{port}"));
-                }
-                list
-            }
-        }
+    let addr = match pinned_ip {
+        Some(ip) => SocketAddr::new(ip, port),
+        None => resolve_socket_addr(host, port).await?,
     };
-    let mut last_err = String::new();
-    let mut connected: Option<TcpStream> = None;
-    let total_addrs = addrs.len();
-    for (idx, addr) in addrs.into_iter().enumerate() {
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            if last_err.is_empty() {
-                last_err = format!("{label} connect timeout ({addr})");
-            }
-            break;
-        }
-        let left = (total_addrs - idx) as u32;
-        let attempt_to = (rem / left).max(Duration::from_millis(500)).min(rem);
-        match tokio::time::timeout(attempt_to, TcpStream::connect(addr)).await {
-            Ok(Ok(tcp)) => {
-                let _ = tcp.set_nodelay(true);
-                connected = Some(tcp);
-                break;
-            }
-            Ok(Err(e)) => last_err = format!("{label} connect failed ({addr}): {e}"),
-            Err(_) => last_err = format!("{label} connect timeout ({addr})"),
-        }
-    }
-    let Some(tcp) = connected else {
-        return Err(last_err);
-    };
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let tcp = tokio::time::timeout(rem, TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("{label} connect timeout ({addr})"))?
+        .map_err(|e| format!("{label} connect failed ({addr}): {e}"))?;
+    let _ = tcp.set_nodelay(true);
     let Some((cfg, sni_host)) = tls else {
         return Ok(UpstreamConn::Plain(tcp));
     };
-    let sni_clean = sni_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(sni_host);
-    let sni = ServerName::try_from(sni_clean.to_string()).map_err(|_| format!("invalid {label} TLS host: {sni_host}"))?;
+    let sni = ServerName::try_from(sni_host.to_string()).map_err(|_| format!("invalid {label} TLS host: {sni_host}"))?;
     let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
     let tls_stream = tokio::time::timeout(rem, TlsConnector::from(cfg.clone()).connect(sni, tcp))
         .await
@@ -453,18 +416,15 @@ pub fn parse_transfer_encoding(vals: &[&str]) -> Result<bool, String> {
     if vals.is_empty() {
         return Ok(false);
     }
-    let mut codings: Vec<String> = Vec::new();
-    for h in vals {
-        let parts: Vec<String> = h
-            .split(',')
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if parts.is_empty() {
-            return Err("empty Transfer-Encoding header".into());
-        }
-        codings.extend(parts);
+    if vals.iter().any(|v| v.trim().is_empty()) {
+        return Err("empty Transfer-Encoding header".into());
     }
+    let codings: Vec<String> = vals
+        .iter()
+        .flat_map(|h| h.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
     if codings != ["chunked"] {
         return Err("unsupported Transfer-Encoding".into());
     }
@@ -632,25 +592,12 @@ pub async fn read_signed_body<W: AsyncRead + AsyncWrite + Unpin>(
     Some(raw_body)
 }
 
-pub fn parse_url_query_map(target: &str) -> (&str, HashMap<String, Vec<String>>) {
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    if !query.is_empty() {
-        for (k, v) in form_urlencoded::parse(query.as_bytes()) {
-            map.entry(k.into_owned()).or_default().push(v.into_owned());
-        }
-    }
-    (path, map)
-}
-
 pub fn status_reason(code: u16) -> &'static str {
     match code {
-        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content",
-        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
-        405 => "Method Not Allowed", 409 => "Conflict", 410 => "Gone", 411 => "Length Required",
-        412 => "Precondition Failed", 413 => "Payload Too Large", 416 => "Range Not Satisfiable",
-        421 => "Misdirected Request", 429 => "Too Many Requests",
-        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway",
+        200 => "OK", 202 => "Accepted", 206 => "Partial Content", 400 => "Bad Request",
+        401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
+        409 => "Conflict", 410 => "Gone", 411 => "Length Required", 413 => "Payload Too Large",
+        416 => "Range Not Satisfiable", 500 => "Internal Server Error", 502 => "Bad Gateway",
         503 => "Service Unavailable", 504 => "Gateway Timeout", 507 => "Insufficient Storage",
         _ => "Error",
     }
@@ -670,30 +617,13 @@ pub fn format_http_head<K: AsRef<str>, V: AsRef<str>>(start_line: &str, headers:
     s.into_bytes()
 }
 
-pub async fn send_response_with_headers<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    status: u16,
-    body: &[u8],
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    close: bool,
-) -> io::Result<()> {
+pub async fn send_response<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, body: &[u8], content_type: &str, close: bool) -> io::Result<()> {
     let cl = body.len().to_string();
     let conn = if close { "close" } else { "keep-alive" };
-    let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(3 + extra_headers.len());
-    hdrs.push(("Content-Type", content_type));
-    hdrs.push(("Content-Length", cl.as_str()));
-    let mut has_connection = false;
-    for &(k, v) in extra_headers {
-        if k.eq_ignore_ascii_case("connection") {
-            has_connection = true;
-        }
-        hdrs.push((k, v));
-    }
-    if !has_connection {
-        hdrs.push(("Connection", conn));
-    }
-    let head = format_http_head(&format!("HTTP/1.1 {status} {}", status_reason(status)), &hdrs);
+    let head = format_http_head(
+        &format!("HTTP/1.1 {status} {}", status_reason(status)),
+        &[("Content-Type", content_type), ("Content-Length", cl.as_str()), ("Connection", conn)],
+    );
     writer.write_all(&head).await?;
     if !body.is_empty() {
         writer.write_all(body).await?;
@@ -701,23 +631,9 @@ pub async fn send_response_with_headers<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
-pub async fn send_response<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, body: &[u8], content_type: &str, close: bool) -> io::Result<()> {
-    send_response_with_headers(writer, status, body, content_type, &[], close).await
-}
-
-pub async fn send_json_with_headers<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    status: u16,
-    obj: serde_json::Value,
-    extra_headers: &[(&str, &str)],
-    close: bool,
-) -> io::Result<()> {
-    let body = serde_json::to_vec(&obj).unwrap_or_else(|_| b"{}".to_vec());
-    send_response_with_headers(writer, status, &body, "application/json", extra_headers, close).await
-}
-
 pub async fn send_json<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, obj: serde_json::Value, close: bool) -> io::Result<()> {
-    send_json_with_headers(writer, status, obj, &[], close).await
+    let body = serde_json::to_vec(&obj).unwrap_or_else(|_| b"{}".to_vec());
+    send_response(writer, status, &body, "application/json", close).await
 }
 
 pub async fn send_head_status<W: AsyncWrite + Unpin>(writer: &mut W, status: u16, headers: &[(&str, &str)], close: bool) -> io::Result<()> {
@@ -758,14 +674,8 @@ fn parse_chunk_size_line(line: &[u8]) -> Result<u64, BodyReadError> {
         return Err(BodyReadError::BadRequest("missing CRLF on chunk size line".into()));
     }
     let no_crlf = &line[..line.len() - 2];
-    if no_crlf.contains(&b'\r') || no_crlf.contains(&b'\0') {
-        return Err(BodyReadError::BadRequest("bare CR/NUL in chunk size line".into()));
-    }
     let semi = no_crlf.iter().position(|&b| b == b';').unwrap_or(no_crlf.len());
-    let raw_sz = &no_crlf[..semi];
-    let s = std::str::from_utf8(raw_sz)
-        .map_err(|_| BodyReadError::BadRequest("invalid chunk size".into()))?
-        .trim_matches(|c| c == ' ' || c == '\t');
+    let s = std::str::from_utf8(&no_crlf[..semi]).map_err(|_| BodyReadError::BadRequest("invalid chunk size".into()))?.trim();
     if s.is_empty() || s.len() > 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(BodyReadError::BadRequest("invalid chunk size".into()));
     }
@@ -972,8 +882,7 @@ pub async fn copy_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Err("unexpected EOF inside chunked body".into());
         }
         let size = parse_chunk_size_line(&line).map_err(BodyReadError::into_string)?;
-        let canon = format!("{size:x}\r\n");
-        writer.write_all(canon.as_bytes()).await.map_err(|e| format!("write error: {e}"))?;
+        writer.write_all(&line).await.map_err(|e| format!("write error: {e}"))?;
         if size == 0 {
             for _ in 0..=MAX_TRAILERS {
                 let tr = read_line_from_buf(reader, buf, Some(io_to)).await.map_err(BodyReadError::into_string)?;
@@ -1037,14 +946,10 @@ pub async fn stream_parsed_http_response<R: AsyncRead + Unpin, W: AsyncWrite + U
     let mut keep_alive = parsed.is_keep_alive(is_http10);
 
     let mut out_headers = Vec::with_capacity(parsed.headers.len() + extra_headers.len() + 1);
-    let mut emitted_te = false;
     for (k, v) in &parsed.headers {
         let kl = k.to_ascii_lowercase();
         if kl == "transfer-encoding" && is_chunked {
-            if !emitted_te {
-                out_headers.push((k.clone(), "chunked".to_string()));
-                emitted_te = true;
-            }
+            out_headers.push((k.clone(), "chunked".to_string()));
         } else if !drop_headers.contains(&kl) {
             out_headers.push((k.clone(), v.clone()));
         }
@@ -1148,179 +1053,16 @@ pub fn build_tls_client_config(cafile: Option<&str>, skip_verify: bool) -> Resul
     Ok(cfg)
 }
 
-/// Incremental HTTP/1.1 body decoder supporting fixed Content-Length, Transfer-Encoding: chunked
-/// (with strict hex/OWS/CRLF and bare CR/NUL validation plus a total line deadline), and
-/// close-delimited response bodies.
-pub struct FramedBodyReader<'a, R> {
-    reader: &'a mut R,
-    buf: &'a mut Vec<u8>,
-    chunked: bool,
-    remaining_cl: Option<u64>,
-    chunk_rem: u64,
-    need_crlf: bool,
-    done: bool,
-    timeout: Duration,
-}
-
-impl<'a, R: AsyncRead + Unpin> FramedBodyReader<'a, R> {
-    pub fn new(
-        reader: &'a mut R,
-        buf: &'a mut Vec<u8>,
-        chunked: bool,
-        content_length: Option<u64>,
-        timeout: Duration,
-    ) -> Self {
-        let done = !chunked && content_length == Some(0);
-        Self {
-            reader,
-            buf,
-            chunked,
-            remaining_cl: if chunked { None } else { content_length },
-            chunk_rem: 0,
-            need_crlf: false,
-            done,
-            timeout,
-        }
+pub async fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
     }
-
-    async fn read_line(&mut self) -> Result<Vec<u8>, String> {
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let mut tmp = [0u8; 4096];
-        loop {
-            if let Some(pos) = find_subslice(self.buf, b"\n") {
-                let end = pos + 1;
-                if end > 8192 {
-                    return Err("chunk line too long".into());
-                }
-                return Ok(self.buf.drain(..end).collect());
-            }
-            if self.buf.len() > 8192 {
-                return Err("chunk line too long".into());
-            }
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                return Err("timed out reading chunk line".into());
-            }
-            let n = tokio::time::timeout(rem, self.reader.read(&mut tmp))
-                .await
-                .map_err(|_| "timed out reading chunk line".to_string())?
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("unexpected EOF in chunked body".into());
-            }
-            self.buf.extend_from_slice(&tmp[..n]);
-        }
-    }
-
-    async fn read_exact_2(&mut self) -> Result<[u8; 2], String> {
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        while self.buf.len() < 2 {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                return Err("timed out reading chunk CRLF".into());
-            }
-            let mut tmp = [0u8; 64];
-            let n = tokio::time::timeout(rem, self.reader.read(&mut tmp))
-                .await
-                .map_err(|_| "timed out reading chunk CRLF".to_string())?
-                .map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("unexpected EOF after chunk".into());
-            }
-            self.buf.extend_from_slice(&tmp[..n]);
-        }
-        Ok([self.buf.remove(0), self.buf.remove(0)])
-    }
-
-    pub async fn next_chunk(&mut self, max_len: usize) -> Result<Option<Vec<u8>>, String> {
-        let max_len = max_len.max(1);
-        if self.done {
-            return Ok(None);
-        }
-        if !self.chunked {
-            let want = match self.remaining_cl {
-                Some(cl) => cl.min(max_len as u64) as usize,
-                None => max_len,
-            };
-            let out = if !self.buf.is_empty() {
-                let take = want.min(self.buf.len());
-                self.buf.drain(..take).collect::<Vec<u8>>()
-            } else {
-                let mut tmp = vec![0u8; want];
-                let n = tokio::time::timeout(self.timeout, self.reader.read(&mut tmp))
-                    .await
-                    .map_err(|_| "timed out reading body".to_string())?
-                    .map_err(|e| e.to_string())?;
-                if n == 0 {
-                    return if self.remaining_cl.is_some() {
-                        Err("unexpected EOF inside body".into())
-                    } else {
-                        self.done = true;
-                        Ok(None)
-                    };
-                }
-                tmp.truncate(n);
-                tmp
-            };
-            if let Some(ref mut rem) = self.remaining_cl {
-                *rem = rem.saturating_sub(out.len() as u64);
-                if *rem == 0 {
-                    self.done = true;
-                }
-            }
-            return Ok(Some(out));
-        }
-
-        loop {
-            if self.need_crlf {
-                let crlf = self.read_exact_2().await?;
-                if crlf != *b"\r\n" {
-                    return Err("missing CRLF after chunk".into());
-                }
-                self.need_crlf = false;
-            }
-            if self.chunk_rem == 0 {
-                let line = self.read_line().await?;
-                let sz = parse_chunk_size_line(&line).map_err(BodyReadError::into_string)?;
-                if sz == 0 {
-                    for _ in 0..=MAX_TRAILERS {
-                        let tr = self.read_line().await?;
-                        if !tr.ends_with(b"\r\n") {
-                            return Err("invalid chunk trailers".into());
-                        }
-                        if tr == b"\r\n" {
-                            self.done = true;
-                            return Ok(None);
-                        }
-                        validate_chunk_trailer_line(&tr)?;
-                    }
-                    return Err("too many chunk trailers".into());
-                }
-                self.chunk_rem = sz;
-            }
-            let want = self.chunk_rem.min(max_len as u64) as usize;
-            let out = if !self.buf.is_empty() {
-                let take = want.min(self.buf.len());
-                self.buf.drain(..take).collect::<Vec<u8>>()
-            } else {
-                let mut tmp = vec![0u8; want];
-                let n = tokio::time::timeout(self.timeout, self.reader.read(&mut tmp))
-                    .await
-                    .map_err(|_| "timed out reading chunk data".to_string())?
-                    .map_err(|e| e.to_string())?;
-                if n == 0 {
-                    return Err("unexpected EOF inside chunk data".into());
-                }
-                tmp.truncate(n);
-                tmp
-            };
-            self.chunk_rem -= out.len() as u64;
-            if self.chunk_rem == 0 {
-                self.need_crlf = true;
-            }
-            return Ok(Some(out));
-        }
-    }
+    let addr_str = format!("{host}:{port}");
+    tokio::task::spawn_blocking(move || {
+        addr_str.to_socket_addrs().map_err(|e| format!("resolve {addr_str} failed: {e}"))?.next().ok_or_else(|| format!("no address for {addr_str}"))
+    })
+    .await
+    .map_err(|e| format!("resolve join error: {e}"))?
 }
 
 #[cfg(test)]
@@ -1354,39 +1096,5 @@ mod tests {
         let mut buf2 = Vec::new();
         let resp2 = read_non100_response_head(&mut r2, &mut buf2, 8192, Some(Duration::from_secs(2))).await.unwrap().unwrap();
         assert_eq!(resp2.status, 101);
-    }
-
-    #[tokio::test]
-    async fn chunk_size_rejects_bare_cr_nul_and_framed_reader_detects_truncation() {
-        assert!(parse_chunk_size_line(b"4;ext=a\rb\r\n").is_err());
-        assert!(parse_chunk_size_line(b"4;ext=a\0b\r\n").is_err());
-        assert_eq!(parse_chunk_size_line(b"4 \t;ext=ok\r\n").unwrap(), 4);
-
-        let (mut w, mut r) = duplex(1024);
-        w.write_all(b"5\r\nhello\r\n0\r\n\r\n").await.unwrap();
-        drop(w);
-        let mut buf = Vec::new();
-        let mut fr = FramedBodyReader::new(&mut r, &mut buf, true, None, Duration::from_secs(2));
-        let mut out = Vec::new();
-        while let Some(c) = fr.next_chunk(1024).await.unwrap() {
-            out.extend_from_slice(&c);
-        }
-        assert_eq!(out, b"hello");
-
-        let (mut w2, mut r2) = duplex(1024);
-        w2.write_all(b"5\r\nhel").await.unwrap();
-        drop(w2);
-        let mut buf2 = Vec::new();
-        let mut fr2 = FramedBodyReader::new(&mut r2, &mut buf2, true, None, Duration::from_secs(2));
-        assert_eq!(fr2.next_chunk(1024).await.unwrap().as_deref(), Some(&b"hel"[..]));
-        assert!(fr2.next_chunk(1024).await.is_err());
-    }
-
-    #[test]
-    fn transfer_encoding_rejects_comma_only_duplicate() {
-        assert!(parse_transfer_encoding(&["chunked"]).unwrap());
-        assert!(parse_transfer_encoding(&["chunked", ","]).is_err());
-        assert!(parse_transfer_encoding(&[",", "chunked"]).is_err());
-        assert!(parse_transfer_encoding(&["chunked", "chunked"]).is_err());
     }
 }

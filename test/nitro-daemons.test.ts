@@ -12,13 +12,14 @@ import {
   generateTestCa,
   GUEST_DIR,
   hasMultiLoopback,
+  hasPython,
   listenHttp,
   rawHttp,
   registerSnapshotSession,
+  runPyModule,
   signAdminHeaders,
   startNodeProxy,
   startRangeFakeS3,
-  startRustBlobCache,
   startSnapshotDaemon,
   startStubAgent,
   stopProc,
@@ -28,8 +29,8 @@ import {
 const scope = createTestScope()
 afterEach(() => scope.dispose())
 
-describe("Rust sbx-node-daemon snapshot-proxy", () => {
-  test.skipIf(!DAEMON_BIN)(
+describe("snapshot-daemon.py", () => {
+  test.skipIf(!hasPython)(
     "admin HMAC auth, cold 503 vs 410, token isolation, scoped S3 commit + unpackedBytes, hardening, pod-watch backoff, and sharded SBXCHK2 recovery",
     async () => {
       const dir = scope.mkTmpDir("sbx-snap-daemon-")
@@ -230,99 +231,181 @@ describe("Rust sbx-node-daemon snapshot-proxy", () => {
     },
   )
 
-  test.skipIf(!DAEMON_BIN)(
-    "E2E: terminating blob-cache pod watch preference, 412 HEAD-size dedup, parallel multipart S3 write-back, and shutdown drain timeout",
+  test.skipIf(!hasPython)(
+    "sbx_daemon_lib & snapshot-daemon unit tests: AES-GCM/SBXCHK2 sharding, S3 412 idempotency, drain, terminating blob-cache IP watch & shutdown timeout cap",
     async () => {
-      const workDir = scope.mkTmpDir("sbx-daemon-e2e2-")
-      const [cacheKey, hmacKey] = ["e2e-cache-key", randomBytes(32).toString("hex")]
-      const [cacheKeyFile, hmacFile] = [join(workDir, "cache.key"), join(workDir, "hmac.key")]
-      writeFileSync(cacheKeyFile, cacheKey, { mode: 0o600 })
-      writeFileSync(hmacFile, hmacKey, { mode: 0o600 })
+      const workDir = scope.mkTmpDir("sbx-daemon-unit-")
+      const [keyFile, hmacFile] = [join(workDir, "cache.key"), join(workDir, "hmac.key")]
+      writeFileSync(keyFile, "test-cache-key"); writeFileSync(hmacFile, "test-hmac-key")
+      const r = await runPyModule(
+        `import http.client, http.server, importlib.util, json, os, sys, threading, time, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+def load_mod(n, p):
+    s = importlib.util.spec_from_file_location(n, p); m = importlib.util.module_from_spec(s); sys.modules[n] = m; s.loader.exec_module(m); return m
+lib = load_mod("sbx_daemon_lib", os.path.join(sys.argv[1], "sbx_daemon_lib.py"))
+sd = load_mod("snapshot_daemon", os.path.join(sys.argv[1], "snapshot-daemon.py"))
 
-      // 1. Parallel multipart S3 write-back on a multi-part blob + 412 HEAD-size dedup
-      const putParts: number[] = []
-      let inflightParts = 0
-      let maxInflightParts = 0
-      const s3 = await startRangeFakeS3(scope, "mp-bkt", {
-        delayMs: 120,
-        onPartPut: ({ partNumber }) => {
-          putParts.push(partNumber)
-          inflightParts += 1
-          if (inflightParts > maxInflightParts) maxInflightParts = inflightParts
-          setTimeout(() => { inflightParts = Math.max(0, inflightParts - 1) }, 80)
-        },
-      })
-      const bc = await startRustBlobCache(scope, workDir, { cache_dir: join(workDir, "bc-mp"), hmac_key: cacheKey, max_bytes: 16 * 1024 * 1024 }, "bc-mp")
+assert lib._HAS_LIBCRYPTO_GCM is True
+key = b"super-secret-master-key"
+for payload in (b"", b"hello\\x00world", os.urandom(512 * 1024 + 17)):
+    blob = lib.encrypt_checkpoint(key, payload)
+    assert blob.startswith(lib.CHECKPOINT_MAGIC_V2) and lib.decrypt_checkpoint(key, blob) == payload
+    for idx in (0, 8, 20, len(blob) - 1):
+        t = bytearray(blob); t[idx] ^= 0x01
+        try: lib.decrypt_checkpoint(key, bytes(t)); raise AssertionError("accepted tampered")
+        except ValueError: pass
 
-      // Fake K8s watch server advertising blob-cache pod on node-1, then marking it terminating.
-      const k8sPaths: string[] = []
-      const watchResps: ServerResponse[] = []
-      const k8sSrv = await listenHttp(scope, (req, _b, res) => {
-        k8sPaths.push(req.url ?? "/")
-        const u = new URL(req.url ?? "/", "http://127.0.0.1")
-        if (u.searchParams.get("watch") === "true") {
-          res.writeHead(200, { "Content-Type": "application/json" })
-          res.write(`${JSON.stringify({ type: "MODIFIED", object: { metadata: { name: "bc-node1", namespace: "sbx-system", resourceVersion: "2", deletionTimestamp: "2026-12-09T00:00:00Z" }, spec: { nodeName: "node-1" }, status: { podIP: "127.0.0.1", phase: "Running", containerStatuses: [{ ready: false }] } } })}\n`)
-          watchResps.push(res)
-          return
-        }
-        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
-          metadata: { resourceVersion: "1" },
-          items: [{ metadata: { name: "bc-node1", namespace: "sbx-system", resourceVersion: "1" }, spec: { nodeName: "node-1" }, status: { podIP: "127.0.0.1", phase: "Running", containerStatuses: [{ ready: true }] } }],
-        }))
-      })
-      scope.add(() => { for (const w of watchResps) try { w.end() } catch {} })
+state_file = os.path.join(sys.argv[2], "snap.enc")
+cfg = {"bucket": "test-bucket", "region": "us-west-2", "state_file": state_file, "allow_any_peer_ip": False}
+d1 = sd.DaemonState(cfg, sd.CredentialProvider("us-west-2"), key)
+d1.upsert_session("pod-a:b1", {"podName": "pod-a", "podIp": "10.0.0.1", "boot": "b1", "token": "tok-a-" + "a" * 32})
+shard_a = lib.checkpoint_item_path(state_file, "session", "pod-a:b1")
+st_before = os.stat(shard_a); assert (st_before.st_mode & 0o777) == 0o600
+d1.upsert_session("pod-b:b1", {"podName": "pod-b", "podIp": "10.0.0.2", "boot": "b1", "token": "tok-b-" + "b" * 32})
+d1.upsert_session("pod-c:b1", {"podName": "pod-c", "podIp": "10.0.0.3", "boot": "b1", "token": "tok-c-" + "c" * 32})
+st_after = os.stat(shard_a); assert st_after.st_ino == st_before.st_ino and st_after.st_mtime_ns == st_before.st_mtime_ns
 
-      const sd = await startSnapshotDaemon(scope, workDir, {
-        hmac_key_file: hmacFile,
-        cache_key_file: cacheKeyFile,
-        cache_url: `http://127.0.0.1:${bc.port}`,
-        s3_endpoint: s3.url,
-        async_s3_writeback: true,
-        writeback_multipart_threshold_bytes: 1024,
-        writeback_part_size_bytes: 1024,
-        drain_timeout_seconds: 1.5,
-        node_name: "node-1",
-        k8s_watch: { scheme: "http", host: "127.0.0.1", port: k8sSrv.port, node_name: "node-1", namespace: "sbx", blob_cache_namespace: "sbx-system" },
-      }, "sd-mp")
+race_sid = "pod-race:b1"; d1.upsert_session(race_sid, {"podName": "pod-race", "podIp": "10.0.0.9", "boot": "b1", "token": "tok-r0-" + "r" * 32})
+orig_w = lib.write_checkpoint_atomic; entered, proceed = threading.Event(), threading.Event()
+def slow_w(p, mk, payload, **kw):
+    if p == lib.checkpoint_item_path(state_file, "session", race_sid) and not entered.is_set(): entered.set(); proceed.wait(timeout=3.0)
+    return orig_w(p, mk, payload, **kw)
+lib.write_checkpoint_atomic = slow_w
+try:
+    t1 = threading.Thread(target=lambda: d1.upsert_session(race_sid, {"podName": "pod-race", "podIp": "10.0.0.9", "boot": "b1", "token": "tok-r1-" + "r" * 32}))
+    t2 = threading.Thread(target=lambda: d1.delete_session(race_sid))
+    t1.start(); assert entered.wait(timeout=2.0); t2.start(); time.sleep(0.05); proceed.set(); t1.join(timeout=3.0); t2.join(timeout=3.0)
+finally: lib.write_checkpoint_atomic = orig_w
+assert race_sid not in d1.sessions_by_id and not os.path.exists(lib.checkpoint_item_path(state_file, "session", race_sid))
 
-      await waitUntil(() => k8sPaths.some((p) => p.includes("sbx-system/pods") && decodeURIComponent(p).includes("blob-cache")), 3000, 25)
-      const tok = randomBytes(32).toString("hex")
-      await registerSnapshotSession(sd.adminPort, hmacKey, {
-        sessionId: "pod-mp:b1", podName: "pod-mp", podUid: "uid-mp", podIp: "127.0.0.1", boot: "b1",
-        bucket: "mp-bkt", region: "us-west-2", token: tok, exitId: "exit-mp", ttlSeconds: 3600,
-      })
+assert sd._resolve_cache_url("http://127.0.0.1:8081/") == "http://127.0.0.1:8081"
+assert sd._resolve_cache_url("https://sbx-cache.sbx:8443/") == "https://sbx-cache.sbx:8443"
+d1.cache_url, d1._local_blob_cache_ip = "http://172.20.99.5:8081", "10.0.99.22"
+assert d1._internal_cache_base_url() == "http://10.0.99.22:8081"
+d1._local_blob_cache_ip = "2001:db8::1"
+assert d1._internal_cache_base_url() == "http://[2001:db8::1]:8081"
 
-      // 6 KiB payload across 1 KiB multipart parts -> parallel multipart write-back.
-      const mpPayload = randomBytes(6 * 1024)
-      const locMp = JSON.parse((await rawHttp({ port: sd.port, method: "POST", path: "/presign/upload/local?id=pod-mp-b1-big&compression=zstd&part=upper", headers: { "X-Sbx-Snapshot-Token": tok } })).body.toString()) as { key: string; cachePutUrl: string }
-      expect((await fetch(locMp.cachePutUrl, { method: "PUT", body: new Uint8Array(mpPayload) })).status).toBe(200)
-      expect((await rawHttp({ port: sd.port, method: "POST", path: "/presign/upload/finish?id=pod-mp-b1-big&part=upper", headers: { "X-Sbx-Snapshot-Token": tok, "Content-Type": "application/json" }, body: JSON.stringify({ sizeBytes: mpPayload.length, localFlushed: true }) })).status).toBe(200)
-      expect((await rawHttp({ port: sd.port, method: "POST", path: "/commit?id=pod-mp-b1-big&kind=base", headers: { "X-Sbx-Snapshot-Token": tok } })).status).toBe(200)
-      await waitUntil(() => s3.objects.has(locMp.key), 5000, 25)
-      expect(s3.objects.get(locMp.key)?.equals(mpPayload)).toBe(true)
-      expect(putParts.sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6])
-      expect(maxInflightParts).toBeGreaterThan(1)
-      await waitUntil(async () => (await bc.head(locMp.key)).headers.get("x-sbx-pinned") === "0", 3000, 25)
+# S3 412 idempotency + drain_pending_uploads
+calls = []
+class FakeResp:
+    def __init__(self, st, body=b""): self.status, self.body, self.headers, self.will_close = st, body, {}, True
+    def read(self): return self.body
+class FakeConn:
+    def __init__(self, p): self.p, self.m = p, None
+    def request(self, m, t, body=None, headers=None): self.m = m; calls.append(m)
+    def getresponse(self):
+        if self.m == "PUT":
+            self.p.attempts += 1
+            if self.p.attempts == 1: raise http.client.RemoteDisconnected("dropped")
+            return FakeResp(412, b"PreconditionFailed")
+        return FakeResp(200, self.p.get_body)
+    def close(self): pass
+class FakeS3(sd.S3Client):
+    def __init__(self, b): super().__init__("bucket", "us-west-2", sd.CredentialProvider("us-west-2"), endpoint="http://127.0.0.1:1"); self.get_body, self.attempts = b, 0
+    def _get_conn(self, timeout): return FakeConn(self), False
+    def _drop_conn(self): pass
+FakeS3(b"exact-bytes").put_object("k", b"exact-bytes", "application/zstd", if_none_match=True); assert calls == ["PUT", "PUT", "GET"]
+try: FakeS3(b"different").put_object("k", b"exact-bytes", "application/zstd", if_none_match=True); raise AssertionError("expected conflict")
+except sd.S3ConflictError: pass
+ds = sd.DaemonState.__new__(sd.DaemonState); ds.lock = threading.Lock(); ds._pending_flushes = {"kq": {"key": "kq", "nextRetryAt": time.time() + 999}}; ds._flush_futures = {}; ds._flush_pool = ThreadPoolExecutor(max_workers=1); flushed = []
+def fake_run(pk):
+    flushed.append(pk)
+    with ds.lock: ds._pending_flushes.pop(pk, None); ds._flush_futures.pop(pk, None)
+ds._run_s3_writeback = fake_run; assert ds.drain_pending_uploads(timeout=5.0) == 0 and flushed == ["kq"]
 
-      // 412 HEAD-size dedup: object already present in S3 with identical size unpins cleanly.
-      const dedupPayload = Buffer.from("dedup-exact-bytes")
-      const locDedup = JSON.parse((await rawHttp({ port: sd.port, method: "POST", path: "/presign/upload/local?id=pod-mp-b1-dedup&compression=zstd&part=upper", headers: { "X-Sbx-Snapshot-Token": tok } })).body.toString()) as { key: string; cachePutUrl: string }
-      s3.objects.set(locDedup.key, dedupPayload)
-      expect((await fetch(locDedup.cachePutUrl, { method: "PUT", body: new Uint8Array(dedupPayload) })).status).toBe(200)
-      expect((await rawHttp({ port: sd.port, method: "POST", path: "/presign/upload/finish?id=pod-mp-b1-dedup&part=upper", headers: { "X-Sbx-Snapshot-Token": tok, "Content-Type": "application/json" }, body: JSON.stringify({ sizeBytes: dedupPayload.length, localFlushed: true }) })).status).toBe(200)
-      expect((await rawHttp({ port: sd.port, method: "POST", path: "/commit?id=pod-mp-b1-dedup&kind=base", headers: { "X-Sbx-Snapshot-Token": tok } })).status).toBe(200)
-      await waitUntil(async () => (await bc.head(locDedup.key)).headers.get("x-sbx-pinned") === "0", 3000, 25)
+# PR #98 staged writebacks, safe unpin guard, if-none-match 412 dedup, and 30d TTL
+assert sd.MAX_TTL_SECONDS == 30 * 86_400
+ds._commit_lock = threading.Lock(); ds._shutting_down = False
+ds._flush_futures = {}; ds._pending_flushes = {"k-staged": {"key": "k-staged", "staged": True, "nextRetryAt": 0.0}}
+ds._flush_pool = ThreadPoolExecutor(max_workers=1)
+assert ds.requeue_stalled_writebacks() == 0
+assert ds.is_writeback_pending("k-staged")
+assert not sd.DaemonState.safe_unpin_cache_blob(ds, "k-staged")
+ds._pending_flushes["k-staged"].pop("staged", None)
+unpinned_412 = []
+ds2 = sd.DaemonState.__new__(sd.DaemonState); ds2.lock = threading.Lock()
+ds2._pending_flushes = {"k-412": {"key": "k-412", "bucket": "b", "region": "us-west-2", "sizeBytes": 5}}
+ds2._flush_futures = {}; ds2._ckpt_locks_guard = threading.Lock(); ds2._ckpt_locks = {}; ds2.state_file = None
+class StubS3412:
+    def head_object(self, key): return 5
+ds2.get_s3 = lambda b, r: StubS3412()
+ds2._flush_blob_once = lambda item: (_ for _ in ()).throw(sd.S3ConflictError(409, "exists"))
+ds2.unpin_cache_blob = lambda key, kind="pending_s3": (unpinned_412.append((key, kind)), True)[1]
+ds2._run_s3_writeback("k-412")
+assert unpinned_412 == [("k-412", "pending_s3")] and "k-412" not in ds2._pending_flushes
 
-      // Shutdown drain respects configured drain_timeout_seconds and flushes cleanly.
-      const locDrain = JSON.parse((await rawHttp({ port: sd.port, method: "POST", path: "/presign/upload/local?id=pod-mp-b1-drain&compression=zstd&part=upper", headers: { "X-Sbx-Snapshot-Token": tok } })).body.toString()) as { key: string; cachePutUrl: string }
-      const drainBody = Buffer.from("flush-before-exit")
-      expect((await fetch(locDrain.cachePutUrl, { method: "PUT", body: new Uint8Array(drainBody) })).status).toBe(200)
-      expect((await rawHttp({ port: sd.port, method: "POST", path: "/commit?id=pod-mp-b1-drain&kind=base", headers: { "X-Sbx-Snapshot-Token": tok, "Content-Type": "application/json" }, body: JSON.stringify({ localFlushedKeys: [locDrain.key] }) })).status).toBe(200)
-      const tStop0 = Date.now()
-      expect(await stopProc(sd.proc)).toBe(0)
-      expect(Date.now() - tStop0).toBeLessThan(3500)
-      expect(s3.objects.get(locDrain.key)?.equals(drainBody)).toBe(true)
+# PR #98 follow-up: object_exists skips HEAD 403 refresh & CredentialProvider enforces force_cooldown
+fetches = [0]
+class CooldownCreds(sd.CredentialProvider):
+    def _fetch(self):
+        fetches[0] += 1
+        return f"ak{fetches[0]}", f"sk{fetches[0]}", f"tok{fetches[0]}", time.time() + 3600.0
+cc = CooldownCreds("us-west-2")
+assert cc.get_versioned()[3] == 1 and fetches[0] == 1
+assert cc.get_versioned(force_refresh=True, force_cooldown=60.0)[3] == 1 and fetches[0] == 1
+assert cc.get_versioned(force_refresh=True, force_cooldown=0.0)[3] == 2 and fetches[0] == 2
+head_calls = []
+class Head403Conn:
+    def request(self, m, t, body=None, headers=None): head_calls.append((m, t, headers.get("X-Amz-Security-Token")))
+    def getresponse(self): return FakeResp(403, b"")
+    def close(self): pass
+class Head403S3(sd.S3Client):
+    def __init__(self, creds): super().__init__("bucket", "us-west-2", creds, endpoint="http://127.0.0.1:1")
+    def _get_conn(self, timeout): return Head403Conn(), False
+    def _drop_conn(self): pass
+hs3 = Head403S3(cc)
+assert hs3.object_exists("snapshots/missing.json") is False
+assert len(head_calls) == 1 and fetches[0] == 2
+try: hs3.head_object("snapshots/missing.json"); raise AssertionError("expected 403")
+except sd.S3Error as e: assert e.status == 403
+assert len(head_calls) == 2 and fetches[0] == 2
+cc._last_fetch = time.monotonic() - 120.0
+try: hs3.head_object("snapshots/missing.json"); raise AssertionError("expected 403")
+except sd.S3Error as e: assert e.status == 403
+assert len(head_calls) == 4 and fetches[0] == 3
+
+# Terminating local blob-cache Pod watch & shutdown drain timeout cap
+class CacheH(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_HEAD(self): self.send_response(200); self.send_header("Content-Length", "12"); self.send_header("X-Sbx-Pinned", "pending_s3"); self.end_headers()
+    def do_DELETE(self): self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"{}")
+cache_srv = lib.ReusableThreadingHTTPServer(("127.0.0.1", 0), CacheH); threading.Thread(target=cache_srv.serve_forever, daemon=True).start()
+k8s_paths, watch_gate = [], threading.Event()
+class K8sH(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        k8s_paths.append(self.path); qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if qs.get("watch") == ["true"]:
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write((json.dumps({"type": "MODIFIED", "object": {"metadata": {"name": "bc-node1", "namespace": "sbx-system", "resourceVersion": "2", "deletionTimestamp": "2026-12-09T00:00:00Z"}, "spec": {"nodeName": "node-1"}, "status": {"podIP": "127.0.0.1", "phase": "Running", "containerStatuses": [{"ready": False}]}}}) + "\\n").encode()); self.wfile.flush()
+            watch_gate.wait(timeout=2.0); return
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write(json.dumps({"metadata": {"resourceVersion": "1"}, "items": [{"metadata": {"name": "bc-node1", "namespace": "sbx-system", "resourceVersion": "1"}, "spec": {"nodeName": "node-1"}, "status": {"podIP": "127.0.0.1", "phase": "Running", "containerStatuses": [{"ready": True}]}}]}).encode())
+k8s_srv = lib.ReusableThreadingHTTPServer(("127.0.0.1", 0), K8sH); threading.Thread(target=k8s_srv.serve_forever, daemon=True).start()
+stop_ev = threading.Event()
+try:
+    wcfg = {"region": "us-west-2", "node_name": "node-1", "hmac_key_file": sys.argv[4], "cache_key_file": sys.argv[3], "cache_url": f"http://198.51.100.10:{cache_srv.server_address[1]}", "k8s_watch": {"scheme": "http", "host": "127.0.0.1", "port": k8s_srv.server_address[1], "node_name": "node-1", "namespace": "sbx", "blob_cache_namespace": "sbx-system"}}
+    dw = sd.DaemonState(wcfg, sd.CredentialProvider("us-west-2"), lib.load_secret_key(wcfg, "hmac_key", "hmac_key_file"))
+    sd.start_k8s_pod_watch(dw, stop_ev, wcfg); dl = time.monotonic() + 3.0
+    while time.monotonic() < dl and dw._local_blob_cache_ip != "127.0.0.1": time.sleep(0.02)
+    assert any("sbx-system/pods" in p and "labelSelector=sbxctl.dev%2Frole%3Dblob-cache" in p for p in k8s_paths)
+    assert dw._local_blob_cache_ip == "127.0.0.1" and dw.sign_cache_url("PUT:pending_s3", "snapshots/s1.tar.zst").startswith(f"http://198.51.100.10:{cache_srv.server_address[1]}/blobs/")
+    assert dw.head_cache_blob("snapshots/s1.tar.zst", timeout=2.0) == (True, 12, "pending_s3")
+    dw.update_local_blob_cache_pod("DELETED", {"metadata": {"name": "bc-node1"}, "status": {"phase": "Succeeded"}})
+    assert dw._internal_cache_base_url() == f"http://198.51.100.10:{cache_srv.server_address[1]}"
+    obs = {}
+    class TimedDaemon(sd.DaemonState):
+        def wait_active_commits(self, timeout=30.0): obs["c"] = timeout; time.sleep(0.18); return 0
+        def drain_pending_uploads(self, timeout=110.0): obs["d"] = timeout; return 0
+    sd.DaemonState = TimedDaemon
+    cp, rp = os.path.join(sys.argv[2], "c.json"), os.path.join(sys.argv[2], "r.json")
+    json.dump({"listen": "127.0.0.1", "port": 0, "admin_listen": "127.0.0.1", "admin_port": 0, "hmac_key_file": sys.argv[4], "region": "us-west-2", "drain_timeout_seconds": 0.4, "ready_file": rp}, open(cp, "w"))
+    threading.Thread(target=lambda: ([time.sleep(0.01) for _ in range(100) if not os.path.exists(rp)], os.kill(os.getpid(), 15)), daemon=True).start()
+    sd.run_daemon(cp); assert 0.3 <= obs["c"] <= 0.41 and obs["d"] <= 0.25, obs
+finally: watch_gate.set(); stop_ev.set(); k8s_srv.shutdown(); cache_srv.shutdown()`,
+        { args: [GUEST_DIR, workDir, keyFile, hmacFile], env: { AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE", AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" } },
+      )
+      expect(r.status, r.stderr).toBe(0)
     },
   )
 })

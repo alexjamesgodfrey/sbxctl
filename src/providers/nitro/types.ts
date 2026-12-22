@@ -596,7 +596,6 @@ export interface SnapshotManifest {
   readonly dockerUnpackedBytes?: number
   readonly dockerOwner?: string
   readonly dockerDigest?: string
-  readonly nfsAbi?: string
   readonly sandbox?: string
   readonly createdAt: string
 }

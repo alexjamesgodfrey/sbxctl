@@ -111,11 +111,11 @@ export const fakeNitro = (): FakeNitro => {
     const snapMatch = /(?:^|\s)--snapshot\s+(\S+)/.exec(command)
     if (!snapMatch) return
     const snapId = snapMatch[1]!
-    const matchingSnapPut = [...stubs.proxyCalls].reverse().find((c) => c.op === "put" && c.target.port === 8081 && c.sessionId?.startsWith(`${podName}-`))
-    const payload = (matchingSnapPut?.body ?? {}) as Record<string, unknown>
-    const bucketName = String(payload.bucket ?? `sbx-snapshots-${account}-us-west-2`)
+    const matchingSession = [...stubs.sessions.entries()].reverse().find(([sid, s]) => sid.startsWith(`${podName}-`) && s.payload.bucket)
+    const bucketName = String(matchingSession?.[1].payload.bucket ?? `sbx-snapshots-${account}-us-west-2`)
     const bucketMap = state.s3Buckets.get(bucketName)
     if (!bucketMap) return
+    const payload = matchingSession?.[1].payload ?? {}
     const podObj = state.the("pod", podName)
     const bootLabel = String(podObj?.metadata?.labels?.["sbxctl.dev/boot"] ?? "")
     const dataKey = `snapshots/${snapId}.tar.zst`
@@ -128,9 +128,7 @@ export const fakeNitro = (): FakeNitro => {
       compression: "zstd", dataKey, sizeBytes,
       ...(isDelta && base ? { base: { id: base.id, dataKey: base.dataKey ?? base.data_key ?? `snapshots/${base.id}.tar.zst`, compression: base.compression ?? "zstd", sizeBytes: base.sizeBytes ?? base.size_bytes ?? 17 } } : {}),
       sandbox: payload.sandboxKey ?? payload.sandbox ?? podObj?.metadata?.labels?.["sbxctl.dev/sandbox"] ?? podName,
-      boot: bootLabel,
-      ...(typeof payload.nfsAbi === "string" ? { nfsAbi: payload.nfsAbi } : {}),
-      createdAt: new Date().toISOString(),
+      boot: bootLabel, createdAt: new Date().toISOString(),
     }
     if (isDelta && base) bucketMap.set(`refs/${base.id}/${snapId}`, "")
     bucketMap.set(dataKey, isDelta ? "delta-7" : "fake-zstd-archive")

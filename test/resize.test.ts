@@ -10,8 +10,8 @@ import { join } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit } from "effect"
 import type { CoreSettings, SandboxContext, SandboxPlugin, SandboxSpec } from "../src/core/plugin.ts"
 import { SandboxProvider, SbxError, type CreateRequest, type ProviderInstance } from "../src/core/provider.ts"
-import { nitroWith, SBX_NFS_ABI, setInProcessNitroScheduler } from "../src/providers/nitro/index.ts"
-import { BOOT, NFS_ABI, ROLE, RUNTIME_CFG_HASH, SANDBOX, STAGING_FOR } from "../src/providers/nitro/pods.ts"
+import { nitroWith, setInProcessNitroScheduler } from "../src/providers/nitro/index.ts"
+import { BOOT, ROLE, RUNTIME_CFG_HASH, SANDBOX, STAGING_FOR } from "../src/providers/nitro/pods.ts"
 import { NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
 import { AGENT_NONCE_ANN } from "../src/providers/nitro/types.ts"
 import { fileState } from "../src/state/file.ts"
@@ -460,7 +460,7 @@ describe("AWS Nitro pre-staging for resize", () => {
           memory: "8192Mi",
           ready: true,
           labels: { "sbxctl.dev/app": "sbx", [SANDBOX]: "sbx-app", [ROLE]: "sandbox", [BOOT]: "boot1" },
-          annotations: { "sbxctl.dev/shared-proxy": "1", [AGENT_NONCE_ANN]: "old-nonce", [NFS_ABI]: SBX_NFS_ABI },
+          annotations: { "sbxctl.dev/shared-proxy": "1", [AGENT_NONCE_ANN]: "old-nonce" },
         }),
       )
 
@@ -577,7 +577,7 @@ describe("AWS Nitro pre-staging for resize", () => {
           memory: "8192Mi",
           ready: true,
           labels: { "sbxctl.dev/app": "sbx", [SANDBOX]: "sbx-app", [ROLE]: "sandbox", [BOOT]: "boot1" },
-          annotations: { "sbxctl.dev/shared-proxy": "1", [AGENT_NONCE_ANN]: "old-nonce", [NFS_ABI]: SBX_NFS_ABI },
+          annotations: { "sbxctl.dev/shared-proxy": "1", [AGENT_NONCE_ANN]: "old-nonce" },
         }),
       )
       h.srv.pods.set(

@@ -4,12 +4,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::common::k8s_watch::{build_k8s_watch_config, RawK8sWatchConfig};
 use crate::common::{load_hmac_key, load_json_config, load_secret_text, mkdir_0700, non_empty_trim, random_hex};
-
-pub use crate::common::k8s_watch::K8sWatchConfig;
-#[cfg(test)]
-pub use crate::common::k8s_watch::default_k8s_watch;
 
 pub const DEFAULT_TTL_SECONDS: i64 = 86_400;
 pub const MAX_TTL_SECONDS: i64 = 30 * 86_400;
@@ -32,6 +27,38 @@ pub struct UpstreamOverride {
     pub tls: bool,
     #[serde(alias = "ca_file", alias = "caFile")]
     pub cafile: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RawK8sWatchConfig {
+    host: Option<String>,
+    port: Option<u16>,
+    scheme: Option<String>,
+    token: Option<String>,
+    #[serde(alias = "tokenFile")]
+    token_file: Option<String>,
+    #[serde(alias = "caFile")]
+    ca_file: Option<String>,
+    namespace: Option<String>,
+    #[serde(alias = "namespaceFile")]
+    namespace_file: Option<String>,
+    #[serde(alias = "nodeName")]
+    node_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct K8sWatchConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub scheme: String,
+    pub token: Option<String>,
+    pub token_file: String,
+    pub ca_file: String,
+    pub namespace: Option<String>,
+    pub namespace_file: String,
+    pub node_name: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -95,6 +122,21 @@ pub struct NodeProxyConfig {
     pub ready_file: Option<String>,
 }
 
+pub fn default_k8s_watch() -> K8sWatchConfig {
+    K8sWatchConfig {
+        enabled: false,
+        host: env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default().trim().to_string(),
+        port: env::var("KUBERNETES_SERVICE_PORT").ok().and_then(|s| s.trim().parse().ok()).filter(|&p| p > 0).unwrap_or(443),
+        scheme: "https".into(),
+        token: None,
+        token_file: "/var/run/secrets/kubernetes.io/serviceaccount/token".into(),
+        ca_file: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt".into(),
+        namespace: non_empty_trim(env::var("POD_NAMESPACE").ok().as_deref()),
+        namespace_file: "/var/run/secrets/kubernetes.io/serviceaccount/namespace".into(),
+        node_name: env::var("NODE_NAME").unwrap_or_default().trim().to_string(),
+    }
+}
+
 impl NodeProxyConfig {
     pub fn load(path: &str) -> Result<Self, String> {
         let raw: RawNodeProxyConfig = load_json_config(path)?;
@@ -108,7 +150,21 @@ impl NodeProxyConfig {
             .or_else(|| non_empty_trim(env_id.as_deref()))
             .unwrap_or_else(|| "/var/run/sbx-identity/token".into());
 
-        let k8s_watch = build_k8s_watch_config(raw.k8s_watch);
+        let (kw_raw, def_kw) = (raw.k8s_watch.unwrap_or_default(), default_k8s_watch());
+        let kw_host = non_empty_trim(kw_raw.host.as_deref()).unwrap_or(def_kw.host);
+        let kw_node = non_empty_trim(kw_raw.node_name.as_deref()).unwrap_or(def_kw.node_name);
+        let k8s_watch = K8sWatchConfig {
+            enabled: !kw_host.is_empty() && !kw_node.is_empty(),
+            host: kw_host,
+            port: kw_raw.port.filter(|&p| p > 0).unwrap_or(def_kw.port),
+            scheme: non_empty_trim(kw_raw.scheme.as_deref()).unwrap_or(def_kw.scheme).to_ascii_lowercase(),
+            token: non_empty_trim(kw_raw.token.as_deref()),
+            token_file: non_empty_trim(kw_raw.token_file.as_deref()).unwrap_or(def_kw.token_file),
+            ca_file: non_empty_trim(kw_raw.ca_file.as_deref()).unwrap_or(def_kw.ca_file),
+            namespace: non_empty_trim(kw_raw.namespace.as_deref()).or(def_kw.namespace),
+            namespace_file: non_empty_trim(kw_raw.namespace_file.as_deref()).unwrap_or(def_kw.namespace_file),
+            node_name: kw_node,
+        };
         let ca_dir = match non_empty_trim(raw.ca_dir.as_deref()) {
             Some(d) => PathBuf::from(d),
             None => {

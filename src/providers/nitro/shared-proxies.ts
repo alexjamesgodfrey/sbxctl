@@ -109,7 +109,6 @@ export interface PodRuntimeMeta {
   readonly baseSnapshotKey?: string
   readonly sharedProxy?: boolean
   readonly hasCustomSidecars?: boolean
-  readonly nfsAbi?: string
 }
 
 export const metaToRunning = (
@@ -129,7 +128,6 @@ export const metaToRunning = (
   ...(meta.baseSnapshotKey ? { baseSnapshotKey: meta.baseSnapshotKey } : {}),
   ...(meta.sharedProxy ? { sharedProxy: true } : {}),
   ...(meta.hasCustomSidecars ? { hasCustomSidecars: true } : {}),
-  ...(meta.nfsAbi ? { nfsAbi: meta.nfsAbi } : {}),
   companions: extra?.companions ?? ([] as ReadonlyArray<string>),
   ...(extra?.legacyDisk ? { legacyDisk: extra.legacyDisk } : {}),
   ...(extra?.bundleDelivered ? { bundleDelivered: true } : {}),
@@ -225,7 +223,6 @@ export const buildSnapshotSessionPayload = (opts: {
   readonly token: string
   readonly exitId: string
   readonly lifetimeSeconds: number
-  readonly nfsAbi?: string
   readonly restore?: SnapshotManifest
   readonly restoreLayers?: Readonly<Record<string, { readonly id?: string; readonly dataKey: string; readonly compression?: string; readonly sizeBytes?: number; readonly format?: SnapshotFormat; readonly tocSizeBytes?: number }>>
 }): Record<string, unknown> => {
@@ -248,7 +245,6 @@ export const buildSnapshotSessionPayload = (opts: {
     region: opts.region,
     token: opts.token,
     exitId: opts.exitId,
-    ...(opts.nfsAbi ? { nfsAbi: opts.nfsAbi } : {}),
     ttlSeconds: opts.lifetimeSeconds > 0 ? Math.min(opts.lifetimeSeconds, MAX_SESSION_TTL_SECONDS) : MAX_SESSION_TTL_SECONDS,
     ...(restoreBase ? { restoreBase } : {}),
     ...(restoreDelta ? { restoreDelta } : {}),
@@ -842,7 +838,6 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     readonly snapToken: string
     readonly exitId: string
     readonly lifetimeSeconds: number
-    readonly nfsAbi?: string
     readonly restore?: SnapshotManifest
     readonly registerSnapshot: boolean
     readonly registerNode: boolean
@@ -877,7 +872,6 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
           token: opts.snapToken,
           exitId: opts.exitId,
           lifetimeSeconds: opts.lifetimeSeconds,
-          ...(opts.nfsAbi ? { nfsAbi: opts.nfsAbi } : {}),
           ...(opts.restore ? { restore: opts.restore } : {}),
         })
       : null

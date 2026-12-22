@@ -207,6 +207,7 @@ export function buildNodePools(opts: {
   return pools
 }
 
+export const SNAPSHOT_PROXY_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-trixie"
 export const NODE_DAEMON_BIN = "/usr/local/bin/sbx-node-daemon"
 
 export type DaemonRole = "blob-cache" | "node-proxy" | "snapshot-proxy"
@@ -228,7 +229,7 @@ export function buildDaemonCommand(role: DaemonRole): string[] {
     case "node-proxy":
       return [NODE_DAEMON_BIN, "node-proxy", "/etc/sbx-node-proxy-cfg/config.json"]
     case "snapshot-proxy":
-      return [NODE_DAEMON_BIN, "snapshot-proxy", "/etc/sbx-snapshot-cfg/config.json"]
+      return ["python3", "/etc/sbx-snapshot-cfg/snapshot-daemon.py", "/etc/sbx-snapshot-cfg/config.json"]
   }
 }
 
