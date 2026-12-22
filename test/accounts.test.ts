@@ -4,7 +4,7 @@
  * allowed, and a profile that is open to some (`access.people`). A SQLite file is where it keeps
  * things, the issuer is a stand-in, and the real `sbx` runs each request.
  */
-import { createHmac } from "node:crypto"
+import { createHash, createHmac } from "node:crypto"
 import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -46,7 +46,7 @@ const CLI = resolve(import.meta.dir, "..", "src", "cli.ts")
 
 type Answer = { status: number; body: Record<string, any> }
 /** A control plane of its own: its config directory, its database, what it says, and a way to ask it. */
-const plane = async (name: string, options: { more?: string; people?: ReturnType<typeof peopleOf>; raw?: string; freshMs?: number; catalog?: (state: StateProvider) => StateProvider; settings?: Record<string, unknown>; self?: string[]; reads?: { staleMs?: number } } = {}) => {
+const plane = async (name: string, options: { more?: string; people?: ReturnType<typeof peopleOf>; raw?: string; freshMs?: number; catalog?: (state: StateProvider) => StateProvider; settings?: Record<string, unknown>; self?: string[]; reads?: { staleMs?: number }; runsDb?: string } = {}) => {
   const dir = join(TMP, name)
   mkdirSync(dir, { recursive: true })
   const file = join(dir, "config.toml")
@@ -60,7 +60,7 @@ const plane = async (name: string, options: { more?: string; people?: ReturnType
   if (options.raw !== undefined) await state.put(PEOPLE_KEY, options.raw)
   const said: string[] = []
   const start = async () =>
-    serve({ root: (await servedFileGate(tomlRoot(file), (line) => void said.push(line)))!, host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: options.self ?? [process.execPath, CLI], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: options.freshMs ?? 0, ...(options.reads ? { reads: options.reads } : {}), ...(options.catalog ? { catalog: options.catalog(state) } : {}), settingsCacheTtlMs: 0, telemetrySecret: SECRET })
+    serve({ root: (await servedFileGate(tomlRoot(file), (line) => void said.push(line)))!, host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: options.self ?? [process.execPath, CLI], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: options.freshMs ?? 0, ...(options.reads ? { reads: options.reads } : {}), ...(options.catalog ? { catalog: options.catalog(state) } : {}), settingsCacheTtlMs: 0, telemetrySecret: SECRET, ...(options.runsDb ? { runsDb: options.runsDb } : {}) })
   let running = await start()
   afterAll(() => running.stop())
   const url = () => `http://127.0.0.1:${running.server.port}`
@@ -773,6 +773,100 @@ describe("programs and delegated callers", () => {
       expect((await ask(headers, ["profile", "settings", "jobs", "--json"])).exit, who).toBe(0)
     }
   }, 60_000)
+})
+
+describe("a run and its key are the person's who made them", () => {
+  const OLD = "old@example.com"
+  const two = (more: Record<string, object> = {}) => peopleOf({ ada: { admin: true }, bo: { admin: true, emails: [BO, OLD] }, cy: {}, ...more })
+  /** What the record is once OLD was taken out of bo's, or given to someone. */
+  const without = (bo: object = {}, more: Record<string, object> = {}) => peopleOf({ ada: { admin: true }, bo: { admin: true, ...bo }, cy: {}, ...more })
+  const ENDPOINT = { endpoint: { enabled: true, command: "true", outputs: ["out"], concurrency: 1 } }
+
+  /** With an sbx that says who it runs for, and holds each `up` until told. */
+  const runs = async (name: string) => {
+    const [stub, log, go] = [join(TMP, `${name}.ts`), join(TMP, `${name}.log`), join(TMP, `${name}.go`)]
+    writeFileSync(stub, `import { appendFileSync, existsSync } from "node:fs"\nconst argv = process.argv.slice(2)\nif (argv.includes("up")) {\n  appendFileSync(${JSON.stringify(log)}, process.env.SBX_USER + " " + process.env.SBX_EMAIL + "\\n")\n  while (!existsSync(${JSON.stringify(go)})) await Bun.sleep(20)\n}\nif (argv.includes("run")) console.log("out aGk=")\nelse console.log("{}")\n`)
+    const p = await plane(name, { people: two(), self: [process.execPath, stub], runsDb: join(TMP, `${name}.sqlite`) })
+    await keepProfile(p.db, "jobs", ENDPOINT)
+    const token = `sbxrun_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`
+    const made = await p.call("PUT", "/v1/profiles/jobs/run-keys/ci", OLD, { sha256: createHash("sha256").update(token).digest("hex") })
+    expect(made, JSON.stringify(made.body)).toMatchObject({ status: 200, body: { enabled: true } })
+    const withKey = async (method: string, path = "", body?: unknown): Promise<Answer> => {
+      const answer = await fetch(`${p.url()}/v1/profiles/jobs/runs${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) })
+      return { status: answer.status, body: (await answer.json()) as Record<string, any> }
+    }
+    return { p, withKey, submit: (key: string) => withKey("POST", "", { key, input: {} }), release: () => writeFileSync(go, ""), began: async () => ((await Bun.file(log).exists()) ? (await Bun.file(log).text()).trim().split("\n") : []) }
+  }
+
+  test("a key still submits and reads when the email it was made with is taken out; a sign-in with it does not", async () => {
+    const r = await runs("key-email")
+    r.release()
+    expect((await r.submit("one")).status).toBe(202)
+    await keepPeople(r.p.db, without())
+    const next = await r.submit("two")
+    expect(next.status, JSON.stringify(next.body)).toBe(202)
+    expect(await until(async () => (await r.withKey("GET", `/${next.body.id}`)).body.status === "succeeded")).toBe(true)
+    expect((await r.withKey("GET")).body.runs.length).toBe(2)
+    expect((await r.began()).at(-1)).toBe(`bo ${BO}`)
+    expect((await r.p.call("GET", "/v1/me", OLD)).status).toBe(401)
+    expect((await r.p.call("POST", "/v1/profiles/jobs/runs", OLD, { key: "x", input: {} })).status).toBeGreaterThanOrEqual(400)
+  }, 60_000)
+
+  test("and is refused once the person is no admin, the profile is not open to them, or they are taken off", async () => {
+    const r = await runs("key-person")
+    const works = async () => (await r.withKey("GET")).status
+    expect(await works()).toBe(200)
+    await keepPeople(r.p.db, without({ admin: false }))
+    expect(await works()).toBe(401)
+    await keepPeople(r.p.db, without())
+    expect(await works()).toBe(200)
+    await keepProfile(r.p.db, "jobs", { ...ENDPOINT, access: { people: ["ada"] } })
+    expect(await works()).toBe(403)
+    await keepProfile(r.p.db, "jobs", ENDPOINT)
+    expect(await works()).toBe(200)
+    await keepPeople(r.p.db, without({ removed: { by: "ada", at: WHEN } }))
+    expect(await works()).toBe(403)
+  }, 60_000)
+
+  test("and is never someone else's who has the email since, whether its maker is there or not; one merged is who they are now", async () => {
+    const r = await runs("key-given")
+    r.release()
+    // Ada has it now, an admin too: what the key does is still Bo's.
+    const given = (bo: object = {}) => without(bo, { ada: { admin: true, emails: [ADA, OLD] } })
+    await keepPeople(r.p.db, given())
+    expect((await r.submit("one")).status).toBe(202)
+    expect(await until(async () => (await r.began()).length === 1)).toBe(true)
+    expect(await r.began()).toEqual([`bo ${BO}`])
+    await keepPeople(r.p.db, given({ removed: { by: "ada", at: WHEN } }))
+    expect((await r.withKey("GET")).status).toBe(403)
+    expect((await r.submit("two")).status).toBe(403)
+    // Bo merged into Dee, after that email went to Ada.
+    await keepPeople(r.p.db, peopleOf({ ada: { admin: true, emails: [ADA, OLD] }, dee: { admin: true, emails: ["dee@example.com", BO], formerly: ["bo"] } }))
+    expect((await r.submit("three")).status).toBe(202)
+    expect(await until(async () => (await r.began()).length === 2)).toBe(true)
+    expect((await r.began())[1]).toStartWith("dee ")
+  }, 60_000)
+
+  for (const [what, after, runsAs] of [
+    ["whose email was taken out runs as them", without(), `bo ${BO}`],
+    ["whose email is someone else's now runs as them", without({}, { ada: { admin: true, emails: [ADA, OLD] } }), `bo ${BO}`],
+    ["of someone taken off does not run, whoever has the email", without({ removed: { by: "ada", at: WHEN } }, { ada: { admin: true, emails: [ADA, OLD] } }), undefined],
+  ] as const) {
+    test(`a queued run ${what}`, async () => {
+      const r = await runs(`queued-${what.length}`)
+      // One of Ada's holds the only place; Bo's, signed in with the old email, waits for it.
+      expect((await r.p.call("POST", "/v1/profiles/jobs/runs", ADA, { key: "first", input: {} })).status).toBe(202)
+      expect(await until(async () => (await r.began()).length === 1)).toBe(true)
+      const waiting = await r.p.call("POST", "/v1/profiles/jobs/runs", OLD, { key: "second", input: {} })
+      expect(waiting.body.status).toBe("queued")
+      await keepPeople(r.p.db, after)
+      r.release()
+      const now = async () => (await r.p.call("GET", `/v1/profiles/jobs/runs/${waiting.body.id}`, ADA)).body.status
+      expect(await until(async () => ["succeeded", "failed"].includes(await now()), 15_000)).toBe(true)
+      expect(await now()).toBe(runsAs ? "succeeded" : "failed")
+      expect((await r.began()).slice(1)).toEqual(runsAs ? [runsAs] : [])
+    }, 60_000)
+  }
 })
 
 describe("the setup code, tried by many", () => {
