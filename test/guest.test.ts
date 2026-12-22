@@ -988,5 +988,64 @@ describe("stop.sh (core/guest/stop.sh)", () => {
     const third = spawnSync("bash", [join(noSync.runDir, "stop.sh"), "--no-sync"], { encoding: "utf8", env: noSync.env })
     expect({ status: third.status, stderr: third.stderr }).toEqual({ status: 0, stderr: "" })
     expect(third.stdout.trim().split("\n")).toEqual(["S:t3", "S:docker", "stopped"])
+
+    const rollback = setupStopDir()
+    writeFileSync(join(rollback.runDir, "stop.d", "20-probe.sh"), `echo "NO_SYNC=\${SBX_STOP_NO_SYNC:-unset} ROLLBACK=\${SBX_STOP_ROLLBACK:-unset}" > '${rollback.root}/probe'\n`, { mode: 0o700 })
+    const fourth = spawnSync("bash", [join(rollback.runDir, "stop.sh"), "--rollback"], { encoding: "utf8", env: rollback.env })
+    expect({ status: fourth.status, stderr: fourth.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(fourth.stdout.trim().split("\n")).toEqual(["S:t3", "S:probe", "S:docker", "stopped"])
+    expect(readFileSync(join(rollback.root, "probe"), "utf8").trim()).toBe("NO_SYNC=1 ROLLBACK=1")
+
+    const rollbackEnv = setupStopDir()
+    writeFileSync(join(rollbackEnv.runDir, "stop.d", "20-probe.sh"), `echo "NO_SYNC=\${SBX_STOP_NO_SYNC:-unset} ROLLBACK=\${SBX_STOP_ROLLBACK:-unset}" > '${rollbackEnv.root}/probe'\n`, { mode: 0o700 })
+    const fifth = spawnSync("bash", [join(rollbackEnv.runDir, "stop.sh")], { encoding: "utf8", env: { ...rollbackEnv.env, SBX_STOP_ROLLBACK: "1" } })
+    expect({ status: fifth.status, stderr: fifth.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(fifth.stdout.trim().split("\n")).toEqual(["S:t3", "S:probe", "S:docker", "stopped"])
+    expect(readFileSync(join(rollbackEnv.root, "probe"), "utf8").trim()).toBe("NO_SYNC=1 ROLLBACK=1")
+  })
+
+  test.skipIf(process.platform !== "linux")("t3, rex, and tailscale stop.sh ignore unreaped zombie processes and exit quickly", () => {
+    const py = `
+import os, subprocess, sys, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline:
+    with open(f"/proc/{pid}/stat") as f:
+        st = f.read().rsplit(") ", 1)[1].split()[0]
+    if st == "Z":
+        break
+    time.sleep(0.01)
+bin_dir = sys.argv[1]
+with open(os.path.join(bin_dir, "pgrep"), "w") as f:
+    f.write(f"#!/bin/sh\\necho {pid}\\n")
+os.chmod(os.path.join(bin_dir, "pgrep"), 0o755)
+with open(os.path.join(bin_dir, "pkill"), "w") as f:
+    f.write("#!/bin/sh\\nexit 0\\n")
+os.chmod(os.path.join(bin_dir, "pkill"), 0o755)
+with open(os.path.join(bin_dir, "tailscale"), "w") as f:
+    f.write("#!/bin/sh\\nexit 0\\n")
+os.chmod(os.path.join(bin_dir, "tailscale"), 0o755)
+env = dict(os.environ)
+env["PATH"] = bin_dir + ":" + env.get("PATH", "")
+env["SBX_T3_PIDFILE"] = os.path.join(bin_dir, "missing.pid")
+for script in sys.argv[2:]:
+    t0 = time.monotonic()
+    r = subprocess.run(["bash", script], env=env, capture_output=True, text=True, timeout=5)
+    dt = (time.monotonic() - t0) * 1000
+    assert r.returncode == 0, f"{script} exited {r.returncode}: {r.stderr}"
+    assert dt < 1000, f"{script} took {dt:.1f}ms on zombie pid {pid}"
+os.waitpid(pid, 0)
+`
+    const binDir = join(newRoot(), "bin")
+    mkdirSync(binDir, { recursive: true })
+    const scripts = [
+      join(import.meta.dir, "../src/plugins/t3/guest/stop.sh"),
+      join(import.meta.dir, "../src/plugins/rex/guest/stop.sh"),
+      join(import.meta.dir, "../src/plugins/tailscale/guest/stop.sh"),
+    ]
+    const res = spawnSync("python3", ["-c", py, binDir, ...scripts], { encoding: "utf8", timeout: 10_000 })
+    expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" })
   })
 })

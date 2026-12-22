@@ -3,7 +3,11 @@
 # Each step is timed in /var/log/sbx-stop.log. One stop at a time: when the broker and the
 # sandbox itself decide to sleep at the same moment, the second waits for the first and is done.
 NO_SYNC=0
-if [ "${SBX_STOP_NO_SYNC:-0}" = "1" ] || [ "${1:-}" = "--no-sync" ]; then
+if [ "${SBX_STOP_ROLLBACK:-0}" = "1" ] || [ "${1:-}" = "--rollback" ]; then
+  NO_SYNC=1
+  export SBX_STOP_NO_SYNC=1
+  export SBX_STOP_ROLLBACK=1
+elif [ "${SBX_STOP_NO_SYNC:-0}" = "1" ] || [ "${1:-}" = "--no-sync" ]; then
   NO_SYNC=1
   export SBX_STOP_NO_SYNC=1
 fi

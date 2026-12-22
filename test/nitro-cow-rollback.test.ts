@@ -593,9 +593,9 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
     const gs = makeLaunchSandbox(dir, "guest-stop", { stageRuntime: false })
     mkdirSync(join(gs.rootDir, "run", "sbx"), { recursive: true })
     const stopArgsLog = join(gs.base, "stop-args.log")
-    writeFileSync(join(gs.rootDir, "run", "sbx", "stop.sh"), `#!/usr/bin/env bash\necho "args=$* env=\${SBX_STOP_NO_SYNC:-0}" >> ${JSON.stringify(stopArgsLog)}\nexit 0\n`, { mode: 0o755 })
+    writeFileSync(join(gs.rootDir, "run", "sbx", "stop.sh"), `#!/usr/bin/env bash\necho "args=$* env=\${SBX_STOP_NO_SYNC:-0} rb=\${SBX_STOP_ROLLBACK:-0}" >> ${JSON.stringify(stopArgsLog)}\nexit 0\n`, { mode: 0o755 })
     expect((await runLaunchLib(scope, "_sbx_stop_guest_pids 999999", { rtDir: GUEST_DIR, env: gs.env, timeoutMs: 5000 })).status).toBe(0)
-    expect(readFileSync(stopArgsLog, "utf8").trim()).toBe("args=--no-sync env=1")
+    expect(readFileSync(stopArgsLog, "utf8").trim()).toBe("args=--no-sync env=1 rb=1")
 
     for (const tc of [
       { name: "ephemeral", diskMode: "ephemeral", rejectVolatile: false, disableEnv: false, expectVolatile: true, expectCalls: 1 },
@@ -651,5 +651,25 @@ assert srv._effective_claim_env()["FOO"] == "two"`,
     const inRes = await runCmd("bash", [LAUNCH_SH, "--in", "bash", "-c", `printf 'ok' > ${JSON.stringify(inOut)}`], { env: inSb.env, timeoutMs: 5000 })
     expect(inRes.status, inRes.stderr).toBe(0)
     expect(readFileSync(inOut, "utf8")).toBe("ok")
+  })
+
+  test.skipIf(!hasPython || process.platform !== "linux")("agent.py --stop-guest-pids respects SBX_STOP_GRACE_SECS on SIGTERM-ignoring process", async () => {
+    const dir = scope.mkTmpDir("sbx-stop-grace-")
+    const rootDir = join(dir, "root")
+    mkdirSync(rootDir, { recursive: true })
+    const py = `
+import os, subprocess, sys, time
+agent_py, root_dir = sys.argv[1], sys.argv[2]
+p = subprocess.Popen(["python3", "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
+env = dict(os.environ, SBX_STOP_GRACE_SECS="0.2", SBX_RUN_DIR=root_dir)
+t0 = time.monotonic()
+r = subprocess.run(["python3", agent_py, "--stop-guest-pids", root_dir, str(os.getpid()), "0", str(p.pid)], env=env, capture_output=True, text=True, timeout=5)
+dt = (time.monotonic() - t0) * 1000
+p.wait(timeout=2)
+assert r.returncode == 0, f"rc={r.returncode} err={r.stderr}"
+assert dt < 1500, f"expected <1500ms with SBX_STOP_GRACE_SECS=0.2, took {dt:.1f}ms"
+`
+    const res = await runCmd("python3", ["-c", py, join(GUEST_DIR, "agent.py"), rootDir], { timeoutMs: 8000 })
+    expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" })
   })
 })

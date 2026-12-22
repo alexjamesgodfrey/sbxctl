@@ -739,14 +739,19 @@ esac; }; }
 _sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { ( sleep "$1"; kill -TERM $$ 2>/dev/null || true ) & timeout_pid=$!; }; }
 
 _sbx_stop_guest_pids() {
-  local main_child="${1:-}" agent_py=""
+  local main_child="${1:-}" agent_py="" stop_rc=1
   if [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ]; then
     _sbx_enter
-    env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 timeout 5 "${ENTER[@]}" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || true
+    stop_rc=0
+    env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 SBX_STOP_ROLLBACK=1 timeout 5 "${ENTER[@]}" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || stop_rc=$?
   fi
   agent_py=$(_sbx_agent_py)
   if [ -d /proc ] && command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
-    SBX_RUN_DIR="$RUN_DIR" python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
+    if [ "$stop_rc" -eq 0 ]; then
+      SBX_RUN_DIR="$RUN_DIR" SBX_STOP_GRACE_SECS=0.5 python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
+    else
+      SBX_RUN_DIR="$RUN_DIR" python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
+    fi
   elif [ -n "$main_child" ]; then
     _sbx_kill_grace "$main_child" 40 0.05
   fi

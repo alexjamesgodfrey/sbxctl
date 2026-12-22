@@ -1710,7 +1710,11 @@ def _run_stop_guest_pids_cli(root_dir: str, self_pid: int, agent_pid: int, child
         with suppress(OSError):
             os.kill(p, signal.SIGTERM)
 
-    deadline, tries = time.monotonic() + 2.0, 0
+    try:
+        grace_s = max(0.1, min(10.0, float(os.environ.get("SBX_STOP_GRACE_SECS") or "2.0")))
+    except ValueError:
+        grace_s = 2.0
+    deadline, tries = time.monotonic() + grace_s, 0
     while time.monotonic() < deadline:
         if not alive(pids | find_guest_targets(root_real, exclude, child_pid=child_pid, root_ns_path=root_ns_path)):
             return
