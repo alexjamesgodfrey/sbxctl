@@ -12,3 +12,4 @@ alive_ts() {
 _max=200
 [ "${SBX_STOP_ROLLBACK:-0}" = "1" ] && _max=20
 for _ in $(seq 1 "$_max"); do alive_ts || break; sleep 0.05; done
+alive_ts && pkill -KILL -x tailscaled 2>/dev/null || true

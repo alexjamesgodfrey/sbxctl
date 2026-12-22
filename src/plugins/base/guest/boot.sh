@@ -6,7 +6,7 @@
 git config --global user.name >/dev/null || git config --global user.name "${SBX_GIT_NAME:-sbx}"
 git config --global user.email >/dev/null || git config --global user.email "${SBX_GIT_EMAIL:-sbx@localhost}"
 mkdir -p /var/lib/sbx
-wait_edge() { while [ -f /run/sbx/aws-edge-wait ]; do sleep 0.05; done; }
+wait_edge() { local n=1200; while [ -f /run/sbx/aws-edge-wait ] && [ "$n" -gt 0 ]; do n=$((n - 1)); sleep 0.05; done; }
 [ -f /run/sbx/cache-clone.sh ] && . /run/sbx/cache-clone.sh
 _sbx_clone_mode=${SBX_GIT_CLONE:-full}
 case "$_sbx_clone_mode" in

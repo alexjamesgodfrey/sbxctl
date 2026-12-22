@@ -9,9 +9,19 @@
 set -uo pipefail
 # The history that is still being fetched in the background: an image taken in the middle of it
 # would hold half a fetch.
-for _ in $(seq 1 900); do
-  [ -s /var/lib/sbx/unshallow-pending ] && pgrep -f 'git .*fetch' >/dev/null || break
-  sleep 1
+alive_git_fetch() {
+  local p line rest
+  for p in $(pgrep -f 'git .*fetch' 2>/dev/null); do
+    [ "$p" = "$$" ] && continue
+    IFS= read -r line < "/proc/$p/stat" 2>/dev/null || continue
+    rest="${line##*) }"
+    case "${rest%% *}" in ""|Z|X) ;; *) return 0 ;; esac
+  done
+  return 1
+}
+for _ in $(seq 1 4500); do
+  [ -s /var/lib/sbx/unshallow-pending ] && alive_git_fetch || break
+  sleep 0.2
 done
 # The commit author was whoever baked the image: each sandbox sets its own on its first boot.
 git config --global --unset-all user.name 2>/dev/null

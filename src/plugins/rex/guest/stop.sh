@@ -12,3 +12,4 @@ alive_rex() {
   return 1
 }
 for _ in $(seq 1 200); do alive_rex || break; sleep 0.05; done
+alive_rex && pkill -KILL -f 'rex server run' 2>/dev/null || true

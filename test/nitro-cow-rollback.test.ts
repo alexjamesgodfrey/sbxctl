@@ -672,4 +672,29 @@ assert dt < 1500, f"expected <1500ms with SBX_STOP_GRACE_SECS=0.2, took {dt:.1f}
     const res = await runCmd("python3", ["-c", py, join(GUEST_DIR, "agent.py"), rootDir], { timeoutMs: 8000 })
     expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" })
   })
+
+  test.skipIf(!hasPython || process.platform !== "linux")("_sbx_kill_grace ignores unreaped zombie PID and returns immediately", async () => {
+    const py = `
+import os, subprocess, sys, time
+launch_sh = sys.argv[1]
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline:
+    with open(f"/proc/{pid}/stat") as f:
+        if f.read().rsplit(") ", 1)[1].split()[0] == "Z":
+            break
+    time.sleep(0.01)
+env = dict(os.environ, SBX_LAUNCH_LIB_ONLY="1")
+t0 = time.monotonic()
+r = subprocess.run(["bash", "-c", f'. "{launch_sh}" && _sbx_kill_grace {pid} 40 0.05'], env=env, capture_output=True, text=True, timeout=5)
+dt = (time.monotonic() - t0) * 1000
+os.waitpid(pid, 0)
+assert r.returncode == 0, f"rc={r.returncode} err={r.stderr}"
+assert dt < 500, f"_sbx_kill_grace took {dt:.1f}ms on zombie pid {pid}"
+`
+    const res = await runCmd("python3", ["-c", py, LAUNCH_SH], { timeoutMs: 8000 })
+    expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" })
+  })
 })

@@ -237,14 +237,25 @@ _sbx_upload_snapshot() {
   "$layer_bin" "${args[@]}"
 }
 
+_sbx_proc_alive() {
+  local p="${1:-}" st rest
+  [ -n "$p" ] && [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ] && kill -0 "$p" 2>/dev/null || return 1
+  if [ -r "/proc/${p}/stat" ]; then
+    IFS= read -r st < "/proc/${p}/stat" 2>/dev/null || return 1
+    rest="${st##*) }"
+    case "${rest%% *}" in ""|Z|X) return 1 ;; esac
+  fi
+  return 0
+}
+
 _sbx_kill_grace() {
   local pid="${1:-}" max_tries="${2:-20}" interval="${3:-0.02}" tries=0
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
+  _sbx_proc_alive "$pid" || return 0
   kill -TERM "$pid" 2>/dev/null || true
-  while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt "$max_tries" ]; do
+  while _sbx_proc_alive "$pid" && [ "$tries" -lt "$max_tries" ]; do
     sleep "$interval"; tries=$((tries + 1))
   done
-  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  _sbx_proc_alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
 }
 
 _sbx_start_agent() {
@@ -478,7 +489,7 @@ _sbx_make_root_ns() {
     tries=0
     until [ -e "$made" ]; do
       tries=$((tries + 1))
-      if ! kill -0 "$holder" 2>/dev/null || [ "$tries" -gt 3000 ]; then
+      if ! _sbx_proc_alive "$holder" || [ "$tries" -gt 3000 ]; then
         kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
         rm -f "$made"; rmdir "$ROOT/run/.sbx-old-root" 2>/dev/null
         echo "the namespace was not made"; return 1

@@ -23,8 +23,18 @@ block_of() { rex block ls -s "$SESSION" 2>/dev/null | awk -v l="$1" 'NR>1 && $4=
 last_block() { rex block ls -s "$SESSION" 2>/dev/null | awk 'NR>1 {id=$2} END {print id}'; }
 has_session() { rex session ls 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$SESSION"; }
 busy() {  # the pane's shell has something running under it
-  local pid; pid=$(rex block call process -b "$1" 2>/dev/null | jq -r '.child.pid // empty')
-  [ -n "$pid" ] && pgrep -P "$pid" >/dev/null
+  local pid p line rest
+  pid=$(rex block call process -b "$1" 2>/dev/null | jq -r '.child.pid // empty')
+  [ -n "$pid" ] || return 1
+  for p in $(pgrep -P "$pid" 2>/dev/null); do
+    if [ -r "/proc/$p/stat" ]; then
+      IFS= read -r line < "/proc/$p/stat" 2>/dev/null || continue
+      rest="${line##*) }"
+      case "${rest%% *}" in ""|Z|X) continue ;; esac
+    fi
+    return 0
+  done
+  return 1
 }
 
 if [ "$MODE" = stop ]; then
@@ -33,11 +43,11 @@ if [ "$MODE" = stop ]; then
     b=$(block_of "$label")
     [ -n "$b" ] && busy "$b" && rex send -b "$b" $'\003' && sent+=("$b") && echo "[panes] $label: sent Ctrl-C"
   done < <(jq -r '.[].label' /run/sbx/panes.json)
-  for _ in $(seq 1 75); do
+  for _ in $(seq 1 300); do
     left=0
     for b in "${sent[@]:-}"; do [ -n "$b" ] && busy "$b" && left=1; done
     [ "$left" = 0 ] && break
-    sleep 0.2
+    sleep 0.05
   done
   echo "[panes] stopped"
   exit 0

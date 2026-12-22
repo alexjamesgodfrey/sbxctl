@@ -38,18 +38,30 @@ limit=${SBX_START_TIMEOUT_SECONDS:-0}
 # In a session of its own, so that the command and everything it started can be ended together.
 setsid bash -lc "$SBX_START_COMMAND" >"$log" 2>&1 </dev/null &
 child=$!
-timed=false
-while kill -0 "$child" 2>/dev/null; do
-  if [ "$limit" -gt 0 ] && [ $(( $(date +%s) - started )) -ge "$limit" ]; then
-    timed=true
-    echo "[sbx] the start command ran for more than $(( limit / 60 )) minutes: ending it" >> "$log"
-    kill -TERM -- "-$child" 2>/dev/null
-    for _ in $(seq 20); do kill -0 "$child" 2>/dev/null || break; sleep 1; done
-    kill -KILL -- "-$child" 2>/dev/null
-    break
+pid_alive() {
+  local p="${1:-}" st rest
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+  if [ -r "/proc/${p}/stat" ]; then
+    IFS= read -r st < "/proc/${p}/stat" 2>/dev/null || return 1
+    rest="${st##*) }"
+    case "${rest%% *}" in ""|Z|X) return 1 ;; esac
   fi
-  sleep 2
-done
+  return 0
+}
+timed=false
+if [ "$limit" -gt 0 ]; then
+  while pid_alive "$child"; do
+    if [ $(( $(date +%s) - started )) -ge "$limit" ]; then
+      timed=true
+      echo "[sbx] the start command ran for more than $(( limit / 60 )) minutes: ending it" >> "$log"
+      kill -TERM -- "-$child" 2>/dev/null
+      for _ in $(seq 200); do pid_alive "$child" || break; sleep 0.1; done
+      kill -KILL -- "-$child" 2>/dev/null
+      break
+    fi
+    sleep 0.2
+  done
+fi
 wait "$child"
 rc=$?
 [ "$timed" = true ] && rc=124
@@ -62,10 +74,10 @@ rm -f /run/sbx/start/pid
 [ "$unattended" = true ] || exit 0
 
 # Wait for the result to be stored outside, by whatever acts on the schedules (`sbx wake --due`).
-for _ in $(seq $(( ${SBX_START_COLLECT_SECONDS:-180} / 2 ))); do
+for _ in $(seq $(( ${SBX_START_COLLECT_SECONDS:-180} * 5 ))); do
   [ "$(cat /run/sbx/start/collected 2>/dev/null)" = "$run" ] && break
   [ -e /run/sbx/stopping ] && exit 0
-  sleep 2
+  sleep 0.2
 done
 [ -e /run/sbx/stopping ] && exit 0
 

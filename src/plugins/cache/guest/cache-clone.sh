@@ -29,7 +29,7 @@ if [ "${SBX_CACHE_GIT_MIRRORS:-0}" = 1 ] && [ -n "${SBX_GIT_MIRROR_DIR:-}" ] && 
     mirror=$(_cache_mirror_of "$url")
     [ -n "$mirror" ] || return 0
     # As for any clone: the edge sidecar that holds the credentials may still be coming up.
-    while [ -f /run/sbx/aws-edge-wait ]; do sleep 0.05; done
+    local _ew=1200; while [ -f /run/sbx/aws-edge-wait ] && [ "$_ew" -gt 0 ]; do _ew=$((_ew - 1)); sleep 0.05; done
     state cloning
     echo "[sbx] cloning $url with the mirror $mirror"
     mkdir -p /var/lib/sbx "$(dirname "$dir")"

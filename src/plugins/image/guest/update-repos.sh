@@ -29,7 +29,7 @@ for d in $(printf '%s\n' "${SBX_WORKDIR:-}" ${SBX_REPO_DIRS:-} | awk 'NF && !see
         exit 0
       fi
     fi
-    while [ -f /run/sbx/aws-edge-wait ]; do sleep 0.01; done
+    _ew=6000; while [ -f /run/sbx/aws-edge-wait ] && [ "$_ew" -gt 0 ]; do _ew=$((_ew - 1)); sleep 0.01; done
     state "updating ${_repo_name}"
     _git_opts=(-c protocol.version=2)
     if [ -n "$_gh_hdr" ]; then
