@@ -187,7 +187,7 @@ sbx up api-1 -p api --no-open --json
 - `--like P` copies everything `P` has over [defaults] (its repo, plugins turned on or off, its
   AWS role, its secrets' names); what you give goes over that. Read `--dry-run`'s `sections`.
 - A setting that names credentials or a secret, or where one is sent (`github.secret`,
-  `aws.role_arn`, `models.*`, `egress.*`, ...), and `[auth]` (who may use it) are only an admin's
+  `aws.role_arn`, `models.*`, `egress.*`, ...), and `access.people` (who may use it) are only an admin's
   to give: for anyone else the command fails and says which. Say that to the person; do not look
   for another way to get it in. `admin` in `sbx whoami --json` says whether the person is one. A
   secret it names is not looked for when the profile is made: `sbx secret has NAME --team -p
@@ -196,21 +196,32 @@ sbx up api-1 -p api --no-open --json
   "profile"`), rename it with `sbx profile rename NAME NEW_NAME` (once it has no sandboxes), and
   remove it with `sbx profile rm`; `sbx profile history NAME --json` has who made and changed it.
 
-Who may sign in is kept there too: `sbx team ls --json`. Letting someone in (`sbx team add
-EMAIL`), making them an admin (`--admin`), taking them out (`sbx team rm EMAIL`) or making two
-names one person (`sbx team merge EMAIL --into NAME`, `--dry-run` first) is only ever what the
-person asked for, and only an admin's.
+Its people are kept there too, and nowhere else: `sbx team ls --json`. Each is one person, with a
+name (what sandboxes call them) and every email they sign in with. Letting someone in (`sbx team
+add EMAIL`), another email of someone who is there (`sbx team email add NAME EMAIL`), making them
+an admin (`sbx team change NAME --admin`), taking them off (`sbx team rm NAME`), making two people
+there one (`sbx team merge NAME --into NAME`, `--dry-run` first) or letting in a whole domain
+(`sbx team domain example.com`) is only ever what the person asked for, and only an admin's. No
+config file names anyone. A new control plane has no one: whoever runs it signs in with the setup
+code from its log (`sbx login URL --setup-code-stdin`), which is theirs to do and never yours.
+
+**Who may use a profile.** Everyone on the team, unless it says who:
+`sbx profile set NAME access.people '["ada", "bo"]'` (names from `sbx team ls`), an admin's, and only
+when the person asks; `sbx profile unset NAME access.people` opens it to everyone again. Someone
+who is not among them is told there is no such profile; an admin who is not sees that it is open to
+others (`sbx profile ls`: `notOpen`), may change its settings and does not use it. Their
+sandboxes there are not woken by a schedule any more, and stay.
 
 The settings every profile there is on are kept there as well, the team's settings: `sbx team
 settings --json` lists them and says where each comes from. The control plane's own config file
 says only where they are kept (`[defaults.state]`) and how people sign in (`[defaults.auth]`
-provider, issuer, client_id and its first admins). An admin changes one with `sbx team set
+provider, issuer and client_id). An admin changes one with `sbx team set
 SECTION.KEY VALUE` and takes one out with `sbx team unset SECTION.KEY`; `sbx team history --json`
-has who changed what. Change one only when the person asked for that change: it is every
-profile's. A control plane does not start while its file says more than that. A new one starts
-from that alone, with no team settings, and signs its first admins in: one of them puts the
-settings there, `sbx team settings import FILE` (a config file's settings, people and profiles)
-or `sbx team set` one at a time. Do that only when the person asks.
+has who changed what, the people too. Change one only when the person asked for that change: it is
+every profile's. A control plane does not start while its file says more than that. A new one
+starts from that alone, with no team settings: an admin puts them there, `sbx team settings import
+FILE` (a config file's settings and profiles) or `sbx team set` one at a time. Do that only when
+the person asks.
 
 **Each person's AWS roles.** With `aws_roles.scopes` in the team's settings, the control plane
 makes every person of the team their own AWS roles (`<path><person>.<scope>`), trusting only its
@@ -223,14 +234,16 @@ the control plane's deployment's. `sbx team settings --json` says under `awsRole
 and what IAM refused, and `sbx doctor` says so for a profile that takes one.
 
 What a team setting can be: any setting a profile has, its credentials and where a secret is
-sent included (only an admin changes one). Not `[auth]` (the file's, and `sbx team add`),
+sent included (only an admin changes one). Not `[auth]` (the file's: who people are is `sbx team`), `[access]` (a profile's),
 `[state]`, `[control]`, `[plugin_policy]`, `[cron]` or `locked`. The command says why.
 
 A program that has a sign-in reaches the same as HTTP: `GET /v1/profiles`, `POST /v1/profiles`
 (`{ name, provider, repo, like, settings, dryRun }`), `GET`, `PATCH` (`{ set: { "section.key":
 value }, unset: [...] }`) and `DELETE /v1/profiles/NAME`, `GET /v1/profiles/NAME/history`,
-`GET /v1/team`, `POST /v1/team` (`{ email, admin, name }`), `PUT` and `DELETE /v1/team/EMAIL`;
-the team's settings are the operations `team_settings`, `team_set`, `team_unset`, `team_history`
+`GET /v1/team`, `POST /v1/team` (`{ email, name, admin }`), `PUT` (`{ admin }`) and `DELETE
+/v1/team/NAME`, `POST /v1/team/NAME/emails` (`{ email }`), `DELETE /v1/team/emails/EMAIL`, `POST
+/v1/team/NAME/merge` (`{ into, dryRun }`); the domain is the operation `team_domain`, and the
+team's settings are the operations `team_settings`, `team_set`, `team_unset`, `team_history`
 and `team_settings_import`.
 Each answers with the document the command prints, or `{ error }`.
 

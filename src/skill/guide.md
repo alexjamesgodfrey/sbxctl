@@ -11,12 +11,10 @@ read or change its configuration.
 - **The broker host** is where `sbx` runs with config and credentials. Inside a sandbox, `/run/sbx/guest.json` exists and the smaller guest `sbx` manages that sandbox; read `sbx skill show commands`, "Inside a sandbox", before running commands there.
 - **A control plane** is an `sbx` that runs where a team's credentials are (`sbx serve`), for a
   profile that names it (`control.url` in `sbx profile settings NAME --json`; its `provider` in
-  `sbx profile ls --json` then ends with "through https://..."). The person's machine holds none
-  of the provider's credentials, only a sign-in to the control plane (`sbx login`, which is the
-  person's to run). You use such a profile with the same commands: the control plane makes, wakes
-  and removes the sandboxes as the person who is signed in, and this machine keeps its own half
-  (its ssh host entry, its apps). Its sandboxes are everyone's who may use it, as in a shared
-  profile. What differs through one (no `sbx preview`; secrets and team settings an admin's):
+  `sbx profile ls --json` then ends with "through https://..."). Their machine has none
+  of its credentials, only a sign-in to it (`sbx login`, the person's to run). The
+  commands are the same: the control plane makes, wakes and removes them as whoever is
+  signed in, and this machine keeps its half (ssh host entry, apps). What differs through one (no `sbx preview`; secrets and team settings an admin's):
   `sbx skill show profiles`, "A profile that has a control plane".
 - **Credentials are never inside a sandbox.** Tokens are added to requests outside it. Do not copy
   a token into a sandbox, a config file or a command line. The one login that is ever inside is
@@ -79,7 +77,7 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    run it, and never ask for or handle their token. When a command fails with `not signed in` or
    `your sign-in has expired`, tell the person to run `sbx login` and stop. `sbx whoami --json`
    only reads who the control plane takes them to be. Do not set `SBX_CONTROL=off` to get around
-   a control plane, and do not change a profile's `control.url` or `[auth]` unless the person
+   a control plane, and do not change `control.url`, `[auth]` or `access.people` unless the person
    asks: they decide whose credentials are used and who may use the profile. `sbx serve` runs
    until it is stopped, like `sbx doorman`: not for a task.
 11. **Run `sbx skill setup` and `sbx skill remove` only when the person asked for it.** They write
@@ -170,7 +168,8 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | check; paths; import (`sbx skill show profiles`); AWS profile |
 | `sbx doctor` | is the profile ready: credentials, and what each plugin needs |
 | `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME`, `sbx secret migrate` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |
-| `sbx team ls`, `sbx team add`, `sbx team rm`, `sbx team merge`, `sbx team settings`, `sbx team settings import`, `sbx team set`, `sbx team unset`, `sbx team history` | a control plane's people and settings: an admin's |
+| `sbx team ls`, `sbx team add`, `sbx team change`, `sbx team rm`, `sbx team email add`, `sbx team email rm`, `sbx team merge`, `sbx team domain`, `sbx team settings`, `sbx team settings import`, `sbx team set`, `sbx team unset`, `sbx team history` | a control plane's people and settings: an admin's |
+| `sbx team recover`, `sbx team convert` | on its machine: never yours |
 | `sbx state setup`, `sbx cron setup`, `sbx cron status`, `sbx cron rm` | a shared profile's setup in the team's account. Only `cron status` is yours unasked |
 | `sbx whoami`, `sbx login`, `sbx logout` | the sign-in to a control plane. `login` is the person's (rule 10) |
 | `sbx trust` | use a repo's own config. The person's decision, never yours (rule 6) |

@@ -592,9 +592,8 @@ What the edge does for it, on every boot:
    a JWT signed with EdDSA by the control plane, `iss` the control plane's issuer, `sub`
    `sbx:<person>:<profile>/<sandbox>` (the sandbox's maker: a sandbox acts as its maker only, since
    everyone in it has sudo and nothing there tells people apart), `aud` the exchange's audience, and `sbx_person`, `sbx_profile`, `sbx_sandbox`,
-   `sbx_boot`, and `sbx_emails`: the addresses the profile's `[auth]` names by themselves (`allow`,
-   `admins`, `people`) that are that person's, lowercased; no domain or pattern, and left out when there
-   are none. A service can require that whoever trusts the subject signed in with one of them. The service checks it with `<issuer>/.well-known/openid-configuration` and
+   `sbx_boot`, and `sbx_emails`: every email the person signs in to the control plane with, as its team
+   has them (`sbx team ls`), lowercased. A service can require that whoever trusts the subject signed in with one of them. The service checks it with `<issuer>/.well-known/openid-configuration` and
    `/.well-known/jwks.json`.
 
    A sandbox made for a delegator (a service the profile trusts with `[auth.delegators.NAME]`, which
@@ -1482,9 +1481,10 @@ Rules it has to keep:
 - **`verify` takes nothing on trust.** A token is someone's only when it was made for this profile's
   control plane: the OpenID Connect one takes the issuer's ID token made out to its own client, and
   never an access token alone, which another client of the same issuer could have been given.
-- **Who may use the profile is the profile's to say.** An issuer signs in anyone it knows. The
-  provider is given the list (`allow`, `allow_domain`, `admins`) and refuses everyone else, in words
-  that tell them who to ask.
+- **Who may use the profile is not the issuer's to say.** An issuer signs in anyone it knows. The
+  built-in provider is given the control plane's people (`sbx team`) and whom the profile is open to
+  (`access.people`), and refuses everyone else, in words that tell them who to ask. One of your own
+  has its own list, as `allow` here.
 - **`person` is a name an account in a sandbox can have** (lowercase letters, digits, dashes and
   underscores; not `root`): it is what `SBX_USER` is for every command the control plane runs for
   them, their account inside sandboxes, and the owner of what they make. `personOf(email)` makes
