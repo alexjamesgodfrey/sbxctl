@@ -8,7 +8,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { keepPeople, peopleOf } from "./people.ts"
+import { keepPeople, keepProfile, peopleOf } from "./people.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-control-profiles-")))
 const CONFIG = join(TMP, "config")
@@ -304,9 +304,9 @@ describe("per-profile external plugins on a control plane", () => {
       `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n` +
       `[defaults.plugin_policy]\nenabled = true\nallow_domains = ["local"]\n` +
       `[defaults.plugins.optin]\nsource = ${JSON.stringify(optinDir)}\nenabled = false\n` +
-      `[profiles.teamprof.sandbox]\nrepo = "acme/teamprof"\n`,
+      "",
   )
-  const mainPeople = keepPeople(join(PLUG_TMP, "main.db"), peopleOf({ ada: { admin: true }, bo: {} }))
+  const mainPeople = Promise.all([keepPeople(join(PLUG_TMP, "main.db"), peopleOf({ ada: { admin: true }, bo: {} })), keepProfile(join(PLUG_TMP, "main.db"), "teamprof", { sandbox: { repo: "acme/teamprof" } })])
   const mainPlane = serve({
     root: tomlRoot(MAIN_CFG),
     host: "127.0.0.1",
@@ -452,23 +452,23 @@ describe("per-profile external plugins on a control plane", () => {
     expect(unknown.stderr).toContain('unknown command "no-such-thing"')
   }, 60_000)
 
-  test("file-defined profiles accept admin team plugin overrides, refuse non-admins, and allow unset", async () => {
+  test("a profile takes a plugin from its maker, refuses it from anyone else, and gives it back", async () => {
     const nonAdminTeam = await mainCall("PATCH", "/v1/profiles/teamprof", "bo@example.com", { team: true, set: { "plugins.extra": { source: extraDir } } })
     expect(nonAdminTeam.status).toBe(403)
     const nonAdminOwn = await mainCall("PATCH", "/v1/profiles/teamprof", "bo@example.com", { set: { "plugins.extra": { source: extraDir } } })
-    expect(nonAdminOwn.status).toBe(400)
-    expect(nonAdminOwn.body.error).toContain("is the team's")
+    expect(nonAdminOwn.status).toBe(403)
+    expect(nonAdminOwn.body.error).toContain("made by ada")
 
     const adminSet = await mainCall("PATCH", "/v1/profiles/teamprof", "ada@example.com", { team: true, set: { "plugins.extra": { source: extraDir } } })
     expect(adminSet.status, JSON.stringify(adminSet.body)).toBe(200)
-    expect(adminSet.body.changes[0]).toMatchObject({ setting: "plugins.extra", layer: "team" })
+    expect(adminSet.body.changes[0]).toMatchObject({ setting: "plugins.extra", layer: "profile" })
 
     const cmds = await mainCall("GET", "/v1/commands?profile=teamprof", "bo@example.com")
     expect(cmds.body.pluginCommands.map((c: { name: string }) => c.name)).toContain("external ping-extra")
 
     const ls = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "teamprof", argv: ["plugin", "ls", "--json"] })
     expect(ls.body.exit, ls.body.stderr).toBe(0)
-    expect(ls.body.document.plugins).toEqual(expect.arrayContaining([expect.objectContaining({ name: "extra", enabled: true, pluginId: "extra", from: "team (control plane)" })]))
+    expect(ls.body.document.plugins).toEqual(expect.arrayContaining([expect.objectContaining({ name: "extra", enabled: true, pluginId: "extra", from: "profile (control plane)" })]))
 
     const plan = await mainCall("POST", "/v1/call", "bo@example.com", { profile: "teamprof", argv: ["plan", "demo", "--json"] })
     expect(plan.body.exit, plan.body.stderr).toBe(0)
@@ -532,9 +532,10 @@ describe("per-profile external plugins on a control plane", () => {
       `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
         `[defaults.state]\nprovider = "file"\npath = "${join(PLUG_TMP, "off.db")}"\n` +
         `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n` +
-        `[defaults.plugin_policy]\nenabled = false\n[profiles.teamprof.sandbox]\nrepo = "acme/t"\n`,
+        `[defaults.plugin_policy]\nenabled = false\n`,
     )
     await keepPeople(join(PLUG_TMP, "off.db"), peopleOf({ ada: { admin: true } }))
+    await keepProfile(join(PLUG_TMP, "off.db"), "teamprof", { sandbox: { repo: "acme/t" } })
     const offPlane = serve({ root: tomlRoot(offCfg), host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, settingsCacheTtlMs: 0, freshMs: 0 })
     try {
       const offCall = makeApi(offPlane.server.port)

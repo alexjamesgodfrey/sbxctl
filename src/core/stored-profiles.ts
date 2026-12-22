@@ -3,7 +3,7 @@
  * who sign in to it: no file is edited and nothing is deployed. The control plane keeps them in
  * the state provider of its configuration's [defaults] (`profile/<name>`), as the sections a
  * `[profiles.<name>]` of its config.toml would have, so that each is a profile like any written
- * in the file: on the file's [defaults], with the team's settings and each person's own over it.
+ * in the file: on the team's settings, with each person's own over it.
  *
  * What one may hold:
  *   - never: where things are kept ([state]), where machines send their commands ([control]), and

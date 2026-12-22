@@ -671,22 +671,18 @@ What changes with it:
   separate sandboxes for that.
 - **All of them in one store, if you like** ([below](#sandbox-secrets-in-one-store)).
 - **Settings change on the control plane, with no file edited and nothing deployed.** `sbx profile
-  set NAME SECTION.KEY VALUE`, for a profile that comes from a control plane, is kept there in the
-  profile's `[state]`. What is a person's own (their model proxy, their apps, their commit author)
-  is kept for them alone. An admin's change to anything else is the team's, for everyone, over the
-  file: `sbx profile set app sandbox.cpu 8`, `sbx profile set app provider nitro`,
-  `sbx profile set app codex.enabled false`; `unset` gives the file's value back. `--team` makes
-  an admin's change to a person's own setting the team's as well (`--team git.name ...`: the
-  default for those who set none of their own). The layers, each over the last: built in, the
-  file's `[defaults]`, its `[profiles.NAME]`, the team's kept on the control plane, a person's own.
-  `sbx profile settings NAME` says which each value comes from ("team (control plane)" for the
-  team's), and `sbx profile history NAME` lists every change admins made there, newest first, with
-  who made it. What decides who gets in, where things are kept and which credentials and secrets
-  are used (`[auth]`, `[state]`, `[secrets]`, `[cron]`, `[knowledge]`, `[control]`, the provider's
-  own credentials, a provider secret's name and the addresses one is sent to) stays the file's:
-  changed from a sign-in, it could lock everyone out or send a secret elsewhere.
+  set NAME SECTION.KEY VALUE` keeps what is a person's own (their model proxy, their apps, their
+  commit author) for them alone; anything else is the profile's, for everyone, and its maker's or an
+  admin's to change: `sbx profile set app sandbox.cpu 8`, `sbx profile set app codex.enabled false`;
+  `unset` gives the team's value back. `--team` sets one of the settings that are otherwise each
+  person's own for everyone (`--team git.name ...`: the default for those who set none). The layers,
+  each over the last: built in, the team's settings (`sbx team set`, below), the profile's, a
+  person's own. `sbx profile settings NAME` says which each value comes from, and `sbx profile
+  history NAME` lists every change, newest first, with who made it. Which credentials and secrets a
+  profile uses, and the addresses one is sent to, only an admin sets; how people sign in and where
+  things are kept is in the control plane's own file alone.
 - **Profiles and people are made on it, too.** `sbx profile add api --control --repo acme/api`
-  makes a profile for everyone signed in to the control plane, on its file's `[defaults]` (its
+  makes a profile for everyone signed in to the control plane, on the team's settings (its
   provider, credentials and plugins) with what is given over them, kept in `[defaults.state]`:
   nothing is deployed, and every machine signed in to it has the profile from its next command.
   `--like web` starts from another profile, `--set SECTION.KEY=VALUE` and `--settings FILE` (TOML

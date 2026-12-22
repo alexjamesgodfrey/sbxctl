@@ -506,14 +506,12 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   used and who gets in: change them only when the person asks, and never let anyone in on your own
   (`sbx team add`, `team email add`, `team domain`, `access.people`). The sign-in itself is the person's (`sbx login`): you never run it, and never handle a token. In a
   repo's config either section makes the config trusted only as it is, so say that.
-- **The team's settings on a control plane.** For a profile from a control plane, an admin's
-  `sbx profile set` changes the team's settings for everyone, with no file edited: do that only
-  when the person asks for a change for the team, and say that it is everyone's.
-  `sbx profile settings NAME --json` shows such a value with `from: "team (control plane)"`, and
-  `sbx profile history NAME` lists every such change. `locked`, `[auth]`, `[state]`, `[secrets]`, `[cron]`,
-  `[knowledge]`, `[control]`, the provider's credentials and the names of provider secrets are not
-  changed this way: only in the control plane's config file (for a profile made on the control
-  plane, an admin may set `locked`). Nor is `control.sandbox_url` changed this way. The databases
+- **A profile's settings on a control plane.** `sbx profile set` there changes the person's own
+  setting, or, for one that is not theirs alone, the profile for everyone (its maker and the admins
+  may): do that only when the person asks for it, and say that it is everyone's. `sbx profile
+  history NAME` lists every such change. The provider's credentials, the names of provider secrets,
+  `[secrets]`, `[knowledge]`, `[cron]` and `locked` are only an admin's to set, and `[state]`,
+  `[control]` and `[plugin_policy]` are the control plane's own. The databases
   of telemetry and of a `"sql"` sessions store (`SBX_TELEMETRY_DATABASE_URL`,
   `SBX_SESSIONS_DATABASE_URL`, `_FILE`, `_SECRET`, or `sbx serve --telemetry-db` / `--sessions-db`) are set on the control plane host itself, never
   in `config.toml` or inside sandboxes.

@@ -7,7 +7,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { keepPeople, peopleOf } from "./people.ts"
+import { keepPeople, keepProfile, keepSettings, peopleOf } from "./people.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-team-db-")))
 const CONFIG = join(TMP, "config")
@@ -24,7 +24,7 @@ Object.assign(process.env, { SBX_CONFIG_DIR: CONFIG, SBX_STATE_DIR: join(TMP, "s
 delete process.env.SBX_SERVED
 delete process.env.SBX_STORED_PROFILES
 
-const { beyondBootstrap, bootstrapOf, splitFile, teamDefaultRefusal, profileDefaultsOf } = await import("../src/core/team-defaults.ts")
+const { beyondBootstrap, bootstrapOf, teamDefaultRefusal, profileDefaultsOf } = await import("../src/core/team-defaults.ts")
 const { tomlRoot, withCatalog, catalogStateOf } = await import("../src/core/toml.ts")
 const { readCatalog } = await import("../src/core/stored-profiles.ts")
 const { teamSettingsServed } = await import("../src/control/manage.ts")
@@ -59,6 +59,7 @@ allow_domain = "example.org"
 [profiles.api.sandbox]
 repo = "acme/api"
 `
+const KEPT = { provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true } }
 const BOOTSTRAP = `default_profile = "api"
 [defaults.state]
 provider = "file"
@@ -73,16 +74,8 @@ describe("what stays in a control plane's file", () => {
   test("only where its database is and how people sign in: it names nobody", () => {
     const { parse } = require("smol-toml") as typeof import("smol-toml")
     expect(beyondBootstrap(parse(BOOTSTRAP) as Record<string, unknown>)).toEqual([])
-    expect(beyondBootstrap(parse(OLD) as Record<string, unknown>)).toEqual(["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled", "auth.allow", "auth.people", "[profiles]"])
+    expect(beyondBootstrap(parse(OLD) as Record<string, unknown>)).toEqual(["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled", "auth.allow", "auth.admins", "auth.allow_domain", "auth.people", "[profiles]"])
     expect(bootstrapOf(parse(OLD) as Record<string, unknown>)).toEqual({ ...(parse(BOOTSTRAP) as Record<string, any>), defaults: { ...(parse(BOOTSTRAP) as Record<string, any>).defaults, auth: { ...(parse(BOOTSTRAP) as Record<string, any>).defaults.auth } } })
-  })
-
-  test("a file splits into the team's settings and its profiles; its people are not moved", () => {
-    const { parse } = require("smol-toml") as typeof import("smol-toml")
-    const split = splitFile(parse(OLD) as Record<string, unknown>)
-    expect(split.defaults).toEqual({ provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true } })
-    expect(Object.keys(split).sort()).toEqual(["defaults", "profiles"])
-    expect(Object.keys(split.profiles)).toEqual(["api"])
   })
 
   test("the team's settings are every setting a profile has; never how people sign in, where the database is, or what is no team's", () => {
@@ -115,7 +108,7 @@ describe("what stays in a control plane's file", () => {
   })
 })
 
-describe("moving a control plane's settings into its database", () => {
+describe("a control plane's settings in its database", () => {
   const path = join(CONFIG, "config.toml")
   writeFileSync(path, OLD)
   const admin = <A>(fn: () => Promise<A>) => runWithServedContext({ served: true, user: "operator", admin: true }, fn)
@@ -133,22 +126,9 @@ describe("moving a control plane's settings into its database", () => {
   }
   const quiet = <A>(fn: () => Promise<A>) => as("operator", true, fn)
 
-  test("import keeps settings and profiles, once; again changes nothing", async () => {
-    const dry = await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, dryRun: true, json: true }))
-    expect(JSON.parse(dry.out)).toMatchObject({ settings: ["provider", "modal.profile", "modal.workspace", "modal.environment", "sandbox.cpu", "ssh.enabled"], profiles: ["api"], dryRun: true })
-    const state = catalogStateOf(tomlRoot(path).toml!, path)!
-    expect((await readCatalog(state)).defaults).toBeUndefined()
-    await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, json: true }))
-    const kept = await readCatalog(state)
-    expect(kept.defaults?.sections).toEqual({ provider: "modal", modal: { profile: "team", workspace: "acme", environment: "dev" }, sandbox: { cpu: 4 }, ssh: { enabled: true } })
-    // Who people are is never a file's to say.
-    expect(kept.people).toBeUndefined()
-    expect(kept.profiles.api?.sections).toMatchObject({ sandbox: { repo: "acme/api" } })
-    const again = await quiet(() => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: OLD, from: path }, json: true }))
-    expect(JSON.parse(again.out)).toMatchObject({ settings: [], profiles: [] })
-  })
-
-  test("with only the bootstrap left in the file, profiles read the team's settings from the database", async () => {
+  test("the file is only the bootstrap: profiles read the team's settings from the database", async () => {
+    await keepSettings(join(TMP, "kept.db"), KEPT)
+    await keepProfile(join(TMP, "kept.db"), "api", { sandbox: { repo: "acme/api" } })
     writeFileSync(path, BOOTSTRAP)
     const state = catalogStateOf(tomlRoot(path).toml!, path)!
     const root = tomlRoot(path, await readCatalog(state))
@@ -382,11 +362,9 @@ describe("a control plane whose settings are in its database", async () => {
   mkdirSync(dir, { recursive: true })
   const file = join(dir, "config.toml")
   const db = join(dir, "kept.db")
-  const full = `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n[defaults.sandbox]\ncpu = 4\n[defaults.state]\nprovider = "file"\npath = "${db}"\n[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n[profiles.api.sandbox]\nrepo = "acme/api"\n`
   const bootstrap = `[defaults.state]\nprovider = "file"\npath = "${db}"\n[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n`
-  writeFileSync(file, full)
-  // Moved on its machine, as its operator would; then the file is only the bootstrap.
-  await runWithServedContext({ served: true, user: "operator", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(file), { action: "import", file: { text: full, from: file }, json: false }))
+  await keepSettings(db, { provider: "modal", modal: { profile: "team" }, ssh: { enabled: true }, sandbox: { cpu: 4 } })
+  await keepProfile(db, "api", { sandbox: { repo: "acme/api" } })
   writeFileSync(file, bootstrap)
   await keepPeople(db, peopleOf({ ada: { admin: true }, bob: { emails: ["bo@example.com"] } }))
   const iam = fakeIam()
@@ -450,11 +428,12 @@ describe("`sbx serve` with a control plane's file", () => {
     const old = OLD.replace(join(TMP, "kept.db"), join(dir, "gate.db"))
     const bootstrap = BOOTSTRAP.replace(join(TMP, "kept.db"), join(dir, "gate.db"))
     writeFileSync(path, old)
-    await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("Start it from that, then, as an admin")
+    await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("every other setting is kept in its database")
     await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("modal.workspace")
     writeFileSync(path, bootstrap)
     expect((await servedFileGate(tomlRoot(path)))?.names).toEqual([])
-    await runWithServedContext({ served: true, user: "ada", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(path), { action: "import", file: { text: old, from: "old.toml" }, json: false }))
+    await keepSettings(join(dir, "gate.db"), KEPT)
+    await keepProfile(join(dir, "gate.db"), "api", { sandbox: { repo: "acme/api" } })
     writeFileSync(path, old)
     await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("says more than")
     writeFileSync(path, bootstrap)
@@ -526,35 +505,30 @@ describe("a new control plane, its file only the bootstrap", async () => {
   }, 90_000)
 })
 
-describe("what import and a broken database may never do", () => {
+describe("what a broken database may never do", () => {
   const { readTeamDefaults, DEFAULTS_KEY } = require("../src/core/stored-profiles.ts") as typeof import("../src/core/stored-profiles.ts")
   const { servedFileGate, DatabaseUnreadable } = require("../src/control/file-gate.ts") as typeof import("../src/control/file-gate.ts")
-  const run = (path: string, text: string) =>
-    runWithServedContext({ served: true, user: "ada", admin: true, stdout: () => {} }, () => teamSettingsServed(tomlRoot(path), { action: "import", file: { text, from: path }, json: false }))
 
-  test("lets nobody in, and refuses what can't be the team's", async () => {
-    const dir = join(TMP, "import-rules")
+  test("a write is only ever over exactly what was read: one made on a stale read changes nothing, also with its record", async () => {
+    const state = fileState({ path: join(TMP, "cas.db") })
+    await keepSettings(join(TMP, "cas.db"), KEPT)
+    const kept = (await state.get(DEFAULTS_KEY))!
+    expect(await state.put(DEFAULTS_KEY, "{}", { ifValueEquals: "not what is there" })).toBe(false)
+    expect(await state.transactWrite!([{ op: "put", key: "team-log/defaults/x", value: "{}" }, { op: "put", key: DEFAULTS_KEY, value: "{}", ifValueEquals: "stale" }])).toBe(false)
+    expect(await state.get("team-log/defaults/x")).toBeNull()
+    expect(await state.get(DEFAULTS_KEY)).toBe(kept)
+  })
+
+  test("a team still kept by email is not no team: it waits for the sbxctl that reads it, and offers no setup code", async () => {
+    const dir = join(TMP, "by-email")
     mkdirSync(dir, { recursive: true })
     const path = join(dir, "config.toml")
-    const file = OLD.replace(join(TMP, "kept.db"), join(dir, "rules.db"))
-    writeFileSync(path, file)
-    await run(path, file)
-    const state = catalogStateOf(tomlRoot(path).toml!, path)!
-    expect(await state.get("control/people")).toBeNull()
-    await expect(run(path, file.replace("[defaults.sandbox]", "[defaults.control]\nsandbox_url = \"https://x.example\"\n[defaults.sandbox]"))).rejects.toThrow("control.sandbox_url")
-    await expect(run(path, `${file}\n[profiles.web.state]\ntable = "x"\n`)).rejects.toThrow("[profiles.web]")
-    // Each change is written down.
-    const history = await new Promise<string>((done) => {
-      let out = ""
-      void runWithServedContext({ served: true, user: "operator", admin: true, stdout: (chunk) => void (out += chunk) }, () => teamSettingsServed(tomlRoot(path), { action: "history", json: true })).then(() => done(out))
-    })
-    expect(JSON.parse(history).changes.map((c: { setting: string }) => c.setting)).toEqual(expect.arrayContaining(["sandbox.cpu", "modal.workspace"]))
-    // A write is only ever over exactly what was read: one made on a stale read changes nothing, also with its record.
-    const kept = (await state.get("control/defaults"))!
-    expect(await state.put("control/defaults", "{}", { ifValueEquals: "not what is there" })).toBe(false)
-    expect(await state.transactWrite!([{ op: "put", key: "team-log/defaults/x", value: "{}" }, { op: "put", key: "control/defaults", value: "{}", ifValueEquals: "stale" }])).toBe(false)
-    expect(await state.get("team-log/defaults/x")).toBeNull()
-    expect(await state.get("control/defaults")).toBe(kept)
+    writeFileSync(path, BOOTSTRAP.replace(join(TMP, "kept.db"), join(dir, "old.db")))
+    await fileState({ path: join(dir, "old.db") }).put("control/team", JSON.stringify({ "ada@example.com": { admin: true, by: "ada", at: "" } }))
+    await expect(servedFileGate(tomlRoot(path))).rejects.toThrow("is by email")
+    await expect(servedFileGate(tomlRoot(path))).rejects.toBeInstanceOf(DatabaseUnreadable)
+    await keepPeople(join(dir, "old.db"), peopleOf({ ada: { admin: true } }))
+    expect(await servedFileGate(tomlRoot(path))).toBeDefined()
   })
 
   test("team settings kept but broken are an error, never \"none kept\"; a database that can't be read is waited for, never answered from the file", async () => {
@@ -612,15 +586,5 @@ describe("third review", () => {
     expect(await state.get("control/aws-roles-seen")).toBe(seenBefore)
     // The same host, another run: the lease, not yet expired, is not its own.
     expect(await takeLease(state, config.path, "other", now())).toBeUndefined()
-  })
-
-  test("an admin's change to a profile's team settings is only over what was read", async () => {
-    const { writeTeamSetting } = await import("../src/core/team-settings.ts")
-    const base = fileState({ path: join(TMP, "team-cas.db") })
-    await writeTeamSetting(base, "api", "ada", "sandbox.cpu", 4)
-    const stale = { ...base, get: async (key: string) => (key === "team/api" ? '{"sandbox":{"cpu":2}}' : base.get(key)) }
-    await expect(writeTeamSetting(stale, "api", "bo", "sandbox.cpu", 8)).rejects.toThrow("changed meanwhile")
-    expect(await base.get("team/api")).toBe('{"sandbox":{"cpu":4}}')
-    expect((await base.list("team-log/api/")).length).toBe(1)
   })
 })

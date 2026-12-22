@@ -55,7 +55,7 @@ const { serve } = await import("../src/control/server.ts")
 const { rootFromInput } = await import("../src/core/config.ts")
 const { makeEngine } = await import("../src/core/engine.ts")
 const { Store } = await import("../src/core/state.ts")
-const { teamKept } = await import("../src/core/team-settings.ts")
+const { adminOnly } = await import("../src/core/team-settings.ts")
 const { pinnedBecause } = await import("../src/core/repo.ts")
 const { layered, profileInput } = await import("../src/core/toml.ts")
 const { fakeProvider } = await import("./fake-provider.ts")
@@ -1071,7 +1071,7 @@ describe("telemetry plugin, config, security rules, and CLI", () => {
     expect(() => telemetry({ intervalSeconds: 2 })).toThrow(/at least 5/)
 
     // 2. Where a sandbox reports is not telemetry's to say: there is no telemetry.url to change.
-    expect(teamKept({ telemetry: { enabled: true, interval_seconds: 30 } })).toEqual({ telemetry: { enabled: true, interval_seconds: 30 } })
+    for (const setting of ["telemetry.enabled", "telemetry.interval_seconds"]) expect(adminOnly(setting), setting).toBeUndefined()
 
     // 3. repo.ts pins repo configs that configure [telemetry]
     const repoDir = join(TMP, "pinned-repo", ".sbxctl")
