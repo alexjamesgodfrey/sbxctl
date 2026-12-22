@@ -75,7 +75,10 @@ It prints three things:
 - `role`: what the instance is in the account. Give it what the profile's provider asks of a
   person. For the nitro provider: add it to `SBX_USERS` and deploy that stack again.
 - `instance`: `aws ssm start-session --target <instance>` is a shell on it, where `sbx` is the
-  service's own (`sbx doctor`, `sudo journalctl -u sbx-serve`).
+  service's own (`sbx doctor`, `sudo journalctl -u sbx-serve`). It reads the control plane's profiles
+  from its database, as the service's user: the commands that only read, and `sbx init`, `sbx sessions
+  setup` and `sbx telemetry setup`. `default_profile` in the file picks the one meant without `-p`.
+  People, profiles and settings are changed through the control plane, signed in.
 
 A change to the configuration, to which sbxctl it runs or to its environment is a deploy of
 seconds: the instance takes it up within a minute and restarts the service, which stops what it

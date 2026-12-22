@@ -657,7 +657,7 @@ const describe = (layers: ReadonlyArray<Layer>, changeable: (key: string) => boo
   return { sections, ...more }
 }
 
-const merge = (base: Section, over: Section): Section => {
+export const merge = (base: Section, over: Section): Section => {
   const out: Section = structuredClone(base)
   for (const [key, value] of Object.entries(over)) out[key] = isTable(value) && isTable(out[key]) ? merge(out[key], value) : structuredClone(value)
   return out
@@ -1712,7 +1712,7 @@ export const signInProfileOf = (file: Section, path: string) =>
 /** Where `sbx profile settings` says the settings of a profile made on its control plane come from. */
 export const STORED_LAYER = "profile (control plane)"
 
-export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCatalog(), options: { readonly allowUncachedPlugins?: boolean; /** The file as read before, in place of what it says now. */ readonly file?: Section } = {}): Root => {
+export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCatalog(), options: { readonly allowUncachedPlugins?: boolean; /** The file as read before, in place of what it says now. */ readonly file?: Section; /** Read on its control plane's own machine, where nothing of it is changed. */ readonly onHost?: boolean } = {}): Root => {
   const read_ = options.file ?? read(path)
   const own = Object.keys(read_.profiles ?? {})
   for (const name of own) {
@@ -1779,12 +1779,12 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
         [
           { from: "default", data: DEFAULTS },
           ...yoursLayer(yours),
-          { from: person ? "team defaults" : "your defaults", data: file.defaults ?? {} },
+          { from: person || options.onHost ? "team defaults" : "your defaults", data: file.defaults ?? {} },
           { from: made ? STORED_LAYER : person ? "team" : "yours", data: file.profiles?.[name] ?? {} },
           ...(team ? [{ from: TEAM_LAYER, data: teamKept(renamed(team)) }] : []),
           ...(person ? [{ from: "yours", data: person.kept }] : []),
         ],
-        person ? (key) => (PERSON_ONLY.includes(key) && !isKeyLocked(key)) || (made ? owner && !storedRefusal(key, admin, isKeyLocked) : admin && !teamFileOnly(key)) : () => true,
+        person ? (key) => (PERSON_ONLY.includes(key) && !isKeyLocked(key)) || (made ? owner && !storedRefusal(key, admin, isKeyLocked) : admin && !teamFileOnly(key)) : () => !options.onHost,
         { source: sourceOf(name), shared: sharedIn(file.profiles?.[name], file.defaults), ignored: person?.ignored ?? [], ...(locked.length ? { locked } : {}) },
       )
     },

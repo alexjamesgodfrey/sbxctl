@@ -28,6 +28,7 @@ import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings } from "./team-settings.ts"
 import { controlProvider, type Control } from "../control/provider.ts"
 import type { StateProvider } from "./state-provider.ts"
+import type { Catalog } from "./stored-profiles.ts"
 import { withSecretStore, type SandboxSecretStore } from "../secrets/store.ts"
 import { DEFAULT_PLUGIN_POLICY, ensureSelfPlugin, type PluginPolicy } from "./external-plugins.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
@@ -124,6 +125,8 @@ export interface ExternalPluginEntry {
 export interface LoadOptions {
   /** `"none"` (default): preload lazily via `root.preloadProfile(name)`; `"cached"`: load only local + already-cached remote plugins (no network/writes); `"all"`: preload every profile's plugins. */
   readonly preload?: "none" | "cached" | "all"
+  /** On a control plane's own machine: what its database keeps, over the file (control/host-catalog.ts). */
+  readonly kept?: Catalog
 }
 
 export interface Root {
@@ -614,7 +617,7 @@ export const loadUser = async (options: LoadOptions = {}): Promise<Root | null> 
   const { preloadTomlPlugins, tomlRoot } = await import("./toml.ts")
   const mode = options.preload ?? "none"
   if (mode !== "none") await preloadTomlPlugins(toml, { cachedOnly: mode === "cached" })
-  return tomlRoot(toml, undefined, { allowUncachedPlugins: mode === "cached" })
+  return tomlRoot(toml, options.kept, { allowUncachedPlugins: mode === "cached", ...(options.kept ? { onHost: true } : {}) })
 }
 
 /** A repo's config, on top of yours. Call only for a config that is trusted (repo.ts). */
@@ -633,7 +636,7 @@ export const loadRepo = async (source: RepoSource, user: Root | null, options: L
  */
 export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions & { readonly freshHanded?: boolean } = {}): Promise<Root> => {
   const mode = options.preload ?? "none"
-  const user = await loadUser({ preload: mode })
+  const user = await loadUser({ preload: mode, ...(options.kept ? { kept: options.kept } : {}) })
   const found = findRepo(cwd)
   const here = found && trustOf(found) === "trusted" ? await loadRepo(found, user, { preload: mode }) : null
   const untrusted = found && !here ? found : undefined

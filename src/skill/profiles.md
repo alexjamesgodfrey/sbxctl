@@ -217,6 +217,9 @@ one: whoever runs it signs in with its setup code, which is theirs to do and nev
 - **No admin can sign in**: whoever runs the control plane runs `sbx team recover EMAIL` on its machine,
   as its service's user. EMAIL may be new to the team: with `--name NAME` it becomes one more email of
   NAME, who is there, or a new person of that name. No restart: it counts within seconds.
+- **On its own machine**, as its service's user, `sbx` reads the same profiles from its database: `doctor`,
+  `ls`, `inspect`, `plan`, `logs`, `profile ls`, `show` and `settings`, and `sbx init` for the edge's
+  certificate authority. Nothing is changed there: that is an admin's, signed in, through the control plane.
 - **"The control plane's database can't be read just now"** (503, for everyone): nobody did anything
   wrong, and signing in again changes nothing. It ends by itself once the database answers; its log says why.
 

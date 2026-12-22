@@ -13,7 +13,7 @@ import { COMMANDS, commandLine, helpText, rowsFor, usageText } from "./commands.
 import { NO_PROVIDER, splitCliArgv } from "./cli-parse.ts"
 import { checkConfig, configPaths, lockedProblems, meant, meantSetting } from "./core/check.ts"
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./core/names.ts"
-import { accessOf, closedTo, loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
+import { accessOf, closedTo, loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type LoadOptions, type ProfileConfig, type Root } from "./core/config.ts"
 import { currentRequestContext, envOf, readStdinText } from "./core/context.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
@@ -92,7 +92,7 @@ const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2)
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
-const resolveRoot = (host?: CliHost) => (host ? Promise.resolve(host.root) : currentRequestContext()?.root ? Promise.resolve(currentRequestContext()!.root!) : loadRoot())
+const resolveRoot = (host?: CliHost, options: LoadOptions = {}) => (host ? Promise.resolve(host.root) : currentRequestContext()?.root ? Promise.resolve(currentRequestContext()!.root!) : loadRoot(undefined, options))
 
 /** Run an Effect to the end; an SbxError becomes its message, anything else is shown in full. */
 const execute = async <A>(effect: Effect.Effect<A, SbxError>): Promise<A> => {
@@ -388,17 +388,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     const itsHost = async (here: Root | null): Promise<Root | undefined> => {
       const defaults = here?.toml?.defaults
       if (!here || here.repo || !here.path.endsWith(".toml") || !defaults?.state?.provider || !defaults?.auth?.provider || defaults?.control?.url) return undefined
-      const { STATE_DIR } = await import("./core/host.ts")
-      const { statSync } = await import("node:fs")
-      let owner: number | undefined
-      try {
-        owner = statSync(STATE_DIR).uid
-      } catch {
-        owner = undefined
-      }
-      if (owner === undefined || owner !== process.getuid?.()) {
-        throw fail(`this machine's configuration (${here.path}) is a control plane's, which only its service's user reads here (the owner of ${STATE_DIR}): run it as that user (\`sudo -u <it> …\`), or through the control plane, signed in`)
-      }
+      const { checkItsUser } = await import("./control/host-catalog.ts")
+      checkItsUser(here.path)
       return here
     }
     const operator = `operator@${hostname().split(".")[0]}`
@@ -695,6 +686,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     throw fail(`usage: ${prog} config path [--json] | ${prog} config check [--json] | ${prog} config aws-profile [NAME] [--unset] [--json] | ${prog} config import FILE [--repo R] [--replace] [--dry-run] [--json] | ${prog} config setup`)
   }
 
+  /** On a control plane's own machine, a command that reads finds its profiles in its database: its file names none. */
+  const keptHere = async (): Promise<LoadOptions> => {
+    if (host || currentRequestContext()?.root || served()) return {}
+    const { hostCatalog, readsHere } = await import("./control/host-catalog.ts")
+    const kept = readsHere([command, ...rest.filter((word) => !word.startsWith("-"))]) ? await hostCatalog() : undefined
+    return kept ? { kept } : {}
+  }
+
   // The commands a profile's plugins and providers add: those this machine loads, and, through a
   // control plane, those of plugins only it loads (it keeps `[plugins]` to itself), as it lists
   // them. An external plugin's are under `sbx external` (EXTERNAL), wherever it is loaded.
@@ -703,7 +702,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     let from: { profile: string; commands: Listed[] } | undefined
     let note: string | undefined
     try {
-      const loaded = await resolveRoot(host)
+      const loaded = await resolveRoot(host, await keptHere())
       const profileName = parsed.profile ?? loaded.defaultProfile
       await loaded.preloadProfile?.(profileName)
       from = {
@@ -881,16 +880,18 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
   }
 
   let root: Root
+  // One that can't be read ends the command here: never answered from the file alone.
+  const here = await keptHere()
   if (host) {
     root = host.root
   } else {
     try {
-      root = await resolveRoot()
+      root = await resolveRoot(undefined, here)
       // A profile someone made on a control plane since this machine last asked it for its profiles.
       const asked = parsed.profile ?? (command === "profile" && ["show", "settings", "set", "unset", "history", "default", "rm", "rename"].includes(rest[0] ?? "") ? rest.slice(1).find((word) => !word.startsWith("-")) : undefined)
       if (!currentRequestContext()?.root && asked && !root.names.includes(asked) && !root.notOpen?.[asked] && !served()) {
         const { signedInUrls } = await import("./control/client.ts")
-        if (signedInUrls().length) root = await loadRoot(process.cwd(), { freshHanded: true })
+        if (signedInUrls().length) root = await loadRoot(process.cwd(), { ...here, freshHanded: true })
       }
     } catch (cause) {
       // A command that is not sbx's own may be a plugin's, which only a configuration has. One that
@@ -1298,6 +1299,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         console.log(
           settings.repo && settings.shared
             ? "  * yours to change, for this machine: `sbx profile set NAME SECTION.KEY VALUE`; the rest is the repo's\n"
+            : here.kept
+              ? "  kept by the control plane of this machine: an admin changes it through it, signed in (`sbx profile set`)\n"
             : servedAdmin()
               ? "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`. As an admin, that changes the team's settings for everyone, save those that are yours alone (--team: the team's for those too)\n"
               : "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`\n",
