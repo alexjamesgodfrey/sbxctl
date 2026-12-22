@@ -841,7 +841,7 @@ describe("profileRuns extensions: tags, transient context, delegator submitter, 
       },
     }
     actorRef = actor
-    const svc = profileRuns({ path: dbPath, state: () => stateProvider, resolve: async () => actorRef, say: () => {} })
+    const svc = profileRuns({ path: dbPath, state: () => stateProvider, resolve: async () => actorRef, remove: (_profile, sandbox) => actorRef.execute(["rm", sandbox, "--tree", "--force", "--json"]), say: () => {} })
     try {
       const submitted = svc.request(actor, "agents", "submit", {
         key: "k1",
@@ -912,7 +912,7 @@ describe("profileRuns extensions: tags, transient context, delegator submitter, 
         posted.push({ headers, body: String(init?.body ?? "") })
         return new Response("ok", { status: 200 })
       }) as typeof fetch
-      const svcHook = profileRuns({ path: join(dir, "runs-hook.sqlite"), webhookFile, resolve: async () => actorRef, say: () => {} })
+      const svcHook = profileRuns({ path: join(dir, "runs-hook.sqlite"), webhookFile, resolve: async () => actorRef, remove: (_profile, sandbox) => actorRef.execute(["rm", sandbox, "--tree", "--force", "--json"]), say: () => {} })
       try {
         const rHook = svcHook.request(actor, "agents", "submit", {
           key: "hook-key-1",

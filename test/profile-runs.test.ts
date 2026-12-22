@@ -42,7 +42,7 @@ test("one fresh sandbox per unique key, bounded concurrency, selected outputs af
       return done
     },
   }
-  const service = profileRuns({ path: ":memory:", resolve: async () => actor, say: () => {} })
+  const service = profileRuns({ path: ":memory:", resolve: async () => actor, remove: (_profile, sandbox) => actor.execute(["rm", sandbox, "--tree", "--force", "--json"]), say: () => {} })
   try {
     const request = { key: "one", input: { message: "a quote ' and $(echo command)" } }
     const submit = (key: string) => service.request(actor, "jobs", "submit", { ...request, key }) as { id: string; sandbox: string }
@@ -93,7 +93,7 @@ test("restart never re-executes an interrupted task and still removes its sandbo
     return done
   } }
   const path = join(dir, "restart.db")
-  const open = () => profileRuns({ path, resolve: async () => actor, say: () => {} })
+  const open = () => profileRuns({ path, resolve: async () => actor, remove: (_profile, sandbox) => actor.execute(["rm", sandbox, "--tree", "--force", "--json"]), say: () => {} })
   const before = open()
   const request = { key: "abc", input: true }
   const run = before.request(actor, "jobs", "submit", request) as { id: string }
@@ -120,7 +120,7 @@ test("cleanup waits out a sandbox in the tree that is still waking, then removes
     }
     return done
   } }
-  const service = profileRuns({ path: ":memory:", resolve: async () => actor, say: (line) => reports.push(line), busyRetry: { every: 10, within: 5_000 } })
+  const service = profileRuns({ path: ":memory:", resolve: async () => actor, remove: (_profile, sandbox) => actor.execute(["rm", sandbox, "--tree", "--force", "--json"]), say: (line) => reports.push(line), busyRetry: { every: 10, within: 5_000 } })
   try {
     service.request(actor, "jobs", "submit", { key: "busy", input: true })
     await removed.promise
@@ -136,7 +136,7 @@ test("a cleanup that fails says why", async () => {
     if (args[0] === "rm") return { ...done, exit: 1, stderr: "sbx: provider said no\n" }
     return done
   } }
-  const service = profileRuns({ path: ":memory:", resolve: async () => actor, say: (line) => { reports.push(line); if (line.includes("cleanup will retry")) reported.resolve() }, busyRetry: { every: 10, within: 50 } })
+  const service = profileRuns({ path: ":memory:", resolve: async () => actor, remove: (_profile, sandbox) => actor.execute(["rm", sandbox, "--tree", "--force", "--json"]), say: (line) => { reports.push(line); if (line.includes("cleanup will retry")) reported.resolve() }, busyRetry: { every: 10, within: 50 } })
   try {
     service.request(actor, "jobs", "submit", { key: "fails", input: true })
     await reported.promise

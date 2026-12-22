@@ -175,6 +175,8 @@ const FINISHES_ALONE = /^(sleep|rm|resize)$/
 /** A command's words, after `--provider P` (which of the profile's providers), which may come first. */
 const wordsOf = (options: ReadonlyArray<string>) =>
   options[0] === "--provider" ? options.slice(2) : options[0]?.startsWith("--provider=") ? options.slice(1) : options
+/** The name of the sandbox a run is given (control/profile-runs.ts). */
+const RUN_SANDBOX = /^run-[0-9a-f]{24}$/
 /** What sandboxes send of themselves, and often: no person asks for it. */
 const NOT_ASKED_BY_PEOPLE = /^\/v1\/(telemetry|board)\//
 /** How long what was read waits for the external plugins of its profiles before it is served without them. */
@@ -2262,6 +2264,13 @@ export const serve = (options: ServeOptions) => {
       const hasAuth = Boolean(profile?.auth || (profile?.delegators && Object.keys(profile.delegators).length))
       if (Boolean(identity) !== hasAuth) throw new Refused(403, "Profile authentication changed.")
       return actor(await callerByIdentity(asTheyAreNow(identity), name))
+    },
+    // The one thing done for a run whoever made it, and it is this and no other command.
+    remove: async (name, sandbox) => {
+      const profile = now.profiles.get(name)
+      if (!profile) throw new Refused(404, "No such profile.")
+      if (!RUN_SANDBOX.test(sandbox)) throw new Refused(400, "Not a run's sandbox.")
+      return complete({ profile, identity: null, person: {} }, ["rm", sandbox, "--tree", "--force", "--json"], undefined).finally(() => invalidateSandboxCache(name))
     },
   })
   if (existsSync(runsPath)) runQueue()

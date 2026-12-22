@@ -37,7 +37,7 @@ describe("profileRunOperations output schemas match real profileRuns() answers",
       endpoint,
       execute: async () => ({ stdout: "", stderr: "", document: null, exit: 0 }),
     }
-    const service = profileRuns({ path: ":memory:", resolve: async () => admin, say: () => {} })
+    const service = profileRuns({ path: ":memory:", resolve: async () => admin, remove: () => admin.execute(), say: () => {} })
     const checked = new Set<string>()
     const assertValid = (name: string, answer: unknown) => {
       checked.add(name)
