@@ -65,7 +65,7 @@ export const servedFileGate = async (root: Root, say: (line: string) => void = (
     catalog = await readCatalog(state)
   } catch (cause) {
     if (cause instanceof ConvertStopped) {
-      throw new DatabaseUnreadable(`the team kept in ${state.description} was not made into people, and nobody signs in until it is: ${cause.message}. Say it on this machine: \`sbx team convert --same EMAIL=NAME\` (\`--dry-run\` first)`, "its team is not ready yet, and its log says why")
+      throw new DatabaseUnreadable(`the team kept in ${state.description} was not made into people, and nobody signs in until it is: ${cause.message}. It is said on this machine, with \`sbx team convert\` (\`--dry-run\` first)`, "its team is not ready yet, and its log says why")
     }
     if (cause instanceof PeopleUnreadable) throw new DatabaseUnreadable(cause.message, "its team can't be read, and its log says why")
     throw new DatabaseUnreadable(`the control plane's database (${state.description}) was not read: ${text(cause)}`, "its database was not read, and its log says why")

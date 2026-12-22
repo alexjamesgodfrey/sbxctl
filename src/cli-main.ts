@@ -339,7 +339,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
   if (command === "team") {
     const given = values({
       json: { type: "boolean" }, admin: { type: "boolean" }, "not-admin": { type: "boolean" }, name: { type: "string" }, into: { type: "string" },
-      "dry-run": { type: "boolean" }, off: { type: "boolean" }, same: { type: "string", multiple: true },
+      "dry-run": { type: "boolean" }, off: { type: "boolean" }, same: { type: "string", multiple: true }, keep: { type: "boolean" }, again: { type: "boolean" },
     })
     const v = given.values
     const words = given.positionals
@@ -364,7 +364,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       unset: { words: [1, 1], options: [], usage: "unset SECTION.KEY" },
       history: { words: [0, 0], options: [], usage: "history" },
       recover: { words: [1, 1], options: ["name"], usage: "recover EMAIL [--name NAME]" },
-      convert: { words: [0, 0], options: ["dry-run", "same"], usage: "convert [--dry-run] [--same EMAIL=NAME]..." },
+      convert: { words: [0, 0], options: ["dry-run", "same", "keep", "again"], usage: "convert [--dry-run] [--same EMAIL=NAME]... [--keep] [--again]" },
     }
     const shape = Object.hasOwn(shapes, action) ? shapes[action]! : undefined
     if (!shape) throw fail(`usage: ${prog} team ${Object.values(shapes).map((one) => one.usage).join(" | ")}  [--json]`)
@@ -416,8 +416,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       if (action === "recover") return people.recover(state, people.programsIn(here.toml).map((one) => one.name), { email: first!, ...(v.name !== undefined ? { name: v.name } : {}), json }, `recover@${hostname().split(".")[0]}`)
       const { convertPeople, convertSaid, sameOf } = await import("./control/convert-people.ts")
       const dryRun = v["dry-run"] ?? false
-      const made = await convertPeople(state, here.toml as unknown as Record<string, unknown>, { dryRun, same: sameOf(v.same ?? []), by: operator })
-      for (const line of made ? convertSaid(made, dryRun) : ["nothing to convert: the people are kept as people already, or there are none"]) say(line)
+      if (v.keep && v.again) throw fail("--keep or --again, not both")
+      const made = await convertPeople(state, here.toml as unknown as Record<string, unknown>, { dryRun, same: sameOf(v.same ?? []), by: operator, ...(v.keep ? { keep: true } : {}), ...(v.again ? { again: true } : {}) })
+      for (const line of made ? convertSaid(made, dryRun) : [v.keep ? "the people stay as they are kept here" : "nothing to convert: the people are kept as people already, or there are none"]) say(line)
       if (json) printJson({ converted: made !== undefined && !dryRun, dryRun, ...(made ? { people: made.people, profiles: Object.fromEntries(Object.entries(made.profiles).map(([name, one]) => [name, { before: one.before, people: one.people ?? null }])), notes: made.notes } : {}) })
       return 0
     }
@@ -489,8 +490,26 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     }
     const url = await manage.controlPlaneFor(here, parsed.profile)
     const { runRemote } = await import("./control/client.ts")
+    // One that was there before a command was: said so, and not that there is none of that name.
+    const older = async (): Promise<string | undefined> => {
+      const { about } = await import("./control/client.ts")
+      const operation = `team_${action.replace(" ", "_")}`
+      const known = await fetch(`${url}/v1/openapi.json`, { signal: AbortSignal.timeout(10_000) }).then((response) => (response.ok ? response.text() : "")).catch(() => "")
+      if (!known || known.includes(`"${operation}"`)) return undefined
+      const version = await about(url).then((one) => one.version).catch(() => undefined)
+      return `the control plane at ${url} is older than this sbx${version ? ` (v${version})` : ""}, and does not know \`${prog} team ${action}\`: whoever runs it updates it`
+    }
     const argv = importing ? ["team", "settings", "import", "-", ...(v["dry-run"] ? ["--dry-run"] : []), ...(json ? ["--json"] : [])] : ["team", ...rest]
-    return runRemote(url, { argv, ...(importing ? { stdin: fileText! } : {}) }, { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) })
+    try {
+      const exit = await runRemote(url, { argv, ...(importing ? { stdin: fileText! } : {}) }, { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) })
+      const why = exit === 0 ? undefined : await older()
+      if (why) say(why)
+      return exit
+    } catch (cause) {
+      const why = await older()
+      if (why) throw fail(why)
+      throw cause
+    }
   }
 
   // A new profile of the person's own. Before the configuration is loaded: there may be none yet.
