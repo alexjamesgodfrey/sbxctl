@@ -6,10 +6,7 @@ import type { SandboxSpec } from "../../core/plugin.ts"
 import { AgentRequestError, AgentUnavailableError, SharedProxyError } from "./agent-client.ts"
 import type { AwsServices } from "./aws.ts"
 import { createBootStream } from "./claim.ts"
-import { imageHasCurrentNfsAbi } from "./images.ts"
 import type { K8sClient } from "./k8s.ts"
-import { SBX_NFS_ABI } from "./nfs-image.ts"
-import { NFS_ABI } from "./pods.ts"
 import { BASE_SNAPSHOT_ANN, type NitroSchedulerClient } from "./scheduler.ts"
 import {
   buildNodeProxySessionPayload,
@@ -93,7 +90,6 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
       readonly arch?: string
       readonly baseSnapshotKey?: string
       readonly sharedProxy?: boolean
-      readonly nfsAbi?: string
       readonly companions: ReadonlyArray<string>
       readonly legacyDisk?: string
     },
@@ -113,13 +109,12 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
     let nodeName = running.nodeName ?? metaHit?.nodeName
     let podUid = running.podUid ?? metaHit?.podUid
     let sharedProxy = running.sharedProxy ?? metaHit?.sharedProxy
-    let runningNfsAbi = running.nfsAbi ?? metaHit?.nfsAbi
     let runningImage = running.image ?? metaHit?.image
     let runningArch = running.arch ?? metaHit?.arch
     let currentBaseSnapshotKey = running.baseSnapshotKey ?? metaHit?.baseSnapshotKey
     let certSha256 = running.certSha256 ?? metaHit?.certSha256
 
-    if (!podIp || !agentNonce || !nodeName || !runningImage || sharedProxy === undefined || !runningNfsAbi || !certSha256) {
+    if (!podIp || !agentNonce || !nodeName || !runningImage || sharedProxy === undefined || !certSha256) {
       const podObj =
         (sched?.waitForPod ? await sched.waitForPod(clusterKey, running.pod, () => true, 0).catch(() => null) : null) ??
         (await get("pod", running.pod).catch(() => null))
@@ -130,7 +125,6 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
         podUid ??= String(podObj.metadata?.uid ?? podObj.uid ?? "") || undefined
         runningImage ??= podImageOf(podObj)
         runningArch ??= podArchOf(podObj)
-        runningNfsAbi ??= typeof podObj.metadata?.annotations?.[NFS_ABI] === "string" && podObj.metadata.annotations[NFS_ABI] ? String(podObj.metadata.annotations[NFS_ABI]) : undefined
         currentBaseSnapshotKey ??= typeof podObj.metadata?.annotations?.[BASE_SNAPSHOT_ANN] === "string" && podObj.metadata.annotations[BASE_SNAPSHOT_ANN] ? String(podObj.metadata.annotations[BASE_SNAPSHOT_ANN]) : undefined
         sharedProxy ??= podObj.metadata?.annotations?.[SHARED_PROXY_ANN] === "1"
         const rawCert = typeof podObj.metadata?.annotations?.[AGENT_CERT_SHA256_ANN] === "string" ? podObj.metadata.annotations[AGENT_CERT_SHA256_ANN].trim().toLowerCase() : ""
@@ -138,7 +132,6 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
       }
     }
     if (!sharedProxy || !podIp || !agentNonce || !nodeName || !runningImage) return null
-    if (runningNfsAbi !== SBX_NFS_ABI && !imageHasCurrentNfsAbi(runningImage)) return null
 
     const sharedProxyInfo = await sharedProxies.loadSharedProxyInfo().catch(() => null)
     const snapshotAdminKey = sharedProxyInfo ? (sharedProxyInfo.snapshotAdminKey ?? sharedProxyInfo.adminKey) : null
@@ -210,7 +203,6 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
       token: snapshotToken,
       exitId,
       lifetimeSeconds: remainingLifetimeSeconds,
-      nfsAbi: SBX_NFS_ABI,
       restore: manifest,
     })
     const nodePayload = needsNodeProxy
@@ -377,7 +369,6 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
         arch: currentArch,
         ...(nextBaseSnapshotKey ? { baseSnapshotKey: nextBaseSnapshotKey } : {}),
         sharedProxy: true,
-        nfsAbi: SBX_NFS_ABI,
         ...(pinnedCert ? { certSha256: pinnedCert } : {}),
       })
       if (nextBaseSnapshotKey && nextBaseSnapshotKey !== currentBaseSnapshotKey) {

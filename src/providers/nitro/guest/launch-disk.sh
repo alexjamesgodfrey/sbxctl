@@ -39,6 +39,18 @@ _sbx_empty_dir() {
   find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
 }
 
+_sbx_clean_dir_safe() {
+  local dir="${1:-}" disk_arg="${2:-$DISK}" d_canon="" g_canon="" u_canon=""
+  _sbx_is_protected_dir "$dir" "$disk_arg" && return 0
+  [ -e "$disk_arg" ] && d_canon=$(_sbx_safe_target_dir "$disk_arg" "/" 2>/dev/null || printf '%s' "${disk_arg%/}")
+  [ -e "$DISK" ] && g_canon=$(_sbx_safe_target_dir "$DISK" "/" 2>/dev/null || printf '%s' "${DISK%/}")
+  [ -n "${UPPER_PARENT:-}" ] && [ -e "$UPPER_PARENT" ] && u_canon=$(_sbx_safe_target_dir "$UPPER_PARENT" "/" 2>/dev/null || printf '%s' "${UPPER_PARENT%/}")
+  case "${dir%/}" in
+    "$d_canon"|"$g_canon"|"$u_canon") return 0 ;;
+  esac
+  _sbx_empty_dir "$dir"
+}
+
 _sbx_rb_trash_seq=0
 _SBX_RB_LAST_TRASH=""
 _SBX_RB_LAST_WIPE="none"
@@ -84,6 +96,37 @@ _sbx_min_avail_bytes() {
     fi
   fi
   [ -n "$avail" ] && printf '%s\n' "$avail"
+}
+
+_sbx_disk_nearly_full() {
+  local d="${1:-}" avail_kb=""
+  [ -n "$d" ] && [ -e "$d" ] || return 1
+  avail_kb=$(_sbx_path_avail_kb "$d" || true)
+  [ -n "$avail_kb" ] && [ "$avail_kb" -lt 1024 ] 2>/dev/null
+}
+
+_sbx_any_disk_full() {
+  local d
+  for d in "$@"; do
+    _sbx_disk_nearly_full "$d" && return 0
+  done
+  return 1
+}
+
+_sbx_assert_disk_bytes() {
+  local disk="$1" req_bytes="${2:-0}" avail_bytes=""
+  case "$req_bytes" in
+    ""|*[!0-9]*|0) return 0 ;;
+  esac
+  avail_bytes=$(_sbx_min_avail_bytes "$disk" || true)
+  case "$avail_bytes" in
+    ""|*[!0-9]*|0) return 0 ;;
+  esac
+  if [ "$req_bytes" -gt "$avail_bytes" ]; then
+    echo "sbx: snapshot requires ${req_bytes} bytes unpacked, but disk only has ${avail_bytes} bytes available (raise [nitro] disk_gib)" >&2
+    return 28
+  fi
+  return 0
 }
 
 _sbx_async_trash_dir() {
@@ -162,6 +205,16 @@ _sbx_reap_trash_dir() {
     cd / 2>/dev/null || true
     _sbx_run_bg 1 rm -rf -- "$trash_root" 2>/dev/null || rm -rf -- "$trash_root" 2>/dev/null || true
   ) 3>&- 8>&- 9>&- </dev/null >/dev/null 2>&1 &
+}
+
+_sbx_move_dir_contents() {
+  local src="$1" dst="$2" entry
+  [ -d "$src" ] || return 0
+  mkdir -p "$dst"
+  while IFS= read -r -d '' entry; do
+    mv "$entry" "$dst/" 2>/dev/null || true
+  done < <(find "$src" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+  rmdir "$src" 2>/dev/null || true
 }
 
 _sbx_smoke_test_overlay() {

@@ -160,8 +160,6 @@ pub struct LayerRegistry {
 
 fn build_http_client(connect_timeout: Duration, label: &str) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
         .pool_max_idle_per_host(32)
         .tcp_nodelay(true)
         .connect_timeout(connect_timeout)
@@ -744,39 +742,21 @@ impl ChunkFetcher {
 
 pub fn write_atomic(path: &str, data: &[u8], mode: Option<u32>) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::io::AsRawFd;
-    use std::time::{SystemTime, UNIX_EPOCH};
     let abs = Path::new(path);
     if let Some(parent) = abs.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir parent: {e}"))?;
     }
-    let eff_mode = mode.unwrap_or(0o600);
-    for i in 0..16u64 {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let tmp = format!("{path}.tmp.{}.{nanos:x}.{i}", std::process::id());
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true)
-            .create_new(true)
-            .mode(eff_mode)
-            .custom_flags(libc::O_NOFOLLOW);
-        let mut f = match opts.open(&tmp) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("open {tmp}: {e}")),
-        };
-        let write_res = (|| -> Result<(), String> {
-            f.write_all(data).map_err(|e| format!("write {tmp}: {e}"))?;
-            unsafe {
-                libc::fchmod(f.as_raw_fd(), eff_mode as libc::mode_t);
-            }
-            drop(f);
-            std::fs::rename(&tmp, path).map_err(|e| format!("rename {tmp} -> {path}: {e}"))
-        })();
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        return Ok(());
+    let tmp = format!("{path}.tmp.{}", std::process::id());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    if let Some(m) = mode {
+        opts.mode(m);
     }
-    Err(format!("could not allocate temp file for {path}"))
+    let mut f = opts.open(&tmp).map_err(|e| format!("open {tmp}: {e}"))?;
+    f.write_all(data).map_err(|e| format!("write {tmp}: {e}"))?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {tmp} -> {path}: {e}")
+    })
 }

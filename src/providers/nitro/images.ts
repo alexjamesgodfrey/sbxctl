@@ -9,7 +9,6 @@ import { orderedSteps } from "../../core/image.ts"
 import type { ImageSpec } from "../../core/plugin.ts"
 import { SbxError } from "../../core/provider.ts"
 import type { AwsServices } from "./aws.ts"
-import { SBX_NFS_ABI, SBX_NFS_IMAGE_STEP } from "./nfs-image.ts"
 import { defaultNitroTransport, type NitroConfig, type NitroTransport } from "./types.ts"
 
 export interface ImageBuilder {
@@ -25,24 +24,6 @@ export const dockerfileOf = (spec: ImageSpec): string => [`FROM ${spec.prebuilt 
 
 /** What an image is tagged with: the same steps for the same platform are the same image. */
 export const imageHash = (spec: ImageSpec, platform: string): string => createHash("sha256").update(`${platform}\n${dockerfileOf(spec)}`).digest("hex").slice(0, 16)
-
-/** ECR tag for an image spec, encoding `SBX_NFS_ABI` when `SBX_NFS_IMAGE_STEP` is present. */
-export const imageTagFor = (spec: ImageSpec, platform: string): string => {
-  const hash = imageHash(spec, platform)
-  return spec.steps.some((s) => s.id === SBX_NFS_IMAGE_STEP.id) || (Boolean(spec.prebuilt) && imageHasCurrentNfsAbi(spec.prebuilt!)) || imageHasCurrentNfsAbi(spec.base)
-    ? `sbx-${SBX_NFS_ABI}-${hash}`
-    : `sbx-${hash}`
-}
-
-/** True when an ECR image URI's tag encodes the current `SBX_NFS_ABI` contract. */
-export const imageHasCurrentNfsAbi = (imageUri: string): boolean => {
-  const withoutDigest = imageUri.split("@")[0] ?? imageUri
-  const slash = withoutDigest.lastIndexOf("/")
-  const colon = withoutDigest.lastIndexOf(":")
-  if (colon <= slash) return false
-  const tag = withoutDigest.slice(colon + 1)
-  return tag.startsWith(`sbx-${SBX_NFS_ABI}-`)
-}
 
 export const createImageBuilder = (config: NitroConfig, aws: AwsServices, transport: NitroTransport): ImageBuilder => {
   const building = new Map<string, Promise<string>>()
@@ -103,7 +84,7 @@ export const createImageBuilder = (config: NitroConfig, aws: AwsServices, transp
     const hash = imageHash(spec, platform)
     const hit = resolved.get(hash)
     if (hit) return hit
-    const tag = imageTagFor(spec, platform)
+    const tag = `sbx-${hash}`
     const { account, uri, exists } = await resolveExisting(hash, tag)
     if (exists) return uri
     if (!announce) return null

@@ -95,8 +95,7 @@ export async function stopProc(child: ChildProcess): Promise<number | null> {
   child.kill("SIGTERM")
   return await exitP
 }
-import { SBX_NFS_ABI } from "../../src/providers/nitro/nfs-image.ts"
-import { NFS_ABI, RUNTIME_CFG_HASH } from "../../src/providers/nitro/pods.ts"
+import { RUNTIME_CFG_HASH } from "../../src/providers/nitro/pods.ts"
 import type { AgentClient, AgentTunnel, SharedProxyClient } from "../../src/providers/nitro/agent-client.ts"
 import { defaultNitroTransport, RESERVATION_KEY, type NitroTransport } from "../../src/providers/nitro/types.ts"
 import { generateEphemeralCa } from "../../src/providers/nitro/aws.ts"
@@ -206,7 +205,7 @@ export const mkStandbyPod = (name: string, opts: MkStandbyPodOpts = {}): KubeObj
       "sbxctl.dev/disk-gib": String(opts.diskGiB ?? 30), "sbxctl.dev/standby-cfg": opts.standbyCfgHash ?? STANDBY_CFG_HASH,
       ...(opts.key ? { [RESERVATION_KEY]: opts.key } : {}),
     },
-    annotations: { ...(opts.expires ? { "sbxctl.dev/expires": opts.expires } : {}), [NFS_ABI]: SBX_NFS_ABI, ...opts.annotations },
+    annotations: { ...(opts.expires ? { "sbxctl.dev/expires": opts.expires } : {}), ...opts.annotations },
   })
   if (opts.startTime) pod.status.startTime = opts.startTime
   return pod

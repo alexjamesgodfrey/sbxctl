@@ -10,10 +10,8 @@ import type { CreateRequest } from "../../core/provider.ts"
 import { AgentRequestError, AgentUnavailableError, derivePodAgentToken, type AgentTarget } from "./agent-client.ts"
 import { assembleClaimPayload, createBootStream, deliverWsClaim, type BootStream } from "./claim.ts"
 import type { Running } from "./cluster.ts"
-import { imageHasCurrentNfsAbi } from "./images.ts"
 import { KubeStatusError, type K8sClient } from "./k8s.ts"
-import { SBX_NFS_ABI } from "./nfs-image.ts"
-import { BOOT, BOOTED, NFS_ABI, ROLE, RUNTIME_CFG_HASH, SANDBOX, STANDBY_CFG } from "./pods.ts"
+import { BOOT, BOOTED, ROLE, RUNTIME_CFG_HASH, SANDBOX, STANDBY_CFG } from "./pods.ts"
 import {
   BASE_SNAPSHOT_ANN,
   isHoldLabelMatch,
@@ -404,10 +402,6 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
         })
       }
 
-      const candNfsAbi =
-        (typeof cand.metadata?.annotations?.[NFS_ABI] === "string" && cand.metadata.annotations[NFS_ABI]
-          ? String(cand.metadata.annotations[NFS_ABI])
-          : undefined) ?? (imageHasCurrentNfsAbi(image) ? SBX_NFS_ABI : undefined)
       const meta = {
         podName: candName,
         boot,
@@ -420,7 +414,6 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
         image,
         arch,
         ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
-        ...(candNfsAbi ? { nfsAbi: candNfsAbi } : {}),
         sharedProxy: true,
         hasCustomSidecars: false,
       }
@@ -824,10 +817,6 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       ...(reportedBlobs.length ? { blobs: reportedBlobs } : {}),
       ...(claimedStandbyObj ? { pod: claimedStandbyObj } : {}),
     })
-    const claimedNfsAbi =
-      (typeof claimedStandbyObj?.metadata?.annotations?.[NFS_ABI] === "string" && claimedStandbyObj.metadata.annotations[NFS_ABI]
-        ? String(claimedStandbyObj.metadata.annotations[NFS_ABI])
-        : undefined) ?? (imageHasCurrentNfsAbi(image) ? SBX_NFS_ABI : undefined)
     const meta = {
       podName: claimedPod,
       boot,
@@ -840,7 +829,6 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
       image,
       arch,
       ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
-      ...(claimedNfsAbi ? { nfsAbi: claimedNfsAbi } : {}),
       sharedProxy: true,
       hasCustomSidecars: companionPodNames.length > 0,
     }

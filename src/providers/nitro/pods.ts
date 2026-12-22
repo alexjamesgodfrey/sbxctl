@@ -11,8 +11,9 @@ import agentPy from "./guest/agent.py" with { type: "text" }
 import egressAllowlistPy from "./guest/egress-allowlist.py" with { type: "text" }
 import launchDiskSh from "./guest/launch-disk.sh" with { type: "text" }
 import launchRestoreSh from "./guest/launch-restore.sh" with { type: "text" }
+import launchSnapshotSh from "./guest/launch-snapshot.sh" with { type: "text" }
 import launchSh from "./guest/launch.sh" with { type: "text" }
-import { SBX_NFS_ABI } from "./nfs-image.ts"
+import layerPy from "./guest/layer.py" with { type: "text" }
 import { BASE_SNAPSHOT_ANN, buildLocalityNodeAffinity, buildRequiredNodeAffinity } from "./scheduling.ts"
 import { AGENT_NONCE_ANN, RESERVATION_KEY, SHARED_PROXY_ANN, type NitroConfig } from "./types.ts"
 import { k8sName, type KubeObject } from "./util.ts"
@@ -88,7 +89,6 @@ export const STANDBY_MEM = "sbxctl.dev/mem"
 export const STANDBY_DISK = "sbxctl.dev/disk-gib"
 export const STANDBY_CFG = "sbxctl.dev/standby-cfg"
 export const STANDBY_EXPIRES = "sbxctl.dev/expires"
-export const NFS_ABI = "sbxctl.dev/nfs-abi"
 export const IMAGE = "sbxctl.dev/image"
 export const ARCH = "sbxctl.dev/arch"
 export const BOOTED = "sbxctl.dev/booted"
@@ -104,8 +104,8 @@ export const POD_ANNOTATIONS = {
   "sandbox.amazonaws.com/overlay-disk-iops": "6000",
 } as const
 
-export const RUNTIME_CFG_HASH = createHash("sha256").update(`${launchSh}\0${launchDiskSh}\0${launchRestoreSh}\0${agentPy}`).digest("hex").slice(0, 12)
-export const LEGACY_STANDBY_CFG_HASH = createHash("sha256").update(launchSh).digest("hex").slice(0, 12)
+export const RUNTIME_CFG_HASH = createHash("sha256").update(`${launchSh}\0${launchDiskSh}\0${launchSnapshotSh}\0${launchRestoreSh}\0${layerPy}\0${agentPy}`).digest("hex").slice(0, 12)
+export const LEGACY_STANDBY_CFG_HASH = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
 
 const warmInitContainers = (initImages?: ReadonlyArray<string>) =>
   (initImages ?? []).map((img, idx) => ({
@@ -391,7 +391,9 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
           data: {
             "launch.sh": launchSh,
             "launch-disk.sh": launchDiskSh,
+            "launch-snapshot.sh": launchSnapshotSh,
             "launch-restore.sh": launchRestoreSh,
+            "layer.py": layerPy,
             "agent.py": agentPy,
           },
         },
@@ -476,7 +478,6 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
         annotations: {
           ...POD_ANNOTATIONS,
           [STANDBY_EXPIRES]: opts.expires,
-          [NFS_ABI]: SBX_NFS_ABI,
           ...(agentNonce ? { [AGENT_NONCE_ANN]: agentNonce } : {}),
         },
       },
@@ -540,7 +541,6 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
                     ...(sandboxLabel !== null ? { [SANDBOX]: sandboxLabel } : {}),
                     "sbxctl.dev/disk-of": opts.podName,
                   },
-                  annotations: { [NFS_ABI]: SBX_NFS_ABI },
                 },
                 spec: { accessModes: ["ReadWriteOncePod"], storageClassName: config.storageClass, resources: { requests: { storage: `${config.diskGiB}Gi` } } },
               },
@@ -567,7 +567,6 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
           ...POD_ANNOTATIONS,
           ...(opts.expires ? { [STANDBY_EXPIRES]: opts.expires } : {}),
           ...(opts.baseSnapshotKey ? { [BASE_SNAPSHOT_ANN]: opts.baseSnapshotKey } : {}),
-          [NFS_ABI]: SBX_NFS_ABI,
           [AGENT_NONCE_ANN]: opts.agentNonce,
           [SHARED_PROXY_ANN]: opts.hasCustomSidecars ? "companions" : "1",
         },
