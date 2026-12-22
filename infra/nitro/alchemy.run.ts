@@ -912,7 +912,7 @@ export default Alchemy.Stack(
           },
           // A shared profile's sandboxes, with the AWS state provider ([state] provider = "aws"): the
           // DynamoDB table of that name, made once with `sbx state setup`.
-          { Effect: "Allow", Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan", "dynamodb:DescribeTable"], Resource: [arn("dynamodb", "table/sbx-state")] },
+          { Effect: "Allow", Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem", "dynamodb:Scan", "dynamodb:DescribeTable"], Resource: [arn("dynamodb", "table/sbx-state")] },
         ],
       },
     })

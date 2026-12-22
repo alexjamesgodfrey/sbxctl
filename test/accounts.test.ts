@@ -46,7 +46,7 @@ const CLI = resolve(import.meta.dir, "..", "src", "cli.ts")
 
 type Answer = { status: number; body: Record<string, any> }
 /** A control plane of its own: its config directory, its database, what it says, and a way to ask it. */
-const plane = async (name: string, options: { more?: string; people?: ReturnType<typeof peopleOf>; raw?: string; freshMs?: number; catalog?: (state: StateProvider) => StateProvider; settings?: Record<string, unknown>; self?: string[] } = {}) => {
+const plane = async (name: string, options: { more?: string; people?: ReturnType<typeof peopleOf>; raw?: string; freshMs?: number; catalog?: (state: StateProvider) => StateProvider; settings?: Record<string, unknown>; self?: string[]; reads?: { staleMs?: number } } = {}) => {
   const dir = join(TMP, name)
   mkdirSync(dir, { recursive: true })
   const file = join(dir, "config.toml")
@@ -60,7 +60,7 @@ const plane = async (name: string, options: { more?: string; people?: ReturnType
   if (options.raw !== undefined) await state.put(PEOPLE_KEY, options.raw)
   const said: string[] = []
   const start = async () =>
-    serve({ root: (await servedFileGate(tomlRoot(file), (line) => void said.push(line)))!, host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: options.self ?? [process.execPath, CLI], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: options.freshMs ?? 0, ...(options.catalog ? { catalog: options.catalog(state) } : {}), settingsCacheTtlMs: 0, telemetrySecret: SECRET })
+    serve({ root: (await servedFileGate(tomlRoot(file), (line) => void said.push(line)))!, host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: options.self ?? [process.execPath, CLI], wakeEveryMs: 0, rolesEveryMs: 0, freshMs: options.freshMs ?? 0, ...(options.reads ? { reads: options.reads } : {}), ...(options.catalog ? { catalog: options.catalog(state) } : {}), settingsCacheTtlMs: 0, telemetrySecret: SECRET })
   let running = await start()
   afterAll(() => running.stop())
   const url = () => `http://127.0.0.1:${running.server.port}`
@@ -269,6 +269,15 @@ describe("what an admin changes", () => {
     expect(recover("bo@other.example").stderr.toString()).toContain("--name bo gives bo@other.example to them")
     expect(JSON.parse(recover("bo@other.example", "--name", "bo").stdout.toString())).toMatchObject({ name: "bo", emails: [BO, "bo@other.example"] })
     expect((await readTeamLog(p.state, "defaults"))[0]!.person).toStartWith("recover@")
+    // One whose team is kept by email still: a record of one person would be the whole team.
+    const all = (await p.state.get(PEOPLE_KEY))!
+    await p.state.delete(PEOPLE_KEY)
+    await p.state.put("control/team", "{}")
+    const early = recover(ADA)
+    expect([early.exitCode, early.stderr.toString()]).toEqual([1, expect.stringContaining("sbx team convert")])
+    expect(await p.state.get(PEOPLE_KEY)).toBeNull()
+    await p.state.delete("control/team")
+    await p.state.put(PEOPLE_KEY, all)
     // Anywhere else there is no database to write.
     const elsewhere = Bun.spawnSync([process.execPath, CLI, "team", "recover", ADA], { env: { ...process.env, SBX_CONFIG_DIR: join(TMP, "laptop") }, stderr: "pipe" })
     expect(elsewhere.exitCode).toBe(1)
@@ -570,7 +579,7 @@ describe("a sign-in is only as good as the record is now", () => {
 
   test("what was read is not served once it is older than it may be: a database that can't be read signs nobody in", async () => {
     let down = false
-    const p = await plane("stale-read", { people: people(), freshMs: 80, catalog: (state) => ({ ...state, get: async (key) => {
+    const p = await plane("stale-read", { people: people(), freshMs: 80, reads: { staleMs: 100 }, catalog: (state) => ({ ...state, get: async (key) => {
       if (down) throw new Error("no database")
       return state.get(key)
     } }) })
@@ -579,12 +588,36 @@ describe("a sign-in is only as good as the record is now", () => {
     await Bun.sleep(150)
     expect((await p.call("GET", "/v1/me", ADA)).status).toBe(503)
     down = false
-    expect((await p.call("GET", "/v1/me", ADA)).status).toBe(200)
+    expect(await until(async () => (await p.call("GET", "/v1/me", ADA)).status === 200)).toBe(true)
     // And one who was taken off is refused by the first request after that, not the second.
     await keepPeople(p.db, peopleOf({ ada: { admin: true }, bo: { admin: true }, cy: { removed: { by: "ada", at: WHEN } } }))
     await Bun.sleep(150)
     expect((await p.call("GET", "/v1/me", "cy@example.com")).status).toBe(401)
   }, 60_000)
+})
+
+describe("the people's record, beside other changes", () => {
+  test("a change to a profile or a setting holds to it, and does not write it", async () => {
+    const p = await plane("beside", { people: peopleOf({ ada: { admin: true } }) })
+    await keepProfile(p.db, "api", { sandbox: { cpu: 2 } })
+    const root = tomlRoot(p.file, await readCatalog(p.state))
+    const wrote: string[] = []
+    let meanwhile: (() => Promise<unknown>) | undefined
+    const state: StateProvider = { ...p.state, put: async (key, ...rest) => (wrote.push(key), p.state.put(key, ...rest)), transactWrite: async (ops) => {
+      await meanwhile?.()
+      for (const op of ops) if ((op.op as string) !== "check") wrote.push(op.key)
+      return p.state.transactWrite!(ops)
+    } }
+    // With transactions and, as in D1, without.
+    const { transactWrite: _, ...plain } = state
+    for (const [cpu, one] of [[4, state], [6, plain]] as const) expect(await served("ada", true, () => writeStoredSetting(root, "api", "sandbox.cpu", cpu, one))).toEqual({ changed: true })
+    expect(wrote).toContain("profile/api")
+    expect(wrote).not.toContain(PEOPLE_KEY)
+    // Another who takes its asker's place meanwhile stops it.
+    meanwhile = () => keepPeople(p.db, peopleOf({ ada: {}, bo: { admin: true } }))
+    await expect(served("ada", true, () => writeStoredSetting(root, "api", "sandbox.cpu", 8, state))).rejects.toThrow("changed meanwhile")
+    expect(JSON.parse((await p.state.get("profile/api"))!).sections.sandbox.cpu).toBe(6)
+  })
 })
 
 describe("profiles changed at once", () => {
@@ -659,6 +692,18 @@ describe("whose a schedule's runs are (schedule.owner)", () => {
     expect(await until(async () => (await p.call("GET", "/v1", null), p.said.some((line) => line.includes("by-member") && line.includes("schedule.owner"))))).toBe(true)
     expect((await p.call("PATCH", "/v1/profiles/by-member", ADA, { set: { "schedule.owner": "cy" } })).status).toBe(200)
     expect((await cron("by-member"))?.owner).toBe("cy")
+  }, 60_000)
+
+  test("an admin who says again what its maker had said lets the runs be made, once", async () => {
+    const p = await plane("owner-again", { people: people() })
+    await keepProfile(p.db, "by-member", RUNS, "bo")
+    const cron = async () => tomlRoot(p.file, await readCatalog(p.state)).profile("by-member").settings.schedule
+    const again = () => p.call("POST", "/v1/call", ADA, { argv: ["profile", "set", "by-member", "schedule.owner", "ada", "--json"] })
+    expect(await cron()).toBeUndefined()
+    expect((await again()).body.document).toMatchObject({ changed: true, value: "ada" })
+    expect((await cron())?.owner).toBe("ada")
+    expect((await readTeamLog(p.state, "by-member"))[0]).toMatchObject({ person: "ada", setting: "schedule.owner", after: "ada" })
+    expect((await again()).body.document).toMatchObject({ changed: false })
   }, 60_000)
 })
 

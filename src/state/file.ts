@@ -48,7 +48,9 @@ export const fileState = (options: FileStateOptions): StateProvider => {
       const run = db.transaction(() => {
         for (const op of ops) {
           const done =
-            op.op === "put"
+            op.op === "check"
+              ? db.query("SELECT 1 FROM sbx_state WHERE k = ? AND v = ?").get(op.key, op.ifValueEquals) !== null
+              : op.op === "put"
               ? op.ifAbsent
                 ? db.query("INSERT INTO sbx_state (k, v) VALUES (?, ?) ON CONFLICT(k) DO NOTHING").run(op.key, op.value).changes > 0
                 : op.ifValueEquals !== undefined

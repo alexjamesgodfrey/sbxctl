@@ -57,7 +57,7 @@ const fakeDynamo = (options: { pageSize?: number } = {}) => {
       tables.set(body.TableName, new Map())
       return answer(200, { TableDescription: { TableStatus: "CREATING" } })
     }
-    const tableName = body.TableName ?? body.TransactItems?.[0]?.Put?.TableName ?? body.TransactItems?.[0]?.Delete?.TableName
+    const tableName = body.TableName ?? body.TransactItems?.[0]?.Put?.TableName ?? body.TransactItems?.[0]?.Delete?.TableName ?? body.TransactItems?.[0]?.ConditionCheck?.TableName
     const table = tables.get(tableName)
     if (!table) return fail("ResourceNotFoundException", "Requested resource not found")
     switch (action) {
@@ -78,7 +78,11 @@ const fakeDynamo = (options: { pageSize?: number } = {}) => {
         const reasons: Array<{ Code: string; Message?: string }> = []
         let cancelled = false
         for (const item of body.TransactItems as Array<Record<string, any>>) {
-          if (item.Put) {
+          if (item.ConditionCheck) {
+            const same = table.get(item.ConditionCheck.Key.k.S) === item.ConditionCheck.ExpressionAttributeValues[":expected"].S
+            cancelled ||= !same
+            reasons.push({ Code: same ? "None" : "ConditionalCheckFailed" })
+          } else if (item.Put) {
             if (item.Put.ConditionExpression === "attribute_not_exists(k)" && table.has(item.Put.Item.k.S)) {
               cancelled = true
               reasons.push({ Code: "ConditionalCheckFailed", Message: "The conditional request failed" })
@@ -251,6 +255,46 @@ describe("aws: a DynamoDB table", () => {
   })
 })
 
+describe("aws: what goes wrong between", () => {
+  const run = async () => ({ code: 0, stdout: JSON.stringify(signedIn), stderr: "" })
+  const conflict = (type: string, reasons?: string[]) => ({ status: 400, text: async () => JSON.stringify({ __type: `com.amazonaws.dynamodb.v20120810#${type}`, message: "conflict", ...(reasons ? { CancellationReasons: reasons.map((Code) => ({ Code })) } : {}) }) })
+
+  test("a call that never answers, or never ends its answer, fails in time; and is told to stop", async () => {
+    let told = 0
+    const hangs = awsState({ region: "eu-west-1" }, { run, timeoutMs: 50, fetch: (_url, init) => new Promise(() => init.signal?.addEventListener("abort", () => void told++)) })
+    await expect(hangs.get("k")).rejects.toThrow("could not reach DynamoDB in eu-west-1 (it did not answer within 0.1s)")
+    await expect(hangs.put("k", "v")).rejects.toThrow("did not say whether it was written")
+    expect(told).toBe(2)
+    const half = awsState({ region: "eu-west-1" }, { run, timeoutMs: 50, fetch: async () => ({ status: 200, text: () => new Promise(() => {}) }) })
+    await expect(half.list("")).rejects.toThrow("did not answer")
+  }, 2_000)
+
+  test("a write refused only because another was made of the same item at that moment is made again", async () => {
+    const dynamo = fakeDynamo()
+    dynamo.tables.set("sbx-state", new Map([["control/people", "p"]]))
+    const first = [conflict("TransactionCanceledException", ["TransactionConflict", "None"]), conflict("TransactionConflictException"), conflict("TransactionCanceledException", ["None", "TransactionConflict"])]
+    const state = awsState({ region: "eu-west-1" }, { run, fetch: async (url, init) => first.shift() ?? dynamo.fetch(url, init) })
+    expect(await state.transactWrite!([{ op: "check", key: "control/people", ifValueEquals: "p" }, { op: "put", key: "a", value: "1" }])).toBe(true)
+    first.push(conflict("TransactionConflictException"))
+    expect(await state.put("b", "2")).toBe(true)
+    expect([...dynamo.tables.get("sbx-state")!]).toEqual([["control/people", "p"], ["a", "1"], ["b", "2"]])
+    // Refused for what it found: not made again, whatever else was going on.
+    first.push(conflict("TransactionCanceledException", ["ConditionalCheckFailed", "TransactionConflict"]))
+    expect(await state.transactWrite!([{ op: "check", key: "control/people", ifValueEquals: "p" }, { op: "put", key: "c", value: "3" }])).toBe(false)
+    expect(await state.transactWrite!([{ op: "check", key: "control/people", ifValueEquals: "other" }, { op: "put", key: "c", value: "3" }])).toBe(false)
+    expect(dynamo.tables.get("sbx-state")!.has("c")).toBe(false)
+  })
+})
+
+test("a file: a check writes nothing, and holds the others to it", async () => {
+  const state = fileState({ path: join(TMP, "check", "state.db") })
+  await state.put("p", "1")
+  expect(await state.transactWrite!([{ op: "put", key: "a", value: "x" }, { op: "check", key: "p", ifValueEquals: "2" }])).toBe(false)
+  expect(await state.get("a")).toBeNull()
+  expect(await state.transactWrite!([{ op: "put", key: "a", value: "x" }, { op: "check", key: "p", ifValueEquals: "1" }])).toBe(true)
+  expect([await state.get("a"), await state.get("p")]).toEqual(["x", "1"])
+})
+
 // ---------------------------------------------------------------- Cloudflare: a D1 database
 
 const fakeCloudflare = (token = "cf-token") => {
@@ -315,6 +359,16 @@ describe("cloudflare: a D1 database", () => {
     // The database is looked up by its name once, not before every query.
     expect(cf.requests.filter((r) => r.startsWith("GET")).length).toBe(4) // two setups, each looking and looking again after
   })
+
+  test("a call that never answers fails in time, and the next one asks anew", async () => {
+    const cf = fakeCloudflare()
+    let up = false
+    const state = cloudflareState({ accountId: "acct-1", token: { from: holding({ api_token: "cf-token" }).from, name: "t-hangs" } }, { timeoutMs: 50, fetch: (url, init) => (up ? cf.fetch(url, init) : new Promise(() => {})) })
+    await expect(state.get("x")).rejects.toThrow("could not reach Cloudflare (it did not answer within 0.1s)")
+    up = true
+    await state.setup()
+    expect(await state.get("x")).toBeNull()
+  }, 2_000)
 
   test("lists by a prefix outside the basic range of Unicode (an emoji)", async () => {
     const cf = fakeCloudflare()

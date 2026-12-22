@@ -84,6 +84,16 @@ setup) makes a new instance in place of the old one, which takes a few minutes d
 nobody can wake a sandbox. What is worth keeping is on the data disk, which the new instance is
 given: the images Docker built. The sandboxes themselves are in the profile's state provider.
 
+With its database in DynamoDB, the role needs these on that table: `dynamodb:GetItem`, `PutItem`,
+`DeleteItem`, `ConditionCheckItem`, `Scan` and `DescribeTable`. Without `ConditionCheckItem` people sign
+in and use sandboxes, and every change to a profile or a setting is refused. The nitro stack
+gives them to whoever `SBX_USERS` names, from this version on: deploy it first.
+
+While the database does not answer, the control plane goes on with what it read last until that is two
+minutes old, and then signs nobody in (503) until it can read it again. It tries by itself, at most 15
+seconds apart, and its log says when that began and when it was over. No schedule is acted
+on while nobody can sign in. After a change made here nothing is answered until that change was read.
+
 To take it away: `bun alchemy destroy --stage sbx`. Sandboxes stay; nobody reaches them through
 it any more.
 

@@ -24,6 +24,7 @@ import { account } from "../core/shared.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import {
   DEFAULTS_PROFILE,
+  ownerRefusal,
   readPeople,
   readStoredProfile,
   readStoredText,
@@ -176,7 +177,7 @@ export interface AddGiven {
 /** Who asks, as the people's record has them now, whatever they were as they signed in. */
 export interface AskerNow extends Asker {
   readonly people: People | undefined
-  /** A write that holds only while that record is as it was read: it goes with every change made on its word. */
+  /** That the record is still as it was read: it goes with every change made on its word. */
   readonly guard: ReadonlyArray<StateWrite>
 }
 
@@ -186,7 +187,7 @@ export const askerNow = async (state: StateProvider): Promise<AskerNow> => {
   if (text === null) return { ...who, people: undefined, guard: [] }
   const people = parsePeople(text, state.description)
   if (isGone(people, who.person)) throw fail(`${who.person} is no longer on the control plane's team`)
-  return { person: who.person, admin: who.admin && isAdmin(people, who.person), people, guard: [{ key: PEOPLE_KEY, value: text, ifValueEquals: text }] }
+  return { person: who.person, admin: who.admin && isAdmin(people, who.person), people, guard: [{ key: PEOPLE_KEY, check: text }] }
 }
 
 const logged = (name: string, person: string, setting: string, before: unknown, after: unknown) => ({ name, change: { person, setting, before: before ?? null, after: after ?? null } })
@@ -372,7 +373,9 @@ export const writeStoredSetting = async (root: Root, name: string, asWritten: st
   const opening = key === "access.people" && value === undefined
   const was = renamed(opening ? withoutAccounts(stored.sections) : stored.sections)
   const before = teamValueOf(was, key)
-  if (JSON.stringify(before) === JSON.stringify(value) && !(opening && saysAccounts(stored.sections))) return { changed: false }
+  // An admin saying again whose the runs are, where its maker had said it, is what lets them be made.
+  const confirming = key === "schedule.owner" && who.admin && typeof value === "string" && ownerRefusal(stored, value.trim(), who.people) !== undefined
+  if (JSON.stringify(before) === JSON.stringify(value) && !confirming && !(opening && saysAccounts(stored.sections))) return { changed: false }
   const sections = withTeamValue(was, key, value)
   // Whose runs they are, only an admin says of anyone else; and then what they run is an admin's to change.
   const owner = ownerProblem(sections, who)
@@ -442,6 +445,8 @@ const literal = (value: unknown) => stringify({ v: value }).replace(/^v = /, "")
 export type StateWrite =
   | { readonly key: string; readonly value: string; readonly ifAbsent?: boolean; readonly ifValueEquals?: string }
   | { readonly key: string; readonly delete: true; readonly ifValueEquals: string }
+  /** Not written: the others only while it holds exactly that. */
+  | { readonly key: string; readonly check: string }
 
 /** How many keys go in one transaction: what DynamoDB takes. */
 const AT_ONCE = 100
@@ -463,7 +468,9 @@ export const writeRecorded = async (
   if (state.transactWrite && logs.length + writes.length <= AT_ONCE) {
     const ok = await state.transactWrite([
       ...writes.map((one) =>
-        "delete" in one
+        "check" in one
+          ? { op: "check" as const, key: one.key, ifValueEquals: one.check }
+          : "delete" in one
           ? { op: "delete" as const, key: one.key, ifValueEquals: one.ifValueEquals }
           : { op: "put" as const, key: one.key, value: one.value, ...(one.ifAbsent ? { ifAbsent: true } : {}), ...(one.ifValueEquals !== undefined ? { ifValueEquals: one.ifValueEquals } : {}) },
       ),
@@ -478,7 +485,8 @@ export const writeRecorded = async (
   if (options.logFirst) await writeLogs()
   for (const [i, one] of writes.entries()) {
     let done: boolean
-    if ("delete" in one) {
+    if ("check" in one) done = (await state.get(one.key)) === one.check
+    else if ("delete" in one) {
       // Marked as going over what was read, so that nobody's change is taken away with it.
       done = await state.put(one.key, "", { ifValueEquals: one.ifValueEquals })
       if (done) await state.delete(one.key)

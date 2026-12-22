@@ -340,6 +340,8 @@ export const recover = async (state: StateProvider, programs: ReadonlyArray<stri
   const email = checkedEmail(given.email)
   if (given.name !== undefined && !isPersonName(given.name)) throw fail(`--name is what they are called in sandboxes: ${NAME_RULE}`)
   const read = await readPeopleText(state)
+  // A record made now would be the whole team, and those kept by email would be nobody.
+  if (!read.people && (await state.get("control/team")) !== null) throw fail("the team here is kept by email still (control/team) and is not made into people yet: `sbx team convert --dry-run`, on this machine, shows what it would be, and `sbx team convert` does it; then recover, if nobody can sign in still")
   const all = read.people ?? EMPTY
   const at = new Date().toISOString()
   const held = holderOf(all, email)

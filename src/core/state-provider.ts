@@ -20,6 +20,8 @@ import { SbxError } from "./provider.ts"
 export type StateWriteOp =
   | { readonly op: "put"; readonly key: string; readonly value: string; readonly ifAbsent?: boolean; readonly ifValueEquals?: string }
   | { readonly op: "delete"; readonly key: string; readonly ifValueEquals?: string }
+  /** Nothing written: the others only when this key holds exactly that. */
+  | { readonly op: "check"; readonly key: string; readonly ifValueEquals: string }
 
 export interface StateProvider {
   readonly kind: "state"

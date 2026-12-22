@@ -1380,6 +1380,10 @@ Things to know:
   document of a few kilobytes. `list("")` is every key; `list("sandbox/")` the ones that start so.
 - **Throw an `Error` whose message says what is wrong and what to do.** It is shown with `description` in
   front: `DynamoDB table sbx-state (us-west-2): there is no table … Make it once …: sbx state setup`.
+- **Answer or fail, in seconds.** Give every call over a network a time limit (`AbortSignal.timeout(4_000)`):
+  one that never settles keeps a command waiting for as long.
+- **`transactWrite` is optional**: several writes at once, all or none, among them a `check`, which writes
+  nothing and holds the others to what a key has. Without it they are made one after the other.
 - **`setup` makes the store**, as someone allowed to, and leaves one that is there alone. It is what
   `sbx state setup` runs; nothing else calls it, so the other four never make anything.
 - **Its own credentials** come from the person's sign-in (AWS) or from the profile's
