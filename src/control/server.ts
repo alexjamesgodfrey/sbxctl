@@ -31,7 +31,9 @@ import { asset, markCatalog, availableRelease, browserId, browserSessions, dashb
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.ts"
-import { personOf, type Identity, type SignIn } from "../core/auth.ts"
+import { NotOpen, type Identity, type SignIn } from "../core/auth.ts"
+import { activePeople, formerNames, MayJoin, PeopleUnreadable, Unclaimed } from "../core/people.ts"
+import { claimWith, joinByDomain, programsIn, setupCode, type SetupCode } from "./people.ts"
 import { awsIamClient, makeTeamRoles, rolesConfigOf, rolesEnv, writeRolesStatus, type IamClient } from "./person-roles.ts"
 import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
@@ -160,7 +162,7 @@ export interface ServeOptions {
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
-const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|rm|set|unset|settings|merge))$/
+const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|change|rm|email|domain|set|unset|settings|merge))$/
 const CHANGES_SANDBOXES = /^(up|sleep|rm|wake|image|restore|resize)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
@@ -172,9 +174,9 @@ const wordsOf = (options: ReadonlyArray<string>) =>
   options[0] === "--provider" ? options.slice(2) : options[0]?.startsWith("--provider=") ? options.slice(1) : options
 const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
 /** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
-const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by|a program's name/
-/** What a request may ask of a control plane that has no profile yet: to make one, and its team. */
-const BARE = new Set(["profile add", "profile ls", "team ls", "team add", "team rm", "team settings", "team settings import", "team set", "team unset", "team history"])
+const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by/
+/** What a request may ask that is about no profile it runs in (there is none yet, or none is open to who asks): profiles by their name, and the team. */
+const BARE = new Set(["profile add", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "team ls", "team add", "team change", "team rm", "team email add", "team email rm", "team merge", "team domain", "team settings", "team settings import", "team set", "team unset", "team history"])
 
 /** Commands the control plane runs for a client's own half, which are not in the table. */
 const INTERNAL = new Set(["_records", "_instance", "_provider"])
@@ -288,6 +290,12 @@ class Refused extends Error {
     super(message)
   }
 }
+/** Someone who is signed in, and whom the profile they asked about is not open to. */
+class Barred extends Refused {
+  constructor(message: string) {
+    super(403, message)
+  }
+}
 
 /** A list that what a command says on stderr is kept in, and that hands each whole line to `progress` as it comes. */
 const linesTo = (progress?: (line: string) => void): string[] => {
@@ -374,6 +382,8 @@ export const serve = (options: ServeOptions) => {
     readonly defaultProfile: string | undefined
     /** Who a request that names no profile is asked of: the default profile, or with none yet, the file's [defaults]. */
     readonly home: ProfileConfig
+    /** The control plane itself, apart from any profile: who signs in, whichever profiles are open to them. */
+    readonly plane: ProfileConfig
     readonly signIn: SignIn | null
     /** A command reads what is kept here from this file (core/stored-profiles.ts). */
     readonly snapshot?: string
@@ -418,24 +428,26 @@ export const serve = (options: ServeOptions) => {
     }
     const defaultProfile = profiles.has(current.defaultProfile) ? current.defaultProfile : [...profiles.keys()][0]
     let home = defaultProfile ? profiles.get(defaultProfile) : undefined
-    if (!home && catalogState && tomlPath && current.toml) {
+    let plane: ProfileConfig | undefined
+    if (catalogState && tomlPath && current.toml) {
       try {
         const bare = defaultsProfileOf(current.toml, tomlPath)
-        if (bare.auth || local) home = bare
+        if (bare.auth || local) plane = bare
       } catch (cause) {
-        // No team settings yet (a new control plane, its file only the bootstrap): it signs its
-        // first admins in, and nothing else, until they are put there.
+        // No team settings yet (a new control plane, its file only the bootstrap): it signs people
+        // in, and nothing else, until an admin puts them there.
         try {
           const bare = signInProfileOf(current.toml, tomlPath)
           if (bare.auth) {
-            home = bare
-            note("", `the team's settings do not make a profile yet (${text(cause)}): signing people in only, until an admin puts them here (\`sbx team settings import FILE\`, \`sbx team set\`)`)
+            plane = bare
+            if (!home) note("", `the team's settings do not make a profile yet (${text(cause)}): signing people in only, until an admin puts them here (\`sbx team settings import FILE\`, \`sbx team set\`)`)
           }
         } catch {
-          note("", `the configuration's [defaults] do not resolve: ${text(cause)}`)
+          if (!home) note("", `the configuration's [defaults] do not resolve: ${text(cause)}`)
         }
       }
     }
+    home ??= plane
     if (!home) {
       throw new Error(
         local ? "no profile to serve: the configuration has none that resolves" : `no profile to serve on ${options.host}: one that is reached from other machines needs an auth provider, [profiles.NAME.auth] provider = "oidc" (or, for profiles made on it, [defaults.auth] and [defaults.state])`,
@@ -450,6 +462,7 @@ export const serve = (options: ServeOptions) => {
       profiles,
       defaultProfile,
       home,
+      plane: plane ?? home,
       signIn: JSON.parse(signIns[0]!) as SignIn | null,
       ...(catalog ? { snapshot: catalogSnapshot(join(STATE_DIR, "served-profiles"), catalog) } : {}),
       // A profile with a cron provider of its own ([cron]) has that act on its schedules instead.
@@ -470,11 +483,16 @@ export const serve = (options: ServeOptions) => {
   let loadedAt = 0
   let lastCatalog = ""
   let loading: Promise<void> | undefined
+  /** Why the people can't be read, while they can't: nobody is signed in by what was read before. */
+  let unreadable: string | undefined
+  /** The setup code, while the control plane has no one: made when that was read, gone once someone is there. */
+  let setup: SetupCode | undefined
   const reload = (): Promise<void> => {
     if (!catalogState) return Promise.resolve()
     loading ??= (async () => {
       try {
         const catalog = await readCatalog(catalogState!)
+        unreadable = undefined
         // Made again only when it changed: what each sign-in verified stays known until then.
         const seen = JSON.stringify(catalog)
         if (seen !== lastCatalog) {
@@ -488,7 +506,20 @@ export const serve = (options: ServeOptions) => {
           if (after !== before) say(`serving ${after || "no profile"}`)
         }
         lastCatalog = seen
+        // Only a record that is not there at all is "no one yet"; one that can't be read is not.
+        if (catalog.people) setup = undefined
+        else if (!setup && now.signIn) {
+          setup = setupCode()
+          say(`this control plane has no one on its team yet. Its first admin signs in with this setup code, which works once and until this process ends: ${setup.code}`)
+          say("  `sbx login URL --setup-code-stdin` (the code on stdin), or its dashboard's sign-in page")
+        }
       } catch (cause) {
+        if (cause instanceof PeopleUnreadable) {
+          if (unreadable !== cause.message) say(cause.message)
+          unreadable = cause.message
+          setup = undefined
+          return
+        }
         say(`what is kept in ${catalogState!.description} was not read, so the profiles and people as they were are served: ${text(cause)}`)
       } finally {
         loadedAt = Date.now()
@@ -554,40 +585,13 @@ export const serve = (options: ServeOptions) => {
           return
         }
         if (!config) return
-        // The team exactly as sign-in has it now, by the names sandboxes' identity tokens carry.
-        const auth = (now.root.toml?.defaults?.auth ?? {}) as Record<string, unknown>
-        const signIn = now.home.auth
-        const list = (value: unknown) => (Array.isArray(value) ? value.map((one) => String(one).toLowerCase()) : [])
-        const people = (typeof auth.people === "object" && auth.people !== null ? auth.people : {}) as Record<string, string>
-        const nameOf = (email: string) => {
-          try {
-            return people[email] ?? personOf(email)
-          } catch {
-            return undefined
-          }
-        }
-        const names = new Set<string>()
-        for (const email of new Set([...list(auth.allow), ...list(auth.admins), ...Object.keys(people).map((one) => one.toLowerCase())])) {
-          const name = nameOf(email)
-          if (name && (signIn?.emailsOf?.(name) ?? []).includes(email) && (signIn?.knows?.(name) ?? true)) names.add(account(name))
-        }
-        // Those taken off, by the name they had (kept with them on the team), and the names people
-        // had before they were merged into another's (`sbx team merge`): nobody's any more.
-        const removed = [
-          ...Object.entries(catalog.team)
-            .filter(([, one]) => one.removed)
-            .map(([email, one]) => one.person ?? nameOf(email))
-            .filter((name): name is string => !!name)
-            .map((name) => account(name)),
-          ...Object.values(catalog.team)
-            .filter((one) => !one.removed)
-            .flatMap((one) => one.formerly ?? [])
-            .map((name) => account(name))
-            .filter((name) => !names.has(name)),
-        ]
-        const file = tomlPath ? (parse(readFileSync(tomlPath, "utf8")) as { defaults?: { auth?: { admins?: unknown } } }) : {}
-        const bootstrap = list(file.defaults?.auth?.admins).map(nameOf).filter((name): name is string => !!name).map((name) => account(name))
-        const done = await makeTeamRoles({ state: catalogState!, iam: options.iam ?? awsIamClient(), config, team: { people: [...names], removed, bootstrap }, holder: `${hostname()}:${process.pid}` })
+        // The people as sign-in has them, by the names sandboxes' identity tokens carry.
+        const people = catalog.people
+        if (!people) return
+        const names = activePeople(people).map(([name]) => account(name))
+        // Those taken off, and the names of those merged into another: nobody's any more.
+        const removed = [...Object.entries(people.people).filter(([, one]) => one.removed).map(([name]) => name), ...formerNames(people)].map((name) => account(name)).filter((name) => !names.includes(name))
+        const done = await makeTeamRoles({ state: catalogState!, iam: options.iam ?? awsIamClient(), config, team: { people: names, removed }, holder: `${hostname()}:${process.pid}` })
         if ("busy" in done) return
         const report = done
         const said = `AWS roles under ${report.path}: ${report.roles.length}${report.created.length ? `, made ${report.created.join(", ")}` : ""}${report.updated.length ? `, put right ${report.updated.join(", ")}` : ""}${report.removed.length ? `, removed ${report.removed.join(", ")}` : ""}${report.errors.length ? `; refused: ${report.errors.join("; ")}` : ""}${report.skipped.length ? `; left out: ${report.skipped.join("; ")}` : ""}`
@@ -785,18 +789,42 @@ export const serve = (options: ServeOptions) => {
     readonly freshSettings?: boolean
   }
 
+  /** What someone whom a profile is not open to is told: who it is open to only when they may change that. */
+  const notOpenTo = (name: string, cause: NotOpen): string =>
+    `you may not use profile ${name}${cause.admin ? `: it is open to ${cause.open.join(", ")} only (as an admin you may change that: \`sbx profile set ${name} access.people '["NAME"]'\`, or \`unset\` for everyone)` : ": ask an admin of the control plane"}`
+
+  /** Someone the team's domain lets in, signing in for the first time, joins it; then it is asked again. */
+  const joining = async <A>(attempt: () => Promise<A>): Promise<A> => {
+    try {
+      return await attempt()
+    } catch (cause) {
+      if (!(cause instanceof MayJoin) || !catalogState) throw cause
+      try {
+        const name = await joinByDomain(catalogState, cause.email, programsIn(now.root.toml).map((one) => one.name))
+        if (name) say(`${cause.email} joined the team as ${name}, by their domain`)
+      } catch (why) {
+        throw new Refused(403, text(why))
+      }
+      await loading
+      await reload()
+      return attempt()
+    }
+  }
+
   /**
    * Who a request is from, for the profile it names. One that names none (who am I, what do you
    * serve) is asked of the default profile first and then of the others: a profile can let in
    * someone the default one does not know, such as a program that only it is for.
    */
-  const caller = async (request: Request, named: unknown, opts: CallerOpts = {}): Promise<Caller> => {
+  const caller = async (request: Request, named: unknown, opts: CallerOpts = {}): Promise<Caller> => joining(() => callerNow(request, named, opts))
+  const callerNow = async (request: Request, named: unknown, opts: CallerOpts): Promise<Caller> => {
     if (typeof named === "string" && named) return callerOf(request, named, opts)
     const { defaultProfile, home, profiles } = now
     try {
       return await callerAt(request, home, opts)
     } catch (first) {
-      if (!(first instanceof Refused) || first.status !== 401 || (!request.headers.get("authorization") && !browser.has(request))) throw first
+      const barred = first instanceof Barred
+      if (!(first instanceof Refused) || (first.status !== 401 && !barred) || (!request.headers.get("authorization") && !browser.has(request))) throw first
       for (const name of profiles.keys()) {
         if (name === defaultProfile) continue
         try {
@@ -805,6 +833,8 @@ export const serve = (options: ServeOptions) => {
           // Not this one's either: the next.
         }
       }
+      // Someone of the team whom no profile here is open to is still someone: they see the team.
+      if (barred) return callerAt(request, now.plane, opts)
       throw first
     }
   }
@@ -817,6 +847,58 @@ export const serve = (options: ServeOptions) => {
     if (auth.verifyBrowser) return auth.verifyBrowser(session.clientId, session.token, more)
     if (profile.gateway?.clientId === session.clientId && profile.gateway.auth) return profile.gateway.auth.verify(session.token, more)
     throw new Refused(403, "This profile does not accept browser sign-in.")
+  }
+
+  /**
+   * The setup code given with a sign-in: whoever signed in is the first person, an admin. Only while
+   * the database has no people at all, and once (control/people.ts, claimWith).
+   */
+  const claim = async (login: { readonly token: string; readonly accessToken?: string }, code: string, name: string | undefined): Promise<{ person: string; email: string; admin: true }> => {
+    await reload()
+    const taken = () => new Refused(409, "this control plane has its people already: an admin of theirs adds you (`sbx team add EMAIL`)")
+    if (!setup || !catalogState || unreadable) throw taken()
+    if (!now.plane.auth?.signsIn) throw new Refused(403, "nobody signs in to this control plane")
+    let who: { readonly email: string }
+    try {
+      who = await now.plane.auth.signsIn(login.token, login.accessToken ? { accessToken: login.accessToken } : {})
+    } catch (cause) {
+      throw new Refused(401, text(cause))
+    }
+    // Someone else's was taken while the issuer was asked about this one.
+    if (!setup) throw taken()
+    const is = setup.try(code)
+    if (is === "wait") throw new Refused(429, "too many setup codes tried: wait a minute")
+    if (is === "no") {
+      say(`a wrong setup code was given by ${who.email}`)
+      throw new Refused(403, "that is not the setup code: it is in the control plane's log, and is a new one each time it starts")
+    }
+    try {
+      const { person } = await claimWith(catalogState, who.email, name, programsIn(now.root.toml).map((one) => one.name))
+      setup = undefined
+      await reload()
+      say(`${who.email} is the first admin, as ${person}`)
+      return { person, email: who.email, admin: true }
+    } catch (cause) {
+      await reload()
+      if (!setup) throw new Refused(409, "someone else was just made the first admin")
+      throw new Refused(400, text(cause))
+    }
+  }
+
+  /**
+   * Who asks for a command. One about the profile it names (`profile settings NAME`, `set`, ...) is
+   * asked of the control plane when that profile is not open to them: an admin manages it all the
+   * same, and the command itself tells anyone else that there is none of that name.
+   */
+  const askingFor = async (argv: ReadonlyArray<string>, profile: unknown, ask: (profile: unknown) => Promise<Caller>): Promise<Caller> => {
+    try {
+      return await ask(profile)
+    } catch (cause) {
+      const [command, action, ...rest] = argv
+      const about = command === "profile" && /^(settings|set|unset|history|rename|rm)$/.test(action ?? "") && rest.find((word) => !word.startsWith("-")) === profile
+      if (cause instanceof Barred && about) return ask(undefined)
+      throw cause
+    }
   }
 
   /** Whether a profile lets in whoever sent the request (the profile's own word, not the default's). */
@@ -844,7 +926,7 @@ export const serve = (options: ServeOptions) => {
     const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
     if (!token) return false
     try {
-      if (verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.emailsOf ? { emailsOf: profile.auth.emailsOf } : {}) })) return true
+      if (verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.nameOf ? { nameOf: profile.auth.nameOf } : {}) })) return true
     } catch {
       return false
     }
@@ -855,7 +937,7 @@ export const serve = (options: ServeOptions) => {
       (cause) => {
         // Not theirs: left out. Not known (the issuer did not answer): the request fails, so that
         // a machine keeps the profiles it had rather than losing one it may use.
-        if (REFUSED.test(text(cause))) return false
+        if (REFUSED.test(text(cause)) || cause instanceof MayJoin || cause instanceof Unclaimed) return false
         throw new Refused(503, `could not tell whether you may use ${name}: ${text(cause)}`)
       },
     )
@@ -886,7 +968,7 @@ export const serve = (options: ServeOptions) => {
     if (!session && !token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
     try {
       if (!session && token) {
-        const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.emailsOf ? { emailsOf: profile.auth.emailsOf } : {}) })
+        const delegated = verifyDelegatedToken(token, profile.delegators, { profile: profile.name, audiences: audiencesOf(request, profile), ...(profile.auth?.nameOf ? { nameOf: profile.auth.nameOf } : {}) })
         if (delegated) {
           // A delegation a sandbox identity can't carry is refused: never served as a person.
           const why = delegationRefusal(delegated.identity)
@@ -936,6 +1018,9 @@ export const serve = (options: ServeOptions) => {
     } catch (cause) {
       if (cause instanceof Refused) throw cause
       if (cause instanceof DelegationRefused) throw new Refused(403, cause.message)
+      if (cause instanceof MayJoin) throw cause
+      if (cause instanceof Unclaimed) throw new Refused(403, cause.message)
+      if (cause instanceof NotOpen) throw new Barred(notOpenTo(profile.name, cause))
       throw new Refused(401, text(cause))
     }
   }
@@ -1131,7 +1216,7 @@ export const serve = (options: ServeOptions) => {
     // Before a profile is made, only that, and the team.
     if (bare(who.profile)) {
       if (found && BARE.has(found.name)) return
-      throw new Refused(400, `this control plane has no profile yet, so \`sbx ${found?.name ?? command}\` has none to run in: make one first, \`sbx profile add NAME --control\` (POST /v1/profiles)`)
+      throw new Refused(400, now.profiles.size ? `no profile is open to you here, so \`sbx ${found?.name ?? command}\` has none to run in: an admin of the control plane says who uses which` : `this control plane has no profile yet, so \`sbx ${found?.name ?? command}\` has none to run in: make one first, \`sbx profile add NAME --control\` (POST /v1/profiles)`)
     }
     if (INTERNAL.has(command)) return
     if (found) {
@@ -1596,6 +1681,11 @@ export const serve = (options: ServeOptions) => {
           wakingBoardSandboxes.add(key)
           try {
             const maker = s.owner ? account(s.owner) : ""
+            const why = maker ? profile.auth?.barred?.(maker) : undefined
+            if (why) {
+              note(`wake ${profile.name} ${maker}`, `board wakes in ${profile.name}: ${maker}'s sandboxes are not woken: ${why}`)
+              return
+            }
             const who: Caller =
               profile.auth && maker
                 ? await callerFor(profile, { subject: `sbx-board:${maker}`, person: maker, admin: false }).catch((cause) => {
@@ -1625,7 +1715,7 @@ export const serve = (options: ServeOptions) => {
     }
   }
   const wakeDue = (profile: ProfileConfig): Promise<void> => {
-    if (stopped || wakingNow.has(profile.name)) return Promise.resolve()
+    if (stopped || unreadable || wakingNow.has(profile.name)) return Promise.resolve()
     const task = (async () => {
       let profileTeam: TeamSections = {}
       if (profile.state) {
@@ -1662,6 +1752,11 @@ export const serve = (options: ServeOptions) => {
               say(`scheduled wakes in ${profile.name}: ${maker}'s own settings were not read, so their sandboxes wake with the team's: ${text(cause)}`)
             }
             if (stopped) return
+            const why = profile.auth?.barred?.(maker)
+            if (why) {
+              note(`wake ${profile.name} ${maker}`, `scheduled wakes in ${profile.name}: ${maker}'s sandboxes are not woken: ${why}`)
+              continue
+            }
             who = { profile: effective, identity: { subject: `sbx-wake:${maker}`, person: maker, admin: false }, person: {}, settings, team: profileTeam }
           }
           const done = await complete(who, ["wake", "--due", "--json"], undefined, { [WAKE_FOR]: maker })
@@ -1989,7 +2084,15 @@ export const serve = (options: ServeOptions) => {
   const askerOf = (ctx: OpContext, profile: string | undefined, opts: CallerOpts = {}): Promise<Caller> =>
     ctx.asked.identity === undefined ? caller(ctx.asked.request!, profile, opts) : callerByIdentity(ctx.asked.identity, profile, opts)
   const callerByIdentity = async (identity: Identity | null, name: string | undefined, opts: CallerOpts = {}): Promise<Caller> => {
-    const profile = name ? now.profiles.get(name) : now.home
+    try {
+      return await callerNamed(identity, name ? now.profiles.get(name) : now.home, name, opts)
+    } catch (cause) {
+      // One that asks about no profile in particular, whom the default one is not open to.
+      if (cause instanceof Barred && !name) return callerNamed(identity, now.plane, undefined, opts)
+      throw cause
+    }
+  }
+  const callerNamed = async (identity: Identity | null, profile: ProfileConfig | undefined, name: string | undefined, opts: CallerOpts): Promise<Caller> => {
     if (!profile) throw new Refused(404, `this control plane has no profile called ${name}: ${now.profiles.size ? `it serves ${[...now.profiles.keys()].join(", ")}` : "it has none yet (`sbx profile add NAME --control`)"}`)
     const hasDelegators = Boolean(profile.delegators && Object.keys(profile.delegators).length)
     if ((!profile.auth && !hasDelegators) || identity === null) return { profile, identity: null, person: {} }
@@ -2006,7 +2109,8 @@ export const serve = (options: ServeOptions) => {
       try {
         admitted = profile.auth.admit({ ...(identity.email ? { email: identity.email } : {}), subject: identity.subject, person: identity.person })
       } catch (cause) {
-        throw new Refused(403, `you may not use profile ${profile.name}: ${text(cause)}`)
+        if (cause instanceof NotOpen) throw new Barred(notOpenTo(profile.name, cause))
+        throw new Refused(403, `you may not use ${bare(profile) ? "this control plane" : `profile ${profile.name}`}: ${text(cause)}`)
       }
     }
     if (bare(profile)) return { profile, identity: admitted, person: {} }
@@ -2140,7 +2244,7 @@ export const serve = (options: ServeOptions) => {
     profiles: () => [...now.profiles.keys()],
     signsIn: () => now.signIn !== null,
     command: async (ctx, profile, argv, stdin) => {
-      const who = await askerOf(ctx, profile)
+      const who = await askingFor(argv, profile, (one) => askerOf(ctx, one as string | undefined))
       // A person in a browser or through MCP sees, and copies, only the profiles they may use.
       const personal = ctx.asked.identity !== undefined ? ctx.asked.identity !== null : browser.has(ctx.asked.request!)
       const words = argv.filter((word) => !word.startsWith("-"))
@@ -2150,9 +2254,9 @@ export const serve = (options: ServeOptions) => {
       }
       const done = await finish(who, argv, stdin, ctx.progress)
       if (personal && done.exit === 0 && words[0] === "profile" && words[1] === "ls" && done.document) {
-        const listing = done.document as { profiles: Array<{ name: string }>; defaultProfile: string }
+        const listing = done.document as { profiles: Array<{ name: string; open?: boolean }>; defaultProfile: string }
         const profiles = []
-        for (const row of listing.profiles ?? []) if (await mayUse(ctx, row.name)) profiles.push(row)
+        for (const row of listing.profiles ?? []) if (row.open === false || (await mayUse(ctx, row.name))) profiles.push(row)
         const document = { ...listing, profiles, defaultProfile: profiles.some((one) => one.name === listing.defaultProfile) ? listing.defaultProfile : (profiles[0]?.name ?? null) }
         return { ...done, document, stdout: JSON.stringify(document) }
       }
@@ -2194,7 +2298,11 @@ export const serve = (options: ServeOptions) => {
       }
       const providerFacts = inProcess ? await inProcess.providerFactsFor(teamed, teamKeys).catch(() => undefined) : undefined
       const all = Object.fromEntries(entries)
-      return { defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, person: who.identity?.person ?? me(), ...(providerFacts ? { providerFacts } : {}) }
+      // What an admin may manage without using it: said, so that it is not taken to be gone.
+      const notOpen = who.identity?.admin
+        ? [...profiles.keys()].filter((name) => !visible.has(name)).map((name) => ({ name, open: [...((root.toml!.profiles?.[name]?.access?.people as string[] | undefined) ?? [])] })).filter((one) => one.open.length)
+        : []
+      return { defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, ...(notOpen.length ? { notOpen } : {}), person: who.identity?.person ?? me(), ...(providerFacts ? { providerFacts } : {}) }
     },
     commands: async (ctx, profile) => {
       const who = await askerOf(ctx, profile)
@@ -2461,19 +2569,20 @@ export const serve = (options: ServeOptions) => {
     // sign-in), as the default profile takes that sign-in now.
     session: async (request) => {
       const session = sessions.read(request, false)
-      return session ? verifyLogin(now.home, session) : null
+      return session ? joining(async () => verifyLogin(now.plane, session)) : null
     },
     signIn: (request, to) => gate.controlSignIn(request, to),
     admit: (who) => {
-      const signIn = now.home.auth
+      const signIn = now.plane.auth
       if (!signIn?.admit) throw new Error("this control plane's sign-in can't say who someone is without their own sign-in")
       return signIn.admit(who)
     },
-    exchange: async (token, accessToken) => {
-      const signIn = now.home.auth
-      if (!signIn) throw new Error("nobody signs in to this control plane")
-      return signIn.verify(token, accessToken ? { accessToken } : {})
-    },
+    exchange: async (token, accessToken) =>
+      joining(async () => {
+        const signIn = now.plane.auth
+        if (!signIn) throw new Error("nobody signs in to this control plane")
+        return signIn.verify(token, accessToken ? { accessToken } : {})
+      }),
     say,
   })
   const mcpServer = mcp({
@@ -2597,6 +2706,23 @@ export const serve = (options: ServeOptions) => {
       })
     }
     await fresh()
+    // The people can't be read: nobody is taken to be anyone, by what was read before either. Why
+    // is in the log: it may name someone, and whoever asks may be anyone.
+    if (unreadable && now.signIn) return new Response(JSON.stringify({ error: "the control plane's team can't be read, so nobody is signed in until that is put right: its log says why" }), { status: 503, headers: { "content-type": "application/json", "retry-after": "30" } })
+    if (path === "/v1/claim") {
+      if (request.method !== "POST") return json({ error: `${request.method} ${path}: POST only` }, 405)
+      const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
+      if (!token) throw new Refused(401, "not signed in: the first admin signs in at the issuer first (`sbx login URL --setup-code-stdin` does both)")
+      let body: Record<string, unknown>
+      try {
+        body = (await request.json()) as Record<string, unknown>
+        if (typeof body?.code !== "string" || (body.name !== undefined && typeof body.name !== "string")) throw new Error("not that")
+      } catch {
+        return json({ error: 'the body is { "code": "<the setup code>", "name": "<what you are called in sandboxes>" }, name only where your email gives none' }, 400)
+      }
+      const accessToken = request.headers.get("x-sbx-access-token")?.trim()
+      return json(await claim({ token, ...(accessToken ? { accessToken } : {}) }, body.code as string, body.name as string | undefined))
+    }
     // A sandbox's address, or the sign-in for one: the gateway's.
     const gated = await gate.handle(request, upgrade, client)
     if (gated !== "not-mine") return gated
@@ -2614,7 +2740,13 @@ export const serve = (options: ServeOptions) => {
           (request.headers.get("sec-fetch-site") ?? "same-origin") !== "same-origin" ||
           request.headers.get("content-type") !== "application/json")) throw new Refused(403, "Open the dashboard on its own host.")
       if (device && request.method === "POST" && (path === "/dashboard/sign-in" || path === "/dashboard/poll")) {
+        // While the control plane has no one: the setup code its page asks for, sent with the poll.
+        const asked = setup ? ((await request.json().catch(() => ({}))) as { code?: unknown; name?: unknown } | null) : null
+        if (setup && path === "/dashboard/poll" && (typeof asked?.code !== "string" || !asked.code.trim())) throw new Refused(403, "This control plane has no one on its team yet: enter the setup code from its log.")
         return login(path.slice("/dashboard".length), browserId(request), device, async (tokens, endpoint) => {
+          if (setup && typeof asked?.code === "string") {
+            await claim({ token: (tokens.id_token || tokens.access_token)!, ...(tokens.access_token ? { accessToken: tokens.access_token } : {}) }, asked.code, typeof asked.name === "string" && asked.name.trim() ? asked.name.trim() : undefined)
+          }
           const headers = new Headers({ authorization: "Bearer " + (tokens.id_token || tokens.access_token) })
           if (tokens.access_token) headers.set("x-sbx-access-token", tokens.access_token)
           const who = await caller(new Request(request.url, { headers }), undefined)
@@ -2654,7 +2786,7 @@ export const serve = (options: ServeOptions) => {
             const redirect = dashboardHost(request) === hostOf(request) ? await gate.dashboardSignIn(request) : null
             // With a browser sign-in, straight to the issuer: no page of our own to click through.
             if (redirect && now.signIn) return redirect
-            if (device) return identityPage(device.issuer)
+            if (device) return identityPage(device.issuer, setup !== undefined)
             return gatewayPage(
               "Sign in required",
               "<p>This dashboard requires authentication. Configure <code>[gateway] domain</code> and <code>client_id</code> on the control plane for browser sign-in, or query <code>/v1/dashboard/sandboxes</code> with <code>Authorization: Bearer</code>.</p>",
@@ -2763,7 +2895,7 @@ export const serve = (options: ServeOptions) => {
       }
       // The edge token outlives a place on the team (days): whoever it names must still be on the
       // profile, by the same rule sign-in uses, every time.
-      if (profile.auth?.knows && !profile.auth.knows(claims.owner)) throw new Refused(403, `${claims.owner} may no longer use profile ${claims.profile}, so no identity is signed for them`)
+      if (profile.auth?.knows && !profile.auth.knows(claims.owner)) throw new Refused(403, `${claims.owner} may not use profile ${claims.profile}${((why) => (why ? ` (${why})` : ""))(profile.auth.barred?.(claims.owner))}, so no identity is signed for them`)
       const emails = profile.auth?.emailsOf?.(claims.owner) ?? []
       return json(signIdentityToken({ ...input, issuer: issuerOf(request), boot: claims.bootId, emails }, identityKey))
     }
@@ -2847,6 +2979,8 @@ export const serve = (options: ServeOptions) => {
         if (claims.profile !== profileName) {
           throw new Refused(403, `sandbox board token is for profile ${claims.profile}, not ${profileName}`)
         }
+        const why = claims.owner ? profile.auth?.barred?.(claims.owner) : undefined
+        if (why) throw new Refused(403, `${claims.sandbox} has no board here any more: ${why}`)
         const can = boardSettingsOf(profile.plugins)?.can ?? DEFAULT_SANDBOX_CAN
         return getBoardHost().handleRequest(profileName, request, { kind: "sandbox", claims: { ...claims, can } })
       }
@@ -2896,6 +3030,8 @@ export const serve = (options: ServeOptions) => {
       const profile = now.profiles.get(claims.profile)
       if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
       if (body.profile !== undefined && body.profile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} runs commands in its own profile only`)
+      const why = claims.owner ? profile.auth?.barred?.(claims.owner) : undefined
+      if (why) throw new Refused(403, `${claims.sandbox} runs nothing here any more: ${why}`)
       const team = await teamOf(profile)
       const resolvedProfile = await withTeamOf(profile, team)
       const who: Caller = { profile: resolvedProfile, identity: null, person: {} }
@@ -2940,7 +3076,7 @@ export const serve = (options: ServeOptions) => {
       return json(done)
     }
     const skipPerson = (path === "/v1/run" || path === "/v1/call") && NO_SETTINGS_COMMANDS.has(leadingCommand(body))
-    const baseWho = await caller(request, body.profile, { needPersonSettings: !skipPerson, needTeamSettings: true })
+    const baseWho = await askingFor(argv(), body.profile, (one) => caller(request, one, { needPersonSettings: !skipPerson, needTeamSettings: true }))
     const reqCtx = body.context !== undefined && body.context !== null ? parseContext(body.context, "request context") : undefined
     if (reqCtx && baseWho.identity && !baseWho.identity.admin && !baseWho.identity.delegatedBy) {
       throw new Refused(403, "Only admins or trusted delegators may pass request context.")

@@ -13,7 +13,7 @@ import { COMMANDS, commandLine, helpText, rowsFor, usageText } from "./commands.
 import { NO_PROVIDER, splitCliArgv } from "./cli-parse.ts"
 import { checkConfig, configPaths, lockedProblems, meant, meantSetting } from "./core/check.ts"
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./core/names.ts"
-import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
+import { accessOf, closedTo, loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { currentRequestContext, envOf, readStdinText } from "./core/context.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
@@ -335,75 +335,59 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     return exit
   }
 
-  // Who may sign in to a control plane: on it (served), or asked of it from here.
+  // Who may sign in to a control plane, and its team's settings: on it (served), or asked of it from here.
   if (command === "team") {
-    const given = values({ json: { type: "boolean" }, admin: { type: "boolean" }, "not-admin": { type: "boolean" }, name: { type: "string" }, into: { type: "string" }, "dry-run": { type: "boolean" } })
-    const [action, first, second, extra] = given.positionals
+    const given = values({
+      json: { type: "boolean" }, admin: { type: "boolean" }, "not-admin": { type: "boolean" }, name: { type: "string" }, into: { type: "string" },
+      "dry-run": { type: "boolean" }, off: { type: "boolean" }, same: { type: "string", multiple: true },
+    })
     const v = given.values
-    const usage = `usage: ${prog} team ls | add EMAIL [--admin] [--not-admin] [--name NAME] | rm EMAIL | merge EMAIL --into NAME [--dry-run] | settings | settings import FILE [--dry-run] | set SECTION.KEY VALUE | unset SECTION.KEY | history  [--json]`
-    const people = action === "ls" || action === "add" || action === "rm"
-    const shapes: Record<string, boolean> = {
-      ls: first === undefined,
-      add: first !== undefined && second === undefined,
-      rm: first !== undefined && second === undefined,
-      merge: first !== undefined && second === undefined && extra === undefined,
-      settings: (first === undefined && second === undefined) || (first === "import" && second !== undefined && extra === undefined),
-      set: first !== undefined && second !== undefined && extra === undefined,
-      unset: first !== undefined && second === undefined,
-      history: first === undefined,
+    const words = given.positionals
+    // The action is one word, or two: `email add`, `email rm`, `settings import`.
+    const two = (words[0] === "email" && words.length > 1) || (words[0] === "settings" && words[1] === "import")
+    const action = two ? `${words[0]} ${words[1]}` : (words[0] ?? "")
+    const rest_ = words.slice(two ? 2 : 1)
+    const [first, second] = rest_
+    // Each action: how many words follow it (least, most), and the options it takes besides --json.
+    const shapes: Record<string, { readonly words: readonly [number, number]; readonly options: ReadonlyArray<string>; readonly usage: string }> = {
+      ls: { words: [0, 0], options: [], usage: "ls" },
+      add: { words: [1, 1], options: ["name", "admin"], usage: "add EMAIL [--name NAME] [--admin]" },
+      change: { words: [1, 1], options: ["admin", "not-admin"], usage: "change NAME [--admin] [--not-admin]" },
+      rm: { words: [1, 1], options: [], usage: "rm NAME" },
+      "email add": { words: [2, 2], options: [], usage: "email add NAME EMAIL" },
+      "email rm": { words: [1, 1], options: [], usage: "email rm EMAIL" },
+      merge: { words: [1, 1], options: ["into", "dry-run"], usage: "merge NAME --into NAME [--dry-run]" },
+      domain: { words: [0, 1], options: ["off"], usage: "domain [DOMAIN] [--off]" },
+      settings: { words: [0, 0], options: [], usage: "settings" },
+      "settings import": { words: [1, 1], options: ["dry-run"], usage: "settings import FILE [--dry-run]" },
+      set: { words: [2, 2], options: [], usage: "set SECTION.KEY VALUE" },
+      unset: { words: [1, 1], options: [], usage: "unset SECTION.KEY" },
+      history: { words: [0, 0], options: [], usage: "history" },
+      recover: { words: [1, 1], options: ["name"], usage: "recover EMAIL [--name NAME]" },
+      convert: { words: [0, 0], options: ["dry-run", "same"], usage: "convert [--dry-run] [--same EMAIL=NAME]..." },
     }
-    if (!action || !(action in shapes) || !shapes[action] || (people && extra !== undefined)) throw fail(usage)
-    if (action !== "add" && (v.admin || v["not-admin"] || v.name !== undefined)) throw fail(`--admin, --not-admin and --name are for \`${prog} team add\``)
-    if (v["dry-run"] && !(action === "settings" && first === "import") && action !== "merge") throw fail(`--dry-run is for \`${prog} team settings import FILE\` and \`${prog} team merge\``)
-    if ((action === "merge") !== (v.into !== undefined)) throw fail(action === "merge" ? `--into NAME says whom to merge them into: \`${prog} team merge EMAIL --into NAME\`` : `--into is for \`${prog} team merge EMAIL --into NAME\``)
+    const shape = Object.hasOwn(shapes, action) ? shapes[action]! : undefined
+    if (!shape) throw fail(`usage: ${prog} team ${Object.values(shapes).map((one) => one.usage).join(" | ")}  [--json]`)
+    if (rest_.length < shape.words[0] || rest_.length > shape.words[1]) throw fail(`usage: ${prog} team ${shape.usage} [--json]`)
+    const extra = Object.entries(v).find(([key, value]) => key !== "json" && value !== undefined && !shape.options.includes(key))
+    if (extra) {
+      say(`team ${action} has no option --${extra[0]}: \`${prog} team ${shape.usage} [--json]\``)
+      return 2
+    }
     if (v.admin && v["not-admin"]) throw fail("--admin or --not-admin, not both")
+    if (action === "merge" && v.into === undefined) throw fail(`--into NAME says whom to merge them into: \`${prog} team merge NAME --into NAME\``)
+    if (action === "domain" && v.off && first !== undefined) throw fail("a domain or --off, not both")
+    const json = v.json ?? false
+    const people = await import("./control/people.ts")
     const manage = await import("./control/manage.ts")
-    // One person merged into another: their emails, and what was kept under their old name.
-    if (action === "merge" && served()) {
-      const root = await resolveRoot(host)
-      const store = host?.store ?? currentRequestContext()?.store ?? new Store()
-      const { mergeServed } = await import("./control/person-merge.ts")
-      return mergeServed(
-        root,
-        { email: first!, into: v.into!, dryRun: v["dry-run"] ?? false, json: v.json ?? false },
-        {
-          store,
-          runEngine: (pName, use, on) => (host ? host.runWithEngine(pName, use, on) : execute(withEngine(root, store, pName, use, on))),
-          runProvider: (pName, use, on) =>
-            host
-              ? host.runWithProvider(pName, use, on)
-              : execute(
-                  Effect.gen(function* () {
-                    const provider = yield* SandboxProvider
-                    return yield* use(provider)
-                  }).pipe(Effect.provide(onProvider(root.profile(pName), on).provider.layer)),
-                ),
-          providerOf: (name) => madeOn(root, store, name),
-        },
-      )
-    }
-    const importing = action === "settings" && first === "import"
-    const fileText = importing ? (second === "-" ? await readStdin() : existsSync(second!) ? readFileSync(second!, "utf8") : undefined) : undefined
-    if (importing && fileText === undefined) throw fail(`there is no file ${second}`)
-    const run = async (root: Root) =>
-      people
-        ? manage.teamServed(root, { action, ...(first !== undefined ? { email: first } : {}), ...(v.admin ? { admin: true } : v["not-admin"] ? { admin: false } : {}), ...(v.name !== undefined ? { name: v.name } : {}), json: v.json ?? false })
-        : manage.teamSettingsServed(root, {
-            action: importing ? "import" : (action as "settings" | "set" | "unset" | "history"),
-            ...(action === "set" || action === "unset" ? { setting: first! } : {}),
-            ...(action === "set" ? { value: second! } : {}),
-            ...(importing ? { file: { text: fileText!, from: second === "-" ? "stdin" : second! } } : {}),
-            dryRun: v["dry-run"] ?? false,
-            json: v.json ?? false,
-          })
-    if (served()) return run(await resolveRoot(host))
-    // On the control plane's own machine, as its service's user, what it keeps can be read (not
-    // changed: a change is an admin's, signed in, through the control plane).
-    const here = await resolveRoot(host).catch(() => null)
-    const defaults = here?.toml?.defaults
-    const reads = action === "ls" || action === "history" || (action === "settings" && !importing)
-    if (reads && here && !here.repo && here.path.endsWith(".toml") && defaults?.state?.provider && defaults?.auth?.provider && !defaults?.control?.url) {
-      // Only its service's user: the one whose state directory it is.
+
+    /**
+     * The control plane whose machine this is: its configuration, for its service's user alone (who
+     * owns its state directory). Undefined anywhere else.
+     */
+    const itsHost = async (here: Root | null): Promise<Root | undefined> => {
+      const defaults = here?.toml?.defaults
+      if (!here || here.repo || !here.path.endsWith(".toml") || !defaults?.state?.provider || !defaults?.auth?.provider || defaults?.control?.url) return undefined
       const { STATE_DIR } = await import("./core/host.ts")
       const { statSync } = await import("node:fs")
       let owner: number | undefined
@@ -415,15 +399,97 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       if (owner === undefined || owner !== process.getuid?.()) {
         throw fail(`this machine's configuration (${here.path}) is a control plane's, which only its service's user reads here (the owner of ${STATE_DIR}): run it as that user (\`sudo -u <it> …\`), or through the control plane, signed in`)
       }
+      return here
+    }
+    const operator = `operator@${hostname().split(".")[0]}`
+
+    // Written straight to its database, on its own machine: never asked of it, by anyone.
+    if (action === "recover" || action === "convert") {
+      if (served()) throw fail(`team ${action} runs on the control plane's own machine only, as its service's user: never through it`)
+      const here = await itsHost(
+        await resolveRoot(host).catch((cause) => {
+          throw fail(`team ${action} runs on the control plane's own machine only, as its service's user, with its configuration: ${text(cause)}`)
+        }),
+      )
+      if (!here) throw fail(`team ${action} runs on the control plane's own machine only, as its service's user: this machine's configuration is not a control plane's ([defaults.state] and [defaults.auth])`)
+      const state = manage.catalogOf(here)
+      if (action === "recover") return people.recover(state, people.programsIn(here.toml).map((one) => one.name), { email: first!, ...(v.name !== undefined ? { name: v.name } : {}), json }, `recover@${hostname().split(".")[0]}`)
+      const { convertPeople, convertSaid, sameOf } = await import("./control/convert-people.ts")
+      const dryRun = v["dry-run"] ?? false
+      const made = await convertPeople(state, here.toml as unknown as Record<string, unknown>, { dryRun, same: sameOf(v.same ?? []), by: operator })
+      for (const line of made ? convertSaid(made, dryRun) : ["nothing to convert: the people are kept as people already, or there are none"]) say(line)
+      if (json) printJson({ converted: made !== undefined && !dryRun, dryRun, ...(made ? { people: made.people, profiles: Object.fromEntries(Object.entries(made.profiles).map(([name, one]) => [name, { before: one.before, people: one.people ?? null }])), notes: made.notes } : {}) })
+      return 0
+    }
+
+    const importing = action === "settings import"
+    const fileText = importing ? (first === "-" ? await readStdin() : existsSync(first!) ? readFileSync(first!, "utf8") : undefined) : undefined
+    if (importing && fileText === undefined) throw fail(`there is no file ${first}`)
+    const run = async (root: Root): Promise<number> => {
+      switch (action) {
+        case "merge": {
+          // One person merged into another: their emails, and what was kept under their old name.
+          const store = host?.store ?? currentRequestContext()?.store ?? new Store()
+          const { mergeServed } = await import("./control/person-merge.ts")
+          return mergeServed(
+            root,
+            { person: first!, into: v.into!, dryRun: v["dry-run"] ?? false, json },
+            {
+              store,
+              runEngine: (pName, use, on) => (host ? host.runWithEngine(pName, use, on) : execute(withEngine(root, store, pName, use, on))),
+              runProvider: (pName, use, on) =>
+                host
+                  ? host.runWithProvider(pName, use, on)
+                  : execute(
+                      Effect.gen(function* () {
+                        const provider = yield* SandboxProvider
+                        return yield* use(provider)
+                      }).pipe(Effect.provide(onProvider(root.profile(pName), on).provider.layer)),
+                    ),
+              providerOf: (name) => madeOn(root, store, name),
+            },
+          )
+        }
+        case "settings":
+        case "settings import":
+        case "set":
+        case "unset":
+        case "history":
+          return manage.teamSettingsServed(root, {
+            action: importing ? "import" : (action as "settings" | "set" | "unset" | "history"),
+            ...(action === "set" || action === "unset" ? { setting: first! } : {}),
+            ...(action === "set" ? { value: second! } : {}),
+            ...(importing ? { file: { text: fileText!, from: first === "-" ? "stdin" : first! } } : {}),
+            dryRun: v["dry-run"] ?? false,
+            json,
+          })
+        case "email add":
+          return people.teamServed(root, { action, name: first!, email: second!, json })
+        case "add":
+          return people.teamServed(root, { action, email: first!, ...(v.name !== undefined ? { name: v.name } : {}), ...(v.admin ? { admin: true } : {}), json })
+        case "email rm":
+          return people.teamServed(root, { action, email: first!, json })
+        case "domain":
+          return people.teamServed(root, { action, ...(v.off ? { domain: null } : first !== undefined ? { domain: first } : {}), json })
+        default:
+          return people.teamServed(root, { action: action as "ls" | "change" | "rm", ...(first !== undefined ? { name: first } : {}), ...(v.admin ? { admin: true } : v["not-admin"] ? { admin: false } : {}), json })
+      }
+    }
+    if (served()) return run(await resolveRoot(host))
+    // On the control plane's own machine, as its service's user, what it keeps can be read (not
+    // changed: a change is an admin's, signed in, through the control plane).
+    const here = await resolveRoot(host).catch(() => null)
+    const itself = action === "ls" || action === "history" || action === "settings" ? await itsHost(here) : undefined
+    if (itself) {
       const { runWithServedContext } = await import("./core/served.ts")
       // This process's own output, as it is before the request's context redirects it.
       const out = process.stdout.write.bind(process.stdout)
       const err = process.stderr.write.bind(process.stderr)
-      return runWithServedContext({ served: true, user: `operator@${hostname().split(".")[0]}`, admin: false, stdout: (chunk) => void out(chunk), stderr: (chunk) => void err(chunk) }, () => run(here))
+      return runWithServedContext({ served: true, user: operator, admin: false, stdout: (chunk) => void out(chunk), stderr: (chunk) => void err(chunk) }, () => run(itself))
     }
     const url = await manage.controlPlaneFor(here, parsed.profile)
     const { runRemote } = await import("./control/client.ts")
-    const argv = importing ? ["team", "settings", "import", "-", ...(v["dry-run"] ? ["--dry-run"] : []), ...(v.json ? ["--json"] : [])] : ["team", ...rest]
+    const argv = importing ? ["team", "settings", "import", "-", ...(v["dry-run"] ? ["--dry-run"] : []), ...(json ? ["--json"] : [])] : ["team", ...rest]
     return runRemote(url, { argv, ...(importing ? { stdin: fileText! } : {}) }, { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) })
   }
 
@@ -721,8 +787,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
   // A sign-in to a control plane: the one at URL, which needs no configuration here, or the
   // profile's own ([control] url).
   if (command === "login" || command === "logout" || command === "whoami") {
-    const given = values({ json: { type: "boolean" }, ...(command === "login" ? { "token-stdin": { type: "boolean" }, "no-open": { type: "boolean" } } : {}) })
-    const v = given.values as { json?: boolean; "token-stdin"?: boolean; "no-open"?: boolean }
+    const given = values({ json: { type: "boolean" }, ...(command === "login" ? { "token-stdin": { type: "boolean" }, "setup-code-stdin": { type: "boolean" }, name: { type: "string" }, "no-open": { type: "boolean" } } : {}) })
+    const v = given.values as { json?: boolean; "token-stdin"?: boolean; "setup-code-stdin"?: boolean; name?: string; "no-open"?: boolean }
+    if (v["token-stdin"] && v["setup-code-stdin"]) throw fail("--token-stdin and --setup-code-stdin both read stdin: with the setup code, sign in at the issuer (leave --token-stdin out)")
+    if (v.name !== undefined && !v["setup-code-stdin"]) throw fail("--name is what the first admin is called in sandboxes: it goes with --setup-code-stdin")
     if (given.positionals.length > 1) throw fail(`usage: ${prog} ${command} [URL]`)
     const client = await import("./control/client.ts")
     let url = given.positionals[0]
@@ -746,6 +814,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const { run } = await import("./core/host.ts")
       const me = await client.login(url, {
         ...(v["token-stdin"] ? { token: await readStdin() } : {}),
+        ...(v["setup-code-stdin"] ? { setup: { code: (await readStdin()).trim(), ...(v.name !== undefined ? { name: v.name } : {}) } } : {}),
         say,
         // Opened for a person at a terminal; a program reads the address from stderr.
         ...(!v["no-open"] && process.stderr.isTTY && process.platform === "darwin" ? { open: (address: string) => void run("open", [address]) } : {}),
@@ -754,7 +823,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       // Its profiles, as it hands them to this person: usable from here on, with no config of one's own.
       let profiles: ReadonlyArray<string> = []
       try {
-        profiles = Object.keys((await client.fetchConfig(url)).profiles)
+        const handed = await client.fetchConfig(url)
+        profiles = Object.keys(handed.profiles)
         if (profiles.length) say(`its profiles are yours to use from this machine: ${profiles.join(", ")} (\`${prog} profile ls\`)`)
       } catch (cause) {
         say(`its profiles were not handed over (${text(cause)}): use them with a config of your own that names it ([control] url)`)
@@ -787,7 +857,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       root = await resolveRoot()
       // A profile someone made on a control plane since this machine last asked it for its profiles.
       const asked = parsed.profile ?? (command === "profile" && ["show", "settings", "set", "unset", "history", "default", "rm", "rename"].includes(rest[0] ?? "") ? rest.slice(1).find((word) => !word.startsWith("-")) : undefined)
-      if (!currentRequestContext()?.root && asked && !root.names.includes(asked) && !served()) {
+      if (!currentRequestContext()?.root && asked && !root.names.includes(asked) && !root.notOpen?.[asked] && !served()) {
         const { signedInUrls } = await import("./control/client.ts")
         if (signedInUrls().length) root = await loadRoot(process.cwd(), { freshHanded: true })
       }
@@ -890,14 +960,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       // Until its database can be read it stays up, answering that, and tries again: it never
       // serves from its file alone, and never takes a failed read for "nothing kept".
       let waiting: ReturnType<typeof Bun.serve> | undefined
+      let told = ""
       for (let delay = 2_000; ; delay = Math.min(delay * 2, 60_000)) {
         try {
           root = (await servedFileGate(root, say)) ?? root
           break
         } catch (cause) {
           if (!(cause instanceof DatabaseUnreadable)) throw cause
+          told = cause.told
           say(`${cause.message}; trying again in ${Math.round(delay / 1000)}s`)
-          waiting ??= Bun.serve({ hostname: v.host ?? "127.0.0.1", port, fetch: () => Response.json({ error: `the control plane is starting: ${cause.message}` }, { status: 503, headers: { "retry-after": "10" } }) })
+          waiting ??= Bun.serve({ hostname: v.host ?? "127.0.0.1", port, fetch: () => Response.json({ error: `the control plane is starting: ${told}` }, { status: 503, headers: { "retry-after": "10" } }) })
           await new Promise((ready) => setTimeout(ready, delay))
         }
       }
@@ -1037,7 +1109,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       }
       // A profile a control plane handed this machine: its settings, and this person's own, are
       // the control plane's to show and keep.
-      const handedBy = name ? root.handed?.[name] : undefined
+      const handedBy = name ? (root.handed?.[name] ?? root.notOpen?.[name]?.url) : undefined
       if (handedBy && (action === "settings" || action === "set" || action === "unset" || action === "history" || action === "rm" || action === "rename")) {
         const { fetchConfig, runRemote } = await import("./control/client.ts")
         const exit = await runRemote(
@@ -1067,8 +1139,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         }
         return exit
       }
+      // On a control plane: one that is not open to who asks is there for an admin, who says whom it is
+      // open to; anyone else is told what they'd be told of one that does not exist.
+      if (name && action !== "add" && closedTo(root, name) && !servedAdmin()) throw fail(`no profile called ${name} (see \`${prog} profile ls\`)`)
       if (action === "ls") {
-        await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
+        const names = root.names.filter((n) => servedAdmin() || !closedTo(root, n))
+        await Promise.all(names.map((n) => root.preloadProfile?.(n)))
         const counts = new Map<string, number>()
         for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
         // Read from this machine's copy, with nothing asked of anyone. A shared profile's sandboxes
@@ -1083,13 +1159,19 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           }
         }
         const countOf = (profileName: string): number | null => (unread(profileName) ? null : (counts.get(profileName) ?? 0))
-        const notRead = root.names.filter(unread)
+        const notRead = names.filter(unread)
+        /** On a control plane: the names a profile is open to, where it is not to everyone. */
+        const openTo = (profileName: string) => {
+          const only = served() ? accessOf(root, profileName) : undefined
+          return only ? { access: only, open: !closedTo(root, profileName) } : {}
+        }
         if (json) {
-          const listed = profilesOf(root)
+          const listed = profilesOf(root, names)
           printJson({
-            defaultProfile: listed.defaultProfile || null,
+            defaultProfile: names.includes(listed.defaultProfile) || !served() ? listed.defaultProfile || null : (names.find((n) => !closedTo(root, n)) ?? null),
             // Without the on/off settings the TUI lists: `profile settings NAME --json` has every setting.
-            profiles: listed.profiles.map(({ switches: _, ...p }: ProfileInfo & { switches?: unknown }) => ({ ...p, sandboxes: countOf(p.name) })),
+            profiles: listed.profiles.map(({ switches: _, ...p }: ProfileInfo & { switches?: unknown }) => ({ ...p, sandboxes: countOf(p.name), ...openTo(p.name) })),
+            ...(root.notOpen ? { notOpen: Object.entries(root.notOpen).map(([one, { url, open }]) => ({ name: one, open, control: url })) } : {}),
             ...(root.untrusted ? { untrusted: root.untrusted.file } : {}),
           })
           return 0
@@ -1103,11 +1185,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             return ""
           }
         }
-        const wide = Math.max(28, ...root.names.map((profileName) => where(profileName).length))
-        const nameWide = Math.max(13, ...root.names.map((profileName) => profileName.length))
+        const wide = Math.max(28, ...names.map((profileName) => where(profileName).length))
+        const nameWide = Math.max(13, ...names.map((profileName) => profileName.length))
         console.log(`${"PROFILE".padEnd(nameWide + 1)} ${"PROVIDER".padEnd(wide)} ${"SANDBOXES".padEnd(11)} PLUGINS`)
         const fromRepos: string[] = []
-        for (const profileName of root.names) {
+        for (const profileName of names) {
           const mark = profileName === root.defaultProfile ? "*" : " "
           try {
             const p = root.profile(profileName)
@@ -1120,6 +1202,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         console.log(`\n* default profile${root.repo ? " (in this repo)" : ""}`)
         if (notRead.length) console.log(`- not read on this machine yet: \`${prog} ls\` reads them`)
         if (fromRepos.length) console.log(fromRepos.join("\n"))
+        const others: Array<readonly [string, ReadonlyArray<string>]> = [
+          ...names.flatMap((one) => ((only) => (only ? [[one, only] as const] : []))(closedTo(root, one))),
+          ...Object.entries(root.notOpen ?? {}).map(([one, { open }]) => [one, open] as const),
+        ]
+        for (const [one, open] of others) console.log(`${one} is not open to you, only to ${open.join(", ")}: as an admin you may change that (access.people)`)
         if (root.untrusted) console.log(`\nthis repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
         return 0
       }
@@ -2201,7 +2288,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const secretName = request.name
       const secretValues = request.values as Record<string, string> | undefined
       if (request.action !== "has" && !(await engine((e) => Effect.succeed(e.mayKeep(secretName))))) {
-        throw fail(`${secretName} is not a secret of your own, and you are not among profile ${profileName}'s admins ([auth] admins), who keep the team's`)
+        throw fail(`${secretName} is not a secret of your own, and only an admin of the control plane keeps the team's (\`${prog} team ls\` says who they are)`)
       }
       const answer = await runProvider(
         profileName,
@@ -3261,7 +3348,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
               : `profile ${profileName} has no one store of sandbox secrets ([sandbox_secrets]): its sandboxes' secrets are its providers'`,
           )
         }
-        if (served() && !servedAdmin()) throw fail(`moving profile ${profileName}'s secrets is for its admins ([auth] admins)`)
+        if (served() && !servedAdmin()) throw fail(`moving profile ${profileName}'s secrets is for an admin of the control plane (\`${prog} team ls\` says who they are)`)
         // A provider another profile uses without the store still gives sandboxes its copies.
         const mine = new Set(providersOf(profile).map((one) => one.description))
         const sharing: string[] = []

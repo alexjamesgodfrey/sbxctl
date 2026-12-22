@@ -430,16 +430,12 @@ export interface TeamRead {
   readonly people: ReadonlyArray<string>
   /** Names of those explicitly taken off (`sbx team rm`). */
   readonly removed: ReadonlyArray<string>
-  /** Names of its first admins (the file's). */
-  readonly bootstrap: ReadonlyArray<string>
 }
 
 /**
  * One run, under the lease, from a team read that succeeded. Someone missing from the team keeps
  * their roles until known to be gone: taken off (`sbx team rm`), or missing from two reads at least
- * GONE_AFTER_MS apart. The first run (nothing seen before) takes nothing away. A read that finds
- * only the first admins, where others not taken off were there, changes nothing until those have
- * been missing long enough to be gone by that rule, so that it can't hold forever.
+ * GONE_AFTER_MS apart. The first run (nothing seen before) takes nothing away.
  */
 export const makeTeamRoles = async (options: {
   readonly state: StateProvider
@@ -490,14 +486,6 @@ export const makeTeamRoles = async (options: {
       }
     }
     const record = () => options.state.put(SEEN_KEY, JSON.stringify({ at: at.toISOString(), people, missing } satisfies Seen))
-    const onlyBootstrap = people.every((one) => options.team.bootstrap.includes(one))
-    if (onlyBootstrap && protect.some((one) => !options.team.bootstrap.includes(one))) {
-      if (!(await stillHeld())) return lostReport()
-      await record()
-      const report: ReconcileReport = { at: at.toISOString(), ok: false, path: options.config.path, roles: [], created: [], updated: [], removed: [], skipped: [], errors: [`the team read as only its first admins (${people.join(", ") || "none"}) where it had ${protect.join(", ")} too: nothing was changed, in case that read was wrong; once they have been missing for ${Math.round(GONE_AFTER_MS / 60_000)} minutes over two reads, their roles are taken away`] }
-      await writeRolesStatus(options.state, report)
-      return report
-    }
     // The first run takes nothing away: it only learns who is there.
     const report = await reconcileRoles(options.iam, options.config, people, now, seen ? protect : "all", stillHeld)
     // What a run that lost the lease saw is kept nowhere: the one that holds it now decides.

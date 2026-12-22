@@ -37,6 +37,7 @@ export const TRANSPORT_ROUTES: Readonly<Record<string, string>> = {
   "/v1/openapi.json": "the document of the REST API, made from the operations",
   "/v1/auth/start": "a browser's sign-in at the profiles' issuer (the gateway's, the dashboard's, MCP clients')",
   "/v1/auth/callback": "the issuer's answer to that sign-in",
+  "/v1/claim": "the setup code of a control plane that has no one yet: whoever gives it is nobody there, so it can't be an operation, which each has a caller (control/server.ts, claim)",
   "/dashboard": "the dashboard's page, for a browser",
   "/dashboard/": "the dashboard's pages, for a browser",
   "/dashboard/sign-out": "a browser's sign-out of the dashboard",
