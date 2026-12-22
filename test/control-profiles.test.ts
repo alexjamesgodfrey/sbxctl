@@ -8,6 +8,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { keepPeople, peopleOf } from "./people.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-control-profiles-")))
 const CONFIG = join(TMP, "config")
@@ -27,7 +28,7 @@ delete process.env.SBX_CONTROL
 delete process.env.SBX_STORED_PROFILES
 const { serve } = await import("../src/control/server.ts")
 const { tomlRoot, withCatalog } = await import("../src/core/toml.ts")
-const { authWithTeam, sectionsRefusal, storedRefusal } = await import("../src/core/stored-profiles.ts")
+const { sectionsRefusal, storedRefusal } = await import("../src/core/stored-profiles.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
 // ---------------------------------------------------------------- an issuer, in this process
@@ -71,8 +72,10 @@ describe("what a profile made on a control plane may hold", () => {
     expect(storedRefusal("state.table", true)).toContain("[state] is the control plane's own")
     expect(storedRefusal("control.url", true)).toContain("[control] is the control plane's own")
     expect(storedRefusal("auth.issuer", true)).toContain("how people sign in")
-    expect(storedRefusal("auth.allow", false)).toContain("only an admin")
-    expect(storedRefusal("auth.allow", true)).toBeUndefined()
+    expect(storedRefusal("access.people", false)).toContain("only an admin")
+    expect(storedRefusal("access.people", true)).toBeUndefined()
+    // Who people are is the team, and no profile's: nobody sets it on one, an admin neither.
+    for (const key of ["allow", "allow_domain", "admins", "people"]) expect(storedRefusal(`auth.${key}`, true), key).toContain("the control plane's team")
     expect(storedRefusal("github.secret", false)).toContain("only an admin")
     expect(storedRefusal("github.secret", true)).toBeUndefined()
     expect(storedRefusal("opencode.providers", false)).toContain("only an admin")
@@ -80,17 +83,8 @@ describe("what a profile made on a control plane may hold", () => {
     expect(sectionsRefusal({ sandbox: { repo: "acme/api" }, aws: { role_arn: "arn:aws:iam::1:role/x" } }, false)).toContain("aws.role_arn")
   })
 
-  test("who may sign in is the team kept there, with the file's first admins", () => {
-    const auth = { provider: "oidc", admins: ["ada@example.com"] }
-    const team = { "bo@example.com": { admin: true, person: "bob", by: "ada", at: "" }, "ada@example.com": { admin: true, person: "ada", by: "ada", at: "" } }
-    expect(authWithTeam(auth, team)).toEqual({ provider: "oidc", allow: ["bo@example.com", "ada@example.com"], admins: ["ada@example.com", "bo@example.com"], people: { "bo@example.com": "bob", "ada@example.com": "ada" } })
-    // Someone taken off is kept as that: not let in, and named so that nothing of theirs is honoured.
-    const off = { ...team, "cy@example.com": { admin: false, removed: true, by: "ada", at: "" } }
-    expect(authWithTeam(auth, off)).toEqual({ provider: "oidc", allow: ["bo@example.com", "ada@example.com"], admins: ["ada@example.com", "bo@example.com"], people: { "bo@example.com": "bob", "ada@example.com": "ada" }, removed: ["cy@example.com"] })
-  })
-
   test("a profile of the file wins over one of the same name made there", () => {
-    const { file, stored } = withCatalog({ profiles: { api: { sandbox: { cpu: 2 } } } }, { profiles: { api: { sections: { sandbox: { cpu: 8 } }, by: "bo", at: "" }, web: { sections: { sandbox: { cpu: 4 } }, by: "bo", at: "" } }, team: {} })
+    const { file, stored } = withCatalog({ profiles: { api: { sandbox: { cpu: 2 } } } }, { profiles: { api: { sections: { sandbox: { cpu: 8 } }, by: "bo", at: "" }, web: { sections: { sandbox: { cpu: 4 } }, by: "bo", at: "" } } })
     expect(stored).toEqual(["web"])
     expect(file.profiles.api.sandbox.cpu).toBe(2)
     expect(file.profiles.web.sandbox.cpu).toBe(4)
@@ -104,8 +98,9 @@ writeFileSync(
   FILE,
   `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
     `[defaults.state]\nprovider = "file"\npath = "${join(TMP, "kept.db")}"\n` +
-    `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n`,
+    `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n`,
 )
+await keepPeople(join(TMP, "kept.db"), peopleOf({ ada: { admin: true } }))
 const plane = serve({ root: tomlRoot(FILE), host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0 })
 const AT = `http://127.0.0.1:${plane.server.port}`
 afterAll(() => plane.stop())
@@ -144,13 +139,13 @@ describe("a control plane whose file has only [defaults]", () => {
   }, 60_000)
 
   test("an admin lets people in; they make their own, without the team's credentials, and change only what is theirs", async () => {
-    expect((await call("POST", "/v1/team", "ada@example.com", { email: "bo@example.com", name: "bob" })).body).toMatchObject({ email: "bo@example.com", name: "bob", admin: false, added: true })
+    expect((await call("POST", "/v1/team", "ada@example.com", { email: "bo@example.com", name: "bob" })).body).toMatchObject({ emails: ["bo@example.com"], name: "bob", admin: false, added: true })
     expect((await call("GET", "/v1/me", "bo@example.com")).body).toMatchObject({ person: "bob", admin: false })
     expect((await call("POST", "/v1/team", "bo@example.com", { email: "eve@example.com" })).status).toBe(403)
     const team = await call("GET", "/v1/team", "bo@example.com")
-    expect(team.body.members).toEqual([
-      { email: "ada@example.com", name: "ada", admin: true, from: "config file" },
-      expect.objectContaining({ email: "bo@example.com", name: "bob", admin: false, from: "control plane", by: "ada" }),
+    expect(team.body.people).toEqual([
+      expect.objectContaining({ name: "ada", admin: true, emails: ["ada@example.com"], you: false }),
+      expect.objectContaining({ name: "bob", admin: false, emails: ["bo@example.com"], by: "ada", you: true }),
     ])
 
     const secret = await call("POST", "/v1/profiles", "bo@example.com", { name: "web", settings: { github: { secret: "sbx-github-team" } } })
@@ -194,8 +189,8 @@ describe("a control plane whose file has only [defaults]", () => {
     expect((await call("DELETE", "/v1/profiles/api", "bo@example.com")).status).toBe(403)
     expect((await call("DELETE", "/v1/profiles/web", "bo@example.com")).body).toEqual({ removed: "web", kept: "control plane" })
     expect(((await (await fetch(`${AT}/v1`)).json()) as { profiles: string[] }).profiles).toEqual(["api"])
-    expect((await call("DELETE", "/v1/team/ada@example.com", "ada@example.com")).body.error).toContain("config file")
-    expect((await call("DELETE", "/v1/team/bo@example.com", "ada@example.com")).body).toEqual({ removed: "bo@example.com", kept: "control plane" })
+    expect((await call("DELETE", "/v1/team/ada", "ada@example.com")).body.error).toContain("can't take yourself off")
+    expect((await call("DELETE", "/v1/team/bob", "ada@example.com")).body).toMatchObject({ name: "bob", removed: true, changed: true })
     expect((await call("GET", "/v1/me", "bo@example.com")).status).toBe(401)
   }, 60_000)
 })
@@ -237,15 +232,17 @@ describe("a machine signed in to the control plane", () => {
     expect(await document(sbx(["profile", "rm", "cli2", "--json"]))).toEqual({ removed: "cli2", kept: "control plane" })
     expect((await document(sbx(["profile", "ls", "--json"]))).profiles.map((p: { name: string }) => p.name).sort()).toEqual(["api", "cli"])
     // The team, as an admin.
-    expect(await document(sbx(["team", "add", "cy@example.com", "--admin", "--json"]))).toMatchObject({ email: "cy@example.com", name: "cy", admin: true, added: true })
-    expect((await document(sbx(["team", "ls", "--json"]))).members.map((m: { email: string }) => m.email)).toEqual(["ada@example.com", "cy@example.com"])
-    expect(await document(sbx(["team", "add", "cy@example.com", "--not-admin", "--json"]))).toMatchObject({ admin: false, added: false })
-    expect(await document(sbx(["team", "rm", "cy@example.com", "--json"]))).toEqual({ removed: "cy@example.com", kept: "control plane" })
-    // Taken off: no one's member any more, and not taken off twice; let in again, as new.
-    expect((await document(sbx(["team", "ls", "--json"]))).members.map((m: { email: string }) => m.email)).toEqual(["ada@example.com"])
-    expect((await sbx(["team", "rm", "cy@example.com"])).stderr).toContain("was not let in here")
-    expect(await document(sbx(["team", "add", "cy@example.com", "--json"]))).toMatchObject({ email: "cy@example.com", added: true, admin: false })
-    expect(await document(sbx(["team", "rm", "cy@example.com", "--json"]))).toEqual({ removed: "cy@example.com", kept: "control plane" })
+    const names = async () => (await document(sbx(["team", "ls", "--json"]))).people.map((one: { name: string }) => one.name)
+    expect(await document(sbx(["team", "add", "cy@example.com", "--admin", "--json"]))).toMatchObject({ name: "cy", emails: ["cy@example.com"], admin: true, added: true })
+    expect(await names()).toEqual(["ada", "cy"])
+    expect(await document(sbx(["team", "change", "cy", "--not-admin", "--json"]))).toMatchObject({ name: "cy", admin: false, changed: true })
+    expect(await document(sbx(["team", "email", "add", "cy", "cy@home.example", "--json"]))).toMatchObject({ name: "cy", emails: ["cy@example.com", "cy@home.example"] })
+    expect(await document(sbx(["team", "rm", "cy", "--json"]))).toMatchObject({ name: "cy", removed: true })
+    // Taken off: nobody's there any more, and not taken off twice; let in again, as who they were.
+    expect(await names()).toEqual(["ada"])
+    expect((await sbx(["team", "rm", "cy"])).stderr).toContain("nobody on the team now")
+    expect(await document(sbx(["team", "add", "cy@example.com", "--json"]))).toMatchObject({ name: "cy", emails: ["cy@example.com", "cy@home.example"], added: true, admin: false })
+    expect(await document(sbx(["team", "rm", "cy", "--json"]))).toMatchObject({ removed: true })
     // What is about this machine's credentials, and what is for --control only, is said so.
     expect((await sbx(["profile", "add", "x", "--control", "--ssh-key", "k"])).stderr).toContain("credentials on this machine")
     expect((await sbx(["profile", "add", "x", "--like", "cli"])).stderr).toContain("add --control")
@@ -304,11 +301,12 @@ describe("per-profile external plugins on a control plane", () => {
     MAIN_CFG,
     `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
       `[defaults.state]\nprovider = "file"\npath = "${join(PLUG_TMP, "main.db")}"\n` +
-      `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\nadmins = ["ada@example.com"]\n` +
+      `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n` +
       `[defaults.plugin_policy]\nenabled = true\nallow_domains = ["local"]\n` +
       `[defaults.plugins.optin]\nsource = ${JSON.stringify(optinDir)}\nenabled = false\n` +
       `[profiles.teamprof.sandbox]\nrepo = "acme/teamprof"\n`,
   )
+  const mainPeople = keepPeople(join(PLUG_TMP, "main.db"), peopleOf({ ada: { admin: true }, bo: {} }))
   const mainPlane = serve({
     root: tomlRoot(MAIN_CFG),
     host: "127.0.0.1",
@@ -324,6 +322,7 @@ describe("per-profile external plugins on a control plane", () => {
   const mainCall = makeApi(mainPlane.server.port)
 
   test("stored profiles opt into/configure plugins in isolation and strip plugins from client configs", async () => {
+    await mainPeople
     // plain enables neither optin nor extra
     const plain = await mainCall("POST", "/v1/profiles", "ada@example.com", { name: "plain", repo: "acme/plain" })
     expect(plain.status).toBe(201)
@@ -532,9 +531,10 @@ describe("per-profile external plugins on a control plane", () => {
       offCfg,
       `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
         `[defaults.state]\nprovider = "file"\npath = "${join(PLUG_TMP, "off.db")}"\n` +
-        `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n` +
+        `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n` +
         `[defaults.plugin_policy]\nenabled = false\n[profiles.teamprof.sandbox]\nrepo = "acme/t"\n`,
     )
+    await keepPeople(join(PLUG_TMP, "off.db"), peopleOf({ ada: { admin: true } }))
     const offPlane = serve({ root: tomlRoot(offCfg), host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, settingsCacheTtlMs: 0, freshMs: 0 })
     try {
       const offCall = makeApi(offPlane.server.port)
@@ -552,9 +552,10 @@ describe("per-profile external plugins on a control plane", () => {
       allowCfg,
       `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
         `[defaults.state]\nprovider = "file"\npath = "${join(PLUG_TMP, "allow.db")}"\n` +
-        `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n` +
+        `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n` +
         `[defaults.plugin_policy]\nenabled = true\nallow_domains = ["local"]\nallow_plugins = [{ name = "optin", source = ${JSON.stringify(optinDir)} }]\n`,
     )
+    await keepPeople(join(PLUG_TMP, "allow.db"), peopleOf({ ada: { admin: true } }))
     const allowPlane = serve({ root: tomlRoot(allowCfg), host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, settingsCacheTtlMs: 0, freshMs: 0 })
     try {
       const allowCall = makeApi(allowPlane.server.port)
@@ -571,8 +572,9 @@ describe("per-profile external plugins on a control plane", () => {
       lockedCfg,
       `[defaults]\nprovider = "modal"\nlocked = ["plugins.*"]\n[defaults.modal]\nprofile = "team"\n[defaults.ssh]\nenabled = true\n` +
         `[defaults.state]\nprovider = "file"\npath = "${join(PLUG_TMP, "locked.db")}"\n` +
-        `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\nadmins = ["ada@example.com"]\n`,
+        `[defaults.auth]\nprovider = "oidc"\nissuer = "${origin}"\nclient_id = "sbx"\n`,
     )
+    await keepPeople(join(PLUG_TMP, "locked.db"), peopleOf({ ada: { admin: true }, bo: {} }))
     const lockedPlane = serve({ root: tomlRoot(lockedCfg), host: "127.0.0.1", port: 0, say: () => {}, self: [process.execPath, resolve(import.meta.dir, "..", "src", "cli.ts")], wakeEveryMs: 0, settingsCacheTtlMs: 0, freshMs: 0 })
     try {
       const lockedCall = makeApi(lockedPlane.server.port)

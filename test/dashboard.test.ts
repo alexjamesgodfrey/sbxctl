@@ -3,6 +3,7 @@
  * 15-minute SQLite history store, read-only dashboard token isolation, and `sbx serve --dashboard`
  * (`/dashboard` UI + browser OIDC sign-in).
  */
+import { keepPeople, peopleOf } from "./people.ts"
 import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, writeFileSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -465,8 +466,8 @@ describe("sbx serve --dashboard and /v1/dashboard/* endpoints", () => {
       "sandbox/box1",
       JSON.stringify({ v: 1, by: "ada", at: 1765001000, sandbox: sampleSandbox({ name: "box1", profile: "work", owner: "ada" }) }),
     )
-    const auth = oidc({ issuer: issuerOrigin, clientId: "sbx-cli", allow: ["ada@example.com"], admins: ["ada@example.com"] })
-    const gatewayAuth = oidc({ issuer: issuerOrigin, clientId: "sbx-web", allow: ["ada@example.com"], admins: ["ada@example.com"] })
+    const auth = oidc({ issuer: issuerOrigin, clientId: "sbx-cli", people: peopleOf({ ada: { admin: true } }) })
+    const gatewayAuth = oidc({ issuer: issuerOrigin, clientId: "sbx-web", people: peopleOf({ ada: { admin: true } }) })
     const root = rootFromInput(join(TMP, "auth.config.ts"), {
       defaultProfile: "work",
       profiles: {
@@ -629,14 +630,13 @@ path = "${join(TMP, "team.db")}"
 provider = "oidc"
 issuer = "${issuerOrigin}"
 client_id = "sbx-cli"
-allow = ["ada@example.com"]
-admins = ["someone@example.com"]
 [profiles.open.sandbox]
 repo = "org/app"
 repos = ["org/design#next"]
-[profiles.other.auth]
-allow = ["someone@example.com"]
+[profiles.other.access]
+people = ["someone"]
 `)
+  await keepPeople(join(TMP, "team.db"), peopleOf({ ada: {}, someone: { admin: true } }))
   const origin = "https://dev.example.com:8443"
   const before = process.env.SBX_DASHBOARD_ORIGIN
   process.env.SBX_DASHBOARD_ORIGIN = origin
@@ -664,7 +664,7 @@ allow = ["someone@example.com"]
     })
     expect(otherPort.status).toBe(401)
     expect(await (await send("/workspace/repositories")).json()).toEqual({ open: { primary: "org/app", extra: ["org/design#next"] } })
-    expect((await send("/workspace/v1/profiles/other")).status).toBe(401)
+    expect((await send("/workspace/v1/profiles/other")).status).toBe(403)
     expect((await send("/workspace/release")).status).toBe(403)
     expect((await send("/workspace/v1/team", "POST", { email: "friend@example.com" })).status).toBe(403)
     const saved = await send("/workspace/v1/profiles/open", "PATCH", { set: { "git.name": "Ada" } })
@@ -1046,14 +1046,13 @@ profile = "m"
 provider = "oidc"
 issuer = ${JSON.stringify(issuerOrigin)}
 client_id = "sbx-cli"
-admins = ["ada@example.com"]
 [defaults.tags]
 team = "core"
 [profiles.overridden]
 `,
     )
     const served = serve({
-      root: tomlRoot(authCfgFile),
+      root: tomlRoot(authCfgFile, { profiles: {}, people: peopleOf({ ada: { admin: true } }) }),
       host: "127.0.0.1",
       port: 0,
       say: () => {},

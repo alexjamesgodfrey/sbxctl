@@ -4,6 +4,7 @@
  * admin vs non-admin vs sandbox permissions, tasks, mention settlement, wake-on-inbox, scoped channels),
  * `mcp.py` stdio MCP server, `vb-wrap.sh` + real `vb` CLI, plugin lifecycle, and CLI commands.
  */
+import { peopleOf } from "./people.ts"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -271,8 +272,8 @@ describe("end-to-end board control plane, persistence, MCP, and vb CLI", () => {
     const fake = fakeProvider()
     const root = rootFromInput(join(TMP, "e2e-board-cp.ts"), {
       profiles: {
-        team: { provider: fake.definition, plugins: [board({ channels: ["dev", "handoff"] })], auth: oidc({ issuer: issuer.origin, clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] }) },
-        staging: { provider: fake.definition, plugins: [board()], auth: oidc({ issuer: issuer.origin, clientId: "sbx", allow: ["ada@example.com"], admins: ["ada@example.com"] }) },
+        team: { provider: fake.definition, plugins: [board({ channels: ["dev", "handoff"] })], auth: oidc({ issuer: issuer.origin, clientId: "sbx", people: peopleOf({ ada: { admin: true }, bo: {} }) }) },
+        staging: { provider: fake.definition, plugins: [board()], auth: oidc({ issuer: issuer.origin, clientId: "sbx", people: peopleOf({ ada: { admin: true } }) }) },
       },
     })
     const cp = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0, boardMemory: true, boardSecret: SECRET })
@@ -573,7 +574,7 @@ describe("board mention settlement and wake-on-inbox", () => {
 
     const issuer = await makeOidcIssuer()
     const SECRET = "wake-test-signing-secret-0123456789"
-    const authCfg = oidc({ issuer: issuer.origin, clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] })
+    const authCfg = oidc({ issuer: issuer.origin, clientId: "sbx", people: peopleOf({ ada: { admin: true }, bo: {} }) })
     const fake = fakeProvider()
     const root = rootFromInput(join(TMP, "wake-cfg.ts"), {
       profiles: {
@@ -697,7 +698,7 @@ describe("scoped channels and membership enforcement", () => {
     const SECRET = "scope-test-signing-secret-0123456789"
     const root = rootFromInput(join(TMP, "scoped-cfg.ts"), {
       profiles: {
-        team: { provider: fakeProvider().definition, plugins: [board({ wakeOnInbox: true })], auth: oidc({ issuer: issuer.origin, clientId: "sbx", allow: ["ada@example.com", "bo@example.com", "cy@example.com"], admins: ["ada@example.com"] }) },
+        team: { provider: fakeProvider().definition, plugins: [board({ wakeOnInbox: true })], auth: oidc({ issuer: issuer.origin, clientId: "sbx", people: peopleOf({ ada: { admin: true }, bo: {}, cy: {} }) }) },
       },
     })
     const cp1 = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0, boardDir, boardSecret: SECRET, self: [process.execPath, fakeSbx] })

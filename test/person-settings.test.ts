@@ -40,7 +40,6 @@ table = "sbx-state"
 provider = "oidc"
 issuer = "https://auth.example.com"
 client_id = "sbx"
-allow = ["ada@example.com"]
 [[profiles.team.auth.also]]
 issuer = "https://clerk.example.com"
 audience = "sbx"

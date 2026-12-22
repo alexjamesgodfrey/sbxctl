@@ -7,6 +7,7 @@
  * would, so that nothing reaches a provider. The issuer people sign in at is a stand-in too, in
  * this process. Nothing leaves the machine.
  */
+import { keepPeople, peopleOf } from "./people.ts"
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { connect as tcpConnect } from "node:net"
@@ -244,7 +245,7 @@ const teamRoot = rootFromInput(join(TMP, "team.ts"), {
   profiles: {
     team: {
       provider: fake.definition, plugins: [remote], ...SETTINGS,
-      auth: oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] }),
+      auth: oidc({ issuer: ISSUER, clientId: "sbx", people: peopleOf({ ada: { admin: true }, bo: {} }) }),
     },
   },
 })
@@ -280,9 +281,9 @@ describe("the command table", () => {
   test("says where each command runs for a profile with a control plane", () => {
     const where = (kind: string) => COMMANDS.filter((c) => c.control === kind).map((c) => c.name)
     expect(where("both")).toEqual(["up", "sleep", "rm", "restore", "resize", "ls", "preview ls", "preview rm", "external"])
-    expect(where("forward")).toEqual(["spawn", "children", "snapshot", "inspect", "activity", "logs", "plan", "run", "setup", "wake", "repos", "tag", "secret migrate", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "plugin ls", "welcome show", "welcome set", "welcome unset", "welcome run", "team ls", "team add", "team rm", "team merge", "team settings", "team settings import", "team set", "team unset", "team history", "doctor", "cron status"])
+    expect(where("forward")).toEqual(["spawn", "children", "snapshot", "inspect", "activity", "logs", "plan", "run", "setup", "wake", "repos", "tag", "secret migrate", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "plugin ls", "welcome show", "welcome set", "welcome unset", "welcome run", "team ls", "team add", "team change", "team rm", "team email add", "team email rm", "team merge", "team domain", "team settings", "team settings import", "team set", "team unset", "team history", "doctor", "cron status"])
     // What is about the machine it is typed on, or sets up a cloud account, stays there.
-    for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
+    for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui", "team recover", "team convert"]) {
       expect(COMMANDS.find((c) => c.name === name)!.control, name).toBe("local")
     }
   })
@@ -316,7 +317,7 @@ describe("a team's control plane", () => {
     const call = (headers: Record<string, string>) => post(TEAM, "/v1/call", { argv: ["inspect", "api", "--json"] }, headers)
     expect(await call({})).toEqual({ status: 401, body: { error: "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)" } })
     expect((await call({ authorization: "Bearer nonsense" })).status).toBe(401)
-    expect((await call({ authorization: `Bearer ${await idToken("eve@example.com")}` })).body.error).toContain("eve@example.com may not use this profile")
+    expect((await call({ authorization: `Bearer ${await idToken("eve@example.com")}` })).body.error).toContain("eve@example.com may not use this control plane")
     expect((await call({ authorization: `Bearer ${await idToken("ada@example.com", 3600, { aud: "another-app" })}` })).body.error).toContain("not for this profile's client")
     expect((await call({ authorization: `Bearer ${await idToken("ada@example.com", -100)}` })).body.error).toBe("your sign-in has expired: `sbx login`")
     // Nothing was started for any of them.
@@ -508,8 +509,8 @@ describe("a control plane on your own machine", () => {
     // Profiles that sign people in differently are not one control plane.
     const mixed = rootFromInput(join(TMP, "mixed.ts"), {
       profiles: {
-        a: { provider: fake.definition, ...SETTINGS, auth: oidc({ issuer: ISSUER, clientId: "sbx", allow: ["a@b.c"] }) },
-        b: { provider: fake.definition, ...SETTINGS, auth: oidc({ issuer: ISSUER, clientId: "other", allow: ["a@b.c"] }) },
+        a: { provider: fake.definition, ...SETTINGS, auth: oidc({ issuer: ISSUER, clientId: "sbx", people: peopleOf({ a: { emails: ["a@b.c"] } }) }) },
+        b: { provider: fake.definition, ...SETTINGS, auth: oidc({ issuer: ISSUER, clientId: "other", people: peopleOf({ a: { emails: ["a@b.c"] } }) }) },
       },
     })
     expect(() => serve({ root: mixed, host: "127.0.0.1", port: 0, say: () => {}, self: SELF })).toThrow("sign people in differently")
@@ -568,7 +569,7 @@ describe("a person's machine", () => {
     expect(client.signedIn(TEAM)).toMatchObject({ person: "ada", renews: false })
     expect(await refused(client.login(TEAM, { token: "  ", say: () => {} }))).toBe("no token given")
     // One the control plane does not take is not kept as if it were.
-    expect(await refused(client.login(TEAM, { token: await idToken("eve@example.com"), say: () => {} }))).toContain("may not use this profile")
+    expect(await refused(client.login(TEAM, { token: await idToken("eve@example.com"), say: () => {} }))).toContain("may not use this control plane")
     client.logout(TEAM)
     // SBX_TOKEN in the environment is used in place of a kept sign-in.
     process.env.SBX_TOKEN = await idToken("bo@example.com")
@@ -937,9 +938,9 @@ describe("a control plane whose configuration is data", () => {
     writeFileSync(
       file,
       `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "team"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.git]\nname = "Team Bot"\n` +
-        `[profiles.team.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\n`,
+        `[profiles.team.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\n`,
     )
-    const toml = tomlRoot(file)
+    const toml = tomlRoot(file, { profiles: {}, people: peopleOf({ ada: {}, bo: {} }) })
     const kept = fileState({ path: join(TMP, "keeper.db") })
     await writePersonSetting(kept, "team", "ada", "git.name", "Ada L")
     // The profile as it is, with a store of its own in place of DynamoDB.
@@ -979,14 +980,14 @@ describe("a control plane whose configuration is data", () => {
     })
     ci = `http://127.0.0.1:${ciServer.port}`
     const file = join(TMP, "programs.toml")
-    const auth = `provider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\n`
+    const auth = `provider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\n`
     writeFileSync(
       file,
       `default_profile = "team"\n[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "team"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.auth]\n${auth}` +
         `[profiles.jobs]\nprovider = "modal"\n[profiles.jobs.modal]\nprofile = "team"\n[profiles.jobs.ssh]\nenabled = true\n[profiles.jobs.auth]\n${auth}` +
         `[[profiles.jobs.auth.also]]\nissuer = "${ci}"\naudience = "sbx-ci"\nperson = "ci"\n[profiles.jobs.auth.also.require]\nrepository = "acme/app"\n`,
     )
-    const toml = tomlRoot(file)
+    const toml = tomlRoot(file, { profiles: {}, people: peopleOf({ ada: {}, bo: {} }) })
     const keeper = serve({ root: toml, host: "127.0.0.1", port: 0, say: () => {}, self: SELF })
     try {
       const at = `http://127.0.0.1:${keeper.server.port}`
@@ -1021,9 +1022,9 @@ describe("a control plane whose configuration is data", () => {
     writeFileSync(
       file,
       `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "team"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.sandbox]\ncpu = 2\n[profiles.team.git]\nname = "Team Bot"\n` +
-        `[profiles.team.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\n`,
+        `[profiles.team.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\n`,
     )
-    const toml = tomlRoot(file)
+    const toml = tomlRoot(file, { profiles: {}, people: peopleOf({ ada: {}, bo: {} }) })
     const kept = fileState({ path: join(TMP, "team-keeper.db") })
     await writePersonSetting(kept, "team", "ada", "git.name", "Ada L")
     const root = { ...toml, profile: (name: string) => ({ ...toml.profile(name), state: kept }) }
@@ -1055,7 +1056,7 @@ describe("a control plane whose configuration is data", () => {
 
 describe("a control plane's scheduled wakes", () => {
   const kept = fileState({ path: join(TMP, "wakes.db") })
-  const shared = (name: string) => resolveProfile(name, { provider: fake.definition, ...SETTINGS, state: kept, auth: oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"] }) }, {}, { source: "" })
+  const shared = (name: string) => resolveProfile(name, { provider: fake.definition, ...SETTINGS, state: kept, auth: oidc({ issuer: ISSUER, clientId: "sbx", people: peopleOf({ ada: {}, cy: {}, gone: { removed: { by: "ada", at: "" } } }), access: ["ada"] }) }, {}, { source: "" })
   const plane = (every: number) => {
     const root = rootFromInput(join(TMP, "wakes.ts"), { profiles: { team: { provider: fake.definition, ...SETTINGS } } })
     const lines: string[] = []
@@ -1088,6 +1089,19 @@ describe("a control plane's scheduled wakes", () => {
     expect(nobody!.env.SBX_USER).toBeUndefined()
     // What a person asks it is not one maker's.
     await post(`http://127.0.0.1:${p.server.port}`, "/v1/call", { argv: ["inspect", "a1", "--json"] }, await as("ada@example.com")).catch(() => {})
+  })
+
+  test("nothing of someone taken off the team, or whom the profile is not open to, is woken any more", async () => {
+    world.setRecords([scheduledBy("g1", "gone"), scheduledBy("c1", "cy"), scheduledBy("a1", "ada"), scheduledBy("old", "")])
+    const p = plane(50)
+    try {
+      await until(() => wakes().length >= 3)
+    } finally {
+      await p.stop()
+    }
+    expect(new Set(wakes().map((call) => call.env.SBX_WAKE_FOR))).toEqual(new Set(["ada", "-"]))
+    expect(p.lines).toContain("scheduled wakes in team: gone's sandboxes are not woken: gone is no longer on the control plane's team")
+    expect(p.lines).toContain("scheduled wakes in team: cy's sandboxes are not woken: the profile is not open to cy")
   })
 
   test("with no schedule, it still runs, as itself, so that it is seen to act; one profile that fails stops no other", async () => {
@@ -1124,8 +1138,8 @@ describe("a control plane's scheduled wakes", () => {
 })
 
 const modalToml = (
-  profiles: Record<string, { modal?: string; app?: string; allow?: string[]; admins?: string[]; statePath?: string }>,
-  defaults?: { modal?: string; statePath?: string; allow?: string[]; admins?: string[] },
+  profiles: Record<string, { modal?: string; app?: string; open?: string[]; statePath?: string }>,
+  defaults?: { modal?: string; statePath?: string },
 ) => {
   const sec = (hdr: string, kv: Record<string, unknown>) =>
     [`[${hdr}]`, ...Object.entries(kv).filter(([, v]) => v !== undefined).map(([k, v]) => `${k} = ${JSON.stringify(v)}`)].join("\n")
@@ -1133,24 +1147,28 @@ const modalToml = (
   if (defaults) {
     out.push(sec("defaults", { provider: "modal" }), sec("defaults.modal", { profile: defaults.modal ?? "m" }), sec("defaults.ssh", { enabled: true }))
     if (defaults.statePath) out.push(sec("defaults.state", { provider: "file", path: defaults.statePath }))
-    out.push(sec("defaults.auth", { provider: "oidc", issuer: ISSUER, client_id: "sbx", allow: defaults.allow ?? ["ada@example.com"], admins: defaults.admins }))
+    out.push(sec("defaults.auth", { provider: "oidc", issuer: ISSUER, client_id: "sbx" }))
   }
   for (const [name, p] of Object.entries(profiles)) {
     out.push(sec(`profiles.${name}`, { provider: "modal" }))
     if (!defaults || p.modal || p.app) out.push(sec(`profiles.${name}.modal`, { app: p.app, profile: p.modal ?? "t" }), sec(`profiles.${name}.ssh`, { enabled: true }))
     if (p.statePath) out.push(sec(`profiles.${name}.state`, { provider: "file", path: p.statePath }))
-    if (!defaults || p.allow || p.admins) out.push(sec(`profiles.${name}.auth`, { provider: "oidc", issuer: ISSUER, client_id: "sbx", allow: p.allow ?? ["ada@example.com"], admins: p.admins }))
+    if (!defaults) out.push(sec(`profiles.${name}.auth`, { provider: "oidc", issuer: ISSUER, client_id: "sbx" }))
+    if (p.open) out.push(sec(`profiles.${name}.access`, { people: p.open }))
   }
   return `${out.join("\n")}\n`
 }
 
-const oidcTeamAuth = (admins: string[] = ["ada@example.com"], allow = ["ada@example.com", "bo@example.com"]) =>
-  oidc({ issuer: ISSUER, clientId: "sbx", allow, admins })
+const ADA_AND_BO = peopleOf({ ada: { admin: true }, bo: {} })
+const oidcTeamAuth = (people = ADA_AND_BO) => oidc({ issuer: ISSUER, clientId: "sbx", people })
 
 const writeModalTomlRoot = (name: string, content: string) => {
   const file = join(TMP, name)
   writeFileSync(file, content)
-  return tomlRoot(file)
+  // Where it keeps what is made on it, the people are there; elsewhere they are handed to it.
+  const kept = /\[defaults\.state\]\nprovider = "file"\npath = "([^"]+)"/.exec(content)?.[1]
+  if (kept) void keepPeople(kept, ADA_AND_BO)
+  return tomlRoot(file, { profiles: {}, people: ADA_AND_BO })
 }
 
 const askJson = (base: string, profile: string, argv: ReadonlyArray<string>, opts: { onEvent?: (ev: string) => void; stderr?: (s: string) => void; signal?: AbortSignal; person?: { key: string } } = {}) =>
@@ -1309,7 +1327,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       id: "hang", kind: "tool",
       preflight: () => Effect.sync(() => started()).pipe(Effect.andThen(Effect.never), Effect.onInterrupt(() => Effect.sync(() => { interrupted = true }))),
     }
-    const { srv, base } = startSrv(rootFromInput(join(TMP, "abort.ts"), { profiles: { team: { provider: fakeProvider().definition, plugins: [hangPlugin], ...SETTINGS, state: kept, auth: oidcTeamAuth([], ["ada@example.com"]) } } }))
+    const { srv, base } = startSrv(rootFromInput(join(TMP, "abort.ts"), { profiles: { team: { provider: fakeProvider().definition, plugins: [hangPlugin], ...SETTINGS, state: kept, auth: oidcTeamAuth(peopleOf({ ada: {} })) } } }))
     process.env.SBX_TOKEN = (await as("ada@example.com")).authorization.slice(7)
     try {
       const ac = new AbortController()
@@ -1330,7 +1348,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       id: "testnet", kind: "network",
       register: (ctx) => { ctx.registry.network = { kind: "tailscale", hostname: (sb) => sb, url: async (sb) => `https://${sb}.test.ts.net`, forwards: true } },
     }
-    const { srv } = startSrv(rootFromInput(join(TMP, "seam-ab.ts"), { profiles: { team: { provider: provider.definition, plugins: [netPlugin], ...SETTINGS, auth: oidcTeamAuth([], ["ada@example.com"]) } } }))
+    const { srv } = startSrv(rootFromInput(join(TMP, "seam-ab.ts"), { profiles: { team: { provider: provider.definition, plugins: [netPlugin], ...SETTINGS, auth: oidcTeamAuth(peopleOf({ ada: {} })) } } }))
     const recordedCalls: Array<{ readonly path: string; readonly argv?: ReadonlyArray<string> }> = []
     const proxy = Bun.serve({
       hostname: "127.0.0.1", port: 0,
@@ -1461,7 +1479,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       delete process.env.SBX_TOKEN; await srv.stop()
     }
 
-    const m1Toml = writeModalTomlRoot("m1-inval.toml", modalToml({ alpha: { modal: "m", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] } }))
+    const m1Toml = writeModalTomlRoot("m1-inval.toml", modalToml({ alpha: { modal: "m" } }))
     const m1Kept = fileState({ path: join(TMP, "m1-inval.db") })
     const m1Reads: string[] = []
     const m1Counted: typeof m1Kept = { ...m1Kept, get: (k) => (m1Reads.push(k), m1Kept.get(k)) }
@@ -1493,7 +1511,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       expect((await runner.complete(caller, ["ls", "--provider", "fake"], undefined)).exit).toBe(2)
       expect(((await runner.complete(caller, ["profile", "ls", "--json"], undefined)).document as { profiles: unknown[] }).profiles.length).toBeGreaterThanOrEqual(2)
 
-      const teamRoot = writeModalTomlRoot("h1-team.toml", modalToml({ team: {} }, { modal: "m", statePath: join(TMP, "h1-team.db"), allow: ["ada@example.com"], admins: ["ada@example.com"] }))
+      const teamRoot = writeModalTomlRoot("h1-team.toml", modalToml({ team: {} }, { modal: "m", statePath: join(TMP, "h1-team.db") }))
       const teamRunner = createInProcessRunner({ root: teamRoot, store: new state.Store(":memory:") })
       try {
         expect((await teamRunner.complete({ profile: teamRoot.profile("team"), identity: { subject: "s", person: "ada", admin: true }, person: {} }, ["team", "ls", "--json"], undefined)).document).toMatchObject({ you: "ada" })
@@ -1524,7 +1542,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       await h4Srv.stop()
     }
 
-    const wakeToml = writeModalTomlRoot("h4-wake.toml", modalToml({ team: { modal: "m", allow: ["ada@example.com"] } }))
+    const wakeToml = writeModalTomlRoot("h4-wake.toml", modalToml({ team: { modal: "m", open: ["ada"] } }))
     const wakeKept = fileState({ path: join(TMP, "h4-wake.db") })
     await writeTeamSetting(wakeKept, "team", "ada", "sandbox.cpu", 12)
     const { srv: wakeSrv } = startSrv({ ...wakeToml, profile: (n) => ({ ...wakeToml.profile(n), state: wakeKept }) }, { self: SELF, wakeEveryMs: 40 })
@@ -1538,8 +1556,8 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
   })
 
   test("PR #64 review fixes: callerProfile isolation, authoritative firstBoot, handedConfigs expiry guard, teamed providerFacts, and multi-provider secondary up --json", async () => {
-    const auth = oidcTeamAuth(["ada@example.com"], ["ada@example.com"])
-    const cpRoot = writeModalTomlRoot("pr64-caller.toml", modalToml({ alpha: { modal: "m-alpha", allow: ["ada@example.com"], admins: ["ada@example.com"] }, beta: { modal: "m-beta", allow: ["ada@example.com"], admins: ["ada@example.com"] } }))
+    const auth = oidcTeamAuth(peopleOf({ ada: { admin: true } }))
+    const cpRoot = writeModalTomlRoot("pr64-caller.toml", modalToml({ alpha: { modal: "m-alpha", open: ["ada"] }, beta: { modal: "m-beta", open: ["ada"] } }))
     const cpRunner = createInProcessRunner({ root: cpRoot, store: new state.Store(":memory:") })
     try {
       const same = { identity: { subject: "s", person: "ada", admin: true }, person: {}, team: { sandbox: { cpu: 12 } }, settings: { git: { name: "Ada" } } }
@@ -1599,7 +1617,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       client.logout(swrUrl); await swrSrv.stop()
     }
 
-    const teamToml = writeModalTomlRoot("pr64-team-facts.toml", modalToml({ t: { app: "base-app", modal: "base-p", allow: ["ada@example.com"], admins: ["ada@example.com"] } }))
+    const teamToml = writeModalTomlRoot("pr64-team-facts.toml", modalToml({ t: { app: "base-app", modal: "base-p", open: ["ada"] } }))
     const teamDb = fileState({ path: join(TMP, "pr64-team-facts.db") })
     await writeTeamSetting(teamDb, "t", "ada", "modal.app", "team-app-1")
     const { srv: teamSrv, base: teamUrl } = startSrv({ ...teamToml, profile: (n) => ({ ...teamToml.profile(n), state: teamDb }) })
@@ -1694,7 +1712,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
   })
 
   test("openDirectTunnel runs in RequestContext with team settings and bridgeDirectTunnelLoopback rejects bad secrets", async () => {
-    const teamToml = writeModalTomlRoot("pr96-tunnel-ctx.toml", modalToml({ t: { app: "base-app", modal: "base-p", allow: ["ada@example.com"] } }))
+    const teamToml = writeModalTomlRoot("pr96-tunnel-ctx.toml", modalToml({ t: { app: "base-app", modal: "base-p", open: ["ada"] } }))
     const seenContexts: Array<{ served: boolean; app: string | undefined }> = []
     const baseFake = fakeProvider()
     const inst: ProviderInstance = {

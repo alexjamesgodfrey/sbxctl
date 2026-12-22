@@ -4,6 +4,7 @@
  * control-plane execution + concurrent isolation + auth, host CLI (`sessions setup|rm|ls|search|show`
  * & `doctor`), and guest CLI / MCP server (`search_sessions`, `list_sessions`, `read_session`).
  */
+import { peopleOf } from "./people.ts"
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -404,7 +405,9 @@ describe("end-to-end session search via in-process /v1/call, MCP, and CLI", () =
 
     mkdirSync(cfgDir, { recursive: true })
     const configFile = join(cfgDir, "config.toml")
-    const profileBlock = (name: string, allow: string) => `[profiles.${name}.modal]
+    const profileBlock = (name: string, open: string) => `[profiles.${name}.access]
+people = ${open}
+[profiles.${name}.modal]
 profile = "m"
 [profiles.${name}.ssh]
 enabled = true
@@ -412,8 +415,6 @@ enabled = true
 provider = "oidc"
 issuer = "${issuerOrigin}"
 client_id = "sbx"
-allow = ${allow}
-admins = ["ada@example.com"]
 [profiles.${name}.knowledge]
 path = "${knowledgeDir}"
 person = "ana"
@@ -423,12 +424,12 @@ stores = ["knowledge", "sql"]
 `
     writeFileSync(
       configFile,
-      `default_profile = "team"\n${profileBlock("team", '["ada@example.com", "bo@example.com"]')}${profileBlock("staging", '["ada@example.com"]')}`,
+      `default_profile = "team"\n${profileBlock("team", '["ada", "bo"]')}${profileBlock("staging", '["ada"]')}`,
     )
 
     // No `self` passed: exercises the real default in-process `/v1/call` path.
     cp = serve({
-      root: tomlRoot(configFile),
+      root: tomlRoot(configFile, { profiles: {}, people: peopleOf({ ada: { admin: true }, bo: {} }) }),
       host: "127.0.0.1",
       port: 0,
       say: () => {},

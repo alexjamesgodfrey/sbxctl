@@ -4,6 +4,7 @@
  * provider secret, the edge token that names what its edge may fetch, the control plane's route
  * that hands them out (and to whom it refuses), and `sbx secret migrate`.
  */
+import { peopleOf } from "./people.ts"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -337,7 +338,7 @@ describe("the route, on a control plane", () => {
     // A wake reaped while stuck: asleep, its boot cleared.
     db.put({ ...sandbox("reaped", "ada"), status: "asleep", instanceId: null, sleptAt: now - 600, plugins: { core: { edgeBoot: null } } })
     const root = rootFromInput(join(TMP, "route.ts"), {
-      profiles: { team: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, secretStore: kept, auth: oidc({ issuer: "https://auth.example.com", clientId: "sbx", allow: ["ada@example.com", "bo@example.com"] }) } },
+      profiles: { team: { provider: fakeProvider().definition, cpu: 2, memoryMiB: 4096, secretStore: kept, auth: oidc({ issuer: "https://auth.example.com", clientId: "sbx", people: peopleOf({ ada: {}, bo: {} }) }) } },
     })
     srv = serve({ root, host: "127.0.0.1", port: 0, say: (line) => said.push(line), store: db, inProcess: true, wakeEveryMs: 0, telemetrySecret: KEY })
     base = `http://127.0.0.1:${srv.server.port}`
