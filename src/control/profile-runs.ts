@@ -44,6 +44,8 @@ type Actor = {
 interface Options {
   readonly path: string
   readonly resolve: (profile: string, identity: Identity | null) => Promise<Actor>
+  /** Remove a run's own sandbox, as the control plane's own work: its maker may be nobody here by then. */
+  readonly remove: (profile: string, sandbox: string) => Promise<CommandDone>
   readonly state?: (profile: string) => StateProvider | undefined
   readonly say: (message: string) => void
   readonly webhookFile?: string | undefined
@@ -191,8 +193,8 @@ export const profileRuns = (options: Options) => {
   }
 
   const busyRetry = options.busyRetry ?? { every: 10_000, within: 300_000 }
-  const remove = async (run: Run, actor: Actor) => {
-    const removeTree = () => actor.execute(["rm", run.sandbox, "--tree", "--force", "--json"])
+  const remove = async (run: Run) => {
+    const removeTree = () => options.remove(run.profile, run.sandbox)
     let result = await removeTree()
     const giveUpAt = Date.now() + busyRetry.within
     while (!closed && result.exit && / is busy: /.test(result.stderr) && Date.now() < giveUpAt) {
@@ -236,7 +238,7 @@ export const profileRuns = (options: Options) => {
     } finally {
       transientContexts.delete(id)
       if (!closed) {
-        try { await (cancelling.get(id) ?? remove(run, actor)) }
+        try { await (cancelling.get(id) ?? remove(run)) }
         finally { cancelling.delete(id) }
       }
     }
@@ -283,9 +285,9 @@ export const profileRuns = (options: Options) => {
       if (closed) return
     }
     if (run.status !== "queued" && (!run.cleanup || run.cleanup > now())) return
+    if (run.status !== "queued") return remove(run)
     const actor = await options.resolve(profile, JSON.parse(run.identity))
     if (closed) return
-    if (run.status !== "queued") return remove(run, actor)
     if (run.owner !== (actor.identity?.subject ?? "local") &&
         (!actor.identity?.admin || !db.query("SELECT 1 FROM run_keys WHERE profile=? AND principal=?").get(profile, run.owner))) {
       return end(id, "failed", "The service key is no longer authorized.")
@@ -445,7 +447,7 @@ export const profileRuns = (options: Options) => {
       return { ...summary(run), outputs: Object.fromEntries(Object.entries(files).filter(([name]) => config?.outputs.includes(name) && (!mcp || (config.mcpOutputs ?? config.outputs).includes(name)))) }
     }
     end(run.id, "cancelled", null)
-    if (run.status === "running") cancelling.set(run.id, remove(run, actor).catch(() => {
+    if (run.status === "running") cancelling.set(run.id, remove(run).catch(() => {
       if (!closed) db.run("UPDATE runs SET cleanup=? WHERE id=?", [now() + 60_000, run.id])
       report(run.id, "could not interrupt sandbox")
     }))

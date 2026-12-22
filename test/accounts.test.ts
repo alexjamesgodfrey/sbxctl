@@ -785,7 +785,7 @@ describe("a run and its key are the person's who made them", () => {
   /** With an sbx that says who it runs for, and holds each `up` until told. */
   const runs = async (name: string) => {
     const [stub, log, go] = [join(TMP, `${name}.ts`), join(TMP, `${name}.log`), join(TMP, `${name}.go`)]
-    writeFileSync(stub, `import { appendFileSync, existsSync } from "node:fs"\nconst argv = process.argv.slice(2)\nif (argv.includes("up")) {\n  appendFileSync(${JSON.stringify(log)}, process.env.SBX_USER + " " + process.env.SBX_EMAIL + "\\n")\n  while (!existsSync(${JSON.stringify(go)})) await Bun.sleep(20)\n}\nif (argv.includes("run")) console.log("out aGk=")\nelse console.log("{}")\n`)
+    writeFileSync(stub, `import { appendFileSync, existsSync } from "node:fs"\nconst argv = process.argv.slice(2)\nif (argv.includes("up")) {\n  appendFileSync(${JSON.stringify(log)}, process.env.SBX_USER + " " + process.env.SBX_EMAIL + "\\n")\n  while (!existsSync(${JSON.stringify(go)})) await Bun.sleep(20)\n}\nif (argv.includes("rm")) appendFileSync(${JSON.stringify(log)}, "rm " + argv.filter((one) => one !== "rm").join(" ") + " served=" + (process.env.SBX_SERVED ?? "no") + "\\n")\nif (argv.includes("run")) console.log("out aGk=")\nelse console.log("{}")\n`)
     const p = await plane(name, { people: two(), self: [process.execPath, stub], runsDb: join(TMP, `${name}.sqlite`) })
     await keepProfile(p.db, "jobs", ENDPOINT)
     const token = `sbxrun_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`
@@ -795,7 +795,8 @@ describe("a run and its key are the person's who made them", () => {
       const answer = await fetch(`${p.url()}/v1/profiles/jobs/runs${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) })
       return { status: answer.status, body: (await answer.json()) as Record<string, any> }
     }
-    return { p, withKey, submit: (key: string) => withKey("POST", "", { key, input: {} }), release: () => writeFileSync(go, ""), began: async () => ((await Bun.file(log).exists()) ? (await Bun.file(log).text()).trim().split("\n") : []) }
+    const lines = async () => ((await Bun.file(log).exists()) ? (await Bun.file(log).text()).trim().split("\n") : [])
+    return { p, withKey, submit: (key: string) => withKey("POST", "", { key, input: {} }), release: () => writeFileSync(go, ""), began: async () => (await lines()).filter((one) => !one.startsWith("rm ")), removed: async () => (await lines()).filter((one) => one.startsWith("rm ")) }
   }
 
   test("a key still submits and reads when the email it was made with is taken out; a sign-in with it does not", async () => {
@@ -846,6 +847,33 @@ describe("a run and its key are the person's who made them", () => {
     expect(await until(async () => (await r.began()).length === 2)).toBe(true)
     expect((await r.began())[1]).toStartWith("dee ")
   }, 60_000)
+
+  for (const [what, people, access] of [
+    ["was taken off", without({ removed: { by: "ada", at: WHEN } }), undefined],
+    ["was merged into another", peopleOf({ ada: { admin: true }, dee: { emails: ["dee@example.com", BO], formerly: ["bo"] } }), undefined],
+    ["may not use the profile any more", without(), { people: ["ada"] }],
+  ] as const) {
+    test(`the sandbox of a run that is over goes, also when its maker ${what}; and nothing else is done for them`, async () => {
+      const r = await runs(`over-${what.length}`)
+      const run = await r.p.call("POST", "/v1/profiles/jobs/runs", OLD, { key: "one", input: {} })
+      const waiting = await r.p.call("POST", "/v1/profiles/jobs/runs", OLD, { key: "two", input: {} })
+      expect(await until(async () => (await r.began()).length === 1)).toBe(true)
+      await keepPeople(r.p.db, people)
+      if (access) await keepProfile(r.p.db, "jobs", { ...ENDPOINT, access })
+      // It stops in the middle of the run: one that starts again only has the run's sandbox to remove.
+      await r.p.restart()
+      r.release()
+      expect(await until(async () => (await r.removed()).length > 0)).toBe(true)
+      const over = async () => (await r.p.call("GET", `/v1/profiles/jobs/runs/${waiting.body.id}`, ADA)).body.status
+      expect(await until(async () => (await over()) !== "queued" && (await over()) !== "running" && (await over()) !== "starting", 10_000)).toBe(true)
+      expect((await r.removed())[0]).toBe(`rm -p jobs ${run.body.sandbox} --tree --force --json served=no`)
+      if (people.people.dee) return
+      // The one that waited is not begun, and nothing but the first one's sandbox was touched.
+      expect(await over()).toBe("failed")
+      expect((await r.began()).length).toBe(1)
+      expect((await r.removed()).length).toBe(1)
+    }, 60_000)
+  }
 
   for (const [what, after, runsAs] of [
     ["whose email was taken out runs as them", without(), `bo ${BO}`],
