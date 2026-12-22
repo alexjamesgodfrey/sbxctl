@@ -217,6 +217,8 @@ one: whoever runs it signs in with its setup code, which is theirs to do and nev
 - **No admin can sign in**: whoever runs the control plane runs `sbx team recover EMAIL` on its machine,
   as its service's user. EMAIL may be new to the team: with `--name NAME` it becomes one more email of
   NAME, who is there, or a new person of that name. No restart: it counts within seconds.
+- **"The control plane's database can't be read just now"** (503, for everyone): nobody did anything
+  wrong, and signing in again changes nothing. It ends by itself once the database answers; its log says why.
 
 **Who may use a profile.** Everyone on the team, unless it says who:
 `sbx profile set NAME access.people '["ada", "bo"]'`, an admin's, and only when the person asks; a

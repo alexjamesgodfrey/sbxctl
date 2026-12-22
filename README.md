@@ -640,7 +640,7 @@ What changes with it:
   | `sbx team add EMAIL [--name NAME] [--admin]` | someone new |
   | `sbx team email add NAME EMAIL`, `sbx team email rm EMAIL` | another email of someone who is there; one they no longer have |
   | `sbx team change NAME --admin`, `--not-admin` | an admin, or no longer one |
-  | `sbx team rm NAME` | taken off: none of their emails signs in, and what of theirs outlives a sign-in (a sandbox's edge token) is no longer honoured |
+  | `sbx team rm NAME` | taken off: none of their emails signs in, and what of theirs outlives a sign-in (a sandbox's edge token) is no longer honoured. The connections this control plane carries for them end; one that goes straight to the provider (`POST /v1/connect` gave its token) lasts until that token expires |
   | `sbx team domain example.com`, `--off` | everyone at the domain joins when they first sign in, as no admin |
   | `sbx team merge NAME --into NAME` | two entries that are one person |
 

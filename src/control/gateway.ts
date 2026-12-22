@@ -727,6 +727,10 @@ export const gateway = (deps: GatewayDeps) => {
           }
           return "again"
         }
+        if (!(await allowed(held))) {
+          upstream.close()
+          return plain("not open to you any more", 403)
+        }
         const data: GatewaySocket = { gateway: true, upstream, pending: [], of: held }
         upstream.onmessage = (event) => void data.pending?.push(event.data as string | ArrayBuffer)
         return upgrade(data, upstream.protocol ? { "sec-websocket-protocol": upstream.protocol } : {}) ? undefined : plain("this is a WebSocket", 426)
@@ -758,7 +762,12 @@ export const gateway = (deps: GatewayDeps) => {
         }
       }
       // A public app redirects to its own public origin: its Location goes back as it is.
-      const streamed = answer.body && (answer.headers.get("content-type") ?? "").includes("text/event-stream") ? following(answer.body, held) : answer.body
+      const follows = answer.body !== null && (answer.headers.get("content-type") ?? "").includes("text/event-stream")
+      if (follows && !(await allowed(held))) {
+        await answer.body!.cancel().catch(() => undefined)
+        return plain("not open to you any more", 403)
+      }
+      const streamed = follows ? following(answer.body!, held) : answer.body
       return new Response(streamed, { status: answer.status, statusText: answer.statusText, headers: downstreamHeaders(answer.headers, origin, visit ? [] : appPorts(target.port)) })
     }
     try {
@@ -869,6 +878,11 @@ export const gateway = (deps: GatewayDeps) => {
 
   /** What is open now, with what ends each. */
   const connections = new Map<object, { readonly of: Held; readonly end: () => void }>()
+  /** Known from now on, and looked at once more: what changed while it was being made ended only those known then. */
+  const hold = (key: object, one: { readonly of: Held; readonly end: () => void }): void => {
+    connections.set(key, one)
+    void allowed(one.of).then((yes) => void (!yes && connections.has(key) && one.end()))
+  }
   /** An answer that goes on for as long as it is listened to: ended, too, when it is no longer theirs. */
   const following = (body: ReadableStream<Uint8Array>, of: Held): ReadableStream<Uint8Array> => {
     const key = {}
@@ -876,7 +890,7 @@ export const gateway = (deps: GatewayDeps) => {
     const over = () => void connections.delete(key)
     return new ReadableStream<Uint8Array>({
       start: (to) =>
-        void connections.set(key, {
+        void hold(key, {
           of,
           end: () => {
             over()
@@ -902,31 +916,35 @@ export const gateway = (deps: GatewayDeps) => {
       },
     })
   }
-  /** End what is no longer for whoever has it: they were taken off, the profile is not open to them, or it shows a sandbox to its owner alone now. */
-  const recheck = async (): Promise<void> => {
-    if (!connections.size) return
-    profilesSeen = undefined
+  /** Whether what is open is still for whoever has it: not when they were taken off, the profile is not open to them, or it shows a sandbox to its owner alone now. */
+  const allowed = async (of: Held): Promise<boolean> => {
     const all = await profiles().catch(() => undefined)
-    for (const { of, end } of [...connections.values()]) {
-      const profile = all?.find((one) => one.name === of.profile)
-      if (all && !profile) end()
-      else if (!of.who) {
-        if (profile && profile.gateway?.public !== true) end()
-      } else {
-        try {
-          const now = deps.admit(of.profile, of.who)
-          if (!now.admin && profile?.settings.visibility === "owner" && !sameOwner(of.owner, now.person)) end()
-        } catch {
-          end()
-        }
-      }
+    const profile = all?.find((one) => one.name === of.profile)
+    if (all && !profile) return false
+    if (!of.who) return !profile || profile.gateway?.public === true
+    try {
+      const now = deps.admit(of.profile, of.who)
+      return now.admin || profile?.settings.visibility !== "owner" || sameOwner(of.owner, now.person)
+    } catch {
+      return false
     }
+  }
+  /** What is served changed: end what is no longer for whoever has it. */
+  const recheck = async (): Promise<void> => {
+    profilesSeen = undefined
+    for (const { of, end } of [...connections.values()]) if (!(await allowed(of))) end()
   }
 
   /** What a carried WebSocket does, for the server's own handlers. */
   const socket = {
     open(client: ServerWebSocket<GatewaySocket>) {
-      connections.set(client.data, { of: client.data.of, end: () => client.close(1008, "not open to you any more") })
+      const { of } = client.data
+      try {
+        if (of.who) deps.admit(of.profile, of.who)
+      } catch {
+        return client.close(1008, "not open to you any more")
+      }
+      hold(client.data, { of, end: () => client.close(1008, "not open to you any more") })
       const { upstream } = client.data
       for (const message of client.data.pending ?? []) client.send(message)
       delete client.data.pending

@@ -232,7 +232,7 @@ export const resourceOperations = (): Operation[] => [
     name: "connect",
     title: "A way in to a sandbox's port",
     description:
-      "A way in to a port of a running sandbox, for a program to connect to: where the provider has a proxy of its own, its URL with a token (send it as `header`, Authorization by default); where the way in lives with this control plane, a WebSocket path here (`carry`) and its token. Name the sandbox (`sandbox`), or its instance (`instance`).",
+      "A way in to a port of a running sandbox, for a program to connect to: where the provider has a proxy of its own, its URL with a token (send it as `header`, Authorization by default); where the way in lives with this control plane, a WebSocket path here (`carry`) and its token. The first lasts until its token expires, also when whoever asked is taken off the team meanwhile; the second ends then. Name the sandbox (`sandbox`), or its instance (`instance`).",
     group: "sandboxes",
     input: object(
       {

@@ -396,7 +396,7 @@ export const renamed = (layer: Section): Section => {
 }
 
 /** A config.toml as read, with every layer under today's names. */
-const read = (path: string): Section => {
+export const read = (path: string): Section => {
   const file = parse(readFileSync(path, "utf8")) as Section
   if (isTable(file.defaults)) file.defaults = renamed(file.defaults)
   if (isTable(file.profiles)) for (const [name, profile] of Object.entries(file.profiles)) if (isTable(profile)) file.profiles[name] = renamed(profile)
@@ -1712,8 +1712,8 @@ export const signInProfileOf = (file: Section, path: string) =>
 /** Where `sbx profile settings` says the settings of a profile made on its control plane come from. */
 export const STORED_LAYER = "profile (control plane)"
 
-export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCatalog(), options: { readonly allowUncachedPlugins?: boolean } = {}): Root => {
-  const read_ = read(path)
+export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCatalog(), options: { readonly allowUncachedPlugins?: boolean; /** The file as read before, in place of what it says now. */ readonly file?: Section } = {}): Root => {
+  const read_ = options.file ?? read(path)
   const own = Object.keys(read_.profiles ?? {})
   for (const name of own) {
     if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${path}: profile name "${name}" must be ${PROFILE_NAME_RULE}` })

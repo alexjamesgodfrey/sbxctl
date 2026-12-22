@@ -693,6 +693,26 @@ describe("a session, after what let it in changed", () => {
     expect(gate.connections()).toBe(0)
   })
 
+  test("one still being made as they are taken off is not theirs either", async () => {
+    let who = (): Identity => ada
+    const { ask, signIn, gate } = world({ admit: () => who(), app: () => ((who = gone), new Response("data: 1\n\n", { headers: { "content-type": "text/event-stream" } })) })
+    const session = await signIn()
+    expect(((await ask(`https://app.${DOMAIN}/events`, { cookie: session })) as Response).status).toBe(403)
+    // A WebSocket that opens after what is open was looked at: nothing it had waiting is sent.
+    const [closed, sent]: [number[], unknown[]] = [[], []]
+    const upstream = { close: () => undefined, send: () => undefined } as unknown as WebSocket
+    const client = { data: { gateway: true as const, upstream, pending: ["secret"], of: { profile: "team", who: { person: "ada", email: "ada@example.com", subject: "s" } } }, send: (one: unknown) => sent.push(one), close: (code?: number) => void closed.push(code ?? 0) }
+    gate.socket.open(client as never)
+    expect([closed, sent, gate.connections()]).toEqual([[1008], [], 0])
+    // Nor one to a profile that is not there any more, or shows each sandbox to its owner alone now.
+    who = () => ada
+    for (const of of [{ ...client.data.of, profile: "removed" }]) {
+      gate.socket.open({ ...client, data: { ...client.data, of } } as never)
+      await Bun.sleep(5)
+    }
+    expect(closed).toEqual([1008, 1008])
+  })
+
   test("a public visit wakes nothing of someone who was taken off", async () => {
     const ports: PublishedPort[] = [{ name: "auth", port: 3000 }]
     const { ask, ran } = world({ public: true, hosts: "subdomain", name: "pr-12", ports, status: "asleep", barred: (person) => (person === "ada" ? "ada is no longer on the team" : undefined) })

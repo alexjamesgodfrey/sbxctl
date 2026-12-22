@@ -123,8 +123,21 @@ export const readStoredProfiles = async (state: StateProvider): Promise<Record<s
 
 /** Profiles, people and the team's settings, as kept. */
 export const readCatalog = async (state: StateProvider): Promise<Catalog> => {
-  const [profiles, people, defaults] = await Promise.all([readStoredProfiles(state), readPeople(state), readTeamDefaults(state)])
-  return { profiles, ...(people ? { people } : {}), ...(defaults ? { defaults } : {}) }
+  const { catalog, badDefaults } = await readCatalogParts(state)
+  if (badDefaults) throw badDefaults
+  return catalog
+}
+
+/** The same, where team settings that are there and make no sense (`badDefaults`) don't keep the people from being known. */
+export const readCatalogParts = async (state: StateProvider): Promise<{ readonly catalog: Catalog; readonly badDefaults?: Error }> => {
+  const [profiles, people, text] = await Promise.all([readStoredProfiles(state), readPeople(state), state.get(DEFAULTS_KEY)])
+  const catalog: Catalog = { profiles, ...(people ? { people } : {}) }
+  try {
+    const defaults = parseTeamDefaults(text, state.description)
+    return { catalog: { ...catalog, ...(defaults ? { defaults } : {}) } }
+  } catch (cause) {
+    return { catalog, badDefaults: cause as Error }
+  }
 }
 
 /** The people, or undefined when there is no record at all; one that can't be read is an error (PeopleUnreadable), never "no one". */
@@ -134,16 +147,17 @@ export const readPeople = async (state: StateProvider): Promise<People | undefin
 }
 
 /** The team's settings, or undefined when none were ever kept here; what is there but can't be read is an error, never "none". */
-export const readTeamDefaults = async (state: StateProvider): Promise<TeamDefaults | undefined> => {
-  const text = await state.get(DEFAULTS_KEY)
+export const readTeamDefaults = async (state: StateProvider): Promise<TeamDefaults | undefined> => parseTeamDefaults(await state.get(DEFAULTS_KEY), state.description)
+
+const parseTeamDefaults = (text: string | null, from: string): TeamDefaults | undefined => {
   if (!text) return undefined
   let parsed: TeamDefaults
   try {
     parsed = JSON.parse(text) as TeamDefaults
   } catch (cause) {
-    throw new Error(`the team's settings kept in ${state.description} (${DEFAULTS_KEY}) are not JSON: ${cause instanceof Error ? cause.message : String(cause)}`)
+    throw new Error(`the team's settings kept in ${from} (${DEFAULTS_KEY}) are not JSON: ${cause instanceof Error ? cause.message : String(cause)}`)
   }
-  if (!isTable(parsed) || !isTable(parsed.sections) || typeof parsed.since !== "string") throw new Error(`the team's settings kept in ${state.description} (${DEFAULTS_KEY}) are not what they should be`)
+  if (!isTable(parsed) || !isTable(parsed.sections) || typeof parsed.since !== "string") throw new Error(`the team's settings kept in ${from} (${DEFAULTS_KEY}) are not what they should be`)
   return parsed
 }
 
