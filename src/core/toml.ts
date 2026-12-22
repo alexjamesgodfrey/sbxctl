@@ -27,7 +27,6 @@ import {
 import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
 import type { People } from "./people.ts"
-import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { asRead, DEFAULTS_PROFILE, ownerRefusal, scheduleOwnerOf, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
 import { profileDefaultsOf, secretsFindTheDatabase } from "./team-defaults.ts"
 import type { StateProvider } from "./state-provider.ts"
@@ -657,7 +656,7 @@ const describe = (layers: ReadonlyArray<Layer>, changeable: (key: string) => boo
   return { sections, ...more }
 }
 
-export const merge = (base: Section, over: Section): Section => {
+const merge = (base: Section, over: Section): Section => {
   const out: Section = structuredClone(base)
   for (const [key, value] of Object.entries(over)) out[key] = isTable(value) && isTable(out[key]) ? merge(out[key], value) : structuredClone(value)
   return out
@@ -1473,23 +1472,18 @@ const repoPluginPolicyFor = (
   })
 }
 
-/** Where `sbx profile settings` says a setting of the team's kept by the control plane comes from. */
-export const TEAM_LAYER = "team (control plane)"
-
 /** Collect merged external plugin entries (with owning layer and `baseDir`) for one profile in a user `config.toml`. */
-const tomlExternalPluginsFor = (file: Section, path: string, profileName: string, team?: TeamSections, ownFrom = "yours"): ExternalPluginEntry[] => {
+const tomlExternalPluginsFor = (file: Section, path: string, profileName: string, ownFrom = "yours"): ExternalPluginEntry[] => {
   const dir = dirname(path)
   const defaults = renamed(file.defaults ?? {})
   const own = renamed(file.profiles?.[profileName] ?? {})
-  const teamRenamed = team ? teamKept(renamed(team)) : {}
   const defaultPlugins = isTable(defaults.plugins) ? defaults.plugins : {}
   const ownPlugins = isTable(own.plugins) ? own.plugins : {}
-  const teamPlugins = isTable(teamRenamed.plugins) ? teamRenamed.plugins : {}
-  const merged = merge(merge(defaultPlugins, ownPlugins), teamPlugins)
+  const merged = merge(defaultPlugins, ownPlugins)
   return Object.entries(merged).map(([name, raw]) => ({
     name,
     raw,
-    from: name in teamPlugins ? TEAM_LAYER : name in ownPlugins ? ownFrom : "your defaults",
+    from: name in ownPlugins ? ownFrom : "your defaults",
     baseDir: dir,
   }))
 }
@@ -1571,33 +1565,31 @@ const preloadEntries = async (entries: ReadonlyArray<ExternalPluginEntry>, polic
   await Promise.allSettled(specs.map(({ name, spec, baseDir }) => preloadExternalPlugin(spec, baseDir, { name, policy, cachedOnly })))
 }
 
-/** Preload external plugins for `profileName` merged with team settings under its `[plugin_policy]`. */
+/** Preload external plugins for `profileName` under its `[plugin_policy]`. */
 export const preloadProfilePlugins = async (
   file: Section,
   path: string,
   profileName: string,
-  team?: TeamSections,
   options: { readonly cachedOnly?: boolean } = {},
 ): Promise<void> => {
   const policy = tomlPluginPolicyFor(file, profileName)
-  await preloadEntries(tomlExternalPluginsFor(file, path, profileName, team), policy, options.cachedOnly ?? false)
+  await preloadEntries(tomlExternalPluginsFor(file, path, profileName), policy, options.cachedOnly ?? false)
 }
 
 /**
  * Validate and preload external plugins for a candidate control-plane profile update before it is
  * saved. Entries in `touchedPlugins` fail when invalid, disallowed by `[plugin_policy]`, or unable
- * to load; untouched inherited entries are preloaded best-effort so synchronous `profileWithTeam`
+ * to load; untouched inherited entries are preloaded best-effort so synchronous `profileOf`
  * sees them.
  */
 export const validateAndPreloadProfilePlugins = async (
   file: Section,
   path: string,
   profileName: string,
-  team?: TeamSections,
   options: { readonly touchedPlugins?: ReadonlySet<string>; readonly cachedOnly?: boolean } = {},
 ): Promise<void> => {
   const policy = tomlPluginPolicyFor(file, profileName)
-  const entries = tomlExternalPluginsFor(file, path, profileName, team)
+  const entries = tomlExternalPluginsFor(file, path, profileName)
   const touched = options.touchedPlugins
   if (touched?.size) {
     for (const entry of entries) {
@@ -1639,7 +1631,7 @@ export const preloadTomlPlugins = async (path: string, options: { readonly profi
     } catch {
       continue
     }
-    await preloadEntries(tomlExternalPluginsFor(file, path, name, servedTeamSettings(name)), policy, options.cachedOnly ?? false)
+    await preloadEntries(tomlExternalPluginsFor(file, path, name), policy, options.cachedOnly ?? false)
   }
 }
 
@@ -1703,8 +1695,8 @@ export const defaultsProfileOf = (file: Section, path: string) =>
 /**
  * A control plane's sign-in alone, for one whose file is only its bootstrap and that keeps no team
  * settings yet: its [defaults] name no provider whose credentials it has, so they are no profile.
- * It signs people in (the first with its setup code), and an admin puts the team's settings there
- * (`sbx team settings import`); nothing is made with it (a request that needs a profile is refused: none yet).
+ * It signs people in (the first with its setup code), and an admin sets the team's settings
+ * (`sbx team set`); nothing is made with it (a request that needs a profile is refused: none yet).
  */
 export const signInProfileOf = (file: Section, path: string) =>
   defaultsProfileOf({ ...file, defaults: { ...(file.defaults ?? {}), provider: "nitro", nitro: { region: "us-east-1" }, ssh: { enabled: true }, tailscale: { enabled: false } } }, path)
@@ -1724,15 +1716,14 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
   const sourceOf = (name: string) => (stored.includes(name) ? `${path} (made on its control plane by ${catalog!.profiles[name]!.by})` : path)
   const memoized = memoizeProfile((name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
-      // On a control plane: the team's settings it keeps over the file's, then the person's own
-      // on top, what is theirs to change.
-      const team = withTeam(file, name, servedTeamSettings(name), path)
+      // On a control plane: the person's own on top, what is theirs to change.
+      const shared = ownSections(file, name, path)
       const locked = checkedLocked((message) => {
         throw new SbxError({ message: `profile ${name}: ${message}` })
-      }, team.locked)
+      }, shared.locked)
       const person = personLayer(name, locked)
       const own = person ? ownServers(person.kept) : undefined
-      const sections = own ? (merge(team, own.kept) as Record<string, Section>) : team
+      const sections = own ? (merge(shared, own.kept) as Record<string, Section>) : shared
       return resolveProfile(
         name,
         profileInput(name, sections, own?.servers ? { ...yours, mcpServers: own.servers } : yours),
@@ -1748,7 +1739,7 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
     preloadProfile: async (name, opts) => {
       if (!names.includes(name)) return
       try {
-        await preloadProfilePlugins(file, path, name, servedTeamSettings(name), opts)
+        await preloadProfilePlugins(file, path, name, opts)
         memoized.clear()
       } catch {}
     },
@@ -1759,7 +1750,7 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
         memoized.clear()
       } catch {}
     },
-    externalPlugins: (name) => (names.includes(name) ? tomlExternalPluginsFor(file, path, name, servedTeamSettings(name), stored.includes(name) ? STORED_LAYER : "yours") : []),
+    externalPlugins: (name) => (names.includes(name) ? tomlExternalPluginsFor(file, path, name, stored.includes(name) ? STORED_LAYER : "yours") : []),
     pluginPolicy: (name) => (names.includes(name) ? tomlPluginPolicyFor(file, name) : DEFAULT_PLUGIN_POLICY),
     profile: memoized,
     describe: (name) => {
@@ -1767,8 +1758,6 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
         throw new SbxError({ message: `profile ${name}: ${message}` })
       }, mergeLocked(file.defaults?.locked, file.profiles?.[name]?.locked))
       const person = personLayer(name, locked)
-      const team = servedTeamSettings(name)
-      // An admin may change the team's too, on the control plane (`sbx profile set`), save what stays in the file.
       const admin = envOf("SBX_PERSON_ADMIN") === "1"
       const made = stored.includes(name) ? catalog!.profiles[name]! : undefined
       // A profile made on the control plane is its maker's and the admins' to change, as it was made.
@@ -1781,30 +1770,26 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
           ...yoursLayer(yours),
           { from: person || options.onHost ? "team defaults" : "your defaults", data: file.defaults ?? {} },
           { from: made ? STORED_LAYER : person ? "team" : "yours", data: file.profiles?.[name] ?? {} },
-          ...(team ? [{ from: TEAM_LAYER, data: teamKept(renamed(team)) }] : []),
           ...(person ? [{ from: "yours", data: person.kept }] : []),
         ],
-        person ? (key) => (PERSON_ONLY.includes(key) && !isKeyLocked(key)) || (made ? owner && !storedRefusal(key, admin, isKeyLocked) : admin && !teamFileOnly(key)) : () => !options.onHost,
+        person ? (key) => (PERSON_ONLY.includes(key) && !isKeyLocked(key)) || (made !== undefined && owner && !storedRefusal(key, admin, isKeyLocked)) : () => !options.onHost,
         { source: sourceOf(name), shared: sharedIn(file.profiles?.[name], file.defaults), ignored: person?.ignored ?? [], ...(locked.length ? { locked } : {}) },
       )
     },
   }
 }
 
-/**
- * A profile's sections in a config.toml, with the team's settings that its control plane keeps
- * (core/team-settings.ts) over the file's: what stays in the file is left out of those.
- */
-export const withTeam = (file: Section, name: string, team: TeamSections | undefined, path: string): Record<string, Section> => {
+/** A profile's sections in a config.toml, over its [defaults]. */
+const ownSections = (file: Section, name: string, path: string): Record<string, Section> => {
   const sections = layered(file, name)
   if (sections.extends) throw new SbxError({ message: `profile ${name}: only a repo's config (.sbxctl/config.toml) can extend a profile; in ${path} give ${name} its own sections` })
-  return team ? (merge(sections, teamKept(renamed(team))) as Record<string, Section>) : sections
+  return sections
 }
 
-/** A profile of a config.toml as it is with `team`'s settings: for a control plane, for what it runs and to check a change. */
-export const profileWithTeam = (file: Section, name: string, team: TeamSections, path: string, options: { readonly allowUncachedPlugins?: boolean } = {}) => {
+/** A profile of a config.toml resolved with nobody's own settings: for a control plane, to check a change. */
+export const profileOf = (file: Section, name: string, path: string, options: { readonly allowUncachedPlugins?: boolean } = {}) => {
   const yours: Yours = { ...yoursWithDir(file, path), ...(options.allowUncachedPlugins ? { allowUncachedPlugins: true } : {}) }
-  return resolveProfile(name, profileInput(name, withTeam(file, name, team, path), yours), {}, { source: path })
+  return resolveProfile(name, profileInput(name, ownSections(file, name, path), yours), {}, { source: path })
 }
 
 /** A person's own settings for a profile, as the control plane that runs this command read them. */
@@ -1843,9 +1828,9 @@ export const controlledProfile = (name: string, sections: Section, url: string, 
   return resolveProfile(name, profileInput(name, all, own.servers ? { mcpServers: own.servers } : {}), {}, { source, ignored, ...(locked.length ? { locked } : {}) })
 }
 
-/** A profile's sections for a person's machine, with the team's and their own settings in: everything but who signs in and where it is kept. */
-export const sectionsForClient = (file: Section, name: string, person: Section | undefined, team?: TeamSections): Section => {
-  const all = (team ? merge(layered(file, name), teamKept(renamed(team))) : layered(file, name)) as Section
+/** A profile's sections for a person's machine, with their own settings in: everything but who signs in and where it is kept. */
+export const sectionsForClient = (file: Section, name: string, person: Section | undefined): Section => {
+  const all = layered(file, name) as Section
   const locked = checkedLocked((message) => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }, all.locked)

@@ -14,7 +14,7 @@ process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
 const SERVED = ["SBX_SERVED", "SBX_USER", "SBX_PERSON_SETTINGS", "SBX_TEAM_SETTINGS", "SBX_PERSON_ADMIN"]
 for (const name of SERVED) delete process.env[name]
-const { readTeamLog, readTeamSettings, settingLayer, teamFileOnly, teamKept, teamKey, writeTeamSetting } = await import("../src/core/team-settings.ts")
+const { readTeamLog, readTeamSettings, settingLayer, adminOnly, teamKept, teamKey, writeTeamSetting } = await import("../src/core/team-settings.ts")
 const { fileState } = await import("../src/state/file.ts")
 const { PERSON_ONLY, TEAM_LAYER, profileWithTeam, sectionsForClient, tomlRoot } = await import("../src/core/toml.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
@@ -155,10 +155,10 @@ describe("who changes which", () => {
 
   test("what decides who gets in, where things are kept, and which credentials and secrets are used stays the file's", () => {
     for (const setting of ["auth.allow", "auth.admins", "state.table", "secrets.provider", "cron.role_arn", "knowledge.backend", "control.url", "modal.profile", "modal.secret", "nitro.aws_profile", "github.secret", "aws.role_arn", "s3.relay_url", "models.key_secret", "models.anthropic_base_url", "egress.header", "mcp.servers", "shared", "extends"]) {
-      expect(teamFileOnly(setting), setting).toBeString()
+      expect(adminOnly(setting), setting).toBeString()
       expect(ask(setting, true, true), setting).toMatchObject({ refused: expect.stringContaining("only in team's config file") })
     }
-    for (const setting of ["sandbox.cpu", "provider", "codex.enabled", "ssh.enabled", "modal.environment", "git.name"]) expect(teamFileOnly(setting), setting).toBeUndefined()
+    for (const setting of ["sandbox.cpu", "provider", "codex.enabled", "ssh.enabled", "modal.environment", "git.name"]) expect(adminOnly(setting), setting).toBeUndefined()
     expect(teamKept({ auth: { allow: ["x"] }, sandbox: { cpu: 8, memory: 1 }, shared: true, provider: "exe" })).toEqual({ sandbox: { cpu: 8, memory: 1 }, provider: "exe" })
   })
 })

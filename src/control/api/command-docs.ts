@@ -1154,7 +1154,6 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
               profile: str("the profile"),
               sandboxes: open({ given: strings("theirs now (with dryRun: would be)"), awake: strings("awake: left as they were"), busy: strings("being changed by someone else: left"), failed: list(open({ sandbox: str("its name"), error: str("why") }, ["sandbox", "error"]), "not given") }, ["given", "awake", "busy", "failed"]),
               settings: { ...open({ moved: strings("the settings moved"), keptTheirs: strings("set by both: `into`'s kept") }, ["moved", "keptTheirs"]), type: ["object", "null"] },
-              teamSettings: strings("the profile's team settings that named them"),
               secrets: { type: ["object", "null"], description: "their own secrets: `moved` (\"OLD -> NEW (place)\"), `keptTheirs`, `left`, `failed`, `unchecked` (a provider that can't list them)" },
               sessions: { type: ["object", "null"], description: "their sessions: `sessions` (rows re-owned), `knowledge` (files copied), `notes`" },
               board: { type: ["object", "null"], description: "the board scopes they made, now `into`'s: `scopes`, and what stays under the old name (`left`)" },
@@ -1182,22 +1181,6 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       },
       ["settings", "kept"],
     ),
-  },
-  "team settings import": {
-    title: "Move a config file's settings into the control plane",
-    more: "Once, as an admin: a control plane's config file's settings and profiles are kept on the control plane, and the file keeps only where that is and how people sign in. Ask first; `dryRun` first says what would change.",
-    params: { dryRun: "say what it would do, and change nothing" },
-    output: open(
-      {
-        settings: strings("the settings kept (changed or new)"),
-        profiles: strings("the profiles kept"),
-        profilesKeptAsTheyAre: strings("profiles already kept, which the file says otherwise"),
-        dryRun: bool("nothing was changed"),
-      },
-      ["settings", "profiles", "dryRun"],
-    ),
-    stdin: { content: STDIN.content },
-    drop: ["file"],
   },
   "team set": {
     title: "Change one of the team's settings",

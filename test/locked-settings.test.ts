@@ -48,7 +48,7 @@ for (const key of ["SBX_SERVED", "SBX_USER", "SBX_PERSON_ADMIN", "SBX_PERSON_SET
 const { CONFIG_DIR, STATE_DIR } = await import("../src/core/host.ts")
 const { loadRoot } = await import("../src/core/config.ts")
 const { checkConfig, lockedPatternProblem, lockedProblems } = await import("../src/core/check.ts")
-const { teamFileOnly, teamKept } = await import("../src/core/team-settings.ts")
+const { adminOnly, teamKept } = await import("../src/core/team-settings.ts")
 const { checkedLocked, controlledProfile, isLocked, mergeLocked, sectionsForClient, tomlRoot, withImported } = await import("../src/core/toml.ts")
 const repo = await import("../src/core/repo.ts")
 const { serve } = await import("../src/control/server.ts")
@@ -245,8 +245,8 @@ client_id = "sbx"
     expect(entry(settings, "t3", "app")).toMatchObject({ changeable: false, locked: true })
   })
 
-  test("teamFileOnly drops locked; admins keep team-level control of non-file-only locked fields", () => {
-    expect(teamFileOnly("locked")).toBeString()
+  test("adminOnly drops locked; admins keep team-level control of non-file-only locked fields", () => {
+    expect(adminOnly("locked")).toBeString()
     expect(teamKept({ locked: ["git.name"], aws: { bedrock: true }, git: { name: "Team" } })).toEqual({ aws: { bedrock: true }, git: { name: "Team" } })
 
     process.env.SBX_SERVED = "1"

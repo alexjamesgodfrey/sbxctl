@@ -703,7 +703,7 @@ What changes with it:
   (`/v1/team/settings`, also on the dashboard's Team page). Its own file says only where all of it
   is kept (`[defaults.state]`) and how people sign in (`[defaults.auth]` provider, issuer and
   client_id), and it does not start with more. A new one starts from that alone, and its first admin
-  puts the settings there with `sbx team settings import FILE` or `sbx team set`.
+  sets them with `sbx team set`.
   With `aws_roles.scopes` set there, the control plane makes each person of the team their own AWS
   roles (`<path><person>.<scope>`, only that person's tokens trusted), under the path, identity
   provider and permissions boundary its deployment gives it (`SBX_AWS_ROLES_PATH`,

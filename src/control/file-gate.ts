@@ -8,7 +8,7 @@ import { fail } from "../core/provider.ts"
  * A control plane's config file is only its bootstrap (core/team-defaults.ts): where its database
  * is and how people sign in. One that says more does not start, and says what to take out. One
  * that says only that starts from what its database keeps, which may be nothing yet: a new control
- * plane has no one, its setup code makes its first admin, and an admin puts the team's settings there.
+ * plane has no one, its setup code makes its first admin, and an admin sets the team's settings.
  */
 /** What it needs from its database could not be read, or made whole: tried again, never taken as "nothing kept" and never answered from the file alone. */
 export class DatabaseUnreadable extends Error {
@@ -46,32 +46,27 @@ export const servedFileGate = async (root: Root, say: (line: string) => void = (
   }
   const { catalogStateOf, tomlRoot } = await import("../core/toml.ts")
   const { readCatalog } = await import("../core/stored-profiles.ts")
-  const { beyondBootstrap, CONVERTED_AUTH_KEYS } = await import("../core/team-defaults.ts")
+  const { beyondBootstrap } = await import("../core/team-defaults.ts")
   const written = parse(readFileSync(root.path, "utf8")) as Record<string, unknown>
   const beyond = beyondBootstrap(written)
   if (beyond.length) {
     const list = beyond.length > 12 ? `${beyond.slice(0, 12).join(", ")} and ${beyond.length - 12} more` : beyond.join(", ")
     throw fail(
-      `${root.path} says more than where the database is and how people sign in (${list}). A control plane's file is only that: [defaults.state] and [defaults.auth] (provider, issuer, client_id), and it names no person. Start it from that, then, as an admin, put the rest in its database: \`sbx team settings import FILE\` (\`--dry-run\` first)`,
+      `${root.path} says more than where the database is and how people sign in (${list}). A control plane's file is only that: [defaults.state] and [defaults.auth] (provider, issuer, client_id), and it names no person. Take the rest out: who people are is its team (\`sbx team\`), and every other setting is kept in its database (\`sbx team set SECTION.KEY VALUE\`, \`sbx profile add NAME --control\`, as an admin)`,
     )
   }
   const state = catalogStateOf(root.toml!, root.path)!
-  // The people kept by email before they were people: made into them once, before anyone signs in.
-  const { convertPeople, convertSaid, ConvertStopped } = await import("./convert-people.ts")
   let catalog: Awaited<ReturnType<typeof readCatalog>>
   try {
-    const made = await convertPeople(state, written)
-    if (made) for (const line of convertSaid(made, false)) say(line)
     catalog = await readCatalog(state)
-  } catch (cause) {
-    if (cause instanceof ConvertStopped) {
-      throw new DatabaseUnreadable(`the team kept in ${state.description} was not made into people, and nobody signs in until it is: ${cause.message}. It is said on this machine, with \`sbx team convert\` (\`--dry-run\` first)`, "its team is not ready yet, and its log says why")
+    // One that kept its team by email has people, and no setup code is for anyone else to be the first.
+    if (!catalog.people && (await state.get("control/team")) !== null) {
+      throw new DatabaseUnreadable(`the team kept in ${state.description} is by email (control/team), which this sbx does not read: run an earlier sbxctl that has \`sbx team convert\` once, which makes it into people, then this one`, "its team is not ready yet, and its log says why")
     }
+  } catch (cause) {
+    if (cause instanceof DatabaseUnreadable) throw cause
     if (cause instanceof PeopleUnreadable) throw new DatabaseUnreadable(cause.message, "its team can't be read, and its log says why")
     throw new DatabaseUnreadable(`the control plane's database (${state.description}) was not read: ${text(cause)}`, "its database was not read, and its log says why")
   }
-  const auth = isTable(written.defaults) && isTable(written.defaults.auth) ? written.defaults.auth : {}
-  const old = CONVERTED_AUTH_KEYS.filter((key) => key in auth)
-  if (old.length) say(`[defaults.auth] ${old.join(" and ")} in ${root.path} ${old.length > 1 ? "are" : "is"} not read any more: who signs in, and who is an admin, is the team kept in the database (\`sbx team ls\`). Take ${old.length > 1 ? "them" : "it"} out of the file`)
   return tomlRoot(root.path, catalog)
 }

@@ -168,8 +168,8 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | check; paths; import (`sbx skill show profiles`); AWS profile |
 | `sbx doctor` | is the profile ready: credentials, and what each plugin needs |
 | `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME`, `sbx secret migrate` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |
-| `sbx team ls`, `sbx team add`, `sbx team change`, `sbx team rm`, `sbx team email add`, `sbx team email rm`, `sbx team merge`, `sbx team domain`, `sbx team settings`, `sbx team settings import`, `sbx team set`, `sbx team unset`, `sbx team history` | a control plane's people and settings: an admin's |
-| `sbx team recover`, `sbx team convert` | on its machine: never yours |
+| `sbx team ls`, `sbx team add`, `sbx team change`, `sbx team rm`, `sbx team email add`, `sbx team email rm`, `sbx team merge`, `sbx team domain`, `sbx team settings`, `sbx team set`, `sbx team unset`, `sbx team history` | a control plane's people and settings: an admin's |
+| `sbx team recover` | on its machine: never yours |
 | `sbx state setup`, `sbx cron setup`, `sbx cron status`, `sbx cron rm` | a shared profile's setup in the team's account. Only `cron status` is yours unasked |
 | `sbx whoami`, `sbx login`, `sbx logout` | the sign-in to a control plane. `login` is the person's (rule 10) |
 | `sbx trust` | use a repo's own config. The person's decision, never yours (rule 6) |

@@ -45,8 +45,7 @@ import { Store, type Sandbox } from "../core/state.ts"
 import type { About, Me } from "./client.ts"
 import { BRIDGE_AUTH_HEADER, bridgeDirectTunnelLoopback } from "../core/loopback-bridge.ts"
 import { onPersonSettingsWritten, readPersonSettings, type Sections } from "../core/person-settings.ts"
-import { onTeamSettingsWritten, readTeamSettings, type TeamSections } from "../core/team-settings.ts"
-import { catalogStateOf, defaultsProfileOf, preloadProfilePlugins, profileWithTeam, read as readConfig, scheduleRefusal, sectionsForClient, signInProfileOf, tomlRoot } from "../core/toml.ts"
+import { catalogStateOf, defaultsProfileOf, read as readConfig, scheduleRefusal, sectionsForClient, signInProfileOf, tomlRoot } from "../core/toml.ts"
 import { STATE_DIR } from "../core/host.ts"
 import { MAYBE_WRITTEN, type StateProvider } from "../core/state-provider.ts"
 import { within } from "../core/within.ts"
@@ -184,7 +183,7 @@ const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
 /** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
 const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by/
 /** What a request may ask that is about no profile it runs in (there is none yet, or none is open to who asks): profiles by their name, and the team. */
-const BARE = new Set(["profile add", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "team ls", "team add", "team change", "team rm", "team email add", "team email rm", "team merge", "team domain", "team settings", "team settings import", "team set", "team unset", "team history"])
+const BARE = new Set(["profile add", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "team ls", "team add", "team change", "team rm", "team email add", "team email rm", "team merge", "team domain", "team settings", "team set", "team unset", "team history"])
 
 /** Commands the control plane runs for a client's own half, which are not in the table. */
 const INTERNAL = new Set(["_records", "_instance", "_provider"])
@@ -335,7 +334,6 @@ interface Caller {
   /** Their own settings for the profile, as the control plane keeps them (core/person-settings.ts). */
   readonly settings?: Sections
   /** The team's settings for the profile that its admins changed here (core/team-settings.ts). */
-  readonly team?: TeamSections
   /** Non-persisted per-request context passed to plugins for this request only. */
   readonly requestContext?: Readonly<Record<string, string>>
 }
@@ -451,7 +449,7 @@ export const serve = (options: ServeOptions) => {
           const bare = signInProfileOf(current.toml, tomlPath)
           if (bare.auth) {
             plane = bare
-            if (!home) note("", `the team's settings do not make a profile yet (${text(cause)}): signing people in only, until an admin puts them here (\`sbx team settings import FILE\`, \`sbx team set\`)`)
+            if (!home) note("", `the team's settings do not make a profile yet (${text(cause)}): signing people in only, until an admin puts them here (\`sbx team set\`)`)
           }
         } catch {
           if (!home) note("", `the configuration's [defaults] do not resolve: ${text(cause)}`)
@@ -480,7 +478,6 @@ export const serve = (options: ServeOptions) => {
     }
     const signIns = [...new Set([home, ...profiles.values()].map((profile) => JSON.stringify(profile.auth?.signIn() ?? null)))]
     if (signIns.length > 1) throw new Error("the profiles here sign people in differently (their [auth] sections name different issuers or clients, or only some have one): a control plane has one sign-in, so serve them apart")
-    withTeams.clear()
     return {
       root: current,
       profiles,
@@ -494,7 +491,6 @@ export const serve = (options: ServeOptions) => {
     }
   }
   /** The profile's settings as the team's make them, made again only when those change (or what it serves does). */
-  const withTeams = new Map<string, { key: string; profile: ProfileConfig }>()
   /** Every operation, for what is served now: made again when that changes. */
   let madeOps: { readonly for: Serving; readonly ops: ReadonlyArray<Operation> } | undefined
   let now = build(undefined)
@@ -890,8 +886,6 @@ export const serve = (options: ServeOptions) => {
   const settingsStaleMs = settingsTtlMs > 0 ? Math.max(settingsTtlMs * 10, 300_000) : 0
   const personSettingsCache = new Map<string, { readonly at: number; readonly value: Sections }>()
   const personSettingsInflight = new Map<string, Promise<Sections>>()
-  const teamSettingsCache = new Map<string, { readonly at: number; readonly value: TeamSections }>()
-  const teamSettingsInflight = new Map<string, Promise<TeamSections>>()
   const invalidatePersonSettings = (stateDesc: string | undefined, profileName: string, person: string) => {
     const suffix = `\0${profileName}\0${person}`
     for (const k of personSettingsCache.keys()) {
@@ -901,30 +895,13 @@ export const serve = (options: ServeOptions) => {
       if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) personSettingsInflight.delete(k)
     }
   }
-  const invalidateTeamSettings = (stateDesc: string | undefined, profileName: string) => {
-    const suffix = `\0${profileName}`
-    for (const k of teamSettingsCache.keys()) {
-      if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) teamSettingsCache.delete(k)
-    }
-    for (const k of teamSettingsInflight.keys()) {
-      if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) teamSettingsInflight.delete(k)
-    }
-    withTeams.delete(profileName)
-    madeOps = undefined
-    inProcess?.invalidateProfile(profileName)
-  }
   const invalidateAfterSubprocess = (profileName: string, person: string | undefined, argv: ReadonlyArray<string>) => {
     if (person) invalidatePersonSettings(undefined, profileName, person)
-    if (argv.includes("--team") || now.root.toml?.profiles?.[profileName] === undefined) {
-      invalidateTeamSettings(undefined, profileName)
-    }
   }
   const unsubPerson = onPersonSettingsWritten((state, profileName, person) => invalidatePersonSettings(state.description, profileName, person))
-  const unsubTeam = onTeamSettingsWritten((state, profileName) => invalidateTeamSettings(state.description, profileName))
 
   interface CallerOpts {
     readonly needPersonSettings?: boolean
-    readonly needTeamSettings?: boolean
     readonly freshSettings?: boolean
   }
 
@@ -1122,16 +1099,12 @@ export const serve = (options: ServeOptions) => {
             }
           }
           const fresh = opts.freshSettings === true
-          const [settings, team] = await Promise.all([
-            opts.needPersonSettings === false ? Promise.resolve(undefined) : settingsOf(profile, delegated.identity.person, fresh),
-            opts.needTeamSettings === false ? Promise.resolve(undefined) : teamOf(profile, fresh),
-          ])
+          const settings = opts.needPersonSettings === false ? undefined : await settingsOf(profile, delegated.identity.person, fresh)
           return {
-            profile: team ? await withTeamOf(profile, team) : profile,
+            profile,
             identity: delegated.identity,
             person,
             ...(settings !== undefined ? { settings } : {}),
-            ...(team !== undefined ? { team } : {}),
             ...(delegated.requestContext ? { requestContext: delegated.requestContext } : {}),
           }
         }
@@ -1144,16 +1117,12 @@ export const serve = (options: ServeOptions) => {
       const identity = session ? await verifyLogin(profile, session) : await profile.auth.verify(token!, accessToken ? { accessToken } : {})
       if (bare(profile)) return { profile, identity, person }
       const fresh = opts.freshSettings === true
-      const [settings, team] = await Promise.all([
-        opts.needPersonSettings === false ? Promise.resolve(undefined) : settingsOf(profile, identity.person, fresh),
-        opts.needTeamSettings === false ? Promise.resolve(undefined) : teamOf(profile, fresh),
-      ])
+      const settings = opts.needPersonSettings === false ? undefined : await settingsOf(profile, identity.person, fresh)
       return {
-        profile: team ? await withTeamOf(profile, team) : profile,
+        profile,
         identity,
         person,
         ...(settings !== undefined ? { settings } : {}),
-        ...(team !== undefined ? { team } : {}),
       }
     } catch (cause) {
       if (cause instanceof Refused) throw cause
@@ -1201,69 +1170,6 @@ export const serve = (options: ServeOptions) => {
     }
   }
 
-  /** The team's settings for a profile, from where it keeps its sandboxes; none without such a place. */
-  const refreshTeamSettings = (state: NonNullable<ProfileConfig["state"]>, key: string, profileName: string): Promise<TeamSections> => {
-    const active = teamSettingsInflight.get(key)
-    if (active) return active
-    const work = readTeamSettings(state, profileName)
-      .then((value) => {
-        if (settingsTtlMs > 0) teamSettingsCache.set(key, { at: Date.now(), value })
-        return value
-      })
-      .finally(() => {
-        if (teamSettingsInflight.get(key) === work) teamSettingsInflight.delete(key)
-      })
-    teamSettingsInflight.set(key, work)
-    return work
-  }
-  const teamOf = async (profile: ProfileConfig, fresh = false): Promise<TeamSections> => {
-    if (!profile.state) return {}
-    const key = `${profile.state.description}\0${profile.name}`
-    if (!fresh && settingsTtlMs > 0) {
-      const hit = teamSettingsCache.get(key)
-      if (hit) {
-        const age = Date.now() - hit.at
-        if (age < settingsTtlMs) return hit.value
-        if (age < settingsStaleMs) {
-          void refreshTeamSettings(profile.state, key, profile.name).catch(() => {})
-          return hit.value
-        }
-      }
-    }
-    try {
-      return await refreshTeamSettings(profile.state, key, profile.name)
-    } catch (cause) {
-      throw new Refused(503, `could not read the team's settings for ${profile.name} from ${profile.state.description}: ${text(cause)}`)
-    }
-  }
-
-  /**
-   * The profile as the team's settings make it, for what this process decides itself: which
-   * commands and providers a request may use. Who signs in and where things are kept stay as the
-   * file says (those are never the team's to change here). Made again only when they change.
-   */
-  const withTeamOf = async (profile: ProfileConfig, team: TeamSections): Promise<ProfileConfig> => {
-    const root = now.root
-    if (!root.toml || !Object.keys(team).length) {
-      if (withTeams.delete(profile.name)) madeOps = undefined
-      return profile
-    }
-    const key = JSON.stringify(team)
-    const made = withTeams.get(profile.name)
-    if (made?.key === key) return made.profile
-    let resolved: ProfileConfig
-    try {
-      await preloadProfilePlugins(root.toml, root.path, profile.name, team)
-      resolved = { ...profileWithTeam(root.toml, profile.name, team, root.path), auth: profile.auth, state: profile.state, ...(profile.delegators ? { delegators: profile.delegators } : {}) }
-    } catch (cause) {
-      say(`profile ${profile.name}: the team's settings kept here don't resolve, so the file's are used for what this control plane decides itself: ${text(cause)}`)
-      resolved = profile
-    }
-    withTeams.set(profile.name, { key, profile: resolved })
-    madeOps = undefined
-    return resolved
-  }
-
   /** Per-request env overrides for both in-process execution and spawned child commands. */
   const requestEnv = (who: Caller, argv: ReadonlyArray<string>, more: Record<string, string> = {}): Record<string, string | undefined> => {
     const hasBoard = !bare(who.profile) && who.profile.plugins.some((p) => p.id === "board")
@@ -1306,7 +1212,6 @@ export const serve = (options: ServeOptions) => {
             SBX_EMAIL: who.identity.email,
             SBX_NO_PIN: "1",
             SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }),
-            SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }),
           }
         : {
             SBX_SERVED: undefined,
@@ -1314,7 +1219,6 @@ export const serve = (options: ServeOptions) => {
             SBX_PERSON_ADMIN: undefined,
             SBX_EMAIL: undefined,
             SBX_PERSON_SETTINGS: undefined,
-            SBX_TEAM_SETTINGS: who.team ? JSON.stringify({ profile: who.profile.name, sections: who.team }) : undefined,
           }),
       ...more,
     }
@@ -1768,8 +1672,7 @@ export const serve = (options: ServeOptions) => {
   const callerFor = async (profile: ProfileConfig, identity: Identity): Promise<Caller> => {
     const why = (now.profiles.get(profile.name)?.auth ?? profile.auth)?.barred?.(identity.person)
     if (why) throw new Refused(403, `nothing is done in ${profile.name} for ${identity.person}: ${why}`)
-    const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
-    return { profile, identity, person: {}, settings, team }
+    return { profile, identity, person: {}, settings: await settingsOf(profile, identity.person) }
   }
 
   const wakingBoardSandboxes = new Set<string>()
@@ -1888,23 +1791,14 @@ export const serve = (options: ServeOptions) => {
   const wakeDue = (profile: ProfileConfig): Promise<void> => {
     if (wakingNow.has(profile.name)) return Promise.resolve()
     const task = (async () => {
-      let profileTeam: TeamSections = {}
-      if (profile.state) {
-        try {
-          profileTeam = await teamOf(profile)
-        } catch (cause) {
-          say(`scheduled wakes in ${profile.name}: the team's settings were not read, so sandboxes wake as the file says: ${text(cause)}`)
-        }
-      }
       if (stopped) return
-      const effective = await withTeamOf(profile, profileTeam)
-      const own: Caller = { profile: effective, identity: null, person: {}, ...(Object.keys(profileTeam).length ? { team: profileTeam } : {}) }
+      const own: Caller = { profile, identity: null, person: {} }
       try {
         const { sandboxes } = await ask<{ sandboxes: Array<{ owner?: string; plugins?: { core?: { wake?: unknown } } }> }>(own, ["_records"])
         if (stopped) return
         // And whose the profile's own runs are ([schedule]), each minute whether due or not: that
         // run also removes the runs that are over.
-        const plan = effective.settings.schedule
+        const plan = profile.settings.schedule
         const makers = [
           ...new Set([
             ...sandboxes.filter((sandbox) => sandbox.plugins?.core?.wake).map((sandbox) => (sandbox.owner ? account(sandbox.owner) : WAKE_UNOWNED)),
@@ -1928,7 +1822,7 @@ export const serve = (options: ServeOptions) => {
               note(`wake ${profile.name} ${maker}`, `scheduled wakes in ${profile.name}: ${maker}'s sandboxes are not woken: ${why}`)
               continue
             }
-            who = { profile: effective, identity: { subject: `sbx-wake:${maker}`, person: maker, admin: false }, person: {}, settings, team: profileTeam }
+            who = { profile, identity: { subject: `sbx-wake:${maker}`, person: maker, admin: false }, person: {}, settings }
           }
           const done = await complete(who, ["wake", "--due", "--json"], undefined, { [WAKE_FOR]: maker })
           if (done.exit !== 0) say(`scheduled wakes in ${profile.name}${maker === WAKE_UNOWNED ? "" : ` for ${maker}`}: ${done.stderr.trim().split("\n").pop() || `exit ${done.exit}`}`)
@@ -1950,18 +1844,7 @@ export const serve = (options: ServeOptions) => {
 
   const gate = gateway({
     profiles: async () => {
-      const all: ProfileConfig[] = []
-      for (const profile of now.profiles.values()) {
-        let team: TeamSections = {}
-        try {
-          team = await teamOf(profile)
-        } catch {
-          // The file's settings, then.
-        }
-        const resolved = await withTeamOf(profile, team)
-        if (resolved.gateway) all.push(resolved)
-      }
-      return all
+      return [...now.profiles.values()].filter((profile) => profile.gateway)
     },
     sandboxes: async (profile) => (await ask<{ sandboxes: Sandbox[] }>({ profile, identity: null, person: {} }, ["_records"])).sandboxes,
     runAs: async (profile, identity, argv) => complete(await callerFor(profile, identity), argv, undefined),
@@ -2187,19 +2070,8 @@ export const serve = (options: ServeOptions) => {
             }),
           )
 
-          const resolvedProfiles = new Map<string, ProfileConfig>()
-          const profileNames = [...new Set(rawEntries.map((e) => e.sandbox.profile))]
-          await Promise.all(
-            profileNames.map(async (profileName) => {
-              const baseProfile = now.profiles.get(profileName)
-              if (!baseProfile) return
-              const teamSettings = await teamOf(baseProfile).catch(() => null)
-              resolvedProfiles.set(profileName, teamSettings ? await withTeamOf(baseProfile, teamSettings) : baseProfile)
-            }),
-          )
-
           const items = rawEntries.map(({ sandbox, publishedAt, publishedBy }) => {
-            const profile = resolvedProfiles.get(sandbox.profile) ?? now.profiles.get(sandbox.profile)
+            const profile = now.profiles.get(sandbox.profile)
             const defaultResources =
               profile && (typeof profile.settings.cpu === "number" || typeof profile.settings.memoryMiB === "number")
                 ? {
@@ -2296,16 +2168,12 @@ export const serve = (options: ServeOptions) => {
     }
     if (bare(profile)) return { profile, identity: admitted, person: {} }
     const fresh = opts.freshSettings === true
-    const [settings, team] = await Promise.all([
-      opts.needPersonSettings === false ? Promise.resolve(undefined) : settingsOf(profile, admitted.person, fresh),
-      opts.needTeamSettings === false ? Promise.resolve(undefined) : teamOf(profile, fresh),
-    ])
+    const settings = opts.needPersonSettings === false ? undefined : await settingsOf(profile, admitted.person, fresh)
     return {
-      profile: team ? await withTeamOf(profile, team) : profile,
+      profile,
       identity: admitted,
       person: {},
       ...(settings !== undefined ? { settings } : {}),
-      ...(team !== undefined ? { team } : {}),
     }
   }
   /** Whether whoever asked may use a profile (the profile's own word). */
@@ -2349,21 +2217,7 @@ export const serve = (options: ServeOptions) => {
   const about = async (): Promise<About> => {
     let providerFacts: About["providerFacts"]
     if (inProcess && !now.signIn) {
-      const teamed = new Map<string, ProfileConfig>()
-      const teamKeys = new Map<string, string>()
-      await Promise.all(
-        [...now.profiles.entries()].map(async ([name, profile]) => {
-          if (!profile.state) {
-            teamed.set(name, profile)
-            return
-          }
-          const team = await teamOf(profile).catch(() => null)
-          if (team === null) return
-          teamed.set(name, await withTeamOf(profile, team))
-          if (Object.keys(team).length) teamKeys.set(name, JSON.stringify(team))
-        }),
-      )
-      if (teamed.size) providerFacts = await inProcess.providerFactsFor(teamed, teamKeys).catch(() => undefined)
+      if (now.profiles.size) providerFacts = await inProcess.providerFactsFor(now.profiles).catch(() => undefined)
     }
     return { name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn, ...(providerFacts ? { providerFacts } : {}) }
   }
@@ -2372,7 +2226,7 @@ export const serve = (options: ServeOptions) => {
     identity: who.identity,
     endpoint: who.profile.settings.endpoint,
     ...(who.requestContext ? { requestContext: who.requestContext } : {}),
-    version: JSON.stringify([now.root.toml?.defaults, now.root.toml?.profiles?.[who.profile.name], who.team, who.settings]),
+    version: JSON.stringify([now.root.toml?.defaults, now.root.toml?.profiles?.[who.profile.name], who.settings]),
     execute: (args: string[], stdin?: string, requestContext?: Readonly<Record<string, string>>) => {
       const merged = requestContext || who.requestContext ? { ...(who.requestContext ?? {}), ...(requestContext ?? {}) } : undefined
       const effective: Caller = merged && Object.keys(merged).length ? { ...who, requestContext: merged } : who
@@ -2445,7 +2299,7 @@ export const serve = (options: ServeOptions) => {
       return done
     },
     me: async (ctx, profile) => {
-      const who = await askerOf(ctx, profile, { needPersonSettings: false, needTeamSettings: false })
+      const who = await askerOf(ctx, profile, { needPersonSettings: false })
       return { person: who.identity?.person ?? me(), email: who.identity?.email ?? null, admin: who.identity?.admin ?? true, signedIn: who.identity !== null } satisfies Me
     },
     about: () => about() as unknown as Promise<Record<string, unknown>>,
@@ -2461,24 +2315,13 @@ export const serve = (options: ServeOptions) => {
       )
       const visible = new Map<string, ProfileConfig>()
       for (const name of admittedNames) if (name) visible.set(name, profiles.get(name)!)
-      const resolved = await Promise.all(
+      const entries = await Promise.all(
         [...visible.entries()].map(async ([name, one]) => {
-          const [settings, team] = who.identity
-            ? name === who.profile.name
-              ? [who.settings, who.team]
-              : await Promise.all([settingsOf(one, who.identity.person, true), teamOf(one, true)])
-            : [undefined, undefined]
-          return { name, profile: one, settings, team }
+          const settings = !who.identity ? undefined : name === who.profile.name ? who.settings : await settingsOf(one, who.identity.person, true)
+          return [name, sectionsForClient(root.toml!, name, settings)] as const
         }),
       )
-      const entries = resolved.map(({ name, settings, team }) => [name, sectionsForClient(root.toml!, name, settings, team)] as const)
-      const teamed = new Map<string, ProfileConfig>()
-      const teamKeys = new Map<string, string>()
-      for (const { name, profile: one, team } of resolved) {
-        teamed.set(name, team ? await withTeamOf(one, team) : one)
-        if (team && Object.keys(team).length) teamKeys.set(name, JSON.stringify(team))
-      }
-      const providerFacts = inProcess ? await inProcess.providerFactsFor(teamed, teamKeys).catch(() => undefined) : undefined
+      const providerFacts = inProcess ? await inProcess.providerFactsFor(visible).catch(() => undefined) : undefined
       const all = Object.fromEntries(entries)
       // What an admin may manage without using it: said, so that it is not taken to be gone.
       const notOpen = who.identity?.admin
@@ -2495,7 +2338,7 @@ export const serve = (options: ServeOptions) => {
     },
     secret: async (ctx, profile, body) => secret(await askerOf(ctx, profile), body),
     connect: async (ctx, profile, body) => {
-      const who = await askerOf(ctx, profile, { needPersonSettings: false, needTeamSettings: true })
+      const who = await askerOf(ctx, profile, { needPersonSettings: false })
       if (body.instance === undefined && typeof body.sandbox === "string") {
         // A sandbox by its name: its instance, as the profile keeps it.
         const found = (await sandboxesOf(who.profile, 0)).find((one) => one.name === body.sandbox) as { instanceId?: string | null; status?: string; owner?: string; plugins?: SandboxPlugins } | undefined
@@ -2686,8 +2529,7 @@ export const serve = (options: ServeOptions) => {
 
   const ops = (): ReadonlyArray<Operation> => {
     if (madeOps?.for === now) return madeOps.ops
-    const pluginCommands = [...now.profiles.values()].flatMap((raw) => {
-      const profile = withTeams.get(raw.name)?.profile ?? raw
+    const pluginCommands = [...now.profiles.values()].flatMap((profile) => {
       return [
         ...profile.plugins.flatMap((plugin) => (plugin.commands ?? []).map((command) => ({ plugin: plugin.id, command, profiles: [profile.name] }))),
         ...providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile).flatMap((provider) => (provider.commands ?? []).map((command) => ({ plugin: provider.name, command, profiles: [profile.name] }))),
@@ -2799,7 +2641,7 @@ export const serve = (options: ServeOptions) => {
       await Promise.all([...now.profiles].map(async ([name, profile]) => {
         if (!await admits(request, name)) return
         const who = name === access.who.profile.name ? access.who : await callerAt(request, profile)
-        const config = now.root.toml ? sectionsForClient(now.root.toml, name, who.settings, who.team).sandbox : undefined
+        const config = now.root.toml ? sectionsForClient(now.root.toml, name, who.settings).sandbox : undefined
         result[name] = { primary: config?.repo ?? profile.settings.repo ?? "", extra: config?.repos ?? profile.settings.repos ?? [] }
       }))
       return json(result)
@@ -3235,17 +3077,15 @@ export const serve = (options: ServeOptions) => {
       if (body.profile !== undefined && body.profile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} runs commands in its own profile only`)
       const why = claims.owner ? profile.auth?.barred?.(claims.owner) : undefined
       if (why) throw new Refused(403, `${claims.sandbox} runs nothing here any more: ${why}`)
-      const team = await teamOf(profile)
-      const resolvedProfile = await withTeamOf(profile, team)
-      const who: Caller = { profile: resolvedProfile, identity: null, person: {} }
+      const who: Caller = { profile, identity: null, person: {} }
       const words = argv()
       const ownWords = words.includes("--") ? words.slice(0, words.indexOf("--")) : words
       const cmdWord = wordsOf(ownWords)[0] ?? ""
       if (ownWords.some((word) => PROFILE_FLAG.test(word))) throw new Refused(400, "a sandbox's command names no profile")
       // Which of the profile's providers a child is made on is the sandbox's to choose; nothing else.
       if (cmdWord !== "spawn" && ownWords.some((word) => word === "--provider" || word.startsWith("--provider="))) throw new Refused(400, "a sandbox's command names no provider, but for the child it spawns")
-      const canSpawn = (resolvedProfile.settings.maxDepth ?? 0) > 0
-      const canSelfResize = resolvedProfile.settings.selfResize === true
+      const canSpawn = (profile.settings.maxDepth ?? 0) > 0
+      const canSelfResize = profile.settings.selfResize === true
       const childCmd = canSpawn && (cmdWord === "run" || cmdWord === "sleep" || cmdWord === "up")
       if (childCmd) {
         const refusal = childCommandRefusal(wordsOf(words))
@@ -3253,7 +3093,7 @@ export const serve = (options: ServeOptions) => {
       }
       const allowedSpawnCmd = canSpawn && (cmdWord === "spawn" || cmdWord === "children" || cmdWord === "rm" || childCmd)
       const allowedResizeCmd = canSelfResize && ownResize(words, claims.sandbox)
-      const allowed = resolvedProfile.plugins.flatMap((plugin) => plugin.commands ?? []).filter((one) => one.sandbox)
+      const allowed = profile.plugins.flatMap((plugin) => plugin.commands ?? []).filter((one) => one.sandbox)
       const theirs = allowed.filter((one) => one.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)[0]
       if (!theirs && !allowedSpawnCmd && !allowedResizeCmd && !ownWake(words, claims.sandbox)) {
         if (cmdWord === "resize") {
@@ -3279,7 +3119,7 @@ export const serve = (options: ServeOptions) => {
       return json(done)
     }
     const skipPerson = (path === "/v1/run" || path === "/v1/call") && NO_SETTINGS_COMMANDS.has(leadingCommand(body))
-    const baseWho = await askingFor(argv(), body.profile, (one) => caller(request, one, { needPersonSettings: !skipPerson, needTeamSettings: true }))
+    const baseWho = await askingFor(argv(), body.profile, (one) => caller(request, one, { needPersonSettings: !skipPerson }))
     const reqCtx = body.context !== undefined && body.context !== null ? parseContext(body.context, "request context") : undefined
     if (reqCtx && baseWho.identity && !baseWho.identity.admin && !baseWho.identity.delegatedBy) {
       throw new Refused(403, "Only admins or trusted delegators may pass request context.")
@@ -3392,7 +3232,6 @@ export const serve = (options: ServeOptions) => {
       runs?.stop()
       clearInterval(dashboardSnapshots)
       unsubPerson()
-      unsubTeam()
       carries.forEach((_carry, id) => dropCarry(id))
       gate.stop()
       sessions.stop()

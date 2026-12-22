@@ -21,9 +21,6 @@ const isTable = (value: unknown): value is Table => typeof value === "object" &&
 export const SIGN_IN_KEYS = ["provider", "issuer", "client_id", "audience", "scopes"] as const
 /** [defaults.auth] keys the file keeps besides the sign-in, which name no person: other issuers (programs), claims a sign-in must carry, delegated callers. */
 export const BOOTSTRAP_AUTH_KEYS = [...SIGN_IN_KEYS, "also", "require", "delegators"] as const
-/** [defaults.auth] keys that named people before they were kept in the database: read once, to convert them (control/convert-people.ts). */
-export const CONVERTED_AUTH_KEYS = ["admins", "allow_domain"] as const
-
 /** Sections of the team's settings that are no profile's: read by the control plane itself. */
 export const TEAM_ONLY: ReadonlyArray<string> = ["aws_roles"]
 
@@ -60,7 +57,7 @@ export const beyondBootstrap = (file: Table): string[] => {
       // A database found through the secret provider (its sign-in, its region, or a secret) needs the file to say that, too.
       if (section === "secrets" && needsSecrets) continue
       if (section === "auth" && isTable(settings)) {
-        for (const auth of Object.keys(settings)) if (!([...BOOTSTRAP_AUTH_KEYS, ...CONVERTED_AUTH_KEYS] as ReadonlyArray<string>).includes(auth)) out.push(`auth.${auth}`)
+        for (const auth of Object.keys(settings)) if (!(BOOTSTRAP_AUTH_KEYS as ReadonlyArray<string>).includes(auth)) out.push(`auth.${auth}`)
         continue
       }
       if (!isTable(settings)) out.push(section)
@@ -90,8 +87,7 @@ export const bootstrapOf = (file: Table): Table => {
 }
 
 /**
- * Why `setting` can't be one of the team's settings (`sbx team set`, `unset`, `team settings
- * import`), or undefined when it can: every setting a profile has, its credentials and the
+ * Why `setting` can't be one of the team's settings (`sbx team set`, `unset`), or undefined when it can: every setting a profile has, its credentials and the
  * addresses a secret is sent to included (only an admin changes a team setting, as only an admin
  * may set those on a profile). Not how people sign in or who they are (the file's, `sbx team
  * add`), not where the database is, nor what is no team's ([control], [plugin_policy], [cron],
@@ -136,25 +132,4 @@ export const profileDefaultsOf = (sections: ProfileSections): ProfileSections =>
     } else if (!teamDefaultRefusal(section)) out[section] = structuredClone(value)
   }
   return out
-}
-
-/** What a control plane's config file holds, split for the database (`sbx team settings import`). */
-export interface Split {
-  /** The team's settings: its [defaults] without the bootstrap and the team. */
-  readonly defaults: ProfileSections
-  /** Its profiles, as [profiles.NAME] has them. */
-  readonly profiles: Readonly<Record<string, ProfileSections>>
-}
-
-export const splitFile = (file: Table): Split => {
-  const defaults = isTable(file.defaults) ? file.defaults : {}
-  const sections: ProfileSections = {}
-  for (const [section, value] of Object.entries(defaults)) {
-    if (section === "state") continue
-    // [auth] is the file's (how people sign in), never a team setting; people are `sbx team add`'s.
-    if (section === "auth") continue
-    sections[section] = structuredClone(value)
-  }
-  const profiles = isTable(file.profiles) ? Object.fromEntries(Object.entries(file.profiles).filter(([, one]) => isTable(one)).map(([name, one]) => [name, structuredClone(one) as ProfileSections])) : {}
-  return { defaults: sections, profiles }
 }

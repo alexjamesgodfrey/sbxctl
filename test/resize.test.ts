@@ -49,7 +49,7 @@ const {
 const { rootFromInput } = await import("../src/core/config.ts")
 const { withRequestContext } = await import("../src/core/context.ts")
 const { STATE_DIR } = await import("../src/core/host.ts")
-const { teamFileOnly } = await import("../src/core/team-settings.ts")
+const { adminOnly } = await import("../src/core/team-settings.ts")
 const { tomlRoot } = await import("../src/core/toml.ts")
 const { ownResize, serve } = await import("../src/control/server.ts")
 const { signSandboxToken } = await import("../src/control/sandbox-token.ts")
@@ -697,7 +697,7 @@ describe("in-sandbox self_resize config and control-plane gating", () => {
     expect(tsRoot.profile("on").settings.selfResize).toBe(true)
     expect(() => tsRoot.profile("bad")).toThrow(/selfResize is true or false/)
 
-    expect(teamFileOnly("sandbox.self_resize")).toBeString()
+    expect(adminOnly("sandbox.self_resize")).toBeString()
   })
 
   test("ownResize accepts valid own-sandbox resize flags and rejects other targets or unknown flags", () => {

@@ -27,7 +27,6 @@ export const COMMAND_ROUTES: Readonly<Record<string, ReadonlyArray<HttpBinding>>
   team_history: [{ method: "GET", path: "/v1/team/settings/history" }],
   team_set: [{ method: "PUT", path: "/v1/team/settings/{key}" }],
   team_unset: [{ method: "DELETE", path: "/v1/team/settings/{key}" }],
-  team_settings_import: [{ method: "POST", path: "/v1/team/settings/import" }],
 }
 
 const PERSON = open(

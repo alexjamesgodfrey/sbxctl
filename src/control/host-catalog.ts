@@ -13,10 +13,9 @@ import { CONFIG_DIR, STATE_DIR } from "../core/host.ts"
 import { fail } from "../core/provider.ts"
 import { served } from "../core/served.ts"
 import type { StateProvider } from "../core/state-provider.ts"
-import { readCatalog, STORED_ENV, type Catalog, type ProfileSections } from "../core/stored-profiles.ts"
+import { readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
 import { beyondBootstrap } from "../core/team-defaults.ts"
-import { readTeamSettings, teamKept } from "../core/team-settings.ts"
-import { catalogStateOf, merge, renamed } from "../core/toml.ts"
+import { catalogStateOf } from "../core/toml.ts"
 
 const isTable = (value: unknown): value is Record<string, any> => typeof value === "object" && value !== null && !Array.isArray(value)
 
@@ -59,21 +58,8 @@ export const hostCatalog = async (): Promise<Catalog | undefined> => {
   let state: StateProvider | undefined
   try {
     state = catalogStateOf(file, path)
-    const catalog = await readCatalog(state!)
-    return { ...catalog, profiles: await withTeams(state!, catalog) }
+    return await readCatalog(state!)
   } catch (cause) {
     throw fail(`the control plane's database (${state?.description ?? `[defaults.state] of ${path}`}) was not read, and its profiles are nowhere else: ${cause instanceof Error ? cause.message : String(cause)}`)
   }
 }
-
-/** Each profile with the team's settings of it in: what the control plane gives a command it starts beside them. */
-const withTeams = async (state: StateProvider, catalog: Catalog): Promise<Catalog["profiles"]> =>
-  Object.fromEntries(
-    await Promise.all(
-      Object.entries(catalog.profiles).map(async ([name, stored]) => {
-        const team = await readTeamSettings(state, name)
-        if (!Object.keys(team).length) return [name, stored] as const
-        return [name, { ...stored, sections: merge(renamed(stored.sections), teamKept(renamed(team))) as ProfileSections }] as const
-      }),
-    ),
-  )

@@ -28,7 +28,6 @@ export interface ServedRequestContext {
   readonly email?: string
   readonly wakeFor?: string
   readonly personSettings?: { readonly profile: string; readonly sections: Record<string, Record<string, unknown>> }
-  readonly teamSettings?: { readonly profile: string; readonly sections: Record<string, unknown> }
   readonly onBootEvent?: (ev: string) => void
   readonly stdout?: (chunk: string) => void
   readonly stderr?: (chunk: string) => void
@@ -47,7 +46,6 @@ export const runWithServedContext = <A>(ctx: ServedRequestContext, fn: () => A):
         [WAKE_FOR]: ctx.wakeFor,
         SBX_PERSON: ctx.person ? JSON.stringify(ctx.person) : undefined,
         SBX_PERSON_SETTINGS: ctx.personSettings ? JSON.stringify(ctx.personSettings) : undefined,
-        SBX_TEAM_SETTINGS: ctx.teamSettings ? JSON.stringify(ctx.teamSettings) : undefined,
       },
       stdout: [],
       stderr: [],

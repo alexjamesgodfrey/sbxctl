@@ -28,7 +28,7 @@ import { rootFromInput } from "../src/core/config.ts"
 import { tomlRoot } from "../src/core/toml.ts"
 import { contentHash, linkIn, pinnedBecause } from "../src/core/repo.ts"
 import { storedRefusal } from "../src/core/stored-profiles.ts"
-import { teamFileOnly } from "../src/core/team-settings.ts"
+import { adminOnly } from "../src/core/team-settings.ts"
 import { isLocked, layered, sectionsForClient, withImported, withPlugin, withoutPlugin } from "../src/core/toml.ts"
 import { SbxError } from "../src/core/provider.ts"
 
@@ -944,15 +944,15 @@ describe("security boundaries for external plugins", () => {
   })
 
   test("control plane allows per-profile [plugins], refuses remote [plugin_policy], enforces locked [plugins.*], and strips plugins from client configs", () => {
-    expect(teamFileOnly("plugins.foo")).toBeUndefined()
+    expect(adminOnly("plugins.foo")).toBeUndefined()
     expect(storedRefusal("plugins.foo", true)).toBeUndefined()
     expect(storedRefusal("plugins.foo", false)).toBeUndefined()
     expect(storedRefusal("plugins.foo", false, (s) => isLocked(s, ["plugins.*"]))).toBeDefined()
     expect(storedRefusal("plugins.foo", true, (s) => isLocked(s, ["plugins.*"]))).toBeUndefined()
 
-    expect(teamFileOnly("plugin_policy.enabled")).toBeDefined()
-    expect(teamFileOnly("plugin_policy.allow_domains")).toBeDefined()
-    expect(teamFileOnly("plugin_policy.allow_plugins")).toBeDefined()
+    expect(adminOnly("plugin_policy.enabled")).toBeDefined()
+    expect(adminOnly("plugin_policy.allow_domains")).toBeDefined()
+    expect(adminOnly("plugin_policy.allow_plugins")).toBeDefined()
     expect(storedRefusal("plugin_policy.enabled", true)).toBeDefined()
     expect(storedRefusal("plugin_policy.allow_domains", false)).toBeDefined()
 
