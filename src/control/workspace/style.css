@@ -175,10 +175,8 @@ dialog .callout {margin:0}
 
 .inset,.summary,.field,.change {padding:16px 20px}
 .avatar {display:grid;place-items:center;height:33px;width:33px;font-weight:600;font-size:12px;border-radius:50%;background:var(--surface-2);color:var(--text);border:1px solid var(--border)}
-#people td {padding:13px 20px}
-#people .row {flex-wrap:nowrap}
-#people tr:nth-child(3n+2) .avatar {color:var(--chart-7);background:color-mix(in oklab,var(--chart-7) 12%,transparent);border-color:color-mix(in oklab,var(--chart-7) 28%,transparent)}
-#people tr:nth-child(3n) .avatar {color:var(--chart-1);background:color-mix(in oklab,var(--chart-1) 12%,transparent);border-color:color-mix(in oklab,var(--chart-1) 28%,transparent)}
+#people>li:nth-child(3n+2) .avatar {color:var(--chart-7);background:color-mix(in oklab,var(--chart-7) 12%,transparent);border-color:color-mix(in oklab,var(--chart-7) 28%,transparent)}
+#people>li:nth-child(3n) .avatar {color:var(--chart-1);background:color-mix(in oklab,var(--chart-1) 12%,transparent);border-color:color-mix(in oklab,var(--chart-1) 28%,transparent)}
 .specs {display:grid;grid-template-columns:1fr 1fr 1fr 1fr 2fr;gap:15px;border-top:1px solid var(--border);margin-top:14px;padding-top:15px;font-weight:500;font-size:0.875rem}
 .specs small {font-weight:400;display:block;margin-bottom:5px}
 .summary .row>i {color:var(--ui-foreground);width:20px;height:20px}

@@ -2783,6 +2783,8 @@ export const serve = (options: ServeOptions) => {
           access = await dashboardAccess(request, false)
         } catch (cause) {
           if (cause instanceof Refused && cause.status === 401) {
+            // With no one yet, the page that asks for the setup code, which the issuer's does not.
+            if (device && setup) return identityPage(device.issuer, true)
             const redirect = dashboardHost(request) === hostOf(request) ? await gate.dashboardSignIn(request) : null
             // With a browser sign-in, straight to the issuer: no page of our own to click through.
             if (redirect && now.signIn) return redirect
