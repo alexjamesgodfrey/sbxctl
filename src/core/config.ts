@@ -21,7 +21,7 @@ import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcom
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import type { AuthProvider, DelegatorConfig } from "./auth.ts"
 import type { CronProvider } from "./cron-provider.ts"
-import { controlOff, served } from "./served.ts"
+import { controlOff, served, servedUser } from "./served.ts"
 import { me } from "./shared.ts"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings } from "./team-settings.ts"
@@ -149,6 +149,8 @@ export interface Root {
   readonly describe?: (name: string) => ProfileSettings
   /** Profiles a control plane handed this machine (`sbx login`), by name: the control plane's address. */
   readonly handed?: Readonly<Record<string, string>>
+  /** Profiles of a control plane that this person, an admin of it, manages and may not use: open to others only. */
+  readonly notOpen?: Readonly<Record<string, { readonly url: string; readonly open: ReadonlyArray<string> }>>
 }
 
 export { PROFILE_RE } from "./names.ts"
@@ -638,12 +640,15 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
   const { handedConfigs } = await import("../control/client.ts")
   const { controlledProfile } = await import("./toml.ts")
   const handed = new Map<string, { readonly url: string; readonly sections: Record<string, unknown> }>()
+  const notOpen = new Map<string, { readonly url: string; readonly open: ReadonlyArray<string> }>()
   let handedDefault = ""
   for (const config of await handedConfigs({ fresh: options.freshHanded ?? false })) {
     for (const [name, sections] of Object.entries(config.profiles)) if (!handed.has(name)) handed.set(name, { url: config.url, sections })
+    for (const one of config.notOpen ?? []) if (!notOpen.has(one.name)) notOpen.set(one.name, { url: config.url, open: one.open })
     handedDefault ||= config.defaultProfile
   }
-  if (!user && !here && !handed.size) {
+  for (const name of handed.keys()) notOpen.delete(name)
+  if (!user && !here && !handed.size && !notOpen.size) {
     const also = untrusted ? `, or trust this repo's config (${untrusted.file}) with \`sbx trust\`` : ""
     throw new SbxError({ message: `no configuration: create ${join(CONFIG_DIR, "config.toml")} or ${join(CONFIG_DIR, "sbxctl.config.ts")} (see the README)${also}` })
   }
@@ -687,10 +692,13 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
     if (other instanceof SbxError) throw other
     if (other) return other.profile(name)
     if (user?.names.includes(name)) return user.profile(name)
+    const closed = notOpen.get(name)
+    if (closed) throw new SbxError({ message: `profile ${name} is open to ${closed.open.join(", ")} only, not to you. As an admin you may change that: \`sbx profile set ${name} access.people '["NAME"]'\`, or \`sbx profile unset ${name} access.people\` for everyone on the team` })
     throw unknown(name, names)
   })
+  for (const name of names) notOpen.delete(name)
   return {
-    path: here?.path ?? user?.path ?? [...handed.values()][0]!.url,
+    path: here?.path ?? user?.path ?? [...handed.values(), ...notOpen.values()][0]!.url,
     // In a repo, its profile is the one you mean.
     defaultProfile: here?.defaultProfile || user?.defaultProfile || handedDefault || "",
     names,
@@ -719,6 +727,29 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
     ...(user?.toml ? { toml: user.toml } : {}),
     ...(here?.repo ? { repo: here.repo } : {}),
     ...(handed.size ? { handed: Object.fromEntries([...handed].filter(([name]) => fromControl(name)).map(([name, one]) => [name, one.url])) } : {}),
+    ...(notOpen.size ? { notOpen: Object.fromEntries(notOpen) } : {}),
     ...(untrusted ? { untrusted } : {}),
   }
+}
+
+/** On a control plane: the people a profile is open to (`access.people`), when it is not to everyone on the team. */
+export const accessOf = (root: Root, name: string): ReadonlyArray<string> | undefined => {
+  const people = (root.toml?.profiles?.[name] as { access?: { people?: unknown } } | undefined)?.access?.people
+  return Array.isArray(people) && people.length ? people.map(String) : undefined
+}
+
+/** The same, when whoever asks is not one of them. Undefined off a control plane, and for a profile they may use. */
+export const closedTo = (root: Root, name: string): ReadonlyArray<string> | undefined => {
+  const open = served() ? accessOf(root, name) : undefined
+  if (!open) return undefined
+  const who = servedUser() ?? ""
+  if (open.includes(who)) return undefined
+  try {
+    // A program that signs in to it is not one of the people, whom such a list names.
+    const auth = root.profile(name).auth
+    if (who && auth?.barred && auth.barred(who) === undefined) return undefined
+  } catch {
+    // One that does not resolve is open to those it names.
+  }
+  return open
 }

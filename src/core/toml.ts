@@ -26,8 +26,9 @@ import {
 } from "./external-plugins.ts"
 import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
+import type { People } from "./people.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
-import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
+import { DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
 import { profileDefaultsOf, secretsFindTheDatabase } from "./team-defaults.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
@@ -102,15 +103,16 @@ export const DEFAULTS: Record<string, Section> = {
   // Where the profile's control plane is (url), and where a sandbox's own sbx reaches it, when
   // not there (sandbox_url: on the control plane itself, its address as sandboxes reach it).
   control: { url: "", sandbox_url: "" },
-  // The profile's auth provider: who may use it through a control plane, and how they sign in.
+  // The profile's auth provider: how people sign in to use it through a control plane.
   // provider: "oidc" (any OpenID Connect issuer: issuer, and client_id, the public client people
-  // sign in to with a device code). Who may: allow (emails) and allow_domain; admins may also
-  // change what is the team's. [auth.people] names a person where the start of their email is
-  // not their name; [auth.require] lists claims a sign-in must carry. [[auth.also]]: another issuer
+  // sign in to with a device code). Who they are is the control plane's team (`sbx team`), never
+  // here. [auth.require] lists claims a sign-in must carry. [[auth.also]]: another issuer
   // whose tokens are taken for the same people (issuer, client_id or audience, require). With
   // person, it is an issuer of programs (a CI system): a token with every require claim is that
   // one name, with no email.
-  auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {}, also: [], delegators: {}, removed: [], formerly: [] },
+  auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], require: {}, also: [], delegators: {} },
+  // Which of a control plane's people may use the profile, by name; [] is everyone on its team.
+  access: { people: [] },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
   // Modal workspace for people.
@@ -482,6 +484,8 @@ export interface Yours {
   readonly pluginBaseDirs?: Readonly<Record<string, string>>
   /** True during `sbx config check`: allow uncached remote plugins without network fetch. */
   readonly allowUncachedPlugins?: boolean
+  /** On a control plane: its people (core/people.ts), whom the profile's sign-in knows. */
+  readonly people?: People
 }
 
 /** The settings of a profile that name an AWS sign-in on this machine: `aws_profile` is each one's default. */
@@ -857,8 +861,8 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (typeof ctl.url !== "string") refuse(`[control] url is the address of the profile's control plane, not ${JSON.stringify(ctl.url)}`)
   const au = c.auth!
   if (!["", "oidc"].includes(au.provider)) refuse(`[auth] provider is "oidc", not ${JSON.stringify(au.provider)}`)
-  for (const key of ["scopes", "allow", "admins"]) if (!Array.isArray(au[key])) refuse(`[auth] ${key} is a list, not ${JSON.stringify(au[key])}`)
-  for (const key of ["people", "require", "delegators"]) if (!isTable(au[key])) refuse(`[auth.${key}] is a table, not ${JSON.stringify(au[key])}`)
+  for (const key of ["scopes"]) if (!Array.isArray(au[key])) refuse(`[auth] ${key} is a list, not ${JSON.stringify(au[key])}`)
+  for (const key of ["require", "delegators"]) if (!isTable(au[key])) refuse(`[auth.${key}] is a table, not ${JSON.stringify(au[key])}`)
   const delegators: Record<string, DelegatorConfig> = {}
   for (const [dName, rawCfg] of Object.entries(au.delegators)) {
     if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(dName)) refuse(`[auth.delegators.${dName}] delegator name must match [a-z0-9][a-z0-9_-]*`)
@@ -881,17 +885,15 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     }
   }
   if (!Array.isArray(au.also) || au.also.some((one: unknown) => !isTable(one))) refuse(`[[auth.also]] is a list of tables (issuer, client_id or audience), not ${JSON.stringify(au.also)}`)
+  const open = c.access!.people as unknown[]
+  if (!Array.isArray(open) || open.some((one) => typeof one !== "string" || !one)) refuse(`[access] people is a list of names (\`sbx team ls\`), not ${JSON.stringify(open)}`)
   const oidcOptions = (clientId: string): OidcOptions => ({
     issuer: String(au.issuer),
     clientId,
     ...(au.audience ? { audience: String(au.audience) } : {}),
     ...(au.scopes.length ? { scopes: au.scopes.map(String) } : {}),
-    allow: au.allow.map(String),
-    ...(au.allow_domain ? { allowDomain: String(au.allow_domain) } : {}),
-    admins: au.admins.map(String),
-    ...(Array.isArray(au.removed) && au.removed.length ? { removed: au.removed.map(String) } : {}),
-    ...(Array.isArray(au.formerly) && au.formerly.length ? { formerly: au.formerly.map(String) } : {}),
-    people: Object.fromEntries(Object.entries(au.people).map(([email, person]) => [email, String(person)])),
+    ...(yours.people ? { people: yours.people } : {}),
+    ...(open.length ? { access: open.map(String) } : {}),
     require: Object.fromEntries(Object.entries(au.require).map(([claim, value]) => [claim, String(value)])),
     ...(au.also.length
       ? {
@@ -1315,10 +1317,10 @@ export const withSetting = (text: string, profile: string, key: string, literal:
 /**
  * A config.toml as parsed, with what its control plane keeps (core/stored-profiles.ts): the
  * profiles made there after the file's own (one of the same name as the file's is not used), and
- * its team in [defaults.auth]. `stored` names the profiles that came from there.
+ * its people, whom each profile's sign-in knows (PEOPLE). `stored` names the profiles that came from there.
  */
 export const withCatalog = (file: Section, catalog: Catalog | undefined): { file: Section; stored: string[] } => {
-  if (!catalog || (!Object.keys(catalog.profiles).length && !Object.keys(catalog.team).length && !catalog.defaults)) return { file, stored: [] }
+  if (!catalog || (!Object.keys(catalog.profiles).length && !catalog.people && !catalog.defaults)) return { file, stored: [] }
   const own = file.profiles ?? {}
   const stored = Object.keys(catalog.profiles).filter((name) => !(name in own) && PROFILE_RE.test(name) && name !== DEFAULTS_PROFILE).sort()
   const profiles: Section = { ...own }
@@ -1333,9 +1335,12 @@ export const withCatalog = (file: Section, catalog: Catalog | undefined): { file
   // database reached with a secret keeps the file's [secrets] whole.
   if (team && isTable(file.defaults?.state)) defaults.state = pinnedState(file.defaults!)
   if (team && file.defaults && secretsFindTheDatabase(file.defaults) && isTable(file.defaults.secrets)) defaults.secrets = file.defaults.secrets
-  if (isTable(defaults.auth) && Object.keys(catalog.team).length) defaults.auth = authWithTeam(merge(DEFAULTS.auth!, defaults.auth), catalog.team)
-  return { file: { ...file, defaults, profiles }, stored }
+  return { file: { ...file, defaults, profiles, ...(catalog.people ? { [PEOPLE]: catalog.people } : {}) }, stored }
 }
+
+/** Where the control plane's people travel with its configuration: a symbol, so that nothing a file says can be them. */
+const PEOPLE = Symbol("people")
+const peopleOf = (file: Section | undefined): People | undefined => (file as { [PEOPLE]?: People } | undefined)?.[PEOPLE]
 
 /** A config file's [state], with what it took from its [secrets] written in, and pinned there. */
 const pinnedState = (defaults: Section): Section => {
@@ -1353,6 +1358,7 @@ const pinnedState = (defaults: Section): Section => {
 const yoursWithDir = (file: Section | undefined, path: string): Yours => ({
   ...yoursOf(file, path),
   ...(path ? { configDir: dirname(path) } : {}),
+  ...(peopleOf(file) ? { people: peopleOf(file)! } : {}),
 })
 
 /** Parse and validate one `[plugins.<name>]` entry; null when `enabled = false`. */
@@ -1689,8 +1695,8 @@ export const defaultsProfileOf = (file: Section, path: string) =>
 /**
  * A control plane's sign-in alone, for one whose file is only its bootstrap and that keeps no team
  * settings yet: its [defaults] name no provider whose credentials it has, so they are no profile.
- * It signs its first admins in, who then put the team's settings there (`sbx team settings
- * import`); nothing is made with it (a request that needs a profile is refused: none yet).
+ * It signs people in (the first with its setup code), and an admin puts the team's settings there
+ * (`sbx team settings import`); nothing is made with it (a request that needs a profile is refused: none yet).
  */
 export const signInProfileOf = (file: Section, path: string) =>
   defaultsProfileOf({ ...file, defaults: { ...(file.defaults ?? {}), provider: "nitro", nitro: { region: "us-east-1" }, ssh: { enabled: true }, tailscale: { enabled: false } } }, path)
@@ -1840,6 +1846,7 @@ export const sectionsForClient = (file: Section, name: string, person: Section |
   if (locked.length) sections.locked = locked
   else delete sections.locked
   delete sections.auth
+  delete sections.access
   delete sections.state
   delete sections.cron
   delete sections.plugins

@@ -84,7 +84,7 @@ export const settingLayer = (setting: string, given: { readonly admin: boolean; 
   const own = given.personOnly.includes(setting)
   if (own && !given.team) return { layer: "person" }
   if (!given.admin) {
-    if (given.team) return { refused: `only an admin of ${given.profile} changes the team's settings (whoever runs its control plane names them, [auth] admins)` }
+    if (given.team) return { refused: `only an admin of ${given.profile} changes the team's settings (\`sbx team ls\` says who they are)` }
     const yours = given.personOnly.length ? ` Yours to change here: ${given.personOnly.join(", ")}` : ""
     if (given.locked) {
       return { refused: `${setting} is locked in ${given.profile}'s config: personal settings may not overwrite it (only ${teamFileOnly(setting) ? `${given.profile}'s config file` : "that, or an admin,"} changes it).${yours}` }

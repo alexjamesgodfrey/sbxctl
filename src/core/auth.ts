@@ -7,8 +7,8 @@
  * client how to sign in, and say who a token belongs to. A profile has at most one. Without one
  * a control plane serves the profile only on the machine it runs on, to whoever runs it.
  *
- * Built in: any OpenID Connect issuer (auth/oidc.ts): a company's own sign-in, Google, Okta.
- * Anything that can answer these two calls can be another, in a profile written as code.
+ * Built in: any OpenID Connect issuer (auth/oidc.ts): a company's own sign-in, Google, Okta. An
+ * issuer says which email signed in; who that is here is the control plane's to say (core/people.ts).
  */
 import { SbxError } from "./provider.ts"
 
@@ -46,6 +46,18 @@ export interface SignIn {
   readonly audience?: string
 }
 
+/** Someone of the control plane's people whom a profile is not open to (`access.people`). */
+export class NotOpen extends Error {
+  constructor(
+    readonly person: string,
+    /** An admin of the control plane: they may not use the profile, and may read and change who does. */
+    readonly admin: boolean,
+    readonly open: ReadonlyArray<string>,
+  ) {
+    super(`${person} may not use this profile: it is open to ${open.join(", ")} only (an admin changes that: \`sbx profile set NAME access.people '["..."]'\`)`)
+  }
+}
+
 export interface AuthProvider {
   readonly kind: "auth"
   /** "oidc". */
@@ -72,22 +84,36 @@ export interface AuthProvider {
   /** Recheck a sign-in made by this server's browser client against this profile's policy. */
   readonly verifyBrowser?: (clientId: string, token: string, more: { readonly accessToken?: string }) => Promise<Identity>
   /**
-   * The email addresses the profile names that are this person's: each one it lists by itself
-   * (allowed, an admin, or given a name) whose sign-in would be `person`. No pattern or domain.
+   * The email addresses that are this person's: each one they sign in with. No pattern or domain.
    * For a service that trusts a sandbox's identity (control/sandbox-identity.ts, `sbx_emails`).
    */
   readonly emailsOf?: (person: string) => ReadonlyArray<string>
   /**
-   * Whether someone the control plane knows only by name (an edge token's owner) may still use
-   * the profile: checked on each identity token it signs, so that someone taken off the team is
+   * Whether someone the control plane knows only by name (an edge token's owner) may use the
+   * profile now: checked on each identity token it signs, so that someone taken off the team is
    * cut off there too. Without it, any name is.
    */
   readonly knows?: (person: string) => boolean
+  /**
+   * Why nothing more is done for this name on the profile (a scheduled wake, a child a sandbox of
+   * theirs asks for): they were taken off, or it is not open to them. Undefined for everyone else.
+   */
+  readonly barred?: (person: string) => string | undefined
+  /** This name, when it is or was one of the people's: a delegator may not call its own caller that. */
+  readonly nameOf?: (person: string) => string | undefined
+  /**
+   * The verified email of a sign-in, before anyone is looked up: only for the setup code of a
+   * control plane that has no one yet. Rejects like `verify`, and for a program's sign-in.
+   */
+  readonly signsIn?: (token: string, more?: { readonly accessToken?: string }) => Promise<{ readonly email: string; readonly subject: string }>
 }
 
-/** A person's name in sbx from their email: what stands before the `@`, made fit for an account. */
+/**
+ * A name in sbx made from an email: what stands before the `@`, made fit for an account. Only to
+ * suggest one for someone new: who an email is, the control plane's people say (core/people.ts).
+ */
 export const personOf = (email: string): string => {
   const name = email.split("@")[0]!.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z_]+/, "").replace(/-+$/, "").slice(0, 32)
-  if (!name || name === "root" || name === "cron") throw new SbxError({ message: `${email} gives no name to use in sandboxes: name them, [auth.people] "${email}" = "<name>"` })
+  if (!name || name === "root" || name === "cron") throw new SbxError({ message: `${email} gives no name to use in sandboxes: give one, --name NAME` })
   return name
 }

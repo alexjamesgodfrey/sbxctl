@@ -72,9 +72,9 @@ export const verifyDelegatedToken = (
     readonly profile: string
     readonly audiences: ReadonlyArray<string>
     readonly now?: () => number
-    /** The emails the profile gives a name to (AuthProvider.emailsOf): a delegator names its own
-     * people, never one of these (by its `person` or by a name made from its `email`). */
-    readonly emailsOf?: (person: string) => ReadonlyArray<string>
+    /** A name that is or was one of the people's (AuthProvider.nameOf): a delegator names its own
+     * callers, never them. */
+    readonly nameOf?: (person: string) => string | undefined
   },
 ): DelegatedVerification | null => {
   const parts = token.split(".")
@@ -155,9 +155,8 @@ export const verifyDelegatedToken = (
   }
   // A delegator acts for its own callers, never as one of the profile's people: their name would
   // be theirs in sandboxes (whose credentials are loaded by it).
-  const theirs = options.emailsOf?.(person) ?? []
-  if (theirs.length) {
-    throw new DelegationRefused(`delegator ${delegatorName} names its caller ${person}, which is ${theirs[0]}'s name in profile ${options.profile}: a delegator names its own people (person), never the team's`)
+  if (options.nameOf?.(person) !== undefined) {
+    throw new DelegationRefused(`delegator ${delegatorName} names its caller ${person}, which is or was a person's name on this control plane: a delegator names its own people (person), never the team's`)
   }
 
   const requestContext = sanitizeRequestContext(claims.context, "token context")

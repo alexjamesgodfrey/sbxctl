@@ -39,20 +39,16 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "control.url": "where the profile's control plane is: an `sbx serve` that runs where the profile's credentials are (https://..., or http://127.0.0.1:PORT on this machine). With it a person's machine needs none of those credentials, only a sign-in there (`sbx login`): the control plane makes, wakes and removes sandboxes, and this machine keeps its own half. \"\": none, and each machine uses the provider itself. Not used on the control plane itself, or with SBX_CONTROL=off",
   "control.sandbox_url": "where a sandbox's own sbx reaches the control plane, to store and search sessions and report telemetry with its own token: \"\" is control.url. Set it on the control plane itself (which has no control.url), to its address as sandboxes reach it; SBX_SANDBOX_CONTROL_URL on that machine does the same for every profile",
 
-  "auth.provider": "who may use the profile through a control plane, and how they sign in: \"oidc\" (any OpenID Connect issuer). \"\": nobody but whoever runs `sbx serve`, on that machine",
+  "auth.provider": "how people sign in to use the profile through a control plane: \"oidc\" (any OpenID Connect issuer). Who may is the control plane's team (`sbx team ls`), and nothing a config says. \"\": nobody but whoever runs `sbx serve`, on that machine",
   "auth.issuer": "for \"oidc\": the issuer's address, as its tokens name it; its configuration is read from <issuer>/.well-known/openid-configuration",
   "auth.client_id": "for \"oidc\": the public client people sign in to with a device code. Their tokens are made out to it, and no other client's are taken",
   "auth.audience": "for \"oidc\": also take an access token that is for this audience; \"\": only the ID token of client_id",
   "auth.scopes": "for \"oidc\": the scopes a sign-in asks for; [] is openid, email, profile and offline_access",
-  "auth.allow": "who may use the profile, by the email the issuer verified. An issuer signs in anyone it knows: this list, allow_domain and admins are who the profile takes",
-  "auth.allow_domain": "and everyone whose email is at this domain, e.g. \"example.com\"",
-  "auth.admins": "who of them may also change what is the team's: a provider secret that is not a person's own",
-  "auth.removed": "emails taken off the team (`sbx team rm` keeps them here): they may not sign in, even at allow_domain, and nothing of theirs that outlives a sign-in (an edge token) is honoured. `sbx team add` lets them in again",
-  "auth.formerly": "names people signed in as before they were merged into another (`sbx team merge` keeps them here): nobody signs in as one of them, even at allow_domain, and nothing made for that name (an AWS role) is kept",
-  "auth.people": "a person's name in sandboxes by their email, [auth.people] \"ada.l@example.com\" = \"ada\", where what stands before the @ is not it",
   "auth.also": "other issuers whose tokens are taken for the same people, [[auth.also]] issuer = \"https://...\" with client_id or audience (what its tokens are made out to) and an optional [auth.also.require]. With person = \"NAME\" it is an issuer of programs, not people (GitHub Actions: issuer https://token.actions.githubusercontent.com): a token that carries every [auth.also.require] claim (repository, ref or job_workflow_ref) is that one name in sbx, with no email and never an admin; require must then name a claim, since such an issuer signs for anyone's programs: an app that signs its people in elsewhere. `sbx login` signs in at the first issuer",
   "auth.require": "claims a sign-in must carry, [auth.require] NAME = \"VALUE\": the token has that value there, or a list with it",
   "auth.delegators": "config-file-only Ed25519 service callers allowed to submit delegated requests (`[auth.delegators.<name>]` with `public_key`, optional `profiles` and `issuer`)",
+
+  "access.people": "for a profile of a control plane: who of its team may use it, by the names `sbx team ls` says ([\"ada\", \"bo\"]). Unset: everyone on the team. An admin who is not among them still changes its settings, and does not use it; anyone else is not told of it. Only an admin's to set",
 
   "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal a provider of the profile: the one its sandboxes run on, or with a section for another as well, one of those a sandbox can be made on (see provider)",
   "modal.secret": "Modal credentials for a team: a secret of the profile's secret provider ([secrets]) with the fields token_id and token_secret, read with each person's own sign-in there",
