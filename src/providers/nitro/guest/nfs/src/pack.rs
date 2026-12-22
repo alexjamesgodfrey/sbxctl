@@ -88,6 +88,9 @@ impl From<String> for PackError {
 
 pub struct PackArgs {
     pub src: String,
+    pub base_dir: String,
+    pub opaque_xattr: String,
+    pub whiteout_xattr: String,
     pub output: String,
     pub prefix: String,
     pub compressor: CompAlgo,
@@ -108,6 +111,9 @@ impl Default for PackArgs {
     fn default() -> Self {
         Self {
             src: String::new(),
+            base_dir: String::new(),
+            opaque_xattr: String::from("trusted.overlay.opaque"),
+            whiteout_xattr: String::new(),
             output: String::new(),
             prefix: String::new(),
             compressor: CompAlgo::Lz4Block,
@@ -126,19 +132,25 @@ impl Default for PackArgs {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PackMeta {
-    format: &'static str,
-    compressor: &'static str,
-    size_bytes: u64,
-    toc_size_bytes: u64,
-    toc_fetch_hint_bytes: u64,
-    boot_compressed_bytes: u64,
-    boot_uncompressed_bytes: u64,
-    blob_data_bytes: u64,
-    boot_hot_bytes: u64,
-    pack_ms: u64,
+pub struct PackMeta {
+    pub format: &'static str,
+    pub compressor: &'static str,
+    pub size_bytes: u64,
+    pub unpacked_bytes: u64,
+    pub toc_size_bytes: u64,
+    pub toc_fetch_hint_bytes: u64,
+    pub boot_compressed_bytes: u64,
+    pub boot_uncompressed_bytes: u64,
+    pub blob_data_bytes: u64,
+    pub boot_hot_bytes: u64,
+    pub pack_ms: u64,
+}
+
+pub struct PackResult {
+    pub meta: PackMeta,
+    pub local_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -148,9 +160,15 @@ struct XattrEntry {
     value: Vec<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileSource {
+    Upper,
+    Base,
+}
+
 enum InodeKind {
     Dir { children: Vec<(Vec<u8>, usize)> },
-    Regular { path: PathBuf, actual_size: u64, dropped: bool, chunks: Vec<(u32, u32)> },
+    Regular { source: FileSource, rel_path: PathBuf, actual_size: u64, dropped: bool, chunks: Vec<(u32, u32)> },
     Symlink { target: Vec<u8> },
     Device { dev_major: u32, dev_minor: u32 },
     EmptySpecial,
@@ -216,14 +234,14 @@ fn blob_features(batch_count: u32) -> u32 {
         | if batch_count > 0 { BLOB_FEATURE_BATCH } else { 0 }
 }
 
-struct ParsedHttpUrl {
-    host: String,
-    host_header: String,
-    port: u16,
-    path_and_query: String,
+pub(crate) struct ParsedHttpUrl {
+    pub(crate) host: String,
+    pub(crate) host_header: String,
+    pub(crate) port: u16,
+    pub(crate) path_and_query: String,
 }
 
-fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
+pub(crate) fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
     let trimmed = raw.trim();
     let after_scheme = trimmed
         .get(..7)
@@ -264,12 +282,12 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
     Ok(ParsedHttpUrl { host, host_header, port, path_and_query })
 }
 
-fn join_url_path(base_path: &str, rel_and_query: &str) -> String {
+pub(crate) fn join_url_path(base_path: &str, rel_and_query: &str) -> String {
     let base_only = base_path.split('?').next().unwrap_or("/").trim_end_matches('/');
     if base_only.is_empty() { rel_and_query.to_string() } else { format!("{base_only}{rel_and_query}") }
 }
 
-fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -281,7 +299,7 @@ fn url_encode(s: &str) -> String {
     out
 }
 
-fn connect_tcp_url(url: &ParsedHttpUrl, connect_to: Duration, rw_to: Duration) -> io::Result<TcpStream> {
+pub(crate) fn connect_tcp_url(url: &ParsedHttpUrl, connect_to: Duration, rw_to: Duration) -> io::Result<TcpStream> {
     let mut last_err = None;
     for addr in (url.host.as_str(), url.port).to_socket_addrs()? {
         match TcpStream::connect_timeout(&addr, connect_to) {
@@ -297,7 +315,7 @@ fn connect_tcp_url(url: &ParsedHttpUrl, connect_to: Duration, rw_to: Duration) -
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved addresses")))
 }
 
-fn write_slices_all(stream: &mut TcpStream, slices: &[&[u8]]) -> io::Result<()> {
+pub(crate) fn write_slices_all(stream: &mut TcpStream, slices: &[&[u8]]) -> io::Result<()> {
     let mut iov: Vec<&[u8]> = slices.iter().copied().filter(|s| !s.is_empty()).collect();
     let mut idx = 0;
     while idx < iov.len() {
@@ -322,7 +340,7 @@ fn write_slices_all(stream: &mut TcpStream, slices: &[&[u8]]) -> io::Result<()> 
     Ok(())
 }
 
-fn read_http_response(stream: TcpStream) -> io::Result<(u16, String)> {
+pub(crate) fn read_http_response(stream: TcpStream) -> io::Result<(u16, String)> {
     const MAX_RESP: usize = 1024 * 1024;
     let mut r = BufReader::new(stream);
     let mut line = String::new();
@@ -400,7 +418,7 @@ fn read_http_response(stream: TcpStream) -> io::Result<(u16, String)> {
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
-fn http_post_json(
+pub(crate) fn http_post_json(
     base: &ParsedHttpUrl,
     rel_and_query: &str,
     token: &str,
@@ -441,9 +459,9 @@ impl Drop for DirectUploadGuard {
     }
 }
 
-struct HttpChunkedWriter {
-    stream: TcpStream,
-    buf: Vec<u8>,
+pub(crate) struct HttpChunkedWriter {
+    pub(crate) stream: TcpStream,
+    pub(crate) buf: Vec<u8>,
 }
 
 impl HttpChunkedWriter {
@@ -455,7 +473,7 @@ impl HttpChunkedWriter {
         write_slices_all(&mut self.stream, &[hex_hdr.as_bytes(), data, b"\r\n"])
     }
 
-    fn finish(mut self) -> io::Result<(u16, String)> {
+    pub(crate) fn finish(mut self) -> io::Result<(u16, String)> {
         self.flush()?;
         self.stream.write_all(b"0\r\n\r\n")?;
         let _ = self.stream.flush();
@@ -492,6 +510,7 @@ enum PackSink<'a> {
     Stdout(BufWriter<io::StdoutLock<'a>>),
     File(BufWriter<File>),
     Http(HttpChunkedWriter),
+    Boxed(BufWriter<Box<dyn Write + Send>>),
 }
 
 impl Write for PackSink<'_> {
@@ -500,6 +519,7 @@ impl Write for PackSink<'_> {
             Self::Stdout(w) => w.write(buf),
             Self::File(w) => w.write(buf),
             Self::Http(w) => w.write(buf),
+            Self::Boxed(w) => w.write(buf),
         }
     }
 
@@ -508,6 +528,7 @@ impl Write for PackSink<'_> {
             Self::Stdout(w) => w.flush(),
             Self::File(w) => w.flush(),
             Self::Http(w) => w.flush(),
+            Self::Boxed(w) => w.flush(),
         }
     }
 }
@@ -601,12 +622,23 @@ unsafe fn sys_lgetxattr(p: *const libc::c_char, n: *const libc::c_char, v: *mut 
 
 fn read_xattrs(path: &Path) -> Vec<XattrEntry> {
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else { return Vec::new() };
-    let need = unsafe { sys_llistxattr(cpath.as_ptr(), std::ptr::null_mut(), 0) };
-    if need <= 0 {
-        return Vec::new();
+    let mut list_buf: Vec<u8> = Vec::new();
+    let mut got: isize = 0;
+    for _ in 0..8 {
+        let need = unsafe { sys_llistxattr(cpath.as_ptr(), std::ptr::null_mut(), 0) };
+        if need <= 0 {
+            return Vec::new();
+        }
+        list_buf.resize(need as usize, 0);
+        let n = unsafe { sys_llistxattr(cpath.as_ptr(), list_buf.as_mut_ptr().cast(), list_buf.len()) };
+        if n >= 0 {
+            got = n;
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+            return Vec::new();
+        }
     }
-    let mut list_buf = vec![0u8; need as usize];
-    let got = unsafe { sys_llistxattr(cpath.as_ptr(), list_buf.as_mut_ptr().cast(), list_buf.len()) };
     if got <= 0 {
         return Vec::new();
     }
@@ -630,22 +662,49 @@ fn read_xattrs(path: &Path) -> Vec<XattrEntry> {
             continue;
         }
         let Ok(cname) = CString::new(raw_name) else { continue };
-        let vneed = unsafe { sys_lgetxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
-        if vneed < 0 || vneed > u16::MAX as isize {
-            continue;
-        }
-        let mut value = vec![0u8; vneed as usize];
-        if vneed > 0 {
-            let vgot = unsafe { sys_lgetxattr(cpath.as_ptr(), cname.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
-            if vgot < 0 {
-                continue;
+        let mut value: Vec<u8> = Vec::new();
+        let mut ok_val = false;
+        for _ in 0..8 {
+            let vneed = unsafe { sys_lgetxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+            if vneed < 0 || vneed > u16::MAX as isize {
+                break;
             }
-            value.truncate(vgot as usize);
+            if vneed == 0 {
+                value.clear();
+                ok_val = true;
+                break;
+            }
+            value.resize(vneed as usize, 0);
+            let vgot = unsafe { sys_lgetxattr(cpath.as_ptr(), cname.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+            if vgot >= 0 {
+                value.truncate(vgot as usize);
+                ok_val = true;
+                break;
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+                break;
+            }
+        }
+        if !ok_val {
+            continue;
         }
         entries.push(XattrEntry { name_index, suffix: suffix.to_vec(), value });
     }
     entries.sort_by(|a, b| (a.name_index, &a.suffix).cmp(&(b.name_index, &b.suffix)));
     entries
+}
+
+fn merge_xattrs(base_path: &Path, upper_path: &Path) -> Vec<XattrEntry> {
+    let mut map: BTreeMap<(u8, Vec<u8>), Vec<u8>> = BTreeMap::new();
+    for x in read_xattrs(base_path) {
+        map.insert((x.name_index, x.suffix), x.value);
+    }
+    for x in read_xattrs(upper_path) {
+        map.insert((x.name_index, x.suffix), x.value);
+    }
+    map.into_iter()
+        .map(|((name_index, suffix), value)| XattrEntry { name_index, suffix, value })
+        .collect()
 }
 
 fn is_transient_live_err(err: &io::Error) -> bool {
@@ -738,10 +797,12 @@ fn encode_linux_dev(major: u32, minor: u32) -> u32 {
 
 struct TreeBuilder {
     inodes: Vec<InodeRec>,
-    hardlinks: HashMap<(u64, u64), usize>,
+    hardlinks: HashMap<(u8, u64, u64), usize>,
     reg_files: Vec<(Vec<u8>, usize, u64)>,
     exclude_throwaway: bool,
     live: bool,
+    opaque_xattr: Vec<u8>,
+    whiteout_xattr: Vec<u8>,
 }
 
 impl TreeBuilder {
@@ -751,10 +812,10 @@ impl TreeBuilder {
         idx
     }
 
-    fn walk_dir(&mut self, dir_path: &Path, dir_rel: &[u8], dir_idx: usize) -> Result<(), String> {
+    fn read_dir_names(&self, dir_path: &Path, is_base: bool) -> Result<Vec<Vec<u8>>, String> {
         let rd = match fs::read_dir(dir_path) {
             Ok(r) => r,
-            Err(e) if self.live && is_transient_live_err(&e) => return Ok(()),
+            Err(e) if !is_base && self.live && is_transient_live_err(&e) => return Ok(Vec::new()),
             Err(e) => return Err(format!("read_dir {}: {e}", dir_path.display())),
         };
         let mut names = Vec::new();
@@ -766,23 +827,92 @@ impl TreeBuilder {
                         names.push(b);
                     }
                 }
-                Err(e) if self.live && is_transient_live_err(&e) => continue,
+                Err(e) if !is_base && self.live && is_transient_live_err(&e) => continue,
                 Err(e) => return Err(format!("readdir entry {}: {e}", dir_path.display())),
             }
         }
+        Ok(names)
+    }
+
+    fn walk_overlay_dir(
+        &mut self,
+        base_dir: Option<&Path>,
+        upper_dir: Option<&Path>,
+        dir_rel: &[u8],
+        dir_idx: usize,
+    ) -> Result<(), String> {
+        let mut names = Vec::new();
+        if let Some(bd) = base_dir {
+            names.extend(self.read_dir_names(bd, true)?);
+        }
+        if let Some(ud) = upper_dir {
+            names.extend(self.read_dir_names(ud, false)?);
+        }
         names.sort();
+        names.dedup();
 
         let mut children = Vec::with_capacity(names.len());
         for name in names {
             let child_rel = join_rel(dir_rel, &name);
-            let child_path = dir_path.join(std::ffi::OsString::from_vec(name.clone()));
-            let st = match lstat_path(&child_path) {
-                Ok(s) => s,
-                Err(e) if self.live && is_transient_live_err(&e) => continue,
-                Err(e) => return Err(format!("lstat {}: {e}", child_path.display())),
+            let name_os = std::ffi::OsStr::from_bytes(&name);
+            let upper_path = upper_dir.map(|d| d.join(name_os));
+            let base_path = base_dir.map(|d| d.join(name_os));
+
+            let upper_st = match upper_path.as_ref() {
+                Some(up) => match lstat_path(up) {
+                    Ok(s) => Some(s),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) if self.live && is_transient_live_err(&e) => continue,
+                    Err(e) => return Err(format!("lstat {}: {e}", up.display())),
+                },
+                None => None,
             };
-            let mode = st.st_mode as u16;
-            let fmt = (mode & (libc::S_IFMT as u16)) as libc::mode_t;
+
+            let (chosen_path, st, source, base_child_opt, upper_child_opt, is_wo) = if let Some(us) = upper_st {
+                let up = upper_path.as_ref().unwrap();
+                let upper_is_wo = crate::merge::is_whiteout(up, &us, &self.whiteout_xattr);
+                let fmt = (us.st_mode as u16 & (libc::S_IFMT as u16)) as libc::mode_t;
+                if upper_is_wo {
+                    (up.clone(), us, FileSource::Upper, None, None, true)
+                } else if fmt == libc::S_IFDIR {
+                    let is_opaque = crate::merge::has_xattr_y(up, &self.opaque_xattr);
+                    let bc = if is_opaque {
+                        None
+                    } else {
+                        match base_path.as_ref() {
+                            Some(bp) => match lstat_path(bp) {
+                                Ok(bs) if (bs.st_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFDIR => Some(bp.clone()),
+                                Ok(_) => None,
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                                Err(e) => return Err(format!("lstat {}: {e}", bp.display())),
+                            },
+                            None => None,
+                        }
+                    };
+                    (up.clone(), us, FileSource::Upper, bc, Some(up.clone()), false)
+                } else {
+                    (up.clone(), us, FileSource::Upper, None, None, false)
+                }
+            } else {
+                let Some(bp) = base_path.as_ref() else { continue };
+                let bs = match lstat_path(bp) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("lstat {}: {e}", bp.display())),
+                };
+                let base_is_wo = crate::merge::is_whiteout(bp, &bs, &self.whiteout_xattr);
+                let fmt = (bs.st_mode as u16 & (libc::S_IFMT as u16)) as libc::mode_t;
+                let bc = (!base_is_wo && fmt == libc::S_IFDIR).then(|| bp.clone());
+                (bp.clone(), bs, FileSource::Base, bc, None, base_is_wo)
+            };
+
+            let raw_mode = st.st_mode as u16;
+            let raw_fmt = (raw_mode & (libc::S_IFMT as u16)) as libc::mode_t;
+            let (mode, fmt) = if is_wo && raw_fmt != libc::S_IFCHR {
+                ((libc::S_IFCHR as u16) | 0o600, libc::S_IFCHR)
+            } else {
+                (raw_mode, raw_fmt)
+            };
             if fmt == libc::S_IFSOCK
                 || (self.exclude_throwaway
                     && fmt == libc::S_IFREG
@@ -791,33 +921,48 @@ impl TreeBuilder {
             {
                 continue;
             }
-            if fmt != libc::S_IFDIR && st.st_nlink > 1 {
-                if let Some(&existing) = self.hardlinks.get(&(st.st_dev as u64, st.st_ino as u64)) {
+            let src_tag = if source == FileSource::Upper { 1u8 } else { 0u8 };
+            if !is_wo && fmt != libc::S_IFDIR && st.st_nlink > 1 {
+                if let Some(&existing) = self.hardlinks.get(&(src_tag, st.st_dev as u64, st.st_ino as u64)) {
                     children.push((name, existing));
                     continue;
                 }
             }
 
             let mut reg_sz = None;
-            let kind = match fmt {
-                libc::S_IFDIR => InodeKind::Dir { children: Vec::new() },
-                libc::S_IFREG => {
-                    let sz = st.st_size.max(0) as u64;
-                    reg_sz = Some(sz);
-                    InodeKind::Regular { path: child_path.clone(), actual_size: sz, dropped: false, chunks: Vec::new() }
+            let kind = if is_wo {
+                InodeKind::Device { dev_major: 0, dev_minor: 0 }
+            } else {
+                match fmt {
+                    libc::S_IFDIR => InodeKind::Dir { children: Vec::new() },
+                    libc::S_IFREG => {
+                        let sz = st.st_size.max(0) as u64;
+                        reg_sz = Some(sz);
+                        InodeKind::Regular {
+                            source,
+                            rel_path: PathBuf::from(std::ffi::OsString::from_vec(child_rel.clone())),
+                            actual_size: sz,
+                            dropped: false,
+                            chunks: Vec::new(),
+                        }
+                    }
+                    libc::S_IFLNK => match fs::read_link(&chosen_path) {
+                        Ok(t) => InodeKind::Symlink { target: t.into_os_string().into_vec() },
+                        Err(e) if source == FileSource::Upper && self.live && is_transient_live_err(&e) => continue,
+                        Err(e) => return Err(format!("readlink {}: {e}", chosen_path.display())),
+                    },
+                    libc::S_IFCHR | libc::S_IFBLK => {
+                        let (dev_major, dev_minor) = dev_major_minor(st.st_rdev as u64);
+                        InodeKind::Device { dev_major, dev_minor }
+                    }
+                    _ => InodeKind::EmptySpecial,
                 }
-                libc::S_IFLNK => match fs::read_link(&child_path) {
-                    Ok(t) => InodeKind::Symlink { target: t.into_os_string().into_vec() },
-                    Err(e) if self.live && is_transient_live_err(&e) => continue,
-                    Err(e) => return Err(format!("readlink {}: {e}", child_path.display())),
-                },
-                libc::S_IFCHR | libc::S_IFBLK => {
-                    let (dev_major, dev_minor) = dev_major_minor(st.st_rdev as u64);
-                    InodeKind::Device { dev_major, dev_minor }
-                }
-                _ => InodeKind::EmptySpecial,
             };
 
+            let xattrs = match (base_child_opt.as_deref(), upper_child_opt.as_deref()) {
+                (Some(bp), Some(up)) => merge_xattrs(bp, up),
+                _ => read_xattrs(&chosen_path),
+            };
             let child_idx = self.alloc_inode(InodeRec {
                 mode,
                 uid: st.st_uid as u32,
@@ -825,19 +970,19 @@ impl TreeBuilder {
                 nlink: if fmt == libc::S_IFDIR { 2 } else { 1 },
                 mtime_sec: st.st_mtime.max(0) as u64,
                 mtime_nsec: st.st_mtime_nsec.clamp(0, 999_999_999) as u32,
-                xattrs: read_xattrs(&child_path),
+                xattrs,
                 kind,
             });
             if fmt == libc::S_IFDIR {
                 if !(self.exclude_throwaway && THROWAWAY_PRUNE_DIRS.iter().any(|&p| p == child_rel.as_slice())) {
-                    self.walk_dir(&child_path, &child_rel, child_idx)?;
+                    self.walk_overlay_dir(base_child_opt.as_deref(), upper_child_opt.as_deref(), &child_rel, child_idx)?;
                 }
             } else {
                 if let Some(sz) = reg_sz.filter(|&s| s > 0) {
                     self.reg_files.push((child_rel, child_idx, sz));
                 }
-                if st.st_nlink > 1 {
-                    self.hardlinks.insert((st.st_dev as u64, st.st_ino as u64), child_idx);
+                if !is_wo && st.st_nlink > 1 {
+                    self.hardlinks.insert((src_tag, st.st_dev as u64, st.st_ino as u64), child_idx);
                 }
             }
             children.push((name, child_idx));
@@ -1343,7 +1488,10 @@ fn begin_direct_upload(args: &PackArgs, upload_url: &str) -> Result<(DirectUploa
     let data_key = loc_json.get("key").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
         .ok_or_else(|| PackError::err(76, "POST /presign/upload/local missing key"))?;
     if !data_key.ends_with(".rafs") {
-        return Err(PackError::err(1, format!("refusing non-.rafs local key {data_key:?}")));
+        return Err(PackError::err(
+            1,
+            format!("snapshot-proxy does not support format=rafs (returned key={data_key:?}); update snapshot-proxy or use snapshot_format=tar"),
+        ));
     }
     guard.data_key = data_key.to_string();
 
@@ -1362,6 +1510,14 @@ fn begin_direct_upload(args: &PackArgs, upload_url: &str) -> Result<(DirectUploa
 }
 
 pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
+    run_pack_with_sink(args, None, None).map(|_| ())
+}
+
+pub fn run_pack_with_sink(
+    args: PackArgs,
+    custom_writer: Option<Box<dyn Write + Send>>,
+    meta_slot: Option<Arc<Mutex<Option<PackMeta>>>>,
+) -> Result<PackResult, PackError> {
     let t0 = Instant::now();
     if !args.chunk_size.is_power_of_two() || args.chunk_size < 4096 || args.chunk_size > 8 * 1024 * 1024 {
         return Err(PackError::err(1, format!("invalid --chunk-size {}", args.chunk_size)));
@@ -1370,13 +1526,17 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
         return Err(PackError::err(1, format!("invalid --batch-size {}", args.batch_size)));
     }
 
+    let has_custom = custom_writer.is_some();
     let (upload_url_trimmed, output_trimmed) = (args.upload_url.trim().to_string(), args.output.trim().to_string());
-    let direct_upload = !upload_url_trimmed.is_empty();
+    let direct_upload = !has_custom && !upload_url_trimmed.is_empty();
     if direct_upload && !output_trimmed.is_empty() {
         return Err(PackError::err(1, "cannot combine -o/--output with --upload-url"));
     }
-    if !direct_upload && output_trimmed.is_empty() {
+    if !direct_upload && !has_custom && output_trimmed.is_empty() {
         return Err(PackError::err(1, "pack requires -o/--output or --upload-url"));
+    }
+    if has_custom {
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     }
     let (mut direct_guard, direct_put_writer) = if direct_upload {
         if args.token_file.trim().is_empty() || args.snap_id.trim().is_empty() {
@@ -1406,12 +1566,26 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
         args.threads.clamp(1, 32)
     };
 
+    let base_real = if !args.base_dir.trim().is_empty() {
+        let br = fs::canonicalize(&args.base_dir)
+            .map_err(|e| PackError::err(1, format!("canonicalize --base-dir {:?}: {e}", args.base_dir)))?;
+        let bst = lstat_path(&br).map_err(|e| PackError::err(1, format!("stat --base-dir {:?}: {e}", br)))?;
+        if (bst.st_mode as u16 & (libc::S_IFMT as u16)) != (libc::S_IFDIR as u16) {
+            return Err(PackError::err(1, format!("--base-dir is not a directory: {:?}", args.base_dir)));
+        }
+        Some(br)
+    } else {
+        None
+    };
+
     let mut tb = TreeBuilder {
         inodes: Vec::new(),
         hardlinks: HashMap::new(),
         reg_files: Vec::new(),
         exclude_throwaway: args.exclude_throwaway,
         live: args.live,
+        opaque_xattr: args.opaque_xattr.as_bytes().to_vec(),
+        whiteout_xattr: args.whiteout_xattr.as_bytes().to_vec(),
     };
     let src_rec_idx = tb.alloc_inode(InodeRec {
         mode: src_st.st_mode as u16,
@@ -1423,7 +1597,7 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
         xattrs: read_xattrs(&src_real),
         kind: InodeKind::Dir { children: Vec::new() },
     });
-    tb.walk_dir(&src_real, b"", src_rec_idx).map_err(|e| PackError::err(1, e))?;
+    tb.walk_overlay_dir(base_real.as_deref(), Some(&src_real), b"", src_rec_idx).map_err(|e| PackError::err(1, e))?;
 
     let root_idx = prefix_segs.iter().rev().fold(src_rec_idx, |child_idx, seg| {
         tb.alloc_inode(InodeRec {
@@ -1466,8 +1640,8 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
     }
 
     let mut inodes = tb.inodes;
-    let to_stdout = !direct_upload && output_trimmed == "-";
-    let (out_path_final, tmp_file_path) = if direct_upload || to_stdout {
+    let to_stdout = !direct_upload && !has_custom && output_trimmed == "-";
+    let (out_path_final, tmp_file_path) = if direct_upload || has_custom || to_stdout {
         (None, None)
     } else {
         let p = PathBuf::from(&output_trimmed);
@@ -1483,7 +1657,9 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
     };
 
     let stdout_handle;
-    let sink: PackSink<'_> = if let Some(w) = direct_put_writer {
+    let sink: PackSink<'_> = if let Some(w) = custom_writer {
+        PackSink::Boxed(BufWriter::with_capacity(STREAM_BUF_BYTES, w))
+    } else if let Some(w) = direct_put_writer {
         PackSink::Http(w)
     } else if to_stdout {
         stdout_handle = io::stdout();
@@ -1494,11 +1670,11 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
     };
     let mut cw = CountingWriter::new(sink);
 
-    let pack_res: Result<(u64, u64, u64, u64, u64), String> = (|| {
+    let pack_res: Result<(u64, u64, u64, u64, u64, u64), String> = (|| {
         let (chunk_size, batch_size, comp, is_live) = (args.chunk_size as usize, args.batch_size as usize, args.compressor, args.live);
-        let jobs_for = |entries: &[(Vec<u8>, usize)]| -> Vec<(usize, PathBuf)> {
+        let jobs_for = |entries: &[(Vec<u8>, usize)]| -> Vec<(usize, FileSource, PathBuf)> {
             entries.iter().filter_map(|(_, idx)| match &inodes[*idx].kind {
-                InodeKind::Regular { path, .. } => Some((*idx, path.clone())),
+                InodeKind::Regular { source, rel_path, .. } => Some((*idx, *source, rel_path.clone())),
                 _ => None,
             }).collect()
         };
@@ -1520,20 +1696,35 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
             let done_tx_f = done_tx.clone();
             let abort_f = abort.clone();
             let src_real_feeder = src_real.clone();
+            let base_real_feeder = base_real.clone();
             let feeder = s.spawn(move || -> Result<(Vec<usize>, Vec<(usize, u64)>), String> {
-                let root_fd = open_dir_nofollow(&src_real_feeder)
+                let upper_root_fd = open_dir_nofollow(&src_real_feeder)
                     .map_err(|e| format!("open {}: {e}", src_real_feeder.display()))?;
+                let base_root_fd = match base_real_feeder.as_ref() {
+                    Some(br) => Some(open_dir_nofollow(br).map_err(|e| format!("open {}: {e}", br.display()))?),
+                    None => None,
+                };
                 let (tx, mut seq, mut drops, mut updates) = (work_tx, 0u64, Vec::new(), Vec::new());
-                let open_live = |path: &Path, ino_idx: usize, drops: &mut Vec<usize>| -> Result<Option<File>, String> {
-                    let rel = path.strip_prefix(&src_real_feeder)
-                        .map_err(|_| format!("path {} outside root {}", path.display(), src_real_feeder.display()))?;
-                    match open_reg_under_root(root_fd.as_raw_fd(), rel) {
+                let open_live = |source: FileSource, rel: &Path, ino_idx: usize, drops: &mut Vec<usize>| -> Result<Option<File>, String> {
+                    let fd = match source {
+                        FileSource::Upper => upper_root_fd.as_raw_fd(),
+                        FileSource::Base => base_root_fd
+                            .as_ref()
+                            .ok_or_else(|| "missing base_root_fd".to_string())?
+                            .as_raw_fd(),
+                    };
+                    match open_reg_under_root(fd, rel) {
                         Ok(f) => Ok(Some(f)),
-                        Err(e) if is_live && (is_transient_live_err(&e) || matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::ENXIO))) => {
+                        Err(e)
+                            if source == FileSource::Upper
+                                && is_live
+                                && (is_transient_live_err(&e)
+                                    || matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR) | Some(libc::ENXIO))) =>
+                        {
                             drops.push(ino_idx);
                             Ok(None)
                         }
-                        Err(e) => Err(format!("open {}: {e}", path.display())),
+                        Err(e) => Err(format!("open {}: {e}", rel.display())),
                     }
                 };
                 let send = |seq: &mut u64, raw: Vec<u8>, kind: WorkKind| -> Result<(), String> {
@@ -1542,19 +1733,19 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
                     *seq += 1;
                     tx.send(WorkItem { seq: s_id, raw, kind }).map_err(|_| "worker channel closed".to_string())
                 };
-                let feed_small = |jobs: Vec<(usize, PathBuf)>, overflow: &mut Vec<(usize, PathBuf)>, seq: &mut u64, drops: &mut Vec<usize>, updates: &mut Vec<(usize, u64)>| -> Result<(), String> {
+                let feed_small = |jobs: Vec<(usize, FileSource, PathBuf)>, overflow: &mut Vec<(usize, FileSource, PathBuf)>, seq: &mut u64, drops: &mut Vec<usize>, updates: &mut Vec<(usize, u64)>| -> Result<(), String> {
                     let (mut cur_raw, mut cur_items, mut tmp) = (Vec::with_capacity(batch_size.max(chunk_size)), Vec::new(), Vec::new());
                     let limit = if batch_size > 0 { batch_size } else { chunk_size };
-                    for (ino_idx, path) in jobs {
+                    for (ino_idx, source, rel) in jobs {
                         if abort_f.load(Ordering::Relaxed) { break; }
-                        let Some(mut f) = open_live(&path, ino_idx, drops)? else { continue };
-                        read_up_to(&mut f, &mut tmp, limit + 1).map_err(|e| format!("read {}: {e}", path.display()))?;
+                        let Some(mut f) = open_live(source, &rel, ino_idx, drops)? else { continue };
+                        read_up_to(&mut f, &mut tmp, limit + 1).map_err(|e| format!("read {}: {e}", rel.display()))?;
                         if tmp.is_empty() {
                             updates.push((ino_idx, 0));
                             continue;
                         }
                         if tmp.len() > limit {
-                            overflow.push((ino_idx, path));
+                            overflow.push((ino_idx, source, rel));
                             continue;
                         }
                         updates.push((ino_idx, tmp.len() as u64));
@@ -1573,17 +1764,19 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
                     }
                     Ok(())
                 };
-                let feed_chunked = |jobs: Vec<(usize, PathBuf)>, seq: &mut u64, drops: &mut Vec<usize>, updates: &mut Vec<(usize, u64)>| -> Result<(), String> {
-                    for (ino_idx, path) in jobs {
+                let feed_chunked = |jobs: Vec<(usize, FileSource, PathBuf)>, seq: &mut u64, drops: &mut Vec<usize>, updates: &mut Vec<(usize, u64)>| -> Result<(), String> {
+                    for (ino_idx, source, rel) in jobs {
                         if abort_f.load(Ordering::Relaxed) { break; }
-                        let Some(mut f) = open_live(&path, ino_idx, drops)? else { continue };
+                        let Some(mut f) = open_live(source, &rel, ino_idx, drops)? else { continue };
                         let mut total_read = 0u64;
                         loop {
                             let mut buf = Vec::new();
-                            read_up_to(&mut f, &mut buf, chunk_size).map_err(|e| format!("read {}: {e}", path.display()))?;
+                            read_up_to(&mut f, &mut buf, chunk_size).map_err(|e| format!("read {}: {e}", rel.display()))?;
                             if buf.is_empty() { break; }
+                            let is_last = buf.len() < chunk_size;
                             total_read += buf.len() as u64;
                             send(seq, buf, WorkKind::SingleChunk { ino_idx })?;
+                            if is_last { break; }
                         }
                         updates.push((ino_idx, total_read));
                     }
@@ -1747,15 +1940,22 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
 
         cw.write_raw(&toc_buf)?;
         cw.write_raw(&make_ustar_header("rafs.blob.toc", toc_buf.len() as u64))?;
-        if matches!(cw.inner, PackSink::Stdout(_) | PackSink::File(_)) {
+        if matches!(cw.inner, PackSink::Stdout(_) | PackSink::File(_) | PackSink::Boxed(_)) {
             cw.flush()?;
         }
 
+        let unpacked_bytes: u64 = inodes
+            .iter()
+            .filter_map(|rec| match &rec.kind {
+                InodeKind::Regular { actual_size, dropped: false, .. } => Some(*actual_size),
+                _ => None,
+            })
+            .sum();
         let total_size = cw.bytes_written;
-        Ok((total_size, total_size - meta_start_off.unwrap_or(total_size), boot_comp.len() as u64, boot_bytes.len() as u64, blob_uncomp_size))
+        Ok((total_size, total_size - meta_start_off.unwrap_or(total_size), boot_comp.len() as u64, boot_bytes.len() as u64, blob_uncomp_size, unpacked_bytes))
     })();
 
-    let (total_size, toc_size_bytes, boot_comp_bytes, boot_uncomp_bytes, blob_data_bytes) = match pack_res {
+    let (total_size, toc_size_bytes, boot_comp_bytes, boot_uncomp_bytes, blob_data_bytes, unpacked_bytes) = match pack_res {
         Ok(v) => v,
         Err(e) => {
             let sink_failed = cw.sink_io_failed;
@@ -1764,6 +1964,25 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
             return Err(PackError::err(if direct_upload && sink_failed { 75 } else { 1 }, e));
         }
     };
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let meta = PackMeta {
+        format: "rafs",
+        compressor: args.compressor.as_str(),
+        size_bytes: total_size,
+        unpacked_bytes,
+        toc_size_bytes,
+        toc_fetch_hint_bytes: toc_size_bytes + BLOCK_SIZE as u64,
+        boot_compressed_bytes: boot_comp_bytes,
+        boot_uncompressed_bytes: boot_uncomp_bytes,
+        blob_data_bytes,
+        boot_hot_bytes,
+        pack_ms: elapsed_ms,
+    };
+    // Populate meta_slot before dropping the sink so pipe readers see metadata at EOF.
+    if let Some(slot) = &meta_slot {
+        *slot.lock().unwrap() = Some(meta.clone());
+    }
 
     match cw.inner {
         PackSink::Http(w) => match w.finish() {
@@ -1782,27 +2001,15 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
                 })?;
             }
         }
-        PackSink::Stdout(_) => {}
+        PackSink::Stdout(_) | PackSink::Boxed(_) => {}
     }
 
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
-    let meta = PackMeta {
-        format: "rafs",
-        compressor: args.compressor.as_str(),
-        size_bytes: total_size,
-        toc_size_bytes,
-        toc_fetch_hint_bytes: toc_size_bytes + BLOCK_SIZE as u64,
-        boot_compressed_bytes: boot_comp_bytes,
-        boot_uncompressed_bytes: boot_uncomp_bytes,
-        blob_data_bytes,
-        boot_hot_bytes,
-        pack_ms: elapsed_ms,
-    };
     let meta_json = serde_json::to_string(&meta).map_err(|e| PackError::err(1, format!("serialize meta JSON: {e}")))?;
     if !args.meta_out.trim().is_empty() {
         write_atomic(&args.meta_out, meta_json.as_bytes(), None).map_err(|e| PackError::err(1, e))?;
     }
 
+    let mut local_key: Option<String> = None;
     if let Some(ref mut c) = direct_guard {
         let fin_body = serde_json::json!({
             "sizeBytes": total_size, "localFlushed": true, "key": c.data_key, "tocSizeBytes": toc_size_bytes,
@@ -1819,6 +2026,7 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
                 let _ = writeln!(f, "{}", c.data_key);
             }
         }
+        local_key = Some(c.data_key.clone());
     }
 
     eprintln!(
@@ -1826,8 +2034,8 @@ pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
         if direct_upload { "rust_direct" } else { "rust" },
         meta.compressor, threads, total_size, toc_size_bytes, boot_uncomp_bytes, boot_hot_bytes, prefix_display
     );
-    if !to_stdout && !direct_upload {
+    if !to_stdout && !direct_upload && !has_custom {
         println!("{meta_json}");
     }
-    Ok(())
+    Ok(PackResult { meta, local_key })
 }

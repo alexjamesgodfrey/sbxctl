@@ -18,7 +18,6 @@
  * `sbx up` and removed on `sbx rm`. sbxctl itself does not depend on Alchemy.
  */
 import { createHash } from "node:crypto"
-import { readFileSync } from "node:fs"
 import * as AWS from "@alchemy.run/aws"
 import * as Kubernetes from "@alchemy.run/kubernetes"
 import * as Alchemy from "alchemy"
@@ -30,7 +29,6 @@ import * as Layer from "effect/Layer"
 import * as Redacted from "effect/Redacted"
 import { generateSelfSignedCa, x509SubjectHash } from "../../src/providers/nitro/x509.ts"
 import {
-  SNAPSHOT_PROXY_IMAGE,
   buildBlobCachePolicySpec,
   buildDaemonCommand,
   buildNodePools,
@@ -108,7 +106,6 @@ const EgressCaProvider = () =>
     list: () => Effect.succeed([]),
   })
 
-const readGuestScript = (name: string) => readFileSync(new URL(`../../src/providers/nitro/guest/${name}`, import.meta.url), "utf8")
 const sha256Short = (...parts: string[]) => {
   const h = createHash("sha256")
   for (const [i, p] of parts.entries()) {
@@ -491,10 +488,10 @@ export default Alchemy.Stack(
       subjects: [{ kind: "ServiceAccount", name: `${prefix}-snapshot`, namespace: systemNamespace }],
     })
 
-    // Shared per-node snapshot proxy DaemonSet (Python stdlib on python:3.12-slim-trixie).
-    const sbxDaemonLibPy = readGuestScript("sbx_daemon_lib.py")
-    const snapshotDaemonPy = readGuestScript("snapshot-daemon.py")
+    // Shared per-node snapshot proxy DaemonSet (Rust sbx-node-daemon).
     const snapshotProxyName = `${prefix}-snapshot-proxy`
+    // Versioned ConfigMap name so OnDelete Python pods keep their scripts across restarts during upgrades.
+    const snapshotProxyConfigName = `${snapshotProxyName}-cfg-v2`
     const snapshotProxyConfigJson = JSON.stringify({
       listen: "0.0.0.0",
       port: 8080,
@@ -512,18 +509,16 @@ export default Alchemy.Stack(
       state_file: "/run/sbx-proxy-state/sessions.enc",
       region,
     })
-    const snapshotProxyHash = Output.map(snapshotPodIdentity.associationId, (assocId) =>
-      sha256Short(sbxDaemonLibPy, snapshotDaemonPy, snapshotProxyConfigJson, assocId),
+    const snapshotProxyHash = Output.all([daemonImage, snapshotPodIdentity.associationId]).apply(([img, assocId]) =>
+      sha256Short(img, snapshotProxyConfigJson, assocId),
     )
     const { nodeSelector: snapNodeSel, securityContext: snapPodSec, roleLabel: snapshotProxyLabels } = daemonBasePodSpec("snapshot-proxy")
 
-    yield* manifest("SnapshotProxyConfig", {
+    yield* manifest("SnapshotProxyConfigV2", {
       apiVersion: "v1",
       kind: "ConfigMap",
-      metadata: { name: snapshotProxyName, namespace: systemNamespace, labels: systemLabels },
+      metadata: { name: snapshotProxyConfigName, namespace: systemNamespace, labels: systemLabels },
       data: {
-        "sbx_daemon_lib.py": sbxDaemonLibPy,
-        "snapshot-daemon.py": snapshotDaemonPy,
         "config.json": snapshotProxyConfigJson,
       },
     })
@@ -561,7 +556,7 @@ export default Alchemy.Stack(
             containers: [
               {
                 name: "snapshot-proxy",
-                image: SNAPSHOT_PROXY_IMAGE, // public.ecr.aws/docker/library/python:3.12-slim-trixie
+                image: daemonImage,
                 command: buildDaemonCommand("snapshot-proxy"),
                 env: [
                   { name: "NODE_NAME", valueFrom: { fieldRef: { fieldPath: "spec.nodeName" } } },
@@ -577,11 +572,11 @@ export default Alchemy.Stack(
                   { name: "state", mountPath: "/run/sbx-proxy-state" },
                   { name: "tmp", mountPath: "/tmp" },
                 ],
-                resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "2Gi" } },
+                resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "1536Mi" } },
               },
             ],
             volumes: [
-              { name: "config", configMap: { name: snapshotProxyName, defaultMode: 0o644 } },
+              { name: "config", configMap: { name: snapshotProxyConfigName, defaultMode: 0o644 } },
               { name: "auth", secret: { secretName: `${prefix}-snapshot-proxy-auth`, defaultMode: 0o440 } },
               ...(cacheMaxGb > 0 ? [{ name: "cache-auth", secret: { secretName: `${prefix}-blob-cache-auth`, defaultMode: 0o440 } }] : []),
               { name: "state", emptyDir: { medium: "Memory", sizeLimit: "32Mi" } },

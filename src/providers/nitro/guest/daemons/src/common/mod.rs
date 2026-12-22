@@ -1,4 +1,7 @@
+pub mod checkpoint;
 pub mod http;
+pub mod k8s_watch;
+pub mod sigv4;
 
 use aws_lc_rs::{hmac, rand::{SecureRandom, SystemRandom}};
 use serde::de::DeserializeOwned;
@@ -226,8 +229,11 @@ pub fn run_tokio<F: Future<Output = Result<(), String>>>(thread_name: &str, fut:
 }
 
 pub fn bind_tcp_listener(host: &str, port: u16) -> Result<(TcpListener, SocketAddr), String> {
-    let addr: SocketAddr = format!("{host}:{port}")
-        .parse()
+    let clean_ip = host.trim_matches(|c| c == '[' || c == ']');
+    let addr: SocketAddr = clean_ip
+        .parse::<IpAddr>()
+        .map(|ip| SocketAddr::new(ip, port))
+        .or_else(|_| format!("{host}:{port}").parse())
         .map_err(|e| format!("invalid bind address {host}:{port}: {e}"))?;
     let std_sock = if port > 0 {
         let domain = if addr.is_ipv6() { socket2::Domain::IPV6 } else { socket2::Domain::IPV4 };

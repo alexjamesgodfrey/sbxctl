@@ -23,8 +23,8 @@ import { ssh } from "../src/plugins/ssh/index.ts"
 import { createAwsServices, generateEphemeralCa } from "../src/providers/nitro/aws.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
-import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
-import { RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
+import { dockerfileOf, imageHasCurrentNfsAbi, imageHash, imageTagFor, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, SBX_NFS_ABI, SBX_NFS_IMAGE_STEP, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
+import { NFS_ABI, RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import { BASE_SNAPSHOT_ANN, NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
 import { collectProxyPodsByNode, projectPod } from "../src/providers/nitro/scheduling.ts"
@@ -255,8 +255,13 @@ describe("a sandbox on the cluster", () => {
     expect(envNames).toEqual(["SBX_AGENT_TOKEN_HASH", "SBX_RUNTIME_DIR"])
     const rtName = fake.names("configmap").find((n) => n.startsWith("sbx-runtime-"))!
     expect(rtName).toBeTruthy()
-    expect(fake.the("configmap", rtName)!.data["layer.py"]).toContain("plan_snapshot")
-    const launchShText = fake.the("configmap", rtName)!.data["launch.sh"]
+    const rtData = fake.the("configmap", rtName)!.data
+    expect(rtData["layer.py"]).toBeUndefined()
+    expect(rtData["launch-snapshot.sh"]).toBeUndefined()
+    for (const f of ["launch.sh", "launch-disk.sh", "launch-restore.sh", "agent.py"]) {
+      expect(rtData[f]).toBeTruthy()
+    }
+    const launchShText = rtData["launch.sh"]
     expect(launchShText).toContain('[ "$disk_mode" != "ephemeral" ] && sync')
     expect(launchShText).toMatch(/_sbx_http_health "\$\{snap_url\}\/health"[\s\S]*stop\.sh/)
     expect(fake.claims.at(-1)!.claim).toMatchObject({
@@ -1092,18 +1097,18 @@ describe("the engine on the nitro provider", () => {
   })
 })
 
-// ---------------------------------------------------------------- Python layer.py overlayfs, throwaways, plan & merge
+// ---------------------------------------------------------------- Rust sbx-nfs overlayfs, throwaways, plan & merge
 
-describe("layer.py helper", () => {
-  const LAYER_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "layer.py")
-  const hasPython = spawnSync("python3", ["--version"]).status === 0
-  const runPy = (args: string[]) => {
-    const out = spawnSync("python3", [LAYER_PY, ...args], { encoding: "utf8" })
-    if (out.status !== 0) throw new Error(`layer.py ${args[0]} failed (${out.status}): ${out.stderr}\n${out.stdout}`)
+describe("sbx-nfs layer helper", () => {
+  const { ensureSbxNfsBin } = require("./helpers/daemon-bin.ts") as typeof import("./helpers/daemon-bin.ts")
+  const NFS_BIN = ensureSbxNfsBin()
+  const runNfs = (args: string[]) => {
+    const out = spawnSync(NFS_BIN!, args, { encoding: "utf8" })
+    if (out.status !== 0) throw new Error(`sbx-nfs ${args[0]} failed (${out.status}): ${out.stderr}\n${out.stdout}`)
     return out.stdout.trim()
   }
 
-  test.skipIf(!hasPython)("excludes throwaways, triggers rebase on large deltas, and merges base + delta", () => {
+  test.skipIf(!NFS_BIN)("excludes throwaways, triggers rebase on large deltas, and merges base + delta", () => {
     const dir = mkdtempSync(join(tmpdir(), "sbx-layer-py-"))
     try {
       const disk = join(dir, "disk")
@@ -1128,29 +1133,29 @@ describe("layer.py helper", () => {
 
       // 1. Throwaways excluded from upper_bytes, user cache preserved; initial commit is base.
       writeFileSync(meta, "")
-      const p0 = JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
+      const p0 = JSON.parse(runNfs(["snapshot", "--plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
       expect(p0).toMatchObject({ kind: "base", reason: "initial", needs_merge: false, docker_mode: "none", upper_bytes: 125 })
 
       // 2. Docker present + matching digest -> docker_mode = "inherit" on small delta.
       writeFileSync(join(disk, "docker", "image.db"), "d1")
-      const digest = runPy(["docker-digest", join(disk, "docker")])
+      const digest = runNfs(["snapshot", "--docker-digest", join(disk, "docker")])
       expect(digest).toMatch(/^[0-9a-f]{64}$/)
       writeFileSync(meta, JSON.stringify({ has_base: true, base_bytes: 1000, has_docker: true, docker_digest: digest }))
-      const pDelta = JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
+      const pDelta = JSON.parse(runNfs(["snapshot", "--plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
       expect(pDelta).toMatchObject({ kind: "delta", reason: "delta", needs_merge: false, docker_mode: "inherit" })
 
       // Docker changed -> docker_mode = "new".
       writeFileSync(join(disk, "docker", "container.json"), "{}")
-      const pDockerChanged = JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
+      const pDockerChanged = JSON.parse(runNfs(["snapshot", "--plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
       expect(pDockerChanged).toMatchObject({ kind: "delta", docker_mode: "new" })
 
       // 3. Rebase triggers: large_delta (>= --rebase-delta-bytes) and large_delta_ratio (>= 50% of base_bytes).
       writeFileSync(meta, JSON.stringify({ has_base: true, base_bytes: 10000, has_docker: false }))
-      expect(JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "100", "--min-rebase-bytes", "50"]))).toMatchObject({
+      expect(JSON.parse(runNfs(["snapshot", "--plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "100", "--min-rebase-bytes", "50"]))).toMatchObject({
         kind: "base", reason: "large_delta", needs_merge: true,
       })
       writeFileSync(meta, JSON.stringify({ has_base: true, base_bytes: 200, has_docker: false }))
-      expect(JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))).toMatchObject({
+      expect(JSON.parse(runNfs(["snapshot", "--plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))).toMatchObject({
         kind: "base", reason: "large_delta_ratio", needs_merge: true,
       })
 
@@ -1179,7 +1184,7 @@ describe("layer.py helper", () => {
       const hasXattr = setXattr.status === 0
 
       const stage = join(dir, "stage")
-      runPy(["merge", "--disk", disk, "--dest", stage, "--opaque-xattr", "user.overlay.opaque", "--whiteout-xattr", "user.overlay.whiteout"])
+      runNfs(["snapshot", "--merge", "--disk", disk, "--dest", stage, "--opaque-xattr", "user.overlay.opaque", "--whiteout-xattr", "user.overlay.whiteout"])
       expect(readFileSync(join(stage, "upper", "etc", "conf"), "utf8")).toBe("v1")
       expect(readlinkSync(join(stage, "upper", "etc", "link"))).toBe("/etc/conf")
       if (hasXattr) expect(existsSync(join(stage, "upper", "opaq", "stale"))).toBe(false)
@@ -1795,6 +1800,10 @@ describe("guest boot speedups and reserve preemption", () => {
   })
 
   test("launch.sh --sync-ca surgically installs, rotates, and removes CA with openssl -CAfile and -CApath verification", () => {
+    const { ensureSbxNfsBin } = require("./helpers/daemon-bin.ts") as typeof import("./helpers/daemon-bin.ts")
+    const nfsBin = ensureSbxNfsBin()
+    if (!nfsBin) return
+    const env = { ...process.env, SBX_NFS_BIN: nfsBin }
     const dir = mkdtempSync(join(tmpdir(), "sbx-sync-ca-"))
     try {
       const root = join(dir, "root")
@@ -1817,19 +1826,19 @@ describe("guest boot speedups and reserve preemption", () => {
       const leaf2 = signLeaf(ca2, "c2")
       const launchPath = resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh")
 
-      const r1 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "c1-ca.crt")], { encoding: "utf8" })
+      const r1 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "c1-ca.crt")], { encoding: "utf8", env })
       expect(r1.status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf1], { encoding: "utf8" }).status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CApath", join(root, "etc/ssl/certs"), leaf1], { encoding: "utf8" }).status).toBe(0)
 
-      const r2 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "c2-ca.crt")], { encoding: "utf8" })
+      const r2 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "c2-ca.crt")], { encoding: "utf8", env })
       expect(r2.status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf2], { encoding: "utf8" }).status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CApath", join(root, "etc/ssl/certs"), leaf2], { encoding: "utf8" }).status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf1], { encoding: "utf8" }).status).not.toBe(0)
       expect(readFileSync(join(root, "etc/ssl/certs/ca-certificates.crt"), "utf8")).not.toContain(ca1.caCert.trim())
 
-      const r3 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "missing.crt")], { encoding: "utf8" })
+      const r3 = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "missing.crt")], { encoding: "utf8", env })
       expect(r3.status).toBe(0)
       expect(existsSync(join(root, "usr/local/share/ca-certificates/sbx-nitro-egress.crt"))).toBe(false)
       expect(existsSync(join(root, "etc/ssl/certs/sbx-nitro-egress.pem"))).toBe(false)
@@ -1837,7 +1846,7 @@ describe("guest boot speedups and reserve preemption", () => {
       expect(readFileSync(join(root, "etc/ssl/certs/ca-certificates.crt"), "utf8")).toContain(baseCa.caCert.trim())
 
       writeFileSync(join(dir, "multi-ca.crt"), `${ca1.caCert.trim()}\n${ca2.caCert.trim()}\n`)
-      const rMulti = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "multi-ca.crt")], { encoding: "utf8" })
+      const rMulti = spawnSync("bash", [launchPath, "--sync-ca", root, join(dir, "multi-ca.crt")], { encoding: "utf8", env })
       expect(rMulti.status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf1], { encoding: "utf8" }).status).toBe(0)
       expect(spawnSync("openssl", ["verify", "-CAfile", join(root, "etc/ssl/certs/ca-certificates.crt"), leaf2], { encoding: "utf8" }).status).toBe(0)
@@ -2520,7 +2529,10 @@ EOF
     }
   })
 
-  test("launch.sh --restore uses zero-Python curl cache fast path on hit and falls back to layer.py on cache miss", async () => {
+  test("launch.sh --restore delegates to sbx-nfs restore with 503/ECONNREFUSED retry, cache hit, and proxy fallback on cache miss", async () => {
+    const { ensureSbxNfsBin } = require("./helpers/daemon-bin.ts") as typeof import("./helpers/daemon-bin.ts")
+    const nfsBin = ensureSbxNfsBin()
+    if (!nfsBin) return
     const dir = mkdtempSync(join(tmpdir(), "sbx-fast-restore-"))
     const launchPath = resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh")
     try {
@@ -2535,19 +2547,13 @@ EOF
       }
       const baseBlob = mkArchive("base", "upper", "base.txt", "base-v1\n")
       const deltaBlob = mkArchive("delta", "upper", "delta.txt", "delta-v2\n")
-      const fallbackLog = join(dir, "fallback.log")
-      const fakeLayerPy = join(dir, "layer.py")
-      writeFileSync(
-        fakeLayerPy,
-        `import os, sys\nopen(${JSON.stringify(fallbackLog)}, "a").write("called\\n")\ndisk = sys.argv[sys.argv.index("--disk") + 1]\nos.makedirs(os.path.join(disk, "upper"), exist_ok=True)\nos.makedirs(os.path.join(disk, "base", "upper"), exist_ok=True)\nopen(os.path.join(disk, "upper", "fallback.txt"), "w").write("from-layer-py\\n")\n`,
-      )
 
       const restoreJson = join(dir, "restore.json")
       const tokenFile = join(dir, "token")
       writeFileSync(restoreJson, JSON.stringify({ base: { compression: "zstd" }, delta: { compression: "zstd" } }))
       writeFileSync(tokenFile, "tok123")
 
-      // Reserve an ephemeral port, close it so the initial curls get ECONNREFUSED ("000"),
+      // Reserve an ephemeral port, close it so initial connects get ECONNREFUSED,
       // then start the server returning one 503 before 200 to test both retry paths.
       const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("init") })
       const port = probe.port!
@@ -2568,20 +2574,22 @@ EOF
               if (part === "base") {
                 baseCalls += 1
                 if (baseCalls === 1) return new Response("warming", { status: 503 })
-                return Response.json({ part: "base", compression: "zstd", sizeBytes: baseBlob.length, url: "http://unused", cacheUrl: `${origin}/cache/base.tar.zst` })
+                return Response.json({ part: "base", compression: "zstd", sizeBytes: baseBlob.length, url: `${origin}/s3/base.tar.zst`, cacheUrl: `${origin}/cache/base.tar.zst` })
               }
               if (part === "delta") {
-                return Response.json({ part: "delta", compression: "zstd", sizeBytes: deltaBlob.length, url: "http://unused", cacheUrl: `${origin}/cache/delta.tar.zst` })
+                return Response.json({ part: "delta", compression: "zstd", sizeBytes: deltaBlob.length, url: `${origin}/s3/delta.tar.zst`, cacheUrl: `${origin}/cache/delta.tar.zst` })
               }
             }
             if (url.pathname === "/cache/base.tar.zst") return new Response(baseBlob)
             if (url.pathname === "/cache/delta.tar.zst") return missDelta ? new Response("miss", { status: 404 }) : new Response(deltaBlob)
+            if (url.pathname === "/s3/base.tar.zst") return new Response(baseBlob)
+            if (url.pathname === "/s3/delta.tar.zst") return new Response(deltaBlob)
             return new Response("not found", { status: 404 })
           },
         })
 
       const disk1 = join(dir, "disk1")
-      const hitProc = Bun.spawn(["bash", launchPath, "--restore", disk1, restoreJson, `http://127.0.0.1:${port}`, tokenFile, fakeLayerPy], {
+      const hitProc = Bun.spawn(["bash", launchPath, "--restore", disk1, restoreJson, `http://127.0.0.1:${port}`, tokenFile, nfsBin], {
         stderr: "pipe",
         stdout: "pipe",
       })
@@ -2592,22 +2600,22 @@ EOF
         const [hitCode, hitStderr] = await Promise.all([hitProc.exited, new Response(hitProc.stderr).text()])
         expect({ status: hitCode, stderr: hitStderr }).toMatchObject({ status: 0 })
         expect(baseCalls).toBeGreaterThanOrEqual(2)
-        expect(hitStderr).toContain("fast=1")
+        expect(hitStderr).toContain("mode=cache")
         expect(readFileSync(join(disk1, "base/upper/base.txt"), "utf8")).toBe("base-v1\n")
         expect(readFileSync(join(disk1, "upper/delta.txt"), "utf8")).toBe("delta-v2\n")
-        expect(existsSync(fallbackLog)).toBe(false)
 
         missDelta = true
         const disk2 = join(dir, "disk2")
-        const missProc = Bun.spawn(["bash", launchPath, "--restore", disk2, restoreJson, `http://127.0.0.1:${server.port}`, tokenFile, fakeLayerPy], {
+        const missProc = Bun.spawn(["bash", launchPath, "--restore", disk2, restoreJson, `http://127.0.0.1:${server.port}`, tokenFile, nfsBin], {
           stderr: "pipe",
           stdout: "pipe",
         })
-        const missCode = await missProc.exited
-        expect(missCode).toBe(0)
-        expect(existsSync(join(disk2, "base/upper/base.txt"))).toBe(false)
-        expect(existsSync(fallbackLog)).toBe(true)
-        expect(readFileSync(join(disk2, "upper/fallback.txt"), "utf8")).toBe("from-layer-py\n")
+        const [missCode, missStderr] = await Promise.all([missProc.exited, new Response(missProc.stderr).text()])
+        expect({ missCode, missStderr }).toMatchObject({ missCode: 0 })
+        expect(missStderr).toContain("part=base mode=cache")
+        expect(missStderr).toContain("part=delta mode=presigned_single")
+        expect(readFileSync(join(disk2, "base/upper/base.txt"), "utf8")).toBe("base-v1\n")
+        expect(readFileSync(join(disk2, "upper/delta.txt"), "utf8")).toBe("delta-v2\n")
       } finally {
         server.stop(true)
       }
@@ -2671,7 +2679,6 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
       const standbyRoot = join(dir, "s-root")
       mkdirSync(standbyRun, { recursive: true })
       stageGuestRuntime(standbyBin, ["launch.sh"])
-      writeFileSync(join(standbyBin, "layer.py"), "# stub layer.py\n")
 
       const t0 = performance.now()
       const standbyProc = Bun.spawn(["bash", launchPath, "--standby", "60", "1"], {
@@ -2823,8 +2830,11 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
           }),
         )
 
+        const { ensureSbxNfsBin } = require("./helpers/daemon-bin.ts") as typeof import("./helpers/daemon-bin.ts")
+        const nfsBin = ensureSbxNfsBin()
+        if (!nfsBin) return
         const hitDisk = join(dir, "disk-hit")
-        const pHit = Bun.spawn(["bash", launchPath, "--restore", hitDisk, restoreJson, "", tok, "/nonexistent/layer.py", directJson], {
+        const pHit = Bun.spawn(["bash", launchPath, "--restore", hitDisk, restoreJson, "", tok, nfsBin, directJson], {
           env: { ...process.env, SBX_RUN_DIR: join(dir, "no-standby-run") },
           stderr: "pipe",
           stdout: "pipe",
@@ -2836,10 +2846,10 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
         expect(readFileSync(join(hitDisk, "base/upper/base.txt"), "utf8")).toBe("direct-base\n")
         expect(readFileSync(join(hitDisk, "upper/delta.txt"), "utf8")).toBe("direct-delta\n")
 
-        // Mixed cache hit/miss on non-standby run: 105MB-like base stays in cache while small delta falls back to direct_s3.
+        // Mixed cache hit/miss on non-standby run: base stays in cache while delta falls back to direct S3.
         deltaCacheMiss = true
         const mixedDisk = join(dir, "disk-mixed")
-        const pMixed = Bun.spawn(["bash", launchPath, "--restore", mixedDisk, restoreJson, "http://127.0.0.1:9", tok, "/nonexistent/layer.py", directJson], {
+        const pMixed = Bun.spawn(["bash", launchPath, "--restore", mixedDisk, restoreJson, "http://127.0.0.1:9", tok, nfsBin, directJson], {
           env: { ...process.env, SBX_RUN_DIR: join(dir, "no-standby-run-2") },
           stderr: "pipe",
           stdout: "pipe",
@@ -2847,7 +2857,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
         const [cMixed, eMixed] = await Promise.all([pMixed.exited, new Response(pMixed.stderr).text()])
         expect({ cMixed, eMixed }).toMatchObject({ cMixed: 0 })
         expect(eMixed).toContain("part=base mode=cache")
-        expect(eMixed).toContain("part=delta mode=direct_s3")
+        expect(eMixed).toContain("part=delta mode=direct_single")
         expect(s3Hits).toBe(1)
         expect(readFileSync(join(mixedDisk, "base/upper/base.txt"), "utf8")).toBe("direct-base\n")
         expect(readFileSync(join(mixedDisk, "upper/delta.txt"), "utf8")).toBe("direct-delta\n")
@@ -2859,14 +2869,14 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
         baseCacheMiss = true
         deltaCacheMiss = true
         const missDisk = join(dir, "disk-miss")
-        const pMiss = Bun.spawn(["bash", launchPath, "--restore", missDisk, restoreJson, "", tok, "/nonexistent/layer.py", directJson], {
+        const pMiss = Bun.spawn(["bash", launchPath, "--restore", missDisk, restoreJson, "", tok, nfsBin, directJson], {
           env: { ...process.env, SBX_RUN_DIR: cRun },
           stderr: "pipe",
           stdout: "pipe",
         })
         const [cMiss, eMiss] = await Promise.all([pMiss.exited, new Response(pMiss.stderr).text()])
         expect({ cMiss, eMiss }).toMatchObject({ cMiss: 0 })
-        expect(eMiss).toContain("mode=direct_s3")
+        expect(eMiss).toContain("mode=direct_single")
         expect(s3Hits).toBe(2)
         expect(readFileSync(join(missDisk, "base/upper/base.txt"), "utf8")).toBe("direct-base\n")
         expect(readFileSync(join(missDisk, "upper/delta.txt"), "utf8")).toBe("direct-delta\n")
@@ -3112,6 +3122,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
                   compression: "zstd",
                   dataKey: "snapshots/snap-wake1.tar.zst",
                   sizeBytes: 1234,
+                  nfsAbi: SBX_NFS_ABI,
                   sandbox: "sbx-api",
                   createdAt: new Date().toISOString(),
                 }),
@@ -3649,10 +3660,10 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       const initSnapId = "sbx-rb-init-1"
       const crossBaseId = "sbx-rb-base-2"
       const manifests = new Map<string, any>([
-        [initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, createdAt: "2026-12-09T00:00:00Z" }],
-        [snapId, { version: 2, id: snapId, kind: "delta", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-delta-2.tar.zst", compression: "zstd", sizeBytes: 2048, base: { id: "sbx-rb-base-1", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192 }, createdAt: "2026-12-09T00:00:00Z" }],
-        [crossBaseId, { version: 2, id: crossBaseId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-2.tar.zst", compression: "zstd", sizeBytes: 8192, createdAt: "2026-12-09T00:00:00Z" }],
-        ["snap-wrong-arch", { version: 2, id: "snap-wrong-arch", kind: "base", image: h.imgUri, arch: "amd64", dataKey: "snapshots/amd64.tar.zst", compression: "zstd", sizeBytes: 1024, createdAt: "2026-12-09T00:00:00Z" }],
+        [initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }],
+        [snapId, { version: 2, id: snapId, kind: "delta", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-delta-2.tar.zst", compression: "zstd", sizeBytes: 2048, nfsAbi: SBX_NFS_ABI, base: { id: "sbx-rb-base-1", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192 }, createdAt: "2026-12-09T00:00:00Z" }],
+        [crossBaseId, { version: 2, id: crossBaseId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-2.tar.zst", compression: "zstd", sizeBytes: 8192, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }],
+        ["snap-wrong-arch", { version: 2, id: "snap-wrong-arch", kind: "base", image: h.imgUri, arch: "amd64", dataKey: "snapshots/amd64.tar.zst", compression: "zstd", sizeBytes: 1024, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }],
       ])
       const origFetch = h.transport.fetch!
       const transport: NitroTransport = {
@@ -3669,7 +3680,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       await Effect.runPromise(service.validateRestoreSnapshot!(s3SnapshotId(initSnapId)))
       manifests.delete(initSnapId)
       expect(Exit.isFailure(await Effect.runPromiseExit(service.validateRestoreSnapshot!(s3SnapshotId(initSnapId))))).toBe(true)
-      manifests.set(initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, createdAt: "2026-12-09T00:00:00Z" })
+      manifests.set(initSnapId, { version: 2, id: initSnapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-base-1.tar.zst", compression: "zstd", sizeBytes: 8192, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" })
       expect(Exit.isFailure(await Effect.runPromiseExit(service.validateRestoreSnapshot!(diskSnapshotId("sbx-old-disk"))))).toBe(true)
 
       const inst = await Effect.runPromise(service.create(pr5Req(h, "sbx-rb-fast", "H4sIAAAAAAAA/init", { image: { snapshot: s3SnapshotId(initSnapId) } }), { announceBuild: () => {} }))
@@ -3762,7 +3773,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       } as SharedProxyClient
 
       const restoreSnapId = "snap-cs-restore-1"
-      const restoreManifest = { version: 2, kind: "delta", id: restoreSnapId, image: h.imgUri, arch: "arm64", compression: "zstd", dataKey: "snapshots/cs-delta.tar.zst", sizeBytes: 1024, base: { id: "base-cs-1", dataKey: "snapshots/cs-base.tar.zst", compression: "zstd", sizeBytes: 4096 }, createdAt: new Date().toISOString() }
+      const restoreManifest = { version: 2, kind: "delta", id: restoreSnapId, image: h.imgUri, arch: "arm64", compression: "zstd", dataKey: "snapshots/cs-delta.tar.zst", sizeBytes: 1024, nfsAbi: SBX_NFS_ABI, base: { id: "base-cs-1", dataKey: "snapshots/cs-base.tar.zst", compression: "zstd", sizeBytes: 4096 }, createdAt: new Date().toISOString() }
       const origFetch = h.transport.fetch!
       const service = await provideSvc(h, {
         ...h.transport, sharedProxyClient: wrappedProxyClient, agentClient: realClient,
@@ -3826,11 +3837,11 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     }
   })
 
-  test("PR #100 fixes: RUNTIME_CFG_HASH covers all 6 scripts, rollbackInPlace CA guard + best-effort deleteSession, doctor 403 vs 404 & proxy checks", async () => {
+  test("PR #100 fixes: RUNTIME_CFG_HASH covers all 4 scripts, rollbackInPlace CA guard + best-effort deleteSession, doctor 403 vs 404 & proxy checks", async () => {
     const guestDir = join(import.meta.dir, "..", "src", "providers", "nitro", "guest")
     const expectedHash = createHash("sha256")
       .update(
-        ["launch.sh", "launch-disk.sh", "launch-snapshot.sh", "launch-restore.sh", "layer.py", "agent.py"]
+        ["launch.sh", "launch-disk.sh", "launch-restore.sh", "agent.py"]
           .map((f) => readFileSync(join(guestDir, f), "utf8"))
           .join("\0"),
       )
@@ -3958,7 +3969,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     const h = await makePr5Harness({ sharedNamespace: "sbx-system" })
     try {
       const snapId = "snap-rb-pr100"
-      const manifest = { version: 2, id: snapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-pr100.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z" }
+      const manifest = { version: 2, id: snapId, kind: "base", image: h.imgUri, arch: "arm64", dataKey: "snapshots/rb-pr100.tar.zst", compression: "zstd", sizeBytes: 4096, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }
       const origFetch = h.transport.fetch!
       let failDeleteSessionOnce = false
       const baseProxy = h.transport.sharedProxyClient!
@@ -4022,7 +4033,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
     try {
       const snapId = "snap-rb-cert-pin"
       const expectedCert = "ab".repeat(32)
-      const manifest = { version: 2, id: snapId, kind: "base", image: hPin.imgUri, arch: "arm64", dataKey: "snapshots/rb-pin.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z" }
+      const manifest = { version: 2, id: snapId, kind: "base", image: hPin.imgUri, arch: "arm64", dataKey: "snapshots/rb-pin.tar.zst", compression: "zstd", sizeBytes: 4096, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z" }
       const origFetchPin = hPin.transport.fetch!
       const seenTargets: AgentTarget[] = []
       const baseAgent = hPin.transport.agentClient!
@@ -4286,7 +4297,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       const peerKey = "snapshots/preview-base.tar.zst"
       const baseManifest = {
         version: 2, id: baseSnapId, kind: "base", image: h.imgUri, arch: "arm64",
-        dataKey: peerKey, compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-09T00:00:00Z",
+        dataKey: peerKey, compression: "zstd", sizeBytes: 4096, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-09T00:00:00Z",
       }
       const edgeCa = generateEphemeralCa("preview-edge-ca")
       const previewSecrets = new Map<string, Record<string, string>>([
@@ -4485,6 +4496,128 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       expect([...fakeDed.sessions.values()].some((s) => s.target.podName === "sbx-previews-snapshot-proxy-node-1")).toBe(true)
       expect([...fakeDed.sessions.values()].some((s) => s.target.podName === "sbx-snapshot-proxy-node-1")).toBe(false)
       await Effect.runPromise(dedInst.terminate)
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  test("rolling upgrade: derives SBX_NFS_IMAGE_STEP only when S3 manifest or legacy PVC lacks current nfsAbi", async () => {
+    const { fake, service } = await makeService()
+    const bucket = fake.s3Buckets.get("sbx-snapshots-123456789012-us-west-2")!
+    const oldImg = "123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:pre-v2"
+    bucket.set("snapshots/old-s3.json", JSON.stringify({
+      version: 2, kind: "base", id: "old-s3", image: oldImg, arch: "arm64",
+      compression: "zstd", dataKey: "snapshots/old-s3.tar.zst", sizeBytes: 12, createdAt: "2026-12-01T00:00:00Z",
+    }))
+    bucket.set("snapshots/cur-s3.json", JSON.stringify({
+      version: 2, kind: "base", id: "cur-s3", image: oldImg, arch: "arm64",
+      compression: "zstd", dataKey: "snapshots/cur-s3.tar.zst", sizeBytes: 12, nfsAbi: SBX_NFS_ABI, createdAt: "2026-12-01T00:00:00Z",
+    }))
+
+    // S3 manifest with current nfsAbi builds nothing.
+    const curWoken = await create(service, { name: "sbx-cur-s3", image: { snapshot: s3SnapshotId("cur-s3") } })
+    expect(fake.dockerBuilds).toHaveLength(0)
+    expect(fake.the("pod", "sbx-cur-s3")!.spec.containers[0].image).toBe(oldImg)
+    await run(curWoken.terminate)
+
+    // Pre-upgrade S3 manifest without nfsAbi derives SBX_NFS_IMAGE_STEP.
+    const oldWoken = await create(service, { name: "sbx-old-s3", image: { snapshot: s3SnapshotId("old-s3") } })
+    expect(fake.dockerBuilds).toHaveLength(1)
+    expect(fake.dockerBuilds[0]!.dockerfile).toContain(SBX_NFS_IMAGE_STEP.commands[0]!.slice(0, 24))
+    expect(fake.the("pod", "sbx-old-s3")!.spec.containers[0].image).not.toBe(oldImg)
+    await run(oldWoken.terminate)
+
+    // Legacy PVC annotated with current NFS_ABI builds nothing.
+    fake.objects.set("pvc/sbx/sbx-cur-pvc", {
+      kind: "PersistentVolumeClaim",
+      metadata: { name: "sbx-cur-pvc", namespace: "sbx", annotations: { "sbxctl.dev/image": oldImg, "sbxctl.dev/arch": "arm64", [NFS_ABI]: SBX_NFS_ABI } },
+      spec: {},
+    })
+    const curPvcWoken = await create(service, { name: "sbx-cur-pvc", image: { snapshot: diskSnapshotId("sbx-cur-pvc") } })
+    expect(fake.dockerBuilds).toHaveLength(1)
+    await run(curPvcWoken.terminate)
+
+    // Legacy PVC without NFS_ABI derives SBX_NFS_IMAGE_STEP (unique base URI so a new build runs).
+    const oldPvcImg = "123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:pre-v2-pvc"
+    fake.objects.set("pvc/sbx/sbx-old-pvc", {
+      kind: "PersistentVolumeClaim",
+      metadata: { name: "sbx-old-pvc", namespace: "sbx", annotations: { "sbxctl.dev/image": oldPvcImg, "sbxctl.dev/arch": "arm64" } },
+      spec: {},
+    })
+    const oldPvcWoken = await create(service, { name: "sbx-old-pvc", image: { snapshot: diskSnapshotId("sbx-old-pvc") } })
+    expect(fake.dockerBuilds).toHaveLength(2)
+    expect(fake.the("pod", "sbx-old-pvc")!.spec.containers[0].image).not.toBe(oldPvcImg)
+    await run(oldPvcWoken.terminate)
+
+    // Image tag encoding prevents I0 -> I1 -> I2 rebuild loops when an unrolled Python daemon omits nfsAbi.
+    const taggedSpec = { base: oldImg, prebuilt: oldImg, steps: [SBX_NFS_IMAGE_STEP] }
+    const taggedName = imageTagFor(taggedSpec, "linux/arm64")
+    expect(taggedName).toStartWith(`sbx-${SBX_NFS_ABI}-`)
+    const taggedUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:${taggedName}`
+    expect(imageHasCurrentNfsAbi(taggedUri)).toBe(true)
+    expect(imageHasCurrentNfsAbi(`${taggedUri}@sha256:${"a".repeat(64)}`)).toBe(true)
+    expect(imageHasCurrentNfsAbi(oldImg)).toBe(false)
+    bucket.set("snapshots/v2-no-field.json", JSON.stringify({
+      version: 2, kind: "base", id: "v2-no-field", image: taggedUri, arch: "arm64",
+      compression: "zstd", dataKey: "snapshots/v2-no-field.tar.zst", sizeBytes: 12, createdAt: "2026-12-01T00:00:00Z",
+    }))
+    const v2NoFieldWoken = await create(service, { name: "sbx-v2-nofield", image: { snapshot: s3SnapshotId("v2-no-field") } })
+    expect(fake.dockerBuilds).toHaveLength(2)
+    expect(fake.the("pod", "sbx-v2-nofield")!.spec.containers[0].image).toBe(taggedUri)
+    await run(v2NoFieldWoken.terminate)
+  })
+
+  test("rolling upgrade: rollbackInPlace and prepare() return null for pre-PR-#189 v1 pods lacking NFS_ABI", async () => {
+    const h = await makePr5Harness({ sharedNamespace: "sbx-system" })
+    try {
+      const snapId = "snap-v1-guard"
+      const v1Img = "123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-legacyv1"
+      const manifest = { version: 2, id: snapId, kind: "base", image: v1Img, arch: "arm64", dataKey: "snapshots/v1-guard.tar.zst", compression: "zstd", sizeBytes: 4096, createdAt: "2026-12-01T00:00:00Z" }
+      const origFetch = h.transport.fetch!
+      const svc = await provideSvc(h, {
+        ...h.transport,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetch(url, init),
+      })
+      const podName = "sbx-v1-live"
+      const boot = "v1boot12"
+      h.srv.pods.set(podName, {
+        apiVersion: "v1",
+        kind: "Pod",
+        metadata: {
+          name: podName,
+          namespace: "sbx",
+          uid: "uid-v1-live",
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox", "sbxctl.dev/sandbox": podName, "sbxctl.dev/boot": boot },
+          annotations: { [AGENT_NONCE_ANN]: "nonce-v1", [SHARED_PROXY_ANN]: "1" },
+        },
+        spec: { nodeName: "node-w2", nodeSelector: { "kubernetes.io/arch": "arm64" }, containers: [{ name: "sandbox", image: v1Img }] },
+        status: { phase: "Running", podIP: "10.77.2.210", containerStatuses: [{ name: "sandbox", ready: true, state: { running: {} } }] },
+      })
+      const found = await Effect.runPromise(svc.find(`nitro:pod:${podName}:${boot}`))
+      expect(found).not.toBeNull()
+      expect(await Effect.runPromise(found!.rollbackInPlace!({ snapshotId: s3SnapshotId(snapId), spec: { env: {}, sidecars: [], egress: [] }, getCompactBundle: async () => "H4sIAAAAAAAA/v1" }))).toBeNull()
+      expect(h.proxyCalls.some((c) => c.op === "put" && c.target.port === 8081)).toBe(false)
+
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName })
+      const aws = createAwsServices(cfg, {
+        ...h.transport,
+        fetch: async (url, init) => url.includes(`snapshots/${snapId}.json`)
+          ? { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          : origFetch(url, init),
+      })
+      const cluster = createCluster(cfg, aws, createImageBuilder(cfg, aws, h.transport), h.transport)
+      const prepared = await cluster.prepare!({
+        name: podName,
+        currentInstanceId: `nitro:pod:${podName}:${boot}`,
+        baseSnapshotId: s3SnapshotId(snapId),
+        cpu: 2,
+        memoryMiB: 4096,
+        timeoutSeconds: 3600,
+        spec: { env: {}, sidecars: [], egress: [] },
+      }, () => {})
+      expect(prepared).toBeNull()
     } finally {
       h.cleanup()
     }

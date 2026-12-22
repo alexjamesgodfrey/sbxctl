@@ -15,9 +15,10 @@ import { AgentUnavailableError, derivePodAgentToken, type AgentTarget } from "./
 import type { AwsServices } from "./aws.ts"
 import { assembleClaimPayload, createBootStream, deliverWsClaim, type BootStream } from "./claim.ts"
 import { createDoctor } from "./doctor.ts"
-import type { ImageBuilder } from "./images.ts"
+import { imageHasCurrentNfsAbi, type ImageBuilder } from "./images.ts"
 import { createK8sClient, createKubeAuth, KubeStatusError, type WatchEvent } from "./k8s.ts"
-import { ARCH, BOOT, BOOTED, createPodBuilders, IMAGE, LEGACY_STANDBY_CFG_HASH, ROLE, RUNTIME_CFG_HASH, SANDBOX, STAGING_FOR, STANDBY_CFG } from "./pods.ts"
+import { SBX_NFS_ABI, SBX_NFS_IMAGE_STEP } from "./nfs-image.ts"
+import { ARCH, BOOT, BOOTED, createPodBuilders, IMAGE, LEGACY_STANDBY_CFG_HASH, NFS_ABI, ROLE, RUNTIME_CFG_HASH, SANDBOX, STAGING_FOR, STANDBY_CFG } from "./pods.ts"
 import { createRestoreHelpers, restoreBlobKeys, signBlobCacheUrl, type BlobCacheInfo, type DirectRestoreLayer } from "./restore.ts"
 import { createRollbackHandlers, podArchOf, podImageOf } from "./rollback.ts"
 import {
@@ -89,6 +90,7 @@ export interface Running {
   readonly baseSnapshotKey?: string
   readonly sharedProxy?: boolean
   readonly hasCustomSidecars?: boolean
+  readonly nfsAbi?: string
   readonly companions: ReadonlyArray<string>
   readonly legacyDisk?: string
   readonly bundleDelivered?: boolean
@@ -161,6 +163,7 @@ const podToRuntimeMeta = (podName: string, boot: string, found: KubeObject): Pod
   const sharedAnn = String(found.metadata?.annotations?.[SHARED_PROXY_ANN] ?? "")
   const sharedProxy = sharedAnn === "1" || sharedAnn === "companions"
   const hasCustomSidecars = sharedAnn === "companions"
+  const nfsAbi = typeof found.metadata?.annotations?.[NFS_ABI] === "string" && found.metadata.annotations[NFS_ABI] ? String(found.metadata.annotations[NFS_ABI]) : undefined
   return {
     podName,
     boot,
@@ -175,6 +178,7 @@ const podToRuntimeMeta = (podName: string, boot: string, found: KubeObject): Pod
     ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
     ...(sharedProxy ? { sharedProxy: true } : {}),
     ...(hasCustomSidecars ? { hasCustomSidecars: true } : {}),
+    ...(nfsAbi ? { nfsAbi } : {}),
   }
 }
 
@@ -518,8 +522,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     },
   ): Promise<{ readonly image: string; readonly arch: string; readonly restore?: SnapshotManifest }> => {
     const defaultArch = config.platform.split("/")[1]!
-    const ensureDerived = async (base: string, arch: string) => {
-      const derived = { base, prebuilt: base, steps: imgSpec.steps }
+    const ensureDerived = async (base: string, arch: string, steps = imgSpec.steps) => {
+      const derived = { base, prebuilt: base, steps }
       return (images.find ? await images.find(derived, `linux/${arch}`) : null) ?? (await images.ensure(derived, `linux/${arch}`, announce))
     }
     if (imgSpec.prebuilt) {
@@ -533,7 +537,10 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         : await aws.readSnapshotManifest(await (prefetched?.bucket ?? aws.snapshotBucket()), parsed.id)
       if (!manifest) throw fail(`prebuilt snapshot ${parsed.id} is gone from s3://${await (prefetched?.bucket ?? aws.snapshotBucket())}`)
       const arch = manifest.arch || defaultArch
-      return { image: imgSpec.steps.length ? await ensureDerived(manifest.image, arch) : manifest.image, arch, restore: manifest }
+      const hasCurrentNfsAbi = (imgUri: string, abi?: string | null) => abi === SBX_NFS_ABI || imageHasCurrentNfsAbi(imgUri)
+      const needsNfs = !hasCurrentNfsAbi(manifest.image, manifest.nfsAbi) && !imgSpec.steps.some((s) => s.id === SBX_NFS_IMAGE_STEP.id)
+      const steps = needsNfs ? [...imgSpec.steps, SBX_NFS_IMAGE_STEP] : imgSpec.steps
+      return { image: steps.length ? await ensureDerived(manifest.image, arch, steps) : manifest.image, arch, restore: manifest }
     }
     if (prefetched?.mainFind) {
       const found = await prefetched.mainFind
@@ -708,8 +715,17 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     if (curVolumes.some((v) => v?.persistentVolumeClaim?.claimName === legacyDiskName)) return null
     const snapManifest = snapManifestRes?.ok ? snapManifestRes.value : null
 
-    const image = curMeta?.image ?? podImageOf(curPodObj) ?? snapManifest?.image ?? ""
+    const curImage = curMeta?.image ?? podImageOf(curPodObj)
+    const image = curImage ?? snapManifest?.image ?? ""
     if (!image) return null
+    const curPodNfsAbi =
+      typeof curPodObj?.metadata?.annotations?.[NFS_ABI] === "string" && curPodObj.metadata.annotations[NFS_ABI]
+        ? String(curPodObj.metadata.annotations[NFS_ABI])
+        : undefined
+    const curNfsAbi = curImage
+      ? (curMeta?.nfsAbi ?? curPodNfsAbi)
+      : (curMeta?.nfsAbi ?? curPodNfsAbi ?? snapManifest?.nfsAbi)
+    if (curNfsAbi !== SBX_NFS_ABI && !imageHasCurrentNfsAbi(image)) return null
     const arch = curMeta?.arch ?? podArchOf(curPodObj) ?? snapManifest?.arch ?? defaultArch
     const baseSnapshotKey =
       curMeta?.baseSnapshotKey ??
@@ -1156,12 +1172,17 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     let restore: SnapshotManifest | undefined
     let legacyDisk: string | undefined
     if (!first) {
+      const ensureNfsDerived = async (baseImage: string, targetArch: string) => {
+        const derived = { base: baseImage, prebuilt: baseImage, steps: [SBX_NFS_IMAGE_STEP] }
+        return (images.find ? await images.find(derived, `linux/${targetArch}`) : null) ?? (await images.ensure(derived, `linux/${targetArch}`, announce))
+      }
       if (!parsedSnap) throw fail(`${request.image.snapshot} is not a snapshot of the nitro provider: wake this sandbox with the provider it was made with`)
       if (parsedSnap.kind === "s3") {
         const mRes = await snapManifestP!
         if (!mRes.ok) throw mRes.error
         if (!mRes.value) throw fail(`snapshot ${parsedSnap.id} of ${request.name} is gone from s3://${bucket}`)
         image = mRes.value.image; arch = mRes.value.arch || arch; restore = mRes.value
+        if (mRes.value.nfsAbi !== SBX_NFS_ABI && !imageHasCurrentNfsAbi(image)) image = await ensureNfsDerived(image, arch)
       } else {
         legacyDisk = parsedSnap.disk
         const claim = await get("pvc", legacyDisk)
@@ -1169,6 +1190,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         image = claim.metadata?.annotations?.[IMAGE] ?? ""
         if (!image) throw fail(`disk ${legacyDisk} does not say which image its sandbox runs`)
         arch = claim.metadata?.annotations?.[ARCH] ?? arch
+        if (claim.metadata?.annotations?.[NFS_ABI] !== SBX_NFS_ABI && !imageHasCurrentNfsAbi(image)) image = await ensureNfsDerived(image, arch)
       }
     } else {
       ({ image, arch, restore } = await resolveImage(request.image.spec, announce, { bucket: Promise.resolve(bucket), prebuiltManifest: prebuiltManifestP, mainFind: mainFindP }))
@@ -1443,6 +1465,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         arch,
         bucket,
         lifetimeSeconds: lifetime,
+        nfsAbi: SBX_NFS_ABI,
         ...(restore ? { restore } : {}),
         ...(edgeSidecar ? { edgeSidecar } : {}),
         ...(placeholderAkid ? { placeholderAkid } : {}),
@@ -1576,6 +1599,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           image,
           arch,
           ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
+          nfsAbi: SBX_NFS_ABI,
           sharedProxy: true,
           hasCustomSidecars: false,
         }
@@ -1847,7 +1871,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
       const baseMeta: PodRuntimeMeta = {
         podName: pod, boot, sandboxKey: pod, nodeName: scheduledNode, podIp, ...(podUid ? { podUid } : {}), agentNonce, image, arch,
-        ...(baseSnapshotKey ? { baseSnapshotKey } : {}), sharedProxy: true, hasCustomSidecars,
+        ...(baseSnapshotKey ? { baseSnapshotKey } : {}), nfsAbi: SBX_NFS_ABI, sharedProxy: true, hasCustomSidecars,
       }
       cleanupRunningRef = metaToRunning(baseMeta, { companions: companionPodNames, ...(legacyDisk ? { legacyDisk } : {}) })
 

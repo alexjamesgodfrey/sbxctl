@@ -12,10 +12,11 @@ use std::sync::Mutex as StdMutex;
 use crate::common::http::build_tls_client_config;
 use crate::common::{is_valid_header_name, log_line, non_empty_trim, normalize_ip, now_unix_secs, random_hex, sha256_hex};
 use crate::node_proxy::certs::CertManager;
-use crate::node_proxy::checkpoint::{
+use crate::common::checkpoint::{
     checkpoint_session_path, checkpoint_shard_dir, cleanup_stale_checkpoint_tmps,
     cleanup_stale_tmps_in_dir, read_checkpoint, unlink_checkpoint_quiet, write_checkpoint_atomic_opts,
 };
+pub use crate::common::k8s_watch::should_evict_session_for_pod_event;
 use crate::node_proxy::exchange::{Exchanges, RawExchange};
 use crate::node_proxy::store::{RawStore, StoreSecrets};
 use crate::node_proxy::config::{has_ctl_or_crlf, is_aws_host, is_safe_person_key, NodeProxyConfig, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS};
@@ -643,22 +644,6 @@ impl NodeProxyState {
         let fps = (!ids.is_empty()).then(|| self.active_ca_fps_locked(&inner));
         (ids.len(), fps, ids, ips)
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn should_evict_session_for_pod_event(sess_name: &str, sess_uid: &str, sess_ip: &str, event_type: &str, pod_name: &str, pod_uid: &str, norm_ip: &str, phase: &str) -> bool {
-    let matches_name = !pod_name.is_empty() && sess_name == pod_name;
-    let matches_ip = !norm_ip.is_empty() && sess_ip == norm_ip;
-    if !(matches_name || matches_ip) { return false; }
-    if event_type == "DELETED" || phase == "Succeeded" || phase == "Failed" {
-        if !pod_uid.is_empty() && !sess_uid.is_empty() { return pod_uid == sess_uid; }
-        if !pod_name.is_empty() && !sess_name.is_empty() { return matches_name; }
-        return true;
-    }
-    (!pod_uid.is_empty() && !sess_uid.is_empty() && pod_uid != sess_uid)
-        || (matches_ip && !pod_name.is_empty() && !sess_name.is_empty() && pod_name != sess_name)
-        || (matches_ip && !pod_uid.is_empty() && sess_uid.is_empty() && !matches_name)
-        || (matches_name && !norm_ip.is_empty() && !sess_ip.is_empty() && norm_ip != sess_ip)
 }
 
 #[cfg(test)]
