@@ -263,7 +263,7 @@ describe("aws: what goes wrong between", () => {
     let told = 0
     const hangs = awsState({ region: "eu-west-1" }, { run, timeoutMs: 50, fetch: (_url, init) => new Promise(() => init.signal?.addEventListener("abort", () => void told++)) })
     await expect(hangs.get("k")).rejects.toThrow("could not reach DynamoDB in eu-west-1 (it did not answer within 0.1s)")
-    await expect(hangs.put("k", "v")).rejects.toThrow("did not say whether it was written")
+    await expect(hangs.put("k", "v")).rejects.toThrow("(it did not answer within 0.1s): it may have been written all the same")
     expect(told).toBe(2)
     const half = awsState({ region: "eu-west-1" }, { run, timeoutMs: 50, fetch: async () => ({ status: 200, text: () => new Promise(() => {}) }) })
     await expect(half.list("")).rejects.toThrow("did not answer")

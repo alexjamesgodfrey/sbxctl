@@ -12,7 +12,7 @@
  * and its table.
  */
 import { describeSecret, forgetSecret, secretFields, type SecretRef } from "../core/secrets.ts"
-import type { StateProvider } from "../core/state-provider.ts"
+import { MAYBE_WRITTEN, type StateProvider } from "../core/state-provider.ts"
 import { within } from "../core/within.ts"
 
 export interface CloudflareStateOptions {
@@ -105,7 +105,10 @@ export const cloudflareState = (options: CloudflareStateOptions, overrides: Clou
     try {
       const out = await request<ReadonlyArray<QueryResult>>("POST", `${account}/d1/database/${uuid}/query`, { sql, params })
       return out?.[0] ?? {}
-    } catch (cause) {
+    } catch (given) {
+      // Sent, and no answer to it: only a refusal of D1's own says that nothing was written.
+      const unsure = given instanceof Error && !sql.startsWith("SELECT") && /^could not reach|^HTTP 5/.test(given.message)
+      const cause = unsure ? new Error(`${given.message}: ${MAYBE_WRITTEN}`) : given
       if (cause instanceof Error && cause.message.includes(`no such table: ${TABLE}`)) {
         throw new Error(`the D1 database ${database} has no table ${TABLE} yet. Make it once: sbx state setup`)
       }

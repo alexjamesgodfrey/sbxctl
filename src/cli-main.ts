@@ -66,6 +66,9 @@ export interface CliHost {
   readonly findInstance?: (profileName: string, instanceId: string) => Promise<Sandbox>
 }
 
+/** How long a control plane that starts waits for its profiles' external plugins. */
+const PLUGINS_AT_START_MS = 30_000
+
 const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "spawn", "children", "snapshot", "restore", "resize", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag", "repos"])
 
 /**
@@ -1006,7 +1009,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         }
       }
       waiting?.stop(true)
-      await Promise.all([root.preloadDefaults?.(), ...root.names.map((n) => root.preloadProfile?.(n))])
+      // One that takes longer goes on by itself, and is no reason to serve nobody (control/server.ts, take).
+      const loading = new Set(root.names)
+      const { within } = await import("./core/within.ts")
+      await within(PLUGINS_AT_START_MS, "not loaded", () => Promise.all([root.preloadDefaults?.(), ...root.names.map((n) => Promise.resolve(root.preloadProfile?.(n)).finally(() => loading.delete(n)))])).catch(() => {
+        say(`the external plugins of ${[...loading].join(", ") || "[defaults]"} are not loaded after ${PLUGINS_AT_START_MS / 1000}s: starting without, and each profile follows once its plugins are there`)
+      })
       try {
         serve({
           root,

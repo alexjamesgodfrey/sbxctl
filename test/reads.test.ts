@@ -4,7 +4,7 @@
  * still signed in, for how long, how often it is read, and what its log says. A SQLite file is the
  * database, behind a stand-in that misbehaves as told; the issuer is a stand-in too.
  */
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -25,7 +25,8 @@ afterAll(() => {
 
 const { serve } = await import("../src/control/server.ts")
 const { servedFileGate } = await import("../src/control/file-gate.ts")
-const { tomlRoot } = await import("../src/core/toml.ts")
+const toml_ = await import("../src/core/toml.ts")
+const { tomlRoot } = toml_
 const { fileState } = await import("../src/state/file.ts")
 const { PEOPLE_KEY } = await import("../src/core/people.ts")
 
@@ -45,7 +46,7 @@ const until = async (done: () => boolean | Promise<boolean>, ms = 8_000) => {
 type Trouble = (what: { readonly key: string; readonly read: boolean }) => Promise<void> | void
 const never = () => new Promise<void>(() => {})
 
-const plane = async (name: string, options: { freshMs?: number; reads?: { staleMs?: number; deadlineMs?: number; retryMs?: number }; wakeEveryMs?: number; self?: string[]; before?: (db: string) => Promise<void> } = {}) => {
+const plane = async (name: string, options: { freshMs?: number; reads?: { staleMs?: number; deadlineMs?: number; retryMs?: number }; wakeEveryMs?: number; self?: string[]; slow?: boolean; before?: (db: string) => Promise<void> } = {}) => {
   const dir = join(TMP, name)
   mkdirSync(dir, { recursive: true })
   const [file, db] = [join(dir, "config.toml"), join(dir, "kept.db")]
@@ -77,7 +78,7 @@ const plane = async (name: string, options: { freshMs?: number; reads?: { staleM
   /** The answer's status, or 0 when there was none in three seconds. */
   const call = async (method: string, path: string, who: string, body?: unknown, headers: Record<string, string> = {}) => {
     try {
-      const answer = await fetch(`${url}${path}`, { method, signal: AbortSignal.timeout(options.self ? 20_000 : 3_000), headers: { "content-type": "application/json", ...(await issuer.as(who)), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+      const answer = await fetch(`${url}${path}`, { method, signal: AbortSignal.timeout(options.self || options.slow ? 20_000 : 3_000), headers: { "content-type": "application/json", ...(await issuer.as(who)), ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
       return { status: answer.status, body: (await answer.json().catch(() => null)) as Record<string, any> }
     } catch {
       return { status: 0, body: {} as Record<string, any> }
@@ -86,7 +87,14 @@ const plane = async (name: string, options: { freshMs?: number; reads?: { staleM
   const me = async (who = ADA) => (await call("GET", "/v1/me", who)).status
   expect(await until(async () => (await me()) === 200)).toBe(true)
   said.length = 0
-  return Object.assign(it, { file, config, db, state, defaults, said, call, me, url })
+  /** How often what is served is made again: its [defaults] are resolved each time. */
+  const watchBuilds = () => {
+    const real = toml_.defaultsProfileOf
+    const toml = { count: 0, stop: () => spy.mockRestore() }
+    const spy = spyOn(toml_, "defaultsProfileOf").mockImplementation((...given) => (toml.count++, real(...given)))
+    return { toml }
+  }
+  return Object.assign(it, { watchBuilds, file, config, db, state, defaults, said, call, me, url })
 }
 
 /** Everyone asking, all the time, for so long: every status there was, and the longest wait. */
@@ -210,6 +218,93 @@ describe("a database in trouble", () => {
   }, 30_000)
 })
 
+describe("a healthy database that others change all the time", () => {
+  for (const [ms, changes] of [[100, 6], [300, 6], [1_000, 6], [2_000, 6]] as const) {
+    test(`nobody's change is turned away, nor their reads: reads of ${ms} ms, a change every second`, async () => {
+      const p = await plane(`busy-${ms}`, { freshMs: 15_000, reads: { staleMs: 120_000, deadlineMs: 10_000, retryMs: 500 }, slow: true })
+      p.trouble = ({ key }) => (key === "profile/" ? Bun.sleep(ms) : undefined)
+      const seen = new Map<string, number>()
+      let longest = 0
+      const end = Date.now() + changes * 1_000
+      const changing = (async () => {
+        // The people, by another process, one second after another.
+        for (let i = 0; Date.now() < end; i++) {
+          await keepPeople(p.db, peopleOf({ ada: { admin: true }, bo: { admin: true }, cy: {}, [`new-${i}`]: {} }))
+          await Bun.sleep(1_000)
+        }
+      })()
+      const ask = async (method: string) => {
+        while (Date.now() < end) {
+          const began = Date.now()
+          // A command that is refused before anything runs: how it is let in is what counts.
+          const { status } = method === "GET" ? await p.call("GET", "/v1/me", BO) : await p.call("POST", "/v1/call", BO, { argv: ["tui"] })
+          seen.set(`${method} ${status}`, (seen.get(`${method} ${status}`) ?? 0) + 1)
+          longest = Math.max(longest, Date.now() - began)
+          await Bun.sleep(20)
+        }
+      }
+      await Promise.all([changing, ...Array.from({ length: 6 }, () => ask("POST")), ...Array.from({ length: 3 }, () => ask("GET"))])
+      if (process.env.READS_REPORT) console.error(`reads of ${ms} ms: ${JSON.stringify(Object.fromEntries(seen))}, longest ${longest} ms`)
+      expect([...seen.keys()].sort()).toEqual(["GET 200", "POST 400"])
+      // The read under way, and the one it needs.
+      expect(longest).toBeLessThan(2 * ms + 1_500)
+    }, 40_000)
+  }
+})
+
+describe("a command, and what it does to everyone else", () => {
+  test("one that reads, or is refused, ends nobody's time while the database is down; that ends when it is over", async () => {
+    const p = await plane("harmless", { reads: { staleMs: 4_000 }, slow: true })
+    expect(await p.me(BO)).toBe(200)
+    p.trouble = () => {
+      throw new Error("no database")
+    }
+    const down = Date.now()
+    const statuses = new Set<number>()
+    const admins = (async () => {
+      while (Date.now() - down < 3_000) {
+        for (const who of [ADA, BO]) statuses.add(await p.me(who))
+        await Bun.sleep(20)
+      }
+    })()
+    const harmless = [
+      await p.call("GET", "/v1/team/settings", CY),
+      await p.call("POST", "/v1/call", CY, { argv: ["profile", "set", "nothing", "sandbox.cpu", "2"] }),
+      await p.call("POST", "/v1/run", CY, { argv: ["profile", "set", "nothing", "sandbox.cpu", "2"] }),
+      await p.call("POST", "/v1/call", ADA, { argv: ["team", "domain", "--json"] }),
+    ]
+    expect(harmless.map((one) => one.status)).not.toContain(503)
+    await admins
+    expect([...statuses]).toEqual([200])
+    expect(await until(async () => (await p.me()) === 503, 4_000)).toBe(true)
+    expect(Date.now() - down).toBeGreaterThan(3_300)
+  }, 30_000)
+
+  for (const path of ["/v1/call", "/v1/run"]) {
+    test(`${path}: someone taken off is refused by the next request; and after a write nobody knows the end of, none is let in unread`, async () => {
+      const name = path.slice(4)
+      const p = await plane(`settled-${name}`, { freshMs: 60_000, reads: { staleMs: 60_000 }, slow: true })
+      expect(await p.me(CY)).toBe(200)
+      const gone = await p.call("POST", path, ADA, { argv: ["team", "rm", "cy", "--json"] })
+      expect(gone.status).toBe(200)
+      expect(await p.me(CY)).toBe(401)
+      expect(await p.me(BO)).toBe(200)
+
+      // An sbx that failed, and may have written.
+      const stub = join(TMP, `unsure-${name}.ts`)
+      writeFileSync(stub, `console.error("sbx: could not reach the database (it did not answer): it may have been written all the same")\nprocess.exit(1)\n`)
+      const u = await plane(`unsure-${name}`, { freshMs: 60_000, reads: { staleMs: 60_000 }, self: [process.execPath, stub] })
+      u.trouble = ({ key }) => {
+        if (key === "profile/") throw new Error("no database")
+      }
+      await u.call("POST", path, ADA, { argv: ["team", "rm", "cy"] })
+      expect(await u.me(CY)).toBe(503)
+      u.trouble = undefined
+      expect(await until(async () => (await u.me(CY)) === 200)).toBe(true)
+    }, 60_000)
+  }
+})
+
 describe("what was read and makes no control plane", () => {
   test("team settings that make no sense keep nobody signed in who was taken off, and take nothing down", async () => {
     const p = await plane("bad-settings", { before: (db) => keepProfile(db, "api", { sandbox: { cpu: 2 } }) })
@@ -223,6 +318,21 @@ describe("what was read and makes no control plane", () => {
     await p.state.put("control/defaults", p.defaults)
     await keepPeople(p.db, people())
     expect(await until(async () => (await p.me(CY)) === 200)).toBe(true)
+  }, 30_000)
+
+  test("broken settings are not made again, nor people's AWS roles, at every read: only when what is served changes", async () => {
+    const p = await plane("bad-once", { freshMs: 60, before: (db) => keepProfile(db, "api", { sandbox: { cpu: 2 } }) })
+    await p.state.put("control/defaults", "{ not json")
+    expect(await until(async () => (await p.me(), p.said.some((line) => line.includes("makes no control plane"))))).toBe(true)
+    const { toml } = p.watchBuilds()
+    p.catalogs = 0
+    await load(p, 700)
+    expect(p.catalogs).toBeGreaterThan(5)
+    expect(toml.count).toBe(0)
+    await keepPeople(p.db, withoutCy())
+    expect(await until(async () => (await p.me(CY)) === 401)).toBe(true)
+    expect(toml.count).toBeGreaterThan(0)
+    toml.stop()
   }, 30_000)
 
   test("nor does a config file that is broken as it runs", async () => {
@@ -260,6 +370,24 @@ describe("what was read and makes no control plane", () => {
     expect(await until(async () => (await p.call("GET", "/v1", ADA)).body.profiles.length === 0)).toBe(true)
   }, 30_000)
 })
+
+test("a profile whose plugin takes long to load holds nobody up, says so, and follows by itself", async () => {
+  const p = await plane("slow-plugin", { freshMs: 60_000, slow: true })
+  const dir = join(TMP, "slow-plugin", "slow")
+  mkdirSync(dir)
+  writeFileSync(join(dir, "sbx-plugin.toml"), `id = "slow"\nversion = "0.1.0"\ndescription = "d"\nentry = "index.ts"\n`)
+  writeFileSync(join(dir, "index.ts"), `await Bun.sleep(6000)\nexport default () => ({ id: "slow", kind: "tool" as const })\n`)
+  await keepProfile(p.db, "quick", { sandbox: { cpu: 2 } })
+  await keepProfile(p.db, "slow", { plugins: { slow: dir } })
+  const began = Date.now()
+  // A change of its own, for which it reads.
+  expect((await p.call("POST", "/v1/call", ADA, { argv: ["team", "change", "cy", "--admin"] })).status).toBe(200)
+  expect(Date.now() - began).toBeLessThan(5_500)
+  expect((await p.call("GET", "/v1", ADA)).body.profiles).toEqual(["quick"])
+  expect(p.said.join("\n")).toContain("is still loading: the profile follows once it is there")
+  // Nobody asks anything meanwhile.
+  expect(await until(() => p.said.some((line) => /^serving .*slow/.test(line)), 10_000)).toBe(true)
+}, 30_000)
 
 describe("what goes on by itself", () => {
   /** An sbx that has a sandbox of cy's with a schedule, and writes down whom it was asked to wake for. */

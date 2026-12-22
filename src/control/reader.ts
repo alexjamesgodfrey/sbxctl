@@ -6,7 +6,9 @@
  *   - older than `freshMs` (nobody asked for a while): a request waits for a read, `deadlineMs` at most;
  *   - reads fail: the last good one is used until it is `staleMs` old, and then nobody is signed in
  *     (`stale`). They are tried again by themselves, each time after a longer wait;
- *   - something was changed (`changed`): nothing is answered by a read that began before that.
+ *   - something was changed (`changed`): nothing asked after that is answered by a read that began
+ *     before it. What was asked before it goes by the read it needed then (`need`), so that no
+ *     number of changes, one after the other, keeps a request waiting or turns it away.
  *
  * One read at a time, and none that is waited for without end. What it says, it says when that
  * changes: that reads fail, that nobody is signed in for it, that they work again.
@@ -32,12 +34,14 @@ export interface Reader {
   readonly refresh: () => Promise<void>
   /** A read that begins from now on. */
   readonly reread: () => Promise<void>
-  /** Something was changed: what was read before is not used again, and this waits for a read. */
-  readonly changed: () => Promise<void>
-  /** Before a request is answered. */
-  readonly fresh: () => Promise<void>
-  /** What was read is too old, or from before a change: nobody is signed in by it. */
-  readonly stale: () => boolean
+  /** Something was changed: what was read before is used for nothing asked from now on, and this waits for a read. Says which (`need`). */
+  readonly changed: () => Promise<number>
+  /** The first read, by its number, that knows of every change made until now. */
+  readonly need: () => number
+  /** Before a request is answered that needs this read, or one after it. */
+  readonly fresh: (need?: number) => Promise<void>
+  /** What was read is too old, or from before the read that is needed: nobody is signed in by it. */
+  readonly stale: (need?: number) => boolean
   /** The last read failed. */
   readonly failing: () => boolean
   readonly stop: () => void
@@ -85,7 +89,7 @@ export const reader = (options: ReaderOptions): Reader => {
   let retry: { readonly done: Promise<void>; readonly drop: () => void } | undefined
 
   const age = () => Date.now() - readAt
-  const stale = () => good < needed || age() > Math.max(staleMs, freshMs) || (freshMs === 0 && failures > 0)
+  const stale = (need = needed) => good < need || age() > Math.max(staleMs, freshMs) || (freshMs === 0 && failures > 0)
 
   const later = () => {
     retry?.drop()
@@ -150,23 +154,24 @@ export const reader = (options: ReaderOptions): Reader => {
     })
     return next
   }
-  /** One that began after the last change: the one under way when it did, else another. */
-  const caughtUp = () => (loading && started >= needed ? loading : reread())
-  const changed = () => {
-    needed = started + 1
-    return caughtUp()
+  /** That read or one after it: the one under way when it is, else another. */
+  const caughtUp = (need: number) => (loading && started >= need ? loading : reread())
+  const changed = async () => {
+    const need = (needed = started + 1)
+    await caughtUp(need)
+    return need
   }
 
-  const fresh = async (): Promise<void> => {
+  const fresh = async (need = needed): Promise<void> => {
     if (freshMs === 0) return reread()
-    if (good >= needed && age() <= (failures ? Math.max(staleMs, freshMs) : freshMs)) {
+    if (good >= need && age() <= (failures ? Math.max(staleMs, freshMs) : freshMs)) {
       if (age() > freshMs / 2) void refresh()
       return
     }
     const wait = async () => {
-      if (!retry) await caughtUp()
+      if (!retry) await caughtUp(need)
       // One that failed is tried once more before anyone is turned away; after that they are, at once.
-      if (stale() && failures === 1 && retry) await retry.done
+      if (stale(need) && failures === 1 && retry) await retry.done
     }
     await within(deadlineMs, "it was not read", wait).catch(() => {})
   }
@@ -175,6 +180,7 @@ export const reader = (options: ReaderOptions): Reader => {
     refresh,
     reread,
     changed,
+    need: () => needed,
     fresh,
     stale,
     failing: () => failures > 0,

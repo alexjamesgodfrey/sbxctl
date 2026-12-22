@@ -9,7 +9,7 @@
  */
 import { AwsExportError, exportAwsCredentials, invalidateAwsCredentials, readAwsCaBundle, signAwsRequest } from "../core/aws-sigv4.ts"
 import type { RunResult } from "../core/host.ts"
-import type { StateProvider } from "../core/state-provider.ts"
+import { MAYBE_WRITTEN, type StateProvider } from "../core/state-provider.ts"
 import { within } from "../core/within.ts"
 import { signIn as signInHelp } from "../secrets/aws.ts"
 
@@ -115,7 +115,7 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
     let status: number
     let text: string
     try {
-      ;({ status, text } = await within(overrides.timeoutMs ?? CALL_MS, READS.has(action) ? "it did not answer" : "it did not say whether it was written", async (signal) => {
+      ;({ status, text } = await within(overrides.timeoutMs ?? CALL_MS, "it did not answer", async (signal) => {
         const response = await send(`https://${host}/`, {
           method: "POST",
           headers,
@@ -126,7 +126,7 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
         return { status: response.status, text: await response.text() }
       }))
     } catch (cause) {
-      throw new Error(`could not reach DynamoDB in ${region} (${cause instanceof Error ? cause.message : String(cause)})`)
+      throw new Error(`could not reach DynamoDB in ${region} (${cause instanceof Error ? cause.message : String(cause)})${READS.has(action) ? "" : `: ${MAYBE_WRITTEN}`}`)
     }
     let parsed: Record<string, any> = {}
     try {
@@ -136,7 +136,7 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
     }
     if (status === 200) return parsed as A
     const type = String(parsed.__type ?? "").split("#").pop() || `HTTP ${status}`
-    const message = String(parsed.message ?? parsed.Message ?? "").replace(/\.$/, "")
+    const message = [String(parsed.message ?? parsed.Message ?? "").replace(/\.$/, ""), status >= 500 && !READS.has(action) ? MAYBE_WRITTEN : ""].filter(Boolean).join(": ")
     // Credentials that ran out in the middle of a command: ask for them again next time.
     if (/ExpiredToken|UnrecognizedClient|InvalidSignature/.test(type)) {
       if (customRun) credentials = undefined

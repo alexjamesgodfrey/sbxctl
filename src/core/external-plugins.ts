@@ -1502,7 +1502,22 @@ export const asExternal = (plugin: SandboxPlugin): SandboxPlugin => {
  * With `cachedOnly: true` (used by `sbx config check`), remote packages that are not already
  * cached on disk are NOT fetched or written — only their source syntax and policy are validated.
  */
-export const preloadExternalPlugin = async (
+export const preloadExternalPlugin = async (...given: Parameters<typeof fetchAndImport>): Promise<InstalledPluginMeta | null> => {
+  const [spec, baseDir] = given
+  const key = sourceCacheKey(parsePluginSource(spec.source, baseDir, spec.path))
+  loadingNow.set(key, (loadingNow.get(key) ?? 0) + 1)
+  try {
+    return await fetchAndImport(...given)
+  } finally {
+    const left = loadingNow.get(key)! - 1
+    if (left) loadingNow.set(key, left)
+    else loadingNow.delete(key)
+  }
+}
+/** What is being loaded, and by how many: a profile that has one of these is made again once it is there. */
+const loadingNow = new Map<string, number>()
+
+const fetchAndImport = async (
   spec: Pick<ExternalPluginSpec, "source" | "path">,
   baseDir: string,
   options: {
@@ -1611,6 +1626,7 @@ export const instantiatePreloadedPlugin = (
   const cached = loadedCache.get(key)
   if (!cached) {
     if (options.allowUncached && parsed.kind !== "local") return null
+    if (loadingNow.has(key)) throw new SbxError({ message: `plugin ${name} (${spec.source}) is still loading: the profile follows once it is there` })
     throw new SbxError({
       message: `plugin ${name} (${spec.source}) was not loaded yet: load the configuration through loadRoot() or preloadTomlPlugins()`,
     })

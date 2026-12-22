@@ -620,6 +620,26 @@ describe("the people's record, beside other changes", () => {
   })
 })
 
+describe("a change that fails half way", () => {
+  test("says that some of it was made, once something was; one that wrote nothing does not", async () => {
+    const p = await plane("half-way", { people: peopleOf({ ada: { admin: true } }) })
+    await keepProfile(p.db, "api", { sandbox: { cpu: 2 } })
+    const root = tomlRoot(p.file, await readCatalog(p.state))
+    const { catalogOf } = await import("../src/control/manage.ts")
+    const state = catalogOf(root)
+    // Refused before anything was written, by a file that is no database.
+    writeFileSync(join(p.dir, "no.db"), "nothing of the kind ".repeat(50))
+    const broken = catalogOf(tomlRoot((writeFileSync(join(p.dir, "no.toml"), (await Bun.file(p.file).text()).replace("kept.db", "no.db")), join(p.dir, "no.toml")), { profiles: {} }))
+    const refusal = async (what: Promise<unknown>) => what.then(() => "", (cause) => String(cause))
+    expect(await refusal(broken.put("a", "1"))).not.toContain("may have been written")
+    expect(await state.put("control/people", "x", { ifAbsent: true })).toBe(false)
+    expect(await refusal(state.put("a", null as never))).not.toContain("may have been written")
+    // The first write is there, and the next one fails.
+    expect(await state.put("a", "1")).toBe(true)
+    expect(await refusal(state.put("b", null as never))).toContain("it may have been written all the same")
+  })
+})
+
 describe("profiles changed at once", () => {
   test("no change is lost: each that says it was made is there, access.people above all", async () => {
     const p = await plane("at-once", { people: peopleOf({ ada: { admin: true }, bo: {}, cy: {} }) })

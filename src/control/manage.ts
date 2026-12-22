@@ -21,7 +21,7 @@ import { fail } from "../core/provider.ts"
 import { PROFILE_KEYS, isSetting, SETTABLE } from "../core/settings.ts"
 import { isActive, isAdmin, isGone, parsePeople, PEOPLE_KEY, type People } from "../core/people.ts"
 import { account } from "../core/shared.ts"
-import type { StateProvider } from "../core/state-provider.ts"
+import { MAYBE_WRITTEN, type StateProvider } from "../core/state-provider.ts"
 import {
   DEFAULTS_PROFILE,
   ownerRefusal,
@@ -103,6 +103,34 @@ export interface Asker {
 
 export const asker = (): Asker => ({ person: servedUser() ?? "", admin: servedAdmin() })
 
+/**
+ * The same store, for one command: once something was written, a failure of any call after that says
+ * so. The command failed, and what it did before is there (the control plane goes by it: server.ts).
+ */
+const saysWritten = (state: StateProvider): StateProvider => {
+  let wrote = false
+  const attempt = async <A>(call: () => Promise<A>, writes = false): Promise<A> => {
+    try {
+      const done = await call()
+      if (writes && done !== false) wrote = true
+      return done
+    } catch (cause) {
+      const why = text(cause)
+      if (why.includes(MAYBE_WRITTEN)) wrote = true
+      else if (wrote) throw new Error(`${why}. Some of the change was made: ${MAYBE_WRITTEN}`, { cause })
+      throw cause
+    }
+  }
+  return {
+    ...state,
+    list: (prefix) => attempt(() => state.list(prefix)),
+    get: (key) => attempt(() => state.get(key)),
+    put: (...given) => attempt(() => state.put(...given), true),
+    delete: (key) => attempt(() => state.delete(key), true),
+    ...(state.transactWrite ? { transactWrite: (ops) => attempt(() => state.transactWrite!(ops), true) } : {}),
+  }
+}
+
 /** Where this control plane keeps what is made on it. */
 export const catalogOf = (root: Root): StateProvider => {
   if (!root.toml || !root.path.endsWith(".toml")) throw fail("this control plane's configuration is code, so profiles and people are not made on it: add them to the code")
@@ -113,7 +141,7 @@ export const catalogOf = (root: Root): StateProvider => {
     throw fail(`its [defaults] do not resolve, so nothing can be kept: ${text(cause)}`)
   }
   if (!state) throw fail(`this control plane keeps nothing of its own: its config (${root.path}) has no [defaults.state], where profiles and people made on it would be kept`)
-  return state
+  return saysWritten(state)
 }
 
 /** The file's own profile, as it is in the file itself (not one made here). */
