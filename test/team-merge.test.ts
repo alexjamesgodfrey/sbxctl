@@ -203,7 +203,7 @@ describe("sbx team merge", () => {
     await sandbox("late", "cy-x", "asleep")
     const root = await rootNow()
     let fails = true
-    const stopping = { ...runners(root), profileSteps: async (profile: string) => ({ profile, sandboxes: { given: [], awake: fails ? ["late"] : [], busy: [], failed: [] }, settings: null, teamSettings: [], secrets: null, sessions: null, board: null, errors: [], done: !fails }) }
+    const stopping = { ...runners(root), profileSteps: async (profile: string) => ({ profile, sandboxes: { given: [], awake: fails ? ["late"] : [], busy: [], failed: [] }, settings: null, secrets: null, sessions: null, board: null, errors: [], done: !fails }) }
     const first = await as("ada", true, () => mergeServed(root, { person: "cy-x", into: "cy", dryRun: false, json: true }, stopping))
     expect(first.json()).toMatchObject({ from: "cy-x", into: "cy", named: true, done: false })
     expect((await readCatalog(state)).people!.people.cy).toMatchObject({ emails: ["cy@example.com", "cy.x@example.com"], formerly: ["cy-x"] })
@@ -221,7 +221,7 @@ describe("sbx team merge", () => {
     const all = (await readCatalog(state)).people!
     await state.put(PEOPLE_KEY, JSON.stringify({ ...all, people: { ...all.people, cy: { ...all.people.cy!, emails: [...all.people.cy!.emails, "dee@example.com"], formerly: ["cy-x", "dee"] } } }))
     const root = await rootNow()
-    const steps = { ...runners(root), profileSteps: async (profile: string) => ({ profile, sandboxes: { given: [], awake: [], busy: [], failed: [] }, settings: null, teamSettings: [], secrets: null, sessions: null, board: null, errors: [], done: true }) }
+    const steps = { ...runners(root), profileSteps: async (profile: string) => ({ profile, sandboxes: { given: [], awake: [], busy: [], failed: [] }, settings: null, secrets: null, sessions: null, board: null, errors: [], done: true }) }
     const done = await as("ada", true, () => mergeServed(root, { person: "dee", into: "cy", dryRun: false, json: true }, steps))
     expect(done.json()).toMatchObject({ from: "dee", into: "cy", named: true, done: true })
   })

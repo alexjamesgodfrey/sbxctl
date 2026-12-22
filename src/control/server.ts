@@ -165,7 +165,7 @@ export interface ServeOptions {
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
-const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|change|rm|email (add|rm)|set|unset|settings import|merge|domain))( |$)/
+const CHANGES_CATALOG = /^(profile (add|rm|rename|set|unset)|welcome (set|unset)|team (add|change|rm|email (add|rm)|set|unset|merge|domain))( |$)/
 const CHANGES_SANDBOXES = /^(up|sleep|rm|wake|image|restore|resize)$/
 /**
  * Run to their end even when whoever asked goes away: stopped half-way they leave a sandbox with its
@@ -266,7 +266,7 @@ const HEARTBEAT_MS = 10_000
 const CARRY_IDLE_MS = 60_000
 const DEFAULT_SETTINGS_CACHE_TTL_MS = 30_000
 const MAX_PREOPEN_BUFFER_BYTES = 2 * 1024 * 1024
-/** Commands whose execution never consults per-person settings (team settings still apply via `teamOf`). */
+/** Commands whose execution never consults per-person settings. */
 const NO_SETTINGS_COMMANDS = new Set(["_instance", "_provider", "_records", "_secret", "ls"])
 const MAX_TELEMETRY_BYTES = 65_536
 const OWN_CLI = resolve(import.meta.dir, "..", "cli.ts")
