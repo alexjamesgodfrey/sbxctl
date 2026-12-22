@@ -32,7 +32,7 @@ import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.ts"
 import { NotOpen, type Identity, type SignIn } from "../core/auth.ts"
-import { activePeople, formerNames, MayJoin, normalEmail, PeopleUnreadable, Unclaimed } from "../core/people.ts"
+import { activePeople, emailsOf, formerNames, MayJoin, nameNow, normalEmail, PeopleUnreadable, Unclaimed, type People } from "../core/people.ts"
 import { claimWith, joinByDomain, programsIn, setupCode, type SetupCode } from "./people.ts"
 import { awsIamClient, makeTeamRoles, rolesConfigOf, rolesEnv, writeRolesStatus, type IamClient } from "./person-roles.ts"
 import type { ServerWebSocket } from "bun"
@@ -503,6 +503,7 @@ export const serve = (options: ServeOptions) => {
   let lastCatalog = ""
   let lastServed = ""
   let lastPeople: string | undefined
+  let servedPeople: People | undefined
   /** The config file's text, while part of what is served is what it last was: another text is tried. */
   let brokenBy: string | undefined
   const configText = (): string => {
@@ -596,6 +597,7 @@ export const serve = (options: ServeOptions) => {
       const { catalog, badDefaults } = kept
       return async (left) => {
         lastPeople = JSON.stringify(catalog.people)
+        servedPeople = catalog.people
         try {
           await take(catalog, badDefaults, left)
           unreadable = undefined
@@ -2235,13 +2237,16 @@ export const serve = (options: ServeOptions) => {
   })
   /**
    * Whose a run or its key is: the person's who made it, not of the email they signed in with that
-   * day. One who has taken that email out since is known by one they have now; one who was taken off
-   * has none, and is refused as ever. (A sign-in is by its own email: `still`.)
+   * day. One who has taken that email out since is known by one they have now, and one who was merged
+   * into another is that one. One who is nobody now is refused here, whoever has the email since:
+   * by that email alone, it would become theirs. (A sign-in is by its own email: `still`.)
    */
-  const asTheyAreNow = (profile: ProfileConfig | undefined, identity: Identity | null): Identity | null => {
-    if (!identity?.email || identity.delegatedBy) return identity
-    const emails = profile?.auth?.emailsOf?.(identity.person) ?? []
-    return emails.length && !emails.includes(normalEmail(identity.email)) ? { ...identity, email: emails[0]! } : identity
+  const asTheyAreNow = (identity: Identity | null): Identity | null => {
+    if (!identity?.email || identity.delegatedBy || !servedPeople) return identity
+    const person = nameNow(servedPeople, identity.person)
+    if (person === undefined) throw new Refused(403, `${identity.person} is not on the control plane's team any more`)
+    const emails = emailsOf(servedPeople, person)
+    return { ...identity, person, email: emails.includes(normalEmail(identity.email)) ? identity.email : emails[0]! }
   }
   const runsPath = options.runsDb ?? join(STATE_DIR, "profile-runs.sqlite")
   let runs: ReturnType<typeof profileRuns> | undefined
@@ -2256,7 +2261,7 @@ export const serve = (options: ServeOptions) => {
       const profile = now.profiles.get(name)
       const hasAuth = Boolean(profile?.auth || (profile?.delegators && Object.keys(profile.delegators).length))
       if (Boolean(identity) !== hasAuth) throw new Refused(403, "Profile authentication changed.")
-      return actor(await callerByIdentity(asTheyAreNow(profile, identity), name))
+      return actor(await callerByIdentity(asTheyAreNow(identity), name))
     },
   })
   if (existsSync(runsPath)) runQueue()

@@ -187,6 +187,9 @@ export const emailsOf = (all: People | undefined, person: string): string[] => {
 /** Whether a name is someone's who is there now. */
 export const isActive = (all: People | undefined, person: string): boolean => ((one) => one !== undefined && !one.removed)(personOfName(all, person))
 
+/** What someone who was called this is called now: the same, or the name they were merged into. Undefined for nobody there now. */
+export const nameNow = (all: People, name: string): string | undefined => (isActive(all, name) ? name : activePeople(all).find(([, one]) => one.formerly?.includes(name))?.[0])
+
 /** Whether a name was someone's here and is not now: taken off, or merged into another's. */
 export const isGone = (all: People | undefined, person: string): boolean => Boolean(all && (personOfName(all, person)?.removed || formerNames(all).has(person)))
 
