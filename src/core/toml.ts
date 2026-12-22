@@ -28,7 +28,7 @@ import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
 import type { People } from "./people.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
-import { asRead, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
+import { asRead, DEFAULTS_PROFILE, ownerRefusal, scheduleOwnerOf, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
 import { profileDefaultsOf, secretsFindTheDatabase } from "./team-defaults.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
@@ -1335,7 +1335,15 @@ export const withCatalog = (file: Section, catalog: Catalog | undefined): { file
   // database reached with a secret keeps the file's [secrets] whole.
   if (team && isTable(file.defaults?.state)) defaults.state = pinnedState(file.defaults!)
   if (team && file.defaults && secretsFindTheDatabase(file.defaults) && isTable(file.defaults.secrets)) defaults.secrets = file.defaults.secrets
+  // A schedule whose runs would be someone's who never said so (ownerRefusal) makes none.
+  for (const name of stored) if (scheduleRefusal(catalog, name, defaults)) profiles[name] = merge(profiles[name], { schedule: { cron: "" } })
   return { file: { ...file, defaults, profiles, ...(catalog.people ? { [PEOPLE]: catalog.people } : {}) }, stored }
+}
+
+/** Why a stored profile's schedule makes no runs: whose they would be was not theirs, its maker's or an admin's to say. */
+export const scheduleRefusal = (catalog: Catalog, name: string, defaults: Section = {}): string | undefined => {
+  const stored = catalog.profiles[name]
+  return stored ? ownerRefusal(stored, scheduleOwnerOf(stored.sections) || scheduleOwnerOf(defaults), catalog.people) : undefined
 }
 
 /** Where the control plane's people travel with its configuration: a symbol, so that nothing a file says can be them. */

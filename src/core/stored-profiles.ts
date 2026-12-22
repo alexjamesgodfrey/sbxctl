@@ -27,7 +27,8 @@ import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { envOf } from "./context.ts"
-import { parsePeople, PEOPLE_KEY, type People } from "./people.ts"
+import { isAdmin, parsePeople, PEOPLE_KEY, type People } from "./people.ts"
+import { accountOf } from "./names.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { teamFileOnly, teamLogKey, teamLogPrefix, type TeamChange } from "./team-settings.ts"
 
@@ -41,6 +42,8 @@ export interface StoredProfile {
   /** When it was made, and last changed. */
   readonly at: string
   readonly changedAt?: string
+  /** Whom an admin said a schedule's runs are (`schedule.owner`), where that is not its maker (ownerRefusal). */
+  readonly scheduleOwner?: string
 }
 
 /**
@@ -156,16 +159,11 @@ const parseStored = (text: string | null): StoredProfile | null => {
   }
 }
 
-/** Keep it: a new one only when there is none of that name yet (says whether it wrote). */
-export const writeStoredProfile = async (state: StateProvider, name: string, profile: StoredProfile, options: { readonly create?: boolean } = {}): Promise<boolean> =>
-  state.put(storedKey(name), JSON.stringify(profile), options.create ? { ifAbsent: true } : {})
-
-export const deleteStoredProfile = async (state: StateProvider, name: string) => state.delete(storedKey(name))
-
-/** Write a change to one down with the team's (`sbx profile history`). */
-export const logProfileChange = async (state: StateProvider, name: string, change: Omit<TeamChange, "at">) => {
-  const at = new Date().toISOString()
-  await state.put(teamLogKey(name, at), JSON.stringify({ ...change, at } satisfies TeamChange))
+/** The same with its exact text: what a change is written over. */
+export const readStoredText = async (state: StateProvider, name: string): Promise<{ readonly text: string; readonly stored: StoredProfile } | null> => {
+  const text = await state.get(storedKey(name))
+  const stored = parseStored(text)
+  return stored ? { text: text!, stored } : null
 }
 
 /** Top-level keys a profile's sections may have that are not tables. */
@@ -175,6 +173,9 @@ const NEVER_SECTIONS = new Set(["state", "control", "plugin_policy"])
 const SIGN_IN = new Set(["provider", "issuer", "client_id", "scopes", "audience"])
 /** What once named people in a profile's [auth], and names no one now. */
 const NO_ACCOUNTS = new Set(["allow", "allow_domain", "admins", "people", "removed", "formerly"])
+
+/** Whether the sections still have any of them: put back from a backup, or kept beside `access.people` for a way back. */
+export const saysAccounts = (sections: ProfileSections): boolean => isTable(sections.auth) && Object.keys(sections.auth).some((key) => NO_ACCOUNTS.has(key))
 
 /** The sections without them. */
 export const withoutAccounts = (sections: ProfileSections): ProfileSections => {
@@ -191,8 +192,26 @@ export const withoutAccounts = (sections: ProfileSections): ProfileSections => {
  */
 export const asRead = (sections: ProfileSections): ProfileSections => {
   const access = isTable(sections.access) ? sections.access : {}
-  if (!isTable(sections.auth) || access.people !== undefined || !Object.keys(sections.auth).some((key) => NO_ACCOUNTS.has(key))) return sections
+  if (access.people !== undefined || !saysAccounts(sections)) return sections
   return { ...sections, access: { ...access, people: ["(nobody: its auth.allow is by email, which is not read any more)"] } }
+}
+
+/** Whose a schedule's runs are, as these sections say it: "" for no one's. */
+export const scheduleOwnerOf = (sections: ProfileSections): string => {
+  const owner = isTable(sections.schedule) ? sections.schedule.owner : undefined
+  return typeof owner === "string" ? owner.trim() : ""
+}
+
+/**
+ * Why the runs of a stored profile's schedule are not made as `owner`, or undefined when they are:
+ * they get that person's secrets and identity, and what they run is the profile's to say. So it is
+ * the maker, or someone an admin chose (kept with the profile, `scheduleOwner`), or anyone where the
+ * maker is an admin.
+ */
+export const ownerRefusal = (stored: StoredProfile, owner: string, people: People | undefined): string | undefined => {
+  if (!owner || accountOf(owner) === accountOf(stored.by) || isAdmin(people, stored.by)) return undefined
+  if (stored.scheduleOwner !== undefined && accountOf(stored.scheduleOwner) === accountOf(owner)) return undefined
+  return `schedule.owner is ${owner}, whose secrets and identity its runs would have, and ${stored.by}, who made it, is no admin: an admin says it again (\`sbx profile set NAME schedule.owner ${owner}\`)`
 }
 
 /** Why `setting` ("section.key", or a top-level key) can't be in a profile made on a control plane by this person; undefined when it can. */

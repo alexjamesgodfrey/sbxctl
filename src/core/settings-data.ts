@@ -272,7 +272,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "endpoint.submitters": "account names allowed to submit runs. Empty admits every signed-in profile member. Only admins can inspect other accounts' runs",
   "schedule.cron": "a new sandbox for each run of [start] command, on this cron line (five fields, as `sbx wake --cron`): it is named after the profile and the time (PROFILE-MMDDHHMM), made from the profile's image, and removed once its run succeeded and it slept. \"\": none. A run is skipped while the last one is still awake. Needs [start] command, and something that acts on schedules (a control plane, or `sbx cron setup`)",
   "schedule.tz": "the time zone the cron line is read in (IANA, \"America/Los_Angeles\"); default UTC",
-  "schedule.owner": "whose sandboxes the runs are: an account name, as `owner` in `sbx ls --json` shows it, whose own settings and credentials they get (the model proxy key, say). \"\": whoever acts on the schedules",
+  "schedule.owner": "through a control plane, a member sets this to themselves alone, and an admin to anyone (then only an admin changes what the profile runs). Whose sandboxes the runs are: an account name, as `owner` in `sbx ls --json` shows it, whose own settings and credentials they get (the model proxy key, say). \"\": whoever acts on the schedules",
   "schedule.keep_failed": "keep the newest failed run's sandbox, asleep, to look into (`sbx restore NAME`); older failed ones are removed. false: every run's sandbox is removed",
 
   "sleep.enabled": "sandboxes put themselves to sleep when idle; false: only `sbx sleep` and the provider's lifetime limit",

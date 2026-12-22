@@ -14,7 +14,8 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { CONFIG_DIR, gitGlobal, isRepo, isRepoSpec } from "./host.ts"
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./names.ts"
-import { envOf } from "./context.ts"
+import { currentSandboxRequestContext, envOf } from "./context.ts"
+import { delegationOfContext } from "./delegation.ts"
 import { isGitCloneMode, type CoreSettings, type GitCloneMode, type ProfileSchedule, type PublishedPort, type SandboxPlugin } from "./plugin.ts"
 import { validateConfigTags, type Tags } from "./tags.ts"
 import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcome/starters.ts"
@@ -738,18 +739,31 @@ export const accessOf = (root: Root, name: string): ReadonlyArray<string> | unde
   return Array.isArray(people) && people.length ? people.map(String) : undefined
 }
 
-/** The same, when whoever asks is not one of them. Undefined off a control plane, and for a profile they may use. */
+/**
+ * Whom a profile is for, when that is not whoever asks; undefined off a control plane, and for a
+ * profile they may use. A program that signs in to some profiles, and a delegator's caller, is for
+ * those alone, whether the profile is open to everyone on the team or not: neither is on it.
+ */
 export const closedTo = (root: Root, name: string): ReadonlyArray<string> | undefined => {
-  const open = served() ? accessOf(root, name) : undefined
-  if (!open) return undefined
+  if (!served()) return undefined
+  const open = accessOf(root, name)
   const who = servedUser() ?? ""
-  if (open.includes(who)) return undefined
-  try {
-    // A program that signs in to it is not one of the people, whom such a list names.
-    const auth = root.profile(name).auth
-    if (who && auth?.barred && auth.barred(who) === undefined) return undefined
-  } catch {
-    // One that does not resolve is open to those it names.
+  // A delegator's token is for one profile: the one the request is about.
+  if (delegationOfContext(currentSandboxRequestContext())) return servedSettings(name) !== undefined ? undefined : (open ?? ["the team"])
+  if (open?.includes(who)) return undefined
+  if (programNames(root).has(who)) {
+    try {
+      if (root.profile(name).auth?.knows?.(who)) return undefined
+    } catch {
+      // One that does not resolve is no program's.
+    }
+    return open ?? ["the team"]
   }
   return open
+}
+
+/** The names of the programs that sign in here (`[[auth.also]]` with person), to whichever profiles. */
+const programNames = (root: Root): Set<string> => {
+  const sections = [root.toml?.defaults, ...Object.values(root.toml?.profiles ?? {})] as Array<{ auth?: { also?: unknown } } | undefined>
+  return new Set(sections.flatMap((one) => (Array.isArray(one?.auth?.also) ? (one.auth.also as Array<{ person?: unknown } | null>) : [])).flatMap((one) => (typeof one?.person === "string" ? [one.person] : [])))
 }

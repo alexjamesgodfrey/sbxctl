@@ -20,6 +20,7 @@ import {
   EMAIL_RE,
   hasAdmin,
   holderOf,
+  isAdmin,
   isPersonName,
   nameFrom,
   NAME_RULE,
@@ -68,7 +69,7 @@ export interface PeopleChange {
 }
 
 /** The one write of the record: `next` over exactly what was read, as `by`, with `changes` written down. */
-export const writePeople = async (state: StateProvider, read: PeopleRead, next: People, by: string, changes: ReadonlyArray<PeopleChange>, more: Parameters<typeof writeRecorded>[2] = []): Promise<void> => {
+export const writePeople = async (state: StateProvider, read: PeopleRead, next: People, by: string, changes: ReadonlyArray<PeopleChange>, more: Parameters<typeof writeRecorded>[2] = [], options: Parameters<typeof writeRecorded>[3] = {}): Promise<void> => {
   const why = peopleProblem(next)
   if (why) throw fail(`nothing was changed: ${why}`)
   if (!hasAdmin(next)) throw fail("nothing was changed: the control plane would have no admin left, and nobody could let anyone in again. Make someone else an admin first (`sbx team change NAME --admin`)")
@@ -77,6 +78,7 @@ export const writePeople = async (state: StateProvider, read: PeopleRead, next: 
     changes.map((one) => ({ name: DEFAULTS_PROFILE, change: { person: by, setting: one.setting, before: one.before ?? null, after: one.after ?? null } })),
     // The record last: what goes with it (`more`) never waits on it half way.
     [...more, { key: PEOPLE_KEY, value: JSON.stringify(next), ...(read.text === null ? { ifAbsent: true } : { ifValueEquals: read.text }) }],
+    options,
   )
 }
 
@@ -125,6 +127,8 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
   const all = read.people
   const programs = programsIn(root.toml)
   if (given.action === "ls") {
+    // Read on its own machine while the team it kept by email waits to be made into people: not an empty one.
+    if (!all && (await state.get("control/team")) !== null) throw fail("the team here is kept by email still (control/team) and is not made into people yet, so nobody signs in: `sbx team convert --dry-run`, on this machine, shows what it would be or what it has to be told, and `sbx team convert` does it (the control plane tries by itself, and its log says why it waits)")
     const row = ([name, one]: [string, Person]) => ({ name, admin: one.admin, emails: [...one.emails], formerly: [...(one.formerly ?? [])], by: one.by, at: one.at, you: name === who.person })
     const active = all ? activePeople(all).map(row).sort((a, b) => a.name.localeCompare(b.name)) : []
     const removed = [
@@ -149,6 +153,8 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
 
   if (!who.admin) throw fail("only an admin of the control plane changes its team: `sbx team ls` says who the admins are")
   if (!all) throw fail("the control plane has no one on its team yet: its first admin signs in with the setup code in its log (`sbx login URL --setup-code-stdin`)")
+  // As the very record this is written over has them, whatever they were as they signed in.
+  if (!isAdmin(all, who.person)) throw fail("only an admin of the control plane changes its team, and you are none now: `sbx team ls` says who they are")
   const at = new Date().toISOString()
   const names = programs.map((one) => one.name)
   /** Kept, said, and printed. */
@@ -226,7 +232,7 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
   }
 
   // The domain whose people join when they sign in, or none.
-  const domain = given.domain == null ? undefined : given.domain.trim().toLowerCase().replace(/^@/, "")
+  const domain = given.domain == null ? undefined : normalEmail(given.domain).replace(/^@/, "")
   if (domain !== undefined && !DOMAIN_RE.test(domain)) throw fail(`${JSON.stringify(given.domain)} is not a domain (example.com)`)
   if (domain !== all.domain) {
     const { domain: _, ...rest } = all
@@ -277,11 +283,13 @@ const first = (email: string, name: string, by: string): { readonly all: People;
 export interface SetupCode {
   /** The code, for the log: made anew each time the process starts, and kept nowhere. */
   readonly code: string
-  /** Whether this is it; counts the tries, and takes no more for a while after too many. */
-  readonly try: (given: string) => "yes" | "no" | "wait"
+  /** Whether this is it, given by `who`; counts their tries, and takes no more of theirs for a while after too many. */
+  readonly try: (given: string, who: string) => "yes" | "no" | "wait"
 }
 
 export const TRIES = 10
+/** Everyone's together: enough that one account, which waits long before, keeps nobody else out. */
+export const TRIES_OF_ALL = 200
 const TRIES_MS = 60_000
 
 export const setupCode = (now: () => number = Date.now): SetupCode => {
@@ -289,16 +297,20 @@ export const setupCode = (now: () => number = Date.now): SetupCode => {
   const digest = (text: string) => createHash("sha256").update(text).digest()
   const wanted = digest(code)
   let since = 0
-  let tries = 0
+  let all = 0
+  const tries = new Map<string, number>()
   return {
     code,
-    try: (given) => {
+    try: (given, who) => {
       if (now() - since > TRIES_MS) {
         since = now()
-        tries = 0
+        all = 0
+        tries.clear()
       }
-      if (tries >= TRIES) return "wait"
-      tries++
+      const theirs = tries.get(who) ?? 0
+      if (theirs >= TRIES || all >= TRIES_OF_ALL) return "wait"
+      tries.set(who, theirs + 1)
+      all++
       return timingSafeEqual(digest(given.trim()), wanted) ? "yes" : "no"
     },
   }

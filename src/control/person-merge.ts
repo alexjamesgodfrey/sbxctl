@@ -22,7 +22,7 @@ import type { Engine } from "../core/engine.ts"
 import { say } from "../core/host.ts"
 import { movePersonSettings, readPersonSettings } from "../core/person-settings.ts"
 import { fail, type SandboxProviderShape, type SbxError } from "../core/provider.ts"
-import { holderOf, normalEmail, personNamed, type People } from "../core/people.ts"
+import { holderOf, isAdmin, normalEmail, personNamed, type People } from "../core/people.ts"
 import { servedEmail } from "../core/served.ts"
 import { account } from "../core/shared.ts"
 import type { Store } from "../core/state.ts"
@@ -33,6 +33,7 @@ import {
   mergeKey,
   readMerges,
   readStoredProfiles,
+  readStoredText,
   storedKey,
   type PersonMerge,
   type ProfileSections,
@@ -193,6 +194,7 @@ export const mergeServed = async (root: Root, given: MergeGiven, runners: MergeR
   const read = await readPeopleText(state)
   const all = read.people
   if (!all) throw fail("the control plane has no one on its team yet")
+  if (!isAdmin(all, who.person)) throw fail("only an admin of the control plane merges people, and you are none now: `sbx team ls` says who they are")
   const into = personNamed(all, given.into)
   if (!into) throw fail(`--into is whom they become: the name to keep, as \`sbx team ls\` shows it, or one of that person's emails; ${JSON.stringify(given.into)} is nobody on the team`)
   const asked = given.person.trim()
@@ -284,19 +286,29 @@ export const mergeServed = async (root: Root, given: MergeGiven, runners: MergeR
       }
     }
   }
-  for (const [name, stored] of Object.entries(await readStoredProfiles(state))) {
-    const refs = personRefs(stored.sections, from, into)
-    const maker = account(stored.by) === account(from)
-    if (!refs.length && !maker) continue
-    changed.push(...(maker ? [`profile ${name} (made by)`] : []), ...refs.map((ref) => `profile ${name} ${ref.setting}`))
-    if (given.dryRun) continue
-    const before = await state.get(storedKey(name))
-    if (!before) continue
-    await writeRecorded(
-      state,
-      [...(maker ? [{ name, change: { person: who.person, setting: "(made by)", before: stored.by, after: into } }] : []), ...refs.map((ref) => ({ name, change: { person: who.person, setting: ref.setting, before: ref.before, after: ref.after } }))],
-      [{ key: storedKey(name), value: JSON.stringify({ ...stored, ...(maker ? { by: into } : {}), sections: withRefs(stored.sections, refs), changedAt: new Date().toISOString() }), ifValueEquals: before }],
-    )
+  for (const name of Object.keys(await readStoredProfiles(state))) {
+    // Over exactly what was read, and read again when someone else changed it in between.
+    for (let tries = 0; ; tries++) {
+      const found = await readStoredText(state, name)
+      if (!found) break
+      const { text: as, stored } = found
+      const refs = personRefs(stored.sections, from, into)
+      const maker = account(stored.by) === account(from)
+      const chosen = stored.scheduleOwner !== undefined && account(stored.scheduleOwner) === account(from)
+      if (!refs.length && !maker && !chosen) break
+      if (!tries) changed.push(...(maker ? [`profile ${name} (made by)`] : []), ...refs.map((ref) => `profile ${name} ${ref.setting}`))
+      if (given.dryRun) break
+      try {
+        await writeRecorded(
+          state,
+          [...(maker ? [{ name, change: { person: who.person, setting: "(made by)", before: stored.by, after: into } }] : []), ...refs.map((ref) => ({ name, change: { person: who.person, setting: ref.setting, before: ref.before, after: ref.after } }))],
+          [{ key: storedKey(name), value: JSON.stringify({ ...stored, ...(maker ? { by: into } : {}), ...(chosen ? { scheduleOwner: into } : {}), sections: withRefs(stored.sections, refs), changedAt: new Date().toISOString() }), ifValueEquals: as }],
+        )
+        break
+      } catch (cause) {
+        if (tries >= 4 || (await state.get(storedKey(name))) === as) throw cause
+      }
+    }
   }
   for (const one of changed) say(`${given.dryRun ? "would name" : "names"} ${into} in place of ${from}: ${one}`)
 

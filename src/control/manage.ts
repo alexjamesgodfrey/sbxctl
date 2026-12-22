@@ -19,27 +19,30 @@ import { envOf } from "../core/context.ts"
 import { say } from "../core/host.ts"
 import { fail } from "../core/provider.ts"
 import { PROFILE_KEYS, isSetting, SETTABLE } from "../core/settings.ts"
-import { isActive } from "../core/people.ts"
+import { isActive, isAdmin, isGone, parsePeople, PEOPLE_KEY, type People } from "../core/people.ts"
+import { account } from "../core/shared.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import {
   DEFAULTS_PROFILE,
-  deleteStoredProfile,
-  logProfileChange,
   readPeople,
-  withoutAccounts,
   readStoredProfile,
+  readStoredText,
+  saysAccounts,
+  scheduleOwnerOf,
+  storedKey,
+  withoutAccounts,
   sectionsRefusal,
   settingsIn,
   storedRefusal,
-  writeStoredProfile,
   type ProfileSections,
+  type StoredProfile,
 } from "../core/stored-profiles.ts"
 import { renamePins } from "../core/rename.ts"
 import { PLUGIN_DECL_NAME_RE } from "../core/external-plugins.ts"
 import { isConfigTagKey } from "../core/tags.ts"
-import { teamKey, teamLogKey, teamLogPrefix, withTeamValue, type TeamChange } from "../core/team-settings.ts"
+import { readTeamLog, teamKey, teamLogKey, teamLogPrefix, teamValue as teamValueOf, withTeamValue, type TeamChange } from "../core/team-settings.ts"
 import { randomBytes } from "node:crypto"
-import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileWithTeam, todaysName, validateAndPreloadProfilePlugins } from "../core/toml.ts"
+import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileWithTeam, renamed, todaysName, validateAndPreloadProfilePlugins } from "../core/toml.ts"
 
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
@@ -124,9 +127,11 @@ const defaultsLockedOf = (root: Root): string[] =>
 const checkSections = async (
   root: Root,
   name: string,
-  sections: ProfileSections,
+  given: ProfileSections,
   options: { readonly touchedPlugins?: ReadonlySet<string>; readonly dryRun?: boolean } = {},
 ) => {
+  // What a profile still says of people by email is kept, and is no setting.
+  const sections = withoutAccounts(given)
   for (const setting of settingsIn(sections)) {
     const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : ["", setting]
     if (!isSetting(section, key)) throw fail(`there is no setting ${setting}: \`sbx profile settings NAME\` lists them (\`sbx skill show config\` says what each does)`)
@@ -168,17 +173,67 @@ export interface AddGiven {
   readonly json: boolean
 }
 
+/** Who asks, as the people's record has them now, whatever they were as they signed in. */
+export interface AskerNow extends Asker {
+  readonly people: People | undefined
+  /** A write that holds only while that record is as it was read: it goes with every change made on its word. */
+  readonly guard: ReadonlyArray<StateWrite>
+}
+
+export const askerNow = async (state: StateProvider): Promise<AskerNow> => {
+  const who = asker()
+  const text = await state.get(PEOPLE_KEY)
+  if (text === null) return { ...who, people: undefined, guard: [] }
+  const people = parsePeople(text, state.description)
+  if (isGone(people, who.person)) throw fail(`${who.person} is no longer on the control plane's team`)
+  return { person: who.person, admin: who.admin && isAdmin(people, who.person), people, guard: [{ key: PEOPLE_KEY, value: text, ifValueEquals: text }] }
+}
+
+const logged = (name: string, person: string, setting: string, before: unknown, after: unknown) => ({ name, change: { person, setting, before: before ?? null, after: after ?? null } })
+
+/** Why someone who is no admin can't have these sections run as whom they say, or undefined. */
+const ownerProblem = (sections: ProfileSections, who: Asker): string | undefined => {
+  const owner = scheduleOwnerOf(sections)
+  return who.admin || !owner || account(owner) === account(who.person) ? undefined : `schedule.owner is whose secrets and identity the profile's runs have: yours to set to ${who.person}, and anyone else only an admin's, not ${owner}`
+}
+/** What is kept of whom an admin said its runs are. */
+const ownerKept = (sections: ProfileSections, who: Asker): { readonly scheduleOwner?: string } => (who.admin && scheduleOwnerOf(sections) ? { scheduleOwner: scheduleOwnerOf(sections) } : {})
+
+/**
+ * Whom the profile that last had this name was open to, when that was not everyone: its sessions,
+ * board and telemetry are still kept under the name. Undefined when it was everyone's, or there was none.
+ */
+const keptFrom = async (state: StateProvider, name: string): Promise<ReadonlyArray<string> | undefined> => {
+  const listed = (value: unknown): string[] | undefined => (Array.isArray(value) && value.length ? value.map(String) : undefined)
+  const inSections = (value: unknown) => {
+    const sections = (isTable(value) ? value : {}) as ProfileSections
+    return listed(isTable(sections.access) ? sections.access.people : undefined) ?? listed(isTable(sections.auth) ? sections.auth.allow : undefined)
+  }
+  // Its history says it, the newest first: what it was as it went, else its last change of that, else how it was made.
+  for (const one of await readTeamLog(state, name)) {
+    if ((one.setting === "(removed)" || one.setting === "(renamed away)") && isTable(one.before)) return inSections(one.before)
+    if (one.setting === "access.people") return listed(one.after)
+    if (one.setting === "(made)") return inSections(one.after)
+  }
+  return undefined
+}
+const nameProblem = async (state: StateProvider, name: string, who: Asker): Promise<string | undefined> => {
+  if (who.admin) return undefined
+  const open = await keptFrom(state, name)
+  return !open || open.includes(who.person) ? undefined : `a profile called ${name} was here before, and not open to you: its sessions, board and telemetry are still kept under that name. Choose another name, or ask an admin`
+}
+
 /** `profile add` as a control plane runs it: a profile for everyone there, kept there. */
 export const addServed = async (root: Root, given: AddGiven): Promise<number> => {
-  const who = asker()
   const state = catalogOf(root)
+  const who = await askerNow(state)
   const { name } = given
   if (!PROFILE_RE.test(name) || name === DEFAULTS_PROFILE) throw fail(`"${name}" is not a name a profile can have here: ${PROFILE_NAME_RULE}${name === DEFAULTS_PROFILE ? ` (and not "${DEFAULTS_PROFILE}")` : ""}`)
   if (root.names.includes(name)) throw fail(`there is a profile called ${name} already: choose another name (\`sbx profile ls\`), or change it with \`sbx profile set ${name} SECTION.KEY VALUE\``)
   let sections: ProfileSections = {}
   if (given.like !== undefined) {
-    if (!root.names.includes(given.like) || (closedTo(root, given.like) && !asker().admin)) throw fail(`--like ${given.like}: there is no profile called ${given.like} here (\`sbx profile ls\`)`)
-    sections = structuredClone((root.toml?.profiles?.[given.like] ?? {}) as ProfileSections)
+    if (!root.names.includes(given.like) || (closedTo(root, given.like) && !who.admin)) throw fail(`--like ${given.like}: there is no profile called ${given.like} here (\`sbx profile ls\`)`)
+    sections = withoutAccounts(structuredClone((root.toml?.profiles?.[given.like] ?? {}) as ProfileSections))
   }
   if (given.settings !== undefined) sections = merge(sections, parseSections(given.settings))
   sections = withSets(sections, given.set)
@@ -187,15 +242,17 @@ export const addServed = async (root: Root, given: AddGiven): Promise<number> =>
     sections.provider = given.provider
   }
   if (given.repo !== undefined) sections = withTeamValue(sections, "sandbox.repo", given.repo)
+  // Under today's names before anything is asked of them: a setting's rule goes by the name it has now.
+  sections = renamed(sections)
   const defaultsLocked = defaultsLockedOf(root)
-  const refused = sectionsRefusal(sections, who.admin, (setting) => isLocked(setting, defaultsLocked))
+  const refused = sectionsRefusal(sections, who.admin, (setting) => isLocked(setting, defaultsLocked)) ?? ownerProblem(sections, who) ?? (await nameProblem(state, name, who))
   if (refused) throw fail(`${name} was not made: ${refused}`)
   const touchedPlugins = new Set(Object.keys(isTable(sections.plugins) ? sections.plugins : {}))
   await checkSections(root, name, sections, { touchedPlugins, dryRun: given.dryRun })
   const at = new Date().toISOString()
   if (!given.dryRun) {
-    if (!(await writeStoredProfile(state, name, { sections, by: who.person, at }, { create: true }))) throw fail(`someone made a profile called ${name} just now: choose another name`)
-    await logProfileChange(state, name, { person: who.person, setting: "(made)", before: null, after: sections })
+    const stored: StoredProfile = { sections, by: who.person, at, ...ownerKept(sections, who) }
+    await writeRecorded(state, [logged(name, who.person, "(made)", null, sections)], [...who.guard, { key: storedKey(name), value: JSON.stringify(stored), ifAbsent: true }], { lost: `${name} was not made: someone made a profile called that just now (choose another name), or the team was changed as you asked (try again)` })
   }
   say(`${given.dryRun ? "would make" : "made"} ${name} on the control plane, for everyone who signs in to it${settingsIn(sections).length ? ` (${settingsIn(sections).join(", ")})` : " (its [defaults] alone)"}`)
   if (!given.dryRun) say(`next: \`sbx up NAME -p ${name}\`; \`sbx profile settings ${name}\` says what it is`)
@@ -203,17 +260,19 @@ export const addServed = async (root: Root, given: AddGiven): Promise<number> =>
   return 0
 }
 
-/** The profile made here, and whether the one who asked may change it; fails when it is not one. */
+/** The profile made here as it is kept, with who asks; fails when it is not one, or not theirs to change. */
 const madeHere = async (root: Root, state: StateProvider, name: string, doing: string) => {
-  const stored = await readStoredProfile(state, name)
-  if (!stored) {
+  const [who, found] = await Promise.all([askerNow(state), readStoredText(state, name)])
+  if (!found) {
     if (root.names.includes(name)) throw fail(`${name} is in the control plane's config file, not made on it: only that file ${doing} it`)
     throw fail(`there is no profile called ${name} (\`sbx profile ls\`)`)
   }
-  const who = asker()
-  if (!who.admin && stored.by !== who.person) throw fail(`${name} was made by ${stored.by}: only they or an admin of the control plane ${doing} it`)
-  return stored
+  if (!who.admin && found.stored.by !== who.person) throw fail(`${name} was made by ${found.stored.by}: only they or an admin of the control plane ${doing} it`)
+  return { who, ...found }
 }
+
+/** What a removed or renamed profile's name is remembered by: whom it was open to (keptFrom). */
+const wasOpen = (stored: StoredProfile) => ({ ...(isTable(stored.sections.access) ? { access: stored.sections.access } : {}), ...(isTable(stored.sections.auth) && stored.sections.auth.allow ? { auth: { allow: stored.sections.auth.allow } } : {}) })
 
 /** `profile rm` as a control plane runs it: one made there, once it has no sandboxes. */
 export const rmServed = async (root: Root, name: string, sandboxes: () => Promise<ReadonlyArray<string>>, json: boolean): Promise<number> => {
@@ -221,9 +280,9 @@ export const rmServed = async (root: Root, name: string, sandboxes: () => Promis
   await madeHere(root, state, name, "removes")
   const left = await sandboxes()
   if (left.length) throw fail(`${name} still has sandboxes: ${left.join(", ")}. Remove them first (\`sbx rm ${left.join(" ")} -p ${name}\`), or they'd be left with no profile to wake or remove them with`)
-  await deleteStoredProfile(state, name)
+  const { who, text: as, stored } = await madeHere(root, state, name, "removes")
+  await writeRecorded(state, [logged(name, who.person, "(removed)", wasOpen(stored), null)], [...who.guard, { key: storedKey(name), delete: true, ifValueEquals: as }])
   await state.delete(teamKey(name))
-  await logProfileChange(state, name, { person: asker().person, setting: "(removed)", before: null, after: null })
   say(`removed ${name} from the control plane: nobody can use it any more`)
   if (json) printJson({ removed: name, kept: "control plane" })
   return 0
@@ -233,34 +292,51 @@ export const rmServed = async (root: Root, name: string, sandboxes: () => Promis
  * `profile rename` as a control plane runs it: one made there, by its maker or an admin, once it
  * has no sandboxes. What is kept for it here moves with it: the team's settings, each person's
  * own, and its history. Settings whose default is made from its name are pinned to the old one.
+ * The profile itself changes its name in one write, over exactly what was read: a change made to
+ * it meanwhile stops the rename, and is not lost.
  */
 export const renameServed = async (root: Root, from: string, to: string, sandboxes: () => Promise<ReadonlyArray<string>>, json: boolean): Promise<number> => {
   const state = catalogOf(root)
-  const stored = await madeHere(root, state, from, "renames")
+  await madeHere(root, state, from, "renames")
   if (!PROFILE_RE.test(to) || to === DEFAULTS_PROFILE) throw fail(`"${to}" is not a name a profile can have here: ${PROFILE_NAME_RULE}${to === DEFAULTS_PROFILE ? ` (and not "${DEFAULTS_PROFILE}")` : ""}`)
   if (root.names.includes(to)) throw fail(`there is a profile called ${to} already: choose another name (\`sbx profile ls\`)`)
   const left = await sandboxes()
   if (left.length) throw fail(`${from} still has sandboxes: ${left.join(", ")}. A sandbox keeps the name of the profile it was made with, so remove them first (\`sbx rm ${left.join(" ")} -p ${from}\`), or keep the name`)
+  const { who, text: as, stored } = await madeHere(root, state, from, "renames")
+  const taken = await nameProblem(state, to, who)
+  if (taken) throw fail(`${from} was not renamed: ${taken}`)
   const pins = renamePins(root.describe?.(from), from)
   const sections = structuredClone(stored.sections)
   for (const pin of pins) {
     const [section, key] = pin.setting.split(".") as [string, string]
     sections[section] = { ...(isTable(sections[section]) ? sections[section] : {}), [key]: pin.value }
   }
-  const person = asker().person
+  const person = who.person
   const at = new Date().toISOString()
-  if (!(await writeStoredProfile(state, to, { ...stored, sections, changedAt: at }, { create: true }))) throw fail(`someone made a profile called ${to} just now: choose another name`)
-  // What is kept under its name: copied to the new one first, then taken away from the old.
+  // What is kept under its name: there under the new one first, and taken away from the old last.
   const team = await state.get(teamKey(from))
-  if (team !== null) await state.put(teamKey(to), team)
   const people = await state.list(`settings/${from}/`)
-  for (const { key, value } of people) await state.put(`settings/${to}/${key.slice(`settings/${from}/`.length)}`, value)
   const history = await state.list(teamLogPrefix(from))
-  for (const { key, value } of history) await state.put(`${teamLogPrefix(to)}${key.slice(teamLogPrefix(from).length)}`, value)
-  await logProfileChange(state, to, { person, setting: "(renamed)", before: from, after: to })
-  await deleteStoredProfile(state, from)
-  if (team !== null) await state.delete(teamKey(from))
-  for (const { key } of [...people, ...history]) await state.delete(key)
+  const moved = [
+    ...(team !== null ? [{ was: teamKey(from), key: teamKey(to), value: team }] : []),
+    ...people.map(({ key, value }) => ({ was: key, key: `settings/${to}/${key.slice(`settings/${from}/`.length)}`, value })),
+    ...history.map(({ key, value }) => ({ was: key, key: `${teamLogPrefix(to)}${key.slice(teamLogPrefix(from).length)}`, value })),
+  ]
+  for (const one of moved) await state.put(one.key, one.value)
+  try {
+    await writeRecorded(
+      state,
+      [logged(to, person, "(renamed)", from, to)],
+      [...who.guard, { key: storedKey(to), value: JSON.stringify({ ...stored, sections, changedAt: at }), ifAbsent: true }, { key: storedKey(from), delete: true, ifValueEquals: as }],
+      { lost: `${from} was not renamed: it was changed meanwhile, or someone made a profile called ${to} just now; try again` },
+    )
+  } catch (cause) {
+    // Not renamed: what was copied for it goes, unless a profile of that name is there after all.
+    if ((await state.get(storedKey(to))) === null) for (const one of moved) await state.delete(one.key)
+    throw cause
+  }
+  for (const one of moved) await state.delete(one.was)
+  await writeRecorded(state, [logged(from, person, "(renamed away)", wasOpen(stored), to)], [])
   say(`renamed ${from} to ${to} on the control plane, for everyone who signs in to it: \`sbx profile ls\` on their machines shows the new name`)
   for (const pin of pins) say(`kept: ${pin.setting} = ${JSON.stringify(pin.value)}, ${pin.why}, made under the old name`)
   say(`kept under the old name ${from}: sessions recorded under it, and a repo's config that extends it (the repo's file names the profile it builds on)`)
@@ -271,20 +347,20 @@ export const renameServed = async (root: Root, from: string, to: string, sandbox
 /** Whether `profile set` of this setting changes a profile made here as it was made (and not the team's settings, or the person's own). */
 export const isStoredSet = (root: Root, name: string): boolean => (root.toml?.profiles?.[name] !== undefined && !(name in (ownFile(root).profiles ?? {})))
 
-/** Update one setting of a stored profile on the control plane; returns whether it changed. */
-export const writeStoredSetting = async (root: Root, name: string, key: string, value: unknown): Promise<{ readonly changed: boolean }> => {
-  const state = catalogOf(root)
-  const who = asker()
-  const existing = await readStoredProfile(state, name)
+/** Update one setting of a stored profile on the control plane, over exactly what was read; returns whether it changed. */
+export const writeStoredSetting = async (root: Root, name: string, asWritten: string, value: unknown, state: StateProvider = catalogOf(root)): Promise<{ readonly changed: boolean }> => {
+  const key = todaysName(asWritten)
+  const [who, existing] = await Promise.all([askerNow(state), readStoredText(state, name)])
   const effectiveLocked = existing
     ? checkedLocked((message) => {
         throw fail(message)
-      }, mergeLocked(root.toml?.defaults?.locked, existing.sections.locked))
+      }, mergeLocked(root.toml?.defaults?.locked, existing.stored.sections.locked))
     : defaultsLockedOf(root)
-  if (existing && !who.admin && existing.by !== who.person && isLocked(key, effectiveLocked)) {
+  if (existing && !who.admin && existing.stored.by !== who.person && isLocked(key, effectiveLocked)) {
     throw fail(`${key} is locked in ${name}'s config: personal settings may not overwrite it`)
   }
-  const stored = await madeHere(root, state, name, "changes")
+  const { text: as, stored } = existing ?? (await madeHere(root, state, name, "changes"))
+  if (!who.admin && stored.by !== who.person) throw fail(`${name} was made by ${stored.by}: only they or an admin of the control plane changes it`)
   const why = storedRefusal(key, who.admin, (setting) => isLocked(setting, effectiveLocked))
   if (why) throw fail(`${key} was not changed: ${why}`)
   if (value !== undefined && !SETTABLE.includes(key) && !/^repo\.[\w.-]+$/.test(key) && !isTagSetting(key) && !isPluginSetting(key) && !(key in PROFILE_KEYS)) throw fail(`there is no setting ${key}: \`sbx profile settings ${name}\` lists them`)
@@ -292,13 +368,19 @@ export const writeStoredSetting = async (root: Root, name: string, key: string, 
     const problems = lockedProblems(value, `profiles.${name}`)
     if (problems.length) throw fail(problems[0]!.message)
   }
-  const before = key.includes(".") ? (stored.sections[key.split(".")[0]!] as Record<string, unknown> | undefined)?.[key.slice(key.indexOf(".") + 1)] : stored.sections[key]
-  if (JSON.stringify(before) === JSON.stringify(value)) return { changed: false }
-  // Said by name now: what it said by email goes.
-  const sections = withTeamValue(key === "access.people" ? withoutAccounts(stored.sections) : stored.sections, key, value)
+  // Unset, it is everyone's: what it still says by email of whom it is for goes with it, or it would stay closed.
+  const opening = key === "access.people" && value === undefined
+  const was = renamed(opening ? withoutAccounts(stored.sections) : stored.sections)
+  const before = teamValueOf(was, key)
+  if (JSON.stringify(before) === JSON.stringify(value) && !(opening && saysAccounts(stored.sections))) return { changed: false }
+  const sections = withTeamValue(was, key, value)
+  // Whose runs they are, only an admin says of anyone else; and then what they run is an admin's to change.
+  const owner = ownerProblem(sections, who)
+  if (owner) throw fail(`${key} was not changed: ${owner}`)
   await checkSections(root, name, sections, value !== undefined && isPluginSetting(key) ? { touchedPlugins: new Set([key.slice("plugins.".length)]) } : {})
-  await writeStoredProfile(state, name, { ...stored, sections, changedAt: new Date().toISOString() })
-  await logProfileChange(state, name, { person: who.person, setting: key, before: before ?? null, after: value ?? null })
+  const { scheduleOwner: chosen, ...rest } = stored
+  const next: StoredProfile = { ...rest, sections, changedAt: new Date().toISOString(), ...(key === "schedule.owner" ? ownerKept(sections, who) : chosen !== undefined ? { scheduleOwner: chosen } : {}) }
+  await writeRecorded(state, [logged(name, who.person, key, before, value)], [...who.guard, { key: storedKey(name), value: JSON.stringify(next), ifValueEquals: as }], { lost: `${key} of ${name} was not changed: ${name} was changed meanwhile (by someone else?); try again` })
   return { changed: true }
 }
 
@@ -356,43 +438,63 @@ export interface TeamSettingsGiven {
 
 const literal = (value: unknown) => stringify({ v: value }).replace(/^v = /, "").trim()
 
+/** One key of a change: a value put, or the key taken away, on what it was read to be. */
+export type StateWrite =
+  | { readonly key: string; readonly value: string; readonly ifAbsent?: boolean; readonly ifValueEquals?: string }
+  | { readonly key: string; readonly delete: true; readonly ifValueEquals: string }
+
+/** How many keys go in one transaction: what DynamoDB takes. */
+const AT_ONCE = 100
+
 /**
- * Changes, each only over exactly what was read (`ifValueEquals`, `ifAbsent`), and what writes
- * them down: one write where the store can; else the changes first and their records after, so
- * that nothing is recorded that did not happen. A change made meanwhile by someone else fails it.
+ * Changes, with what each was written down beside them: at once where the store can (up to AT_ONCE
+ * keys), else one after another, each only over what was read, in the order given. What is written
+ * down goes last then, or first with `logFirst`, for a change that is finished by doing it again.
  */
 export const writeRecorded = async (
   state: StateProvider,
   records: ReadonlyArray<{ readonly name: string; readonly change: Omit<TeamChange, "at"> }>,
-  writes: ReadonlyArray<{ readonly key: string; readonly value: string; readonly ifAbsent?: boolean; readonly ifValueEquals?: string }>,
+  writes: ReadonlyArray<StateWrite>,
+  options: { readonly lost?: string; readonly logFirst?: boolean } = {},
 ) => {
   const at = new Date().toISOString()
   const logs = records.map((one) => ({ key: teamLogKey(one.name, at), value: JSON.stringify({ ...one.change, at } satisfies TeamChange) }))
-  const lost = "nothing was changed: what it would change was changed meanwhile (by another admin?); read it again and try again"
-  if (state.transactWrite && logs.length + writes.length <= 25) {
+  const lost = options.lost ?? "nothing was changed: what it would change was changed meanwhile (by another admin?); read it again and try again"
+  if (state.transactWrite && logs.length + writes.length <= AT_ONCE) {
     const ok = await state.transactWrite([
-      ...writes.map((one) => ({ op: "put" as const, key: one.key, value: one.value, ...(one.ifAbsent ? { ifAbsent: true } : {}), ...(one.ifValueEquals !== undefined ? { ifValueEquals: one.ifValueEquals } : {}) })),
+      ...writes.map((one) =>
+        "delete" in one
+          ? { op: "delete" as const, key: one.key, ifValueEquals: one.ifValueEquals }
+          : { op: "put" as const, key: one.key, value: one.value, ...(one.ifAbsent ? { ifAbsent: true } : {}), ...(one.ifValueEquals !== undefined ? { ifValueEquals: one.ifValueEquals } : {}) },
+      ),
       ...logs.map((one) => ({ op: "put" as const, key: one.key, value: one.value })),
     ])
     if (!ok) throw fail(lost)
     return
   }
+  const writeLogs = async () => {
+    for (const one of logs) await state.put(one.key, one.value)
+  }
+  if (options.logFirst) await writeLogs()
   for (const [i, one] of writes.entries()) {
-    const done = await state.put(one.key, one.value, { ...(one.ifAbsent ? { ifAbsent: true } : {}), ...(one.ifValueEquals !== undefined ? { ifValueEquals: one.ifValueEquals } : {}) })
+    let done: boolean
+    if ("delete" in one) {
+      // Marked as going over what was read, so that nobody's change is taken away with it.
+      done = await state.put(one.key, "", { ifValueEquals: one.ifValueEquals })
+      if (done) await state.delete(one.key)
+    } else done = await state.put(one.key, one.value, { ...(one.ifAbsent ? { ifAbsent: true } : {}), ...(one.ifValueEquals !== undefined ? { ifValueEquals: one.ifValueEquals } : {}) })
     if (!done) throw fail(i === 0 ? lost : `${lost} (some of it was kept: ${writes.slice(0, i).map((w) => w.key).join(", ")})`)
   }
-  for (const one of logs) await state.put(one.key, one.value)
+  if (!options.logFirst) await writeLogs()
 }
 
 /** `team settings`, `set`, `unset`, `history` and `settings import` as a control plane runs them. */
 export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): Promise<number> => {
   const { readTeamDefaults } = await import("../core/stored-profiles.ts")
-  const { readTeamLog } = await import("../core/team-settings.ts")
   const { teamDefaultRefusal, TEAM_ONLY, TEAM_ONLY_ABOUT, splitFile, bootstrapOf } = await import("./../core/team-defaults.ts")
   const { teamRolesOf, readRolesStatus } = await import("./person-roles.ts")
   const { withCatalog, defaultsProfileOf } = await import("../core/toml.ts")
   const state = catalogOf(root)
-  const who = asker()
   const { DEFAULTS_KEY: KEPT_KEY } = await import("../core/stored-profiles.ts")
   // As read: a change is written only over exactly this, so that two admins can't lose one.
   const keptText = await state.get(KEPT_KEY)
@@ -436,6 +538,7 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
     return 0
   }
 
+  const who = await askerNow(state)
   if (!who.admin) throw fail("only an admin of the control plane changes the team's settings: `sbx team ls` says who the admins are")
 
   if (given.action === "import") {
@@ -448,7 +551,9 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
     } catch (cause) {
       throw fail(`${given.file?.from ?? "the file"} is not TOML: ${String(cause instanceof Error ? cause.message : cause).split("\n")[0]}`)
     }
-    const split = splitFile(parsed)
+    const file_ = splitFile(parsed)
+    // Under today's names, which the rules below go by.
+    const split = { defaults: renamed(file_.defaults), profiles: Object.fromEntries(Object.entries(file_.profiles).map(([name, one]) => [name, renamed(one)])) }
     // What can't be the team's, or a profile here: refused, saying where each goes instead.
     const refused = [
       ...teamRefusals(split.defaults),
@@ -494,6 +599,7 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
         ...profiles.map((name) => ({ name, change: { person: who.person, setting: "(made)", before: null, after: split.profiles[name]! } })),
       ]
       const writes = [
+        ...who.guard,
         ...(changed.length || !kept ? [{ key: DEFAULTS_KEY, value: JSON.stringify({ sections, since: kept?.since ?? now, from: kept?.from ?? given.file?.from ?? "import" }), ...(keptText === null ? { ifAbsent: true } : { ifValueEquals: keptText }) }] : []),
         ...profiles.map((name) => ({ key: storedKey(name), value: JSON.stringify({ sections: split.profiles[name]!, by: who.person, at: now }), ifAbsent: true })),
       ]
@@ -549,7 +655,7 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
   const after = resolves(sections)
   if (after && !resolves(current.sections)) throw fail(`${setting} was not changed: the team's settings would not resolve: ${after}`)
   const { DEFAULTS_KEY } = await import("../core/stored-profiles.ts")
-  await writeRecorded(state, [{ name: DEFAULTS_PROFILE, change: { person: who.person, setting, before: before ?? null, after: value ?? null } }], [{ key: DEFAULTS_KEY, value: JSON.stringify({ ...current, sections }), ...(keptText === null ? { ifAbsent: true } : { ifValueEquals: keptText }) }])
+  await writeRecorded(state, [{ name: DEFAULTS_PROFILE, change: { person: who.person, setting, before: before ?? null, after: value ?? null } }], [...who.guard, { key: DEFAULTS_KEY, value: JSON.stringify({ ...current, sections }), ...(keptText === null ? { ifAbsent: true } : { ifValueEquals: keptText }) }])
   say(value === undefined ? `${setting} unset (the team's, for every profile, kept by the control plane)` : `${setting} = ${literal(value)} (the team's, for every profile, kept by the control plane)`)
   if (given.json) printJson({ setting, value: value ?? null, changed: true, kept: "control plane", layer: "team" })
   return 0
