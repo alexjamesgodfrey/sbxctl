@@ -28,7 +28,7 @@ import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
 import type { People } from "./people.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
-import { DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
+import { asRead, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
 import { profileDefaultsOf, secretsFindTheDatabase } from "./team-defaults.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
@@ -1324,7 +1324,7 @@ export const withCatalog = (file: Section, catalog: Catalog | undefined): { file
   const own = file.profiles ?? {}
   const stored = Object.keys(catalog.profiles).filter((name) => !(name in own) && PROFILE_RE.test(name) && name !== DEFAULTS_PROFILE).sort()
   const profiles: Section = { ...own }
-  for (const name of stored) profiles[name] = renamed(structuredClone(catalog.profiles[name]!.sections) as Section)
+  for (const name of stored) profiles[name] = renamed(structuredClone(asRead(catalog.profiles[name]!.sections)) as Section)
   // The team's settings, once moved to the database (core/team-defaults.ts), over the file's
   // bootstrap: where the database is and how people sign in stay the file's.
   const team = catalog.defaults ? (renamed(profileDefaultsOf(catalog.defaults.sections)) as Section) : undefined

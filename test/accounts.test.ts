@@ -366,6 +366,18 @@ describe("a profile open to some of them", () => {
     expect(await names(dee)).toEqual(["few"])
   }, 180_000)
 
+  test("one that still says by email whom it is for is open to nobody, until an admin says whom by name", async () => {
+    const p = await plane("access-by-email", { people: people() })
+    await p.state.put("profile/old", JSON.stringify({ sections: { sandbox: { cpu: 2 }, auth: { allow: [ADA], admins: [ADA] } }, by: "ada", at: WHEN }))
+    for (const who of [ADA, BO, "cy@example.com"]) expect((await p.call("POST", "/v1/call", who, { profile: "old", argv: ["ls", "--json"] })).status, who).toBe(403)
+    expect((await p.call("GET", "/v1/config", ADA)).body.notOpen).toEqual([{ name: "old", open: [expect.stringContaining("nobody")] }])
+    expect((await p.call("PATCH", "/v1/profiles/old", "cy@example.com", { set: { "access.people": ["cy"] } })).status).toBe(404)
+    expect((await p.call("PATCH", "/v1/profiles/old", BO, { set: { "access.people": ["ada"] } })).status).toBe(200)
+    expect(JSON.parse((await p.state.get("profile/old"))!).sections).toEqual({ sandbox: { cpu: 2 }, access: { people: ["ada"] } })
+    expect((await p.call("POST", "/v1/call", ADA, { profile: "old", argv: ["ls", "--json"] })).status).toBe(200)
+    expect((await p.call("POST", "/v1/call", "cy@example.com", { profile: "old", argv: ["ls", "--json"] })).status).toBe(403)
+  }, 60_000)
+
   test("a person's machine says so: an admin's names it and changes it, and it is not gone", async () => {
     const p = await plane("access-cli", { people: people() })
     for (const name of ["open", "few"]) await p.call("POST", "/v1/profiles", ADA, { name, repo: "acme/app", ...(name === "few" ? { settings: { access: { people: ["cy"] } } } : {}) })

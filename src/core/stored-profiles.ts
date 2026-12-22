@@ -176,6 +176,25 @@ const SIGN_IN = new Set(["provider", "issuer", "client_id", "scopes", "audience"
 /** What once named people in a profile's [auth], and names no one now. */
 const NO_ACCOUNTS = new Set(["allow", "allow_domain", "admins", "people", "removed", "formerly"])
 
+/** The sections without them. */
+export const withoutAccounts = (sections: ProfileSections): ProfileSections => {
+  if (!isTable(sections.auth)) return sections
+  const { auth, ...rest } = sections
+  const kept = Object.fromEntries(Object.entries(auth as Record<string, unknown>).filter(([key]) => !NO_ACCOUNTS.has(key)))
+  return { ...rest, ...(Object.keys(kept).length ? { auth: kept } : {}) }
+}
+
+/**
+ * A stored profile as it is read. One that still says by email whom it is for (put back from a
+ * backup, say) is open to nobody until an admin says whom by name: never to everyone, for a list
+ * that is not read any more.
+ */
+export const asRead = (sections: ProfileSections): ProfileSections => {
+  const access = isTable(sections.access) ? sections.access : {}
+  if (!isTable(sections.auth) || access.people !== undefined || !Object.keys(sections.auth).some((key) => NO_ACCOUNTS.has(key))) return sections
+  return { ...sections, access: { ...access, people: ["(nobody: its auth.allow is by email, which is not read any more)"] } }
+}
+
 /** Why `setting` ("section.key", or a top-level key) can't be in a profile made on a control plane by this person; undefined when it can. */
 export const storedRefusal = (setting: string, admin: boolean, isSettingLocked: (setting: string) => boolean = () => false): string | undefined => {
   const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : [setting, undefined]

@@ -26,6 +26,7 @@ import {
   deleteStoredProfile,
   logProfileChange,
   readPeople,
+  withoutAccounts,
   readStoredProfile,
   sectionsRefusal,
   settingsIn,
@@ -293,7 +294,8 @@ export const writeStoredSetting = async (root: Root, name: string, key: string, 
   }
   const before = key.includes(".") ? (stored.sections[key.split(".")[0]!] as Record<string, unknown> | undefined)?.[key.slice(key.indexOf(".") + 1)] : stored.sections[key]
   if (JSON.stringify(before) === JSON.stringify(value)) return { changed: false }
-  const sections = withTeamValue(stored.sections, key, value)
+  // Said by name now: what it said by email goes.
+  const sections = withTeamValue(key === "access.people" ? withoutAccounts(stored.sections) : stored.sections, key, value)
   await checkSections(root, name, sections, value !== undefined && isPluginSetting(key) ? { touchedPlugins: new Set([key.slice("plugins.".length)]) } : {})
   await writeStoredProfile(state, name, { ...stored, sections, changedAt: new Date().toISOString() })
   await logProfileChange(state, name, { person: who.person, setting: key, before: before ?? null, after: value ?? null })
