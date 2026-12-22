@@ -29,7 +29,7 @@ install_docker() {
 docker_ready() {
   [ -S /var/run/docker.sock ] || return 1
   if command -v curl >/dev/null 2>&1; then
-    curl -sf --unix-socket /var/run/docker.sock http://localhost/_ping >/dev/null 2>&1
+    curl -sf --max-time 1 --unix-socket /var/run/docker.sock http://localhost/_ping >/dev/null 2>&1
   else
     docker info >/dev/null 2>&1
   fi
