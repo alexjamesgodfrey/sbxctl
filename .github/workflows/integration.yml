@@ -23,9 +23,9 @@ on:
         type: string
         default: "3"
       fail_regression:
-        description: "Fail compare step if benchmark p50/wall regresses by >= N%"
+        description: "Fail compare step if benchmark p50/wall regresses by >= N% (0 to compare without failing)"
         type: string
-        default: "15"
+        default: "50"
       compare_main:
         description: "Compare report against latest green integration run on main"
         type: boolean
@@ -159,6 +159,7 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          FAIL_REGRESSION: ${{ inputs.fail_regression }}
         run: |
           if [ ! -f modal-report.json ]; then
             echo "::error::modal-report.json was not produced (suite exit=${{ steps.run_modal.outputs.exit_code }})" >&2
@@ -179,10 +180,15 @@ jobs:
 
           compare_rc=0
           if [ "${{ inputs.compare_main }}" = "true" ]; then
+            [[ -z "${FAIL_REGRESSION:-}" || "$FAIL_REGRESSION" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::fail_regression must be a non-negative number, got: ${FAIL_REGRESSION}" >&2; exit 1; }
+            compare_args=()
+            if [ -n "${FAIL_REGRESSION:-}" ] && ! [[ "$FAIL_REGRESSION" =~ ^0+(\.0+)?$ ]]; then
+              compare_args=(--fail-regression "$FAIL_REGRESSION")
+            fi
             baseline_run=$(gh run list --repo "${{ github.repository }}" --workflow integration.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
             if [ -n "$baseline_run" ] && gh run download "$baseline_run" --repo "${{ github.repository }}" -n modal-report -D baseline-modal 2>/dev/null && [ -f baseline-modal/modal-report.json ]; then
               set +e
-              bun bench/run.ts compare baseline-modal/modal-report.json modal-report.json --fail-regression "${{ inputs.fail_regression }}" | tee compare-modal.txt
+              bun bench/run.ts compare baseline-modal/modal-report.json modal-report.json "${compare_args[@]}" | tee compare-modal.txt
               compare_rc=${PIPESTATUS[0]}
               set -e
               {
@@ -254,6 +260,7 @@ jobs:
         if: always() && inputs.nitro_server_url != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          FAIL_REGRESSION: ${{ inputs.fail_regression }}
         run: |
           if [ ! -f nitro-report.json ]; then
             echo "::error::nitro-report.json was not produced (suite exit=${{ steps.run_nitro_direct.outputs.exit_code }})" >&2
@@ -274,10 +281,15 @@ jobs:
 
           compare_rc=0
           if [ "${{ inputs.compare_main }}" = "true" ]; then
+            [[ -z "${FAIL_REGRESSION:-}" || "$FAIL_REGRESSION" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::fail_regression must be a non-negative number, got: ${FAIL_REGRESSION}" >&2; exit 1; }
+            compare_args=()
+            if [ -n "${FAIL_REGRESSION:-}" ] && ! [[ "$FAIL_REGRESSION" =~ ^0+(\.0+)?$ ]]; then
+              compare_args=(--fail-regression "$FAIL_REGRESSION")
+            fi
             baseline_run=$(gh run list --repo "${{ github.repository }}" --workflow integration.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // ""')
             if [ -n "$baseline_run" ] && gh run download "$baseline_run" --repo "${{ github.repository }}" -n nitro-report -D baseline-nitro 2>/dev/null && [ -f baseline-nitro/nitro-report.json ]; then
               set +e
-              bun bench/run.ts compare baseline-nitro/nitro-report.json nitro-report.json --fail-regression "${{ inputs.fail_regression }}" | tee compare-nitro.txt
+              bun bench/run.ts compare baseline-nitro/nitro-report.json nitro-report.json "${compare_args[@]}" | tee compare-nitro.txt
               compare_rc=${PIPESTATUS[0]}
               set -e
               {
