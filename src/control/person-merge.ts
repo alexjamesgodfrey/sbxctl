@@ -38,7 +38,7 @@ import {
   type PersonMerge,
   type ProfileSections,
 } from "../core/stored-profiles.ts"
-import { readTeamSettings, teamValue, withTeamValue, writeTeamSetting } from "../core/team-settings.ts"
+import { teamValue, withTeamValue } from "../core/team-settings.ts"
 import { asker, catalogOf, writeRecorded } from "./manage.ts"
 import { programsIn, readPeopleText, writePeople } from "./people.ts"
 
@@ -70,7 +70,6 @@ export interface ProfileMerge {
   readonly profile: string
   readonly sandboxes: { readonly given: string[]; readonly awake: string[]; readonly busy: string[]; readonly failed: Array<{ sandbox: string; error: string }> }
   readonly settings: { readonly moved: string[]; readonly keptTheirs: string[] } | null
-  readonly teamSettings: string[]
   readonly secrets: unknown
   readonly sessions: unknown
   readonly board: unknown
@@ -165,16 +164,6 @@ const profileSteps = (root: Root, runners: MergeRunners) => async (name: string,
     collect(await readPersonSettings(state, name, account(from)).catch(() => ({})))
   }
   const settings = state ? await step("settings", () => movePersonSettings(state, name, account(from), account(to), dryRun)) : null
-  // The team's settings of a profile written in the file (kept in its own state): what names them.
-  const teamSettings: string[] = []
-  if (state) {
-    await step("team settings", async () => {
-      for (const ref of personRefs(await readTeamSettings(state, name), from, to)) {
-        teamSettings.push(ref.setting)
-        if (!dryRun) await writeTeamSetting(state, name, asker().person, ref.setting, ref.after)
-      }
-    })
-  }
   const { mergeProfileSecrets } = await import("../core/merge-secrets.ts")
   const secrets = await step("secrets", () => mergeProfileSecrets({ root, profileName: name, runProvider: runners.runProvider, runEngine: runners.runEngine, known }, from, to, dryRun))
   const { mergeProfileSessions } = await import("../core/merge-sessions.ts")
@@ -183,7 +172,7 @@ const profileSteps = (root: Root, runners: MergeRunners) => async (name: string,
   const board = await step("board", async () => mergeBoardPerson({ profile: name, from, to, dryRun }))
   const secretsFailed = isTable(secrets) && Array.isArray(secrets.failed) ? secrets.failed.length : 0
   const done = !errors.length && !secretsFailed && !sandboxes.awake.length && !sandboxes.busy.length && !sandboxes.failed.length
-  return { profile: name, sandboxes, settings, teamSettings, secrets, sessions, board, errors, done }
+  return { profile: name, sandboxes, settings, secrets, sessions, board, errors, done }
 }
 
 /** `team merge` as a control plane runs it. */
@@ -319,7 +308,7 @@ export const mergeServed = async (root: Root, given: MergeGiven, runners: MergeR
     try {
       done = await steps(name, from, into, given.dryRun)
     } catch (cause) {
-      done = { profile: name, sandboxes: { given: [], awake: [], busy: [], failed: [] }, settings: null, teamSettings: [], secrets: null, sessions: null, board: null, errors: [{ step: "profile", error: text(cause) }], done: false }
+      done = { profile: name, sandboxes: { given: [], awake: [], busy: [], failed: [] }, settings: null, secrets: null, sessions: null, board: null, errors: [{ step: "profile", error: text(cause) }], done: false }
     }
     profiles.push(done)
     const verb = given.dryRun ? "would give" : "gave"

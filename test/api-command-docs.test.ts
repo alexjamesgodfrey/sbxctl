@@ -8,7 +8,7 @@
  * awake from one command to the next; and one with a config.toml, for what only a config.toml
  * has (a profile's settings, `profile set`, `config import`).
  */
-import { keepPeople, peopleOf } from "./people.ts"
+import { keepPeople, keepProfile, peopleOf } from "./people.ts"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -309,9 +309,6 @@ enabled = true
 
 [profiles.work.modal]
 profile = "scratch-none"
-
-[profiles.work.sandbox]
-repo = "acme/app"
 `,
   )
   const sbx = (argv: string[], stdin?: string): Ran => {
@@ -401,13 +398,14 @@ path = ${JSON.stringify(join(dir, "kept.db"))}
 provider = "oidc"
 issuer = "http://127.0.0.1:9"
 client_id = "sbx"
-
-[profiles.work.sandbox]
-repo = "acme/app"
 `,
   )
   void keepPeople(join(dir, "kept.db"), peopleOf({ ada: { admin: true } }))
-  const env = { SBX_SERVED: "1", SBX_USER: "ada", SBX_EMAIL: "ada@example.com", SBX_PERSON_ADMIN: "1" }
+  void keepProfile(join(dir, "kept.db"), "work", { sandbox: { repo: "acme/app" } })
+  const at = "2026-01-02T03:04:05.000Z"
+  const snapshot = join(dir, "served.json")
+  writeFileSync(snapshot, JSON.stringify({ profiles: { work: { sections: { sandbox: { repo: "acme/app" } }, by: "ada", at } }, people: peopleOf({ ada: { admin: true } }) }))
+  const env = { SBX_SERVED: "1", SBX_USER: "ada", SBX_EMAIL: "ada@example.com", SBX_PERSON_ADMIN: "1", SBX_STORED_PROFILES: snapshot }
   const ran = runInOne(
     dir,
     [
@@ -428,9 +426,9 @@ repo = "acme/app"
     test(`sbx ${one.argv.join(" ")}`, () => holds(one))
   }
 
-  test("is what was asked: the team's, kept there", () => {
+  test("is what was asked: the people and the profile, kept there", () => {
     expect((asDone(ran[3]!).document as { people: Array<{ name: string; admin: boolean }> }).people.map((one) => [one.name, one.admin])).toEqual([["ada", true], ["bob", true]])
-    expect(asDone(ran[7]!).document).toMatchObject({ layer: "team", kept: "control plane" })
+    expect(asDone(ran[7]!).document).toMatchObject({ layer: "profile", kept: "control plane" })
     expect((asDone(ran[8]!).document as { changes: unknown[] }).changes).toHaveLength(1)
   })
 })

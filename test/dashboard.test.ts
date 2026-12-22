@@ -3,7 +3,7 @@
  * 15-minute SQLite history store, read-only dashboard token isolation, and `sbx serve --dashboard`
  * (`/dashboard` UI + browser OIDC sign-in).
  */
-import { keepPeople, peopleOf } from "./people.ts"
+import { keepPeople, keepProfile, peopleOf } from "./people.ts"
 import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, writeFileSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -25,7 +25,6 @@ import {
 } from "../src/control/dashboard.ts"
 import { CALLBACK_PATH, safeTo, SESSION_COOKIE, SIGN_IN_COOKIE, START_PATH } from "../src/control/gateway.ts"
 import { serve } from "../src/control/server.ts"
-import { writeTeamSetting } from "../src/core/team-settings.ts"
 import { preloadTomlPlugins, tomlRoot } from "../src/core/toml.ts"
 import { rootFromInput } from "../src/core/config.ts"
 import type { Sandbox } from "../src/core/state.ts"
@@ -964,15 +963,6 @@ team = ""
           env: "prod",
         })
 
-        // Live control-plane team setting overrides config
-        await writeTeamSetting(state, "inherited", "ada", "tags.team", "live-team")
-        const updated = (await (await fetch(`${base}/v1/dashboard/sandboxes`)).json()) as { sandboxes: MonitoredSandbox[] }
-        expect(Object.fromEntries(updated.sandboxes.map((s) => [s.name, s.team]))).toEqual({
-          "box-inherited": "live-team",
-          "box-override": "infra",
-          "box-cleared": "fallback-env",
-          "box-tagged": "ml",
-        })
       } finally {
         cfgServed.stop()
       }
@@ -1048,16 +1038,17 @@ issuer = ${JSON.stringify(issuerOrigin)}
 client_id = "sbx-cli"
 [defaults.tags]
 team = "core"
-[profiles.overridden]
 `,
     )
+    await keepPeople(join(dir, "state"), peopleOf({ ada: { admin: true } }))
+    await keepProfile(join(dir, "state"), "overridden", {})
     const served = serve({
-      root: tomlRoot(authCfgFile, { profiles: {}, people: peopleOf({ ada: { admin: true } }) }),
+      root: tomlRoot(authCfgFile),
       host: "127.0.0.1",
       port: 0,
       say: () => {},
       wakeEveryMs: 0,
-      catalog: null,
+      freshMs: 0,
       dashboard: true,
       dashboardDb: ":memory:",
       dashboardSnapshotMs: 0,
@@ -1083,12 +1074,12 @@ team = "core"
       const tagsSection = getProf.sections.find((s) => s.name === "tags")!
       const ownerEntry = tagsSection.entries.find((e) => e.setting === "tags.owner_group")!
       expect(ownerEntry.value).toBe("platform")
-      expect(ownerEntry.scope).toBe("team")
+      expect(ownerEntry.scope).toBe("profile")
       expect(ownerEntry.unknown).toBeUndefined()
       expect(ownerEntry.about).toContain("default tag")
       const dottedEntry = tagsSection.entries.find((e) => e.setting === "tags.acme.tier")!
       expect(dottedEntry.value).toBe("1")
-      expect(dottedEntry.scope).toBe("team")
+      expect(dottedEntry.scope).toBe("profile")
       expect(dottedEntry.about).toContain("default tag")
 
       const dash1 = (await (await fetch(`${base}/v1/dashboard/sandboxes`, { headers })).json()) as { sandboxes: MonitoredSandbox[] }

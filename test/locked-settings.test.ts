@@ -4,7 +4,7 @@
  * profiles, handed client configs, and HTTP endpoints), repo configs (shared and non-shared),
  * repo trust pinning, CLI commands, and `withImported`.
  */
-import { keepPeople, peopleOf } from "./people.ts"
+import { keepPeople, keepProfile, peopleOf } from "./people.ts"
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -23,7 +23,6 @@ const ENV_KEYS = [
   "SBX_USER",
   "SBX_PERSON_ADMIN",
   "SBX_PERSON_SETTINGS",
-  "SBX_TEAM_SETTINGS",
   "SBX_CONTROL",
   "SBX_STORED_PROFILES",
   "GIT_CONFIG_GLOBAL",
@@ -41,20 +40,20 @@ process.env.SBX_NO_PIN = "1"
 process.env.SBX_REPO = "off"
 process.env.GIT_CONFIG_GLOBAL = join(TMP, "gitconfig")
 writeFileSync(process.env.GIT_CONFIG_GLOBAL, "[user]\n\tname = Host Person\n\temail = host@example.com\n")
-for (const key of ["SBX_SERVED", "SBX_USER", "SBX_PERSON_ADMIN", "SBX_PERSON_SETTINGS", "SBX_TEAM_SETTINGS", "SBX_CONTROL", "SBX_STORED_PROFILES"]) {
+for (const key of ["SBX_SERVED", "SBX_USER", "SBX_PERSON_ADMIN", "SBX_PERSON_SETTINGS", "SBX_CONTROL", "SBX_STORED_PROFILES"]) {
   delete process.env[key]
 }
 
 const { CONFIG_DIR, STATE_DIR } = await import("../src/core/host.ts")
 const { loadRoot } = await import("../src/core/config.ts")
 const { checkConfig, lockedPatternProblem, lockedProblems } = await import("../src/core/check.ts")
-const { teamFileOnly, teamKept } = await import("../src/core/team-settings.ts")
+const { adminOnly } = await import("../src/core/team-settings.ts")
 const { checkedLocked, controlledProfile, isLocked, mergeLocked, sectionsForClient, tomlRoot, withImported } = await import("../src/core/toml.ts")
 const repo = await import("../src/core/repo.ts")
 const { serve } = await import("../src/control/server.ts")
 
 afterEach(() => {
-  for (const key of ["SBX_SERVED", "SBX_USER", "SBX_PERSON_ADMIN", "SBX_PERSON_SETTINGS", "SBX_TEAM_SETTINGS", "SBX_CONTROL", "SBX_STORED_PROFILES"]) {
+  for (const key of ["SBX_SERVED", "SBX_USER", "SBX_PERSON_ADMIN", "SBX_PERSON_SETTINGS", "SBX_CONTROL", "SBX_STORED_PROFILES"]) {
     delete process.env[key]
   }
   process.env.SBX_CONFIG_DIR = CONFIG
@@ -245,9 +244,8 @@ client_id = "sbx"
     expect(entry(settings, "t3", "app")).toMatchObject({ changeable: false, locked: true })
   })
 
-  test("teamFileOnly drops locked; admins keep team-level control of non-file-only locked fields", () => {
-    expect(teamFileOnly("locked")).toBeString()
-    expect(teamKept({ locked: ["git.name"], aws: { bedrock: true }, git: { name: "Team" } })).toEqual({ aws: { bedrock: true }, git: { name: "Team" } })
+  test("locked is only an admin's to give; a profile of the file is changed by nobody through a control plane", () => {
+    expect(adminOnly("locked")).toBeString()
 
     process.env.SBX_SERVED = "1"
     process.env.SBX_USER = "ada"
@@ -255,7 +253,7 @@ client_id = "sbx"
     process.env.SBX_PERSON_SETTINGS = JSON.stringify({ profile: "team", sections: {} })
     const root = tomlRoot(TEAM)
     const asAdmin = root.describe!("team")
-    expect(entry(asAdmin, "aws", "bedrock")).toMatchObject({ changeable: true, locked: true })
+    expect(entry(asAdmin, "aws", "bedrock")).toMatchObject({ changeable: false, locked: true })
     expect(entry(asAdmin, "models", "anthropic_base_url")).toMatchObject({ changeable: false, locked: true })
     expect(entry(asAdmin, "", "locked")).toMatchObject({ changeable: false })
   })
@@ -301,7 +299,7 @@ describe("control plane HTTP enforcement for locked settings", () => {
   mkdirSync(PLANE_DIR, { recursive: true })
   const FILE = join(PLANE_DIR, "config.toml")
 
-  test("stored profiles, team settings, and stale personal unset work over HTTP", async () => {
+  test("stored profiles and stale personal unset work over HTTP", async () => {
     const subtle = crypto.subtle as unknown as {
       generateKey: (algorithm: unknown, extractable: boolean, usages: string[]) => Promise<{ publicKey: unknown; privateKey: unknown }>
       exportKey: (format: "jwk", key: unknown) => Promise<Record<string, unknown>>
@@ -342,11 +340,6 @@ path = "${dbPath}"
 provider = "oidc"
 issuer = "${origin}"
 client_id = "sbx"
-
-[profiles.fixed]
-locked = ["git.name"]
-[profiles.fixed.git]
-name = "Fixed Bot"
 `,
     )
 
@@ -355,6 +348,7 @@ name = "Fixed Bot"
     const { writePersonSetting } = await import("../src/core/person-settings.ts")
     const state = fileState({ path: dbPath })
     await keepPeople(dbPath, peopleOf({ ada: { admin: true }, bo: {} }))
+    await keepProfile(dbPath, "fixed", { locked: ["git.name"], git: { name: "Fixed Bot" } })
     await writePersonSetting(state, "fixed", "bo", "git.name", "Stale Bob")
 
     process.env.SBX_CONFIG_DIR = PLANE_DIR
@@ -384,7 +378,7 @@ name = "Fixed Bot"
     }
 
     try {
-      // On file profile `fixed`: bo cannot overwrite git.name or aws.bedrock (403).
+      // On `fixed`, made by ada: bo cannot overwrite git.name or aws.bedrock (403).
       const setGitBo = await call("PATCH", "/v1/profiles/fixed", "bo@example.com", { set: { "git.name": "Bob" } })
       expect(setGitBo.status).toBe(403)
       expect(setGitBo.body.error).toContain("locked")
@@ -401,13 +395,10 @@ name = "Fixed Bot"
       const fixedAfter = await call("GET", "/v1/profiles/fixed", "bo@example.com")
       expect(fixedAfter.body.ignored).toEqual([])
 
-      // On file profile `fixed`: admin cannot change `locked`, but CAN change non-file-only locked field `git.name` at team layer.
-      const setLockedAdmin = await call("PATCH", "/v1/profiles/fixed", "ada@example.com", { set: { locked: ["*"] } })
-      expect(setLockedAdmin.status).toBe(403)
-      expect(setLockedAdmin.body.error).toContain("config file")
+      // An admin changes what is locked there, for everyone.
       const setGitAdmin = await call("PATCH", "/v1/profiles/fixed", "ada@example.com", { set: { "git.name": "Team Bot" } })
       expect(setGitAdmin.status).toBe(200)
-      expect(setGitAdmin.body.changes[0]).toMatchObject({ setting: "git.name", value: "Team Bot", layer: "team" })
+      expect(setGitAdmin.body.changes[0]).toMatchObject({ setting: "git.name", value: "Team Bot", layer: "profile" })
 
       // Stored profiles: non-admin cannot set locked or fields locked by [defaults].
       const addLockedBo = await call("POST", "/v1/profiles", "bo@example.com", { name: "app-bo", settings: { locked: ["git.name"] } })

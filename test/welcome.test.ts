@@ -3,6 +3,8 @@
  * welcome.d drop-in helpers, real bash + Rex execution of all starters & custom scripts,
  * CLI commands (`sbx welcome starters|show|set|unset|run`), and control-plane forwarding.
  */
+import { keepProfile } from "./people.ts"
+import { catalogSnapshot, readCatalog } from "../src/core/stored-profiles.ts"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -685,17 +687,19 @@ describe("sbx welcome CLI", () => {
     writeFileSync(
       join(srvCfg, "config.toml"),
       [
-        'default_profile = "team"',
-        "[profiles.team.modal]",
+        "[defaults.modal]",
         'profile = "m"',
-        "[profiles.team.ssh]",
+        "[defaults.ssh]",
         "enabled = true",
-        "[profiles.team.state]",
+        "[defaults.state]",
         'provider = "file"',
         `path = ${JSON.stringify(dbPath)}`,
       ].join("\n") + "\n",
     )
-    const runServed = (args: string[], opts: { user: string; admin?: boolean; input?: string; personSettings?: Record<string, unknown>; teamSettings?: Record<string, unknown> }) => {
+    await keepProfile(dbPath, "team", { sandbox: { cpu: 2 } }, "alice")
+    // What the control plane hands each command it runs: what is kept there now.
+    let snapshot = catalogSnapshot(srv, await readCatalog(fileState({ path: dbPath })))
+    const runServed = (args: string[], opts: { user: string; admin?: boolean; input?: string; personSettings?: Record<string, unknown> }) => {
       const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], {
         cwd: home,
         encoding: "utf8",
@@ -709,10 +713,10 @@ describe("sbx welcome CLI", () => {
           SBX_REPO: "off",
           SBXCTL_PROG: "sbx",
           SBX_SERVED: "1",
+          SBX_STORED_PROFILES: snapshot,
           SBX_USER: opts.user,
           ...(opts.admin ? { SBX_PERSON_ADMIN: "1" } : {}),
           ...(opts.personSettings ? { SBX_PERSON_SETTINGS: JSON.stringify({ profile: "team", sections: opts.personSettings }) } : {}),
-          ...(opts.teamSettings ? { SBX_TEAM_SETTINGS: JSON.stringify({ profile: "team", sections: opts.teamSettings }) } : {}),
         },
       })
       return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: <T = any>(): T => JSON.parse(r.stdout) as T }
@@ -721,21 +725,23 @@ describe("sbx welcome CLI", () => {
     // Non-admin cannot set --team
     const denied = runServed(["welcome", "set", "--starter", "workbench", "--team"], { user: "bob", admin: false })
     expect(denied.code).toBe(1)
-    expect(denied.stderr).toContain("only an admin")
+    expect(denied.stderr).toContain("only they or an admin")
 
     // Admin sets team custom script
     const teamScript = "#!/usr/bin/env bash\necho team-welcome\n"
     const setTeam = runServed(["welcome", "set", "--stdin", "--team", "--json"], { user: "alice", admin: true, input: teamScript })
     expect(setTeam.code, setTeam.stderr).toBe(0)
-    expect(setTeam.json()).toMatchObject({ profile: "team", mode: "script", changed: true, kept: "control plane", layer: "team" })
+    expect(setTeam.json()).toMatchObject({ profile: "team", mode: "script", changed: true, kept: "control plane", layer: "profile" })
+
+    snapshot = catalogSnapshot(srv, await readCatalog(fileState({ path: dbPath })))
 
     // Regular user sees team script by default
-    const bobDefault = runServed(["welcome", "show", "--json"], { user: "bob", admin: false, teamSettings: { welcome: { script: teamScript } } })
+    const bobDefault = runServed(["welcome", "show", "--json"], { user: "bob", admin: false })
     expect(bobDefault.code, bobDefault.stderr).toBe(0)
     expect(bobDefault.json()).toMatchObject({ source: "script", script: teamScript })
 
     // Regular user picks a starter personally -> writes welcome.starter AND clears inherited team script with welcome.script = ""
-    const bobStarter = runServed(["welcome", "set", "--starter", "editor-focus", "--json"], { user: "bob", admin: false, teamSettings: { welcome: { script: teamScript } } })
+    const bobStarter = runServed(["welcome", "set", "--starter", "editor-focus", "--json"], { user: "bob", admin: false })
     expect(bobStarter.code, bobStarter.stderr).toBe(0)
     expect(bobStarter.json()).toMatchObject({ profile: "team", mode: "starter", starter: "editor-focus", changed: true, kept: "control plane" })
     expect(bobStarter.json().layer).toBeUndefined()
@@ -747,7 +753,6 @@ describe("sbx welcome CLI", () => {
     const bobSame = runServed(["welcome", "set", "--starter", "editor-focus", "--json"], {
       user: "bob",
       admin: false,
-      teamSettings: { welcome: { script: teamScript } },
       personSettings: { welcome: { starter: "editor-focus", script: "" } },
     })
     expect(bobSame.code, bobSame.stderr).toBe(0)
@@ -758,7 +763,6 @@ describe("sbx welcome CLI", () => {
     const bobSwitch = runServed(["welcome", "set", "--starter", "workbench", "--json"], {
       user: "bob",
       admin: false,
-      teamSettings: { welcome: { script: teamScript } },
       personSettings: { welcome: { starter: "editor-focus", script: "" } },
     })
     expect(bobSwitch.code, bobSwitch.stderr).toBe(0)
@@ -769,7 +773,6 @@ describe("sbx welcome CLI", () => {
     const bobShown = runServed(["welcome", "show", "--json"], {
       user: "bob",
       admin: false,
-      teamSettings: { welcome: { script: teamScript } },
       personSettings: (await readPersonSettings(stateStore, "team", "bob")) as Record<string, unknown>,
     })
     expect(bobShown.code, bobShown.stderr).toBe(0)

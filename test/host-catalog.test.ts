@@ -7,7 +7,6 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { readsHere } from "../src/control/host-catalog.ts"
-import { teamKey } from "../src/core/team-settings.ts"
 import { fileState } from "../src/state/file.ts"
 import { keepPeople, keepProfile, keepSettings, peopleOf } from "./people.ts"
 
@@ -56,12 +55,6 @@ describe("on a control plane's own machine", () => {
     expect(of("sandbox.memory")).toMatchObject({ value: 4096, from: "profile (control plane)" })
     expect(entries.filter((one) => one.changeable)).toEqual([])
   }, 120_000)
-
-  test("a profile's settings that are the team's are in too", async () => {
-    const m = await machine("team-layer")
-    await m.state.put(teamKey("dev"), JSON.stringify({ sandbox: { cpu: 6 } }))
-    expect(m.run(["profile", "show", "dev"]).json().settings.cpu).toBe(6)
-  }, 60_000)
 
   test("what changes people, profiles or settings is refused as before, and writes nothing", async () => {
     const m = await machine("changes")

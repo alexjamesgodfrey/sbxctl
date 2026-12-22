@@ -27,9 +27,9 @@ import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
 import { profilesOf, sandboxReport, sandboxReportOf, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { controlOff, runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
-import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
+import { readTeamLog } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, preloadProfilePlugins, profileWithTeam, todaysName, tomlPluginPolicyFor, validateAndPreloadProfilePlugins, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, todaysName, tomlPluginPolicyFor, validateAndPreloadProfilePlugins, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
 import { assertPluginAllowed, DEFAULT_PLUGIN_POLICY, defaultPluginName, instantiatePreloadedPlugin, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, pluginPolicyProblems, pluginPolicyViolation, preloadExternalPlugin, readCachedMeta, readCachedSubpathVersion, remoteCacheDir, type ExternalPluginSpec } from "./core/external-plugins.ts"
 import { isFinishing, me, releaseHeld, sandboxVisibleToCurrentCaller, whenFinished } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
@@ -342,12 +342,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
   if (command === "team") {
     const given = values({
       json: { type: "boolean" }, admin: { type: "boolean" }, "not-admin": { type: "boolean" }, name: { type: "string" }, into: { type: "string" },
-      "dry-run": { type: "boolean" }, off: { type: "boolean" }, same: { type: "string", multiple: true }, keep: { type: "boolean" }, again: { type: "boolean" },
+      "dry-run": { type: "boolean" }, off: { type: "boolean" },
     })
     const v = given.values
     const words = given.positionals
-    // The action is one word, or two: `email add`, `email rm`, `settings import`.
-    const two = (words[0] === "email" && words.length > 1) || (words[0] === "settings" && words[1] === "import")
+    // The action is one word, or two: `email add`, `email rm`.
+    const two = words[0] === "email" && words.length > 1
     const action = two ? `${words[0]} ${words[1]}` : (words[0] ?? "")
     const rest_ = words.slice(two ? 2 : 1)
     const [first, second] = rest_
@@ -362,12 +362,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       merge: { words: [1, 1], options: ["into", "dry-run"], usage: "merge NAME --into NAME [--dry-run]" },
       domain: { words: [0, 1], options: ["off"], usage: "domain [DOMAIN] [--off]" },
       settings: { words: [0, 0], options: [], usage: "settings" },
-      "settings import": { words: [1, 1], options: ["dry-run"], usage: "settings import FILE [--dry-run]" },
       set: { words: [2, 2], options: [], usage: "set SECTION.KEY VALUE" },
       unset: { words: [1, 1], options: [], usage: "unset SECTION.KEY" },
       history: { words: [0, 0], options: [], usage: "history" },
       recover: { words: [1, 1], options: ["name"], usage: "recover EMAIL [--name NAME]" },
-      convert: { words: [0, 0], options: ["dry-run", "same", "keep", "again"], usage: "convert [--dry-run] [--same EMAIL=NAME]... [--keep] [--again]" },
     }
     const shape = Object.hasOwn(shapes, action) ? shapes[action]! : undefined
     if (!shape) throw fail(`usage: ${prog} team ${Object.values(shapes).map((one) => one.usage).join(" | ")}  [--json]`)
@@ -398,7 +396,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     const operator = `operator@${hostname().split(".")[0]}`
 
     // Written straight to its database, on its own machine: never asked of it, by anyone.
-    if (action === "recover" || action === "convert") {
+    if (action === "recover") {
       if (served()) throw fail(`team ${action} runs on the control plane's own machine only, as its service's user: never through it`)
       const here = await itsHost(
         await resolveRoot(host).catch((cause) => {
@@ -407,19 +405,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       )
       if (!here) throw fail(`team ${action} runs on the control plane's own machine only, as its service's user: this machine's configuration is not a control plane's ([defaults.state] and [defaults.auth])`)
       const state = manage.catalogOf(here)
-      if (action === "recover") return people.recover(state, people.programsIn(here.toml).map((one) => one.name), { email: first!, ...(v.name !== undefined ? { name: v.name } : {}), json }, `recover@${hostname().split(".")[0]}`)
-      const { convertPeople, convertSaid, sameOf } = await import("./control/convert-people.ts")
-      const dryRun = v["dry-run"] ?? false
-      if (v.keep && v.again) throw fail("--keep or --again, not both")
-      const made = await convertPeople(state, here.toml as unknown as Record<string, unknown>, { dryRun, same: sameOf(v.same ?? []), by: operator, ...(v.keep ? { keep: true } : {}), ...(v.again ? { again: true } : {}) })
-      for (const line of made ? convertSaid(made, dryRun) : [v.keep ? "the people stay as they are kept here" : "nothing to convert: the people are kept as people already, or there are none"]) say(line)
-      if (json) printJson({ converted: made !== undefined && !dryRun, dryRun, ...(made ? { people: made.people, profiles: Object.fromEntries(Object.entries(made.profiles).map(([name, one]) => [name, { before: one.before, people: one.people ?? null }])), notes: made.notes } : {}) })
-      return 0
+      return people.recover(state, people.programsIn(here.toml).map((one) => one.name), { email: first!, ...(v.name !== undefined ? { name: v.name } : {}), json }, `recover@${hostname().split(".")[0]}`)
     }
 
-    const importing = action === "settings import"
-    const fileText = importing ? (first === "-" ? await readStdin() : existsSync(first!) ? readFileSync(first!, "utf8") : undefined) : undefined
-    if (importing && fileText === undefined) throw fail(`there is no file ${first}`)
     const run = async (root: Root): Promise<number> => {
       switch (action) {
         case "merge": {
@@ -446,16 +434,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           )
         }
         case "settings":
-        case "settings import":
         case "set":
         case "unset":
         case "history":
           return manage.teamSettingsServed(root, {
-            action: importing ? "import" : (action as "settings" | "set" | "unset" | "history"),
+            action,
             ...(action === "set" || action === "unset" ? { setting: first! } : {}),
             ...(action === "set" ? { value: second! } : {}),
-            ...(importing ? { file: { text: fileText!, from: first === "-" ? "stdin" : first! } } : {}),
-            dryRun: v["dry-run"] ?? false,
             json,
           })
         case "email add":
@@ -493,9 +478,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const version = await about(url).then((one) => one.version).catch(() => undefined)
       return `the control plane at ${url} is older than this sbx${version ? ` (v${version})` : ""}, and does not know \`${prog} team ${action}\`: whoever runs it updates it`
     }
-    const argv = importing ? ["team", "settings", "import", "-", ...(v["dry-run"] ? ["--dry-run"] : []), ...(json ? ["--json"] : [])] : ["team", ...rest]
     try {
-      const exit = await runRemote(url, { argv, ...(importing ? { stdin: fileText! } : {}) }, { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) })
+      const exit = await runRemote(url, { argv: ["team", ...rest] }, { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) })
       const why = exit === 0 ? undefined : await older()
       if (why) say(why)
       return exit
@@ -1142,7 +1126,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" }, team: { type: "boolean" } }, allowPositionals: true, strict: true })
       const [name, asWritten, value] = given.positionals
       const json = given.values.json ?? false
-      // Only `set` and `unset` change the team's settings; anything else refuses --team, as it would any option it doesn't have.
+      // Only `set` and `unset` change a setting for everyone; anything else refuses --team, as it would any option it doesn't have.
       if (given.values.team && action !== "set" && action !== "unset") {
         say(`profile ${action ?? ""} has no option --team (only \`profile set\` and \`profile unset\` do)`)
         return 2
@@ -1279,7 +1263,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             return line ? { about: line } : isSetting(section, key) ? {} : { unknown: true }
           }
           // On a control plane, `scope`: where `profile set` would keep a change by the one who
-          // asked ("yours", "team"), or null when it is not theirs to change; and `admin`.
+          // asked ("yours", "profile"), or null when it is not theirs to change; and `admin`.
           const admin = servedAdmin()
           const madeThere = served() && (await import("./control/manage.ts")).isStoredSet(root, name)
           const locked = settings.locked ?? []
@@ -1288,8 +1272,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             if (!changeable) return null
             // A profile made on the control plane: a change by its maker or an admin is the profile's own.
             if (madeThere && !personAllowed.includes(setting)) return "profile"
-            const layer = settingLayer(setting, { admin, team: false, personOnly: personAllowed, profile: name, locked: isLocked(setting, locked) })
-            return "layer" in layer ? (layer.layer === "person" ? "yours" : "team") : null
+            return personAllowed.includes(setting) ? "yours" : null
           }
           // `setting`: the name `profile set` takes, so that one can be found by it.
           const entry = (section: string, e: (typeof settings.sections)[number]["entries"][number]) => {
@@ -1310,7 +1293,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             : here.kept
               ? "  kept by the control plane of this machine: an admin changes it through it, signed in (`sbx profile set`)\n"
             : servedAdmin()
-              ? "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`. As an admin, that changes the team's settings for everyone, save those that are yours alone (--team: the team's for those too)\n"
+              ? "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`. For one made there, by its maker or an admin, that changes it for everyone, save what is yours alone (--team: for everyone too)\n"
               : "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`\n",
         )
         for (const section of settings.sections) {
@@ -1343,7 +1326,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           return 0
         }
         if (!changes.length) {
-          console.log(`the team's settings of ${name} have not been changed on its control plane`)
+          console.log(`${name} has not been changed on its control plane`)
           return 0
         }
         const shown = (value: unknown) => (value === null || value === undefined ? "(unset)" : JSON.stringify(value))
@@ -1432,7 +1415,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             if (err) throw fail(err)
           }
         }
-        if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
+        if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps what everyone's settings are: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
         const admin = servedAdmin()
         const personAllowed = PERSON_ONLY.filter((k) => !isLocked(k, locked))
         if (served()) await root.preloadProfile?.(name)
@@ -1451,35 +1434,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             }
           }
         }
-        // On a control plane, an admin changes the team's settings: kept there for everyone, with no
-        // file changed. A setting that is a person's own is the team's only with --team.
-        // A profile made on the control plane, changed by its maker or an admin: the profile itself.
+        // On a control plane: a person's own setting is kept for them, and anything else is the
+        // profile's, for everyone, changed by its maker or an admin (with --team, a person's own too).
         if (served() && !(personAllowed.includes(key) && !given.values.team)) {
           const manage = await import("./control/manage.ts")
-          if (manage.isStoredSet(root, name)) return manage.setStoredServed(root, name, key, literal === undefined ? undefined : manage.valueOf(literal), json)
-        }
-        const layer = served() ? settingLayer(key, { admin, team: given.values.team ?? false, personOnly: personAllowed, profile: name, locked: isLocked(key, locked) }) : undefined
-        if (layer && "refused" in layer) throw fail(layer.refused)
-        if (layer?.layer === "team") {
-          const state = root.profile(name).state
-          if (!state) throw fail(`${name} keeps nothing for its team (it has no [state]): its settings can be changed only in its config file`)
-          const now = literal === undefined ? undefined : (parse(`v = ${literal}`) as { v: unknown }).v
-          // A change that leaves the profile unusable is not made: it would be everyone's.
-          if (now !== undefined && root.toml && !settings.repo && settings.source === root.path) {
-            const nextTeam = withTeamValue(await readTeamSettings(state, name), key, now)
-            try {
-              await validateAndPreloadProfilePlugins(root.toml, settings.source, name, nextTeam, {
-                ...(pluginTable ? { touchedPlugins: new Set([key.slice("plugins.".length)]) } : {}),
-              })
-              profileWithTeam(root.toml, name, nextTeam, settings.source)
-            } catch (cause) {
-              throw fail(`${key} = ${literal} would leave ${name} unusable for everyone, so it was not changed: ${text(cause)}`)
-            }
-          }
-          const { changed } = await writeTeamSetting(state, name, servedUser()!, key, now)
-          say(changed ? (action === "set" ? `${name}: ${key} = ${literal} (the team's, for everyone, kept by the control plane)` : `${name}: ${key} unset (the team's, kept by the control plane): the file's value counts again`) : `${key} of ${name} was already ${action === "set" ? value : "unset"} for the team`)
-          if (json) printJson({ profile: name, setting: key, value: now ?? null, changed, kept: "control plane", layer: "team" })
-          return 0
+          if (!manage.isStoredSet(root, name)) throw fail(`${name} is in the control plane's config file, not made on it: only that file changes ${key}`)
+          return manage.setStoredServed(root, name, key, literal === undefined ? undefined : manage.valueOf(literal), json)
         }
         // On a control plane, for the person who asked: kept for them there, not in a file.
         if (served()) {
@@ -2706,7 +2666,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const applyWelcomeChanges = async (
         changes: ReadonlyArray<{ readonly key: "welcome.starter" | "welcome.script"; readonly value: string | undefined }>,
         opts: { readonly team: boolean },
-      ): Promise<{ readonly changed: boolean; readonly file?: string; readonly copy?: string; readonly kept?: string; readonly layer?: "team" | "profile" }> => {
+      ): Promise<{ readonly changed: boolean; readonly file?: string; readonly copy?: string; readonly kept?: string; readonly layer?: "profile" }> => {
         const settings = root.describe?.(profileName)
         if (!settings) throw fail(`${profileName} is defined in code: change it there`)
         const locked = settings.locked ?? []
@@ -2718,14 +2678,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           }
         }
         if (opts.team && !served()) {
-          throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${profileName}'s are in ${settings.source}, \`${prog} welcome ${action} ...\` without --team changes that`)
+          throw fail(`--team is for a profile used through its control plane, which keeps what everyone's settings are: ${profileName}'s are in ${settings.source}, \`${prog} welcome ${action} ...\` without --team changes that`)
         }
         if (served()) {
           const admin = servedAdmin()
           const personAllowed = PERSON_ONLY.filter((k) => !isLocked(k, locked))
           const state = root.profile(profileName).state
           let anyChanged = false
-          let layerOut: "team" | "profile" | undefined
+          let layerOut: "profile" | undefined
           for (const { key, value } of changes) {
             // Allow clearing a stale personal setting on a control plane even after it became locked.
             if (value === undefined && !opts.team && !admin && !personAllowed.includes(key) && PERSON_ONLY.includes(key)) {
@@ -2739,36 +2699,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
                 }
               }
             }
-            if (!(personAllowed.includes(key) && !opts.team)) {
+            if (!personAllowed.includes(key) || opts.team) {
               const manage = await import("./control/manage.ts")
-              if (manage.isStoredSet(root, profileName)) {
-                const res = await manage.writeStoredSetting(root, profileName, key, value)
-                if (res.changed) anyChanged = true
-                layerOut = "profile"
-                continue
-              }
+              if (!manage.isStoredSet(root, profileName)) throw fail(`${profileName} is in the control plane's config file, not made on it: only that file changes ${key}`)
+              const res = await manage.writeStoredSetting(root, profileName, key, value)
+              if (res.changed) anyChanged = true
+              layerOut = "profile"
+              continue
             }
-            const layer = settingLayer(key, { admin, team: opts.team, personOnly: personAllowed, profile: profileName, locked: isLocked(key, locked) })
-            if ("refused" in layer) throw fail(layer.refused)
-            if (layer.layer === "team") {
-              if (!state) throw fail(`${profileName} keeps nothing for its team (it has no [state]): its settings can be changed only in its config file`)
-              if (value !== undefined && root.toml && !settings.repo && settings.source === root.path) {
-                const nextTeam = withTeamValue(await readTeamSettings(state, profileName), key, value)
-                try {
-                  await preloadProfilePlugins(root.toml, settings.source, profileName, nextTeam)
-                  profileWithTeam(root.toml, profileName, nextTeam, settings.source)
-                } catch (cause) {
-                  throw fail(`${key} would leave ${profileName} unusable for everyone, so it was not changed: ${text(cause)}`)
-                }
-              }
-              const { changed } = await writeTeamSetting(state, profileName, servedUser()!, key, value)
-              if (changed) anyChanged = true
-              layerOut = "team"
-            } else {
-              if (!state) throw fail(`${profileName} keeps nothing for its people (it has no [state]): your settings for it can't be kept here`)
-              const changed = await writePersonSetting(state, profileName, servedUser()!, key, value)
-              if (changed) anyChanged = true
-            }
+            if (!state) throw fail(`${profileName} keeps nothing for its people (it has no [state]): your settings for it can't be kept here`)
+            if (await writePersonSetting(state, profileName, servedUser()!, key, value)) anyChanged = true
           }
           return { changed: anyChanged, kept: "control plane", ...(layerOut ? { layer: layerOut } : {}) }
         }
@@ -2820,9 +2760,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           if (forTeam) {
             return firstString([scriptOf(file?.profiles?.[profileName]), scriptOf(file?.defaults)]).trim() !== ""
           }
-          const state = root.profile(profileName).state
-          const teamSec = state ? await readTeamSettings(state, profileName) : undefined
-          return firstString([scriptOf(teamSec), scriptOf(file?.profiles?.[profileName]), scriptOf(file?.defaults)]).trim() !== ""
+          return firstString([scriptOf(file?.profiles?.[profileName]), scriptOf(file?.defaults)]).trim() !== ""
         }
         const settings = root.describe?.(profileName)
         if (settings?.repo) {

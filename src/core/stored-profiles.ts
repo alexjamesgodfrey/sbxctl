@@ -3,14 +3,14 @@
  * who sign in to it: no file is edited and nothing is deployed. The control plane keeps them in
  * the state provider of its configuration's [defaults] (`profile/<name>`), as the sections a
  * `[profiles.<name>]` of its config.toml would have, so that each is a profile like any written
- * in the file: on the file's [defaults], with the team's settings and each person's own over it.
+ * in the file: on the team's settings, with each person's own over it.
  *
  * What one may hold:
  *   - never: where things are kept ([state]), where machines send their commands ([control]), and
  *     how people sign in ([auth] provider, issuer, client_id, scopes, audience): a control plane
  *     has one store and one sign-in, its file's;
  *   - only from an admin: what a team setting can't be changed to from a sign-in (team-settings.ts,
- *     teamFileOnly), such as credentials, secrets and the addresses a secret is sent to, the rest
+ *     adminOnly), such as credentials, secrets and the addresses a secret is sent to, the rest
  *     of [auth] (programs that may call it) and which of the people may use it ([access]);
  *   - from anyone signed in: every other setting.
  *
@@ -30,7 +30,7 @@ import { envOf } from "./context.ts"
 import { isAdmin, parsePeople, PEOPLE_KEY, type People } from "./people.ts"
 import { accountOf } from "./names.ts"
 import type { StateProvider } from "./state-provider.ts"
-import { teamFileOnly, teamLogKey, teamLogPrefix, type TeamChange } from "./team-settings.ts"
+import { adminOnly, teamLogKey, teamLogPrefix, type TeamChange } from "./team-settings.ts"
 
 /** As parsed from TOML: { sandbox: { repo: "acme/app" }, provider: "nitro" }. */
 export type ProfileSections = Record<string, unknown>
@@ -85,8 +85,7 @@ export interface Catalog {
   readonly people?: People
   /**
    * The team's settings, which every profile made here is on (`sbx team set`): what a config.toml's
-   * [defaults] would say, kept here instead. Undefined until a control plane's settings were moved
-   * here (`sbx team settings import`): until then its file says them, as before.
+   * [defaults] would say, kept here instead. Undefined until one is set.
    */
   readonly defaults?: TeamDefaults
 }
@@ -94,7 +93,7 @@ export interface Catalog {
 /** The team's settings as kept (`control/defaults`). */
 export interface TeamDefaults {
   readonly sections: ProfileSections
-  /** When they were first moved here, and from where (`sbx team settings import`). */
+  /** When the first was set, and how. */
   readonly since: string
   readonly from?: string
 }
@@ -241,7 +240,7 @@ export const storedRefusal = (setting: string, admin: boolean, isSettingLocked: 
   if (section === "auth" && SIGN_IN.has(key.split(".")[0]!)) return `auth.${key} is how people sign in to the control plane, which is its config file's: one sign-in for every profile it serves`
   if (!admin && isSettingLocked(setting)) return `${setting} is locked in the config: only an admin of the control plane sets it`
   if (section === "auth" && NO_ACCOUNTS.has(key.split(".")[0]!)) return `auth.${key} is no setting: who signs in is the control plane's team (\`sbx team ls\`), and which of them may use a profile is access.people`
-  if (!admin && (section === "auth" || section === "access" || teamFileOnly(`${section}.${key.split(".")[0]}`))) {
+  if (!admin && (section === "auth" || section === "access" || adminOnly(`${section}.${key.split(".")[0]}`))) {
     return `${section}.${key.split(".")[0]} ${section === "auth" || section === "access" ? "says who may use the profile" : "names credentials or a secret, or where one is sent"}: only an admin of the control plane sets it`
   }
   return undefined

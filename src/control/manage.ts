@@ -41,9 +41,9 @@ import {
 import { renamePins } from "../core/rename.ts"
 import { PLUGIN_DECL_NAME_RE } from "../core/external-plugins.ts"
 import { isConfigTagKey } from "../core/tags.ts"
-import { readTeamLog, teamKey, teamLogKey, teamLogPrefix, teamValue as teamValueOf, withTeamValue, type TeamChange } from "../core/team-settings.ts"
+import { readTeamLog, teamLogKey, teamLogPrefix, teamValue as teamValueOf, withTeamValue, type TeamChange } from "../core/team-settings.ts"
 import { randomBytes } from "node:crypto"
-import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileWithTeam, renamed, todaysName, validateAndPreloadProfilePlugins } from "../core/toml.ts"
+import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileOf, renamed, todaysName, validateAndPreloadProfilePlugins } from "../core/toml.ts"
 
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
@@ -181,11 +181,11 @@ const checkSections = async (
   }
   const candidate = { ...root.toml, profiles: { ...(root.toml?.profiles ?? {}), [name]: sections } }
   try {
-    await validateAndPreloadProfilePlugins(candidate, root.path, name, undefined, {
+    await validateAndPreloadProfilePlugins(candidate, root.path, name, {
       touchedPlugins: options.touchedPlugins,
       cachedOnly: options.dryRun,
     })
-    profileWithTeam(candidate, name, {}, root.path, options.dryRun ? { allowUncachedPlugins: true } : undefined)
+    profileOf(candidate, name, root.path, options.dryRun ? { allowUncachedPlugins: true } : undefined)
   } catch (cause) {
     throw fail(`${name} would not be a profile that works, so it was not kept: ${text(cause).replace(new RegExp(`^profile ${name}: `), "")}`)
   }
@@ -311,7 +311,6 @@ export const rmServed = async (root: Root, name: string, sandboxes: () => Promis
   if (left.length) throw fail(`${name} still has sandboxes: ${left.join(", ")}. Remove them first (\`sbx rm ${left.join(" ")} -p ${name}\`), or they'd be left with no profile to wake or remove them with`)
   const { who, text: as, stored } = await madeHere(root, state, name, "removes")
   await writeRecorded(state, [logged(name, who.person, "(removed)", wasOpen(stored), null)], [...who.guard, { key: storedKey(name), delete: true, ifValueEquals: as }])
-  await state.delete(teamKey(name))
   say(`removed ${name} from the control plane: nobody can use it any more`)
   if (json) printJson({ removed: name, kept: "control plane" })
   return 0
@@ -319,8 +318,8 @@ export const rmServed = async (root: Root, name: string, sandboxes: () => Promis
 
 /**
  * `profile rename` as a control plane runs it: one made there, by its maker or an admin, once it
- * has no sandboxes. What is kept for it here moves with it: the team's settings, each person's
- * own, and its history. Settings whose default is made from its name are pinned to the old one.
+ * has no sandboxes. What is kept for it here moves with it: each person's own settings, and its
+ * history. Settings whose default is made from its name are pinned to the old one.
  * The profile itself changes its name in one write, over exactly what was read: a change made to
  * it meanwhile stops the rename, and is not lost.
  */
@@ -343,11 +342,9 @@ export const renameServed = async (root: Root, from: string, to: string, sandbox
   const person = who.person
   const at = new Date().toISOString()
   // What is kept under its name: there under the new one first, and taken away from the old last.
-  const team = await state.get(teamKey(from))
   const people = await state.list(`settings/${from}/`)
   const history = await state.list(teamLogPrefix(from))
   const moved = [
-    ...(team !== null ? [{ was: teamKey(from), key: teamKey(to), value: team }] : []),
     ...people.map(({ key, value }) => ({ was: key, key: `settings/${to}/${key.slice(`settings/${from}/`.length)}`, value })),
     ...history.map(({ key, value }) => ({ was: key, key: `${teamLogPrefix(to)}${key.slice(teamLogPrefix(from).length)}`, value })),
   ]
@@ -369,7 +366,7 @@ export const renameServed = async (root: Root, from: string, to: string, sandbox
   say(`renamed ${from} to ${to} on the control plane, for everyone who signs in to it: \`sbx profile ls\` on their machines shows the new name`)
   for (const pin of pins) say(`kept: ${pin.setting} = ${JSON.stringify(pin.value)}, ${pin.why}, made under the old name`)
   say(`kept under the old name ${from}: sessions recorded under it, and a repo's config that extends it (the repo's file names the profile it builds on)`)
-  if (json) printJson({ renamed: from, to, by: person, at, pinned: Object.fromEntries(pins.map((p) => [p.setting, p.value])), moved: { teamSettings: team !== null, personSettings: people.length, history: history.length }, kept: "control plane" })
+  if (json) printJson({ renamed: from, to, by: person, at, pinned: Object.fromEntries(pins.map((p) => [p.setting, p.value])), moved: { personSettings: people.length, history: history.length }, kept: "control plane" })
   return 0
 }
 
@@ -524,10 +521,10 @@ export const writeRecorded = async (
   if (!options.logFirst) await writeLogs()
 }
 
-/** `team settings`, `set`, `unset`, `history` and `settings import` as a control plane runs them. */
+/** `team settings`, `set`, `unset` and `history` as a control plane runs them. */
 export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): Promise<number> => {
   const { readTeamDefaults } = await import("../core/stored-profiles.ts")
-  const { teamDefaultRefusal, TEAM_ONLY, TEAM_ONLY_ABOUT, splitFile, bootstrapOf } = await import("./../core/team-defaults.ts")
+  const { teamDefaultRefusal, TEAM_ONLY, TEAM_ONLY_ABOUT, bootstrapOf } = await import("./../core/team-defaults.ts")
   const { teamRolesOf, readRolesStatus } = await import("./person-roles.ts")
   const { withCatalog, defaultsProfileOf } = await import("../core/toml.ts")
   const state = catalogOf(root)
@@ -564,7 +561,7 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
       printJson({ settings: rows, kept: kept ? { since: kept.since, ...(kept.from ? { from: kept.from } : {}) } : null, teamOnly: TEAM_ONLY_ABOUT, awsRoles: roles ?? null })
       return 0
     }
-    if (!kept) say(`no team settings are kept on the control plane yet: \`sbx team settings import FILE\` puts a config file's there`)
+    if (!kept) say(`no team settings are kept on the control plane yet: an admin sets them (\`sbx team set SECTION.KEY VALUE\`)`)
     for (const row of rows) console.log(`${row.setting.padEnd(34)} ${literal(row.value).slice(0, 80).padEnd(40)} ${row.from}`)
     if (roles) {
       console.log(`\nAWS roles under ${roles.path} (${roles.at}): ${roles.ok ? "as they should be" : "NOT as they should be"}; ${roles.roles.length} roles${roles.created.length ? `, made ${roles.created.join(", ")}` : ""}${roles.removed.length ? `, removed ${roles.removed.join(", ")}` : ""}`)
@@ -576,78 +573,6 @@ export const teamSettingsServed = async (root: Root, given: TeamSettingsGiven): 
 
   const who = await askerNow(state)
   if (!who.admin) throw fail("only an admin of the control plane changes the team's settings: `sbx team ls` says who the admins are")
-
-  if (given.action === "import") {
-    const { sectionsRefusal, storedKey, DEFAULTS_KEY } = await import("../core/stored-profiles.ts")
-    const { teamRefusals } = await import("../core/team-defaults.ts")
-    const source = given.file?.text ?? ""
-    let parsed: Record<string, unknown>
-    try {
-      parsed = parse(source) as Record<string, unknown>
-    } catch (cause) {
-      throw fail(`${given.file?.from ?? "the file"} is not TOML: ${String(cause instanceof Error ? cause.message : cause).split("\n")[0]}`)
-    }
-    const file_ = splitFile(parsed)
-    // Under today's names, which the rules below go by.
-    const split = { defaults: renamed(file_.defaults), profiles: Object.fromEntries(Object.entries(file_.profiles).map(([name, one]) => [name, renamed(one)])) }
-    // What can't be the team's, or a profile here: refused, saying where each goes instead.
-    const refused = [
-      ...teamRefusals(split.defaults),
-      ...Object.entries(split.profiles).flatMap(([name, sectionsOf]) => {
-        const why = sectionsRefusal(sectionsOf, true)
-        return why ? [`[profiles.${name}]: ${why}`] : []
-      }),
-    ]
-    if (refused.length) throw fail(`nothing imported: ${refused.join("; ")}`)
-    const now = new Date().toISOString()
-    // Settings: the file's, over what is kept.
-    const before = kept?.sections ?? {}
-    let sections: ProfileSections = structuredClone(before)
-    const changed: { setting: string; before: unknown; after: unknown }[] = []
-    for (const setting of settingsIn(split.defaults)) {
-      const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : [setting, undefined]
-      const value = key === undefined ? split.defaults[section] : (split.defaults[section] as Record<string, unknown>)[key]
-      const was = key === undefined ? before[section] : isTable(before[section]) ? (before[section] as Record<string, unknown>)[key] : undefined
-      if (JSON.stringify(was) === JSON.stringify(value)) continue
-      sections = withTeamValue(sections, setting, value)
-      changed.push({ setting, before: was ?? null, after: value })
-    }
-    // Profiles: one not kept yet is kept as the file has it; one kept already stays as it is.
-    const profiles: string[] = []
-    const differ: string[] = []
-    for (const [name, sectionsOf] of Object.entries(split.profiles)) {
-      if (!PROFILE_RE.test(name) || name === DEFAULTS_PROFILE) throw fail(`[profiles.${name}]: "${name}" is not a profile name: ${PROFILE_NAME_RULE}`)
-      const has = await readStoredProfile(state, name)
-      if (!has) profiles.push(name)
-      else if (JSON.stringify(has.sections) !== JSON.stringify(sectionsOf)) differ.push(name)
-    }
-    // What it would be has to resolve, as the control plane will read it.
-    try {
-      const candidate = withCatalog(bootstrapOf(file) as never, { profiles: {}, defaults: { sections, since: kept?.since ?? now } })
-      defaultsProfileOf(candidate.file, root.path)
-    } catch (cause) {
-      throw fail(`nothing imported: the team's settings would not resolve: ${text(cause)}`)
-    }
-    const summary = { settings: changed.map((one) => one.setting), profiles, profilesKeptAsTheyAre: differ, dryRun: given.dryRun ?? false }
-    if (!given.dryRun) {
-      const records = [
-        ...changed.map((one) => ({ name: DEFAULTS_PROFILE, change: { person: who.person, setting: one.setting, before: one.before, after: one.after } })),
-        ...profiles.map((name) => ({ name, change: { person: who.person, setting: "(made)", before: null, after: split.profiles[name]! } })),
-      ]
-      const writes = [
-        ...who.guard,
-        ...(changed.length || !kept ? [{ key: DEFAULTS_KEY, value: JSON.stringify({ sections, since: kept?.since ?? now, from: kept?.from ?? given.file?.from ?? "import" }), ...(keptText === null ? { ifAbsent: true } : { ifValueEquals: keptText }) }] : []),
-        ...profiles.map((name) => ({ key: storedKey(name), value: JSON.stringify({ sections: split.profiles[name]!, by: who.person, at: now }), ifAbsent: true })),
-      ]
-      await writeRecorded(state, records, writes)
-    }
-    const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
-    say(`${given.dryRun ? "would keep" : "kept"} on the control plane: ${count(changed.length, "setting", "settings")}${changed.length ? ` (${summary.settings.join(", ")})` : ""}, ${count(profiles.length, "profile", "profiles")}${profiles.length ? ` (${profiles.join(", ")})` : ""}`)
-    if (differ.length) say(`kept as they are on the control plane, though the file says otherwise: profiles ${differ.join(", ")} (\`sbx profile set\` changes them)`)
-    if (!given.dryRun) say(`next: leave only [defaults.state] and [defaults.auth] (how people sign in) in ${given.file?.from ?? "the file"}`)
-    if (given.json) printJson(summary)
-    return 0
-  }
 
   // set / unset
   const setting = todaysName((given.setting ?? "").trim())

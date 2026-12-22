@@ -27,7 +27,6 @@ export const COMMAND_ROUTES: Readonly<Record<string, ReadonlyArray<HttpBinding>>
   team_history: [{ method: "GET", path: "/v1/team/settings/history" }],
   team_set: [{ method: "PUT", path: "/v1/team/settings/{key}" }],
   team_unset: [{ method: "DELETE", path: "/v1/team/settings/{key}" }],
-  team_settings_import: [{ method: "POST", path: "/v1/team/settings/import" }],
 }
 
 const PERSON = open(
@@ -166,14 +165,14 @@ export const resourceOperations = (): Operation[] => [
     name: "profile_update",
     title: "Change several settings of a profile",
     description:
-      "Change a profile's settings in one go: each of `set` as `profile_set` would, then each of `unset`, in order. What was changed before one is refused stays changed, and is said. With `team` (an admin's), the team's settings, for everyone.",
+      "Change a profile's settings in one go: each of `set` as `profile_set` would, then each of `unset`, in order. What was changed before one is refused stays changed, and is said. With `team`, for everyone, also what is otherwise each person's own.",
     group: "profiles",
     input: object(
       {
         name: str("the profile"),
         set: { type: "object", description: 'settings to set, by SECTION.KEY: { "sleep.idle_minutes": 60, "sandbox.repo": "acme/app" }', additionalProperties: true },
         unset: list({ type: "string" }, "settings to take out again, by SECTION.KEY"),
-        team: bool("change the team's settings for everyone (an admin's), not your own"),
+        team: bool("for everyone, also a setting that is otherwise each person's own (its maker's or an admin's)"),
       },
       ["name"],
     ),

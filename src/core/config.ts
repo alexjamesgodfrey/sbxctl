@@ -25,7 +25,6 @@ import type { CronProvider } from "./cron-provider.ts"
 import { controlOff, served, servedUser } from "./served.ts"
 import { me } from "./shared.ts"
 import { servedSettings } from "./person-settings.ts"
-import { servedTeamSettings } from "./team-settings.ts"
 import { controlProvider, type Control } from "../control/provider.ts"
 import type { StateProvider } from "./state-provider.ts"
 import type { Catalog } from "./stored-profiles.ts"
@@ -285,7 +284,7 @@ export type MemoizedProfile = ((name: string) => ProfileConfig) & { readonly cle
 
 /**
  * Memoize `root.profile(name)` per Root instance, keyed by name + dynamic caller context
- * (`me()`, `served()`, `controlOff()`, and any served person/team settings) so repeated lookups
+ * (`me()`, `served()`, `controlOff()`, and any served person's settings) so repeated lookups
  * avoid reconstructing plugins/providers while staying isolated across concurrent users/settings.
  */
 export const memoizeProfile = (resolve: (name: string) => ProfileConfig): MemoizedProfile => {
@@ -293,7 +292,7 @@ export const memoizeProfile = (resolve: (name: string) => ProfileConfig): Memoiz
   const fn = (name: string) => {
     const isServed = served()
     const key = isServed
-      ? `${name}\x00${me()}\x001\x00${controlOff() ? "1" : "0"}\x00${JSON.stringify(servedTeamSettings(name) ?? null)}\x00${JSON.stringify(servedSettings(name) ?? null)}`
+      ? `${name}\x00${me()}\x001\x00${controlOff() ? "1" : "0"}\x00${JSON.stringify(servedSettings(name) ?? null)}`
       : `${name}\x00${me()}\x000\x00${controlOff() ? "1" : "0"}`
     const hit = cache.get(key)
     if (hit) return { ...hit, settings: structuredClone(hit.settings) }

@@ -42,6 +42,9 @@ import { asker, catalogOf, writeRecorded } from "./manage.ts"
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 
+/** A database from before the people were kept as people. */
+const BY_EMAIL = "the team here is kept by email still (control/team), which this sbx does not read, so nobody signs in: run an earlier sbxctl that has `sbx team convert` once, which makes it into people, then this one"
+
 /** The record as read: `text` is what a change is written over. */
 export interface PeopleRead {
   readonly people: People | undefined
@@ -128,7 +131,7 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
   const programs = programsIn(root.toml)
   if (given.action === "ls") {
     // Read on its own machine while the team it kept by email waits to be made into people: not an empty one.
-    if (!all && (await state.get("control/team")) !== null) throw fail("the team here is kept by email still (control/team) and is not made into people yet, so nobody signs in: `sbx team convert --dry-run`, on this machine, shows what it would be or what it has to be told, and `sbx team convert` does it (the control plane tries by itself, and its log says why it waits)")
+    if (!all && (await state.get("control/team")) !== null) throw fail(BY_EMAIL)
     const row = ([name, one]: [string, Person]) => ({ name, admin: one.admin, emails: [...one.emails], formerly: [...(one.formerly ?? [])], by: one.by, at: one.at, you: name === who.person })
     const active = all ? activePeople(all).map(row).sort((a, b) => a.name.localeCompare(b.name)) : []
     const removed = [
@@ -341,7 +344,7 @@ export const recover = async (state: StateProvider, programs: ReadonlyArray<stri
   if (given.name !== undefined && !isPersonName(given.name)) throw fail(`--name is what they are called in sandboxes: ${NAME_RULE}`)
   const read = await readPeopleText(state)
   // A record made now would be the whole team, and those kept by email would be nobody.
-  if (!read.people && (await state.get("control/team")) !== null) throw fail("the team here is kept by email still (control/team) and is not made into people yet: `sbx team convert --dry-run`, on this machine, shows what it would be, and `sbx team convert` does it; then recover, if nobody can sign in still")
+  if (!read.people && (await state.get("control/team")) !== null) throw fail(BY_EMAIL)
   const all = read.people ?? EMPTY
   const at = new Date().toISOString()
   const held = holderOf(all, email)

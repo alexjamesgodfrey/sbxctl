@@ -24,7 +24,6 @@ import { OpError, PROFILE_PARAM, open, type JsonSchema, type OpContext, type Ope
 export const NOT_OPERATIONS: Readonly<Record<string, string>> = {
   tui: "a screen for a person at a terminal",
   "team recover": "writes the control plane's database on its own machine, when no admin can sign in: never through the control plane, for anyone",
-  "team convert": "the same, once, when a control plane that kept its team by email is updated",
   "config setup": "questions for a person at a terminal",
   bridge: "serves JSON-RPC on stdin and stdout: it is another way in, not something to ask of this one",
   doorman: "a server of its own",

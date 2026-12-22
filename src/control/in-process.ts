@@ -2,7 +2,7 @@
  * In-process command executor for the control plane (`sbx serve`).
  *
  * Reuses a warm `Root`, shared single-writer SQLite `Store`, warm telemetry / session-search stores,
- * and cached `ManagedRuntime`s per `(profile, provider, team)` instead of spawning child `bun`
+ * and cached `ManagedRuntime`s per `(profile, provider)` instead of spawning child `bun`
  * processes for every HTTP request.
  *
  * Delegates all command parsing and execution to `runCli(..., host)` inside `withRequestContext`
@@ -23,7 +23,6 @@ import { WAKE_FOR, type PersonInfo } from "../core/served.ts"
 import { stampContext } from "../core/delegation.ts"
 import { me } from "../core/shared.ts"
 import { Store, type Sandbox } from "../core/state.ts"
-import type { TeamSections } from "../core/team-settings.ts"
 import type { SessionSearchStore } from "../sessions/sql.ts"
 import type { ProviderFacts } from "./provider.ts"
 import type { TelemetryStore } from "./telemetry-db.ts"
@@ -36,7 +35,6 @@ export interface InProcessCaller {
   readonly identity: Identity | null
   readonly person: PersonInfo
   readonly settings?: Sections
-  readonly team?: TeamSections
   readonly requestContext?: Readonly<Record<string, string>>
 }
 
@@ -142,7 +140,6 @@ const defaultEnvOf = (who: InProcessCaller, extra?: Readonly<Record<string, stri
         SBX_EMAIL: who.identity.email,
         SBX_NO_PIN: "1",
         SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }),
-        SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }),
       }
     : {
         SBX_SERVED: undefined,
@@ -150,7 +147,6 @@ const defaultEnvOf = (who: InProcessCaller, extra?: Readonly<Record<string, stri
         SBX_PERSON_ADMIN: undefined,
         SBX_EMAIL: undefined,
         SBX_PERSON_SETTINGS: undefined,
-        SBX_TEAM_SETTINGS: who.team ? JSON.stringify({ profile: who.profile.name, sections: who.team }) : undefined,
       }),
   ...extra,
 })
@@ -173,7 +169,7 @@ export interface InProcessRunner {
     opts?: AbortSignal | { readonly signal?: AbortSignal; readonly progress?: (line: string) => void },
   ) => Promise<InProcessResult>
   /** Cached ProviderFacts per profile -> provider, computed once on demand without I/O. */
-  readonly providerFactsFor: (profiles: ReadonlyMap<string, ProfileConfig>, teamKeys?: ReadonlyMap<string, string>) => Promise<Record<string, Record<string, ProviderFacts>>>
+  readonly providerFactsFor: (profiles: ReadonlyMap<string, ProfileConfig>) => Promise<Record<string, Record<string, ProviderFacts>>>
   /** Resolve an instance id belonging to `who.profile`, syncing shared state once if absent locally. */
   readonly findInstance: (who: InProcessCaller, instanceId: string, providerName?: string) => Promise<Sandbox>
   /** Open a direct in-process tunnel to `port` using the warm provider runtime (skipping `_connect` subprocess). */
@@ -191,7 +187,7 @@ export interface InProcessRunner {
     metadata: string,
     providerName?: string,
   ) => Promise<{ readonly url: string; readonly token: string; readonly header?: string } | null>
-  /** Clear cached runtimes/profiles when team settings change for `profileName`. */
+  /** Clear cached runtimes/profiles when `profileName` changed. */
   readonly invalidateProfile: (profileName: string) => void
   /** Clear all cached runtimes/profiles when the served catalog reloads. */
   readonly invalidateAll: () => void
@@ -253,14 +249,14 @@ export const createInProcessRunner = (options: {
   }
 
   /**
-   * Resolve caller's effective ProfileConfig inside the active ALS context so team + personal
-   * settings from TOML roots are ALWAYS layered even when per-person settings are empty.
+   * Resolve caller's effective ProfileConfig inside the active ALS context so personal
+   * settings are layered over the profile.
    */
   const callerProfile = (who: InProcessCaller, profileName = who.profile.name): ProfileConfig => {
     const root = currentRoot()
     if (profileName !== who.profile.name) return root.profile(profileName)
     if (!who.identity || !root.toml || !root.names.includes(profileName)) return who.profile
-    const key = `${profileName}\0${me()}\0${JSON.stringify(who.team ?? null)}\0${JSON.stringify(who.settings ?? null)}`
+    const key = `${profileName}\0${me()}\0${JSON.stringify(who.settings ?? null)}`
     let cached = resolvedProfiles.get(key)
     if (!cached) {
       if (resolvedProfiles.size >= 512) resolvedProfiles.clear()
@@ -270,11 +266,10 @@ export const createInProcessRunner = (options: {
     return cached
   }
 
-  const runtimeFor = (profile: ProfileConfig, providerName?: string, team?: TeamSections) => {
+  const runtimeFor = (profile: ProfileConfig, providerName?: string) => {
     const effective = onProvider(profile, providerName)
     const direct = effective.direct ? onProvider({ ...effective, provider: effective.direct.providers[0]!, providers: effective.direct.providers }, providerName) : effective
-    const teamKey = team && Object.keys(team).length ? JSON.stringify(team) : ""
-    const key = `${profile.name}\0${direct.provider.name}\0${teamKey}`
+    const key = `${profile.name}\0${direct.provider.name}`
     let rt = runtimes.get(key)
     if (!rt) {
       rt = ManagedRuntime.make(direct.provider.layer)
@@ -313,10 +308,9 @@ export const createInProcessRunner = (options: {
     profile: ProfileConfig,
     use: (e: Engine) => Effect.Effect<A, SbxError>,
     providerName?: string,
-    team?: TeamSections,
     signal?: AbortSignal,
   ): Promise<A> => {
-    const { effective, rt } = runtimeFor(profile, providerName, team)
+    const { effective, rt } = runtimeFor(profile, providerName)
     return runEffect(
       Effect.gen(function* () {
         const engine = yield* makeEngine(effective, store)
@@ -331,10 +325,9 @@ export const createInProcessRunner = (options: {
     profile: ProfileConfig,
     use: (p: SandboxProviderShape) => Effect.Effect<A, SbxError>,
     providerName?: string,
-    team?: TeamSections,
     signal?: AbortSignal,
   ): Promise<A> => {
-    const { rt } = runtimeFor(profile, providerName, team)
+    const { rt } = runtimeFor(profile, providerName)
     return runEffect(
       Effect.gen(function* () {
         return yield* use(yield* SandboxProvider)
@@ -368,7 +361,7 @@ export const createInProcessRunner = (options: {
       indexSandbox(local)
       return local
     }
-    await runWithEngineFor(callerProfile(who), (e) => e.sync, providerName, who.team, signal).catch(() => {})
+    await runWithEngineFor(callerProfile(who), (e) => e.sync, providerName, signal).catch(() => {})
     const after = store.all().find((s) => s.profile === profileName && s.instanceId === id)
     if (after) {
       indexSandbox(after)
@@ -407,7 +400,7 @@ export const createInProcessRunner = (options: {
       const defs = directProvidersOf(profile).filter((def) => !providerName || def.name === providerName)
       for (const def of defs) {
         try {
-          const found = await runWithProviderFor(profile, (prov) => prov.find(instanceId), def.name, who.team)
+          const found = await runWithProviderFor(profile, (prov) => prov.find(instanceId), def.name)
           if (!found) continue
           if (!found.openDirectTunnel) return null
           const first = await found.openDirectTunnel(port)
@@ -436,7 +429,6 @@ export const createInProcessRunner = (options: {
         profile,
         (prov) => (prov.connectTokenById ? prov.connectTokenById(instanceId, port, metadata) : Effect.succeed(undefined)),
         targetName,
-        who.team,
       )
       if (res === undefined) return null
       if (res === null) {
@@ -475,9 +467,9 @@ export const createInProcessRunner = (options: {
       store,
       stdin: stdin ?? "",
       runWithEngine: (profileName, use, providerName) =>
-        runWithEngineFor(callerProfile(who, profileName), use, providerName, who.team, cb.signal),
+        runWithEngineFor(callerProfile(who, profileName), use, providerName, cb.signal),
       runWithProvider: (profileName, use, providerName) =>
-        runWithProviderFor(callerProfile(who, profileName), use, providerName, who.team, cb.signal),
+        runWithProviderFor(callerProfile(who, profileName), use, providerName, cb.signal),
       ...(cb.onResult ? { onUpResult: cb.onResult } : {}),
       onSandboxMutated: (profileName, sandboxName) => invalidateSandboxIndex(profileName, sandboxName),
       findInstance: (profileName, instanceId) =>
@@ -563,19 +555,17 @@ export const createInProcessRunner = (options: {
     return { exit, stdout, stderr, document, ...(result ? { result } : {}) }
   }
 
-  const providerFactsFor = async (profiles: ReadonlyMap<string, ProfileConfig>, teamKeys?: ReadonlyMap<string, string>): Promise<Record<string, Record<string, ProviderFacts>>> => {
+  const providerFactsFor = async (profiles: ReadonlyMap<string, ProfileConfig>): Promise<Record<string, Record<string, ProviderFacts>>> => {
     const entries = await Promise.all(
       [...profiles.entries()].map(async ([name, profile]) => {
-        const teamKey = teamKeys?.get(name) ?? ""
-        const cacheKey = teamKey ? `${name}\0${teamKey}` : name
-        let p = factsCache.get(cacheKey)
+        let p = factsCache.get(name)
         if (!p) {
           if (factsCache.size >= 256) factsCache.clear()
           p = extractProviderFacts(profile).catch((err) => {
-            if (factsCache.get(cacheKey) === p) factsCache.delete(cacheKey)
+            if (factsCache.get(name) === p) factsCache.delete(name)
             throw err
           })
-          factsCache.set(cacheKey, p)
+          factsCache.set(name, p)
         }
         return [name, await p] as const
       }),

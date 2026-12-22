@@ -190,7 +190,7 @@ function teamSettings(kept, admin) {
   const roles = kept.awsRoles
   return `<div class="section-head"><h2>Settings</h2>${admin && kept.kept ? `<button class="btn" id="add-setting">${icon("plus")} Add setting</button>` : ""}</div>
     <div class="card">
-    ${kept.kept ? `<div class="muted inset">Every profile on this control plane is on these, kept here since ${esc(date(kept.kept.since))}. Its config file says only where they are kept and how people sign in.</div>` : `<div class="callout warn inset">No team settings are kept here yet: <code>sbx team settings import FILE</code>, run by an admin, puts them here.</div>`}
+    ${kept.kept ? `<div class="muted inset">Every profile on this control plane is on these, kept here since ${esc(date(kept.kept.since))}. Its config file says only where they are kept and how people sign in.</div>` : `<div class="callout warn inset">No team settings are kept here yet: an admin sets them with <code>sbx team set</code>.</div>`}
     <div class="table-wrap"><table id="team-settings" data-settings='${esc(JSON.stringify(kept.settings))}'><thead><tr><th>Setting</th><th>Value</th><th>From</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="4">${empty("No settings yet.")}</td></tr>`}</tbody></table></div>
     ${roles ? `<div class="inset"><strong>AWS roles</strong> under <code>${esc(roles.path)}</code>, ${esc(date(roles.at))}: ${roles.ok ? "as they should be" : "<b>not as they should be</b>"} · ${roles.roles.length} roles${roles.errors.length ? `<ul>${roles.errors.map((e) => `<li class="muted">refused: ${esc(e)}</li>`).join("")}</ul>` : ""}</div>` : ""}
     </div>`

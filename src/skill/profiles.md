@@ -238,8 +238,8 @@ provider, issuer and client_id). An admin changes one with `sbx team set
 SECTION.KEY VALUE` and takes one out with `sbx team unset SECTION.KEY`; `sbx team history --json`
 has who changed what, the people too. Change one only when the person asked for that change: it is
 every profile's. A control plane does not start while its file says more than that. A new one
-starts from that alone, with no team settings: an admin puts them there, `sbx team settings import
-FILE` (a config file's settings and profiles) or `sbx team set` one at a time. Do that only when
+starts from that alone, with no team settings: an admin sets them, `sbx team set` one at a
+time, and makes the profiles (`sbx profile add NAME --control --settings FILE`). Do that only when
 the person asks.
 
 **Each person's AWS roles.** With `aws_roles.scopes` in the team's settings, the control plane
@@ -262,8 +262,7 @@ value }, unset: [...] }`) and `DELETE /v1/profiles/NAME`, `GET /v1/profiles/NAME
 `GET /v1/team`, `POST /v1/team` (`{ email, name, admin }`), `PUT` (`{ admin }`) and `DELETE
 /v1/team/NAME`, `POST /v1/team/NAME/emails` (`{ email }`), `DELETE /v1/team/emails/EMAIL`, `POST
 /v1/team/NAME/merge` (`{ into, dryRun }`); the domain is the operation `team_domain`, and the
-team's settings are the operations `team_settings`, `team_set`, `team_unset`, `team_history`
-and `team_settings_import`.
+team's settings are the operations `team_settings`, `team_set`, `team_unset` and `team_history`.
 Each answers with the document the command prints, or `{ error }`.
 
 ## Keep a secret of the person's own
