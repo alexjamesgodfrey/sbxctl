@@ -201,8 +201,9 @@ name (what sandboxes call them) and every email they sign in with. Letting someo
 add EMAIL`), another email of someone who is there (`sbx team email add NAME EMAIL`), making them
 an admin (`sbx team change NAME --admin`), taking them off (`sbx team rm NAME`), making two people
 there one (`sbx team merge NAME --into NAME`, `--dry-run` first) or letting in a whole domain
-(`sbx team domain example.com`) is only ever what the person asked for, and only an admin's. No
-config file names anyone. A new control plane has no one: whoever runs it signs in with the setup
+(`sbx team domain example.com`) is only ever what the person asked for, and only an admin's. Someone
+taken off can come back through a team domain by another verified address there, as someone new and
+no admin: say so when both are asked for. No config file names anyone. A new control plane has no one: whoever runs it signs in with the setup
 code from its log (`sbx login URL --setup-code-stdin`), which is theirs to do and never yours.
 
 **Who may use a profile.** Everyone on the team, unless it says who:

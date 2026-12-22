@@ -645,7 +645,12 @@ What changes with it:
   | `sbx team merge NAME --into NAME` | two entries that are one person |
 
   An email is one person's at most, a name is never given to someone else once it was someone's, and
-  there is always an admin: the last can't be taken off. If no admin can sign in all the same (their
+  there is always an admin: the last can't be taken off. Being taken off is of the emails that person had:
+  with a team domain set, someone who has another address there, verified at the issuer, can join again
+  by it, as someone new and no admin, with none of what was theirs (close the domain, or take that one off
+  too). What is open is ended when its person is taken off or the profile is not open to them any more:
+  their browser's sessions, and the connections this control plane carries. One that goes straight to the
+  provider's own proxy (Modal, exe.dev) lives as long as its token there. If no admin can sign in all the same (their
   emails are gone, say), whoever runs the control plane says who is one, on its machine and as its
   service's user: `sbx team recover EMAIL`.
 - **Two people who are one can be merged.** `sbx team merge ada-l --into ada` makes every email of
@@ -797,7 +802,7 @@ On a team's control plane, an MCP client signs the person in by itself: the cont
 OAuth 2.1 server for its own MCP endpoint (`/.well-known/oauth-protected-resource/mcp`,
 `/.well-known/oauth-authorization-server`). A client says who it is with a Client ID Metadata
 Document or registers (`/oauth/register`); the person signs in in the browser with the profile's
-own `[auth]` provider (through `[gateway] domain` and `client_id`, the same sign-in the gateway and
+own sign-in (through `[gateway] domain` and `client_id`, the same sign-in the gateway and
 the dashboard use, whether or not the gateway is on), is asked whether the app may act for them,
 and the app gets a token for the MCP endpoint alone (an hour), with a refresh token that changes
 each time it is used. Scopes: `sbx:read`, and `sbx:write` for anything that changes something. Who
@@ -813,15 +818,16 @@ On your own machine, `sbx serve` (loopback, no `[auth]`) is an MCP server for yo
 and only for pages on this machine: `claude mcp add --transport http sbx http://127.0.0.1:8321/mcp`.
 
 **A program as a caller.** A workflow has no email to be let in by. An issuer that signs in
-programs is named as one more issuer, with the name everything it signs for goes by:
+programs is named as one more issuer, with the name everything it signs for goes by. An admin gives it to
+the profile it is for, `sbx profile add jobs --control --settings jobs.toml`:
 
 ```toml
-[[profiles.jobs.auth.also]]
+[[auth.also]]
 issuer = "https://token.actions.githubusercontent.com"     # GitHub Actions
 audience = "https://sbx.example.com"                       # what the workflow asks its token for
 person = "ci"                                              # its name in sbx: no email, never an admin
 
-[profiles.jobs.auth.also.require]                          # which of the issuer's programs: it signs for anyone's
+[auth.also.require]                          # which of the issuer's programs: it signs for anyone's
 repository = "acme/app"
 ref = "refs/heads/main"
 ```
@@ -924,7 +930,7 @@ port counts as use. Over [ssh](#networks-tailscale-or-ssh) each port is forwarde
 With `[gateway]` on, a profile's control plane serves its sandboxes' published ports in the browser, so
 a phone or a teammate opens a dev server with nothing on their machine: `https://<sandbox>.<domain>` is
 the sandbox's first port, `https://<sandbox>--<port>.<domain>` the others. Opening one signs the browser
-in at the profile's issuer, and whoever the profile lets in ([auth]) gets in: **turning it on shares
+in at the profile's issuer, and whoever may use the profile (everyone on the team, or its `access.people`) gets in: **turning it on shares
 every sandbox's published ports with all of the profile's people**, not only with whoever made the
 sandbox. A sleeping sandbox is woken by opening its address. It is off unless a profile turns it on.
 
@@ -2217,7 +2223,7 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   service's own token, got for each sandbox and never stored (`EdgeExchange`,
   [docs/plugins.md](docs/plugins.md#the-edge)). The control plane is then an OpenID Connect issuer:
   it signs each sandbox a five-minute identity token (`sub` = `sbx:<person>:<profile>/<sandbox>`,
-  `sbx_emails` the addresses `[auth]` lists for that person, EdDSA, keys at
+  `sbx_emails` every address that person signs in to the control plane with, EdDSA, keys at
   `<issuer>/.well-known/jwks.json`), which only the sandbox's edge sidecar can ask
   for (`POST /v1/sandbox/identity-token`, with a token of its own that the sandbox never has). The
   edge trades it at the service (RFC 8693) for a short-lived token, and puts that on the sandbox's

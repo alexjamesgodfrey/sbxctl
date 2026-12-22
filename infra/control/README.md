@@ -42,7 +42,7 @@ description in its 8 KiB parameter shows runtime connections alone.
 ## Deploy
 
 You need Bun, AWS credentials that can make an instance, a role and a distribution, a region
-(`AWS_REGION`, or your AWS profile's), and the profile's configuration as a file.
+(`AWS_REGION`, or your AWS profile's), and the control plane's configuration as a file.
 
 ```sh
 bun install
@@ -52,7 +52,7 @@ SBX_CONTROL_CONFIG=../../team/config.toml bun alchemy deploy --stage sbx   # abo
 
 | Input | Default | |
 | --- | --- | --- |
-| `SBX_CONTROL_CONFIG` | (needed) | the profile's configuration, as a file on this machine: a `config.toml`, or config as code. It holds no secret, and becomes the instance's own. Its profiles need an auth provider (`[auth]`): one without is not served |
+| `SBX_CONTROL_CONFIG` | (needed) | the control plane's own `config.toml`, as a file on this machine: `[defaults.state]` (where its database is) and `[defaults.auth]` (provider, issuer, client_id), and nothing else. It holds no secret and names no person, and becomes the instance's own. Who signs in, the team's settings and the profiles are kept in that database: the first admin signs in with the setup code in its log |
 | `SBX_CONTROL_SBXCTL` | `main` | which sbxctl it runs: a commit, a tag or a branch |
 | `SBX_CONTROL_SBXCTL_REPO` | upstream sbxctl | Git repository to fetch the revision from |
 | `SBX_CONTROL_BUN` | `1.4.4` | version of Bun installed at boot |
