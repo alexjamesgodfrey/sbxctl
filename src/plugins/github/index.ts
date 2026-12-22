@@ -37,7 +37,7 @@ import { readStdinText } from "../../core/context.ts"
 import { STATE_DIR } from "../../core/host.ts"
 import { self } from "../../core/self.ts"
 import { served } from "../../core/served.ts"
-import type { Finding, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
+import { secretOf, type Finding, type ProfileContext, type SandboxPlugin } from "../../core/plugin.ts"
 import { account } from "../../core/shared.ts"
 import { EXPIRES_KEY } from "../../secrets/store.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
@@ -169,15 +169,24 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       requires: ["egress.headerInjection", "secrets"],
       register: (ctx) => {
         ctx.registry.githubToken = async () => {
-          if (!(await ctx.provider.hasSecret(secret).catch(() => false))) return null
-          const readP = ctx.provider.readSecret(secret).then((kept) => kept.GITHUB_TOKEN ?? null, () => null)
+          const named = secretOf(secret, account())
+          if (!(await ctx.provider.hasSecret(named).catch(() => false))) return null
+          const readP = ctx.provider.readSecret(named).then((kept) => kept.GITHUB_TOKEN ?? null, () => null)
           return Promise.race([readP, new Promise<null>((r) => setTimeout(() => r(null), 250))])
         }
       },
       doctor: async (ctx): Promise<Finding[]> =>
-        (await ctx.provider.hasSecret(secret))
+        (await ctx.provider.hasSecret(secretOf(secret, account())))
           ? [{ level: "ok", label: "GitHub token" }]
-          : [{ level: "fix", label: "GitHub token", fix: `sbx secret github ${ctx.profile.flags}   (token on stdin, or --from-profile OTHER)` }],
+          : [
+              {
+                level: "fix",
+                label: "GitHub token",
+                fix: secret.includes("{person}")
+                  ? `keep yours: sbx secret set ${secretOf(secret, account()).split(".").slice(2).join(".") || secret} ${ctx.profile.flags}   (GITHUB_TOKEN=... on stdin)`
+                  : `sbx secret github ${ctx.profile.flags}   (token on stdin, or --from-profile OTHER)`,
+              },
+            ],
       commands: [
         {
           name: "secret github",

@@ -15,6 +15,7 @@ import type { Awaitable, Capability, CommandContext, Finding, ProfileContext, Sa
 import { constrainedDomains, generateCa, permittedDomains, uncovered } from "../src/plugins/aws/ca.ts"
 import { aws, awsStaticHosts, awsWith, edgeExchanges, rolePerPerson, VISITOR_AKID, type AwsOptions } from "../src/plugins/aws/index.ts"
 import { trustPolicy, type Exec } from "../src/plugins/aws/setup.ts"
+import { account } from "../src/core/shared.ts"
 import { github } from "../src/plugins/github/index.ts"
 import { verifySandboxToken } from "../src/control/sandbox-token.ts"
 
@@ -328,6 +329,14 @@ print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazon
     expect(JSON.stringify(guest)).not.toContain(edge.env!.SBX_EDGE_TOKEN!)
     // A plan holds no real token.
     expect((await plain(p.sandbox!(sandboxOf(served, { planning: true })))).sidecars![0]!.env!.SBX_EDGE_TOKEN).toBe("<the edge's token for this boot>")
+  })
+
+  test("github.secret with {person}: doctor and the token are the person's own, by their name", async () => {
+    const own = `p.${account()}.github`
+    const gh = github({ secret: "p.{person}.github" })
+    expect(await plain(gh.doctor!(fakeProfile({ secrets: [own] }).ctx))).toEqual([{ level: "ok", label: "GitHub token" }])
+    const without = await plain(gh.doctor!(fakeProfile({ secrets: ["p.{person}.github"] }).ctx))
+    expect(without).toMatchObject([{ level: "fix", label: "GitHub token", fix: expect.stringContaining("sbx secret set github ") }])
   })
 
   test("GitHub from an identity broker: an exchange with resource and basicUser, and no secret of anyone's", async () => {
