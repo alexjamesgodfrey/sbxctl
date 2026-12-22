@@ -135,6 +135,13 @@ dialog .callout {margin:0}
  .resource-ids:empty {display:none}
 }
 @media(max-width:760px){
+ #team-settings,#team-settings tbody {display:block}
+ #team-settings thead {display:none}
+ #team-settings tr {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;padding:12px 14px;border-top:1px solid var(--border)}
+ #team-settings td {display:block;padding:0;border:0;min-width:0;overflow-wrap:anywhere}
+ #team-settings td.value {grid-column:1/-1;grid-row:2;padding:6px 8px;max-height:none}
+ #team-settings td:nth-child(3) {color:var(--muted);font-size:0.75rem;text-align:right}
+ #team-settings td.num:not(:empty) {grid-column:1/-1;text-align:left}
  .person {grid-template-columns:34px minmax(0,1fr);column-gap:12px}
  .person-actions {grid-column:2;min-width:0;justify-content:flex-start;margin-top:8px}
  .wrap,.shell {padding-left:1.25rem;padding-right:1.25rem}
