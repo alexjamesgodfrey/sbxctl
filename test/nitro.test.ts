@@ -24,7 +24,7 @@ import { createAwsServices, generateEphemeralCa } from "../src/providers/nitro/a
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
 import { dockerfileOf, imageHasCurrentNfsAbi, imageHash, imageTagFor, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, SBX_NFS_ABI, SBX_NFS_IMAGE_STEP, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
-import { NFS_ABI, RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
+import { createPodBuilders, NFS_ABI, RUNTIME_CFG_HASH } from "../src/providers/nitro/pods.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import { BASE_SNAPSHOT_ANN, NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
 import { collectProxyPodsByNode, projectPod } from "../src/providers/nitro/scheduling.ts"
@@ -252,7 +252,7 @@ describe("a sandbox on the cluster", () => {
     expect(fake.the("secret", "sbx-api-snapshot-token")).toBeUndefined()
     expect(fake.the("configmap", "sbx-api-cfg")).toBeUndefined()
     const envNames = (container.env as Array<{ name: string; value: string }>).map((e) => e.name).sort()
-    expect(envNames).toEqual(["SBX_AGENT_TOKEN_HASH", "SBX_RUNTIME_DIR"])
+    expect(envNames).toEqual(["SBX_AGENT_TOKEN_HASH", "SBX_RUNTIME_DIR", "SBX_SNAPSHOT_WARM_URL"])
     const rtName = fake.names("configmap").find((n) => n.startsWith("sbx-runtime-"))!
     expect(rtName).toBeTruthy()
     const rtData = fake.the("configmap", rtName)!.data
@@ -1799,7 +1799,7 @@ describe("guest boot speedups and reserve preemption", () => {
     expect(launchSh).toContain("/proc/sys/user/max_user_namespaces")
   })
 
-  test("_sbx_make_root_ns uses FD-7 symlink without mount, closes FD 7 in background helpers and teardown, and fails fast", () => {
+  test.skipIf(process.platform !== "linux")("_sbx_make_root_ns uses FD-7 symlink without mount, closes FD 7 in background helpers and teardown, and fails fast", () => {
     const dir = mkdtempSync(join(tmpdir(), "sbx-rootns-"))
     try {
       const run = join(dir, "run")
@@ -4787,6 +4787,106 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       expect(prepared).toBeNull()
     } finally {
       h.cleanup()
+    }
+  })
+
+  test("standbyPodSpec and coldAgentPodSpec set SBX_SNAPSHOT_WARM_URL and _sbx_prewarm_snapshot_proxy hits /livez asynchronously", async () => {
+    const cfg = resolveNitroOptions({ region: "us-west-2", cluster: "acme" })
+    const builders = createPodBuilders({
+      config: cfg,
+      ns: "sbx",
+      aws: {} as ReturnType<typeof createAwsServices>,
+      apply: async () => "",
+    })
+    const envOf = (pod: Record<string, any>) =>
+      Object.fromEntries(((pod.spec?.containers?.[0]?.env ?? []) as Array<{ name: string; value?: string }>).map((e) => [e.name, e.value]))
+
+    const baseStandby = {
+      reservationId: "r1",
+      slotIndex: 1,
+      profileLabel: "bare",
+      ownerLabel: "u",
+      ttlSeconds: 600,
+      expires: "2030-01-01T00:00:00.000Z",
+      cpu: 2,
+      memoryMiB: 2048,
+      image: "img:1",
+      arch: "arm64",
+    }
+    expect(envOf(builders.standbyPodSpec({ ...baseStandby, snapshotSvcIp: "172.20.1.10" })).SBX_SNAPSHOT_WARM_URL).toBe("http://172.20.1.10:8080")
+    expect(envOf(builders.standbyPodSpec({ ...baseStandby, snapshotSvcIp: "fd00::10" })).SBX_SNAPSHOT_WARM_URL).toBe("http://[fd00::10]:8080")
+    expect(envOf(builders.standbyPodSpec({ ...baseStandby, snapshotSvcIp: null })).SBX_SNAPSHOT_WARM_URL).toBeUndefined()
+
+    const baseCold = {
+      podName: "sbx-1",
+      boot: "b1",
+      image: "img:1",
+      arch: "arm64",
+      cpu: 2,
+      memoryMiB: 2048,
+      lifetimeSeconds: 600,
+      diskMode: "ephemeral" as const,
+      agentNonce: "aa",
+      podTokenHash: "bb",
+      hasCustomSidecars: false,
+    }
+    expect(envOf(builders.coldAgentPodSpec({ ...baseCold, snapshotSvcIp: "172.20.1.10" })).SBX_SNAPSHOT_WARM_URL).toBe("http://172.20.1.10:8080")
+    expect(envOf(builders.coldAgentPodSpec({ ...baseCold, snapshotSvcIp: "fd00::10" })).SBX_SNAPSHOT_WARM_URL).toBe("http://[fd00::10]:8080")
+    expect(envOf(builders.coldAgentPodSpec({ ...baseCold })).SBX_SNAPSHOT_WARM_URL).toBeUndefined()
+
+    expect(readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/agent.py"), "utf8")).toContain('"SBX_SNAPSHOT_WARM_URL"')
+
+    const hits: string[] = []
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        hits.push(new URL(req.url).pathname)
+        return new Response("ok\n", { status: 200 })
+      },
+    })
+    const dir = mkdtempSync(join(tmpdir(), "sbx-prewarm-"))
+    try {
+      const launchPath = resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh")
+      const nitroDir = join(dir, "nitro")
+      const runDir = join(dir, "run")
+      const rootDir = join(dir, "root")
+      const diskDir = join(dir, "disk")
+      mkdirSync(nitroDir, { recursive: true })
+      mkdirSync(runDir, { recursive: true })
+      mkdirSync(rootDir, { recursive: true })
+      mkdirSync(diskDir, { recursive: true })
+
+      const runBash = async (cmd: string, extraEnv: Record<string, string> = {}) => {
+        const proc = Bun.spawn(["bash", "-c", cmd], {
+          env: { ...process.env, SBX_RUN_DIR: runDir, SBX_NITRO_DIR: nitroDir, SBX_ROOT_DIR: rootDir, SBX_DISK_DIR: diskDir, ...extraEnv },
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+        return { status: exitCode, stdout }
+      }
+
+      // 1) Prefers ${NITRO_DIR}/snapshot-url over fallback arg.
+      writeFileSync(join(nitroDir, "snapshot-url"), `http://127.0.0.1:${srv.port}/`)
+      const res1 = await runBash(
+        `export SBX_LAUNCH_LIB_ONLY=1; . ${JSON.stringify(launchPath)}; _sbx_prewarm_snapshot_proxy "http://127.0.0.1:1"; unset SBX_SNAPSHOT_WARM_URL; echo "AFTER=\${SBX_SNAPSHOT_WARM_URL:-unset}"; wait`,
+        { SBX_SNAPSHOT_WARM_URL: "http://127.0.0.1:1" },
+      )
+      expect(res1.status).toBe(0)
+      expect(res1.stdout.trim()).toBe("AFTER=unset")
+      expect(hits).toEqual(["/livez"])
+
+      // 2) Falls back to arg when snapshot-url is absent.
+      rmSync(join(nitroDir, "snapshot-url"))
+      const res2 = await runBash(
+        `export SBX_LAUNCH_LIB_ONLY=1; . ${JSON.stringify(launchPath)}; _sbx_prewarm_snapshot_proxy "http://127.0.0.1:${srv.port}"; wait`,
+      )
+      expect(res2.status).toBe(0)
+      expect(hits).toEqual(["/livez", "/livez"])
+    } finally {
+      srv.stop(true)
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

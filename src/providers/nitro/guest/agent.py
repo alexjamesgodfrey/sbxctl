@@ -64,6 +64,7 @@ EXPORT_LINE_RE = re.compile(r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)\Z")
 INTERNAL_SBX_ENV_KEYS = frozenset({
     "SBX_RUN_DIR", "SBX_NITRO_DIR", "SBX_SNAPSHOT_DIR",
     "SBX_ROOT_DIR", "SBX_DISK_DIR", "SBX_RUNTIME_DIR", "SBX_STREAM_FD",
+    "SBX_SNAPSHOT_WARM_URL",
 })
 
 
