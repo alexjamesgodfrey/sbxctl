@@ -161,6 +161,35 @@ describe("Track 2: Non-freezing live snapshot (sbx-skip-exit fix, CoW probe, thr
         if (tc.notLogRe) expect(log).not.toMatch(tc.notLogRe)
       }
 
+      // Native reflink backing fast path (and overlay smoke-test fallback to loop xfs)
+      for (const tc of [
+        { name: "native-reflink", failOverlayOnce: false, wantFs: "xfs", wantReason: "native_reflink", logRe: null, notLogRe: /mkfs\.(xfs|ext4)/ },
+        { name: "native-reflink-ovl-fb", failOverlayOnce: true, wantFs: "xfs", wantReason: "loop_xfs", logRe: /mkfs\.xfs/, notLogRe: null },
+      ]) {
+        const sub = join(dir, `probe-${tc.name}`)
+        const logFile = join(sub, "ops.log")
+        const sb = makeLaunchSandbox(sub, "s", { stageRuntime: false, shims: { withXfs: true, failOverlayOnce: tc.failOverlayOnce, logFile } })
+        writeFileSync(
+          join(sb.shimDir, "cp"),
+          `#!/usr/bin/env bash\nfor a in "$@"; do\n  if [ "$a" = "--reflink=always" ]; then exit 0; fi\ndone\nexec /bin/cp "$@"\n`,
+          { mode: 0o755 },
+        )
+        const procFs = join(sub, "proc-filesystems")
+        writeFileSync(procFs, "nodev\toverlay\n\txfs\n\text4\n")
+        const { env: cleanEnv } = makeCleanMinimalBin(sub, tools)
+        const res = await runLaunchLib(
+          scope,
+          `_sbx_init_disk 1; echo "FS=$DISK_FS REASON=$_SBX_DISK_FS_REASON"`,
+          { rtDir: GUEST_DIR, env: { ...sb.env, PATH: `${sb.shimDir}:${cleanEnv.PATH}`, SBX_PROC_FILESYSTEMS: procFs, SBX_TEST_NATIVE_REFLINK: "1" }, timeoutMs: 8000 },
+        )
+        expect(res.status).toBe(0)
+        expect(readFileSync(join(sb.runDir, "sbx-disk-fs"), "utf8").trim()).toBe(tc.wantFs)
+        expect(res.stdout).toContain(`FS=${tc.wantFs} REASON=${tc.wantReason}`)
+        const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : ""
+        if (tc.logRe) expect(log).toMatch(tc.logRe)
+        if (tc.notLogRe) expect(log).not.toMatch(tc.notLogRe)
+      }
+
       // Case 4: xfs retention cap (3), archive root stays upper/, and <20% free disk prunes snapshots
       const sb = makeLaunchSandbox(dir, "xfs-snap", { diskSubdirs: ["upper", "work", "docker"], shims: { withXfs: true }, extraEnv: { SBX_TEST_DISK_FREE_PCT: "65" } })
       writeFileSync(join(sb.runDir, "sbx-root-ready"), "")

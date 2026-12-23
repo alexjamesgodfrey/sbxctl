@@ -75,7 +75,7 @@ _sbx_ensure_lazy_daemon() {
   fi
   rm -f "$LAZY_DAEMON_PID_FILE" "$LAZY_DAEMON_PORT_FILE" "$LAZY_CTRL_SOCK" 2>/dev/null || true
   mkdir -p "$LAZY_ROOT" 2>/dev/null || true
-  "$sbx_nfs_bin" daemon --control-sock "$LAZY_CTRL_SOCK" --config-file "$LAZY_LAYERS_FILE" --port-file "$LAZY_DAEMON_PORT_FILE" --pid-file "$LAZY_DAEMON_PID_FILE" --daemon 8>&- || return 1
+  "$sbx_nfs_bin" daemon --control-sock "$LAZY_CTRL_SOCK" --config-file "$LAZY_LAYERS_FILE" --port-file "$LAZY_DAEMON_PORT_FILE" --pid-file "$LAZY_DAEMON_PID_FILE" --daemon 7<&- 8>&- || return 1
   [ -s "$LAZY_DAEMON_PORT_FILE" ] || return 1
   cat "$LAZY_DAEMON_PORT_FILE" 2>/dev/null || true
 }

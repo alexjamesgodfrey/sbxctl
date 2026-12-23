@@ -1,4 +1,4 @@
-use crate::common::{ct_eq_str, hex_lower, hmac_sha256_bytes, is_http_token_byte, is_valid_header_name, now_unix_secs, sha256_hex};
+use crate::common::{ct_eq_str, hex_lower, hmac_sha256_bytes, is_http_token_byte, is_rfc1918_or_cgnat, is_valid_header_name, now_unix_secs, sha256_hex};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
@@ -265,6 +265,59 @@ impl<K: Eq + Hash + Clone, M> ConnPool<K, M> {
     }
 }
 
+pub(crate) fn is_in_cluster_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || is_rfc1918_or_cgnat(v4),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+fn connect_attempt_budgets(total: Duration) -> Vec<Duration> {
+    let mut budgets = Vec::with_capacity(3);
+    let mut used = Duration::ZERO;
+    for step in [Duration::from_millis(150), Duration::from_millis(300)] {
+        let rem = total.saturating_sub(used);
+        if rem <= step {
+            if !rem.is_zero() {
+                budgets.push(rem);
+            }
+            return budgets;
+        }
+        budgets.push(step);
+        used += step;
+    }
+    let rem = total.saturating_sub(used);
+    if !rem.is_zero() {
+        budgets.push(rem);
+    }
+    budgets
+}
+
+async fn connect_tcp_addr(addr: SocketAddr, attempt_to: Duration, label: &str) -> Result<TcpStream, String> {
+    if is_in_cluster_ip(addr.ip()) && attempt_to > Duration::from_millis(200) {
+        let deadline = tokio::time::Instant::now() + attempt_to;
+        let budgets = connect_attempt_budgets(attempt_to);
+        let mut last_err = format!("{label} connect timeout ({addr})");
+        for budget in budgets {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(budget.min(rem), TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => return Ok(tcp),
+                Ok(Err(e)) => return Err(format!("{label} connect failed ({addr}): {e}")),
+                Err(_) => last_err = format!("{label} connect timeout ({addr})"),
+            }
+        }
+        return Err(last_err);
+    }
+    match tokio::time::timeout(attempt_to, TcpStream::connect(addr)).await {
+        Ok(Ok(tcp)) => Ok(tcp),
+        Ok(Err(e)) => Err(format!("{label} connect failed ({addr}): {e}")),
+        Err(_) => Err(format!("{label} connect timeout ({addr})")),
+    }
+}
+
 pub async fn dial_upstream(
     host: &str,
     port: u16,
@@ -307,14 +360,13 @@ pub async fn dial_upstream(
         }
         let left = (total_addrs - idx) as u32;
         let attempt_to = (rem / left).max(Duration::from_millis(500)).min(rem);
-        match tokio::time::timeout(attempt_to, TcpStream::connect(addr)).await {
-            Ok(Ok(tcp)) => {
+        match connect_tcp_addr(addr, attempt_to, label).await {
+            Ok(tcp) => {
                 let _ = tcp.set_nodelay(true);
                 connected = Some(tcp);
                 break;
             }
-            Ok(Err(e)) => last_err = format!("{label} connect failed ({addr}): {e}"),
-            Err(_) => last_err = format!("{label} connect timeout ({addr})"),
+            Err(e) => last_err = e,
         }
     }
     let Some(tcp) = connected else {
@@ -1388,5 +1440,40 @@ mod tests {
         assert!(parse_transfer_encoding(&["chunked", ","]).is_err());
         assert!(parse_transfer_encoding(&[",", "chunked"]).is_err());
         assert!(parse_transfer_encoding(&["chunked", "chunked"]).is_err());
+    }
+
+    #[test]
+    fn in_cluster_ip_and_connect_budgets() {
+        assert!(is_in_cluster_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_in_cluster_ip("10.0.1.5".parse().unwrap()));
+        assert!(is_in_cluster_ip("172.20.127.38".parse().unwrap()));
+        assert!(is_in_cluster_ip("192.168.1.2".parse().unwrap()));
+        assert!(is_in_cluster_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_in_cluster_ip("::1".parse().unwrap()));
+        assert!(is_in_cluster_ip("fd00::1".parse().unwrap()));
+        assert!(!is_in_cluster_ip("198.51.100.10".parse().unwrap()));
+        assert!(!is_in_cluster_ip("2001:db8::1".parse().unwrap()));
+
+        assert_eq!(
+            connect_attempt_budgets(Duration::from_secs(2)),
+            vec![Duration::from_millis(150), Duration::from_millis(300), Duration::from_millis(1550)]
+        );
+        assert_eq!(
+            connect_attempt_budgets(Duration::from_millis(400)),
+            vec![Duration::from_millis(150), Duration::from_millis(250)]
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_addr_succeeds_and_fails_fast_on_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp = connect_tcp_addr(addr, Duration::from_secs(2), "test").await.unwrap();
+        drop(tcp);
+        drop(listener);
+        let t0 = Instant::now();
+        let err = connect_tcp_addr(addr, Duration::from_secs(5), "test").await.unwrap_err();
+        assert!(err.contains("connect failed"), "unexpected error: {err}");
+        assert!(t0.elapsed() < Duration::from_millis(500), "expected fast fail on ECONNREFUSED, took {:?}", t0.elapsed());
     }
 }

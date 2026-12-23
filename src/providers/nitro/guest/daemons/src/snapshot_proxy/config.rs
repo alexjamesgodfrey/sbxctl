@@ -339,6 +339,17 @@ pub fn validate_upload_opts(compression: &str, part: &str, fmt: &str) -> Option<
     None
 }
 
+pub fn url_host_is_ip(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    clean.parse::<IpAddr>().is_ok()
+}
+
 pub fn resolve_cache_url(raw_url: Option<&str>) -> Option<String> {
     let raw = raw_url?.trim();
     if raw.is_empty() {
@@ -441,6 +452,10 @@ mod tests {
         assert!(!is_valid_etag("\"\""));
         assert_eq!(resolve_cache_url(Some("http://127.0.0.1:8081/")).as_deref(), Some("http://127.0.0.1:8081"));
         assert_eq!(resolve_cache_url(Some("https://sbx-cache.sbx:8443/")).as_deref(), Some("https://sbx-cache.sbx:8443"));
+        assert!(url_host_is_ip("http://127.0.0.1:8081/"));
+        assert!(url_host_is_ip("http://[2001:db8::1]:8081"));
+        assert!(!url_host_is_ip("http://blob-cache.svc.cluster.local:8081"));
+        assert!(!url_host_is_ip("not-a-url"));
         assert_eq!(format_cache_base_url("http://172.20.99.5:8081", "10.0.99.22"), "http://10.0.99.22:8081");
         assert_eq!(format_cache_base_url("http://172.20.99.5:8081", "2001:db8::1"), "http://[2001:db8::1]:8081");
         let pt = build_pull_through_url(

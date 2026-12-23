@@ -242,6 +242,7 @@ async fn put_bytes_with_retry(
     expect_etag: bool,
     max_retries: usize,
     extra_headers: &[(String, String)],
+    fast_fail_connect: bool,
 ) -> Result<(String, usize), String> {
     let mut last_err = String::new();
     for attempt in 0..=max_retries {
@@ -282,10 +283,16 @@ async fn put_bytes_with_retry(
             }
             Err(e) => {
                 last_err = e.to_string();
-                if attempt < max_retries {
+                let limit = if fast_fail_connect && e.is_connect() {
+                    max_retries.min(1)
+                } else {
+                    max_retries
+                };
+                if attempt < limit {
                     tokio::time::sleep(Duration::from_millis(200 * (1u64 << attempt))).await;
                     continue;
                 }
+                break;
             }
         }
     }
@@ -501,8 +508,11 @@ pub(crate) fn run_upload_with_reader(args: &[String], reader: Box<dyn Read + Sen
         .enable_all()
         .build()
         .map_err(|e| (1, format!("tokio runtime: {e}")))?;
-    rt.block_on(run_upload_stream(parsed, Arc::new(Mutex::new(reader)), None))
-        .map(|_| ())
+    let res = rt
+        .block_on(run_upload_stream(parsed, Arc::new(Mutex::new(reader)), None))
+        .map(|_| ());
+    rt.shutdown_timeout(Duration::from_millis(50));
+    res
 }
 
 fn read_src_chunk(reader: &Arc<Mutex<Box<dyn Read + Send>>>, buf: &mut [u8]) -> io::Result<usize> {
@@ -698,7 +708,7 @@ pub(crate) async fn run_upload_stream(
             }
         }
         let sz = first_bytes.len() as u64;
-        match put_bytes_with_retry(&client, put_url, first_bytes.clone(), &ct, timeout, false, 3, &extra_hdrs).await {
+        match put_bytes_with_retry(&client, put_url, first_bytes.clone(), &ct, timeout, false, 3, &extra_hdrs, true).await {
             Ok((_, retries)) => {
                 let mut fin = serde_json::Map::new();
                 fin.insert("sizeBytes".into(), json!(sz));
@@ -836,7 +846,8 @@ pub(crate) async fn run_upload_stream(
             let fb_c = fb_state.clone();
             js.spawn(async move {
                 let _p = permit;
-                let res = put_bytes_with_retry(&c, &purl, pdata, &ct_c, timeout, true, 3, &[]).await;
+                let fast_fail_connect = !fb_c.lock().unwrap().s3_reachable;
+                let res = put_bytes_with_retry(&c, &purl, pdata, &ct_c, timeout, true, 3, &[], fast_fail_connect).await;
                 if res.is_ok() {
                     let mut st = fb_c.lock().unwrap();
                     if !st.fell_back {
@@ -1006,4 +1017,81 @@ pub(crate) async fn run_upload_stream(
     finish_upload_part(&client, &args, &token, &q_id, fin, toc_meta_slot.as_ref()).await.map_err(|e| (1, e))?;
     emit_upload_timing(&args.snap_id, &args.part, "presigned_multipart", &args.compression, total_bytes, uploaded_parts.len(), total_retries, t0);
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn put_bytes_with_retry_caps_connect_retries_when_fast_fail_enabled() {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        // Bind then drop to guarantee an immediate ECONNREFUSED port.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let t0 = Instant::now();
+        let err = put_bytes_with_retry(
+            &client,
+            &format!("http://{dead_addr}/obj"),
+            Bytes::from_static(b"abc"),
+            "application/octet-stream",
+            Duration::from_secs(2),
+            false,
+            3,
+            &[],
+            true,
+        )
+        .await
+        .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(err.contains("direct PUT failed"), "unexpected err: {err}");
+        // 1 initial attempt + 1 retry (200ms sleep) — NOT 3 retries (200+400+800 = 1400ms).
+        assert!(elapsed < Duration::from_millis(1000), "fast_fail_connect took too long: {elapsed:?}");
+
+        // HTTP 503 still retries up to max_retries (3 retries -> 4 total requests).
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let srv_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut s, _) = srv_l.accept().await.unwrap();
+                let n = hits_c.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = if n < 4 {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".as_slice()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nETag: \"ok\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice()
+                };
+                let _ = s.write_all(resp).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let (etag, retries) = put_bytes_with_retry(
+            &client,
+            &format!("http://{srv_addr}/obj"),
+            Bytes::from_static(b"abc"),
+            "application/octet-stream",
+            Duration::from_secs(2),
+            true,
+            3,
+            &[],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(etag, "\"ok\"");
+        assert_eq!(retries, 3);
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        srv.await.unwrap();
+    }
 }

@@ -1799,6 +1799,88 @@ describe("guest boot speedups and reserve preemption", () => {
     expect(launchSh).toContain("/proc/sys/user/max_user_namespaces")
   })
 
+  test("_sbx_make_root_ns uses FD-7 symlink without mount, closes FD 7 in background helpers and teardown, and fails fast", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-rootns-"))
+    try {
+      const run = join(dir, "run")
+      const root = join(dir, "root")
+      const disk = join(dir, "disk")
+      const bin = join(dir, "bin")
+      const mountLog = join(dir, "mount.log")
+      const reapMarker = join(dir, "reap.marker")
+      mkdirSync(join(root, "run"), { recursive: true })
+      mkdirSync(run, { recursive: true })
+      mkdirSync(disk, { recursive: true })
+      mkdirSync(bin, { recursive: true })
+
+      writeFileSync(join(bin, "mount"), `#!/bin/sh\necho "$*" >> ${JSON.stringify(mountLog)}\nexit 1\n`, { mode: 0o755 })
+      writeFileSync(
+        join(bin, "unshare"),
+        `#!/usr/bin/env bash\n[ "\${FAIL_UNSHARE:-0}" = "1" ] && exit 1\nwhile [ $# -gt 0 ]; do\n  if [ "$1" = "--" ]; then shift; break; fi\n  shift\ndone\nprintf '%s\\n' "$$"\nexec sleep 60 >/dev/null 2>&1\n`,
+        { mode: 0o755 },
+      )
+      for (const tool of ["nsenter", "pivot_root", "umount"]) {
+        writeFileSync(join(bin, tool), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+      }
+      writeFileSync(
+        join(bin, "rm"),
+        `#!/usr/bin/env bash\nif [[ "$*" == *".rb-trash"* ]]; then\n  if [ -e "/proc/self/fd/7" ]; then echo LEAK > ${JSON.stringify(reapMarker)}; else echo CLEAN > ${JSON.stringify(reapMarker)}; fi\nfi\nexec /bin/rm "$@"\n`,
+        { mode: 0o755 },
+      )
+
+      const launchPath = resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh")
+      const script = `
+        set -u
+        export SBX_LAUNCH_LIB_ONLY=1
+        . ${JSON.stringify(launchPath)}
+        _sbx_make_root_ns || { echo "MAKE_FAIL=$_SBX_ROOT_NS_INFO"; exit 10; }
+        echo "LINK=$(readlink "$ROOT_NS")"
+        echo "PID=$$"
+        _sbx_start_timeout 10
+        sleep 0.05
+        if [ -e "/proc/$timeout_pid/fd/7" ]; then echo "TIMEOUT_FD7=LEAK"; else echo "TIMEOUT_FD7=CLEAN"; fi
+        _sbx_stop_timeout
+        trash="$DISK/.rb-trash.test"
+        mkdir -p "$trash"
+        _sbx_reap_trash_dir "$trash"
+        for _ in $(seq 1 40); do [ -s ${JSON.stringify(reapMarker)} ] && break; sleep 0.02; done
+        _sbx_umount_root_ns 1 || { echo "UMOUNT_FAIL"; exit 11; }
+        if [ -e "$ROOT_NS" ] || [ -L "$ROOT_NS" ]; then echo "ROOT_NS_STALE"; exit 12; fi
+        if [ -e "/proc/$$/fd/7" ]; then echo "SELF_FD7=LEAK"; else echo "SELF_FD7=CLEAN"; fi
+      `
+      const ok = spawnSync("bash", ["-c", script], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SBX_RUN_DIR: run, SBX_ROOT_DIR: root, SBX_DISK_DIR: disk },
+        timeout: 5000,
+      })
+      expect(ok.status).toBe(0)
+      const pidMatch = ok.stdout.match(/^PID=(\d+)$/m)
+      const linkMatch = ok.stdout.match(/^LINK=(.+)$/m)
+      expect(pidMatch).not.toBeNull()
+      expect(linkMatch?.[1]).toBe(`/proc/${pidMatch![1]}/fd/7`)
+      expect(ok.stdout).toContain("TIMEOUT_FD7=CLEAN")
+      expect(ok.stdout).toContain("SELF_FD7=CLEAN")
+      expect(existsSync(mountLog)).toBe(false)
+      expect(readFileSync(reapMarker, "utf8").trim()).toBe("CLEAN")
+
+      const t0 = Date.now()
+      const bad = spawnSync(
+        "bash",
+        ["-c", `export SBX_LAUNCH_LIB_ONLY=1; . ${JSON.stringify(launchPath)}; if _sbx_make_root_ns; then echo UNEXPECTED_OK; exit 1; else echo "INFO=$_SBX_ROOT_NS_INFO"; fi`],
+        {
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FAIL_UNSHARE: "1", SBX_RUN_DIR: run, SBX_ROOT_DIR: root, SBX_DISK_DIR: disk },
+          timeout: 5000,
+        },
+      )
+      expect(bad.status).toBe(0)
+      expect(bad.stdout.trim()).toBe("INFO=the namespace was not made")
+      expect(Date.now() - t0).toBeLessThan(1000)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("launch.sh --sync-ca surgically installs, rotates, and removes CA with openssl -CAfile and -CApath verification", () => {
     const { ensureSbxNfsBin } = require("./helpers/daemon-bin.ts") as typeof import("./helpers/daemon-bin.ts")
     const nfsBin = ensureSbxNfsBin()
@@ -3829,6 +3911,91 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       expect(gwRequests.map((r) => r.path)).toEqual(["/pods/10.77.2.233/v1/claim-session?stream=1", "/pods/10.77.2.233/v1/claim?stream=1", "/pods/10.77.2.233/v1/start"])
       expect(h.proxyCalls.filter((c) => c.op === "put").map((c) => c.target.port).sort()).toEqual([8081, 8445])
       await Effect.runPromise(fb1.terminate)
+
+      realClient.close()
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("reserveKey listPods fallback claims standby via agent, and cluster.watchPods syncs scheduler", async () => {
+    const h = await makePr5Harness({ deferPatch: true })
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const gwRequests: Array<{ path: string; body: any }> = []
+      const realClient = new AgentClient({
+        gatewayHmacKey: h.shared.agentMasterKey,
+        tcpProbe: async () => true,
+        fetch: async (input, init) => {
+          const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url)
+          gwRequests.push({ path: `${u.pathname}${u.search}`, body: init?.body ? JSON.parse(String(init.body)) : null })
+          return new Response("S:booting\nS:ready\n", {
+            status: 200,
+            headers: { "X-Sbx-Session-Registered": "1", "X-Sbx-Agent-Started": "1" },
+          })
+        },
+      })
+      const service = await provideSvc(h, { ...h.transport, agentClient: realClient })
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName })
+      const awsSvc = createAwsServices(cfg, h.transport)
+      const cluster = createCluster(cfg, awsSvc, createImageBuilder(cfg, awsSvc, h.transport), h.transport)
+      await cluster.loadSharedProxyInfo()
+
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+      const nowIso = new Date().toISOString()
+      const rkStandby = mkStandbyPod("warm-rk-1", {
+        image: h.imgUri, imageHash: h.imgHash, standbyCfgHash: h.runtimeCfgHash, nodeName: "node-w2", podIP: "10.77.2.240",
+        resourceVersion: "55", creationTimestamp: nowIso, startTime: nowIso, activeDeadlineSeconds: 90000,
+        expires: new Date(Date.now() + 300_000).toISOString(), key: "bench-key",
+        annotations: { [AGENT_NONCE_ANN]: "nonce-rk-1" },
+      })
+      // Put pod in k8s API ONLY (stale scheduler snapshot has zero standby pods).
+      h.srv.pods.set("warm-rk-1", rkStandby)
+      reg.updateSnapshot(clusterKey, [...h.srv.nodes.values()], [...h.srv.pods.values()].filter((p) => p.metadata?.name !== "warm-rk-1"))
+
+      const created = await Effect.runPromise(
+        service.create(pr5Req(h, "sbx-rk-fast", "H4sIAAAAAAAA/rk1", { reserveKey: "bench-key" }), { announceBuild: () => {} }),
+      )
+      expect(gwRequests.map((r) => r.path)).toEqual(["/pods/10.77.2.240/v1/claim-session?stream=1"])
+      const bootP = Effect.runPromise(created.streamBoot!("", () => {}))
+      h.releasePatch()
+      expect((await bootP).ok).toBe(true)
+      await Effect.runPromise(created.terminate)
+
+      // Verify cluster.watchPods upserts ADDED/MODIFIED and removes DELETED pods in the scheduler.
+      const rkWatchPod = mkStandbyPod("warm-rk-watch", {
+        image: h.imgUri, imageHash: h.imgHash, standbyCfgHash: h.runtimeCfgHash, nodeName: "node-w2", podIP: "10.77.2.241",
+        resourceVersion: "60", creationTimestamp: nowIso, startTime: nowIso, activeDeadlineSeconds: 90000,
+        expires: new Date(Date.now() + 300_000).toISOString(), key: "watch-key",
+        annotations: { [AGENT_NONCE_ANN]: "nonce-rk-w" },
+      })
+      const watchAdd = cluster.watchPods!("sbxctl.dev/reservation-key=watch-key", (ev) => (ev.type === "MODIFIED" ? true : undefined), 5000)
+      await Bun.sleep(10)
+      h.srv.pods.set("warm-rk-watch", rkWatchPod)
+      h.emitPodWatchEvent("MODIFIED", rkWatchPod)
+      await watchAdd
+      const planReq = {
+        podName: "probe-watch",
+        app: "sbx",
+        arch: "arm64",
+        cpu: 2,
+        memoryMiB: 4096,
+        image: h.imgUri,
+        reserveKey: "watch-key",
+        standbyFilter: { imageHash: h.imgHash, diskGiB: 30, standbyCfgHash: h.runtimeCfgHash, timeoutSeconds: 3600 },
+      }
+      const planned = reg.planCreate(clusterKey, planReq)
+      expect(planned.standbyPods.some((p) => p.metadata?.name === "warm-rk-watch")).toBe(true)
+
+      const watchDel = cluster.watchPods!("sbxctl.dev/reservation-key=watch-key", (ev) => (ev.type === "DELETED" ? true : undefined), 5000)
+      await Bun.sleep(10)
+      h.srv.pods.delete("warm-rk-watch")
+      h.emitPodWatchEvent("DELETED", rkWatchPod)
+      await watchDel
+      const afterDel = reg.planCreate(clusterKey, planReq)
+      expect(afterDel.standbyPods.some((p) => p.metadata?.name === "warm-rk-watch")).toBe(false)
 
       realClient.close()
     } finally {

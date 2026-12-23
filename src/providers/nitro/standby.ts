@@ -709,6 +709,13 @@ export const claimStandbyOrHold = async (ctx: StandbyClaimContext): Promise<Stan
     if (!claimedPod && !claimedHoldPod) {
       let latest = await deps.listPods(keySelector)
       if (sched && latest.length) for (const p of latest) sched.upsertPod(clusterKey, p)
+      if (latest.length && sched?.getProxyPods) {
+        const q = sharedProxies.proxyQuery()
+        mergeProxyMaps(proxyMaps, sched.getProxyPods(clusterKey, q.app, q.opts))
+        sharedProxies.updateCachedProxyMaps(proxyMaps.nodeProxyByNode, proxyMaps.snapshotProxyByNode, proxyMaps.blobCacheByNode)
+      }
+      const refreshedAgent = await tryClaimStandbyViaAgent(latest)
+      if (refreshedAgent) return { kind: "running", running: refreshedAgent }
       if (!((await tryClaimStandby(latest)) || (await tryClaimHold(latest))) && hasPendingMatching(latest)) {
         const waitedAgent = await waitForPendingKeyedSlot()
         if (waitedAgent) return { kind: "running", running: waitedAgent }

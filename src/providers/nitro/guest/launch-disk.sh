@@ -13,12 +13,38 @@ _sbx_kernel_has_fs() {
   return 1
 }
 
+_SBX_DISK_FS_REASON=""
+
 _sbx_has_loop_dev() {
   local dev_dir="${SBX_LOOP_DEV_DIR:-/dev}"
   if [ -z "${SBX_LOOP_DEV_DIR:-}" ] && [ -n "${SBX_PROC_FILESYSTEMS:-}" ]; then
     return 0
   fi
-  [ -e "${dev_dir}/loop-control" ] || [ -e "${dev_dir}/loop0" ]
+  if [ -e "${dev_dir}/loop-control" ] || [ -e "${dev_dir}/loop0" ]; then
+    return 0
+  fi
+  if [ -n "${SBX_LOOP_DEV_DIR:-}" ]; then
+    return 1
+  fi
+  command -v modprobe >/dev/null 2>&1 && modprobe loop >/dev/null 2>&1 || true
+  if [ ! -e /dev/loop-control ] && [ -r /proc/misc ] && grep -qw loop-control /proc/misc 2>/dev/null; then
+    mknod -m 660 /dev/loop-control c 10 237 2>/dev/null || true
+  fi
+  if [ ! -e /dev/loop0 ] && [ -r /proc/devices ] && grep -qw loop /proc/devices 2>/dev/null; then
+    mknod -m 660 /dev/loop0 b 7 0 2>/dev/null || true
+  fi
+  [ -e /dev/loop-control ] || [ -e /dev/loop0 ]
+}
+
+_sbx_probe_reflink_dir() {
+  local dir="$1" src dst rc=1
+  src="${dir}/.sbx-reflink-src.$$"
+  dst="${dir}/.sbx-reflink-dst.$$"
+  if printf 'x' > "$src" 2>/dev/null && cp --reflink=always "$src" "$dst" 2>/dev/null; then
+    rc=0
+  fi
+  rm -f "$src" "$dst" 2>/dev/null || true
+  return "$rc"
 }
 
 _sbx_is_protected_dir() {
@@ -157,11 +183,11 @@ _sbx_reap_trash_dir() {
   [ -n "$trash_root" ] && [ -e "$trash_root" ] || return 0
   local -a _sbx_bg_cmd=()
   _sbx_bg_prefix_init
-  # Close lock/FIFO FDs (3, 8, 9) and stdio so background rm never holds flock or blocks streams.
+  # Close lock/FIFO FDs (3, 7, 8, 9) and stdio so background rm never holds flock or namespace FD.
   (
     cd / 2>/dev/null || true
     _sbx_run_bg 1 rm -rf -- "$trash_root" 2>/dev/null || rm -rf -- "$trash_root" 2>/dev/null || true
-  ) 3>&- 8>&- 9>&- </dev/null >/dev/null 2>&1 &
+  ) 3>&- 7<&- 8>&- 9>&- </dev/null >/dev/null 2>&1 &
 }
 
 _sbx_smoke_test_overlay() {
@@ -178,6 +204,7 @@ _sbx_smoke_test_overlay() {
 _sbx_init_disk() {
   local gib="${1:-30}" backing="${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}"
   local img="${backing}/disk.img"
+  _SBX_DISK_FS_REASON=""
   mkdir -p "$DISK" "$ROOT" "$RUN_DIR" || return 1
 
   if [ ! -d "$backing" ]; then
@@ -203,22 +230,51 @@ _sbx_init_disk() {
     return 1
   }
 
+  # Native reflink fast path: avoid loop-image mkfs overhead when backing already supports reflinks.
+  if [ "${SBX_TEST_NATIVE_REFLINK:-0}" = "1" ] || { [ -z "${SBX_PROC_FILESYSTEMS:-}" ] && mountpoint -q "$backing" 2>/dev/null; }; then
+    if _sbx_probe_reflink_dir "$backing"; then
+      if mount --bind "$backing" "$DISK" 2>/dev/null \
+        && mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" \
+        && _sbx_smoke_test_overlay "$DISK/upper" "$DISK/work"; then
+        printf '%s\n' "xfs" > "${RUN_DIR}/sbx-disk-fs"
+        _SBX_DISK_FS_REASON="native_reflink"
+        _sbx_refresh_disk_vars
+        _sbx_clean_stale_rb_trash
+        return 0
+      fi
+      umount "$DISK" 2>/dev/null || umount -l "$DISK" 2>/dev/null || true
+      _SBX_DISK_FS_REASON="native_reflink_ovl_failed"
+    fi
+  fi
+
   if _sbx_has_loop_dev; then
     local mkfs_xfs mkfs_ext4
     mkfs_xfs=$(_sbx_find_bin mkfs.xfs || true)
-    if [ -n "$mkfs_xfs" ] && _sbx_kernel_has_fs xfs; then
-      _sbx_try_loop_fs xfs "loop,noatime" \
-        'mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" && _sbx_smoke_test_overlay "$DISK/upper" "$DISK/work"' \
-        '"$mkfs_xfs" -q -f -K -m reflink=1,crc=1 "$img" >/dev/null 2>&1' \
-        && return 0
+    if [ -z "$mkfs_xfs" ]; then
+      _SBX_DISK_FS_REASON="no_mkfs_xfs"
+    elif ! _sbx_kernel_has_fs xfs; then
+      _SBX_DISK_FS_REASON="no_kernel_xfs"
+    elif _sbx_try_loop_fs xfs "loop,noatime" \
+      'mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" && _sbx_smoke_test_overlay "$DISK/upper" "$DISK/work"' \
+      '"$mkfs_xfs" -q -f -K -m reflink=1,crc=1 "$img" >/dev/null 2>&1'; then
+      _SBX_DISK_FS_REASON="loop_xfs"
+      return 0
+    else
+      _SBX_DISK_FS_REASON="loop_xfs_failed"
     fi
     mkfs_ext4=$(_sbx_find_mkfs || true)
-    if [ -n "$mkfs_ext4" ]; then
-      _sbx_try_loop_fs ext4 "loop,noatime" \
-        'mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" && _sbx_smoke_test_overlay "$DISK/upper" "$DISK/work"' \
-        '"$mkfs_ext4" -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard -O ^has_journal "$img" >/dev/null 2>&1' \
-        && return 0
+    if [ -z "$mkfs_ext4" ]; then
+      _SBX_DISK_FS_REASON="no_mkfs_ext4"
+    elif _sbx_try_loop_fs ext4 "loop,noatime" \
+      'mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" && _sbx_smoke_test_overlay "$DISK/upper" "$DISK/work"' \
+      '"$mkfs_ext4" -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard -O ^has_journal "$img" >/dev/null 2>&1'; then
+      _SBX_DISK_FS_REASON="loop_ext4"
+      return 0
+    else
+      _SBX_DISK_FS_REASON="loop_ext4_failed"
     fi
+  else
+    _SBX_DISK_FS_REASON="no_loop_dev"
   fi
 
   # Tier C: bind mount fallback

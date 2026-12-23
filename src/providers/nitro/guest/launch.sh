@@ -53,6 +53,7 @@ _sbx_rollback_requested=0
 _sbx_term_requested=0
 _sbx_lock_held=0
 _SBX_BG_INIT_DONE=0
+_SBX_ROOT_NS_INFO=""
 _sbx_bg_cmd=()
 child=""
 code=0
@@ -265,7 +266,7 @@ _sbx_start_agent() {
   [ -f "$agent_py" ] || return 0
   SBX_RUN_DIR="$RUN_DIR" SBX_NITRO_DIR="$NITRO_DIR" SBX_SNAPSHOT_DIR="$SNAPSHOT_DIR" \
   SBX_ROOT_DIR="$ROOT" SBX_DISK_DIR="$DISK" SBX_RUNTIME_DIR="$RUNTIME_DIR" \
-    python3 "$agent_py" </dev/null >>"${RUN_DIR}/sbx-agent.log" 2>&1 &
+    python3 "$agent_py" </dev/null >>"${RUN_DIR}/sbx-agent.log" 2>&1 7<&- 8>&- &
   _sbx_agent_pid=$!
 }
 
@@ -280,7 +281,7 @@ _sbx_stream_fail() {
       return 0
     fi
   fi
-  ( exec 9>"$fifo" 2>/dev/null || exit 0; printf 'S:failed: %s\n' "$msg" >&9 2>/dev/null || true ) &
+  ( exec 9>"$fifo" 2>/dev/null || exit 0; printf 'S:failed: %s\n' "$msg" >&9 2>/dev/null || true ) 7<&- 8>&- &
   _sbx_kill_grace "$!" 40 0.05
   wait "$!" 2>/dev/null || true
 }
@@ -467,50 +468,61 @@ _sbx_mount_root() {
 # The sandbox's mount namespace: a copy of this one, $ROOT made its root and the pod's own
 # filesystem detached from it. What the pod's side needs ($DISK, $ROOT/run) stays where it is here.
 _sbx_make_root_ns() {
-  local tool holder made="$ROOT/run/.sbx-root-made" tries attempt why="" extra_path="" found=""
+  local tool holder="" procsub_pid="" extra_path="" found=""
+  _SBX_ROOT_NS_INFO=""
   for tool in unshare nsenter pivot_root umount sleep; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      continue
+    fi
     found=$(_sbx_find_bin "$tool" 2>/dev/null || true)
-    [ -n "$found" ] || { echo "no $tool"; return 1; }
+    [ -n "$found" ] || { _SBX_ROOT_NS_INFO="no $tool"; return 1; }
     case ":${PATH:-}:$extra_path:" in *":${found%/*}:"*) ;; *) extra_path="${extra_path:+$extra_path:}${found%/*}" ;; esac
   done
-  mkdir -p "$NS_DIR" || return 1
-  mount -t tmpfs -o mode=700,size=64k tmpfs "$NS_DIR" && mount --make-private "$NS_DIR" && : > "$ROOT_NS" || return 1
-  # Its file is bound here from a process held in it (unshare --mount=FILE races one that ends at
-  # once). Linux 6.18 refuses to bind some new namespaces as if they were older than this one
-  # (EINVAL), whichever way it is asked; another one made after is taken.
-  for attempt in $(seq 1 20); do
-    rm -f "$made"
-    mkdir -p "$ROOT/run/.sbx-old-root" || return 1
-    PATH="${PATH:-}${extra_path:+:$extra_path}" unshare --mount --propagation private -- bash -c '
-      cd "$1" && pivot_root . run/.sbx-old-root && cd / && umount -l /run/.sbx-old-root && rmdir /run/.sbx-old-root \
-        && : > /run/.sbx-root-made && exec sleep 600
-    ' sbx-root "$ROOT" >/dev/null 2>&1 &
-    holder=$!
-    tries=0
-    until [ -e "$made" ]; do
-      tries=$((tries + 1))
-      if ! _sbx_proc_alive "$holder" || [ "$tries" -gt 3000 ]; then
-        kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
-        rm -f "$made"; rmdir "$ROOT/run/.sbx-old-root" 2>/dev/null
-        echo "the namespace was not made"; return 1
-      fi
-      sleep 0.01
-    done
-    why=$(mount --bind "/proc/$holder/ns/mnt" "$ROOT_NS" 2>&1) && why=""
-    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
-    rm -f "$made"
-    if [ -z "$why" ]; then
-      [ "$attempt" -gt 1 ] && echo "attempts=$attempt"
-      return 0
+  mkdir -p "$NS_DIR" && chmod 700 "$NS_DIR" || { _SBX_ROOT_NS_INFO="mkdir ns_dir failed"; return 1; }
+  mkdir -p "$ROOT/run/.sbx-old-root" || { _SBX_ROOT_NS_INFO="mkdir old_root failed"; return 1; }
+  { exec 7<&-; } 2>/dev/null || true
+  # Hold the mount namespace via an FD on PID 1 and symlink $ROOT_NS to /proc/$$/fd/7 instead of
+  # bind-mounting /proc/$holder/ns/mnt (Linux 6.18 rejects valid new namespaces with EINVAL).
+  # Callers must invoke _sbx_make_root_ns directly (never inside $(...)) so FD 7 stays open here.
+  exec 6< <(exec env PATH="${PATH:-}${extra_path:+:$extra_path}" unshare --mount --propagation private -- bash -c '
+    cd "$1" && pivot_root . run/.sbx-old-root && cd / && umount -l /run/.sbx-old-root && rmdir /run/.sbx-old-root || exit 1
+    printf "%s\n" "$$"
+    exec sleep 600 >/dev/null 2>&1
+  ' sbx-root "$ROOT" 7<&- 8>&- 2>/dev/null)
+  procsub_pid=$!
+  IFS= read -r -t 10 holder <&6 || holder=""
+  { exec 6<&-; } 2>/dev/null || true
+  if [[ "$holder" =~ ^[0-9]+$ ]] && [ -e "/proc/$holder/ns/mnt" ]; then
+    exec 7<"/proc/$holder/ns/mnt" 2>/dev/null || {
+      kill "$holder" "$procsub_pid" 2>/dev/null || true
+      wait "$procsub_pid" 2>/dev/null || true
+      rmdir "$ROOT/run/.sbx-old-root" 2>/dev/null || true
+      _SBX_ROOT_NS_INFO="the namespace was not made"
+      return 1
+    }
+    kill "$holder" "$procsub_pid" 2>/dev/null || true
+    wait "$procsub_pid" 2>/dev/null || true
+    if ! ln -sfn "/proc/$$/fd/7" "$ROOT_NS" 2>/dev/null; then
+      { exec 7<&-; } 2>/dev/null || true
+      _SBX_ROOT_NS_INFO="root_ns link failed"
+      return 1
     fi
-  done
-  echo "attempts=$attempt $why"
+    return 0
+  fi
+  [ -n "$holder" ] && kill "$holder" 2>/dev/null || true
+  [ -n "$procsub_pid" ] && kill "$procsub_pid" 2>/dev/null || true
+  [ -n "$procsub_pid" ] && wait "$procsub_pid" 2>/dev/null || true
+  rmdir "$ROOT/run/.sbx-old-root" 2>/dev/null || true
+  _SBX_ROOT_NS_INFO="the namespace was not made"
   return 1
 }
 
 _sbx_umount_root_ns() {
   local strict="${1:-0}"
-  if [ -e "$ROOT_NS" ] || _sbx_is_path_mounted "$ROOT_NS"; then
+  { exec 7<&-; } 2>/dev/null || true
+  if [ -L "$ROOT_NS" ]; then
+    rm -f "$ROOT_NS" 2>/dev/null || true
+  elif [ -e "$ROOT_NS" ] || _sbx_is_path_mounted "$ROOT_NS"; then
     if [ "$strict" = "1" ]; then
       umount "$ROOT_NS" 2>/dev/null || true
       ! _sbx_is_path_mounted "$ROOT_NS" || return 1
@@ -534,12 +546,14 @@ _sbx_setup_root_ns() {
   local t_ns why="" threads
   _sbx_umount_root_ns 0
   t_ns=$(_sbx_now_ms)
-  if ! why=$(_sbx_make_root_ns); then
+  if ! _sbx_make_root_ns; then
+    why="$_SBX_ROOT_NS_INFO"
     _sbx_umount_root_ns 0
     : > "$CHROOTED"
     _sbx_timing "phase=root_ns mode=chroot reason=$(printf '%s' "$why" | tr -s ' \n' '_' | cut -c1-160)"
   else
-    _sbx_timing "phase=root_ns mode=pivot_root ms=$(( $(_sbx_now_ms) - t_ns )) $(printf '%s' "$why" | tr -s ' \n' '_')"
+    why="$_SBX_ROOT_NS_INFO"
+    _sbx_timing "phase=root_ns mode=pivot_root ms=$(( $(_sbx_now_ms) - t_ns ))$([ -n "$why" ] && printf ' %s' "$(printf '%s' "$why" | tr -s ' \n' '_')")"
   fi
 
   # Containers in the sandbox (bubblewrap, rootless Docker, browsers' sandboxes) need user
@@ -741,20 +755,15 @@ _sbx_maybe_rewrite_boot_cmd() {
   return 1
 }
 
-_sbx_stop_timeout() { [ -n "${timeout_pid:-}" ] && { kill "$timeout_pid" 2>/dev/null || true; wait "$timeout_pid" 2>/dev/null || true; timeout_pid=""
-_self="${BASH_SOURCE[0]:-$0}"
-case "$_self" in
-  */*) _SBX_SCRIPT_DIR=$(cd "${_self%/*}" 2>/dev/null && pwd || printf '%s' "${_self%/*}") ;;
-  *) _SBX_SCRIPT_DIR="$PWD" ;;
-esac; }; }
-_sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { ( sleep "$1"; kill -TERM $$ 2>/dev/null || true ) & timeout_pid=$!; }; }
+_sbx_stop_timeout() { [ -n "${timeout_pid:-}" ] && { kill "$timeout_pid" 2>/dev/null || true; wait "$timeout_pid" 2>/dev/null || true; timeout_pid=""; }; }
+_sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { ( trap 'kill "${_s:-}" 2>/dev/null || true; exit 0' TERM INT; sleep "$1" </dev/null >/dev/null 2>&1 & _s=$!; wait "$_s" && kill -TERM $$ 2>/dev/null || true ) </dev/null >/dev/null 2>&1 7<&- 8>&- & timeout_pid=$!; }; }
 
 _sbx_stop_guest_pids() {
   local main_child="${1:-}" agent_py="" stop_rc=1
   if [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ]; then
     _sbx_enter
     stop_rc=0
-    env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 SBX_STOP_ROLLBACK=1 timeout 5 "${ENTER[@]}" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || stop_rc=$?
+    env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 SBX_STOP_ROLLBACK=1 timeout 5 "${ENTER[@]}" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 7<&- 8>&- || stop_rc=$?
   fi
   agent_py=$(_sbx_agent_py)
   if [ -d /proc ] && command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
@@ -774,11 +783,11 @@ _sbx_spawn_guest() {
   [ -p "${RUN_DIR}/sbx-boot-stream.fifo" ] && fifo_arg="${RUN_DIR}/sbx-boot-stream.fifo"
   agent_py=$(_sbx_agent_py)
   if command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
-    python3 "$agent_py" --spawn-guest "$fifo_arg" "$ROOT" "${RUN_DIR}/sbx-claim-env.json" "${RUN_DIR}/sbx-claim-env.sh" -- "$@" </dev/null &
+    python3 "$agent_py" --spawn-guest "$fifo_arg" "$ROOT" "${RUN_DIR}/sbx-claim-env.json" "${RUN_DIR}/sbx-claim-env.sh" -- "$@" </dev/null 7<&- 8>&- &
     child=$!
   else
     (
-      { exec 8>&-; } 2>/dev/null || true
+      { exec 7<&- 8>&-; } 2>/dev/null || true
       _sbx_enter
       if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then set -a; . "${RUN_DIR}/sbx-claim-env.sh"; set +a; fi
       unset SBX_AGENT_TOKEN_HASH SBX_STREAM_FD
@@ -814,7 +823,7 @@ case "${1:-}" in
     [ -e "$READY" ] || { _sbx_lock_release; echo "sbx: this sandbox's filesystem is not mounted" >&2; exit 1; }
     if [ "$stop_first" = "1" ] && [ -x "$ROOT/run/sbx/stop.sh" ]; then
       _sbx_enter
-      env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 180 "${ENTER[@]}" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
+      env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 180 "${ENTER[@]}" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 7<&- 8>&- || true
     fi
     if ! _sbx_upload_snapshot "$snap_id" 0 "$stop_first"; then _sbx_lock_release; exit 1; fi
     if [ "$stop_first" = "1" ]; then
@@ -864,9 +873,9 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
   else
     _sbx_umount_root || true
   fi
-  _sbx_prewarm_t3 </dev/null >/dev/null 2>&1 &
+  _sbx_prewarm_t3 </dev/null >/dev/null 2>&1 7<&- 8>&- &
   _sbx_lazy_backend >/dev/null 2>&1 && { _sbx_ensure_lazy_daemon </dev/null >/dev/null 2>&1 || true; }
-  _sbx_timing "phase=$([ "$wait_mode" = --cold-agent ] && echo cold_agent_ready || echo standby_ready) disk_fs=$DISK_FS mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
+  _sbx_timing "phase=$([ "$wait_mode" = --cold-agent ] && echo cold_agent_ready || echo standby_ready) disk_fs=$DISK_FS${_SBX_DISK_FS_REASON:+ disk_fs_reason=$_SBX_DISK_FS_REASON} mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
 
   (
     exec 3<>"${RUN_DIR}/sbx-claim-fifo"
@@ -874,7 +883,7 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
     if [ "$standby_ttl" -gt 0 ] 2>/dev/null; then IFS= read -r -t "$standby_ttl" -u 3 claim_sig || exit 1
     else IFS= read -r -u 3 claim_sig || exit 1; fi
     [ "$claim_sig" = "go" ]
-  ) &
+  ) 7<&- 8>&- &
   standby_wait_pid=$!
   trap 'kill -TERM "$standby_wait_pid" 2>/dev/null || true; _sbx_cleanup_daemons; wait "$standby_wait_pid" 2>/dev/null || true; exit 0' TERM INT
   : > "${RUN_DIR}/sbx-standby-disk-ready"
@@ -946,7 +955,7 @@ trap '_sbx_rollback_requested=1; [ -n "$child" ] && kill -TERM "$child" 2>/dev/n
 overlay_ms=$(( $(_sbx_now_ms) - t_overlay ))
 : > "$READY"
 boot_ready_ms=$(( $(_sbx_now_ms) - t_boot_start ))
-_sbx_timing "phase=boot disk_fs=$DISK_FS mkfs_ms=$mkfs_ms health_wait_ms=$health_wait_ms health_tries=$health_tries restore_ms=$restore_ms overlay_ms=$overlay_ms boot_ready_ms=$boot_ready_ms"
+_sbx_timing "phase=boot disk_fs=$DISK_FS${_SBX_DISK_FS_REASON:+ disk_fs_reason=$_SBX_DISK_FS_REASON} mkfs_ms=$mkfs_ms health_wait_ms=$health_wait_ms health_tries=$health_tries restore_ms=$restore_ms overlay_ms=$overlay_ms boot_ready_ms=$boot_ready_ms"
 _sbx_start_timeout "${standby_timeout_s:-0}"
 
 while true; do
@@ -992,7 +1001,7 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
       if [ -n "$snap_url" ] && _sbx_http_health "${snap_url}/health" "$snap_token"; then
         if [ -x "$ROOT/run/sbx/stop.sh" ] && [ ! -e "$ROOT/run/sbx/stopped" ]; then
           _sbx_enter
-          env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 60 "${ENTER[@]}" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 8>&- || true
+          env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD timeout 60 "${ENTER[@]}" /run/sbx/stop.sh </dev/null >/dev/null 2>&1 7<&- 8>&- || true
           rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
           [ "$disk_mode" != "ephemeral" ] && sync
         fi

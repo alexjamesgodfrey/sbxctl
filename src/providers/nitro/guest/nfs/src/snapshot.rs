@@ -226,23 +226,32 @@ async fn poll_sidecar_health(client: &reqwest::Client, url: &str, token: &str, m
     let health_url = format!("{}/health", url.trim_end_matches('/'));
     let mut tries = 0usize;
     loop {
-        let code = match tokio::time::timeout(
-            Duration::from_secs(3),
+        let attempt_to = match tries {
+            0 => Duration::from_millis(200),
+            1 => Duration::from_millis(400),
+            _ => Duration::from_secs(3),
+        };
+        let (code, timed_out) = match tokio::time::timeout(
+            attempt_to,
             client.get(&health_url).header("X-Sbx-Snapshot-Token", token).send(),
         )
         .await
         {
-            Ok(Ok(resp)) => resp.status().as_u16(),
-            _ => 0,
+            Ok(Ok(resp)) => (resp.status().as_u16(), false),
+            Ok(Err(_)) => (0, false),
+            Err(_) => (0, true),
         };
         match code {
             200 => return Ok(()),
             0 | 502 | 503 | 504 => {
+                let fast_retry = timed_out && tries < 2;
                 tries += 1;
                 if tries > max_tries {
                     return Err("snapshot sidecar did not become ready".into());
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !fast_retry {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
             _ => return Err("snapshot sidecar did not become ready".into()),
         }
@@ -1056,5 +1065,47 @@ pub fn run_snapshot(args: &[String]) -> Result<(), (i32, String)> {
         .enable_all()
         .build()
         .map_err(|e| (1, format!("tokio runtime: {e}")))?;
-    rt.block_on(run_snapshot_async(parsed))
+    let res = rt.block_on(run_snapshot_async(parsed));
+    rt.shutdown_timeout(Duration::from_millis(50));
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn poll_sidecar_health_retries_fast_on_first_stalled_conn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // 1st connection: accept and stall without sending headers so attempt 0 times out at ~200ms.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _hold = tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = s1.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            });
+            // 2nd connection: respond 200 OK immediately.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s2.read(&mut buf).await;
+            let _ = s2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = s2.shutdown().await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let t0 = Instant::now();
+        poll_sidecar_health(&client, &format!("http://{addr}"), "tok", 10).await.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_millis(600), "expected fast recovery <600ms, got {elapsed:?}");
+        srv.await.unwrap();
+    }
 }

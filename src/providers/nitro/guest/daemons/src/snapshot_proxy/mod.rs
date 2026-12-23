@@ -34,8 +34,7 @@ async fn async_main(config: SnapshotProxyConfig) -> Result<(), String> {
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
 
-    // Background credential warmup + blob-cache DNS resolution.
-    let st_warm = state.clone();
+    // Background credential warmup and concurrent blob-cache DNS resolution with retries.
     let creds_warm = creds.clone();
     tokio::spawn(async move {
         let (ok, ms, err) = creds_warm.warm(4).await;
@@ -43,7 +42,25 @@ async fn async_main(config: SnapshotProxyConfig) -> Result<(), String> {
         if !ok {
             log_line(LOG_P, &format!("creds warmup warning: {err}"));
         }
-        let _ = tokio::task::spawn_blocking(move || st_warm.resolve_cache_url()).await;
+    });
+
+    let st_resolve = state.clone();
+    let mut resolve_stop = stop_rx.clone();
+    tokio::spawn(async move {
+        let delays = [200u64, 500, 1000, 2000, 4000];
+        for delay_ms in [0u64].into_iter().chain(delays) {
+            if !st_resolve.cache_url_needs_resolve() || *resolve_stop.borrow() {
+                break;
+            }
+            if delay_ms > 0 {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    _ = resolve_stop.changed() => if *resolve_stop.borrow() { break; }
+                }
+            }
+            let sr = st_resolve.clone();
+            let _ = tokio::task::spawn_blocking(move || sr.resolve_cache_url()).await;
+        }
     });
 
     // Periodic TTL reaper and stalled write-back requeuer.
@@ -55,7 +72,12 @@ async fn async_main(config: SnapshotProxyConfig) -> Result<(), String> {
             tokio::select! {
                 _ = tokio::time::sleep(reaper_interval) => {
                     let sr = st_reap.clone();
-                    let _ = tokio::task::spawn_blocking(move || sr.reap_expired()).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        sr.reap_expired();
+                        if sr.cache_url_needs_resolve() {
+                            sr.resolve_cache_url();
+                        }
+                    }).await;
                     st_reap.requeue_stalled_writebacks();
                 }
                 _ = reap_stop.changed() => if *reap_stop.borrow() { break; }

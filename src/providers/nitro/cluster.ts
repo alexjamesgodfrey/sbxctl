@@ -2202,7 +2202,28 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       }
     : undefined
 
-  const watchPods = k8s ? (labelSelector: string, onEvent: (ev: WatchEvent) => boolean | undefined, timeoutMs: number) => k8s.watch("pod", { labelSelector }, onEvent, timeoutMs) : undefined
+  const watchPods = k8s
+    ? (labelSelector: string, onEvent: (ev: WatchEvent) => boolean | undefined, timeoutMs: number) =>
+        k8s.watch(
+          "pod",
+          { labelSelector },
+          (ev) => {
+            const sched = schedulerClient()
+            if (sched) {
+              if (ev.type === "INITIAL") {
+                for (const item of ev.items) sched.upsertPod(clusterKey, item)
+              } else if (ev.type === "DELETED") {
+                const name = String(ev.object.metadata?.name ?? "")
+                if (name) sched.removePod(clusterKey, name)
+              } else if (ev.object) {
+                sched.upsertPod(clusterKey, ev.object)
+              }
+            }
+            return onEvent(ev)
+          },
+          timeoutMs,
+        )
+    : undefined
   const { validateRestoreSnapshot, rollbackInPlace } = createRollbackHandlers({
     config, aws, k8s, transport, clusterKey, schedulerClient, sharedProxies, get, loadBlobCacheInfo, signBlobCacheUrl, buildDirectRestoreJson, restoreBlobKeys,
   })
