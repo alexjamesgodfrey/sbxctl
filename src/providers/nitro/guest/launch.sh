@@ -494,13 +494,13 @@ _sbx_make_root_ns() {
   { exec 6<&-; } 2>/dev/null || true
   if [[ "$holder" =~ ^[0-9]+$ ]] && [ -e "/proc/$holder/ns/mnt" ]; then
     exec 7<"/proc/$holder/ns/mnt" 2>/dev/null || {
-      kill "$holder" "$procsub_pid" 2>/dev/null || true
+      kill -KILL "$holder" "$procsub_pid" 2>/dev/null || true
       wait "$procsub_pid" 2>/dev/null || true
       rmdir "$ROOT/run/.sbx-old-root" 2>/dev/null || true
       _SBX_ROOT_NS_INFO="the namespace was not made"
       return 1
     }
-    kill "$holder" "$procsub_pid" 2>/dev/null || true
+    kill -KILL "$holder" "$procsub_pid" 2>/dev/null || true
     wait "$procsub_pid" 2>/dev/null || true
     if ! ln -sfn "/proc/$$/fd/7" "$ROOT_NS" 2>/dev/null; then
       { exec 7<&-; } 2>/dev/null || true
@@ -509,8 +509,8 @@ _sbx_make_root_ns() {
     fi
     return 0
   fi
-  [ -n "$holder" ] && kill "$holder" 2>/dev/null || true
-  [ -n "$procsub_pid" ] && kill "$procsub_pid" 2>/dev/null || true
+  [ -n "$holder" ] && kill -KILL "$holder" 2>/dev/null || true
+  [ -n "$procsub_pid" ] && kill -KILL "$procsub_pid" 2>/dev/null || true
   [ -n "$procsub_pid" ] && wait "$procsub_pid" 2>/dev/null || true
   rmdir "$ROOT/run/.sbx-old-root" 2>/dev/null || true
   _SBX_ROOT_NS_INFO="the namespace was not made"
@@ -667,11 +667,11 @@ _sbx_sync_ca_and_hosts() {
       if [ -s "${NITRO_DIR}/egress-ca.crt" ]; then
         mkdir -p "${trusted%/*}" && cp "${NITRO_DIR}/egress-ca.crt" "$trusted"
         _sbx_enter
-        env -u SBX_AGENT_TOKEN_HASH "${ENTER[@]}" update-ca-certificates >/dev/null 2>&1 || true
+        env -u SBX_AGENT_TOKEN_HASH "${ENTER[@]}" update-ca-certificates >/dev/null 2>&1 7<&- 8>&- || true
       elif [ -e "$trusted" ]; then
         rm -f "$trusted"
         _sbx_enter
-        env -u SBX_AGENT_TOKEN_HASH "${ENTER[@]}" update-ca-certificates --fresh >/dev/null 2>&1 || true
+        env -u SBX_AGENT_TOKEN_HASH "${ENTER[@]}" update-ca-certificates --fresh >/dev/null 2>&1 7<&- 8>&- || true
       fi
     fi
   fi
@@ -756,7 +756,7 @@ _sbx_maybe_rewrite_boot_cmd() {
 }
 
 _sbx_stop_timeout() { [ -n "${timeout_pid:-}" ] && { kill "$timeout_pid" 2>/dev/null || true; wait "$timeout_pid" 2>/dev/null || true; timeout_pid=""; }; }
-_sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { ( trap 'kill "${_s:-}" 2>/dev/null || true; exit 0' TERM INT; sleep "$1" </dev/null >/dev/null 2>&1 & _s=$!; wait "$_s" && kill -TERM $$ 2>/dev/null || true ) </dev/null >/dev/null 2>&1 7<&- 8>&- & timeout_pid=$!; }; }
+_sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { ( trap 'kill "${_s:-}" 2>/dev/null || true; wait "${_s:-}" 2>/dev/null || true; exit 0' TERM INT; sleep "$1" </dev/null >/dev/null 2>&1 & _s=$!; wait "$_s" && kill -TERM $$ 2>/dev/null || true ) </dev/null >/dev/null 2>&1 7<&- 8>&- & timeout_pid=$!; }; }
 
 _sbx_stop_guest_pids() {
   local main_child="${1:-}" agent_py="" stop_rc=1

@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::net::IpAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -517,6 +519,7 @@ pub struct DaemonState {
     manifest: Mutex<ManifestState>,
     ckpt_locks: ItemLockTable,
     cache_pod: Mutex<CachePodState>,
+    cache_resolve_inflight: AtomicBool,
     blob_cache_pool: ConnPool<String, ()>,
 }
 
@@ -552,6 +555,7 @@ impl DaemonState {
                 local_pod: None,
                 local_pods: HashMap::new(),
             }),
+            cache_resolve_inflight: AtomicBool::new(false),
             blob_cache_pool: ConnPool::new(Duration::from_secs(60), 8, 8, 16),
         }
     }
@@ -620,11 +624,68 @@ impl DaemonState {
         Ok(client)
     }
 
+    pub fn apply_resolved_cache_url(&self, resolved: &str) -> bool {
+        if !url_host_is_ip(resolved) {
+            return false;
+        }
+        let mut st = self.cache_pod.lock().unwrap();
+        if st.cache_url.as_deref().is_some_and(|u| u.starts_with("http://") && !url_host_is_ip(u)) {
+            st.cache_url = Some(resolved.to_string());
+            return true;
+        }
+        false
+    }
+
     pub fn resolve_cache_url(&self) {
         let cur = self.cache_pod.lock().unwrap().cache_url.clone();
-        if let Some(resolved) = resolve_cache_url(cur.as_deref()) {
-            self.cache_pod.lock().unwrap().cache_url = Some(resolved);
+        if !cur.as_deref().is_some_and(|u| u.starts_with("http://") && !url_host_is_ip(u)) {
+            return;
         }
+        if let Some(resolved) = resolve_cache_url(cur.as_deref()) {
+            let _ = self.apply_resolved_cache_url(&resolved);
+        }
+    }
+
+    pub async fn resolve_cache_url_async(&self, timeout: Duration) {
+        if !self.cache_url_needs_resolve() {
+            return;
+        }
+        if self
+            .cache_resolve_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetFlag(&self.cache_resolve_inflight);
+        let Some(cur) = self.cache_base_url() else { return };
+        let Ok(parsed) = Url::parse(cur.trim()) else { return };
+        if parsed.scheme() != "http" || url_host_is_ip(&cur) {
+            return;
+        }
+        let Some(host) = parsed.host_str() else { return };
+        let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+        let port = parsed.port().unwrap_or(80);
+        if let Ok(Ok(mut addrs)) = tokio::time::timeout(timeout, tokio::net::lookup_host((clean_host, port))).await {
+            if let Some(addr) = addrs.next() {
+                let host_fmt = match addr.ip() {
+                    IpAddr::V6(v6) => format!("[{v6}]"),
+                    IpAddr::V4(v4) => v4.to_string(),
+                };
+                let path = parsed.path().trim_end_matches('/');
+                let resolved = match parsed.port() {
+                    Some(p) => format!("http://{host_fmt}:{p}{path}"),
+                    None => format!("http://{host_fmt}{path}"),
+                };
+                let _ = self.apply_resolved_cache_url(&resolved);
+            }
+        };
     }
 
     pub fn cache_url_needs_resolve(&self) -> bool {
@@ -2447,6 +2508,33 @@ mod tests {
         ds.cache_pod.lock().unwrap().cache_url = Some("http://172.20.99.5:8081".into());
         assert!(!ds.cache_url_needs_resolve());
         assert_eq!(ds.sandbox_cache_base_url().as_deref(), Some("http://172.20.99.5:8081"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_cache_url_never_overwrites_resolved_ip_with_hostname() {
+        let ds = test_daemon_state(None, "b");
+        ds.cache_pod.lock().unwrap().cache_url = Some("http://blob-cache.svc.cluster.local:8081".into());
+        // Failed / non-IP result must not overwrite hostname or IP.
+        assert!(!ds.apply_resolved_cache_url("http://blob-cache.svc.cluster.local:8081"));
+        assert_eq!(ds.cache_base_url().as_deref(), Some("http://blob-cache.svc.cluster.local:8081"));
+        // First valid IP resolves it.
+        assert!(ds.apply_resolved_cache_url("http://172.20.99.5:8081"));
+        assert_eq!(ds.cache_base_url().as_deref(), Some("http://172.20.99.5:8081"));
+        // Late raw hostname or competing IP must not overwrite an already-resolved IP.
+        assert!(!ds.apply_resolved_cache_url("http://blob-cache.svc.cluster.local:8081"));
+        assert!(!ds.apply_resolved_cache_url("http://172.20.99.6:8081"));
+        ds.resolve_cache_url();
+        assert_eq!(ds.cache_base_url().as_deref(), Some("http://172.20.99.5:8081"));
+
+        // Async resolution resolves localhost to an IP and never reverts on later failed lookup.
+        ds.cache_pod.lock().unwrap().cache_url = Some("http://localhost:8081".into());
+        ds.resolve_cache_url_async(Duration::from_secs(2)).await;
+        let resolved = ds.cache_base_url().unwrap();
+        assert!(url_host_is_ip(&resolved), "expected IP URL, got {resolved}");
+        assert!(!ds.cache_url_needs_resolve());
+        assert!(!ds.apply_resolved_cache_url("http://localhost:8081"));
+        assert_eq!(ds.cache_base_url().as_deref(), Some(resolved.as_str()));
+        assert!(!ds.cache_resolve_inflight.load(Ordering::Acquire));
     }
 
     #[tokio::test]

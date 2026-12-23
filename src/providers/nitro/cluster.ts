@@ -2214,7 +2214,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
                 for (const item of ev.items) sched.upsertPod(clusterKey, item)
               } else if (ev.type === "DELETED") {
                 const name = String(ev.object.metadata?.name ?? "")
-                if (name) sched.removePod(clusterKey, name)
+                if (name) sched.removePod(clusterKey, name, false, ev.object)
               } else if (ev.object) {
                 sched.upsertPod(clusterKey, ev.object)
               }

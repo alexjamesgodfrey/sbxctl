@@ -245,7 +245,9 @@ async fn put_bytes_with_retry(
     fast_fail_connect: bool,
 ) -> Result<(String, usize), String> {
     let mut last_err = String::new();
+    let mut retries_done = 0usize;
     for attempt in 0..=max_retries {
+        retries_done = attempt;
         let mut req = client
             .put(url)
             .timeout(timeout)
@@ -296,7 +298,7 @@ async fn put_bytes_with_retry(
             }
         }
     }
-    Err(format!("direct PUT failed after {max_retries} retries: {last_err}"))
+    Err(format!("direct PUT failed after {retries_done} retries: {last_err}"))
 }
 
 fn open_chunked_put(url_parsed: &ParsedHttpUrl, headers: &[(&str, &str)], connect_to: Duration, rw_to: Duration) -> Result<HttpChunkedWriter, (bool, String)> {
@@ -1022,6 +1024,7 @@ pub(crate) async fn run_upload_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::io::AsRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1036,6 +1039,7 @@ mod tests {
         // Bind then drop to guarantee an immediate ECONNREFUSED port.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = listener.local_addr().unwrap();
+        unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR); }
         drop(listener);
         let t0 = Instant::now();
         let err = put_bytes_with_retry(
@@ -1052,7 +1056,7 @@ mod tests {
         .await
         .unwrap_err();
         let elapsed = t0.elapsed();
-        assert!(err.contains("direct PUT failed"), "unexpected err: {err}");
+        assert!(err.contains("direct PUT failed after 1 retries"), "unexpected err: {err}");
         // 1 initial attempt + 1 retry (200ms sleep) — NOT 3 retries (200+400+800 = 1400ms).
         assert!(elapsed < Duration::from_millis(1000), "fast_fail_connect took too long: {elapsed:?}");
 

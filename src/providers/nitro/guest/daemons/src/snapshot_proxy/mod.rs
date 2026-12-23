@@ -58,8 +58,10 @@ async fn async_main(config: SnapshotProxyConfig) -> Result<(), String> {
                     _ = resolve_stop.changed() => if *resolve_stop.borrow() { break; }
                 }
             }
-            let sr = st_resolve.clone();
-            let _ = tokio::task::spawn_blocking(move || sr.resolve_cache_url()).await;
+            tokio::select! {
+                _ = st_resolve.resolve_cache_url_async(Duration::from_secs(3)) => {}
+                _ = resolve_stop.changed() => if *resolve_stop.borrow() { break; }
+            }
         }
     });
 
@@ -72,12 +74,13 @@ async fn async_main(config: SnapshotProxyConfig) -> Result<(), String> {
             tokio::select! {
                 _ = tokio::time::sleep(reaper_interval) => {
                     let sr = st_reap.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        sr.reap_expired();
-                        if sr.cache_url_needs_resolve() {
-                            sr.resolve_cache_url();
-                        }
-                    }).await;
+                    let _ = tokio::task::spawn_blocking(move || sr.reap_expired()).await;
+                    if st_reap.cache_url_needs_resolve() {
+                        let sr = st_reap.clone();
+                        tokio::spawn(async move {
+                            sr.resolve_cache_url_async(Duration::from_secs(3)).await;
+                        });
+                    }
                     st_reap.requeue_stalled_writebacks();
                 }
                 _ = reap_stop.changed() => if *reap_stop.borrow() { break; }

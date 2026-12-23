@@ -268,7 +268,12 @@ impl<K: Eq + Hash + Clone, M> ConnPool<K, M> {
 pub(crate) fn is_in_cluster_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || is_rfc1918_or_cgnat(v4),
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || is_rfc1918_or_cgnat(v4);
+            }
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
     }
 }
 
@@ -1451,6 +1456,8 @@ mod tests {
         assert!(is_in_cluster_ip("100.64.0.1".parse().unwrap()));
         assert!(is_in_cluster_ip("::1".parse().unwrap()));
         assert!(is_in_cluster_ip("fd00::1".parse().unwrap()));
+        assert!(is_in_cluster_ip("::ffff:10.0.1.5".parse().unwrap()));
+        assert!(!is_in_cluster_ip("::ffff:198.51.100.10".parse().unwrap()));
         assert!(!is_in_cluster_ip("198.51.100.10".parse().unwrap()));
         assert!(!is_in_cluster_ip("2001:db8::1".parse().unwrap()));
 
@@ -1466,10 +1473,12 @@ mod tests {
 
     #[tokio::test]
     async fn connect_tcp_addr_succeeds_and_fails_fast_on_refused() {
+        use std::os::unix::io::AsRawFd;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let tcp = connect_tcp_addr(addr, Duration::from_secs(2), "test").await.unwrap();
         drop(tcp);
+        unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR); }
         drop(listener);
         let t0 = Instant::now();
         let err = connect_tcp_addr(addr, Duration::from_secs(5), "test").await.unwrap_err();

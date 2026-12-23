@@ -926,12 +926,12 @@ export class NitroSchedulerRegistry {
     if (entry) this.commitPodUpdate(entry, pod, Date.now(), false)
   }
 
-  removePod(clusterKey: string, podName: string, bySandbox = false): void {
+  removePod(clusterKey: string, podName: string, bySandbox = false, tombstoneObj?: KubeObject): void {
     const entry = this.clusters.get(clusterKey)
     if (!entry) return
     const nowMs = Date.now()
     const hasDirect = Boolean(entry.podsByName.get(podName))
-    this.evictPodEntry(entry, podName, undefined, nowMs, hasDirect || !bySandbox)
+    this.evictPodEntry(entry, podName, tombstoneObj, nowMs, hasDirect || !bySandbox)
     if (bySandbox) {
       for (const [name, p] of [...entry.podsByName.entries()]) {
         if (p.metadata?.labels?.["sbxctl.dev/sandbox"] === podName) this.evictPodEntry(entry, name, p, nowMs, true)
