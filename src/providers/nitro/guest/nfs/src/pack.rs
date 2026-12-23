@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, IoSlice, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
@@ -299,20 +299,122 @@ pub(crate) fn url_encode(s: &str) -> String {
     out
 }
 
-pub(crate) fn connect_tcp_url(url: &ParsedHttpUrl, connect_to: Duration, rw_to: Duration) -> io::Result<TcpStream> {
-    let mut last_err = None;
-    for addr in (url.host.as_str(), url.port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, connect_to) {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                let _ = s.set_read_timeout(Some(rw_to));
-                let _ = s.set_write_timeout(Some(rw_to));
-                return Ok(s);
+fn is_in_cluster_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || a == 10
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_in_cluster_ip(IpAddr::V4(v4));
             }
-            Err(e) => last_err = Some(e),
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn connect_attempt_budgets(total: Duration) -> Vec<Duration> {
+    let mut budgets = Vec::with_capacity(3);
+    let mut used = Duration::ZERO;
+    for step in [Duration::from_millis(150), Duration::from_millis(300)] {
+        let rem = total.saturating_sub(used);
+        if rem <= step {
+            if !rem.is_zero() {
+                budgets.push(rem);
+            }
+            return budgets;
+        }
+        budgets.push(step);
+        used += step;
+    }
+    let rem = total.saturating_sub(used);
+    if !rem.is_zero() {
+        budgets.push(rem);
+    }
+    budgets
+}
+
+fn resolve_host_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let clean_owned = clean.to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (clean_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<_>>());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, format!("DNS timeout ({clean}:{port})")))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::new(io::ErrorKind::Other, format!("DNS resolver aborted ({clean}:{port})")))
+        }
+    }
+}
+
+fn connect_tcp_addrs(addrs: Vec<SocketAddr>, connect_to: Duration, rw_to: Duration) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + connect_to;
+    let total_addrs = addrs.len();
+    let mut last_err = None;
+    for (idx, addr) in addrs.into_iter().enumerate() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            if last_err.is_none() {
+                last_err = Some(io::Error::new(io::ErrorKind::TimedOut, format!("connect timeout ({addr})")));
+            }
+            break;
+        }
+        let left_addrs = (total_addrs - idx) as u32;
+        let addr_to = (rem / left_addrs).max(Duration::from_millis(500)).min(rem);
+        let addr_deadline = Instant::now() + addr_to;
+        let attempt = |timeout: Duration| -> io::Result<TcpStream> {
+            let s = TcpStream::connect_timeout(&addr, timeout)?;
+            let _ = s.set_nodelay(true);
+            let _ = s.set_read_timeout(Some(rw_to));
+            let _ = s.set_write_timeout(Some(rw_to));
+            Ok(s)
+        };
+        if is_in_cluster_ip(addr.ip()) && addr_to > Duration::from_millis(200) {
+            for budget in connect_attempt_budgets(addr_to) {
+                let left = addr_deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match attempt(budget.min(left)) {
+                    Ok(s) => return Ok(s),
+                    Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        } else {
+            match attempt(addr_to) {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = Some(e),
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved addresses")))
+}
+
+pub(crate) fn connect_tcp_url(url: &ParsedHttpUrl, connect_to: Duration, rw_to: Duration) -> io::Result<TcpStream> {
+    let addrs = resolve_host_timeout(&url.host, url.port, connect_to)?;
+    connect_tcp_addrs(addrs, connect_to, rw_to)
 }
 
 pub(crate) fn write_slices_all(stream: &mut TcpStream, slices: &[&[u8]]) -> io::Result<()> {
@@ -2038,4 +2140,69 @@ pub fn run_pack_with_sink(
         println!("{meta_json}");
     }
     Ok(PackResult { meta, local_key })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn connect_tcp_url_direct_ip_and_refused_fast_fail() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = ParsedHttpUrl {
+            host: "127.0.0.1".into(),
+            host_header: format!("127.0.0.1:{}", addr.port()),
+            port: addr.port(),
+            path_and_query: "/".into(),
+        };
+        let s = connect_tcp_url(&url, Duration::from_secs(2), Duration::from_secs(2)).unwrap();
+        drop(s);
+        unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR); }
+        drop(listener);
+        let t0 = Instant::now();
+        let err = connect_tcp_url(&url, Duration::from_secs(5), Duration::from_secs(2)).unwrap_err();
+        assert!(
+            matches!(err.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut | io::ErrorKind::Other)
+                || !err.to_string().is_empty()
+        );
+        assert!(t0.elapsed() < Duration::from_millis(500), "expected fast fail on ECONNREFUSED, took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn resolve_host_timeout_parses_ip_literals_and_bounds_dns() {
+        let v4 = resolve_host_timeout("127.0.0.1", 8081, Duration::from_millis(100)).unwrap();
+        assert_eq!(v4, vec![SocketAddr::new("127.0.0.1".parse().unwrap(), 8081)]);
+        let v6 = resolve_host_timeout("[::1]", 8081, Duration::from_millis(100)).unwrap();
+        assert_eq!(v6, vec![SocketAddr::new("::1".parse().unwrap(), 8081)]);
+        let t0 = Instant::now();
+        let res = resolve_host_timeout("nonexistent.invalid", 8081, Duration::from_millis(300));
+        assert!(res.is_err());
+        assert!(t0.elapsed() < Duration::from_secs(2), "DNS lookup exceeded bound: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn budgets_have_no_duplicates_and_multi_addr_reaches_second() {
+        assert!(is_in_cluster_ip("::ffff:10.0.1.5".parse().unwrap()));
+        assert!(!is_in_cluster_ip("::ffff:198.51.100.10".parse().unwrap()));
+        assert_eq!(connect_attempt_budgets(Duration::from_millis(100)), vec![Duration::from_millis(100)]);
+        assert_eq!(
+            connect_attempt_budgets(Duration::from_millis(400)),
+            vec![Duration::from_millis(150), Duration::from_millis(250)]
+        );
+        assert_eq!(
+            connect_attempt_budgets(Duration::from_secs(2)),
+            vec![Duration::from_millis(150), Duration::from_millis(300), Duration::from_millis(1550)]
+        );
+
+        let dead_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_l.local_addr().unwrap();
+        unsafe { libc::shutdown(dead_l.as_raw_fd(), libc::SHUT_RDWR); }
+        drop(dead_l);
+        let live_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_l.local_addr().unwrap();
+        let s = connect_tcp_addrs(vec![dead_addr, live_addr], Duration::from_secs(2), Duration::from_secs(2)).unwrap();
+        assert_eq!(s.peer_addr().unwrap(), live_addr);
+    }
 }

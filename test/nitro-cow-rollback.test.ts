@@ -150,12 +150,49 @@ describe("Track 2: Non-freezing live snapshot (sbx-skip-exit fix, CoW probe, thr
         const { env: cleanEnv } = makeCleanMinimalBin(sub, tools)
         const res = await runLaunchLib(
           scope,
-          `_sbx_init_disk 1; echo "FS=$DISK_FS UPPER=$UPPER_DIR WORK=$WORK_DIR DOCKER=$DOCKER_DIR"`,
+          `_sbx_init_disk 1; echo "FS=$DISK_FS REASON=$_SBX_DISK_FS_REASON UPPER=$UPPER_DIR WORK=$WORK_DIR DOCKER=$DOCKER_DIR"`,
           { rtDir: GUEST_DIR, env: { ...sb.env, PATH: `${sb.shimDir}:${cleanEnv.PATH}`, SBX_PROC_FILESYSTEMS: procFs, ...(tc.loopDevDir ? { SBX_LOOP_DEV_DIR: tc.loopDevDir } : {}) }, timeoutMs: 8000 },
         )
         expect(res.status).toBe(0)
         expect(readFileSync(join(sb.runDir, "sbx-disk-fs"), "utf8").trim()).toBe(tc.wantFs)
-        if (tc.name === "xfs") expect(res.stdout).toContain(`FS=xfs UPPER=${sb.diskDir}/upper WORK=${sb.diskDir}/work DOCKER=${sb.diskDir}/docker`)
+        if (tc.name === "xfs") expect(res.stdout).toContain(`FS=xfs REASON=loop_xfs UPPER=${sb.diskDir}/upper WORK=${sb.diskDir}/work DOCKER=${sb.diskDir}/docker`)
+        if (tc.name === "ext4") expect(res.stdout).toMatch(/REASON=(no_mkfs_xfs|no_kernel_xfs):loop_ext4/)
+        const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : ""
+        if (tc.logRe) expect(log).toMatch(tc.logRe)
+        if (tc.notLogRe) expect(log).not.toMatch(tc.notLogRe)
+      }
+
+      // Native reflink backing fast path (dedicated XFS guard, cleanup on overlay failure, oversized/non-XFS rejection)
+      for (const tc of [
+        { name: "native-reflink", failOverlayOnce: false, extraEnv: {} as Record<string, string>, wantFs: "xfs", wantReason: "native_reflink", logRe: null, notLogRe: /mkfs\.(xfs|ext4)/, checkCleanBacking: false },
+        { name: "native-reflink-ovl-fb", failOverlayOnce: true, extraEnv: {} as Record<string, string>, wantFs: "xfs", wantReason: "native_reflink_ovl_failed:loop_xfs", logRe: /mkfs\.xfs/, notLogRe: null, checkCleanBacking: true },
+        { name: "native-reflink-oversized", failOverlayOnce: false, extraEnv: { SBX_TEST_BACKING_SIZE_KB: String(300 * 1024 * 1024) }, wantFs: "xfs", wantReason: "loop_xfs", logRe: /mkfs\.xfs/, notLogRe: null, checkCleanBacking: false },
+        { name: "native-reflink-non-xfs", failOverlayOnce: false, extraEnv: { SBX_TEST_BACKING_FS: "btrfs" }, wantFs: "xfs", wantReason: "loop_xfs", logRe: /mkfs\.xfs/, notLogRe: null, checkCleanBacking: false },
+      ]) {
+        const sub = join(dir, `probe-${tc.name}`)
+        const logFile = join(sub, "ops.log")
+        const sb = makeLaunchSandbox(sub, "s", { stageRuntime: false, shims: { withXfs: true, failOverlayOnce: tc.failOverlayOnce, logFile } })
+        writeFileSync(
+          join(sb.shimDir, "cp"),
+          `#!/usr/bin/env bash\nfor a in "$@"; do\n  if [ "$a" = "--reflink=always" ]; then exit 0; fi\ndone\nexec /bin/cp "$@"\n`,
+          { mode: 0o755 },
+        )
+        const procFs = join(sub, "proc-filesystems")
+        writeFileSync(procFs, "nodev\toverlay\n\txfs\n\text4\n")
+        const { env: cleanEnv } = makeCleanMinimalBin(sub, tools)
+        const res = await runLaunchLib(
+          scope,
+          `_sbx_init_disk 1; echo "FS=$DISK_FS REASON=$_SBX_DISK_FS_REASON"`,
+          { rtDir: GUEST_DIR, env: { ...sb.env, PATH: `${sb.shimDir}:${cleanEnv.PATH}`, SBX_PROC_FILESYSTEMS: procFs, SBX_TEST_NATIVE_REFLINK: "1", ...tc.extraEnv }, timeoutMs: 8000 },
+        )
+        expect(res.status).toBe(0)
+        expect(readFileSync(join(sb.runDir, "sbx-disk-fs"), "utf8").trim()).toBe(tc.wantFs)
+        expect(res.stdout).toContain(`FS=${tc.wantFs} REASON=${tc.wantReason}`)
+        if (tc.checkCleanBacking) {
+          for (const d of ["upper", "work", "docker"]) {
+            expect(existsSync(join(sb.backingDir, d))).toBe(false)
+          }
+        }
         const log = existsSync(logFile) ? readFileSync(logFile, "utf8") : ""
         if (tc.logRe) expect(log).toMatch(tc.logRe)
         if (tc.notLogRe) expect(log).not.toMatch(tc.notLogRe)

@@ -1435,7 +1435,7 @@ pub fn run_restore_url(args: &[String]) -> Result<(), (i32, String)> {
         return Err((2, "sbx: restore-url requires --url, --compression, and --target-dir".into()));
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| (1, e.to_string()))?;
-    rt.block_on(async {
+    let res = rt.block_on(async {
         let clients = RestoreClients::build(ro.workers.max(4)).map_err(|e| (1, e))?;
         restore_direct_url_async(
             &clients, &url, &comp, Path::new(&target_dir), Path::new(&owned_dir), &part, size_bytes,
@@ -1443,7 +1443,9 @@ pub fn run_restore_url(args: &[String]) -> Result<(), (i32, String)> {
         )
         .await
         .map_err(RestoreErr::into_exit)
-    })
+    });
+    rt.shutdown_timeout(Duration::from_millis(50));
+    res
 }
 
 fn is_executable_file(p: &Path) -> bool {
@@ -2807,7 +2809,7 @@ pub fn run_restore_cmd(args: &[String]) -> Result<(), (i32, String)> {
         .enable_all()
         .build()
         .map_err(|e| (1, e.to_string()))?;
-    rt.block_on(async {
+    let res = rt.block_on(async {
         let clients = RestoreClients::build(opts.ro.workers.max(opts.workers).max(4)).map_err(|e| (1, e))?;
 
         let mut direct_err: Option<(i32, String)> = None;
@@ -2832,7 +2834,9 @@ pub fn run_restore_cmd(args: &[String]) -> Result<(), (i32, String)> {
             return restore_sidecar_inner(&clients, &opts, rp, lazy_ok).await;
         }
         Err((1, "could not restore snapshot from S3".into()))
-    })
+    });
+    rt.shutdown_timeout(Duration::from_millis(50));
+    res
 }
 
 fn sync_lazy_layers_inner(
