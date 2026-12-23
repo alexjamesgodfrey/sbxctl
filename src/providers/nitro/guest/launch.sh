@@ -237,14 +237,25 @@ _sbx_upload_snapshot() {
   "$layer_bin" "${args[@]}"
 }
 
+_sbx_proc_alive() {
+  local p="${1:-}" st rest
+  [ -n "$p" ] && [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ] && kill -0 "$p" 2>/dev/null || return 1
+  if [ -r "/proc/${p}/stat" ]; then
+    IFS= read -r st < "/proc/${p}/stat" 2>/dev/null || return 1
+    rest="${st##*) }"
+    case "${rest%% *}" in ""|Z|X) return 1 ;; esac
+  fi
+  return 0
+}
+
 _sbx_kill_grace() {
   local pid="${1:-}" max_tries="${2:-20}" interval="${3:-0.02}" tries=0
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
+  _sbx_proc_alive "$pid" || return 0
   kill -TERM "$pid" 2>/dev/null || true
-  while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt "$max_tries" ]; do
+  while _sbx_proc_alive "$pid" && [ "$tries" -lt "$max_tries" ]; do
     sleep "$interval"; tries=$((tries + 1))
   done
-  kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  _sbx_proc_alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
 }
 
 _sbx_start_agent() {
@@ -478,7 +489,7 @@ _sbx_make_root_ns() {
     tries=0
     until [ -e "$made" ]; do
       tries=$((tries + 1))
-      if ! kill -0 "$holder" 2>/dev/null || [ "$tries" -gt 3000 ]; then
+      if ! _sbx_proc_alive "$holder" || [ "$tries" -gt 3000 ]; then
         kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
         rm -f "$made"; rmdir "$ROOT/run/.sbx-old-root" 2>/dev/null
         echo "the namespace was not made"; return 1
@@ -739,14 +750,19 @@ esac; }; }
 _sbx_start_timeout() { _sbx_stop_timeout; [ "${1:-0}" -gt 0 ] 2>/dev/null && { ( sleep "$1"; kill -TERM $$ 2>/dev/null || true ) & timeout_pid=$!; }; }
 
 _sbx_stop_guest_pids() {
-  local main_child="${1:-}" agent_py=""
+  local main_child="${1:-}" agent_py="" stop_rc=1
   if [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ]; then
     _sbx_enter
-    env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 timeout 5 "${ENTER[@]}" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || true
+    stop_rc=0
+    env -u SBX_AGENT_TOKEN_HASH -u SBX_STREAM_FD SBX_STOP_NO_SYNC=1 SBX_STOP_ROLLBACK=1 timeout 5 "${ENTER[@]}" /run/sbx/stop.sh --no-sync </dev/null >/dev/null 2>&1 8>&- || stop_rc=$?
   fi
   agent_py=$(_sbx_agent_py)
   if [ -d /proc ] && command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ]; then
-    SBX_RUN_DIR="$RUN_DIR" python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
+    if [ "$stop_rc" -eq 0 ]; then
+      SBX_RUN_DIR="$RUN_DIR" SBX_STOP_GRACE_SECS=0.5 python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
+    else
+      SBX_RUN_DIR="$RUN_DIR" python3 "$agent_py" --stop-guest-pids "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" 2>/dev/null || true
+    fi
   elif [ -n "$main_child" ]; then
     _sbx_kill_grace "$main_child" 40 0.05
   fi

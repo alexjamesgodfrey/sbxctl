@@ -26,14 +26,23 @@ install_docker() {
   return $rc
 }
 
+docker_ready() {
+  [ -S /var/run/docker.sock ] || return 1
+  if command -v curl >/dev/null 2>&1; then
+    curl -sf --max-time 1 --unix-socket /var/run/docker.sock http://localhost/_ping >/dev/null 2>&1
+  else
+    docker info >/dev/null 2>&1
+  fi
+}
+
 start_docker() {
   install_docker >/var/log/docker-install.log 2>&1 || { echo "[sbx] warning: Docker did not install (see /var/log/docker-install.log)"; return 1; }
   if ! alive; then
     rm -f /var/run/docker.pid
     (nohup dockerd >>/var/log/dockerd.log 2>&1 &)
   fi
-  for _ in $(seq 1 1200); do docker info >/dev/null 2>&1 && break; sleep 0.05; done
-  docker info >/dev/null 2>&1 || { echo "[sbx] warning: dockerd did not start (see /var/log/dockerd.log); Docker needs [sandbox] runtime = \"vm\""; return 1; }
+  for _ in $(seq 1 1200); do docker_ready && break; sleep 0.05; done
+  docker_ready || { echo "[sbx] warning: dockerd did not start (see /var/log/dockerd.log); Docker needs [sandbox] runtime = \"vm\""; return 1; }
   if [ -s "$RUNNING" ]; then
     xargs -r docker start < "$RUNNING" >/dev/null 2>&1 || true
     echo "[sbx] docker: restarted $(wc -l < "$RUNNING" | tr -d ' ') container(s) from before sleep"
@@ -44,11 +53,17 @@ start_docker() {
 
 stop_docker() {
   alive || return 0
-  mkdir -p "$(dirname "$RUNNING")"
-  docker ps -q > "$RUNNING" 2>/dev/null || true
-  [ -s "$RUNNING" ] && xargs -r docker stop -t 20 < "$RUNNING" >/dev/null 2>&1
+  if [ "${SBX_STOP_ROLLBACK:-0}" = "1" ]; then
+    local running_ids
+    running_ids=$(docker ps -q 2>/dev/null || true)
+    [ -n "$running_ids" ] && printf '%s\n' "$running_ids" | xargs -r docker stop -t 2 >/dev/null 2>&1 || true
+  else
+    mkdir -p "$(dirname "$RUNNING")"
+    docker ps -q > "$RUNNING" 2>/dev/null || true
+    [ -s "$RUNNING" ] && xargs -r docker stop -t 20 < "$RUNNING" >/dev/null 2>&1
+  fi
   pkill -TERM -x dockerd 2>/dev/null
-  for _ in $(seq 1 75); do alive || break; sleep 0.2; done
+  for _ in $(seq 1 300); do alive || break; sleep 0.05; done
   alive && pkill -KILL -x dockerd 2>/dev/null
   return 0
 }

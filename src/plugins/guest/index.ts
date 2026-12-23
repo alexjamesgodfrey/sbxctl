@@ -60,8 +60,10 @@ const STOP = `${ALIVE}
 pid=$(cat /run/sbx/daemon.pid 2>/dev/null || true)
 if [ -n "$pid" ] && alive "$pid"; then
   kill -TERM "$pid" 2>/dev/null || true
-  for _ in $(seq 1 250); do alive "$pid" || break; sleep 0.1; done
-  alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
+  if [ "\${SBX_STOP_ROLLBACK:-0}" != "1" ]; then
+    for _ in $(seq 1 500); do alive "$pid" || break; sleep 0.05; done
+    alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
+  fi
 fi
 rm -f /run/sbx/daemon.pid
 `

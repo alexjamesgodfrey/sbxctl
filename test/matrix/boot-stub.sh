@@ -19,6 +19,35 @@ time.sleep(10**9)
 PY
   wait
 }
+listen_http() {
+  python3 - "$1" <<'PY' &
+import os, socket, sys
+path = sys.argv[1]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+s = socket.socket(socket.AF_UNIX)
+s.bind(path)
+s.listen()
+while True:
+    try:
+        c, _ = s.accept()
+        c.settimeout(0.5)
+        try:
+            c.recv(4096)
+        except OSError:
+            pass
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+        c.close()
+    except OSError:
+        pass
+PY
+  _lp=$!
+  trap 'kill "$_lp" 2>/dev/null || true; exit 0' TERM INT
+  wait "$_lp"
+}
 case "$name ${1:-}" in
   "t3 serve" | "t3 __service-launcher")
     mkdir -p /opt/stubs/www && echo ok > /opt/stubs/www/index.html
@@ -26,6 +55,6 @@ case "$name ${1:-}" in
   "tailscaled "*) listen /var/run/tailscale/tailscaled.sock ;;
   "rex server") listen /run/rex/server.sock ;;
   "rex serve") listen /run/rex/serve.sock ;;
-  "dockerd "*) listen /var/run/docker.sock ;;
+  "dockerd "*) listen_http /var/run/docker.sock ;;
 esac
 exit 0

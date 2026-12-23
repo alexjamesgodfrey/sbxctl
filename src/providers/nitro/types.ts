@@ -357,7 +357,7 @@ const forward = async (command: string, args: ReadonlyArray<string>): Promise<nu
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const log = join(dir, `forward-${process.pid}-${++forwards}.log`)
   const fd = openSync(log, "w", 0o600)
-  const watched = '"$@" & child=$!; trap "kill $child 2>/dev/null" TERM INT HUP; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null; do sleep 1; done; kill $child 2>/dev/null'
+  const watched = '"$@" & child=$!; trap "kill $child 2>/dev/null" TERM INT HUP; alive() { kill -0 "$1" 2>/dev/null || return 1; if [ -r "/proc/$1/stat" ]; then read -r _st < "/proc/$1/stat" 2>/dev/null || return 1; _r="${_st##*) }"; case "${_r%% *}" in ""|Z|X) return 1 ;; esac; fi; return 0; }; while alive "$PPID" && alive "$child"; do sleep 0.2; done; kill "$child" 2>/dev/null'
   const child = spawn("sh", ["-c", watched, "sh", command, ...args], { stdio: ["ignore", fd, fd] })
   closeSync(fd)
   child.unref()

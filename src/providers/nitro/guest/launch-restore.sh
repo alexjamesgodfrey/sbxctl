@@ -81,13 +81,12 @@ _sbx_ensure_lazy_daemon() {
 }
 
 _sbx_pid_alive() {
-  local p="${1:-}"
+  local p="${1:-}" st rest
   [ -n "$p" ] && [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ] && kill -0 "$p" 2>/dev/null || return 1
   if [ -r "/proc/${p}/stat" ]; then
-    local st rest
-    st=$(cat "/proc/${p}/stat" 2>/dev/null || true)
+    IFS= read -r st < "/proc/${p}/stat" 2>/dev/null || return 1
     rest="${st##*) }"
-    [ "${rest%% *}" = "Z" ] && return 1
+    case "${rest%% *}" in ""|Z|X) return 1 ;; esac
   fi
   return 0
 }

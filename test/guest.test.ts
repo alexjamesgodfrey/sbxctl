@@ -988,5 +988,156 @@ describe("stop.sh (core/guest/stop.sh)", () => {
     const third = spawnSync("bash", [join(noSync.runDir, "stop.sh"), "--no-sync"], { encoding: "utf8", env: noSync.env })
     expect({ status: third.status, stderr: third.stderr }).toEqual({ status: 0, stderr: "" })
     expect(third.stdout.trim().split("\n")).toEqual(["S:t3", "S:docker", "stopped"])
+
+    const rollback = setupStopDir()
+    writeFileSync(join(rollback.runDir, "stop.d", "20-probe.sh"), `echo "NO_SYNC=\${SBX_STOP_NO_SYNC:-unset} ROLLBACK=\${SBX_STOP_ROLLBACK:-unset}" > '${rollback.root}/probe'\n`, { mode: 0o700 })
+    const fourth = spawnSync("bash", [join(rollback.runDir, "stop.sh"), "--rollback"], { encoding: "utf8", env: rollback.env })
+    expect({ status: fourth.status, stderr: fourth.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(fourth.stdout.trim().split("\n")).toEqual(["S:t3", "S:probe", "S:docker", "stopped"])
+    expect(readFileSync(join(rollback.root, "probe"), "utf8").trim()).toBe("NO_SYNC=1 ROLLBACK=1")
+
+    const rollbackEnv = setupStopDir()
+    writeFileSync(join(rollbackEnv.runDir, "stop.d", "20-probe.sh"), `echo "NO_SYNC=\${SBX_STOP_NO_SYNC:-unset} ROLLBACK=\${SBX_STOP_ROLLBACK:-unset}" > '${rollbackEnv.root}/probe'\n`, { mode: 0o700 })
+    const fifth = spawnSync("bash", [join(rollbackEnv.runDir, "stop.sh")], { encoding: "utf8", env: { ...rollbackEnv.env, SBX_STOP_ROLLBACK: "1" } })
+    expect({ status: fifth.status, stderr: fifth.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(fifth.stdout.trim().split("\n")).toEqual(["S:t3", "S:probe", "S:docker", "stopped"])
+    expect(readFileSync(join(rollbackEnv.root, "probe"), "utf8").trim()).toBe("NO_SYNC=1 ROLLBACK=1")
+  })
+
+  test.skipIf(process.platform !== "linux")("t3, rex, and tailscale stop.sh ignore unreaped zombie processes and exit quickly", () => {
+    const py = `
+import os, subprocess, sys, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline:
+    with open(f"/proc/{pid}/stat") as f:
+        st = f.read().rsplit(") ", 1)[1].split()[0]
+    if st == "Z":
+        break
+    time.sleep(0.01)
+bin_dir = sys.argv[1]
+with open(os.path.join(bin_dir, "pgrep"), "w") as f:
+    f.write(f"#!/bin/sh\\necho {pid}\\n")
+os.chmod(os.path.join(bin_dir, "pgrep"), 0o755)
+with open(os.path.join(bin_dir, "pkill"), "w") as f:
+    f.write("#!/bin/sh\\nexit 0\\n")
+os.chmod(os.path.join(bin_dir, "pkill"), 0o755)
+with open(os.path.join(bin_dir, "tailscale"), "w") as f:
+    f.write("#!/bin/sh\\nexit 0\\n")
+os.chmod(os.path.join(bin_dir, "tailscale"), 0o755)
+env = dict(os.environ)
+env["PATH"] = bin_dir + ":" + env.get("PATH", "")
+env["SBX_T3_PIDFILE"] = os.path.join(bin_dir, "missing.pid")
+for script in sys.argv[2:]:
+    t0 = time.monotonic()
+    r = subprocess.run(["bash", script], env=env, capture_output=True, text=True, timeout=5)
+    dt = (time.monotonic() - t0) * 1000
+    assert r.returncode == 0, f"{script} exited {r.returncode}: {r.stderr}"
+    assert dt < 1000, f"{script} took {dt:.1f}ms on zombie pid {pid}"
+os.waitpid(pid, 0)
+`
+    const binDir = join(newRoot(), "bin")
+    mkdirSync(binDir, { recursive: true })
+    const scripts = [
+      join(import.meta.dir, "../src/plugins/t3/guest/stop.sh"),
+      join(import.meta.dir, "../src/plugins/rex/guest/stop.sh"),
+      join(import.meta.dir, "../src/plugins/tailscale/guest/stop.sh"),
+    ]
+    const res = spawnSync("python3", ["-c", py, binDir, ...scripts], { encoding: "utf8", timeout: 10_000 })
+    expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" })
+  })
+
+  test.skipIf(process.platform !== "linux")("rex panes.sh busy(), image clean.sh, and start run-start.sh ignore zombies and avoid 2s floor", () => {
+    const dir = newRoot()
+    const binDir = join(dir, "bin")
+    const runDir = join(dir, "run")
+    const varDir = join(dir, "var")
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(join(runDir, "start"), { recursive: true })
+    mkdirSync(join(varDir, "lib/sbx/start"), { recursive: true })
+    mkdirSync(join(varDir, "log"), { recursive: true })
+
+    // 1. panes.sh busy() ignores unreaped zombie children reported by pgrep -P.
+    const panesSrc = readFileSync(join(import.meta.dir, "../src/plugins/rex/guest/panes.sh"), "utf8")
+    const busyFn = panesSrc.slice(panesSrc.indexOf("busy() {"), panesSrc.indexOf('\nif [ "$MODE" = stop ]'))
+    const pyPanes = `
+import os, subprocess, sys, time
+bin_dir, busy_fn = sys.argv[1], sys.argv[2]
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline:
+    with open(f"/proc/{pid}/stat") as f:
+        if f.read().rsplit(") ", 1)[1].split()[0] == "Z":
+            break
+    time.sleep(0.01)
+with open(os.path.join(bin_dir, "rex"), "w") as f:
+    f.write('#!/bin/sh\\necho "{\\\\"child\\\\":{\\\\"pid\\\\":123}}"\\n')
+os.chmod(os.path.join(bin_dir, "rex"), 0o755)
+with open(os.path.join(bin_dir, "pgrep"), "w") as f:
+    f.write(f"#!/bin/sh\\necho {pid}\\n")
+os.chmod(os.path.join(bin_dir, "pgrep"), 0o755)
+env = dict(os.environ, PATH=bin_dir + ":" + os.environ.get("PATH", ""))
+r = subprocess.run(["bash", "-c", busy_fn + "\\nbusy b1"], env=env, capture_output=True, text=True, timeout=5)
+os.waitpid(pid, 0)
+assert r.returncode == 1, f"expected busy() to return 1 on zombie pid {pid}, got {r.returncode}: {r.stderr}"
+`
+    const panesRes = spawnSync("python3", ["-c", pyPanes, binDir, busyFn], { encoding: "utf8", timeout: 10_000 })
+    expect({ status: panesRes.status, stderr: panesRes.stderr }).toEqual({ status: 0, stderr: "" })
+
+    // 2. image clean.sh git-fetch wait ignores unreaped zombie pids and exits immediately.
+    const cleanSrc = readFileSync(join(import.meta.dir, "../src/plugins/image/guest/clean.sh"), "utf8")
+    const cleanWait = cleanSrc.slice(cleanSrc.indexOf("alive_git_fetch() {"), cleanSrc.indexOf("# The commit author"))
+      .replaceAll("/var/lib/sbx/unshallow-pending", join(dir, "unshallow-pending"))
+    writeFileSync(join(dir, "unshallow-pending"), "/work/repo\n")
+    const pyClean = `
+import os, subprocess, sys, time
+bin_dir, script = sys.argv[1], sys.argv[2]
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+deadline = time.monotonic() + 2.0
+while time.monotonic() < deadline:
+    with open(f"/proc/{pid}/stat") as f:
+        if f.read().rsplit(") ", 1)[1].split()[0] == "Z":
+            break
+    time.sleep(0.01)
+with open(os.path.join(bin_dir, "pgrep"), "w") as f:
+    f.write(f"#!/bin/sh\\necho {pid}\\n")
+os.chmod(os.path.join(bin_dir, "pgrep"), 0o755)
+env = dict(os.environ, PATH=bin_dir + ":" + os.environ.get("PATH", ""))
+t0 = time.monotonic()
+r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=5)
+dt = (time.monotonic() - t0) * 1000
+os.waitpid(pid, 0)
+assert r.returncode == 0, f"rc={r.returncode} err={r.stderr}"
+assert dt < 1000, f"clean.sh wait took {dt:.1f}ms on zombie pid {pid}"
+`
+    const cleanRes = spawnSync("python3", ["-c", pyClean, binDir, cleanWait], { encoding: "utf8", timeout: 10_000 })
+    expect({ status: cleanRes.status, stderr: cleanRes.stderr }).toEqual({ status: 0, stderr: "" })
+
+    // 3. start run-start.sh exits <1000ms for a fast command with timeout=0 and timeout=60.
+    const runStartSrc = readFileSync(join(import.meta.dir, "../src/plugins/start/guest/run-start.sh"), "utf8")
+      .replaceAll("/var/lib/sbx/sbx.env", join(dir, "missing.env"))
+      .replaceAll("/var/lib/sbx/start", join(varDir, "lib/sbx/start"))
+      .replaceAll("/var/log/sbx-start.log", join(varDir, "log/sbx-start.log"))
+      .replaceAll("/var/log/sbx-sleep.log", join(varDir, "log/sbx-sleep.log"))
+      .replaceAll("/run/sbx/start", join(runDir, "start"))
+    const runStartPath = join(dir, "run-start.sh")
+    writeFileSync(runStartPath, runStartSrc, { mode: 0o700 })
+    for (const lim of ["0", "60"]) {
+      const t0 = performance.now()
+      const rs = spawnSync("bash", [runStartPath], {
+        encoding: "utf8",
+        timeout: 5000,
+        env: { ...process.env, SBX_WORKDIR: dir, SBX_START_COMMAND: "true", SBX_START_TIMEOUT_SECONDS: lim, SBX_START_UNATTENDED: "0", SBX_START_SKIP: "0" },
+      })
+      const dt = performance.now() - t0
+      expect({ lim, status: rs.status, stderr: rs.stderr }).toEqual({ lim, status: 0, stderr: "" })
+      expect(dt).toBeLessThan(1000)
+    }
   })
 })
