@@ -938,6 +938,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
         agentNonce: stageNonce,
         podTokenHash,
+        snapshotSvcIp: sharedProxyInfo.snapshotSvcIp,
         hasCustomSidecars: false,
         ...(localityAffinity ? { localityAffinity } : {}),
         role: "staging",
@@ -1842,7 +1843,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const coldPod = coldAgentPodSpec({
         podName: pod, boot, image, arch, cpu: request.cpu, memoryMiB: request.memoryMiB, lifetimeSeconds: request.timeoutSeconds, diskMode,
         ...(legacyDisk ? { legacyDisk } : {}), ...(reserveKey ? { reserveKey } : {}), ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
-        agentNonce, podTokenHash, hasCustomSidecars, ...(allowOnly ? { egressOnly: true } : {}), ...(claimedHoldNode ? { claimedHoldNode } : {}), ...(localityAffinity ? { localityAffinity } : {}),
+        agentNonce, podTokenHash, snapshotSvcIp: sharedProxyInfo.snapshotSvcIp, hasCustomSidecars, ...(allowOnly ? { egressOnly: true } : {}), ...(claimedHoldNode ? { claimedHoldNode } : {}), ...(localityAffinity ? { localityAffinity } : {}),
       })
 
       const holdNodeHasHeadroom = Boolean(claimedHoldNode && finalDecision?.preferredNodes.some((n) => n.nodeName === claimedHoldNode))

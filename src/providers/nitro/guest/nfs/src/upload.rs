@@ -561,6 +561,13 @@ pub(crate) async fn run_upload_stream(
         .pool_max_idle_per_host(args.workers.max(4))
         .build()
         .map_err(|e| (1, format!("build HTTP client: {e}")))?;
+    let s3_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .pool_max_idle_per_host(args.workers.max(4))
+        .build()
+        .map_err(|e| (1, format!("build S3 HTTP client: {e}")))?;
     let timeout = Duration::from_secs_f64(args.timeout_secs);
     let q_id = url_encode(&args.snap_id);
     let fmt_q = if args.format == "rafs" { "&format=rafs" } else { "" };
@@ -710,7 +717,7 @@ pub(crate) async fn run_upload_stream(
             }
         }
         let sz = first_bytes.len() as u64;
-        match put_bytes_with_retry(&client, put_url, first_bytes.clone(), &ct, timeout, false, 3, &extra_hdrs, true).await {
+        match put_bytes_with_retry(&s3_client, put_url, first_bytes.clone(), &ct, timeout, false, 3, &extra_hdrs, true).await {
             Ok((_, retries)) => {
                 let mut fin = serde_json::Map::new();
                 fin.insert("sizeBytes".into(), json!(sz));
@@ -843,7 +850,7 @@ pub(crate) async fn run_upload_stream(
                     st.parts.push(pdata.clone());
                 }
             }
-            let c = client.clone();
+            let c = s3_client.clone();
             let ct_c = ct.clone();
             let fb_c = fb_state.clone();
             js.spawn(async move {

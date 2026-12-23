@@ -405,10 +405,18 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     return work
   }
 
+  const formatSnapshotWarmUrl = (ip?: string | null): string | undefined => {
+    const s = ip?.trim()
+    if (!s) return undefined
+    const host = s.includes(":") && !s.startsWith("[") ? `[${s}]` : s
+    return `http://${host}:8080`
+  }
+
   const sandboxContainer = (opts: {
     readonly image: string
     readonly command: ReadonlyArray<string>
     readonly podTokenHash?: string
+    readonly snapshotWarmUrl?: string
     readonly resources: Record<string, string>
     readonly diskVolName: string
     readonly diskMountPath: string
@@ -419,6 +427,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     env: [
       { name: "SBX_RUNTIME_DIR", value: "/run/sbx-runtime" },
       ...(opts.podTokenHash ? [{ name: "SBX_AGENT_TOKEN_HASH", value: opts.podTokenHash }] : []),
+      ...(opts.snapshotWarmUrl ? [{ name: "SBX_SNAPSHOT_WARM_URL", value: opts.snapshotWarmUrl }] : []),
     ],
     securityContext: { privileged: true },
     resources: { requests: opts.resources, limits: opts.resources },
@@ -444,6 +453,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     readonly reservationKey?: string
     readonly initImages?: ReadonlyArray<string>
     readonly agentMasterKey?: string | null
+    readonly snapshotSvcIp?: string | null
     readonly requiredNodes?: ReadonlyArray<string>
   }): KubeObject => {
     const podName = `warm-${opts.reservationId}-${opts.slotIndex}`
@@ -453,6 +463,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     const masterKey = opts.agentMasterKey ?? null
     const agentNonce = masterKey ? randomBytes(16).toString("hex") : undefined
     const podTokenHash = masterKey && agentNonce ? derivePodAgentToken(masterKey, ns, podName, agentNonce).podTokenHash : undefined
+    const snapshotWarmUrl = formatSnapshotWarmUrl(opts.snapshotSvcIp)
     return {
       apiVersion: "v1",
       kind: "Pod",
@@ -489,6 +500,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
             image: opts.image,
             command: ["bash", "/run/sbx-runtime/launch.sh", "--standby", String(opts.ttlSeconds), String(config.diskGiB)],
             ...(podTokenHash ? { podTokenHash } : {}),
+            ...(snapshotWarmUrl ? { snapshotWarmUrl } : {}),
             resources,
             diskVolName: "disk",
             diskMountPath: "/sbx-disk-backing",
@@ -513,6 +525,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
     readonly baseSnapshotKey?: string
     readonly agentNonce: string
     readonly podTokenHash: string
+    readonly snapshotSvcIp?: string | null
     readonly hasCustomSidecars: boolean
     readonly egressOnly?: boolean
     readonly claimedHoldNode?: string
@@ -524,6 +537,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
   }): KubeObject => {
     const role = opts.role ?? "sandbox"
     const sandboxLabel = opts.sandboxLabel === null ? null : (opts.sandboxLabel ?? opts.podName)
+    const snapshotWarmUrl = formatSnapshotWarmUrl(opts.snapshotSvcIp)
     const baseResources = { cpu: String(opts.cpu), memory: `${opts.memoryMiB}Mi` }
     const podResources = opts.diskMode === "ephemeral" ? ephemeralDiskResources(baseResources) : baseResources
     const diskVolName = opts.legacyDisk ? "disk" : opts.diskMode === "ebs" ? `disk-${opts.boot}` : "disk"
@@ -580,6 +594,7 @@ export const createPodBuilders = ({ config, ns, aws, apply }: PodBuilderDeps) =>
             image: opts.image,
             command: ["bash", "/run/sbx-runtime/launch.sh", "--cold-agent", String(config.diskGiB)],
             podTokenHash: opts.podTokenHash,
+            ...(snapshotWarmUrl ? { snapshotWarmUrl } : {}),
             resources: podResources,
             diskVolName,
             diskMountPath: opts.diskMode === "ebs" ? "/sbx-disk" : "/sbx-disk-backing",

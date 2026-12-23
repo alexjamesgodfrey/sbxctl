@@ -227,8 +227,9 @@ async fn poll_sidecar_health(client: &reqwest::Client, url: &str, token: &str, m
     let mut tries = 0usize;
     loop {
         let attempt_to = match tries {
-            0 => Duration::from_millis(200),
-            1 => Duration::from_millis(400),
+            0 => Duration::from_millis(100),
+            1 => Duration::from_millis(150),
+            2 => Duration::from_millis(300),
             _ => Duration::from_secs(3),
         };
         let (code, timed_out) = match tokio::time::timeout(
@@ -244,7 +245,7 @@ async fn poll_sidecar_health(client: &reqwest::Client, url: &str, token: &str, m
         match code {
             200 => return Ok(()),
             0 | 502 | 503 | 504 => {
-                let fast_retry = timed_out && tries < 2;
+                let fast_retry = timed_out && tries < 3;
                 tries += 1;
                 if tries > max_tries {
                     return Err("snapshot sidecar did not become ready".into());
@@ -1105,7 +1106,7 @@ mod tests {
         let t0 = Instant::now();
         poll_sidecar_health(&client, &format!("http://{addr}"), "tok", 10).await.unwrap();
         let elapsed = t0.elapsed();
-        assert!(elapsed < Duration::from_millis(600), "expected fast recovery <600ms, got {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(400), "expected fast recovery <400ms, got {elapsed:?}");
         srv.await.unwrap();
     }
 }

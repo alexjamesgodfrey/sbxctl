@@ -354,6 +354,27 @@ _sbx_poll_snap_endpoint() {
 
 _sbx_wait_snapshot_health() { _sbx_poll_snap_endpoint "${1}/health" "${2:-}" "${3:-3600}" && return 0 || return 1; }
 
+_sbx_prewarm_snapshot_proxy() {
+  local url=""
+  [ -s "${NITRO_DIR}/snapshot-url" ] && url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
+  [ -n "$url" ] || url="${1:-${SBX_SNAPSHOT_WARM_URL:-}}"
+  [ -n "$url" ] || return 0
+  url="${url%/}"
+  (
+    local _to code
+    for _to in 0.2 0.4 1.5; do
+      if command -v curl >/dev/null 2>&1; then
+        code=$(curl -s --connect-timeout "$_to" --max-time "$_to" -o /dev/null -w "%{http_code}" "${url}/livez" 2>/dev/null || true)
+        [ "$code" = "200" ] && exit 0
+      elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=float(sys.argv[2])).read()' "${url}/livez" "$_to" >/dev/null 2>&1 && exit 0
+      else
+        exit 0
+      fi
+    done
+  ) </dev/null >/dev/null 2>&1 7<&- 8>&- &
+}
+
 _sbx_find_bin() {
   local name="$1" cand
   for cand in "$name" "/sbin/${name}" "/usr/sbin/${name}" "/bin/${name}" "/usr/bin/${name}"; do
@@ -858,8 +879,9 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
   done
   _sbx_copy_runtime_bin "agent.py" 644 0 || true
   rm -f "${RUN_DIR}/sbx-claim-fifo" && mkfifo -m 600 "${RUN_DIR}/sbx-claim-fifo" || die "cannot create standby claim fifo"
+  _sbx_snapshot_warm_url="${SBX_SNAPSHOT_WARM_URL:-}"
   _sbx_start_agent
-  unset SBX_AGENT_TOKEN_HASH
+  unset SBX_AGENT_TOKEN_HASH SBX_SNAPSHOT_WARM_URL
 
   t_standby_mkfs=$(_sbx_now_ms)
   _sbx_init_disk "$standby_gib" || die "standby disk is not writable"
@@ -874,6 +896,7 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
     _sbx_umount_root || true
   fi
   _sbx_prewarm_t3 </dev/null >/dev/null 2>&1 7<&- 8>&- &
+  _sbx_prewarm_snapshot_proxy "$_sbx_snapshot_warm_url"
   _sbx_lazy_backend >/dev/null 2>&1 && { _sbx_ensure_lazy_daemon </dev/null >/dev/null 2>&1 || true; }
   _sbx_timing "phase=$([ "$wait_mode" = --cold-agent ] && echo cold_agent_ready || echo standby_ready) disk_fs=$DISK_FS${_SBX_DISK_FS_REASON:+ disk_fs_reason=$_SBX_DISK_FS_REASON} mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
 
@@ -945,8 +968,9 @@ _sbx_maybe_rewrite_boot_cmd "$@" && set -- bash /run/sbx/boot.sh
 if [ -z "${_sbx_agent_pid:-}" ] && [ -n "${SBX_AGENT_TOKEN_HASH:-}" ]; then
   _sbx_start_agent
 fi
-unset SBX_AGENT_TOKEN_HASH
+unset SBX_AGENT_TOKEN_HASH SBX_SNAPSHOT_WARM_URL
 _sbx_sync_ca_and_hosts
+[ "$needs_sync_restore" -eq 0 ] && _sbx_prewarm_snapshot_proxy "${_sbx_snapshot_warm_url:-}"
 
 # Install signal handlers BEFORE marking $READY so SIGUSR1 / SIGTERM are never dropped.
 trap '_sbx_term_requested=1; [ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true' TERM INT

@@ -193,6 +193,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
           ...(key ? { reservationKey: key } : {}),
           ...(initImages.length ? { initImages } : {}),
           agentMasterKey: proxyInfo?.agentMasterKey ?? null,
+          snapshotSvcIp: proxyInfo?.snapshotSvcIp ?? null,
           ...(eligibleNodes?.length ? { requiredNodes: eligibleNodes } : {}),
         }),
       )
