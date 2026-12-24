@@ -674,12 +674,84 @@ describe("the S3 Connect plugin", () => {
     expect(secretReads).toBe(1)
     expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com", relayUrl: RELAY })
 
-    // Subsequent wake with recorded environmentId + matching relayUrl skips guest exec and relay calls completely.
+    // Subsequent wake with recorded environmentId + matching relayUrl skips the guest exec; the one
+    // relay request asks whether the link is still held, and an answer it can't read changes nothing.
     w.asked.length = 0
     w.relay.length = 0
     await w.plugin.admit!(ctx(false), w.instance)
     expect(w.asked).toEqual([])
-    expect(w.relay).toEqual([])
+    expect(w.relay.map((r) => `${r.method} ${r.path}`)).toEqual(["GET /v1/client/environment-links/env-1"])
+    expect(secretReads).toBe(1)
+  })
+
+  test("a wake pairs the sandbox again when the relay no longer holds its link", async () => {
+    // The server inside still believes it is linked (linked = true): only the relay knows better.
+    const held = { linked: false as boolean | undefined, fails: false }
+    const asked: string[] = []
+    const relayCalls: string[] = []
+    const state: Record<string, unknown> = { environmentId: "env-1", email: "me@example.com", relayUrl: RELAY }
+    const said: string[] = []
+    const instance = {
+      id: "i-1",
+      exec: async (command: string) => {
+        const action = command.split(" ").pop()!
+        asked.push(action)
+        const answers: Record<string, unknown> = { state: { linked: true, relayUrl: RELAY }, proof: { signed: "proof" }, config: { ok: true } }
+        return { code: 0, stdout: JSON.stringify(answers[action]), stderr: "" }
+      },
+    } as unknown as Instance
+    const plugin = s3Connect(
+      { relayUrl: RELAY, accounts: { [account()]: "me@example.com" } },
+      {
+        fetch: async (url: string, init: RequestInit) => {
+          const path = url.replace(RELAY, "")
+          relayCalls.push(`${init.method} ${path}`)
+          if (init.method === "GET") {
+            if (held.fails) return new Response(JSON.stringify({ code: "not_authorized" }), { status: 403 })
+            return new Response(JSON.stringify(held.linked === undefined ? {} : { linked: held.linked }))
+          }
+          if (path === "/v1/client/environment-link-challenges") return new Response(JSON.stringify({ challenge: "c1" }))
+          return new Response(JSON.stringify({ ok: true, environmentId: "env-1", relayIssuer: RELAY, cloudUserId: "user_1", environmentCredential: "fresh", cloudMintPublicKey: "key", endpointRuntime: null }))
+        },
+      },
+    )
+    const wake = () =>
+      plugin.admit!(
+        {
+          sandbox: { name: "api", owner: account(), firstBoot: false },
+          registry: registry(),
+          state: { get: () => state, set: (patch: Record<string, unknown>) => Object.assign(state, patch) },
+          say: (line: string) => void said.push(line),
+          provider: { readSecret: async () => ({ S3_LINK_SECRET: "relaylink_s" }) },
+        } as unknown as SandboxContext,
+        instance,
+      )
+
+    await wake()
+    expect(relayCalls).toEqual([
+      "GET /v1/client/environment-links/env-1",
+      "POST /v1/client/environment-link-challenges",
+      "POST /v1/client/environment-links",
+    ])
+    // Not asked "state": its stale "linked" would have stopped the pairing.
+    expect(asked).toEqual(["proof", "config"])
+    expect(state).toEqual({ environmentId: "env-1", email: "me@example.com", relayUrl: RELAY })
+    expect(said.some((line) => /pairing it again/.test(line))).toBe(true)
+
+    // Held, or a relay that can't say (one that refuses is asked once more with a fresh secret, as
+    // every relay request is): the link is left as it is.
+    for (const [answer, asks] of [
+      [{ linked: true, fails: false }, 1],
+      [{ linked: undefined, fails: false }, 1],
+      [{ linked: false, fails: true }, 2],
+    ] as const) {
+      Object.assign(held, answer)
+      asked.length = 0
+      relayCalls.length = 0
+      await wake()
+      expect(asked).toEqual([])
+      expect(relayCalls).toEqual(Array(asks).fill("GET /v1/client/environment-links/env-1"))
+    }
   })
 
   test("M3: re-links when relayUrl changes across wakes and retries once on 401/403 after refreshing cached S3_LINK_SECRET", async () => {
