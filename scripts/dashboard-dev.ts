@@ -17,6 +17,9 @@ export function permitted(path: string, method: string) {
   if (path === "/v1/profiles" || path === "/v1/team") return ["GET", "POST"].includes(method)
   if (/^\/v1\/profiles\/[a-z][a-z0-9-]{0,62}$/.test(path)) return ["GET", "PATCH", "DELETE"].includes(method)
   if (/^\/v1\/profiles\/[a-z][a-z0-9-]{0,62}\/rename$/.test(path)) return method === "POST"
+  if (/^\/v1\/profiles\/[a-z][a-z0-9-]{0,62}\/webhooks$/.test(path)) return ["GET", "POST"].includes(method)
+  if (/^\/v1\/profiles\/[a-z][a-z0-9-]{0,62}\/webhooks\/[a-z][a-z0-9-]{0,47}$/.test(path)) return ["PATCH", "DELETE"].includes(method)
+  if (/^\/v1\/profiles\/[a-z][a-z0-9-]{0,62}\/webhooks\/[a-z][a-z0-9-]{0,47}\/(test|deliveries)$/.test(path)) return method === (path.endsWith("/test") ? "POST" : "GET")
   if (/^\/v1\/team\/[a-zA-Z0-9._%+@-]+$/.test(path)) return ["PUT", "DELETE"].includes(method)
   return (
     method === "GET" &&

@@ -714,6 +714,8 @@ What changes with it:
   schedule, it runs `sbx wake --due` as them, so a sandbox it wakes comes up as its maker's (their
   GitHub sign-in, their model proxy, their own settings). `sbx cron status` says so, and when it
   last ran.
+- **[Webhooks](#webhooks) arrive at it.** A service's signed request wakes a sandbox or starts a run,
+  as whoever made the webhook.
 - Not through a control plane yet: `sbx preview BRANCH` (use `sbx up NAME --branch B`), and what
   sets up the team's cloud account (`sbx state setup`, `sbx cron setup`, `sbx init`), which whoever
   holds the credentials does where they are: `SBX_CONTROL=off sbx ...` uses the profile without its
@@ -1016,6 +1018,7 @@ starts a new one from the latest snapshot.
 | `sbx wake NAME [--cron "…"] [--at TIME] [--tz ZONE] [--off] [--json]` | when it [wakes by itself](#scheduled-wakes): on a cron line, once at a time, or (`--off`) never. Without those: its schedule; without NAME: every schedule. `sbx wake --due` wakes what is due now, and is what a cron runs every minute |
 | `sbx repos NAME [--add REPO[#BRANCH]]... [--rm REPO]... [--json]` | the repos next to its main one: without options, list them; `--add` keeps one on it (cloned at once when it is awake, else on its next wake), `--rm` takes one of its own away (no longer cloned; its checkout stays in `/work`). Wakes nothing |
 | `sbx tag NAME [KEY=VALUE...] [--rm KEY] [--json]` | note something on it as tags: any keys, any values (`sbx tag api team=search ticket=ENG-812`). Sets the ones given, takes away each `--rm KEY` and leaves the rest; without either, prints its tags. `sbx ls` shows them, `sbx ls --json` has them as `tags`, and `sbx ls --tag team=search` (or `--tag team`, for any value) lists only the sandboxes that have it. In a [shared profile](#shared-sandboxes) they are kept with the sandbox, for everyone |
+| `sbx webhook add\|change\|ls\|deliveries\|test\|rm [--json]` | [webhooks](#webhooks): an address on the control plane that wakes a sandbox, or starts a run, when a service sends to it |
 | `sbx cron setup\|status\|rm [--json]` | the profile's [cron provider](#scheduled-wakes): what runs `sbx wake --due` every minute with nobody's machine on |
 | `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
 | `sbx inspect NAME [--json]` | what runs in a running sandbox: the boot's state, the last setup run, T3's threads, Docker containers (the TUI's `i`) |
@@ -1305,6 +1308,53 @@ it) and the older ones go. Nothing is made up for: a run missed by more than an 
 and while the last run is still awake the next one is skipped. Whatever acts on the profile's
 schedules does this ([`sbx wake --due`](#scheduled-wakes)), so it needs a control plane or `sbx cron
 setup`, and it runs as `owner`.
+
+### Webhooks
+
+What a [schedule](#scheduled-wakes) does at a time, a webhook does when something happened: a push, a
+paid invoice, a build that ended. It is an address on the [control plane](#a-control-plane) that a
+service sends to.
+
+```sh
+sbx webhook add deploy --wake api --verify github --event push --command './deploy.sh "$SBX_INPUT"'
+sbx webhook add jobs --run              # a new sandbox for each request: the profile's [endpoint]
+sbx webhook ls                          # each with its address, its last delivery and its last refusal
+sbx webhook test deploy                 # do it now
+sbx webhook deliveries deploy           # what arrived, and what came of it
+sbx webhook change deploy --pause       # or --resume, --command, --event, --new-secret ...
+sbx webhook rm deploy
+```
+
+`add` prints the address and, once, the secret. The dashboard's Webhooks page does the same.
+
+**What it does.** With `--wake` the sandbox comes up as on `sbx up`, and `--command`, if there is one,
+then runs in it as root, also when it was awake already. The request is JSON in the file `$SBX_INPUT`:
+`webhook`, `delivery`, `event`, `receivedAt`, `headers` and `body`. The sandbox counts as in use while
+the command runs (15 minutes at most, `--timeout-minutes` up to 60), and sleeps by its usual rule after.
+One sandbox does one request at a time, in the order they came. With `--run` the request goes to the
+profile's [endpoint](#a-sandbox-for-each-request) as its input, within its limits.
+
+**Who.** All of it is done as the person who made the webhook, by what they may do at that time:
+once they are off the team, or the profile is closed to them, it does nothing. Others do not see it.
+An admin sees every one, and can pause or remove it, but not change what it does as someone else.
+
+**How a request is checked.** `--verify` is how the service signs: `github`, `stripe`, `slack`,
+`standard` ([Standard Webhooks](https://www.standardwebhooks.com): Svix, Clerk), `hmac` (HMAC-SHA256 of
+the body in `--header`: Linear) or `token` (the default: the secret itself in `Authorization: Bearer`,
+`X-Sbx-Token` or `--header`). Stripe's, Slack's and Standard Webhooks' requests are refused when more
+than five minutes old. A service with a secret of its own gives it with `--secret-stdin`. Requests are
+256 KiB at most.
+
+| answer | when |
+| --- | --- |
+| 202 | written down, and done next |
+| 200 | nothing to do: the same delivery again, an event it does not take, GitHub's ping, Slack's challenge |
+| 401, 403, 404 | the signature is wrong; it is paused; there is no such webhook |
+| 429 | 100 requests are waiting for it already |
+
+Webhooks and the last 200 deliveries of each (two weeks) are in `webhooks.sqlite` in the control
+plane's `SBX_STATE_DIR`; the secrets are encrypted there with its signing key. A request that was
+waiting when it restarts is done after; a command that was running is not run a second time.
 
 ### A sandbox for each request
 
@@ -2793,6 +2843,7 @@ src/core/state.ts       sandbox state (SQLite);  shared.ts  sharing it through a
 src/core/secrets.ts     the secret provider contract;  src/secrets/  aws, 1password
 src/core/state-provider.ts  the state provider contract;  src/state/  aws (DynamoDB), cloudflare (D1)
 src/core/wake.ts        scheduled wakes: a cron line, a single time, and when one is due
+src/control/webhooks.ts webhooks: what arrives, and what is done about it (webhook-verify.ts: how each service signs; webhook-commands.ts: `sbx webhook`)
 src/core/cron-provider.ts   the cron provider contract;  src/cron/  modal (a function on a schedule)
 src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox
 src/providers/          modal, exe, nitro, docker

@@ -261,7 +261,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "start.timeout_minutes": "the start command is ended after this many minutes, and its run counts as failed (exit 124); 0: no limit",
   "endpoint.daily_limit": "maximum runs in a rolling day across this profile, 1 to 10000, default 100",
   "endpoint.input_type": "what the submitted JSON may be: json (any value), object or string",
-  "endpoint.max_input_bytes": "maximum bytes of submitted JSON, 1 to 32768",
+  "endpoint.max_input_bytes": "maximum bytes of submitted JSON, 1 to 262144, default 32768 (a webhook for GitHub pull requests needs about 65536)",
   "endpoint.enabled": "accept authenticated runs at POST /v1/profiles/{profile}/runs on the control plane, one fresh sandbox per submission",
   "endpoint.command": "fixed shell command in each new sandbox. Reads the submitted JSON from $SBX_INPUT and writes selected text files into $SBX_OUT",
   "endpoint.concurrency": "maximum simultaneous endpoint runs for this profile, 1 to 16",

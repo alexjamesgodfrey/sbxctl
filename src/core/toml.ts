@@ -767,7 +767,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (trigger.enabled) {
     if (typeof trigger.command !== "string" || !trigger.command.trim() || trigger.command.length > 4096 || trigger.command.includes("\0")) refuse("[endpoint] command must be a fixed shell command of 1 to 4096 characters")
     if (!["json", "object", "string"].includes(trigger.input_type)) refuse("[endpoint] input_type is json, object or string")
-    for (const [field, max] of [["daily_limit", 10000], ["max_input_bytes", 32768], ["concurrency", 16], ["timeout_minutes", 60], ["retention_days", 30]] as const) {
+    for (const [field, max] of [["daily_limit", 10000], ["max_input_bytes", 262144], ["concurrency", 16], ["timeout_minutes", 60], ["retention_days", 30]] as const) {
       if (!Number.isInteger(trigger[field]) || trigger[field] < 1 || trigger[field] > max) refuse(`[endpoint] ${field} must be between 1 and ${max}`)
     }
     if (!Array.isArray(trigger.outputs) || trigger.outputs.length > 16 || new Set(trigger.outputs).size !== trigger.outputs.length || !trigger.outputs.every((file: unknown) => typeof file === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(file))) refuse("[endpoint] outputs must list up to sixteen file names without directories")

@@ -107,6 +107,7 @@ export function skeleton(page) {
     <div class="layout"><div class="sk-nav">${repeat(9, line(85))}</div><div class="quick">${repeat(4, `<div class="card inset">${line(42)}${rows(4)}</div>`)}</div></div>`
   const content = {
     team: head + `<div class="card inset">${rows(7)}</div>`,
+    webhooks: head + `<div class="card inset">${rows(4)}</div>`,
     repos: head + cards,
     overview: head + '<div class="card sk-map"></div>' + cards,
     config: head + settings,
