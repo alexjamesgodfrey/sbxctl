@@ -203,7 +203,7 @@ describe("sbx image bake", () => {
     const request = provider.requests[0]!
     expect((request.image as unknown as { spec: { steps: Array<{ id: string }> } }).spec.steps.map((s) => s.id).sort()).toEqual(expect.arrayContaining(["agent-layer", "app-layer", "editor-layer", "net-layer", "token-layer"]))
     // Inside it: base's steps, the credential plugin's, and the image plugin's own. No one else's.
-    expect(stepsOf(provider, 0)).toEqual(["/run/sbx/boot.d/30-token.sh", "/run/sbx/boot.d/60-repos.sh", "/run/sbx/post.d/05-unshallow.sh", "/run/sbx/post.d/10-setup.sh", "/run/sbx/post.d/99-image.sh"])
+    expect(stepsOf(provider, 0)).toEqual(["/run/sbx/boot.d/01-git.sh", "/run/sbx/boot.d/30-token.sh", "/run/sbx/boot.d/60-repos.sh", "/run/sbx/post.d/05-unshallow.sh", "/run/sbx/post.d/10-setup.sh", "/run/sbx/post.d/99-image.sh"])
     expect(provider.instances[0]!.files.has("/run/sbx/image/clean.sh")).toBe(true)
     // And no hook of a plugin that took no part: nothing was introduced, recorded or cleaned up for them.
     expect(told.filter((line) => !line.startsWith("token "))).toEqual([])

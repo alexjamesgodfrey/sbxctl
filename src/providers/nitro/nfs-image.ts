@@ -95,6 +95,11 @@ const getSbxNfsBuildCommands = (): ReadonlyArray<string> => {
       ' && RUSTUP_HOME="$tmp/rustup" CARGO_HOME="$tmp/cargo" PATH="$tmp/cargo/bin:$PATH"' +
       ' cargo build --manifest-path "$tmp/nfs/Cargo.toml" --release --locked' +
       ' && install -m 755 "$tmp/nfs/target/release/sbx-nfs" /usr/local/bin/sbx-nfs',
+    // The agent in every sandbox is Python, and the official Python images leave out the compiled
+    // standard library: each start compiled asyncio, ssl and the rest again, most of a second.
+    "RUN if command -v python3 >/dev/null 2>&1; then" +
+      " python3 -m compileall -q -j0 -x '/(test|tests|idlelib|lib2to3|turtledemo|site-packages|dist-packages)/'" +
+      ` "$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" || true; fi`,
   ]
   return cachedBuildCommands
 }

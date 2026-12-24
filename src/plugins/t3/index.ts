@@ -114,7 +114,7 @@ export const buildT3ImageStep = (options: {
   const ver = normalizeVersion(options.version)
   const base = normalizeReleaseBaseUrl(options.releaseBaseUrl)
   if (!ver && base === DEFAULT_RELEASE_BASE_URL) {
-    return { id: "t3", order: 40, commands: ["RUN npm i -g t3 && t3 --version"] }
+    return { id: "t3", order: 40, commands: ["RUN npm i -g t3 && rm -rf /root/.npm && t3 --version"] }
   }
   const verExpr = ver || "${ver}"
   const stripClientCmd = options.stripClient

@@ -188,7 +188,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
     id: "board",
     kind: "tool",
     ...(secretName ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
-    ...(useCli ? { image: () => [{ id: "board", order: 47, commands: ["RUN npm i -g @vercel/board"] }] } : {}),
+    ...(useCli ? { image: () => [{ id: "board", order: 47, commands: ["RUN npm i -g @vercel/board && rm -rf /root/.npm"] }] } : {}),
 
     register: (ctx) => {
       // Read here, where the credentials are, for the board's own calls.

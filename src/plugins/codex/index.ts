@@ -31,7 +31,7 @@ export interface CodexOptions {
  * `codex` then fails with "Missing optional dependency". So the image is only built with a Codex
  * that runs, trying once more before giving up.
  */
-const CODEX_INSTALL = "RUN npm i -g @openai/codex@latest && (codex --version || (sleep 15 && npm i -g --force @openai/codex@latest && codex --version)) && mkdir -p /opt/sbx && touch /opt/sbx/.codex-ok"
+const CODEX_INSTALL = "RUN npm i -g @openai/codex@latest && (codex --version || (sleep 15 && npm i -g --force @openai/codex@latest && codex --version)) && rm -rf /root/.npm && mkdir -p /opt/sbx && touch /opt/sbx/.codex-ok"
 
 export const CODEX_MODEL = "gpt-6.3-astra"
 
