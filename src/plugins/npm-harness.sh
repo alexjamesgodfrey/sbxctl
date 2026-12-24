@@ -8,8 +8,9 @@ install_npm_harness() {
     stage=$(mktemp -d "/opt/sbx/$cli.XXXXXXXX") || exit 1
     trap 'rm -rf "$stage"' EXIT
     chmod 755 "$stage" &&
-    timeout 90 npm i -g --prefix "$stage" --prefer-online --fetch-retries=1 --include=optional "$package@latest" &&
+    timeout 90 npm i -g --prefix "$stage" --cache "$stage/.npm" --prefer-online --fetch-retries=1 --include=optional "$package@latest" &&
     timeout 10 "$stage/bin/$cli" --version &&
+    rm -rf "$stage/.npm" &&
     [ ! -e /run/sbx/stopping ] &&
     ln -sfn "$stage/bin/$cli" "/usr/bin/$cli" &&
     stage=""

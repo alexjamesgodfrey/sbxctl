@@ -750,3 +750,34 @@ describe("guest sbx git status and sbx git fetch", () => {
     expect(names).toContain("git fetch")
   })
 })
+
+describe("git after a snapshot is restored", () => {
+  test("files with new inodes and change times are not read again, a changed one is seen", () => {
+    const dir = mkdtempSync(join(TMP, "restored-"))
+    const conf = join(dir, "gitconfig")
+    const git = (cwd: string, ...args: string[]) => {
+      const done = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_SYSTEM: conf, GIT_CONFIG_GLOBAL: "/dev/null" } })
+      expect(done.stderr).toBe("")
+      return done.stdout.trim()
+    }
+    writeFileSync(conf, "")
+    const repo = join(dir, "repo")
+    mkdirSync(repo)
+    git(repo, "init", "-q")
+    writeFileSync(join(repo, "a.txt"), "one\n")
+    // Older than the index: git reads a file written in the index's own second whatever the settings.
+    spawnSync("touch", ["-t", "202601010000", join(repo, "a.txt")])
+    git(repo, "add", "a.txt")
+    const restored = join(dir, "restored")
+    spawnSync("cp", ["-Rp", repo, restored])
+    // diff-files compares without refreshing the index: what it names, git would read again.
+    expect(git(restored, "diff-files", "--name-only")).toBe("a.txt")
+
+    const script = readFileSync(join(REPO, "src/plugins/base/guest/git.sh"), "utf8").replaceAll("/etc/gitconfig", conf)
+    for (let boot = 0; boot < 2; boot++) spawnSync("bash", ["-c", script])
+    expect(readFileSync(conf, "utf8")).toBe("[core]\n\tcheckStat = minimal\n\ttrustctime = false\n")
+    expect(git(restored, "diff-files", "--name-only")).toBe("")
+    writeFileSync(join(restored, "a.txt"), "two\n")
+    expect(git(restored, "diff", "--name-only")).toBe("a.txt")
+  })
+})

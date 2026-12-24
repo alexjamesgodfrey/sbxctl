@@ -38,6 +38,12 @@ if [ -d /work ]; then
   chgrp -R sbx /work && chmod -R g+rwX /work && find /work -type d -exec chmod g+s {} +
   command -v setfacl >/dev/null 2>&1 && find /work -type d -exec setfacl -m g:sbx:rwX -m d:g:sbx:rwX {} + 2>/dev/null || true
 fi
+# git reads a file again when it was written in the same second as the index or later, as many of a
+# fresh clone are: write each index once more, now that its files are older.
+sleep 1.1
+for d in /work/*; do
+  [ -d "$d/.git" ] && git -C "$d" update-index -q --refresh --force-write-index >/dev/null 2>&1
+done
 # For the first boot from the image: the repos are here, to be brought to their heads (boot.sh).
 mkdir -p /var/lib/sbx && touch /var/lib/sbx/baked || exit 1
 sync

@@ -592,7 +592,7 @@ describe("[t3] app = false", () => {
     expect(stripped.commands[0]!).toContain("client/index.html")
 
     const unpinned = t3({}, { desktopVersion: () => "" })
-    expect(unpinned.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && t3 --version"])
+    expect(unpinned.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && rm -rf /root/.npm && t3 --version"])
     // "auto" follows the app here only to a version upstream releases; a fork's gets the latest.
     expect(autoVersion("0.1.20", DEFAULT_RELEASE_BASE_URL)).toBe("0.1.20")
     expect(autoVersion("0.1.9-nightly.20261111.4515", DEFAULT_RELEASE_BASE_URL)).toBe("0.1.9-nightly.20261111.4515")
@@ -602,7 +602,7 @@ describe("[t3] app = false", () => {
     expect(autoVersion("0.1.16-s3.8", "https://downloads.bpafreereceipts.com/desktop", { fromS3: true })).toBe("0.1.16-s3.8")
     expect(autoVersion("0.1.16", "https://downloads.bpafreereceipts.com/desktop", { fromS3: true })).toBe("")
     expect(autoVersion("0.1.15-nightly.20261207.5864", "https://downloads.bpafreereceipts.com/desktop", { fromS3: true })).toBe("")
-    expect(t3({}, { desktopVersion: () => "0.1.15-s3.4" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && t3 --version"])
+    expect(t3({}, { desktopVersion: () => "0.1.15-s3.4" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && rm -rf /root/.npm && t3 --version"])
 
     // Unpinned image on a custom release feed resolves version from latest-linux*.yml with zero single quotes.
     const customFeedStep = buildT3ImageStep({ version: "", stripClient: false, releaseBaseUrl: "https://downloads.bpafreereceipts.com/desktop" })

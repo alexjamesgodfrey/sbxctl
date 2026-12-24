@@ -522,7 +522,7 @@ describe("the setup runner", () => {
 describe("the T3 server's version on a machine without the desktop app", () => {
   test("`auto` has nothing to go by there: the sandbox keeps the version it has", () => {
     const plugin = t3({}, { desktopVersion: () => "" })
-    expect(plugin.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && t3 --version"])
+    expect(plugin.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && rm -rf /root/.npm && t3 --version"])
     const guest = plugin.guest!({ registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
     expect(guest.env!.SBX_T3_VERSION).toBe("")
     // The boot step only checks/reinstalls a pinned version when one was given.
