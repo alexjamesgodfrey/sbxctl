@@ -390,6 +390,20 @@ describe("the control plane", () => {
     expect(await w.statusOf("api")).toBe("asleep")
   })
 
+  test("JSON is read as JSON whatever it is called (`curl -d` calls it a form), and a form as a form", async () => {
+    const stdin: string[] = []
+    const w = await world((command, call) => (command.includes("SBX_INPUT") ? (stdin.push(call.stdin!), {}) : defaultExec(command, call)))
+    await asleep(w)
+    const { webhook, secret } = await w.make("ada", { name: "deploy", wake: "api", command: "true" })
+    const form = "application/x-www-form-urlencoded"
+    for (const [type, body] of [[form, '{"event":"built","n":1}'], [form, `payload=${encodeURIComponent('{"event":"built","n":2}')}`], [form, "event=built&n=3"], ["text/plain", "just words"]] as const) {
+      expect((await fetch(webhook.url, { method: "POST", headers: { "x-sbx-token": secret, "content-type": type }, body })).status).toBe(202)
+    }
+    const all = await w.over("ada", "deploy")
+    expect(all.map((one) => one.event)).toEqual([null, "built", "built", "built"])
+    expect(stdin.map((one) => JSON.parse(one).body)).toEqual([{ event: "built", n: 1 }, { event: "built", n: 2 }, { event: "built", n: "3" }, "just words"])
+  })
+
   test("a sandbox that went is said, and never made; a test does the real thing", async () => {
     const w = await world()
     await asleep(w)

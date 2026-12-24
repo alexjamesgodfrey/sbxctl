@@ -291,6 +291,14 @@ const WITHHELD = /^(authorization|cookie|host|connection|content-length|accept-e
 
 const bodyOf = (raw: Buffer, type: string): unknown => {
   const text = new TextDecoder("utf-8", { fatal: true }).decode(raw)
+  // `curl -d '{...}'` calls what it sends a form, whatever it is.
+  if (/^\s*[[{]/.test(text)) {
+    try {
+      return JSON.parse(text)
+    } catch {
+      // A form after all, or only text.
+    }
+  }
   if (/^application\/x-www-form-urlencoded/i.test(type)) {
     const form = Object.fromEntries(new URLSearchParams(text))
     // GitHub's (and Slack's) form: the JSON document in one field.
