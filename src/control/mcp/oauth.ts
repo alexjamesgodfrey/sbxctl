@@ -157,6 +157,9 @@ const page = (title: string, body: string, status = 200) =>
   )
 
 /** A loopback redirect URI: any port, as a native app's (RFC 8252). */
+/** The grants a client asked for that this server gives it: authorization_code and refresh_token, the rest left out. */
+const clientGrants = (asked: unknown[]) => [...new Set(asked.map(String).filter((grant) => grant === "authorization_code" || grant === "refresh_token"))]
+
 const loopback = (url: URL) => url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]")
 
 /** Whether a redirect URI is one a client may register: https, a loopback address, or an app's own scheme (native). */
@@ -298,9 +301,11 @@ export const oauth = (deps: OAuthDeps) => {
       const problem = redirectProblem(uri, uris.every((one) => loopback(new URL(one))) ? "native" : type)
       if (problem) return problem
     }
-    const grants = document.grant_types === undefined ? ["authorization_code", "refresh_token"] : Array.isArray(document.grant_types) ? (document.grant_types as unknown[]).map(String) : null
-    if (!grants || grants.some((grant) => !["authorization_code", "refresh_token"].includes(grant)) || !grants.includes("authorization_code")) {
-      return "the client's metadata document has unsupported grant_types"
+    // Grants this server does not offer (Claude's document lists jwt-bearer, say) are left out, as
+    // RFC 7591 lets a server do; the client needs authorization_code, and refresh_token if it wants one.
+    const grants = document.grant_types === undefined ? ["authorization_code", "refresh_token"] : Array.isArray(document.grant_types) ? clientGrants(document.grant_types) : null
+    if (!grants || !grants.includes("authorization_code")) {
+      return "the client's metadata document does not list the authorization_code grant"
     }
     const client: Client = {
       id,
@@ -399,8 +404,8 @@ export const oauth = (deps: OAuthDeps) => {
     }
     const method = body.token_endpoint_auth_method ?? "client_secret_basic"
     if (method !== "none" && method !== "client_secret_post" && method !== "client_secret_basic") return oauthError("invalid_client_metadata", `token_endpoint_auth_method ${JSON.stringify(method)} is not one this server takes: none, client_secret_post or client_secret_basic`)
-    const grants = Array.isArray(body.grant_types) ? (body.grant_types as unknown[]).map(String) : ["authorization_code", "refresh_token"]
-    if (grants.some((grant) => !["authorization_code", "refresh_token"].includes(grant)) || !grants.includes("authorization_code")) return oauthError("invalid_client_metadata", "grant_types are authorization_code and optionally refresh_token")
+    const grants = Array.isArray(body.grant_types) ? clientGrants(body.grant_types) : ["authorization_code", "refresh_token"]
+    if (!grants.includes("authorization_code")) return oauthError("invalid_client_metadata", "grant_types include authorization_code (and optionally refresh_token); others are left out")
     const name = typeof body.client_name === "string" && body.client_name.trim() ? body.client_name.trim().slice(0, 100) : "An MCP client"
     const uri = typeof body.client_uri === "string" && /^https:\/\//.test(body.client_uri) ? body.client_uri.slice(0, 500) : undefined
     const client = { name, redirectUris: uris as string[], auth: method as Client["auth"], type, refresh: grants.includes("refresh_token"), ...(uri ? { uri } : {}) }
