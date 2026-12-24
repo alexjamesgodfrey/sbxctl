@@ -41,6 +41,7 @@ import { SbxError } from "../core/provider.ts"
 import { selfCommand } from "../core/self.ts"
 import { openWebhooks, receiveWebhook, webhookIdentity, webhookWorker, WEBHOOKS_DB, WEBHOOKS_URL, type Webhooks } from "./webhooks.ts"
 import { SUBJECT } from "./webhook-commands.ts"
+import { webhookVerifiersOf } from "../plugins/webhooks/index.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
 import { account, me, sameOwner, sandboxVisibleToCurrentCaller } from "../core/shared.ts"
 import { Store, type Sandbox } from "../core/state.ts"
@@ -2301,6 +2302,7 @@ export const serve = (options: ServeOptions) => {
       if (unreadable || stale(need)) throw new Refused(503, "the control plane's team could not be read, so nothing was done")
       const profile = now.profiles.get(hook.profile)
       if (!profile) throw new Refused(404, `there is no profile ${hook.profile} here any more`)
+      if (!webhookVerifiersOf(profile.plugins)) throw new Refused(403, `webhooks are off in profile ${hook.profile} (webhooks.enabled)`)
       const identity = webhookIdentity(hook)
       if (Boolean(identity) !== Boolean(profile.auth)) throw new Refused(403, `how people sign in to ${hook.profile} changed since this webhook was made: make it again`)
       const who = await callerByIdentity(asTheyAreNow(identity), hook.profile)
@@ -2833,7 +2835,7 @@ export const serve = (options: ServeOptions) => {
     }
     // A webhook's: from a service that is nobody here, and shows by its signature that it may.
     const hooked = /^\/v1\/hooks\/([A-Za-z0-9_-]+)$/.exec(path)
-    if (hooked) return receiveWebhook(webhooks(), hooked[1]!, request, webhookWork.pump)
+    if (hooked) return receiveWebhook(webhooks(), hooked[1]!, request, (name) => webhookVerifiersOf(now.profiles.get(name)?.plugins ?? []), say, webhookWork.pump)
     // The MCP server, and (where people sign in) the OAuth server its clients sign them in with.
     if (path === MCP_PATH) return mcpServer.handle(request, url)
     if (now.signIn !== null) {

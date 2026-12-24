@@ -7,7 +7,7 @@ const groups = [
   ["Development", ["github", "git", "editor", "t3", "ssh", "welcome", "coauthors", "rex"]],
   ["Agents", ["claude", "codex", "codex_app", "opencode", "models", "antigravity", "mcp", "browse"]],
   ["Network & access", ["auth", "gateway", "edge", "egress", "tailscale", "extra_tailnet"]],
-  ["Data & services", ["knowledge", "sessions", "s3", "board", "telemetry"]],
+  ["Data & services", ["knowledge", "sessions", "s3", "board", "telemetry", "webhooks"]],
 ]
 const label = (name) => markInfo(name)?.name ?? title(name)
 const display = (value) => (value === "" ? "Empty" : typeof value === "string" ? value : JSON.stringify(value, null, 2))

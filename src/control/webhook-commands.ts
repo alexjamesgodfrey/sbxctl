@@ -8,20 +8,19 @@ import { parseArgs } from "node:util"
 import { envOf } from "../core/context.ts"
 import { say } from "../core/host.ts"
 import { fail } from "../core/provider.ts"
+import type { WebhookVerifier } from "../core/plugin.ts"
 import { served, servedAdmin, servedEmail, servedUser } from "../core/served.ts"
 import { account } from "../core/shared.ts"
 import {
   DEFAULT_TIMEOUT_MINUTES,
   MAX_TIMEOUT_MINUTES,
   MAX_WEBHOOK_BYTES,
-  SCHEMES,
   WEBHOOKS_URL,
   WEBHOOK_NAME,
   deliveryReport,
   inputFor,
   newSecret,
   openWebhooks,
-  type Scheme,
   type Webhook,
   type WebhookChange,
   type Webhooks,
@@ -36,6 +35,8 @@ export interface WebhookCommand {
   /** What follows `webhook`. */
   readonly rest: ReadonlyArray<string>
   readonly readStdin: () => Promise<string>
+  /** The services the profile takes webhooks from (plugins/webhooks); undefined: it takes none. */
+  readonly verifiers: ReadonlyArray<WebhookVerifier> | undefined
   /** Whether the profile takes runs ([endpoint] enabled). */
   readonly takesRuns: () => boolean
   /** Whose a sandbox of the profile is, for one the person may see; undefined: there is none. */
@@ -60,6 +61,10 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
   const [action, ...args] = given.rest
   const usage = (what: string) => fail(`usage: ${prog} webhook ${what}`)
   if (!envOf(WEBHOOKS_URL)) throw fail(`a webhook arrives at a control plane, and profile ${profile} is used without one: run \`${prog} serve\` where the internet reaches it, and ask it (\`${prog} skill show schedules\`, "Webhooks")`)
+  // What was made before they were turned off can still be looked at and taken away.
+  if (!given.verifiers && action !== "ls" && action !== "deliveries" && action !== "rm") {
+    throw fail(`webhooks are off in profile ${profile}: an admin of it turns them on with \`${prog} profile set ${profile} webhooks.enabled true\``)
+  }
   const me = served() ? account(servedUser() ?? "") : ""
   const mine = (hook: Webhook) => !served() || account(hook.person) === me
   const hooks = openWebhooks()
@@ -76,8 +81,14 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         const { values, positionals } = parseArgs({ args, options: JSON_FLAG, allowPositionals: true, strict: true })
         if (positionals.length) throw usage("ls [--json]")
         const shown = hooks.list(profile).filter((hook) => mine(hook) || servedAdmin()).map(hooks.report)
-        if (values.json) printJson({ profile, webhooks: shown })
-        else if (!shown.length) console.log(`profile ${profile} has no webhooks${servedAdmin() || !served() ? "" : " of yours"}`)
+        if (values.json) {
+          printJson({
+            profile,
+            on: given.verifiers !== undefined,
+            services: (given.verifiers ?? []).map((one) => ({ id: one.id, name: one.name, setup: one.setup, secretFrom: one.secretFrom ?? "sbx", takesHeader: one.takesHeader === true })),
+            webhooks: shown,
+          })
+        } else if (!shown.length) console.log(!given.verifiers ? `webhooks are off in profile ${profile} (webhooks.enabled)` : `profile ${profile} has no webhooks${servedAdmin() || !served() ? "" : " of yours"}`)
         else
           for (const one of shown) {
             console.log(`${one.name}  ${one.enabled ? doing(one) : "paused"}${one.owner ? `  by ${one.owner}` : ""}\n  ${one.url}  (${one.verify}${one.events.length ? `: ${one.events.join(", ")}` : ""})`)
@@ -94,7 +105,7 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         if (hooks.named(profile, name)) throw fail(`profile ${profile} has a webhook called ${name} already: choose another name, or change it (\`${prog} webhook change ${name}\`)`)
         const what = await checked(given, v, undefined)
         const own = v["secret-stdin"] ? await secretFrom(given) : undefined
-        const secret = own ?? newSecret(what.verify)
+        const secret = own ?? newSecret(verifierOf(given, what.verify))
         const hook = hooks.add({ profile, name, person: me, email: servedEmail() ?? "", subject: envOf(SUBJECT) ?? "", ...what, enabled: true }, secret)
         const webhook = hooks.report(hook)
         say(`made webhook ${name}: ${doing(webhook)}, as ${webhook.owner ?? "this machine"}`)
@@ -124,7 +135,7 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         const what: WebhookChange = more ? await checked(given, v, hook) : {}
         if (what.verify !== undefined && what.verify !== hook.verify && !v["new-secret"] && !v["secret-stdin"]) throw fail(`${what.verify} takes a secret of its own: give --new-secret, or the service's with --secret-stdin`)
         const own = v["secret-stdin"] ? await secretFrom(given) : undefined
-        const secret = own ?? (v["new-secret"] ? newSecret(what.verify ?? hook.verify) : undefined)
+        const secret = own ?? (v["new-secret"] ? newSecret(verifierOf(given, what.verify ?? hook.verify)) : undefined)
         const webhook = hooks.report(hooks.change(hook.id, { ...what, ...(secret !== undefined ? { secret } : {}), ...(pause ? { enabled: false } : resume ? { enabled: true } : {}) }))
         say(`webhook ${hook.name}: ${webhook.enabled ? doing(webhook) : "paused"}`)
         if (json) printJson({ webhook, ...(secret !== undefined && !own ? { secret } : {}) })
@@ -185,6 +196,12 @@ const bodyFrom = async (given: WebhookCommand): Promise<unknown> => {
   }
 }
 
+const verifierOf = (given: WebhookCommand, id: string): WebhookVerifier => {
+  const found = given.verifiers?.find((one) => one.id === id)
+  if (!found) throw fail(`--verify is one of ${(given.verifiers ?? []).map((one) => one.id).join(", ")}, not ${JSON.stringify(id)}: a plugin of the profile can add a service (docs/plugins.md, "Checking a service's webhooks")`)
+  return found
+}
+
 type Values = { wake?: string; run?: boolean; command?: string; "no-command"?: boolean; "timeout-minutes"?: string; verify?: string; header?: string; event?: string[]; "any-event"?: boolean }
 
 /** What a webhook does and takes, from what was given and (for a change) what it was. */
@@ -202,10 +219,9 @@ const checked = async (given: WebhookCommand, v: Values, had: Webhook | undefine
   if (command.length > 4096 || command.includes("\0")) throw fail("--command is a shell command line of 4096 characters at most: keep a longer one in a script in the sandbox")
   const minutes = v["timeout-minutes"] === undefined ? (had?.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES) : Number(v["timeout-minutes"])
   if (!Number.isInteger(minutes) || minutes < 1 || minutes > MAX_TIMEOUT_MINUTES) throw fail(`--timeout-minutes is a whole number, 1 to ${MAX_TIMEOUT_MINUTES}`)
-  const verify = (v.verify ?? had?.verify ?? "token") as Scheme
-  if (!SCHEMES.includes(verify)) throw fail(`--verify is one of ${SCHEMES.join(", ")}, not ${JSON.stringify(v.verify)}`)
-  const takesHeader = verify === "token" || verify === "hmac"
-  if (v.header !== undefined && !takesHeader) throw fail(`--header goes with --verify token or hmac: ${verify} has headers of its own`)
+  const verify = v.verify ?? had?.verify ?? "token"
+  const takesHeader = verifierOf(given, verify).takesHeader === true
+  if (v.header !== undefined && !takesHeader) throw fail(`--verify ${verify} takes no --header: it knows its own`)
   const header = takesHeader ? (v.header ?? (had?.verify === verify ? had.header : "")).trim() : ""
   if (header && !/^[A-Za-z0-9-]{1,100}$/.test(header)) throw fail(`${JSON.stringify(header)} is not a header's name`)
   const events = v["any-event"] ? [] : [...new Set((v.event ?? had?.events ?? []).map((one) => one.trim()))]

@@ -35,7 +35,7 @@ import { CODEX_MODEL } from "../plugins/codex/index.ts"
 import { validateWelcomeScript, validateWelcomeStarter } from "../plugins/welcome/starters.ts"
 import { OPENCODE_VERSION } from "../plugins/opencode/index.ts"
 import { GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
-import { antigravity, aws, board, edgeExchanges, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, t3Link, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
+import { antigravity, aws, board, edgeExchanges, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, t3Link, tailscale, tailscaleSsh, telemetry, webhooks } from "../plugins/index.ts"
 import { DEFAULT_SANDBOX_CAN } from "../control/board-token.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
@@ -316,6 +316,8 @@ export const DEFAULTS: Record<string, Section> = {
   // In-sandbox telemetry daemon: tracks hardware usage and Program Status Protocol (OSC 7501)
   // agent status, reporting to the control plane database.
   telemetry: { enabled: false, interval_seconds: 15, retention_hours: 168 },
+  // Wake a sandbox, or start a run of [endpoint], when a service sends to the control plane (`sbx webhook`).
+  webhooks: { enabled: false },
   // External plugins loaded from a source link (git URL, GitHub owner/repo, npm package, tarball
   // URL, or local directory): [plugins.NAME] source = "...", enabled = true, path = "", export = "", options = {}.
   plugins: {},
@@ -1113,6 +1115,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
       (c.t3_link!.enabled === true || c.t3_link!.sandboxes === true) &&
         checked("[t3_link]", () => t3Link({ access: String(c.t3_link!.access) as never, desktop: c.t3_link!.enabled === true, sandboxes: c.t3_link!.sandboxes === true })),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
+      c.webhooks!.enabled === true && webhooks(),
       c.telemetry!.enabled === true &&
         checked("[telemetry]", () =>
           telemetry({

@@ -857,6 +857,55 @@ export interface PluginUiMetadata {
   readonly actions?: ReadonlyArray<PluginUiAction>
 }
 
+/** A request to a webhook, as a verifier sees it. */
+export interface WebhookRequest {
+  /** The secret the webhook has: what the service signs with. */
+  readonly secret: string
+  /** The header the webhook names, for a verifier that takes one (`takesHeader`); "" for none. */
+  readonly header: string
+  readonly headers: Headers
+  /** The body as it came: what a signature is over. */
+  readonly raw: Buffer
+  /** The same as JSON, a form's fields, or text. */
+  readonly body: unknown
+  /** Epoch milliseconds. */
+  readonly now: number
+}
+
+/** Whether a request is the service's. `why` is shown to the webhook's maker, and to whoever sent it. */
+export type WebhookVerdict =
+  | { readonly ok: false; readonly why: string }
+  | {
+      readonly ok: true
+      /** As the service names it: "pull_request.opened". `--event pull_request` takes every one that goes on after a dot. */
+      readonly event?: string | undefined
+      /** Which delivery it is, so that one sent twice is acted on once. Without it every request is a new one. */
+      readonly delivery?: string | undefined
+      /** Answer this, with 200, and do nothing: a hello, or a question the service asks when it is given the address. */
+      readonly reply?: Readonly<Record<string, unknown>>
+    }
+
+/**
+ * How one service shows that a request to a webhook is its own (plugins/webhooks). It runs on the
+ * control plane, for a request from anyone: it only looks, and does nothing. One that throws
+ * refuses the request.
+ */
+export interface WebhookVerifier {
+  /** What `sbx webhook add --verify` calls it: "github". */
+  readonly id: string
+  /** For people: "GitHub". */
+  readonly name: string
+  /** What to do there with the address and the secret, in a sentence or two. */
+  readonly setup: string
+  /** Who makes the secret: "service" for one that gives its own. Default "sbx". */
+  readonly secretFrom?: "sbx" | "service"
+  /** A secret in the form the service takes. Default: 32 random bytes as base64url. */
+  readonly newSecret?: () => string
+  /** The webhook may name the header (`--header`). */
+  readonly takesHeader?: boolean
+  readonly verify: (request: WebhookRequest) => WebhookVerdict | Promise<WebhookVerdict>
+}
+
 export interface SandboxPlugin {
   /** Unique within a profile; also names the plugin's guest steps and state. */
   readonly id: string
@@ -876,6 +925,9 @@ export interface SandboxPlugin {
   /** `sbx doctor`: is everything this plugin needs in place? */
   readonly doctor?: (ctx: ProfileContext) => Awaitable<ReadonlyArray<Finding>>
   readonly commands?: ReadonlyArray<PluginCommand>
+  /** Services whose requests the profile's webhooks can be given, for a profile that has the
+   * webhooks plugin. A field, as `commands` is: the control plane reads it as a request arrives. */
+  readonly webhookVerifiers?: ReadonlyArray<WebhookVerifier>
 
   /** Layers for the sandbox image (built once, then reused by every sandbox of the profile). */
   readonly image?: (ctx: ProfileContext) => ReadonlyArray<ImageStep>

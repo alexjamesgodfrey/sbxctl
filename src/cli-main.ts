@@ -3468,7 +3468,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     }
     case "webhook": {
       const { runWebhookCommand } = await import("./control/webhook-commands.ts")
+      const { webhookVerifiersOf } = await import("./plugins/webhooks/index.ts")
       return runWebhookCommand({
+        verifiers: webhookVerifiersOf(root.profile(profileName).plugins),
         prog,
         profile: profileName,
         rest,

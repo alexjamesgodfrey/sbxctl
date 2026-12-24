@@ -45,7 +45,8 @@ section). One that is awake at its time is left as it is. A wake that fails is t
 
 "When a pull request is opened, wake review and look at it" is a webhook: an address on the control
 plane that a service (GitHub, Stripe, a script) sends to. It needs a profile used through a control
-plane; elsewhere `sbx webhook` says so.
+plane, with `webhooks.enabled` on (off unless set, and an admin's to set: `sbx profile set PROFILE
+webhooks.enabled true`, only when the person asks); without either `sbx webhook` says so.
 
 ```sh
 sbx webhook add review --wake api --verify github --event pull_request.opened \
@@ -62,14 +63,17 @@ awake while it runs. One sandbox does one at a time, in the order they came. Eve
 the person who made the webhook, and nothing is once they are off the team.
 
 The answer has the `url` and, once, the `secret`. Give both to the service, or to the person when
-the service is theirs to set up, and write the secret nowhere else. `--verify` is how it signs:
+the service is theirs to set up, and write the secret nowhere else. `--verify` says which service
+it is, and so how a request is checked (`services` in `sbx webhook ls --json` has them all, with what to
+do at each, and those the profile's own plugins add):
 
 | `--verify` | for | the secret |
 | --- | --- | --- |
 | `github` | GitHub: content type `application/json` | sbx's |
 | `stripe`, `slack` | Stripe; Slack events | the service's: `--secret-stdin` |
+| `linear` | Linear | the service's: `--secret-stdin` |
 | `standard` | Standard Webhooks: Svix, Clerk | the service's: `--secret-stdin` |
-| `hmac` | HMAC-SHA256 of the body in `--header` (`Linear-Signature`) | either |
+| `hmac` | HMAC-SHA256 of the body in `--header` (`X-Acme-Signature`) | either |
 | `token` | anything that can send a header: `Authorization: Bearer SECRET`, `X-Sbx-Token`, or `--header` (`X-Gitlab-Token`) | sbx's |
 
 For a service that shows its secret only once it has the address: `sbx webhook add` first, then

@@ -14,6 +14,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 - [Capabilities and `requires`](#capabilities-and-requires)
 - [Plugin state](#plugin-state)
 - [Plugin commands](#plugin-commands)
+- [Checking a service's webhooks](#checking-a-services-webhooks)
 - [Walk-through: the dotfiles plugin](#walk-through-the-dotfiles-plugin)
 - [Using a plugin](#using-a-plugin)
 - [Testing a plugin](#testing-a-plugin)
@@ -113,6 +114,7 @@ plain value, a Promise or an Effect (`Effect<A, unknown, never>`): sbxctl runs w
 | `preflight` | `ProfileContext` | nothing | Before a new sandbox is created: throw if the plugin can't do its part (missing credentials, say), so nothing is left half-made. |
 | `doctor` | `ProfileContext` | `Finding[]` | `sbx doctor`: is everything this plugin needs in place? A finding is `{ level: "ok" \| "fix" \| "info", label, fix? }`; any `fix` makes the profile not ready, and its `fix` text says what to do. |
 | `commands` | | `PluginCommand[]` (a field, not a hook) | Subcommands added to the CLI. See [Plugin commands](#plugin-commands). |
+| `webhookVerifiers` | | `WebhookVerifier[]` (a field, not a hook) | Services whose [webhooks](../README.md#webhooks) the profile can take. See [Checking a service's webhooks](#checking-a-services-webhooks). |
 | `image` | `ProfileContext` | `ImageStep[]` | Layers for the sandbox image. |
 | `startFrom` | `ProfileContext`, `ImageSpec` | `ImageSpec` | Change what a new sandbox starts from. It is given the profile's image (sbxctl's base and every plugin's layers) and returns it with another `base`, or with `prebuilt`, an image the provider already has, and only the steps that image lacks. Asked for every new sandbox and by `sbx plan`: it changes nothing. The `image` plugin is the one that has it. |
 | `sandbox` | `SandboxContext` | `Partial<SandboxSpec>` | Environment, egress rules, sidecars and runtime of the sandbox. |
@@ -907,6 +909,51 @@ always the right one, and a secret a plugin stores is stored with it. Three thin
 
 A command is about a sandbox when its first argument names one of the profile's (`sbx ssh api`): it
 then runs on that sandbox's provider without being told.
+
+## Checking a service's webhooks
+
+[Webhooks](../README.md#webhooks) arrive at the control plane, which keeps them, answers, and does what
+they ask as whoever made them. A plugin adds one thing: how a service shows that a request is its own.
+Most sign the body with HMAC-SHA256, which `hmacVerifier` does:
+
+```ts
+import { defineConfig, hmacVerifier, modal, webhooks } from "sbxctl"
+
+const acme = hmacVerifier({
+  id: "acme",                       // sbx webhook add NAME --verify acme ...
+  name: "Acme",
+  setup: "In Acme: Settings, Hooks. Paste the address and the secret.",
+  header: "X-Acme-Signature",
+  prefix: "v1=",
+  event: ({ headers }) => headers.get("x-acme-event") ?? undefined,
+  delivery: ({ headers }) => headers.get("x-acme-delivery") ?? undefined,
+})
+
+export default defineConfig({
+  profiles: {
+    work: { provider: modal({ profile: "acme" }), plugins: [webhooks({ verifiers: [acme] })] },
+  },
+})
+```
+
+A plugin you share, also one named in `config.toml` (`[profiles.work.plugins.acme] source = "..."`), brings
+it as a field: `webhookVerifiers: [acme]`. The profile still needs webhooks on (`webhooks()`, or `[webhooks]
+enabled = true`): a plugin that brings a service does not turn them on. Two plugins that bring the same
+`id` are refused; one given to `webhooks()` takes a built-in's place.
+
+For any other scheme write the `WebhookVerifier` itself. `verify` gets the `secret`, the `headers`, the
+`raw` body (what a signature is over), the same `body` parsed, and `now`, and says:
+
+| | |
+| --- | --- |
+| `{ ok: false, why }` | refused, 401. `why` is shown to whoever sent it: nothing secret |
+| `{ ok: true, event?, delivery? }` | the service's. `delivery` is what makes one sent twice acted on once: leave it out only when the service has none |
+| `{ ok: true, reply }` | answered with `reply`, and nothing done: a hello, or a question asked once |
+
+It runs on the control plane for a request from anyone on the internet. Look at nothing in the body before
+the signature is right, compare with `sameSecret(given, right)` and never `===`, refuse an old one when the
+time is signed, and do nothing else: no request, no write. One that throws refuses, and what it threw is
+only in the control plane's log.
 
 ## Walk-through: the dotfiles plugin
 

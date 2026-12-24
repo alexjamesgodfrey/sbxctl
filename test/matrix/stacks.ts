@@ -237,16 +237,20 @@ export const STACKS: ReadonlyArray<Stack> = [
   {
     id: "team",
     name: "team",
-    about: "what a team's control plane adds: sessions, telemetry, the board, T3 links and S3 Code",
+    about: "what a team's control plane adds: sessions, telemetry, webhooks, the board, T3 links and S3 Code",
     plugins: () => [
       P.t3({ version: S3_T3_VERSION }),
       P.sessions({ stores: () => [] }),
       P.telemetry(),
+      P.webhooks(),
       P.board(),
       P.t3Link(),
       P.s3Connect({ relayUrl: "https://relay.example.com" }),
     ],
-    quiet: { t3Link: "a client: it links people's T3 Code to the sandbox's T3 server when the sandbox is ready, nothing inside the sandbox" },
+    quiet: {
+      t3Link: "a client: it links people's T3 Code to the sandbox's T3 server when the sandbox is ready, nothing inside the sandbox",
+      webhooks: "at the control plane: it says which services' webhooks the profile takes, nothing inside the sandbox",
+    },
   },
   {
     id: "mismatched",
