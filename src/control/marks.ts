@@ -56,6 +56,7 @@ export const marks: Record<string, Mark> = {
   knowledge: symbol("Knowledge", "book-open"),
   sessions: symbol("Sessions", "messages-square"),
   telemetry: symbol("Telemetry", "activity"),
+  webhooks: symbol("Webhooks", "webhook"),
   base: symbol("Base", "box"),
   guest: symbol("Guest", "server"),
 }

@@ -286,6 +286,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "telemetry.interval_seconds": "how often the in-sandbox telemetry daemon samples and reports (minimum 5)",
   "telemetry.retention_hours": "hours to retain historical telemetry samples in the control plane database (0 keeps forever)",
 
+  "webhooks.enabled": "take webhooks at the control plane (`sbx webhook`): a service's signed request wakes a sandbox, or starts a run of [endpoint], as whoever made the webhook. Off: none can be made, and what arrives for one made before is refused",
+
   "plugins.<name>": "an external plugin package loaded from a source link (git URL, GitHub owner/repo, npm package, tarball URL, or local directory shipping sbx-plugin.toml): [profiles.P.plugins.NAME] with source (and optional enabled, path, export, options), or shorthand NAME = \"SOURCE\" / false. Manage with `sbx plugin add|ls|update|rm`",
 
   "plugin_policy.enabled": "whether external plugins ([plugins.*]) are enabled for this profile; false disables every external plugin without fetching or running them. Lockable via `locked = [\"plugin_policy.enabled\"]` or `locked = [\"plugin_policy.*\"]`",
@@ -372,6 +374,7 @@ export const BOOLEAN_SETTINGS: ReadonlySet<string> = new Set([
   "schedule.keep_failed",
   "sleep.enabled",
   "telemetry.enabled",
+  "webhooks.enabled",
   "plugin_policy.enabled",
 ])
 

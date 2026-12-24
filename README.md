@@ -140,6 +140,7 @@ The built-in ones:
 | start | core | [a command the sandbox runs by itself](#a-start-command) on every wake, how it ended, and what it left: with a wake schedule, a job | `[start] command`, `timeout_minutes` | `start({ command, timeoutMinutes, store })` | |
 | sleep | core | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
 | telemetry | tool | hardware usage (CPU, memory, disk, power, network) and agents' status by the Program Status Protocol (OSC 7501, `sbx psp` inside), sampled by the sandbox's own `sbx daemon` and reported to the control plane database (PostgreSQL or SQLite) | `[telemetry] enabled = true`, `interval_seconds`, `retention_hours` | `telemetry({…})` | |
+| webhooks | core | [webhooks](#webhooks) at the control plane: a service's signed request wakes a sandbox or starts a run | `[webhooks] enabled = true` | `webhooks({ verifiers })` | nothing |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
 is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.
@@ -1313,7 +1314,8 @@ setup`, and it runs as `owner`.
 
 What a [schedule](#scheduled-wakes) does at a time, a webhook does when something happened: a push, a
 paid invoice, a build that ended. It is an address on the [control plane](#a-control-plane) that a
-service sends to.
+service sends to. They are off until a profile (or the team, for every profile) turns them on: `[webhooks]
+enabled = true`, or `webhooks()` in a config that is code.
 
 ```sh
 sbx webhook add deploy --wake api --verify github --event push --command './deploy.sh "$SBX_INPUT"'
@@ -1338,18 +1340,18 @@ profile's [endpoint](#a-sandbox-for-each-request) as its input, within its limit
 once they are off the team, or the profile is closed to them, it does nothing. Others do not see it.
 An admin sees every one, and can pause or remove it, but not change what it does as someone else.
 
-**How a request is checked.** `--verify` is how the service signs: `github`, `stripe`, `slack`,
-`standard` ([Standard Webhooks](https://www.standardwebhooks.com): Svix, Clerk), `hmac` (HMAC-SHA256 of
-the body in `--header`: Linear) or `token` (the default: the secret itself in `Authorization: Bearer`,
-`X-Sbx-Token` or `--header`). Stripe's, Slack's and Standard Webhooks' requests are refused when more
-than five minutes old. A service with a secret of its own gives it with `--secret-stdin`. Requests are
-256 KiB at most.
+**How a request is checked.** `--verify` says which service it is from: `github`, `linear`, `stripe`,
+`slack`, `standard` ([Standard Webhooks](https://www.standardwebhooks.com): Svix, Clerk), `hmac` (HMAC-SHA256
+of the body in `--header`) or `token` (the default: the secret itself in `Authorization: Bearer`,
+`X-Sbx-Token` or `--header`). Linear's, Stripe's, Slack's and Standard Webhooks' requests are refused when
+more than five minutes old. A service with a secret of its own gives it with `--secret-stdin`. A plugin
+can add [another service](docs/plugins.md#checking-a-services-webhooks). Requests are 256 KiB at most.
 
 | answer | when |
 | --- | --- |
 | 202 | written down, and done next |
 | 200 | nothing to do: the same delivery again, an event it does not take, GitHub's ping, Slack's challenge |
-| 401, 403, 404 | the signature is wrong; it is paused; there is no such webhook |
+| 401, 403, 404 | the signature is wrong; it is paused, or webhooks are off in the profile; there is no such webhook |
 | 429 | 100 requests are waiting for it already |
 
 Webhooks and the last 200 deliveries of each (two weeks) are in `webhooks.sqlite` in the control
@@ -2843,7 +2845,7 @@ src/core/state.ts       sandbox state (SQLite);  shared.ts  sharing it through a
 src/core/secrets.ts     the secret provider contract;  src/secrets/  aws, 1password
 src/core/state-provider.ts  the state provider contract;  src/state/  aws (DynamoDB), cloudflare (D1)
 src/core/wake.ts        scheduled wakes: a cron line, a single time, and when one is due
-src/control/webhooks.ts webhooks: what arrives, and what is done about it (webhook-verify.ts: how each service signs; webhook-commands.ts: `sbx webhook`)
+src/control/webhooks.ts webhooks: what arrives, and what is done about it (webhook-commands.ts: `sbx webhook`; src/plugins/webhooks: how each service is checked)
 src/core/cron-provider.ts   the cron provider contract;  src/cron/  modal (a function on a schedule)
 src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox
 src/providers/          modal, exe, nitro, docker

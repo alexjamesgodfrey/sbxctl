@@ -6,12 +6,15 @@
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { createHmac } from "node:crypto"
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { oidc } from "../src/auth/oidc.ts"
 import { serve } from "../src/control/server.ts"
-import { verifyWebhook, type Scheme } from "../src/control/webhook-verify.ts"
+import { hmacVerifier, webhooks, webhookVerifiersOf } from "../src/plugins/webhooks/index.ts"
+import { VERIFIERS } from "../src/plugins/webhooks/verifiers.ts"
+import type { SandboxPlugin, WebhookVerifier } from "../src/core/plugin.ts"
+import { preloadTomlPlugins, tomlRoot } from "../src/core/toml.ts"
 import { MAX_WEBHOOK_BYTES, openWebhooks, wants, webhookWorker, type Webhook, type WebhookActor } from "../src/control/webhooks.ts"
 import { rootFromInput } from "../src/core/config.ts"
 import { Store } from "../src/core/state.ts"
@@ -38,75 +41,126 @@ const until = async <A>(look: () => A | Promise<A>, what: string, ms = 8_000): P
 // ---------------------------------------------------------------- the schemes
 
 describe("a request is checked as its service signs", () => {
-  const check = (scheme: Scheme, secret: string, raw: string, headers: Record<string, string>, more: { header?: string; now?: number } = {}) => {
+  const check = async (id: string, secret: string, raw: string, headers: Record<string, string>, more: { header?: string; now?: number } = {}) => {
     let body: unknown = raw
     try {
       body = JSON.parse(raw)
     } catch {}
-    return verifyWebhook({ scheme, header: more.header ?? "", secret, headers: new Headers(headers), raw: Buffer.from(raw), body, now: more.now ?? Date.now() })
+    return VERIFIERS.find((one) => one.id === id)!.verify({ header: more.header ?? "", secret, headers: new Headers(headers), raw: Buffer.from(raw), body, now: more.now ?? Date.now() })
   }
 
-  test("GitHub, by its own documentation's example", () => {
+  test("GitHub, by its own documentation's example", async () => {
     const headers = { "x-hub-signature-256": "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17", "x-github-event": "push", "x-github-delivery": "guid-1" }
     const secret = "It's a Secret to Everybody"
-    expect(check("github", secret, "Hello, World!", headers)).toEqual({ ok: true, event: "push", delivery: "guid-1" })
-    expect(check("github", secret, "Hello, World?", headers).ok).toBe(false)
-    expect(check("github", "another", "Hello, World!", headers).ok).toBe(false)
-    expect(check("github", secret, "Hello, World!", { "x-github-event": "push" }).ok).toBe(false)
+    expect(await check("github", secret, "Hello, World!", headers)).toEqual({ ok: true, event: "push", delivery: "guid-1" })
+    expect((await check("github", secret, "Hello, World?", headers)).ok).toBe(false)
+    expect((await check("github", "another", "Hello, World!", headers)).ok).toBe(false)
+    expect((await check("github", secret, "Hello, World!", { "x-github-event": "push" })).ok).toBe(false)
   })
 
-  test("Slack, by its own documentation's example, and not an old request", () => {
+  test("Slack, by its own documentation's example, and not an old request", async () => {
     const raw =
       "token=xyzz0WbapA4vBCDEFasx0q6G&team_id=T1DC2JH3J&team_domain=testteamnow&channel_id=G8PSS9T3V&channel_name=foobar&user_id=U2CERLKJA&user_name=roadrunner&command=%2Fwebhook-collect&text=&response_url=https%3A%2F%2Fhooks.slack.com%2Fcommands%2FT1DC2JH3J%2F397700885554%2F96rGlfmibIGlgcZRskXaIFfN&trigger_id=398738663015.47445629121.803a0bc887a14d10d2c447fce8b6703c"
     const headers = { "x-slack-request-timestamp": "1531420618", "x-slack-signature": "v0=a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503" }
     const secret = "8f742231b10e8888abcd99yyyzzz85a5"
-    expect(check("slack", secret, raw, headers, { now: 1531420618_000 }).ok).toBe(true)
-    expect(check("slack", secret, raw, headers, { now: 1531420618_000 + 301_000 })).toMatchObject({ ok: false, why: expect.stringContaining("timestamp") })
+    expect((await check("slack", secret, raw, headers, { now: 1531420618_000 })).ok).toBe(true)
+    expect(await check("slack", secret, raw, headers, { now: 1531420618_000 + 301_000 })).toMatchObject({ ok: false, why: expect.stringContaining("timestamp") })
   })
 
-  test("Standard Webhooks, by its specification's example, also by Svix's header names", () => {
+  test("Standard Webhooks, by its specification's example, also by Svix's header names", async () => {
     const raw = '{"test": 2432232314}'
     const secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
     const signature = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
     for (const prefix of ["webhook", "svix"]) {
       const headers = { [`${prefix}-id`]: "msg_p5jXN8AQM9LWM0D4loKWxJek", [`${prefix}-timestamp`]: "1614265330", [`${prefix}-signature`]: `v1,bm90aGluZw== ${signature}` }
-      expect(check("standard", secret, raw, headers, { now: 1614265330_000 })).toEqual({ ok: true, event: "", delivery: "msg_p5jXN8AQM9LWM0D4loKWxJek" })
-      expect(check("standard", secret, raw, headers).ok).toBe(false)
+      expect(await check("standard", secret, raw, headers, { now: 1614265330_000 })).toEqual({ ok: true, event: "", delivery: "msg_p5jXN8AQM9LWM0D4loKWxJek" })
+      expect((await check("standard", secret, raw, headers)).ok).toBe(false)
     }
   })
 
-  test("Stripe: any of its signatures, over the time and the body", () => {
+  test("Stripe: any of its signatures, over the time and the body", async () => {
     const raw = '{"id":"evt_1","type":"invoice.paid"}'
     const at = Math.floor(Date.now() / 1000)
     const good = createHmac("sha256", "whsec_stripe_secret").update(`${at}.${raw}`).digest("hex")
-    expect(check("stripe", "whsec_stripe_secret", raw, { "stripe-signature": `t=${at},v1=${"0".repeat(64)},v1=${good},v0=x` })).toEqual({ ok: true, event: "invoice.paid", delivery: "evt_1" })
+    expect(await check("stripe", "whsec_stripe_secret", raw, { "stripe-signature": `t=${at},v1=${"0".repeat(64)},v1=${good},v0=x` })).toEqual({ ok: true, event: "invoice.paid", delivery: "evt_1" })
     // The time is signed too: a newer one does not make an old request new.
-    expect(check("stripe", "whsec_stripe_secret", raw, { "stripe-signature": `t=${at + 1},v1=${good}` }).ok).toBe(false)
+    expect((await check("stripe", "whsec_stripe_secret", raw, { "stripe-signature": `t=${at + 1},v1=${good}` })).ok).toBe(false)
   })
 
-  test("a token, in the usual headers or in one of the service's own", () => {
-    expect(check("token", "s3cret-s3cret-s3cret", "{}", { authorization: "Bearer s3cret-s3cret-s3cret" }).ok).toBe(true)
-    expect(check("token", "s3cret-s3cret-s3cret", '{"event":"built"}', { "x-sbx-token": "s3cret-s3cret-s3cret", "idempotency-key": "k" })).toEqual({ ok: true, event: "built", delivery: "k" })
-    expect(check("token", "s3cret-s3cret-s3cret", "{}", { "x-gitlab-token": "s3cret-s3cret-s3cret", "x-gitlab-event": "Push Hook" }, { header: "X-Gitlab-Token" })).toMatchObject({ ok: true, event: "Push Hook" })
+  test("a token, in the usual headers or in one of the service's own", async () => {
+    expect((await check("token", "s3cret-s3cret-s3cret", "{}", { authorization: "Bearer s3cret-s3cret-s3cret" })).ok).toBe(true)
+    expect(await check("token", "s3cret-s3cret-s3cret", '{"event":"built"}', { "x-sbx-token": "s3cret-s3cret-s3cret", "idempotency-key": "k" })).toEqual({ ok: true, event: "built", delivery: "k" })
+    expect(await check("token", "s3cret-s3cret-s3cret", "{}", { "x-gitlab-token": "s3cret-s3cret-s3cret", "x-gitlab-event": "Push Hook" }, { header: "X-Gitlab-Token" })).toMatchObject({ ok: true, event: "Push Hook" })
     // With a header of its own, only there.
-    expect(check("token", "s3cret-s3cret-s3cret", "{}", { authorization: "Bearer s3cret-s3cret-s3cret" }, { header: "X-Gitlab-Token" }).ok).toBe(false)
-    for (const given of ["", "Bearer ", "Bearer s3cret", "Bearer s3cret-s3cret-s3creT"]) expect(check("token", "s3cret-s3cret-s3cret", "{}", { authorization: given }).ok, given).toBe(false)
+    expect((await check("token", "s3cret-s3cret-s3cret", "{}", { authorization: "Bearer s3cret-s3cret-s3cret" }, { header: "X-Gitlab-Token" })).ok).toBe(false)
+    for (const given of ["", "Bearer ", "Bearer s3cret", "Bearer s3cret-s3cret-s3creT"]) expect((await check("token", "s3cret-s3cret-s3cret", "{}", { authorization: given })).ok, given).toBe(false)
   })
 
-  test("an HMAC of the body in a header, in hex or base64", () => {
+  test("an HMAC of the body in a header, in hex or base64", async () => {
     const mac = createHmac("sha256", "linear-secret-linear").update('{"type":"Issue"}')
     const digest = mac.digest()
     for (const given of [digest.toString("hex"), `sha256=${digest.toString("hex")}`, digest.toString("base64")]) {
-      expect(check("hmac", "linear-secret-linear", '{"type":"Issue"}', { "linear-signature": given }, { header: "Linear-Signature" }), given).toMatchObject({ ok: true, event: "Issue" })
+      expect(await check("hmac", "linear-secret-linear", '{"type":"Issue"}', { "linear-signature": given }, { header: "Linear-Signature" }), given).toMatchObject({ ok: true, event: "Issue" })
     }
-    expect(check("hmac", "linear-secret-linear", '{"type":"issue"}', { "linear-signature": digest.toString("hex") }, { header: "Linear-Signature" }).ok).toBe(false)
+    expect((await check("hmac", "linear-secret-linear", '{"type":"issue"}', { "linear-signature": digest.toString("hex") }, { header: "Linear-Signature" })).ok).toBe(false)
   })
 
-  test("an event's name is all of its kind, or that one", () => {
+  test("Linear: the body, whose own time is recent", async () => {
+    const signed = (raw: string) => ({ "linear-signature": createHmac("sha256", "lin_wh_secret_of_linear").update(raw).digest("hex"), "linear-event": "Issue", "linear-delivery": "d-1" })
+    const now = Date.now()
+    const raw = JSON.stringify({ action: "create", type: "Issue", webhookTimestamp: now })
+    expect(await check("linear", "lin_wh_secret_of_linear", raw, signed(raw))).toEqual({ ok: true, event: "Issue.create", delivery: "d-1" })
+    for (const old of [JSON.stringify({ action: "create", webhookTimestamp: now - 600_000 }), "{}"]) expect(await check("linear", "lin_wh_secret_of_linear", old, signed(old))).toMatchObject({ ok: false, why: expect.stringContaining("timestamp") })
+    expect((await check("linear", "another", raw, signed(raw))).ok).toBe(false)
+  })
+
+  test("an event's name is all of its kind, or that one", async () => {
     expect(wants([], "anything")).toBe(true)
     expect(wants(["pull_request"], "pull_request.opened")).toBe(true)
     expect(wants(["pull_request.opened"], "pull_request.closed")).toBe(false)
     expect(wants(["pull"], "pull_request")).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------- the plugin
+
+describe("the plugin", () => {
+  const acme = hmacVerifier({ id: "acme", name: "Acme", header: "X-Acme" })
+
+  test("a profile takes webhooks from the built-in services, those given to it, and those its other plugins bring", () => {
+    const ids = (plugins: SandboxPlugin[]) => webhookVerifiersOf(plugins)?.map((one) => one.id)
+    const builtIn = VERIFIERS.map((one) => one.id)
+    expect(ids([webhooks()])).toEqual(builtIn)
+    expect(ids([webhooks({ verifiers: [acme] })])).toEqual([...builtIn, "acme"])
+    expect(ids([{ id: "p", kind: "tool", webhookVerifiers: [acme] }, webhooks()])).toEqual(["acme", ...builtIn])
+    // A plugin that brings one does not turn them on.
+    expect(ids([{ id: "p", kind: "tool", webhookVerifiers: [acme] }])).toBeUndefined()
+    // One's own in place of a built-in; two of one name from two plugins are refused.
+    const mine = { ...acme, id: "github" }
+    expect(webhookVerifiersOf([webhooks({ verifiers: [mine] })])!.filter((one) => one.id === "github")).toEqual([mine])
+    expect(() => ids([webhooks(), { id: "p", kind: "tool", webhookVerifiers: [mine] }])).toThrow('two plugins check webhooks from "github": webhooks and p')
+    expect(() => webhooks({ verifiers: [{ ...acme, id: "Not One" }] })).toThrow("a verifier's id")
+  })
+
+  test("in a config that is code, by what sbxctl exports", async () => {
+    const { defineConfig, hmacVerifier: exported, dockerLocal, webhooks: plugin } = await import("../src/index.ts")
+    const config = defineConfig({ profiles: { work: { provider: dockerLocal(), plugins: [plugin({ verifiers: [exported({ id: "acme", name: "Acme", header: "X-Acme" })] })] } } })
+    expect(webhookVerifiersOf(rootFromInput(join(TMP, "code.config.ts"), config).profile("work").plugins)!.map((one) => one.id)).toContain("acme")
+  })
+
+  test("in config.toml: off, on by webhooks.enabled, and a service from a plugin loaded by its source", async () => {
+    const dir = join(TMP, "toml")
+    mkdirSync(join(dir, "acme"), { recursive: true })
+    writeFileSync(join(dir, "acme", "sbx-plugin.toml"), 'id = "acme"\nversion = "1.0.0"\ndescription = "Acme"\nentry = "index.ts"\n')
+    writeFileSync(join(dir, "acme", "index.ts"), 'import { hmacVerifier, type SandboxPlugin } from "sbxctl"\nexport const acme = (): SandboxPlugin => ({ id: "acme", kind: "tool", webhookVerifiers: [hmacVerifier({ id: "acme", name: "Acme", header: "X-Acme" })] })\n')
+    const path = join(dir, "config.toml")
+    writeFileSync(path, `default_profile = "a"\n[defaults.modal]\nprofile = "m"\n[defaults.ssh]\nenabled = true\n[profiles.a]\n[profiles.b.webhooks]\nenabled = true\n[profiles.c.webhooks]\nenabled = true\n[profiles.c.plugins.acme]\nsource = ${JSON.stringify(join(dir, "acme"))}\n`)
+    await preloadTomlPlugins(path, { profile: "c" })
+    const root = tomlRoot(path)
+    const ids = (name: string) => webhookVerifiersOf(root.profile(name).plugins)?.map((one) => one.id)
+    expect(ids("a")).toBeUndefined()
+    expect(ids("b")).toEqual(VERIFIERS.map((one) => one.id))
+    expect(ids("c")).toContain("acme")
   })
 })
 
@@ -241,17 +295,18 @@ describe("the control plane", () => {
   })
   let worlds = 0
 
-  const world = async (exec: ExecScript = defaultExec) => {
-    const dir = join(TMP, `world-${++worlds}`)
+  const world = async (exec: ExecScript = defaultExec, plugins: ReadonlyArray<SandboxPlugin> = [webhooks()], again?: string) => {
+    const dir = again ?? join(TMP, `world-${++worlds}`)
     const provider = fakeProvider({ exec })
     const people = peopleOf({ ada: { admin: true }, bo: {}, cy: {} })
     const auth = oidc({ issuer: issuer.origin, clientId: "sbx", people })
-    const profile = { provider: provider.definition, auth }
+    const profile = { provider: provider.definition, auth, plugins }
     const root = rootFromInput(join(dir, "sbxctl.config.ts"), {
       defaultProfile: "team",
       profiles: {
         team: { ...profile, state: fileState({ path: join(dir, "team.db") }), endpoint: { command: "echo hi", concurrency: 1, retentionDays: 1, timeoutMinutes: 5, outputs: [], submitters: [], maxInputBytes: 65536 } },
         plain: { ...profile, state: fileState({ path: join(dir, "plain.db") }) },
+        off: { ...profile, plugins: [], state: fileState({ path: join(dir, "off.db") }) },
       },
     })
     const store = new Store(join(dir, "store.db"))
@@ -276,7 +331,7 @@ describe("the control plane", () => {
     const deliveries = async (who: string, name: string) => (await api(who, "GET", `/v1/profiles/team/webhooks/${name}/deliveries`)).body.deliveries as any[]
     const over = (who: string, name: string) => until(async () => ((all) => (all.length && all.every((one) => !["queued", "running"].includes(one.status)) ? all : null))(await deliveries(who, name)), `${name}'s deliveries`)
     const statusOf = async (sandbox: string) => ((await sbx("ada", "ls", "--json")).document.sandboxes as any[]).find((one) => one.name === sandbox)?.status
-    return { provider, base, api, sbx, make, github, deliveries, over, statusOf, said, people }
+    return { dir, provider, base, api, sbx, make, github, deliveries, over, statusOf, said, people }
   }
 
   const asleep = async (w: Awaited<ReturnType<typeof world>>, name = "api") => {
@@ -418,6 +473,54 @@ describe("the control plane", () => {
     expect(await w.statusOf("api")).toBeUndefined()
   })
 
+  test("off unless the profile has the plugin: none can be made, and what was made before is refused, but can be taken away", async () => {
+    const w = await world()
+    const off = await w.api("ada", "GET", "/v1/profiles/off/webhooks")
+    expect(off.body).toEqual({ profile: "off", on: false, services: [], webhooks: [] })
+    const refused = await w.api("ada", "POST", "/v1/profiles/off/webhooks", { name: "x", run: true })
+    expect(refused.status).toBe(400)
+    expect(refused.body.error).toContain("webhooks.enabled")
+
+    await asleep(w)
+    const { webhook, secret } = await w.make("ada", { name: "deploy", wake: "api", verify: "github" })
+    // Turned off: the control plane as it is after that.
+    for (const stop of stops.splice(0)) await stop()
+    const after = await world(defaultExec, [], w.dir)
+    const url = after.base + new URL(webhook.url).pathname
+    expect((await after.github(url, secret, "push", {})).status).toBe(403)
+    expect(await after.deliveries("ada", "deploy")).toEqual([])
+    expect((await after.api("ada", "POST", "/v1/profiles/team/webhooks/deploy/test", {})).status).toBe(400)
+    expect((await after.api("ada", "GET", "/v1/profiles/team/webhooks")).body).toMatchObject({ on: false, webhooks: [{ name: "deploy" }] })
+    expect((await after.api("ada", "DELETE", "/v1/profiles/team/webhooks/deploy")).status).toBe(200)
+  })
+
+  test("another plugin brings a service of its own; one that throws, or says less than yes, is a no", async () => {
+    const acme = hmacVerifier({ id: "acme", name: "Acme", header: "X-Acme-Signature", prefix: "v1=", event: ({ body }) => (body as { kind: string }).kind, delivery: ({ headers }) => headers.get("x-acme-id") ?? undefined })
+    const said = (id: string, verify: WebhookVerifier["verify"]): WebhookVerifier => ({ id, name: id, setup: "", verify })
+    const other: SandboxPlugin = { id: "acme", kind: "tool", webhookVerifiers: [acme, said("throws", () => { throw new Error("the secret is hunter2") }), said("vague", () => ({ ok: 1 }) as never), said("odd", async () => ({ ok: true, event: "a\nb", reply: undefined }))] }
+    const w = await world(defaultExec, [webhooks(), other])
+    await asleep(w)
+    expect((await w.api("ada", "GET", "/v1/profiles/team/webhooks")).body.services.map((one: { id: string }) => one.id)).toEqual([...VERIFIERS.map((one) => one.id), "acme", "throws", "vague", "odd"])
+    const { webhook, secret } = await w.make("ada", { name: "acme", wake: "api", verify: "acme", event: ["built"] })
+    const raw = '{"kind":"built"}'
+    const send = (key: string) => fetch(webhook.url, { method: "POST", body: raw, headers: { "x-acme-id": "1", "x-acme-signature": `v1=${createHmac("sha256", key).update(raw).digest("hex")}` } })
+    expect((await send("wrong")).status).toBe(401)
+    expect((await send(secret)).status).toBe(202)
+    expect((await send(secret)).status).toBe(200)
+    expect((await w.over("ada", "acme"))[0]).toMatchObject({ event: "built", status: "succeeded" })
+    for (const id of ["throws", "vague"]) {
+      const made = await w.make("ada", { name: id, wake: "api", verify: id })
+      const answer = await fetch(made.webhook.url, { method: "POST", body: "{}" })
+      expect(answer.status, id).toBe(401)
+      expect(await answer.text()).not.toContain("hunter2")
+      expect(await w.deliveries("ada", id)).toEqual([])
+    }
+    expect(w.said.join()).toContain("hunter2")
+    const odd = await w.make("ada", { name: "odd", wake: "api", verify: "odd" })
+    expect((await fetch(odd.webhook.url, { method: "POST", body: "{}" })).status).toBe(202)
+    expect((await w.over("ada", "odd"))[0].event).toBe("a b")
+  })
+
   test("the command line says what is wrong with what it is given", async () => {
     const w = await world()
     await asleep(w)
@@ -427,7 +530,7 @@ describe("the control plane", () => {
       [["add", "Bad Name", "--wake", "api"], "is not a webhook's name"],
       [["add", "x", "--wake", "nope"], "no sandbox named nope"],
       [["add", "x", "--wake", "api", "--verify", "md5"], "--verify is one of"],
-      [["add", "x", "--wake", "api", "--verify", "github", "--header", "X-A"], "--header goes with"],
+      [["add", "x", "--wake", "api", "--verify", "github", "--header", "X-A"], "takes no --header"],
       [["add", "x", "--run", "--command", "id"], "--command goes with --wake"],
       [["add", "x", "--wake", "api", "--timeout-minutes", "90"], "1 to 60"],
       [["change", "nope", "--pause"], "no webhook of yours"],

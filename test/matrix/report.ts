@@ -66,7 +66,7 @@ const ACCENT: Record<string, string> = {
   claude: "#d97757", codex: "#d4d4d8", opencode: "#c4c4cc", antigravity: "#5b8def", t3: "#8b5cf6", rex: "#c084fc",
   tailscale: "#a1a1aa", models: "#e879f9", github: "#e4e4e7", aws: "#ff9900", docker: "#2496ed", lazyvim: "#57a143",
   sleep: "#93c5fd", mcp: "#d4d4d8", ssh: "#a3e635", browse: "#38bdf8", coauthors: "#f9a8d4", gateway: "#2dd4bf",
-  start: "#4ade80", sessions: "#c4b5fd", telemetry: "#fb7185", board: "#e4e4e7", s3: "#ff9900",
+  start: "#4ade80", sessions: "#c4b5fd", telemetry: "#fb7185", webhooks: "#f97316", board: "#e4e4e7", s3: "#ff9900",
 }
 const STEP_COLOR: Record<string, string> = {
   outcome: "#52525b", init: "#a78bfa", created: "#3b82f6", given: "#60a5fa", wrote: "#2dd4bf", slept: "#818cf8",

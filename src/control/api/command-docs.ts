@@ -383,8 +383,8 @@ const WEBHOOK_PARAMS = {
   run: "start a run of the profile's [endpoint] for each request, in a new sandbox (this or `wake`)",
   command: "with `wake`: a shell command run in the sandbox once it is awake, as `sbx run` runs one. The request is JSON in the file $SBX_INPUT: { webhook, delivery, event, receivedAt, headers, body }",
   timeoutMinutes: "how long the command may run, 1 to 60 (15)",
-  verify: "how the service signs: token (the default: the secret itself in Authorization: Bearer or X-Sbx-Token), github, standard (Standard Webhooks: Svix, Clerk), stripe, slack, hmac (HMAC-SHA256 of the body in a header: Linear)",
-  header: "for token and hmac: the header it is in (X-Gitlab-Token, Linear-Signature)",
+  verify: "which service it is from, which is how a request is checked: one of the `services` of `webhook ls` (token, the default: the secret itself in Authorization: Bearer or X-Sbx-Token; github, linear, standard for Svix and Clerk, stripe, slack, hmac; and what the profile's plugins add)",
+  header: "for a service that takes one (`takesHeader`: token, hmac): the header it is in (X-Gitlab-Token, X-Acme-Signature)",
   event: "only this event (`push`, `pull_request.opened`; `pull_request` is every one of its kind)",
 }
 
@@ -755,7 +755,18 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     title: "List webhooks",
     more: "Each with its address, what it does, and the last thing that arrived. Never a secret.",
     list: { items: "webhooks", key: ["name"], text: ["name", "sandbox", "owner", "verify", "action"] },
-    output: open({ profile: str("the profile"), webhooks: list(WEBHOOK, "its webhooks, by name") }, ["profile", "webhooks"]),
+    output: open(
+      {
+        profile: str("the profile"),
+        on: bool("false: webhooks are off in it (`webhooks.enabled`): none can be made, and what arrives is refused"),
+        services: list(
+          open({ id: str("what `verify` calls it"), name: str("its name"), setup: str("what to do there with the address and the secret"), secretFrom: str("who makes the secret", { enum: ["sbx", "service"] }), takesHeader: bool("`header` may name where it is") }, ["id", "name", "setup", "secretFrom", "takesHeader"]),
+          "the services it takes webhooks from",
+        ),
+        webhooks: list(WEBHOOK, "its webhooks, by name"),
+      },
+      ["profile", "on", "services", "webhooks"],
+    ),
   },
   "webhook add": {
     title: "Make a webhook",

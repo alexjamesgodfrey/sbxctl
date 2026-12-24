@@ -3,7 +3,7 @@
  * of a profile, by a request to this control plane. What a schedule (core/wake.ts) does at a time,
  * a webhook does when something happened.
  *
- *   POST /v1/hooks/<id>   signed with the webhook's secret, as the service signs (webhook-verify.ts)
+ *   POST /v1/hooks/<id>   signed with the webhook's secret, as the service signs (plugins/webhooks)
  *
  * A request that is what it says is written down before it is answered (202), and acted on after:
  * a wake takes longer than a service waits. It is done as the person who made the webhook, with
@@ -28,7 +28,7 @@ import { envOf } from "../core/context.ts"
 import { STATE_DIR } from "../core/host.ts"
 import type { CommandDone } from "./api/kit.ts"
 import { resolveSigningKey } from "./sandbox-token.ts"
-import { SCHEMES, verifyWebhook, type Scheme } from "./webhook-verify.ts"
+import type { WebhookVerdict, WebhookVerifier } from "../core/plugin.ts"
 
 /** The largest request a webhook takes. GitHub's for a pull request is about 30 KB. */
 export const MAX_WEBHOOK_BYTES = 256 * 1024
@@ -67,7 +67,8 @@ export interface Webhook {
   readonly sandbox: string
   readonly command: string
   readonly timeoutMinutes: number
-  readonly verify: Scheme
+  /** Which verifier checks what arrives (WebhookVerifier.id). */
+  readonly verify: string
   readonly header: string
   readonly events: ReadonlyArray<string>
   readonly enabled: boolean
@@ -114,8 +115,8 @@ const unseal = (kept: string, signingKey: string, id: string): string => {
   return Buffer.concat([cipher.update(raw.subarray(28)), cipher.final()]).toString("utf8")
 }
 
-/** A new secret, in the form the scheme's services take. */
-export const newSecret = (verify: Scheme): string => (verify === "standard" ? `whsec_${randomBytes(32).toString("base64")}` : randomBytes(32).toString("base64url"))
+/** A new secret, in the form the service takes. */
+export const newSecret = (verifier: WebhookVerifier): string => verifier.newSecret?.() ?? randomBytes(32).toString("base64url")
 
 const iso = (ms: number) => new Date(ms).toISOString()
 const hookOf = (row: HookRow): Webhook => {
@@ -337,13 +338,30 @@ export const wants = (events: ReadonlyArray<string>, event: string): boolean => 
 /** What the command finds in $SBX_INPUT. */
 export const inputFor = (hook: Pick<Webhook, "name">, delivery: string, event: string, receivedAt: number, headers: Record<string, string>, body: unknown) => ({ webhook: hook.name, delivery, event: event || null, receivedAt: iso(receivedAt), headers, body })
 
+const line = (value: unknown, max: number) => (typeof value === "string" ? value.replace(/\p{Cc}/gu, " ").trim().slice(0, max) : "")
 const answer = (status: number, body: Record<string, unknown>) => Response.json(body, { status, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } })
 
 /** One request to /v1/hooks/<id>. What it says of a webhook to someone without its secret: nothing. */
-export const receiveWebhook = async (hooks: Webhooks | undefined, id: string, request: Request, accepted: () => void, now: () => number = Date.now): Promise<Response> => {
+export const receiveWebhook = async (
+  hooks: Webhooks | undefined,
+  id: string,
+  request: Request,
+  /** The services a profile takes webhooks from; undefined: it takes none. */
+  verifiers: (profile: string) => ReadonlyArray<WebhookVerifier> | undefined,
+  say: (line: string) => void,
+  accepted: () => void,
+  now: () => number = Date.now,
+): Promise<Response> => {
   if (request.method !== "POST") return answer(405, { error: "a webhook takes POST only" })
   const hook = hooks?.byId(id)
   if (!hooks || !hook) return answer(404, { error: "there is no such webhook" })
+  const taken = verifiers(hook.profile)
+  if (!taken) return answer(403, { error: "webhooks are off here" })
+  const verifier = taken.find((one) => one.id === hook.verify)
+  if (!verifier) {
+    hooks.refused(hook.id, `no plugin of the profile checks requests from "${hook.verify}" any more`)
+    return answer(403, { error: "this webhook can't be checked here" })
+  }
   const raw = await readBody(request)
   if (!raw) return answer(413, { error: `a webhook takes ${MAX_WEBHOOK_BYTES} bytes at most` })
   let body: unknown
@@ -352,25 +370,33 @@ export const receiveWebhook = async (hooks: Webhooks | undefined, id: string, re
   } catch {
     return answer(400, { error: "the body is not UTF-8 text" })
   }
-  const seen = verifyWebhook({ scheme: hook.verify, header: hook.header, secret: hooks.secretOf(hook.id), headers: request.headers, raw, body, now: now() })
-  if (!seen.ok) {
-    hooks.refused(hook.id, seen.why)
-    return answer(401, { error: seen.why })
+  let seen: WebhookVerdict
+  try {
+    seen = await verifier.verify({ secret: hooks.secretOf(hook.id), header: hook.header, headers: request.headers, raw, body, now: now() })
+  } catch (cause) {
+    // What it threw may say something of the secret: that is for the log.
+    say(`webhook ${hook.name} in ${hook.profile}: ${hook.verify}'s check failed: ${cause instanceof Error ? cause.message : String(cause)}`)
+    seen = { ok: false, why: "the request could not be checked" }
   }
-  // Slack asks once, when the address is given to it, for a word back.
-  if (seen.challenge !== undefined) return answer(200, { challenge: seen.challenge })
+  // Only true is a yes: a plugin's word is not taken for more than it says.
+  if (seen.ok !== true) {
+    const why = line(seen.why, 400) || "refused"
+    hooks.refused(hook.id, why)
+    return answer(401, { error: why })
+  }
   if (!hook.enabled) return answer(403, { error: "this webhook is paused" })
-  if (seen.ping) return answer(200, { status: "pong" })
-  const key = seen.delivery ?? randomUUID()
-  if (!wants(hook.events, seen.event)) {
-    hooks.ignore(hook, key, seen.event, `it takes ${hook.events.join(", ")}`)
-    return answer(200, { status: "ignored", event: seen.event || null })
+  if (seen.reply) return answer(200, { ...seen.reply })
+  const event = line(seen.event, 200)
+  const key = line(seen.delivery, 200) || randomUUID()
+  if (!wants(hook.events, event)) {
+    hooks.ignore(hook, key, event, `it takes ${hook.events.join(", ")}`)
+    return answer(200, { status: "ignored", event: event || null })
   }
   const headers: Record<string, string> = {}
   request.headers.forEach((value, name) => {
     if (!WITHHELD.test(name) && name !== hook.header.toLowerCase()) headers[name] = value
   })
-  const kept = hooks.accept(hook, key, seen.event, JSON.stringify(inputFor(hook, key, seen.event, now(), headers, body)))
+  const kept = hooks.accept(hook, key, event, JSON.stringify(inputFor(hook, key, event, now(), headers, body)))
   if (kept === "full") return Response.json({ error: `${MAX_WAITING} requests are waiting for this webhook already: send it again later` }, { status: 429, headers: { "retry-after": "60" } })
   if (!kept.duplicate) accepted()
   return answer(kept.duplicate ? 200 : 202, { delivery: kept.id, status: kept.status, ...(kept.duplicate ? { duplicate: true } : {}) })
@@ -538,5 +564,3 @@ export const webhookWorker = (options: {
     },
   }
 }
-
-export { SCHEMES, type Scheme }
