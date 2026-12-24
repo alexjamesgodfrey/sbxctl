@@ -340,6 +340,21 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     }
   }
 
+  /** Whether the relay still holds a link. undefined: it could not say (an older relay, or no answer). */
+  const linkHeld = async (ctx: ProfileContext, environmentId: string, email: string): Promise<boolean | undefined> => {
+    const asked = relayCall(ctx, email, "GET", `/v1/client/environment-links/${encodeURIComponent(environmentId)}`).then(
+      (answer) => (typeof answer.linked === "boolean" ? answer.linked : undefined),
+      () => undefined,
+    )
+    // Every wake asks: a slow relay must not hold the wake up.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const slow = new Promise<undefined>((done) => {
+      timer = setTimeout(done, 5_000, undefined)
+      timer.unref?.()
+    })
+    return Promise.race([asked, slow]).finally(() => clearTimeout(timer))
+  }
+
   const updateWithRetry = async <A>(
     ctx: CommandContext,
     sandboxName: string,
@@ -367,9 +382,17 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     const email = emailOf(ctx) || (ctx.state.get() as Noted).email
     if (!email) return ctx.say(`s3: no S3 Connect account for ${account()}: [s3] accounts or a sign-in to the control plane names one`)
     // Once linked, the link lives in the snapshot across sleeps; avoid a guest exec on every wake
-    // when the maker, environment, and relay URL all still match.
+    // when the maker, environment, and relay URL all still match. The relay takes away the link of
+    // a sandbox unused for days, though, so ask it (one request, no guest exec) whether it still
+    // holds the link. The sandbox's server can't tell: freshly woken, it reports the link it had
+    // until its first relay call is refused. Not known (an older relay, a network error): as before.
     const recorded = ctx.state.get() as Noted
-    if (!ctx.sandbox.firstBoot && typeof recorded.environmentId === "string" && recorded.environmentId && recorded.email === email && recorded.relayUrl === relay) return
+    let relinkGone = false
+    if (!ctx.sandbox.firstBoot && typeof recorded.environmentId === "string" && recorded.environmentId && recorded.email === email && recorded.relayUrl === relay) {
+      if ((await linkHeld(ctx, recorded.environmentId, email)) !== false) return
+      ctx.say(`${ctx.sandbox.name}: S3 Connect unlinked it after it went unused; pairing it again`)
+      relinkGone = true
+    }
 
     const finishLinkFromRelay = async (): Promise<Record<string, unknown>> => {
       let challenge: unknown
@@ -385,8 +408,11 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
         if (!chal.ok) throw chal.err
         challenge = chal.value.challenge
       } else {
-        const state = await ask(instance, "state")
-        if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return { alreadyLinked: true }
+        // The relay said the link is gone: what the server still believes about it doesn't count.
+        if (!relinkGone) {
+          const state = await ask(instance, "state")
+          if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return { alreadyLinked: true }
+        }
         challenge = (await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", FLAGS)).challenge
       }
       const proof = await ask(instance, "proof", {
