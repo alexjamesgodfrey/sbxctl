@@ -706,6 +706,11 @@ _sbx_sync_ca_and_hosts() {
   _sbx_sync_proxy_env
 }
 
+_sbx_wait_agent() {
+  local n=150
+  while [ "$n" -gt 0 ] && _sbx_pid_alive "${_sbx_agent_pid:-}" && ! (exec 9<>"/dev/tcp/127.0.0.1/${SBX_AGENT_PORT:-19222}") 2>/dev/null; do n=$((n - 1)); sleep 0.02; done
+}
+
 _sbx_prewarm_t3() {
   local bin
   for bin in /usr/local/bin/t3 /usr/bin/t3 /opt/t3/t3 /opt/t3/runtime/versions/*/t3 /root/.t3/runtime/versions/*/t3 /usr/sbin/sshd; do
@@ -895,7 +900,9 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
   else
     _sbx_umount_root || true
   fi
-  _sbx_prewarm_t3 </dev/null >/dev/null 2>&1 7<&- 8>&- &
+  # After the agent answers: both read the image's disk, which gives a new sandbox some 300 MB/s,
+  # and the agent is what the start waits for.
+  ( _sbx_wait_agent; _sbx_prewarm_t3 ) </dev/null >/dev/null 2>&1 7<&- 8>&- &
   _sbx_prewarm_snapshot_proxy "$_sbx_snapshot_warm_url"
   _sbx_lazy_backend >/dev/null 2>&1 && { _sbx_ensure_lazy_daemon </dev/null >/dev/null 2>&1 || true; }
   _sbx_timing "phase=$([ "$wait_mode" = --cold-agent ] && echo cold_agent_ready || echo standby_ready) disk_fs=$DISK_FS${_SBX_DISK_FS_REASON:+ disk_fs_reason=$_SBX_DISK_FS_REASON} mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
