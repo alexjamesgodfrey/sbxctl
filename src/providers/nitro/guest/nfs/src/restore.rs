@@ -1793,9 +1793,17 @@ async fn restore_rafs_layer_async(
             }]
         }))
         .unwrap();
-        let mount_ok = unix_ctrl_post(&lazy.ctrl_sock, "/mount-stack", &req_body)
-            .await
-            .is_ok_and(|(st, _)| st == 200);
+        let mount_ok = match unix_ctrl_post(&lazy.ctrl_sock, "/mount-stack", &req_body).await {
+            Ok((200, _)) => true,
+            Ok((st, body)) => {
+                eprintln!("sbx: could not mount the {} layer (HTTP {st}): {}", layer.name, body.trim());
+                false
+            }
+            Err(e) => {
+                eprintln!("sbx: could not mount the {} layer: {e}", layer.name);
+                false
+            }
+        };
         if mount_ok {
             let pid = read_trimmed(&pid_file);
             let _ = fs::remove_file(&pid_file);

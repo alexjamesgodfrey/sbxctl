@@ -37,7 +37,10 @@ pub const EROFS_XATTR_IBODY_HDR_SIZE: usize = 12;
 const EROFS_XATTR_ENTRY_SIZE: usize = 4;
 const EROFS_XATTR_INDEX_TRUSTED: u8 = 4;
 
-pub const MAX_TOC_UNCOMP_BYTES: usize = 64 * 1024 * 1024;
+/// The most a snapshot's file index (`image.boot`) may unpack to, for its reader and its writer alike:
+/// about 250 bytes a file, so two million files. A writer without the reader's limit makes
+/// snapshots nothing can open.
+pub const MAX_TOC_UNCOMP_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_BLOB_META_UNCOMP_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CHUNK_UNCOMP_BYTES: usize = 16 * 1024 * 1024;
 
