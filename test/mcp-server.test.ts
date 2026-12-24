@@ -785,6 +785,7 @@ describe("OAuth: a client by its metadata document (CIMD)", () => {
     "https://app.example/oauth/client.json": { client_id: "https://app.example/oauth/client.json", client_name: "App", redirect_uris: ["https://app.example/cb"], token_endpoint_auth_method: "none" },
     "https://short.example/oauth/client.json": { client_id: "https://short.example/oauth/client.json", client_name: "Short", redirect_uris: ["https://short.example/cb"], token_endpoint_auth_method: "none", grant_types: ["authorization_code"] },
     "https://badgrants.example/oauth/client.json": { client_id: "https://badgrants.example/oauth/client.json", client_name: "Bad", redirect_uris: ["https://badgrants.example/cb"], grant_types: ["refresh_token"] },
+    "https://extra.example/oauth/client.json": { client_id: "https://extra.example/oauth/client.json", client_name: "Extra", redirect_uris: ["https://extra.example/cb"], token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"] },
     "https://liar.example/client.json": { client_id: "https://other.example/client.json", client_name: "Liar", redirect_uris: ["https://liar.example/cb"] },
   }
   const server = oauth({
@@ -810,6 +811,12 @@ describe("OAuth: a client by its metadata document (CIMD)", () => {
     const page = await authorize("https://app.example/oauth/client.json", "https://app.example/cb")
     expect(page!.status).toBe(200)
     expect(await page!.text()).toContain("app.example")
+  })
+
+  test("a document that also lists grants this server does not offer (as Claude's lists jwt-bearer) is taken, those grants left out", async () => {
+    const page = await authorize("https://extra.example/oauth/client.json", "https://extra.example/cb")
+    expect(page!.status).toBe(200)
+    expect(await page!.text()).toContain("Extra")
   })
 
   test("a CIMD client with grant_types: [authorization_code] issues no refresh token or persisted grant", async () => {
