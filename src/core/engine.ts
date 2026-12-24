@@ -3494,6 +3494,23 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const sweepRuns = (keepFailed: boolean): Effect.Effect<ReadonlyArray<WakeOutcome>, never> =>
       Effect.gen(function* () {
+        // A run's sandbox puts itself to sleep, which nobody notes until someone looks at it: until
+        // then it counts as awake, and the next run was skipped for one that was long over.
+        for (const listed of runsOf().filter((s) => s.status === "awake")) {
+          yield* sharing
+            .exclusive(
+              listed.name,
+              "checking on",
+              Effect.gen(function* () {
+                const sandbox = store.get(listed.name)
+                if (sandbox?.status !== "awake" || (yield* running(sandbox))) return
+                yield* settle(sandbox, 0)
+                yield* sharing.flush(listed.name)
+              }),
+              { skipIfBusy: true },
+            )
+            .pipe(Effect.ignore)
+        }
         const over = runsOf().filter((s) => s.status !== "awake")
         const failed = over.filter((s) => exitOf(s) !== 0).sort((a, b) => b.createdAt - a.createdAt || (b.name > a.name ? 1 : -1))
         const kept = keepFailed ? failed[0]?.name : undefined

@@ -338,6 +338,24 @@ describe("a profile that makes a new sandbox for each run ([schedule])", () => {
     expect(store.get("mine")).not.toBeNull()
   })
 
+  test("a run whose sandbox went to sleep by itself, with nobody looking, does not hold up the next one", async () => {
+    const { engine, provider, store } = await setup([start({ command: "true" })], { schedule: PLAN })
+    await run(engine.scheduledRuns(at("2026-12-10T06:30:00Z")))
+    await run(engine.scheduledRuns(at("2026-12-11T06:00:20Z")))
+    ended(provider)
+    await run(engine.wakeDue())
+    provider.exit(store.get("jobs-12110600")!.instanceId!)
+    expect(store.get("jobs-12110600")!.status).toBe("awake")
+    // Its snapshot is still being written: over it is not, yet.
+    provider.failing.exitSnapshot = "still being written"
+    expect(await run(engine.scheduledRuns(at("2026-12-11T07:00:00Z")))).toEqual([])
+    delete provider.failing.exitSnapshot
+    expect(await run(engine.scheduledRuns(at("2026-12-12T06:00:10Z")))).toEqual([
+      { sandbox: "jobs-12110600", outcome: "removed" },
+      { sandbox: "jobs-12120600", outcome: "made" },
+    ])
+  })
+
   test("keeps the newest failed run asleep to look into and removes the older ones; keep_failed = false keeps none", async () => {
     const { engine, provider, store } = await setup([start({ command: "false" })], { schedule: PLAN })
     ended(provider, { ...DONE, exit: 1 })
