@@ -11,7 +11,7 @@ pub const TOC_ENTRY_NAME: &str = "rafs.blob.toc";
 pub const DEFAULT_TOC_HINT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TOC_BYTES: usize = 65536;
 pub const MAX_TOC_ENTRY_COMPRESSED: u64 = 128 * 1024 * 1024;
-pub const MAX_TOC_ENTRY_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
+pub const MAX_TOC_ENTRY_UNCOMPRESSED: u64 = MAX_TOC_UNCOMP_BYTES as u64;
 
 pub const TOC_FLAG_NONE: u32 = 0x0001;
 pub const TOC_FLAG_ZSTD: u32 = 0x0002;

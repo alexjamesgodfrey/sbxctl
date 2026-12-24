@@ -2033,6 +2033,14 @@ pub fn run_pack_with_sink(
             cw.bytes_written, blob_uncomp_size, ci_offset, ci_comp_size, ci_uncomp_size, &blob_digest, &chunk_table_raw,
         )?;
         let boot_digest: [u8; 32] = Sha256::digest(&boot_bytes).into();
+        // Never write an index the reader refuses: the sandbox would sleep and not wake again.
+        if boot_bytes.len() > crate::rafs::MAX_TOC_UNCOMP_BYTES {
+            return Err(format!(
+                "too many files for one snapshot: their index is {} bytes, the most is {}",
+                boot_bytes.len(),
+                crate::rafs::MAX_TOC_UNCOMP_BYTES
+            ));
+        }
         let boot_comp = zstd::bulk::compress(&boot_bytes, 1).map_err(|e| format!("compress image.boot: {e}"))?;
         let boot_off = cw.bytes_written;
         meta_start_off.get_or_insert(boot_off);

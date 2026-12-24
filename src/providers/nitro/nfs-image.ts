@@ -52,8 +52,12 @@ const buildDeterministicTarGzBase64 = (entries: ReadonlyArray<readonly [string, 
   return gz.toString("base64")
 }
 
-/** CLI/contract version between `launch*.sh` and `sbx-nfs`; bump only when that contract changes. */
-export const SBX_NFS_ABI = "v2"
+/**
+ * CLI/contract version between `launch*.sh` and `sbx-nfs`. Bump it when that contract changes, or when
+ * sandboxes that already exist need a newer `sbx-nfs` to wake: one made with another version gets
+ * the current binary on top of its image. v3: file indexes over 64 MiB (some 250,000 files) open.
+ */
+export const SBX_NFS_ABI = "v3"
 
 let cachedBuildCommands: ReadonlyArray<string> | null = null
 

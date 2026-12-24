@@ -1076,7 +1076,12 @@ fn test_pr101_nfs3_auth_sys_access_and_rafs_hardening() {
         let big_zeros = vec![0u8; 8192];
         let z = zstd::stream::encode_all(std::io::Cursor::new(&big_zeros), 1).unwrap();
         assert!(decompress_bytes_capped(std::borrow::Cow::Owned(z), CompAlgo::Zstd, None, 1024, "bomb").is_err());
-        let _ = MAX_TOC_UNCOMP_BYTES;
+        // A node_modules of 300,000 files has an index of some 75 MiB: it opens. One past the cap doesn't.
+        let index = vec![7u8; 75 * 1024 * 1024];
+        let z = zstd::bulk::compress(&index, 1).unwrap();
+        let out = decompress_toc_slice(&z, crate::toc::TOC_FLAG_ZSTD, index.len() as u64, &[0u8; 32], "image.boot").unwrap();
+        assert_eq!(out.len(), index.len());
+        assert!(decompress_toc_slice(b"", crate::toc::TOC_FLAG_ZSTD, MAX_TOC_UNCOMP_BYTES as u64 + 1, &[0u8; 32], "image.boot").is_err());
 
         // ACCESS3 with AUTH_SYS enforces owner/other bits; require_priv_port rejects AUTH_NULL
         let srv = NfsServer::bind("127.0.0.1:0", vfs.clone()).await.unwrap();
