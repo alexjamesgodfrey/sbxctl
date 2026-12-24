@@ -39,6 +39,7 @@ import {
   type StoredProfile,
 } from "../core/stored-profiles.ts"
 import { renamePins } from "../core/rename.ts"
+import { withKeptWebhooks } from "./webhooks.ts"
 import { PLUGIN_DECL_NAME_RE } from "../core/external-plugins.ts"
 import { isConfigTagKey } from "../core/tags.ts"
 import { readTeamLog, teamLogKey, teamLogPrefix, teamValue as teamValueOf, withTeamValue, type TeamChange } from "../core/team-settings.ts"
@@ -311,7 +312,8 @@ export const rmServed = async (root: Root, name: string, sandboxes: () => Promis
   if (left.length) throw fail(`${name} still has sandboxes: ${left.join(", ")}. Remove them first (\`sbx rm ${left.join(" ")} -p ${name}\`), or they'd be left with no profile to wake or remove them with`)
   const { who, text: as, stored } = await madeHere(root, state, name, "removes")
   await writeRecorded(state, [logged(name, who.person, "(removed)", wasOpen(stored), null)], [...who.guard, { key: storedKey(name), delete: true, ifValueEquals: as }])
-  say(`removed ${name} from the control plane: nobody can use it any more`)
+  const hooks = withKeptWebhooks((kept) => kept.removeProfile(name)) ?? 0
+  say(`removed ${name} from the control plane: nobody can use it any more${hooks ? `, and its ${hooks} webhook${hooks === 1 ? "" : "s"} went with it` : ""}`)
   if (json) printJson({ removed: name, kept: "control plane" })
   return 0
 }
@@ -362,6 +364,7 @@ export const renameServed = async (root: Root, from: string, to: string, sandbox
     throw cause
   }
   for (const one of moved) await state.delete(one.was)
+  withKeptWebhooks((kept) => kept.renameProfile(from, to))
   await writeRecorded(state, [logged(from, person, "(renamed away)", wasOpen(stored), to)], [])
   say(`renamed ${from} to ${to} on the control plane, for everyone who signs in to it: \`sbx profile ls\` on their machines shows the new name`)
   for (const pin of pins) say(`kept: ${pin.setting} = ${JSON.stringify(pin.value)}, ${pin.why}, made under the old name`)

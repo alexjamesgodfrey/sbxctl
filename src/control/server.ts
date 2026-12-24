@@ -39,6 +39,8 @@ import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
 import { SbxError } from "../core/provider.ts"
 import { selfCommand } from "../core/self.ts"
+import { openWebhooks, receiveWebhook, webhookIdentity, webhookWorker, WEBHOOKS_DB, WEBHOOKS_URL, type Webhooks } from "./webhooks.ts"
+import { SUBJECT } from "./webhook-commands.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
 import { account, me, sameOwner, sandboxVisibleToCurrentCaller } from "../core/shared.ts"
 import { Store, type Sandbox } from "../core/state.ts"
@@ -150,6 +152,10 @@ export interface ServeOptions {
   readonly dashboardDb?: string
   /** Defaults to profile-runs.sqlite on the controller's data disk. */
   readonly runsDb?: string
+  /** Defaults to webhooks.sqlite on the controller's data disk. */
+  readonly webhooksDb?: string
+  /** How often it looks for something to do for a webhook, besides whenever one arrives (tests). */
+  readonly webhookEveryMs?: number
   /** Read-only bearer token accepted exclusively on `GET /v1/dashboard/*` (overrides `SBX_DASHBOARD_TOKEN`). */
   readonly dashboardToken?: string
   /** Fallback team name for sandboxes without a `team` tag or `[tags]` `team` setting (`SBX_DASHBOARD_TEAM`). */
@@ -178,7 +184,7 @@ const wordsOf = (options: ReadonlyArray<string>) =>
 /** The name of the sandbox a run is given (control/profile-runs.ts). */
 const RUN_SANDBOX = /^run-[0-9a-f]{24}$/
 /** What sandboxes send of themselves, and often: no person asks for it. */
-const NOT_ASKED_BY_PEOPLE = /^\/v1\/(telemetry|board)\//
+const NOT_ASKED_BY_PEOPLE = /^\/v1\/(telemetry|board|hooks)\//
 /** How long what was read waits for the external plugins of its profiles before it is served without them. */
 const PLUGINS_MS = 3_000
 const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
@@ -1183,6 +1189,9 @@ export const serve = (options: ServeOptions) => {
       SBXCTL_PROG: "sbx",
       SBX_TOKEN: undefined,
       [WAKE_FOR]: undefined,
+      [WEBHOOKS_DB]: webhooksDb,
+      [WEBHOOKS_URL]: webhookBase(),
+      [SUBJECT]: who.identity?.subject,
       [STORED_ENV]: now.snapshot,
       // Who a sandbox is, for a command a sandbox runs: only ever this process's to say.
       SBX_SANDBOX_CALLER: undefined,
@@ -1257,6 +1266,7 @@ export const serve = (options: ServeOptions) => {
   const takes = (who: Caller, argv: ReadonlyArray<string>): void => {
     if (!argv.length || argv.length > 400 || argv.some((word) => typeof word !== "string" || word.length > 200_000)) throw new Refused(400, "argv is what follows `sbx` on a command line: a list of strings")
     const options = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv
+    if (options.find((word) => !word.startsWith("-")) === "webhook" && who.identity?.delegatedBy) throw new Refused(403, "a webhook is a person's: one is not made or read on someone's behalf")
     if (options.some((word) => PROFILE_FLAG.test(word))) throw new Refused(400, 'the profile is the request\'s "profile", not an option among argv')
     const words = wordsOf(options)
     const command = words[0] ?? ""
@@ -1785,6 +1795,13 @@ export const serve = (options: ServeOptions) => {
       // Registry refresh failures never surface as HTTP errors to the posting sandbox.
     }
   }
+  // Webhooks (control/webhooks.ts): kept from when the first is made.
+  const webhooksDb = options.webhooksDb ?? join(STATE_DIR, "webhooks.sqlite")
+  let keptWebhooks: Webhooks | undefined
+  const webhooks = () => (keptWebhooks ??= existsSync(webhooksDb) ? openWebhooks(webhooksDb, getSigningKey) : undefined)
+  /** Where a webhook's service reaches this control plane. */
+  const webhookBase = () =>
+    (process.env.SBX_CONTROL_PUBLIC_URL?.trim() || process.env.SBX_SANDBOX_CONTROL_URL?.trim() || now.home.settings.sandboxControlUrl?.trim() || `http://${options.host}:${listenPort ?? options.port}`).replace(/\/+$/, "")
   /** Every schedule here, once, by the people and profiles as they are now; none while those can't be known. */
   const wakesDue = async (): Promise<void> => {
     if (catalogState) await reads.refresh()
@@ -2274,6 +2291,31 @@ export const serve = (options: ServeOptions) => {
     },
   })
   if (existsSync(runsPath)) runQueue()
+  const webhookWork = webhookWorker({
+    hooks: webhooks,
+    say,
+    ...(options.webhookEveryMs ? { everyMs: options.webhookEveryMs } : {}),
+    // As its person, by what they may do now: like a run's (`resolve`, above).
+    actor: async (hook) => {
+      const need = await fresh()
+      if (unreadable || stale(need)) throw new Refused(503, "the control plane's team could not be read, so nothing was done")
+      const profile = now.profiles.get(hook.profile)
+      if (!profile) throw new Refused(404, `there is no profile ${hook.profile} here any more`)
+      const identity = webhookIdentity(hook)
+      if (Boolean(identity) !== Boolean(profile.auth)) throw new Refused(403, `how people sign in to ${hook.profile} changed since this webhook was made: make it again`)
+      const who = await callerByIdentity(asTheyAreNow(identity), hook.profile)
+      const doer = actor(who)
+      return {
+        execute: doer.execute,
+        has: async (sandbox) => {
+          const found = (await sandboxesOf(profile, 0)).find((one) => one.name === sandbox)
+          return found !== undefined && ownerVisible(profile, who.identity, found.owner)
+        },
+        submit: (key, input, tags) => runQueue().request(doer, hook.profile, "submit", { key, tags, input: doer.endpoint?.inputType === "string" ? JSON.stringify(input) : input }) as { id: string },
+        run: (id) => runQueue().request(doer, hook.profile, "read", { id }) as { status: string; error: string | null },
+      }
+    },
+  })
   const kit: Kit = {
     profileRuns: async (ctx, action, input) => {
       if (typeof input.profile !== "string" || !now.profiles.has(input.profile)) throw new Refused(404, "No such profile.")
@@ -2789,6 +2831,9 @@ export const serve = (options: ServeOptions) => {
       const refused = nobody()
       if (refused) return refused
     }
+    // A webhook's: from a service that is nobody here, and shows by its signature that it may.
+    const hooked = /^\/v1\/hooks\/([A-Za-z0-9_-]+)$/.exec(path)
+    if (hooked) return receiveWebhook(webhooks(), hooked[1]!, request, webhookWork.pump)
     // The MCP server, and (where people sign in) the OAuth server its clients sign them in with.
     if (path === MCP_PATH) return mcpServer.handle(request, url)
     if (now.signIn !== null) {
@@ -3253,6 +3298,9 @@ export const serve = (options: ServeOptions) => {
       clearInterval(watching)
       reads.stop()
       clearInterval(rolesTimer)
+      webhookWork.stop()
+      keptWebhooks?.close()
+      keptWebhooks = undefined
       runs?.stop()
       clearInterval(dashboardSnapshots)
       unsubPerson()

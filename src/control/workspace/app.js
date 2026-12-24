@@ -2,6 +2,7 @@ import { $, api, avatar, skeleton, empty, errorBox, esc, github, heading, icon, 
 import { overview } from "./map.js"
 import { configuration } from "./settings.js"
 import { team } from "./team.js"
+import { webhooks } from "./webhooks.js"
 
 export { github }
 
@@ -10,6 +11,7 @@ const pages = [
   ["overview", "workflow", "Infrastructure"],
   ["config", "sliders-horizontal", "Configuration"],
   ["repos", "book-marked", "Repositories"],
+  ["webhooks", "webhook", "Webhooks"],
   ["team", "users", "Team"],
 ]
 
@@ -172,6 +174,7 @@ export function start({ ctx, loadAll, state }) {
     el.innerHTML = skeleton(page)
     try {
       if (page === "team") return await team(el, ctx, route)
+      if (page === "webhooks") return await webhooks(el, ctx, route)
       if (page === "config") {
         const listing = await api("/v1/profiles")
         if (current === version) await configuration(el, listing, name, route, ctx, view)

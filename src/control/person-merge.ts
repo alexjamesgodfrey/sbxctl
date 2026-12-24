@@ -41,6 +41,7 @@ import {
 import { teamValue, withTeamValue } from "../core/team-settings.ts"
 import { asker, catalogOf, writeRecorded } from "./manage.ts"
 import { programsIn, readPeopleText, writePeople } from "./people.ts"
+import { withKeptWebhooks } from "./webhooks.ts"
 
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
@@ -299,6 +300,8 @@ export const mergeServed = async (root: Root, given: MergeGiven, runners: MergeR
       }
     }
   }
+  const hooks = withKeptWebhooks((kept) => (given.dryRun ? kept.countOf(from) : kept.renamePerson(from, into))) ?? 0
+  if (hooks) changed.push(`${hooks} webhook${hooks === 1 ? "" : "s"}`)
   for (const one of changed) say(`${given.dryRun ? "would name" : "names"} ${into} in place of ${from}: ${one}`)
 
   // Each profile's own part.

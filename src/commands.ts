@@ -47,6 +47,7 @@ const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   "welcome show": "forward", "welcome set": "forward", "welcome unset": "forward", "welcome run": "forward",
   "secret migrate": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", repos: "forward", doctor: "forward", "cron status": "forward", snapshot: "forward",
+  "webhook ls": "forward", "webhook add": "forward", "webhook change": "forward", "webhook rm": "forward", "webhook test": "forward", "webhook deliveries": "forward",
 }
 
 /** The options a usage line names: `[--repo URL]` takes a value, `[--pair]` is a switch. */
@@ -94,6 +95,12 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "preview ls [--json]", "the previews"),
   command("sandboxes", "change", "no", "preview rm NAME... | --closed", "remove previews: the named ones, or those of closed PRs"),
   command("sandboxes", "change", "flag", "wake [NAME] [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--due] [--json]", "when NAME wakes by itself: on a cron line, once at a time, or (--off) never; --cron and --at each change only what they name. With no option: its schedule, or without NAME every schedule. --due wakes what is due now and makes the runs of a profile's [schedule] (what a cron runs every minute)"),
+  command("sandboxes", "read", "flag", "webhook ls [--json]", "the profile's webhooks on its control plane: yours, or for an admin everyone's"),
+  command("sandboxes", "change", "flag", "webhook add NAME [--wake SANDBOX] [--run] [--command COMMAND] [--timeout-minutes N] [--verify token|github|standard|stripe|slack|hmac] [--header HEADER] [--event EVENT] [--secret-stdin] [--json]", "an address on the control plane that, when a service sends to it, wakes SANDBOX (and runs COMMAND in it, with the request in $SBX_INPUT), or with --run starts a run of the profile's [endpoint] in a new sandbox. Prints the address, and the secret once"),
+  command("sandboxes", "change", "flag", "webhook change NAME [--wake SANDBOX] [--run] [--command COMMAND] [--no-command] [--timeout-minutes N] [--verify token|github|standard|stripe|slack|hmac] [--header HEADER] [--event EVENT] [--any-event] [--pause] [--resume] [--new-secret] [--secret-stdin] [--json]", "change what is given of it; its address stays. --pause: refuse what arrives until --resume"),
+  command("sandboxes", "change", "flag", "webhook rm NAME [--json]", "take a webhook away: its address stops working for good"),
+  command("sandboxes", "change", "flag", "webhook test NAME [--stdin] [--json]", "do what the webhook does now, as if something had arrived ({\"test\": true}, or the JSON on stdin)"),
+  command("sandboxes", "read", "flag", "webhook deliveries NAME [--json]", "what arrived for a webhook and what came of it, the newest first"),
   command("sandboxes", "change", "flag", "repos NAME [--add REPO] [--rm REPO] [--json]", "the repos next to NAME's main one; --add REPO (REPO#BRANCH for a branch of its own) adds one, cloned at once when it is awake, else when it wakes; --rm REPO takes one of its own away (its checkout stays in /work); each as often as needed; with neither: its repos. Wakes nothing"),
   command("sandboxes", "change", "flag", "tag NAME [KEY=VALUE...] [--rm KEY] [--json]", "note something on NAME as tags: any keys, any values (team=search). Sets the ones given, takes away each --rm KEY, leaves the rest; shared profiles: for everyone. With neither: its tags"),
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),

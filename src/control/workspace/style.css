@@ -310,3 +310,18 @@ body:not(:has(.mast))::after {content:"";display:block;margin:32px auto;width:mi
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .plugin-stack .logo.mono {filter:invert(1)}
 }
+
+.hook-url {gap:4px;flex-wrap:nowrap}
+.hook-url code {font-family:var(--mono);font-size:0.75rem;color:var(--muted);overflow-wrap:anywhere}
+.hook-url .btn {min-height:0;height:24px;width:24px;padding:0;flex:none}
+.hook-url .btn i {width:13px;height:13px}
+.webhook code {font-family:var(--mono);font-size:0.75rem}
+.webhook .callout {margin:0}
+.badge.bad {color:var(--ui-destructive);border-color:color-mix(in oklab,var(--ui-destructive) 35%,transparent)}
+.hook-part {display:flex;flex-direction:column;gap:16px}
+p.hook-part {display:block}
+textarea.short {height:76px}
+.copy-row {flex-wrap:nowrap}
+.copy-row .input {flex:1;min-width:0}
+#deliveries {max-height:55vh;overflow:auto}
+#deliveries .change>p,#deliveries .change>pre {margin-top:8px}

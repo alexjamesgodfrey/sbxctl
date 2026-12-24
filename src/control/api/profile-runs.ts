@@ -60,7 +60,7 @@ export const profileRunOperations = (): Operation[] => [
       {
         profile,
         key: str("Unique submission ID, at most 128 letters, digits, dots, underscores or dashes."),
-        input: any("JSON input, up to 32 KiB, written to the file named by SBX_INPUT."),
+        input: any("JSON input, up to the profile's endpoint.max_input_bytes (32 KiB unless set), written to the file named by SBX_INPUT."),
         tags: { type: "object", additionalProperties: { type: "string" }, description: "Optional flat string tags set on the run sandbox and included in webhook callbacks." },
         context: { type: "object", additionalProperties: { type: "string" }, description: "Optional transient non-persisted request context passed to plugins (delegated/admin callers only)." },
       },

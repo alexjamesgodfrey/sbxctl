@@ -62,14 +62,13 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    asks for its sandboxes to be shared (`sbx skill show profiles`, "Share a profile's sandboxes"), and do not
    change or remove one otherwise. `sbx state setup` makes a table or database in the team's
    account: run it only when the person asks for that.
-8. **A schedule wakes a sandbox with nobody watching, and each wake is billed.** Give a sandbox
-   one (`sbx wake NAME --cron ...`) only when the person asks, and say what you set. `sbx cron
-   setup` and `sbx cron rm` deploy into the team's cloud account, or take away what wakes
-   everyone's sandboxes: run them only when the person asks for that. Reading is free: `sbx wake`,
-   `sbx wake NAME`, `sbx cron status`. A profile with `[schedule]` makes a new sandbox (named
-   `PROFILE-MMDDHHMM`, tagged `schedule=PROFILE`) for each run of its start command and removes it
-   again: leave those to it, and set or change `[schedule]` only when the person asks. How each
-   is done, and what `acting: false` means: `sbx skill show schedules`.
+8. **A schedule or a webhook wakes a sandbox with nobody watching, and each wake is billed.** Make
+   one (`sbx wake NAME --cron ...`, `sbx webhook add`) only when the person asks, and say what you
+   set. `sbx cron setup` and `sbx cron rm` change the team's cloud account: only when the person
+   asks for that. Reading is free: `sbx wake`, `sbx webhook ls`. A profile with
+   `[schedule]` makes a new sandbox (`PROFILE-MMDDHHMM`, tagged `schedule=PROFILE`) for each run
+   and removes it again: leave those to it. How each is done, and what `acting: false` means:
+   `sbx skill show schedules`.
 9. **`sbx run` runs as root inside the sandbox** and returns the command's own exit status. It
    gives up after 10 minutes unless `--timeout` says otherwise, so pass `--timeout SECONDS` or
    start long jobs in the background there (see below).
@@ -157,6 +156,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx resize NAME [--cpu N] [--memory M] [--reset]` | change its CPU or memory (stages, snapshots, sleeps and wakes) |
 | `sbx preview [BRANCH]`, `sbx preview ls`, `sbx preview rm NAME` | a sandbox for one branch, to look at the app |
 | `sbx wake NAME --cron "..."`, `sbx wake` | when it wakes by itself (`sbx skill show schedules`) |
+| `sbx webhook add NAME`, `sbx webhook change NAME`, `sbx webhook rm NAME`, `sbx webhook ls`, `sbx webhook test NAME`, `sbx webhook deliveries NAME` | wake it by a service's request (the same topic) |
 
 | profiles and configuration | |
 | --- | --- |
@@ -402,7 +402,7 @@ Read one when a task is about it. Each is `sbx skill show TOPIC`:
 | --- | --- |
 | `commands` | every command, options, and `--json`; plugin commands; guest `sbx`; TUI keys |
 | `profiles` | set up a configuration someone gave the person; make a profile; another provider; a control plane; secrets; a shared profile |
-| `schedules` | one new sandbox per request (profile endpoints), scheduled wakes and unattended jobs |
+| `schedules` | scheduled wakes, webhooks, one new sandbox per request, unattended jobs |
 | `images` | faster new sandboxes: thin clones, a prebuilt image, a cache, room held ahead on AWS |
 | `config` | the configuration: its layout, every setting, how to change it safely |
 

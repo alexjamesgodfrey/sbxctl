@@ -2115,7 +2115,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     let forwardArgv = [...(asked !== undefined ? ["--provider", asked] : []), command, ...rest]
     // `--stdin`: what this machine is given goes with the command (`sbx run --stdin`, and a
     // plugin's command that reads it, such as a token piped in).
-    let stdin = own.includes("--stdin") ? await readStdin() : undefined
+    let stdin = own.includes("--stdin") || (command === "webhook" && own.includes("--secret-stdin")) ? await readStdin() : undefined
     if (command === "welcome" && rest[0] === "set") {
       const given = parseArgs({
         args: rest.slice(1),
@@ -3465,6 +3465,25 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       say(`kept ${Object.keys(values).join(", ")} as ${kept} (${whose}) with ${where(each)}${given.values.team ? "" : `; a profile names it "p.{person}.${secretName}"`}`)
       if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, keys: Object.keys(values), providers: each.map((p) => p.provider) })
       return 0
+    }
+    case "webhook": {
+      const { runWebhookCommand } = await import("./control/webhook-commands.ts")
+      return runWebhookCommand({
+        prog,
+        profile: profileName,
+        rest,
+        readStdin,
+        takesRuns: () => root.profile(profileName).settings.endpoint !== undefined,
+        sandbox: async (wanted) => {
+          await runEngine(profileName, (e) => e.sync)
+          const found = store.get(wanted)
+          if (!found || found.profile !== profileName) return undefined
+          // Where each sees only their own, someone else's is not there to wake.
+          const { sandboxVisibleToCurrentCaller } = await import("./core/shared.ts")
+          if (!sandboxVisibleToCurrentCaller(root.profile(profileName).settings.visibility, found.owner)) return undefined
+          return { owner: found.owner }
+        },
+      })
     }
     case "tag": {
       const given = values({ rm: { type: "string", multiple: true }, json: { type: "boolean" } })

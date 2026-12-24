@@ -46,6 +46,7 @@ export const TRANSPORT_ROUTES: Readonly<Record<string, string>> = {
   "/dashboard/poll": "the same sign-in, waited on",
   "/dashboard/assets/": "the dashboard page's fonts, scripts and pictures",
   "/dashboard/workspace/": "the dashboard page's own calls, with its cookie: the profile and team operations (routed to them), and what only the page shows (a release to update to, the repos of each profile)",
+  "/v1/hooks/{id}": "where a webhook arrives (control/webhooks.ts): sent by a service that is nobody here, signed its own way over the bytes of the body; webhooks are made and read by the webhook_* operations",
   "/v1/carry/{id}": "a WebSocket this process carries to a sandbox's port (`connect` makes one)",
   "/.well-known/openid-configuration": "the control plane as an OpenID Connect issuer of sandbox identities: the document a service that trusts it reads (control/sandbox-identity.ts), public and cached",
   "/.well-known/jwks.json": "the keys sandbox identity tokens are signed with, for that service to check them",

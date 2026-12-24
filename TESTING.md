@@ -385,6 +385,23 @@ SBX_CONFIG_DIR=/tmp/sbx-try/plane/config SBX_STATE_DIR=/tmp/sbx-try/plane/state 
 | the same with `email=ada@example.com&aud=other` | `that token is for other, not for this profile's client (sbx)` |
 | `at bo rm box --force`, then `at ada ls` | gone for both |
 
+Webhooks, on the same control plane, with `box` asleep (`at ada up box --no-open`, `at ada sleep box`):
+
+```sh
+at ada webhook add hook --wake box --verify github --command 'cat "$SBX_INPUT"' --json > /tmp/sbx-try/hook.json
+body='{"ref":"refs/heads/main"}'
+curl -si "$(jq -r .webhook.url /tmp/sbx-try/hook.json)" -d "$body" -H 'x-github-event: push' -H 'x-github-delivery: 1' \
+  -H "x-hub-signature-256: sha256=$(printf %s "$body" | openssl dgst -sha256 -hmac "$(jq -r .secret /tmp/sbx-try/hook.json)" -r | cut -d' ' -f1)"
+```
+
+| Command | Expect |
+| --- | --- |
+| the `curl` above | 202, `queued`; `box` wakes, and `at ada webhook deliveries hook --json` has the request in `output` |
+| the same again | 200, `duplicate: true`; nothing runs |
+| with another `x-github-delivery` and a changed body | 401; `at ada webhook ls` says when and why it was refused |
+| `at bo webhook ls` | none: it is Ada's |
+| kill the control plane while a command of a webhook sleeps, and start it again | that delivery `failed` (restarted); one that was `queued` is done |
+
 The same control plane is an MCP server. A token for it, without a browser, is Ada's sign-in
 exchanged at its OAuth server (the browser's sign-in needs `[gateway] domain` and https, which a
 loopback port has not):

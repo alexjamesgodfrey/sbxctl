@@ -13,6 +13,7 @@ import map from "./workspace/map.js" with { type: "file" }
 import settings from "./workspace/settings.js" with { type: "file" }
 import repos from "./workspace/repos.js" with { type: "file" }
 import team from "./workspace/team.js" with { type: "file" }
+import webhooks from "./workspace/webhooks.js" with { type: "file" }
 import ui from "./workspace/ui.js" with { type: "file" }
 import css from "./workspace/style.css" with { type: "file" }
 import inter from "./workspace/inter.woff2" with { type: "file" }
@@ -27,6 +28,7 @@ const files: Record<string, string> = {
   "ui.js": ui,
   "settings.js": settings,
   "team.js": team,
+  "webhooks.js": webhooks,
   "repos.js": repos,
   "style.css": css,
   "inter.woff2": inter,
