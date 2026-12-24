@@ -19,6 +19,7 @@ import { fakeExe, words, type FakeExe, type FakeVm } from "./fake-exe.ts"
 
 const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
+const { encodeCompactPayload, waitThenBoot } = await import("../src/core/guest.ts")
 
 let stderr: Mock<typeof process.stderr.write>
 let said: string[] = []
@@ -55,7 +56,12 @@ const SPEC: SandboxSpec = { env: { GIT_TERMINAL_PROMPT: "0" }, egress: [], sidec
 const request = (over: Partial<CreateRequest> = {}): CreateRequest => ({
   name: "sbx-api", image: { spec: IMAGE }, command: ["bash", "-c", "echo it's the runner"], spec: SPEC, cpu: 2, memoryMiB: 4096, timeoutSeconds: 86400, ...over,
 })
-const create = (service: SandboxProviderShape, over: Partial<CreateRequest> = {}) => run(service.create(request(over), { announceBuild: (m) => void said.push(m) }))
+/** As `sbx up` does: made, and what is set up while it boots is waited for. */
+const create = async (service: SandboxProviderShape, over: Partial<CreateRequest> = {}) => {
+  const instance = await run(service.create(request(over), { announceBuild: (m) => void said.push(m) }))
+  if (instance.awaitSidecars) await run(instance.awaitSidecars)
+  return instance
+}
 const vmOf = (id: string) => id.split(":")[1]!
 const images = (fake: FakeExe) => [...fake.vms.values()].filter((v) => v.tags.has("sbx-image"))
 /** The note on the VM of IMAGE while it is built: what another sbx building it would have written. */
@@ -233,10 +239,99 @@ describe("a sandbox's VM", () => {
     expect(files.get("/var/lib/sbx-exe/env")).toBe("GIT_TERMINAL_PROMPT='0'\nSBX_CONNECT_METADATA_HEADER='X-Exedev-Token-Ctx'\n")
     expect(files.get("/var/lib/sbx-exe/boot")).toContain(`PAUSE_URL='https://${vm.name}-pause.int.exe.xyz/exec'`)
     expect(files.has("/opt/sbx-exe/launch.sh") && files.has("/opt/sbx-exe/guest.py")).toBe(true)
-    const launch = fake.vmCalls.find((c) => c.command.includes("launch.sh"))!.command
+    const launch = files.get("(last upload's script)")!
     expect(launch).toContain(`/opt/sbx-exe/launch.sh 'bash' '-c' 'echo it'\\''s the runner'`)
     expect(vm.main).toEqual({ boot: instance.id.split(":")[2]!, alive: true })
     expect(await run(instance.alive)).toBe(true)
+  })
+
+  test("starts in one trip with the guest bundle, and its boot is watched over the same connection", async () => {
+    const { fake, service } = await provider()
+    const bundle = encodeCompactPayload(new Map([["/run/sbx/boot.sh", { content: "echo hi", mode: "700" }]]))
+    fake.script = () => ({ stdout: "E:ssh:ready\nS:booting\nS:ready\n" })
+    const instance = await run(service.create(request({ command: waitThenBoot("0a1b"), getCompactBundle: async () => bundle }), { announceBuild: () => {} }))
+    const vm = vmOf(instance.id)
+    const calls = fake.vmCalls.filter((c) => c.vm === vm)
+    expect(calls.map((c) => c.command)).toEqual([DEV_LINKS, "bash -s"])
+    const script = calls[1]!.stdin!
+    // The bundle, then its flag, then the main process, whose umask is the usual one.
+    const at = (text: string) => { const i = script.indexOf(text); expect(i).toBeGreaterThan(-1); return i }
+    expect(at("SBX_GZ")).toBeLessThan(at("touch '/run/sbx/go-0a1b'"))
+    expect(at("touch '/run/sbx/go-0a1b'")).toBeLessThan(at("umask 022"))
+    expect(at("umask 022")).toBeLessThan(at("/opt/sbx-exe/launch.sh 'bash'"))
+    expect(upload(fake, vm).get("/run/sbx/boot.sh")).toBe("echo hi")
+    expect(instance.bundleDelivered).toBe(true)
+    const lines: string[] = []
+    expect(await run(instance.streamBoot!("", (line) => lines.push(line)))).toEqual({ ok: true })
+    expect(lines).toEqual(["E:ssh:ready", "S:booting", "S:ready"])
+  })
+
+  test("a boot whose connection ends early is handed back to be asked about; a failed one says so", async () => {
+    const { fake, service } = await provider()
+    const boot = async (stdout: string) => {
+      fake.script = () => ({ stdout })
+      const instance = await run(service.create(request({ command: waitThenBoot("0a1b"), getCompactBundle: async () => encodeCompactPayload(new Map([["/run/sbx/boot.sh", { content: "", mode: "700" }]])) }), { announceBuild: () => {} }))
+      return run(instance.streamBoot!("", () => {}))
+    }
+    expect(await boot("S:booting\n")).toEqual({ ok: false, eof: true })
+    expect(await boot("S:failed: no room\n")).toEqual({ ok: false, error: "failed: no room" })
+  })
+
+  test("everything it may ask exe.dev for is attached before anything in it runs that could ask", async () => {
+    const fake = fakeExe()
+    fake.vault.secrets.set("sbx-edge-ca", { SBX_CA_KEY: "k", SBX_CA_CERT: "c" })
+    const { service } = await provider({}, fake)
+    const side: SidecarSpec = { name: "edge", image: { base: "python:3.12-slim-trixie", steps: [] }, command: ["true"], env: {}, secrets: ["sbx-edge-ca"], memoryMiB: 512, ports: [443] }
+    // exe.dev refuses a VM that asked too early for a minute: the order is what keeps that from happening.
+    let attached: string[] | undefined
+    const real = fake.transport.vm
+    const instance = await run(exeWith({ sshKey: "k" }, { ...fake.transport, vm: async (name, command, options) => {
+      if (options?.stdin?.includes("guest.py agent")) attached = [...fake.integrations.values()].filter((i) => i.attachments.has(`vm:${name}`)).map((i) => i.name)
+      return real(name, command, options)
+    } }).layer.pipe((layer) => Effect.gen(function* () {
+      const s = yield* SandboxProvider
+      return yield* s.create(request({ spec: { ...SPEC, sidecars: [side], egress: [{ domain: "api.example.com", headers: { "X-A": "1" } }] } }), { announceBuild: () => {} })
+    }).pipe(Effect.provide(layer))))
+    await run(instance.awaitSidecars!)
+    expect(attached?.some((n) => /^sbx-e-/.test(n))).toBe(true)
+    expect(attached?.some((n) => /-edge-/.test(n))).toBe(true)
+    void service
+  })
+
+  test("a wake exe.dev refuses ends with what it said, also with a sidecar waiting for the VM", async () => {
+    const fake = fakeExe()
+    const { service } = await provider({}, fake)
+    const side: SidecarSpec = { name: "edge", image: { base: "python:3.12-slim-trixie", steps: [] }, command: ["true"], env: {}, memoryMiB: 512, ports: [443] }
+    const instance = await create(service, { spec: { ...SPEC, sidecars: [side] } })
+    const vm = vmOf(instance.id)
+    await run(instance.terminate)
+    fake.before = (command) => {
+      if (command.startsWith("restart ")) throw new Error("no capacity")
+    }
+    const ended = refused(service.create(request({ image: { snapshot: `exe:${vm}` }, spec: { ...SPEC, sidecars: [side] } }), { announceBuild: () => {} }))
+    expect(await Promise.race([ended, new Promise((r) => setTimeout(() => r("never ended"), 2000))])).toContain("no capacity")
+    expect(fake.names().filter((n) => n.includes("-edge-"))).toEqual([])
+  })
+
+  test("what exe.dev is too busy for is asked again when it says; another refusal is not", async () => {
+    const fake = fakeExe()
+    const waits: number[] = []
+    const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(exeWith({ sshKey: "k" }, fake.transport, async (ms) => void waits.push(ms)).layer)) as Effect.Effect<SandboxProviderShape, never>)
+    const instance = await create(service)
+    waits.length = 0
+    let refusals = 2
+    fake.before = (command) => {
+      if (command.startsWith("pause ") && refusals-- > 0) throw new Error("This VM's host is busy; try again in 44s")
+    }
+    await run(instance.terminate)
+    expect(waits).toEqual([44_250, 44_250])
+    expect(fake.vm(vmOf(instance.id)).status).toBe("paused")
+    await fake.transport.lobby(`restart ${vmOf(instance.id)}`)
+    fake.before = (command) => {
+      if (command.startsWith("pause ")) throw new Error("no such thing")
+    }
+    expect(await refused(instance.terminate)).toContain("no such thing")
+    expect(waits.length).toBe(2)
   })
 
   test("gets the /dev links a container has, before anything else runs in it, at every boot", async () => {
@@ -1004,7 +1099,7 @@ describe("fast exe transport and isolation", () => {
     const { service } = await provider({}, fake)
     let healthChecks = 0
     fake.script = (_vm, cmd) => {
-      if (cmd.includes("/healthz")) healthChecks++
+      if (cmd.includes("tunnels.ready")) healthChecks++
       return undefined
     }
 
@@ -1013,9 +1108,8 @@ describe("fast exe transport and isolation", () => {
     await run(instance.awaitSidecars!)
     expect(healthChecks).toBe(1)
 
-    const agentJson = JSON.parse(upload(fake, vmOf(instance.id)).get("/var/lib/sbx-exe/agent.json")!) as { tunnels: unknown[]; tunnelDelay?: number }
+    const agentJson = JSON.parse(upload(fake, vmOf(instance.id)).get("/var/lib/sbx-exe/agent.json")!) as { tunnels: unknown[] }
     expect(agentJson.tunnels).toHaveLength(1)
-    expect(typeof agentJson.tunnelDelay).toBe("number")
 
     fake.integrations.set("sbx-other-e-111122223333", {
       name: "sbx-other-e-111122223333", type: "http-proxy", target: "https://example.com/", attachments: new Set(), headers: [], bearer: null, peer: false, comment: "sbxctl: other app",

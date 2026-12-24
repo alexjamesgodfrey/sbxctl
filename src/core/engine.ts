@@ -14,7 +14,7 @@ import { hostname } from "node:os"
 import { dirname, join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
 import { envOf, currentSandboxRequestContext, readStdinText } from "./context.ts"
-import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
+import { assemble, bootFromStdin, encodeBootPayload, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { duration, extraRepos, isRepo, isRepoSpec, repoClash, repoDirname, repoSpecUrl, repoUrl, reposOf, say, splitRepoSpec, sq, STATE_DIR, uniqueRepos } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
@@ -1003,9 +1003,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const create = (name: string, request: Parameters<typeof provider.create>[0]) => {
       const deadline = Date.now() + 120_000
       let told = false
-      let delayMs = 200
+      let delayMs = 150
+      const asked = Date.now()
       // A provider can take a moment to release the name after the previous instance stopped
-      // (waking right after a sleep): wait for it with exponential backoff (200ms -> 2s).
+      // (waking right after a sleep), a second or two mostly: ask again soon while that is so,
+      // since a longer wait is time the name has been free, and less often after ten seconds.
       const attempt = (): Effect.Effect<ProviderInstance, SbxError> =>
         provider.create(request, { announceBuild: say }).pipe(
           Effect.catchTag("NameInUse", () => {
@@ -1013,7 +1015,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             if (!told) say("its previous instance is still shutting down; waiting for it")
             told = true
             const waitMs = delayMs
-            delayMs = Math.min(2000, delayMs * 2)
+            delayMs = Date.now() - asked < 10_000 ? 200 : 2000
             return Effect.sleep(Duration.millis(waitMs)).pipe(Effect.andThen(Effect.suspend(attempt)))
           }),
         )
@@ -1178,7 +1180,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const ids = ((notes(name).get().leftovers as string[] | undefined) ?? []).slice(-5)
         if (!ids.length) return
         const pending: string[] = []
-        for (const id of ids) yield* provider.discardExitSnapshot(id).pipe(Effect.catch(() => Effect.sync(() => void pending.push(id))))
+        yield* Effect.forEach(ids, (id) => provider.discardExitSnapshot(id).pipe(Effect.catch(() => Effect.sync(() => void pending.push(id)))), { concurrency: "unbounded", discard: true })
         notes(name).set({ leftovers: pending })
       })
 
@@ -1773,7 +1775,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               if (instance.streamBoot) {
                 let last = ""
                 const streamed = yield* instance.streamBoot(
-                  compactPayload ?? (instance.bundleDelivered ? "" : encodeCompactPayload(bundle.files)),
+                  instance.bundleDelivered ? "" : encodeBootPayload(bundle.files),
                   (line) => {
                     if (line.startsWith("E:")) {
                       dispatchEvent(line.slice(2))
@@ -1896,10 +1898,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         say(`${name} ready in ${Math.round((Date.now() - t0) / 1000)}s`)
         // Clean up leftovers within exclusive() before releasing the lock. Providers with
         // noExitSnapshotOnTerminate (e.g. Nitro) skip this completely.
-        if (!provider.noExitSnapshotOnTerminate && ((notes(name).get().leftovers as string[] | undefined)?.length ?? 0) > 0) {
-          yield* discardLeftovers(name)
-        }
-        if (unseen) return yield* sharing.flush(name)
+        // Nobody waits for it to get into the sandbox: it goes on beside the rest.
+        const cleaning =
+          !provider.noExitSnapshotOnTerminate && ((notes(name).get().leftovers as string[] | undefined)?.length ?? 0) > 0 ? discardLeftovers(name) : Effect.void
+        const settled = cleaning.pipe(Effect.andThen(Effect.suspend(() => sharing.flush(name))))
+        if (unseen) return yield* settled
         if (options.waitSetup) {
           if (setupDoneStatus === "none") {
             say(`waiting for setup scripts on ${name}`)
@@ -1913,11 +1916,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         // A preview is for looking at the running app: it is only added to your apps when asked.
         // The network still gives this machine its way in.
-        if (options.unattended) return yield* sharing.flush(name)
+        if (options.unattended) return yield* settled
         yield* Effect.all(
           [
             introduce(store.get(name)!, instance, introOpts, firstBoot, networkOnly, undefined, options.requestContext),
-            sharing.flush(name),
+            settled,
           ],
           { concurrency: 2, discard: true },
         )
