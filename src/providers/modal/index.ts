@@ -5,11 +5,14 @@
  * or from a secret of the profile's secret provider (core/secrets.ts), so that a team's repo
  * config works for anyone who can sign in there and has nothing else set up.
  */
-import { readFileSync } from "node:fs"
+import { createHash, randomBytes } from "node:crypto"
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
+import { join } from "node:path"
 import { Effect, Layer } from "effect"
 import type { App, Image, ModalClient, OutboundRoute, Sandbox } from "modal"
 import { parse as parseToml } from "smol-toml"
+import { STATE_DIR } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type PreparedInstance, type PrepareRequest, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
@@ -135,6 +138,52 @@ const readStreamWithCallback = async (
   return { bytes: out, stopped }
 }
 
+/** How many built images' ids are kept: a few profiles' last ones. */
+const KEPT_IMAGES = 64
+
+/**
+ * The ids of images built in one Modal environment, on disk, by what they were built from: so that
+ * a new process (every command, on a person's machine) needn't walk an image's layers again. Only
+ * a shortcut: an id Modal no longer has is forgotten, and a file that can't be used is no file.
+ */
+export const keptImageIds = (place: string, directory = join(STATE_DIR, "modal")) => {
+  const file = join(directory, `images-${createHash("sha256").update(place).digest("hex").slice(0, 12)}.json`)
+  const hash = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 32)
+  const read = (): Record<string, string> => {
+    try {
+      const found: unknown = JSON.parse(readFileSync(file, "utf8"))
+      return found && typeof found === "object" && !Array.isArray(found) ? (found as Record<string, string>) : {}
+    } catch {
+      return {}
+    }
+  }
+  const write = (ids: Record<string, string>) => {
+    try {
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      const temporary = `${file}.${process.pid}.${randomBytes(3).toString("hex")}`
+      writeFileSync(temporary, JSON.stringify(ids), { mode: 0o600 })
+      renameSync(temporary, file)
+    } catch {
+      // Not kept: the next process asks Modal for every layer, as it would without this.
+    }
+  }
+  return {
+    get: (key: string): string | undefined => {
+      const id = read()[hash(key)]
+      return typeof id === "string" && id.startsWith("im-") ? id : undefined
+    },
+    keep: (key: string, id: string) => {
+      const { [hash(key)]: _before, ...others } = read()
+      write(Object.fromEntries([...Object.entries(others), [hash(key), id]].slice(-KEPT_IMAGES)))
+    },
+    forget: (key: string) => {
+      const { [hash(key)]: gone, ...others } = read()
+      if (gone !== undefined) write(others)
+    },
+    clear: () => write({}),
+  }
+}
+
 export const modal = (options: ModalOptions): ProviderDefinition => {
   const environment = options.environment ?? "dev"
   const appName = options.app ?? "sbx"
@@ -168,6 +217,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       const secretRefCache = new Map<string, Promise<Awaited<ReturnType<ModalClient["secrets"]["fromName"]>>>>()
       const imageByIdCache = new Map<string, Promise<Image>>()
       const builtImageCache = new Map<string, Promise<Image>>()
+      const keptImages = keptImageIds(`${options.profile ?? options.workspace ?? secret!.name}/${environment}`)
       const resetOnAuthError = (cause: unknown) => {
         if (secret && !options.profile && /UNAUTHENTICATED|invalid.*token|auth/i.test(message(cause))) {
           forgetSecret(secret)
@@ -222,9 +272,21 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         if (cached) return cached
         const work = (async () => {
           const modal = await client()
+          // Asking Modal for an image it has built is a request per layer, one after another. The
+          // id of the last one is enough, for as long as Modal still has it.
+          const kept = keptImages.get(key)
+          if (kept) {
+            try {
+              return await modal.images.fromId(kept)
+            } catch {
+              keptImages.forget(key)
+            }
+          }
           let image = spec.prebuilt ? await getImageById(spec.prebuilt) : modal.images.fromRegistry(spec.base)
           for (const step of steps) image = image.dockerfileCommands([...step.commands])
-          return withApp((resolved) => image.build(resolved))
+          const built = await withApp((resolved) => image.build(resolved))
+          keptImages.keep(key, built.imageId)
+          return built
         })()
         work.catch(() => builtImageCache.get(key) === work && builtImageCache.delete(key))
         builtImageCache.set(key, work)
@@ -510,6 +572,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 if ("snapshot" in request.image) imageByIdCache.delete(request.image.snapshot)
                 else {
                   if (request.image.spec.prebuilt) imageByIdCache.delete(request.image.spec.prebuilt)
+                  keptImages.clear()
                   builtImageCache.clear()
                 }
                 sb = await createSandbox(await resolveImage())

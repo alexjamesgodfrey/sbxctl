@@ -433,7 +433,7 @@ async def _probe_healthz(peer):
                 return True
         except Exception:
             pass
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.1)
     return False
 
 
@@ -445,7 +445,6 @@ async def agent(config):
         servers.append(await asyncio.start_server(intercept.handle, config["intercept"]["listen"], 443, ssl=intercept.base, limit=HEAD_LIMIT))
         log("intercepting", ", ".join(sorted(routes)))
     tunnels = config.get("tunnels") or []
-    delay = float(config.get("tunnelDelay") or 0)
 
     async def start_tunnels():
         for tunnel in tunnels:
@@ -453,21 +452,24 @@ async def agent(config):
                 servers.append(await asyncio.start_server(Tunnel(tunnel["peer"], port).handle, tunnel["listen"], port, limit=HEAD_LIMIT))
             log(f"sidecar {tunnel['name']} at {tunnel['listen']} ports {tunnel['ports']}")
 
-    if tunnels and delay > 0:
+    # The sidecars' VMs may still be coming up: the sandbox boots meanwhile, and their ports open
+    # here once they answer.
+    if tunnels:
         ready = config.get("ready")
         if ready:
             open(ready, "w").close()
 
-        async def bind_after_settle():
-            await asyncio.sleep(delay)
+        async def bind_when_up():
             peers = sorted({t["peer"] for t in tunnels})
             results = await asyncio.gather(*(_probe_healthz(p) for p in peers))
             if all(results):
                 await start_tunnels()
+                if config.get("tunnelsReady"):
+                    open(config["tunnelsReady"], "w").close()
             else:
                 log("sidecar healthz timed out; not binding tunnels")
 
-        asyncio.ensure_future(bind_after_settle())
+        asyncio.ensure_future(bind_when_up())
     else:
         await start_tunnels()
         ready = config.get("ready")

@@ -86,6 +86,56 @@ export const encodeCompactPayload = (files: ReadonlyMap<string, { readonly conte
   return gzipSync(Buffer.from(payload, "utf8")).toString("base64")
 }
 
+/** Shell lines that unpack a payload of `encodeCompactPayload`. */
+export const unpackCompact = (payload: string): string[] => [
+  "python3 -c 'import sys,gzip,base64,os",
+  'data=gzip.decompress(base64.b64decode(sys.stdin.read())).split(b"\\n")',
+  "for line in data:",
+  " if not line: continue",
+  ' p,m,b=line.split(b"\\x00",2)',
+  " path=p.decode()",
+  ' d=os.path.dirname(path) or "/"',
+  " os.makedirs(d,0o700,exist_ok=True)",
+  ' with open(path,"wb") as f: f.write(base64.b64decode(b))',
+  " os.chmod(path,int(m.decode(),8))",
+  "' <<'SBX_GZ'",
+  payload,
+  "SBX_GZ",
+]
+
+/** Shell lines that print a boot's states (`S:`) and events (`E:`) as they come, and end the
+ * script once it is ready or has failed. */
+export const WATCH_BOOT: ReadonlyArray<string> = [
+  "set +e",
+  "last=''; ev_n=0",
+  "i=0",
+  'while [ "$i" -lt 9000 ]; do',
+  "  if [ -f /run/sbx/events ]; then",
+  "    ev_i=0",
+  '    while IFS= read -r ev || [ -n "$ev" ]; do',
+  '      if [ "$ev_i" -ge "$ev_n" ] && [ -n "$ev" ]; then',
+  '        printf \'E:%s\\n\' "$ev"',
+  "        ev_n=$((ev_i + 1))",
+  "      fi",
+  "      ev_i=$((ev_i + 1))",
+  "    done < /run/sbx/events",
+  "  fi",
+  "  if [ -s /run/sbx/t3-pair-url ]; then",
+  '    _p=""; { IFS= read -r _p < /run/sbx/t3-pair-url || true; } 2>/dev/null',
+  "    rm -f /run/sbx/t3-pair-url",
+  '    if [ -n "$_p" ]; then printf \'E:t3:pair-url:%s\\n\' "$_p"; fi',
+  "  fi",
+  '  s=""; if [ -f /run/sbx/state ]; then { IFS= read -r s < /run/sbx/state || true; } 2>/dev/null; fi',
+  '  if [ -n "$s" ] && [ "$s" != "$last" ]; then',
+  "    printf 'S:%s\\n' \"$s\"",
+  '    last="$s"',
+  "  fi",
+  '  if [ "$s" = ready ] || [ "${s#failed}" != "$s" ]; then exit 0; fi',
+  "  i=$((i + 1))",
+  "  sleep 0.01",
+  "done",
+]
+
 /**
  * A compressed single-process uploader (`gzip` + `python3`) for providers with Python in the
  * base image. Writes the same bundle as `uploadScript` in roughly half the bytes and time.
@@ -94,54 +144,10 @@ export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode
   const gzB64 = encodeCompactPayload(files)
   const lines = ["set -e", "umask 077"]
   if (boot) lines.push("rm -rf /run/sbx/* 2>/dev/null || true", "mkdir -p /run/sbx")
-  lines.push(
-    "python3 -c 'import sys,gzip,base64,os",
-    'data=gzip.decompress(base64.b64decode(sys.stdin.read())).split(b"\\n")',
-    "for line in data:",
-    " if not line: continue",
-    ' p,m,b=line.split(b"\\x00",2)',
-    " path=p.decode()",
-    ' d=os.path.dirname(path) or "/"',
-    " os.makedirs(d,0o700,exist_ok=True)",
-    ' with open(path,"wb") as f: f.write(base64.b64decode(b))',
-    " os.chmod(path,int(m.decode(),8))",
-    "' <<'SBX_GZ'",
-    gzB64,
-    "SBX_GZ",
-  )
+  lines.push(...unpackCompact(gzB64))
   if (boot) lines.push(`touch ${sq(boot.flag)}`)
   if (boot?.watch) {
-    lines.push(
-      "printf '__SBX_UPLOADED__\\n'",
-      "set +e",
-      "last=''; ev_n=0",
-      "i=0",
-      'while [ "$i" -lt 9000 ]; do',
-      "  if [ -f /run/sbx/events ]; then",
-      "    ev_i=0",
-      '    while IFS= read -r ev || [ -n "$ev" ]; do',
-      '      if [ "$ev_i" -ge "$ev_n" ] && [ -n "$ev" ]; then',
-      '        printf \'E:%s\\n\' "$ev"',
-      "        ev_n=$((ev_i + 1))",
-      "      fi",
-      "      ev_i=$((ev_i + 1))",
-      "    done < /run/sbx/events",
-      "  fi",
-      "  if [ -s /run/sbx/t3-pair-url ]; then",
-      '    _p=""; { IFS= read -r _p < /run/sbx/t3-pair-url || true; } 2>/dev/null',
-      "    rm -f /run/sbx/t3-pair-url",
-      '    if [ -n "$_p" ]; then printf \'E:t3:pair-url:%s\\n\' "$_p"; fi',
-      "  fi",
-      '  s=""; if [ -f /run/sbx/state ]; then { IFS= read -r s < /run/sbx/state || true; } 2>/dev/null; fi',
-      '  if [ -n "$s" ] && [ "$s" != "$last" ]; then',
-      "    printf 'S:%s\\n' \"$s\"",
-      '    last="$s"',
-      "  fi",
-      '  if [ "$s" = ready ] || [ "${s#failed}" != "$s" ]; then exit 0; fi',
-      "  i=$((i + 1))",
-      "  sleep 0.01",
-      "done",
-    )
+    lines.push("printf '__SBX_UPLOADED__\\n'", ...WATCH_BOOT)
   }
   return lines.join("\n") + "\n"
 }
@@ -153,6 +159,11 @@ export const waitThenBoot = (bootId: string) => [
   `mkdir -p /run/sbx; _w=""; for _p in /opt/t3/runtime/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; if [ -z "$_w" ]; then for _p in /root/.t3/runtime/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; fi; [ -n "$_w" ] && (python3 -c 'import os,sys,concurrent.futures as cf\np=sys.argv[1]; sz=os.path.getsize(p); fd=os.open(p,os.O_RDONLY); c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex: list(ex.map(lambda o: os.pread(fd,min(c,sz-o),o), range(0,sz,c)))\nos.close(fd)' "$_w" </dev/null >/dev/null 2>&1 &); while [ ! -e /run/sbx/go-${bootId} ]; do sleep 0.01; done; exec bash /run/sbx/boot.sh`,
 ]
 
+/** Files for `bootFromStdin`, gzip+base64. The contents are compressed as they are: the compact
+ * payload has each in base64 first, which makes it half as large again, and on Modal every round
+ * trip of it is time (0.4 s of a boot, measured 2026-12-24). */
+export const encodeBootPayload = (files: ReadonlyMap<string, { readonly content: string; readonly mode: string }>) => gzipSync(Buffer.from(JSON.stringify([...files].map(([path, { content, mode }]) => [path, mode, content])), "utf8")).toString("base64")
+
 /** PID 1 command for stdin-capable providers: pre-warms T3 binary in parallel with reading the
  * gzip+base64 guest bundle from stdin, dup2s original stdout to SBX_STREAM_FD, redirects logs
  * to /var/log/sbx-boot.log, and execs /run/sbx/boot.sh directly with zero extra exec RPCs. */
@@ -160,7 +171,7 @@ export const bootFromStdin = () => {
   const warmPy =
     "import os,sys,concurrent.futures as cf\ndef warm(p):\n try:\n  sz=os.path.getsize(p);fd=os.open(p,os.O_RDONLY);c=4<<20\n  with cf.ThreadPoolExecutor(4) as ex:list(ex.map(lambda o:os.pread(fd,min(c,sz-o),o),range(0,sz,c)))\n  os.close(fd)\n except OSError:pass\nfor a in sys.argv[1:]:warm(a)"
   const py = [
-    "import os,sys,gzip,base64,glob,shutil,subprocess,signal",
+    "import os,sys,gzip,base64,json,glob,shutil,subprocess,signal",
     "os.umask(0o077)",
     "bins=sorted(glob.glob('/opt/t3/runtime/versions/*/t3')) or sorted(glob.glob('/root/.t3/runtime/versions/*/t3'))",
     "cache=glob.glob('/opt/t3/compile-cache/**/*',recursive=True)",
@@ -172,13 +183,10 @@ export const bootFromStdin = () => {
     "raw=sys.stdin.read()",
     "signal.alarm(0)",
     "if not raw.strip(): sys.exit(1)",
-    "for line in gzip.decompress(base64.b64decode(raw)).split(b'\\n'):",
-    " if not line: continue",
-    " p,m,b=line.split(b'\\x00',2)",
-    " path=p.decode()",
+    "for path,m,c in json.loads(gzip.decompress(base64.b64decode(raw))):",
     " os.makedirs(os.path.dirname(path) or '/',0o700,exist_ok=True)",
-    " with open(path,'wb') as f: f.write(base64.b64decode(b))",
-    " os.chmod(path,int(m.decode(),8))",
+    " with open(path,'wb') as f: f.write(c.encode('utf-8','surrogatepass'))",
+    " os.chmod(path,int(m,8))",
     // The tight umask is for the bundle only. What boots from here (the clone, T3, the agents)
     // gets the usual one back, as with a provider whose main command is a plain shell.
     "os.umask(0o022)",

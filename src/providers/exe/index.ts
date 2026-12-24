@@ -25,7 +25,7 @@
  */
 import { createHash, randomBytes } from "node:crypto"
 import { Effect, Layer } from "effect"
-import { uploadScript } from "../../core/guest.ts"
+import { unpackCompact, uploadScript, WATCH_BOOT } from "../../core/guest.ts"
 import { say, sleep as hostSleep, sq } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, EgressRule, ExecResult, ImageSpec, SidecarSpec } from "../../core/plugin.ts"
@@ -84,10 +84,16 @@ const RELAY_PORT = 8000
 const ABANDONED_AFTER_SECONDS = 600
 /** A build's VM this young may not have started its script yet. */
 const BUILD_STARTS_WITHIN_MS = 90_000
-/** Minimum settle time (ms) after attaching a peer/egress integration before a VM first hits `.int.exe.xyz`. */
-const INTEGRATION_SETTLE_MS = 2500
+/** How long an `up` that is otherwise done waits for the look at what other sbx left behind (tidy). */
+const TIDY_GRACE_MS = 1000
 /** Fast stepped backoff while waiting for a newly booted VM to accept SSH. */
 const WAIT_UP_BACKOFF_MS = [150, 200, 250, 350, 500, 750, 1000]
+/** How long a command that exe.dev is too busy for is tried again. */
+const BUSY_WITHIN_MS = 120_000
+/** What the script that starts an instance prints once its main process runs. */
+const STARTED = "__SBX_STARTED__"
+/** How long one connection watches a boot; a longer one is watched by asking again. */
+const BOOT_WATCH_SECONDS = 300
 /** The names this provider gives a sandbox's VM, and a sidecar's next to it. */
 const SANDBOX_VM_RE = /^sbx-[a-z0-9-]+-[0-9a-f]{6}$/
 const SIDECAR_VM_RE = /^sbx-[a-z0-9-]+-[0-9a-f]{6}-[a-z0-9][a-z0-9-]{0,11}-[0-9a-f]{4}$/
@@ -100,6 +106,12 @@ const message = (cause: unknown) => (cause instanceof Error ? cause.message : St
 const notFound = (cause: unknown) => /not found|no such|does not exist/i.test(message(cause))
 /** exe.dev's answer to a name that someone made a moment ago. */
 const taken = (cause: unknown) => /already in use|already exists/i.test(message(cause))
+/** Wait for `work`, but no longer than this: it goes on by itself after that. */
+const within = async (work: Promise<unknown>, ms: number) => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([work, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))])
+  clearTimeout(timer)
+}
 const envFile = (env: Readonly<Record<string, string>>) => Object.entries(env).map(([k, v]) => `${k}=${sq(v)}\n`).join("")
 
 interface VmInfo {
@@ -199,7 +211,21 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
 
   const attempt = <A>(what: string, f: () => Promise<A>) =>
     Effect.tryPromise({ try: f, catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: `exe.dev ${what}: ${message(cause)}`, cause })) })
-  const lobby = (command: string, input?: string) => transport.lobby(command, input === undefined ? {} : { input })
+  /** A command exe.dev turned down for now ("This VM's host is busy; try again in 44s") is given
+   * again when it says: a sandbox that could not be paused would stay up, and be paid for. */
+  const lobby = async (command: string, input?: string): Promise<string> => {
+    const giveUpAt = Date.now() + BUSY_WITHIN_MS
+    for (;;) {
+      try {
+        return await transport.lobby(command, input === undefined ? {} : { input })
+      } catch (cause) {
+        const seconds = Number(/\bbusy\b.*\btry again in (\d+)s/i.exec(message(cause))?.[1])
+        if (!seconds || Date.now() + seconds * 1000 > giveUpAt) throw cause
+        say(`exe.dev is busy; trying again in ${seconds}s, as it asks`)
+        await sleep(seconds * 1000 + 250)
+      }
+    }
+  }
   const json = async <A>(command: string): Promise<A> => JSON.parse(await lobby(`${command} --json`)) as A
   /** Something that is fine to find already done, or already gone. */
   const quietly = (work: Promise<unknown>) => work.then(() => undefined, () => undefined)
@@ -255,17 +281,20 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
 
   /** The integration through which a sandbox's VM (and nothing else) can have itself and its
    * sidecars' VMs paused: it holds a key for `pause` on VMs tagged with the sandbox VM's name. */
-  const pauseIntegration = async (vm: string, existing: ReadonlyArray<IntegrationInfo>, fresh: boolean) => {
-    const name = `${vm}-pause`
+  const pauseName = (vm: string) => `${vm}-pause`
+  const pauseUrlOf = (vm: string) => `https://${pauseName(vm)}.int.exe.xyz/exec`
+  const pauseKey = (vm: string) => json<{ token: string }>(`ssh-key generate-api-key --label=${q(pauseName(vm))} --tag=${q(vm)} --cmds=pause --exp=never`)
+  /** `key`: one already being made, for a VM that is new. */
+  const pauseIntegration = async (vm: string, existing: ReadonlyArray<IntegrationInfo>, key?: Promise<{ token: string }>) => {
+    const name = pauseName(vm)
     const found = existing.find((i) => i.name === name)
     if (!found) {
-      if (!fresh) await quietly(lobby(`ssh-key remove ${q(name)}`))
-      const made = await json<{ token: string }>(`ssh-key generate-api-key --label=${q(name)} --tag=${q(vm)} --cmds=pause --exp=never`)
+      if (!key) await quietly(lobby(`ssh-key remove ${q(name)}`))
+      const made = await (key ?? pauseKey(vm))
       await lobby(`integrations add http-proxy --name=${q(name)} --target=https://exe.dev/ --bearer=- --attach=vm:${q(vm)} --comment=${q("sbxctl: lets this sandbox pause itself")}`, made.token)
     } else if (!found.attachments?.includes(`vm:${vm}`)) {
       await lobby(`integrations attach ${q(name)} vm:${q(vm)}`)
     }
-    return `https://${name}.int.exe.xyz/exec`
   }
 
   // ---------------------------------------------------------------- the vault
@@ -471,7 +500,8 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
   }
 
   /** One integration per domain that adds the rules' headers, attached to this VM. Returns
-   * domain -> the integration's host name, and when any rule was newly attached. */
+   * domain -> the integration's host name. Every one is attached once this resolves, which has to
+   * be before the VM first asks for it: see `create`. */
   const egress = async (vm: string, rules: ReadonlyArray<EgressRule>, existing: ReadonlyArray<IntegrationInfo>) => {
     const byDomain = new Map<string, Array<readonly [string, string]>>()
     for (const rule of rules) {
@@ -487,7 +517,6 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     }
     const routes: Record<string, string> = {}
     const names = new Set<string>()
-    let attachedAt = 0
     await Promise.all(
       [...byDomain].map(async ([domain, headers]) => {
         const name = `${prefix}-e-${sha(JSON.stringify([domain, headers]), 12)}`
@@ -504,10 +533,8 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
         // have made the integration since, or removed it with the last sandbox that used it.
         if (!found) {
           await add().catch((cause) => (taken(cause) ? attach() : Promise.reject(cause)))
-          attachedAt = Date.now()
         } else if (!found.attachments?.includes(`vm:${vm}`)) {
           await attach().catch((cause) => (notFound(cause) ? add() : Promise.reject(cause)))
-          attachedAt = Date.now()
         }
         routes[domain] = `${name}.int.exe.xyz`
       }),
@@ -524,7 +551,7 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
           }
         }),
     )
-    return { routes, attachedAt }
+    return { routes }
   }
 
   /** The identity integration of a profile's sidecar named `sidecar`: made on first use and cached. */
@@ -557,8 +584,11 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     if (!side.ports?.length) throw new SbxError({ message: `exe.dev: the ${side.name} sidecar names no ports; a sidecar here is a VM of its own, and the provider carries the sandbox's connections to the ports it names` })
   }
 
-  /** A sidecar: a VM of its own next to the sandbox's, for this wake, copied from its image's VM. */
-  const startSidecar = async (
+  /**
+   * A sidecar: a VM of its own next to the sandbox's, for this wake, copied from its image's VM.
+   * `attached`: the sandbox's VM may ask for it (it need not answer yet). `ready`: its command runs.
+   */
+  const startSidecar = (
     vm: string,
     side: SidecarSpec,
     source: string,
@@ -567,61 +597,70 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
   ) => {
     const name = `${vm}-${side.name}-${rand(2)}`
     const gigabytes = Math.max(2, Math.ceil(side.memoryMiB / 1024))
-    const cp = (src: string) =>
-      lobby(`cp ${q(src)} ${q(name)} --copy-tags=false --cpu=1 --memory=${gigabytes}GB ${helperPlacement.join(" ")} --json`)
-    try {
-      await cp(source)
-    } catch (cause) {
-      if (!notFound(cause)) throw cause
-      await cp(await refreshSource())
-    }
-    let attachedAt = 0
-    const starts = [`(setsid nohup python3 /opt/sbx-exe/guest.py relay ${D}/relay.json >>/var/log/sbx-exe-relay.log 2>&1 &)`]
-    const attachPeer = () =>
-      awaitTargetVm()
-        .then(() => lobby(`integrations add http-proxy --name=${q(name)} --target=https://${q(name)}.exe.xyz:${RELAY_PORT}/ --peer --attach=vm:${q(vm)} --comment=${q(`sbxctl: ${vm} to its ${side.name} sidecar`)}`))
-        .then(() => {
-          attachedAt = Date.now()
-        })
-    const attachIdentity = async () => {
-      if (!side.identityToken) return undefined
-      let id = await identityIntegration(side.name)
+    let nowAttached: () => void
+    let notAttached: (cause: unknown) => void
+    const attached = new Promise<void>((resolve, reject) => ((nowAttached = resolve), (notAttached = reject)))
+    const start = async () => {
+      const cp = (src: string) =>
+        lobby(`cp ${q(src)} ${q(name)} --copy-tags=false --cpu=1 --memory=${gigabytes}GB ${helperPlacement.join(" ")} --json`)
       try {
-        await lobby(`integrations attach ${q(id.name)} vm:${q(name)}`)
+        await cp(source)
       } catch (cause) {
         if (!notFound(cause)) throw cause
-        identityCache.delete(side.name)
-        id = await identityIntegration(side.name)
-        await lobby(`integrations attach ${q(id.name)} vm:${q(name)}`)
+        await cp(await refreshSource())
       }
-      return id
+      const starts = [`(setsid nohup python3 /opt/sbx-exe/guest.py relay ${D}/relay.json >>/var/log/sbx-exe-relay.log 2>&1 &)`]
+      const attachPeer = () =>
+        awaitTargetVm()
+          .then(() => lobby(`integrations add http-proxy --name=${q(name)} --target=https://${q(name)}.exe.xyz:${RELAY_PORT}/ --peer --attach=vm:${q(vm)} --comment=${q(`sbxctl: ${vm} to its ${side.name} sidecar`)}`))
+          .then(() => nowAttached())
+      const attachIdentity = async () => {
+        if (!side.identityToken) return undefined
+        let id = await identityIntegration(side.name)
+        try {
+          await lobby(`integrations attach ${q(id.name)} vm:${q(name)}`)
+        } catch (cause) {
+          if (!notFound(cause)) throw cause
+          identityCache.delete(side.name)
+          id = await identityIntegration(side.name)
+          await lobby(`integrations attach ${q(id.name)} vm:${q(name)}`)
+        }
+        return id
+      }
+      const [, , , id, secretMaps] = await Promise.all([
+        waitUp(name),
+        tag(name, `${prefix}-sidecar`, vm).then(() => lobby(`comment ${q(name)} ${q(`sbx ${side.name} sidecar of ${vm}`)}`)),
+        attachPeer(),
+        attachIdentity(),
+        Promise.all((side.secrets ?? []).map((secret) => secretValues(secret))),
+      ])
+      const env: Record<string, string> = { ...side.env }
+      for (const loaded of secretMaps) Object.assign(env, loaded)
+      if (id) {
+        env.SBX_IDENTITY_TOKEN_FILE = `${D}/identity-token`
+        starts.push(`(setsid nohup python3 /opt/sbx-exe/guest.py identity https://${id.name}.int.exe.xyz/token ${D}/identity-token >>/var/log/sbx-exe-identity.log 2>&1 &)`)
+      }
+      starts.push(`(setsid nohup /opt/sbx-exe/launch.sh ${side.command.map(sq).join(" ")} >/dev/null 2>&1 &)`)
+      await put(
+        name,
+        [
+          ["/opt/sbx-exe/guest.py", guestPy, "700"],
+          ["/opt/sbx-exe/launch.sh", launchSh, "700"],
+          [`${D}/env`, envFile(env)],
+          [`${D}/boot`, envFile({ ROLE: "sidecar", VM: name, BOOT: "-" })],
+          [`${D}/relay.json`, JSON.stringify({ allow: vm, ports: side.ports, listen: RELAY_PORT })],
+        ],
+        starts.join("\n") + "\n",
+      )
     }
-    const [, , , id, secretMaps] = await Promise.all([
-      waitUp(name),
-      tag(name, `${prefix}-sidecar`, vm).then(() => lobby(`comment ${q(name)} ${q(`sbx ${side.name} sidecar of ${vm}`)}`)),
-      attachPeer(),
-      attachIdentity(),
-      Promise.all((side.secrets ?? []).map((secret) => secretValues(secret))),
-    ])
-    const env: Record<string, string> = { ...side.env }
-    for (const loaded of secretMaps) Object.assign(env, loaded)
-    if (id) {
-      env.SBX_IDENTITY_TOKEN_FILE = `${D}/identity-token`
-      starts.push(`(setsid nohup python3 /opt/sbx-exe/guest.py identity https://${id.name}.int.exe.xyz/token ${D}/identity-token >>/var/log/sbx-exe-identity.log 2>&1 &)`)
-    }
-    starts.push(`(setsid nohup /opt/sbx-exe/launch.sh ${side.command.map(sq).join(" ")} >/dev/null 2>&1 &)`)
-    await put(
-      name,
-      [
-        ["/opt/sbx-exe/guest.py", guestPy, "700"],
-        ["/opt/sbx-exe/launch.sh", launchSh, "700"],
-        [`${D}/env`, envFile(env)],
-        [`${D}/boot`, envFile({ ROLE: "sidecar", VM: name, BOOT: "-" })],
-        [`${D}/relay.json`, JSON.stringify({ allow: vm, ports: side.ports, listen: RELAY_PORT })],
-      ],
-      starts.join("\n") + "\n",
-    )
-    return { name, attachedAt }
+    const ready = start().catch((cause) => {
+      notAttached(cause)
+      throw cause
+    })
+    // Both are waited for by `create` or what it returns; until then a failure is not unhandled.
+    ready.catch(() => undefined)
+    attached.catch(() => undefined)
+    return { name, attached, ready }
   }
 
   /** What `llm` asks for, about the account's model gateway. */
@@ -687,24 +726,18 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     vm: string,
     boot: string,
     tunnels: ReadonlyArray<{ readonly name: string; readonly peer: string }> = [],
-    sidecarAttachedAt = 0,
+    /** What `create` left going on while the sandbox boots: `up` is over only once it is. */
+    more: { readonly rest?: Promise<unknown>; readonly streamBoot?: ProviderInstance["streamBoot"] } = {},
   ): ProviderInstance => {
     let sidecarsReady: Promise<void> | undefined
     const ensureSidecarsReady = () =>
       (sidecarsReady ??= (async () => {
+        await more.rest
         if (!tunnels.length) return
-        if (sidecarAttachedAt > 0) await sleep(Math.max(0, INTEGRATION_SETTLE_MS - (Date.now() - sidecarAttachedAt)))
-        for (const tunnel of tunnels) {
-          const check = `python3 -c ${sq(`import urllib.request,sys\ntry:\n    urllib.request.urlopen("https://${tunnel.peer}/healthz", timeout=10).read()\nexcept Exception as e:\n    sys.exit(str(e))`)}`
-          let last = ""
-          for (let i = 0; i < 40; i++) {
-            const out = await transport.vm(vm, check, { timeoutSeconds: 30 })
-            if (out.code === 0) break
-            last = out.stderr.trim().split("\n").pop() ?? ""
-            if (i === 39) throw new SbxError({ message: `the ${tunnel.name} sidecar of ${vm} did not come up: ${last}` })
-            await sleep(3000)
-          }
-        }
+        // The agent opens the sidecars' ports in the sandbox once each of them answers, and says so.
+        const check = `for _ in $(seq 1 2400); do [ -e ${D}/tunnels.ready ] && exit 0; sleep 0.05; done; tail -n 3 /var/log/sbx-exe-agent.log; exit 1`
+        const out = await transport.vm(vm, check, { timeoutSeconds: 150 })
+        if (out.code !== 0) throw new SbxError({ message: `the ${tunnels.map((t) => t.name).join(", ")} sidecar of ${vm} did not come up: ${out.stdout.trim().split("\n").pop() ?? ""}` })
       })().catch((cause) => {
         sidecarsReady = undefined
         throw cause
@@ -720,7 +753,8 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
         if (found?.status === "running") throw new Error(`${vm} is running but doesn't answer`)
         return false
       }),
-      ...(tunnels.length ? { awaitSidecars: attempt("sidecars", ensureSidecarsReady) } : {}),
+      ...(tunnels.length || more.rest ? { awaitSidecars: attempt("setup", ensureSidecarsReady) } : {}),
+      ...(more.streamBoot ? { bundleDelivered: true, streamBoot: more.streamBoot } : {}),
       // The VM is its own snapshot: what is on its disk is what it wakes with.
       snapshot: attempt("snapshot", async () => {
         await quietly(transport.vm(vm, "sync", { timeoutSeconds: 60 }))
@@ -755,6 +789,68 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
           const found = (await companions(vm)).find((v) => v.vm_name.startsWith(`${vm}-${sidecar}-`) && v.status === "running")
           if (!found) throw new Error(`${vm} has no running ${sidecar} sidecar`)
           return transport.vm(found.vm_name, inVm(command), { ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}), timeoutSeconds: opts?.timeoutSeconds ?? 60 })
+        }),
+    }
+  }
+
+  /**
+   * Run the script that starts an instance's main process. With `watch` the script goes on to
+   * print the boot's states, over the same connection: `started` is when the main process runs,
+   * and `streamBoot` gives the lines after that.
+   */
+  const startMain = (vm: string, script: string, watch: boolean): { readonly started: Promise<void>; readonly streamBoot?: ProviderInstance["streamBoot"] } => {
+    const why = (out: { code: number; stdout: string; stderr: string }) =>
+      new Error(`setting up ${vm} failed: ${(out.stderr || out.stdout).trim().split("\n").slice(-3).join(" | ").slice(-400) || `exit ${out.code}`}`)
+    if (!watch) {
+      return {
+        started: transport.vm(vm, "bash -s", { stdin: script, timeoutSeconds: 120 }).then((out) => {
+          if (out.code !== 0) throw why(out)
+        }),
+      }
+    }
+    let running = false
+    let pending = ""
+    let give: ((line: string) => void) | undefined
+    const early: string[] = []
+    let nowRunning: () => void
+    const marked = new Promise<void>((resolve) => (nowRunning = resolve))
+    const over = transport.vm(vm, "bash -s", {
+      stdin: script,
+      timeoutSeconds: BOOT_WATCH_SECONDS,
+      onStdout: (text) => {
+        pending += text
+        for (let nl = pending.indexOf("\n"); nl >= 0; nl = pending.indexOf("\n")) {
+          const line = pending.slice(0, nl)
+          pending = pending.slice(nl + 1)
+          if (line === STARTED) {
+            running = true
+            nowRunning()
+          } else if (running && line) give ? give(line) : early.push(line)
+        }
+      },
+    })
+    over.catch(() => undefined)
+    const started = Promise.race([
+      marked,
+      over.then((out) => {
+        if (!running) throw why(out)
+      }),
+    ])
+    return {
+      started,
+      streamBoot: (_payload, onLine) =>
+        attempt("boot stream", async () => {
+          let state = ""
+          give = (line) => {
+            if (line.startsWith("S:")) state = line.slice(2)
+            onLine(line)
+          }
+          for (const line of early.splice(0)) give(line)
+          // Cut off, or over without a last word: the engine goes on asking by itself.
+          await over.catch(() => undefined)
+          if (state === "ready") return { ok: true }
+          if (state.startsWith("failed")) return { ok: false, error: state }
+          return { ok: false, eof: true }
         }),
     }
   }
@@ -884,12 +980,18 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     let vm: string
     let fresh = false
     let labelled = false
+    let key: ReturnType<typeof pauseKey> | undefined
+    const listed = integrations()
+    listed.catch(() => undefined)
     /** The image VM of each sidecar. */
     let sides: string[]
     let startTargetReady: () => void
-    const targetReady = new Promise<void>((resolve) => {
+    let targetFailed: (cause: unknown) => void
+    const targetReady = new Promise<void>((resolve, reject) => {
       startTargetReady = resolve
+      targetFailed = reject
     })
+    targetReady.catch(() => undefined)
     let awaitTargetOp: Promise<void>
 
     if ("snapshot" in request.image) {
@@ -931,6 +1033,10 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
       ])
       sides = images
       vm = `${request.name}-${rand(3)}`
+      // The key a sandbox pauses itself with takes exe.dev as long as the copy does, and is for a
+      // tag, which needs no VM yet.
+      key = pauseKey(vm)
+      key.catch(() => undefined)
       const cpVm = (src: string) =>
         lobby(`cp ${q(src)} ${q(vm)} --copy-tags=false --cpu=${cpu} --memory=${gigabytes}GB ${options.disk ? `--disk=${q(options.disk)}` : ""} ${sandboxPlacement.join(" ")} --json`).catch((cause) => {
           if (/standalone/i.test(message(cause))) throw new SbxError({ message: `exe.dev would not make a standalone VM (${message(cause)}): allow them for the team (ssh exe.dev team settings standalone all-users), or run sandboxes in a pool (placement = "pool")` })
@@ -951,93 +1057,105 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
       })()
     }
 
+    // What waits for the sandbox's VM must hear that there will be none, or it waits for good.
+    awaitTargetOp.catch(targetFailed!)
     const tidying = tidy(vm).catch(() => undefined)
+    const sidecars = spec.sidecars.map((side, i) =>
+      startSidecar(
+        vm,
+        side,
+        sides[i]!,
+        () => {
+          evictTemplate(side.image)
+          sharedVms = undefined
+          return template(side.image, announce, getVms)
+        },
+        () => targetReady,
+      ),
+    )
+    let pausing: Promise<void> | undefined
     try {
-      const sidecarsPromise = Promise.all(
-        spec.sidecars.map((side, i) =>
-          startSidecar(
-            vm,
-            side,
-            sides[i]!,
-            () => {
-              evictTemplate(side.image)
-              sharedVms = undefined
-              return template(side.image, announce, getVms)
-            },
-            () => targetReady,
-          ),
-        ),
-      )
       await awaitTargetOp
-      // Its tags at once: a VM that says whose it is can be found again, whatever becomes of this sbx.
-      const setupPromise = integrations().then(async (existing) => {
-        const [pauseUrl, routed] = await Promise.all([
-          pauseIntegration(vm, existing, fresh),
-          egress(vm, spec.egress, existing),
-          llm(vm, existing),
-        ])
-        return { pauseUrl, routed }
+      const setupPromise = listed.then((existing) => {
+        // Only wanted when the sandbox puts itself to sleep: it is made while the sandbox boots.
+        pausing = pauseIntegration(vm, existing, key)
+        pausing.catch(() => undefined)
+        return Promise.all([egress(vm, spec.egress, existing), llm(vm, existing)]).then(([rules]) => rules)
       })
-      const [, , { pauseUrl, routed }, sidecarResults] = await Promise.all([
-        (fresh ? tag(vm, prefix, vm) : Promise.resolve()).then(() => waitUp(vm)),
-        labelled ? undefined : lobby(`comment ${q(vm)} ${q(label)}`),
+      // An integration answers from the moment `integrations add` (or `attach`) has. A VM that
+      // asks for one before that is refused, and goes on being refused for a minute or so: so
+      // everything the VM's agent may ask for is attached before the agent starts, and nothing
+      // has to be waited out after it (measured 2026-12-24).
+      const [routed] = await Promise.all([
         setupPromise,
-        sidecarsPromise,
+        waitUp(vm),
+        // Its tags at once: a VM that says whose it is can be found again, whatever becomes of this sbx.
+        fresh ? tag(vm, prefix, vm) : undefined,
+        labelled ? undefined : lobby(`comment ${q(vm)} ${q(label)}`),
+        ...sidecars.map((s) => s.attached),
       ])
-      const sidecarNames = sidecarResults.map((s) => s.name)
-      const sidecarAttachedAt = sidecarResults.reduce((acc, s) => Math.max(acc, s.attachedAt), 0)
-      const tunnels = spec.sidecars.map((side, i) => ({ name: side.name, listen: sidecarIp(i), ports: side.ports!, peer: `${sidecarNames[i]}.int.exe.xyz` }))
+      const tunnels = spec.sidecars.map((side, i) => ({ name: side.name, listen: sidecarIp(i), ports: side.ports!, peer: `${sidecars[i]!.name}.int.exe.xyz` }))
       const agent = Object.keys(routed.routes).length > 0 || tunnels.length > 0
       const hosts = [
         ...(Object.keys(routed.routes).length ? [`${INTERCEPT_IP} ${Object.keys(routed.routes).join(" ")} # sbx-exe`] : []),
         ...tunnels.map((t) => `${t.listen} ${t.name} # sbx-exe`),
       ]
-      const tunnelDelaySec = sidecarAttachedAt > 0 ? Math.max(0, (INTEGRATION_SETTLE_MS - (Date.now() - sidecarAttachedAt)) / 1000) : 0
-      await put(
-        vm,
+      // The guest bundle, when the engine has given it and the main command waits for it: in the
+      // same trip, so that the sandbox boots as soon as it is there.
+      const flag = /\/run\/sbx\/go-[A-Za-z0-9._-]+/.exec(request.command.join(" "))?.[0]
+      const bundle = flag ? await request.getCompactBundle?.() : undefined
+      const files: ReadonlyArray<readonly [string, string, string?]> = [
+        ["/opt/sbx-exe/guest.py", guestPy, "700"],
+        ["/opt/sbx-exe/launch.sh", launchSh, "700"],
+        // The environment of the instance: what its main process and every command run in it see.
+        [`${D}/env`, envFile({ ...spec.env, SBX_CONNECT_METADATA_HEADER: "X-Exedev-Token-Ctx" })],
+        [`${D}/boot`, envFile({ ROLE: "sandbox", VM: vm, BOOT: boot, PAUSE_URL: pauseUrlOf(vm), COMPANIONS: sidecars.map((s) => s.name).join(" ") })],
         [
-          ["/opt/sbx-exe/guest.py", guestPy, "700"],
-          ["/opt/sbx-exe/launch.sh", launchSh, "700"],
-          // The environment of the instance: what its main process and every command run in it see.
-          [`${D}/env`, envFile({ ...spec.env, SBX_CONNECT_METADATA_HEADER: "X-Exedev-Token-Ctx" })],
-          [`${D}/boot`, envFile({ ROLE: "sandbox", VM: vm, BOOT: boot, PAUSE_URL: pauseUrl, COMPANIONS: sidecarNames.join(" ") })],
-          [
-            `${D}/agent.json`,
-            JSON.stringify({
-              intercept: { listen: INTERCEPT_IP, routes: routed.routes },
-              tunnels,
-              ca: `${D}/ca`,
-              ready: `${D}/agent.ready`,
-              ...(tunnelDelaySec > 0 ? { tunnelDelay: Number(tunnelDelaySec.toFixed(2)) } : {}),
-            }),
-          ],
+          `${D}/agent.json`,
+          JSON.stringify({
+            intercept: { listen: INTERCEPT_IP, routes: routed.routes },
+            tunnels,
+            ca: `${D}/ca`,
+            ready: `${D}/agent.ready`,
+              tunnelsReady: `${D}/tunnels.ready`,
+          }),
         ],
-        [
-          `rm -f ${D}/main.pid ${D}/instance ${D}/agent.ready`,
-          "sed -i '/# sbx-exe$/d' /etc/hosts",
-          ...hosts.map((line) => `echo ${sq(line)} >> /etc/hosts`),
-          ...(agent
-            ? [
-                `(setsid nohup python3 /opt/sbx-exe/guest.py agent ${D}/agent.json >>/var/log/sbx-exe-agent.log 2>&1 &)`,
-                `for _ in $(seq 1 300); do [ -e ${D}/agent.ready ] && break; sleep 0.02; done`,
-                `[ -e ${D}/agent.ready ] || { echo "the agent did not start:"; tail -n 5 /var/log/sbx-exe-agent.log; exit 1; }`,
-              ]
-            : []),
-        ].join("\n") + "\n",
-      )
-      // An integration answers a few seconds after it is attached, and a VM that asks before
-      // that is told no for the next minute: let newly attached egress rules settle before runner steps run.
-      if (routed.attachedAt > 0) await sleep(Math.max(0, INTEGRATION_SETTLE_MS - (Date.now() - routed.attachedAt)))
-      const started = await transport.vm(
-        vm,
-        `(setsid nohup /opt/sbx-exe/launch.sh ${request.command.map(sq).join(" ")} >/dev/null 2>&1 &); for _ in $(seq 1 200); do [ "$(cat ${D}/instance 2>/dev/null)" = ${sq(boot)} ] && exit 0; sleep 0.05; done; tail -n 5 /var/log/sbx-exe.log; exit 1`,
-        { timeoutSeconds: 60 },
-      )
-      if (started.code !== 0) throw new Error(`the main process did not start in ${vm}: ${started.stdout.trim().slice(-300)}`)
-      await tidying
-      return wrap(vm, boot, tunnels.map((t) => ({ name: t.name, peer: t.peer })), sidecarAttachedAt)
+      ]
+      const prepare = [
+        `rm -f ${D}/main.pid ${D}/instance ${D}/agent.ready ${D}/tunnels.ready`,
+        "sed -i '/# sbx-exe$/d' /etc/hosts",
+        ...hosts.map((line) => `echo ${sq(line)} >> /etc/hosts`),
+        ...(agent
+          ? [
+              `(setsid nohup python3 /opt/sbx-exe/guest.py agent ${D}/agent.json >>/var/log/sbx-exe-agent.log 2>&1 &)`,
+              `for _ in $(seq 1 300); do [ -e ${D}/agent.ready ] && break; sleep 0.02; done`,
+              `[ -e ${D}/agent.ready ] || { echo "the agent did not start:"; tail -n 5 /var/log/sbx-exe-agent.log; exit 1; }`,
+            ]
+          : []),
+      ]
+      const launch = [
+        // The upload's umask is for its files: what boots from here has the usual one.
+        "umask 022",
+        `(setsid nohup /opt/sbx-exe/launch.sh ${request.command.map(sq).join(" ")} </dev/null >/dev/null 2>&1 &)`,
+        `_up=0; for _ in $(seq 1 500); do [ "$(cat ${D}/instance 2>/dev/null)" = ${sq(boot)} ] && { _up=1; break; }; sleep 0.02; done`,
+        `[ "$_up" = 1 ] || { tail -n 5 /var/log/sbx-exe.log; exit 1; }`,
+      ]
+      const script = [
+        uploadScript(new Map(files.map(([path, content, mode]) => [path, { content, mode: mode ?? "600" }]))).trimEnd(),
+        ...prepare,
+        ...(bundle && flag ? ["rm -rf /run/sbx/* 2>/dev/null || true", "mkdir -p /run/sbx", ...unpackCompact(bundle), `touch ${sq(flag)}`] : []),
+        ...launch,
+        ...(bundle ? [`echo ${STARTED}`, ...WATCH_BOOT] : []),
+      ].join("\n") + "\n"
+      const run = startMain(vm, script, Boolean(bundle))
+      await run.started
+      const rest = Promise.all([pausing, ...sidecars.map((s) => s.ready), within(tidying, TIDY_GRACE_MS)])
+      rest.catch(() => undefined)
+      return wrap(vm, boot, tunnels.map((t) => ({ name: t.name, peer: t.peer })), { rest, ...(run.streamBoot ? { streamBoot: run.streamBoot } : {}) })
     } catch (cause) {
-      // Nothing half-made is left running: a new sandbox's VM goes, a woken one sleeps again.
+      // Nothing half-made is left running: a new sandbox's VM goes, a woken one sleeps again. What
+      // is still being made for it first ends, so that it is there to be taken away.
+      await Promise.allSettled([key, pausing, ...sidecars.map((s) => s.ready)])
       await (fresh ? removeAll(vm) : pause(vm).then(() => removeCompanions(vm))).catch(() => undefined)
       throw cause
     }

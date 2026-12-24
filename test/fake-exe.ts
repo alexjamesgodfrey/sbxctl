@@ -7,6 +7,7 @@
  *
  * Nothing leaves the process.
  */
+import { gunzipSync } from "node:zlib"
 import type { ExeTransport, VmResult } from "../src/providers/exe/client.ts"
 import { readUpload } from "./fake-provider.ts"
 
@@ -298,12 +299,6 @@ export const fakeExe = () => {
       // The provider's look inside a sandbox's VM: seconds up, whether an instance ever ran, whether one runs.
       if (command.includes("sbx-probe")) return done({ stdout: `sbx-probe ${Math.floor((Date.now() - vm.bootedAt) / 1000)} ${vm.main ? 1 : 0} ${vm.main?.alive ? 1 : 0}\n` })
       if (command.includes("/var/lib/sbx-exe/build/pid")) return done({ stdout: vm.building ? "going\n" : "over\n" })
-      if (command.includes("/opt/sbx-exe/launch.sh") && command.includes("exit 1")) {
-        const boot = /BOOT='([^']*)'/.exec(vm.files.get("/var/lib/sbx-exe/boot") ?? "")?.[1]
-        if (!boot) return done({ code: 1, stdout: "no boot file" })
-        vm.main = { boot, alive: true }
-        return done()
-      }
       // What the provider itself runs is one of the above; the rest comes wrapped with the instance's environment.
       const inner = command.includes("; cd /; ") ? command.slice(command.indexOf("; cd /; ") + 8) : command
       if (inner === "bash -s" && stdin !== undefined) {
@@ -312,7 +307,22 @@ export const fakeExe = () => {
         if (upload.clears) for (const path of [...vm.files.keys()]) if (path.startsWith("/run/sbx/")) vm.files.delete(path)
         for (const [path, file] of upload.files) vm.files.set(path, file.content)
         if (upload.flag) vm.files.set(upload.flag, "")
+        const compact = /<<'SBX_GZ'\n([\s\S]*?)\nSBX_GZ\n/.exec(stdin)?.[1]
+        if (compact) for (const line of gunzipSync(Buffer.from(compact, "base64")).toString().split("\n")) {
+          const [path, , content] = line.split("\0")
+          if (path) vm.files.set(path, Buffer.from(content!, "base64").toString())
+        }
         vm.files.set("(last upload's script)", stdin)
+        // The script that starts a sandbox's main process, and with the bundle watches its boot.
+        if (stdin.includes("/var/lib/sbx-exe/instance 2>/dev/null")) {
+          const boot = /BOOT='([^']*)'/.exec(vm.files.get("/var/lib/sbx-exe/boot") ?? "")?.[1]
+          if (!boot) return done({ code: 1, stdout: "no boot file" })
+          vm.main = { boot, alive: true }
+          if (stdin.includes("__SBX_STARTED__")) {
+            const said = script(vm, "cat /run/sbx/state", undefined)?.stdout ?? ""
+            return done({ stdout: `__SBX_STARTED__\n${said.split("\n").filter(Boolean).map((l) => (/^[ES]:/.test(l) ? l : `S:${l}`)).join("\n")}\n` })
+          }
+        }
         return done()
       }
       return done(script(vm, inner, stdin) ?? {})
