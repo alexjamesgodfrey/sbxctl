@@ -370,10 +370,15 @@ export const receiveWebhook = async (hooks: Webhooks | undefined, id: string, re
 
 // ---------------------------------------------------------------- acting on them
 
+const TWICE = "sbx: this delivery's command was started already"
 /** The webhook's command in the sandbox: the request on stdin, in a file it finds as $SBX_INPUT. The sandbox counts as in use while it runs. */
 const GUEST = `
 set -eu
 umask 077
+# A connection that loses its answer has the same exec sent again (core/engine.ts): never run twice.
+once=/run/sbx
+[ -d "$once" ] && [ -w "$once" ] || once=\${TMPDIR:-/tmp}
+mkdir "$once/webhook-once-$1" 2>/dev/null || { echo "${TWICE}" >&2; exit 75; }
 work=$(mktemp -d)
 busy=/run/sbx/activity.d/webhook-$1.sh
 trap 'rm -rf -- "$work" "$busy"' EXIT
@@ -444,6 +449,7 @@ export const webhookWorker = (options: {
     const ran = await actor.execute(["run", hook.sandbox, "--timeout", String(hook.timeoutMinutes * 60), "--stdin", "--", "bash", "-c", GUEST, "webhook", row.id, hook.name, row.event, hook.command], row.payload)
     if (stopped) return
     const output = tail([ran.stdout, ran.stderr].filter((one) => one.trim()).join("\n"))
+    if (ran.exit === 75 && ran.stderr.includes(TWICE)) return fail("the connection to the sandbox was lost while the command ran: it was started once, and how it ended is not known")
     if (ran.exit !== 0) return fail(`the command ended with exit ${ran.exit}`, output)
     kept.end(row.id, "succeeded", null, output)
   }

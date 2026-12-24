@@ -177,6 +177,23 @@ describe("what arrives is done", () => {
     hooks.close()
   })
 
+  test("a command whose exec is sent a second time, its answer lost, is run once", async () => {
+    const hooks = open()
+    const count = join(TMP, "count")
+    const hook = add(hooks, { command: `echo ran >> ${count}; cat "$SBX_INPUT" >> ${count}` })
+    const { id } = hooks.accept(hook, "k", "push", '{"n":1}') as { id: string }
+    const sent = async (argv: string[], stdin: string) => {
+      const child = Bun.spawn(argv.slice(argv.indexOf("--") + 1), { env: { ...process.env, TMPDIR: TMP }, stdin: new Blob([stdin]), stdout: "pipe", stderr: "pipe" })
+      const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+      return { ...done, exit: await child.exited, stdout, stderr }
+    }
+    const worker = webhookWorker({ hooks: () => hooks, say: () => {}, everyMs: 10, actor: async () => actor({ execute: async (argv, stdin) => (argv[0] === "up" ? done : (await sent(argv, stdin!), sent(argv, stdin!))) }) })
+    await until(() => hooks.delivery(id)!.status === "failed", "the end")
+    expect(readFileSync(count, "utf8")).toBe('ran\n{"n":1}')
+    expect(hooks.delivery(id)!.error).toContain("started once")
+    worker.stop()
+  })
+
   test("the same request twice is one, unless it failed; too many waiting are refused; a secret is not in the file", () => {
     const path = join(TMP, "kept.sqlite")
     const hooks = open(path)
