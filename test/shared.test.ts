@@ -596,6 +596,135 @@ describe("the registry", () => {
     expect(entry(provider, "api")!.sandbox.rev).toBe(old.sandbox.rev)
   })
 
+  describe("writing many old entries again", () => {
+    const DAY = 86_400
+    /** A store with `count` sandboxes nobody touched for three days, and a machine that has none of them. */
+    const oldOnes = async (count: number) => {
+      const provider = account()
+      const alice = await person("alice", provider)
+      await alice.does((e) => e.up("api"))
+      await alice.does((e) => e.sleep("api"))
+      const one = entry(provider, "api")!
+      provider.registry.clear()
+      said = []
+      const names = Array.from({ length: count }, (_, i) => `box-${String(i).padStart(3, "0")}`)
+      const at = Date.now() / 1000 - 3 * DAY
+      for (const name of names) provider.registry.set(`sandbox/${name}`, JSON.stringify({ ...one, at, sandbox: { ...one.sandbox, name } }))
+      const renewed = () => names.filter((name) => (entry(provider, name)?.at ?? 0) > at + DAY)
+      return { provider, names, renewed, at }
+    }
+    const withState = (provider: FakeProvider, more: Partial<StateProvider>) => person("bob", { ...provider, state: { ...provider.state, ...more } })
+
+    test("goes side by side, some at a time, and the oldest first: the rest is for the next read", async () => {
+      const { provider, names, renewed } = await oldOnes(60)
+      let now = 0, most = 0
+      const bob = await withState(provider, {
+        put: async (...args) => {
+          most = Math.max(most, ++now)
+          await Bun.sleep(2)
+          now--
+          return provider.state.put(...args)
+        },
+      })
+      const oldest = names[59]!
+      provider.registry.set(`sandbox/${oldest}`, JSON.stringify({ ...entry(provider, oldest)!, at: Date.now() / 1000 - 5 * DAY }))
+      await bob.does((e) => e.sync)
+      expect(bob.store.all()).toHaveLength(60)
+      expect(renewed()).toHaveLength(32)
+      expect(renewed()).toContain(oldest)
+      expect(most).toBe(8)
+      await bob.does((e) => e.sync)
+      expect(renewed()).toEqual(names)
+      expect(said).toEqual([])
+    })
+
+    test("leaves what a teammate removed or changed since they were read", async () => {
+      const { provider, names, renewed } = await oldOnes(20)
+      const [removed, woken] = [names[6]!, names[7]!]
+      const theirs = JSON.stringify({ ...entry(provider, woken)!, by: "carol", at: Date.now() / 1000, sandbox: { ...entry(provider, woken)!.sandbox, status: "awake", instanceId: "sb-9", rev: 9 } })
+      let first = true
+      const bob = await withState(provider, {
+        put: async (...args) => {
+          if (first) {
+            first = false
+            provider.registry.set(`gone/${removed}`, JSON.stringify({ by: "carol", at: Date.now() / 1000 }))
+            provider.registry.delete(`sandbox/${removed}`)
+            provider.registry.set(`sandbox/${woken}`, theirs)
+          }
+          return provider.state.put(...args)
+        },
+      })
+      await bob.does((e) => e.sync)
+      expect(provider.registry.has(`sandbox/${removed}`)).toBe(false)
+      expect(provider.registry.get(`sandbox/${woken}`)).toBe(theirs)
+      expect(entry(provider, names[0]!)!.at).toBeGreaterThan(Date.now() / 1000 - 60)
+      await bob.does((e) => e.sync)
+      expect(renewed()).toEqual(names.filter((name) => name !== removed))
+      expect(bob.store.get(removed)).toBeNull()
+      expect(bob.store.get(woken)).toMatchObject({ status: "awake", instanceId: "sb-9" })
+    })
+
+    test("a store that passes the condition over still has them written again", async () => {
+      const { provider, names, renewed } = await oldOnes(20)
+      const bob = await withState(provider, { put: (key, value, options) => provider.state.put(key, value, options?.ifAbsent ? { ifAbsent: true } : undefined) })
+      await bob.does((e) => e.sync)
+      expect(renewed()).toEqual(names)
+    })
+
+    test("a store that refuses in the middle is asked no more, and every sandbox is listed", async () => {
+      const { provider, names, renewed } = await oldOnes(100)
+      let asked = 0
+      const refusing = async (...args: Parameters<StateProvider["put"]>) => {
+        if (++asked > 10) {
+          await Bun.sleep(1)
+          throw new Error("ThrottlingException")
+        }
+        return provider.state.put(...args)
+      }
+      const bob = await withState(provider, { put: refusing })
+      await bob.does((e) => e.sync)
+      expect(bob.store.all().map((s) => s.name).sort()).toEqual(names)
+      expect(bob.store.syncedAt("team")).toBeGreaterThan(0)
+      expect(asked).toBeLessThanOrEqual(10 + 8)
+      expect(renewed()).toHaveLength(10)
+      expect(said).toEqual([])
+      // The next look goes on with the rest.
+      asked = -1000
+      for (let i = 0; i < 3; i++) await bob.does((e) => e.sync)
+      expect(renewed()).toEqual(names)
+    })
+
+    test("old notes of removals go side by side; one written anew since is left, and a refusal is nobody's trouble", async () => {
+      const { provider } = await oldOnes(0)
+      const old = JSON.stringify({ by: "carol", at: Date.now() / 1000 - 31 * DAY })
+      const fresh = JSON.stringify({ by: "carol", at: Date.now() / 1000 })
+      for (let i = 0; i < 20; i++) provider.registry.set(`gone/box-${i}`, old)
+      let now = 0, most = 0, refuse = true
+      const bob = await withState(provider, {
+        transactWrite: async (ops) => {
+          most = Math.max(most, ++now)
+          provider.registry.set("gone/box-19", fresh)
+          await Bun.sleep(2)
+          now--
+          if (refuse) throw new Error("ThrottlingException")
+          for (const op of ops) {
+            if (op.op !== "delete" || provider.registry.get(op.key) !== op.ifValueEquals) return false
+            provider.registry.delete(op.key)
+          }
+          return true
+        },
+      })
+      await bob.does((e) => e.sync)
+      expect(said).toEqual([])
+      expect(provider.registry.size).toBe(20)
+      refuse = false
+      provider.registry.set("gone/box-19", old)
+      await bob.does((e) => e.sync)
+      expect(most).toBe(8)
+      expect([...provider.registry]).toEqual([["gone/box-19", fresh]])
+    })
+  })
+
   test("flush publishes during exclusive, settled skips duplicate put, and release skips redundant lock get", async () => {
     const { makeSharing } = await import("../src/core/shared.ts")
     const provider = account()

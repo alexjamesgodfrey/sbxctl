@@ -1498,7 +1498,7 @@ export const ourStore = (options: { url: string; token: string }): StateProvider
     description: `our store at ${options.url}`,
     list: (prefix) => call({ op: "list", prefix }),        // [{ key, value }]
     get: (key) => call({ op: "get", key }),                // the value, or null
-    put: (key, value, opts) => call({ op: "put", key, value, ifAbsent: opts?.ifAbsent ?? false }), // whether it wrote
+    put: (key, value, opts) => call({ op: "put", key, value, ...opts }), // ifAbsent, ifValueEquals; whether it wrote
     delete: (key) => call({ op: "delete", key }),
     setup: async () => ({ made: false, said: "the service makes its table itself" }),
   }
@@ -1513,6 +1513,13 @@ Things to know:
   And `put` with `ifAbsent` writes only when the key isn't there, at once for everyone, and says whether
   it wrote. sbxctl's locks, which serve two people who wake one sandbox one after the other, are made of
   that. Workers KV, S3 without conditional writes, and anything eventually consistent are not enough.
+- **`put` with `ifValueEquals` writes only when the key holds exactly that text**, at once for everyone, and
+  says whether it wrote; a key that isn't there is not written. `sbx ls` writes entries nobody touched for
+  two days again, at most 32 each time and 8 at once, each only if it is still what was read. A store that passes the
+  condition over still works, but such a write can then undo what a teammate did in that moment: bring back
+  a sandbox they removed, or put one they woke back to asleep. Give values back as they were written,
+  character for character: one that was parsed and written out anew (a `jsonb` column) never matches, and
+  its entry is not renewed.
 - **Keys and values are short texts**: `sandbox/<name>`, `lock/<name>` and `gone/<name>`, each a JSON
   document of a few kilobytes. `list("")` is every key; `list("sandbox/")` the ones that start so.
 - **Throw an `Error` whose message says what is wrong and what to do.** It is shown with `description` in

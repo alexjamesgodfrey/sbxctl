@@ -94,6 +94,14 @@ const STALE_LOCK_SECONDS = 20 * 60
 const REFRESH_SECONDS = 2 * 86_400
 /** A note of a removal has done its work once every machine has read it. */
 const GONE_SECONDS = 30 * 86_400
+/**
+ * How many old entries are rewritten and old notes deleted by one read, how many of them at once, and
+ * for how long new ones are begun. Entries of a few kilobytes: together well under what one partition
+ * of a DynamoDB table takes in a second (1,000 units of 1 KB).
+ */
+const UPKEEP_PER_READ = 32
+const UPKEEP_AT_ONCE = 8
+const UPKEEP_MS = 1_000
 
 interface Entry {
   readonly v: 1
@@ -291,6 +299,27 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
   const ahead = (local: Sandbox, entry: Entry) =>
     same(local, entry.sandbox) && (local.rev > entry.sandbox.rev || (local.rev === entry.sandbox.rev && content(local) !== content(entry.sandbox)))
 
+  /**
+   * Writes that only look after the store: a few of them, side by side. None has to happen now, and
+   * the next read finds what is left. So they are few enough for the smallest store, and no more are
+   * begun once one failed (the store throttles, or doesn't answer), once one was refused (someone
+   * else is at the same entries), or after UPKEEP_MS. Nothing is lost by that, and nothing is said.
+   */
+  const upkeep = (writes: ReadonlyArray<Effect.Effect<unknown, SbxError>>) =>
+    Effect.suspend(() => {
+      const until = performance.now() + UPKEEP_MS
+      let stop = false
+      const one = (write: Effect.Effect<unknown, SbxError>) =>
+        Effect.suspend(() => {
+          if (stop || performance.now() > until) return Effect.void
+          return write.pipe(
+            Effect.map((wrote) => void (stop ||= wrote === false)),
+            Effect.catch(() => Effect.sync(() => void (stop = true))),
+          )
+        })
+      return Effect.forEach(writes.slice(0, UPKEEP_PER_READ), one, { concurrency: UPKEEP_AT_ONCE, discard: true })
+    })
+
   const pull = Effect.gen(function* () {
     const began = turns
     const entries = yield* kv.list("")
@@ -299,16 +328,29 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
     const remote = new Map<string, Entry>()
     const foreign = new Map<string, { readonly profile: string; readonly owner: string }>()
     const gone = new Map<string, { by?: string; at?: number }>()
+    /** Each entry as the store gave it: it is only rewritten while it is still that. */
+    const asRead = new Map<string, string>()
+    const renewals: Array<{ readonly at: number; readonly write: Effect.Effect<unknown, SbxError> }> = []
+    const oldNotes: Array<Effect.Effect<unknown, SbxError>> = []
     for (const { key: k, value } of entries) {
       if (k.startsWith("sandbox/")) {
         const entry = parse<Entry>(value)
-        if (entry?.sandbox?.profile === profile.name) remote.set(entry.sandbox.name, entry)
-        else if (entry?.sandbox?.profile) foreign.set(entry.sandbox.name, { profile: entry.sandbox.profile, owner: entry.sandbox.owner })
+        if (entry?.sandbox?.profile === profile.name) {
+          remote.set(entry.sandbox.name, entry)
+          asRead.set(entry.sandbox.name, value)
+        } else if (entry?.sandbox?.profile) foreign.set(entry.sandbox.name, { profile: entry.sandbox.profile, owner: entry.sandbox.owner })
       } else if (k.startsWith("gone/")) {
         const note = parse<{ by?: string; at?: number }>(value) ?? {}
         gone.set(k.slice(5), note)
-        // On a store that keeps entries for good, old notes would pile up.
-        if (now() - (note.at ?? 0) > GONE_SECONDS) yield* Effect.ignore(kv.delete(k))
+        // On a store that keeps entries for good, old notes would pile up. Not one written since: the
+        // name was used again, and that sandbox was removed too.
+        if (now() - (note.at ?? 0) > GONE_SECONDS) {
+          oldNotes.push(
+            kv.transactWrite
+              ? kv.transactWrite([{ op: "delete", key: k, ifValueEquals: value }])
+              : kv.get(k).pipe(Effect.flatMap((there) => (there === value ? kv.delete(k) : Effect.void))),
+          )
+        }
       }
     }
     const hState = hydrationStateFor(store)
@@ -321,9 +363,13 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
         continue
       }
       take(entry)
-      // Write again what the store lacks, and what nobody has touched for a while.
+      // Write again what the store lacks, and what nobody has touched for a while. The second only
+      // over what was read: someone may have removed the sandbox since, or woken it.
       if (ahead(store.get(name)!, entry)) yield* publish(name)
-      else if (now() - entry.at > REFRESH_SECONDS) yield* kv.put(key(name), JSON.stringify({ ...entry, at: now() } satisfies Entry))
+      else if (now() - entry.at > REFRESH_SECONDS) {
+        const write = Effect.suspend(() => (passedBy(name) ? Effect.void : kv.put(key(name), JSON.stringify({ ...entry, at: now() } satisfies Entry), { ifValueEquals: asRead.get(name)! })))
+        renewals.push({ at: entry.at, write })
+      }
     }
     for (const local of store.all()) {
       if (local.profile !== profile.name || remote.has(local.name)) continue
@@ -346,6 +392,8 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
     }
     hState.done.add(hydrationKey)
     store.markSynced(profile.name)
+    // Last, when this machine has all it came for; the oldest first.
+    yield* upkeep([...renewals.sort((a, b) => a.at - b.at).map((one) => one.write), ...oldNotes])
   })
 
   /** Hydrate Store from KV at most once per (Store, state, profile) in single-writer mode using singleflight. */
