@@ -30,13 +30,15 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
+      - id: image
+        run: echo "os=$ImageOS" >> "$GITHUB_OUTPUT"
       # The same paths and key as in test.yml: GitHub finds a cache by both.
       - uses: actions/cache@v4
         with:
           path: |
             /tmp/sbx-daemons-verify-*/release/sbx-node-daemon
             /tmp/sbx-nfs-verify-*/release/sbx-nfs
-          key: guest-bins-${{ runner.os }}-${{ hashFiles('src/providers/nitro/guest/*/Cargo.*', 'src/providers/nitro/guest/*/src/**') }}
+          key: guest-bins-${{ steps.image.outputs.os }}-${{ runner.arch }}-${{ hashFiles('src/providers/nitro/guest/*/Cargo.*', 'src/providers/nitro/guest/*/src/**') }}
       - run: bun test/helpers/build-guest-bins.ts
 
   matrix-boot-image:
