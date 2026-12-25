@@ -34,7 +34,8 @@ function ensureRustBin(manifestRel: string, targetBase: string, binName: string,
   }
   const targetDir = `${targetBase}-${sourceKey(dirname(manifestPath))}`
   const releaseBin = join(targetDir, "release", binName)
-  if (spawnSync("cargo", ["--version"], { stdio: "ignore" }).status === 0) {
+  // The directory is called by the source, so a binary in it is that source's: cargo has nothing to do.
+  if (!existsSync(releaseBin) && spawnSync("cargo", ["--version"], { stdio: "ignore" }).status === 0) {
     const build = spawnSync("cargo", ["build", "--release", "--locked", "--manifest-path", manifestPath], {
       env: { ...process.env, CARGO_TARGET_DIR: targetDir },
       encoding: "utf8",

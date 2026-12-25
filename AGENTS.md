@@ -4,10 +4,14 @@ For whoever changes this repo, person or coding agent.
 
 ```sh
 bun install
-bun test               # everything; needs nothing but Bun
+bun run test           # everything, four files at a time; needs nothing but Bun
+bun run test --changed # while you work: only the test files your changes reach
 bunx tsc --noEmit      # types
 bun src/cli.ts ...     # this checkout, in place of `sbx`
 ```
+
+Run everything once, when the change is done, and keep what it prints in a file: `bun run test >
+/tmp/<name> 2>&1`, then search that. Plain `bun test` is one file after another, several times slower.
 
 `SBX_CONFIG_DIR` and `SBX_STATE_DIR` point it at another configuration and state than the real
 ones. If `sbx` on this machine was installed with `bun link`, it **is** this checkout: work in a

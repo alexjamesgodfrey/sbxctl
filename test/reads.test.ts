@@ -220,7 +220,7 @@ describe("a database in trouble", () => {
 
 describe("a healthy database that others change all the time", () => {
   for (const [ms, changes] of [[100, 6], [300, 6], [1_000, 6], [2_000, 6]] as const) {
-    test(`nobody's change is turned away, nor their reads: reads of ${ms} ms, a change every second`, async () => {
+    test.concurrent(`nobody's change is turned away, nor their reads: reads of ${ms} ms, a change every second`, async () => {
       const p = await plane(`busy-${ms}`, { freshMs: 15_000, reads: { staleMs: 120_000, deadlineMs: 10_000, retryMs: 500 }, slow: true })
       p.trouble = ({ key }) => (key === "profile/" ? Bun.sleep(ms) : undefined)
       const seen = new Map<string, number>()
