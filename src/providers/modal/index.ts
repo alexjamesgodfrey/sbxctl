@@ -663,12 +663,18 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           attempt("exec", async () => {
             const sb = instances.get(id)?.sb
             if (!sb) return null
+            let started = false
+            const onStarted = () => {
+              started = true
+              opts?.onStarted?.()
+            }
             try {
-              return await execIn(sb, command, opts)
+              return await execIn(sb, command, { ...opts, onStarted })
             } catch (cause) {
               const code = (cause as { code?: unknown } | null)?.code
-              if (typeof code !== "number" || !NEVER_RAN.has(code)) {
-                opts?.onStarted?.()
+              // The same refusal once it runs is about reading what it said: it did run.
+              if (started || typeof code !== "number" || !NEVER_RAN.has(code)) {
+                onStarted()
                 throw cause
               }
               instances.delete(id)

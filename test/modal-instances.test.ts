@@ -27,7 +27,7 @@ let taken = new Set<string>()
 let creates: Array<{ name: string }> = []
 /** How the next command ends, by instance: a refusal, or a failure once it runs. */
 let refuse = new Map<string, number>()
-let breaks = new Set<string>()
+let breaks = new Map<string, number>()
 let stopped = new Set<string>()
 
 const bytes = (text: string) => ({
@@ -46,7 +46,8 @@ const sandbox = (sandboxId: string, how: string) => ({
       stdout: bytes("out\n"),
       stderr: bytes(""),
       wait: async () => {
-        if (breaks.has(sandboxId)) throw new Grpc(14)
+        const lost = breaks.get(sandboxId)
+        if (lost !== undefined) throw new Grpc(lost)
         return 0
       },
     }
@@ -106,7 +107,7 @@ beforeEach(() => {
   creates = []
   taken = new Set()
   refuse = new Map()
-  breaks = new Set()
+  breaks = new Map()
   stopped = new Set()
 })
 
@@ -140,10 +141,15 @@ describe("a command in a Modal sandbox", () => {
 
   test("whose connection is lost may have run: that is said, so that it is not run again", async () => {
     const p = await provider()
-    const [after, asking] = [await start(p), await start(p, "sbx-b")]
-    breaks.add(after.id)
+    const asking = await start(p, "sbx-b")
     refuse.set(asking.id, 14)
-    for (const it of [after, asking]) {
+    // Once it runs, even what would have meant "never ran" before that.
+    const after = await Promise.all([14, 9, 5].map(async (code) => {
+      const it = await start(p, `sbx-a${code}`)
+      breaks.set(it.id, code)
+      return it
+    }))
+    for (const it of [...after, asking]) {
       let started = false
       await expect(Effect.runPromise(p.directExec!(it.id, "id", { onStarted: () => { started = true } }))).rejects.toThrow()
       expect(started).toBe(true)
