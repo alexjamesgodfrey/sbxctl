@@ -538,7 +538,7 @@ describe("the CLI, as an agent runs it", () => {
       join(dir, "sbxctl.config.ts"),
       `import { defineConfig } from "sbxctl"\nimport { fakeProvider } from ${JSON.stringify(join(import.meta.dir, "fake-provider.ts"))}\n` +
         `const one = fakeProvider({ name: "one", description: "Fake one" }).definition\nconst two = fakeProvider({ name: "two", description: "Fake two" }).definition\n` +
-        `export default defineConfig({ profiles: { test: { provider: one, providers: [two], plugins: [] } } })\n`,
+        `export default defineConfig({ profiles: { test: { provider: one, providers: [two], plugins: [] }, other: { provider: one, plugins: [] } } })\n`,
     )
     const run = (...args: string[]) => {
       const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], { cwd: home, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: dir, SBX_STATE_DIR: join(dir, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx" } })
@@ -578,7 +578,12 @@ describe("the CLI, as an agent runs it", () => {
     expect([only.provider, only.otherProviders]).toEqual(["Fake two", undefined])
 
     // Several at once, each through its own.
-    expect(run("rm", "a", "b", "--force", "--json").json()).toEqual({ removed: ["a", "b"] })
+    // One of another profile too; with -p, one that is not of it is refused before any is removed.
+    expect(run("up", "c", "-p", "other", "--no-open", "--json").json().sandbox).toMatchObject({ name: "c", profile: "other" })
+    const mixed = run("rm", "a", "c", "-p", "test", "--force")
+    expect([mixed.code, mixed.stderr]).toEqual([1, "sbx: c belongs to profile other, not test\n"])
+    expect(Object.keys(listed())).toEqual(["a", "b", "c"])
+    expect(run("rm", "a", "b", "c", "--force", "--json").json()).toEqual({ removed: ["a", "b", "c"] })
     expect(listed()).toEqual({})
 
     // A command that is about no provider refuses the option.

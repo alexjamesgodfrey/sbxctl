@@ -2076,14 +2076,22 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
   /** Run with the profile's engine: on the provider of the sandbox the command is about (its first argument), unless one is given. */
   const engine = <A>(use: (engine: Engine) => Effect.Effect<A, SbxError>, on: string | undefined = providerFor(sandboxArgOf(command, rest))) =>
     runEngine(profileName, use, on)
-  /** The same for several sandboxes, which may be on different providers: each group through its own. */
+  /**
+   * The same for several sandboxes, which may be of other profiles and on different providers: each
+   * group through its own. A control plane was asked about one profile, and stays with it.
+   */
   const engineEach = async (sandboxes: ReadonlyArray<string>, use: (engine: Engine, sandbox: string) => Effect.Effect<unknown, SbxError>) => {
-    const groups = new Map<string | undefined, string[]>()
+    const groups = new Map<string, { of: string; on: string | undefined; names: string[] }>()
     for (const sandbox of sandboxes) {
-      const on = providerFor(sandbox)
-      groups.set(on, [...(groups.get(on) ?? []), sandbox])
+      const of = (served() ? undefined : store.get(sandbox)?.profile) ?? profileName
+      if (parsed.profile && of !== parsed.profile) throw fail(`${sandbox} belongs to profile ${of}, not ${parsed.profile}`)
+      if (of !== profileName) await root.preloadProfile?.(of)
+      const on = of === profileName ? providerFor(sandbox) : madeOn(root, store, sandbox)
+      if (asked !== undefined && on !== asked) throw fail(`${sandbox} runs on ${on}, not ${asked}`)
+      const key = JSON.stringify([of, on])
+      groups.set(key, { of, on, names: [...(groups.get(key)?.names ?? []), sandbox] })
     }
-    for (const [on, group] of groups) await engine((e) => Effect.forEach(group, (sandbox) => use(e, sandbox), { discard: true }), on)
+    for (const { of, on, names } of groups.values()) await runEngine(of, (e) => Effect.forEach(names, (sandbox) => use(e, sandbox), { discard: true }), on)
   }
   /** With --json, what a command prints for people while it works goes to stderr, so that stdout is its result alone. */
   const quietly = async <A>(json: boolean | undefined, work: () => Promise<A>): Promise<A> => {
@@ -2415,8 +2423,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         if (v.values.json) printJson({ removed })
         return 0
       }
+      const owners = v.positionals.map((n) => store.get(n)?.profile ?? profileName)
       await quietly(v.values.json, () => engineEach(v.positionals, (e, n) => e.rm(n, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false })))
-      for (const removed of v.positionals) host?.onSandboxMutated?.(profileName, removed)
+      v.positionals.forEach((removed, i) => host?.onSandboxMutated?.(owners[i]!, removed))
       if (v.values.json) printJson({ removed: v.positionals })
       return 0
     }
