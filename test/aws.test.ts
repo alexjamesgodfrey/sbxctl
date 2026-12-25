@@ -1189,6 +1189,8 @@ describe("an edge without AWS (exchanges only)", () => {
     expect({ status: none.status, err: none.stderr }).toEqual({ status: 0, err: "" })
     expect(none.stdout).toContain("the edge intercepts no names: nothing goes through it")
     expect(none.stdout).toContain("none=1")
+    // It does not wait for the edge's name either: one that is late, or gone, fails no boot.
+    expect(existsSync(join(runDir, "nss"))).toBe(false)
     expect(bootSrc).toContain('[ -n "$EDGE_NONE" ] && exit 0')
   })
 

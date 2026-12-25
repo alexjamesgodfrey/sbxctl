@@ -34,6 +34,10 @@ fi
 EDGE_NONE=
 [ -n "$EDGE_PROBE" ] || EDGE_NONE=1
 _aws_write_nss() {
+  if [ -n "$EDGE_NONE" ]; then
+    echo "[sbx] the edge intercepts no names: nothing goes through it, or waits for it"
+    return 0
+  fi
   EDGE_IP=""
   for _ in $(seq 1 2000); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}'); [ -n "$EDGE_IP" ] && break; sleep 0.01; done
   [ -n "$EDGE_IP" ] || fail "edge sidecar not reachable"
@@ -47,10 +51,6 @@ _aws_write_nss() {
   } > /run/sbx/nss.tmp && mv /run/sbx/nss.tmp /run/sbx/nss
   chmod 644 /run/sbx/nss
   [ -n "${SBX_EDGE_HOSTS:-}" ] && printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
-  if [ -n "$EDGE_NONE" ]; then
-    echo "[sbx] the edge intercepts no names: nothing goes through it"
-    return 0
-  fi
   got=$(getent ahostsv4 "$EDGE_PROBE" | awk '{print $1; exit}')
   [ "$got" = "$EDGE_IP" ] || fail "$EDGE_PROBE does not resolve to the edge ($got != $EDGE_IP)"
   echo "[sbx] ${SBX_AWS_OFF:+edge (no AWS) }traffic via edge $EDGE_IP"

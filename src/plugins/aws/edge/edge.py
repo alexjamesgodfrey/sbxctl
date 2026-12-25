@@ -234,7 +234,9 @@ class Certs:
         return ctx
 
     def server_context(self) -> ssl.SSLContext:
-        base = self.context_for(INTERCEPT[0])  # default cert when SNI is missing
+        # The default certificate, for when SNI is missing. An edge that intercepts no names has one
+        # too (its own name): it stays up all the same.
+        base = self.context_for(INTERCEPT[0] if INTERCEPT else "edge")
 
         def sni(sslobj: ssl.SSLObject, name: str | None, _ctx: ssl.SSLContext) -> None:
             if name and intercepted(name):
