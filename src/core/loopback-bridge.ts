@@ -6,7 +6,8 @@ import { timingSafeEqual } from "node:crypto"
 import { createServer, type Socket } from "node:net"
 import type { DirectTunnel } from "./provider.ts"
 
-const MAX_BRIDGE_HEAD_BYTES = 16 * 1024
+/** The most a request's line and headers may take, with the empty line that ends them. What follows them is not counted. */
+export const MAX_BRIDGE_HEAD_BYTES = 16 * 1024
 const HEAD_END = Buffer.from("\r\n\r\n")
 export const BRIDGE_AUTH_HEADER = "X-Sbx-Bridge-Auth"
 const BRIDGE_AUTH_HEADER_LC = BRIDGE_AUTH_HEADER.toLowerCase()
@@ -130,8 +131,7 @@ export const bridgeDirectTunnelLoopback = async (
       connectTunnel(socket)
       return
     }
-    const chunks: Buffer[] = []
-    let totalBytes = 0
+    let head: Buffer = Buffer.alloc(0)
     const timeout = setTimeout(() => {
       cleanup()
       if (!socket.destroyed) socket.destroy()
@@ -148,18 +148,20 @@ export const bridgeDirectTunnelLoopback = async (
       if (!socket.destroyed) socket.destroy()
     }
     const onHeadData = (chunk: Buffer) => {
-      totalBytes += chunk.length
-      if (totalBytes > MAX_BRIDGE_HEAD_BYTES) {
+      // The end of the headers comes first: one chunk can hold them and the start of a large body.
+      // Bytes seen before are looked at again only where the end could be split across two chunks.
+      const from = Math.max(0, head.length - (HEAD_END.length - 1))
+      head = head.length === 0 ? chunk : Buffer.concat([head, chunk])
+      const endIdx = head.indexOf(HEAD_END, from)
+      const tooLarge = endIdx < 0 ? head.length >= MAX_BRIDGE_HEAD_BYTES : endIdx + HEAD_END.length > MAX_BRIDGE_HEAD_BYTES
+      if (tooLarge) {
         onHandshakeFail()
         return
       }
-      chunks.push(chunk)
-      const merged = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks)
-      const endIdx = merged.indexOf(HEAD_END)
       if (endIdx < 0) return
       cleanup()
       socket.pause()
-      const stripped = verifyAndStripUpgradeSecret(merged, endIdx, expectedSecret)
+      const stripped = verifyAndStripUpgradeSecret(head, endIdx, expectedSecret)
       if (!stripped) {
         if (!socket.destroyed) socket.destroy()
         return
