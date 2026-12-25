@@ -15,6 +15,7 @@
  * sandbox does, with one step of this plugin's that brings the repos to their heads.
  */
 import { orderedSteps } from "../../core/image.ts"
+import { parseCron } from "../../core/wake.ts"
 import { isGitCloneMode, type CommandContext, type Finding, type GitCloneMode, type ImageSpec, type ImageStep, type ProfileContext, type SandboxPlugin } from "../../core/plugin.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import clean from "./guest/clean.sh" with { type: "text" }
@@ -108,6 +109,8 @@ export interface ImageOptions {
   readonly base?: string
   /** The id `sbx image build` or `sbx image bake` printed: new sandboxes start from that image. */
   readonly prebuilt?: string
+  /** When the control plane bakes the image anew and makes it `prebuilt`: a cron line, in UTC. */
+  readonly rebake?: string
 }
 
 /** What `sbx image build` and `sbx image bake` made. */
@@ -124,6 +127,16 @@ export interface BuiltImage {
   readonly repos?: ReadonlyArray<string>
   readonly seconds: number
 }
+
+/**
+ * The same image with a first layer that is another each week, so that every layer after it is
+ * built anew then: most install the latest of something, and are otherwise kept as first built.
+ * The id does not count it as a layer of the profile's, so nothing takes the image for incomplete.
+ */
+const thisWeeks = (spec: ImageSpec, now: number = Date.now()): ImageSpec => ({
+  ...spec,
+  steps: [{ id: "week", order: 0, commands: [`LABEL sbx.week=${Math.floor(now / (7 * 24 * 3600_000))}`] }, ...spec.steps],
+})
 
 /** How long `sbx image bake` lets the setup scripts run. */
 const SETUP_SECONDS = 2 * 3600
@@ -174,6 +187,7 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
   // What a Dockerfile's FROM takes, and nothing that could carry on past it.
   if (base !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/.test(base)) throw new Error(`base is a registry reference such as "ubuntu:24.04", not ${JSON.stringify(base)}`)
   const prebuilt = options.prebuilt ? readPrebuilt(options.prebuilt) : undefined
+  if (options.rebake) parseCron(options.rebake)
 
   /** The profile's whole image: on its own base when it has one. */
   const whole = (spec: ImageSpec): ImageSpec => (base ? { ...spec, base } : spec)
@@ -194,6 +208,23 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
   return {
     id: "image",
     kind: "tool",
+
+    ...(options.rebake
+      ? {
+          upkeep: {
+            cron: options.rebake,
+            run: async ({ kept, sbx, set, say }) => {
+              const { image: made } = (await sbx(["image", "bake", "--fresh", "--json"])) as BuiltImage
+              await set("image.prebuilt", made)
+              // Not the one it takes the place of: a sandbox may be starting from that right now.
+              if (typeof kept.replaced === "string" && kept.replaced !== made) {
+                await sbx(["image", "rm", kept.replaced, "--json"]).catch((cause: unknown) => say(`the image before the last was not deleted: ${cause instanceof Error ? cause.message : String(cause)}`))
+              }
+              return prebuilt ? { replaced: prebuilt.text } : {}
+            },
+          },
+        }
+      : {}),
 
     image: () => (base ? [ownBaseLayer] : []),
 
@@ -299,11 +330,12 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
         options: {
           repo: { type: "string", multiple: true, description: "the repo to clone in it, in place of the profile's own; with neither, the image has no repo. Given again: more repos cloned next to it, as `sbx up` takes them (REPO#BRANCH for a branch of its own)" },
           branch: { type: "string", description: "the branch to bake it at" },
+          fresh: { type: "boolean", description: "install the tools in it anew (the agents, T3, apt's packages) if that was not done this week, and not as they were when the image's layers were first built" },
           clone: { type: "string", description: 'how repos are cloned into the baked image: "full", "thin", or "blobless" (default: the profile\'s git.clone)' },
           json: { type: "boolean", description: "print what was baked as JSON" },
         },
         run: async (ctx, { values, positionals }) => {
-          if (positionals.length) throw new Error("usage: sbx image bake [--repo URL]... [--branch B] [--clone full|thin|blobless] [--json]")
+          if (positionals.length) throw new Error("usage: sbx image bake [--repo URL]... [--branch B] [--clone full|thin|blobless] [--fresh] [--json]")
           let clone: GitCloneMode | undefined
           if (values.clone !== undefined) {
             if (!isGitCloneMode(values.clone)) throw new Error(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(values.clone)}`)
@@ -311,7 +343,7 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
           }
           const given = Array.isArray(values.repo) ? (values.repo as string[]) : typeof values.repo === "string" ? [values.repo] : []
           const t0 = Date.now()
-          const spec = whole(ctx.imageSpec())
+          const spec = values.fresh === true ? thisWeeks(whole(ctx.imageSpec())) : whole(ctx.imageSpec())
           ctx.say(`baking an image of profile ${ctx.profile.name} in a sandbox of its own, which is removed afterwards`)
           let setupRan = false
           const taken = await ctx.scratch(
@@ -358,6 +390,23 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
           ctx.say(`baked in ${made.seconds}s: ${made.base} + ${made.layers.join(", ")}${made.repo ? `, with ${made.repo}${made.branch ? ` (${made.branch})` : ""}` : ""}${made.repos?.length ? ` and ${made.repos.join(", ")} next to it` : ""}${setupRan ? `${made.repo ? " and" : ", with"} what the setup scripts made` : ""}`)
           if (given.length) ctx.say(`it is made for ${given.length === 1 ? "that repo" : "those repos"}: a sandbox that should start with ${given.length === 1 ? "it" : "them"} there is made with \`sbx up NAME ${given.map((r) => `--repo ${r}`).join(" ")} ${ctx.profile.flags}\``)
           report(ctx, made, values.json === true)
+        },
+      },
+      {
+        name: "image rm",
+        summary: "delete an image `sbx image bake` made; sandboxes made from it keep working",
+        remote: true,
+        takesProvider: true,
+        output: { type: "object", properties: { image: { type: "string", description: "the image's id, as given" }, removed: { type: "boolean", description: "true" } }, required: ["image", "removed"] },
+        options: { json: { type: "boolean", description: "print what was deleted as JSON" } },
+        run: async (ctx, { values, positionals }) => {
+          if (positionals.length !== 1) throw new Error("usage: sbx image rm ID [--json]")
+          const gone = readPrebuilt(positionals[0]!)
+          if (gone.provider !== ctx.provider.name) throw new Error(`that image is the ${gone.provider} provider's, not ${ctx.provider.name}'s: add --provider ${gone.provider}`)
+          if (gone.text === prebuilt?.text) throw new Error(`new sandboxes of ${ctx.profile.name} start from that image: give image.prebuilt another first, or \`sbx profile set ${ctx.profile.name} image.prebuilt ''\``)
+          await ctx.deleteImage(gone.id)
+          ctx.say(`deleted ${gone.text}`)
+          if (values.json === true) console.log(JSON.stringify({ image: gone.text, removed: true }, null, 2))
         },
       },
     ],

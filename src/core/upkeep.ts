@@ -1,0 +1,99 @@
+/**
+ * What plugins do for their profiles on a schedule (`SandboxPlugin.upkeep`), on the control plane
+ * that serves them: baking an image anew, say. Looked at every minute, like the schedules, and one
+ * at a time for the whole control plane, since it may build images.
+ *
+ * When each was last begun is kept in the profile's state before it runs, so one that fails is not
+ * tried again each minute, nor by another control plane of the same state: its next time is the
+ * next try. Why it failed is kept with it, for `sbx doctor`.
+ */
+import type { ProfileConfig } from "./config.ts"
+import type { StateProvider } from "./state-provider.ts"
+import { dueNow } from "./wake.ts"
+
+const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+
+/** One plugin's upkeep of one profile, as it is kept. */
+export interface UpkeepRecord {
+  /** When its schedule was first seen: nothing from before is made up for. */
+  readonly since: number
+  /** When it was last begun, and ended. */
+  readonly last?: number
+  readonly ended?: number
+  /** Why the last one failed. */
+  readonly error?: string
+  /** What the plugin keeps for its next one. */
+  readonly kept?: Readonly<Record<string, unknown>>
+}
+
+export const upkeepKey = (profile: string, plugin: string) => `upkeep/${profile}/${plugin}`
+
+export const readUpkeep = async (state: StateProvider, profile: string, plugin: string): Promise<UpkeepRecord | null> => {
+  try {
+    const record = JSON.parse((await state.get(upkeepKey(profile, plugin))) ?? "null") as UpkeepRecord | null
+    return typeof record?.since === "number" ? record : null
+  } catch {
+    return null
+  }
+}
+
+export interface UpkeepOptions {
+  readonly profiles: () => Iterable<ProfileConfig>
+  /** Run sbx in a profile, as whoever made the profile. */
+  readonly run: (profile: ProfileConfig, argv: ReadonlyArray<string>) => Promise<{ readonly exit: number; readonly stderr: string; readonly document: unknown }>
+  readonly say: (line: string) => void
+}
+
+export const createUpkeep = ({ profiles, run, say }: UpkeepOptions) => {
+  let running: Promise<void> | undefined
+
+  const one = async (profile: ProfileConfig, state: StateProvider, plugin: ProfileConfig["plugins"][number], now: number) => {
+    const { cron, run: work } = plugin.upkeep!
+    const record = await readUpkeep(state, profile.name, plugin.id)
+    const put = (next: UpkeepRecord) => state.put(upkeepKey(profile.name, plugin.id), JSON.stringify(next))
+    if (!record) return void (await put({ since: now }))
+    const { due, skipped } = dueNow({ cron, tz: "UTC", by: "", since: record.since, ...(record.last !== undefined ? { last: record.last } : {}) }, now)
+    if (!due && !skipped) return
+    const { error: _, ended: __, ...before } = record
+    const begun = { ...before, last: now }
+    await put(begun)
+    if (skipped) return say(`${profile.name}: the ${plugin.id} plugin's upkeep was missed by more than an hour; skipped until its next time`)
+    const sbx = async (argv: ReadonlyArray<string>) => {
+      const done = await run(profile, argv)
+      if (done.exit !== 0) throw new Error(done.stderr.trim().split("\n").pop() || `sbx ${argv.join(" ")} ended with exit ${done.exit}`)
+      return done.document
+    }
+    try {
+      const kept = await work({
+        kept: record.kept ?? {},
+        sbx,
+        set: async (setting, value) => void (await sbx(["profile", "set", profile.name, setting, value, "--json"])),
+        say: (line) => say(`${profile.name}: ${line}`),
+      })
+      await put({ ...begun, ended: Date.now() / 1000, kept })
+    } catch (cause) {
+      const error = text(cause).split("\n")[0]!.slice(0, 400)
+      say(`${profile.name}: the ${plugin.id} plugin's upkeep failed: ${error}`)
+      await put({ ...begun, ended: Date.now() / 1000, error })
+    }
+  }
+
+  return {
+    /** Do what is due, unless the last look is still at it. */
+    due: (now: number = Date.now() / 1000): Promise<void> =>
+      (running ??= (async () => {
+        for (const profile of profiles()) {
+          for (const plugin of profile.plugins) {
+            if (!plugin.upkeep || !profile.state) continue
+            try {
+              await one(profile, profile.state, plugin, now)
+            } catch (cause) {
+              say(`${profile.name}: the ${plugin.id} plugin's upkeep was not looked at: ${text(cause).split("\n")[0]}`)
+            }
+          }
+        }
+      })().finally(() => {
+        running = undefined
+      })),
+  }
+}

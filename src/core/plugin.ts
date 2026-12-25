@@ -743,6 +743,8 @@ export interface CommandContext extends ProfileContext {
   /** Build an image now, without starting anything from it: what the provider calls it. Refused,
    * saying so, where the provider has no capability `images`. */
   readonly buildImage: (spec: ImageSpec) => Promise<string>
+  /** Delete an image a snapshot was kept for (`scratch`). Sandboxes made from it keep working. */
+  readonly deleteImage: (id: string) => Promise<void>
   /**
    * A sandbox that is nobody's, made to be thrown away: it is created as any sandbox of the
    * profile is, from `image`, and inside it run the steps of `base` (the repos, the setup
@@ -906,6 +908,25 @@ export interface WebhookVerifier {
   readonly verify: (request: WebhookRequest) => WebhookVerdict | Promise<WebhookVerdict>
 }
 
+/** What a plugin does for its profile on a schedule, such as baking its image anew. */
+export interface Upkeep {
+  /** When, as a cron line in UTC. */
+  readonly cron: string
+  /** Do it. What it returns is kept, and given to the next one. Throw for one that failed: it is
+   * said, `sbx doctor` shows it, and the next time is the next try. */
+  readonly run: (ctx: UpkeepContext) => Promise<Readonly<Record<string, unknown>>>
+}
+
+export interface UpkeepContext {
+  /** What the last one that succeeded returned. */
+  readonly kept: Readonly<Record<string, unknown>>
+  /** Run sbx in the profile, as whoever made the profile: what it printed as JSON. */
+  readonly sbx: (argv: ReadonlyArray<string>) => Promise<unknown>
+  /** Change a setting of the profile, for everyone, as `sbx profile set` does. */
+  readonly set: (setting: string, value: string) => Promise<void>
+  readonly say: (line: string) => void
+}
+
 export interface SandboxPlugin {
   /** Unique within a profile; also names the plugin's guest steps and state. */
   readonly id: string
@@ -928,6 +949,10 @@ export interface SandboxPlugin {
   /** Services whose requests the profile's webhooks can be given, for a profile that has the
    * webhooks plugin. A field, as `commands` is: the control plane reads it as a request arrives. */
   readonly webhookVerifiers?: ReadonlyArray<WebhookVerifier>
+
+  /** Work it does for its profile on a schedule. The control plane that serves the profile does it
+   * (core/upkeep.ts); a profile without one has none. */
+  readonly upkeep?: Upkeep
 
   /** Layers for the sandbox image (built once, then reused by every sandbox of the profile). */
   readonly image?: (ctx: ProfileContext) => ReadonlyArray<ImageStep>

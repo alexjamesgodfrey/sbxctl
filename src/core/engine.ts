@@ -40,6 +40,7 @@ import { account, finishing, makeSharing, mcpServersFor, me, sandboxVisibleToCur
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Patch, Sandbox, Store } from "./state.ts"
 import { MAX_TAGS, RESERVED_SYSTEM_TAGS, tagsOf, type Tags } from "./tags.ts"
+import { readUpkeep } from "./upkeep.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
 import { guest } from "../plugins/guest/index.ts"
@@ -3140,6 +3141,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             : { level: "fix", label: "scheduled wakes: the control plane", fix: `${run ? `\`sbx wake --due\` last ran ${duration(ago * 1000)} ago` : "nothing has run `sbx wake --due` for this profile yet"}, so no schedule is acted on: whoever runs the control plane finds why in its log` },
         )
       }
+      if (profile.state && served()) {
+        for (const plugin of plugins.filter((p) => p.upkeep)) {
+          const last = yield* Effect.promise(() => readUpkeep(profile.state!, profile.name, plugin.id))
+          const at = last?.last === undefined ? "not yet done" : `last done ${duration((Date.now() / 1000 - last.last) * 1000)} ago`
+          findings.push(
+            last?.error
+              ? { level: "fix", label: `${plugin.id}: its upkeep (${plugin.upkeep!.cron}, UTC) failed ${duration((Date.now() / 1000 - (last.last ?? 0)) * 1000)} ago`, fix: last.error }
+              : { level: "ok", label: `${plugin.id}: its upkeep (${plugin.upkeep!.cron}, UTC), ${at}` },
+          )
+        }
+      }
       if (!plugins.some((p) => p.id === "sleep")) {
         findings.push({ level: "info", label: `idle sleep: off (add the sleep plugin). Sandboxes sleep by \`sbx sleep\`${provider.lifetimeLimit !== false ? " or at the lifetime limit" : ""}` })
       }
@@ -3676,6 +3688,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           }),
         ),
       buildImage: (spec) => promise(canPrebuild ? provider.buildImage!(spec, { announceBuild: say }) : Effect.fail(noImages())),
+      deleteImage: (id) => promise(provider.deleteSnapshot(id)),
       scratch: (options, use) =>
         promise(
           Effect.gen(function* () {

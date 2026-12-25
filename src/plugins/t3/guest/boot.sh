@@ -263,6 +263,10 @@ mkdir -p /root/.t3/userdata
 if [ -n "${T3_TARGET_VER:-}" ] && [ ! -e /root/.t3/userdata/statev2.sqlite ] && [ -f "/opt/t3/template/statev2-${T3_TARGET_VER}.sqlite" ]; then
   install -m 600 "/opt/t3/template/statev2-${T3_TARGET_VER}.sqlite" /root/.t3/userdata/statev2.sqlite
 fi
+# What T3 found out about the image's agents when the image was made; it looks again when one changed.
+for _t3_known in /opt/t3/template/caches/*.json; do
+  [ -f "$_t3_known" ] && [ ! -e "/root/.t3/caches/${_t3_known##*/}" ] && install -D -m 600 "$_t3_known" "/root/.t3/caches/${_t3_known##*/}"
+done
 _t3_fast=0
 if [ ! -f /root/.t3/userdata/settings.json ] && [ ! -f /var/lib/sbx/t3-providers ]; then
   _t3_fast=1

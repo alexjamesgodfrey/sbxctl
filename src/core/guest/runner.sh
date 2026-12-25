@@ -36,7 +36,15 @@ has_word() { case " $1 " in *" $2 "*) return 0;; *) return 1;; esac; }   # has_w
 set -a; . /run/sbx/env; set +a
 rm -f /run/sbx/env
 # Sandbox settings (SBX_*, no credentials) for scripts run later via `sbx setup` / `sbx run`.
-for name in ${!SBX_@}; do [ "$name" = "SBX_STREAM_FD" ] || printf '%s=%q\n' "$name" "${!name}"; done > /var/lib/sbx/sbx.env
+# In single quotes, and not as bash's %q writes them: /etc/profile.d reads this in any login shell,
+# and `sh` stops at a $'...'.
+sbx_quote="'\\''"
+for name in ${!SBX_@}; do
+  [ "$name" = "SBX_STREAM_FD" ] && continue
+  sbx_value=${!name}
+  printf "%s='%s'\n" "$name" "${sbx_value//\'/$sbx_quote}"
+done > /var/lib/sbx/sbx.env
+unset sbx_value sbx_quote
 chmod 644 /var/lib/sbx/sbx.env
 echo '[ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }' > /etc/profile.d/sbx-env.sh
 chmod 644 /etc/profile.d/sbx-env.sh
