@@ -35,7 +35,8 @@ case "$url" in
 esac
 `,
   )
-  // A Mac has no `timeout`.
+  // Every sandbox has `jq`; a machine these tests run on may not, and a Mac has no `timeout`.
+  put(join(stubs, "jq"), `#!/bin/bash\nsed -n 's/.*"version": "\\([^"]*\\)".*/\\1/p'\n`)
   put(join(stubs, "timeout"), '#!/bin/bash\nshift; exec "$@"\n')
   const script = readFileSync(join(import.meta.dir, `../src/plugins/${plugin}/guest/post-refresh.sh`), "utf8").replaceAll("/usr/local/bin", bin).replaceAll("/var/log", root).replaceAll("/run/sbx", run_)
   const done = spawnSync("bash", ["-c", script], { encoding: "utf8", env: { PATH: `${stubs}:${bin}:${process.env.PATH}`, HOME: root, TMPDIR: root, SBX_FIRST_BOOT: "1", SBX_OPENCODE_VERSION: "latest", SBX_OPENCODE_RELEASE: "latest/download" } })
