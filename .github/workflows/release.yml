@@ -98,7 +98,7 @@ jobs:
         run: bun run lint
       - if: steps.which.outputs.tag
         # The runner is slower than a laptop: a test that runs sbx many times gets more time.
-        run: bun test --timeout 30000
+        run: bun run test
       - if: steps.which.outputs.tag
         run: bun scripts/build.ts
       - name: The Mac file runs
