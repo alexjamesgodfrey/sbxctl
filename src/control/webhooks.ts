@@ -12,6 +12,8 @@
  *   wake   the sandbox comes up as on `sbx up NAME` (one that is awake stays so), and then the
  *          webhook's command, if it has one, runs in it with the request in the file $SBX_INPUT.
  *          What arrives for one sandbox is done one at a time, in the order it came.
+ *   schedule  one run of the profile's own [schedule], now (`sbx wake --run`). It takes nothing in,
+ *          so what arrives while one is going is all served by the next.
  *   run    the request is submitted to the profile's [endpoint] (profile-runs.ts): its command in
  *          a new sandbox of its own, within the profile's limits.
  *
@@ -26,6 +28,7 @@ import { dirname, join } from "node:path"
 import type { Identity } from "../core/auth.ts"
 import { envOf } from "../core/context.ts"
 import { STATE_DIR } from "../core/host.ts"
+import { runEnds } from "../core/wake.ts"
 import type { CommandDone } from "./api/kit.ts"
 import { webhookBody } from "../plugins/webhooks/verifiers.ts"
 import { resolveSigningKey } from "./sandbox-token.ts"
@@ -35,11 +38,18 @@ import type { WebhookVerdict, WebhookVerifier } from "../core/plugin.ts"
 export const MAX_WEBHOOK_BYTES = 256 * 1024
 /** Requests waiting for one webhook: more are refused (429), and the service sends them again. */
 const MAX_WAITING = 100
+/** What a webhook does in any hour, unless it says otherwise: whoever can have the service send can wake a sandbox, which is billed. */
+export const DEFAULT_PER_HOUR = 60
+export const MAX_PER_HOUR = 10_000
+const HOUR_MS = 3_600_000
 /** What is kept of the requests that are over, for each webhook. */
 const KEEP = 200
 const KEEP_MS = 14 * 86_400_000
 /** The end of what a command printed that is kept with its request. */
 const OUTPUT_BYTES = 8 * 1024
+/** While the schedule's last run is going, the next is asked for this often, for a day. */
+const SCHEDULE_EVERY_MS = 60_000
+const SCHEDULE_WAIT_MS = 24 * 3600_000
 /** A sandbox someone else is changing is tried again this often, this many times. */
 const BUSY_EVERY_MS = 15_000
 const BUSY_TRIES = 40
@@ -64,10 +74,12 @@ export interface Webhook {
   readonly person: string
   readonly email: string
   readonly subject: string
-  readonly action: "wake" | "run"
+  readonly action: "wake" | "run" | "schedule"
   readonly sandbox: string
   readonly command: string
   readonly timeoutMinutes: number
+  /** How many requests it acts on in any hour; 0: no limit. */
+  readonly perHour: number
   /** Which verifier checks what arrives (WebhookVerifier.id). */
   readonly verify: string
   readonly header: string
@@ -98,6 +110,7 @@ interface DeliveryRow {
   readonly next: number
   readonly received: number
   readonly ended: number
+  readonly test: number
 }
 
 const sealKey = (signingKey: string) => Buffer.from(hkdfSync("sha256", signingKey, "", "sbx webhook secrets", 32))
@@ -142,7 +155,7 @@ export const deliveryReport = (row: DeliveryRow) => ({
   id: row.id,
   event: row.event || null,
   // Sent by `sbx webhook test`, and not by the service.
-  ...(row.key.startsWith("test-") ? { test: true } : {}),
+  ...(row.test ? { test: true } : {}),
   status: row.status,
   error: row.error,
   ...(row.output ? { output: row.output } : {}),
@@ -151,7 +164,7 @@ export const deliveryReport = (row: DeliveryRow) => ({
   endedAt: row.ended ? iso(row.ended) : null,
 })
 
-export type WebhookChange = Partial<Pick<Webhook, "action" | "sandbox" | "command" | "timeoutMinutes" | "verify" | "header" | "events" | "enabled">> & { readonly secret?: string }
+export type WebhookChange = Partial<Pick<Webhook, "action" | "sandbox" | "command" | "timeoutMinutes" | "perHour" | "verify" | "header" | "events" | "enabled">> & { readonly secret?: string }
 
 export const webhooksPath = () => envOf(WEBHOOKS_DB) || join(STATE_DIR, "webhooks.sqlite")
 
@@ -174,22 +187,45 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
       output TEXT NOT NULL DEFAULT '', run TEXT, payload TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0,
       received INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, UNIQUE(hook,key)
     );
+    CREATE TABLE IF NOT EXISTS acted (hook TEXT NOT NULL, at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS actedAt ON acted(hook,at);
     CREATE INDEX IF NOT EXISTS waiting ON deliveries(status,received);
     CREATE INDEX IF NOT EXISTS history ON deliveries(hook,received);`)
+
+  // Columns since the first version. One process adds them while another opens the same file: each looks under the lock.
+  db.transaction(() => {
+    for (const [table, column, kind] of [["hooks", "perHour", `INTEGER NOT NULL DEFAULT ${DEFAULT_PER_HOUR}`], ["deliveries", "test", "INTEGER NOT NULL DEFAULT 0"]] as const) {
+      if (!db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some((one) => one.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${kind}`)
+    }
+  }).immediate()
 
   const rowBy = (id: string) => db.query<HookRow, [string]>("SELECT * FROM hooks WHERE id=?").get(id)
   const rowNamed = (profile: string, name: string) => db.query<HookRow, [string, string]>("SELECT * FROM hooks WHERE profile=? AND name=?").get(profile, name)
   const delivery = (id: string) => db.query<DeliveryRow, [string]>("SELECT * FROM deliveries WHERE id=?").get(id)
 
   /** Write down a request to act on. The same one again is the one that is there, unless that failed or was passed over: then it is acted on anew. */
-  const accept = (hook: Webhook, key: string, event: string, payload: string): { readonly id: string; readonly status: DeliveryStatus; readonly duplicate: boolean } | "full" =>
+  const accept = (
+    hook: Webhook,
+    key: string,
+    event: string,
+    payload: string,
+    test = false,
+  ): { readonly id: string; readonly status: DeliveryStatus; readonly duplicate: boolean } | { readonly refused: string; readonly retryAfter: number } =>
     db.transaction(() => {
       const prior = db.query<DeliveryRow, [string, string]>("SELECT * FROM deliveries WHERE hook=? AND key=?").get(hook.id, key)
       if (prior && prior.status !== "failed" && prior.status !== "ignored") return { id: prior.id, status: prior.status, duplicate: true }
-      if (db.query("SELECT 1 FROM deliveries WHERE hook=? AND status='queued' LIMIT 1 OFFSET ?").get(hook.id, MAX_WAITING - 1)) return "full"
+      if (db.query("SELECT 1 FROM deliveries WHERE hook=? AND status='queued' LIMIT 1 OFFSET ?").get(hook.id, MAX_WAITING - 1)) return { refused: `${MAX_WAITING} requests are waiting for this webhook already`, retryAfter: 60 }
+      // What the webhook's own person tries is neither held back nor counted.
+      if (hook.perHour && !test) {
+        db.run("DELETE FROM acted WHERE hook=? AND at<=?", [hook.id, now() - HOUR_MS])
+        // The one that has to be an hour old before there is room again.
+        const oldest = db.query<{ at: number }, [string, number]>("SELECT at FROM acted WHERE hook=? ORDER BY at DESC LIMIT 1 OFFSET ?").get(hook.id, hook.perHour - 1)
+        if (oldest) return { refused: `it acts on ${hook.perHour} requests in an hour, and has`, retryAfter: Math.max(1, Math.ceil((oldest.at + HOUR_MS - now()) / 1000)) }
+        db.run("INSERT INTO acted(hook,at) VALUES(?,?)", [hook.id, now()])
+      }
       if (prior) db.run("DELETE FROM deliveries WHERE id=?", [prior.id])
       const id = randomUUID()
-      db.run("INSERT INTO deliveries(id,hook,key,event,status,payload,received) VALUES(?,?,?,?,'queued',?,?)", [id, hook.id, key, event, payload, now()])
+      db.run("INSERT INTO deliveries(id,hook,key,event,status,payload,received,test) VALUES(?,?,?,?,'queued',?,?,?)", [id, hook.id, key, event, payload, now(), test ? 1 : 0])
       return { id, status: "queued" as const, duplicate: false }
     }).immediate()
 
@@ -210,9 +246,9 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
       const id = randomBytes(24).toString("base64url")
       const at = now()
       db.run(
-        `INSERT INTO hooks(id,profile,name,person,email,subject,action,sandbox,command,timeoutMinutes,verify,header,events,secret,enabled,created,updated)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [id, hook.profile, hook.name, hook.person, hook.email, hook.subject, hook.action, hook.sandbox, hook.command, hook.timeoutMinutes, hook.verify, hook.header, JSON.stringify(hook.events), seal(secret, signingKey(), id), hook.enabled ? 1 : 0, at, at],
+        `INSERT INTO hooks(id,profile,name,person,email,subject,action,sandbox,command,timeoutMinutes,perHour,verify,header,events,secret,enabled,created,updated)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [id, hook.profile, hook.name, hook.person, hook.email, hook.subject, hook.action, hook.sandbox, hook.command, hook.timeoutMinutes, hook.perHour, hook.verify, hook.header, JSON.stringify(hook.events), seal(secret, signingKey(), id), hook.enabled ? 1 : 0, at, at],
       )
       return hookOf(rowBy(id)!)
     },
@@ -229,12 +265,14 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
     remove: (id: string) =>
       db.transaction(() => {
         db.run("DELETE FROM deliveries WHERE hook=?", [id])
+        db.run("DELETE FROM acted WHERE hook=?", [id])
         db.run("DELETE FROM hooks WHERE id=?", [id])
       })(),
     /** A profile's webhooks go with it, or take its new name. */
     removeProfile: (profile: string) =>
       db.transaction(() => {
         db.run("DELETE FROM deliveries WHERE hook IN (SELECT id FROM hooks WHERE profile=?)", [profile])
+        db.run("DELETE FROM acted WHERE hook IN (SELECT id FROM hooks WHERE profile=?)", [profile])
         return db.run("DELETE FROM hooks WHERE profile=?", [profile]).changes
       })(),
     renameProfile: (from: string, to: string) => db.run("UPDATE hooks SET profile=? WHERE profile=?", [to, from]).changes,
@@ -243,8 +281,8 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
     countOf: (person: string) => db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM hooks WHERE person=?").get(person)!.n,
     refused: (id: string, why: string) => db.run("UPDATE hooks SET refusedAt=?,refusedWhy=? WHERE id=?", [now(), why, id]),
     accept,
-    ignore: (hook: Webhook, key: string, event: string, why: string) => {
-      db.run("INSERT OR IGNORE INTO deliveries(id,hook,key,event,status,error,payload,received,ended) VALUES(?,?,?,?,'ignored',?,'',?,?)", [randomUUID(), hook.id, key, event, why, now(), now()])
+    ignore: (hook: Webhook, key: string, event: string, why: string, test: boolean) => {
+      db.run("INSERT OR IGNORE INTO deliveries(id,hook,key,event,status,error,payload,received,ended,test) VALUES(?,?,?,?,'ignored',?,'',?,?,?)", [randomUUID(), hook.id, key, event, why, now(), now(), test ? 1 : 0])
       prune(hook.id)
     },
     delivery,
@@ -264,6 +302,7 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
         sandbox: hook.sandbox || null,
         command: hook.command || null,
         timeoutMinutes: hook.command ? hook.timeoutMinutes : null,
+        perHour: hook.perHour || null,
         verify: hook.verify,
         header: hook.header || null,
         events: hook.events,
@@ -286,6 +325,8 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
       const row = delivery(id)
       if (row) prune(row.hook)
     },
+    /** Those of a webhook that were waiting before one was begun: done with it, when it is a run that takes nothing in. */
+    endWaiting: (hook: string, before: number, output: string) => db.run("UPDATE deliveries SET status='succeeded',output=?,payload='',ended=? WHERE hook=? AND status='queued' AND received<=?", [output, now(), hook, before]),
     interrupted: () => db.query<DeliveryRow, []>("SELECT * FROM deliveries WHERE status='running' AND run IS NULL").all(),
     close: () => db.close(),
   }
@@ -339,7 +380,8 @@ export const receiveWebhook = async (
   verifiers: (profile: string) => ReadonlyArray<WebhookVerifier> | undefined,
   say: (line: string) => void,
   accepted: () => void,
-  now: () => number = Date.now,
+  /** `test`: from `sbx webhook test`, which alone can say so. */
+  { test = false, now = Date.now }: { readonly test?: boolean; readonly now?: () => number } = {},
 ): Promise<Response> => {
   if (request.method !== "POST") return answer(405, { error: "a webhook takes POST only" })
   const hook = hooks?.byId(id)
@@ -382,15 +424,18 @@ export const receiveWebhook = async (
     const known = Object.keys(verifier.events ?? {}).filter((one) => wants([one], event)).sort((a, b) => b.length - a.length)[0]
     const name = known ?? event
     const why = `${event ? `${event} arrived` : "it named no event"}, and this webhook takes only ${hook.events.join(", ")}${event ? `. If that is the one it is for: \`sbx webhook change ${hook.name} --event ${name}\`, with an --event for each other it is to keep${known ? ` (${known}: ${verifier.events![known]})` : ""}` : ""}`
-    hooks.ignore(hook, key, event, why)
+    hooks.ignore(hook, key, event, why, test)
     return answer(200, { status: "ignored", event: event || null, why })
   }
   const headers: Record<string, string> = {}
   request.headers.forEach((value, name) => {
     if (!WITHHELD.test(name) && name !== hook.header.toLowerCase()) headers[name] = value
   })
-  const kept = hooks.accept(hook, key, event, JSON.stringify(inputFor(hook, key, event, now(), headers, body)))
-  if (kept === "full") return Response.json({ error: `${MAX_WAITING} requests are waiting for this webhook already: send it again later` }, { status: 429, headers: { "retry-after": "60" } })
+  const kept = hooks.accept(hook, key, event, JSON.stringify(inputFor(hook, key, event, now(), headers, body)), test)
+  if ("refused" in kept) {
+    hooks.refused(hook.id, `${kept.refused}. What was sent then was not done${/in an hour/.test(kept.refused) ? `: \`sbx webhook change ${hook.name} --per-hour N\` raises that, and every one of them is billed` : ""}`)
+    return Response.json({ error: `${kept.refused}: send it again later` }, { status: 429, headers: { "retry-after": String(kept.retryAfter), "cache-control": "no-store" } })
+  }
   if (!kept.duplicate) accepted()
   return answer(kept.duplicate ? 200 : 202, { delivery: kept.id, status: kept.status, ...(kept.duplicate ? { duplicate: true } : {}) })
 }
@@ -445,6 +490,7 @@ export const webhookWorker = (options: {
   readonly actor: (hook: Webhook) => Promise<WebhookActor>
   readonly say: (line: string) => void
   readonly everyMs?: number
+  readonly scheduleWaitMs?: number
   readonly busyEveryMs?: number
 }) => {
   const { hooks, say } = options
@@ -453,7 +499,7 @@ export const webhookWorker = (options: {
   let stopped = false
   let first = true
 
-  const laneOf = (hook: Webhook) => (hook.action === "wake" ? `${hook.profile}/${hook.sandbox}` : hook.id)
+  const laneOf = (hook: Webhook) => (hook.action === "wake" ? `${hook.profile}/${hook.sandbox}` : hook.action === "schedule" ? `${hook.profile} schedule` : hook.id)
 
   const act = async (kept: Webhooks, hook: Webhook, row: DeliveryRow): Promise<void> => {
     const fail = (why: string, output = "") => {
@@ -466,6 +512,22 @@ export const webhookWorker = (options: {
       // By the delivery's own id: taken up again after a restart it is the same run, sent anew after a failure another.
       const { id } = actor.submit(row.id, JSON.parse(row.payload), { webhook: hook.name, ...(row.event ? { event: row.event.slice(0, 256).replace(/[\r\n\0]/g, " ") } : {}) })
       return void kept.submitted(row.id, id)
+    }
+    if (hook.action === "schedule") {
+      // By when it came, not by tries: those behind another in line, or of a time this was not running, get no day more.
+      const late = Date.now() - row.received > (options.scheduleWaitMs ?? SCHEDULE_WAIT_MS)
+      if (late) return fail("the last run was still going a day after this came, so it was given up")
+      const began = Date.now()
+      const done = await actor.execute(["wake", "--run", "--json"])
+      if (stopped) return
+      const outcomes = (done.document as { outcomes?: ReadonlyArray<{ sandbox: string; outcome: string; error?: string }> } | null)?.outcomes ?? []
+      // The run asked for is the last thing said: before it come old runs' sandboxes, removed or not.
+      const made = outcomes.at(-1)
+      if (made?.outcome === "busy") return void kept.again(row.id, Date.now() + (options.busyEveryMs ?? SCHEDULE_EVERY_MS))
+      if (made?.outcome !== "made") return fail(made?.error ?? lastLine(done))
+      const said = `made ${made.sandbox}: ${runEnds("sbx", hook.profile, made.sandbox)}`
+      kept.end(row.id, "succeeded", null, said)
+      return void kept.endWaiting(hook.id, began, said)
     }
     const workdir = await actor.workdir(hook.sandbox)
     if (workdir === undefined) return fail(`no sandbox named ${hook.sandbox}: point the webhook at another (\`sbx webhook change ${hook.name} --wake NAME\`), or remove it`)

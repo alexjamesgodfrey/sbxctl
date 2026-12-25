@@ -1,6 +1,6 @@
 {
   "name": "sbxctl",
-  "version": "0.5.111",
+  "version": "0.5.112",
   "description": "Sleepable cloud dev sandboxes for T3 Code and Rex, with credentials kept at the network edge",
   "type": "module",
   "license": "MIT",
@@ -44,6 +44,6 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/bun": "latest",
     "lucide-static": "^1.91.0",
-    "typescript": "^5.9.0"
+    "typescript": "^7.1.2"
   }
 }

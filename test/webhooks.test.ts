@@ -16,6 +16,7 @@ import { checkWebhook, VERIFIERS } from "../src/plugins/webhooks/verifiers.ts"
 import type { SandboxPlugin, WebhookVerifier } from "../src/core/plugin.ts"
 import { preloadTomlPlugins, tomlRoot } from "../src/core/toml.ts"
 import { MAX_WEBHOOK_BYTES, openWebhooks, unreachable, wants, webhookWorker, type Webhook, type WebhookActor } from "../src/control/webhooks.ts"
+import { start } from "../src/plugins/start/index.ts"
 import { rootFromInput } from "../src/core/config.ts"
 import { Store } from "../src/core/state.ts"
 import { fileState } from "../src/state/file.ts"
@@ -228,7 +229,7 @@ describe("the plugin", () => {
 
 describe("what arrives is done", () => {
   const add = (hooks: ReturnType<typeof openWebhooks>, more: Partial<Webhook> = {}) =>
-    hooks.add({ profile: "team", name: "one", person: "ada", email: "ada@example.com", subject: "user-ada", action: "wake", sandbox: "api", command: "", timeoutMinutes: 15, verify: "token", header: "", events: [], enabled: true, ...more }, "a-secret-of-some-length")
+    hooks.add({ profile: "team", name: "one", person: "ada", email: "ada@example.com", subject: "user-ada", action: "wake", sandbox: "api", command: "", timeoutMinutes: 15, perHour: 0, verify: "token", header: "", events: [], enabled: true, ...more }, "a-secret-of-some-length")
   const open = (path = ":memory:") => openWebhooks(path, () => "a signing key of the control plane")
   const done = { exit: 0, stdout: "", stderr: "", document: null }
   const actor = (more: Partial<WebhookActor>): WebhookActor => ({ execute: async () => done, workdir: async () => TMP, submit: () => ({ id: "run-1" }), run: () => ({ status: "running", error: null }), ...more })
@@ -308,6 +309,82 @@ describe("what arrives is done", () => {
     worker.stop()
   })
 
+  test("no more than its limit in any hour: room comes back one by one; a test, a repeat and a passed-over event don't count", () => {
+    let now = 1_800_000_000_000
+    const hooks = openWebhooks(":memory:", () => "a signing key of the control plane", () => now)
+    const hook = add(hooks, { perHour: 3 })
+    const send = (key: string, test = false) => hooks.accept(hook, key, "", "{}", test)
+    for (const key of ["a", "b", "c"]) {
+      expect(send(key)).toMatchObject({ status: "queued" })
+      now += 60_000
+    }
+    expect(send("d")).toEqual({ refused: "it acts on 3 requests in an hour, and has", retryAfter: 3420 })
+    expect(send("a")).toMatchObject({ duplicate: true })
+    expect(send("t", true)).toMatchObject({ status: "queued" })
+    // Another webhook has a count of its own, and one without a limit none.
+    expect(hooks.accept(add(hooks, { name: "two", perHour: 0 }), "a", "", "{}")).toMatchObject({ status: "queued" })
+    now += 3_419_000
+    expect(send("d")).toMatchObject({ retryAfter: 1 })
+    now += 1_000
+    expect(send("d")).toMatchObject({ status: "queued" })
+    expect(send("e")).toMatchObject({ refused: expect.any(String), retryAfter: 60 })
+    // Raised: at once.
+    expect(hooks.accept(hooks.change(hook.id, { perHour: 5 }), "e", "", "{}")).toMatchObject({ status: "queued" })
+  })
+
+  test("a file from before the limit is brought up to date, also by two at once, and its webhooks have one", () => {
+    const path = join(TMP, "older.sqlite")
+    const older = open(path)
+    const hook = add(older, { perHour: 7 })
+    older.accept(hook, "a", "", "{}")
+    older.db.exec("ALTER TABLE hooks DROP COLUMN perHour; ALTER TABLE deliveries DROP COLUMN test; DROP TABLE acted;")
+    older.close()
+    const [one, two] = [open(path), open(path)]
+    expect(one.byId(hook.id)!.perHour).toBe(60)
+    expect(two.accept(two.byId(hook.id)!, "b", "", "{}")).toMatchObject({ status: "queued" })
+    expect(one.deliveries(hook.id, 9)).toHaveLength(2)
+    one.close()
+    two.close()
+  })
+
+  test("a schedule's run waits for the last one, and serves all that arrived before it", async () => {
+    const hooks = open()
+    const hook = add(hooks, { action: "schedule", sandbox: "" })
+    const asked: string[][] = []
+    let going = true
+    const worker = webhookWorker({
+      hooks: () => hooks, say: () => {}, everyMs: 5, busyEveryMs: 10,
+      actor: async () => actor({ execute: async (argv) => (asked.push(argv), { ...done, exit: going ? 1 : 0, document: { outcomes: [{ sandbox: "jobs-old", outcome: "removed" }, { sandbox: "jobs-older", outcome: "failed", error: "not removed: x" }, { sandbox: going ? "jobs-1" : "jobs-2", outcome: going ? "busy" : "made" }] } }) }),
+    })
+    for (const key of ["a", "b", "c"]) hooks.accept(hook, key, "push", "{}")
+    await until(() => asked.length > 2, "a few tries")
+    expect(hooks.deliveries(hook.id, 9).every((one) => ["queued", "running"].includes(one.status))).toBe(true)
+    going = false
+    await until(() => hooks.deliveries(hook.id, 9).every((one) => one.status === "succeeded"), "all three")
+    const made = asked.length
+    await Bun.sleep(40)
+    expect(asked.length).toBe(made)
+    expect(asked.every((argv) => argv.join(" ") === "wake --run --json")).toBe(true)
+    expect(hooks.deliveries(hook.id, 9).every((one) => one.output.includes("jobs-2"))).toBe(true)
+    // One that can't be made says why.
+    worker.stop()
+    const failing = webhookWorker({ hooks: () => hooks, say: () => {}, everyMs: 5, actor: async () => actor({ execute: async () => ({ ...done, exit: 1, stderr: "sbx: profile jobs has no [schedule] to run" }) }) })
+    hooks.accept(hook, "d", "push", "{}")
+    await until(() => hooks.deliveries(hook.id, 1)[0]!.status === "failed", "the failure")
+    expect(hooks.deliveries(hook.id, 1)[0]!.error).toContain("no [schedule]")
+    failing.stop()
+    // Each waits a day from when it came, however many were ahead of it.
+    const tried: string[][] = []
+    const stuck = webhookWorker({
+      hooks: () => hooks, say: () => {}, everyMs: 5, busyEveryMs: 10, scheduleWaitMs: 60,
+      actor: async () => actor({ execute: async (argv) => (tried.push(argv), { ...done, exit: 1, document: { outcomes: [{ sandbox: "jobs-1", outcome: "busy" }] } }) }),
+    })
+    for (const key of ["e", "f", "g"]) hooks.accept(hook, key, "push", "{}")
+    await until(() => hooks.deliveries(hook.id, 3).every((one) => one.status === "failed"), "all given up")
+    expect(hooks.deliveries(hook.id, 3).every((one) => one.error!.includes("given up"))).toBe(true)
+    stuck.stop()
+  })
+
   test("the same request twice is one, unless it failed; too many waiting are refused; a secret is not in the file", () => {
     const path = join(TMP, "kept.sqlite")
     const hooks = open(path)
@@ -318,7 +395,7 @@ describe("what arrives is done", () => {
     hooks.end(first.id, "failed", "no")
     expect(hooks.accept(hook, "k", "push", "{}")).toMatchObject({ duplicate: false })
     for (let i = 0; i < 99; i++) hooks.accept(hook, `n${i}`, "", "{}")
-    expect(hooks.accept(hook, "more", "", "{}")).toBe("full")
+    expect(hooks.accept(hook, "more", "", "{}")).toMatchObject({ refused: expect.stringContaining("100 requests are waiting") })
     expect(hooks.secretOf(hook.id)).toBe("a-secret-of-some-length")
     hooks.db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
     expect(readFileSync(path).includes("a-secret-of-some-length")).toBe(false)
@@ -330,7 +407,7 @@ describe("what arrives is done", () => {
 test("a profile's webhooks take its new name or go with it, and a merged person's are the other's", () => {
   const hooks = openWebhooks(":memory:", () => "a signing key of the control plane")
   const add = (profile: string, name: string, person: string) =>
-    hooks.add({ profile, name, person, email: `${person}@example.com`, subject: "", action: "run", sandbox: "", command: "", timeoutMinutes: 15, verify: "token", header: "", events: [], enabled: true }, "a-secret-of-some-length")
+    hooks.add({ profile, name, person, email: `${person}@example.com`, subject: "", action: "run", sandbox: "", command: "", timeoutMinutes: 15, perHour: 0, verify: "token", header: "", events: [], enabled: true }, "a-secret-of-some-length")
   const [one, two] = [add("team", "one", "ada"), add("team", "two", "bo")]
   add("other", "one", "bo")
   expect(hooks.renameProfile("team", "crew")).toBe(2)
@@ -366,6 +443,7 @@ describe("the control plane", () => {
       profiles: {
         team: { ...profile, state: fileState({ path: join(dir, "team.db") }), endpoint: { command: "echo hi", concurrency: 1, retentionDays: 1, timeoutMinutes: 5, outputs: [], submitters: [], maxInputBytes: 65536 } },
         plain: { ...profile, state: fileState({ path: join(dir, "plain.db") }) },
+        jobs: { ...profile, plugins: [...plugins, start({ command: "true" })], schedule: { cron: "0 6 * * *", tz: "UTC", owner: "bo", keepFailed: true }, state: fileState({ path: join(dir, "jobs.db") }) },
         off: { ...profile, plugins: [], state: fileState({ path: join(dir, "off.db") }) },
       },
     })
@@ -610,6 +688,51 @@ describe("the control plane", () => {
     const all = (await w.api("ada", "GET", `${at}/deliveries?wait=true`)).body
     expect(all.lastRefused.why).toContain("does not match")
     expect(JSON.stringify(all)).not.toContain(secret)
+  })
+
+  test("past its limit the service is told when to send again, and the person why; nobody but sbx can call a request a test", async () => {
+    const w = await world()
+    await asleep(w)
+    const { webhook, secret } = await w.make("ada", { name: "few", wake: "api", perHour: 2 })
+    expect(webhook.perHour).toBe(2)
+    const send = (key: string) => fetch(webhook.url, { method: "POST", headers: { "x-sbx-token": secret, "idempotency-key": key }, body: "{}" })
+    expect((await send("test-1")).status).toBe(202)
+    expect((await send("test-2")).status).toBe(202)
+    const third = await send("test-3")
+    expect(third.status).toBe(429)
+    expect(Number(third.headers.get("retry-after"))).toBeGreaterThan(3_500)
+    const all = (await w.api("ada", "GET", "/v1/profiles/team/webhooks/few/deliveries?wait=true")).body
+    expect(all.deliveries.map((one: { test?: boolean }) => one.test)).toEqual([undefined, undefined])
+    expect(all.lastRefused.why).toContain("--per-hour N")
+    // Their own test still goes, and is said to be one.
+    expect((await w.api("ada", "POST", "/v1/profiles/team/webhooks/few/test", { event: "x", wait: true })).body.status).toBe("succeeded")
+    expect((await w.deliveries("ada", "few"))[0].test).toBe(true)
+    expect((await w.api("ada", "PATCH", "/v1/profiles/team/webhooks/few", { perHour: 0 })).body.webhook.perHour).toBeNull()
+    expect((await send("test-3")).status).toBe(202)
+    expect((await w.make("ada", { name: "usual", wake: "api" })).webhook.perHour).toBe(60)
+    for (const bad of ["-1", "1.5", "x", "10001"]) expect((await w.sbx("ada", "webhook", "change", "few", `--per-hour=${bad}`)).stderr, bad).toContain("--per-hour is a whole number")
+  })
+
+  test("a profile's scheduled job is started now by its owner, by hand or by a webhook of theirs, and by nobody else", async () => {
+    const w = await world()
+    const call = async (who: string, ...argv: string[]) => (await w.api(who, "POST", "/v1/call", { profile: "jobs", argv })).body as { exit: number; stderr: string; document: any }
+    expect((await call("ada", "wake", "--run", "--json")).stderr).toContain("profile jobs's runs are bo's")
+    expect((await w.api("ada", "POST", "/v1/profiles/jobs/webhooks", { name: "x", schedule: true })).body.error).toContain("theirs to make")
+    expect((await w.api("bo", "POST", "/v1/profiles/team/webhooks", { name: "x", schedule: true })).body.error).toContain("no [schedule]")
+    expect((await w.api("bo", "POST", "/v1/profiles/jobs/webhooks", { name: "x", schedule: true, command: "id" })).body.error).toContain("start.command")
+    expect((await call("bo", "wake", "--run", "--due")).stderr).toContain("--run takes no sandbox")
+
+    const { webhook, secret } = await w.make("bo", { name: "rebuild", schedule: true }, "jobs")
+    expect(webhook).toMatchObject({ action: "schedule", sandbox: null, command: null })
+    expect((await fetch(webhook.url, { method: "POST", headers: { "x-sbx-token": secret }, body: "{}" })).status).toBe(202)
+    const all = (await w.api("bo", "GET", "/v1/profiles/jobs/webhooks/rebuild/deliveries?wait=true")).body.deliveries
+    expect(all[0]).toMatchObject({ status: "succeeded", output: expect.stringMatching(/^made jobs-\d{8}: /) })
+    const made = ((await call("bo", "ls", "--json")).document.sandboxes as any[]).find((one) => one.name.startsWith("jobs-"))
+    expect(made).toMatchObject({ owner: "bo", status: "awake", tags: { schedule: "jobs" } })
+    // By hand while that one is going: said, and none made.
+    const again = await call("bo", "wake", "--run", "--json")
+    expect(again).toMatchObject({ exit: 1, document: { profile: "jobs", outcomes: [{ sandbox: made.name, outcome: "busy" }] } })
+    expect(again.stderr).toContain("still going")
   })
 
   test("what is made says what is left to do, and why a service could not reach it", async () => {
