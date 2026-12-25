@@ -1,5 +1,5 @@
 # Runs the typecheck and test suite on pull requests before merge, on Linux (which runs the GNU
-# guest-script tests). macOS runs in test-macos.yml on merge to main or by manual dispatch.
+# guest-script tests). macOS runs in release.yml on merge to main, or by hand in test-macos.yml.
 name: test
 
 on:

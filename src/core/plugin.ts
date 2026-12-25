@@ -738,8 +738,9 @@ export interface CommandContext extends ProfileContext {
   readonly imageSpec: () => ImageSpec
   /** What a new sandbox starts from, after plugins' `startFrom` hooks (e.g. `[image] base` and `prebuilt`). */
   readonly startSpec?: () => Promise<ImageSpec>
-  /** Sidecar image specs and whether egress proxy is used, computed in planning mode without minting credentials. */
-  readonly companionSpecs?: () => Promise<{ readonly sidecarImages: ReadonlyArray<ImageSpec>; readonly hasEgress: boolean }>
+  /** Sidecar image specs, whether egress proxy is used, and whether anything runs next to a sandbox that is its own
+   * (a sidecar other than the edge, or the proxy of a list of destinations), computed in planning mode without minting credentials. */
+  readonly companionSpecs?: () => Promise<{ readonly sidecarImages: ReadonlyArray<ImageSpec>; readonly hasEgress: boolean; readonly ownCompanions?: boolean }>
   /** Build an image now, without starting anything from it: what the provider calls it. Refused,
    * saying so, where the provider has no capability `images`. */
   readonly buildImage: (spec: ImageSpec) => Promise<string>
