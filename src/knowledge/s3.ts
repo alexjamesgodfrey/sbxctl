@@ -6,9 +6,9 @@
  * Listing and searching go through a copy on this machine, brought up to date once per command
  * (`aws s3 sync`), so that searching thousands of small objects is reading files; a write goes to
  * the copy and to the bucket. One key that is read before anything is listed (a sandbox's index)
- * is asked for by itself, without the copy (s3-requests.ts); where that answers anything but the
- * object, or that there is none, the copy is used for the rest of the command. The bucket and the rule that each person only writes under their
- * own name are made once, by infra/knowledge.
+ * is one request (s3-requests.ts). At the first answer that isn't clear, the copy is used, for
+ * the rest of the command. The bucket and the rule that each person only writes under their own
+ * name are made once, by infra/knowledge.
  */
 import { join } from "node:path"
 import { run as runLocal, STATE_DIR, type RunResult } from "../core/host.ts"
