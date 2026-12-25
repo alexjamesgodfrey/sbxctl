@@ -40,6 +40,8 @@ concurrency:
 jobs:
   release:
     runs-on: sbxctl-release
+    # The only Mac: a run that hangs must not hold it for GitHub's six hours. The longest took 15 minutes.
+    timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -89,6 +91,9 @@ jobs:
           if [ -n "$py_bin" ] && [ -x "$py_bin/python3" ]; then
             echo "$py_bin" >> "$GITHUB_PATH"
           fi
+      # main as it is now, which is not always what a pull request was checked as.
+      - if: steps.which.outputs.tag
+        run: bun run lint
       - if: steps.which.outputs.tag
         # The runner is slower than a laptop: a test that runs sbx many times gets more time.
         run: bun test --timeout 30000
