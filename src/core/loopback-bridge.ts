@@ -127,6 +127,9 @@ export const bridgeDirectTunnelLoopback = async (
   const tcpServer = createServer({ allowHalfOpen: true }, (socket) => {
     activeSockets.add(socket)
     socket.once("close", () => void activeSockets.delete(socket))
+    // From the start to the end, also while a tunnel is being opened: Bun 1.4 forgets a client's reset that
+    // nothing listens for, and the socket then looks open, and its tunnel stays open, for good.
+    socket.on("error", () => { if (!socket.destroyed) socket.destroy() })
     if (!expectedSecret) {
       connectTunnel(socket)
       return

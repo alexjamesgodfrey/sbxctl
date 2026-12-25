@@ -15,7 +15,7 @@ type Taken = { readonly chunks: Buffer[]; closed: boolean }
 const undo: Array<() => void> = []
 afterEach(() => { for (const f of undo.splice(0)) f() })
 
-const makeBridge = async (openDelayMs = 0) => {
+const makeBridge = async (opening: () => Promise<unknown> = async () => {}) => {
   const taken: Taken[] = []
   const tunnel = (): DirectTunnel => {
     const one: Taken = { chunks: [], closed: false }
@@ -23,7 +23,7 @@ const makeBridge = async (openDelayMs = 0) => {
     return { send: (d) => void one.chunks.push(Buffer.from(d)), onData: () => {}, onClose: () => {}, close: () => { one.closed = true } }
   }
   const bridge = await bridgeDirectTunnelLoopback(tunnel(), async () => {
-    if (openDelayMs) await Bun.sleep(openDelayMs)
+    await opening()
     return tunnel()
   }, { secret: SECRET })
   undo.push(bridge.close)
@@ -70,7 +70,7 @@ describe("the loopback bridge's limit is on the headers alone", () => {
   }
 
   test("many connections at once, each with a large body, while their tunnels are still being opened", async () => {
-    const { dial, taken } = await makeBridge(50)
+    const { dial, taken } = await makeBridge(() => Bun.sleep(50))
     const wants = await Promise.all(Array.from({ length: 40 }, async (_, i) => {
       const body = randomBytes(300 * 1024 + i)
       const head = `${LINE}${AUTH}X-N: ${i}\r\n\r\n`
@@ -179,18 +179,41 @@ describe("the loopback bridge still refuses", () => {
     expect(all().toString()).toBe(`${LINE}\r\nbody`)
   })
 
-  test("a client that resets in its body, before or after its tunnel is open: the tunnel is closed", async () => {
-    for (const wait of [10, 150]) {
-      const { dial, taken } = await makeBridge(80)
+  for (const kb of [8, 500]) {
+    const request = Buffer.concat([Buffer.from(`${LINE}${AUTH}\r\n`), randomBytes(kb * 1024)])
+    const passed = request.length - AUTH.length
+
+    test(`a client that resets while its tunnel is being opened, ${kb} KB into its body: the tunnel is closed`, async () => {
+      const asked = Promise.withResolvers<void>()
+      const open = Promise.withResolvers<void>()
+      const { dial, taken } = await makeBridge(() => { asked.resolve(); return open.promise })
       ;(await dial()).write(`${LINE}${AUTH}\r\n`)
       await until(() => taken[0]!.chunks.length > 0)
       const socket = await dial()
-      socket.write(Buffer.concat([Buffer.from(`${LINE}${AUTH}\r\n`), randomBytes(500 * 1024)]))
-      await Bun.sleep(wait)
+      socket.write(request)
+      await asked.promise
       socket.resetAndDestroy()
-      await until(() => taken.length === 2 && taken[1]!.closed)
-      expect(taken[1]?.closed).toBe(true)
-      expect(taken[0]!.closed).toBe(false)
-    }
-  })
+      // Once the bridge has refused a client that came after the reset, it has seen the reset too.
+      const later = await dial()
+      later.write(`${LINE}\r\n`)
+      expect(await closed(later)).toBe(true)
+      expect(taken.length).toBe(1)
+      open.resolve()
+      await until(() => taken[1]?.closed === true)
+      expect(taken.map((one) => one.closed)).toEqual([false, true])
+    })
+
+    test(`a client that resets after its tunnel is open, ${kb} KB into its body: the tunnel is closed`, async () => {
+      const { dial, taken } = await makeBridge()
+      ;(await dial()).write(`${LINE}${AUTH}\r\n`)
+      await until(() => taken[0]!.chunks.length > 0)
+      const socket = await dial()
+      socket.write(request)
+      expect(await until(() => taken.length === 2 && Buffer.concat(taken[1]!.chunks).length === passed)).toBe(true)
+      expect(taken[1]!.closed).toBe(false)
+      socket.resetAndDestroy()
+      await until(() => taken[1]!.closed)
+      expect(taken.map((one) => one.closed)).toEqual([false, true])
+    })
+  }
 })
