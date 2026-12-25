@@ -138,6 +138,16 @@ const readStreamWithCallback = async (
   return { bytes: out, stopped }
 }
 
+/** How many instances' connections are kept at hand: the last ones used. */
+const KEPT_INSTANCES = 200
+
+/** How long Modal can hold a stopped instance's name (0.7 to 2.7 s, measured 2026-12-24). */
+const NAME_HELD_MS = 15_000
+
+/** gRPC's FAILED_PRECONDITION and NOT_FOUND: how Modal refuses a command for an instance that is
+ * stopping or gone. Such a command never ran. */
+const NEVER_RAN = new Set([9, 5])
+
 /** How many built images' ids are kept: a few profiles' last ones. */
 const KEPT_IMAGES = 64
 
@@ -224,11 +234,34 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           close(made)
           made = undefined
           appPromise = undefined
+          instances.clear()
           secretCache.clear()
           secretRefCache.clear()
           imageByIdCache.clear()
           builtImageCache.clear()
         }
+      }
+      /**
+       * The instances last used, by id. An instance's object has the connection to it, which costs
+       * two requests and a TLS handshake to open (0.4 s from another part of the world): a control
+       * plane runs many commands in one. `name` is what the engine called it, when made here.
+       */
+      const instances = new Map<string, { readonly sb: Sandbox; readonly name?: string }>()
+      const remember = (sb: Sandbox, name?: string) => {
+        const known = instances.get(sb.sandboxId)
+        instances.delete(sb.sandboxId)
+        const called = name ?? known?.name
+        instances.set(sb.sandboxId, { sb, ...(called ? { name: called } : {}) })
+        if (instances.size > KEPT_INSTANCES) instances.delete(instances.keys().next().value!)
+      }
+      /** Names whose instance was stopped here, and when: Modal frees such a name a moment later. */
+      const stoppedNames = new Map<string, number>()
+      const terminate = async (sb: Sandbox) => {
+        await sb.terminate()
+        const name = instances.get(sb.sandboxId)?.name
+        instances.delete(sb.sandboxId)
+        for (const [old, at] of stoppedNames) if (Date.now() - at > NAME_HELD_MS) stoppedNames.delete(old)
+        if (name) stoppedNames.set(name, Date.now())
       }
       const attempt = <A>(what: string, f: () => Promise<A>) =>
         Effect.tryPromise({
@@ -295,36 +328,40 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
 
       type SidecarOutcome = { readonly ok: true } | { readonly ok: false; readonly cause: unknown }
 
+      type ExecIn = { readonly timeoutSeconds?: number; readonly stdin?: string; readonly onStdout?: (text: string) => void; readonly stopOnLine?: string; readonly onStarted?: () => void }
+      const execIn = async (sb: Sandbox, command: string, opts?: ExecIn): Promise<ExecResult> => {
+        const p = await sb.exec(["bash", "-c", command], { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000 })
+        opts?.onStarted?.()
+        if (opts?.onStdout) {
+          const writePromise =
+            opts.stdin !== undefined
+              ? (async () => {
+                  await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin!))
+                  await p.stdin.close()
+                })().catch(() => {})
+              : Promise.resolve()
+          const errPromise = p.stderr.readBytes().catch(() => new Uint8Array())
+          const { bytes: outBytes, stopped } = await readStreamWithCallback(p.stdout, opts.onStdout, opts.stopOnLine)
+          if (stopped) {
+            await writePromise
+            return { code: 0, stdout: decoder.decode(outBytes), stderr: "" }
+          }
+          const [err, code] = await Promise.all([errPromise, p.wait(), writePromise]).then(([e, c]) => [e, c] as const)
+          return { code, stdout: decoder.decode(outBytes), stderr: decoder.decode(err) }
+        }
+        if (opts?.stdin !== undefined) {
+          await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin))
+          await p.stdin.close()
+        }
+        const [out, err] = await Promise.all([p.stdout.readBytes(), p.stderr.readBytes()])
+        const code = await p.wait()
+        return { code, stdout: decoder.decode(out), stderr: decoder.decode(err) }
+      }
+
       const wrap = (sb: Sandbox, sidecarsPromise?: Promise<SidecarOutcome>): ProviderInstance => ({
         id: sb.sandboxId,
         exec: (command, opts) =>
-          attempt("exec", async (): Promise<ExecResult> => {
-            const p = await sb.exec(["bash", "-c", command], { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000 })
-            if (opts?.onStdout) {
-              const writePromise =
-                opts.stdin !== undefined
-                  ? (async () => {
-                      await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin!))
-                      await p.stdin.close()
-                    })().catch(() => {})
-                  : Promise.resolve()
-              const errPromise = p.stderr.readBytes().catch(() => new Uint8Array())
-              const { bytes: outBytes, stopped } = await readStreamWithCallback(p.stdout, opts.onStdout, opts.stopOnLine)
-              if (stopped) {
-                await writePromise
-                return { code: 0, stdout: decoder.decode(outBytes), stderr: "" }
-              }
-              const [err, code] = await Promise.all([errPromise, p.wait(), writePromise]).then(([e, c]) => [e, c] as const)
-              return { code, stdout: decoder.decode(outBytes), stderr: decoder.decode(err) }
-            }
-            if (opts?.stdin !== undefined) {
-              await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin))
-              await p.stdin.close()
-            }
-            const [out, err] = await Promise.all([p.stdout.readBytes(), p.stderr.readBytes()])
-            const code = await p.wait()
-            return { code, stdout: decoder.decode(out), stderr: decoder.decode(err) }
-          }),
+          attempt("exec", () => execIn(sb, command, opts)),
         alive: attempt("poll", async () => (await sb.poll()) === null),
         streamBoot: (payload, onLine, opts) =>
           attempt("boot stream", async () => {
@@ -396,7 +433,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               awaitSidecars: attempt("sidecars", async () => {
                 const outcome = await sidecarsPromise
                 if (!outcome.ok) {
-                  await sb.terminate().catch(() => {})
+                  await terminate(sb).catch(() => {})
                   throw outcome.cause
                 }
               }),
@@ -405,7 +442,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         snapshot: attempt("snapshot", async () => (await sb.snapshotFilesystem({ timeoutMs: 600_000, ttlMs: null })).imageId),
         // No waiting for Modal to finish stopping it (about 30 s for a VM): a wake that comes
         // before the name is free again is retried by the engine.
-        terminate: attempt("terminate", () => sb.terminate()),
+        terminate: attempt("terminate", () => terminate(sb)),
         tunnelUrl: (port) =>
           attempt("tunnels", async () => {
             const tunnel = (await sb.tunnels())[port]
@@ -537,9 +574,13 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               // On a VM a sidecar's memory comes out of a reserve declared up front, itself part of
               // the sandbox's memory.
               const reserve = spec.runtime === "vm" ? spec.sidecars.reduce((n, s) => n + s.memoryMiB, 0) : 0
+              // Waking right after a sleep: the instance that was stopped here still holds the name.
+              // Another one that starts with it (identity policies go by `sbx-*`) saves the wait.
+              // Any other holder of the name is a sandbox that runs, and is refused as ever.
+              const held = Date.now() - (stoppedNames.get(request.name) ?? 0) < NAME_HELD_MS
               const createOptions = {
                 command: [...request.command],
-                name: request.name,
+                name: held ? `${request.name}-${randomBytes(3).toString("hex")}` : request.name,
                 env: { ...spec.env },
                 cpu: request.cpu,
                 memoryMiB: request.memoryMiB,
@@ -577,6 +618,8 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 }
                 sb = await createSandbox(await resolveImage())
               }
+              remember(sb, request.name)
+              stoppedNames.delete(request.name)
               const sidecarsPromise: Promise<SidecarOutcome> | undefined = sidecarPreps.length
                 ? Promise.all(
                     sidecarPreps.map(({ side, image: sideImg, secrets }) =>
@@ -604,11 +647,34 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         find: (id) =>
           Effect.tryPromise({
             try: async () => {
-              const sb = await (await client()).sandboxes.fromId(id)
-              return (await sb.poll()) === null ? wrap(sb) : null
+              const sb = instances.get(id)?.sb ?? (await (await client()).sandboxes.fromId(id))
+              if ((await sb.poll()) !== null) {
+                instances.delete(id)
+                return null
+              }
+              remember(sb)
+              return wrap(sb)
             },
             catch: (cause) => (resetOnAuthError(cause), cause),
           }).pipe(Effect.catch(() => Effect.succeed(null))),
+
+        // On an instance whose connection is open: whether it still runs is what the command says.
+        directExec: (id, command, opts) =>
+          attempt("exec", async () => {
+            const sb = instances.get(id)?.sb
+            if (!sb) return null
+            try {
+              return await execIn(sb, command, opts)
+            } catch (cause) {
+              const code = (cause as { code?: unknown } | null)?.code
+              if (typeof code !== "number" || !NEVER_RAN.has(code)) {
+                opts?.onStarted?.()
+                throw cause
+              }
+              instances.delete(id)
+              return null
+            }
+          }),
 
         connectTokenById: (id, port, metadata) =>
           attempt("connect token", async () => {

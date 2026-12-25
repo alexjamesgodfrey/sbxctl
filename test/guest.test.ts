@@ -16,7 +16,7 @@ import { readUpload } from "./fake-provider.ts"
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-guest-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
-const { assemble, bootFromStdin, encodeBootPayload, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot } = await import("../src/core/guest.ts")
+const { assemble, bootFromStdin, earlyCloneScript, encodeBootPayload, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot } = await import("../src/core/guest.ts")
 
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
@@ -749,6 +749,63 @@ describe("bootFromStdin", () => {
       encoding: "utf8",
     })
     expect(res.status).toBe(1)
+  })
+
+  // `flock` is util-linux's: every sandbox has it, a Mac does not.
+  const REPOS_STEP = readFileSync(join(import.meta.dir, "../src/plugins/base/guest/boot.sh"), "utf8")
+  /** Boots with a repo to clone and only the repos step. `slow`: the early clone takes that many seconds more. */
+  const cloning = (options: { readonly refused?: boolean; readonly branch?: string; readonly slow?: number; readonly there?: boolean; readonly killed?: boolean } = {}) => {
+    const root = mkdtempSync(join(TMP, "early-"))
+    const [run, bin, work] = [join(root, "run"), join(root, "bin"), join(root, "work", "app")]
+    const env = { ...process.env, HOME: root, GIT_CONFIG_GLOBAL: join(root, "gitconfig"), GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" }
+    const git = (...args: string[]) => {
+      const done = spawnSync("git", args, { cwd: root, env, encoding: "utf8" })
+      if (done.status !== 0) throw new Error(done.stderr)
+      return done.stdout
+    }
+    git("init", "-q", "-b", "main", "seed")
+    writeFileSync(join(root, "seed/file"), "kept\n")
+    git("-C", "seed", "add", ".")
+    git("-C", "seed", "commit", "-q", "-m", "one")
+    git("config", "--global", `url.file://${join(root, "seed")}.insteadOf`, "https://git.example.com/acme/app")
+    // A git that counts the clones, and does to the early one what the test asks.
+    mkdirSync(bin)
+    const early = options.killed ? "kill -9 $PPID $$" : options.refused ? "exit 128" : `sleep ${options.slow ?? 0}`
+    writeFileSync(join(bin, "git"), `#!/bin/bash\nif [ "$1" = clone ]; then echo "$*" >> '${root}/clones'; [[ "$*" != *early-clone* ]] || ${early}; fi\nexec '${Bun.which("git")}' "$@"\n`, { mode: 0o755 })
+    if (options.there) git("clone", "-q", "seed", work)
+    const place = (text: string) => text.replaceAll("/run/sbx", run).replaceAll("/var/lib/sbx", join(root, "lib")).replaceAll("/var/log", root)
+    const boot = `state() { echo "S:$1" >&"$SBX_STREAM_FD"; }; fail() { state "failed: $1"; exit 1; }\nexport SBX_REPO=https://git.example.com/acme/app SBX_WORKDIR='${work}' ${options.branch ? `SBX_BRANCH=${options.branch}` : ""}\n${REPOS_STEP}\nstate ready\n`
+    const command = bootFromStdin({ repo: "https://git.example.com/acme/app", workdir: work, branch: options.branch ?? null, mode: "full" })
+    const done = spawnSync("python3", ["-c", place(command[2]!)], { input: encodeBootPayload(new Map([[join(run, "boot.sh"), { content: place(boot), mode: "700" }]])), env: { ...env, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" })
+    const read = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "")
+    return { states: done.stdout.trim().split("\n"), clones: read(join(root, "clones")).trim().split("\n").filter(Boolean).length, file: read(join(work, "file")), pending: read(join(root, "lib/unshallow-pending")).trim(), left: existsSync(join(root, "lib/early-clone")), branch: git("-C", work, "branch", "--show-current").trim(), work }
+  }
+
+  test.skipIf(!Bun.which("flock"))("the clone begun before the boot files came is the sandbox's, and is waited for when it is slow", () => {
+    for (const slow of [0, 0.7]) {
+      const done = cloning({ slow })
+      expect(done).toMatchObject({ clones: 1, states: ["S:cloning", "S:ready"], file: "kept\n", pending: done.work, left: false, branch: "main" })
+    }
+  })
+
+  test.skipIf(!Bun.which("flock"))("one that fails, or is killed, is as none: the repo is cloned as ever", () => {
+    for (const how of [{ refused: true }, { killed: true }, { branch: "made-here" }]) {
+      const done = cloning(how)
+      expect(done.clones).toBeGreaterThan(1)
+      expect(done.states.at(-1)).toBe("S:ready")
+      expect(done).toMatchObject({ file: "kept\n", pending: done.work, left: false, branch: how.branch ?? "main" })
+    }
+  })
+
+  test.skipIf(!Bun.which("flock"))("a repo that is there already is left as it is", () => {
+    expect(cloning({ there: true })).toMatchObject({ clones: 0, file: "kept\n", states: ["S:ready"], pending: "", left: false })
+  })
+
+  test("a repo's password is never in the instance's command, and only an https repo is begun on", () => {
+    const clone = (repo: string) => earlyCloneScript({ repo, workdir: "/work/app", branch: null, mode: "full" })
+    expect(clone("https://git.example.com/acme/app")).toContain("git clone --depth=1")
+    expect([clone("https://x:secret@git.example.com/acme/app"), clone("git@git.example.com:acme/app"), clone("ssh://git@git.example.com/app")]).toEqual([null, null, null])
+    expect(bootFromStdin({ repo: "https://x:secret@git.example.com/acme/app", workdir: "/work/app", branch: null, mode: "full" })).toEqual(bootFromStdin())
   })
 
   test("prefers /opt/t3 over /root/.t3 when pre-warming the T3 binary", () => {
