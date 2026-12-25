@@ -744,8 +744,10 @@ export const gateway = (deps: GatewayDeps) => {
       // A way in through a bridge (Nitro's, in this process or the one that holds it) can't hold back who
       // sends, and does not end a connection of its own: there a body is held whole, as large as ever.
       const bridged = way.held === true || way.header === BRIDGE_AUTH_HEADER
-      const tooLong = () => failed(`Too large for ${what}`, `an upload to a sandbox on this provider can be at most ${MOST_HELD / 1024 ** 2} MB`, 413)
-      if (bodied && bridged && length !== undefined && length > MOST_HELD) return tooLong()
+      // A visit has no more than that either: nobody signed in to it. (Its length was looked at already.)
+      const limited = bridged || visit !== undefined
+      const tooLong = () => (visit ? plain(new TooLarge().message, 413) : failed(`Too large for ${what}`, `an upload to a sandbox on this provider can be at most ${MOST_HELD / 1024 ** 2} MB`, 413))
+      if (bodied && limited && length !== undefined && length > MOST_HELD) return tooLong()
       // A body the browser gave a length goes on with that length, never chunked, which some apps
       // (Python's http.server among them) read as empty. A long one goes on as it comes, held back by
       // how fast the app takes it. It can be sent only once, so it gets a connection of its own: one
@@ -755,8 +757,10 @@ export const gateway = (deps: GatewayDeps) => {
         send.set("content-length", String(length))
         send.set("connection", "keep-alive")
       }
-      const passed = () => (bridged && request.body ? atMost(() => request.body, MOST_HELD) : request.body)
-      const body = !bodied ? undefined : long || length === undefined ? passed() : await request.arrayBuffer()
+      // One without a length is counted as it comes; `coming` until all of it did.
+      const counted = bodied && limited && length === undefined && request.body !== null
+      let coming = counted
+      const body = !bodied ? undefined : counted ? atMost(() => request.body, MOST_HELD, undefined, () => void (coming = false)) : long || length === undefined ? request.body : await request.arrayBuffer()
       let answer: Response
       try {
         answer = await get(at, { method: request.method, headers: send, redirect: "manual", decompress: false, ...(long ? { keepalive: false } : {}), ...(body instanceof ArrayBuffer ? { body } : body ? { body, duplex: "half" } : {}) } as unknown as RequestInit)
@@ -789,7 +793,10 @@ export const gateway = (deps: GatewayDeps) => {
         return plain("not open to you any more", 403)
       }
       const streamed = follows ? following(answer.body!, held) : answer.body
-      return new Response(streamed, { status: answer.status, statusText: answer.statusText, headers: downstreamHeaders(answer.headers, origin, visit ? [] : appPorts(target.port)) })
+      const back = downstreamHeaders(answer.headers, origin, visit ? [] : appPorts(target.port))
+      // Answered before all of a counted body came: nobody counts the rest, so the connection ends with the answer.
+      if (coming) back.set("connection", "close")
+      return new Response(streamed, { status: answer.status, statusText: answer.statusText, headers: back })
     }
     try {
       const first = await once()
@@ -810,6 +817,8 @@ export const gateway = (deps: GatewayDeps) => {
   /** A request to a public profile's sandbox: no sign-in, no cookie of the gateway's, woken and reached as the sandbox's maker. */
   const visit = async (request: Request, target: Target, host: string, upgrade: (data: GatewaySocket, headers: Record<string, string>) => boolean, client?: string): Promise<Response | undefined> => {
     const origin = `https://${host}`
+    // Before anything is woken or taken for it.
+    if ((lengthOf(request) ?? 0) > MOST_HELD) return plain(new TooLarge().message, 413)
     if (new URL(request.url).pathname.startsWith(OWN)) return plain("the gateway has nothing there", 404)
     const maker = target.sandbox.owner ? account(target.sandbox.owner) : ""
     if (!maker) {

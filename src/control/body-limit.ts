@@ -1,6 +1,7 @@
 /**
- * How large a request may be. The gateway passes an upload on to the app as it comes, so it may be
- * large (MOST_CARRIED). Everything else reads a request whole, into this process's memory, and
+ * How large a request may be. The gateway passes an upload on to the app as it comes, so one of
+ * someone who signed in may be large (MOST_CARRIED). A visit to a public profile, where nobody did,
+ * keeps to MOST_HELD (gateway.ts counts it). Everything else reads a request whole, into this process's memory, and
  * keeps Bun's own limit (MOST_HELD), which the server had for every request before. Bun has one
  * limit for a whole server, so that has the larger one, and `bounded` is what the rest is given.
  */
@@ -20,8 +21,8 @@ export class TooLarge extends Error {
   }
 }
 
-/** A body that fails once more than `most` came of it (and says so to `over`). Nothing of `body` is touched before this is read. */
-export const atMost = (body: () => ReadableStream<Uint8Array> | null, most: number, over?: () => void): ReadableStream<Uint8Array> => {
+/** A body that fails once more than `most` came of it (and says so to `over`); `end` is told when all of it came. Nothing of `body` is touched before this is read. */
+export const atMost = (body: () => ReadableStream<Uint8Array> | null, most: number, over?: () => void, end?: () => void): ReadableStream<Uint8Array> => {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let came = 0
   return new ReadableStream<Uint8Array>(
@@ -29,7 +30,10 @@ export const atMost = (body: () => ReadableStream<Uint8Array> | null, most: numb
       pull: async (to) => {
         reader ??= body()?.getReader() as ReadableStreamDefaultReader<Uint8Array> | undefined
         const next = await reader?.read()
-        if (!next || next.done) return to.close()
+        if (!next || next.done) {
+          end?.()
+          return to.close()
+        }
         came += next.value.byteLength
         if (came > most) {
           over?.()

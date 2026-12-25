@@ -959,8 +959,8 @@ only the gateway's requests, which carry a secret of the sandbox's own, and reac
 ports, so nothing else on the provider's network gets in through it. No app may publish 9933. The app
 may listen on loopback or on every address at its own port, and a connection through the gateway
 counts as use of the port. A sandbox started by an older sbx gets this when it next wakes.
-An upload goes on to the app as it comes, up to 5 GB (128 MB on the nitro provider); larger ones are
-refused with 413.
+An upload goes on to the app as it comes, up to 5 GB (128 MB on the nitro provider, and
+where nobody signs in: a public profile); larger ones are refused with 413.
 A profile without a control plane may have `[gateway] enabled` (one shared with a control plane, say):
 there it does nothing.
 `/__sbx/enter` runs `enter` again, `/__sbx/sign-out` signs the browser out. `sbx url NAME` lists the
