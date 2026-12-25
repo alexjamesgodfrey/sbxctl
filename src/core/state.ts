@@ -10,6 +10,7 @@ import { Database } from "bun:sqlite"
 import { mkdirSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { STATE_DIR } from "./host.ts"
+import { useWal } from "./sqlite.ts"
 
 export type Status = "new" | "awake" | "asleep" | "crashed"
 export type Kind = "dev" | "preview"
@@ -110,7 +111,7 @@ export class Store {
     // instead of failing with "database is locked".
     this.db.run("PRAGMA busy_timeout = 10000")
     if (!this.isMemory) {
-      this.db.run("PRAGMA journal_mode = WAL")
+      useWal(this.db)
       this.db.run("PRAGMA synchronous = NORMAL")
     }
     this.db.run(SCHEMA)

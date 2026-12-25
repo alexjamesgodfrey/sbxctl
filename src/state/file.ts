@@ -8,6 +8,7 @@ import { Database } from "bun:sqlite"
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 import type { StateProvider } from "../core/state-provider.ts"
+import { useWal } from "../core/sqlite.ts"
 
 export interface FileStateOptions {
   /** The SQLite file, made when it is first used. */
@@ -21,7 +22,9 @@ export const fileState = (options: FileStateOptions): StateProvider => {
     if (db) return db
     mkdirSync(dirname(options.path), { recursive: true })
     db = new Database(options.path, { create: true })
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 15000; CREATE TABLE IF NOT EXISTS sbx_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    db.exec("PRAGMA busy_timeout = 15000")
+    useWal(db)
+    db.exec("CREATE TABLE IF NOT EXISTS sbx_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
     return db
   }
   return {

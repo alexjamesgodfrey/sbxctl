@@ -657,3 +657,20 @@ describe("direct EC2 IMDSv2 credential fetch (aws-sigv4.ts)", () => {
     }
   })
 })
+
+test("several sbx that are the first to use a new state file wait for each other: none finds it locked", async () => {
+  const src = join(import.meta.dir, "../src")
+  const opens = { "core/state.ts": "new m.Store(path)", "state/file.ts": "await m.fileState({ path }).list('')" }
+  const failed = await Promise.all(
+    Object.entries(opens).map(async ([module, open], at) => {
+      const code = `const m = await import(${JSON.stringify(join(src, module))}); const path = ${JSON.stringify(join(TMP, `first-${at}.db`))}
+console.log("ready"); await Bun.stdin.text(); ${open}`
+      const all = Array.from({ length: 8 }, () => Bun.spawn([process.execPath, "-e", code], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }))
+      // All have loaded before any opens the file.
+      await Promise.all(all.map(async (one) => (await one.stdout.getReader().read()).value))
+      for (const one of all) one.stdin.end()
+      return (await Promise.all(all.map(async (one) => ((await one.exited) ? await new Response(one.stderr).text() : "")))).filter(Boolean)
+    }),
+  )
+  expect(failed).toEqual([[], []])
+}, 60_000)
