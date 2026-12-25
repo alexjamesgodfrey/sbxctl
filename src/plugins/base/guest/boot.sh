@@ -15,9 +15,21 @@ case "$_sbx_clone_mode" in
   *) _sbx_clone_opts=(--depth=1 --single-branch --no-tags) ;;
 esac
 if [ -n "${SBX_REPO:-}" ] && [ ! -d "$SBX_WORKDIR/.git" ]; then
-  wait_edge
-  state cloning
-  if [ -n "${SBX_BRANCH:-}" ]; then
+  # Begun when the instance started, before these files came (core/guest.ts, earlyCloneScript).
+  if [ -e /run/sbx/early-clone.lock ]; then
+    state cloning
+    flock /run/sbx/early-clone.lock true
+    if [ -e /run/sbx/early-clone.ok ] && { [ ! -e "$SBX_WORKDIR" ] || rmdir "$SBX_WORKDIR" 2>/dev/null; }; then
+      mkdir -p "$(dirname "$SBX_WORKDIR")"
+      # Shared with people's accounts before it is in its place, as a clone made in /work would be.
+      ! declare -F share_with_people >/dev/null || share_with_people /var/lib/sbx/early-clone
+      mv /var/lib/sbx/early-clone "$SBX_WORKDIR" || fail "git clone (moving it to $SBX_WORKDIR)"
+    fi
+    rm -rf /var/lib/sbx/early-clone
+  fi
+  if [ -d "$SBX_WORKDIR/.git" ]; then
+    :
+  elif wait_edge; state cloning; [ -n "${SBX_BRANCH:-}" ]; then
     git clone "${_sbx_clone_opts[@]}" --branch "$SBX_BRANCH" -- "$SBX_REPO" "$SBX_WORKDIR" 2>&1 \
       || { rm -rf "$SBX_WORKDIR" && git clone "${_sbx_clone_opts[@]}" -- "$SBX_REPO" "$SBX_WORKDIR" && git -C "$SBX_WORKDIR" checkout -b "$SBX_BRANCH"; } \
       || fail "git clone"

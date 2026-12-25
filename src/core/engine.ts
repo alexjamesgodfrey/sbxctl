@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
-import { envOf, currentSandboxRequestContext, readStdinText } from "./context.ts"
+import { currentRequestContext, envOf, currentSandboxRequestContext, readStdinText } from "./context.ts"
 import { assemble, bootFromStdin, encodeBootPayload, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { duration, extraRepos, isRepo, isRepoSpec, repoClash, repoDirname, repoSpecUrl, repoUrl, reposOf, say, splitRepoSpec, sq, STATE_DIR, uniqueRepos } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
@@ -1709,7 +1709,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             create(name, {
               name: instanceName(name),
               image: from ? { spec: from } : { snapshot: sandbox.snapshotId! },
-              command: useStdinBoot ? bootFromStdin() : waitThenBoot(bootId),
+              command: useStdinBoot
+                ? // Not over a snapshot, whose repo may be gone on purpose, nor where an image has it.
+                  bootFromStdin(firstBoot && sandbox.repo && from && from.prebuilt === undefined ? { repo: sandbox.repo, workdir: sandbox.workdir, branch: sandbox.branch, mode: effectiveCloneOf(sandbox) } : undefined)
+                : waitThenBoot(bootId),
               spec,
               cpu: res.cpu,
               memoryMiB: res.memoryMiB,
@@ -1843,6 +1846,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               }
             }),
             instance.awaitSidecars ?? Effect.void,
+            // What earlier instances left, while the boot takes its time (within exclusive()).
+            // Providers with noExitSnapshotOnTerminate (e.g. Nitro) leave nothing.
+            provider.noExitSnapshotOnTerminate ? Effect.void : discardLeftovers(name),
           ],
           { concurrency: "unbounded", discard: true },
         ).pipe(
@@ -1896,12 +1902,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* recordBoot
         if (notes(name).get().sync === true) notes(name).set({ sync: false })
         say(`${name} ready in ${Math.round((Date.now() - t0) / 1000)}s`)
-        // Clean up leftovers within exclusive() before releasing the lock. Providers with
-        // noExitSnapshotOnTerminate (e.g. Nitro) skip this completely.
-        // Nobody waits for it to get into the sandbox: it goes on beside the rest.
-        const cleaning =
-          !provider.noExitSnapshotOnTerminate && ((notes(name).get().leftovers as string[] | undefined)?.length ?? 0) > 0 ? discardLeftovers(name) : Effect.void
-        const settled = cleaning.pipe(Effect.andThen(Effect.suspend(() => sharing.flush(name))))
+        const settled = Effect.suspend(() => sharing.flush(name))
         if (unseen) return yield* settled
         if (options.waitSetup) {
           if (setupDoneStatus === "none") {
@@ -2367,17 +2368,18 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           // Where the instance is its own snapshot, stopping it would leave it behind.
           yield* options.keepSnapshot || !instance.destroy ? instance.terminate : instance.destroy
           // Providers that snapshot on terminate leave an exit snapshot to discard.
+          // It is there only some seconds after the stop, and nothing here is about it: a control
+          // plane, which goes on after this, deletes it then. A command of its own has to wait.
           if (!provider.noExitSnapshotOnTerminate) {
-            yield* Effect.ignore(provider.discardExitSnapshot(instance.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
+            const discarding = Effect.ignore(provider.discardExitSnapshot(instance.id).pipe(Effect.retry({ times: 40, schedule: Schedule.spaced("500 millis") })))
+            if (currentRequestContext()) Effect.runFork(discarding)
+            else yield* discarding
           }
         }
         yield* sharing.holding(name)
         if (!options.keepSnapshot) {
-          for (const snapshot of [sandbox.snapshotId, ...sandbox.snapshotHistory]) {
-            if (snapshot && !snapshotUsedElsewhere(name, snapshot)) {
-              yield* provider.deleteSnapshot(snapshot).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete snapshot ${snapshot}: ${e.message}`))))
-            }
-          }
+          const unused = [...new Set([sandbox.snapshotId, ...sandbox.snapshotHistory])].filter((s): s is string => !!s && !snapshotUsedElsewhere(name, s))
+          yield* Effect.forEach(unused, (snapshot) => provider.deleteSnapshot(snapshot).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete snapshot ${snapshot}: ${e.message}`)))), { concurrency: 4, discard: true })
         }
         yield* discardLeftovers(name)
         yield* eachSoft("cleaning up", (p) => (part(p) && p.removed ? lift(p.id, () => p.removed!(wctx(p, sandbox))) : undefined))
@@ -2947,7 +2949,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         const direct =
           sandbox.status === "awake" && sandbox.instanceId && provider.directExec
-            ? yield* provider.directExec(sandbox.instanceId, full, execOpts).pipe(
+            ? yield* provider.directExec(sandbox.instanceId, full, { ...execOpts, onStarted: () => { streamed = true } }).pipe(
                 Effect.catch((e) => (streamed ? Effect.fail(e) : Effect.succeed(null))),
               )
             : null

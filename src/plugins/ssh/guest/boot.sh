@@ -38,6 +38,13 @@ fi
 # ACLs, so this is not done once: a boot that finds /work without them puts them back, /work
 # itself at once (the clone lands in it) and what is in it in the background, in one walk that
 # changes only what is wrong, so that nothing waits for a large repo.
+# share_with_people DIR: group sbx everywhere in it; the group may do what the owner may;
+# directories hand both on, as /work does. Also for the repos step, which clones outside /work.
+share_with_people() {
+  find "$1" "${@:2}" \( ! -group sbx -exec chgrp -h sbx {} + \) , \
+    \( ! -type l \( -perm -u+r ! -perm -g+r -o -perm -u+w ! -perm -g+w -o -perm -u+x ! -perm -g+x \) -exec chmod g=u {} + \) , \
+    \( -type d \( ! -perm -g+s -exec chmod g+s {} + \) , \( -type d -exec setfacl -m g:sbx:rwX -m d:g:sbx:rwX {} + \) \) 2>/dev/null
+}
 mkdir -p /work
 if [ ! -g /work ]; then
   chgrp sbx /work; chmod g+rwxs /work
@@ -45,10 +52,7 @@ if [ ! -g /work ]; then
   if [ ! -e /var/lib/sbx/baked ] || [ ! -d "${SBX_WORKDIR:-/work}" ] || [ "$(stat -c '%G' "${SBX_WORKDIR:-/work}" 2>/dev/null || true)" != "sbx" ]; then
     (
       t0=$(date +%s%N)
-      # Group sbx everywhere; the group may do what the owner may; directories as /work above.
-      find /work -mindepth 1 \( ! -group sbx -exec chgrp -h sbx {} + \) , \
-        \( ! -type l \( -perm -u+r ! -perm -g+r -o -perm -u+w ! -perm -g+w -o -perm -u+x ! -perm -g+x \) -exec chmod g=u {} + \) , \
-        \( -type d \( ! -perm -g+s -exec chmod g+s {} + \) , \( -type d -exec setfacl -m g:sbx:rwX -m d:g:sbx:rwX {} + \) \) 2>/dev/null
+      share_with_people /work -mindepth 1
       echo "[sbx] /work shared with people's accounts: $(( ($(date +%s%N) - t0) / 1000000 )) ms"
     ) &
   fi
