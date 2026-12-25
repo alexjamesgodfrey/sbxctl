@@ -1077,6 +1077,8 @@ placeholders, never a credential) and the files uploaded for a boot.
 
 Snapshots are kept with no TTL (Modal's default is 30 days); the two newest per sandbox are kept.
 Transcripts of every sleep and rm are kept on the broker at `~/.local/state/sbx/archive/<name>/`.
+Only threads that changed since the last time are read again; `.saved.json` there remembers which, and
+without it all are read.
 Sandbox state is one SQLite file, `~/.local/state/sbx/state.db`.
 
 The broker host can be asleep or off: an idle sandbox [puts itself to sleep](#sleeping). Modal stops
