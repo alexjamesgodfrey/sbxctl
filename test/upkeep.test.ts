@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import type { ProfileConfig } from "../src/core/config.ts"
 import type { SandboxPlugin } from "../src/core/plugin.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
-import { createUpkeep, readUpkeep } from "../src/core/upkeep.ts"
+import { createUpkeep, readUpkeep, upkeepFinding } from "../src/core/upkeep.ts"
 import { prebuiltId } from "../src/plugins/image/id.ts"
 import { image } from "../src/plugins/image/index.ts"
 
@@ -64,6 +64,15 @@ describe("a plugin's upkeep", () => {
     await a.due(at("2026-12-10T09:00:00Z"))
     await Promise.all([a.due(at("2026-12-10T10:00:10Z")), b.due(at("2026-12-10T10:00:10Z"))])
     expect(runs).toBe(1)
+  })
+
+  test("doctor tells one at work from one that is done, failed or was cut off", () => {
+    const [since, last, now] = [0, 100_000, 100_600]
+    expect(upkeepFinding(null, now)).toEqual({ said: "not yet done" })
+    expect(upkeepFinding({ since, last }, now)).toEqual({ said: "begun 10m ago, still at it" })
+    expect(upkeepFinding({ since, last, ended: last + 300 }, now)).toEqual({ said: "last done 5m ago" })
+    expect(upkeepFinding({ since, last, ended: now, error: "no room" }, now)).toEqual({ said: "failed 10m ago", fix: "no room" })
+    expect(upkeepFinding({ since, last }, last + 3 * 3600).fix).toContain("restarted")
   })
 
   test("a look that comes while one is at work starts nothing", async () => {
