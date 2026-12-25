@@ -18,7 +18,7 @@ import { join } from "node:path"
 import type { DatabaseSync, StatementSync } from "node:sqlite"
 
 /** How often the log is looked at while someone waits, for what did not pass through this process. */
-const LOOK_MS = 250
+const LOOK_MS = 1_000
 /** How often a waiting request asks the board again though no row came. */
 const RECHECK_MS = 30_000
 /** The board's own limit for `wait`, in seconds. Past it the board says what is wrong. */
@@ -251,7 +251,10 @@ export const hold = async ({ log, request, seconds, actor, ask }: HoldOptions): 
       }
       await log.sleep(waiter, Math.min(deadline - Date.now(), RECHECK_MS), signal)
       if (signal.aborted || log.isClosed) return now()
+      // The time is over: only a row that came since the last look is worth another.
+      if (Date.now() >= deadline - 2) log.look()
       if (waiter.lost) return await byBoard()
+      if (Date.now() >= deadline - 2 && !waiter.news) return now()
     }
   } finally {
     log.leave(waiter)

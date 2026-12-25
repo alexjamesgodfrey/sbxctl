@@ -17,6 +17,8 @@ afterAll(async () => {
 /** Without the wake, a request that has waited for `SETTLED` hears of a post up to 2 s later. */
 const SETTLED = 1_700
 const SOON = 900
+/** What another process wrote is looked for once a second. */
+const ELSEWHERE = 1_200
 
 const newDir = () => mkdtempSync(join(TMP, "board-"))
 const hostOn = (dir: string) => {
@@ -70,11 +72,11 @@ describe("a request that waits on a board", () => {
     const [host, other] = [hostOn(dir), hostOn(dir)]
     const id = await post(host, "a", "c", "first")
     const wait = ask(host, "b", "GET", "/events?wait=20")
-    expect((await after(wait, () => post(other, "a", "c", "from elsewhere"))).ms).toBeLessThan(SOON)
+    expect((await after(wait, () => post(other, "a", "c", "from elsewhere"))).ms).toBeLessThan(ELSEWHERE)
     const ada: BoardRequestAuth = { kind: "user", person: "ada", admin: true }
     await ask(host, ada, "GET", "/me/inbox")
     const added = await after(ask(host, ada, "GET", "/me/inbox/events?wait=20"), () => ask(other, ada, "POST", "/me/inbox", { id }))
-    expect(added.ms).toBeLessThan(SOON)
+    expect(added.ms).toBeLessThan(ELSEWHERE)
     expect(added.json.events[0].change).toBe("added")
   }, 15_000)
 
