@@ -9,7 +9,8 @@
  * list does so (`pull` in src/core/shared.ts, for a copy it takes to be ahead), and can undo what a
  * teammate did in that moment, whoever looks and however.
  *
- * SBX_RACE_ROUNDS and SBX_RACE_SEED make it longer, or the same again.
+ * SBX_RACE_ROUNDS makes it longer. SBX_RACE_SEED gives other rounds, and not the same ones again:
+ * the machines take turns as real timers end, so a busy computer makes another order of one seed.
  */
 import { afterAll, expect, spyOn, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
@@ -192,6 +193,8 @@ const round = async (seed: number, seen: Record<string, number>): Promise<string
     const entry = (JSON.parse(fake.registry.get(`sandbox/${name}`) ?? "null") as { sandbox: Sandbox } | null)?.sandbox
     for (const store of stores) if ((store.get(name)?.rev ?? null) !== (entry?.rev ?? null)) say(name, `: a machine has another version than the store`)
     const last = fake.instances.findLast((instance) => instance.request.name === `sbx-${name}`)
+    const unknown = fake.running().filter((one) => one.request.name === `sbx-${name}` && one.id !== entry?.instanceId)
+    if (unknown.length) say(name, `: ${unknown.map((one) => one.id).join(", ")} runs, and nobody knows of it`)
     if (!entry || !last) continue
     if ((entry.status === "awake") !== last.running) say(name, `is recorded as ${entry.status}, and ${last.id} ${last.running ? "runs" : "stopped"}`)
     if (entry.status === "awake" && entry.instanceId !== last.id) say(name, `is recorded with ${entry.instanceId}, not ${last.id}`)
