@@ -76,11 +76,6 @@ AllowGroups sbx
 PermitUserEnvironment yes
 AcceptEnv LANG LC_* COLORTERM TERM_PROGRAM
 ClientAliveInterval 30
-# Everyone comes through the relay, so for sshd they are all one address and only people the
-# provider let in. Its defaults refuse some of 20 commands that start at once (MaxStartups
-# 10:30:100), and more than 10 over one connection.
-MaxStartups 200
-MaxSessions 100
 StreamLocalBindUnlink yes
 CONF
     # What people's own machines lend this sandbox (a browser, say): a directory per lend, where each

@@ -561,14 +561,12 @@ describe("connections that commands share ([ssh] reuse_connections)", () => {
     }
   })
 
-  test("what sbx keeps running has a connection of its own, and sshd takes many commands at once", async () => {
+  test("what sbx keeps running has a connection of its own", () => {
     expect(OWN_CONNECTION).toEqual(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
     for (const file of ["index.ts", "fast.ts"]) {
       const source = readFileSync(join(import.meta.dir, "../src/plugins/ssh", file), "utf8")
       expect(source.match(/configPath\(\), "-N",.*/g)!.every((line) => line.startsWith(`configPath(), "-N", ...OWN_CONNECTION,`))).toBe(true)
     }
-    const guest = (await ssh().guest!(context())) as GuestContribution
-    expect(guest.steps!.find((s) => s.name === "ssh")!.script).toContain("MaxStartups 200\nMaxSessions 100\n")
   })
 })
 
