@@ -416,6 +416,15 @@ describe("a profile that makes a new sandbox for each run ([schedule])", () => {
     ])
   })
 
+  test("two asked for at once, in different minutes, make one", async () => {
+    const { engine, store } = await setup([start({ command: "true" })], { schedule: PLAN }, fileState({ path: join(TMP, "runs-at-once.db") }))
+    const both = await Promise.all(["58", "59"].map((minute) => run(engine.scheduledRuns(at(`2026-12-11T05:${minute}:00Z`), { asked: true }))))
+    expect(both.flat().map((one) => one.outcome).sort()).toEqual(["busy", "made"])
+    expect(store.all()).toHaveLength(1)
+    // And the lock is given back.
+    expect(await run(engine.scheduledRuns(at("2026-12-11T06:10:00Z"), { asked: true }))).toEqual([{ sandbox: store.all()[0]!.name, outcome: "busy" }])
+  })
+
   test("a run missed by more than an hour is not made up for, and a profile without a schedule makes none", async () => {
     const { engine } = await setup([start({ command: "true" })], { schedule: PLAN })
     await run(engine.scheduledRuns(at("2026-12-10T05:00:00Z")))
