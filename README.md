@@ -1309,6 +1309,8 @@ it) and the older ones go. Nothing is made up for: a run missed by more than an 
 and while the last run is still awake the next one is skipped. Whatever acts on the profile's
 schedules does this ([`sbx wake --due`](#scheduled-wakes)), so it needs a control plane or `sbx cron
 setup`, and it runs as `owner`.
+`sbx wake --run -p nightly` makes a run now, and a [webhook](#webhooks) with `--schedule` when something
+happened: both by `owner` alone, and beside the cron line.
 
 ### Webhooks
 
@@ -1320,6 +1322,7 @@ enabled = true`, or `webhooks()` in a config that is code.
 ```sh
 sbx webhook add deploy --wake api --verify github --event push --command './deploy.sh "$SBX_INPUT"'
 sbx webhook add jobs --run              # a new sandbox for each request: the profile's [endpoint]
+sbx webhook add rebuild --schedule --verify github --event push   # the profile's scheduled job, now
 sbx webhook ls                          # each with its address, its last delivery and its last refusal
 sbx webhook test deploy --event push --wait   # as the service would send it, and how it ended
 sbx webhook deliveries deploy           # what arrived, and what came of it
@@ -1333,8 +1336,10 @@ sbx webhook rm deploy
 then runs in it as root in the main repo's directory, also when it was awake already. The request is JSON in the file `$SBX_INPUT`:
 `webhook`, `delivery`, `event`, `receivedAt`, `headers` and `body`. The sandbox counts as in use while
 the command runs (15 minutes at most, `--timeout-minutes` up to 60), and sleeps by its usual rule after.
-One sandbox does one request at a time, in the order they came. With `--run` the request goes to the
-profile's [endpoint](#a-sandbox-for-each-request) as its input, within its limits.
+One sandbox does one request at a time, in the order they came, and a webhook acts on 60 in any hour at most, or `--per-hour N`: whoever can cause a request (a customer with a form) can wake a sandbox, which is billed. With `--run` the request goes to the
+profile's [endpoint](#a-sandbox-for-each-request) as its input, within its limits. With `--schedule` it starts
+the profile's [scheduled job](#a-start-command), which does not get the request; what arrives while one is
+going is served by one more run.
 
 **Who.** All of it is done as the person who made the webhook, by what they may do at that time:
 once they are off the team, or the profile is closed to them, it does nothing. Others do not see it.
@@ -1352,7 +1357,7 @@ can add [another service](docs/plugins.md#checking-a-services-webhooks). Request
 | 202 | written down, and done next |
 | 200 | nothing to do: the same delivery again, an event it does not take, GitHub's ping, Slack's challenge |
 | 401, 403, 404 | the signature is wrong; it is paused, or webhooks are off in the profile; there is no such webhook |
-| 429 | 100 requests are waiting for it already |
+| 429 | it has done as many as it does in an hour, or 100 are waiting already; `Retry-After` says when there is room |
 
 Webhooks and the last 200 deliveries of each (two weeks) are in `webhooks.sqlite` in the control
 plane's `SBX_STATE_DIR`; the secrets are encrypted there with its signing key. A request that was

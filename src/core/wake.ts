@@ -226,3 +226,7 @@ export const parseWhen = (text: string, now: number, tz?: string): number => {
   }
   return guess
 }
+
+/** Where to look for how a run of a profile's schedule ended: its sandbox is gone once it succeeded. */
+export const runEnds = (prog: string, profile: string, sandbox: string): string =>
+  `it is over once \`${prog} cron status -p ${profile} --json\` has ${sandbox} as removed, with \`exit\` (\`recent\`), or \`${prog} ls -p ${profile} --json\` has it asleep, with \`lastRun.exit\`: a failed one is kept to look into`

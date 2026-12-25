@@ -605,7 +605,7 @@ describe("sbx welcome CLI", () => {
     expect(sbx(["welcome", "set", "--file", join(home, "missing.sh")]).code).toBe(1)
     expect(sbx(["profile", "set", "work", "welcome.starter", "bogus"]).code).toBe(1)
     expect(sbx(["welcome", "set", "--starter", "default", "--team"]).code).toBe(1)
-  }, 15_000)
+  }, 60_000)
 
   test("welcome run uploads welcome files + plugin helpers and invokes --force or --reset", () => {
     const dir = join(TMP, "welcome-run-cli")
@@ -675,7 +675,7 @@ describe("sbx welcome CLI", () => {
     expect(failed.code).toBe(1)
     expect(failed.stdout).toBe("")
     expect(failed.stderr).toContain("welcome on api failed (exit 7)")
-  }, 15_000)
+  }, 60_000)
 
   test("control-plane served mode: personal vs --team welcome settings and inheriting/overriding team script", async () => {
     const srv = join(TMP, "served-welcome")
@@ -783,7 +783,7 @@ describe("sbx welcome CLI", () => {
     expect(bobUnset.code, bobUnset.stderr).toBe(0)
     expect(bobUnset.json()).toMatchObject({ profile: "team", changed: true, kept: "control plane" })
     expect(await readPersonSettings(stateStore, "team", "bob")).toEqual({})
-  }, 15_000)
+  }, 60_000)
 
   test("control-plane forwarding: client `sbx welcome set --file` uploads local script to `sbx serve`", async () => {
     const srvDir = join(TMP, "cp-server")

@@ -127,6 +127,7 @@ const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; reado
   board: { setting: "board.enabled", on: "true", of: "the board plugin" },
   telemetry: { setting: "telemetry.enabled", on: "true", of: "the telemetry plugin" },
   "t3-link": { setting: "t3_link.sandboxes", on: "true", of: "the t3-link plugin (its links between sandboxes; `t3_link.enabled true` links T3 Code on this machine instead)" },
+  runs: { setting: "start.command", on: "COMMAND", of: "the start plugin" },
   reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro" },
 }
 

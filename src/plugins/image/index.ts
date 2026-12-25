@@ -131,11 +131,12 @@ export interface BuiltImage {
 /**
  * The same image with a first layer that is another each day, so that every layer after it is
  * built anew then: most install the latest of something, and are otherwise kept as first built.
+ * A RUN, though it does nothing: Docker keeps the layers after a LABEL or the like that changed.
  * The id does not count it as a layer of the profile's, so nothing takes the image for incomplete.
  */
-const todays = (spec: ImageSpec, now: number = Date.now()): ImageSpec => ({
+export const todays = (spec: ImageSpec, now: number = Date.now()): ImageSpec => ({
   ...spec,
-  steps: [{ id: "day", order: 0, commands: [`LABEL sbx.day=${Math.floor(now / (24 * 3600_000))}`] }, ...spec.steps],
+  steps: [{ id: "day", order: 0, commands: [`RUN : day ${Math.floor(now / (24 * 3600_000))}`] }, ...spec.steps],
 })
 
 /** How long `sbx image bake` lets the setup scripts run. */

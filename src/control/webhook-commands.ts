@@ -12,7 +12,9 @@ import type { WebhookVerifier } from "../core/plugin.ts"
 import { served, servedAdmin, servedEmail, servedUser } from "../core/served.ts"
 import { account } from "../core/shared.ts"
 import {
+  DEFAULT_PER_HOUR,
   DEFAULT_TIMEOUT_MINUTES,
+  MAX_PER_HOUR,
   MAX_TIMEOUT_MINUTES,
   MAX_WEBHOOK_BYTES,
   WEBHOOKS_URL,
@@ -43,6 +45,8 @@ export interface WebhookCommand {
   readonly receive: (hooks: Webhooks, id: string, request: Request) => Promise<Response>
   /** Whether the profile takes runs ([endpoint] enabled). */
   readonly takesRuns: () => boolean
+  /** The profile's [schedule], when it has one. */
+  readonly schedule: () => { readonly owner: string } | undefined
   /** Whose a sandbox of the profile is, for one the person may see; undefined: there is none. */
   readonly sandbox: (name: string) => Promise<{ readonly owner: string } | undefined>
 }
@@ -51,8 +55,10 @@ const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2)
 const WHAT = {
   wake: { type: "string" },
   run: { type: "boolean" },
+  schedule: { type: "boolean" },
   command: { type: "string" },
   "timeout-minutes": { type: "string" },
+  "per-hour": { type: "string" },
   verify: { type: "string" },
   header: { type: "string" },
   event: { type: "string", multiple: true },
@@ -108,7 +114,7 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
       case "add": {
         const { values: v, positionals } = parseArgs({ args, options: { ...WHAT, ...JSON_FLAG }, allowPositionals: true, strict: true })
         const [name, extra] = positionals
-        if (!name || extra !== undefined || Boolean(v.wake) === Boolean(v.run)) throw usage("add NAME --wake SANDBOX | --run [--command COMMAND] [--verify SCHEME] [--event EVENT]... [--secret-stdin] [--json]")
+        if (!name || extra !== undefined || [v.wake, v.run, v.schedule].filter(Boolean).length !== 1) throw usage("add NAME --wake SANDBOX | --run | --schedule [--command COMMAND] [--verify SCHEME] [--event EVENT]... [--secret-stdin] [--json]")
         if (!WEBHOOK_NAME.test(name)) throw fail(`"${name}" is not a webhook's name: lowercase letters, digits and dashes, beginning with a letter, 48 at most`)
         const other = hooks.named(profile, name)
         if (other) throw fail(mine(other) ? `you have a webhook called ${name} in profile ${profile} already: \`${prog} webhook change ${name} ...\` changes it, with the same options` : `someone else's webhook in profile ${profile} is called ${name}: choose another name`)
@@ -117,7 +123,7 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         const secret = own ?? newSecret(verifierOf(given, what.verify))
         const hook = hooks.add({ profile, name, person: me, email: servedEmail() ?? "", subject: envOf(SUBJECT) ?? "", ...what, enabled: true }, secret)
         const webhook = hooks.report(hook)
-        say(`made webhook ${name}: ${doing(webhook)}, as ${webhook.owner ?? "this machine"}`)
+        say(`made webhook ${name}: ${doing(webhook)}, as ${webhook.owner ?? "this machine"}${webhook.perHour ? `, ${webhook.perHour} times in an hour at most (--per-hour)` : ", without a limit"}`)
         const verifier = verifierOf(given, what.verify)
         const next = `${webhook.warning ? `First: ${webhook.warning}. Then: ` : ""}${verifier.setup}${!own && verifier.secretFrom === "service" ? ` Until then nothing it sends is taken: \`${prog} webhook change ${name} --secret-stdin\`, which the person pipes the secret into.` : ""}`
         if (webhook.warning) say(`warning: ${webhook.warning}`)
@@ -174,8 +180,8 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         let id: string | undefined
         let ignored: string | undefined
         if (values.event === undefined) {
-          const accepted = hooks.accept(hook, `test-${randomUUID()}`, "test", JSON.stringify(inputFor(hook, "test", "test", Date.now(), {}, body)))
-          if (accepted === "full") throw fail(`${hook.name} has too much waiting for it already: \`${prog} webhook deliveries ${hook.name}\` says what`)
+          const accepted = hooks.accept(hook, `test-${randomUUID()}`, "test", JSON.stringify(inputFor(hook, "test", "test", Date.now(), {}, body)), true)
+          if ("refused" in accepted) throw fail(`${accepted.refused}: \`${prog} webhook deliveries ${hook.name}\` says what`)
           id = accepted.id
         } else {
           // As the service would send it, signed with the webhook's secret, and taken in as anything that arrives is.
@@ -227,7 +233,7 @@ const waited = async (look: () => string | undefined): Promise<string | undefine
 
 const serviceReport = (one: WebhookVerifier) => ({ id: one.id, name: one.name, setup: one.setup, secretFrom: one.secretFrom ?? "sbx", takesHeader: one.takesHeader === true, events: one.events ?? {} })
 
-const doing = (one: Pick<ReturnType<Webhooks["report"]>, "action" | "sandbox" | "command">) => (one.action === "run" ? "starts a run in a new sandbox" : `wakes ${one.sandbox}${one.command ? ` and runs \`${one.command.length > 60 ? `${one.command.slice(0, 60)}...` : one.command}\` in it` : ""}`)
+const doing = (one: Pick<ReturnType<Webhooks["report"]>, "action" | "sandbox" | "command">) => (one.action === "run" ? "starts a run in a new sandbox" : one.action === "schedule" ? "starts a run of the profile's schedule" : `wakes ${one.sandbox}${one.command ? ` and runs \`${one.command.length > 60 ? `${one.command.slice(0, 60)}...` : one.command}\` in it` : ""}`)
 
 const secretFrom = async (given: WebhookCommand): Promise<string> => {
   const secret = (await given.readStdin()).trim()
@@ -250,23 +256,30 @@ const verifierOf = (given: WebhookCommand, id: string): WebhookVerifier => {
   return found
 }
 
-type Values = { wake?: string; run?: boolean; command?: string; "no-command"?: boolean; "timeout-minutes"?: string; verify?: string; header?: string; event?: string[]; "any-event"?: boolean }
+type Values = { wake?: string; run?: boolean; schedule?: boolean; command?: string; "no-command"?: boolean; "timeout-minutes"?: string; "per-hour"?: string; verify?: string; header?: string; event?: string[]; "any-event"?: boolean }
 
 /** What a webhook does and takes, from what was given and (for a change) what it was. */
 const checked = async (given: WebhookCommand, v: Values, had: Webhook | undefined) => {
-  if (v.wake !== undefined && v.run) throw fail("--wake and --run: a webhook does one or the other")
-  const action = v.run ? "run" : v.wake !== undefined ? "wake" : had!.action
+  if ([v.wake !== undefined, v.run, v.schedule].filter(Boolean).length > 1) throw fail("--wake, --run and --schedule: a webhook does one of them")
+  const action = v.run ? "run" : v.schedule ? "schedule" : v.wake !== undefined ? "wake" : had!.action
+  if (v.schedule) {
+    const plan = given.schedule()
+    if (!plan) throw fail(`profile ${given.profile} has no [schedule] to run (\`${given.prog} skill show schedules\`)`)
+    if (served() && (!plan.owner || account(plan.owner) !== account(servedUser() ?? ""))) throw fail(plan.owner ? `profile ${given.profile}'s runs are ${plan.owner}'s (schedule.owner), so a webhook that starts them is theirs to make` : `profile ${given.profile}'s runs are nobody's: set schedule.owner first`)
+  }
   const sandbox = action === "wake" ? (v.wake ?? had!.sandbox) : ""
   if (v.wake !== undefined && !(await given.sandbox(sandbox))) throw fail(`no sandbox named ${sandbox} in profile ${given.profile}: a webhook wakes one that is there (\`${given.prog} ls\`), or with --run makes a new one each time`)
   if (v.run && !given.takesRuns()) {
     throw fail(`profile ${given.profile} takes no runs: say what a run does first (\`${given.prog} profile set ${given.profile} endpoint.command COMMAND\`, then endpoint.enabled true; \`${given.prog} skill show schedules\`)`)
   }
-  if (v.command !== undefined && action === "run") throw fail("--command goes with --wake: what a run does is the profile's endpoint.command")
-  const command = action === "run" || v["no-command"] ? "" : (v.command ?? had?.command ?? "").trim()
+  if (v.command !== undefined && action !== "wake") throw fail(`--command goes with --wake: what a run does is the profile's ${action === "run" ? "endpoint.command" : "start.command"}`)
+  const command = action !== "wake" || v["no-command"] ? "" : (v.command ?? had?.command ?? "").trim()
   if (v.command !== undefined && !command) throw fail("--command is a shell command line")
   if (command.length > 4096 || command.includes("\0")) throw fail("--command is a shell command line of 4096 characters at most: keep a longer one in a script in the sandbox")
   const minutes = v["timeout-minutes"] === undefined ? (had?.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES) : Number(v["timeout-minutes"])
   if (!Number.isInteger(minutes) || minutes < 1 || minutes > MAX_TIMEOUT_MINUTES) throw fail(`--timeout-minutes is a whole number, 1 to ${MAX_TIMEOUT_MINUTES}`)
+  const perHour = v["per-hour"] === undefined ? (had?.perHour ?? DEFAULT_PER_HOUR) : /^\d+$/.test(v["per-hour"]) ? Number(v["per-hour"]) : NaN
+  if (!Number.isInteger(perHour) || perHour > MAX_PER_HOUR) throw fail(`--per-hour is a whole number up to ${MAX_PER_HOUR}, or 0 for no limit`)
   const verify = v.verify ?? had?.verify ?? "token"
   const takesHeader = verifierOf(given, verify).takesHeader === true
   if (v.header !== undefined && !takesHeader) throw fail(`--verify ${verify} takes no --header: it knows its own`)
@@ -274,5 +287,5 @@ const checked = async (given: WebhookCommand, v: Values, had: Webhook | undefine
   if (header && !/^[A-Za-z0-9-]{1,100}$/.test(header)) throw fail(`${JSON.stringify(header)} is not a header's name`)
   const events = v["any-event"] ? [] : [...new Set((v.event ?? had?.events ?? []).map((one) => one.trim()))]
   if (events.length > 50 || events.some((one) => !/^[^\s,]{1,200}$/.test(one))) throw fail("--event is one event's name (`push`, `pull_request.opened`), given again for each more, 50 at most")
-  return { action, sandbox, command, timeoutMinutes: minutes, verify, header, events } as const
+  return { action, sandbox, command, timeoutMinutes: minutes, perHour, verify, header, events } as const
 }
