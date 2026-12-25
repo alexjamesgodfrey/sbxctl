@@ -91,6 +91,8 @@ const COMMANDS: Record<string, (engine: Engine) => Effect.Effect<unknown, SbxErr
   sleep: (e) => e.sleep("api"),
   rm: (e) => e.rm("api"),
   "rm --tree": (e) => e.rm("api", { tree: true }),
+  "rm --force": (e) => e.rm("api", { force: true }),
+  "rm --tree --force": (e) => e.rm("api", { tree: true, force: true }),
   "run (exec)": (e) => e.exec("api", "true"),
   logs: (e) => e.readLogs("api", 10),
   "ls --activity": (e) => e.activity("api"),
@@ -154,9 +156,9 @@ for (const meanwhile of ["runs on", "stops"] as const) {
       expect(w.known().status).toBe("awake")
     })
 
-    test("rm --force: forgets it all the same, and says what may be left", async () => {
+    test("rm --forget: takes it off the list all the same, and says what may be left", async () => {
       const w = await world(meanwhile)
-      await w.go(w.engine.rm("api", { force: true }))
+      await w.go(w.engine.rm("api", { force: true, forget: true }))
       expect(w.store.get("api")).toBeNull()
       expect(w.fake.registry.has("sandbox/api")).toBe(false)
       expect(said.join("")).toContain(`warning: ${WHY}. api is forgotten all the same: what is left of it at Fake fake (${w.id}) is yours to remove there`)
@@ -178,9 +180,18 @@ test("a preview that runs is not brought up to date, nor started a second time",
   expect(w.fake.running()).toHaveLength(2)
 })
 
-test("rm without --force says how to go on", async () => {
+test("rm says how to go on", async () => {
   const w = await world("runs on")
-  expect(await w.outcome(w.engine.rm("api"))).toEqual({ error: `${WHY}. api is not removed, since it may still run: try again once Fake fake answers (\`sbx rm --force api\` forgets it anyway, and what runs there stays)` })
+  expect(await w.outcome(w.engine.rm("api"))).toEqual({ error: `${WHY}. api is not removed, since it may still run: try again once Fake fake answers (\`sbx rm --force --forget api\` takes it off the list anyway, and what runs there stays)` })
+})
+
+test("rm --forget is an ordinary removal while the provider answers: nothing is left running", async () => {
+  const w = await world("runs on")
+  w.back()
+  await w.go(w.engine.rm("api", { forget: true }))
+  expect(w.store.get("api")).toBeNull()
+  expect(w.fake.running()).toEqual([])
+  expect(said.join("")).not.toContain("forgotten")
 })
 
 test("one that is asleep is not asked about: it is removed, and what can't be deleted is said", async () => {

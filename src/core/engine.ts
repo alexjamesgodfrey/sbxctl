@@ -2131,14 +2131,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         say(`${name} asleep (snapshot ${snapshot}, ${Math.round((Date.now() - t0) / 1000)}s${detail ? `: ${detail}` : ""})`)
       })
 
-    const rm = (name: string, options: { keepSnapshot?: boolean; force?: boolean; tree?: boolean } = {}): Effect.Effect<void, SbxError> =>
+    const rm = (name: string, options: { keepSnapshot?: boolean; force?: boolean; forget?: boolean; tree?: boolean } = {}): Effect.Effect<void, SbxError> =>
       options.tree
         ? rmTree(name, options).pipe(Effect.asVoid)
         : control
           ? Effect.gen(function* () {
               // As this machine has it now: what it set up for the sandbox goes once the sandbox has.
               const sandbox = yield* need(name)
-              const { exit } = yield* ask(["rm", name, ...(options.force ? ["--force"] : []), ...(options.keepSnapshot ? ["--keep-snapshot"] : [])])
+              const { exit } = yield* ask(["rm", name, ...(options.force ? ["--force"] : []), ...(options.forget ? ["--forget"] : []), ...(options.keepSnapshot ? ["--keep-snapshot"] : [])])
               if (exit !== 0) return yield* fail(`${profile.name}'s control plane did not remove ${name}: what it said is above`)
               yield* eachSoft("cleaning up", (p) => (p.removed ? lift(p.id, () => p.removed!(wctx(p, sandbox))) : undefined))
               store.delete(name)
@@ -2179,14 +2179,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const rmTree = (
       name: string,
-      options: { keepSnapshot?: boolean; force?: boolean; elsewhere?: (sandbox: string, provider: string) => Effect.Effect<unknown, SbxError> } = {},
+      options: { keepSnapshot?: boolean; force?: boolean; forget?: boolean; elsewhere?: (sandbox: string, provider: string) => Effect.Effect<unknown, SbxError> } = {},
     ): Effect.Effect<ReadonlyArray<string>, SbxError> =>
       control
         ? Effect.gen(function* () {
             const target = yield* need(name)
             yield* sync
             const nodes = collectTreePostOrder(target.name)
-            const { exit } = yield* ask(["rm", name, "--tree", ...(options.force ? ["--force"] : []), ...(options.keepSnapshot ? ["--keep-snapshot"] : [])])
+            const { exit } = yield* ask(["rm", name, "--tree", ...(options.force ? ["--force"] : []), ...(options.forget ? ["--forget"] : []), ...(options.keepSnapshot ? ["--keep-snapshot"] : [])])
             if (exit !== 0) return yield* fail(`${profile.name}'s control plane did not remove ${name}: what it said is above`)
             for (const s of nodes) {
               yield* eachSoft("cleaning up", (p) => (p.removed ? lift(p.id, () => p.removed!(wctx(p, s))) : undefined))
@@ -2351,16 +2351,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         )
       })
 
-    const removing = (name: string, options: { keepSnapshot?: boolean; force?: boolean }) =>
+    const removing = (name: string, options: { keepSnapshot?: boolean; force?: boolean; forget?: boolean }) =>
       Effect.gen(function* () {
         const denied = sandboxCallerCanManage(name)
         if (denied) return yield* fail(denied)
         let sandbox = yield* need(name)
-        // While the provider can't say whether it runs, only `--force` removes it: that must go on
-        // working for someone whose account there is gone.
+        // While the provider can't say whether it runs, only `--forget` takes it off the list: for
+        // someone whose account there is gone. Not `--force`, which is also what clean-ups that
+        // nobody watches say: one "too many requests" would leave a sandbox running unknown to all.
         const instance = yield* running(sandbox).pipe(
           Effect.catch((e) => {
-            if (!options.force) return Effect.fail(fail(`${e.message}. ${name} is not removed, since it may still run: try again once ${provider.description} answers (\`sbx rm --force ${name}\` forgets it anyway, and what runs there stays)`))
+            if (!options.forget) return Effect.fail(fail(`${e.message}. ${name} is not removed, since it may still run: try again once ${provider.description} answers (\`sbx rm --force --forget ${name}\` takes it off the list anyway, and what runs there stays)`))
             say(`warning: ${e.message}. ${name} is forgotten all the same: what is left of it at ${provider.description} (${sandbox.instanceId}) is yours to remove there`)
             return Effect.succeed(null)
           }),
