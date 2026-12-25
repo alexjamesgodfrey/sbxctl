@@ -35,4 +35,4 @@ jobs:
             echo "$py_bin" >> "$GITHUB_PATH"
           fi
       # The runner is slower than a laptop: a test that runs sbx many times gets more time.
-      - run: bun test --timeout 30000
+      - run: bun run test
