@@ -40,7 +40,7 @@ const ALWAYS = [
   "src/core/flush.ts",
   "src/core/host.ts",
   "src/core/pin.ts",
-  "src/core/repo-find.ts",
+  "src/core/repo.ts",
   "src/plugins/ssh/fast.ts",
 ]
 const COMPLETION = ["src/completion/engine.ts", "src/completion/index.ts", "src/completion/install.ts", "src/completion/shells.ts", "src/completion/sources.ts", "src/core/found.ts", "src/core/settings-data.ts"]
