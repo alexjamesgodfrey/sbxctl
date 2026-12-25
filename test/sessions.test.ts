@@ -1050,6 +1050,21 @@ describe("concurrent session handOver and resilient sync", () => {
     expect(said).toEqual([])
   })
 
+  test("a session whose index can't be read again is left out, not replaced by another repo's with its id", async () => {
+    const base = localStore({ path: dir() })
+    await knowledgeSessions(base).put(TARGET, [session("twin", 1)])
+    await knowledgeSessions(base).put({ ...TARGET, sandbox: "web" }, [session("w1", 2)])
+    await knowledgeSessions(base).put({ ...TARGET, repo: "acme/site" }, [session("twin", 3, { transcript: "the other repo's\n" })])
+    let reads = 0
+    const { ids, texts, said } = await handedBy(
+      { ...base, get: async (key) => (key === indexKey("acme/app", "ana-gh", "sessions", "api") && ++reads > 1 ? Promise.reject(new Error("connection reset")) : base.get(key)) },
+      { againMs: 1 },
+    )
+    expect(ids).toEqual(["w1"])
+    expect(texts).toEqual(["text of w1\n"])
+    expect(said[0]).toContain("api.jsonl: connection reset")
+  })
+
   test("one read that fails or hangs does not keep the other sessions from a sandbox", async () => {
     const base = localStore({ path: dir() })
     await knowledgeSessions(base).put(TARGET, ["s1", "s2", "s3", "s4", "s5"].map((id, i) => session(id, i)))

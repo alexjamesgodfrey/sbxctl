@@ -294,7 +294,8 @@ export const knowledgeSessions = (store: KnowledgeStore, limits: Partial<typeof 
           const i = next++
           const e = listed[i]!
           const found = named(now.filter(matching({ profile: filter.profile, sandbox: e.source, harness: e.extra?.harness, person: e.person })), e.id)
-          bodies[i] = found.length === 1 ? await read(found[0]!.bodyKey) : null
+          // Never another repo's in its place, when its own index lost it or could not be read again.
+          bodies[i] = found.length === 1 && found[0]!.repo === e.repo ? await read(found[0]!.bodyKey) : null
         }
       }
       await Promise.all(Array.from({ length: atOnce }, reader))
