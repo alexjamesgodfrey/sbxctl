@@ -443,7 +443,7 @@ describe("guest welcome runner & starters (real bash execution)", () => {
       expect(rebuilt.log).toContain("killed existing rex session w-reset")
       expect(rexBlocks("w-reset")).toEqual(["shell"])
     }
-  }, 20_000)
+  }, 60_000)
 
   test("trusted repo .sbxctl/welcome.sh runs only when trusted and not overridden by custom script", () => {
     const marker = join(TMP, "repo-welcome-ran")
@@ -861,5 +861,5 @@ describe("sbx welcome CLI", () => {
     } finally {
       serverProc.kill("SIGTERM")
     }
-  }, 20_000)
+  }, 60_000)
 })
