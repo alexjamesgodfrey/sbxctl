@@ -98,9 +98,9 @@ sbx doctor -p work                                      # "image: its upkeep ...
 
 Each time the control plane bakes one, gives it to the profile as `image.prebuilt`, and deletes the
 one before the one it replaced. A bake that fails changes nothing: new sandboxes go on starting from
-the image there is. The tools in the image (the agents, T3, apt's packages) are installed anew once
-a week, as `sbx image bake --fresh` does by hand. `sbx image rm ID` deletes an image that is no
-longer used; sandboxes made from it keep working.
+the image there is. The tools in the image (the agents, T3, apt's packages) are installed anew with
+it, once a day at most, as `sbx image bake --fresh` does by hand. `sbx image rm ID` deletes an image
+that is no longer used; sandboxes made from it keep working.
 
 ## A cache
 

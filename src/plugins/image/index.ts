@@ -129,13 +129,13 @@ export interface BuiltImage {
 }
 
 /**
- * The same image with a first layer that is another each week, so that every layer after it is
+ * The same image with a first layer that is another each day, so that every layer after it is
  * built anew then: most install the latest of something, and are otherwise kept as first built.
  * The id does not count it as a layer of the profile's, so nothing takes the image for incomplete.
  */
-const thisWeeks = (spec: ImageSpec, now: number = Date.now()): ImageSpec => ({
+const todays = (spec: ImageSpec, now: number = Date.now()): ImageSpec => ({
   ...spec,
-  steps: [{ id: "week", order: 0, commands: [`LABEL sbx.week=${Math.floor(now / (7 * 24 * 3600_000))}`] }, ...spec.steps],
+  steps: [{ id: "day", order: 0, commands: [`LABEL sbx.day=${Math.floor(now / (24 * 3600_000))}`] }, ...spec.steps],
 })
 
 /** How long `sbx image bake` lets the setup scripts run. */
@@ -330,7 +330,7 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
         options: {
           repo: { type: "string", multiple: true, description: "the repo to clone in it, in place of the profile's own; with neither, the image has no repo. Given again: more repos cloned next to it, as `sbx up` takes them (REPO#BRANCH for a branch of its own)" },
           branch: { type: "string", description: "the branch to bake it at" },
-          fresh: { type: "boolean", description: "install the tools in it anew (the agents, T3, apt's packages) if that was not done this week, and not as they were when the image's layers were first built" },
+          fresh: { type: "boolean", description: "install the tools in it anew (the agents, T3, apt's packages) if that was not done today (UTC), and not as they were when the image's layers were first built" },
           clone: { type: "string", description: 'how repos are cloned into the baked image: "full", "thin", or "blobless" (default: the profile\'s git.clone)' },
           json: { type: "boolean", description: "print what was baked as JSON" },
         },
@@ -343,7 +343,7 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
           }
           const given = Array.isArray(values.repo) ? (values.repo as string[]) : typeof values.repo === "string" ? [values.repo] : []
           const t0 = Date.now()
-          const spec = values.fresh === true ? thisWeeks(whole(ctx.imageSpec())) : whole(ctx.imageSpec())
+          const spec = values.fresh === true ? todays(whole(ctx.imageSpec())) : whole(ctx.imageSpec())
           ctx.say(`baking an image of profile ${ctx.profile.name} in a sandbox of its own, which is removed afterwards`)
           let setupRan = false
           const taken = await ctx.scratch(
