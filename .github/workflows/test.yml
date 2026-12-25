@@ -14,10 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: test (ubuntu-latest)
+  types:
+    name: types and lint
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -29,8 +29,46 @@ jobs:
       - run: bunx tsc -p test/matrix/view --noEmit
       # The API is one list of operations, each an HTTP route and an MCP tool (src/control/api/lint.ts).
       - run: bun scripts/lint.ts
+
+  # Every test file runs in exactly one of these.
+  shard:
+    name: tests ${{ matrix.shard }}/6
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - id: image
+        run: echo "os=$ImageOS" >> "$GITHUB_OUTPUT"
+      # The Nitro guest's binaries, two minutes to build: kept by what they are built from
+      # and the runner's image
+      # (test/helpers/daemon-bin.ts). main's are made by ci-caches.yml, for every pull request.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/sbx-daemons-verify-*/release/sbx-node-daemon
+            /tmp/sbx-nfs-verify-*/release/sbx-nfs
+          key: guest-bins-${{ steps.image.outputs.os }}-${{ runner.arch }}-${{ hashFiles('src/providers/nitro/guest/*/Cargo.*', 'src/providers/nitro/guest/*/src/**') }}
+      - run: bun test/helpers/build-guest-bins.ts
       # The runner is slower than a laptop: a test that runs sbx many times gets more time.
-      - run: bun test --timeout 30000
+      - run: bun run test --shard=${{ matrix.shard }}/6
+
+  # The one check to wait for: all of the above.
+  test:
+    name: test (ubuntu-latest)
+    if: always()
+    needs: [types, shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.types.result }} ${{ needs.shard.result }}" = "success success"
 
   # The plugin matrix's boot tier (test/matrix/boot.ts): every stack's boot scripts, run in a
   # container of their own each. Its image is made once on the runner (a minute or two).
@@ -44,4 +82,13 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
+      # The image the cells boot in, a minute to make. boot.ts calls it by what is in it, so one kept
+      # from other sources is used only when it is the same, and made again otherwise.
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/matrix-boot-image.tar
+          key: matrix-boot-${{ runner.os }}-${{ hashFiles('src/plugins/**', 'src/providers/**', 'src/core/**', 'test/matrix/**') }}
+          restore-keys: matrix-boot-${{ runner.os }}-
+      - run: if [ -f /tmp/matrix-boot-image.tar ]; then docker load -qi /tmp/matrix-boot-image.tar; fi
       - run: bun test/matrix/run.ts --tier boot
+      - run: docker save -o /tmp/matrix-boot-image.tar $(docker image ls sbx-matrix-boot --format '{{.Repository}}:{{.Tag}}' | head -1)
