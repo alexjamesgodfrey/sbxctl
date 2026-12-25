@@ -29,6 +29,7 @@ for path in sorted(p for home in HOMES for p in glob.glob(os.path.join(home, ".c
     title = created = cwd = ""
     with open(path, encoding="utf-8", errors="replace") as whole:
         native = whole.read(8_000_000)
+        cut = bool(whole.read(1))
     turns, size = [], 0
     with open(path, encoding="utf-8", errors="replace") as lines:
         for line in lines:
@@ -53,4 +54,4 @@ for path in sorted(p for home in HOMES for p in glob.glob(os.path.join(home, ".c
     if not turns:
         continue
     first = turns[0].split("\n\n", 1)[1].strip().splitlines()[0]
-    print(json.dumps({"id": sid, "title": title or first[:120], "updatedAt": updated, "createdAt": created, "cwd": cwd, "transcript": "\n\n".join(turns) + "\n", "native": native}))
+    print(json.dumps({"id": sid, "title": title or first[:120], "updatedAt": updated, "createdAt": created, "cwd": cwd, "transcript": "\n\n".join(turns) + "\n", "native": native, **({"nativeCut": True} if cut else {})}))

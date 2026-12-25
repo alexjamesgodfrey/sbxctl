@@ -397,7 +397,7 @@ for (const s of JSON.parse(await Bun.file(${JSON.stringify(retryHarness)}).text(
       }
 
       const first = JSON.parse((await runPush()).stdout)
-      expect(first.warnings).toEqual(["the sql store did not take them: temporary outage"])
+      expect(first.warnings).toEqual(["claude retry-1: the sql store did not take them: temporary outage (tried again in 5 minutes)"])
       expect(calls).toBe(1)
 
       failSql = false

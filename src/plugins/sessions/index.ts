@@ -43,8 +43,11 @@ const HANDED = "/var/lib/sbx/knowledge/sessions"
 const HAND_OVER = { sessions: 200, chars: 8_000_000 }
 /** Outside the repos: a restored transcript is not something to commit. */
 const RESTORED = "/var/lib/sbx/knowledge/restored"
-/** What the control plane takes from a sandbox in one request. */
-const MAX_INGEST_CHARS = 8_000_000
+/**
+ * What the control plane takes from a sandbox in one request: room for the longest session an
+ * exporter prints (8,000,000 characters of its own record, 2,000,000 of text), as JSON.
+ */
+const MAX_INGEST_CHARS = 24_000_000
 
 /** A session the harness printed (see SessionSource). */
 interface Exported {
