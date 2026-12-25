@@ -677,8 +677,8 @@ describe("a session, after what let it in changed", () => {
     expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: 1\n\n")
     // A WebSocket the gateway carries, as the server opens it.
     const closed: number[] = []
-    const upstream = { close: () => undefined, send: () => undefined, resume: () => true } as unknown as WebSocket
-    const client = { data: { gateway: true as const, upstream, of: { profile: "team", who: { person: "ada", email: "ada@example.com", subject: "s" } } }, send: () => 1, getBufferedAmount: () => 0, close: (code?: number) => void closed.push(code ?? 0) }
+    const upstream = { close: () => undefined, send: () => undefined } as unknown as WebSocket
+    const client = { data: { gateway: true as const, upstream, of: { profile: "team", who: { person: "ada", email: "ada@example.com", subject: "s" } } }, send: () => 1, close: (code?: number) => void closed.push(code ?? 0) }
     gate.socket.open(client as never)
     expect(gate.connections()).toBe(2)
     await gate.recheck()
@@ -700,8 +700,8 @@ describe("a session, after what let it in changed", () => {
     expect(((await ask(`https://app.${DOMAIN}/events`, { cookie: session })) as Response).status).toBe(403)
     // A WebSocket that opens after what is open was looked at: nothing it had waiting is sent.
     const [closed, sent]: [number[], unknown[]] = [[], []]
-    const upstream = { close: () => undefined, send: () => undefined, resume: () => true } as unknown as WebSocket
-    const client = { data: { gateway: true as const, upstream, pending: ["secret"], of: { profile: "team", who: { person: "ada", email: "ada@example.com", subject: "s" } } }, send: (one: unknown) => sent.push(one), getBufferedAmount: () => 0, close: (code?: number) => void closed.push(code ?? 0) }
+    const upstream = { close: () => undefined, send: () => undefined } as unknown as WebSocket
+    const client = { data: { gateway: true as const, upstream, pending: ["secret"], of: { profile: "team", who: { person: "ada", email: "ada@example.com", subject: "s" } } }, send: (one: unknown) => sent.push(one), close: (code?: number) => void closed.push(code ?? 0) }
     gate.socket.open(client as never)
     expect([closed, sent, gate.connections()]).toEqual([[1008], [], 0])
     // Nor one to a profile that is not there any more, or shows each sandbox to its owner alone now.

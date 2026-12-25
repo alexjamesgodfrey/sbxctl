@@ -97,7 +97,7 @@ import {
   type TrackingReader,
 } from "./dashboard.ts"
 import dashboardHtml from "./dashboard-ui.txt" with { type: "text" }
-import { BACKPRESSURE_LIMIT, relay, type Link } from "./socket-relay.ts"
+import { drained, passOn } from "./slow-reader.ts"
 import { PROFILE_NAME_PATTERN } from "../core/names.ts"
 import { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroScheduler } from "../providers/nitro/scheduler.ts"
 
@@ -105,7 +105,7 @@ import { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroSc
 const PROFILE_PATH = new RegExp(`^/v1/profiles/(${PROFILE_NAME_PATTERN})(/history|/rename)?$`)
 
 /** What a WebSocket this process carries keeps: a way in of a client's, or the gateway's. */
-type Carried = { readonly id: string; link?: Link }
+type Carried = { readonly id: string; upstream?: WebSocket; waiting?: Array<string | Uint8Array | ArrayBuffer>; waitingBytes?: number }
 type SocketData = Carried | GatewaySocket
 
 export interface ServeOptions {
@@ -277,6 +277,7 @@ const HEARTBEAT_MS = 10_000
 /** A way in that this process carries, if nobody connects to it: how long it is kept. */
 const CARRY_IDLE_MS = 60_000
 const DEFAULT_SETTINGS_CACHE_TTL_MS = 30_000
+const MAX_PREOPEN_BUFFER_BYTES = 2 * 1024 * 1024
 /** Commands whose execution never consults per-person settings. */
 const NO_SETTINGS_COMMANDS = new Set(["_instance", "_provider", "_records", "_secret", "ls"])
 const MAX_TELEMETRY_BYTES = 65_536
@@ -358,7 +359,7 @@ interface Carry {
   readonly metadata?: string
   readonly child?: { kill: (signal?: number | NodeJS.Signals) => void }
   readonly close?: () => void
-  /** It leads through a bridge in this process, which can't be held back (socket-relay.ts). */
+  /** It leads through a bridge in this process, which can't be held back (slow-reader.ts). */
   readonly bridged?: boolean
   /** Whose it is, for the profile it leads into: it ends when they may no longer use that (cutClosed). */
   readonly of: { readonly profile: string; readonly identity: Identity | null }
@@ -3235,7 +3236,8 @@ export const serve = (options: ServeOptions) => {
       }
     },
     websocket: {
-      backpressureLimit: BACKPRESSURE_LIMIT,
+      // None of Bun's, which drops what is over it: slow-reader.ts has the limit.
+      backpressureLimit: 0,
       // A way in this process carries: what comes from the client goes to the sandbox's port, and back.
       // The gateway's own sockets (an app's, in a browser) are the gateway's to carry.
       open(socket) {
@@ -3250,24 +3252,57 @@ export const serve = (options: ServeOptions) => {
         if (carry.idle) clearTimeout(carry.idle)
         carry.connections++
         carry.sockets.add(carried)
+        carried.data.waiting = []
+        carried.data.waitingBytes = 0
         const upstreamHeaders: Record<string, string> = {
           [carry.header]: `Bearer ${carry.targetToken}`,
           ...(carry.metadata ? { "X-Verified-User-Data": carry.metadata } : {}),
         }
         const upstream = new WebSocket(carry.target.replace(/^http/, "ws"), { headers: upstreamHeaders } as unknown as string[])
         upstream.binaryType = "arraybuffer"
-        carried.data.link = relay.link(carried, upstream, { bridged: carry.bridged === true })
+        carried.data.upstream = upstream
+        upstream.onopen = () => {
+          for (const message of carried.data.waiting ?? []) upstream.send(message)
+          delete carried.data.waiting
+          delete carried.data.waitingBytes
+        }
+        upstream.onmessage = (event) => passOn(carried, upstream, event.data as string | ArrayBuffer, carry.bridged)
+        upstream.onclose = () => carried.close()
+        upstream.onerror = () => carried.close(1011, "the sandbox's port did not answer")
       },
       message(socket, message) {
-        socket.data.link?.fromClient(message)
+        if ("gateway" in socket.data) return gate.socket.message(socket as ServerWebSocket<GatewaySocket>, message)
+        const carried = socket as ServerWebSocket<Carried>
+        const upstream = carried.data.upstream
+        if (carried.data.waiting) {
+          const item = typeof message === "string" ? message : new Uint8Array(message)
+          const itemBytes = typeof item === "string" ? Buffer.byteLength(item, "utf8") : item.byteLength
+          const nextBytes = (carried.data.waitingBytes ?? 0) + itemBytes
+          if (nextBytes > MAX_PREOPEN_BUFFER_BYTES) {
+            delete carried.data.waiting
+            carried.data.waitingBytes = 0
+            carried.close(1009, "buffered frame limit exceeded")
+            return
+          }
+          carried.data.waitingBytes = nextBytes
+          carried.data.waiting.push(item)
+        } else {
+          upstream?.send(message)
+        }
       },
       drain(socket) {
-        socket.data.link?.drain()
+        drained(socket, socket.data.upstream)
       },
-      close(socket, code, reason) {
-        if ("gateway" in socket.data) return gate.socket.close(socket as ServerWebSocket<GatewaySocket>, code, reason)
+      close(socket) {
+        if ("gateway" in socket.data) return gate.socket.close(socket as ServerWebSocket<GatewaySocket>)
         const carried = socket as ServerWebSocket<Carried>
-        carried.data.link?.clientClosed(code, reason)
+        delete carried.data.waiting
+        carried.data.waitingBytes = 0
+        try {
+          carried.data.upstream?.close()
+        } catch {
+          // Already closed.
+        }
         const carry = carries.get(carried.data.id)
         if (!carry) return
         carry.sockets.delete(carried)
