@@ -155,6 +155,21 @@ const scopeHeld = (): Map<string, HeldLockEntry> => {
 }
 /** Sandboxes currently inside an in-process `exclusive()` section (non-blocking same-PID guard & skipped by `pull()`). */
 const activeExclusiveLocks = new Map<string, { readonly by: string; readonly what: string; readonly at: number; readonly host: string }>()
+/**
+ * When each sandbox last came out of `exclusive()` in this process, as a count and not a time. A
+ * `pull()` reads every entry first and takes them in after: what it read of a sandbox that was
+ * changed in between is old. A removed one came back that way, awake, with nothing behind it.
+ */
+const lastTurn = new Map<string, number>()
+let turns = 0
+/** More than are changed while one list is read. */
+const KEPT_TURNS = 5000
+const unlock = (id: string) => {
+  if (!activeExclusiveLocks.delete(id)) return
+  lastTurn.delete(id)
+  lastTurn.set(id, ++turns)
+  if (lastTurn.size > KEPT_TURNS) lastTurn.delete(lastTurn.keys().next().value!)
+}
 /** Single-writer hydration tracker keyed per Store -> `${state.description}\0${profileName}`. */
 const hydrationByStore = new WeakMap<
   Store,
@@ -277,7 +292,10 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
     same(local, entry.sandbox) && (local.rev > entry.sandbox.rev || (local.rev === entry.sandbox.rev && content(local) !== content(entry.sandbox)))
 
   const pull = Effect.gen(function* () {
+    const began = turns
     const entries = yield* kv.list("")
+    /** Being changed here, or changed since the list was asked for: what it says of it is old. */
+    const passedBy = (name: string) => activeExclusiveLocks.has(heldId(name)) || (lastTurn.get(heldId(name)) ?? 0) > began
     const remote = new Map<string, Entry>()
     const foreign = new Map<string, { readonly profile: string; readonly owner: string }>()
     const gone = new Map<string, { by?: string; at?: number }>()
@@ -296,7 +314,7 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
     const hState = hydrationStateFor(store)
     hState.foreignOwners.set(hydrationKey, foreign)
     for (const [name, entry] of remote) {
-      if (activeExclusiveLocks.has(heldId(name))) continue
+      if (passedBy(name)) continue
       const local = store.get(name)
       if (local && local.profile !== profile.name) {
         say(`warning: ${profile.name} has a shared sandbox called ${name}, and so does your profile ${local.profile}; the shared one is not shown`)
@@ -309,7 +327,7 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
     }
     for (const local of store.all()) {
       if (local.profile !== profile.name || remote.has(local.name)) continue
-      if (activeExclusiveLocks.has(heldId(local.name))) continue
+      if (passedBy(local.name)) continue
       if (local.rev === 0) {
         // Made before the profile was shared, or while the store couldn't be reached.
         if (yield* kv.put(key(local.name), JSON.stringify({ v: 1, by: me(), at: now(), sandbox: { ...local, rev: 1 } } satisfies Entry), { ifAbsent: true })) {
@@ -547,7 +565,7 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
           Effect.ensuring(
             Effect.sync(() => {
               if (owned.get(id)?.id === swLockId) owned.delete(id)
-              if (swReserved) activeExclusiveLocks.delete(id)
+              if (swReserved) unlock(id)
               published.delete(swLockId)
             }),
           ),
@@ -677,7 +695,7 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
                 Effect.sync(() => {
                   if (owned.get(id)?.id === lock.id) owned.delete(id)
                   activeLocks.delete(lock.id)
-                  activeExclusiveLocks.delete(id)
+                  unlock(id)
                   verifiedAt.delete(lock.id)
                   published.delete(lock.id)
                 }),
@@ -688,7 +706,7 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
-            if (!releasedToInner) activeExclusiveLocks.delete(id)
+            if (!releasedToInner) unlock(id)
           }),
         ),
       )
