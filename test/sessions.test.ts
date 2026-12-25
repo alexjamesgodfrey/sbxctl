@@ -961,6 +961,126 @@ describe("concurrent session handOver and resilient sync", () => {
     expect(ids).toEqual(["s3", "s2", "s1"])
   })
 
+  const TARGET = { profile: "work", sandbox: "api", person: "ana-gh", repo: "acme/app" }
+  const session = (id: string, minute: number, over: object = {}) => ({ harness: "claude", id, title: id, updatedAt: new Date(Date.UTC(2026, 11, 1, 10, minute)).toISOString(), transcript: `text of ${id}\n`, ...over })
+  /** Wake a new sandbox on a store: what it was handed (null: nothing was sent to it), and what was said. */
+  const handedBy = async (store: ReturnType<typeof localStore>, limits = {}) => {
+    const plugin = sessions({ stores: () => [knowledgeSessions(store, limits)], person: async () => "ana-gh" })
+    const box = sandbox({})
+    await plugin.ready!(box.ctx({ name: "new", firstBoot: true }), box.instance, { pair: false, open: false })
+    const files = (box.asked.handed as { files: Record<string, string> } | undefined)?.files
+    const rows = files ? files["index.jsonl"]!.split("\n").filter(Boolean).map((l) => JSON.parse(l) as { id: string; sandbox: string; harness: string; file: string }) : null
+    return { rows, ids: rows?.map((r) => r.id) ?? null, texts: rows?.map((r) => files![r.file]) ?? null, said: box.said }
+  }
+
+  test("handOver reads each transcript once and the indexes twice, however many sessions there are", async () => {
+    const base = localStore({ path: dir() })
+    const kept = knowledgeSessions(base)
+    for (let b = 0; b < 3; b++) await kept.put({ ...TARGET, sandbox: `box${b}` }, Array.from({ length: 20 }, (_, i) => session(`s-${b}-${i}`, b * 20 + i)))
+    await kept.put({ ...TARGET, sandbox: "other", repo: "acme/site" }, [session("elsewhere", 0)])
+    const calls = { list: 0, index: 0, body: 0 }
+    const { ids } = await handedBy({
+      ...base,
+      list: (prefix) => (calls.list++, base.list(prefix)),
+      get: (key) => (calls[key.includes("/_index/") ? "index" : "body"]++, base.get(key)),
+    })
+    expect(ids).toEqual(Array.from({ length: 60 }, (_, i) => `s-${2 - Math.floor(i / 20)}-${19 - (i % 20)}`))
+    expect(calls).toEqual({ list: 2, index: 3 + 4, body: 60 })
+  })
+
+  test("handOver hands over what a list and a get of each would: shared ids, starts of ids, lines that can't be read, and what changed in between", async () => {
+    const base = localStore({ path: dir() })
+    const kept = knowledgeSessions(base)
+    const other = { ...TARGET, sandbox: "web", person: "bo" }
+    await kept.put(TARGET, [
+      session("both", 1, { transcript: "claude's\n" }),
+      session("both", 2, { harness: "codex", transcript: "codex's\n" }),
+      session("abc", 3),
+      session("abc-def", 4),
+      session("gone", 5),
+      session("start", 6),
+      session("start-of-it", 7),
+      session("changed", 8),
+      session("two-repos", 9),
+      session("empty", 10, { transcript: "" }),
+    ])
+    await kept.put(other, [session("both", 11, { transcript: "bo's\n" })])
+    await kept.put({ ...TARGET, repo: "acme/site" }, [session("two-repos", 12)])
+    const index = indexKey("acme/app", "ana-gh", "sessions", "api")
+    await base.put(index, `not json\n${await base.get(index)}{"v":1,"id":"half\n`)
+    /** A store where, after the first listing was read and before any other is, two are deleted and one goes on. */
+    const moving = (): ReturnType<typeof localStore> => {
+      let lists = 0
+      let moved: Promise<void> | undefined
+      const move = async () => {
+        for (const id of ["gone", "start"]) await kept.deleteSession!({ ...TARGET }, id)
+        await kept.put(TARGET, [session("changed", 30, { transcript: "more of it\n" })])
+      }
+      return {
+        ...base,
+        list: async (prefix) => {
+          if (++lists > 1) await (moved ??= move())
+          return base.list(prefix)
+        },
+      }
+    }
+    const before = (await base.get(index))!
+    // As it was done: one listing, then a get of each.
+    const slow = knowledgeSessions(moving())
+    const asBefore: Array<[string, string, string, string]> = []
+    for (const e of (await slow.list({ profile: "work", repo: "acme/app", limit: 200 })).sessions) {
+      const got = await slow.get({ profile: "work", sandbox: e.sandbox, harness: e.harness, person: e.person }, e.id)
+      if (got.kind === "found" && got.session.transcript) asBefore.push([e.sandbox, e.harness, e.id, got.session.transcript])
+    }
+    await base.put(index, before)
+    await kept.put(TARGET, [session("changed", 8)])
+    await base.put(index, before)
+    const { rows, texts, said } = await handedBy(moving())
+    expect(rows!.map((r, i) => [r.sandbox, r.harness, r.id, texts![i]!])).toEqual(asBefore)
+    expect(asBefore).toEqual([
+      ["web", "claude", "both", "bo's\n"],
+      ["api", "claude", "changed", "more of it\n"],
+      ["api", "claude", "start-of-it", "text of start-of-it\n"],
+      ["api", "claude", "start", "text of start-of-it\n"],
+      ["api", "claude", "abc-def", "text of abc-def\n"],
+      ["api", "claude", "abc", "text of abc\n"],
+      ["api", "codex", "both", "codex's\n"],
+      ["api", "claude", "both", "claude's\n"],
+    ])
+    expect(said).toEqual([])
+  })
+
+  test("one read that fails or hangs does not keep the other sessions from a sandbox", async () => {
+    const base = localStore({ path: dir() })
+    await knowledgeSessions(base).put(TARGET, ["s1", "s2", "s3", "s4", "s5"].map((id, i) => session(id, i)))
+    await knowledgeSessions(base).put({ ...TARGET, sandbox: "web" }, [session("w1", 9)])
+    const tries: Record<string, number> = {}
+    const store = (fail: (key: string, nth: number) => Promise<string | null> | undefined) => ({
+      ...base,
+      get: async (key: string) => fail(key, (tries[key] = (tries[key] ?? 0) + 1)) ?? base.get(key),
+    })
+    const quick = { ms: 200, againMs: 1 }
+    const { ids, said } = await handedBy(
+      store((key, nth) => {
+        if (key.includes("/s2/")) return Promise.reject(new Error("connection reset"))
+        if (key.includes("/s3/")) return new Promise(() => {})
+        if (key.includes("/s4/") && nth === 1) return Promise.reject(new Error("SlowDown"))
+      }),
+      quick,
+    )
+    expect(ids).toEqual(["w1", "s5", "s4", "s1"])
+    expect(said).toHaveLength(1)
+    expect(said[0]).toMatch(/handed over without what could not be read: .*\/s2\/transcript\.md: connection reset \(and 1 more\)/)
+    // An index: the other sandboxes' sessions.
+    const noIndex = await handedBy(store((key) => (key.endsWith("/web.jsonl") ? Promise.reject(new Error("denied")) : undefined)), quick)
+    expect(noIndex.ids).toEqual(["s5", "s4", "s3", "s2", "s1"])
+    expect(noIndex.said[0]).toContain("web.jsonl: denied")
+    // Nothing at all: the sandbox keeps what it was handed before.
+    const nothing = await handedBy(store(() => Promise.reject(new Error("signed out"))), quick)
+    expect(nothing.ids).toBeNull()
+    expect(nothing.said[0]).toMatch(/could not read the stored sessions: .*signed out/)
+  })
+
   test("M3: throwing session source does not drop transcripts from sibling harnesses", async () => {
     const store = localStore({ path: dir() })
     const plugin = sessions({ stores: () => [knowledgeSessions(store)], person: async () => "ana-gh" })
