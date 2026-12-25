@@ -710,6 +710,10 @@ What changes with it:
   straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the
   connection itself. Either way it is ssh end to end, with your key: the control plane cannot read
   it.
+  A client that reads more slowly than the sandbox sends gets every byte, or its connection is
+  closed with a reason (code 1013), never a gap: up to 64 MB waits for each on Nitro, 256 MB for all
+  together, and one that reads nothing for two minutes is let go. The WebSockets of
+  [the gateway](#the-gateway) are held to the same.
 - **Schedules need no cron.** The control plane acts on the [scheduled wakes](#scheduled-wakes) of the
   shared profiles it serves that have no cron provider of their own, every minute: for each person who made a sandbox with a
   schedule, it runs `sbx wake --due` as them, so a sandbox it wakes comes up as its maker's (their

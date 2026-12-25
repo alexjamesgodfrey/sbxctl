@@ -44,6 +44,7 @@ import type { Gateway, ProfileConfig } from "../core/config.ts"
 import { publishedPorts, type PublishedPort } from "../core/plugin.ts"
 import { account, sameOwner } from "../core/shared.ts"
 import type { Sandbox } from "../core/state.ts"
+import { relay, type Link } from "./socket-relay.ts"
 import { forwardSecret, GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
 
 /** The gateway's own path prefix on a sandbox host. */
@@ -323,6 +324,8 @@ export interface WayIn {
   readonly header?: string
   /** One this process holds (a loopback port-forward): it takes no token. */
   readonly held?: boolean
+  /** It leads through a bridge in this process, which can't be held back (socket-relay.ts). */
+  readonly bridged?: boolean
   /** Ends what keeps it open, for one that this process holds (a port-forward). */
   readonly close?: () => void
 }
@@ -364,7 +367,11 @@ export interface GatewayDeps {
 export interface GatewaySocket {
   readonly gateway: true
   readonly upstream: WebSocket
-  pending?: Array<string | ArrayBuffer>
+  /** What the sandbox sent before the client's side was open, and how it closed if it did. */
+  readonly pending?: Array<string | ArrayBuffer>
+  ended?: { readonly code: number; readonly reason: string }
+  readonly bridged?: boolean
+  link?: Link
   /** Whose it is: undefined for a public visit, which is nobody's. */
   readonly of: Held
 }
@@ -713,11 +720,15 @@ export const gateway = (deps: GatewayDeps) => {
         const protocols = (request.headers.get("sec-websocket-protocol") ?? "").split(",").map((one) => one.trim()).filter(Boolean)
         const upstream = new WebSocket(at.replace(/^http/, "ws"), { headers: Object.fromEntries(send), ...(protocols.length ? { protocols } : {}) } as unknown as string[])
         upstream.binaryType = "arraybuffer"
+        // It may send at once: that is kept from the first on, and the rest is not read before the client is there.
+        const pending: Array<string | ArrayBuffer> = []
+        const data: GatewaySocket = { gateway: true, upstream, pending, of: held, ...(way.bridged ? { bridged: true } : {}) }
+        upstream.onmessage = (event) => void pending.push(event.data as string | ArrayBuffer)
         const opened = await new Promise<boolean>((done) => {
           const timer = setTimeout(() => done(false), 20_000)
-          upstream.onopen = () => (clearTimeout(timer), done(true))
+          upstream.onopen = () => (clearTimeout(timer), upstream.pause(), done(true))
           upstream.onerror = () => (clearTimeout(timer), done(false))
-          upstream.onclose = () => (clearTimeout(timer), done(false))
+          upstream.onclose = (event) => (clearTimeout(timer), (data.ended = { code: event.code, reason: event.reason }), done(false))
         })
         if (!opened) {
           try {
@@ -731,9 +742,9 @@ export const gateway = (deps: GatewayDeps) => {
           upstream.close()
           return plain("not open to you any more", 403)
         }
-        const data: GatewaySocket = { gateway: true, upstream, pending: [], of: held }
-        upstream.onmessage = (event) => void data.pending?.push(event.data as string | ArrayBuffer)
-        return upgrade(data, upstream.protocol ? { "sec-websocket-protocol": upstream.protocol } : {}) ? undefined : plain("this is a WebSocket", 426)
+        if (upgrade(data, upstream.protocol ? { "sec-websocket-protocol": upstream.protocol } : {})) return undefined
+        upstream.close()
+        return plain("this is a WebSocket", 426)
       }
       const bodied = request.method !== "GET" && request.method !== "HEAD"
       // A body the browser gave a length goes on with that length: streamed, it would go chunked,
@@ -945,27 +956,17 @@ export const gateway = (deps: GatewayDeps) => {
         return client.close(1008, "not open to you any more")
       }
       hold(client.data, { of, end: () => client.close(1008, "not open to you any more") })
-      const { upstream } = client.data
-      for (const message of client.data.pending ?? []) client.send(message)
-      delete client.data.pending
-      upstream.onmessage = (event) => void client.send(event.data as string | ArrayBuffer)
-      upstream.onclose = (event) => client.close(event.code === 1005 || event.code === 1006 ? 1000 : event.code, event.reason)
-      upstream.onerror = () => client.close(1011, "the sandbox's port went away")
+      const { upstream, bridged, pending, ended } = client.data
+      client.data.link = relay.link(client, upstream, { bridged: bridged === true })
+      client.data.link.start(pending ?? [], ended)
     },
     message(client: ServerWebSocket<GatewaySocket>, message: string | Buffer) {
-      try {
-        client.data.upstream.send(message)
-      } catch {
-        client.close(1011, "the sandbox's port went away")
-      }
+      client.data.link?.fromClient(message)
     },
-    close(client: ServerWebSocket<GatewaySocket>) {
+    close(client: ServerWebSocket<GatewaySocket>, code = 1005, reason = "") {
       connections.delete(client.data)
-      try {
-        client.data.upstream.close()
-      } catch {
-        // Already closed.
-      }
+      if (client.data.link) client.data.link.clientClosed(code, reason)
+      else client.data.upstream.close()
     },
   }
 
