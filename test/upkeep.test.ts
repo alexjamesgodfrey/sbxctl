@@ -5,7 +5,7 @@ import type { SandboxPlugin } from "../src/core/plugin.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
 import { createUpkeep, readUpkeep, upkeepFinding } from "../src/core/upkeep.ts"
 import { prebuiltId } from "../src/plugins/image/id.ts"
-import { image } from "../src/plugins/image/index.ts"
+import { image, todays } from "../src/plugins/image/index.ts"
 
 const at = (iso: string) => Date.parse(iso) / 1000
 const memory = () => {
@@ -110,6 +110,13 @@ describe("[image] rebake", () => {
     ran.length = 0
     await upkeep.due(at("2026-12-11T10:00:10Z"))
     expect(ran).toEqual([["image", "bake", "--fresh", "--json"], ["profile", "set", "work", "image.prebuilt", id(2), "--json"], ["image", "rm", id(0), "--json"]])
+  })
+
+  test("a fresh one builds every layer anew once a day: by a RUN, since Docker keeps what follows a changed LABEL", () => {
+    const first = (iso: string) => todays({ base: "python:3.12", steps: [{ id: "tools", order: 1, commands: ["RUN install"] }] }, Date.parse(iso)).steps.toSorted((a, b) => a.order - b.order)[0]!.commands
+    expect(first("2026-12-10T00:10:00Z")[0]).toMatch(/^RUN /)
+    expect(first("2026-12-10T00:10:00Z")).toEqual(first("2026-12-10T23:50:00Z"))
+    expect(first("2026-12-10T00:10:00Z")).not.toEqual(first("2026-12-11T00:10:00Z"))
   })
 
   test("a bake that fails leaves the image there is; without a schedule there is no upkeep", async () => {
