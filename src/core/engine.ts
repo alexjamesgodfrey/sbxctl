@@ -3681,7 +3681,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               kind: "dev", owner: me(), rev: 0,
             }
             const spec = yield* sandboxSpec(dummy, { firstBoot: true, planning: true })
-            return { sidecarImages: spec.sidecars.map((s) => s.image), hasEgress: spec.egress.length > 0 || Boolean(spec.outbound?.only) }
+            return { sidecarImages: spec.sidecars.map((s) => s.image), hasEgress: spec.egress.length > 0 || Boolean(spec.outbound?.only), ownCompanions: spec.sidecars.some((s) => s.name !== "edge") || Boolean(spec.outbound?.only) }
           }),
         ),
       buildImage: (spec) => promise(canPrebuild ? provider.buildImage!(spec, { announceBuild: say }) : Effect.fail(noImages())),
