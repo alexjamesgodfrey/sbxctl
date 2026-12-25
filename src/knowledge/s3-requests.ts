@@ -85,6 +85,7 @@ export const s3Requests = (options: S3RequestsOptions) => {
           if (status === 200) {
             if (Number(headers.get("content-length") ?? NaN) !== body.byteLength) return undefined
             const etag = (headers.get("etag") ?? "").replace(/"/g, "")
+            if (!etag) return undefined
             // The ETag is the body's MD5, but for an object put in parts or encrypted with a key of KMS.
             const plain = /^[0-9a-f]{32}$/.test(etag) && /^(AES256)?$/.test(headers.get("x-amz-server-side-encryption") ?? "") && !headers.has("x-amz-server-side-encryption-customer-algorithm")
             return !plain || md5(body) === etag ? body.toString("utf8") : undefined
