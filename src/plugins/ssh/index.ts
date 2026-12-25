@@ -14,7 +14,8 @@
  *   - a second entry, `Host sbx-<sandbox>.nowake`, the same but for a connection that never
  *     wakes the sandbox: for an app that connects again by itself, which would otherwise keep
  *     it awake. SBX_SSH_NO_WAKE=1 in the environment of ssh does the same for any connection.
- *   - while the sandbox is awake, a forwarder in the background (`sbx ssh-forward`) that brings
+ *   - while the sandbox is awake, a forwarder in the background (forward.sh, which asks
+ *     `sbx ssh-forward` how to connect again when its ssh ended) that brings
  *     its T3 server and its published ports to this machine's loopback, each on a port of its
  *     own that stays the same, so T3 Code and a browser always find it at one address. A
  *     published port is forwarded to the same number when that is free, so an app that knows
@@ -24,8 +25,8 @@
  *     lent on this machine's loopback and has sshd put a socket for it in the sandbox. Apart from
  *     the forwarder, so that neither can take the other down.
  */
-import { spawn, spawnSync } from "node:child_process"
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { spawn, spawnSync, type SpawnOptions } from "node:child_process"
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { homedir, hostname } from "node:os"
 import { join } from "node:path"
@@ -39,7 +40,9 @@ import {
   carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
   cachedToken, noteAsleep, noteAwake, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
 } from "./fast.ts"
+import { forwardCommand, nextPath, writeNext } from "./forward.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
+import forward from "./forward.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 import ports from "./guest/ports.sh" with { type: "text" }
 import relay from "./guest/relay.py" with { type: "text" }
@@ -241,17 +244,25 @@ const waitForHttp = async (url: string, seconds: number) => {
   return false
 }
 
-const startForwarder = (profile: string, sandbox: string, args?: string[], proxy?: string) => {
+const summaryOf = (allocation: Allocation) =>
+  [...Object.entries(allocation.clients), ...Object.entries(allocation.ports)].map(([p, n]) => `${p} to 127.0.0.1:${n}`).join(", ")
+
+/** Keep a sandbox's ports forwarded in the background: a shell (forward.sh) that runs ssh, and sbx only between two connections. */
+export const startForwarder = (profile: string, sandbox: string, args?: string[], proxy?: string) => {
   mkdirSync(join(sshDir(), "forward"), { recursive: true, mode: 0o700 })
+  const allocation = allocated(sandbox)
+  if (args && proxy) writeNext(nextPath(sandbox), { summary: allocation ? summaryOf(allocation) : args.join(" "), command: forwardCommand(sandbox, proxy, args) })
+  else rmSync(nextPath(sandbox), { force: true })
+  // Put there by a rename: one that runs goes on with the file it was started from.
+  const script = join(sshDir(), "forward.sh")
+  writeFileSync(`${script}.tmp-${process.pid}`, forward, { mode: 0o600 })
+  renameSync(`${script}.tmp-${process.pid}`, script)
   const log = openSync(logPath(sandbox), "a")
-  const [executable, ...prefix] = selfCommand()
-  const env: Record<string, string | undefined> = { ...process.env, ...carriedEnv() }
-  if (args) {
-    env.SBX_FORWARD_READY = "1"
-    env.SBX_FORWARD_ARGS = JSON.stringify(args)
-    if (proxy) env.SBX_FORWARD_PROXY = proxy
-  }
-  const child = spawn(executable!, [...prefix, "-p", profile, "ssh-forward", sandbox], { detached: true, stdio: ["ignore", log, log], env })
+  const itself = [...selfCommand(), "-p", profile, "ssh-forward", sandbox]
+  const options: SpawnOptions = { detached: true, stdio: ["ignore", log, log], env: { ...process.env, ...carriedEnv() } }
+  const child = spawn("/bin/sh", [script, pidPath(sandbox), nextPath(sandbox), ...itself], options)
+  // No shell there: sbx is the forwarder itself.
+  child.once("error", () => spawn(itself[0]!, itself.slice(1), { ...options, stdio: "ignore" }).unref())
   child.unref()
   closeSync(log)
 }
@@ -359,6 +370,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   const stopForwarders = (name: string) => {
     end(forwarderPid(name))
     rmSync(pidPath(name), { force: true })
+    rmSync(nextPath(name), { force: true })
     end(lenderPid(name))
     rmSync(lendPidPath(name), { force: true })
     rmSync(tokenPath(name), { force: true })
@@ -489,60 +501,45 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       run: async (ctx: CommandContext, { positionals }) => {
         const name = positionals[0]
         if (!name) throw new Error("usage: sbx ssh-forward NAME")
-        if (forwarderPid(name) && forwarderPid(name) !== process.pid) return 0
-        writeJson(pidPath(name), { pid: process.pid })
-        const stamp = () => new Date().toISOString()
-        let preReadyArgs: string[] | undefined
-        if (process.env.SBX_FORWARD_READY === "1" && process.env.SBX_FORWARD_ARGS) {
-          try {
-            preReadyArgs = JSON.parse(process.env.SBX_FORWARD_ARGS) as string[]
-          } catch {
-            preReadyArgs = undefined
-          }
+        // Asked by the forwarder (forward.sh) how to connect again; without it, this is the forwarder.
+        const next = process.env.SBX_FORWARD_NEXT
+        delete process.env.SBX_FORWARD_NEXT
+        if (!next) {
+          if (forwarderPid(name) && forwarderPid(name) !== process.pid) return 0
+          writeJson(pidPath(name), { pid: process.pid })
         }
-        delete process.env.SBX_FORWARD_READY
-        delete process.env.SBX_FORWARD_ARGS
+        const stamp = () => new Date().toISOString()
+        // The rest of the pause after a connection that ended, most of which went into loading sbx.
+        if (next) await sleep(Math.max(0, 2000 - performance.now()))
         try {
           for (;;) {
-            let forwards: string[]
-            let summary: string
-            if (preReadyArgs) {
-              forwards = preReadyArgs
-              preReadyArgs = undefined
-              const allocation = allocated(name)
-              summary = allocation
-                ? [...Object.entries(allocation.clients), ...Object.entries(allocation.ports)].map(([p, n]) => `${p} to 127.0.0.1:${n}`).join(", ")
-                : forwards.join(" ")
-            } else {
-              const opened = await ctx.open(name, { wake: false }).catch((e: unknown) => (console.log(`${stamp()} ${(e as Error).message}`), "unknown" as const))
-              if (opened === null) {
-                console.log(`${stamp()} ${name} is asleep; forwarder done`)
-                return 0
-              }
-              if (opened === "unknown") {
-                await sleep(15_000)
-                continue
-              }
-              const allocation = allocated(name) ?? (await allocate(name, opened.ctx.registry.clientPorts, publishedPorts(opened.ctx.settings, opened.ctx.sandbox.kind), false))
-              forwards = forwardArgs(opened.ctx, allocation)
-              summary = [...Object.entries(allocation.clients), ...Object.entries(allocation.ports)].map(([p, n]) => `${p} to 127.0.0.1:${n}`).join(", ")
+            const opened = await ctx.open(name, { wake: false }).catch((e: unknown) => (console.log(`${stamp()} ${(e as Error).message}`), "unknown" as const))
+            if (opened === null) {
+              console.log(`${stamp()} ${name} is asleep; forwarder done`)
+              if (next) writeNext(next, "asleep")
+              return 0
+            }
+            if (opened === "unknown") {
+              await sleep(15_000)
+              continue
+            }
+            const allocation = allocated(name) ?? (await allocate(name, opened.ctx.registry.clientPorts, publishedPorts(opened.ctx.settings, opened.ctx.sandbox.kind), false))
+            const forwards = forwardArgs(opened.ctx, allocation)
+            const summary = summaryOf(allocation)
+            const [command, ...rest] = forwardCommand(name, proxyCommand(ctx.profile.name, name, false), forwards)
+            if (next) {
+              writeNext(next, { summary, command: [command!, ...rest] })
+              return 0
             }
             console.log(`${stamp()} forwarding ${summary}`)
             const t0 = Date.now()
-            const r = spawnSync(
-              "ssh",
-              [
-                "-F", configPath(), "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                "-o", `ProxyCommand=${proxyCommand(ctx.profile.name, name, false)}`, ...forwards, hostAlias(name),
-              ],
-              { stdio: ["ignore", "inherit", "inherit"] },
-            )
+            const r = spawnSync(command!, rest, { stdio: ["ignore", "inherit", "inherit"] })
             console.log(`${stamp()} ssh ended (exit ${r.status})`)
             // One that fails at once (a port taken, say) waits longer before the next try.
             await sleep(Date.now() - t0 < 10_000 ? 10_000 : 2000)
           }
         } finally {
-          if (forwarderPid(name) === process.pid) rmSync(pidPath(name), { force: true })
+          if (!next && forwarderPid(name) === process.pid) rmSync(pidPath(name), { force: true })
         }
       },
     },
