@@ -591,6 +591,9 @@ describe("[t3] app = false", () => {
     expect(spawnSync("bash", ["-n"], { input: warm, encoding: "utf8" }).status).toBe(0)
     expect(warm).toContain("/opt/t3/template/statev2-$ver.sqlite")
     expect(warm).toContain("caches/codex-local-probe.json /opt/t3/template/caches/")
+    // Before T3 looks at it: an image keeps whole seconds, and T3 remembers the file's time.
+    expect(warm.indexOf("touch -d @$(stat -c %Y $codex) $codex")).toBeGreaterThan(0)
+    expect(warm.indexOf("touch -d @")).toBeLessThan(warm.indexOf("$t3 serve"))
 
     const stripped = buildT3ImageStep({ version: "0.1.20", stripClient: true, releaseBaseUrl: DEFAULT_RELEASE_BASE_URL })
     expect(stripped.commands[0]!).toContain('rm -rf "$dest/client"')

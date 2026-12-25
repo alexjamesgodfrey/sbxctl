@@ -106,7 +106,9 @@ export const normalizeReleaseBaseUrl = (raw: string): string => {
 /**
  * T3 started once in the image, after every agent's layer, for what a first start would otherwise
  * do while a new sandbox waits: the migrated database, the compiled code, and which Codex is
- * installed, which T3 learns by running it (a second or two from a cold disk) and then remembers.
+ * installed, which T3 learns by running it (a second or two from a cold disk) and then remembers,
+ * by its file's time among other things. An image keeps whole seconds of that, so the file is given
+ * a whole second first: T3 would find another file in the sandbox than it saw here.
  */
 export const T3_WARM_STEP: ImageStep = {
   id: "t3-warm",
@@ -114,6 +116,7 @@ export const T3_WARM_STEP: ImageStep = {
   commands: [
     "RUN bash -euo pipefail -c '" +
       "ver=$(cat /opt/t3/installed-version); t3=/opt/t3/runtime/versions/$ver/t3; " +
+      "if codex=$(command -v codex); then codex=$(readlink -f $codex); touch -d @$(stat -c %Y $codex) $codex; fi; " +
       "tmp=$(mktemp -d); trap \"rm -rf $tmp\" EXIT; mkdir -p /opt/t3/template/caches /opt/t3/compile-cache; " +
       "export NODE_COMPILE_CACHE=/opt/t3/compile-cache T3CODE_NO_BROWSER=1 T3CODE_SHELL_ENVIRONMENT_PREPARED=1 T3CODE_SERVER_BROWSER_SANDBOX=0; " +
       "$t3 auth session list --base-dir $tmp >/dev/null; " +
