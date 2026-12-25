@@ -385,7 +385,7 @@ async fn next_head<S: AsyncRead + Unpin>(stream: &mut S, client_buf: &mut Vec<u8
 async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, session: &Arc<ProxySession>, sni_host: &str, state: &Arc<NodeProxyState>, mode: MitmMode) {
     let label = if mode == MitmMode::Edge { "edge" } else { "egress" };
     let mut client_buf = Vec::with_capacity(4096);
-    // The connection to the origin, between two GETs that may share it (keep.rs).
+    // The connection to the origin, between two requests that may share it (keep.rs).
     let mut kept: Option<Kept> = None;
     let mut slot = None;
     let mut served = false;
@@ -446,27 +446,40 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
         }
         if buffered_body.is_none() && req.has_chunked { out_headers.push(("Transfer-Encoding".into(), "chunked".into())); }
 
-        // Only a GET keeps the connection, or gets a kept one: it can go again if the origin was
-        // just closing it. Any other request goes as if there were none.
-        let mut keeps = keep::is_plain_get(&req, &out_headers) && client_buf.is_empty();
-        let who = keep::who(&req, &out_headers);
+        let (body_len, left_over) = match &buffered_body {
+            Some((b, _)) => (Some(b.len() as u64), !client_buf.is_empty()),
+            None if req.has_chunked => (None, false),
+            None => { let n = req.content_length.unwrap_or(0); (Some(n), client_buf.len() as u64 > n) }
+        };
+        let has_body = body_len != Some(0);
+        let who = keep::who(&host, &req, &out_headers);
+        let plain = keep::is_plain_request(&req, &out_headers, body_len, left_over);
+        let can_repeat = plain && req.method == "GET";
+        // Not after a body on a request that got a secret: an origin that does not read the body
+        // takes it for the start of the next request, which would hand it the next one's secret.
+        let mut keeps = plain && !(who.secret && has_body);
         if keeps && slot.is_none() { slot = keep::slot(&state.keep_sem, &session.keep_sem); }
         keeps &= slot.is_some();
         if !keeps { out_headers.push(("Connection".into(), "close".into())); }
         let req_head = format_http_head(&format!("{} {} HTTP/1.1", req.method, req.target), &out_headers);
 
         let mut answered = None;
-        if let Some((up, opened)) = kept.take().filter(|_| keeps).and_then(|k| k.take(&who)) {
+        let mut reused = kept.take().filter(|_| plain).and_then(|k| k.take(&who, can_repeat));
+        if let Some((up, opened)) = reused.take_if(|_| can_repeat) {
             answered = keep::ask(up, &req_head, MAX_HEAD_BYTES, Duration::from_secs(300)).await.map(|a| (a, opened));
         }
+        // A request that must not go twice, on a kept connection.
+        let mut once = false;
         let (mut up, opened, asked) = match answered {
             Some((a, opened)) => (a.up, opened, Some((a.up_buf, a.interim, a.head))),
+            None if reused.is_some() => { let (up, opened) = reused.take().unwrap(); once = true; (up, opened, None) }
             None => match open_upstream_for_host(&state.config, &host, &state.default_upstream_tls, &state.gateway_tls).await {
                 Ok(c) => (c, Instant::now(), None),
                 Err(e) => { log_line(LOG_P, &format!("{label} upstream error: {host} {e}")); send_plain(stream, 502, &format!("sbx {label}: upstream error: {e}\n")).await; break; }
             }
         };
         let kept_body: Option<Vec<u8>> = retry.as_ref().and(buffered_body.as_ref().map(|(b, _)| b.clone()));
+        let (mut head_sent, mut trailers) = (false, false);
         let send_res = async {
             if asked.is_some() { return Ok(()); }
             up.write_all(&req_head).await.map_err(|e| e.to_string())?;
@@ -475,19 +488,29 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
                 up.flush().await.map_err(|e| e.to_string())
             } else {
                 up.flush().await.map_err(|e| e.to_string())?;
+                head_sent = true;
                 send_continue(stream, &client_buf, &req).await.map_err(|e| format!("client write error: {e}"))?;
-                if req.has_chunked { copy_chunked(stream, &mut client_buf, &mut up, Some(Duration::from_secs(300)), &mut false).await }
+                if req.has_chunked { copy_chunked(stream, &mut client_buf, &mut up, Some(Duration::from_secs(300)), &mut trailers).await }
                 else if let Some(cl) = req.content_length { copy_exactly(stream, &mut client_buf, &mut up, cl, Some(Duration::from_secs(300))).await }
                 else { Ok(()) }
             }
         }.await;
+        let mut stays_open = keeps;
+        keeps &= client_buf.is_empty() && !trailers;
+        // The origin closed the kept connection under a request that must not go twice, and may
+        // have done it: the client's connection ends without an answer, which is what it would see
+        // of the origin itself, and it knows best whether to ask again.
+        let went = |why: &str| log_line(LOG_P, &format!("{label}: {host} closed a kept connection under a {} ({why})", req.method));
+        if let Some(e) = send_res.as_ref().err().filter(|e| once && (!head_sent || e.starts_with("write error") || e.starts_with("flush error"))) { went(e); break; }
         if let Err(e) = send_res { send_plain(stream, 502, &format!("sbx {label}: upstream error: {e}\n")).await; break; }
 
         let (mut up_buf, interim, head) = match asked {
             Some(a) => a,
             None => {
-                let (mut buf, mut interim) = (Vec::with_capacity(4096), false);
+                let (mut buf, mut interim, sent) = (Vec::with_capacity(4096), false, Instant::now());
+                if keeps && has_body && keep::answers_already(&mut up, &mut buf) { keeps = false; }
                 let head = read_response_head_noting(&mut up, &mut buf, MAX_HEAD_BYTES, Some(Duration::from_secs(300)), &mut interim).await;
+                if once && !interim && buf.is_empty() && !matches!(head, Ok(Some(_))) && sent.elapsed() < Duration::from_secs(300) { went("no answer"); break; }
                 (buf, interim, head)
             }
         };
@@ -515,7 +538,7 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
                     Ok(fresh) => {
                         out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&again.header));
                         out_headers.push((again.header.clone(), again.source.spec.header_value(&fresh, again.form.as_deref())));
-                        if std::mem::take(&mut keeps) { out_headers.push(("Connection".into(), "close".into())); }
+                        if std::mem::take(&mut stays_open) { keeps = false; out_headers.push(("Connection".into(), "close".into())); }
                         let head = format_http_head(&format!("{} {} HTTP/1.1", req.method, req.target), &out_headers);
                         let resent = async {
                             let mut up2 = open_upstream_for_host(&state.config, &host, &state.default_upstream_tls, &state.gateway_tls).await?;
@@ -537,12 +560,11 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
         }
         // The origin was not told that this request is the last here, and it is after all: the
         // client is told, as it was when the origin answered `Connection: close`.
-        if keeps && (interim || !keep::is_plain_answer(&parsed_resp)) {
+        if stays_open && (!keeps || interim || !keep::is_plain_answer(&parsed_resp)) {
             keeps = false;
             parsed_resp.headers.push(("Connection".into(), "close".into()));
         }
         let client_close = !req.is_keep_alive(req.is_http10);
-        let mut trailers = false;
         match stream_response_noting(&req.method, &parsed_resp, &[], &mut up, &mut up_buf, stream, Some(Duration::from_secs(300)), &mut trailers).await {
             Ok((keep, whole)) => {
                 if !keep || client_close { break; }
@@ -955,37 +977,36 @@ mod tests {
     const SIGNED: &str = "X-Amz-Content-Sha256: UNSIGNED-PAYLOAD\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIASBXPLACEHOLDER00/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=ab\r\n";
 
     #[tokio::test]
-    async fn test_one_connection_to_the_origin_serves_a_clients_gets() {
+    async fn test_one_connection_to_the_origin_serves_a_clients_requests() {
         let (port, seen) = counting().await;
         let state = s3_state("keep", port);
         let mut c = OneClient::new(&state, MitmMode::Edge);
-        for line in ["GET /a", "GET /b", "GET /c"] { assert_eq!(c.ask(line, SIGNED, "").await, "200 01", "{line}"); }
-        // Another client has its own.
-        assert_eq!(OneClient::new(&state, MitmMode::Edge).ask("GET /a", SIGNED, "").await, "200 02");
-        // Another identity (none, the sandbox's own) on the first's connection: a new one.
-        assert_eq!(c.ask("GET /e", "", "").await, "200 03");
-        assert_eq!(c.ask("GET /e", "Authorization: token its-own\r\n", "").await, "200 04");
-        assert_eq!(c.ask("GET /e", "Authorization: token its-own\r\n", "").await, "200 04");
-        // Anything in doubt: a new one, closed after it, and the client told so.
-        assert_eq!(c.ask("GET /f", "Authorization: token its-own\r\nX-HTTP-Method-Override: HEAD\r\n", "").await, "200 05");
-        assert_eq!(c.ask("GET /g", "", "").await, "");
-        assert!(seen.lock().unwrap().iter().all(|(conn, h)| (*conn == 5) == h.contains("Connection: close")), "{:?}", seen.lock().unwrap());
-    }
-
-    /// Everything but a GET goes as before: a connection of its own, closed after it.
-    #[tokio::test]
-    async fn test_a_write_never_gets_a_kept_connection() {
-        let (port, seen) = counting().await;
-        let state = s3_state("keep-write", port);
-        for (n, (line, body)) in [("PUT /gone", "hello"), ("POST /gone", "x"), ("PATCH /gone", "x"), ("DELETE /gone", ""), ("HEAD /gone", "")].into_iter().enumerate() {
-            let mut c = OneClient::new(&state, MitmMode::Edge);
-            assert_eq!(c.ask("GET /a", SIGNED, "").await, format!("200 {:02}", 2 * n + 1));
-            assert!(c.ask(line, SIGNED, body).await.starts_with("200"), "{line}");
-            assert_eq!(c.ask("GET /b", SIGNED, "").await, "", "{line}");
-            let (conn, head) = seen.lock().unwrap().last().unwrap().clone();
-            assert!(conn == 2 * n + 2 && head.starts_with(line) && head.contains("Connection: close"), "{conn} {head}");
+        for (line, body) in [("GET /a", ""), ("PUT /b", "hello"), ("POST /c", "x"), ("GET /d", "")] {
+            assert_eq!(c.ask(line, SIGNED, body).await, "200 01", "{line}");
         }
-        assert_eq!(seen.lock().unwrap().len(), 10);
+        // In chunks too, as SDKs upload; but not with trailers after them.
+        let chunked = format!("{SIGNED}Transfer-Encoding: chunked\r\n\r\n5;a=b\r\nhello\r\n0\r\n");
+        assert_eq!(c.ask("PUT /b", &chunked, "").await, "200 01");
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "200 01");
+        assert_eq!(c.ask("PUT /b", &format!("{chunked}X-T: 1\r\n"), "").await, "200 01");
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "");
+        let mut c = OneClient::new(&state, MitmMode::Edge);
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "200 02");
+        // Chunks that are not: the proxy says so on a kept connection too.
+        let bad = format!("{SIGNED}Transfer-Encoding: chunked\r\n\r\nzz\r\n");
+        assert!(c.ask("PUT /b", &bad, "").await.starts_with("502 sbx edge: upstream error: invalid chunk size"));
+        let mut c = OneClient::new(&state, MitmMode::Edge);
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "200 03");
+        // Another client has its own.
+        assert_eq!(OneClient::new(&state, MitmMode::Edge).ask("GET /a", SIGNED, "").await, "200 04");
+        // Another identity (the sandbox's own, none) on the first's connection: a new one.
+        assert_eq!(c.ask("GET /e", "", "").await, "200 05");
+        assert_eq!(c.ask("GET /e", "Authorization: token its-own\r\n", "").await, "200 06");
+        assert_eq!(c.ask("GET /e", "Authorization: token its-own\r\n", "").await, "200 06");
+        // Anything in doubt: a new one, closed after it, and the client told so.
+        assert_eq!(c.ask("GET /f", "Authorization: token its-own\r\nX-HTTP-Method-Override: HEAD\r\n", "").await, "200 07");
+        assert_eq!(c.ask("GET /g", "", "").await, "");
+        assert!(seen.lock().unwrap().iter().all(|(conn, h)| (*conn == 7) == h.contains("Connection: close")), "{:?}", seen.lock().unwrap());
     }
 
     #[tokio::test]
@@ -1004,15 +1025,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_a_kept_connection_waits_a_short_time() {
+    async fn test_a_write_on_a_connection_the_origin_closed_goes_once() {
+        let (port, seen) = counting().await;
+        let state = s3_state("keep-write", port);
+        let chunked = format!("{SIGNED}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n");
+        for (n, (line, extra, body)) in [("PUT /gone", SIGNED, "hello"), ("POST /gone", SIGNED, "x"), ("DELETE /gone", SIGNED, ""), ("PUT /gone", chunked.as_str(), "")].into_iter().enumerate() {
+            let mut c = OneClient::new(&state, MitmMode::Edge);
+            // Seen closed before it: a new one.
+            assert_eq!(c.ask("GET /bye", SIGNED, "").await, format!("200 {:02}", 2 * n + 1));
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(c.ask("POST /a", SIGNED, "x").await, format!("200 {:02}", 2 * n + 2));
+            // Closed under it: the client's connection ends unanswered.
+            seen.lock().unwrap().clear();
+            assert_eq!(c.ask(line, extra, body).await, "", "{line}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{line}");
+        }
+    }
+
+    /// A request that got a secret and has a body is the last on its connection.
+    #[tokio::test]
+    async fn test_a_body_after_a_secret_is_the_last() {
+        let (port, _) = counting().await;
+        let state = s3_state("keep-secret", port);
+        state.upsert_session("s1", &serde_json::json!({ "podIp": "127.0.0.1", "podName": "p", "podUid": "u", "ttlSeconds": 600, "egress": { "routes": { S3: [["X-Key", "one"]] } } })).unwrap();
+        let mut c = OneClient::new(&state, MitmMode::Egress);
+        assert_eq!(c.ask("GET /a", "", "").await, "200 01");
+        assert_eq!(c.ask("DELETE /b", "", "").await, "200 01");
+        assert_eq!(c.ask("POST /d", "", "GET /x HTTP/1.1\r\nX: ").await, "200 01");
+        assert_eq!(c.ask("GET /e", "", "").await, "");
+    }
+
+    #[tokio::test]
+    async fn test_a_kept_connection_waits_a_short_time_and_less_for_a_post() {
         let (port, _) = counting().await;
         let state = s3_state("keep-idle", port);
         let mut c = OneClient::new(&state, MitmMode::Edge);
         assert_eq!(c.ask("GET /a", SIGNED, "").await, "200 01");
-        tokio::time::sleep(keep::IDLE / 2).await;
+        tokio::time::sleep(keep::IDLE_ONCE + Duration::from_millis(100)).await;
         assert_eq!(c.ask("GET /b", SIGNED, "").await, "200 01");
+        tokio::time::sleep(keep::IDLE_ONCE + Duration::from_millis(100)).await;
+        assert_eq!(c.ask("POST /c", SIGNED, "x").await, "200 02");
         tokio::time::sleep(keep::IDLE + Duration::from_millis(100)).await;
-        assert_eq!(c.ask("GET /c", SIGNED, "").await, "200 02");
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "200 03");
     }
 
     /// Whatever happens to the session, a client's connection ends with it: at once when it waits,
