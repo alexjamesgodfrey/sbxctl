@@ -1393,6 +1393,8 @@ The command reads a private JSON file, never an argument or a tag. `SBX_RUN_ID` 
 the job. The sandbox's ordinary start command is skipped. The controller keeps only the named
 UTF-8 files (96 KiB total) after success, discards the input at completion and removes the sandbox.
 An interrupted job fails without replay when the controller restarts. It retries cleanup.
+A profile with shared state (`[state]`) also has a copy of each run there, `run/<profile>/<id>`,
+which goes when the run does, after `retention_days`: it is not a lasting record.
 The profile's permissions apply to its jobs. Disable unnecessary plugins, credentials and
 network access. Treat the submitted data and the returned files as untrusted.
 
