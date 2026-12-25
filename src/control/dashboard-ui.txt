@@ -1900,7 +1900,7 @@ $("csv-btn").addEventListener("click", () => {
 })
 
 if (ctx.workspace) {
-  const { start, github } = await import(ctx.preview ? "/app.js" : "/dashboard/assets/app.js")
+  const { start, github } = await import(ctx.preview ? "/app.js" : ctx.assets + "app.js")
   repoLink = github
   start({ ctx, state, loadAll })
 } else loadAll()

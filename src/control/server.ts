@@ -27,7 +27,8 @@ import { parse } from "smol-toml"
 import { join, resolve } from "node:path"
 import { isExternalCommand } from "../core/plugin.ts"
 import { deviceLogin } from "./dashboard-login.ts"
-import { asset, markCatalog, availableRelease, browserId, browserSessions, dashboardHost, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
+import { assetBase, assetOf, compressed, serveAsset } from "./dashboard-assets.ts"
+import { markCatalog, availableRelease, browserId, browserSessions, dashboardHost, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.ts"
@@ -2884,9 +2885,9 @@ export const serve = (options: ServeOptions) => {
         })
       }
       if (path.startsWith("/dashboard/assets/") && request.method === "GET") {
-        const name = path.slice("/dashboard/assets/".length)
-        if (name !== "inter.woff2" && !sessions.read(request, true)) throw new Refused(401, "Sign in to continue.")
-        return asset(name)
+        const wanted = assetOf(path)
+        if (wanted.name !== "inter.woff2" && !sessions.read(request, true)) throw new Refused(401, "Sign in to continue.")
+        return serveAsset(request, wanted)
       }
       if (path.startsWith("/dashboard/workspace/")) return workspaceApi(request, path.slice("/dashboard/workspace".length), url)
       if (path === "/dashboard/sign-out" && (request.method === "GET" || request.method === "POST")) {
@@ -2902,7 +2903,7 @@ export const serve = (options: ServeOptions) => {
       if (path.startsWith("/dashboard/api/")) {
         const sub = path.slice("/dashboard/api".length)
         const answered = await handleDashboardApi(request, sub, url)
-        if (answered) return answered
+        if (answered) return compressed(request, answered)
         return json({ error: `there is nothing at ${request.method} ${path}` }, 404)
       }
       if (path === "/dashboard" && request.method === "GET") {
@@ -2912,11 +2913,11 @@ export const serve = (options: ServeOptions) => {
         } catch (cause) {
           if (cause instanceof Refused && cause.status === 401) {
             // With no one yet, the page that asks for the setup code, which the issuer's does not.
-            if (device && setup) return identityPage(device.issuer, true)
+            if (device && setup) return identityPage(device.issuer, true, await assetBase())
             const redirect = dashboardHost(request) === hostOf(request) ? await gate.dashboardSignIn(request) : null
             // With a browser sign-in, straight to the issuer: no page of our own to click through.
             if (redirect && now.signIn) return redirect
-            if (device) return identityPage(device.issuer, setup !== undefined)
+            if (device) return identityPage(device.issuer, setup !== undefined, await assetBase())
             return gatewayPage(
               "Sign in required",
               "<p>This dashboard requires authentication. Configure <code>[gateway] domain</code> and <code>client_id</code> on the control plane for browser sign-in, or query <code>/v1/dashboard/sandboxes</code> with <code>Authorization: Bearer</code>.</p>",
@@ -2925,11 +2926,11 @@ export const serve = (options: ServeOptions) => {
           }
           throw cause
         }
-        if (access.kind === "browser") return workspacePage({
+        if (access.kind === "browser") return compressed(request, workspacePage({
           control: origin, issuer: now.signIn!.issuer, person: access.person, email: access.email,
           admin: access.who.identity!.admin, expires: access.session.expires, picture: access.session.picture,
           environment: process.env.SBX_DASHBOARD_LABEL?.trim() || hostOf(request),
-        })
+        }, await assetBase()))
         const ctxJson = JSON.stringify({
           signedIn: access.signedIn,
           person: access.person ?? null,
@@ -2937,7 +2938,7 @@ export const serve = (options: ServeOptions) => {
           apiBase: "/dashboard/api",
         }).replace(/</g, "\\u003c")
         const html = dashboardHtml.replace("__DASHBOARD_CONTEXT__", ctxJson)
-        return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } })
+        return compressed(request, new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } }))
       }
     }
     const carried = /^\/v1\/carry\/([A-Za-z0-9_-]+)$/.exec(path)
