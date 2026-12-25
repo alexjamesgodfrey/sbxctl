@@ -60,6 +60,7 @@ import { createInProcessRunner, directProvidersOf, profileCommands } from "./in-
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
 import { boardSettingsOf } from "../plugins/board/index.ts"
+import { answered, bounded, lengthOf, MOST_CARRIED, MOST_HELD, TooLarge } from "./body-limit.ts"
 import { gateway, gatewayKey, hostOf, SESSION_COOKIE, page as gatewayPage, type GatewaySocket } from "./gateway.ts"
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
@@ -2791,7 +2792,9 @@ export const serve = (options: ServeOptions) => {
    * board as the board itself serves it, and any command by its words (/v1/call, /v1/run).
    * `bun run lint` holds the routes here to that list (scripts/lint.ts, TRANSPORT_ROUTES).
    */
-  const handle = async (request: Request, upgrade: (data: SocketData, headers?: Record<string, string>) => boolean, client?: string): Promise<Response | undefined> => {
+  const handle = async (whole: Request, upgrade: (data: SocketData, headers?: Record<string, string>) => boolean, client?: string): Promise<Response | undefined> => {
+    // Only the gateway passes a large body on, and gets `whole`: nothing else here can read one.
+    const request = bounded(whole)
     const url = new URL(request.url)
     const path = url.pathname.replace(/\/+$/, "") || "/"
     if (path === "/healthz" && !gate.claims(hostOf(request))) return new Response("ok\n")
@@ -2843,8 +2846,9 @@ export const serve = (options: ServeOptions) => {
       return json(await claim({ token, ...(accessToken ? { accessToken } : {}) }, body.code as string, body.name as string | undefined))
     }
     // A sandbox's address, or the sign-in for one: the gateway's.
-    const gated = await gate.handle(request, upgrade, client)
+    const gated = await gate.handle(whole, upgrade, client)
     if (gated !== "not-mine") return gated
+    if ((lengthOf(whole) ?? 0) > MOST_HELD) throw new TooLarge()
     // Not a sandbox's address after all.
     if (changing && sandboxes) {
       need = await fresh(await current(need))
@@ -3223,12 +3227,15 @@ export const serve = (options: ServeOptions) => {
     hostname: options.host,
     port: options.port,
     idleTimeout: 255,
+    maxRequestBodySize: MOST_CARRIED,
     fetch: async (request, bun) => {
       try {
-        return (await handle(request, (data, headers) => bun.upgrade(request, { data, ...(headers ? { headers } : {}) }), bun.requestIP(request)?.address)) as Response
+        const answer = await handle(request, (data, headers) => bun.upgrade(request, { data, ...(headers ? { headers } : {}) }), bun.requestIP(request)?.address)
+        return (answer && answered(request, answer)) as Response
       } catch (cause) {
-        if (cause instanceof Refused) return json({ error: cause.message }, cause.status)
-        return json({ error: text(cause) }, 500)
+        if (cause instanceof Refused) return answered(request, json({ error: cause.message }, cause.status))
+        if (cause instanceof TooLarge) return answered(request, json({ error: cause.message }, 413))
+        return answered(request, json({ error: text(cause) }, 500))
       }
     },
     websocket: {

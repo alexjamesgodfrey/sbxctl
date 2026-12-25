@@ -42,9 +42,11 @@ import { discover } from "../auth/oidc.ts"
 import type { Identity } from "../core/auth.ts"
 import type { Gateway, ProfileConfig } from "../core/config.ts"
 import { publishedPorts, type PublishedPort } from "../core/plugin.ts"
+import { BRIDGE_AUTH_HEADER } from "../core/loopback-bridge.ts"
 import { account, sameOwner } from "../core/shared.ts"
 import type { Sandbox } from "../core/state.ts"
 import { forwardSecret, GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
+import { atMost, lengthOf, MOST_HELD, TooLarge } from "./body-limit.ts"
 
 /** The gateway's own path prefix on a sandbox host. */
 export const OWN = "/__sbx/"
@@ -61,6 +63,8 @@ const WAY_IN_MS = 20 * 60_000
 const ENTER_SECONDS = 120
 /** How soon a host that named nothing reads the sandboxes again: a public host is anyone's to ask for. */
 const AGAIN_MS = 2_000
+/** A body up to this long is read whole before it goes on: forms and API calls. A longer one goes on as it comes. */
+export const WHOLE = 1024 ** 2
 
 // ---------------------------------------------------------------- what can be said without a network
 
@@ -736,13 +740,30 @@ export const gateway = (deps: GatewayDeps) => {
         return upgrade(data, upstream.protocol ? { "sec-websocket-protocol": upstream.protocol } : {}) ? undefined : plain("this is a WebSocket", 426)
       }
       const bodied = request.method !== "GET" && request.method !== "HEAD"
-      // A body the browser gave a length goes on with that length: streamed, it would go chunked,
-      // which some apps (Python's http.server among them) read as empty.
-      const body = bodied ? (request.headers.has("content-length") ? await request.arrayBuffer() : request.body) : undefined
+      const length = lengthOf(request)
+      // A way in through a bridge (Nitro's, in this process or the one that holds it) can't hold back who
+      // sends, and does not end a connection of its own: there a body is held whole, as large as ever.
+      const bridged = way.held === true || way.header === BRIDGE_AUTH_HEADER
+      const tooLong = () => failed(`Too large for ${what}`, `an upload to a sandbox on this provider can be at most ${MOST_HELD / 1024 ** 2} MB`, 413)
+      if (bodied && bridged && length !== undefined && length > MOST_HELD) return tooLong()
+      // A body the browser gave a length goes on with that length, never chunked, which some apps
+      // (Python's http.server among them) read as empty. A long one goes on as it comes, held back by
+      // how fast the app takes it. It can be sent only once, so it gets a connection of its own: one
+      // kept from before may have been closed by the other side just now.
+      const long = bodied && !bridged && length !== undefined && length > WHOLE && request.body !== null
+      if (long) {
+        send.set("content-length", String(length))
+        send.set("connection", "keep-alive")
+      }
+      const passed = () => (bridged && request.body ? atMost(() => request.body, MOST_HELD) : request.body)
+      const body = !bodied ? undefined : long || length === undefined ? passed() : await request.arrayBuffer()
       let answer: Response
       try {
-        answer = await get(at, { method: request.method, headers: send, redirect: "manual", decompress: false, ...(body instanceof ArrayBuffer ? { body } : body ? { body, duplex: "half" } : {}) } as unknown as RequestInit)
+        answer = await get(at, { method: request.method, headers: send, redirect: "manual", decompress: false, ...(long ? { keepalive: false } : {}), ...(body instanceof ArrayBuffer ? { body } : body ? { body, duplex: "half" } : {}) } as unknown as RequestInit)
       } catch (cause) {
+        if (cause instanceof TooLarge) return tooLong()
+        // The client went away in the middle of its upload, which ended it to the app too: nobody is there to be told.
+        if (long && request.signal.aborted) throw cause
         if (bodied) throw new GatewayFailure("proxy", `the provider's proxy did not answer (${cause instanceof Error ? cause.message : String(cause)})`)
         return "again"
       }
