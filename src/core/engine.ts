@@ -2996,7 +2996,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     /**
      * The ones of these whose instance the provider says no longer runs. One it gives no answer
      * about is not among them. When it answers nothing any more (it is down, or says "too many
-     * requests") the rest are not asked about: the next look does that.
+     * requests") the rest are not asked about. Each look starts at another one, so that a provider
+     * that answers a few only does not leave the same ones out every time.
      */
     const seemStopped = (awake: ReadonlyArray<Sandbox>): Effect.Effect<ReadonlyArray<Sandbox>, never> =>
       Effect.gen(function* () {
@@ -3004,8 +3005,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         let unknown = 0
         let failedInARow = 0
         let why = ""
+        const start = Math.floor(Math.random() * awake.length)
         yield* Effect.forEach(
-          awake,
+          [...awake.slice(start), ...awake.slice(0, start)],
           (sandbox) =>
             Effect.suspend(() => {
               if (failedInARow >= LOOKS_FAILED_IN_A_ROW) return Effect.sync(() => void unknown++)

@@ -385,6 +385,19 @@ describe("a shared profile", () => {
       expect(said).toEqual(["warning: could not see whether 40 of team's awake sandboxes still run (fake find: 429 too many requests); they are shown as last seen"])
     })
 
+    test("a provider that answers a few only does not leave the same ones out every time", async () => {
+      let left = 0
+      const seen = new Set<string>()
+      const { bob, names } = await awake(30, (base) => ({
+        find: (id) => Effect.suspend(() => (left-- > 0 ? (seen.add(id), base.find(id)) : Effect.fail(new SbxError({ message: "429" })))),
+      }))
+      for (let look = 0; look < 200 && seen.size < names.length; look++) {
+        left = 5
+        await bob.does((e) => e.check)
+      }
+      expect(seen.size).toBe(names.length)
+    })
+
     test("a provider that never answers is given up on, also under the lock", async () => {
       const hung = await awake(20, () => ({ find: () => Effect.never }))
       await hung.bob.does((e) => e.check)
