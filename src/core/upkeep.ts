@@ -8,6 +8,7 @@
  * next try. Why it failed is kept with it, for `sbx doctor`.
  */
 import type { ProfileConfig } from "./config.ts"
+import { duration } from "./host.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { dueNow } from "./wake.ts"
 
@@ -39,6 +40,19 @@ const parsed = (kept: string | null): UpkeepRecord | null => {
 
 export const readUpkeep = async (state: StateProvider, profile: string, plugin: string): Promise<UpkeepRecord | null> => parsed(await state.get(upkeepKey(profile, plugin)).catch(() => null))
 
+/** Longer than any upkeep takes: one that has not ended by then was cut off. */
+const CUT_OFF = 2 * 3600
+
+/** What `sbx doctor` says of one: `fix` when it did not do its work. */
+export const upkeepFinding = (record: UpkeepRecord | null, now: number): { readonly said: string; readonly fix?: string } => {
+  if (record?.last === undefined) return { said: "not yet done" }
+  const ago = (at: number) => `${duration((now - at) * 1000)} ago`
+  if (record.error) return { said: `failed ${ago(record.last)}`, fix: record.error }
+  if (record.ended !== undefined) return { said: `last done ${ago(record.ended)}` }
+  if (now - record.last < CUT_OFF) return { said: `begun ${ago(record.last)}, still at it` }
+  return { said: `begun ${ago(record.last)} and never ended`, fix: "the control plane was most likely restarted meanwhile; it is tried again at its next time" }
+}
+
 export interface UpkeepOptions {
   readonly profiles: () => Iterable<ProfileConfig>
   /** Run sbx in a profile, as whoever made the profile. */
@@ -56,13 +70,12 @@ export const createUpkeep = ({ profiles, run, say }: UpkeepOptions) => {
     const record = parsed(kept)
     const put = (next: UpkeepRecord) => state.put(key, JSON.stringify(next))
     if (!record) return void (await put({ since: now }))
-    const { due, skipped } = dueNow({ cron, tz: "UTC", by: "", since: record.since, ...(record.last !== undefined ? { last: record.last } : {}) }, now)
-    if (!due && !skipped) return
+    const { due } = dueNow({ cron, tz: "UTC", by: "", since: record.since, ...(record.last !== undefined ? { last: record.last } : {}) }, now)
+    if (!due) return
     const { error: _, ended: __, ...before } = record
     const begun = { ...before, last: now }
     // Begun over exactly what was read, so that of two control planes with this state one does it.
     if (!(await state.put(key, JSON.stringify(begun), { ifValueEquals: kept! }))) return
-    if (skipped) return say(`${profile.name}: the ${plugin.id} plugin's upkeep was missed by more than an hour; skipped until its next time`)
     const sbx = async (argv: ReadonlyArray<string>) => {
       const done = await run(profile, argv)
       if (done.exit !== 0) throw new Error(done.stderr.trim().split("\n").pop() || `sbx ${argv.join(" ")} ended with exit ${done.exit}`)

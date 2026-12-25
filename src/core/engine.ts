@@ -40,7 +40,7 @@ import { account, finishing, makeSharing, mcpServersFor, me, sandboxVisibleToCur
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Patch, Sandbox, Store } from "./state.ts"
 import { MAX_TAGS, RESERVED_SYSTEM_TAGS, tagsOf, type Tags } from "./tags.ts"
-import { readUpkeep } from "./upkeep.ts"
+import { readUpkeep, upkeepFinding } from "./upkeep.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
 import { guest } from "../plugins/guest/index.ts"
@@ -3144,12 +3144,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       if (profile.state && served()) {
         for (const plugin of plugins.filter((p) => p.upkeep)) {
           const last = yield* Effect.promise(() => readUpkeep(profile.state!, profile.name, plugin.id))
-          const at = last?.last === undefined ? "not yet done" : `last done ${duration((Date.now() / 1000 - last.last) * 1000)} ago`
-          findings.push(
-            last?.error
-              ? { level: "fix", label: `${plugin.id}: its upkeep (${plugin.upkeep!.cron}, UTC) failed ${duration((Date.now() / 1000 - (last.last ?? 0)) * 1000)} ago`, fix: last.error }
-              : { level: "ok", label: `${plugin.id}: its upkeep (${plugin.upkeep!.cron}, UTC), ${at}` },
-          )
+          const { said, fix } = upkeepFinding(last, Date.now() / 1000)
+          const label = `${plugin.id}: its upkeep (${plugin.upkeep!.cron}, UTC), ${said}`
+          findings.push(fix ? { level: "fix", label, fix } : { level: "ok", label })
         }
       }
       if (!plugins.some((p) => p.id === "sleep")) {
