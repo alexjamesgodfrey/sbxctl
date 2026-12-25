@@ -16,6 +16,7 @@
 import { allEntries, indexKey, itemPrefix, part, readIndex, writeIndex, type Entry, type KnowledgeStore } from "../core/knowledge.ts"
 import { currentRequestContext } from "../core/context.ts"
 import { normalizeRepoKey, openSessionSearchStore, type SessionSearchStore } from "./sql.ts"
+import { readAhead } from "../core/read-ahead.ts"
 
 const FOLDER = "sessions"
 /** A transcript longer than this is cut, in every store. */
@@ -130,6 +131,9 @@ export const sameTime = (when: string) => {
 
 // ---------------------------------------------------------------- the knowledge store
 
+/** A search of the knowledge store: how many transcripts it reads at once, and how many characters of them it holds. */
+const SEARCH = { atOnce: 16, room: 2 * MAX_TRANSCRIPT_CHARS }
+
 /**
  * The knowledge store's layout: one index per (repo, person, sandbox), transcripts beside it.
  * Not scoped by profile: a knowledge store holds what every profile that uses it put there.
@@ -232,8 +236,12 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
     search: async (query, filter) => {
       const words = query.toLowerCase().split(/\s+/).filter(Boolean)
       const found: SessionHit[] = []
-      for (const e of await chosen(filter)) {
-        const body = (await store.get(e.bodyKey)) ?? ""
+      const entries = await chosen(filter)
+      // One whose length its index doesn't say is taken for the longest there is.
+      const chars = (e: Entry) => (Number(e.extra?.chars) > 0 ? Math.min(Number(e.extra!.chars), SEARCH.room) : MAX_TRANSCRIPT_CHARS)
+      const bodies = readAhead(entries, async (e) => (await store.get(e.bodyKey)) ?? "", chars, SEARCH)
+      for (const e of entries) {
+        const body = (await bodies.next()).value ?? ""
         const all = `${e.title}\n${body}`.toLowerCase()
         if (!words.every((w) => all.includes(w))) continue
         const hit = body.toLowerCase().indexOf(words[0]!)
