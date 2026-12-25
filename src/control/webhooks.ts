@@ -35,6 +35,10 @@ import type { WebhookVerdict, WebhookVerifier } from "../core/plugin.ts"
 export const MAX_WEBHOOK_BYTES = 256 * 1024
 /** Requests waiting for one webhook: more are refused (429), and the service sends them again. */
 const MAX_WAITING = 100
+/** What a webhook does in any hour, unless it says otherwise: whoever can have the service send can wake a sandbox, which is billed. */
+export const DEFAULT_PER_HOUR = 60
+export const MAX_PER_HOUR = 10_000
+const HOUR_MS = 3_600_000
 /** What is kept of the requests that are over, for each webhook. */
 const KEEP = 200
 const KEEP_MS = 14 * 86_400_000
@@ -68,6 +72,8 @@ export interface Webhook {
   readonly sandbox: string
   readonly command: string
   readonly timeoutMinutes: number
+  /** How many requests it acts on in any hour; 0: no limit. */
+  readonly perHour: number
   /** Which verifier checks what arrives (WebhookVerifier.id). */
   readonly verify: string
   readonly header: string
@@ -98,6 +104,7 @@ interface DeliveryRow {
   readonly next: number
   readonly received: number
   readonly ended: number
+  readonly test: number
 }
 
 const sealKey = (signingKey: string) => Buffer.from(hkdfSync("sha256", signingKey, "", "sbx webhook secrets", 32))
@@ -142,7 +149,7 @@ export const deliveryReport = (row: DeliveryRow) => ({
   id: row.id,
   event: row.event || null,
   // Sent by `sbx webhook test`, and not by the service.
-  ...(row.key.startsWith("test-") ? { test: true } : {}),
+  ...(row.test ? { test: true } : {}),
   status: row.status,
   error: row.error,
   ...(row.output ? { output: row.output } : {}),
@@ -151,7 +158,7 @@ export const deliveryReport = (row: DeliveryRow) => ({
   endedAt: row.ended ? iso(row.ended) : null,
 })
 
-export type WebhookChange = Partial<Pick<Webhook, "action" | "sandbox" | "command" | "timeoutMinutes" | "verify" | "header" | "events" | "enabled">> & { readonly secret?: string }
+export type WebhookChange = Partial<Pick<Webhook, "action" | "sandbox" | "command" | "timeoutMinutes" | "perHour" | "verify" | "header" | "events" | "enabled">> & { readonly secret?: string }
 
 export const webhooksPath = () => envOf(WEBHOOKS_DB) || join(STATE_DIR, "webhooks.sqlite")
 
@@ -174,22 +181,45 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
       output TEXT NOT NULL DEFAULT '', run TEXT, payload TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next INTEGER NOT NULL DEFAULT 0,
       received INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, UNIQUE(hook,key)
     );
+    CREATE TABLE IF NOT EXISTS acted (hook TEXT NOT NULL, at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS actedAt ON acted(hook,at);
     CREATE INDEX IF NOT EXISTS waiting ON deliveries(status,received);
     CREATE INDEX IF NOT EXISTS history ON deliveries(hook,received);`)
+
+  // Columns since the first version. One process adds them while another opens the same file: each looks under the lock.
+  db.transaction(() => {
+    for (const [table, column, kind] of [["hooks", "perHour", `INTEGER NOT NULL DEFAULT ${DEFAULT_PER_HOUR}`], ["deliveries", "test", "INTEGER NOT NULL DEFAULT 0"]] as const) {
+      if (!db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some((one) => one.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${kind}`)
+    }
+  }).immediate()
 
   const rowBy = (id: string) => db.query<HookRow, [string]>("SELECT * FROM hooks WHERE id=?").get(id)
   const rowNamed = (profile: string, name: string) => db.query<HookRow, [string, string]>("SELECT * FROM hooks WHERE profile=? AND name=?").get(profile, name)
   const delivery = (id: string) => db.query<DeliveryRow, [string]>("SELECT * FROM deliveries WHERE id=?").get(id)
 
   /** Write down a request to act on. The same one again is the one that is there, unless that failed or was passed over: then it is acted on anew. */
-  const accept = (hook: Webhook, key: string, event: string, payload: string): { readonly id: string; readonly status: DeliveryStatus; readonly duplicate: boolean } | "full" =>
+  const accept = (
+    hook: Webhook,
+    key: string,
+    event: string,
+    payload: string,
+    test = false,
+  ): { readonly id: string; readonly status: DeliveryStatus; readonly duplicate: boolean } | { readonly refused: string; readonly retryAfter: number } =>
     db.transaction(() => {
       const prior = db.query<DeliveryRow, [string, string]>("SELECT * FROM deliveries WHERE hook=? AND key=?").get(hook.id, key)
       if (prior && prior.status !== "failed" && prior.status !== "ignored") return { id: prior.id, status: prior.status, duplicate: true }
-      if (db.query("SELECT 1 FROM deliveries WHERE hook=? AND status='queued' LIMIT 1 OFFSET ?").get(hook.id, MAX_WAITING - 1)) return "full"
+      if (db.query("SELECT 1 FROM deliveries WHERE hook=? AND status='queued' LIMIT 1 OFFSET ?").get(hook.id, MAX_WAITING - 1)) return { refused: `${MAX_WAITING} requests are waiting for this webhook already`, retryAfter: 60 }
+      // What the webhook's own person tries is neither held back nor counted.
+      if (hook.perHour && !test) {
+        db.run("DELETE FROM acted WHERE hook=? AND at<=?", [hook.id, now() - HOUR_MS])
+        // The one that has to be an hour old before there is room again.
+        const oldest = db.query<{ at: number }, [string, number]>("SELECT at FROM acted WHERE hook=? ORDER BY at DESC LIMIT 1 OFFSET ?").get(hook.id, hook.perHour - 1)
+        if (oldest) return { refused: `it acts on ${hook.perHour} requests in an hour, and has`, retryAfter: Math.max(1, Math.ceil((oldest.at + HOUR_MS - now()) / 1000)) }
+        db.run("INSERT INTO acted(hook,at) VALUES(?,?)", [hook.id, now()])
+      }
       if (prior) db.run("DELETE FROM deliveries WHERE id=?", [prior.id])
       const id = randomUUID()
-      db.run("INSERT INTO deliveries(id,hook,key,event,status,payload,received) VALUES(?,?,?,?,'queued',?,?)", [id, hook.id, key, event, payload, now()])
+      db.run("INSERT INTO deliveries(id,hook,key,event,status,payload,received,test) VALUES(?,?,?,?,'queued',?,?,?)", [id, hook.id, key, event, payload, now(), test ? 1 : 0])
       return { id, status: "queued" as const, duplicate: false }
     }).immediate()
 
@@ -210,9 +240,9 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
       const id = randomBytes(24).toString("base64url")
       const at = now()
       db.run(
-        `INSERT INTO hooks(id,profile,name,person,email,subject,action,sandbox,command,timeoutMinutes,verify,header,events,secret,enabled,created,updated)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [id, hook.profile, hook.name, hook.person, hook.email, hook.subject, hook.action, hook.sandbox, hook.command, hook.timeoutMinutes, hook.verify, hook.header, JSON.stringify(hook.events), seal(secret, signingKey(), id), hook.enabled ? 1 : 0, at, at],
+        `INSERT INTO hooks(id,profile,name,person,email,subject,action,sandbox,command,timeoutMinutes,perHour,verify,header,events,secret,enabled,created,updated)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [id, hook.profile, hook.name, hook.person, hook.email, hook.subject, hook.action, hook.sandbox, hook.command, hook.timeoutMinutes, hook.perHour, hook.verify, hook.header, JSON.stringify(hook.events), seal(secret, signingKey(), id), hook.enabled ? 1 : 0, at, at],
       )
       return hookOf(rowBy(id)!)
     },
@@ -229,12 +259,14 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
     remove: (id: string) =>
       db.transaction(() => {
         db.run("DELETE FROM deliveries WHERE hook=?", [id])
+        db.run("DELETE FROM acted WHERE hook=?", [id])
         db.run("DELETE FROM hooks WHERE id=?", [id])
       })(),
     /** A profile's webhooks go with it, or take its new name. */
     removeProfile: (profile: string) =>
       db.transaction(() => {
         db.run("DELETE FROM deliveries WHERE hook IN (SELECT id FROM hooks WHERE profile=?)", [profile])
+        db.run("DELETE FROM acted WHERE hook IN (SELECT id FROM hooks WHERE profile=?)", [profile])
         return db.run("DELETE FROM hooks WHERE profile=?", [profile]).changes
       })(),
     renameProfile: (from: string, to: string) => db.run("UPDATE hooks SET profile=? WHERE profile=?", [to, from]).changes,
@@ -243,8 +275,8 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
     countOf: (person: string) => db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM hooks WHERE person=?").get(person)!.n,
     refused: (id: string, why: string) => db.run("UPDATE hooks SET refusedAt=?,refusedWhy=? WHERE id=?", [now(), why, id]),
     accept,
-    ignore: (hook: Webhook, key: string, event: string, why: string) => {
-      db.run("INSERT OR IGNORE INTO deliveries(id,hook,key,event,status,error,payload,received,ended) VALUES(?,?,?,?,'ignored',?,'',?,?)", [randomUUID(), hook.id, key, event, why, now(), now()])
+    ignore: (hook: Webhook, key: string, event: string, why: string, test: boolean) => {
+      db.run("INSERT OR IGNORE INTO deliveries(id,hook,key,event,status,error,payload,received,ended,test) VALUES(?,?,?,?,'ignored',?,'',?,?,?)", [randomUUID(), hook.id, key, event, why, now(), now(), test ? 1 : 0])
       prune(hook.id)
     },
     delivery,
@@ -264,6 +296,7 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
         sandbox: hook.sandbox || null,
         command: hook.command || null,
         timeoutMinutes: hook.command ? hook.timeoutMinutes : null,
+        perHour: hook.perHour || null,
         verify: hook.verify,
         header: hook.header || null,
         events: hook.events,
@@ -339,7 +372,8 @@ export const receiveWebhook = async (
   verifiers: (profile: string) => ReadonlyArray<WebhookVerifier> | undefined,
   say: (line: string) => void,
   accepted: () => void,
-  now: () => number = Date.now,
+  /** `test`: from `sbx webhook test`, which alone can say so. */
+  { test = false, now = Date.now }: { readonly test?: boolean; readonly now?: () => number } = {},
 ): Promise<Response> => {
   if (request.method !== "POST") return answer(405, { error: "a webhook takes POST only" })
   const hook = hooks?.byId(id)
@@ -382,15 +416,18 @@ export const receiveWebhook = async (
     const known = Object.keys(verifier.events ?? {}).filter((one) => wants([one], event)).sort((a, b) => b.length - a.length)[0]
     const name = known ?? event
     const why = `${event ? `${event} arrived` : "it named no event"}, and this webhook takes only ${hook.events.join(", ")}${event ? `. If that is the one it is for: \`sbx webhook change ${hook.name} --event ${name}\`, with an --event for each other it is to keep${known ? ` (${known}: ${verifier.events![known]})` : ""}` : ""}`
-    hooks.ignore(hook, key, event, why)
+    hooks.ignore(hook, key, event, why, test)
     return answer(200, { status: "ignored", event: event || null, why })
   }
   const headers: Record<string, string> = {}
   request.headers.forEach((value, name) => {
     if (!WITHHELD.test(name) && name !== hook.header.toLowerCase()) headers[name] = value
   })
-  const kept = hooks.accept(hook, key, event, JSON.stringify(inputFor(hook, key, event, now(), headers, body)))
-  if (kept === "full") return Response.json({ error: `${MAX_WAITING} requests are waiting for this webhook already: send it again later` }, { status: 429, headers: { "retry-after": "60" } })
+  const kept = hooks.accept(hook, key, event, JSON.stringify(inputFor(hook, key, event, now(), headers, body)), test)
+  if ("refused" in kept) {
+    hooks.refused(hook.id, `${kept.refused}. What was sent then was not done${/in an hour/.test(kept.refused) ? `: \`sbx webhook change ${hook.name} --per-hour N\` raises that, and every one of them is billed` : ""}`)
+    return Response.json({ error: `${kept.refused}: send it again later` }, { status: 429, headers: { "retry-after": String(kept.retryAfter), "cache-control": "no-store" } })
+  }
   if (!kept.duplicate) accepted()
   return answer(kept.duplicate ? 200 : 202, { delivery: kept.id, status: kept.status, ...(kept.duplicate ? { duplicate: true } : {}) })
 }

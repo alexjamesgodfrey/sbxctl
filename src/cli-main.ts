@@ -3472,7 +3472,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return runWebhookCommand({
         verifiers: webhookVerifiersOf(root.profile(profileName).plugins),
         ...(root.describe ? {} : { code: root.path }),
-        receive: async (hooks, id, request) => (await import("./control/webhooks.ts")).receiveWebhook(hooks, id, request, () => webhookVerifiersOf(root.profile(profileName).plugins), say, () => {}),
+        receive: async (hooks, id, request) => (await import("./control/webhooks.ts")).receiveWebhook(hooks, id, request, () => webhookVerifiersOf(root.profile(profileName).plugins), say, () => {}, { test: true }),
         prog,
         profile: profileName,
         rest,

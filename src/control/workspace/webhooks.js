@@ -51,7 +51,7 @@ export async function webhooks(el, ctx, refresh) {
       <div class="who"><div class="row"><strong>${esc(hook.name)}</strong><a class="badge" href="#config/${encodeURIComponent(hook.profile)}">${esc(hook.profile)}</a>${hook.enabled ? "" : '<span class="badge">Paused</span>'}${names.includes(hook.profile) ? "" : '<span class="badge">Off in this profile</span>'}</div>
         <div>${does(hook)}</div>
         <div class="row hook-url"><code>${esc(hook.url)}</code><button class="btn btn-ghost" data-do="copy" data-i="${i}" aria-label="Copy the address of ${esc(hook.name)}" title="Copy address">${icon("copy")}</button></div>
-        <div class="muted">${esc(service(hook.profile, hook.verify)?.name ?? hook.verify)} · ${hook.events.length ? esc(hook.events.join(", ")) : "every event"}${hook.owner ? ` · by ${esc(hook.owner)}` : ""}</div>
+        <div class="muted">${esc(service(hook.profile, hook.verify)?.name ?? hook.verify)} · ${hook.events.length ? esc(hook.events.join(", ")) : "every event"} · ${hook.perHour ? `${hook.perHour} an hour at most` : "no limit"}${hook.owner ? ` · by ${esc(hook.owner)}` : ""}</div>
         ${last ? `<div class="row muted">${status(last)}${esc(last.event ?? "")} ${esc(date(last.receivedAt))}</div>${last.error ? `<div class="muted">${esc(last.error)}</div>` : ""}` : '<div class="muted">Nothing has arrived yet</div>'}
         ${refused ? `<div class="callout warn">Refused ${esc(date(refused.at))}: ${esc(refused.why)}</div>` : ""}</div>
       <div class="row person-actions"><button class="btn" data-do="deliveries" data-i="${i}">Deliveries</button>
@@ -131,6 +131,7 @@ export async function webhooks(el, ctx, refresh) {
       <label>Sent by<select class="select" name="verify"></select></label>
       <label data-header>Header (optional)<input class="input" name="header" pattern="[A-Za-z0-9\\-]{1,100}" value="${esc(hook?.header)}" placeholder="X-Signature"></label>
       <label>Events (optional)<input class="input" name="events" value="${esc(hook?.events.join(", "))}" placeholder="push, pull_request.opened"></label>
+      <label>At most in an hour (0: no limit)<input class="input" name="perHour" type="number" min="0" max="10000" required value="${hook ? (hook.perHour ?? 0) : 60}"></label>
       <label>${hook ? "New secret (optional)" : "Secret (optional)"}<input class="input" name="secret" type="password" minlength="16" maxlength="512" autocomplete="off" placeholder="${hook ? "Leave empty to keep the one it has" : "Leave empty to have one made"}"></label>
       <p class="muted" id="hook-note"></p>`,
       hook ? "Save" : "Add webhook",
@@ -144,6 +145,7 @@ export async function webhooks(el, ctx, refresh) {
           ...(wake ? { wake: data.get("sandbox").trim() } : { run: true }),
           ...(wake && command ? { command } : hook?.command && wake ? { noCommand: true } : {}),
           verify: data.get("verify"),
+          perHour: Number(data.get("perHour")),
           ...(form.elements.header.disabled ? {} : { header }),
           ...(events.length ? { event: events } : hook ? { anyEvent: true } : {}),
           ...(secret ? { secret } : hook && hook.verify !== data.get("verify") ? { newSecret: true } : {}),

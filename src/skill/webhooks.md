@@ -34,6 +34,8 @@ it works. `webhook.warning` is there when a service could not reach the address:
 - Longer than a line: put a script in the sandbox (`sbx run api --stdin -- 'cat > /usr/local/bin/on-pr; chmod
   755 /usr/local/bin/on-pr' < on-pr`) and name it. It stays through sleep, except with `sandbox.fresh`.
 - One sandbox does one at a time, in order; 100 may wait. The same delivery sent twice is done once.
+- It acts on 60 requests in any hour, or `--per-hour N` (0: no limit). More are refused, and GitHub, for one,
+  does not send them again: ask how many the person expects when it may be more (every push of a big repo).
 - Without `--command` it only wakes the sandbox. With `--run` in place of `--wake`, each starts a run of the
   profile's `[endpoint]` in a new sandbox (`sbx skill show schedules`): what it takes in is limited to
   `endpoint.max_input_bytes`, 32 KiB unless set, which a GitHub pull request can pass.
@@ -61,7 +63,8 @@ For `token` and `hmac` the event is the header `X-Event`, else the body's `event
 
 - `deliveries[0]`: `ignored` is an event it does not take, with the command that takes it in `error`;
   `failed` has why, and what the command printed in `output`; none at all: nothing passed the check.
-- `lastRefused`: a request that was not shown to be the service's. Most often the secret differs:
+- `lastRefused`: a request that was not taken. Past the hour's limit, it says so (`--per-hour`). Else it was
+  not shown to be the service's, most often as the secret differs:
   `sbx webhook change NAME --new-secret`, and the person pastes the new one at the service. When a later
   delivery that is no `test` passed, the secret is right, and that one request was someone else's.
 - `webhook.warning` in `sbx webhook ls --json`: the service can't reach the address at all.
@@ -101,4 +104,4 @@ mv "$out" "/root/triage/$id.md"
 
 The agent still reads its own settings and hooks in `$HOME`: keep nothing there that acts by itself. Its
 result is still words from outside: show it to people, and don't have another agent act on it. Every
-issue wakes the sandbox and calls the model, and there is no limit but the 100 that may wait: say so.
+issue wakes the sandbox and calls the model: set `--per-hour` to what the person would pay for on a bad day.
