@@ -891,6 +891,46 @@ describe("KV round-trip optimizations", () => {
     expect(JSON.parse(provider.registry.get("lock/txbox")!).id).toBe("thief")
   })
 
+  test("a sandbox removed while the list is being read stays removed, and one changed keeps its change", async () => {
+    for (const single of [false, true]) {
+      const prev = process.env.SBX_STATE_SINGLE_WRITER
+      if (single) process.env.SBX_STATE_SINGLE_WRITER = "1"
+      try {
+        const provider = fakeProvider()
+        const state0 = provider.state
+        // The list as a slow read gives it: what was there when it was asked for.
+        let during: (() => Promise<void>) | undefined
+        const slow: StateProvider = {
+          ...state0,
+          list: async (prefix) => {
+            const listed = await state0.list(prefix)
+            const work = during
+            during = undefined
+            await work?.()
+            return listed
+          },
+        }
+        const ada = await person("ada", { ...provider, state: slow })
+        await ada.does((e) => e.up("gone"))
+        await ada.does((e) => e.up("kept"))
+        during = async () => {
+          await ada.does((e) => e.rm("gone", { force: true }))
+          await ada.does((e) => e.sleep("kept"))
+        }
+        await ada.does((e) => e.sync)
+        expect(during).toBeUndefined()
+        expect(ada.store.get("gone")).toBeNull()
+        expect(ada.store.get("kept")!.status).toBe("asleep")
+        // And it is not put back for everyone by the next look.
+        await ada.does((e) => e.sync)
+        expect(provider.registry.has("sandbox/gone")).toBe(false)
+      } finally {
+        if (prev === undefined) delete process.env.SBX_STATE_SINGLE_WRITER
+        else process.env.SBX_STATE_SINGLE_WRITER = prev
+      }
+    }
+  })
+
   test("SBX_STATE_SINGLE_WRITER=1 hydrates cold store once, skips lock & per-op refresh RTTs, and enforces in-memory mutual exclusion", async () => {
     const provider = account()
     const preSeeded = await person("alice", provider)
