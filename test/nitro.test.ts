@@ -3723,8 +3723,11 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       expect(pfOpened).toBe(1)
       expect(pfClosed).toBe(1)
       expect(pfReceived).toHaveLength(2)
-      const u = new URL(pfReceived[0]!.path, "http://127.0.0.1:8081")
-      const oh = createHash("sha256").update(pfReceived[0]!.body.url, "utf8").digest("hex")
+      // The two are sent at once, so either may arrive first.
+      const base = pfReceived.find((r) => r.path.startsWith("/warm/snapshots/eks-pf-base.tar.zst?"))!
+      expect(pfReceived.some((r) => r.path.startsWith("/warm/snapshots/eks-pf-docker.tar.zst?"))).toBe(true)
+      const u = new URL(base.path, "http://127.0.0.1:8081")
+      const oh = createHash("sha256").update(base.body.url, "utf8").digest("hex")
       expect(u.searchParams.get("sig")).toBe(createHmac("sha256", h.shared.blobCacheKey).update(`WARM:pin\nsnapshots/eks-pf-base.tar.zst\n${oh}\n${u.searchParams.get("exp") ?? ""}`, "utf8").digest("hex"))
     } finally {
       pfServer.stop(true)
