@@ -2699,8 +2699,8 @@ sbx up job-1                              # takes one slot's place, in about the
 sbx reserve rm ID                         # let it go before its time (--all: every one you made)
 ```
 
-A slot is a pod that asks for what one sandbox and the pods next to it ask for, runs the profile's
-image and does nothing, at a priority below every sandbox's. So the cluster ends a slot to make
+A slot is a pod that asks for what one sandbox and any pods of its own next to it ask for (custom
+sidecars, the proxy of an `[egress] allow` list), runs the profile's image and does nothing, at a priority below every sandbox's. So the cluster ends a slot to make
 room for a sandbox, whoever makes that sandbox, and `sbx up` does nothing different. Held room
 costs what its nodes cost, which is why it always has an end (`--ttl`, 30 minutes unless said, 12
 hours at most): the cluster ends a slot at its time whether or not your machine is still there.
