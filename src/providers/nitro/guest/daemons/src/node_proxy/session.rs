@@ -21,6 +21,7 @@ use crate::node_proxy::exchange::{Exchanges, RawExchange};
 use crate::node_proxy::store::{RawStore, StoreSecrets};
 use crate::node_proxy::config::{has_ctl_or_crlf, is_aws_host, is_safe_person_key, NodeProxyConfig, DEFAULT_TTL_SECONDS, MAX_TTL_SECONDS};
 use crate::node_proxy::gateway::AgentConnPool;
+use crate::node_proxy::keep::{MAX_KEPT, MAX_KEPT_PER_SESSION};
 use crate::node_proxy::aws_maker::MakerRole;
 use crate::node_proxy::sigv4::SandboxAwsCredentials;
 
@@ -248,6 +249,8 @@ pub struct ProxySession {
     pub raw_spec: RwLock<Value>,
     pub edge: Option<EdgeConfig>,
     pub egress_routes: HashMap<String, Vec<(String, String)>>,
+    /// Places for this sandbox's connections that keep theirs to the origin (keep.rs).
+    pub keep_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProxySession {
@@ -295,6 +298,7 @@ impl ProxySession {
         Ok(Self {
             session_id: session_id.into(), pod_name, pod_uid, pod_ip, expires_at,
             created_mono: (!restored).then(Instant::now), raw_spec: RwLock::new(raw_spec), edge, egress_routes,
+            keep_sem: Arc::new(tokio::sync::Semaphore::new(MAX_KEPT_PER_SESSION)),
         })
     }
 
@@ -372,6 +376,8 @@ pub struct NodeProxyState {
     session_locks: SessionLockTable,
     manifest_lock: Mutex<ManifestState>,
     pub sigv4_buf_sem: Arc<tokio::sync::Semaphore>,
+    /// And the whole node's.
+    pub keep_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl NodeProxyState {
@@ -385,6 +391,7 @@ impl NodeProxyState {
             session_locks: SessionLockTable::new(),
             manifest_lock: Mutex::new(ManifestState { epoch: random_hex(12), ready: false }),
             sigv4_buf_sem: Arc::new(tokio::sync::Semaphore::new(128 * 1024 * 1024)),
+            keep_sem: Arc::new(tokio::sync::Semaphore::new(MAX_KEPT)),
         })
     }
 
@@ -583,6 +590,16 @@ impl NodeProxyState {
     pub fn is_session_still_active(&self, sess: &Arc<ProxySession>) -> bool {
         self.sessions.read().unwrap().by_id.get(&sess.session_id)
             .is_some_and(|cur| Arc::ptr_eq(cur, sess) && !sess.is_expired(now_unix_secs()))
+    }
+
+    /// The session that took this one's place (updated: a rule, a credential), for a connection of
+    /// the same pod that stays open: what a new connection would get. None when there is none, or
+    /// when it is another sandbox's or has another CA.
+    pub fn successor(&self, old: &ProxySession) -> Option<Arc<ProxySession>> {
+        let ca = |s: &ProxySession| s.edge.as_ref().map(|e| (e.ca_fp.clone(), e.ca_cert_pem.clone()));
+        self.lookup_by_ip(&old.pod_ip).filter(|new| {
+            new.session_id == old.session_id && new.pod_uid == old.pod_uid && new.pod_name == old.pod_name && ca(new) == ca(old)
+        })
     }
 
     pub fn active_count(&self) -> usize {

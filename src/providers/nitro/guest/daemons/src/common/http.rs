@@ -1016,11 +1016,13 @@ pub async fn copy_exactly<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// `trailers` is set when some came after the last chunk.
 pub async fn copy_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     writer: &mut W,
     timeout: Option<Duration>,
+    trailers: &mut bool,
 ) -> Result<(), String> {
     let io_to = timeout.unwrap_or(Duration::from_secs(600));
     loop {
@@ -1043,6 +1045,7 @@ pub async fn copy_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     return Ok(());
                 }
                 validate_chunk_trailer_line(&tr)?;
+                *trailers = true;
                 writer.write_all(&tr).await.map_err(|e| format!("write error: {e}"))?;
             }
             return Err("too many chunk trailers".into());
@@ -1063,6 +1066,17 @@ pub async fn read_non100_response_head<R: AsyncRead + Unpin>(
     max_head_bytes: usize,
     head_timeout: Option<Duration>,
 ) -> Result<Option<ParsedHttpResponse>, String> {
+    read_response_head_noting(up_reader, up_buf, max_head_bytes, head_timeout, &mut false).await
+}
+
+/// `read_non100_response_head`, which also says whether it passed over a 1xx answer.
+pub async fn read_response_head_noting<R: AsyncRead + Unpin>(
+    up_reader: &mut R,
+    up_buf: &mut Vec<u8>,
+    max_head_bytes: usize,
+    head_timeout: Option<Duration>,
+    interim: &mut bool,
+) -> Result<Option<ParsedHttpResponse>, String> {
     loop {
         let head_end = read_http_head_bytes(up_reader, up_buf, max_head_bytes, head_timeout).await?;
         if head_end == 0 {
@@ -1073,6 +1087,7 @@ pub async fn read_non100_response_head<R: AsyncRead + Unpin>(
         if !(100..200).contains(&resp.status) || resp.status == 101 {
             return Ok(Some(resp));
         }
+        *interim = true;
     }
 }
 
@@ -1084,6 +1099,21 @@ pub async fn stream_parsed_http_response<R: AsyncRead + Unpin, W: AsyncWrite + U
     up_buf: &mut Vec<u8>,
     client_writer: &mut W,
     body_timeout: Option<Duration>,
+) -> Result<(bool, bool), String> {
+    stream_response_noting(method, parsed, extra_headers, up_reader, up_buf, client_writer, body_timeout, &mut false).await
+}
+
+/// `stream_parsed_http_response`, which also says whether trailers came after the body.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_response_noting<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    method: &str,
+    parsed: &ParsedHttpResponse,
+    extra_headers: &[(&str, &str)],
+    up_reader: &mut R,
+    up_buf: &mut Vec<u8>,
+    client_writer: &mut W,
+    body_timeout: Option<Duration>,
+    trailers: &mut bool,
 ) -> Result<(bool, bool), String> {
     let mut drop_headers: HashSet<String> = GATEWAY_HOP_BY_HOP_HEADERS.iter().map(|s| (*s).to_string()).collect();
     drop_headers.extend(connection_nominated_headers(&parsed.headers));
@@ -1127,7 +1157,7 @@ pub async fn stream_parsed_http_response<R: AsyncRead + Unpin, W: AsyncWrite + U
         return Ok((keep_alive, keep_alive && up_buf.is_empty()));
     }
     if is_chunked {
-        copy_chunked(up_reader, up_buf, client_writer, body_timeout).await?;
+        copy_chunked(up_reader, up_buf, client_writer, body_timeout, trailers).await?;
         return Ok((keep_alive, keep_alive && up_buf.is_empty()));
     }
     if let Some(n) = cl_len {
