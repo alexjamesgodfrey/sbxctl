@@ -1,8 +1,8 @@
 /**
- * One object of the S3 knowledge store, asked for from this process, so that reading an index
- * doesn't wait for a copy of the whole bucket. It only ever answers what it is sure of. Whatever
- * else happens (a refusal, another region, a proxy's page, a wrong clock, a body cut short, no
- * sign-in) is `undefined`: the `aws` CLI is asked instead, and what it says is what people see.
+ * One object of the S3 knowledge store, read or written from this process, so that reading an
+ * index doesn't wait for a copy of the whole bucket, nor each write for the `aws` CLI to start.
+ * It only ever answers what it is sure of. Whatever else happens (a refusal, another region, a
+ * proxy's page, a wrong clock, a body cut short, no sign-in) is `undefined`, or false for a write: the `aws` CLI is asked instead, and what it says is what people see.
  */
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
@@ -25,6 +25,11 @@ export interface S3RequestsOptions {
 
 /** How long a request may take before the CLI is asked instead. */
 const TIMEOUT_MS = 10_000
+/** For a write it is longer, and more by its size: the slowest upload that is waited for, in bytes a second. */
+const WRITE_TIMEOUT_MS = 30_000
+const SLOWEST = 50_000
+/** The largest object written from here, in bytes. */
+export const LARGEST = 5_000_000
 
 const ENV_OF_THE_CLI = ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT"]
 const CONFIG_OF_THE_CLI = /^\s*(endpoint_url|services|ca_bundle|use_fips_endpoint|use_dualstack_endpoint|use_accelerate_endpoint|addressing_style|signature_version)\s*=/m
@@ -55,21 +60,28 @@ export const needsCli = (bucket: string, region: string): boolean => {
 /** The keys the layout makes (`part`, core/knowledge.ts). Any other is the CLI's to spell. */
 export const isPlainKey = (key: string): boolean => /^v1(\/[A-Za-z0-9_@:+-][A-Za-z0-9._@:+-]*)+$/.test(key)
 
-const md5 = (body: Uint8Array) => createHash("md5").update(body).digest("hex")
+const md5 = (body: Uint8Array | string) => createHash("md5").update(body).digest("hex")
+/** Whether an ETag, where it is a body's MD5, is this one's. It isn't for an object put in parts or encrypted with a key of KMS. */
+const isOf = (headers: Headers, body: Uint8Array | string): boolean => {
+  const etag = (headers.get("etag") ?? "").replace(/"/g, "")
+  const plain = /^[0-9a-f]{32}$/.test(etag) && /^(AES256)?$/.test(headers.get("x-amz-server-side-encryption") ?? "") && !headers.has("x-amz-server-side-encryption-customer-algorithm")
+  return !plain || md5(body) === etag
+}
 
 export const s3Requests = (options: S3RequestsOptions) => {
   const { bucket, region, profile } = options
   const send: S3Fetch = options.fetch ?? ((url, init) => fetch(url, init as RequestInit))
 
-  const once = async (key: string): Promise<{ readonly status: number; readonly headers: Headers; readonly body: Buffer }> => {
+  const once = async (key: string, write?: { readonly body: string; readonly type: string }): Promise<{ readonly status: number; readonly headers: Headers; readonly body: Buffer }> => {
+    const method = write ? "PUT" : "GET"
     const credentials = await exportAwsCredentials(profile, options.run, { allowEnv: !options.run })
     // Every sign spelled out: S3 takes a bare "+" for a space.
     const path = key.split("/").map(rfc3986).join("/")
-    const { url, headers } = signAwsRequest({ method: "GET", url: `https://${bucket}.s3.${region}.amazonaws.com/${path}`, region, service: "s3", credentials })
+    const { url, headers } = signAwsRequest({ method, url: `https://${bucket}.s3.${region}.amazonaws.com/${path}`, region, service: "s3", credentials, ...(write ? { body: write.body, headers: { "content-type": write.type, "content-md5": createHash("md5").update(write.body).digest("base64") } } : {}) })
     const { host: _host, ...sent } = headers
     const ca = readAwsCaBundle()
-    return within(options.timeoutMs ?? TIMEOUT_MS, "S3 did not answer", async (signal) => {
-      const response = await send(url, { method: "GET", headers: { ...sent, "accept-encoding": "identity" }, redirect: "manual", decompress: false, signal, ...(ca ? { tls: { ca } } : {}) })
+    return within(options.timeoutMs ?? (write ? WRITE_TIMEOUT_MS + (write.body.length / SLOWEST) * 1000 : TIMEOUT_MS), "S3 did not answer", async (signal) => {
+      const response = await send(url, { method, ...(write ? { body: write.body } : {}), headers: { ...sent, "accept-encoding": "identity" }, redirect: "manual", decompress: false, signal, ...(ca ? { tls: { ca } } : {}) })
       return { status: response.status, headers: response.headers, body: Buffer.from(await response.arrayBuffer()) }
     })
   }
@@ -84,10 +96,7 @@ export const s3Requests = (options: S3RequestsOptions) => {
           if (!headers.get("x-amz-request-id")) return undefined
           if (status === 200) {
             if (Number(headers.get("content-length") ?? NaN) !== body.byteLength) return undefined
-            const etag = (headers.get("etag") ?? "").replace(/"/g, "")
-            // The ETag is the body's MD5, but for an object put in parts or encrypted with a key of KMS.
-            const plain = /^[0-9a-f]{32}$/.test(etag) && /^(AES256)?$/.test(headers.get("x-amz-server-side-encryption") ?? "") && !headers.has("x-amz-server-side-encryption-customer-algorithm")
-            return !plain || md5(body) === etag ? body.toString("utf8") : undefined
+            return isOf(headers, body) ? body.toString("utf8") : undefined
           }
           if (status === 404 && body.toString("utf8").includes("<Code>NoSuchKey</Code>")) return null
           // Kept credentials that S3 doesn't take (any more) are not for the next command either.
@@ -99,6 +108,25 @@ export const s3Requests = (options: S3RequestsOptions) => {
         await Bun.sleep(100 + Math.random() * 100)
       }
       return undefined
+    },
+    /**
+     * Whether S3 has said that it has the object. After false it may still have it: the CLI then
+     * writes the same object again, whole, as it does by itself when it isn't sure.
+     */
+    put: async (key: string, body: string, type: string): Promise<boolean> => {
+      for (let tries = 1; tries <= 2; tries++) {
+        try {
+          const { status, headers } = await once(key, { body, type })
+          if (!headers.get("x-amz-request-id")) return false
+          if (status === 200) return headers.has("etag") && isOf(headers, body)
+          if ((status === 400 || status === 403) && !options.run) invalidateAwsCredentials(profile)
+          if (status !== 503 && status !== 500) return false
+        } catch {
+          return false
+        }
+        await Bun.sleep(100 + Math.random() * 100)
+      }
+      return false
     },
   }
 }
