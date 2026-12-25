@@ -6,6 +6,7 @@ import { gzipSync } from "node:zlib"
 import type { ImageStep } from "../../core/plugin.ts"
 import nfsCargoLock from "./guest/nfs/Cargo.lock" with { type: "text" }
 import nfsCargoToml from "./guest/nfs/Cargo.toml" with { type: "text" }
+import nfsDockerDeltaRs from "./guest/nfs/src/docker_delta.rs" with { type: "text" }
 import nfsFetcherRs from "./guest/nfs/src/fetcher.rs" with { type: "text" }
 import nfsHelpersRs from "./guest/nfs/src/helpers.rs" with { type: "text" }
 import nfsMainRs from "./guest/nfs/src/main.rs" with { type: "text" }
@@ -66,6 +67,7 @@ const getSbxNfsBuildCommands = (): ReadonlyArray<string> => {
   const tarGzB64 = buildDeterministicTarGzBase64([
     ["Cargo.lock", nfsCargoLock],
     ["Cargo.toml", nfsCargoToml],
+    ["src/docker_delta.rs", nfsDockerDeltaRs],
     ["src/fetcher.rs", nfsFetcherRs],
     ["src/helpers.rs", nfsHelpersRs],
     ["src/main.rs", nfsMainRs],

@@ -4,11 +4,12 @@
 //! tar merge or RAFS virtual rebase, parallel `upper` + `docker` streaming uploads
 //! (with exit-75 `--sync-s3` retry), `/commit`/`/abort`, and timing emission.
 
+use crate::docker_delta;
 use crate::helpers::utc_iso_now;
 use crate::merge;
 use crate::pack::{run_pack_with_sink, url_encode, PackArgs, PackMeta};
 use crate::plan::{
-    compute_plan, disk_free_pct, run_docker_digest, run_plan, DEFAULT_MIN_REBASE_BYTES,
+    compute_plan, disk_free_pct, measure_dir_bytes, run_docker_digest, run_plan, DEFAULT_MIN_REBASE_BYTES,
     DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_RATIO,
 };
 use crate::rafs::CompAlgo;
@@ -350,8 +351,14 @@ async fn upload_tar_part_once(
     src_parent: &Path,
     is_live: bool,
     allow_warn: bool,
+    before: Option<&Path>,
     sync_s3: bool,
 ) -> Result<Option<String>, (i32, String)> {
+    // A compressed archive to send before this one: frames that follow each other are read as one.
+    let before: Box<dyn Read + Send> = match before {
+        Some(p) => Box::new(File::open(p).map_err(|e| (1, format!("open {}: {e}", p.display())))?),
+        None => Box::new(io::empty()),
+    };
     let mut tar_cmd = Command::new("tar");
     if cfg!(target_os = "linux") {
         tar_cmd.args([
@@ -399,7 +406,7 @@ async fn upload_tar_part_once(
 
     let up_args = make_upload_args(url, token_file, snap_id, comp, part, "tar", sync_s3);
     let reader: Arc<Mutex<Box<dyn Read + Send>>> =
-        Arc::new(Mutex::new(Box::new(ChildReader { stdout: comp_stdout })));
+        Arc::new(Mutex::new(Box::new(before.chain(ChildReader { stdout: comp_stdout }))));
     let up_res = run_upload_stream(up_args, reader, None).await;
 
     // Ensure children terminate cleanly if upload aborted early (e.g. exit 75).
@@ -439,12 +446,13 @@ async fn upload_tar_part(
     src_parent: &Path,
     is_live: bool,
     allow_warn: bool,
+    before: Option<&Path>,
 ) -> Result<Option<String>, String> {
-    match upload_tar_part_once(url, token_file, snap_id, comp, part, src_parent, is_live, allow_warn, false).await {
+    match upload_tar_part_once(url, token_file, snap_id, comp, part, src_parent, is_live, allow_warn, before, false).await {
         Ok(k) => Ok(k),
         Err((LOCAL_WRITE_THROUGH_RETRY_EXIT, _)) => {
             eprintln!("sbx: local blob-cache write-through rejected large {part} stream (code=75); retrying sync S3");
-            upload_tar_part_once(url, token_file, snap_id, comp, part, src_parent, is_live, allow_warn, true)
+            upload_tar_part_once(url, token_file, snap_id, comp, part, src_parent, is_live, allow_warn, before, true)
                 .await
                 .map_err(|(_, m)| m)
         }
@@ -728,7 +736,7 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
 
     let meta_path = args.nitro_dir.join("restore-meta.json").to_string_lossy().into_owned();
     let t_plan = Instant::now();
-    let plan = compute_plan(
+    let mut plan = compute_plan(
         &args.disk,
         &meta_path,
         Some(&cow.upper_dir),
@@ -738,6 +746,38 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
         DEFAULT_MIN_REBASE_BYTES,
         DEFAULT_REBASE_RATIO,
     );
+    let comp = pick_compression();
+    let mut docker_delta: Option<docker_delta::Staged> = None;
+    let mut docker_whole = String::new();
+    if plan.kind == "delta" && plan.docker_mode != "none" {
+        let found = if is_live {
+            // The directory is in use, or a copy of it is read: no difference is made of it.
+            if plan.docker_mode == "inherit" && docker_delta::known_to_differ(&args.disk, &args.disk.join("docker")) {
+                docker_delta::Plan::Whole("it changed".into())
+            } else {
+                docker_delta::Plan::Unknown
+            }
+        } else {
+            docker_delta::plan(&args.disk, &cow.docker_dir, &meta_path, compressor_cmd(comp, false))
+        };
+        match found {
+            docker_delta::Plan::Unknown => {}
+            docker_delta::Plan::Same => plan.docker_mode = "inherit",
+            docker_delta::Plan::Changed(staged) => {
+                plan.docker_mode = "inherit";
+                docker_delta = Some(staged);
+            }
+            docker_delta::Plan::Whole(why) => {
+                plan.docker_mode = "new";
+                docker_whole = why;
+            }
+        }
+        if plan.docker_mode == "inherit" {
+            plan.docker_bytes = 0;
+        } else if plan.docker_bytes == 0 {
+            plan.docker_bytes = measure_dir_bytes(&cow.docker_dir, false);
+        }
+    }
     let plan_ms = t_plan.elapsed().as_millis();
 
     if plan.needs_merge {
@@ -773,8 +813,7 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
         }
     }
 
-    let comp = pick_compression();
-    let mut upper_bytes = plan.upper_bytes;
+    let mut upper_bytes = plan.upper_bytes + docker_delta.as_ref().map_or(0, |d| d.unpacked_bytes);
     let mut upper_src = cow.upper_parent.clone();
     let mut rafs_base_dir: Option<PathBuf> = None;
     let mut stage_dir: Option<PathBuf> = None;
@@ -846,7 +885,7 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
             let res = if u_fmt == "rafs" {
                 upload_rafs_part(&u_url, &u_tok, &u_id, &u_src_dir, u_base.as_deref(), is_live, allow_upper_warn).await
             } else {
-                upload_tar_part(&u_url, &u_tok, &u_id, u_comp, "upper", &u_src, is_live, allow_upper_warn)
+                upload_tar_part(&u_url, &u_tok, &u_id, u_comp, "upper", &u_src, is_live, allow_upper_warn, None)
                     .await
                     .map(|k| (k, None))
             };
@@ -861,7 +900,7 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
         );
         let d_jh = tokio::spawn(async move {
             let t0 = Instant::now();
-            let res = upload_tar_part(&d_url, &d_tok, &d_id, d_comp, "docker", &d_parent, is_live, allow_docker_warn).await;
+            let res = upload_tar_part(&d_url, &d_tok, &d_id, d_comp, "docker", &d_parent, is_live, allow_docker_warn, None).await;
             (res, t0.elapsed().as_millis())
         });
         let (u_join, d_join) = tokio::join!(u_jh, d_jh);
@@ -909,6 +948,7 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
                 &upper_src,
                 is_live,
                 allow_upper_warn,
+                docker_delta.as_ref().map(|d| d.archive.as_path()),
             )
             .await
             .map(|k| (k, None))
@@ -929,6 +969,12 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
         }
     }
 
+    let docker_sent = match (&docker_delta, plan.docker_mode) {
+        (Some(d), _) => format!("delta docker_delta_bytes={}", fs::metadata(&d.archive).map_or(0, |m| m.len())),
+        (None, "new") if !docker_whole.is_empty() => format!("new docker_why={}", docker_whole.replace(char::is_whitespace, "_")),
+        (None, mode) => mode.to_string(),
+    };
+    drop(docker_delta);
     if let Some(s) = stage_dir.take() {
         let _ = fs::remove_dir_all(&s);
     }
@@ -1038,7 +1084,7 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
     let commit_ms = t_commit.elapsed().as_millis();
     let total_ms = t_total.elapsed().as_millis();
     crate::emit_timing(&format!(
-        "sbx-timing: phase=snapshot id={} exit={} live={} fs={disk_fs} cow={} cow_ms={} kind={} reason={} comp={comp} sync_ms={sync_ms} plan_ms={plan_ms} merge_ms={merge_ms} upload_upper_ms={upload_upper_ms} upload_docker_ms={upload_docker_ms} commit_ms={commit_ms} total_ms={total_ms}",
+        "sbx-timing: phase=snapshot id={} exit={} live={} fs={disk_fs} cow={} cow_ms={} kind={} reason={} comp={comp} sync_ms={sync_ms} plan_ms={plan_ms} merge_ms={merge_ms} upload_upper_ms={upload_upper_ms} upload_docker_ms={upload_docker_ms} commit_ms={commit_ms} total_ms={total_ms} docker={docker_sent}",
         args.snap_id,
         u8::from(args.is_exit),
         u8::from(is_live),

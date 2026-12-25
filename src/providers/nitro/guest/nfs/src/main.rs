@@ -1,5 +1,6 @@
 //! `sbx-nfs` daemon: RAFS v6 NFSv3 server + UNIX control socket + streaming `pack`.
 
+mod docker_delta;
 mod fetcher;
 mod helpers;
 mod merge;
