@@ -109,6 +109,7 @@ describe("whatever is unexpected goes to the aws CLI, for the rest of the comman
     "a proxy's own 404": () => new Response("<Code>NoSuchKey</Code>", { status: 404 }),
     "a body cut short": () => good("half", { "content-length": "400" }),
     "a body that isn't what was stored": () => good(line, { etag: `"${md5("else")}"` }),
+    "no ETag": () => new Response(line, { headers: { "x-amz-request-id": "R", "content-length": String(line.length) } }),
     "no length": () => new Response(line, { headers: { "x-amz-request-id": "R" } }),
     "no connection": () => Promise.reject(new Error("ECONNREFUSED")),
     "no answer": () => new Promise(() => {}),

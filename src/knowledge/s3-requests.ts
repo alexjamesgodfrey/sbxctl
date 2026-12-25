@@ -65,7 +65,7 @@ const md5 = (body: Uint8Array | string) => createHash("md5").update(body).digest
 const isOf = (headers: Headers, body: Uint8Array | string): boolean => {
   const etag = (headers.get("etag") ?? "").replace(/"/g, "")
   const plain = /^[0-9a-f]{32}$/.test(etag) && /^(AES256)?$/.test(headers.get("x-amz-server-side-encryption") ?? "") && !headers.has("x-amz-server-side-encryption-customer-algorithm")
-  return !plain || md5(body) === etag
+  return etag !== "" && (!plain || md5(body) === etag)
 }
 
 export const s3Requests = (options: S3RequestsOptions) => {
@@ -118,7 +118,7 @@ export const s3Requests = (options: S3RequestsOptions) => {
         try {
           const { status, headers } = await once(key, { body, type })
           if (!headers.get("x-amz-request-id")) return false
-          if (status === 200) return headers.has("etag") && isOf(headers, body)
+          if (status === 200) return isOf(headers, body)
           if ((status === 400 || status === 403) && !options.run) invalidateAwsCredentials(profile)
           if (status !== 503 && status !== 500) return false
         } catch {
