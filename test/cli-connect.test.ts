@@ -37,7 +37,8 @@ describe("sbx _connect provider scope lifetime", () => {
 
     const configTs = `
 import { writeFileSync } from "node:fs"
-import { Effect, Layer } from "effect"
+// By its path: this file is outside the repo, and "effect" there is one Bun downloads (90 MB).
+import { Effect, Layer } from ${JSON.stringify(import.meta.resolve("effect"))}
 import { SandboxProvider, type ProviderDefinition, type ProviderInstance } from ${JSON.stringify(join(REPO, "src/core/provider.ts"))}
 
 const makeInstance = (id: string, portUrl: string): ProviderInstance => ({
