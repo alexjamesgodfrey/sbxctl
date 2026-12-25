@@ -611,7 +611,7 @@ describe("the CLI, as an agent runs it", () => {
     expect([odd.code, odd.stderr]).toEqual([2, "sbx: -la is not an option of run here: its options go before --, and a command that starts with a dash goes after it (sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...)\n"])
     // An option it does not have: the command's usage, not advice about dashes.
     expect(sbx("ls", "--jsno").stderr).toBe("sbx: Unknown option '--jsno'\nusage: sbx ls [--tag KEY[=VALUE]] [--local] [--json]\n  all sandboxes, every profile (shared ones: everyone's); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)\n")
-  }, 15_000)
+  }, 60_000) // It starts sbx a hundred times: on a busy release runner 15 s was too little.
 
   test("a command that does not exist exits 2 and says what there is", () => {
     const unknown = sbx("lss")
