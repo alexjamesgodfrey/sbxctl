@@ -375,60 +375,40 @@ describe("a shared profile", () => {
       expect(entry(provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "awake", instanceId: "sb-1" } })
     })
 
-    test("a provider that refuses says nothing about the sandboxes, and is soon asked no more", async () => {
-      let asked = 0
-      const { bob, names, locks } = await awake(40, () => ({ find: () => Effect.suspend(() => (asked++, Effect.fail(new SbxError({ message: "fake find: 429 too many requests" })))) }))
-      await bob.does((e) => e.check)
-      expect(asked).toBeLessThanOrEqual(8 + 5)
-      expect(locks).toEqual([])
-      expect(statuses(bob.store)).toEqual(Object.fromEntries(names.map((name) => [name, "awake"])))
-      expect(said).toEqual(["warning: could not see whether 40 of team's awake sandboxes still run (fake find: 429 too many requests); they are shown as last seen"])
-    })
-
-    test("a provider that answers a few only does not leave the same ones out every time", async () => {
-      let left = 0
-      const seen = new Set<string>()
-      const { bob, names } = await awake(30, (base) => ({
-        find: (id) => Effect.suspend(() => (left-- > 0 ? (seen.add(id), base.find(id)) : Effect.fail(new SbxError({ message: "429" })))),
+    test("one there is no answer about is said, not locked, and stays as it was; the others are looked at", async () => {
+      const { provider, bob, names, locks } = await awake(12, (base) => ({
+        find: (id) => (id === "sb-1" ? Effect.fail(new SbxError({ message: "fake find: 429 too many requests" })) : id === "sb-2" ? Effect.never : base.find(id)),
       }))
-      for (let look = 0; look < 200 && seen.size < names.length; look++) {
-        left = 5
-        await bob.does((e) => e.check)
-      }
-      expect(seen.size).toBe(names.length)
+      for (const id of ["sb-1", "sb-2", "sb-12"]) provider.exit(id)
+      await bob.does((e) => e.check)
+      expect(locks).toEqual(["box-11"])
+      expect(statuses(bob.store)).toEqual(Object.fromEntries(names.map((name) => [name, name === "box-11" ? "asleep" : "awake"])))
+      expect(said.filter((line) => /^box-[01]:/.test(line)).sort()).toEqual(["box-0: fake find: 429 too many requests", "box-1: Fake fake did not answer within 60s"])
     })
 
-    test("a provider that never answers is given up on, also under the lock", async () => {
-      const hung = await awake(20, () => ({ find: () => Effect.never }))
-      await hung.bob.does((e) => e.check)
-      expect(hung.locks).toEqual([])
-      expect(said.join()).toContain("could not see whether 20 of team's awake sandboxes still run (Fake fake did not answer within 30s)")
-
+    test("one that a look took for stopped by mistake is found running with the lock, and nothing is recorded", async () => {
       let asked = 0
-      const later = await awake(1, (base) => ({ find: (id) => (asked++ ? Effect.never : base.find(id)) }))
-      later.provider.exit("sb-1")
-      await later.bob.does((e) => e.check)
-      expect(entry(later.provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "awake" } })
-      expect(later.provider.registry.has("lock/box-0")).toBe(false)
+      const { provider, bob, locks } = await awake(1, (base) => ({ find: (id) => (asked++ ? base.find(id) : Effect.succeed(null)) }))
+      const before = provider.registry.get("sandbox/box-0")
+      await bob.does((e) => e.check)
+      expect(locks).toEqual(["box-0"])
+      expect(provider.registry.get("sandbox/box-0")).toBe(before)
     })
 
-    test("as many at once as the provider says; a list of what runs that fails is made up for one by one", async () => {
-      for (const [looksAtOnce, expected] of [[undefined, 8], [3, 3]] as const) {
-        let now = 0, most = 0
-        const { bob, locks } = await awake(20, (base) => ({
-          ...(looksAtOnce ? { looksAtOnce } : {}),
-          listRunning: Effect.fail(new SbxError({ message: "no list" })),
-          find: (id) => Effect.gen(function* () {
-            most = Math.max(most, ++now)
-            yield* Effect.promise(() => Bun.sleep(2))
-            now--
-            return yield* base.find(id)
-          }),
-        }))
-        await bob.does((e) => e.check)
-        expect(most).toBe(expected)
-        expect(locks).toEqual([])
-      }
+    test("no more than eight at once, as before", async () => {
+      let now = 0, most = 0
+      const { bob, locks } = await awake(20, (base) => ({
+        listRunning: Effect.fail(new SbxError({ message: "no list" })),
+        find: (id) => Effect.gen(function* () {
+          most = Math.max(most, ++now)
+          yield* Effect.promise(() => Bun.sleep(2))
+          now--
+          return yield* base.find(id)
+        }),
+      }))
+      await bob.does((e) => e.check)
+      expect(most).toBe(8)
+      expect(locks).toEqual([])
     })
   })
 

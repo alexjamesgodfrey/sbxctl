@@ -157,16 +157,6 @@ const NAME_HELD_MS = 15_000
  * stopping or gone. Such a command never ran. */
 const NEVER_RAN = new Set([9, 5])
 
-/**
- * How many sandboxes `sbx ls` asks Modal about at once. A look is one small request, over one
- * connection. Modal publishes no limit for them; when it wants fewer it says how long to wait,
- * and its SDK does.
- */
-const LOOKS_AT_ONCE = 16
-/** Modal says that it knows no such instance (gRPC's NOT_FOUND). */
-const unknownInstance = (cause: unknown) =>
-  (cause as { code?: unknown } | null)?.code === 5 || (modalSdk !== undefined && cause instanceof modalSdk.NotFoundError)
-
 /** How many built images' ids are kept: a few profiles' last ones. */
 const KEPT_IMAGES = 64
 
@@ -679,13 +669,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               return wrap(sb)
             },
             catch: (cause) => (resetOnAuthError(cause), cause),
-          }).pipe(
-            // Only what Modal says about the instance means that it doesn't run: a refusal, a
-            // timeout or "too many requests" says nothing about it.
-            Effect.catch((cause) => (unknownInstance(cause) ? Effect.succeed(null) : Effect.fail(new SbxError({ message: `Modal find: ${message(cause)}`, cause })))),
-          ),
-
-        looksAtOnce: LOOKS_AT_ONCE,
+          }).pipe(Effect.catch(() => Effect.succeed(null))),
 
         // On an instance whose connection is open: whether it still runs is what the command says.
         directExec: (id, command, opts) =>

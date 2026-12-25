@@ -53,12 +53,8 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 const RUN_TAG = "schedule"
 /** What git itself allows at least: nothing that reads as an option, no blanks. */
 const BRANCH_RE = /^[^-\s][^\s]*$/
-/** How many awake sandboxes a look asks the provider about at once, unless it says otherwise. */
-const LOOKS_AT_ONCE = 8
-/** How long one of them may take. Signing in to the provider is part of the first. */
-const LOOK_SECONDS = 30
-/** This many without an answer, one after the other (or none for LOOK_SECONDS), and the rest are left for the next look. */
-const LOOKS_FAILED_IN_A_ROW = 5
+/** How long `sbx ls` waits for the provider to say whether one sandbox runs. */
+const LOOK_SECONDS = 60
 /** Maximum time a booting sandbox gets to reach "ready" before boot is considered failed / stuck. */
 export const BOOT_DEADLINE_SECONDS = 600
 
@@ -2989,50 +2985,22 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return yield* Effect.try({ try: () => parseInspect(out.stdout), catch: (cause) => fail(`${name}: ${cause instanceof Error ? cause.message : String(cause)}`, cause) })
       })
 
-    /** A look at the provider, which may not answer: that is a failure like any other. */
-    const looked = <A>(look: Effect.Effect<A, SbxError>): Effect.Effect<A, SbxError> =>
-      look.pipe(Effect.timeoutOrElse({ duration: `${LOOK_SECONDS} seconds`, orElse: () => Effect.fail(fail(`${provider.description} did not answer within ${LOOK_SECONDS}s`)) }))
-
     /**
-     * The ones of these whose instance the provider says no longer runs. One it gives no answer
-     * about is not among them. When it answers nothing any more (it is down, or says "too many
-     * requests") the rest are not asked about. Each look starts at another one, so that a provider
-     * that answers a few only does not leave the same ones out every time.
+     * The ones of these that a look doesn't find running, without their locks: held for as long as
+     * looking at all of them takes, those would keep others from their sandboxes. Nothing is decided
+     * here: `check` looks at these again, with the lock. One there is no answer about is left out.
      */
-    const seemStopped = (awake: ReadonlyArray<Sandbox>): Effect.Effect<ReadonlyArray<Sandbox>, never> =>
-      Effect.gen(function* () {
-        const gone: Sandbox[] = []
-        let unknown = 0
-        let failedInARow = 0
-        let answeredAt = performance.now()
-        const silent = () => failedInARow >= LOOKS_FAILED_IN_A_ROW || (failedInARow > 0 && performance.now() - answeredAt >= LOOK_SECONDS * 1000)
-        let why = ""
-        const start = Math.floor(Math.random() * awake.length)
-        yield* Effect.forEach(
-          [...awake.slice(start), ...awake.slice(0, start)],
-          (sandbox) =>
-            Effect.suspend(() => {
-              if (silent()) return Effect.sync(() => void unknown++)
-              return looked(running(sandbox)).pipe(
-                Effect.map((instance) => {
-                  failedInARow = 0
-                  answeredAt = performance.now()
-                  if (!instance) gone.push(sandbox)
-                }),
-                Effect.catch((e) =>
-                  Effect.sync(() => {
-                    unknown++
-                    failedInARow++
-                    why ||= e.message.split("\n")[0]!
-                  }),
-                ),
-              )
-            }),
-          { concurrency: provider.looksAtOnce ?? LOOKS_AT_ONCE, discard: true },
-        )
-        if (unknown) say(`warning: could not see whether ${unknown} of ${profile.name}'s awake sandboxes still run (${why}); they are shown as last seen`)
-        return gone
-      })
+    const notSeenRunning = (awake: ReadonlyArray<Sandbox>): Effect.Effect<ReadonlyArray<Sandbox>> =>
+      Effect.filter(
+        awake,
+        (sandbox) =>
+          running(sandbox).pipe(
+            Effect.timeoutOrElse({ duration: `${LOOK_SECONDS} seconds`, orElse: () => Effect.fail(fail(`${provider.description} did not answer within ${LOOK_SECONDS}s`)) }),
+            Effect.map((instance) => !instance),
+            Effect.catch((e) => Effect.sync(() => (say(`${sandbox.name}: ${e.message}`), false))),
+          ),
+        { concurrency: 8 },
+      )
 
     /**
      * For the profile's sandboxes recorded as awake: record the ones whose instance has stopped
@@ -3048,12 +3016,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       yield* sync
       const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))
       if (!awake.length) return
-      // First without the locks, which would keep others from their sandboxes for as long as this
-      // takes. Only one that seems to have stopped is locked, and looked at again.
-      const liveIds = provider.listRunning ? yield* looked(provider.listRunning).pipe(Effect.catch(() => Effect.succeed(null))) : null
-      const gone = liveIds ? awake.filter((s) => !s.instanceId || !liveIds.has(s.instanceId)) : yield* seemStopped(awake)
+      const liveIds = provider.listRunning ? yield* provider.listRunning.pipe(Effect.catch(() => Effect.succeed(null))) : null
+      const missing = liveIds ? awake.filter((s) => !s.instanceId || !liveIds.has(s.instanceId)) : yield* notSeenRunning(awake)
+      if (!missing.length) return
       yield* Effect.forEach(
-        gone,
+        missing,
         (listed) =>
           sharing
             .exclusive(
@@ -3061,14 +3028,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               "checking on",
               Effect.gen(function* () {
                 const sandbox = store.get(listed.name)
-                // Slept, woken or removed by another command since the look: what that one recorded stands.
-                if (sandbox?.status !== "awake" || sandbox.instanceId !== listed.instanceId) return
-                if (!(yield* looked(running(sandbox)))) yield* Effect.ignore(settle(sandbox, 0))
+                if (sandbox?.status === "awake" && !(liveIds && sandbox.instanceId && liveIds.has(sandbox.instanceId)) && !(yield* running(sandbox))) {
+                  yield* Effect.ignore(settle(sandbox, 0))
+                }
               }),
               { skipIfBusy: true },
             )
             .pipe(Effect.catch((e) => Effect.sync(() => say(`${listed.name}: ${e.message}`)))),
-        { concurrency: LOOKS_AT_ONCE, discard: true },
+        { concurrency: 8, discard: true },
       )
     })
 
