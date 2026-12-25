@@ -58,5 +58,6 @@ jobs:
           key: matrix-boot-${{ runner.os }}-${{ hashFiles('src/plugins/**', 'src/providers/**', 'src/core/**', 'test/matrix/**') }}
           restore-keys: matrix-boot-${{ runner.os }}-
       - run: if [ -f /tmp/matrix-boot-image.tar ]; then docker load -qi /tmp/matrix-boot-image.tar; fi
-      - run: bun test/matrix/run.ts --tier boot --only docker/bare
+      # Every cell, as in test.yml: the image is called by the layers of all of them together.
+      - run: bun test/matrix/run.ts --tier boot
       - run: docker save -o /tmp/matrix-boot-image.tar $(docker image ls sbx-matrix-boot --format '{{.Repository}}:{{.Tag}}' | head -1)
