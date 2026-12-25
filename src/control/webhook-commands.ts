@@ -45,6 +45,8 @@ export interface WebhookCommand {
   readonly receive: (hooks: Webhooks, id: string, request: Request) => Promise<Response>
   /** Whether the profile takes runs ([endpoint] enabled). */
   readonly takesRuns: () => boolean
+  /** The profile's [schedule], when it has one. */
+  readonly schedule: () => { readonly owner: string } | undefined
   /** Whose a sandbox of the profile is, for one the person may see; undefined: there is none. */
   readonly sandbox: (name: string) => Promise<{ readonly owner: string } | undefined>
 }
@@ -53,6 +55,7 @@ const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2)
 const WHAT = {
   wake: { type: "string" },
   run: { type: "boolean" },
+  schedule: { type: "boolean" },
   command: { type: "string" },
   "timeout-minutes": { type: "string" },
   "per-hour": { type: "string" },
@@ -111,7 +114,7 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
       case "add": {
         const { values: v, positionals } = parseArgs({ args, options: { ...WHAT, ...JSON_FLAG }, allowPositionals: true, strict: true })
         const [name, extra] = positionals
-        if (!name || extra !== undefined || Boolean(v.wake) === Boolean(v.run)) throw usage("add NAME --wake SANDBOX | --run [--command COMMAND] [--verify SCHEME] [--event EVENT]... [--secret-stdin] [--json]")
+        if (!name || extra !== undefined || [v.wake, v.run, v.schedule].filter(Boolean).length !== 1) throw usage("add NAME --wake SANDBOX | --run | --schedule [--command COMMAND] [--verify SCHEME] [--event EVENT]... [--secret-stdin] [--json]")
         if (!WEBHOOK_NAME.test(name)) throw fail(`"${name}" is not a webhook's name: lowercase letters, digits and dashes, beginning with a letter, 48 at most`)
         const other = hooks.named(profile, name)
         if (other) throw fail(mine(other) ? `you have a webhook called ${name} in profile ${profile} already: \`${prog} webhook change ${name} ...\` changes it, with the same options` : `someone else's webhook in profile ${profile} is called ${name}: choose another name`)
@@ -230,7 +233,7 @@ const waited = async (look: () => string | undefined): Promise<string | undefine
 
 const serviceReport = (one: WebhookVerifier) => ({ id: one.id, name: one.name, setup: one.setup, secretFrom: one.secretFrom ?? "sbx", takesHeader: one.takesHeader === true, events: one.events ?? {} })
 
-const doing = (one: Pick<ReturnType<Webhooks["report"]>, "action" | "sandbox" | "command">) => (one.action === "run" ? "starts a run in a new sandbox" : `wakes ${one.sandbox}${one.command ? ` and runs \`${one.command.length > 60 ? `${one.command.slice(0, 60)}...` : one.command}\` in it` : ""}`)
+const doing = (one: Pick<ReturnType<Webhooks["report"]>, "action" | "sandbox" | "command">) => (one.action === "run" ? "starts a run in a new sandbox" : one.action === "schedule" ? "starts a run of the profile's schedule" : `wakes ${one.sandbox}${one.command ? ` and runs \`${one.command.length > 60 ? `${one.command.slice(0, 60)}...` : one.command}\` in it` : ""}`)
 
 const secretFrom = async (given: WebhookCommand): Promise<string> => {
   const secret = (await given.readStdin()).trim()
@@ -253,19 +256,24 @@ const verifierOf = (given: WebhookCommand, id: string): WebhookVerifier => {
   return found
 }
 
-type Values = { wake?: string; run?: boolean; command?: string; "no-command"?: boolean; "timeout-minutes"?: string; "per-hour"?: string; verify?: string; header?: string; event?: string[]; "any-event"?: boolean }
+type Values = { wake?: string; run?: boolean; schedule?: boolean; command?: string; "no-command"?: boolean; "timeout-minutes"?: string; "per-hour"?: string; verify?: string; header?: string; event?: string[]; "any-event"?: boolean }
 
 /** What a webhook does and takes, from what was given and (for a change) what it was. */
 const checked = async (given: WebhookCommand, v: Values, had: Webhook | undefined) => {
-  if (v.wake !== undefined && v.run) throw fail("--wake and --run: a webhook does one or the other")
-  const action = v.run ? "run" : v.wake !== undefined ? "wake" : had!.action
+  if ([v.wake !== undefined, v.run, v.schedule].filter(Boolean).length > 1) throw fail("--wake, --run and --schedule: a webhook does one of them")
+  const action = v.run ? "run" : v.schedule ? "schedule" : v.wake !== undefined ? "wake" : had!.action
+  if (v.schedule) {
+    const plan = given.schedule()
+    if (!plan) throw fail(`profile ${given.profile} has no [schedule] to run (\`${given.prog} skill show schedules\`)`)
+    if (served() && (!plan.owner || account(plan.owner) !== account(servedUser() ?? ""))) throw fail(plan.owner ? `profile ${given.profile}'s runs are ${plan.owner}'s (schedule.owner), so a webhook that starts them is theirs to make` : `profile ${given.profile}'s runs are nobody's: set schedule.owner first`)
+  }
   const sandbox = action === "wake" ? (v.wake ?? had!.sandbox) : ""
   if (v.wake !== undefined && !(await given.sandbox(sandbox))) throw fail(`no sandbox named ${sandbox} in profile ${given.profile}: a webhook wakes one that is there (\`${given.prog} ls\`), or with --run makes a new one each time`)
   if (v.run && !given.takesRuns()) {
     throw fail(`profile ${given.profile} takes no runs: say what a run does first (\`${given.prog} profile set ${given.profile} endpoint.command COMMAND\`, then endpoint.enabled true; \`${given.prog} skill show schedules\`)`)
   }
-  if (v.command !== undefined && action === "run") throw fail("--command goes with --wake: what a run does is the profile's endpoint.command")
-  const command = action === "run" || v["no-command"] ? "" : (v.command ?? had?.command ?? "").trim()
+  if (v.command !== undefined && action !== "wake") throw fail(`--command goes with --wake: what a run does is the profile's ${action === "run" ? "endpoint.command" : "start.command"}`)
+  const command = action !== "wake" || v["no-command"] ? "" : (v.command ?? had?.command ?? "").trim()
   if (v.command !== undefined && !command) throw fail("--command is a shell command line")
   if (command.length > 4096 || command.includes("\0")) throw fail("--command is a shell command line of 4096 characters at most: keep a longer one in a script in the sandbox")
   const minutes = v["timeout-minutes"] === undefined ? (had?.timeoutMinutes ?? DEFAULT_TIMEOUT_MINUTES) : Number(v["timeout-minutes"])

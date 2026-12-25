@@ -7,6 +7,8 @@ const status = (d) => `<span class="badge ${tone[d.status] ?? ""}">${esc(d.statu
 const does = (hook) =>
   hook.action === "run"
     ? "Starts a run in a new sandbox"
+    : hook.action === "schedule"
+    ? "Starts a run of the profile's schedule"
     : `Wakes <strong>${esc(hook.sandbox)}</strong>${hook.command ? ` and runs <code>${esc(hook.command.length > 90 ? hook.command.slice(0, 90) + "…" : hook.command)}</code>` : ""}`
 
 export async function webhooks(el, ctx, refresh) {
@@ -123,11 +125,12 @@ export async function webhooks(el, ctx, refresh) {
           : `<label>Name<input class="input" name="name" required pattern="[a-z][a-z0-9\\-]{0,47}" placeholder="deploy-finished" autocapitalize="none" spellcheck="false"></label>
       <label>Profile<select class="select" name="profile">${names.map((n) => option(n, n, profile)).join("")}</select></label>`
       }
-      <label>When something arrives<select class="select" name="action">${option("wake", "Wake a sandbox", hook?.action)}${option("run", "Start a run in a new sandbox", hook?.action)}</select></label>
+      <label>When something arrives<select class="select" name="action">${option("wake", "Wake a sandbox", hook?.action)}${option("run", "Start a run in a new sandbox", hook?.action)}${option("schedule", "Start the profile's scheduled job", hook?.action)}</select></label>
       <div class="hook-part" data-for="wake"><label>Sandbox<input class="input" name="sandbox" list="hook-sandboxes" required value="${esc(hook?.sandbox)}" autocomplete="off" autocapitalize="none" spellcheck="false"></label><datalist id="hook-sandboxes"></datalist>
       <label>Then run (optional)<textarea class="input mono short" name="command" placeholder='jq -r .event "$SBX_INPUT"'>${esc(hook?.command)}</textarea></label>
       <p class="muted">A shell command in the sandbox. The request is JSON in the file <code>$SBX_INPUT</code>: event, headers and body.</p></div>
       <p class="muted hook-part" data-for="run">The profile's <code>endpoint.command</code> runs in a sandbox of its own, with the request in <code>$SBX_INPUT</code>, within the endpoint's limits.</p>
+      <p class="muted hook-part" data-for="schedule">A run of the profile's <code>[schedule]</code>, as its cron line makes one. It does not get the request. Only the schedule's owner can make this.</p>
       <label>Sent by<select class="select" name="verify"></select></label>
       <label data-header>Header (optional)<input class="input" name="header" pattern="[A-Za-z0-9\\-]{1,100}" value="${esc(hook?.header)}" placeholder="X-Signature"></label>
       <label>Events (optional)<input class="input" name="events" value="${esc(hook?.events.join(", "))}" placeholder="push, pull_request.opened"></label>
@@ -142,7 +145,7 @@ export async function webhooks(el, ctx, refresh) {
         const secret = data.get("secret").trim()
         const header = (data.get("header") ?? "").trim()
         const input = {
-          ...(wake ? { wake: data.get("sandbox").trim() } : { run: true }),
+          ...(wake ? { wake: data.get("sandbox").trim() } : { [data.get("action")]: true }),
           ...(wake && command ? { command } : hook?.command && wake ? { noCommand: true } : {}),
           verify: data.get("verify"),
           perHour: Number(data.get("perHour")),

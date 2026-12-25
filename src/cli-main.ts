@@ -3164,10 +3164,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return ready ? 0 : 1
     }
     case "wake": {
-      const given = values({ cron: { type: "string" }, tz: { type: "string" }, at: { type: "string" }, off: { type: "boolean" }, due: { type: "boolean" }, json: { type: "boolean" } })
+      const given = values({ cron: { type: "string" }, tz: { type: "string" }, at: { type: "string" }, off: { type: "boolean" }, due: { type: "boolean" }, run: { type: "boolean" }, json: { type: "boolean" } })
       const v = given.values
       const [sandbox, extra] = given.positionals
-      const usage = `usage: ${prog} wake NAME [--cron "M H DOM MON DOW"] [--at TIME] [--tz ZONE] | ${prog} wake NAME --off | ${prog} wake [--json] | ${prog} wake --due`
+      const usage = `usage: ${prog} wake NAME [--cron "M H DOM MON DOW"] [--at TIME] [--tz ZONE] | ${prog} wake NAME --off | ${prog} wake [--json] | ${prog} wake --due | ${prog} wake --run`
       if (extra !== undefined) throw fail(usage)
       const setting = v.cron !== undefined || v.at !== undefined
       const now = Date.now() / 1000
@@ -3192,6 +3192,24 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             ? `give the profile a cron provider (cron.provider, then \`${prog} cron setup -p ${of}\`), or run that command every minute from the cron of a machine that is always on`
             : `profile ${of} is not shared, so only this machine knows its sandboxes: run that command every minute from this machine's own cron, which has to be on at the time`
         return `nothing runs \`${prog} wake --due -p ${of}\` right now, so its schedules are kept but not acted on: ${how}`
+      }
+
+      // A run of the profile's own schedule, now, beside its cron line.
+      if (v.run) {
+        if (sandbox !== undefined || setting || v.off || v.due || v.tz) throw fail(`--run takes no sandbox and no schedule: it makes one run of profile ${profileName}'s [schedule] now`)
+        const plan = root.profile(profileName).settings.schedule
+        if (!plan) throw fail(`profile ${profileName} has no [schedule] to run: \`${prog} profile set ${profileName} schedule.cron "0 3 * * *"\` gives it one (\`${prog} skill show schedules\`)`)
+        if (served()) {
+          const { account } = await import("./core/shared.ts")
+          // A run is made with its owner's sign-ins: nobody else's hand starts one.
+          if (!plan.owner || account(plan.owner) !== account(servedUser() ?? "")) throw fail(plan.owner ? `profile ${profileName}'s runs are ${plan.owner}'s (schedule.owner), so only they start one` : `profile ${profileName}'s runs are nobody's: schedule.owner says whose they are, and they start one`)
+        }
+        const outcomes = await quietly(true, () => runEngine(profileName, (e) => e.scheduledRuns(now, { asked: true })))
+        const made = outcomes.find((o) => o.outcome !== "removed")
+        if (v.json) printJson({ profile: profileName, outcomes })
+        else if (made) console.log(`${made.sandbox}  ${made.outcome}${made.error ? `  ${made.error}` : ""}`)
+        if (made?.outcome === "busy") say(`the last run, ${made.sandbox}, is still going: ask again when it is over`)
+        return made?.outcome === "made" ? 0 : 1
       }
 
       // Wake what is due: what a cron runs every minute. On each of the profile's providers.
@@ -3478,6 +3496,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         rest,
         readStdin,
         takesRuns: () => root.profile(profileName).settings.endpoint !== undefined,
+        schedule: () => root.profile(profileName).settings.schedule,
         sandbox: async (wanted) => {
           await runEngine(profileName, (e) => e.sync)
           const found = store.get(wanted)

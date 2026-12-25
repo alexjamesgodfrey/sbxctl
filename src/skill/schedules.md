@@ -85,6 +85,9 @@ sbx profile set jobs schedule.tz America/Los_Angeles
 sbx profile set jobs schedule.owner ana                        # whose credentials the runs use: an `owner` as `sbx ls --json` shows it
 ```
 
+`sbx wake --run -p jobs --json` makes one run now, beside the cron line: its owner's to do, when the person
+asks. `busy` means the last one is still going. `sbx webhook add NAME --schedule` has a service do it.
+
 The command is a shell command line, run as root after the setup scripts, with the output going
 to `/var/log/sbx-start.log` in the sandbox. What it wants kept it writes as text files under
 `$SBX_OUT`. It needs no end of its own: after a scheduled wake the sandbox goes to sleep when

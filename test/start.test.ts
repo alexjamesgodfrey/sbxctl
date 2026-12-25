@@ -378,6 +378,22 @@ describe("a profile that makes a new sandbox for each run ([schedule])", () => {
     expect(await run(strict.engine.scheduledRuns(at("2026-12-11T07:00:00Z")))).toEqual([{ sandbox: "jobs-12110600", outcome: "removed" }])
   })
 
+  test("one asked for is made now, beside the cron line, and not while the last is going", async () => {
+    const { engine, store } = await setup([start({ command: "true" })], { schedule: PLAN })
+    await run(engine.scheduledRuns(at("2026-12-10T05:00:00Z")))
+    expect(await run(engine.scheduledRuns(at("2026-12-11T05:58:00Z"), { asked: true }))).toEqual([{ sandbox: "jobs-12110558", outcome: "made" }])
+    expect(store.get("jobs-12110558")!.plugins.core?.tags).toEqual({ schedule: "jobs" })
+    expect(await run(engine.scheduledRuns(at("2026-12-11T05:59:00Z"), { asked: true }))).toEqual([{ sandbox: "jobs-12110558", outcome: "busy" }])
+    // Its line is as it was: due at six, when it finds that one still going.
+    expect(await run(engine.scheduledRuns(at("2026-12-11T06:00:05Z")))).toEqual([{ sandbox: "jobs-12110558", outcome: "busy" }])
+    // Without a look at the schedule before, too.
+    rmSync(join(STATE_DIR, "schedules"), { recursive: true, force: true })
+    const fresh = await setup([start({ command: "true" })], { schedule: PLAN })
+    expect(await run(fresh.engine.scheduledRuns(at("2026-12-20T09:00:00Z"), { asked: true }))).toEqual([{ sandbox: "jobs-12200900", outcome: "made" }])
+    const none = await setup([start({ command: "true" })])
+    expect(await run(none.engine.scheduledRuns(at("2026-12-20T09:00:00Z"), { asked: true }))).toEqual([])
+  })
+
   test("a run missed by more than an hour is not made up for, and a profile without a schedule makes none", async () => {
     const { engine } = await setup([start({ command: "true" })], { schedule: PLAN })
     await run(engine.scheduledRuns(at("2026-12-10T05:00:00Z")))

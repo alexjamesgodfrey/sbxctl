@@ -12,6 +12,8 @@
  *   wake   the sandbox comes up as on `sbx up NAME` (one that is awake stays so), and then the
  *          webhook's command, if it has one, runs in it with the request in the file $SBX_INPUT.
  *          What arrives for one sandbox is done one at a time, in the order it came.
+ *   schedule  one run of the profile's own [schedule], now (`sbx wake --run`). It takes nothing in,
+ *          so what arrives while one is going is all served by the next.
  *   run    the request is submitted to the profile's [endpoint] (profile-runs.ts): its command in
  *          a new sandbox of its own, within the profile's limits.
  *
@@ -44,6 +46,9 @@ const KEEP = 200
 const KEEP_MS = 14 * 86_400_000
 /** The end of what a command printed that is kept with its request. */
 const OUTPUT_BYTES = 8 * 1024
+/** While the schedule's last run is going, the next is asked for this often, for a day. */
+const SCHEDULE_EVERY_MS = 60_000
+const SCHEDULE_TRIES = 24 * 60
 /** A sandbox someone else is changing is tried again this often, this many times. */
 const BUSY_EVERY_MS = 15_000
 const BUSY_TRIES = 40
@@ -68,7 +73,7 @@ export interface Webhook {
   readonly person: string
   readonly email: string
   readonly subject: string
-  readonly action: "wake" | "run"
+  readonly action: "wake" | "run" | "schedule"
   readonly sandbox: string
   readonly command: string
   readonly timeoutMinutes: number
@@ -319,6 +324,8 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
       const row = delivery(id)
       if (row) prune(row.hook)
     },
+    /** Those of a webhook that were waiting before one was begun: done with it, when it is a run that takes nothing in. */
+    endWaiting: (hook: string, before: number, output: string) => db.run("UPDATE deliveries SET status='succeeded',output=?,payload='',ended=? WHERE hook=? AND status='queued' AND received<=?", [output, now(), hook, before]),
     interrupted: () => db.query<DeliveryRow, []>("SELECT * FROM deliveries WHERE status='running' AND run IS NULL").all(),
     close: () => db.close(),
   }
@@ -490,7 +497,7 @@ export const webhookWorker = (options: {
   let stopped = false
   let first = true
 
-  const laneOf = (hook: Webhook) => (hook.action === "wake" ? `${hook.profile}/${hook.sandbox}` : hook.id)
+  const laneOf = (hook: Webhook) => (hook.action === "wake" ? `${hook.profile}/${hook.sandbox}` : hook.action === "schedule" ? `${hook.profile} schedule` : hook.id)
 
   const act = async (kept: Webhooks, hook: Webhook, row: DeliveryRow): Promise<void> => {
     const fail = (why: string, output = "") => {
@@ -503,6 +510,18 @@ export const webhookWorker = (options: {
       // By the delivery's own id: taken up again after a restart it is the same run, sent anew after a failure another.
       const { id } = actor.submit(row.id, JSON.parse(row.payload), { webhook: hook.name, ...(row.event ? { event: row.event.slice(0, 256).replace(/[\r\n\0]/g, " ") } : {}) })
       return void kept.submitted(row.id, id)
+    }
+    if (hook.action === "schedule") {
+      const began = Date.now()
+      const done = await actor.execute(["wake", "--run", "--json"])
+      if (stopped) return
+      const outcomes = (done.document as { outcomes?: ReadonlyArray<{ sandbox: string; outcome: string; error?: string }> } | null)?.outcomes ?? []
+      const made = outcomes.find((one) => one.outcome !== "removed")
+      if (made?.outcome === "busy" && row.tries + 1 < SCHEDULE_TRIES) return void kept.again(row.id, Date.now() + (options.busyEveryMs ?? SCHEDULE_EVERY_MS))
+      if (made?.outcome !== "made") return fail(made?.error ?? (made?.outcome === "busy" ? `the last run, ${made.sandbox}, was still going after a day` : lastLine(done)))
+      const said = `made ${made.sandbox}: \`sbx runs ls --sandbox ${made.sandbox}\` says how it ended`
+      kept.end(row.id, "succeeded", null, said)
+      return void kept.endWaiting(hook.id, began, said)
     }
     const workdir = await actor.workdir(hook.sandbox)
     if (workdir === undefined) return fail(`no sandbox named ${hook.sandbox}: point the webhook at another (\`sbx webhook change ${hook.name} --wake NAME\`), or remove it`)

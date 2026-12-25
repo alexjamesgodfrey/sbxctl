@@ -364,7 +364,7 @@ const WEBHOOK = open(
     profile: str("its profile"),
     url: str("the address to give the service (POST /v1/hooks/{id})"),
     warning: str("why a service may not reach that address; absent when nothing is known against it"),
-    action: str("wake: a sandbox that is there; run: a new sandbox for each, by the profile's [endpoint]", { enum: ["wake", "run"] }),
+    action: str("wake: a sandbox that is there; run: a new sandbox for each, by the profile's [endpoint]; schedule: a run of its [schedule]", { enum: ["wake", "run", "schedule"] }),
     sandbox: strOrNull("the sandbox it wakes"),
     command: strOrNull("what then runs in it"),
     timeoutMinutes: orNull({ type: "integer" }, "how long the command may run"),
@@ -384,7 +384,8 @@ const WEBHOOK = open(
 const WEBHOOK_PARAMS = {
   name: "the webhook's name: lowercase letters, digits and dashes",
   wake: "the sandbox it wakes (this or `run`)",
-  run: "start a run of the profile's [endpoint] for each request, in a new sandbox (this or `wake`)",
+  run: "start a run of the profile's [endpoint] for each request, in a new sandbox (this, `wake` or `schedule`)",
+  schedule: "start a run of the profile's own [schedule], as its cron line does, without the request; what arrives while one is going is served by one more (this, `wake` or `run`)",
   command: "with `wake`: a shell command run in the sandbox once it is awake, as root, in the main repo's directory. The request is JSON in the file $SBX_INPUT: { webhook, delivery, event, receivedAt, headers, body }, `body` being the service's JSON itself, not text of it. Read it with jq, which every sandbox has, and never put a value into the command line: `jq -r '.body.pull_request | \"\\(.number) \\(.title)\"' \"$SBX_INPUT\" >> /root/prs.txt`",
   timeoutMinutes: "how long the command may run, 1 to 60 (15)",
   perHour: "how many requests it acts on in any hour (60); more are refused, and not done later unless the service sends them again. 0: no limit. Whoever can cause a request can wake a billed sandbox: raise it only when the person expects that many",
@@ -735,6 +736,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       tz: "the IANA time zone `cron` or `at` is read in (`America/Los_Angeles`)",
       off: "take its schedule away",
       due: "wake whichever of the profile's sandboxes are due now, and make the runs of its [schedule]",
+      run: "one run of the profile's [schedule] now, beside its cron line, by its owner: a new sandbox, billed. `outcomes` has it as `made`, or `busy` while the last one is still going",
     },
     output: open(
       {
@@ -746,8 +748,8 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
           "without NAME: every sandbox with a schedule",
         ),
         profiles: list(open({ profile: str("the profile"), acting: bool("something runs `wake --due` for it"), lastRun: LAST_WAKE_RUN }, ["profile", "acting", "lastRun"]), "without NAME: each profile with a schedule"),
-        profile: str("with `due`: the profile"),
-        outcomes: list(OUTCOME, "with `due`: what it did about each sandbox that was due"),
+        profile: str("with `due` or `run`: the profile"),
+        outcomes: list(OUTCOME, "with `due`: what it did about each sandbox that was due; with `run`: the run it made"),
       },
       [],
       "with NAME: { sandbox, wake, acting }; without: { wakes, profiles }; with `due`: { profile, outcomes } (exit 1 when one failed, with the document)",

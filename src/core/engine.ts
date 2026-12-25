@@ -3542,23 +3542,24 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * the first look only notes when the schedule was set, and a run missed by more than an hour
      * is skipped. While the last run is still awake, the next one is skipped.
      */
-    const scheduledRuns = (now: number = Date.now() / 1000): Effect.Effect<ReadonlyArray<WakeOutcome>, SbxError> =>
+    const scheduledRuns = (now: number = Date.now() / 1000, options: { readonly asked?: boolean } = {}): Effect.Effect<ReadonlyArray<WakeOutcome>, SbxError> =>
       Effect.gen(function* () {
         const plan = settings.schedule
         yield* sharing.pull
         const outcomes: WakeOutcome[] = [...(yield* sweepRuns(plan?.keepFailed ?? true))]
         if (!plan) return outcomes
-        const kept = yield* readSchedule
+        // Asked for now (`sbx wake --run`): beside its cron line, which goes on as it was.
+        const kept = options.asked ? { since: now } : yield* readSchedule
         if (!kept) {
           yield* writeSchedule({ since: now })
           return outcomes
         }
-        const { due, skipped } = dueNow({ cron: plan.cron, tz: plan.tz, by: plan.owner, since: kept.since, ...(kept.last !== undefined ? { last: kept.last } : {}) }, now)
-        if (!due && !skipped) return outcomes
-        yield* writeSchedule({ since: kept.since, last: now })
+        const { due, skipped } = dueNow({ cron: plan.cron, tz: plan.tz, by: plan.owner, since: kept.since, ...("last" in kept && kept.last !== undefined ? { last: kept.last } : {}) }, now)
+        if (!options.asked && !due && !skipped) return outcomes
+        if (!options.asked) yield* writeSchedule({ since: kept.since, last: now })
         const name = runName(now)
         const say_ = (o: WakeOutcome) => (outcomes.push(o), say(`${o.sandbox}: ${o.outcome === "made" ? "made for the schedule's run" : o.outcome === "skipped" ? "the schedule's run was missed by more than an hour; skipped" : o.outcome === "busy" ? "the schedule's run is skipped: the last one is still awake" : `the schedule's run failed: ${o.error}`}`))
-        if (skipped) {
+        if (skipped && !options.asked) {
           say_({ sandbox: name, outcome: "skipped" })
           return outcomes
         }
