@@ -944,9 +944,9 @@ The other options of `hmacVerifier`:
 | | |
 | --- | --- |
 | `encoding` | `"hex"` (the default) or `"base64"` |
-| `timed` | the service signs a time too: `{ read(headers), before(timestamp), write(signature, timestamp), maxAgeSeconds? }`. An older request (300 seconds, or `maxAgeSeconds`) is refused, and one as far ahead |
+| `timed` | the service signs a time too: `{ read(headers), before(timestamp), write(signature, timestamp), unit?, maxAgeSeconds? }`. `unit` is `"s"`, epoch seconds (the default), or `"ms"`. An older request (300 seconds, or `maxAgeSeconds`) is refused, and one as far ahead |
 | `secretFrom` | `"service"` when it makes the secret itself. The person gives it with `sbx webhook change NAME --secret-stdin` |
-| `reply` | the answer to a handshake or a ping, once the signature is right; `undefined` for anything else |
+| `reply` | the answer to a handshake or a ping, once the signature is right; `undefined` for anything else. A service that shakes hands before the person has given its secret is refused then: say in `setup` to have it try again after |
 | `refuse` | why a request is refused although its signature is right, or `undefined` |
 | `events` | some of its events, and what each is for: people and agents see them in `sbx webhook ls --services` |
 
@@ -1003,7 +1003,8 @@ source = "/path/to/pager"     # a directory, or a git URL
 A plugin that brings a service does not turn webhooks on. Two plugins that bring the same `id` are
 refused; one given to `webhooks()` takes a built-in's place.
 
-**Test it** with `checkWebhook`, which makes of a request what the control plane does:
+**Test it** with `checkWebhook`, which makes of a request what the control plane does (this one does need
+`sbxctl`: `bun add -d sbxctl typescript @types/bun`, or a link to a checkout in `node_modules`):
 
 ```ts
 import { expect, test } from "bun:test"
@@ -1030,10 +1031,9 @@ interface WebhookVerifier {
   secretFrom?: "sbx" | "service"; newSecret?: () => string
   takesHeader?: boolean                       // the webhook may name the header (--header)
   events?: Record<string, string>
-  verify(request: { secret; header; headers: Headers; raw: Buffer; body: unknown; now: number }):
+  verify(request: { secret; header; headers: Headers; raw: Buffer; body: unknown; now: number /* epoch ms */ }):
     | { ok: false; why: string }              // refused, 401. `why` is shown to whoever sent it: nothing secret
-    | { ok: true; event?: string; delivery?: string }
-    | { ok: true; reply: object }             // answered with it, and nothing done
+    | { ok: true; event?: string; delivery?: string; reply?: object }   // with `reply`: answered with it, and nothing done
   send?(request: { secret; header; event; delivery; body; now }): { headers; raw: string }
 }
 ```
@@ -1042,7 +1042,8 @@ interface WebhookVerifier {
 nothing in the body before the signature is right, compare with `sameSecret(given, right)` and never `===`,
 and do nothing else: no request, no write. One that throws refuses, and what it threw is only in the
 log. `secret` is never empty. `delivery` is what makes one sent twice acted on once: without it each is new.
-Where neither it nor a time is signed, someone who caught a request can send it again.
+That stops a service's own retries (the last 200 deliveries are remembered, for two weeks); it stops someone who
+caught a request only when the delivery's id or a time is signed with the body.
 
 ## Walk-through: the dotfiles plugin
 

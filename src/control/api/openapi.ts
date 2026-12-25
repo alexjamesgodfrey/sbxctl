@@ -82,10 +82,10 @@ export const openapiOf = (ops: ReadonlyArray<Operation>, origin: string, version
   }
   return {
     openapi: "3.1.0",
-    info: { title: "sbx control plane", version, description: `sbx's commands and the control plane's own resources. The same operations are an MCP server at ${origin}/mcp (a tool each; ${origin}/mcp?mode=code for code mode), signed in to with OAuth (${origin}/.well-known/oauth-authorization-server). This document is long: ${origin}/v1/openapi.json?only=webhooks has the paths with that in them.` },
+    info: { title: "sbx control plane", version, description: `sbx's commands and the control plane's own resources. The same operations are an MCP server at ${origin}/mcp (a tool each; ${origin}/mcp?mode=code for code mode), signed in to with OAuth (${origin}/.well-known/oauth-authorization-server). This document is long: ${origin}/v1/openapi.json?only=hooks,runs has the paths with either in them.` },
     servers: [{ url: origin }],
     components: { securitySchemes: { bearer: { type: "http", scheme: "bearer", description: "a sign-in of the profiles' issuer (`sbx login`), or a token of this server's OAuth" } } },
     security: [{ bearer: [] }],
-    paths: only ? Object.fromEntries(Object.entries(paths).filter(([path]) => path.includes(only))) : paths,
+    paths: only ? Object.fromEntries(Object.entries(paths).filter(([path]) => only.split(",").some((one) => one && path.includes(one)))) : paths,
   }
 }

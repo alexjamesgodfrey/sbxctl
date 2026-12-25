@@ -141,6 +141,8 @@ export const unreachable = (base: string): string | undefined => {
 export const deliveryReport = (row: DeliveryRow) => ({
   id: row.id,
   event: row.event || null,
+  // Sent by `sbx webhook test`, and not by the service.
+  ...(row.key.startsWith("test-") ? { test: true } : {}),
   status: row.status,
   error: row.error,
   ...(row.output ? { output: row.output } : {}),
@@ -376,7 +378,10 @@ export const receiveWebhook = async (
   const event = line(seen.event, 200)
   const key = line(seen.delivery, 200) || randomUUID()
   if (!wants(hook.events, event)) {
-    const why = `${event ? `${event} arrived` : "it named no event"}, and this webhook takes only ${hook.events.join(", ")}${event ? `. To take it too: \`sbx webhook change ${hook.name} ${[...hook.events, event].map((one) => `--event ${one}`).join(" ")}\`` : ""}`
+    // By the service's own name for it, where that is known: an action of it may be one it hardly ever sends.
+    const known = Object.keys(verifier.events ?? {}).filter((one) => wants([one], event)).sort((a, b) => b.length - a.length)[0]
+    const name = known ?? event
+    const why = `${event ? `${event} arrived` : "it named no event"}, and this webhook takes only ${hook.events.join(", ")}${event ? `. If that is the one it is for: \`sbx webhook change ${hook.name} --event ${name}\`, with an --event for each other it is to keep${known ? ` (${known}: ${verifier.events![known]})` : ""}` : ""}`
     hooks.ignore(hook, key, event, why)
     return answer(200, { status: "ignored", event: event || null, why })
   }

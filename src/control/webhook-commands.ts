@@ -119,7 +119,7 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         const webhook = hooks.report(hook)
         say(`made webhook ${name}: ${doing(webhook)}, as ${webhook.owner ?? "this machine"}`)
         const verifier = verifierOf(given, what.verify)
-        const next = `${verifier.setup}${!own && verifier.secretFrom === "service" ? ` Until then nothing it sends is taken: \`${prog} webhook change ${name} --secret-stdin\`, which the person pipes the secret into.` : ""}`
+        const next = `${webhook.warning ? `First: ${webhook.warning}. Then: ` : ""}${verifier.setup}${!own && verifier.secretFrom === "service" ? ` Until then nothing it sends is taken: \`${prog} webhook change ${name} --secret-stdin\`, which the person pipes the secret into.` : ""}`
         if (webhook.warning) say(`warning: ${webhook.warning}`)
         // A service that makes its own secret has no use for one of sbx's: it is kept, and not shown, so that nothing passes until then.
         if (v.json) printJson({ webhook, ...(own || verifier.secretFrom === "service" ? {} : { secret }), next })
@@ -153,7 +153,7 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         const secret = own ?? (v["new-secret"] ? newSecret(verifierOf(given, what.verify ?? hook.verify)) : undefined)
         const webhook = hooks.report(hooks.change(hook.id, { ...what, ...(secret !== undefined ? { secret } : {}), ...(pause ? { enabled: false } : resume ? { enabled: true } : {}) }))
         say(`webhook ${hook.name}: ${webhook.enabled ? doing(webhook) : "paused"}`)
-        if (json) printJson({ webhook, ...(secret !== undefined && !own ? { secret } : {}) })
+        if (json) printJson({ webhook, ...(secret !== undefined && !own ? { secret, next: `Put this secret at ${verifierOf(given, webhook.verify).name} in place of the old one, which no longer works.` } : {}) })
         else if (secret !== undefined && !own) console.log(`secret   ${secret}\n(the old one no longer works, and this one is not shown again)`)
         return 0
       }

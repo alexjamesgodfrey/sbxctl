@@ -153,6 +153,11 @@ describe("a request is checked as its service signs", () => {
     const stamp = String(Math.floor(now / 1000))
     const headers = { "x-pagey-signature": `t=${stamp},s=${createHmac("sha256", secret).update(`${stamp}.${raw}`).digest("hex")}` }
     expect(await checkWebhook(pagey, { secret, raw, headers })).toMatchObject({ ok: true, reply: { token: "abc" } })
+    // A time in milliseconds.
+    const ms = hmacVerifier({ id: "ms", name: "Ms", header: "X-Ms", timed: { unit: "ms", read: (h) => ((found) => (found ? { timestamp: found[0]!, signature: found[1]! } : undefined))(h.get("x-ms")?.split(";")), before: (at) => at, write: (signature, at) => ({ "x-ms": `${at};${signature}` }) } })
+    const late = ms.send!({ secret, header: "", event: "e", delivery: "1", body: { event: "e" }, now })
+    expect((await checkWebhook(ms, { secret, ...late, now: now + 299_000 })).ok).toBe(true)
+    expect((await checkWebhook(ms, { secret, ...late, now: now + 301_000 })).ok).toBe(false)
     // Anyone can sign with an empty secret.
     const empty = pagey.send!({ secret: "", header: "", event: "alert", delivery: "7", body: {}, now })
     expect((await checkWebhook(pagey, { secret: "", ...empty, now })).ok).toBe(false)
@@ -578,8 +583,10 @@ describe("the control plane", () => {
     // One it does not take: said with what to do about it, here and in its deliveries.
     const other = (await w.api("ada", "POST", `${at}/test`, { event: "pull_request.synchronize", wait: true })).body
     expect(other).toMatchObject({ delivery: null, status: "ignored" })
-    expect(other.error).toBe("pull_request.synchronize arrived, and this webhook takes only pull_request.opened. To take it too: `sbx webhook change prs --event pull_request.opened --event pull_request.synchronize`")
-    expect((await w.deliveries("ada", "prs"))[0].error).toBe(other.error)
+    expect(other.error).toContain("pull_request.synchronize arrived, and this webhook takes only pull_request.opened. If that is the one it is for: `sbx webhook change prs --event pull_request.synchronize`")
+    // By GitHub's own name for it, not the one action that happened to arrive.
+    expect((await w.api("ada", "POST", `${at}/test`, { event: "deployment_status.completed" })).body.error).toContain("--event deployment_status`")
+    expect((await w.deliveries("ada", "prs"))[1]).toMatchObject({ error: other.error, test: true })
     // GitHub's hello is answered, and does nothing.
     expect((await w.api("ada", "POST", `${at}/test`, { event: "ping", wait: true })).body).toMatchObject({ status: "ignored", error: expect.stringContaining("pong") })
     // One that fails is an answer, and exit 1 for the command line.

@@ -19,7 +19,7 @@ const WRONG = "the signature does not match: the secret is not the one this webh
 const oldAfter = (seconds = TOLERANCE_SECONDS) => `the request's timestamp is more than ${seconds % 60 ? `${seconds} seconds` : `${seconds / 60} minutes`} off: it is an old one sent again, or a clock is wrong`
 const OLD = oldAfter()
 const fresh = (seconds: number, now: number, within = TOLERANCE_SECONDS) => Number.isFinite(seconds) && Math.abs(now / 1000 - seconds) <= within
-const stamped = (stamp: string, now: number, within?: number) => /^\d{1,12}$/.test(stamp) && fresh(Number(stamp), now, within)
+const stamped = (stamp: string, now: number, within?: number, unit: "s" | "ms" = "s") => /^\d{1,15}$/.test(stamp) && fresh(Number(stamp) / (unit === "ms" ? 1000 : 1), now, within)
 
 /** The event and the delivery of a service nothing is known of, by the headers and fields that commonly say them. */
 const commonEvent = ({ headers: h, body }: WebhookRequest) =>
@@ -42,12 +42,14 @@ export interface HmacVerifierOptions {
   readonly encoding?: "hex" | "base64"
   /** For a service that signs the time too, which keeps an old request from being sent again. */
   readonly timed?: {
-    /** The signature (or several: any may be right) and the time, in epoch seconds, out of the headers. */
+    /** The signature (or several: any may be right) and the time out of the headers, both as they were sent. */
     readonly read: (headers: Headers) => { readonly signature: string | ReadonlyArray<string>; readonly timestamp: string } | undefined
     /** What is signed before the body: (timestamp) => `${timestamp}.` */
     readonly before: (timestamp: string) => string
     /** The headers for a signature and a time: `read` the other way round. */
     readonly write: (signature: string, timestamp: string) => Readonly<Record<string, string>>
+    /** What the time is in: epoch seconds (the default) or milliseconds. */
+    readonly unit?: "s" | "ms"
     /** Default 300, either way. */
     readonly maxAgeSeconds?: number
   }
@@ -90,7 +92,7 @@ export const hmacVerifier = (options: HmacVerifierOptions): WebhookVerifier => {
       const plain = r.headers.get(options.header)?.trim()
       const found = timed ? timed.read(r.headers) : plain ? { signature: plain, timestamp: "" } : undefined
       if (!found) return no(`no ${options.header} header${timed ? " as it should be" : ""}`)
-      if (timed && !stamped(found.timestamp, r.now, timed.maxAgeSeconds)) return no(oldAfter(timed.maxAgeSeconds))
+      if (timed && !stamped(found.timestamp, r.now, timed.maxAgeSeconds, timed.unit)) return no(oldAfter(timed.maxAgeSeconds))
       const right = `${prefix}${digestOf(r.secret, timed ? timed.before(found.timestamp) : "", r.raw, options.encoding)}`
       if (![found.signature].flat().some((one) => sameSecret(one, right))) return no(WRONG)
       const why = options.refuse?.(r)
@@ -101,7 +103,7 @@ export const hmacVerifier = (options: HmacVerifierOptions): WebhookVerifier => {
     send: (r) => {
       const said = (options.say ?? commonly)(r.event, r.delivery, r.body, r.now) as { headers?: Record<string, string>; body?: unknown }
       const raw = JSON.stringify(said.body === undefined ? r.body : said.body)
-      const timestamp = String(Math.floor(r.now / 1000))
+      const timestamp = String(timed?.unit === "ms" ? r.now : Math.floor(r.now / 1000))
       const signature = `${prefix}${digestOf(r.secret, timed ? timed.before(timestamp) : "", raw, options.encoding)}`
       return { raw, headers: { ...said.headers, ...(timed ? timed.write(signature, timestamp) : { [options.header]: signature }) } }
     },
@@ -156,7 +158,7 @@ const github: WebhookVerifier = hmacVerifier({
 const linear: WebhookVerifier = hmacVerifier({
   id: "linear",
   name: "Linear",
-  setup: "In Linear, as a workspace admin: Settings, API, New webhook. Paste the address, tick the kinds of thing it takes, then bring its signing secret back here.",
+  setup: "In Linear, as a workspace admin: Settings, API, New webhook. Paste the address, tick Issues (or Comments ...) and the teams, then bring its signing secret back here.",
   header: "Linear-Signature",
   secretFrom: "service",
   events: { "Issue.create": "an issue made: body.data.identifier, title, description", "Issue.update": "an issue changed: body.updatedFrom has what it was", "Comment.create": "a comment made: body.data.body" },
