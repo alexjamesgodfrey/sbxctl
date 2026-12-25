@@ -16,6 +16,7 @@ import type { Sandbox, Store } from "./state.ts"
 export interface RequestContext {
   readonly env: Readonly<Record<string, string | undefined>>
   readonly stdin?: string
+  /** What it printed, where nobody takes it as it comes (`onStdout`, `onStderr`). */
   readonly stdout: string[]
   readonly stderr: string[]
   quiet?: boolean
@@ -121,6 +122,12 @@ const chunkToText = (chunk: string | Uint8Array, encoding?: BufferEncoding | ((e
     ? chunk
     : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString(typeof encoding === "string" ? encoding : "utf8")
 
+/** What is handed over as it comes is not kept too: a command may print more than fits in memory. */
+const keep = (kept: string[], handOver: ((text: string) => void) | undefined, text: string) => {
+  if (handOver) handOver(text)
+  else kept.push(text)
+}
+
 const installCapture = () => {
   savedLog = console.log
   savedError = console.error
@@ -139,11 +146,9 @@ const installCapture = () => {
     if (ctx) {
       const line = `${format(...args)}\n`
       if (ctx.quiet) {
-        ctx.stderr.push(line)
-        ctx.onStderr?.(line)
+        keep(ctx.stderr, ctx.onStderr, line)
       } else {
-        ctx.stdout.push(line)
-        ctx.onStdout?.(line)
+        keep(ctx.stdout, ctx.onStdout, line)
       }
       return
     }
@@ -154,8 +159,7 @@ const installCapture = () => {
     const ctx = storage.getStore()
     if (ctx) {
       const line = `${format(...args)}\n`
-      ctx.stderr.push(line)
-      ctx.onStderr?.(line)
+      keep(ctx.stderr, ctx.onStderr, line)
       return
     }
     origError(...args)
@@ -165,8 +169,7 @@ const installCapture = () => {
     const ctx = storage.getStore()
     if (ctx) {
       const line = `${format(...args)}\n`
-      ctx.stderr.push(line)
-      ctx.onStderr?.(line)
+      keep(ctx.stderr, ctx.onStderr, line)
       return
     }
     origWarn(...args)
@@ -182,11 +185,9 @@ const installCapture = () => {
       const [chunk, encoding, cb] = args
       const text = chunkToText(chunk, encoding)
       if (ctx.quiet) {
-        ctx.stderr.push(text)
-        ctx.onStderr?.(text)
+        keep(ctx.stderr, ctx.onStderr, text)
       } else {
-        ctx.stdout.push(text)
-        ctx.onStdout?.(text)
+        keep(ctx.stdout, ctx.onStdout, text)
       }
       const done = typeof encoding === "function" ? encoding : cb
       done?.()
@@ -204,8 +205,7 @@ const installCapture = () => {
     if (ctx) {
       const [chunk, encoding, cb] = args
       const text = chunkToText(chunk, encoding)
-      ctx.stderr.push(text)
-      ctx.onStderr?.(text)
+      keep(ctx.stderr, ctx.onStderr, text)
       const done = typeof encoding === "function" ? encoding : cb
       done?.()
       return true

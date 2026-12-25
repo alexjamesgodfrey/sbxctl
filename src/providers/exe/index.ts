@@ -678,13 +678,13 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
   // ---------------------------------------------------------------- instances
 
   const inVm = (command: string) => `set -a; [ -f /etc/sbx-image.env ] && . /etc/sbx-image.env; [ -f ${D}/env ] && . ${D}/env; set +a; cd /; ${command}`
-  const exec = (vm: string, what: string) => (command: string, opts?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }) =>
+  const exec = (vm: string, what: string) => (command: string, opts?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean }) =>
     attempt(
       what,
       (): Promise<ExecResult> =>
         transport.vm(vm, inVm(command), {
           ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
-          ...(opts?.onStdout ? { onStdout: opts.onStdout } : {}),
+          ...(opts?.onStdout ? { onStdout: opts.onStdout, onlyStream: opts.onlyStream === true } : {}),
           timeoutSeconds: opts?.timeoutSeconds ?? 120,
         }))
 
