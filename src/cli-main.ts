@@ -24,7 +24,7 @@ import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "./co
 import { findRepo, forget, linkIn, pinnedBecause, rebaseRepos, trust, trustOf } from "./core/repo.ts"
 import { moveProfileFiles, renamePins } from "./core/rename.ts"
 import { parseCpu, parseMemoryMiB } from "./core/resources.ts"
-import { profilesOf, sandboxReport, sandboxReportOf, wakeReport, type ProfileInfo } from "./core/report.ts"
+import { profilesOf, sandboxReport, sandboxReportOf, scheduleReport, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { controlOff, runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
 import { readTeamLog } from "./core/team-settings.ts"
@@ -127,6 +127,7 @@ const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; reado
   board: { setting: "board.enabled", on: "true", of: "the board plugin", remote: true },
   telemetry: { setting: "telemetry.enabled", on: "true", of: "the telemetry plugin", remote: true },
   "t3-link": { setting: "t3_link.sandboxes", on: "true", of: "the t3-link plugin (its links between sandboxes; `t3_link.enabled true` links T3 Code on this machine instead)" },
+  runs: { setting: "start.command", on: "COMMAND", of: "the start plugin", remote: true },
   reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro", remote: true },
 }
 
@@ -3164,10 +3165,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return ready ? 0 : 1
     }
     case "wake": {
-      const given = values({ cron: { type: "string" }, tz: { type: "string" }, at: { type: "string" }, off: { type: "boolean" }, due: { type: "boolean" }, json: { type: "boolean" } })
+      const given = values({ cron: { type: "string" }, tz: { type: "string" }, at: { type: "string" }, off: { type: "boolean" }, due: { type: "boolean" }, run: { type: "boolean" }, json: { type: "boolean" } })
       const v = given.values
       const [sandbox, extra] = given.positionals
-      const usage = `usage: ${prog} wake NAME [--cron "M H DOM MON DOW"] [--at TIME] [--tz ZONE] | ${prog} wake NAME --off | ${prog} wake [--json] | ${prog} wake --due`
+      const usage = `usage: ${prog} wake NAME [--cron "M H DOM MON DOW"] [--at TIME] [--tz ZONE] | ${prog} wake NAME --off | ${prog} wake [--json] | ${prog} wake --due | ${prog} wake --run`
       if (extra !== undefined) throw fail(usage)
       const setting = v.cron !== undefined || v.at !== undefined
       const now = Date.now() / 1000
@@ -3192,6 +3193,28 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             ? `give the profile a cron provider (cron.provider, then \`${prog} cron setup -p ${of}\`), or run that command every minute from the cron of a machine that is always on`
             : `profile ${of} is not shared, so only this machine knows its sandboxes: run that command every minute from this machine's own cron, which has to be on at the time`
         return `nothing runs \`${prog} wake --due -p ${of}\` right now, so its schedules are kept but not acted on: ${how}`
+      }
+
+      // A run of the profile's own schedule, now, beside its cron line.
+      if (v.run) {
+        if (sandbox !== undefined || setting || v.off || v.due || v.tz) throw fail(`--run takes no sandbox and no schedule: it makes one run of profile ${profileName}'s [schedule] now`)
+        const plan = root.profile(profileName).settings.schedule
+        if (!plan) throw fail(`profile ${profileName} has no [schedule] to run: \`${prog} profile set ${profileName} schedule.cron "0 3 * * *"\` gives it one (\`${prog} skill show schedules\`)`)
+        if (served()) {
+          const { account } = await import("./core/shared.ts")
+          // A run is made with its owner's sign-ins: nobody else's hand starts one.
+          if (!plan.owner || account(plan.owner) !== account(servedUser() ?? "")) throw fail(plan.owner ? `profile ${profileName}'s runs are ${plan.owner}'s (schedule.owner), so only they start one` : `profile ${profileName}'s runs are nobody's: schedule.owner says whose they are, and they start one`)
+        }
+        const outcomes = await quietly(true, () => runEngine(profileName, (e) => e.scheduledRuns(now, { asked: true })))
+        // The run asked for is the last thing said: before it come old runs' sandboxes, removed or not.
+        const made = outcomes.at(-1)
+        const { runEnds } = await import("./core/wake.ts")
+        const next = made?.outcome === "made" ? runEnds(prog, profileName, made.sandbox) : undefined
+        if (v.json) printJson({ profile: profileName, outcomes, ...(next ? { next } : {}) })
+        else if (made) console.log(`${made.sandbox}  ${made.outcome}${made.error ? `  ${made.error}` : ""}`)
+        if (next && !v.json) say(next)
+        if (made?.outcome === "busy") say(`the last run, ${made.sandbox}, is still going: ask again when it is over`)
+        return made?.outcome === "made" ? 0 : 1
       }
 
       // Wake what is due: what a cron runs every minute. On each of the profile's providers.
@@ -3238,23 +3261,36 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         await Promise.all(root.names.map((n) => root.preloadProfile?.(n)))
         await syncShared()
         const scheduled = store.all().filter((s) => wakeReport(s) !== null)
-        const profiles = [...new Set(scheduled.map((s) => s.profile))]
+        // And the profiles that make a sandbox for each run ([schedule]): theirs is no sandbox's.
+        const schedules = root.names.flatMap((name) => {
+          if (closedTo(root, name) && !servedAdmin()) return []
+          try {
+            const plan = scheduleReport(root.profile(name).settings.schedule, now)
+            return plan ? [{ profile: name, ...plan }] : []
+          } catch {
+            return []
+          }
+        })
+        const profiles = [...new Set([...scheduled.map((s) => s.profile), ...schedules.map((s) => s.profile)])]
         const runs = await Promise.all(profiles.map(async (of) => ({ profile: of, run: await acting(of) })))
         if (v.json) {
           printJson({
             wakes: scheduled.map((s) => ({ sandbox: s.name, profile: s.profile, status: s.status, ...wakeReport(s)! })),
+            // Profiles whose scheduled job gets a new sandbox each time.
+            schedules,
             // For each profile with a schedule: whether something acts on it.
             profiles: runs.map(({ profile: of, run }) => ({ profile: of, acting: run !== null, lastRun: run ? { at: new Date(run.at * 1000).toISOString(), by: run.by, host: run.host } : null })),
           })
           return 0
         }
-        if (!scheduled.length) {
+        for (const s of schedules) console.log(`profile ${s.profile} makes a sandbox for its job on "${s.cron}" (${s.tz})${s.owner ? `, as ${s.owner}` : ""}; next: ${s.next ? since(Date.parse(s.next) / 1000) : "never"}. Now: \`${prog} wake --run -p ${s.profile}\``)
+        if (!scheduled.length && !schedules.length) {
           console.log(`no sandbox wakes on a schedule. \`${prog} wake NAME --cron "0 8 * * 1-5" --tz America/Los_Angeles\` gives one a schedule`)
           return 0
         }
         const wide = Math.max(18, ...scheduled.map((s) => s.name.length))
         const profileWide = Math.max(12, ...scheduled.map((s) => s.profile.length))
-        console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(profileWide)} ${"STATUS".padEnd(8)} ${"NEXT".padEnd(12)} SCHEDULE`)
+        if (scheduled.length) console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(profileWide)} ${"STATUS".padEnd(8)} ${"NEXT".padEnd(12)} SCHEDULE`)
         for (const s of scheduled) {
           const w = wakeReport(s)!
           const what = [w.cron ? `${w.cron} (${w.tz})` : "", w.at ? `once at ${since(Date.parse(w.at) / 1000)}` : ""].filter(Boolean).join(", ")
@@ -3472,12 +3508,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return runWebhookCommand({
         verifiers: webhookVerifiersOf(root.profile(profileName).plugins),
         ...(root.describe ? {} : { code: root.path }),
-        receive: async (hooks, id, request) => (await import("./control/webhooks.ts")).receiveWebhook(hooks, id, request, () => webhookVerifiersOf(root.profile(profileName).plugins), say, () => {}),
+        receive: async (hooks, id, request) => (await import("./control/webhooks.ts")).receiveWebhook(hooks, id, request, () => webhookVerifiersOf(root.profile(profileName).plugins), say, () => {}, { test: true }),
         prog,
         profile: profileName,
         rest,
         readStdin,
         takesRuns: () => root.profile(profileName).settings.endpoint !== undefined,
+        schedule: () => root.profile(profileName).settings.schedule,
         sandbox: async (wanted) => {
           await runEngine(profileName, (e) => e.sync)
           const found = store.get(wanted)
@@ -3578,14 +3615,18 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             // The last few things it did, newest first: most runs find nothing due.
             recent: (run?.recent ?? []).map(({ at, ...o }) => ({ ...o, at: new Date(at * 1000).toISOString() })),
             scheduled: scheduled(),
+            // The profile's own job, which gets a new sandbox each time ([schedule]).
+            schedule: scheduleReport(profile.settings.schedule, now),
           })
           return 0
         }
         if (problem) console.log(problem)
         else console.log(status ? status.said : byControl ? `profile ${profileName}'s schedules are acted on by its ${CONTROL_PLANE}, every minute` : `profile ${profileName} has no cron provider ([cron] provider): its schedules are acted on only where a machine's own cron runs \`${prog} wake --due -p ${profileName}\``)
         console.log(run ? `\`${prog} wake --due\` last ran ${duration((now - run.at) * 1000)} ago, by ${run.by} on ${run.host}${fresh ? "" : ": too long ago, so nothing is acting on the schedules now"}` : `nothing has run \`${prog} wake --due\` for this profile yet`)
-        for (const o of run?.recent ?? []) console.log(`  ${since(o.at)}  ${o.sandbox}  ${o.outcome}${o.error ? `  ${o.error}` : ""}`)
+        for (const o of run?.recent ?? []) console.log(`  ${since(o.at)}  ${o.sandbox}  ${o.outcome}${o.outcome === "removed" && o.exit !== undefined ? ` (its run ${o.exit === null ? "never ended" : `ended with exit ${o.exit}`})` : ""}${o.error ? `  ${o.error}` : ""}`)
         console.log(`${scheduled()} of its sandboxes ${scheduled() === 1 ? "has" : "have"} a schedule (\`${prog} wake\`)`)
+        const own = scheduleReport(profile.settings.schedule, now)
+        if (own) console.log(`it makes a sandbox for its job on "${own.cron}" (${own.tz}); next: ${own.next ? since(Date.parse(own.next) / 1000) : "never"}. Now: \`${prog} wake --run -p ${profileName}\``)
         return 0
       }
       if (!cron) {

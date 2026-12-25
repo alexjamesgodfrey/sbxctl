@@ -7,6 +7,8 @@ const status = (d) => `<span class="badge ${tone[d.status] ?? ""}">${esc(d.statu
 const does = (hook) =>
   hook.action === "run"
     ? "Starts a run in a new sandbox"
+    : hook.action === "schedule"
+    ? "Starts a run of the profile's schedule"
     : `Wakes <strong>${esc(hook.sandbox)}</strong>${hook.command ? ` and runs <code>${esc(hook.command.length > 90 ? hook.command.slice(0, 90) + "…" : hook.command)}</code>` : ""}`
 
 export async function webhooks(el, ctx, refresh) {
@@ -51,7 +53,7 @@ export async function webhooks(el, ctx, refresh) {
       <div class="who"><div class="row"><strong>${esc(hook.name)}</strong><a class="badge" href="#config/${encodeURIComponent(hook.profile)}">${esc(hook.profile)}</a>${hook.enabled ? "" : '<span class="badge">Paused</span>'}${names.includes(hook.profile) ? "" : '<span class="badge">Off in this profile</span>'}</div>
         <div>${does(hook)}</div>
         <div class="row hook-url"><code>${esc(hook.url)}</code><button class="btn btn-ghost" data-do="copy" data-i="${i}" aria-label="Copy the address of ${esc(hook.name)}" title="Copy address">${icon("copy")}</button></div>
-        <div class="muted">${esc(service(hook.profile, hook.verify)?.name ?? hook.verify)} · ${hook.events.length ? esc(hook.events.join(", ")) : "every event"}${hook.owner ? ` · by ${esc(hook.owner)}` : ""}</div>
+        <div class="muted">${esc(service(hook.profile, hook.verify)?.name ?? hook.verify)} · ${hook.events.length ? esc(hook.events.join(", ")) : "every event"} · ${hook.perHour ? `${hook.perHour} an hour at most` : "no limit"}${hook.owner ? ` · by ${esc(hook.owner)}` : ""}</div>
         ${last ? `<div class="row muted">${status(last)}${esc(last.event ?? "")} ${esc(date(last.receivedAt))}</div>${last.error ? `<div class="muted">${esc(last.error)}</div>` : ""}` : '<div class="muted">Nothing has arrived yet</div>'}
         ${refused ? `<div class="callout warn">Refused ${esc(date(refused.at))}: ${esc(refused.why)}</div>` : ""}</div>
       <div class="row person-actions"><button class="btn" data-do="deliveries" data-i="${i}">Deliveries</button>
@@ -123,14 +125,16 @@ export async function webhooks(el, ctx, refresh) {
           : `<label>Name<input class="input" name="name" required pattern="[a-z][a-z0-9\\-]{0,47}" placeholder="deploy-finished" autocapitalize="none" spellcheck="false"></label>
       <label>Profile<select class="select" name="profile">${names.map((n) => option(n, n, profile)).join("")}</select></label>`
       }
-      <label>When something arrives<select class="select" name="action">${option("wake", "Wake a sandbox", hook?.action)}${option("run", "Start a run in a new sandbox", hook?.action)}</select></label>
+      <label>When something arrives<select class="select" name="action">${option("wake", "Wake a sandbox", hook?.action)}${option("run", "Start a run in a new sandbox", hook?.action)}${option("schedule", "Start the profile's scheduled job", hook?.action)}</select></label>
       <div class="hook-part" data-for="wake"><label>Sandbox<input class="input" name="sandbox" list="hook-sandboxes" required value="${esc(hook?.sandbox)}" autocomplete="off" autocapitalize="none" spellcheck="false"></label><datalist id="hook-sandboxes"></datalist>
       <label>Then run (optional)<textarea class="input mono short" name="command" placeholder='jq -r .event "$SBX_INPUT"'>${esc(hook?.command)}</textarea></label>
       <p class="muted">A shell command in the sandbox. The request is JSON in the file <code>$SBX_INPUT</code>: event, headers and body.</p></div>
       <p class="muted hook-part" data-for="run">The profile's <code>endpoint.command</code> runs in a sandbox of its own, with the request in <code>$SBX_INPUT</code>, within the endpoint's limits.</p>
+      <p class="muted hook-part" data-for="schedule">A run of the profile's <code>[schedule]</code>, as its cron line makes one. It does not get the request. Only the schedule's owner can make this.</p>
       <label>Sent by<select class="select" name="verify"></select></label>
       <label data-header>Header (optional)<input class="input" name="header" pattern="[A-Za-z0-9\\-]{1,100}" value="${esc(hook?.header)}" placeholder="X-Signature"></label>
       <label>Events (optional)<input class="input" name="events" value="${esc(hook?.events.join(", "))}" placeholder="push, pull_request.opened"></label>
+      <label>At most in an hour (0: no limit)<input class="input" name="perHour" type="number" min="0" max="10000" required value="${hook ? (hook.perHour ?? 0) : 60}"></label>
       <label>${hook ? "New secret (optional)" : "Secret (optional)"}<input class="input" name="secret" type="password" minlength="16" maxlength="512" autocomplete="off" placeholder="${hook ? "Leave empty to keep the one it has" : "Leave empty to have one made"}"></label>
       <p class="muted" id="hook-note"></p>`,
       hook ? "Save" : "Add webhook",
@@ -141,9 +145,10 @@ export async function webhooks(el, ctx, refresh) {
         const secret = data.get("secret").trim()
         const header = (data.get("header") ?? "").trim()
         const input = {
-          ...(wake ? { wake: data.get("sandbox").trim() } : { run: true }),
+          ...(wake ? { wake: data.get("sandbox").trim() } : { [data.get("action")]: true }),
           ...(wake && command ? { command } : hook?.command && wake ? { noCommand: true } : {}),
           verify: data.get("verify"),
+          perHour: Number(data.get("perHour")),
           ...(form.elements.header.disabled ? {} : { header }),
           ...(events.length ? { event: events } : hook ? { anyEvent: true } : {}),
           ...(secret ? { secret } : hook && hook.verify !== data.get("verify") ? { newSecret: true } : {}),

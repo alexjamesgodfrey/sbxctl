@@ -6,11 +6,11 @@
 import { gatewayUrls } from "../control/gateway.ts"
 import { providersOf, type ProfileConfig, type Root } from "./config.ts"
 import { extraRepos } from "./host.ts"
-import { publishedPorts } from "./plugin.ts"
+import { publishedPorts, type ProfileSchedule } from "./plugin.ts"
 import { reportedResourcesOf, type SandboxResources } from "./resources.ts"
 import type { Sandbox } from "./state.ts"
 import { tagsOf, type Tags } from "./tags.ts"
-import { nextWake, scheduleOf } from "./wake.ts"
+import { nextCron, nextWake, scheduleOf } from "./wake.ts"
 
 export interface ResolvedProfile {
   name: string
@@ -120,6 +120,12 @@ export interface WakeReport {
 }
 
 const iso = (seconds: number | null | undefined) => (seconds ? new Date(seconds * 1000).toISOString() : null)
+
+/** A profile's own schedule ([schedule]), which makes a sandbox for each run: what it is, and when it is next due. */
+export const scheduleReport = (plan: ProfileSchedule | undefined, now: number = Date.now() / 1000) => {
+  if (!plan) return null
+  return { cron: plan.cron, tz: plan.tz, owner: plan.owner || null, next: iso(nextCron(plan.cron, plan.tz, now)) }
+}
 
 export const wakeReport = (sandbox: Sandbox, now: number = Date.now() / 1000): WakeReport | null => {
   const schedule = scheduleOf(sandbox.plugins.core?.wake)

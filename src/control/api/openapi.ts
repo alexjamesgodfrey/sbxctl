@@ -76,7 +76,7 @@ export const openapiOf = (ops: ReadonlyArray<Operation>, origin: string, version
         403: { description: "the webhook is paused, or webhooks are off in its profile" },
         404: { description: "no such webhook" },
         413: { description: "too large" },
-        429: { description: "100 are waiting already: send it again later" },
+        429: { description: "100 are waiting already, or it has done as many as it does in an hour: `Retry-After` says when to send it again" },
       },
     },
   }
