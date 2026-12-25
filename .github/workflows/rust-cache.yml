@@ -1,0 +1,43 @@
+# Builds the Nitro guest's two Rust programs on main when their sources change, and keeps them for
+# the tests of every pull request (test.yml): a pull request can read what main kept, and not what
+# another pull request did. The cache's step is the same in both files, or neither finds the other's.
+name: rust-cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/providers/nitro/guest/daemons/**"
+      - "src/providers/nitro/guest/nfs/**"
+      - "test/helpers/daemon-bin.ts"
+      - ".github/workflows/rust-cache.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-cache
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      # The Nitro guest's two Rust programs, which its tests build first (test/helpers/daemon-bin.ts):
+      # over two minutes, for sources that seldom change. Kept by those sources and the runner's image.
+      - id: image
+        run: echo "os=$ImageOS" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/sbx-daemons-verify-*/release/sbx-node-daemon
+            /tmp/sbx-nfs-verify-*/release/sbx-nfs
+          key: nitro-guest-${{ steps.image.outputs.os }}-${{ runner.arch }}-${{ hashFiles('src/providers/nitro/guest/daemons/Cargo.*', 'src/providers/nitro/guest/daemons/src/**', 'src/providers/nitro/guest/nfs/Cargo.*', 'src/providers/nitro/guest/nfs/src/**') }}
+      - run: |
+          bun -e 'const { ensureNodeDaemonBin, ensureSbxNfsBin } = await import("./test/helpers/daemon-bin.ts"); if (!ensureNodeDaemonBin() || !ensureSbxNfsBin()) throw new Error("a program was not built")'
