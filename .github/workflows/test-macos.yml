@@ -1,10 +1,9 @@
 # Runs the typecheck and test suite on macOS (which runs the Rex.app tests and matches the
-# release runner), on merge to main and when triggered manually (not on every pull request).
+# release runner), when started by hand. A merge to main is tested on that same Mac by its release
+# (release.yml); doing it here as well ran every suite twice and kept the release waiting.
 name: test-macos
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
