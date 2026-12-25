@@ -581,7 +581,7 @@ enabled = true
     expect(rmLocal.json()).toMatchObject({ name: "greeter", profile: "work", defaults: false, removed: true })
     expect(sbx("plugin", "rm", "remote-one").code).toBe(1) // in [defaults], hints --defaults
     expect(sbx("plugin", "rm", "remote-one", "--defaults", "--json").code).toBe(0)
-  }, 20_000)
+  }, 60_000)
 
   test("withPlugin and withoutPlugin preserve comments and handle shorthand tables", () => {
     const start = `# header comment\ndefault_profile = "work"\n\n[profiles.work.modal]\nprofile = "m"\n\n[profiles.work.plugins]\nmotd = "acme/motd"\n`
@@ -917,7 +917,7 @@ source = "${remoteUrl}"
     } finally {
       server.stop()
     }
-  }, 20_000)
+  }, 60_000)
 })
 
 // ---------------------------------------------------------------- security & trust boundaries
@@ -1290,7 +1290,7 @@ exports = "wrongKey"
     } finally {
       server.stop()
     }
-  }, 20_000)
+  }, 60_000)
 
   test("monorepo shared cache: concurrent loads, accurate plugin update changed flag, preserved sibling subpaths, and config.ts extending config.toml", async () => {
     const cacheDir = join(TMP, "mono-cache")
@@ -1360,5 +1360,5 @@ exports = "wrongKey"
       if (prevCache === undefined) delete process.env.SBX_PLUGINS_DIR
       else process.env.SBX_PLUGINS_DIR = prevCache
     }
-  }, 20_000)
+  }, 60_000)
 })

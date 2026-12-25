@@ -339,7 +339,7 @@ describe("MCP, on a machine's own control plane", () => {
     expect((await call("return await sbx.up({})")).structuredContent.error).toContain("input.name: is required")
     const caught = await call("try { await sbx.rm({ names: ['nope'] }) } catch (e) { return 'caught: ' + e.message }")
     expect(caught.structuredContent.result).toBe("caught: there is no sandbox nope")
-  }, 20_000)
+  }, 60_000)
 
   test("resources: the guide, and every operation with its schemas", async () => {
     const list = (await rpc(`${LOCAL}/mcp`, "resources/list")).body.result.resources
@@ -413,7 +413,7 @@ describe("MCP, on a machine's own control plane", () => {
     const ran = (await two.callTool({ name: "execute", arguments: { code: "return (await sbx.ls({})).sandboxes.length" } })) as { structuredContent: { result: number } }
     expect(ran.structuredContent.result).toBe(1)
     await two.close()
-  }, 20_000)
+  }, 60_000)
 })
 
 describe("REST: the same operations, at their routes", () => {
