@@ -298,7 +298,9 @@ describe("what arrives is done", () => {
     const hook = add(hooks, { command: `echo ran >> count; cat "$SBX_INPUT" >> count` })
     const { id } = hooks.accept(hook, "k", "push", '{"n":1}') as { id: string }
     const sent = async (argv: string[], stdin: string) => {
-      const child = Bun.spawn(argv.slice(argv.indexOf("--") + 1), { env: { ...process.env, TMPDIR: TMP }, stdin: new Blob([stdin]), stdout: "pipe", stderr: "pipe" })
+      // Not the /run/sbx of the machine the tests run on, which has one when it is a sandbox.
+      const command = argv.slice(argv.indexOf("--") + 1).map((arg) => arg.replaceAll("/run/sbx", join(TMP, "run")))
+      const child = Bun.spawn(command, { env: { ...process.env, TMPDIR: TMP }, stdin: new Blob([stdin]), stdout: "pipe", stderr: "pipe" })
       const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
       return { ...done, exit: await child.exited, stdout, stderr }
     }

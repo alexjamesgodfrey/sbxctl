@@ -5,7 +5,8 @@ Three parts. [With a coding agent](#with-a-coding-agent) tries what agents are t
 needs only Bun and Docker. The rest is the full checklist on Modal: a sandbox that shows up in T3 and
 Rex, with credentials kept outside it.
 
-The unit tests are separate: `bun test`, and for the edge sidecar's signer
+The unit tests are separate: `bun run test` (`bun test`, four files at a time, the slowest first by
+`test/timings.json`), and for the edge sidecar's signer
 `uv run --with pytest --with botocore --with aiohttp --with cryptography python -m pytest src/plugins/aws/edge/test_sigv4.py`.
 
 ## The plugin matrix

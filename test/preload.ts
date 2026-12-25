@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-const root = mkdtempSync(join(tmpdir(), "sbxctl-test-"))
+// A short name: a socket's path has 104 bytes on a Mac, whose temp directory takes 49 of them.
+const root = mkdtempSync(join(tmpdir(), "sbxt-"))
 // Everything a test or an sbx it starts puts in the temp directory goes in here, and with it at the end:
 // each scratch HOME gets Bun's compile cache (7 MB), and a machine that runs the suite all day kept them all.
 process.env.TMPDIR = root
@@ -16,3 +17,5 @@ afterAll(() => {
 })
 process.env.SBX_CONFIG_DIR ??= join(root, "config")
 process.env.SBX_STATE_DIR ??= join(root, "state")
+// Some files put HOME in a directory of their own. cargo finds its toolchain by the real one (helpers/daemon-bin.ts).
+process.env.SBX_TEST_REAL_HOME ??= process.env.HOME ?? ""

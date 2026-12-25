@@ -388,7 +388,10 @@ describe("the boot step that moves a preview's checkout", () => {
     git(author, "add", "-A")
     git(author, "commit", "-qm", "one")
     git(author, "push", "-q", "origin", "HEAD:feat")
+    // The sandbox's own directories are moved under the world: a machine that is a sandbox has real ones.
     const step = readFileSync(join(import.meta.dir, "../src/plugins/base/guest/boot.sh"), "utf8")
+      .replaceAll("/run/sbx/", `${root}/run/`)
+      .replaceAll("/var/lib/sbx", join(root, "lib"))
     const boot = (sync: "0" | "1") => {
       const env = { PATH: process.env.PATH ?? "", HOME: root, GIT_CONFIG_GLOBAL: join(root, "gitconfig"), SBX_REPO: origin, SBX_BRANCH: "feat", SBX_WORKDIR: join(root, "work/app"), SBX_SYNC: sync }
       return spawnSync("bash", ["-c", `state() { :; }; fail() { echo "FAILED $1"; exit 1; }\n${step}`], { env, encoding: "utf8" })

@@ -34,9 +34,11 @@ function ensureRustBin(manifestRel: string, targetBase: string, binName: string,
   }
   const targetDir = `${targetBase}-${sourceKey(dirname(manifestPath))}`
   const releaseBin = join(targetDir, "release", binName)
-  if (spawnSync("cargo", ["--version"], { stdio: "ignore" }).status === 0) {
+  const env = { ...process.env, HOME: process.env.SBX_TEST_REAL_HOME || process.env.HOME, CARGO_TARGET_DIR: targetDir }
+  // The directory is called by the source, so a binary in it is that source's: cargo has nothing to do.
+  if (!existsSync(releaseBin) && spawnSync("cargo", ["--version"], { stdio: "ignore", env }).status === 0) {
     const build = spawnSync("cargo", ["build", "--release", "--locked", "--manifest-path", manifestPath], {
-      env: { ...process.env, CARGO_TARGET_DIR: targetDir },
+      env,
       encoding: "utf8",
     })
     if (build.status !== 0) {
@@ -44,6 +46,8 @@ function ensureRustBin(manifestRel: string, targetBase: string, binName: string,
     }
   }
   const found = existsSync(releaseBin) ? releaseBin : null
+  // Without it the tests that need it are skipped: on a laptop that is said, in CI nobody would see it.
+  if (!found && process.env.CI && process.platform === "linux") throw new Error(`no ${binName}: cargo did not run, and its tests would be skipped`)
   CACHE.set(binName, found)
   return found
 }
