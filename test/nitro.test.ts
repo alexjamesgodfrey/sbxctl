@@ -3405,6 +3405,13 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
   }
 
   type Pr5Harness = Awaited<ReturnType<typeof makePr5Harness>>
+  /** A standby pod that came meanwhile: there once the scheduler has seen it, however slow the machine is. */
+  const addPr5Standby = async (h: Pr5Harness, reg: NitroSchedulerRegistry, pod: Record<string, any>) => {
+    const name = String(pod.metadata.name)
+    h.srv.pods.set(name, pod)
+    h.emitPodWatchEvent("ADDED", pod)
+    await waitUntil(() => reg.getPod(`us-west-2:${h.clusterName}:sbx`, name) !== undefined, 10_000, 5)
+  }
   const mkPr5Standby = (h: Pr5Harness, name: string, ip: string, nonce: string, ts = new Date().toISOString()) =>
     mkStandbyPod(name, {
       image: h.imgUri, imageHash: h.imgHash, standbyCfgHash: h.runtimeCfgHash, nodeName: "node-w2", podIP: ip, resourceVersion: "50",
@@ -3504,9 +3511,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
       h.srv.pods.delete("warm-w2-2")
       reg.removePod(clusterKey, "warm-w2-2")
       const w3 = mkPr5Standby(h, "warm-w2-3", "10.77.2.203", "nonce-w2-3")
-      h.srv.pods.set("warm-w2-3", w3)
-      h.emitPodWatchEvent("ADDED", w3)
-      await Bun.sleep(15)
+      await addPr5Standby(h, reg, w3)
       h.claimHandlers.push(slowClaimHandler)
       h.setFailPatchNext(true)
       const failing = await Effect.runPromise(service.create(pr5Req(h, "sbx-patch-fail", "H4sIAAAAAAAA/fail"), { announceBuild: () => {} }))
@@ -3517,9 +3522,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
 
       // C2: deleting pod (deletionTimestamp set during claim PATCH) refuses streamBoot and cleans up!
       const wDel = mkPr5Standby(h, "warm-w2-del", "10.77.2.204", "nonce-w2-del")
-      h.srv.pods.set("warm-w2-del", wDel)
-      h.emitPodWatchEvent("ADDED", wDel)
-      await Bun.sleep(15)
+      await addPr5Standby(h, reg, wDel)
       h.claimHandlers.push(slowClaimHandler)
       h.setReturnDeletingOnPatch(true)
       const deletingInst = await Effect.runPromise(service.create(pr5Req(h, "sbx-c2-del", "H4sIAAAAAAAA/c2"), { announceBuild: () => {} }))
@@ -3644,9 +3647,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
 
       // Topology C AgentUnavailableError falls back cleanly to K8s WS `--claim --stream`.
       const tcPod = mkPr5Standby(h, "warm-topoc", "10.77.2.77", "nonce-tc")
-      h.srv.pods.set("warm-topoc", tcPod)
-      h.emitPodWatchEvent("ADDED", tcPod)
-      await Bun.sleep(10)
+      await addPr5Standby(h, reg, tcPod)
       h.claimHandlers.push(async () => { throw new AgentUnavailableError("gateway unreachable") })
       const tc = await Effect.runPromise(service.create(pr5Req(h, "sbx-topoc", "H4sIAAAAAAAA/tc"), { announceBuild: () => {} }))
       expect(tc.id).toStartWith("nitro:pod:warm-topoc:")
@@ -3888,9 +3889,7 @@ describe("PR 5: shared proxies, direct agent, cold-agent, rollback, #76, #84, an
 
       const addStandby = async (name: string, ip: string, nonce: string) => {
         const pod = mkPr5Standby(h, name, ip, nonce)
-        h.srv.pods.set(name, pod)
-        h.emitPodWatchEvent("ADDED", pod)
-        await Bun.sleep(10)
+        await addPr5Standby(h, reg, pod)
       }
 
       // 1a. Fresh boot: autoStart: true skips :8445 PUT & /v1/start!
