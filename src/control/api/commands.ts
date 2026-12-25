@@ -42,7 +42,7 @@ export const NOT_OPERATIONS: Readonly<Record<string, string>> = {
 }
 
 /** Options whose value is a number, by their input key. */
-const NUMERIC = new Set(["pr", "port", "timeout", "timeoutMinutes", "lines"])
+const NUMERIC = new Set(["pr", "port", "timeout", "timeoutMinutes", "perHour", "lines"])
 /** Options that are given once for each value. */
 const REPEATED = new Set(["up --tag", "up --repo", "plan --repo", "spawn --tag", "ls --tag", "profile add --set", "tag --rm", "repos --add", "repos --rm", "webhook add --event", "webhook change --event"])
 /** Options a command is always run with through here, and so not part of its input: nothing is opened on the server. */

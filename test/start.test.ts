@@ -12,6 +12,7 @@ import type { Engine } from "../src/core/engine.ts"
 import type { KnowledgeStore } from "../src/core/knowledge.ts"
 import type { CoreSettings, SandboxPlugin } from "../src/core/plugin.ts"
 import type { SbxError } from "../src/core/provider.ts"
+import type { StateProvider } from "../src/core/state-provider.ts"
 import type { Store } from "../src/core/state.ts"
 import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
 
@@ -20,6 +21,7 @@ process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
 const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
+const { fileState } = await import("../src/state/file.ts")
 const { sandboxReport } = await import("../src/core/report.ts")
 const { fileKey, fileName, start } = await import("../src/plugins/start/index.ts")
 // host.ts reads SBX_STATE_DIR once, when first imported: in a full run another file may have
@@ -66,11 +68,11 @@ const memoryStore = (): KnowledgeStore & { readonly kept: Map<string, string> } 
   }
 }
 
-const setup = async (plugins: ReadonlyArray<SandboxPlugin>, settings: Partial<CoreSettings> = {}) => {
+const setup = async (plugins: ReadonlyArray<SandboxPlugin>, settings: Partial<CoreSettings> = {}, shared?: StateProvider) => {
   const provider: FakeProvider = fakeProvider()
   const store: Store = new state.Store(":memory:")
   const engine: Engine = await Effect.runPromise(
-    makeEngine({ name: "jobs", base: "jobs", dir: EMPTY_DIR, provider: provider.definition, plugins, settings: { ...SETTINGS, ...settings }, shared: false, source: "" }, store).pipe(Effect.provide(provider.layer)),
+    makeEngine({ name: "jobs", base: "jobs", dir: EMPTY_DIR, provider: provider.definition, plugins, settings: { ...SETTINGS, ...settings }, shared: shared !== undefined, source: "", ...(shared ? { state: shared } : {}) }, store).pipe(Effect.provide(provider.layer)),
   )
   return { engine, provider, store }
 }
@@ -327,7 +329,7 @@ describe("a profile that makes a new sandbox for each run ([schedule])", () => {
     await run(engine.wakeDue())
     await run(engine.sleep("jobs-12110600"))
     expect(await run(engine.scheduledRuns(at("2026-12-13T06:00:10Z")))).toEqual([
-      { sandbox: "jobs-12110600", outcome: "removed" },
+      { sandbox: "jobs-12110600", outcome: "removed", exit: 0 },
       { sandbox: "jobs-12130600", outcome: "made" },
     ])
     expect(store.get("jobs-12110600")).toBeNull()
@@ -351,7 +353,7 @@ describe("a profile that makes a new sandbox for each run ([schedule])", () => {
     expect(await run(engine.scheduledRuns(at("2026-12-11T07:00:00Z")))).toEqual([])
     delete provider.failing.exitSnapshot
     expect(await run(engine.scheduledRuns(at("2026-12-12T06:00:10Z")))).toEqual([
-      { sandbox: "jobs-12110600", outcome: "removed" },
+      { sandbox: "jobs-12110600", outcome: "removed", exit: 0 },
       { sandbox: "jobs-12120600", outcome: "made" },
     ])
   })
@@ -365,7 +367,7 @@ describe("a profile that makes a new sandbox for each run ([schedule])", () => {
       await run(engine.wakeDue())
       await run(engine.sleep(`jobs-12${day}0600`))
     }
-    expect(await run(engine.scheduledRuns(at("2026-12-12T07:00:00Z")))).toEqual([{ sandbox: "jobs-12110600", outcome: "removed" }])
+    expect(await run(engine.scheduledRuns(at("2026-12-12T07:00:00Z")))).toEqual([{ sandbox: "jobs-12110600", outcome: "removed", exit: 1 }])
     expect(store.get("jobs-12120600")!.status).toBe("asleep")
 
     const strict = await setup([start({ command: "false" })], { schedule: { ...PLAN, keepFailed: false } })
@@ -375,7 +377,52 @@ describe("a profile that makes a new sandbox for each run ([schedule])", () => {
     await run(strict.engine.scheduledRuns(at("2026-12-11T06:00:05Z")))
     await run(strict.engine.wakeDue())
     await run(strict.engine.sleep("jobs-12110600"))
-    expect(await run(strict.engine.scheduledRuns(at("2026-12-11T07:00:00Z")))).toEqual([{ sandbox: "jobs-12110600", outcome: "removed" }])
+    expect(await run(strict.engine.scheduledRuns(at("2026-12-11T07:00:00Z")))).toEqual([{ sandbox: "jobs-12110600", outcome: "removed", exit: 1 }])
+  })
+
+  test("one asked for is made now, beside the cron line, and not while the last is going", async () => {
+    const { engine, store } = await setup([start({ command: "true" })], { schedule: PLAN })
+    await run(engine.scheduledRuns(at("2026-12-10T05:00:00Z")))
+    expect(await run(engine.scheduledRuns(at("2026-12-11T05:58:00Z"), { asked: true }))).toEqual([{ sandbox: "jobs-12110558", outcome: "made" }])
+    expect(store.get("jobs-12110558")!.plugins.core?.tags).toEqual({ schedule: "jobs" })
+    expect(await run(engine.scheduledRuns(at("2026-12-11T05:59:00Z"), { asked: true }))).toEqual([{ sandbox: "jobs-12110558", outcome: "busy" }])
+    // Its line is as it was: due at six, when it finds that one still going.
+    expect(await run(engine.scheduledRuns(at("2026-12-11T06:00:05Z")))).toEqual([{ sandbox: "jobs-12110558", outcome: "busy" }])
+    // Without a look at the schedule before, too.
+    rmSync(join(STATE_DIR, "schedules"), { recursive: true, force: true })
+    const fresh = await setup([start({ command: "true" })], { schedule: PLAN })
+    expect(await run(fresh.engine.scheduledRuns(at("2026-12-20T09:00:00Z"), { asked: true }))).toEqual([{ sandbox: "jobs-12200900", outcome: "made" }])
+    const none = await setup([start({ command: "true" })])
+    expect(await run(none.engine.scheduledRuns(at("2026-12-20T09:00:00Z"), { asked: true }))).toEqual([])
+  })
+
+  test("what was made and how it ended is noted for everyone, as its sandbox is gone", async () => {
+    const shared = fileState({ path: join(TMP, "runs-noted.db") })
+    const { engine, provider } = await setup([start({ command: "true" })], { schedule: PLAN }, shared)
+    const recent = async () => ((await run(engine.lastRun))?.recent ?? []).map(({ at: _, ...o }) => o)
+    await run(engine.wakeDue())
+    await run(engine.scheduledRuns(at("2026-12-11T05:58:00Z"), { asked: true }))
+    await run(engine.scheduledRuns(at("2026-12-11T05:58:30Z"), { asked: true }))
+    expect(await recent()).toEqual([{ sandbox: "jobs-12110558", outcome: "made" }])
+    ended(provider)
+    await run(engine.wakeDue())
+    await run(engine.sleep("jobs-12110558"))
+    await run(engine.scheduledRuns(at("2026-12-11T06:30:00Z")))
+    // A look that finds nothing to do keeps them.
+    await run(engine.wakeDue())
+    expect(await recent()).toEqual([
+      { sandbox: "jobs-12110558", outcome: "removed", exit: 0 },
+      { sandbox: "jobs-12110558", outcome: "made" },
+    ])
+  })
+
+  test("two asked for at once, in different minutes, make one", async () => {
+    const { engine, store } = await setup([start({ command: "true" })], { schedule: PLAN }, fileState({ path: join(TMP, "runs-at-once.db") }))
+    const both = await Promise.all(["58", "59"].map((minute) => run(engine.scheduledRuns(at(`2026-12-11T05:${minute}:00Z`), { asked: true }))))
+    expect(both.flat().map((one) => one.outcome).sort()).toEqual(["busy", "made"])
+    expect(store.all()).toHaveLength(1)
+    // And the lock is given back.
+    expect(await run(engine.scheduledRuns(at("2026-12-11T06:10:00Z"), { asked: true }))).toEqual([{ sandbox: store.all()[0]!.name, outcome: "busy" }])
   })
 
   test("a run missed by more than an hour is not made up for, and a profile without a schedule makes none", async () => {

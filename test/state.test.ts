@@ -13,7 +13,7 @@ import type { SecretProvider } from "../src/core/secrets.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
 import { exportAwsCredentials, fetchImdsCredentials } from "../src/core/aws-sigv4.ts"
 import { Store } from "../src/core/state.ts"
-import { awsState } from "../src/state/aws.ts"
+import { awsState, type AwsStateOverrides } from "../src/state/aws.ts"
 import { cloudflareState } from "../src/state/cloudflare.ts"
 import { fileState } from "../src/state/file.ts"
 
@@ -181,6 +181,55 @@ describe("aws: a DynamoDB table", () => {
     await expect(out.get("x")).rejects.toThrow("Error loading SSO Token: Token for work does not exist. Sign in to AWS with your default profile")
     const none = awsState({ region: "eu-west-1" }, { fetch: dynamo.fetch, run: async () => ({ code: -1, stdout: "", stderr: "spawn aws ENOENT" }) })
     await expect(none.get("x")).rejects.toThrow("it is reached with your AWS sign-in, through the aws CLI, which didn't start (spawn aws ENOENT)")
+  })
+
+  test("those that read the whole table at the same time share a read, which has every write made before they asked", async () => {
+    const dynamo = fakeDynamo()
+    dynamo.tables.set("sbx-state", new Map([["sandbox/a", "1"]]))
+    const ok = async () => ({ code: 0, stdout: JSON.stringify(signedIn), stderr: "" })
+    let hold: Promise<void> | undefined
+    const reads: NonNullable<AwsStateOverrides["reads"]> = new Map()
+    const of = (profile?: string) =>
+      awsState({ region: "eu-west-1", ...(profile ? { profile } : {}) }, {
+        run: ok,
+        reads,
+        fetch: async (url, init) => {
+          // What is there is read first, and only the answer is late.
+          const answer = await dynamo.fetch(url, init)
+          if (init.headers["x-amz-target"]?.endsWith(".Scan")) await hold
+          return answer
+        },
+      })
+    const scans = () => dynamo.calls.filter((c) => c.action === "Scan").length
+    let let_go = () => {}
+    hold = new Promise((ready) => (let_go = ready))
+    // One provider for each profile, all with one table.
+    const [one, two, three] = [of(), of(), of()]
+    const first = one.list("")
+    while (scans() < 1) await Bun.sleep(1)
+    await two.put("sandbox/b", "2")
+    const later = [two.list(""), three.list(""), one.list("")]
+    const other = of("other").list("")
+    while (scans() < 2) await Bun.sleep(1)
+    let_go()
+    expect((await first).map((e) => e.key)).toEqual(["sandbox/a"])
+    const lists = await Promise.all(later)
+    for (const list of lists) expect(list.map((e) => e.key).sort()).toEqual(["sandbox/a", "sandbox/b"])
+    expect(lists[0]).not.toBe(lists[1])
+    await other
+    // The first, one for the three that asked after the write, and the other sign-in's own.
+    expect(scans()).toBe(3)
+    // Nothing is kept: the next one reads again. A part of the table is read by itself.
+    await one.list("")
+    await one.list("sandbox/")
+    expect(scans()).toBe(5)
+
+    // One that fails is not handed to who asks later.
+    const breaks = awsState({ region: "eu-west-1" }, { run: ok, reads: new Map(), fetch: ((n) => async (url, init) => (n++ ? dynamo.fetch(url, init) : { status: 400, text: async () => '{"__type":"ValidationException","message":"no"}' }))(0) })
+    const failed = breaks.list("")
+    const next = breaks.list("")
+    await expect(failed).rejects.toThrow("ValidationException: no")
+    expect(await next).toHaveLength(2)
   })
 
   test("asks for credentials again shortly before they run out", async () => {
