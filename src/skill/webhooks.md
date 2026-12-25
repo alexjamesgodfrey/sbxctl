@@ -36,6 +36,7 @@ it works. `webhook.warning` is there when a service could not reach the address:
 - One sandbox does one at a time, in order; 100 may wait. The same delivery sent twice is done once.
 - It acts on 60 requests in any hour, or `--per-hour N` (0: no limit). More are refused, and GitHub, for one,
   does not send them again: ask how many the person expects when it may be more (every push of a big repo).
+  That limits requests, not the time awake: a sandbox that was woken sleeps when it is idle, as after `sbx up`.
 - Without `--command` it only wakes the sandbox. With `--run` in place of `--wake`, each starts a run of the
   profile's `[endpoint]` in a new sandbox (`sbx skill show schedules`): what it takes in is limited to
   `endpoint.max_input_bytes`, 32 KiB unless set, which a GitHub pull request can pass.

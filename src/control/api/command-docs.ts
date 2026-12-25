@@ -176,6 +176,11 @@ const more = extend
 const texts = (description: string): JsonSchema => ({ type: "object", additionalProperties: { type: "string" }, description })
 
 /** When a sandbox wakes by itself (`sbx wake`), as report.ts's wakeReport has it. */
+const SCHEDULE: JsonSchema = open(
+  { cron: str("its cron line"), tz: str("the time zone it is read in"), owner: strOrNull("whose sandboxes the runs are"), next: strOrNull("when it is next due (ISO 8601)") },
+  ["cron", "tz", "owner", "next"],
+  "a profile's own schedule",
+)
 const WAKE: JsonSchema = open(
   {
     cron: strOrNull("its cron line, five fields; null without one"),
@@ -747,12 +752,13 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
           more(WAKE, { sandbox: str("the sandbox"), profile: str("its profile"), status: str("new, awake, asleep or crashed", { enum: ["new", "awake", "asleep", "crashed"] }) }, ["sandbox", "profile", "status"], "a sandbox's schedule"),
           "without NAME: every sandbox with a schedule",
         ),
+        schedules: list(more(SCHEDULE, { profile: str("the profile") }, ["profile"]), "without NAME: every profile with a job of its own ([schedule]), which gets a new sandbox each time; `run` starts one now"),
         profiles: list(open({ profile: str("the profile"), acting: bool("something runs `wake --due` for it"), lastRun: LAST_WAKE_RUN }, ["profile", "acting", "lastRun"]), "without NAME: each profile with a schedule"),
         profile: str("with `due` or `run`: the profile"),
         outcomes: list(OUTCOME, "with `due`: what it did about each sandbox that was due; with `run`: the run it made"),
       },
       [],
-      "with NAME: { sandbox, wake, acting }; without: { wakes, profiles }; with `due`: { profile, outcomes } (exit 1 when one failed, with the document)",
+      "with NAME: { sandbox, wake, acting }; without: { wakes, schedules, profiles }; with `due`: { profile, outcomes } (exit 1 when one failed, with the document)",
     ),
     tolerate: printed,
     openWorld: true,
@@ -1486,8 +1492,9 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
         lastRun: LAST_WAKE_RUN,
         recent: list(more(OUTCOME, { at: time("when") }, ["at"]), "the last few things it did, the newest first"),
         scheduled: int("how many of its sandboxes have a schedule"),
+        schedule: orNull(SCHEDULE, "the profile's own job ([schedule]), which gets a new sandbox each time; null for none"),
       },
-      ["profile", "cron", "deployed", "acting", "lastRun", "recent", "scheduled"],
+      ["profile", "cron", "deployed", "acting", "lastRun", "recent", "scheduled", "schedule"],
     ),
     openWorld: true,
   },
