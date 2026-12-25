@@ -68,15 +68,13 @@ describe("a knowledge store that is a directory", () => {
   })
 })
 
-// The requests sbx makes itself are in knowledge-s3.test.ts.
-describe("a knowledge store that is an S3 bucket, through a CLI too old to hand over credentials", () => {
+describe("a knowledge store that is an S3 bucket", () => {
   /** An `aws` that keeps objects in memory: `s3 sync` down writes them as files, `s3 cp -` up takes stdin. */
   const bucket = (objects: Record<string, string> = {}, fail?: string) => {
     const calls: string[][] = []
     const run = async (_command: string, args: ReadonlyArray<string>, options?: { input?: string }) => {
-      if (fail) return { code: 255, stdout: "", stderr: fail, timedOut: false }
-      if (args[0] === "configure") return { code: 252, stdout: "", stderr: "aws: error: argument subcommand: Invalid choice, valid choices are: get, set", timedOut: false }
       calls.push([...args])
+      if (fail) return { code: 255, stdout: "", stderr: fail, timedOut: false }
       if (args[1] === "sync") {
         for (const [key, body] of Object.entries(objects)) {
           const file = join(dirname(args[3]!), key)

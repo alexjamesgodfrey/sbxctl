@@ -1,70 +1,49 @@
 /**
- * The three requests the S3 knowledge store makes (list, get, put), signed and sent from this
- * process, so that none of them starts the `aws` CLI. The CLI is still who signs people in: it
- * hands over the credentials of whatever sign-in it finds, once until they run out
- * (`exportAwsCredentials`).
- *
- * What the CLI does by itself and is done here too: go to the bucket's own region when it is
- * another one, wait and try again when S3 is busy or the connection breaks, ask for new
- * credentials when these ran out, and allow for a clock that is wrong. What isn't done here
- * (`needsCli`) goes on through the CLI.
+ * One object of the S3 knowledge store, asked for from this process, so that reading an index
+ * doesn't wait for a copy of the whole bucket. It only ever answers what it is sure of. Whatever
+ * else happens (a refusal, another region, a proxy's page, a wrong clock, a body cut short, no
+ * sign-in) is `undefined`: the `aws` CLI is asked instead, and what it says is what people see.
  */
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { awsEndpointDomain, readAwsCaBundle, rfc3986, signAwsRequest, type AwsCredentials } from "../core/aws-sigv4.ts"
+import { exportAwsCredentials, invalidateAwsCredentials, readAwsCaBundle, rfc3986, signAwsRequest, type AwsExecFn } from "../core/aws-sigv4.ts"
+import { currentEnv } from "../core/context.ts"
 import { expandHome } from "../core/host.ts"
-
-/** An object as a listing or a write names it. `modified` in ms; none for one written just now. */
-export interface S3Object {
-  readonly etag: string
-  readonly size: number
-  readonly modified?: number
-}
+import { within } from "../core/within.ts"
 
 export type S3Fetch = (url: string, init: RequestInit & { readonly tls?: { readonly ca?: string }; readonly decompress?: boolean }) => Promise<Response>
 
 export interface S3RequestsOptions {
   readonly bucket: string
   readonly region: string
-  /** The sign-in's credentials; other ones than `refused`, when S3 took those for run out. */
-  readonly credentials: (refused?: AwsCredentials) => Promise<AwsCredentials>
+  readonly profile?: string
+  /** Stand-ins (tests). */
+  readonly run?: AwsExecFn
   readonly fetch?: S3Fetch
-  /** How long S3 may say nothing, in ms. */
-  readonly quietMs?: number
-  /** The first wait before a request is made again, in ms: each one after is twice as long. */
-  readonly waitMs?: number
+  readonly timeoutMs?: number
 }
 
-/** S3 said no. `code` is its own name for why: "AccessDenied". */
-export class S3Error extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message)
-  }
-}
-
-const QUIET_MS = 30_000
-const TRIES = 5
-/** Requests at once: a store of thousands is neither read one by one nor all together. */
-const AT_ONCE = 16
-/** The slowest upload that is waited for, in bytes a second. */
-const SLOWEST = 50_000
+/** How long a request may take before the CLI is asked instead. */
+const TIMEOUT_MS = 10_000
 
 const ENV_OF_THE_CLI = ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT"]
 const CONFIG_OF_THE_CLI = /^\s*(endpoint_url|services|ca_bundle|use_fips_endpoint|use_dualstack_endpoint|use_accelerate_endpoint|addressing_style|signature_version)\s*=/m
 
 /**
- * Whether this machine's AWS settings ask for something only the `aws` CLI does: an endpoint of
- * one's own, FIPS, a CA that isn't a readable AWS_CA_BUNDLE, a partition with names of its own.
- * Any profile's settings count, not only the one used: at worst the CLI does it, as it can.
+ * Whether only the `aws` CLI knows where this bucket is: an endpoint of one's own, FIPS, a CA that
+ * isn't a readable AWS_CA_BUNDLE, a region or a bucket with an address of another form. Any
+ * profile's settings count, not only the one used.
  */
-export const needsCli = (region: string): boolean => {
-  if (ENV_OF_THE_CLI.some((name) => process.env[name]?.trim())) return true
-  if (process.env.AWS_CA_BUNDLE?.trim() ? !readAwsCaBundle() : process.env.REQUESTS_CA_BUNDLE?.trim()) return true
-  if (/iso|^eusc-/.test(region)) return true
-  return [process.env.AWS_CONFIG_FILE ?? "~/.aws/config", process.env.AWS_SHARED_CREDENTIALS_FILE ?? "~/.aws/credentials"].some((path) => {
+export const needsCli = (bucket: string, region: string): boolean => {
+  if (!/^(af|ap|ca|eu|il|me|mx|sa|us)-[a-z]+-\d$/.test(region)) return true
+  // A dot isn't covered by S3's certificate; the endings are access points and directory buckets.
+  if (bucket.includes(".") || /(-s3alias|--ol-s3|--x-s3)$/.test(bucket)) return true
+  const env = currentEnv()
+  // A request the control plane answers in its own process can have a sign-in of its own.
+  if (Object.keys({ ...env, ...process.env }).some((name) => name.startsWith("AWS_") && env[name] !== process.env[name])) return true
+  if (ENV_OF_THE_CLI.some((name) => env[name]?.trim())) return true
+  if (env.AWS_CA_BUNDLE?.trim() ? !readAwsCaBundle() : env.REQUESTS_CA_BUNDLE?.trim()) return true
+  return [env.AWS_CONFIG_FILE ?? "~/.aws/config", env.AWS_SHARED_CREDENTIALS_FILE ?? "~/.aws/credentials"].some((path) => {
     try {
       return CONFIG_OF_THE_CLI.test(readFileSync(expandHome(path), "utf8"))
     } catch {
@@ -73,203 +52,53 @@ export const needsCli = (region: string): boolean => {
   })
 }
 
-const xmlText = (text: string) =>
-  text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|(lt|gt|quot|apos|amp));/gi, (_, hex, dec, name) =>
-    hex ? String.fromCodePoint(parseInt(hex, 16)) : dec ? String.fromCodePoint(Number(dec)) : { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" }[String(name).toLowerCase()]!,
-  )
-const tag = (xml: string, name: string): string | undefined => {
-  const found = new RegExp(`<${name}>([^<]*)</${name}>`).exec(xml)
-  return found ? xmlText(found[1]!) : undefined
-}
-const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+/** The keys the layout makes (`part`, core/knowledge.ts). Any other is the CLI's to spell. */
+export const isPlainKey = (key: string): boolean => /^v1(\/[A-Za-z0-9_@:+-][A-Za-z0-9._@:+-]*)+$/.test(key)
+
+const md5 = (body: Uint8Array) => createHash("md5").update(body).digest("hex")
 
 export const s3Requests = (options: S3RequestsOptions) => {
-  const { bucket } = options
+  const { bucket, region, profile } = options
   const send: S3Fetch = options.fetch ?? ((url, init) => fetch(url, init as RequestInit))
-  const quietMs = options.quietMs ?? QUIET_MS
-  let region = options.region
-  let clockOff = 0
 
-  let busy = 0
-  const waiting: Array<() => void> = []
-  const inTurn = async <A>(work: () => Promise<A>): Promise<A> => {
-    if (busy >= AT_ONCE) await new Promise<void>((go) => waiting.push(go))
-    else busy++
-    try {
-      return await work()
-    } finally {
-      const next = waiting.shift()
-      if (next) next()
-      else busy--
-    }
-  }
-
-  /** The bucket's address. One with a dot in its name goes in the path: no certificate covers it as a host. */
-  const address = (path: string) => {
-    const host = `s3.${region}.${awsEndpointDomain(region)}`
-    return bucket.includes(".") ? `https://${host}/${bucket}${path}` : `https://${bucket}.${host}${path}`
-  }
-
-  interface Answer {
-    readonly status: number
-    readonly headers: Headers
-    readonly body: Buffer
-  }
-
-  /** One request, sent once. It fails when S3 goes quiet, or when the body is cut short. */
-  const once = async (method: string, path: string, credentials: AwsCredentials, body?: Buffer, type?: string): Promise<Answer> => {
-    const signed = signAwsRequest({
-      method,
-      url: address(path),
-      region,
-      service: "s3",
-      credentials,
-      // The checksum is what a bucket with object lock asks of a write.
-      headers: body ? { "content-type": type!, "content-md5": createHash("md5").update(body).digest("base64") } : {},
-      ...(body ? { body: body.toString("utf8") } : {}),
-      now: new Date(Date.now() + clockOff),
-    })
-    const { host: _host, ...headers } = signed.headers
+  const once = async (key: string): Promise<{ readonly status: number; readonly headers: Headers; readonly body: Buffer }> => {
+    const credentials = await exportAwsCredentials(profile, options.run, { allowEnv: !options.run })
+    // Every sign spelled out: S3 takes a bare "+" for a space.
+    const path = key.split("/").map(rfc3986).join("/")
+    const { url, headers } = signAwsRequest({ method: "GET", url: `https://${bucket}.s3.${region}.amazonaws.com/${path}`, region, service: "s3", credentials })
+    const { host: _host, ...sent } = headers
     const ca = readAwsCaBundle()
-    const over = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let late!: (why: Error) => void
-    const quiet = new Promise<never>((_, reject) => (late = reject))
-    quiet.catch(() => {})
-    const heard = (ms: number) => {
-      clearTimeout(timer)
-      timer = setTimeout(() => {
-        const why = new Error("S3 stopped answering")
-        late(why)
-        over.abort(why)
-      }, ms)
-    }
-    const work = async (): Promise<Answer> => {
-      const response = await send(signed.url, {
-        method,
-        headers: { ...headers, "accept-encoding": "identity" },
-        redirect: "manual",
-        decompress: false,
-        signal: over.signal,
-        ...(body ? { body: new Uint8Array(body) } : {}),
-        ...(ca ? { tls: { ca } } : {}),
-      })
-      const parts: Uint8Array[] = []
-      let size = 0
-      if (response.body) {
-        const reader = response.body.getReader()
-        for (;;) {
-          heard(quietMs)
-          const { done, value } = await reader.read()
-          if (done) break
-          parts.push(value)
-          size += value.byteLength
-        }
-      }
-      const length = response.headers.get("content-length")
-      if (method !== "HEAD" && length !== null && Number(length) !== size) throw new Error(`the connection broke after ${size} of ${length} bytes`)
-      return { status: response.status, headers: response.headers, body: Buffer.concat(parts) }
-    }
-    heard(quietMs + ((body?.byteLength ?? 0) / SLOWEST) * 1000)
-    try {
-      return await Promise.race([work(), quiet])
-    } finally {
-      clearTimeout(timer)
-    }
-  }
-
-  /**
-   * One request, made until it is answered. Making a write again is safe: it is the whole object.
-   * `whole` says whether a good answer's body is all there, for one that doesn't say its length.
-   */
-  const request = (method: string, path: string, body?: Buffer, type?: string, whole: (text: Buffer) => boolean = () => true): Promise<Answer> =>
-    inTurn(async () => {
-      let refused: AwsCredentials | undefined
-      let renewed = false
-      let moved = false
-      let clockSet = false
-      for (let tries = 1; ; ) {
-        const credentials = await options.credentials(refused)
-        refused = undefined
-        const asked = region
-        let failed: Error
-        try {
-          const answer = await once(method, path, credentials, body, type)
-          const { status } = answer
-          if (status >= 200 && status < 300) {
-            if (whole(answer.body)) return answer
-            throw new Error("the connection broke in the middle of a listing")
-          }
-          const said = answer.body.toString("utf8")
-          const code = tag(said, "Code") ?? `HTTP ${status}`
-          failed = new S3Error(code, `${code}${tag(said, "Message") ? `: ${tag(said, "Message")}` : ""}`)
-          if (!moved && (status === 301 || status === 302 || status === 307 || code === "AuthorizationHeaderMalformed" || code === "IllegalLocationConstraintException")) {
-            moved = true
-            let there = answer.headers.get("x-amz-bucket-region") ?? tag(said, "Region")
-            // Without a name in the answer: a bucket says its region to whoever asks for its head.
-            there ??= (await once("HEAD", bucket.includes(".") ? "" : "/", credentials).catch(() => undefined))?.headers.get("x-amz-bucket-region") ?? undefined
-            if (there && there !== asked && /^[a-z]{2}(-[a-z]+)+-\d+$/.test(there)) {
-              region = there
-              continue
-            }
-            if (region !== asked) continue
-          }
-          if (!renewed && /^(ExpiredToken|TokenRefreshRequired|InvalidToken|InvalidAccessKeyId|RequestExpired)/.test(code)) {
-            renewed = true
-            refused = credentials
-            continue
-          }
-          if (!clockSet && code === "RequestTimeTooSkewed") {
-            clockSet = true
-            const at = Date.parse(answer.headers.get("date") ?? "")
-            if (Number.isFinite(at)) {
-              clockOff = at - Date.now()
-              continue
-            }
-          }
-          if (status < 500 && status !== 429 && code !== "SlowDown" && code !== "RequestTimeout") throw failed
-        } catch (cause) {
-          if (cause instanceof S3Error) throw cause
-          failed = new Error(`could not reach S3 in ${region} (${message(cause)})`)
-        }
-        if (tries++ >= TRIES) throw failed
-        await Bun.sleep((options.waitMs ?? 200) * 2 ** (tries - 2) * (0.5 + Math.random() / 2))
-      }
+    return within(options.timeoutMs ?? TIMEOUT_MS, "S3 did not answer", async (signal) => {
+      const response = await send(url, { method: "GET", headers: { ...sent, "accept-encoding": "identity" }, redirect: "manual", decompress: false, signal, ...(ca ? { tls: { ca } } : {}) })
+      return { status: response.status, headers: response.headers, body: Buffer.from(await response.arrayBuffer()) }
     })
-
-  const pathOf = (key: string) => `/${key.split("/").map(rfc3986).join("/")}`
+  }
 
   return {
-    /** Every object whose key starts with `prefix`, put into `found`, which keeps what it has already. */
-    list: async (prefix: string, found: Map<string, S3Object>): Promise<void> => {
-      let next: string | undefined
-      do {
-        const query = [...(next ? [["continuation-token", next]] : []), ["encoding-type", "url"], ["list-type", "2"], ["prefix", prefix]]
-        const { body } = await request("GET", `${bucket.includes(".") ? "" : "/"}?${query.map(([k, v]) => `${k}=${rfc3986(v!)}`).join("&")}`, undefined, undefined, (page) => page.includes("</ListBucketResult>"))
-        const xml = body.toString("utf8")
-        const encoded = tag(xml, "EncodingType") === "url"
-        for (const [, one] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
-          const raw = tag(one!, "Key") ?? ""
-          const key = encoded ? decodeURIComponent(raw.replace(/\+/g, " ")) : raw
-          if (found.has(key)) continue
-          found.set(key, { etag: (tag(one!, "ETag") ?? "").replace(/"/g, ""), size: Number(tag(one!, "Size")), modified: Date.parse(tag(one!, "LastModified") ?? "") })
+    /** The object's text; null when S3 says that there is none; undefined when the CLI has to be asked. */
+    get: async (key: string): Promise<string | null | undefined> => {
+      for (let tries = 1; tries <= 2; tries++) {
+        try {
+          const { status, headers, body } = await once(key)
+          // Every answer of S3's own has this. A proxy's or a portal's page does not.
+          if (!headers.get("x-amz-request-id")) return undefined
+          if (status === 200) {
+            if (Number(headers.get("content-length") ?? NaN) !== body.byteLength) return undefined
+            const etag = (headers.get("etag") ?? "").replace(/"/g, "")
+            // The ETag is the body's MD5, but for an object put in parts or encrypted with a key of KMS.
+            const plain = /^[0-9a-f]{32}$/.test(etag) && /^(AES256)?$/.test(headers.get("x-amz-server-side-encryption") ?? "") && !headers.has("x-amz-server-side-encryption-customer-algorithm")
+            return !plain || md5(body) === etag ? body.toString("utf8") : undefined
+          }
+          if (status === 404 && body.toString("utf8").includes("<Code>NoSuchKey</Code>")) return null
+          // Kept credentials that S3 doesn't take (any more) are not for the next command either.
+          if ((status === 400 || status === 403) && !options.run) invalidateAwsCredentials(profile)
+          if (status !== 503 && status !== 500) return undefined
+        } catch {
+          return undefined
         }
-        next = tag(xml, "IsTruncated") === "true" ? tag(xml, "NextContinuationToken") : undefined
-      } while (next)
-    },
-    /** The object at `key`, or null when there is none. */
-    get: async (key: string): Promise<{ readonly body: Buffer; readonly modified: number } | null> => {
-      try {
-        const { body, headers } = await request("GET", pathOf(key))
-        return { body, modified: Date.parse(headers.get("last-modified") ?? "") }
-      } catch (cause) {
-        if (cause instanceof S3Error && cause.code === "NoSuchKey") return null
-        throw cause
+        await Bun.sleep(100 + Math.random() * 100)
       }
-    },
-    put: async (key: string, body: Buffer, type: string): Promise<S3Object> => {
-      const { headers } = await request("PUT", pathOf(key), body, type)
-      return { etag: (headers.get("etag") ?? "").replace(/"/g, ""), size: body.byteLength }
+      return undefined
     },
   }
 }
