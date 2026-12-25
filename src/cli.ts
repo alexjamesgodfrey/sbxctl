@@ -62,7 +62,7 @@ const main = async (argv: string[]): Promise<number> => {
   }
   // None of these needs a configuration: they work on a machine that has none yet.
   if (command === "skill") return (await import("./skill/index.ts")).runSkill(rest, PROG)
-  if (command === "version" || command === "--version") return (await import("./skill/index.ts")).runVersion(rest)
+  if (command === "version" || command === "--version") return (await import("./version.ts")).runVersion(rest)
   if (command === "completion") return (await import("./completion/index.ts")).runCompletion(rest, PROG)
   if (command === "ssh-proxy") {
     const target = rest.find((a) => !a.startsWith("-"))

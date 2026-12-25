@@ -21,62 +21,13 @@
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
 import { localPluginPathsInToml, localPluginSymlinkInToml } from "./external-plugins.ts"
 import { STATE_DIR } from "./host.ts"
+import { findRepo, realpathOr, REPO_DIR, sourceAt, type RepoSource } from "./repo-find.ts"
 
-export const REPO_DIR = ".sbxctl"
-
-export interface RepoSource {
-  /** The repo's root: the directory that holds `.sbxctl/`. */
-  readonly root: string
-  /** The config file. */
-  readonly file: string
-  readonly kind: "toml" | "ts"
-}
-
-const sourceAt = (root: string): RepoSource | null => {
-  // As for ~/.config/sbx: config as code wins when both exist.
-  for (const kind of ["ts", "toml"] as const) {
-    const file = join(root, REPO_DIR, `config.${kind}`)
-    if (existsSync(file)) return { root, file, kind }
-  }
-  return null
-}
-
-const realpathOr = (path: string) => {
-  try {
-    return realpathSync(path)
-  } catch {
-    return path
-  }
-}
-
-/** The nearest repo config at or above `from`. `SBX_REPO=off` turns the lookup off; a path names the repo. */
-export const findRepo = (from: string = process.cwd()): RepoSource | null => {
-  const given = process.env.SBX_REPO
-  if (given === "off") return null
-  if (given) return sourceAt(realpathSync(given))
-  let dir: string
-  try {
-    dir = realpathSync(from)
-  } catch {
-    return null
-  }
-  const home = realpathSync(homedir())
-  while (true) {
-    // ~/.sbxctl would make every directory under home "a repo".
-    if (dir !== home) {
-      const found = sourceAt(dir)
-      if (found) return found
-    }
-    const parent = dirname(dir)
-    if (parent === dir) return null
-    dir = parent
-  }
-}
+export { findRepo, REPO_DIR, type RepoSource }
 
 const git = (root: string, ...args: string[]) => {
   const r = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" })

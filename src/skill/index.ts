@@ -1,5 +1,5 @@
 /**
- * `sbx skill` and `sbx version`: the guide a coding agent follows to drive sbx, and the commands
+ * `sbx skill`: the guide a coding agent follows to drive sbx, and the commands
  * that install it (install.ts).
  *
  * The guide is guide.md, what an agent reads first and short enough to read whole, and topics
@@ -8,8 +8,6 @@
  * from the settings themselves (core/settings.ts), so it cannot name one that does not exist.
  */
 import { parseArgs } from "node:util"
-import pkg from "../../package.json" with { type: "json" }
-import { ownCommit } from "../core/pin.ts"
 import { settingsReference } from "../core/settings.ts"
 import { MACHINE_ONLY } from "../core/toml.ts"
 import commandsText from "./commands.md" with { type: "text" }
@@ -83,14 +81,4 @@ export const runSkill = (rest: string[], prog: string): number => {
   }
   process.stderr.write(`${usage}\n`)
   return 2
-}
-
-export const runVersion = (rest: string[]): number => {
-  const commit = ownCommit()
-  // Set when a repo's pin made another sbxctl run this one (core/pin.ts).
-  const pinned = process.env.SBXCTL_PINNED
-  // An option it does not have is refused (exit 2), as everywhere.
-  if (parseArgs({ args: rest, options: { json: { type: "boolean" } }, strict: true }).values.json) console.log(JSON.stringify({ name: pkg.name, version: pkg.version, commit: commit ?? null, pinned: Boolean(pinned) }, null, 2))
-  else console.log(`${pkg.name} ${pkg.version}${commit ? ` (${commit.slice(0, 12)})` : ""}${pinned ? ", the one this repo pins" : ""}`)
-  return 0
 }

@@ -15,7 +15,7 @@ import { dirname, join, resolve } from "node:path"
 import { parse } from "smol-toml"
 import { BUILD_COMMIT, COMPILED } from "./build.ts"
 import { envOf } from "./context.ts"
-import { findRepo } from "./repo.ts"
+import { findRepo } from "./repo-find.ts"
 
 export const SBXCTL_GIT = "https://github.com/alexjamesgodfrey/sbxctl.git"
 const COMMIT_RE = /^[0-9a-f]{7,40}$/
