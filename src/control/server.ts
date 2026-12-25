@@ -56,7 +56,7 @@ import { oneAtATime } from "../core/one-at-a-time.ts"
 import { reader } from "./reader.ts"
 import { createUpkeep } from "../core/upkeep.ts"
 import { catalogSnapshot, readCatalogParts, readPeople, readStoredProfile, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
-import { createInProcessRunner, directProvidersOf, profileCommands } from "./in-process.ts"
+import { createInProcessRunner, directProvidersOf, lastSaid, profileCommands } from "./in-process.ts"
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
 import { boardSettingsOf } from "../plugins/board/index.ts"
@@ -1585,7 +1585,7 @@ export const serve = (options: ServeOptions) => {
       if (tok) return { url: tok.url, token: tok.token, ...(tok.header ? { header: tok.header } : {}) }
     }
     const { made, child } = await wayIn(who, { provFlag, instance, port, metadata })
-    if (!made.held) {
+    if (!child) {
       theirsStill(who)
       return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }
     }
@@ -1595,10 +1595,14 @@ export const serve = (options: ServeOptions) => {
     return keepCarry(id, who, carry)
   }
 
-  /** The way in itself, and the process that holds it (for one that lives with it). */
-  const wayIn = async (who: Caller, body: { provider?: unknown; provFlag?: string[]; instance: string; port: number; from?: string; metadata?: string }) => {
+  /** The way in itself, and the process that holds it (`child`, only for one that lives with it). */
+  const wayIn = async (who: Caller, body: { provider?: unknown; provFlag?: string[]; instance: string; port: number; from?: string; metadata?: string }): Promise<{ readonly made: { readonly url: string; readonly token: string; readonly header?: string }; readonly child?: ReturnType<typeof start> }> => {
     const metadata = body.metadata ?? JSON.stringify({ user: account(who.identity?.person ?? me()), ...(body.from ? { from: body.from } : {}) })
     const provFlag = body.provFlag ?? providerOf(who, body.provider)
+    // Made here where it can be; a process of its own is for one that lives with it, and for anything unexpected.
+    const here = await inProcess?.wayIn(who, provFlag, { instance: body.instance, port: body.port, metadata })
+    if (here && "refused" in here) throw new Refused(502, here.refused)
+    if (here) return { made: here }
     const child = start(who, [...provFlag, "_connect", body.instance, "--port", String(body.port), "--metadata", metadata], "")
     // Its first line is the way in. It then stays for as long as that way in needs it to.
     const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
@@ -1616,9 +1620,9 @@ export const serve = (options: ServeOptions) => {
     } catch {
       const said = await new Response(child.stderr as ReadableStream<Uint8Array>).text()
       child.kill()
-      throw new Refused(502, said.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || "no way in to that sandbox")
+      throw new Refused(502, lastSaid(said) || "no way in to that sandbox")
     }
-    return { made, child }
+    return { made, ...(made.held ? { child } : {}) }
   }
 
   /** A provider secret: kept, looked for or taken away. A person keeps (and takes away) their own; what is the team's, an admin. */
@@ -1904,7 +1908,7 @@ export const serve = (options: ServeOptions) => {
         }
       }
       const { made, child } = await wayIn(who, { provider: request.provider, instance: request.instance, port: request.port, from: "gateway" })
-      return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(made.held ? { held: true, close: () => child.kill() } : {}) }
+      return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(child ? { held: true, close: () => child.kill() } : {}) }
     },
     // A cookie says who signed in, up to twelve hours ago: who they are here is the record's to say, each time.
     admit: (name, who) => {

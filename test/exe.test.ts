@@ -836,6 +836,17 @@ describe("connect tokens", () => {
     expect((await run(instance.connectToken(8443, "plain text"))).url).toBe(`https://${vm}.exe.xyz:8443`)
     expect(fake.signed.at(-1)!.permissions.ctx).toBe("plain text")
   })
+
+  test("the VM's own address is given to the port again when another sbx gave it to another one", async () => {
+    const { fake, service } = await provider()
+    const { id } = await create(service)
+    const way = async () => run((await run(service.find(id)))!.connectToken(2222, "{}"))
+    await way()
+    // Another process, a teammate's machine: this one hears nothing of it.
+    fake.vm(vmOf(id)).sharePort = 22
+    await way()
+    expect(fake.vm(vmOf(id)).sharePort).toBe(2222)
+  })
 })
 
 describe("the account's model gateway", () => {
