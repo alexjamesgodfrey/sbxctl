@@ -412,6 +412,8 @@ const cloneStep = (w: World, workdir: string, given: Record<string, string> = {}
   }
   const script = `${withCache ? `${CACHE_BOOT}\n` : ""}${BASE_BOOT}`
     .replaceAll("/run/sbx/cache-clone.sh", cacheCloneFile)
+    // In a sandbox the real one is there, with its own early clone.
+    .replaceAll("/run/sbx/", `${w.root}/run/`)
     .replaceAll("/var/lib/sbx", w.lib)
     .replaceAll("/work/", `${w.root}/work/`)
   const done = spawnSync("bash", ["-c", `state() { echo "state: $1"; }; fail() { echo "FAILED: $1"; exit 9; }\n${script}`], {
