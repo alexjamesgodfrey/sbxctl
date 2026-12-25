@@ -18,6 +18,13 @@ export const pidPath = (sandbox: string) => join(sshDir(), "forward", `${sandbox
 export const logPath = (sandbox: string) => join(sshDir(), "forward", `${sandbox}.log`)
 export const lendPidPath = (sandbox: string) => join(sshDir(), "lend", `${sandbox}.pid`)
 export const lendLogPath = (sandbox: string) => join(sshDir(), "lend", `${sandbox}.log`)
+/** Where the connections that commands share are listened for ([ssh] reuse_connections). Short: a socket's path has a limit. */
+export const sharedDir = () => join(STATE_DIR, "cm")
+/**
+ * For an ssh that sbx keeps running itself: a connection of its own. Over a shared one its
+ * forwards would be the shared one's, and stay when it ends.
+ */
+export const OWN_CONNECTION = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
 export const hostAlias = (sandbox: string) => `sbx-${sandbox}`
 
 /**
@@ -196,7 +203,7 @@ export const tryFastForward = async (name: string): Promise<number | null> => {
   const child = spawn(
     "ssh",
     [
-      "-F", configPath(), "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+      "-F", configPath(), "-N", ...OWN_CONNECTION, "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
       "-o", `ProxyCommand=${proxy}`, ...(forwards as string[]), hostAlias(name),
     ],
     { stdio: ["ignore", "inherit", "inherit"] },

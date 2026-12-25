@@ -114,6 +114,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "ssh.enabled": "the network is plain ssh through the provider's proxy: nothing to install, nothing public (what a team needs)",
   "ssh.relay_port": "the port of the ssh relay inside a sandbox",
+  "ssh.reuse_connections": "true: later ssh, scp, rsync and git commands to a sandbox go over the first one's connection, kept for a minute after the last, so each starts several times sooner from far away. Default false, because ssh then behaves differently: a forward (`ssh -L`) stays after its command ends, unless given `-S none`; `ssh -A` may find no agent; a failed connection doesn't say why; and after the network changed, a command can wait 40 seconds",
 
   "codex.enabled": "Codex in sandboxes",
   "codex.model": "the model Codex starts with, in its first-boot pane and thread",
@@ -332,6 +333,7 @@ export const BOOLEAN_SETTINGS: ReadonlySet<string> = new Set([
   "sandbox.self_resize",
   "tailscale.enabled",
   "ssh.enabled",
+  "ssh.reuse_connections",
   "codex.enabled",
   "claude.enabled",
   "antigravity.enabled",
