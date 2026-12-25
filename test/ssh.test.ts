@@ -2,7 +2,7 @@
  * SSH as the network, GitHub as each person, and Rex over ssh. Nothing leaves the process: the
  * instance is a stand-in that records what it is asked, and the forwarder is never started.
  */
-import { beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
@@ -17,7 +17,12 @@ import { knownAsleep, noteAsleep, noteAwake, tryCachedProxy, writeJson } from ".
 import { hostAlias, lendWait, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
+const HOME_BEFORE = process.env.HOME
 process.env.HOME = HOME
+afterAll(() => {
+  if (HOME_BEFORE === undefined) delete process.env.HOME
+  else process.env.HOME = HOME_BEFORE
+})
 
 const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }, { name: "rex", port: 7297 }], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } })
 
