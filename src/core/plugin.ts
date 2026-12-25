@@ -931,7 +931,8 @@ export interface Upkeep {
   /** When, as a cron line in UTC. */
   readonly cron: string
   /** Do it. What it returns is kept, and given to the next one. Throw for one that failed: it is
-   * said, `sbx doctor` shows it, and the next time is the next try. */
+   * said, `sbx doctor` shows it, and the next time is the next try. One that a restart of the
+   * control plane cut off is begun again a few minutes later, with the same `kept`. */
   readonly run: (ctx: UpkeepContext) => Promise<Readonly<Record<string, unknown>>>
 }
 

@@ -6,6 +6,10 @@
  * When each was last begun is kept in the profile's state before it runs, so one that fails is not
  * tried again each minute, nor by another control plane of the same state: its next time is the
  * next try. Why it failed is kept with it, for `sbx doctor`.
+ *
+ * One that was cut off did not fail: a deploy restarts the control plane, whatever it is at. While
+ * one is at work it says so each minute (`beat`), so one that neither ended nor said so for a few
+ * minutes has nobody at it, and is begun again, a few times at most.
  */
 import type { ProfileConfig } from "./config.ts"
 import { duration } from "./host.ts"
@@ -21,6 +25,10 @@ export interface UpkeepRecord {
   /** When it was last begun, and ended. */
   readonly last?: number
   readonly ended?: number
+  /** While it is at work: when it last said so. */
+  readonly beat?: number
+  /** How many times it was begun again since it was last due, for having been cut off. */
+  readonly again?: number
   /** Why the last one failed. */
   readonly error?: string
   /** What the plugin keeps for its next one. */
@@ -40,8 +48,13 @@ const parsed = (kept: string | null): UpkeepRecord | null => {
 
 export const readUpkeep = async (state: StateProvider, profile: string, plugin: string): Promise<UpkeepRecord | null> => parsed(await state.get(upkeepKey(profile, plugin)).catch(() => null))
 
-/** Longer than any upkeep takes: one that has not ended by then was cut off. */
-const CUT_OFF = 2 * 3600
+const BEAT_MS = 60_000
+/** One at work that has not said so for this long, in seconds, was cut off. */
+const CUT_OFF = 5 * 60
+/** How often one is begun again before its next time: what it does may be what stops the control plane. */
+const AGAIN = 2
+
+const cutOff = (record: UpkeepRecord, now: number) => record.last !== undefined && record.ended === undefined && now - (record.beat ?? record.last) >= CUT_OFF
 
 /** What `sbx doctor` says of one: `fix` when it did not do its work. */
 export const upkeepFinding = (record: UpkeepRecord | null, now: number): { readonly said: string; readonly fix?: string } => {
@@ -49,8 +62,9 @@ export const upkeepFinding = (record: UpkeepRecord | null, now: number): { reado
   const ago = (at: number) => `${duration((now - at) * 1000)} ago`
   if (record.error) return { said: `failed ${ago(record.last)}`, fix: record.error }
   if (record.ended !== undefined) return { said: `last done ${ago(record.ended)}` }
-  if (now - record.last < CUT_OFF) return { said: `begun ${ago(record.last)}, still at it` }
-  return { said: `begun ${ago(record.last)} and never ended`, fix: "the control plane was most likely restarted meanwhile; it is tried again at its next time" }
+  if (!cutOff(record, now)) return { said: `begun ${ago(record.last)}, still at it` }
+  const next = (record.again ?? 0) < AGAIN ? "it is begun again by itself in a few minutes, once nothing else is at work" : `that was so ${AGAIN + 1} times in a row, so it is tried again at its next time only`
+  return { said: `begun ${ago(record.last)} and never ended`, fix: `the control plane was most likely restarted meanwhile; ${next}` }
 }
 
 export interface UpkeepOptions {
@@ -58,9 +72,13 @@ export interface UpkeepOptions {
   /** Run sbx in a profile, as whoever made the profile. */
   readonly run: (profile: ProfileConfig, argv: ReadonlyArray<string>) => Promise<{ readonly exit: number; readonly stderr: string; readonly document: unknown }>
   readonly say: (line: string) => void
+  /** Whether this control plane is stopping: what fails then was cut off. */
+  readonly stopping?: () => boolean
+  /** How often one at work says so, in milliseconds. */
+  readonly beatMs?: number
 }
 
-export const createUpkeep = ({ profiles, run, say }: UpkeepOptions) => {
+export const createUpkeep = ({ profiles, run, say, stopping = () => false, beatMs = BEAT_MS }: UpkeepOptions) => {
   let running: Promise<void> | undefined
 
   const one = async (profile: ProfileConfig, state: StateProvider, plugin: ProfileConfig["plugins"][number], now: number) => {
@@ -71,11 +89,24 @@ export const createUpkeep = ({ profiles, run, say }: UpkeepOptions) => {
     const put = (next: UpkeepRecord) => state.put(key, JSON.stringify(next))
     if (!record) return void (await put({ since: now }))
     const { due } = dueNow({ cron, tz: "UTC", by: "", since: record.since, ...(record.last !== undefined ? { last: record.last } : {}) }, now)
-    if (!due) return
-    const { error: _, ended: __, ...before } = record
-    const begun = { ...before, last: now }
+    const again = (record.again ?? 0) + 1
+    if (!due && !(cutOff(record, now) && again <= AGAIN)) return
+    const { error: _, ended: __, beat: ___, again: ____, ...before } = record
+    const begun: UpkeepRecord = { ...before, last: now, ...(due ? {} : { again }) }
     // Begun over exactly what was read, so that of two control planes with this state one does it.
-    if (!(await state.put(key, JSON.stringify(begun), { ifValueEquals: kept! }))) return
+    // `now` is when this look began, and those before it may have taken long: it is at work as of this moment.
+    if (!(await state.put(key, JSON.stringify({ ...begun, beat: Date.now() / 1000 }), { ifValueEquals: kept! }))) return
+    if (!due) say(`${profile.name}: the ${plugin.id} plugin's upkeep was cut off, most likely by a restart: begun again`)
+    // One write after the other, so that none of these lands on top of how it ended.
+    let beats = Promise.resolve()
+    const beating = setInterval(() => {
+      beats = beats.then(() => put({ ...begun, beat: Date.now() / 1000 })).then(() => {}, () => {})
+    }, beatMs)
+    const end = async (how: Partial<UpkeepRecord>) => {
+      clearInterval(beating)
+      await beats
+      await put({ ...begun, ended: Date.now() / 1000, ...how })
+    }
     const sbx = async (argv: ReadonlyArray<string>) => {
       const done = await run(profile, argv)
       if (done.exit !== 0) throw new Error(done.stderr.trim().split("\n").pop() || `sbx ${argv.join(" ")} ended with exit ${done.exit}`)
@@ -88,11 +119,14 @@ export const createUpkeep = ({ profiles, run, say }: UpkeepOptions) => {
         set: async (setting, value) => void (await sbx(["profile", "set", profile.name, setting, value, "--json"])),
         say: (line) => say(`${profile.name}: ${line}`),
       })
-      await put({ ...begun, ended: Date.now() / 1000, kept })
+      await end({ kept })
     } catch (cause) {
+      if (stopping()) return
       const error = text(cause).split("\n")[0]!.slice(0, 400)
       say(`${profile.name}: the ${plugin.id} plugin's upkeep failed: ${error}`)
-      await put({ ...begun, ended: Date.now() / 1000, error })
+      await end({ error })
+    } finally {
+      clearInterval(beating)
     }
   }
 

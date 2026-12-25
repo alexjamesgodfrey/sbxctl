@@ -1826,6 +1826,7 @@ export const serve = (options: ServeOptions) => {
       return complete(who, argv, undefined)
     },
     say,
+    stopping: () => stopped,
   })
   const wakeDue = (profile: ProfileConfig): Promise<void> => {
     if (wakingNow.has(profile.name)) return Promise.resolve()

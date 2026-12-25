@@ -69,10 +69,81 @@ describe("a plugin's upkeep", () => {
   test("doctor tells one at work from one that is done, failed or was cut off", () => {
     const [since, last, now] = [0, 100_000, 100_600]
     expect(upkeepFinding(null, now)).toEqual({ said: "not yet done" })
-    expect(upkeepFinding({ since, last }, now)).toEqual({ said: "begun 10m ago, still at it" })
+    expect(upkeepFinding({ since, last, beat: now - 60 }, now)).toEqual({ said: "begun 10m ago, still at it" })
     expect(upkeepFinding({ since, last, ended: last + 300 }, now)).toEqual({ said: "last done 5m ago" })
     expect(upkeepFinding({ since, last, ended: now, error: "no room" }, now)).toEqual({ said: "failed 10m ago", fix: "no room" })
-    expect(upkeepFinding({ since, last }, last + 3 * 3600).fix).toContain("restarted")
+    expect(upkeepFinding({ since, last }, last + 3 * 3600).fix).toContain("begun again by itself")
+    expect(upkeepFinding({ since, last, beat: last + 3 * 3600 - 60 }, last + 3 * 3600)).toEqual({ said: "begun 3h 00m ago, still at it" })
+    expect(upkeepFinding({ since, last, again: 2 }, last + 3 * 3600).fix).toContain("at its next time only")
+  })
+
+  describe("cut off by a restart", () => {
+    const cut = (state: StateProvider, record: object) => state.put("upkeep/work/tidy", JSON.stringify(record))
+    const [since, last] = [at("2026-12-10T09:00:00Z"), at("2026-12-10T10:00:10Z")]
+
+    test("is begun again once nobody was at it for some minutes, with what the last one kept", async () => {
+      const { upkeep, state, given, said } = setup(async (n) => ({ n }))
+      await cut(state, { since, last, kept: { n: 7 } })
+      await upkeep.due(last + 4 * 60)
+      expect(given).toEqual([])
+      await upkeep.due(last + 5 * 60)
+      expect(given).toEqual([{ n: 7 }])
+      expect(said[0]).toContain("begun again")
+      await upkeep.due(last + 30 * 60)
+      expect(given).toHaveLength(1)
+    })
+
+    test("is left alone while another control plane is at it, however long that takes", async () => {
+      const { upkeep, state, runs } = setup(async () => ({}))
+      await cut(state, { since, last, beat: last + 3600 })
+      await upkeep.due(last + 3600 + 60)
+      expect(runs()).toBe(0)
+    })
+
+    test("each time: twice, then not before its next time, which counts anew", async () => {
+      const { upkeep, state, runs } = setup(async () => ({}))
+      await cut(state, { since, last, again: 1 })
+      await upkeep.due(last + 600)
+      expect(runs()).toBe(1)
+      await cut(state, { since, last, again: 2 })
+      await upkeep.due(last + 600)
+      expect(runs()).toBe(1)
+      await upkeep.due(at("2026-12-11T10:00:10Z"))
+      expect(runs()).toBe(2)
+      expect((await readUpkeep(state, "work", "tidy"))!.again).toBeUndefined()
+    })
+
+    test("what fails as the control plane stops is not kept as failed", async () => {
+      const state = memory()
+      const plugin = { id: "tidy", kind: "tool", upkeep: { cron: "0 10 * * *", run: async () => Promise.reject(new Error("exit 130")) } } as SandboxPlugin
+      const upkeep = createUpkeep({ profiles: () => [profile("work", state, [plugin])], run: async () => ({ exit: 0, stderr: "", document: null }), say: () => {}, stopping: () => true })
+      await cut(state, { since })
+      await upkeep.due(last)
+      const record = await readUpkeep(state, "work", "tidy")
+      expect(record).toMatchObject({ since, last })
+      expect(record!.error).toBeUndefined()
+      expect(record!.ended).toBeUndefined()
+    })
+
+    test("one at work says so, and how it ended is what stays", async () => {
+      const state = memory()
+      let done = () => {}
+      const plugin = { id: "tidy", kind: "tool", upkeep: { cron: "0 10 * * *", run: () => new Promise((resolve) => (done = () => resolve({ n: 1 }))) } } as SandboxPlugin
+      const upkeep = createUpkeep({ profiles: () => [profile("work", state, [plugin])], run: async () => ({ exit: 0, stderr: "", document: null }), say: () => {}, beatMs: 2 })
+      await cut(state, { since })
+      const work = upkeep.due(last)
+      const beat = async () => (await readUpkeep(state, "work", "tidy"))?.beat
+      while ((await beat()) === undefined) await Bun.sleep(1)
+      const first = await beat()
+      while ((await beat()) === first) await Bun.sleep(1)
+      done()
+      await work
+      await Bun.sleep(10)
+      const record = await readUpkeep(state, "work", "tidy")
+      expect(record).toMatchObject({ last, kept: { n: 1 } })
+      expect(record!.ended).toBeDefined()
+      expect(record!.beat).toBeUndefined()
+    })
   })
 
   test("a look that comes while one is at work starts nothing", async () => {
