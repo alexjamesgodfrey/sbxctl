@@ -56,7 +56,8 @@ export class BoardLog {
   /** `dir` is where the board keeps its file; null for a board in memory. */
   constructor(private readonly dir: string | null) {}
 
-  private open(): boolean {
+  /** Whether whoever waits here is woken: the log can be looked at. */
+  open(): boolean {
     if (this.db) return true
     if (this.closed || !this.dir) return false
     try {
@@ -179,6 +180,17 @@ export class BoardLog {
 
 const INBOX = "/me/inbox/events"
 
+/**
+ * On an answer of `/events`: a wait here hears of a post at once. A guest that finds it may hold one
+ * request where it would otherwise ask several times a second (`board_wait`, plugins/board/guest/mcp.py).
+ */
+const WAKES = "x-sbx-board-wakes"
+export const saysItWakes = (answer: Response): Response => {
+  const headers = new Headers(answer.headers)
+  headers.set(WAKES, "1")
+  return new Response(answer.body, { status: answer.status, headers })
+}
+
 /** The seconds `request` asks the board at `base` to hold it for, when it is one to hold here; else null, and the board answers it as it is. */
 export const heldFor = (request: Request, base: string): number | null => {
   if (request.method !== "GET" || (request.headers.get("accept") ?? "").includes("text/event-stream")) return null
@@ -238,7 +250,7 @@ export const hold = async ({ log, request, seconds, actor, ask }: HoldOptions): 
       // A look that the end of this control plane cut off: the caller asks the next one, from its cursor.
       if (!answer.ok) return log.isClosed && quiet ? quiet() : answer
       const text = await answer.text()
-      const now = (quiet = () => new Response(text, { status: answer.status, headers: answer.headers }))
+      const now = (quiet = () => saysItWakes(new Response(text, { status: answer.status, headers: answer.headers })))
       const { events, cursor } = JSON.parse(text) as { events?: unknown; cursor?: unknown }
       if (!Array.isArray(events) || typeof cursor !== "string" || events.length > 0) return now()
       const moved = Number(cursor) - Number(url.searchParams.get("after") ?? cursor)

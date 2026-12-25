@@ -183,3 +183,77 @@ describe("a request that waits on a board", () => {
     for (const [name, owner] of names) expect(sessions).toContain(`board-readers\u001freader:${sandboxActorId(owner, name).toLowerCase()}`)
   })
 })
+
+const MCP_PY = join(import.meta.dir, "..", "src/plugins/board/guest/mcp.py")
+
+/** A board over HTTP that counts what is asked of it. `change` stands between it and the guest. */
+const served = (host: BoardHost, change: (request: Request, answer: () => Promise<Response>) => Promise<Response> = (_, answer) => answer()) => {
+  const asked: string[] = []
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 60,
+    fetch: (request) => {
+      const url = new URL(request.url)
+      asked.push(url.pathname.replace("/v1/board/p", ""))
+      return change(request, () => host.handleRequest("p", request, sandbox("b")))
+    },
+  })
+  return { url: `http://127.0.0.1:${server.port}/v1/board/p`, asked, stop: () => server.stop(true) }
+}
+const boardWait = async (url: string, args: Record<string, unknown>, env: Record<string, string> = {}) => {
+  const child = Bun.spawn(["python3", MCP_PY], {
+    stdin: new TextEncoder().encode(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_wait", arguments: args } })}\n`),
+    stdout: "pipe",
+    env: { PATH: process.env.PATH, SBX_BOARD_URL: url, SBX_BOARD_TOKEN: "t", ...env },
+  })
+  const reply = JSON.parse(await new Response(child.stdout).text())
+  return JSON.parse(reply.result.content[0].text)
+}
+
+describe("board_wait in a sandbox", () => {
+  const start = async () => {
+    const host = hostOn(newDir())
+    return { host, root: await post(host, "a", "c", "root") }
+  }
+  const reply = async (host: BoardHost, re: string, text: string) => (await ask(host, "a", "POST", "/messages", { re, text })).json.message.id as string
+
+  test("holds a few requests where it asked four times a second, and answers the same", async () => {
+    const { host, root } = await start()
+    const board = served(host)
+    const [quiet, thread, channel] = [boardWait(board.url, { id: root, timeout_seconds: 1 }), boardWait(board.url, { id: root, timeout_seconds: 10, from: ["a"] }), boardWait(board.url, { channel: "c", timeout_seconds: 10 })]
+    expect((await quiet).replies).toEqual([])
+    await Bun.sleep(1_000)
+    await post(host, "a", "elsewhere", "not for them")
+    const at = performance.now()
+    const id = await reply(host, root, "here")
+    expect((await thread).replies.map((one: any) => one.id)).toEqual([id])
+    expect((await channel).threads.map((one: any) => one.message.id)).toEqual([root])
+    expect(performance.now() - at).toBeLessThan(1_000)
+    expect(board.asked.length).toBeLessThanOrEqual(14)
+    board.stop()
+  }, 15_000)
+
+  test("asks as before where a wait is not woken: an older control plane, an external board, a proxy in between that ends it", async () => {
+    const { host, root } = await start()
+    const older = served(host, async (_, answer) => {
+      const made = await answer()
+      made.headers.delete("x-sbx-board-wakes")
+      return made
+    })
+    const cutting = served(host, async (request, answer) => (request.url.includes("wait=") ? new Response("", { status: 504 }) : answer()))
+    const without = served(host, async (request, answer) => (request.url.includes("/events") ? new Response("no", { status: 404 }) : answer()))
+    const external = served(host)
+    const waits = [older, cutting, without].map((board) => boardWait(board.url, { id: root, timeout_seconds: 10 }))
+    waits.push(boardWait(external.url, { id: root, timeout_seconds: 10 }, { SBX_BOARD_TOKEN_FILE: "none" }))
+    await Bun.sleep(1_500)
+    const id = await reply(host, root, "here")
+    for (const { replies } of await Promise.all(waits)) expect(replies.map((one: any) => one.id)).toEqual([id])
+    expect(external.asked.filter((path) => path === "/events")).toEqual([])
+    for (const board of [older, cutting, without]) expect(board.asked.filter((path) => path === "/events").length).toBeLessThanOrEqual(2)
+    for (const board of [older, cutting, without, external]) {
+      expect(board.asked.length).toBeGreaterThan(3)
+      board.stop()
+    }
+  }, 15_000)
+})
