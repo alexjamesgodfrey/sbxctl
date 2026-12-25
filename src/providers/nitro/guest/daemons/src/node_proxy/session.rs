@@ -251,9 +251,14 @@ pub struct ProxySession {
     pub egress_routes: HashMap<String, Vec<(String, String)>>,
     /// Places for this sandbox's connections that keep theirs to the origin (keep.rs).
     pub keep_sem: Arc<tokio::sync::Semaphore>,
+    /// True once it is replaced or removed.
+    ended: tokio::sync::watch::Sender<bool>,
 }
 
 impl ProxySession {
+    /// Until this session is replaced or removed, for a connection that has nothing to do but wait.
+    pub async fn wait_ended(&self) { let _ = self.ended.subscribe().wait_for(|e| *e).await; }
+
     #[allow(clippy::too_many_arguments)]
     fn from_spec(session_id: &str, spec: &Value, exp_override: Option<f64>, id_tok: &str, sts: Option<&str>, restored: bool, req_uid: bool) -> Result<Self, String> {
         if !spec.is_object() { return Err("session spec must be an object".into()); }
@@ -299,6 +304,7 @@ impl ProxySession {
             session_id: session_id.into(), pod_name, pod_uid, pod_ip, expires_at,
             created_mono: (!restored).then(Instant::now), raw_spec: RwLock::new(raw_spec), edge, egress_routes,
             keep_sem: Arc::new(tokio::sync::Semaphore::new(MAX_KEPT_PER_SESSION)),
+            ended: tokio::sync::watch::channel(false).0,
         })
     }
 
@@ -336,6 +342,7 @@ impl SessionsInner {
         let (mut replaced, mut evicted_sid, mut evict_ips) = (false, None, Vec::new());
         if let Some(old_id) = self.by_id.get(&sess.session_id).cloned() {
             replaced = true;
+            old_id.ended.send_replace(true);
             if self.by_ip.get(&old_id.pod_ip).is_some_and(|c| Arc::ptr_eq(c, &old_id)) {
                 self.by_ip.remove(&old_id.pod_ip);
                 if old_id.pod_ip != sess.pod_ip { evict_ips.push(old_id.pod_ip.clone()); }
@@ -347,6 +354,7 @@ impl SessionsInner {
                 evicted_sid = Some(old_ip.session_id.clone());
                 if old_ip.pod_uid != sess.pod_uid { evict_ips.push(old_ip.pod_ip.clone()); }
                 self.by_id.remove(&old_ip.session_id);
+                old_ip.ended.send_replace(true);
             }
         }
         self.by_ip.insert(sess.pod_ip.clone(), sess.clone());
@@ -356,6 +364,7 @@ impl SessionsInner {
 
     fn remove_id(&mut self, sid: &str) -> Option<(Arc<ProxySession>, Option<String>)> {
         let sess = self.by_id.remove(sid)?;
+        sess.ended.send_replace(true);
         let ip = self.by_ip.get(&sess.pod_ip).is_some_and(|c| Arc::ptr_eq(c, &sess))
             .then(|| self.by_ip.remove(&sess.pod_ip).map(|_| sess.pod_ip.clone())).flatten();
         Some((sess, ip))
@@ -590,16 +599,6 @@ impl NodeProxyState {
     pub fn is_session_still_active(&self, sess: &Arc<ProxySession>) -> bool {
         self.sessions.read().unwrap().by_id.get(&sess.session_id)
             .is_some_and(|cur| Arc::ptr_eq(cur, sess) && !sess.is_expired(now_unix_secs()))
-    }
-
-    /// The session that took this one's place (updated: a rule, a credential), for a connection of
-    /// the same pod that stays open: what a new connection would get. None when there is none, or
-    /// when it is another sandbox's or has another CA.
-    pub fn successor(&self, old: &ProxySession) -> Option<Arc<ProxySession>> {
-        let ca = |s: &ProxySession| s.edge.as_ref().map(|e| (e.ca_fp.clone(), e.ca_cert_pem.clone()));
-        self.lookup_by_ip(&old.pod_ip).filter(|new| {
-            new.session_id == old.session_id && new.pod_uid == old.pod_uid && new.pod_name == old.pod_name && ca(new) == ca(old)
-        })
     }
 
     pub fn active_count(&self) -> usize {
