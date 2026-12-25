@@ -126,6 +126,17 @@ describe("a request is checked as its service signs", () => {
     }
   })
 
+  test("the event asked for is the one that is sent, whatever a saved payload says", async () => {
+    const saved = { action: "opened", type: "Other", id: "old", event: { type: "old", text: "hi" }, event_id: "old", kept: 1 }
+    for (const [id, event] of [["github", "pull_request.synchronize"], ["linear", "Issue.update"], ["stripe", "invoice.paid"], ["slack", "app_mention"], ["standard", "user.created"], ["token", "built"], ["hmac", "built"]] as const) {
+      const verifier = VERIFIERS.find((one) => one.id === id)!
+      const secret = verifier.newSecret?.() ?? "a-secret-of-some-length"
+      const { headers, raw } = verifier.send!({ secret, header: "", event, delivery: "d-2", body: saved, now: Date.now() })
+      expect(await checkWebhook(verifier, { secret, headers, raw }), id).toEqual({ ok: true, event, delivery: "d-2" })
+      expect(JSON.parse(raw), id).toMatchObject({ kept: 1 })
+    }
+  })
+
   test("a service that signs the time, shakes hands, and has a secret of its own is made with hmacVerifier alone", async () => {
     const pagey = hmacVerifier({
       id: "pagey",

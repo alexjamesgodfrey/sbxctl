@@ -69,12 +69,12 @@ export interface HmacVerifierOptions {
 
 const digestOf = (secret: string, before: string, raw: Buffer | string, encoding: "hex" | "base64" = "hex") => createHmac("sha256", secret).update(before).update(raw).digest(encoding)
 const commonly = (event: string, delivery: string) => ({ headers: { "x-event": event, "idempotency-key": delivery } })
-/** A body that says this `action`, for a service whose event is a header and that. */
+/** A body that says this `action`, whatever a saved one said, for a service whose event is a header and that. */
 const withAction = (event: string, body: unknown): { name: string; body: unknown } => {
   const at = event.indexOf(".")
   if (at < 0) return { name: event, body }
   const given = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>) : {}
-  return { name: event.slice(0, at), body: { action: event.slice(at + 1), ...given } }
+  return { name: event.slice(0, at), body: { ...given, action: event.slice(at + 1) } }
 }
 
 /** A service that signs with HMAC-SHA256: of the body, or (`timed`) of the time and the body. */
@@ -170,7 +170,7 @@ const linear: WebhookVerifier = hmacVerifier({
   delivery: ({ headers }) => headers.get("linear-delivery") ?? undefined,
   say: (event, delivery, given, now) => {
     const { name, body } = withAction(event, given)
-    return { headers: { "linear-event": name, "linear-delivery": delivery }, body: { type: name, ...(body as object), webhookTimestamp: now } }
+    return { headers: { "linear-event": name, "linear-delivery": delivery }, body: { ...(body as object), type: name, webhookTimestamp: now } }
   },
   // The time is in the body, which is signed.
   refuse: ({ body, now }) => (fresh(Number(field(body, "webhookTimestamp") ?? NaN) / 1000, now) ? undefined : OLD),
