@@ -9,6 +9,7 @@
  * A profile with several sandbox providers runs a command on one of them: the one an existing
  * sandbox was made on; otherwise `--provider`, else the profile's own.
  */
+import { exitWith } from "./core/flush.ts"
 import { homedir } from "node:os"
 import { basename } from "node:path"
 import { NO_PROVIDER, splitCliArgv } from "./cli-parse.ts"
@@ -92,16 +93,16 @@ const main = async (argv: string[]): Promise<number> => {
 }
 
 main(process.argv.slice(2)).then(
-  (code) => process.exit(code),
-  (error) => {
+  (code) => exitWith(code),
+  async (error) => {
     // An option or an argument that this command does not have (node:util parseArgs): exit 2,
     // with how the command is used in place of parseArgs's own advice.
     if (String((error as { code?: unknown })?.code).startsWith("ERR_PARSE_ARGS")) {
       const words = splitCliArgv(process.argv.slice(2))
       process.stderr.write(`${PROG}: ${text(error).split(". To specify")[0]}\n${usageText(PROG, [words.command ?? "", ...words.rest.filter((a) => !a.startsWith("-"))])}`)
-      process.exit(2)
+      return exitWith(2)
     }
     process.stderr.write(`${PROG}: ${text(error)}\n`)
-    process.exit(1)
+    return exitWith(1)
   },
 )
