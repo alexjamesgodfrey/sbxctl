@@ -49,6 +49,8 @@ jobs:
         with:
           # main as it is now, not as it was at this push: an earlier run may have bumped it.
           ref: ${{ github.ref_type == 'tag' && github.sha || 'main' }}
+          # All of it: the version is merged with what reached main meanwhile (Push the version).
+          fetch-depth: 0
       - name: Which release
         id: which
         run: |
@@ -102,11 +104,12 @@ jobs:
       - name: The Mac file runs
         if: steps.which.outputs.tag
         run: ./dist/sbx-darwin-arm64 version --json
-      # Only once the build is good. When main moved meanwhile, this push is refused and the run
-      # stops; the run for that newer push releases it.
+      # Only once the build is good. When main moved meanwhile, the version is merged with it: what
+      # is released is the commit that was tested (--target), and the run for the newer push
+      # releases the rest.
       - name: Push the version
         if: steps.which.outputs.bump
-        run: git push origin HEAD:main
+        run: bash scripts/push-version.sh
       - name: Release
         if: steps.which.outputs.tag
         run: gh release create "${{ steps.which.outputs.tag }}" dist/* --title "${{ steps.which.outputs.tag }}" --generate-notes ${{ steps.which.outputs.flags }}
