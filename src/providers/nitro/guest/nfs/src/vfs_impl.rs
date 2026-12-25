@@ -510,6 +510,7 @@ impl NfsVfs {
         if plans.is_empty() {
             return Ok((Vec::new(), eof));
         }
+        self.fetcher.read_ahead(pid as u32, &part.part_name, &part.image, nid, offset, &plans);
         if plans.len() == 1 {
             return Ok((fetch_plan_slice(self.fetcher.clone(), pid, &part.part_name, &plans[0]).await?, eof));
         }
