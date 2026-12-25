@@ -5,7 +5,12 @@
  * under half the size; the plain files are for install scripts from before the .gz. Each has the
  * commit it was built from in it, so a repo's pin (core/pin.ts) knows what it is.
  *
+ * They carry their code compiled already, as bytecode, beside its source: `sbx` starts in a quarter
+ * of the CPU, for 10 MB more to download. Bytecode is only for the Bun it was made by, which is
+ * the one inside the same file. It needs `--format=esm`: the TUI's library awaits at its top level.
+ *
  *   bun install --os='*' --cpu='*'     # once: the TUI's native part for every platform
+ *                                      # (on Linux with --libc='*' too)
  *   bun scripts/build.ts [TARGET...]   # all four, or the ones named (darwin-arm64, ...)
  */
 import { spawnSync } from "node:child_process"
@@ -37,7 +42,7 @@ for (const target of targets) {
   const out = join(DIST, file)
   const r = spawnSync(
     "bun",
-    ["build", "--compile", `--target=bun-${target}`, "--minify-syntax", `--define=SBXCTL_BUILD_COMMIT=${JSON.stringify(commit)}`, join(ROOT, "src", "cli.ts"), "--outfile", out],
+    ["build", "--compile", `--target=bun-${target}`, "--minify-syntax", "--bytecode", "--format=esm", `--define=SBXCTL_BUILD_COMMIT=${JSON.stringify(commit)}`, join(ROOT, "src", "cli.ts"), "--outfile", out],
     { stdio: ["ignore", "ignore", "inherit"] },
   )
   if (r.status !== 0) throw new Error(`building ${file} failed`)
