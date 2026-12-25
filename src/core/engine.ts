@@ -57,7 +57,7 @@ const BRANCH_RE = /^[^-\s][^\s]*$/
 const LOOKS_AT_ONCE = 8
 /** How long one of them may take. Signing in to the provider is part of the first. */
 const LOOK_SECONDS = 30
-/** This many without an answer, one after the other, and the rest are left for the next look. */
+/** This many without an answer, one after the other (or none for LOOK_SECONDS), and the rest are left for the next look. */
 const LOOKS_FAILED_IN_A_ROW = 5
 /** Maximum time a booting sandbox gets to reach "ready" before boot is considered failed / stuck. */
 export const BOOT_DEADLINE_SECONDS = 600
@@ -3004,16 +3004,19 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const gone: Sandbox[] = []
         let unknown = 0
         let failedInARow = 0
+        let answeredAt = performance.now()
+        const silent = () => failedInARow >= LOOKS_FAILED_IN_A_ROW || (failedInARow > 0 && performance.now() - answeredAt >= LOOK_SECONDS * 1000)
         let why = ""
         const start = Math.floor(Math.random() * awake.length)
         yield* Effect.forEach(
           [...awake.slice(start), ...awake.slice(0, start)],
           (sandbox) =>
             Effect.suspend(() => {
-              if (failedInARow >= LOOKS_FAILED_IN_A_ROW) return Effect.sync(() => void unknown++)
+              if (silent()) return Effect.sync(() => void unknown++)
               return looked(running(sandbox)).pipe(
                 Effect.map((instance) => {
                   failedInARow = 0
+                  answeredAt = performance.now()
                   if (!instance) gone.push(sandbox)
                 }),
                 Effect.catch((e) =>
@@ -3048,7 +3051,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       // First without the locks, which would keep others from their sandboxes for as long as this
       // takes. Only one that seems to have stopped is locked, and looked at again.
       const liveIds = provider.listRunning ? yield* looked(provider.listRunning).pipe(Effect.catch(() => Effect.succeed(null))) : null
-      const gone = yield* seemStopped(liveIds ? awake.filter((s) => !s.instanceId || !liveIds.has(s.instanceId)) : awake)
+      const gone = liveIds ? awake.filter((s) => !s.instanceId || !liveIds.has(s.instanceId)) : yield* seemStopped(awake)
       yield* Effect.forEach(
         gone,
         (listed) =>
