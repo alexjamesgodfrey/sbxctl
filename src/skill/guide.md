@@ -67,8 +67,7 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    set. `sbx cron setup` and `sbx cron rm` change the team's cloud account: only when the person
    asks for that. Reading is free: `sbx wake`, `sbx webhook ls`. A profile with
    `[schedule]` makes a new sandbox (`PROFILE-MMDDHHMM`, tagged `schedule=PROFILE`) for each run
-   and removes it again: leave those to it. How each is done, and what `acting: false` means:
-   `sbx skill show schedules`.
+   and removes it again: leave those to it. More: `sbx skill show schedules`.
 9. **`sbx run` runs as root inside the sandbox** and returns the command's own exit status. It
    gives up after 10 minutes unless `--timeout` says otherwise, so pass `--timeout SECONDS` or
    start long jobs in the background there (see below).
@@ -156,7 +155,7 @@ Each command in a line. **`sbx skill show commands`** has every option of each a
 | `sbx resize NAME [--cpu N] [--memory M] [--reset]` | change its CPU or memory (stages, snapshots, sleeps and wakes) |
 | `sbx preview [BRANCH]`, `sbx preview ls`, `sbx preview rm NAME` | a sandbox for one branch, to look at the app |
 | `sbx wake NAME --cron "..."`, `sbx wake` | when it wakes by itself (`sbx skill show schedules`) |
-| `sbx webhook add NAME`, `sbx webhook change NAME`, `sbx webhook rm NAME`, `sbx webhook ls`, `sbx webhook test NAME`, `sbx webhook deliveries NAME` | wake it by a service's request (the same topic) |
+| `sbx webhook add NAME`, `sbx webhook change NAME`, `sbx webhook rm NAME`, `sbx webhook ls`, `sbx webhook test NAME`, `sbx webhook deliveries NAME` | wake it by a service's request (`sbx skill show webhooks`) |
 
 | profiles and configuration | |
 | --- | --- |
@@ -402,7 +401,8 @@ Read one when a task is about it. Each is `sbx skill show TOPIC`:
 | --- | --- |
 | `commands` | every command, options, and `--json`; plugin commands; guest `sbx`; TUI keys |
 | `profiles` | set up a configuration someone gave the person; make a profile; another provider; a control plane; secrets; a shared profile |
-| `schedules` | scheduled wakes, webhooks, one new sandbox per request, unattended jobs |
+| `schedules` | scheduled wakes, one new sandbox per request, unattended jobs |
+| `webhooks` | wake a sandbox on a pull request, issue |
 | `images` | faster new sandboxes: thin clones, a prebuilt image, a cache, room held ahead on AWS |
 | `config` | the configuration: its layout, every setting, how to change it safely |
 

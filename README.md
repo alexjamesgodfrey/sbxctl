@@ -1321,7 +1321,7 @@ enabled = true`, or `webhooks()` in a config that is code.
 sbx webhook add deploy --wake api --verify github --event push --command './deploy.sh "$SBX_INPUT"'
 sbx webhook add jobs --run              # a new sandbox for each request: the profile's [endpoint]
 sbx webhook ls                          # each with its address, its last delivery and its last refusal
-sbx webhook test deploy                 # do it now
+sbx webhook test deploy --event push --wait   # as the service would send it, and how it ended
 sbx webhook deliveries deploy           # what arrived, and what came of it
 sbx webhook change deploy --pause       # or --resume, --command, --event, --new-secret ...
 sbx webhook rm deploy
@@ -1330,7 +1330,7 @@ sbx webhook rm deploy
 `add` prints the address and, once, the secret. The dashboard's Webhooks page does the same.
 
 **What it does.** With `--wake` the sandbox comes up as on `sbx up`, and `--command`, if there is one,
-then runs in it as root, also when it was awake already. The request is JSON in the file `$SBX_INPUT`:
+then runs in it as root in the main repo's directory, also when it was awake already. The request is JSON in the file `$SBX_INPUT`:
 `webhook`, `delivery`, `event`, `receivedAt`, `headers` and `body`. The sandbox counts as in use while
 the command runs (15 minutes at most, `--timeout-minutes` up to 60), and sleeps by its usual rule after.
 One sandbox does one request at a time, in the order they came. With `--run` the request goes to the
@@ -2833,7 +2833,7 @@ sdk/python/             Python SDK (`Sandbox`, `SandboxInstance`, `AsyncSandbox`
 src/core/build.ts       what a release was built from (its commit), and whether this is one
 scripts/build.ts        sbx as one file per platform, for a release
 site/                   sbxctl.dev: index.html, install.sh (served at /install), llms.txt
-src/skill/              what coding agents are told (guide.md, and the topics commands.md, profiles.md, schedules.md, images.md, config.md) and `sbx skill` (install.ts)
+src/skill/              what coding agents are told (guide.md, and the topics commands.md, profiles.md, schedules.md, webhooks.md, images.md, config.md) and `sbx skill` (install.ts)
 src/index.ts            the public API: what sbxctl.config.ts and plugin packages import from "sbxctl"
 src/core/plugin.ts      the plugin contract: hooks, the sandbox spec, guest steps, the registry
 src/core/provider.ts    the provider contract

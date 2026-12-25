@@ -41,7 +41,7 @@ keeps that true is below, and `test/agent-native.test.ts` fails when one of thes
    enough to read whole: a new command gets a line in its index, and its every option and its
    `--json` go in `src/skill/commands.md` (with the TUI's keys and the plugins' commands). A task
    that is not everyday goes in the topic it belongs to (`profiles.md`, `schedules.md`,
-   `images.md`), which the guide's "Topics" table names. `src/skill/config.md` is the reference
+   `webhooks.md`, `images.md`), which the guide's "Topics" table names. `src/skill/config.md` is the reference
    for the configuration; its table of settings is generated. Say there what an agent must not do
    by itself as well as what it can.
 7. **What is installed into agents is only a stub** (`src/skill/install.ts`) that points at

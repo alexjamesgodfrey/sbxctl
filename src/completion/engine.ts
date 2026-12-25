@@ -62,6 +62,7 @@ const SKILL_TOPICS: ReadonlyArray<CompletionCandidate> = [
   { value: "commands", description: "every command, option and --json output" },
   { value: "profiles", description: "creating, sharing and control-plane profiles" },
   { value: "schedules", description: "scheduled wakes and cron jobs" },
+  { value: "webhooks", description: "wake a sandbox when a service sends something" },
   { value: "images", description: "prebuilt images and baking" },
   { value: "config", description: "config.toml reference and every setting" },
 ]

@@ -12,10 +12,10 @@ import { join } from "node:path"
 import { oidc } from "../src/auth/oidc.ts"
 import { serve } from "../src/control/server.ts"
 import { hmacVerifier, webhooks, webhookVerifiersOf } from "../src/plugins/webhooks/index.ts"
-import { VERIFIERS } from "../src/plugins/webhooks/verifiers.ts"
+import { checkWebhook, VERIFIERS } from "../src/plugins/webhooks/verifiers.ts"
 import type { SandboxPlugin, WebhookVerifier } from "../src/core/plugin.ts"
 import { preloadTomlPlugins, tomlRoot } from "../src/core/toml.ts"
-import { MAX_WEBHOOK_BYTES, openWebhooks, wants, webhookWorker, type Webhook, type WebhookActor } from "../src/control/webhooks.ts"
+import { MAX_WEBHOOK_BYTES, openWebhooks, unreachable, wants, webhookWorker, type Webhook, type WebhookActor } from "../src/control/webhooks.ts"
 import { rootFromInput } from "../src/core/config.ts"
 import { Store } from "../src/core/state.ts"
 import { fileState } from "../src/state/file.ts"
@@ -114,6 +114,50 @@ describe("a request is checked as its service signs", () => {
     expect((await check("linear", "another", raw, signed(raw))).ok).toBe(false)
   })
 
+  test("each can send a request of its own, which passes its check as the event that was asked for", async () => {
+    for (const verifier of VERIFIERS) {
+      const secret = verifier.newSecret?.() ?? "a-secret-of-some-length"
+      for (const event of [...Object.keys(verifier.events ?? {}), "made.up"]) {
+        const { headers, raw } = verifier.send!({ secret, header: "", event, delivery: "d-1", body: { n: 1 }, now: Date.now() })
+        expect(await checkWebhook(verifier, { secret, headers, raw }), `${verifier.id} ${event}`).toEqual({ ok: true, event, delivery: "d-1" })
+        expect((await checkWebhook(verifier, { secret: verifier.newSecret?.() ?? "another-secret-of-a-length", headers, raw })).ok, `${verifier.id}, another secret`).toBe(false)
+        if (verifier.id !== "token") expect((await checkWebhook(verifier, { secret, headers, raw: raw.replace("1", "2") })).ok, `${verifier.id}, another body`).toBe(false)
+      }
+    }
+  })
+
+  test("a service that signs the time, shakes hands, and has a secret of its own is made with hmacVerifier alone", async () => {
+    const pagey = hmacVerifier({
+      id: "pagey",
+      name: "Pagey",
+      header: "X-Pagey-Signature",
+      secretFrom: "service",
+      timed: {
+        read: (h) => ((found) => (found ? { timestamp: found[1]!, signature: found[2]! } : undefined))(/^t=(\d+),s=([0-9a-f]+)$/.exec(h.get("x-pagey-signature") ?? "")),
+        before: (timestamp) => `${timestamp}.`,
+        write: (signature, timestamp) => ({ "x-pagey-signature": `t=${timestamp},s=${signature}` }),
+        maxAgeSeconds: 90,
+      },
+      event: ({ body }) => (body as { event?: { kind?: string } }).event?.kind,
+      delivery: ({ body }) => (body as { event?: { id?: string } }).event?.id,
+      say: (kind, id) => ({ body: { event: { kind, id } } }),
+      reply: ({ body }) => ((body as { type?: string }).type === "handshake" ? { token: (body as { token: string }).token } : undefined),
+    })
+    const secret = "pagey-secret-pagey"
+    const now = Date.now()
+    const sent = pagey.send!({ secret, header: "", event: "alert", delivery: "7", body: {}, now })
+    expect(await checkWebhook(pagey, { secret, ...sent, now })).toEqual({ ok: true, event: "alert", delivery: "7" })
+    expect(await checkWebhook(pagey, { secret, ...sent, now: now + 100_000 })).toMatchObject({ ok: false, why: expect.stringContaining("90 seconds") })
+    expect((await checkWebhook(pagey, { secret, raw: sent.raw, headers: {} })).ok).toBe(false)
+    const raw = '{"type":"handshake","token":"abc"}'
+    const stamp = String(Math.floor(now / 1000))
+    const headers = { "x-pagey-signature": `t=${stamp},s=${createHmac("sha256", secret).update(`${stamp}.${raw}`).digest("hex")}` }
+    expect(await checkWebhook(pagey, { secret, raw, headers })).toMatchObject({ ok: true, reply: { token: "abc" } })
+    // Anyone can sign with an empty secret.
+    const empty = pagey.send!({ secret: "", header: "", event: "alert", delivery: "7", body: {}, now })
+    expect((await checkWebhook(pagey, { secret: "", ...empty, now })).ok).toBe(false)
+  })
+
   test("an event's name is all of its kind, or that one", async () => {
     expect(wants([], "anything")).toBe(true)
     expect(wants(["pull_request"], "pull_request.opened")).toBe(true)
@@ -171,7 +215,7 @@ describe("what arrives is done", () => {
     hooks.add({ profile: "team", name: "one", person: "ada", email: "ada@example.com", subject: "user-ada", action: "wake", sandbox: "api", command: "", timeoutMinutes: 15, verify: "token", header: "", events: [], enabled: true, ...more }, "a-secret-of-some-length")
   const open = (path = ":memory:") => openWebhooks(path, () => "a signing key of the control plane")
   const done = { exit: 0, stdout: "", stderr: "", document: null }
-  const actor = (more: Partial<WebhookActor>): WebhookActor => ({ execute: async () => done, has: async () => true, submit: () => ({ id: "run-1" }), run: () => ({ status: "running", error: null }), ...more })
+  const actor = (more: Partial<WebhookActor>): WebhookActor => ({ execute: async () => done, workdir: async () => TMP, submit: () => ({ id: "run-1" }), run: () => ({ status: "running", error: null }), ...more })
 
   test("one at a time for a sandbox, in order; another sandbox's does not wait", async () => {
     const hooks = open()
@@ -234,7 +278,7 @@ describe("what arrives is done", () => {
   test("a command whose exec is sent a second time, its answer lost, is run once", async () => {
     const hooks = open()
     const count = join(TMP, "count")
-    const hook = add(hooks, { command: `echo ran >> ${count}; cat "$SBX_INPUT" >> ${count}` })
+    const hook = add(hooks, { command: `echo ran >> count; cat "$SBX_INPUT" >> count` })
     const { id } = hooks.accept(hook, "k", "push", '{"n":1}') as { id: string }
     const sent = async (argv: string[], stdin: string) => {
       const child = Bun.spawn(argv.slice(argv.indexOf("--") + 1), { env: { ...process.env, TMPDIR: TMP }, stdin: new Blob([stdin]), stdout: "pipe", stderr: "pipe" })
@@ -476,10 +520,10 @@ describe("the control plane", () => {
   test("off unless the profile has the plugin: none can be made, and what was made before is refused, but can be taken away", async () => {
     const w = await world()
     const off = await w.api("ada", "GET", "/v1/profiles/off/webhooks")
-    expect(off.body).toEqual({ profile: "off", on: false, services: [], webhooks: [] })
+    expect(off.body).toEqual({ profile: "off", on: false, why: expect.stringContaining("adds webhooks() to its plugins"), takes: [], webhooks: [] })
     const refused = await w.api("ada", "POST", "/v1/profiles/off/webhooks", { name: "x", run: true })
     expect(refused.status).toBe(400)
-    expect(refused.body.error).toContain("webhooks.enabled")
+    expect(refused.body.error).toContain("adds webhooks() to its plugins")
 
     await asleep(w)
     const { webhook, secret } = await w.make("ada", { name: "deploy", wake: "api", verify: "github" })
@@ -500,7 +544,7 @@ describe("the control plane", () => {
     const other: SandboxPlugin = { id: "acme", kind: "tool", webhookVerifiers: [acme, said("throws", () => { throw new Error("the secret is hunter2") }), said("vague", () => ({ ok: 1 }) as never), said("odd", async () => ({ ok: true, event: "a\nb", reply: undefined }))] }
     const w = await world(defaultExec, [webhooks(), other])
     await asleep(w)
-    expect((await w.api("ada", "GET", "/v1/profiles/team/webhooks")).body.services.map((one: { id: string }) => one.id)).toEqual([...VERIFIERS.map((one) => one.id), "acme", "throws", "vague", "odd"])
+    expect((await w.api("ada", "GET", "/v1/profiles/team/webhooks")).body.takes).toEqual([...VERIFIERS.map((one) => one.id), "acme", "throws", "vague", "odd"])
     const { webhook, secret } = await w.make("ada", { name: "acme", wake: "api", verify: "acme", event: ["built"] })
     const raw = '{"kind":"built"}'
     const send = (key: string) => fetch(webhook.url, { method: "POST", body: raw, headers: { "x-acme-id": "1", "x-acme-signature": `v1=${createHmac("sha256", key).update(raw).digest("hex")}` } })
@@ -519,6 +563,57 @@ describe("the control plane", () => {
     const odd = await w.make("ada", { name: "odd", wake: "api", verify: "odd" })
     expect((await fetch(odd.webhook.url, { method: "POST", body: "{}" })).status).toBe(202)
     expect((await w.over("ada", "odd"))[0].event).toBe("a b")
+  })
+
+  test("a test with an event goes the way a real one does: signed, checked, and by the events it takes; --wait says how it ended", async () => {
+    const seen: string[] = []
+    let exit = 0
+    const w = await world((command, call) => (command.includes("SBX_INPUT") ? (seen.push(call.stdin!), { code: exit, stdout: "done it\n" }) : defaultExec(command, call)))
+    await asleep(w)
+    const { secret } = await w.make("ada", { name: "prs", wake: "api", command: "x", verify: "github", event: ["pull_request.opened"] })
+    const at = "/v1/profiles/team/webhooks/prs"
+    const good = await w.api("ada", "POST", `${at}/test`, { event: "pull_request.opened", body: { pull_request: { number: 7 } }, wait: true })
+    expect(good).toMatchObject({ status: 202, body: { webhook: "prs", status: "succeeded", event: "pull_request.opened", output: "done it" } })
+    expect(JSON.parse(seen[0]!)).toMatchObject({ event: "pull_request.opened", headers: { "x-github-event": "pull_request" }, body: { action: "opened", pull_request: { number: 7 } } })
+    // One it does not take: said with what to do about it, here and in its deliveries.
+    const other = (await w.api("ada", "POST", `${at}/test`, { event: "pull_request.synchronize", wait: true })).body
+    expect(other).toMatchObject({ delivery: null, status: "ignored" })
+    expect(other.error).toBe("pull_request.synchronize arrived, and this webhook takes only pull_request.opened. To take it too: `sbx webhook change prs --event pull_request.opened --event pull_request.synchronize`")
+    expect((await w.deliveries("ada", "prs"))[0].error).toBe(other.error)
+    // GitHub's hello is answered, and does nothing.
+    expect((await w.api("ada", "POST", `${at}/test`, { event: "ping", wait: true })).body).toMatchObject({ status: "ignored", error: expect.stringContaining("pong") })
+    // One that fails is an answer, and exit 1 for the command line.
+    exit = 4
+    expect((await w.api("ada", "POST", `${at}/test`, { wait: true })).body).toMatchObject({ status: "failed", error: "the command ended with exit 4" })
+    expect((await w.sbx("ada", "webhook", "test", "prs", "--wait")).exit).toBe(1)
+    expect(seen).toHaveLength(3)
+    // What was refused is said with what arrived.
+    await w.github(`${w.base}${new URL((await w.api("ada", "GET", "/v1/profiles/team/webhooks")).body.webhooks[0].url).pathname}`, "wrong", "push", {})
+    const all = (await w.api("ada", "GET", `${at}/deliveries?wait=true`)).body
+    expect(all.lastRefused.why).toContain("does not match")
+    expect(JSON.stringify(all)).not.toContain(secret)
+  })
+
+  test("what is made says what is left to do, and why a service could not reach it", async () => {
+    const w = await world()
+    await asleep(w)
+    const github = (await w.api("ada", "POST", "/v1/profiles/team/webhooks", { name: "gh", wake: "api", verify: "github" })).body
+    expect(github).toMatchObject({ secret: expect.any(String), next: expect.stringContaining("application/json"), webhook: { warning: expect.stringContaining("only this machine") } })
+    // A service with a secret of its own: one of sbx's is not shown, as it would be no use there.
+    const linear = (await w.api("ada", "POST", "/v1/profiles/team/webhooks", { name: "li", wake: "api", verify: "linear" })).body
+    expect(linear.secret).toBeUndefined()
+    expect(linear.next).toContain("sbx webhook change li --secret-stdin")
+    expect(unreachable("https://sbx.example.com")).toBeUndefined()
+    for (const at of ["http://127.0.0.1:8321", "https://10.1.2.3", "https://box.local", "https://[::1]:1", "https://100.100.1.1"]) expect(unreachable(at), at).toContain("only this machine")
+    expect(unreachable("http://sbx.example.com")).toContain("not https")
+    // A name someone else has: not theirs to change, and said so.
+    expect((await w.sbx("bo", "webhook", "add", "gh", "--wake", "api")).stderr).toContain("someone else's webhook")
+    expect((await w.sbx("ada", "webhook", "add", "gh", "--wake", "api")).stderr).toContain("you have a webhook called gh")
+    // The services are said when they are asked for.
+    const plain = (await w.api("ada", "GET", "/v1/profiles/team/webhooks")).body
+    expect(plain.services).toBeUndefined()
+    const asked = (await w.api("ada", "GET", "/v1/profiles/team/webhooks?services=true")).body
+    expect(asked.services.find((one: { id: string }) => one.id === "github").events["pull_request.synchronize"]).toContain("new commits")
   })
 
   test("the command line says what is wrong with what it is given", async () => {

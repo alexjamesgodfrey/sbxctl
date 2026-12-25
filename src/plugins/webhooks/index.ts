@@ -12,7 +12,7 @@ import { SbxError } from "../../core/provider.ts"
 import { served } from "../../core/served.ts"
 import { VERIFIERS } from "./verifiers.ts"
 
-export { hmacVerifier, sameSecret, type HmacVerifierOptions } from "./verifiers.ts"
+export { checkWebhook, hmacVerifier, sameSecret, webhookBody, type HmacVerifierOptions } from "./verifiers.ts"
 
 export interface WebhooksOptions {
   /** Services besides the ones built in; one with the id of a built-in takes its place. */

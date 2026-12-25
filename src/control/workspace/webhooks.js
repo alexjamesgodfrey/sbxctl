@@ -20,12 +20,12 @@ export async function webhooks(el, ctx, refresh) {
     await Promise.all(
       profiles
         .filter((p) => p.open !== false)
-        .map((p) => api(base(p.name)).catch((e) => void problems.push(Error(`${p.name}: ${e.message}`)))),
+        .map((p) => api(base(p.name) + "?services=true").catch((e) => void problems.push(Error(`${p.name}: ${e.message}`)))),
     )
   ).filter(Boolean)
   const hooks = kept.flatMap((one) => one.webhooks)
   // Which services each profile takes webhooks from: its webhooks plugin's, and what its other plugins add.
-  const services = Object.fromEntries(kept.map((one) => [one.profile, one.services]))
+  const services = Object.fromEntries(kept.map((one) => [one.profile, one.services ?? []]))
   const service = (profile, id) => services[profile]?.find((one) => one.id === id)
   const names = kept.filter((one) => one.on).map((one) => one.profile)
   if (!el.isConnected) return
