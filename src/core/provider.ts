@@ -183,7 +183,13 @@ export interface SandboxProviderShape {
   readonly directExec?: (
     id: string,
     command: string,
-    options?: { readonly timeoutSeconds?: number; readonly stdin?: string; readonly onStdout?: (text: string) => void },
+    options?: {
+      readonly timeoutSeconds?: number
+      readonly stdin?: string
+      readonly onStdout?: (text: string) => void
+      /** Told once the command may have run: a failure after that is the command's, and it is not run again. */
+      readonly onStarted?: () => void
+    },
   ) => Effect.Effect<ExecResult | null, SbxError>
   readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>
   /** Verify `snapshotId` is valid and restorable on this provider before stopping or modifying any running instance. */

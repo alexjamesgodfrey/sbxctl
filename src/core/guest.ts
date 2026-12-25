@@ -3,7 +3,7 @@
  * script, the boot environment, and the files and steps the plugins contribute.
  */
 import { gzipSync } from "node:zlib"
-import type { GuestContribution } from "./plugin.ts"
+import type { GitCloneMode, GuestContribution } from "./plugin.ts"
 import { sq } from "./host.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import runner from "./guest/runner.sh" with { type: "text" }
@@ -164,10 +164,45 @@ export const waitThenBoot = (bootId: string) => [
  * trip of it is time (0.4 s of a boot, measured 2026-12-24). */
 export const encodeBootPayload = (files: ReadonlyMap<string, { readonly content: string; readonly mode: string }>) => gzipSync(Buffer.from(JSON.stringify([...files].map(([path, { content, mode }]) => [path, mode, content])), "utf8")).toString("base64")
 
+/** The repo a new sandbox clones, for `bootFromStdin` to start on by itself. */
+export interface EarlyClone {
+  readonly repo: string
+  readonly workdir: string
+  readonly branch: string | null
+  readonly mode: GitCloneMode
+}
+
+/** How `git clone` is told each mode. The base plugin's repos step (guest/boot.sh) says the same. */
+const CLONE_OPTIONS: Readonly<Record<GitCloneMode, string>> = {
+  full: "--depth=1 --single-branch --no-tags",
+  thin: "--depth=1 --single-branch --no-tags",
+  blobless: "--single-branch --no-tags --filter=blob:none",
+}
+
+/**
+ * The clone, begun before the boot files have come. On Modal a new instance waits 0.3 to 1 s for
+ * them (each has an address of its own, whose first TLS handshake is slow: measured 2026-12-24),
+ * and cloning needs nothing of them for a repo anyone may read. It is made apart from /work, and
+ * the repos step takes it from there. One that fails, as a private repo's does without its
+ * credentials, is as none: the repos step then clones as it always did.
+ *
+ * Nothing for a URL with a password in it: an instance's command is not a place for one.
+ */
+export const earlyCloneScript = (clone: EarlyClone): string | null =>
+  !/^https:\/\/[^/@\s]+\//.test(clone.repo)
+    ? null
+    : [
+        `[ -e ${sq(`${clone.workdir}/.git`)} ] && exit 0`,
+        "umask 022",
+        "rm -rf /var/lib/sbx/early-clone; mkdir -p /var/lib/sbx",
+        `GIT_TERMINAL_PROMPT=0 git clone ${CLONE_OPTIONS[clone.mode]} ${clone.branch ? `--branch ${sq(clone.branch)} ` : ""}-- ${sq(clone.repo)} /var/lib/sbx/early-clone && touch /run/sbx/early-clone.ok`,
+      ].join("\n")
+
 /** PID 1 command for stdin-capable providers: pre-warms T3 binary in parallel with reading the
  * gzip+base64 guest bundle from stdin, dup2s original stdout to SBX_STREAM_FD, redirects logs
  * to /var/log/sbx-boot.log, and execs /run/sbx/boot.sh directly with zero extra exec RPCs. */
-export const bootFromStdin = () => {
+export const bootFromStdin = (clone?: EarlyClone) => {
+  const early = clone ? earlyCloneScript(clone) : null
   const warmPy =
     "import os,sys,concurrent.futures as cf\ndef warm(p):\n try:\n  sz=os.path.getsize(p);fd=os.open(p,os.O_RDONLY);c=4<<20\n  with cf.ThreadPoolExecutor(4) as ex:list(ex.map(lambda o:os.pread(fd,min(c,sz-o),o),range(0,sz,c)))\n  os.close(fd)\n except OSError:pass\nfor a in sys.argv[1:]:warm(a)"
   const py = [
@@ -179,6 +214,16 @@ export const bootFromStdin = () => {
     `warm_targets and subprocess.Popen(['python3','-c',${JSON.stringify(warmPy)},*warm_targets],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)`,
     "os.makedirs('/run/sbx',0o700,exist_ok=True)",
     "for e in os.listdir('/run/sbx'):\n ep=os.path.join('/run/sbx',e)\n shutil.rmtree(ep,True) if os.path.isdir(ep) else os.unlink(ep)",
+    // The lock is the clone's for as long as it runs, however it ends: what waits for it, waits on that.
+    ...(early
+      ? [
+          "import fcntl",
+          "lk=os.open('/run/sbx/early-clone.lock',os.O_WRONLY|os.O_CREAT,0o600);fcntl.flock(lk,fcntl.LOCK_EX)",
+          "cl=open('/run/sbx/early-clone.log','wb')",
+          `subprocess.Popen(['bash','-c',${JSON.stringify(early)}],stdin=subprocess.DEVNULL,stdout=cl,stderr=cl,pass_fds=(lk,),start_new_session=True)`,
+          "os.close(lk);cl.close()",
+        ]
+      : []),
     "signal.alarm(90)",
     "raw=sys.stdin.read()",
     "signal.alarm(0)",

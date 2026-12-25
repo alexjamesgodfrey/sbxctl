@@ -241,6 +241,19 @@ describe("the exit snapshot of an instance the broker stopped", () => {
     expect([...provider.snapshots]).toEqual([])
     expect(provider.running()).toEqual([])
   })
+
+  test("on a control plane, a removal does not wait for a snapshot that is still being written: it goes once it is there", async () => {
+    const { engine, provider, store } = await setup()
+    await run(engine.up("api"))
+    provider.failing.exitSnapshot = "not written yet"
+    const { withRequestContext } = await import("../src/core/context.ts")
+    await withRequestContext({ env: {}, stdout: [], stderr: [] }, () => run(engine.rm("api", { force: true })))
+    expect(store.all()).toEqual([])
+    expect(provider.snapshots.size).toBe(1)
+    delete provider.failing.exitSnapshot
+    for (let i = 0; i < 60 && provider.snapshots.size; i++) await Bun.sleep(50)
+    expect([...provider.snapshots]).toEqual([])
+  })
 })
 
 // ---------------------------------------------------------------- the engine's own notes
