@@ -103,9 +103,33 @@ export const normalizeReleaseBaseUrl = (raw: string): string => {
   return base
 }
 
-/** Build the Docker layer that installs the standalone T3 release runtime, /usr/local/bin/t3
- * wrapper, and pre-migrated SQLite template. Resolves latest-linux*.yml on custom feeds or falls
- * back to npm when unpinned on upstream. */
+/**
+ * T3 started once in the image, after every agent's layer, for what a first start would otherwise
+ * do while a new sandbox waits: the migrated database, the compiled code, and which Codex is
+ * installed, which T3 learns by running it (a second or two from a cold disk) and then remembers.
+ */
+export const T3_WARM_STEP: ImageStep = {
+  id: "t3-warm",
+  order: 49,
+  commands: [
+    "RUN bash -euo pipefail -c '" +
+      "ver=$(cat /opt/t3/installed-version); t3=/opt/t3/runtime/versions/$ver/t3; " +
+      "tmp=$(mktemp -d); trap \"rm -rf $tmp\" EXIT; mkdir -p /opt/t3/template/caches /opt/t3/compile-cache; " +
+      "export NODE_COMPILE_CACHE=/opt/t3/compile-cache T3CODE_NO_BROWSER=1 T3CODE_SHELL_ENVIRONMENT_PREPARED=1 T3CODE_SERVER_BROWSER_SANDBOX=0; " +
+      "$t3 auth session list --base-dir $tmp >/dev/null; " +
+      "$t3 serve --host 127.0.0.1 --port 13773 --no-browser --base-dir $tmp >/dev/null 2>&1 & pid=$!; " +
+      "for _ in $(seq 1 100); do curl -fsS http://127.0.0.1:13773/ >/dev/null 2>&1 && break; sleep 0.2; done; " +
+      "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; " +
+      "sqlite3 $tmp/userdata/statev2.sqlite \"PRAGMA wal_checkpoint(TRUNCATE);\" >/dev/null 2>&1 || true; " +
+      "cp $tmp/userdata/statev2.sqlite /opt/t3/template/statev2-$ver.sqlite; " +
+      "cp $tmp/caches/codex-local-probe.json /opt/t3/template/caches/ 2>/dev/null || true; " +
+      "chmod -R a+rX /opt/t3'",
+  ],
+}
+
+/** Build the Docker layer that installs the standalone T3 release runtime and the /usr/local/bin/t3
+ * wrapper. Resolves latest-linux*.yml on custom feeds or falls back to npm when unpinned on
+ * upstream. */
 export const buildT3ImageStep = (options: {
   readonly version: string
   readonly stripClient: boolean
@@ -144,12 +168,6 @@ export const buildT3ImageStep = (options: {
     '"$dest/t3" --version; ' +
     `printf "%s\\n" "#!/bin/sh" "exec /opt/t3/runtime/versions/${verExpr}/t3 \\"\\$@\\"" > /usr/local/bin/t3; ` +
     "chmod 755 /usr/local/bin/t3; " +
-    'mkdir -p /opt/t3/template /opt/t3/compile-cache "$tmp/tpl"; ' +
-    'T3CODE_NO_BROWSER=1 NODE_COMPILE_CACHE=/opt/t3/compile-cache T3CODE_SHELL_ENVIRONMENT_PREPARED=1 "$dest/t3" auth session list --base-dir "$tmp/tpl" >/dev/null; ' +
-    'NODE_COMPILE_CACHE=/opt/t3/compile-cache T3CODE_SHELL_ENVIRONMENT_PREPARED=1 T3CODE_SERVER_BROWSER_SANDBOX=0 "$dest/t3" serve --host 127.0.0.1 --port 13773 --no-browser --base-dir "$tmp/tpl" >/dev/null 2>&1 & _pid=$!; for _ in $(seq 1 40); do curl -fsS http://127.0.0.1:13773/ >/dev/null 2>&1 && break; sleep 0.2; done; kill "$_pid" 2>/dev/null || true; wait "$_pid" 2>/dev/null || true; ' +
-    'command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$tmp/tpl/userdata/statev2.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true; ' +
-    `cp "$tmp/tpl/userdata/statev2.sqlite" "/opt/t3/template/statev2-${verExpr}.sqlite"; ` +
-    `chmod 644 "/opt/t3/template/statev2-${verExpr}.sqlite"; ` +
     feedMarkerCmd +
     "chmod -R a+rX /opt/t3"
 
@@ -360,7 +378,9 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     },
     image: (ctx) => {
       const { version, releaseBaseUrl } = resolveRelease(ctx)
-      return [buildT3ImageStep({ version, stripClient, releaseBaseUrl })]
+      const install = buildT3ImageStep({ version, stripClient, releaseBaseUrl })
+      // Not after npm's t3, which has no /opt/t3.
+      return install.commands[0]!.includes("/opt/t3/installed-version") ? [install, T3_WARM_STEP] : [install]
     },
     sandbox: (ctx) => {
       const { releaseBaseUrl } = resolveRelease(ctx)

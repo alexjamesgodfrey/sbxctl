@@ -530,9 +530,7 @@ describe("the T3 server's version on a machine without the desktop app", () => {
     // With the app there, or a version given, that is the one.
     const autoCmd = t3({}, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands[0]!
     expect(autoCmd).toContain('"/opt/t3/runtime/versions/0.1.20"')
-    expect(autoCmd).toContain("/opt/t3/template/statev2-0.1.20.sqlite")
     const pinnedCmd = t3({ version: "0.1.14" }, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands[0]!
     expect(pinnedCmd).toContain('"/opt/t3/runtime/versions/0.1.14"')
-    expect(pinnedCmd).toContain("/opt/t3/template/statev2-0.1.14.sqlite")
   })
 })

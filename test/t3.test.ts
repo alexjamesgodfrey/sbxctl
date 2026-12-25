@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
 import { STATE_DIR } from "../src/core/host.ts"
-import { autoVersion, buildT3ImageStep, DEFAULT_RELEASE_BASE_URL, t3 } from "../src/plugins/t3/index.ts"
+import { autoVersion, buildT3ImageStep, DEFAULT_RELEASE_BASE_URL, T3_WARM_STEP, t3 } from "../src/plugins/t3/index.ts"
 
 const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [], exchanges: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
 
@@ -583,9 +583,14 @@ describe("[t3] app = false", () => {
     expect(cmd).toContain("SHA256SUMS")
     expect(cmd).toContain('"/opt/t3/runtime/versions/0.1.20"')
     expect(cmd).toContain("/usr/local/bin/t3")
-    expect(cmd).toContain("/opt/t3/template/statev2-0.1.20.sqlite")
     expect(cmd).toContain("chmod -R a+rX /opt/t3")
     expect(cmd).not.toContain('rm -rf "$dest/client"')
+
+    // Warmed up in a layer of its own, after every agent's: what it finds out about them is kept.
+    const warm = /^RUN bash -euo pipefail -c '([^']*)'$/.exec(T3_WARM_STEP.commands[0]!)![1]!
+    expect(spawnSync("bash", ["-n"], { input: warm, encoding: "utf8" }).status).toBe(0)
+    expect(warm).toContain("/opt/t3/template/statev2-$ver.sqlite")
+    expect(warm).toContain("caches/codex-local-probe.json /opt/t3/template/caches/")
 
     const stripped = buildT3ImageStep({ version: "0.1.20", stripClient: true, releaseBaseUrl: DEFAULT_RELEASE_BASE_URL })
     expect(stripped.commands[0]!).toContain('rm -rf "$dest/client"')

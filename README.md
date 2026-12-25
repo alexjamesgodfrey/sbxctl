@@ -1933,6 +1933,7 @@ Off unless a profile turns it on:
 enabled = true
 base = "ubuntu:24.04"     # optional: what the image is built on, in place of python:3.12-slim-trixie
 prebuilt = ""             # the id `sbx image build` or `sbx image bake` printed
+rebake = ""               # a cron line (UTC): when the control plane bakes it anew and sets prebuilt
 ```
 
 ```sh

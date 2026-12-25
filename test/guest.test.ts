@@ -443,17 +443,20 @@ describe("the runner (core/guest/runner.sh)", () => {
   // works on lines, so a value of several lines (a welcome prompt) keeps only its first.
   // Suggested fix, which passes this test:
   //   for name in ${!SBX_@}; do printf '%s=%q\n' "$name" "${!name}"; done > /var/lib/sbx/sbx.env
-  test("keeps SBX_* settings for later commands whatever they contain", () => {
+  test("keeps SBX_* settings for later commands whatever they contain, in sh as in bash", () => {
     const runner = readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8")
-    const line = runner.split("\n").find((l) => l.trimEnd().endsWith("> /var/lib/sbx/sbx.env"))
-    if (!line) throw new Error("runner.sh no longer writes /var/lib/sbx/sbx.env with one line: adapt this test to how it does")
+    const writes = /^sbx_quote=[\s\S]*?^unset sbx_value sbx_quote$/m.exec(runner)?.[0]
+    if (!writes) throw new Error("runner.sh no longer writes /var/lib/sbx/sbx.env between sbx_quote= and its unset: adapt this test to how it does")
     const kept = join(TMP, "kept-sbx.env")
-    const moved = line.replace("/var/lib/sbx/sbx.env", `'${kept}'`)
+    const moved = writes.replace("/var/lib/sbx/sbx.env", `'${kept}'`)
     expect(moved).not.toContain("/var/lib/")
-    const values = { SBX_NAME: "api", SBX_GIT_NAME: "Conan O'Brien", SBX_WELCOME_PROMPT: "say hi\nthen list the files", SBX_REPO: "" }
+    const values = { SBX_NAME: "api", SBX_GIT_NAME: "Conan O'Brien", SBX_WELCOME_PROMPT: "say hi\nthen list the files", SBX_START_COMMAND: `it's "two" $(no) \`no\` \\ end\ttab`, SBX_REPO: "" }
     const done = spawnSync("bash", ["-c", moved], { env: { PATH: process.env.PATH ?? "", ...values, NOT_AN_SBX_SETTING: "left out" }, encoding: "utf8" })
     expect(done.status).toBe(0)
     expect(sourced(kept, [...Object.keys(values), "NOT_AN_SBX_SETTING"])).toEqual({ ...values, NOT_AN_SBX_SETTING: "<unset>" })
+    // /etc/profile.d reads it in every login shell, and `sh -l` is one.
+    const sh = spawnSync("sh", ["-euc", `. '${kept}'; printf '%s|%s' "$SBX_START_COMMAND" "$SBX_WELCOME_PROMPT"`], { encoding: "utf8" })
+    expect({ out: sh.stdout, err: sh.stderr }).toEqual({ out: `${values.SBX_START_COMMAND}|${values.SBX_WELCOME_PROMPT}`, err: "" })
   })
 })
 

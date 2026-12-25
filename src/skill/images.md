@@ -87,6 +87,21 @@ works and is slower the first time. To be rid of the wait, bake again and set th
 to `''`. On a provider that has no prebuilt images (exe.dev) both `image` commands
 stop and say that; nothing is lost, sandboxes there build their image when first made.
 
+A profile on a control plane can have its image baked anew by itself: `image.rebake`, a cron line
+in UTC. The older an image is, the longer a new sandbox takes to bring its repo to the branch's
+head, minutes in the end for a large repo that moves fast.
+
+```sh
+sbx profile set work image.rebake "0 10 * * *" --json   # every day at 10:00 UTC; the person's decision: a bake costs a sandbox's time
+sbx doctor -p work                                      # "image: its upkeep ... last done 3h ago", or why it failed
+```
+
+Each time the control plane bakes one, gives it to the profile as `image.prebuilt`, and deletes the
+one before the one it replaced. A bake that fails changes nothing: new sandboxes go on starting from
+the image there is. The tools in the image (the agents, T3, apt's packages) are installed anew once
+a week, as `sbx image bake --fresh` does by hand. `sbx image rm ID` deletes an image that is no
+longer used; sandboxes made from it keep working.
+
 ## A cache
 
 A new sandbox downloads its packages and clones its repos anew. A profile can keep both in a

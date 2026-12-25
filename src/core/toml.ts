@@ -291,8 +291,9 @@ export const DEFAULTS: Record<string, Section> = {
   // Images made ahead of time, off unless enabled: `sbx image build`, `sbx image bake`.
   // base: the registry image the sandbox image is built on ("" is sbxctl's own,
   // python:3.12-slim-trixie). prebuilt: the id one of those two commands printed, which new
-  // sandboxes then start from ("" builds the image when it is first needed).
-  image: { enabled: false, base: "", prebuilt: "" },
+  // sandboxes then start from ("" builds the image when it is first needed). rebake: a cron line
+  // (UTC) on which the control plane bakes it anew and gives it to new sandboxes.
+  image: { enabled: false, base: "", prebuilt: "", rebake: "" },
   // A cache that outlives sandboxes: a volume of the provider's (local Docker), mounted at
   // mount_path, that keeps what package managers downloaded (pkg_caches) and bare mirrors of the
   // repos to clone with (git_mirrors). Each person's sandboxes use a part of it of their own.
@@ -1076,7 +1077,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
       startCommand !== "" &&
         checked("[start]", () => start({ command: startCommand, timeoutMinutes: Number(c.start!.timeout_minutes), store: checked("[knowledge]", knowledgeStore), person: knowledgePerson })),
       c.image!.enabled === true &&
-        checked("[image]", () => image({ ...(c.image!.base ? { base: String(c.image!.base) } : {}), ...(c.image!.prebuilt ? { prebuilt: String(c.image!.prebuilt) } : {}) })),
+        checked("[image]", () => image({ ...(c.image!.base ? { base: String(c.image!.base) } : {}), ...(c.image!.prebuilt ? { prebuilt: String(c.image!.prebuilt) } : {}), ...(c.image!.rebake ? { rebake: String(c.image!.rebake) } : {}) })),
       c.cache!.enabled === true &&
         checked("[cache]", () => cache({ volume: String(c.cache!.volume), mountPath: String(c.cache!.mount_path), gitMirrors: c.cache!.git_mirrors !== false, pkgCaches: c.cache!.pkg_caches !== false })),
       // Agents in the order of the first-boot layout, top to bottom.

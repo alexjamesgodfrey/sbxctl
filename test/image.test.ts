@@ -124,8 +124,8 @@ describe("a profile without the plugin", () => {
     const of = (extra: Record<string, unknown>) => profileInput("p", layered({ profiles: { p: { modal: { profile: "m" }, ssh: { enabled: true }, ...extra } } }, "p")).plugins!.filter((p): p is SandboxPlugin => Boolean(p))
     expect(of({}).some((p) => p.id === "image" || (p.commands ?? []).some((c) => c.name.startsWith("image")))).toBe(false)
     const on = of({ image: { enabled: true, base: "ubuntu:24.04" } }).find((p) => p.id === "image")!
-    expect(on.commands!.map((c) => c.name)).toEqual(["image build", "image bake"])
-    for (const cmd of on.commands!) {
+    expect(on.commands!.map((c) => c.name)).toEqual(["image build", "image bake", "image rm"])
+    for (const cmd of on.commands!.filter((c) => c.name !== "image rm")) {
       expect(cmd.remote).toBe(true)
       expect(cmd.long).toBe(true)
       expect(cmd.takesProvider).toBe(true)

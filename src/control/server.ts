@@ -53,7 +53,8 @@ import { STATE_DIR } from "../core/host.ts"
 import { MAYBE_WRITTEN, type StateProvider } from "../core/state-provider.ts"
 import { within } from "../core/within.ts"
 import { oneAtATime, reader } from "./reader.ts"
-import { catalogSnapshot, readCatalogParts, readPeople, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
+import { createUpkeep } from "../core/upkeep.ts"
+import { catalogSnapshot, readCatalogParts, readPeople, readStoredProfile, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
 import { createInProcessRunner, directProvidersOf, profileCommands } from "./in-process.ts"
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
@@ -1809,7 +1810,22 @@ export const serve = (options: ServeOptions) => {
     const need = await fresh()
     if (stopped || unreadable || stale(need)) return
     for (const profile of now.scheduled) void wakeDue(profile)
+    void upkeep.due()
   }
+  /** Of every profile here, also one whose schedules a cron provider of its own acts on: that only wakes. */
+  const keptUp = () => [...now.profiles.values()].filter((profile) => profile.state && profile.plugins.some((plugin) => plugin.upkeep))
+  /** What plugins do for the profiles here on a schedule, as whoever made each profile. */
+  const upkeep = createUpkeep({
+    profiles: () => (stopped ? [] : keptUp()),
+    run: async (profile, argv) => {
+      const maker = catalogState ? (await readStoredProfile(catalogState, profile.name))?.by : undefined
+      const who: Caller = maker
+        ? { profile, identity: { subject: `sbx-upkeep:${maker}`, person: maker, admin: false }, person: {}, settings: await settingsOf(profile, maker) }
+        : { profile, identity: null, person: {} }
+      return complete(who, argv, undefined)
+    },
+    say,
+  })
   const wakeDue = (profile: ProfileConfig): Promise<void> => {
     if (wakingNow.has(profile.name)) return Promise.resolve()
     const task = (async () => {
@@ -1862,7 +1878,7 @@ export const serve = (options: ServeOptions) => {
   const watching = catalogState ? setInterval(() => void ((carries.size || gate.connections()) && !stopped && reads.refresh()), Math.max(freshMs, 1_000)) : undefined
   watching?.unref?.()
   // Profiles made here later are acted on too, from the next minute on.
-  const wakes = wakeEvery > 0 && (now.scheduled.length || catalogState) ? setInterval(() => void wakesDue(), wakeEvery) : undefined
+  const wakes = wakeEvery > 0 && (now.scheduled.length || keptUp().length || catalogState) ? setInterval(() => void wakesDue(), wakeEvery) : undefined
 
   const gate = gateway({
     profiles: async () => {
