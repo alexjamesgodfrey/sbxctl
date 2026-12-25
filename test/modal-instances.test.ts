@@ -24,7 +24,7 @@ let calls: string[] = []
 let made = 0
 /** Names Modal says are taken, as while an instance shuts down. */
 let taken = new Set<string>()
-let creates: Array<{ name: string }> = []
+let creates: Array<{ name: string; cpu?: number; cpuLimit?: number }> = []
 /** How the next command ends, by instance: a refusal, or a failure once it runs. */
 let refuse = new Map<string, number>()
 let breaks = new Map<string, number>()
@@ -76,21 +76,21 @@ mock.module("modal", () => ({
   },
 }))
 
-const { modal } = await import("../src/providers/modal/index.ts")
+const { modal, modalCpu } = await import("../src/providers/modal/index.ts")
 const { SandboxProvider } = await import("../src/core/provider.ts")
 type Shape = import("../src/core/provider.ts").SandboxProviderShape
 
 const secrets = { kind: "secrets" as const, name: "test", description: "a test", read: async () => ({ token_id: "ak-test", token_secret: "as-test" }) }
 const runtimes: Array<{ dispose: () => Promise<void> }> = []
-const provider = async (): Promise<Shape> => {
-  const rt = ManagedRuntime.make(modal({ secret: { from: secrets, name: "modal" } }).layer)
+const provider = async (cpuReserved?: number): Promise<Shape> => {
+  const rt = ManagedRuntime.make(modal({ secret: { from: secrets, name: "modal" }, ...(cpuReserved === undefined ? {} : { cpuReserved }) }).layer)
   runtimes.push(rt)
   return rt.runPromise(Effect.gen(function* () { return yield* SandboxProvider }))
 }
-const start = (p: Shape, name = "sbx-api") =>
+const start = (p: Shape, name = "sbx-api", cpu = 1) =>
   Effect.runPromise(
     p.create(
-      { name, image: { snapshot: "im-1" }, command: ["true"], spec: { env: {}, egress: [], sidecars: [] }, cpu: 1, memoryMiB: 1024, timeoutSeconds: 60 },
+      { name, image: { snapshot: "im-1" }, command: ["true"], spec: { env: {}, egress: [], sidecars: [] }, cpu, memoryMiB: 1024, timeoutSeconds: 60 },
       { announceBuild: () => {} },
     ),
   )
@@ -109,6 +109,24 @@ beforeEach(() => {
   refuse = new Map()
   breaks = new Map()
   stopped = new Set()
+})
+
+describe("the CPUs of a Modal sandbox", () => {
+  test("are all reserved, unless the profile says how many, and then the most it may use stays as it was", async () => {
+    await start(await provider(), "sbx-a", 4)
+    expect(creates.at(-1)).toMatchObject({ name: "sbx-a", cpu: 4 })
+    expect(creates.at(-1)).not.toHaveProperty("cpuLimit")
+    await start(await provider(1), "sbx-b", 4)
+    expect(creates.at(-1)).toMatchObject({ name: "sbx-b", cpu: 1, cpuLimit: 20 })
+  })
+
+  test("never more than it has, and not on a VM", () => {
+    expect(modalCpu(4, 0)).toEqual({ cpu: 4 })
+    expect(modalCpu(1, 2)).toEqual({ cpu: 1 })
+    expect(modalCpu(4, 1, "vm")).toEqual({ cpu: 4 })
+    expect(() => modal({ profile: "work", cpuReserved: -1 })).toThrow("cpu_reserved is how many of a sandbox's CPUs")
+    expect(() => modal({ profile: "work", cpuReserved: "1" as never })).toThrow("cpu_reserved is how many")
+  })
 })
 
 describe("a command in a Modal sandbox", () => {

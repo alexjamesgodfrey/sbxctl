@@ -596,6 +596,7 @@ describe("the CLI, as an agent runs it", () => {
     expect(sbx("up", "-h").stdout).toStartWith("usage: sbx up NAME [--repo URL]")
     expect(sbx("profile", "--help").stdout).toContain("  profile set NAME SECTION.KEY VALUE [--team] [--json]")
     // Every command, a few at a time: one after another they take longer than a test may.
+    // Some 100 starts of sbx: 8 s on a quiet runner, over 15 on a busy one.
     const waiting = [...COMMANDS]
     const helped = async () => {
       for (let c = waiting.shift(); c; c = waiting.shift()) expect(await exitOf(...c.name.split(" "), "--help"), c.name).toBe(0)

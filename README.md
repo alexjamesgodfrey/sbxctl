@@ -2389,6 +2389,9 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`). Credentials
   come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment
   (default `dev`). The AWS role's trust policy names the app, so change it with care.
+  Modal bills the CPUs a sandbox asks for (`sandbox.cpu`, 4 by default) all the time it is awake, used
+  or not. `cpu_reserved = 1` asks for one and leaves the rest to be used, and billed, when needed: less
+  for sandboxes that mostly wait, with no promise of more than one core on a busy host.
 - **exe.dev** (`[profiles.P.exe]`, or `exe({ sshKey, app, placement, pool, disk, llm })`): sandboxes are
   VMs of your [exe.dev](https://exe.dev) account. The same plugins work as on Modal; see
   [exe.dev](#exedev) below for how, and for changing a profile from one to the other.

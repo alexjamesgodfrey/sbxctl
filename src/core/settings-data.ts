@@ -55,6 +55,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "modal.workspace": "the Modal workspace's name, for people; nothing is looked up with it",
   "modal.environment": "the Modal environment the sandboxes and secrets live in",
   "modal.app": "the Modal app instances are created in. The AWS role's trust policy names it: change with care",
+  "modal.cpu_reserved": "how many of a sandbox's CPUs (sandbox.cpu) Modal keeps for it and bills all the time it is awake: 1, say, for sandboxes that mostly wait. It still uses more when it needs it and the host has it, and that use is billed. 0: all of them. Not with sandbox.runtime \"vm\"",
 
   "exe.ssh_key": "exe.dev credentials: a private key file whose public half is registered with the account. This or secret makes exe.dev a provider of the profile (see modal.profile)",
   "exe.secret": "exe.dev credentials for a team: the name of a secret of the profile's secret provider ([secrets]), read by exactly that name, holding JSON {\"ssh_key\": \"<a private key registered with the account>\"}. A control plane reads it with its own credentials, so it must be allowed to",
@@ -84,8 +85,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "nitro.snapshot_format": "format for new Nitro base snapshots: \"auto\" (default: .rafs lazy range-loaded image at >=64 MiB, .tar.zst below), \"rafs\" (always lazy .rafs), or \"tar\" (always eager .tar.zst)",
 
   "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine (the latest release when that app's version is not one of T3 Code's releases, such as a fork's), or an exact release version of t3",
-  "sandbox.cpu": "CPUs of a sandbox",
-  "sandbox.memory": "memory of a sandbox, in MiB",
+  "sandbox.cpu": "CPUs of a sandbox. On Modal these are physical cores, billed while it is awake whether used or not (see modal.cpu_reserved) and not a ceiling; on Nitro they are a ceiling, and room on a node",
+  "sandbox.memory": "memory of a sandbox, in MiB. On Modal it is billed while awake whether used or not; on Nitro it is a ceiling, and what needs more is killed",
   "sandbox.timeout_hours": "the provider's lifetime limit: how long a sandbox stays awake at a stretch (Modal; exe.dev has none)",
   "sandbox.idle_minutes": "minutes without use before a sandbox sleeps; [sleep] idle_minutes wins when it is set",
   "sandbox.keep_snapshots": "snapshots kept per sandbox",
