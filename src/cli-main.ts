@@ -127,6 +127,7 @@ const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; reado
   board: { setting: "board.enabled", on: "true", of: "the board plugin", remote: true },
   telemetry: { setting: "telemetry.enabled", on: "true", of: "the telemetry plugin", remote: true },
   "t3-link": { setting: "t3_link.sandboxes", on: "true", of: "the t3-link plugin (its links between sandboxes; `t3_link.enabled true` links T3 Code on this machine instead)" },
+  runs: { setting: "start.command", on: "COMMAND", of: "the start plugin", remote: true },
   reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro", remote: true },
 }
 
@@ -3205,9 +3206,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           if (!plan.owner || account(plan.owner) !== account(servedUser() ?? "")) throw fail(plan.owner ? `profile ${profileName}'s runs are ${plan.owner}'s (schedule.owner), so only they start one` : `profile ${profileName}'s runs are nobody's: schedule.owner says whose they are, and they start one`)
         }
         const outcomes = await quietly(true, () => runEngine(profileName, (e) => e.scheduledRuns(now, { asked: true })))
-        const made = outcomes.find((o) => o.outcome !== "removed")
-        if (v.json) printJson({ profile: profileName, outcomes })
+        // The run asked for is the last thing said: before it come old runs' sandboxes, removed or not.
+        const made = outcomes.at(-1)
+        const { runEnds } = await import("./core/wake.ts")
+        const next = made?.outcome === "made" ? runEnds(prog, profileName, made.sandbox) : undefined
+        if (v.json) printJson({ profile: profileName, outcomes, ...(next ? { next } : {}) })
         else if (made) console.log(`${made.sandbox}  ${made.outcome}${made.error ? `  ${made.error}` : ""}`)
+        if (next && !v.json) say(next)
         if (made?.outcome === "busy") say(`the last run, ${made.sandbox}, is still going: ask again when it is over`)
         return made?.outcome === "made" ? 0 : 1
       }
@@ -3618,7 +3623,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         if (problem) console.log(problem)
         else console.log(status ? status.said : byControl ? `profile ${profileName}'s schedules are acted on by its ${CONTROL_PLANE}, every minute` : `profile ${profileName} has no cron provider ([cron] provider): its schedules are acted on only where a machine's own cron runs \`${prog} wake --due -p ${profileName}\``)
         console.log(run ? `\`${prog} wake --due\` last ran ${duration((now - run.at) * 1000)} ago, by ${run.by} on ${run.host}${fresh ? "" : ": too long ago, so nothing is acting on the schedules now"}` : `nothing has run \`${prog} wake --due\` for this profile yet`)
-        for (const o of run?.recent ?? []) console.log(`  ${since(o.at)}  ${o.sandbox}  ${o.outcome}${o.error ? `  ${o.error}` : ""}`)
+        for (const o of run?.recent ?? []) console.log(`  ${since(o.at)}  ${o.sandbox}  ${o.outcome}${o.outcome === "removed" && o.exit !== undefined ? ` (its run ${o.exit === null ? "never ended" : `ended with exit ${o.exit}`})` : ""}${o.error ? `  ${o.error}` : ""}`)
         console.log(`${scheduled()} of its sandboxes ${scheduled() === 1 ? "has" : "have"} a schedule (\`${prog} wake\`)`)
         const own = scheduleReport(profile.settings.schedule, now)
         if (own) console.log(`it makes a sandbox for its job on "${own.cron}" (${own.tz}); next: ${own.next ? since(Date.parse(own.next) / 1000) : "never"}. Now: \`${prog} wake --run -p ${profileName}\``)

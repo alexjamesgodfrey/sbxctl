@@ -28,6 +28,7 @@ import { dirname, join } from "node:path"
 import type { Identity } from "../core/auth.ts"
 import { envOf } from "../core/context.ts"
 import { STATE_DIR } from "../core/host.ts"
+import { runEnds } from "../core/wake.ts"
 import type { CommandDone } from "./api/kit.ts"
 import { webhookBody } from "../plugins/webhooks/verifiers.ts"
 import { resolveSigningKey } from "./sandbox-token.ts"
@@ -48,7 +49,7 @@ const KEEP_MS = 14 * 86_400_000
 const OUTPUT_BYTES = 8 * 1024
 /** While the schedule's last run is going, the next is asked for this often, for a day. */
 const SCHEDULE_EVERY_MS = 60_000
-const SCHEDULE_TRIES = 24 * 60
+const SCHEDULE_WAIT_MS = 24 * 3600_000
 /** A sandbox someone else is changing is tried again this often, this many times. */
 const BUSY_EVERY_MS = 15_000
 const BUSY_TRIES = 40
@@ -489,6 +490,7 @@ export const webhookWorker = (options: {
   readonly actor: (hook: Webhook) => Promise<WebhookActor>
   readonly say: (line: string) => void
   readonly everyMs?: number
+  readonly scheduleWaitMs?: number
   readonly busyEveryMs?: number
 }) => {
   const { hooks, say } = options
@@ -512,14 +514,18 @@ export const webhookWorker = (options: {
       return void kept.submitted(row.id, id)
     }
     if (hook.action === "schedule") {
+      // By when it came, not by tries: those behind another in line, or of a time this was not running, get no day more.
+      const late = Date.now() - row.received > (options.scheduleWaitMs ?? SCHEDULE_WAIT_MS)
+      if (late) return fail("the last run was still going a day after this came, so it was given up")
       const began = Date.now()
       const done = await actor.execute(["wake", "--run", "--json"])
       if (stopped) return
       const outcomes = (done.document as { outcomes?: ReadonlyArray<{ sandbox: string; outcome: string; error?: string }> } | null)?.outcomes ?? []
-      const made = outcomes.find((one) => one.outcome !== "removed")
-      if (made?.outcome === "busy" && row.tries + 1 < SCHEDULE_TRIES) return void kept.again(row.id, Date.now() + (options.busyEveryMs ?? SCHEDULE_EVERY_MS))
-      if (made?.outcome !== "made") return fail(made?.error ?? (made?.outcome === "busy" ? `the last run, ${made.sandbox}, was still going after a day` : lastLine(done)))
-      const said = `made ${made.sandbox}: \`sbx runs ls --sandbox ${made.sandbox}\` says how it ended`
+      // The run asked for is the last thing said: before it come old runs' sandboxes, removed or not.
+      const made = outcomes.at(-1)
+      if (made?.outcome === "busy") return void kept.again(row.id, Date.now() + (options.busyEveryMs ?? SCHEDULE_EVERY_MS))
+      if (made?.outcome !== "made") return fail(made?.error ?? lastLine(done))
+      const said = `made ${made.sandbox}: ${runEnds("sbx", hook.profile, made.sandbox)}`
       kept.end(row.id, "succeeded", null, said)
       return void kept.endWaiting(hook.id, began, said)
     }

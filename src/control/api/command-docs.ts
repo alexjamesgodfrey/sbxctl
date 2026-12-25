@@ -267,6 +267,7 @@ const OUTCOME: JsonSchema = open(
     sandbox: str("the sandbox, or `(provider)` / `(PROFILE schedule)` for what could not be reached"),
     outcome: str("woken: it was asleep and is up; awake: it was up already; skipped: missed by too long; busy: someone else is changing it; failed (see error); made: a new sandbox for a run of the profile's [schedule]; removed: a run that was over", { enum: ["woken", "awake", "skipped", "busy", "failed", "made", "removed"] }),
     error: str("for failed: why"),
+    exit: orNull({ type: "integer" }, "for removed: how the run ended, 0 when it succeeded; null: it never did"),
   },
   ["sandbox", "outcome"],
 )
@@ -755,6 +756,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
         schedules: list(more(SCHEDULE, { profile: str("the profile") }, ["profile"]), "without NAME: every profile with a job of its own ([schedule]), which gets a new sandbox each time; `run` starts one now"),
         profiles: list(open({ profile: str("the profile"), acting: bool("something runs `wake --due` for it"), lastRun: LAST_WAKE_RUN }, ["profile", "acting", "lastRun"]), "without NAME: each profile with a schedule"),
         profile: str("with `due` or `run`: the profile"),
+        next: str("with `run`: how to see how the run it made ended"),
         outcomes: list(OUTCOME, "with `due`: what it did about each sandbox that was due; with `run`: the run it made"),
       },
       [],

@@ -354,7 +354,7 @@ describe("what arrives is done", () => {
     let going = true
     const worker = webhookWorker({
       hooks: () => hooks, say: () => {}, everyMs: 5, busyEveryMs: 10,
-      actor: async () => actor({ execute: async (argv) => (asked.push(argv), { ...done, exit: going ? 1 : 0, document: { outcomes: [{ sandbox: "jobs-old", outcome: "removed" }, { sandbox: going ? "jobs-1" : "jobs-2", outcome: going ? "busy" : "made" }] } }) }),
+      actor: async () => actor({ execute: async (argv) => (asked.push(argv), { ...done, exit: going ? 1 : 0, document: { outcomes: [{ sandbox: "jobs-old", outcome: "removed" }, { sandbox: "jobs-older", outcome: "failed", error: "not removed: x" }, { sandbox: going ? "jobs-1" : "jobs-2", outcome: going ? "busy" : "made" }] } }) }),
     })
     for (const key of ["a", "b", "c"]) hooks.accept(hook, key, "push", "{}")
     await until(() => asked.length > 2, "a few tries")
@@ -373,6 +373,16 @@ describe("what arrives is done", () => {
     await until(() => hooks.deliveries(hook.id, 1)[0]!.status === "failed", "the failure")
     expect(hooks.deliveries(hook.id, 1)[0]!.error).toContain("no [schedule]")
     failing.stop()
+    // Each waits a day from when it came, however many were ahead of it.
+    const tried: string[][] = []
+    const stuck = webhookWorker({
+      hooks: () => hooks, say: () => {}, everyMs: 5, busyEveryMs: 10, scheduleWaitMs: 60,
+      actor: async () => actor({ execute: async (argv) => (tried.push(argv), { ...done, exit: 1, document: { outcomes: [{ sandbox: "jobs-1", outcome: "busy" }] } }) }),
+    })
+    for (const key of ["e", "f", "g"]) hooks.accept(hook, key, "push", "{}")
+    await until(() => hooks.deliveries(hook.id, 3).every((one) => one.status === "failed"), "all given up")
+    expect(hooks.deliveries(hook.id, 3).every((one) => one.error!.includes("given up"))).toBe(true)
+    stuck.stop()
   })
 
   test("the same request twice is one, unless it failed; too many waiting are refused; a secret is not in the file", () => {

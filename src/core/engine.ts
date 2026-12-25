@@ -304,6 +304,8 @@ export interface WakeOutcome {
    * sandbox for a run of the profile's schedule ([schedule]). removed: a run that was over. */
   readonly outcome: "woken" | "awake" | "skipped" | "busy" | "failed" | "made" | "removed"
   readonly error?: string
+  /** For removed: how the run ended (0: it succeeded). null: it never did, or nobody knows. */
+  readonly exit?: number | null
 }
 
 /** The last time something ran `sbx wake --due` for a profile, as it is kept in the state provider. */
@@ -3529,7 +3531,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         for (const sandbox of over) {
           if (sandbox.name === kept) continue
           const gone = yield* sharing.exclusive(sandbox.name, "removing", removing(sandbox.name, { force: true }).pipe(Effect.as(true)), { skipIfBusy: true }).pipe(Effect.result)
-          if (gone._tag === "Success" && gone.success !== undefined) outcomes.push({ sandbox: sandbox.name, outcome: "removed" })
+          if (gone._tag === "Success" && gone.success !== undefined) outcomes.push({ sandbox: sandbox.name, outcome: "removed", exit: exitOf(sandbox) })
           else if (gone._tag === "Failure") outcomes.push({ sandbox: sandbox.name, outcome: "failed", error: `not removed: ${gone.failure.message.split("\n")[0]!.slice(0, 300)}` })
         }
         return outcomes
@@ -3543,6 +3545,20 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * is skipped. While the last run is still awake, the next one is skipped.
      */
     const scheduledRuns = (now: number = Date.now() / 1000, options: { readonly asked?: boolean } = {}): Effect.Effect<ReadonlyArray<WakeOutcome>, SbxError> =>
+      makingRuns(now, options).pipe(
+        Effect.tap((outcomes): Effect.Effect<unknown> => {
+          // What was made and how it ended goes beside what `wakeDue` did, for `sbx cron status`: a run
+          // that succeeded leaves no sandbox to ask. Asked for while one is going is no news.
+          const news = outcomes.filter((o) => !(options.asked && o.outcome === "busy"))
+          if (!profile.state || !news.length) return Effect.void
+          const shared = profile.state
+          return lastRun.pipe(
+            Effect.flatMap((run): Effect.Effect<unknown, SbxError> => (run ? stateStore(shared).put(runKey, JSON.stringify({ ...run, recent: [...news.map((o) => ({ ...o, at: now })), ...(run.recent ?? [])].slice(0, 10) })) : Effect.void)),
+            Effect.catch((e) => Effect.sync(() => say(`warning: could not note this run in ${shared.description}: ${e.message}`))),
+          )
+        }),
+      )
+    const makingRuns = (now: number, options: { readonly asked?: boolean }): Effect.Effect<ReadonlyArray<WakeOutcome>, SbxError> =>
       Effect.gen(function* () {
         const plan = settings.schedule
         yield* sharing.pull

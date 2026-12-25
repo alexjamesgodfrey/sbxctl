@@ -34,14 +34,16 @@ it works. `webhook.warning` is there when a service could not reach the address:
 - Longer than a line: put a script in the sandbox (`sbx run api --stdin -- 'cat > /usr/local/bin/on-pr; chmod
   755 /usr/local/bin/on-pr' < on-pr`) and name it. It stays through sleep, except with `sandbox.fresh`.
 - One sandbox does one at a time, in order; 100 may wait. The same delivery sent twice is done once.
-- It acts on 60 requests in any hour, or `--per-hour N` (0: no limit). More are refused, and GitHub, for one,
+- It is a POST with a JSON body (`{}` will do), answered 202 at once, before anything has run.
+- It acts on 60 requests in any hour, or `--per-hour N` (0: no limit). More are refused (429), and GitHub, for one,
   does not send them again: ask how many the person expects when it may be more (every push of a big repo).
   That limits requests, not the time awake: a sandbox that was woken sleeps when it is idle, as after `sbx up`.
 - Without `--command` it only wakes the sandbox. With `--run` in place of `--wake`, each starts a run of the
   profile's `[endpoint]` in a new sandbox (`sbx skill show schedules`): what it takes in is limited to
   `endpoint.max_input_bytes`, 32 KiB unless set, which a GitHub pull request can pass.
 - With `--schedule` it starts the profile's scheduled job (`[schedule]`) at once, which is not given the
-  request. What arrives while one is going is served by one more run. Only `schedule.owner` makes one.
+  request. What arrives while one is going is served by one more run, and counts toward `--per-hour` all the
+  same. Only `schedule.owner` makes one. How a run ended: `sbx cron status -p PROFILE --json`, `recent`.
 
 ## Which service
 
