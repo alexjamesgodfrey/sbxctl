@@ -46,6 +46,10 @@ const until = async (done: () => boolean | Promise<boolean>, ms = 8_000) => {
 type Trouble = (what: { readonly key: string; readonly read: boolean }) => Promise<void> | void
 const never = () => new Promise<void>(() => {})
 
+/** What each plane leaves running, ended at the end: a test that runs beside others can't call afterAll. */
+const closing: Array<() => unknown> = []
+afterAll(() => Promise.all(closing.map((close) => close())))
+
 const plane = async (name: string, options: { freshMs?: number; reads?: { staleMs?: number; deadlineMs?: number; retryMs?: number }; wakeEveryMs?: number; self?: string[]; slow?: boolean; before?: (db: string) => Promise<void> } = {}) => {
   const dir = join(TMP, name)
   mkdirSync(dir, { recursive: true })
@@ -73,7 +77,7 @@ const plane = async (name: string, options: { freshMs?: number; reads?: { staleM
   }
   const said: string[] = []
   const running = serve({ root: (await servedFileGate(tomlRoot(file)))!, host: "127.0.0.1", port: 0, say: (line) => void said.push(line), self: options.self ?? [process.execPath, CLI], wakeEveryMs: options.wakeEveryMs ?? 0, rolesEveryMs: 0, settingsCacheTtlMs: 0, freshMs: options.freshMs ?? 200, reads: { staleMs: 1_500, deadlineMs: 300, retryMs: 40, ...options.reads }, catalog })
-  afterAll(() => running.stop())
+  closing.push(() => running.stop())
   const url = `http://127.0.0.1:${running.server.port}`
   /** The answer's status, or 0 when there was none in three seconds. */
   const call = async (method: string, path: string, who: string, body?: unknown, headers: Record<string, string> = {}) => {
