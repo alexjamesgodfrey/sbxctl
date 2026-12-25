@@ -402,7 +402,7 @@ Read one when a task is about it. Each is `sbx skill show TOPIC`:
 | `commands` | every command, options, and `--json`; plugin commands; guest `sbx`; TUI keys |
 | `profiles` | set up a configuration someone gave the person; make a profile; another provider; a control plane; secrets; a shared profile |
 | `schedules` | scheduled wakes, one new sandbox per request, unattended jobs |
-| `webhooks` | wake a sandbox on a pull request, issue |
+| `webhooks` | wake a sandbox on a pull request |
 | `images` | faster new sandboxes: thin clones, a prebuilt image, a cache, room held ahead on AWS |
 | `config` | the configuration: its layout, every setting, how to change it safely |
 
