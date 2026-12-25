@@ -183,7 +183,7 @@ describe("the guide", () => {
       for (const [, topic] of text.matchAll(/sbx skill show ([a-z]+)/g)) expect(Object.keys(TOPICS), topic).toContain(topic!)
     }
     expect(STUB).toContain("`sbx skill show`")
-    expect(Object.keys(TOPICS)).toEqual(["guide", "commands", "profiles", "schedules", "images", "config"])
+    expect(Object.keys(TOPICS)).toEqual(["guide", "commands", "profiles", "schedules", "webhooks", "images", "config"])
     // Each topic is named in the guide, where an agent learns it is there.
     for (const topic of Object.keys(TOPICS)) if (topic !== "guide") expect(GUIDE, topic).toContain(`| \`${topic}\` |`)
   })

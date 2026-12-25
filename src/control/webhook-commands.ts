@@ -37,6 +37,10 @@ export interface WebhookCommand {
   readonly readStdin: () => Promise<string>
   /** The services the profile takes webhooks from (plugins/webhooks); undefined: it takes none. */
   readonly verifiers: ReadonlyArray<WebhookVerifier> | undefined
+  /** Where the profile is written, when that is code: nothing sets it from here. */
+  readonly code?: string
+  /** What the control plane does with a request that arrives (receiveWebhook), for a test that goes the same way. */
+  readonly receive: (hooks: Webhooks, id: string, request: Request) => Promise<Response>
   /** Whether the profile takes runs ([endpoint] enabled). */
   readonly takesRuns: () => boolean
   /** Whose a sandbox of the profile is, for one the person may see; undefined: there is none. */
@@ -60,10 +64,11 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
   const { prog, profile } = given
   const [action, ...args] = given.rest
   const usage = (what: string) => fail(`usage: ${prog} webhook ${what}`)
-  if (!envOf(WEBHOOKS_URL)) throw fail(`a webhook arrives at a control plane, and profile ${profile} is used without one: run \`${prog} serve\` where the internet reaches it, and ask it (\`${prog} skill show schedules\`, "Webhooks")`)
+  if (!envOf(WEBHOOKS_URL)) throw fail(`a webhook arrives at a control plane, and profile ${profile} is used without one: run \`${prog} serve\` where the internet reaches it, and ask it (\`${prog} skill show webhooks\`)`)
+  const off = `webhooks are off in profile ${profile}: ${given.code ? `it is written in code (${given.code}), so whoever keeps that adds webhooks() to its plugins` : `an admin of it turns them on with \`${prog} profile set ${profile} webhooks.enabled true\``}`
   // What was made before they were turned off can still be looked at and taken away.
   if (!given.verifiers && action !== "ls" && action !== "deliveries" && action !== "rm") {
-    throw fail(`webhooks are off in profile ${profile}: an admin of it turns them on with \`${prog} profile set ${profile} webhooks.enabled true\``)
+    throw fail(off)
   }
   const me = served() ? account(servedUser() ?? "") : ""
   const mine = (hook: Webhook) => !served() || account(hook.person) === me
@@ -78,17 +83,20 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
     }
     switch (action) {
       case "ls": {
-        const { values, positionals } = parseArgs({ args, options: JSON_FLAG, allowPositionals: true, strict: true })
-        if (positionals.length) throw usage("ls [--json]")
+        const { values, positionals } = parseArgs({ args, options: { services: { type: "boolean" }, ...JSON_FLAG }, allowPositionals: true, strict: true })
+        if (positionals.length) throw usage("ls [--services] [--json]")
         const shown = hooks.list(profile).filter((hook) => mine(hook) || servedAdmin()).map(hooks.report)
         if (values.json) {
           printJson({
             profile,
             on: given.verifiers !== undefined,
-            services: (given.verifiers ?? []).map((one) => ({ id: one.id, name: one.name, setup: one.setup, secretFrom: one.secretFrom ?? "sbx", takesHeader: one.takesHeader === true })),
+            ...(given.verifiers ? {} : { why: off }),
+            takes: (given.verifiers ?? []).map((one) => one.id),
+            ...(values.services ? { services: (given.verifiers ?? []).map(serviceReport) } : {}),
             webhooks: shown,
           })
-        } else if (!shown.length) console.log(!given.verifiers ? `webhooks are off in profile ${profile} (webhooks.enabled)` : `profile ${profile} has no webhooks${servedAdmin() || !served() ? "" : " of yours"}`)
+        } else if (values.services) for (const one of given.verifiers ?? []) console.log([`${one.id}  ${one.name}: ${one.setup}`, ...Object.entries(one.events ?? {}).map(([event, about]) => `    --event ${event}  ${about}`)].join("\n"))
+        else if (!shown.length) console.log(!given.verifiers ? off : `profile ${profile} has no webhooks${servedAdmin() || !served() ? "" : " of yours"}`)
         else
           for (const one of shown) {
             console.log(`${one.name}  ${one.enabled ? doing(one) : "paused"}${one.owner ? `  by ${one.owner}` : ""}\n  ${one.url}  (${one.verify}${one.events.length ? `: ${one.events.join(", ")}` : ""})`)
@@ -102,16 +110,23 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         const [name, extra] = positionals
         if (!name || extra !== undefined || Boolean(v.wake) === Boolean(v.run)) throw usage("add NAME --wake SANDBOX | --run [--command COMMAND] [--verify SCHEME] [--event EVENT]... [--secret-stdin] [--json]")
         if (!WEBHOOK_NAME.test(name)) throw fail(`"${name}" is not a webhook's name: lowercase letters, digits and dashes, beginning with a letter, 48 at most`)
-        if (hooks.named(profile, name)) throw fail(`profile ${profile} has a webhook called ${name} already: choose another name, or change it (\`${prog} webhook change ${name}\`)`)
+        const other = hooks.named(profile, name)
+        if (other) throw fail(mine(other) ? `you have a webhook called ${name} in profile ${profile} already: \`${prog} webhook change ${name} ...\` changes it, with the same options` : `someone else's webhook in profile ${profile} is called ${name}: choose another name`)
         const what = await checked(given, v, undefined)
         const own = v["secret-stdin"] ? await secretFrom(given) : undefined
         const secret = own ?? newSecret(verifierOf(given, what.verify))
         const hook = hooks.add({ profile, name, person: me, email: servedEmail() ?? "", subject: envOf(SUBJECT) ?? "", ...what, enabled: true }, secret)
         const webhook = hooks.report(hook)
         say(`made webhook ${name}: ${doing(webhook)}, as ${webhook.owner ?? "this machine"}`)
-        if (v.json) printJson({ webhook, ...(own ? {} : { secret }) })
+        const verifier = verifierOf(given, what.verify)
+        const next = `${webhook.warning ? `First: ${webhook.warning}. Then: ` : ""}${verifier.setup}${!own && verifier.secretFrom === "service" ? ` Until then nothing it sends is taken: \`${prog} webhook change ${name} --secret-stdin\`, which the person pipes the secret into.` : ""}`
+        if (webhook.warning) say(`warning: ${webhook.warning}`)
+        // A service that makes its own secret has no use for one of sbx's: it is kept, and not shown, so that nothing passes until then.
+        if (v.json) printJson({ webhook, ...(own || verifier.secretFrom === "service" ? {} : { secret }), next })
         else {
           console.log(`address  ${webhook.url}`)
+          say(`next: ${next}`)
+          if (verifier.secretFrom === "service") return 0
           if (!own) console.log(`secret   ${secret}\n(the secret is not shown again)`)
         }
         return 0
@@ -138,7 +153,7 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         const secret = own ?? (v["new-secret"] ? newSecret(verifierOf(given, what.verify ?? hook.verify)) : undefined)
         const webhook = hooks.report(hooks.change(hook.id, { ...what, ...(secret !== undefined ? { secret } : {}), ...(pause ? { enabled: false } : resume ? { enabled: true } : {}) }))
         say(`webhook ${hook.name}: ${webhook.enabled ? doing(webhook) : "paused"}`)
-        if (json) printJson({ webhook, ...(secret !== undefined && !own ? { secret } : {}) })
+        if (json) printJson({ webhook, ...(secret !== undefined && !own ? { secret, next: `Put this secret at ${verifierOf(given, webhook.verify).name} in place of the old one, which no longer works.` } : {}) })
         else if (secret !== undefined && !own) console.log(`secret   ${secret}\n(the old one no longer works, and this one is not shown again)`)
         return 0
       }
@@ -151,24 +166,45 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
         return 0
       }
       case "test": {
-        const { values, positionals } = parseArgs({ args, options: { stdin: { type: "boolean" }, ...JSON_FLAG }, allowPositionals: true, strict: true })
-        const hook = find(positionals[0], positionals[1], "test NAME [--stdin] [--json]")
+        const { values, positionals } = parseArgs({ args, options: { event: { type: "string" }, stdin: { type: "boolean" }, wait: { type: "boolean" }, ...JSON_FLAG }, allowPositionals: true, strict: true })
+        const hook = find(positionals[0], positionals[1], "test NAME [--event EVENT] [--stdin] [--wait] [--json]")
         if (!mine(hook)) throw fail(`${hook.name} is ${hook.person}'s, and does what it does as them: only they try it`)
         if (!hook.enabled) throw fail(`${hook.name} is paused: \`${prog} webhook change ${hook.name} --resume\` first`)
-        const accepted = hooks.accept(hook, `test-${randomUUID()}`, "test", JSON.stringify(inputFor(hook, "test", "test", Date.now(), {}, values.stdin ? await bodyFrom(given) : { test: true })))
-        if (accepted === "full") throw fail(`${hook.name} has too much waiting for it already: \`${prog} webhook deliveries ${hook.name}\` says what`)
-        say(`${hook.name} is being done now: \`${prog} webhook deliveries ${hook.name} -p ${profile}\` says what came of it`)
-        if (values.json) printJson({ webhook: hook.name, delivery: accepted.id, status: accepted.status })
-        else console.log(accepted.id)
-        return 0
+        const body = values.stdin ? await bodyFrom(given) : { test: true }
+        let id: string | undefined
+        let ignored: string | undefined
+        if (values.event === undefined) {
+          const accepted = hooks.accept(hook, `test-${randomUUID()}`, "test", JSON.stringify(inputFor(hook, "test", "test", Date.now(), {}, body)))
+          if (accepted === "full") throw fail(`${hook.name} has too much waiting for it already: \`${prog} webhook deliveries ${hook.name}\` says what`)
+          id = accepted.id
+        } else {
+          // As the service would send it, signed with the webhook's secret, and taken in as anything that arrives is.
+          const verifier = verifierOf(given, hook.verify)
+          if (!verifier.send) throw fail(`the plugin that checks ${verifier.name} can't make a request of its own: leave --event out, which tries ${hook.name} without its check`)
+          const sent = verifier.send({ secret: hooks.secretOf(hook.id), header: hook.header, event: values.event, delivery: `test-${randomUUID()}`, body, now: Date.now() })
+          const response = await given.receive(hooks, hook.id, new Request("http://localhost/", { method: "POST", headers: { "content-type": "application/json", ...sent.headers }, body: sent.raw }))
+          const said = (await response.json()) as { delivery?: string; status?: string; why?: string; error?: string }
+          if (!response.ok) throw fail(`the request was refused (${response.status}): ${said.error}`)
+          id = said.delivery
+          ignored = said.why ?? (id ? undefined : `answered with ${JSON.stringify(said)}, and nothing to do`)
+        }
+        const over = id && values.wait ? await waited(() => (hooks.delivery(id!)!.ended ? id! : undefined)) : undefined
+        const report = id ? deliveryReport(hooks.delivery(id)!) : undefined
+        if (values.json) printJson({ webhook: hook.name, delivery: id ?? null, status: report?.status ?? "ignored", ...(report && over ? { event: report.event, error: report.error, ...("output" in report ? { output: report.output } : {}), ...("run" in report ? { run: report.run } : {}) } : {}), ...(ignored ? { error: ignored } : {}) })
+        else console.log(ignored ? `ignored: ${ignored}` : report && over ? [`${report.status}${report.error ? `: ${report.error}` : ""}`, "output" in report ? report.output : ""].filter(Boolean).join("\n") : id)
+        if (id && !over) say(`${hook.name} is ${values.wait ? "still at it" : "being done now"}: \`${prog} webhook deliveries ${hook.name} --wait -p ${profile}\` says what came of it`)
+        return over && report?.status === "failed" ? 1 : 0
       }
       case "deliveries": {
-        const { values, positionals } = parseArgs({ args, options: JSON_FLAG, allowPositionals: true, strict: true })
-        const hook = find(positionals[0], positionals[1], "deliveries NAME [--json]")
+        const { values, positionals } = parseArgs({ args, options: { wait: { type: "boolean" }, ...JSON_FLAG }, allowPositionals: true, strict: true })
+        const hook = find(positionals[0], positionals[1], "deliveries NAME [--wait] [--json]")
+        if (values.wait) await waited(() => (hooks.deliveries(hook.id, 200).every((one) => one.ended) ? hook.id : undefined))
         const deliveries = hooks.deliveries(hook.id, 200).map(deliveryReport)
-        if (values.json) printJson({ webhook: hook.name, profile, deliveries })
+        const { lastRefused } = hooks.report(hook)
+        if (values.json) printJson({ webhook: hook.name, profile, deliveries, lastRefused })
         else if (!deliveries.length) console.log(`nothing has arrived for ${hook.name}`)
         else for (const one of deliveries) console.log(`${one.receivedAt}  ${one.status.padEnd(9)}  ${one.event ?? "-"}${one.run ? `  run ${one.run}` : ""}${one.error ? `  ${one.error}` : ""}`)
+        if (!values.json && lastRefused) console.log(`last refused: ${lastRefused.at}  ${lastRefused.why}`)
         return 0
       }
       default:
@@ -178,6 +214,18 @@ export const runWebhookCommand = async (given: WebhookCommand): Promise<number> 
     hooks.close()
   }
 }
+
+/** How long --wait waits: less than what is in front of a control plane lets an answer take. */
+const WAIT_MS = 50_000
+const waited = async (look: () => string | undefined): Promise<string | undefined> => {
+  for (const end = Date.now() + WAIT_MS; Date.now() < end; await Bun.sleep(200)) {
+    const found = look()
+    if (found) return found
+  }
+  return undefined
+}
+
+const serviceReport = (one: WebhookVerifier) => ({ id: one.id, name: one.name, setup: one.setup, secretFrom: one.secretFrom ?? "sbx", takesHeader: one.takesHeader === true, events: one.events ?? {} })
 
 const doing = (one: Pick<ReturnType<Webhooks["report"]>, "action" | "sandbox" | "command">) => (one.action === "run" ? "starts a run in a new sandbox" : `wakes ${one.sandbox}${one.command ? ` and runs \`${one.command.length > 60 ? `${one.command.slice(0, 60)}...` : one.command}\` in it` : ""}`)
 

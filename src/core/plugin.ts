@@ -861,7 +861,7 @@ export interface PluginUiMetadata {
 
 /** A request to a webhook, as a verifier sees it. */
 export interface WebhookRequest {
-  /** The secret the webhook has: what the service signs with. */
+  /** The secret the webhook has: what the service signs with. Never empty. */
   readonly secret: string
   /** The header the webhook names, for a verifier that takes one (`takesHeader`); "" for none. */
   readonly header: string
@@ -887,6 +887,19 @@ export type WebhookVerdict =
       readonly reply?: Readonly<Record<string, unknown>>
     }
 
+/** What a verifier's `send` makes a request of. */
+export interface WebhookSend {
+  readonly secret: string
+  readonly header: string
+  /** The event it is to be, as `verify` would name it; and a delivery of its own. */
+  readonly event: string
+  readonly delivery: string
+  /** The JSON to send. */
+  readonly body: unknown
+  /** Epoch milliseconds. */
+  readonly now: number
+}
+
 /**
  * How one service shows that a request to a webhook is its own (plugins/webhooks). It runs on the
  * control plane, for a request from anyone: it only looks, and does nothing. One that throws
@@ -905,7 +918,12 @@ export interface WebhookVerifier {
   readonly newSecret?: () => string
   /** The webhook may name the header (`--header`). */
   readonly takesHeader?: boolean
+  /** Some of its events, as `verify` names them, each with what it is for: what `--event` takes. */
+  readonly events?: Readonly<Record<string, string>>
   readonly verify: (request: WebhookRequest) => WebhookVerdict | Promise<WebhookVerdict>
+  /** A request as the service would send it, for `sbx webhook test NAME --event EVENT`: it then goes
+   * through `verify` like any other. Without it a webhook is tried without its check only. */
+  readonly send?: (request: WebhookSend) => { readonly headers: Readonly<Record<string, string>>; readonly raw: string }
 }
 
 /** What a plugin does for its profile on a schedule, such as baking its image anew. */

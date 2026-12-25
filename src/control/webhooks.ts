@@ -27,6 +27,7 @@ import type { Identity } from "../core/auth.ts"
 import { envOf } from "../core/context.ts"
 import { STATE_DIR } from "../core/host.ts"
 import type { CommandDone } from "./api/kit.ts"
+import { webhookBody } from "../plugins/webhooks/verifiers.ts"
 import { resolveSigningKey } from "./sandbox-token.ts"
 import type { WebhookVerdict, WebhookVerifier } from "../core/plugin.ts"
 
@@ -124,9 +125,24 @@ const hookOf = (row: HookRow): Webhook => {
   return { ...rest, events: JSON.parse(events) as string[], enabled: enabled === 1 }
 }
 
+/** Why a service on the internet can't send to this control plane at the address it gives; undefined when it can, as far as that says. */
+export const unreachable = (base: string): string | undefined => {
+  let url: URL
+  try {
+    url = new URL(base)
+  } catch {
+    return undefined
+  }
+  const local = /^(localhost|.*\.(localhost|local|internal)|127\..*|10\..*|192\.168\..*|172\.(1[6-9]|2\d|3[01])\..*|169\.254\..*|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\..*|\[.*\]|0\.0\.0\.0)$/.test(url.hostname)
+  if (local) return `${url.host} is an address only this machine or its network reaches: a service on the internet can't send to it. Whoever runs the control plane gives it a public one (SBX_CONTROL_PUBLIC_URL)`
+  return url.protocol === "https:" ? undefined : "this address is not https: most services refuse to send to it, and what is sent can be read on the way"
+}
+
 export const deliveryReport = (row: DeliveryRow) => ({
   id: row.id,
   event: row.event || null,
+  // Sent by `sbx webhook test`, and not by the service.
+  ...(row.key.startsWith("test-") ? { test: true } : {}),
   status: row.status,
   error: row.error,
   ...(row.output ? { output: row.output } : {}),
@@ -238,10 +254,12 @@ export const openWebhooks = (path = webhooksPath(), signingKey: () => string = r
       const row = rowBy(hook.id)
       const last = db.query<DeliveryRow, [string]>("SELECT * FROM deliveries WHERE hook=? ORDER BY received DESC, rowid DESC LIMIT 1").get(hook.id)
       const base = envOf(WEBHOOKS_URL) ?? ""
+      const warning = unreachable(base)
       return {
         name: hook.name,
         profile: hook.profile,
         url: `${base}/v1/hooks/${hook.id}`,
+        ...(warning ? { warning } : {}),
         action: hook.action,
         sandbox: hook.sandbox || null,
         command: hook.command || null,
@@ -290,35 +308,6 @@ export const withKeptWebhooks = <A>(use: (hooks: Webhooks) => A): A | undefined 
 /** Headers the command is not given: the secret or a signature, a sign-in, and what the way here added. */
 const WITHHELD = /^(authorization|cookie|host|connection|content-length|accept-encoding|via|forwarded|x-forwarded-.*|x-amz.*|cloudfront-.*|cf-.*|.*(signature|token|secret|api-?key).*)$/
 
-const bodyOf = (raw: Buffer, type: string): unknown => {
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(raw)
-  // `curl -d '{...}'` calls what it sends a form, whatever it is.
-  if (/^\s*[[{]/.test(text)) {
-    try {
-      return JSON.parse(text)
-    } catch {
-      // A form after all, or only text.
-    }
-  }
-  if (/^application\/x-www-form-urlencoded/i.test(type)) {
-    const form = Object.fromEntries(new URLSearchParams(text))
-    // GitHub's (and Slack's) form: the JSON document in one field.
-    if (typeof form.payload === "string") {
-      try {
-        return JSON.parse(form.payload)
-      } catch {
-        // A field that happens to be called that.
-      }
-    }
-    return form
-  }
-  try {
-    return JSON.parse(text)
-  } catch {
-    return text
-  }
-}
-
 /** Read a request's body, up to the limit; null when it is larger. */
 const readBody = async (request: Request): Promise<Buffer | null> => {
   if (Number(request.headers.get("content-length") ?? 0) > MAX_WEBHOOK_BYTES) return null
@@ -366,7 +355,7 @@ export const receiveWebhook = async (
   if (!raw) return answer(413, { error: `a webhook takes ${MAX_WEBHOOK_BYTES} bytes at most` })
   let body: unknown
   try {
-    body = bodyOf(raw, request.headers.get("content-type") ?? "")
+    body = webhookBody(raw, request.headers.get("content-type") ?? "")
   } catch {
     return answer(400, { error: "the body is not UTF-8 text" })
   }
@@ -389,8 +378,12 @@ export const receiveWebhook = async (
   const event = line(seen.event, 200)
   const key = line(seen.delivery, 200) || randomUUID()
   if (!wants(hook.events, event)) {
-    hooks.ignore(hook, key, event, `it takes ${hook.events.join(", ")}`)
-    return answer(200, { status: "ignored", event: event || null })
+    // By the service's own name for it, where that is known: an action of it may be one it hardly ever sends.
+    const known = Object.keys(verifier.events ?? {}).filter((one) => wants([one], event)).sort((a, b) => b.length - a.length)[0]
+    const name = known ?? event
+    const why = `${event ? `${event} arrived` : "it named no event"}, and this webhook takes only ${hook.events.join(", ")}${event ? `. If that is the one it is for: \`sbx webhook change ${hook.name} --event ${name}\`, with an --event for each other it is to keep${known ? ` (${known}: ${verifier.events![known]})` : ""}` : ""}`
+    hooks.ignore(hook, key, event, why)
+    return answer(200, { status: "ignored", event: event || null, why })
   }
   const headers: Record<string, string> = {}
   request.headers.forEach((value, name) => {
@@ -422,14 +415,16 @@ if [ -d /run/sbx/activity.d ]; then
   chmod 755 "$busy"
 fi
 export SBX_INPUT="$work/input.json" SBX_WEBHOOK="$2" SBX_WEBHOOK_EVENT="$3" SBX_WEBHOOK_DELIVERY="$1"
+# In the main repo's directory, as the start command is; one without a repo has none.
+cd "$5" 2>/dev/null || cd
 bash -c "$4" </dev/null
 `
 
 export interface WebhookActor {
   /** One sbx command, as the webhook's person. */
   readonly execute: (argv: string[], stdin?: string) => Promise<CommandDone>
-  /** Whether the profile has this sandbox, and they may see it: `sbx up` would make one that is not there. */
-  readonly has: (sandbox: string) => Promise<boolean>
+  /** The sandbox's main directory, when the profile has it and they may see it; undefined: `sbx up` would make one that is not there. */
+  readonly workdir: (sandbox: string) => Promise<string | undefined>
   readonly submit: (key: string, input: unknown, tags: Record<string, string>) => { readonly id: string }
   readonly run: (id: string) => { readonly status: string; readonly error: string | null }
 }
@@ -472,7 +467,8 @@ export const webhookWorker = (options: {
       const { id } = actor.submit(row.id, JSON.parse(row.payload), { webhook: hook.name, ...(row.event ? { event: row.event.slice(0, 256).replace(/[\r\n\0]/g, " ") } : {}) })
       return void kept.submitted(row.id, id)
     }
-    if (!(await actor.has(hook.sandbox))) return fail(`no sandbox named ${hook.sandbox}: point the webhook at another (\`sbx webhook change ${hook.name} --wake NAME\`), or remove it`)
+    const workdir = await actor.workdir(hook.sandbox)
+    if (workdir === undefined) return fail(`no sandbox named ${hook.sandbox}: point the webhook at another (\`sbx webhook change ${hook.name} --wake NAME\`), or remove it`)
     const up = await actor.execute(["up", hook.sandbox, "--no-open", "--json"])
     if (stopped) return
     if (up.exit !== 0) {
@@ -480,7 +476,7 @@ export const webhookWorker = (options: {
       return fail(lastLine(up))
     }
     if (!hook.command) return kept.end(row.id, "succeeded", null)
-    const ran = await actor.execute(["run", hook.sandbox, "--timeout", String(hook.timeoutMinutes * 60), "--stdin", "--", "bash", "-c", GUEST, "webhook", row.id, hook.name, row.event, hook.command], row.payload)
+    const ran = await actor.execute(["run", hook.sandbox, "--timeout", String(hook.timeoutMinutes * 60), "--stdin", "--", "bash", "-c", GUEST, "webhook", row.id, hook.name, row.event, hook.command, workdir], row.payload)
     if (stopped) return
     const output = tail([ran.stdout, ran.stderr].filter((one) => one.trim()).join("\n"))
     if (ran.exit === 75 && ran.stderr.includes(TWICE)) return fail("the connection to the sandbox was lost while the command ran: it was started once, and how it ended is not known")

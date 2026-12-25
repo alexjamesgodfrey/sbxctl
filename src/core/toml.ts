@@ -1395,6 +1395,7 @@ export const parseExternalPluginEntry = (
   }
   if (entry.enabled === false) return null
   if (typeof entry.source !== "string" || !entry.source.trim()) {
+    if (Object.hasOwn(DEFAULTS, pluginName)) refuse(`[plugins.${pluginName}]: ${pluginName} is built in, with a section of its own: [profiles.NAME.${pluginName}]. [plugins.*] is for a plugin with a source`)
     refuse(`[plugins.${pluginName}] needs source = "<git URL, owner/repo, npm package, URL, or local path>"`)
   }
   if (entry.path !== undefined && typeof entry.path !== "string") {

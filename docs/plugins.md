@@ -936,24 +936,114 @@ export default defineConfig({
 })
 ```
 
-A plugin you share, also one named in `config.toml` (`[profiles.work.plugins.acme] source = "..."`), brings
-it as a field: `webhookVerifiers: [acme]`. The profile still needs webhooks on (`webhooks()`, or `[webhooks]
-enabled = true`): a plugin that brings a service does not turn them on. Two plugins that bring the same
-`id` are refused; one given to `webhooks()` takes a built-in's place.
+`sbx webhook test NAME --event EVENT` then sends one as Acme would. For that say how `event` and `delivery`
+are told: `say: (event, delivery) => ({ headers: { "x-acme-event": event, "x-acme-delivery": delivery } })`.
 
-For any other scheme write the `WebhookVerifier` itself. `verify` gets the `secret`, the `headers`, the
-`raw` body (what a signature is over), the same `body` parsed, and `now`, and says:
+The other options of `hmacVerifier`:
 
 | | |
 | --- | --- |
-| `{ ok: false, why }` | refused, 401. `why` is shown to whoever sent it: nothing secret |
-| `{ ok: true, event?, delivery? }` | the service's. `delivery` is what makes one sent twice acted on once: leave it out only when the service has none |
-| `{ ok: true, reply }` | answered with `reply`, and nothing done: a hello, or a question asked once |
+| `encoding` | `"hex"` (the default) or `"base64"` |
+| `timed` | the service signs a time too: `{ read(headers), before(timestamp), write(signature, timestamp), unit?, maxAgeSeconds? }`. `unit` is `"s"`, epoch seconds (the default), or `"ms"`. An older request (300 seconds, or `maxAgeSeconds`) is refused, and one as far ahead |
+| `secretFrom` | `"service"` when it makes the secret itself. The person gives it with `sbx webhook change NAME --secret-stdin` |
+| `reply` | the answer to a handshake or a ping, once the signature is right; `undefined` for anything else. A service that shakes hands before the person has given its secret is refused then: say in `setup` to have it try again after |
+| `refuse` | why a request is refused although its signature is right, or `undefined` |
+| `events` | some of its events, and what each is for: people and agents see them in `sbx webhook ls --services` |
 
-It runs on the control plane for a request from anyone on the internet. Look at nothing in the body before
-the signature is right, compare with `sameSecret(given, right)` and never `===`, refuse an old one when the
-time is signed, and do nothing else: no request, no write. One that throws refuses, and what it threw is
-only in the control plane's log.
+A service that sends `X-Pagey-Signature: t=<seconds>,s=<hex>`, over `<seconds>.<body>`:
+
+```ts
+export const pagey = hmacVerifier({
+  id: "pagey",
+  name: "Pagey",
+  setup: "In Pagey: Integrations, Add. Paste the address, then bring its secret back here.",
+  header: "X-Pagey-Signature",
+  secretFrom: "service",
+  timed: {
+    read: (headers) => {
+      const found = /^t=(\d+),s=([0-9a-f]+)$/.exec(headers.get("x-pagey-signature") ?? "")
+      return found ? { timestamp: found[1]!, signature: found[2]! } : undefined
+    },
+    before: (timestamp) => `${timestamp}.`,
+    write: (signature, timestamp) => ({ "x-pagey-signature": `t=${timestamp},s=${signature}` }),
+  },
+  event: ({ body }) => (body as { event?: { kind?: string } }).event?.kind,
+  delivery: ({ body }) => (body as { event?: { id?: string } }).event?.id,
+  say: (kind, id) => ({ body: { event: { kind, id } } }),
+  reply: ({ body }) => ((body as { type?: string }).type === "handshake" ? { token: (body as { token?: string }).token } : undefined),
+})
+```
+
+**In a plugin you share** it is a field. Three files, and nothing to install:
+
+```ts
+// index.ts. `kind` is "tool" when a plugin only brings a service.
+import type { SandboxPlugin } from "sbxctl"
+import { pagey } from "./pagey.ts"
+export const pager = (): SandboxPlugin => ({ id: "pager", kind: "tool", webhookVerifiers: [pagey] })
+```
+
+```toml
+# sbx-plugin.toml
+id = "pager"
+version = "1.0.0"
+description = "Webhooks from Pagey"
+entry = "index.ts"
+```
+
+```toml
+# a person's config.toml, in a profile that works already
+[profiles.work.webhooks]      # built in, so a section of its own: not plugins.webhooks
+enabled = true
+
+[profiles.work.plugins.pager]
+source = "/path/to/pager"     # a directory, or a git URL
+```
+
+A plugin that brings a service does not turn webhooks on. Two plugins that bring the same `id` are
+refused; one given to `webhooks()` takes a built-in's place.
+
+**Test it** with `checkWebhook`, which makes of a request what the control plane does (this one does need
+`sbxctl`: `bun add -d sbxctl typescript @types/bun`, or a link to a checkout in `node_modules`):
+
+```ts
+import { expect, test } from "bun:test"
+import { checkWebhook } from "sbxctl"
+import { pagey } from "./pagey.ts"
+
+const now = Date.now()
+const sent = pagey.send!({ secret: "s".repeat(16), header: "", event: "alert", delivery: "7", body: {}, now })
+test("its own request passes; a changed body, another secret, an old one and none do not", async () => {
+  expect(await checkWebhook(pagey, { secret: "s".repeat(16), ...sent, now })).toEqual({ ok: true, event: "alert", delivery: "7" })
+  for (const wrong of [{ raw: `${sent.raw} ` }, { secret: "t".repeat(16) }, { now: now + 301_000 }, { headers: {} }])
+    expect((await checkWebhook(pagey, { secret: "s".repeat(16), ...sent, now, ...wrong })).ok).toBe(false)
+})
+```
+
+Sign one request with the service's own tool or its documentation's example too: `send` and `verify` are both
+yours, and can be wrong together.
+
+**Any other scheme** is a `WebhookVerifier` written out:
+
+```ts
+interface WebhookVerifier {
+  id: string; name: string; setup: string
+  secretFrom?: "sbx" | "service"; newSecret?: () => string
+  takesHeader?: boolean                       // the webhook may name the header (--header)
+  events?: Record<string, string>
+  verify(request: { secret; header; headers: Headers; raw: Buffer; body: unknown; now: number /* epoch ms */ }):
+    | { ok: false; why: string }              // refused, 401. `why` is shown to whoever sent it: nothing secret
+    | { ok: true; event?: string; delivery?: string; reply?: object }   // with `reply`: answered with it, and nothing done
+  send?(request: { secret; header; event; delivery; body; now }): { headers; raw: string }
+}
+```
+
+`verify` runs on the control plane for a request from anyone on the internet, and may be async. Look at
+nothing in the body before the signature is right, compare with `sameSecret(given, right)` and never `===`,
+and do nothing else: no request, no write. One that throws refuses, and what it threw is only in the
+log. `secret` is never empty. `delivery` is what makes one sent twice acted on once: without it each is new.
+That stops a service's own retries (the last 200 deliveries are remembered, for two weeks); it stops someone who
+caught a request only when the delivery's id or a time is signed with the body.
 
 ## Walk-through: the dotfiles plugin
 
@@ -1199,7 +1289,7 @@ read it.
 {
   "compilerOptions": {
     "module": "ESNext", "moduleResolution": "bundler", "allowImportingTsExtensions": true,
-    "noEmit": true, "strict": true, "skipLibCheck": true, "types": ["bun"]
+    "noEmit": true, "strict": true, "skipLibCheck": true, "types": ["bun"], "lib": ["ESNext"]
   },
   "include": ["*.ts"]
 }
