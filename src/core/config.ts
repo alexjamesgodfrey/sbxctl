@@ -725,7 +725,7 @@ export const loadRoot = async (cwd: string = process.cwd(), options: LoadOptions
       if (from instanceof SbxError) throw from
       const root = from ?? (user?.names.includes(name) ? user : undefined)
       if (!root) throw unknown(name, names)
-      if (!root.describe) throw new SbxError({ message: `${name} is defined in code (${root.path}): its settings are what that code says` })
+      if (!root.describe) throw new SbxError({ message: `${name} is defined in code (${root.path}): its settings are what that code says (\`sbx profile show ${name}\` says what they come to)` })
       return root.describe(name)
     },
     ...(user?.toml ? { toml: user.toml } : {}),

@@ -2309,9 +2309,9 @@ export const serve = (options: ServeOptions) => {
       const doer = actor(who)
       return {
         execute: doer.execute,
-        has: async (sandbox) => {
+        workdir: async (sandbox) => {
           const found = (await sandboxesOf(profile, 0)).find((one) => one.name === sandbox)
-          return found !== undefined && ownerVisible(profile, who.identity, found.owner)
+          return found !== undefined && ownerVisible(profile, who.identity, found.owner) ? ((found as { workdir?: string }).workdir ?? "") : undefined
         },
         submit: (key, input, tags) => runQueue().request(doer, hook.profile, "submit", { key, tags, input: doer.endpoint?.inputType === "string" ? JSON.stringify(input) : input }) as { id: string },
         run: (id) => runQueue().request(doer, hook.profile, "read", { id }) as { status: string; error: string | null },
@@ -2842,7 +2842,7 @@ export const serve = (options: ServeOptions) => {
       const authorized = await auth.handle(request, url, originOf(request))
       if (authorized) return authorized
     }
-    if (path === "/v1/openapi.json" && request.method === "GET") return json(openapiOf(ops(), originOf(request), pkg.version))
+    if (path === "/v1/openapi.json" && request.method === "GET") return json(openapiOf(ops(), originOf(request), pkg.version, url.searchParams.get("only") ?? undefined))
     if (dashboardEnabled && (path === "/dashboard" || path.startsWith("/dashboard/"))) {
       const origin = "https://" + dashboardHost(request)
       const device = deviceOrigin === origin && now.signIn?.kind === "oidc" ? now.signIn : null

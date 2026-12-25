@@ -20,12 +20,12 @@ export async function webhooks(el, ctx, refresh) {
     await Promise.all(
       profiles
         .filter((p) => p.open !== false)
-        .map((p) => api(base(p.name)).catch((e) => void problems.push(Error(`${p.name}: ${e.message}`)))),
+        .map((p) => api(base(p.name) + "?services=true").catch((e) => void problems.push(Error(`${p.name}: ${e.message}`)))),
     )
   ).filter(Boolean)
   const hooks = kept.flatMap((one) => one.webhooks)
   // Which services each profile takes webhooks from: its webhooks plugin's, and what its other plugins add.
-  const services = Object.fromEntries(kept.map((one) => [one.profile, one.services]))
+  const services = Object.fromEntries(kept.map((one) => [one.profile, one.services ?? []]))
   const service = (profile, id) => services[profile]?.find((one) => one.id === id)
   const names = kept.filter((one) => one.on).map((one) => one.profile)
   if (!el.isConnected) return
@@ -152,7 +152,7 @@ export async function webhooks(el, ctx, refresh) {
           ? await api(path(hook), "PATCH", input)
           : await api(base(data.get("profile")), "POST", { name: data.get("name").trim(), ...input })
         done(hook ? "Webhook saved" : "Webhook added")
-        if (!hook || answer.secret) setTimeout(() => connect(answer.webhook, answer.secret, service(answer.webhook.profile, answer.webhook.verify)), 0)
+        if (!hook || answer.secret) setTimeout(() => connect(answer.webhook, answer.secret, service(answer.webhook.profile, answer.webhook.verify), Boolean(secret)), 0)
       },
     )
     let listed
@@ -181,13 +181,14 @@ export async function webhooks(el, ctx, refresh) {
 }
 
 /** The address and, this once, the secret. */
-function connect(hook, secret, from) {
+function connect(hook, secret, from, given) {
   const field = (label, name, value) => `<label>${label}<span class="row copy-row"><input class="input mono" readonly name="${name}" value="${esc(value)}"><button type="button" class="btn" data-copy="${name}">${icon("copy")} Copy</button></span></label>`
   const form = dialog(
     `Connect ${hook.name}`,
     `<p>${esc(from?.setup)}</p>
     ${field("Address", "url", hook.url)}
-    ${secret && from?.secretFrom === "service" ? `<div class="callout warn">${esc(from.name)} makes its own secret. Nothing it sends is taken until you give that with Edit.</div>` : secret ? `${field("Secret", "secret", secret)}<div class="callout warn">The secret is not shown again. Whoever has it and the address can make this webhook act.</div>` : ""}`,
+    ${hook.warning ? `<div class="callout warn">${esc(hook.warning)}</div>` : ""}
+    ${from?.secretFrom === "service" && !given ? `<div class="callout warn">${esc(from.name)} makes its own secret. Nothing it sends is taken until you give that with Edit.</div>` : secret ? `${field("Secret", "secret", secret)}<div class="callout warn">The secret is not shown again. Whoever has it and the address can make this webhook act.</div>` : ""}`,
     "Done",
     async () => {},
   )

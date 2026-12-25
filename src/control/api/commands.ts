@@ -81,7 +81,8 @@ export const paramsOf = (info: Pick<CommandInfo, "name" | "args">, doc: CommandD
   const tokens = usageTokens(info.args)
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!
-    if (token === "|") continue
+    // `[--event EVENT]...`: that it is given again is said by REPEATED.
+    if (token === "|" || token === "...") continue
     if (token === "--") {
       // What follows is a command line of its own: `run NAME -- COMMAND...`.
       params.push({

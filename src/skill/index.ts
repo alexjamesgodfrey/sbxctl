@@ -4,7 +4,7 @@
  *
  * The guide is guide.md, what an agent reads first and short enough to read whole, and topics
  * read when a task is about one: commands.md (every option, every --json), profiles.md,
- * schedules.md, images.md, and config.md, the reference for the configuration. The table of settings in config.md is made
+ * schedules.md, webhooks.md, images.md, and config.md, the reference for the configuration. The table of settings in config.md is made
  * from the settings themselves (core/settings.ts), so it cannot name one that does not exist.
  */
 import { parseArgs } from "node:util"
@@ -18,6 +18,7 @@ import guideText from "./guide.md" with { type: "text" }
 import imagesText from "./images.md" with { type: "text" }
 import profilesText from "./profiles.md" with { type: "text" }
 import schedulesText from "./schedules.md" with { type: "text" }
+import webhooksText from "./webhooks.md" with { type: "text" }
 import { AGENTS, here, isAgent, remove, resultText, setup, status, statusText, type AgentId, type Scope } from "./install.ts"
 
 /** What `sbx skill show TOPIC` prints; the guide itself is the one without a name. */
@@ -26,6 +27,7 @@ export const TOPICS: Readonly<Record<string, () => string>> = {
   commands: () => commandsText,
   profiles: () => profilesText,
   schedules: () => schedulesText,
+  webhooks: () => webhooksText,
   images: () => imagesText,
   config: () => configText.replace("{{settings}}", settingsReference()).replace("{{machine_only}}", MACHINE_ONLY.map((key) => `\`${key}\``).join(", ")),
 }
