@@ -3545,7 +3545,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * is skipped. While the last run is still awake, the next one is skipped.
      */
     const scheduledRuns = (now: number = Date.now() / 1000, options: { readonly asked?: boolean } = {}): Effect.Effect<ReadonlyArray<WakeOutcome>, SbxError> =>
-      makingRuns(now, options).pipe(
+      // One at a time for the profile, by its cron line or asked for: two that both found none going would
+      // each make one, as a run's own sandbox is locked by its name, which has the minute in it.
+      sharing.exclusive(`schedule of ${profile.name}`, "making a run for", makingRuns(now, options), { skipIfBusy: true }).pipe(
+        Effect.map((done): ReadonlyArray<WakeOutcome> => done ?? (options.asked ? [{ sandbox: runsOf().sort((a, b) => b.createdAt - a.createdAt)[0]?.name ?? `(${profile.name} schedule)`, outcome: "busy" }] : [])),
         Effect.tap((outcomes): Effect.Effect<unknown> => {
           // What was made and how it ended goes beside what `wakeDue` did, for `sbx cron status`: a run
           // that succeeded leaves no sandbox to ask. Asked for while one is going is no news.
