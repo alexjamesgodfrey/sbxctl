@@ -125,6 +125,63 @@ describe("a plugin's upkeep", () => {
       expect(record!.ended).toBeUndefined()
     })
 
+    test("one that was taken over writes and runs nothing more", async () => {
+      const state = memory()
+      const ran: string[] = []
+      const said: string[] = []
+      const going: Array<() => void> = []
+      const one = (name: string) => {
+        const plugin = {
+          id: "tidy",
+          kind: "tool",
+          upkeep: {
+            cron: "0 10 * * *",
+            run: async ({ sbx }) => {
+              await new Promise<void>((resolve) => going.push(resolve))
+              await sbx(["set", name])
+              return { by: name }
+            },
+          },
+        } as SandboxPlugin
+        return createUpkeep({ profiles: () => [profile("work", state, [plugin])], run: async (_, argv) => (ran.push(argv[1]!), { exit: 0, stderr: "", document: null }), say: (line) => void said.push(line) })
+      }
+      await cut(state, { since })
+      const a = one("a").due(last)
+      while (going.length < 1) await Bun.sleep(1)
+      // Nothing was heard of a for long: its record is as old as its last word.
+      const b = one("b").due(Date.now() / 1000 + 600)
+      while (going.length < 2) await Bun.sleep(1)
+      going[0]!()
+      await a
+      expect(ran).toEqual([])
+      expect(said.at(-1)).toContain("left to the control plane that began it again")
+      going[1]!()
+      await b
+      expect(ran).toEqual(["b"])
+      expect(await readUpkeep(state, "work", "tidy")).toMatchObject({ kept: { by: "b" } })
+    })
+
+    test("a write whose answer was lost does not lose it its place", async () => {
+      const kept = memory()
+      let lose = false
+      const state = { ...kept, put: async (...args: Parameters<StateProvider["put"]>) => {
+        const wrote = await kept.put(...args)
+        if (lose) throw ((lose = false), new Error("timed out"))
+        return wrote
+      } } as StateProvider
+      let done = () => {}
+      const plugin = { id: "tidy", kind: "tool", upkeep: { cron: "0 10 * * *", run: () => new Promise((resolve) => (done = () => resolve({ n: 1 }))) } } as SandboxPlugin
+      const upkeep = createUpkeep({ profiles: () => [profile("work", state, [plugin])], run: async () => ({ exit: 0, stderr: "", document: null }), say: () => {}, beatMs: 2 })
+      await cut(state, { since })
+      const work = upkeep.due(last)
+      while ((await readUpkeep(state, "work", "tidy"))?.beat === undefined) await Bun.sleep(1)
+      lose = true
+      while (lose) await Bun.sleep(1)
+      done()
+      await work
+      expect(await readUpkeep(state, "work", "tidy")).toMatchObject({ kept: { n: 1 }, ended: expect.any(Number) })
+    })
+
     test("one at work says so, and how it ended is what stays", async () => {
       const state = memory()
       let done = () => {}

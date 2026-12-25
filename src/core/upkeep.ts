@@ -67,6 +67,9 @@ export const upkeepFinding = (record: UpkeepRecord | null, now: number): { reado
   return { said: `begun ${ago(record.last)} and never ended`, fix: `the control plane was most likely restarted meanwhile; ${next}` }
 }
 
+/** Another control plane began it again meanwhile. */
+class TakenOver extends Error {}
+
 export interface UpkeepOptions {
   readonly profiles: () => Iterable<ProfileConfig>
   /** Run sbx in a profile, as whoever made the profile. */
@@ -86,8 +89,7 @@ export const createUpkeep = ({ profiles, run, say, stopping = () => false, beatM
     const key = upkeepKey(profile.name, plugin.id)
     const kept = await state.get(key)
     const record = parsed(kept)
-    const put = (next: UpkeepRecord) => state.put(key, JSON.stringify(next))
-    if (!record) return void (await put({ since: now }))
+    if (!record) return void (await state.put(key, JSON.stringify({ since: now })))
     const { due } = dueNow({ cron, tz: "UTC", by: "", since: record.since, ...(record.last !== undefined ? { last: record.last } : {}) }, now)
     const again = (record.again ?? 0) + 1
     if (!due && !(cutOff(record, now) && again <= AGAIN)) return
@@ -95,19 +97,35 @@ export const createUpkeep = ({ profiles, run, say, stopping = () => false, beatM
     const begun: UpkeepRecord = { ...before, last: now, ...(due ? {} : { again }) }
     // Begun over exactly what was read, so that of two control planes with this state one does it.
     // `now` is when this look began, and those before it may have taken long: it is at work as of this moment.
-    if (!(await state.put(key, JSON.stringify({ ...begun, beat: Date.now() / 1000 }), { ifValueEquals: kept! }))) return
+    const claim = JSON.stringify({ ...begun, beat: Date.now() / 1000 })
+    if (!(await state.put(key, claim, { ifValueEquals: kept! }))) return
     if (!due) say(`${profile.name}: the ${plugin.id} plugin's upkeep was cut off, most likely by a restart: begun again`)
+    // It is this one's while the record is one it wrote (or tried to: a write whose answer was lost
+    // may have landed). One that could not say it is at work for too long finds another's there, and
+    // then neither writes nor runs anything more.
+    const mine = new Set([claim])
+    const write = async (how: Partial<UpkeepRecord>) => {
+      const next = JSON.stringify({ ...begun, ...how })
+      const there = await state.get(key)
+      if (there === null || !mine.has(there)) throw new TakenOver()
+      mine.add(next)
+      if (!(await state.put(key, next, { ifValueEquals: there }))) throw new TakenOver()
+    }
     // One write after the other, so that none of these lands on top of how it ended.
-    let beats = Promise.resolve()
-    const beating = setInterval(() => {
-      beats = beats.then(() => put({ ...begun, beat: Date.now() / 1000 })).then(() => {}, () => {})
-    }, beatMs)
-    const end = async (how: Partial<UpkeepRecord>) => {
+    let writes: Promise<void> = Promise.resolve()
+    const inTurn = (how: () => Partial<UpkeepRecord>) => {
+      const written = writes.then(() => write(how()))
+      writes = written.catch(() => {})
+      return written
+    }
+    const beat = () => inTurn(() => ({ beat: Date.now() / 1000 }))
+    const beating = setInterval(() => void beat().catch(() => {}), beatMs)
+    const end = (how: Partial<UpkeepRecord>) => {
       clearInterval(beating)
-      await beats
-      await put({ ...begun, ended: Date.now() / 1000, ...how })
+      return inTurn(() => ({ ended: Date.now() / 1000, ...how }))
     }
     const sbx = async (argv: ReadonlyArray<string>) => {
+      await beat()
       const done = await run(profile, argv)
       if (done.exit !== 0) throw new Error(done.stderr.trim().split("\n").pop() || `sbx ${argv.join(" ")} ended with exit ${done.exit}`)
       return done.document
@@ -122,6 +140,7 @@ export const createUpkeep = ({ profiles, run, say, stopping = () => false, beatM
       await end({ kept })
     } catch (cause) {
       if (stopping()) return
+      if (cause instanceof TakenOver) return say(`${profile.name}: the ${plugin.id} plugin's upkeep is left to the control plane that began it again`)
       const error = text(cause).split("\n")[0]!.slice(0, 400)
       say(`${profile.name}: the ${plugin.id} plugin's upkeep failed: ${error}`)
       await end({ error })
