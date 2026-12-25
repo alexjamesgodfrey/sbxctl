@@ -29,6 +29,8 @@ let creates: Array<{ name: string; cpu?: number; cpuLimit?: number }> = []
 let refuse = new Map<string, number>()
 let breaks = new Map<string, number>()
 let stopped = new Set<string>()
+/** What Modal answers when asked whether an instance runs, in place of saying so. */
+let unsure = new Map<string, number>()
 
 const bytes = (text: string) => ({
   readBytes: async () => new TextEncoder().encode(text),
@@ -36,7 +38,12 @@ const bytes = (text: string) => ({
 })
 const sandbox = (sandboxId: string, how: string) => ({
   sandboxId,
-  poll: async () => (calls.push(`poll ${sandboxId}`), stopped.has(sandboxId) ? 137 : null),
+  poll: async () => {
+    calls.push(`poll ${sandboxId}`)
+    const code = unsure.get(sandboxId)
+    if (code !== undefined) throw new Grpc(code)
+    return stopped.has(sandboxId) ? 137 : null
+  },
   terminate: async () => void (calls.push(`terminate ${sandboxId}`), stopped.add(sandboxId)),
   exec: async (command: string[]) => {
     calls.push(`exec ${sandboxId} (${how}): ${command[2]}`)
@@ -126,6 +133,17 @@ describe("the CPUs of a Modal sandbox", () => {
     expect(modalCpu(4, 1, "vm")).toEqual({ cpu: 4 })
     expect(() => modal({ profile: "work", cpuReserved: -1 })).toThrow("cpu_reserved is how many of a sandbox's CPUs")
     expect(() => modal({ profile: "work", cpuReserved: "1" as never })).toThrow("cpu_reserved is how many")
+  })
+})
+
+describe("looking a Modal sandbox up", () => {
+  test("one Modal does not know is gone; a refusal says nothing about it, and is a failure", async () => {
+    const p = await provider()
+    unsure = new Map([["sb-gone", 5], ["sb-throttled", 8], ["sb-down", 14], ["sb-signed-out", 16]])
+    expect(await Effect.runPromise(p.find("sb-gone"))).toBeNull()
+    for (const [id, code] of [["sb-throttled", 8], ["sb-down", 14], ["sb-signed-out", 16]] as const) {
+      expect((await Effect.runPromise(Effect.flip(p.find(id)))).message).toBe(`Modal find: grpc ${code}`)
+    }
   })
 })
 

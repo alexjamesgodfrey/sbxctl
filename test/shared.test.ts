@@ -7,10 +7,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mo
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Cause, Clock, Duration, Effect, Exit, Fiber } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import type { Engine } from "../src/core/engine.ts"
 import type { CoreSettings, SandboxPlugin } from "../src/core/plugin.ts"
-import { SbxError } from "../src/core/provider.ts"
+import { SandboxProvider, SbxError, type SandboxProviderShape } from "../src/core/provider.ts"
 import type { Store } from "../src/core/state.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
 import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
@@ -282,6 +282,141 @@ describe("a shared profile", () => {
     await bob.does((e) => e.sync)
     await alice.does((e) => e.rm("api"))
     expect(await bob.refused((e) => e.sleep("api"))).toBe("no sandbox named api")
+  })
+
+  describe("looking at the awake ones", () => {
+    /** `count` awake sandboxes of alice's, and bob, whose `find` is `look`. */
+    const awake = async (count: number, change: (base: SandboxProviderShape) => Partial<SandboxProviderShape>) => {
+      const provider = account()
+      const alice = await person("alice", provider)
+      const names = Array.from({ length: count }, (_, i) => `box-${i}`)
+      for (const name of names) await alice.does((e) => e.up(name))
+      const base = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(provider.layer)))
+      const locks: string[] = []
+      const state: StateProvider = { ...provider.state, put: (key, ...rest) => (key.startsWith("lock/") && process.env.SBX_USER === "bob" && locks.push(key.slice(5)), provider.state.put(key, ...rest)) }
+      const bob = await person("bob", { ...provider, state, layer: Layer.succeed(SandboxProvider, { ...base, ...change(base) }) })
+      said = []
+      return { provider, alice, bob, names, locks }
+    }
+    /** What a teammate does while bob's first look at a sandbox is under way: it answers what was true before. */
+    const during = (act: () => Promise<unknown>) => {
+      let first = true
+      return (base: SandboxProviderShape): Partial<SandboxProviderShape> => ({
+        find: (id) =>
+          Effect.gen(function* () {
+            const seen = yield* base.find(id)
+            if (first) {
+              first = false
+              yield* Effect.promise(act)
+              process.env.SBX_USER = "bob"
+            }
+            return seen
+          }),
+      })
+    }
+
+    test("takes no lock of one that runs, and only that of one that stopped", async () => {
+      const { provider, bob, names, locks } = await awake(12, () => ({}))
+      await bob.does((e) => e.check)
+      expect(locks).toEqual([])
+      provider.exit(bob.store.get(names[4]!)!.instanceId!)
+      await bob.does((e) => e.check)
+      expect(locks).toEqual([names[4]!])
+      expect(entry(provider, names[4]!)).toMatchObject({ by: "bob", sandbox: { status: "asleep" } })
+    })
+
+    test("a teammate's command is not refused meanwhile", async () => {
+      let act = async () => {}
+      const { alice, bob } = await awake(1, during(() => act()))
+      act = () => alice.does((e) => e.sleep("box-0"))
+      await bob.does((e) => e.check)
+      expect(alice.store.get("box-0")).toMatchObject({ status: "asleep", snapshotId: "im-1" })
+    })
+
+    test("one that stopped, and that a teammate woke before the lock was had, stays awake", async () => {
+      let act = async () => {}
+      const { provider, alice, bob, locks } = await awake(1, during(() => act()))
+      provider.exit("sb-1")
+      act = () => alice.does((e) => e.up("box-0"))
+      await bob.does((e) => e.check)
+      expect(locks).toEqual(["box-0"])
+      expect(entry(provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "awake", instanceId: "sb-2" } })
+      expect(bob.store.get("box-0")).toMatchObject({ status: "awake", instanceId: "sb-2" })
+    })
+
+    test("one that a teammate slept or removed before the lock was had is left as they left it", async () => {
+      for (const how of ["sleep", "rm"] as const) {
+        let act = async () => {}
+        const { provider, alice, bob } = await awake(1, during(() => act()))
+        provider.exit("sb-1")
+        act = () => alice.does((e) => (how === "sleep" ? e.sleep("box-0") : e.rm("box-0", { force: true })))
+        await bob.does((e) => e.check)
+        if (how === "sleep") expect(entry(provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "asleep", snapshotId: "im-1" } })
+        else {
+          expect(entry(provider, "box-0")).toBeNull()
+          expect(bob.store.get("box-0")).toBeNull()
+        }
+      }
+    })
+
+    test("one that a teammate is changing right now is left alone", async () => {
+      const { provider, bob } = await awake(1, () => ({}))
+      provider.exit("sb-1")
+      provider.registry.set("lock/box-0", JSON.stringify({ id: "x", by: "alice", host: "elsewhere", pid: 1, what: "waking", at: Date.now() / 1000 }))
+      await bob.does((e) => e.check)
+      expect(entry(provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "awake", instanceId: "sb-1" } })
+    })
+
+    test("one whose snapshot is still being written stays awake", async () => {
+      const { provider, bob } = await awake(1, () => ({}))
+      provider.exit("sb-1")
+      provider.failing.exitSnapshot = "not written yet"
+      await bob.does((e) => e.check)
+      expect(entry(provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "awake", instanceId: "sb-1" } })
+    })
+
+    test("a provider that refuses says nothing about the sandboxes, and is soon asked no more", async () => {
+      let asked = 0
+      const { bob, names, locks } = await awake(40, () => ({ find: () => Effect.suspend(() => (asked++, Effect.fail(new SbxError({ message: "fake find: 429 too many requests" })))) }))
+      await bob.does((e) => e.check)
+      expect(asked).toBeLessThanOrEqual(8 + 5)
+      expect(locks).toEqual([])
+      expect(statuses(bob.store)).toEqual(Object.fromEntries(names.map((name) => [name, "awake"])))
+      expect(said).toEqual(["warning: could not see whether 40 of team's awake sandboxes still run (fake find: 429 too many requests); they are shown as last seen"])
+    })
+
+    test("a provider that never answers is given up on, also under the lock", async () => {
+      const hung = await awake(20, () => ({ find: () => Effect.never }))
+      await hung.bob.does((e) => e.check)
+      expect(hung.locks).toEqual([])
+      expect(said.join()).toContain("could not see whether 20 of team's awake sandboxes still run (Fake fake did not answer within 30s)")
+
+      let asked = 0
+      const later = await awake(1, (base) => ({ find: (id) => (asked++ ? Effect.never : base.find(id)) }))
+      later.provider.exit("sb-1")
+      await later.bob.does((e) => e.check)
+      expect(entry(later.provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "awake" } })
+      expect(later.provider.registry.has("lock/box-0")).toBe(false)
+    })
+
+    test("as many at once as the provider says; a list of what runs that fails is made up for one by one", async () => {
+      for (const [looksAtOnce, expected] of [[undefined, 8], [3, 3]] as const) {
+        let now = 0, most = 0
+        const { bob, locks } = await awake(20, (base) => ({
+          ...(looksAtOnce ? { looksAtOnce } : {}),
+          listRunning: Effect.fail(new SbxError({ message: "no list" })),
+          find: (id) => Effect.gen(function* () {
+            most = Math.max(most, ++now)
+            yield* Effect.promise(() => Bun.sleep(2))
+            now--
+            return yield* base.find(id)
+          }),
+        }))
+        await bob.does((e) => e.check)
+        expect(most).toBe(expected)
+        expect(locks).toEqual([])
+      }
+    })
   })
 
   test("looking from one machine takes over a sandbox another person woke", async () => {
