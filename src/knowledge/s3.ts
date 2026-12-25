@@ -43,6 +43,8 @@ export interface S3StoreOverrides {
 
 /** How long a listing answers another `list`: a command that lists for each session asks S3 once. */
 const LISTED_MS = 10_000
+/** How old a listing may be to say that a key is there and can't be read. */
+const AGAIN_MS = 1_000
 /** How long the bodies a listing named are read as it had them: a search of them all takes a while. */
 const EXPECTED_MS = 300_000
 /** How far ahead of a reader who takes one after the other. */
@@ -221,8 +223,8 @@ export const s3Store = (options: S3StoreOptions, overrides: S3StoreOverrides = {
     for (const old of listings.keys()) if (old !== made && old.at !== undefined && (old.prefix.startsWith(prefix) || made.at - old.at > EXPECTED_MS)) listings.delete(old)
     return made
   }
-  const listed = (prefix: string): Promise<Listing> => {
-    const last = covering(prefix, (one) => one.at === undefined || now() - one.at < LISTED_MS)
+  const listed = (prefix: string, key = prefix, recentMs = LISTED_MS): Promise<Listing> => {
+    const last = covering(key, (one) => one.at === undefined || now() - one.at < recentMs)
     if (last) return listings.get(last)!
     const made: Listing = { prefix, objects: new Map(), order: [], places: new Map(), place: -1, ahead: 0, begun: -1 }
     const reading = read(made)
@@ -231,17 +233,31 @@ export const s3Store = (options: S3StoreOptions, overrides: S3StoreOverrides = {
     return reading
   }
 
+  let wholeOnly = false
+  /** Whether there is an object at a key whose read was denied: S3 says so of a missing one too, to who may not list it. */
+  const isThere = async (key: string): Promise<boolean> => {
+    if (!wholeOnly) {
+      try {
+        const same = new Map<string, S3Object>()
+        await requests.list(key, same)
+        return same.has(key)
+      } catch (cause) {
+        if (!(cause instanceof S3Error && cause.code === "AccessDenied" && key.startsWith("v1/"))) throw cause
+        wholeOnly = true
+      }
+    }
+    // Only `v1/` as a whole may be listed: one listing answers for every key asked about in the next seconds.
+    // Where it names the key and isn't new, the object may have been taken out since: look once more.
+    return (await listed("v1/", key)).objects.has(key) && (await listed("v1/", key, AGAIN_MS)).objects.has(key)
+  }
+
   const fetching = new Map<string, Promise<string | null>>()
   const download = async (key: string): Promise<string | null> => {
     let found
     try {
       found = await requests.get(key)
     } catch (cause) {
-      // Without the right to list everything, S3 says "denied" of what isn't there.
-      if (!(cause instanceof S3Error && cause.code === "AccessDenied")) throw cause
-      const same = new Map<string, S3Object>()
-      await requests.list(key, same).catch(() => Promise.reject(cause))
-      if (same.has(key)) throw cause
+      if (!(cause instanceof S3Error && cause.code === "AccessDenied") || (await isThere(key).catch(() => true))) throw cause
       found = null
     }
     if (!found) {

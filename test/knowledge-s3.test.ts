@@ -358,6 +358,37 @@ describe("when S3 says no", () => {
     await expect(world({}, { before: () => error(404, "NoSuchBucket") }).store().get("v1/a")).rejects.toThrow("NoSuchBucket")
   })
 
+  test("with the right to list `v1/` alone, what isn't there is still nothing, and a new sandbox stores its first session", async () => {
+    const theirs = "v1/repos/acme/app/people/bo/sessions/_index/web.jsonl"
+    let now = 1_800_000_000_000
+    let denied = [theirs]
+    // As S3 does without the right to list the key itself: "denied" of what isn't there as well.
+    const s3 = world({ [theirs]: `${JSON.stringify(entry(1, "bo", "web"))}\n`, ...Object.fromEntries(Array.from({ length: 1500 }, (_, i) => [`v1/other/${i}`, "x"])) }, {
+      before: (one) => {
+        if (one.method !== "GET") return undefined
+        if (one.key) return s3.at.has(one.key) && !denied.includes(one.key) ? undefined : error(403, "AccessDenied")
+        return one.url.searchParams.get("prefix") === "v1/" ? undefined : error(403, "AccessDenied")
+      },
+    })
+    const store = s3.store({ now: () => now })
+    const target = { profile: "p", sandbox: "api", person: "ana", repo: "acme/app", branch: null, commit: null }
+    expect(await knowledgeSessions(store).put(target, [{ harness: "claude", id: "s1", title: "One", updatedAt: "2026-12-01T00:00:00Z", transcript: "x" }])).toEqual({ stored: 1, skipped: 0 })
+    expect((await readIndex(store, "acme/app", "ana", "sessions", "api")).map((e) => e.id)).toEqual(["s1"])
+    // The listing made a moment ago answers for however many more are not there.
+    s3.took()
+    expect(await Promise.all([1, 2, 3, 4, 5].map((i) => store.get(`v1/none/${i}`)))).toEqual([null, null, null, null, null])
+    expect(s3.took()).toEqual({ GET: 5 })
+    // There, but not ours to read: said, not taken for nothing.
+    await expect(store.get(theirs)).rejects.toThrow("AccessDenied")
+    await expect(s3.store().get(theirs)).rejects.toThrow("AccessDenied")
+    // Taken out of the bucket since the last listing: nothing.
+    denied = []
+    now += 2_000
+    s3.at.delete(theirs)
+    expect(await store.get(theirs)).toBeNull()
+    await expect(s3.store().get("notes/x")).rejects.toThrow("AccessDenied")
+  })
+
   test("no CLI, or one that is signed out, says what to do; no secret is in what is said", async () => {
     const s3 = world({})
     const store = (stderr: string, code: number) => s3.store({ run: (async () => ({ code, stdout: "", stderr })) as never }, { profile: "work" })
