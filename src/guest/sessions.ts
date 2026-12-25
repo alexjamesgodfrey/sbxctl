@@ -9,11 +9,14 @@
  *                      to /run/sbx/guest.d/sessions.json) for what is new since the last push,
  *                      and send it to the control plane (`sbx sessions ingest`).
  *
- * What was sent is remembered here (in the snapshot), so a push sends only what changed. The sbx
- * that puts the sandbox to sleep reads the stores themselves, so what a push missed is caught
- * then.
+ * What was sent is remembered here (in the snapshot), so a push sends only what changed, and of a
+ * session that only grew, only what was added, to a control plane that says it takes that. The
+ * control plane checks the hash of the whole before it stores it. At anything unexpected the session
+ * is sent whole, as an older sbx does, in the same push and in every one after it. The sbx that puts
+ * the sandbox to sleep reads the stores themselves, so what a push missed is caught then.
  */
 import { spawn, spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, sep } from "node:path"
 import { ask, reachable } from "./api.ts"
@@ -273,8 +276,17 @@ export const sessionsReceive = async (): Promise<number> => {
 // ---------------------------------------------------------------- push
 
 type Known = Record<string, Record<string, string>>
+/** One part of a session as the control plane took it: how long it was, and its hash. */
+interface Part {
+  readonly chars: number
+  readonly sha256: string
+}
 /** What a push remembers of a session besides when it changed (sessions-sent.json, which an older sbx reads too). */
 interface Memory {
+  /** What a control plane that takes only what was added has of it. Without this it is sent whole. */
+  readonly took?: { readonly transcript: Part; readonly native?: Part }
+  /** Sending only what was added went wrong once: it is sent whole from then on. */
+  readonly whole?: boolean
   /** It was not taken: how often it was refused, and when to try again. */
   readonly failed?: { readonly times: number; readonly until: number }
   /** It was said that it is longer than what is kept. */
@@ -416,10 +428,21 @@ async function* exportNew(part: SessionsPart, sent: Known, warnings: string[]): 
   }
 }
 
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
+const partOf = (text: string): Part => ({ chars: text.length, sha256: sha256(text) })
+/** What was added to a part since it was taken, or null when it did not only grow (a session made shorter, or written again). */
+const addedTo = (took: Part, text: string) =>
+  text.length >= took.chars && sha256(text.slice(0, took.chars)) === took.sha256 ? { from: took.chars, text: text.slice(took.chars), sha256: sha256(text) } : null
+
 interface Answer {
   readonly stored?: Record<string, number>
   readonly skipped?: Record<string, number>
   readonly failed?: Record<string, string>
+  readonly received?: number
+  /** This control plane takes only what was added to a session. An older one does not say it. */
+  readonly added?: boolean
+  /** Those it did not take, since it has not the start of them: it wants them whole. */
+  readonly whole?: ReadonlyArray<{ readonly harness: string; readonly id: string }>
 }
 
 export interface Pushed {
@@ -455,8 +478,10 @@ export const sessionsPush = async (say: (line: string) => void, options: { reado
     writeState(MEMORY, memory)
     writeState(SENT, sent)
   }
-  const took = (one: Exported) => {
-    remember(one, recall(one).cut ? { cut: true } : {})
+  /** `added`: by a control plane that takes only what is added to it from here on. */
+  const took = (one: Exported, added: boolean) => {
+    const { cut, whole } = recall(one)
+    remember(one, { ...(cut ? { cut } : {}), ...(whole ? { whole } : added ? { took: { transcript: partOf(one.transcript), ...(one.native ? { native: partOf(one.native) } : {}) } } : {}) })
     ;(sent[one.harness] ??= {})[one.id] = one.updatedAt
   }
   /** Tried again later: a refused one ever later, any other after the next push, so that those behind it get their turn. */
@@ -464,16 +489,36 @@ export const sessionsPush = async (say: (line: string) => void, options: { reado
     for (const one of batch) {
       const times = (recall(one).failed?.times ?? 0) + (refused ? 1 : 0)
       // A minute less, so that the push that comes after that long is not just too early.
-      remember(one, { ...recall(one), failed: { times, until: Date.now() + (refused ? retryAfter(times) : 2 * RETRY_MS) - 60_000 } })
+      // What the control plane has of it now is not known (the answer may be what was lost): whole, the next time.
+      const { took: _took, ...rest } = recall(one)
+      remember(one, { ...rest, failed: { times, until: Date.now() + (refused ? retryAfter(times) : 2 * RETRY_MS) - 60_000 } })
     }
     save()
   }
 
   let head: { branch: string; commit: string } | undefined
   const where = () => (head ??= { branch: git(config.workdir, "rev-parse", "--abbrev-ref", "HEAD"), commit: git(config.workdir, "rev-parse", "HEAD") })
+  /** What goes over the wire in place of a session of which only the end is new, or null: all of it. */
+  const endOf = (one: Exported): object | null => {
+    const { took, whole } = recall(one)
+    if (whole || !took || Boolean(took.native) !== Boolean(one.native)) return null
+    const text = addedTo(took.transcript, one.transcript)
+    const record = took.native && one.native ? addedTo(took.native, one.native) : undefined
+    if (!text || record === null) return null
+    const { transcript: _t, native: _n, ...rest } = one
+    return { ...rest, added: { transcript: text, ...(record ? { native: record } : {}) } }
+  }
+  /** Only what was added to these was sent, and it did not go as it should: whole, now and from now on. */
+  const sendWhole = async (batch: ReadonlyArray<Exported>) => {
+    for (const one of batch) remember(one, { ...recall(one), whole: true })
+    save()
+    await send(batch)
+  }
   const send = async (batch: ReadonlyArray<Exported>): Promise<void> => {
     const { branch, commit } = where()
-    const body = JSON.stringify({ repo: config.repo ?? "", branch: branch && branch !== "HEAD" ? branch : (config.branch ?? ""), commit: /^[0-9a-f]{40}$/.test(commit) ? commit : "", sessions: batch })
+    const ends = batch.map(endOf)
+    const shortened = batch.filter((_, i) => ends[i])
+    const body = JSON.stringify({ repo: config.repo ?? "", branch: branch && branch !== "HEAD" ? branch : (config.branch ?? ""), commit: /^[0-9a-f]{40}$/.test(commit) ? commit : "", sessions: batch.map((one, i) => ends[i] ?? one) })
     requests++
     let done: Answer = {}
     let why: string[] = []
@@ -497,6 +542,7 @@ export const sessionsPush = async (say: (line: string) => void, options: { reado
         for (const one of batch) await send([one])
         return
       }
+      if (shortened.length) return sendWhole(batch)
       const one = batch[0]!
       notTaken(batch, true)
       const { times } = recall(one).failed!
@@ -508,9 +554,16 @@ export const sessionsPush = async (say: (line: string) => void, options: { reado
     refusedInARow = 0
     stored += Math.max(0, ...Object.values(done.stored ?? {}))
     skipped += Math.max(0, ...Object.values(done.skipped ?? {}))
-    for (const one of batch) took(one)
-    taken += batch.length
+    // Every session is accounted for: stored, or asked for whole. If not (an older control plane passes
+    // over what it does not know), none of those that were sent short counts as taken.
+    const wanted = Array.isArray(done.whole) ? done.whole.map((one) => `${one?.harness}/${one?.id}`) : []
+    const sure = done.added === true && done.received === batch.length - wanted.length
+    const again = shortened.filter((one) => !sure || wanted.includes(`${one.harness}/${one.id}`))
+    const kept = batch.filter((one) => !again.includes(one))
+    for (const one of kept) took(one, sure)
+    taken += kept.length
     save()
+    if (again.length) await sendWhole(again)
   }
 
   let batch: Exported[] = []
