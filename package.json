@@ -44,6 +44,6 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/bun": "latest",
     "lucide-static": "^1.91.0",
-    "typescript": "^5.9.0"
+    "typescript": "^7.1.2"
   }
 }
