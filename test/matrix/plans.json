@@ -1,6 +1,6 @@
 {
   "docker/agents": {
-    "layers": ["base", "node", "cli-tools", "codex", "claude", "lazyvim"],
+    "layers": ["base", "node", "cli-tools", "codex", "claude", "lazyvim", "lazyvim-starter"],
     "files": {
       "/run/sbx/activity.d/claude.sh": "2d79ccb128",
       "/run/sbx/activity.d/codex.sh": "625ec266e2",
@@ -434,7 +434,7 @@
     "refused": "profile matrix: the github plugin needs \"egress.headerInjection\", which the docker provider doesn't have"
   },
   "exe/agents": {
-    "layers": ["base", "node", "cli-tools", "codex", "claude", "lazyvim"],
+    "layers": ["base", "node", "cli-tools", "codex", "claude", "lazyvim", "lazyvim-starter"],
     "files": {
       "/run/sbx/activity.d/claude.sh": "2d79ccb128",
       "/run/sbx/activity.d/codex.sh": "625ec266e2",
@@ -1008,7 +1008,7 @@
     "volumes": []
   },
   "modal/agents": {
-    "layers": ["base", "node", "cli-tools", "codex", "claude", "lazyvim"],
+    "layers": ["base", "node", "cli-tools", "codex", "claude", "lazyvim", "lazyvim-starter"],
     "files": {
       "/run/sbx/activity.d/claude.sh": "2d79ccb128",
       "/run/sbx/activity.d/codex.sh": "625ec266e2",
@@ -1622,7 +1622,7 @@
     "volumes": []
   },
   "nitro/agents": {
-    "layers": ["base", "node", "cli-tools", "codex", "claude", "lazyvim", "sbx-nfs"],
+    "layers": ["base", "node", "cli-tools", "codex", "claude", "lazyvim", "lazyvim-starter", "sbx-nfs"],
     "files": {
       "/run/sbx/activity.d/claude.sh": "2d79ccb128",
       "/run/sbx/activity.d/codex.sh": "625ec266e2",
