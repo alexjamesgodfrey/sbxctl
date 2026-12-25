@@ -21,6 +21,7 @@ import {
   redactDatabaseUrl,
   type SqlClient,
 } from "../control/telemetry-db.ts"
+import { gramsReady, keepGramsFilled, mayHoldSql } from "./sql-grams.ts"
 
 const MAX_SESSIONS_PER_INGEST = 100
 const MAX_TRANSCRIPT_CHARS = 2_000_000
@@ -120,6 +121,8 @@ export interface SessionSearchStore {
   readonly dialect: "postgres" | "sqlite"
   readonly description: string
   readonly setup: () => Promise<void>
+  /** Keep what makes searches for file names fast (src/sessions/sql-grams.ts), after `setup`, until the store is closed. Only a PostgreSQL store has it. */
+  readonly keepIndexed?: (say: (line: string) => void) => void
   readonly ingest: (
     target: { readonly profile: string; readonly sandbox: string; readonly owner: string },
     payload: SessionIngestPayload,
@@ -491,6 +494,10 @@ export const openSessionSearchStore = (options: {
     return client
   }
 
+  /** Whether the tables of sql-grams.ts are there: asked until they are, or when they stop answering. */
+  let grams = false
+  let stopFilling: (() => void) | undefined
+
   const tsCast = (idx: number) => (dialect === "postgres" ? `$${idx}::timestamptz` : `$${idx}`)
 
   const setup = (): Promise<void> => {
@@ -534,6 +541,13 @@ export const openSessionSearchStore = (options: {
     dialect,
     description,
     setup,
+    ...(dialect === "postgres"
+      ? {
+          keepIndexed: (say: (line: string) => void) => {
+            stopFilling ??= keepGramsFilled(db, say)
+          },
+        }
+      : {}),
 
     known: async (profile, sandbox) => {
       await setup()
@@ -673,26 +687,41 @@ export const openSessionSearchStore = (options: {
         // Exact-substring ILIKE fallback on page 0 when websearch_to_tsquery drops stopwords or punctuation identifiers.
         const terms = searchTerms(rawQ)
         if (!terms.length) return { total: 0, limit, offset, results: [] }
-        const fb = buildFilterClauses(query, "t")
-        for (const term of terms) {
-          fb.params.push(`%${escapeLike(term)}%`)
-          const idx = fb.params.length
-          fb.where.push(`(t.title ILIKE $${idx} ESCAPE '\\' OR t.transcript ILIKE $${idx} ESCAPE '\\')`)
+        /** `narrow`: read only the transcripts that can hold the terms. The answer is the same. */
+        const readFor = async (narrow: boolean): Promise<Record<string, unknown>[] | undefined> => {
+          const fb = buildFilterClauses(query, "t")
+          if (narrow) {
+            const among = mayHoldSql(terms, fb.where.join(" AND "), (value) => fb.params.push(value))
+            if (!among) return undefined
+            fb.where.push(`t.ctid = ANY(ARRAY(${among}))`)
+          }
+          for (const term of terms) {
+            fb.params.push(`%${escapeLike(term)}%`)
+            const idx = fb.params.length
+            fb.where.push(`(t.title ILIKE $${idx} ESCAPE '\\' OR t.transcript ILIKE $${idx} ESCAPE '\\')`)
+          }
+          const fbLimitIdx = fb.params.length + 1
+          const fbOffsetIdx = fb.params.length + 2
+          return (await db().unsafe(
+            `SELECT
+              t.profile, t.sandbox, t.owner, t.repo, t.branch, t.commit_sha,
+              t.harness, t.session_id, t.title, t.cwd, t.transcript, t.transcript_chars,
+              t.created_at, t.updated_at, t.indexed_at,
+              COUNT(*) OVER() AS total_count
+            FROM sandbox_session_transcripts t
+            WHERE ${fb.where.join(" AND ")}
+            ORDER BY t.updated_at DESC
+            LIMIT $${fbLimitIdx} OFFSET $${fbOffsetIdx}`,
+            [...fb.params, limit, offset],
+          )) as Record<string, unknown>[]
         }
-        const fbLimitIdx = fb.params.length + 1
-        const fbOffsetIdx = fb.params.length + 2
-        const fbRows = (await db().unsafe(
-          `SELECT
-            t.profile, t.sandbox, t.owner, t.repo, t.branch, t.commit_sha,
-            t.harness, t.session_id, t.title, t.cwd, t.transcript, t.transcript_chars,
-            t.created_at, t.updated_at, t.indexed_at,
-            COUNT(*) OVER() AS total_count
-          FROM sandbox_session_transcripts t
-          WHERE ${fb.where.join(" AND ")}
-          ORDER BY t.updated_at DESC
-          LIMIT $${fbLimitIdx} OFFSET $${fbOffsetIdx}`,
-          [...fb.params, limit, offset],
-        )) as Record<string, unknown>[]
+        let fbRows: Record<string, unknown>[] | undefined
+        try {
+          if ((grams ||= await gramsReady(db()))) fbRows = await readFor(true)
+        } catch {
+          grams = false
+        }
+        fbRows ??= (await readFor(false))!
         const total = fbRows.length ? num(fbRows[0]!.total_count) : 0
         return {
           total,
@@ -945,6 +974,8 @@ export const openSessionSearchStore = (options: {
     },
 
     close: async () => {
+      stopFilling?.()
+      stopFilling = undefined
       if (client) {
         const c = client
         client = undefined
