@@ -1714,7 +1714,7 @@ writing next to `sessions/`, with the same kind of index.
 | `[knowledge] backend` | |
 | --- | --- |
 | `"local"` (the default) | a directory on this machine: `path`, or `knowledge/` in sbx's state directory |
-| `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't the sign-in you named for every profile (`sbx config aws-profile`). [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx keeps a copy on your machine and brings it up to date once per command, so listing and searching are fast |
+| `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't the sign-in you named for every profile (`sbx config aws-profile`). [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx asks S3 itself, with the credentials of your `aws` sign-in, and keeps a copy of what it read on your machine, so a search only downloads what changed. With an endpoint of your own (`AWS_ENDPOINT_URL_S3`, `endpoint_url`), FIPS, or a CA in `~/.aws/config`, it goes through `aws s3 sync` and `aws s3 cp` instead, which copies the whole bucket once per command |
 | `"modal"` | a Modal Volume v2 in `[modal]`'s workspace and environment: `volume` (default `"sbx-knowledge"`, created on first use). Reached through Modal's API with the profile's Modal credentials — nothing is mounted into sandboxes. sbx keeps a local copy keyed by each file's remote mtime and size, so listing and searching only download what changed |
 
 In `sbxctl.config.ts` anything that can `list`, `get` and `put` text by key can be a knowledge store

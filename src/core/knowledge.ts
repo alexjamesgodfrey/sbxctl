@@ -29,9 +29,18 @@ export interface KnowledgeStore {
   readonly description: string
   /** Every key that starts with `prefix`, in any order. */
   readonly list: (prefix: string) => Promise<ReadonlyArray<string>>
-  /** The text at `key`, or null when there is none. */
-  readonly get: (key: string) => Promise<string | null>
+  /**
+   * The text at `key`, or null when there is none: as it is now, since what is read is often
+   * changed and put back. With `listed`, as the last `list` had it: a store over a network can
+   * then answer from its copy.
+   */
+  readonly get: (key: string, options?: { readonly listed?: boolean }) => Promise<string | null>
   readonly put: (key: string, body: string) => Promise<void>
+  /**
+   * Said after a `list`: these keys of it are read next, all or some, most likely in this order.
+   * A store over a network can read ahead, and read them as with `listed`. It is only a hint.
+   */
+  readonly expect?: (keys: ReadonlyArray<string>) => void
 }
 
 /** One item of a folder, as its index holds it. `bodyKey` is the text to read and search. */
@@ -99,8 +108,10 @@ export const allEntries = async (store: KnowledgeStore, folder: string, repo?: s
     const names = key.split("/")
     return names.length === 9 && names[4] === "people" && names[6] === part(folder) && names[7] === "_index" && key.endsWith(".jsonl")
   })
-  const lists = await Promise.all(keys.map(async (key) => parse(await store.get(key))))
-  return lists.flat().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  const lists = await Promise.all(keys.map(async (key) => parse(await store.get(key, { listed: true }))))
+  const entries = lists.flat().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  store.expect?.(entries.map((entry) => entry.bodyKey))
+  return entries
 }
 
 /** What `copyPerson` did (with `dryRun`: would do). */
@@ -138,6 +149,7 @@ export const copyPerson = async (store: KnowledgeStore, from: ReadonlyArray<stri
     const names = key.split("/")
     return names.length === 9 && names[7] === "_index" && key.endsWith(".jsonl")
   }
+  store.expect?.(theirs.filter((key) => !isIndex(key)).flatMap((key) => (there.has(moved(key)!) ? [key, moved(key)!] : [key])))
   let copied = 0
   let entries = 0
   let kept = 0
