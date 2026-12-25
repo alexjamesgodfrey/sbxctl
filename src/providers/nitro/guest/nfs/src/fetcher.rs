@@ -688,6 +688,13 @@ impl ReadAhead {
         want
     }
 
+    /// The run that was told to fetch up to `to` got no further than `from`.
+    fn not_fetched(&mut self, of: (u32, u64), to: u64, from: u64) {
+        if let Some(run) = self.runs.iter_mut().find(|r| r.of == of && r.ahead == to) {
+            run.ahead = from.min(to);
+        }
+    }
+
     fn is_paused(&self, now: Instant) -> bool {
         self.paused_until.is_some_and(|t| now < t)
     }
@@ -847,11 +854,19 @@ impl ChunkFetcher {
         let (Some(first), Some(last)) = (plans.first().map(|p| p.block), plans.last().map(|p| p.block)) else { return };
         let Ok(size) = img.inode_meta(nid).map(|m| m.size) else { return };
         let now = Instant::now();
-        let (ahead, blocks) = if size > AHEAD_AFTER_BYTES {
+        // Where the blocks of a file are in it; those of a tree go by their place in the pack.
+        let mut places: Vec<(u64, u64)> = Vec::new();
+        let (ahead, of, to, blocks) = if size > AHEAD_AFTER_BYTES {
+            let of = (layer_id, nid);
             let end = off + plans.iter().map(|p| p.slice_len as u64).sum::<u64>();
-            let Some((from, to)) = files.lock().unwrap().on_read((layer_id, nid), off, end, size, now) else { return };
+            let Some((from, to)) = files.lock().unwrap().on_read(of, off, end, size, now) else { return };
             let Ok((next, _)) = img.file_chunk_plans(nid, from, (to - from) as u32) else { return };
-            (files, next.into_iter().map(|p| p.block).collect())
+            let mut at = from;
+            for p in &next {
+                places.push((p.block.fetch_offset, at));
+                at += p.slice_len as u64;
+            }
+            (files, of, to, next.into_iter().map(|p| p.block).collect())
         } else {
             // Small files share blocks, and these lie apart from the blocks of one file.
             let shared = first.uncomp_chunk_len as u64 > size;
@@ -859,23 +874,26 @@ impl ChunkFetcher {
             let end = (last.fetch_offset + u64::from(last.fetch_size)).max(first.fetch_offset);
             let Some(blob) = img.blobs.get(first.blob_index as usize) else { return };
             let Some((from, to)) = trees.lock().unwrap().on_read(of, first.fetch_offset, end, blob.ci_offset, now) else { return };
-            (trees, img.blocks_between(first.blob_index, from, to).to_vec())
+            (trees, of, to, img.blocks_between(first.blob_index, from, to).to_vec())
         };
+        let place_of = |start: u64| places.iter().find(|p| p.0 == start).map_or(start, |p| p.1);
         if self.registry.get(part).is_none_or(|c| !c.local_file.is_empty()) {
             return;
         }
         for span in join_blocks(blocks) {
+            // Nothing waits for its turn: with all GETs busy this and what follows is left to the reader,
+            // whose next read asks again for what is still ahead of it by then.
+            let Ok(permit) = self.ahead_gets.clone().try_acquire_owned() else {
+                ahead.lock().unwrap().not_fetched(of, to, place_of(span.start));
+                return;
+            };
+            let (mut guard, active) = self.claim(layer_id, span.blocks);
+            let (Some(first), Some(last)) = (active.first(), active.last()) else { continue };
+            let (start, end) = (first.1.fetch_offset, last.1.fetch_offset + u64::from(last.1.fetch_size) - 1);
             let (me, part, ahead) = (self.clone(), part.to_string(), ahead.clone());
             tokio::spawn(async move {
-                let Ok(_permit) = me.ahead_gets.acquire().await else { return };
+                let _permit = permit;
                 let t0 = Instant::now();
-                if ahead.lock().unwrap().is_paused(t0) {
-                    return;
-                }
-                // Only now: what a reader has got to by itself in the meantime is not fetched again.
-                let (mut guard, active) = me.claim(layer_id, span.blocks);
-                let (Some(first), Some(last)) = (active.first(), active.last()) else { return };
-                let (start, end) = (first.1.fetch_offset, last.1.fetch_offset + u64::from(last.1.fetch_size) - 1);
                 let body = tokio::time::timeout(AHEAD_TIMEOUT, me.registry.fetch_range_once(&part, start, end)).await.ok().flatten();
                 let mut ok = body.is_some();
                 for (key, blk) in active {
