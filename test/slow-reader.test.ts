@@ -3,7 +3,7 @@
  * That every byte arrives through the real server is in control.test.ts.
  */
 import { describe, expect, test } from "bun:test"
-import { drained, MOST_WAITING, passOn } from "../src/control/slow-reader.ts"
+import { drained, MOST_WAITING, MOST_WAITING_BRIDGED, passOn } from "../src/control/slow-reader.ts"
 
 const stand = (waiting: number) => {
   const did: string[] = []
@@ -46,9 +46,13 @@ describe("a client that reads slowly", () => {
   })
 
   test("where the sandbox's side can't be held back is closed with a code, and nothing is sent after the gap", () => {
-    const { did, client, ws } = stand(MOST_WAITING + 1)
+    // Later than messages were once dropped (over 16 MB): what only just got by still does.
+    expect(MOST_WAITING_BRIDGED).toBeGreaterThan(MOST_WAITING)
+    const { did, client, ws } = stand(MOST_WAITING_BRIDGED)
     passOn(client, ws, "one", true)
-    expect(did).toEqual(["close 1013"])
+    client.waiting++
+    passOn(client, ws, "two", true)
+    expect(did).toEqual(["send one", "close 1013"])
   })
 
   test("before there is a sandbox's side, nothing happens", () => {
