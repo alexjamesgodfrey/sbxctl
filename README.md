@@ -306,9 +306,9 @@ A profile has one network, switched on by its section: how people reach its sand
     after your machine was offline, and neither can take the other down.
 
   **From far away**, most of a short command's time is making its connection. With `[ssh]
-  reuse_connections = true`, later `ssh`, `scp`, `rsync` and `git` commands to `sbx-<name>` go over the
+  reuse_connections = true`, later `ssh`, `rsync` and `git` commands to `sbx-<name>` go over the
   first one's connection, which stays for a minute after the last (OpenSSH's `ControlMaster`; not on
-  Windows, nor for `sbx-<name>.nowake`). It takes effect at the next `sbx up`; sbx ends the connection
+  Windows, nor for `sbx-<name>.nowake`). `scp` uses one that is there, but never opens it. It takes effect at the next `sbx up`; sbx ends the connection
   when it puts the sandbox to sleep, removes it or makes it anew, and an idle one does not keep a
   sandbox awake. It is off by default, because ssh then behaves differently:
   - A forward (`ssh -L`) belongs to the shared connection and stays after its command ends: the same

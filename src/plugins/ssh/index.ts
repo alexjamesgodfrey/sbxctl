@@ -49,8 +49,8 @@ export interface SshOptions {
   /** The port the relay listens on inside the sandbox, where connect tokens lead. */
   readonly relayPort?: number
   /**
-   * Later ssh, scp, rsync and git commands to a sandbox go over the first one's connection, which
-   * stays for a minute after the last. Off: see README.md, "Networks", for what then differs.
+   * Later ssh, rsync and git commands to a sandbox go over the first one's connection, which stays
+   * for a minute after the last (scp uses one that is there, and never opens it). Off: see README.md, "Networks", for what then differs.
    */
   readonly reuseConnections?: boolean
 }
