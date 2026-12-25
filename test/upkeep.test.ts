@@ -10,7 +10,7 @@ import { image } from "../src/plugins/image/index.ts"
 const at = (iso: string) => Date.parse(iso) / 1000
 const memory = () => {
   const kept = new Map<string, string>()
-  return { get: async (key: string) => kept.get(key) ?? null, put: async (key: string, value: string) => (kept.set(key, value), true) } as unknown as StateProvider
+  return { get: async (key: string) => kept.get(key) ?? null, put: async (key: string, value: string, options?: { ifValueEquals?: string }) => (options?.ifValueEquals !== undefined && options.ifValueEquals !== kept.get(key) ? false : (kept.set(key, value), true)) } as unknown as StateProvider
 }
 const profile = (name: string, state: StateProvider, plugins: ReadonlyArray<SandboxPlugin>) => ({ name, state, plugins }) as unknown as ProfileConfig
 const id = (n: number) => prebuiltId("fake", `im-${n}`, { base: "python:3.12", steps: [] })
@@ -53,6 +53,17 @@ describe("a plugin's upkeep", () => {
     await upkeep.due(at("2026-12-12T10:00:10Z"))
     expect(given.at(-1)).toEqual({ n: 1 })
     expect((await readUpkeep(state, "work", "tidy"))!.error).toBeUndefined()
+  })
+
+  test("of two control planes with the same state, one does it", async () => {
+    const state = memory()
+    let runs = 0
+    const plugin = { id: "tidy", kind: "tool", upkeep: { cron: "0 10 * * *", run: async () => (runs++, {}) } } as SandboxPlugin
+    const one = () => createUpkeep({ profiles: () => [profile("work", state, [plugin])], run: async () => ({ exit: 0, stderr: "", document: null }), say: () => {} })
+    const [a, b] = [one(), one()]
+    await a.due(at("2026-12-10T09:00:00Z"))
+    await Promise.all([a.due(at("2026-12-10T10:00:10Z")), b.due(at("2026-12-10T10:00:10Z"))])
+    expect(runs).toBe(1)
   })
 
   test("a look that comes while one is at work starts nothing", async () => {

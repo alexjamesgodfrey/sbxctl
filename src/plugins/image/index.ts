@@ -395,6 +395,8 @@ export const image = (options: ImageOptions = {}): SandboxPlugin => {
       {
         name: "image rm",
         summary: "delete an image `sbx image bake` made; sandboxes made from it keep working",
+        positionals: "ID",
+        positionalsAbout: { ID: "the image's id, whole, as `sbx image bake` printed it" },
         remote: true,
         takesProvider: true,
         output: { type: "object", properties: { image: { type: "string", description: "the image's id, as given" }, removed: { type: "boolean", description: "true" } }, required: ["image", "removed"] },

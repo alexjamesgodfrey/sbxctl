@@ -28,14 +28,16 @@ export interface UpkeepRecord {
 
 export const upkeepKey = (profile: string, plugin: string) => `upkeep/${profile}/${plugin}`
 
-export const readUpkeep = async (state: StateProvider, profile: string, plugin: string): Promise<UpkeepRecord | null> => {
+const parsed = (kept: string | null): UpkeepRecord | null => {
   try {
-    const record = JSON.parse((await state.get(upkeepKey(profile, plugin))) ?? "null") as UpkeepRecord | null
+    const record = JSON.parse(kept ?? "null") as UpkeepRecord | null
     return typeof record?.since === "number" ? record : null
   } catch {
     return null
   }
 }
+
+export const readUpkeep = async (state: StateProvider, profile: string, plugin: string): Promise<UpkeepRecord | null> => parsed(await state.get(upkeepKey(profile, plugin)).catch(() => null))
 
 export interface UpkeepOptions {
   readonly profiles: () => Iterable<ProfileConfig>
@@ -49,14 +51,17 @@ export const createUpkeep = ({ profiles, run, say }: UpkeepOptions) => {
 
   const one = async (profile: ProfileConfig, state: StateProvider, plugin: ProfileConfig["plugins"][number], now: number) => {
     const { cron, run: work } = plugin.upkeep!
-    const record = await readUpkeep(state, profile.name, plugin.id)
-    const put = (next: UpkeepRecord) => state.put(upkeepKey(profile.name, plugin.id), JSON.stringify(next))
+    const key = upkeepKey(profile.name, plugin.id)
+    const kept = await state.get(key)
+    const record = parsed(kept)
+    const put = (next: UpkeepRecord) => state.put(key, JSON.stringify(next))
     if (!record) return void (await put({ since: now }))
     const { due, skipped } = dueNow({ cron, tz: "UTC", by: "", since: record.since, ...(record.last !== undefined ? { last: record.last } : {}) }, now)
     if (!due && !skipped) return
     const { error: _, ended: __, ...before } = record
     const begun = { ...before, last: now }
-    await put(begun)
+    // Begun over exactly what was read, so that of two control planes with this state one does it.
+    if (!(await state.put(key, JSON.stringify(begun), { ifValueEquals: kept! }))) return
     if (skipped) return say(`${profile.name}: the ${plugin.id} plugin's upkeep was missed by more than an hour; skipped until its next time`)
     const sbx = async (argv: ReadonlyArray<string>) => {
       const done = await run(profile, argv)

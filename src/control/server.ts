@@ -1812,9 +1812,11 @@ export const serve = (options: ServeOptions) => {
     for (const profile of now.scheduled) void wakeDue(profile)
     void upkeep.due()
   }
+  /** Of every profile here, also one whose schedules a cron provider of its own acts on: that only wakes. */
+  const keptUp = () => [...now.profiles.values()].filter((profile) => profile.state && profile.plugins.some((plugin) => plugin.upkeep))
   /** What plugins do for the profiles here on a schedule, as whoever made each profile. */
   const upkeep = createUpkeep({
-    profiles: () => (stopped ? [] : now.scheduled),
+    profiles: () => (stopped ? [] : keptUp()),
     run: async (profile, argv) => {
       const maker = catalogState ? (await readStoredProfile(catalogState, profile.name))?.by : undefined
       const who: Caller = maker
@@ -1876,7 +1878,7 @@ export const serve = (options: ServeOptions) => {
   const watching = catalogState ? setInterval(() => void ((carries.size || gate.connections()) && !stopped && reads.refresh()), Math.max(freshMs, 1_000)) : undefined
   watching?.unref?.()
   // Profiles made here later are acted on too, from the next minute on.
-  const wakes = wakeEvery > 0 && (now.scheduled.length || catalogState) ? setInterval(() => void wakesDue(), wakeEvery) : undefined
+  const wakes = wakeEvery > 0 && (now.scheduled.length || keptUp().length || catalogState) ? setInterval(() => void wakesDue(), wakeEvery) : undefined
 
   const gate = gateway({
     profiles: async () => {
