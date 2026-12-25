@@ -2356,7 +2356,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const denied = sandboxCallerCanManage(name)
         if (denied) return yield* fail(denied)
         let sandbox = yield* need(name)
-        const instance = yield* running(sandbox)
+        // While the provider can't say whether it runs, only `--force` removes it: that must go on
+        // working for someone whose account there is gone.
+        const instance = yield* running(sandbox).pipe(
+          Effect.catch((e) => {
+            if (!options.force) return Effect.fail(fail(`${e.message}. ${name} is not removed, since it may still run: try again once ${provider.description} answers (\`sbx rm --force ${name}\` forgets it anyway, and what runs there stays)`))
+            say(`warning: ${e.message}. ${name} is forgotten all the same: what is left of it at ${provider.description} (${sandbox.instanceId}) is yours to remove there`)
+            return Effect.succeed(null)
+          }),
+        )
         // An instance that stopped by itself may have left a snapshot: know about it, to delete it too.
         if (!instance) sandbox = yield* settle(sandbox, 60).pipe(Effect.catch((e) => Effect.sync(() => (say(`warning: ${e.message}`), sandbox))))
         const part = partOf(sandbox)
