@@ -1159,6 +1159,8 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
         return { code: 124, stdout: capturedStdout, stderr: capturedStderr || `agent exec timed out after ${Math.round(options.timeoutMs / 1000)}s` }
       }
       if (!emittedOutput && cause instanceof AgentUnavailableError) return null
+      // Refused before anything was started (no such route, not signed in, too large): the other way can have it.
+      if (!emittedOutput && cause instanceof AgentRequestError && cause.status >= 400 && cause.status < 500) return null
       throw cause
     }
     try {
