@@ -1,7 +1,7 @@
 /**
  * LazyVim in every sandbox: Neovim (with `vim` and `vi` pointing at it), lazygit (also as `lg`),
  * and your Neovim config copied from the broker host on each boot (so edits to it reach existing
- * sandboxes). Without a config of yours, sandboxes get LazyVim's starter. It is also the editor
+ * sandboxes). Without a config of yours, sandboxes get LazyVim's starter, which the image has with its plugins. It is also the editor
  * pane of the first-boot terminal layout.
  */
 import { spawnSync } from "node:child_process"
@@ -54,6 +54,19 @@ export const lazyvim = (options: LazyvimOptions = {}): SandboxPlugin => {
             " && for n in nvim vim vi; do ln -sf /opt/nvim/bin/nvim /usr/local/bin/$n; done",
           `RUN curl -fsSL https://github.com/jesseduffield/lazygit/releases/download/v${lazygitVersion}/lazygit_${lazygitVersion}_linux_${ARCH}.tar.gz | tar -xz -C /usr/local/bin lazygit` +
             " && ln -sf /usr/local/bin/lazygit /usr/local/bin/lg",
+        ],
+      },
+      {
+        // The starter and its plugins (some 70 MB), which each new sandbox fetched for itself while
+        // its first nvim waited: 5 to 24 s, measured 2026-12-25. A person's own config takes the
+        // starter's place at boot and finds the plugins it shares with it there. An image is made
+        // without them when they can't be fetched: the boot then does it, as for one without this.
+        id: "lazyvim-starter", order: 51,
+        commands: [
+          "RUN export HOME=/root; [ -e /root/.config/nvim ] || { mkdir -p /root/.config" +
+            " && git clone -q --depth 1 https://github.com/LazyVim/starter /root/.config/nvim && rm -rf /root/.config/nvim/.git" +
+            ' && timeout 300 nvim --headless "+Lazy! install" +qa >/dev/null 2>&1 && [ -d /root/.local/share/nvim/lazy/LazyVim ]; }' +
+            " || rm -rf /root/.config/nvim /root/.local/share/nvim /root/.local/state/nvim",
         ],
       },
     ],
