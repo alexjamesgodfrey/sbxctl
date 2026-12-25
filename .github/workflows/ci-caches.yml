@@ -1,0 +1,60 @@
+# Makes on main what the checks of a pull request (test.yml) would each make again: the Nitro
+# guest's binaries and the image the plugin matrix boots in. A pull request reads main's cache, and
+# no other pull request's.
+name: ci-caches
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/plugins/**"
+      - "src/providers/**"
+      - "src/core/**"
+      - "test/matrix/**"
+      - "test/helpers/**"
+      - ".github/workflows/ci-caches.yml"
+  # A cache nobody read for a week is dropped.
+  schedule:
+    - cron: "17 5 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guest-bins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      # The same paths and key as in test.yml: GitHub finds a cache by both.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/sbx-daemons-verify-*/release/sbx-node-daemon
+            /tmp/sbx-nfs-verify-*/release/sbx-nfs
+          key: guest-bins-${{ runner.os }}-${{ hashFiles('src/providers/nitro/guest/*/Cargo.*', 'src/providers/nitro/guest/*/src/**') }}
+      - run: bun test/helpers/build-guest-bins.ts
+
+  matrix-boot-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      # The image the cells boot in, a minute to make. boot.ts calls it by what is in it, so one kept
+      # from other sources is used only when it is the same, and made again otherwise.
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/matrix-boot-image.tar
+          key: matrix-boot-${{ runner.os }}-${{ hashFiles('src/plugins/**', 'src/providers/**', 'src/core/**', 'test/matrix/**') }}
+          restore-keys: matrix-boot-${{ runner.os }}-
+      - run: if [ -f /tmp/matrix-boot-image.tar ]; then docker load -qi /tmp/matrix-boot-image.tar; fi
+      - run: bun test/matrix/run.ts --tier boot --only docker/bare
+      - run: docker save -o /tmp/matrix-boot-image.tar $(docker image ls sbx-matrix-boot --format '{{.Repository}}:{{.Tag}}' | head -1)
