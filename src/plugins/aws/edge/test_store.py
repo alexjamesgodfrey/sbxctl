@@ -309,6 +309,26 @@ class StoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.edge.secret_value("SBX_GH_TOKEN_ADA"), "from-env")
 
 
+class NoNames(unittest.TestCase):
+    def test_an_edge_that_intercepts_no_names_has_a_certificate_to_serve_with(self) -> None:
+        """It ended with an IndexError as it started (found 2026-12-25), and a sandbox whose boot
+        looked for it a moment later failed."""
+        with mock.patch.object(sys, "argv", ["edge"]):
+            edge = importlib.import_module("edge")
+        pem = edge.serialization
+        ca_key = edge.ec.generate_private_key(edge.ec.SECP256R1())
+        name = edge.x509.Name([edge.x509.NameAttribute(edge.NameOID.COMMON_NAME, "test CA")])
+        now = edge.dt.datetime.now(edge.dt.timezone.utc)
+        ca = (edge.x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(ca_key.public_key())
+              .serial_number(1).not_valid_before(now).not_valid_after(now + edge.dt.timedelta(days=1))
+              .sign(ca_key, edge.hashes.SHA256()))
+        key = ca_key.private_bytes(pem.Encoding.PEM, pem.PrivateFormat.PKCS8, pem.NoEncryption()).decode()
+        certs = edge.Certs(key, ca.public_bytes(pem.Encoding.PEM).decode())
+        for names, default in (([], "edge"), (["example.com"], "example.com")):
+            with mock.patch.object(edge, "INTERCEPT", names):
+                self.assertIs(certs.server_context(), certs.ctx[default])
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     unittest.main()
