@@ -330,6 +330,7 @@ export const makeTransport = (credentials: ExeCredentials): ExeTransport => {
       let printed = false
       const onStdout = options.onStdout
       const execOnce = async () => {
+        printed = false
         const ctlOpts = ctl
           ? (() => {
               mkdirSync(ctl.dir, { recursive: true, mode: 0o700 })
