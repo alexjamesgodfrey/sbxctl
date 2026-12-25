@@ -164,7 +164,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       }
       const slotCpuMilli = Math.round(request.cpu * 1000) + beside.cpuMilli
       const slotMemoryMiB = request.memoryMiB + beside.memoryMiB
-      const headroom = existingNodesHeadroom(snap.nodes, snap.pods, { arch, cpuMilli: slotCpuMilli, memoryMiB: slotMemoryMiB })
+      const headroom = existingNodesHeadroom(snap.nodes, snap.pods, { arch, cpuMilli: slotCpuMilli, memoryMiB: slotMemoryMiB, runtimeClass: config.runtimeClass })
       effectiveCount = Math.min(request.count, headroom.totalSlots, Math.max(0, config.reserve - held))
       if (effectiveCount === 0) {
         return { id: "", by: ownerLabel, slots: 0, ready: 0, expires, cpu: slotCpuMilli / 1000, memoryMiB: slotMemoryMiB, image, ...(request.warm ? { warm: true } : {}), ...(key ? { key } : {}) }

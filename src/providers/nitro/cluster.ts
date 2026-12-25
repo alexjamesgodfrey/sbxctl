@@ -778,6 +778,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
       ...(reserveKey ? { reserveKey } : {}),
       ...(config.reservePriorityClass ? { reservePriorityClass: config.reservePriorityClass } : {}),
+      runtimeClass: config.runtimeClass,
       ephemeralDisk: config.disk === "ephemeral",
       legacyDisk: false,
       standbyFilter: { imageHash: wantedImgHash, diskGiB: config.diskGiB, standbyCfgHash: RUNTIME_CFG_HASH, legacyStandbyCfgHash: LEGACY_STANDBY_CFG_HASH, timeoutSeconds: request.timeoutSeconds },
@@ -815,6 +816,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
           ...(reserveKey ? { reserveKey } : {}),
           ...(config.reservePriorityClass ? { reservePriorityClass: config.reservePriorityClass } : {}),
+          runtimeClass: config.runtimeClass,
           standbyCandidates: standbyPods
             .filter((item) => isReadyStandbyMatch(item, planReq, Date.now()))
             .map((item) => ({ name: String(item.metadata?.name ?? ""), ...(item.spec?.nodeName ? { nodeName: String(item.spec.nodeName) } : {}), createdAtMs: Date.parse(String(item.metadata?.creationTimestamp ?? "")) || 0 })),
@@ -1285,6 +1287,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       ...(reserveKey ? { reserveKey } : {}),
       ...(reserveOwner ? { reserveOwner } : {}),
       ...(config.reservePriorityClass ? { reservePriorityClass: config.reservePriorityClass } : {}),
+      runtimeClass: config.runtimeClass,
       ephemeralDisk: config.disk === "ephemeral",
       legacyDisk: Boolean(legacyDisk),
       standbyFilter: { imageHash: wantedImgHash, diskGiB: config.diskGiB, standbyCfgHash: RUNTIME_CFG_HASH, legacyStandbyCfgHash: LEGACY_STANDBY_CFG_HASH, timeoutSeconds: request.timeoutSeconds },
@@ -1385,6 +1388,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
       ...(reserveKey ? { reserveKey } : {}),
       ...(config.reservePriorityClass ? { reservePriorityClass: config.reservePriorityClass } : {}),
+      runtimeClass: config.runtimeClass,
       standbyCandidates: readyStandby.map(toCandidate),
       ...(readyHolds.length ? { holdCandidates: readyHolds.map(toCandidate) } : {}),
     }
