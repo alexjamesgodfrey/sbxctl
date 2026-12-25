@@ -114,8 +114,9 @@ export const DEFAULTS: Record<string, Section> = {
   access: { people: [] },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
-  // Modal workspace for people.
-  modal: { profile: "", secret: "", workspace: "", environment: "dev", app: "sbx" },
+  // Modal workspace for people. cpu_reserved: how many of a sandbox's CPUs Modal keeps for it, and
+  // bills while it is awake whether used or not; the rest it uses when it needs them. 0: all of them.
+  modal: { profile: "", secret: "", workspace: "", environment: "dev", app: "sbx", cpu_reserved: 0 },
   // exe.dev as the sandbox provider. A profile with both [modal] and [exe] says which with
   // `provider = "modal"` or `provider = "exe"` next to its sections. Credentials: ssh_key, a
   // private key file whose public half is registered with the exe.dev account; or secret, a
@@ -949,12 +950,13 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
 
   const build = {
     modal: () =>
-      modal({
+      checked("[modal]", () => modal({
         ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
         ...(m.workspace ? { workspace: m.workspace } : {}),
         environment: m.environment,
         app: m.app,
-      }),
+        ...(m.cpu_reserved ? { cpuReserved: m.cpu_reserved } : {}),
+      })),
     exe: () =>
       checked("[exe]", () =>
         exe({
