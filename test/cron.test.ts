@@ -127,6 +127,34 @@ describe("what a cron is handed", () => {
   })
 })
 
+describe("a profile's own job", () => {
+  test("is in what `sbx wake` and `sbx cron status` say is scheduled, though no sandbox has a schedule", async () => {
+    const world = join(TMP, "own-job")
+    mkdirSync(join(world, "config"), { recursive: true })
+    writeFileSync(
+      join(world, "config", "sbxctl.config.ts"),
+      `import { defineConfig, dockerLocal, start } from "${join(import.meta.dir, "../src/index.ts")}"
+export default defineConfig({ defaultProfile: "plain", profiles: {
+  plain: { provider: dockerLocal() },
+  jobs: { provider: dockerLocal(), plugins: [start({ command: "true" })], schedule: { cron: "0 3 * * *", tz: "UTC", owner: "ana" } },
+} })`,
+    )
+    const sbx = async (...args: string[]) => {
+      const run = Bun.spawn(["bun", join(import.meta.dir, "../src/cli.ts"), ...args], { env: { ...process.env, SBX_CONFIG_DIR: join(world, "config"), SBX_STATE_DIR: join(world, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx" }, stdout: "pipe", stderr: "pipe" })
+      const [out, err] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text()])
+      expect(`${await run.exited} ${err}`).toStartWith("0 ")
+      return out
+    }
+    const [list, text, own, none] = await Promise.all([sbx("wake", "--json"), sbx("wake"), sbx("cron", "status", "-p", "jobs", "--json"), sbx("cron", "status", "-p", "plain", "--json")])
+    const job = { cron: "0 3 * * *", tz: "UTC", owner: "ana", next: expect.stringMatching(/T03:00:00/) }
+    expect(JSON.parse(list)).toMatchObject({ wakes: [], schedules: [{ profile: "jobs", ...job }], profiles: [{ profile: "jobs", acting: false }] })
+    expect(text).toContain("`sbx wake --run -p jobs`")
+    expect(text).not.toContain("no sandbox wakes")
+    expect(JSON.parse(own)).toMatchObject({ scheduled: 0, schedule: job })
+    expect(JSON.parse(none).schedule).toBeNull()
+  }, 60_000)
+})
+
 describe("the Modal cron", () => {
   /** A `modal` that keeps its arguments and what `deploy` was pointed at, and answers `app list`. */
   const fakeModal = (apps: string) => {

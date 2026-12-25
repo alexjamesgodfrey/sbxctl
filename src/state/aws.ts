@@ -9,6 +9,7 @@
  */
 import { AwsExportError, exportAwsCredentials, invalidateAwsCredentials, readAwsCaBundle, signAwsRequest } from "../core/aws-sigv4.ts"
 import type { RunResult } from "../core/host.ts"
+import { oneAtATime } from "../core/one-at-a-time.ts"
 import { MAYBE_WRITTEN, type StateProvider } from "../core/state-provider.ts"
 import { within } from "../core/within.ts"
 import { signIn as signInHelp } from "../secrets/aws.ts"
@@ -36,7 +37,19 @@ export interface AwsStateOverrides {
   readonly now?: () => Date
   /** How long one call may take. */
   readonly timeoutMs?: number
+  /** Where reads of a whole table are shared: by default with all in this process that reach it with the real calls. */
+  readonly reads?: Map<string, () => Promise<ReadonlyArray<StateEntry>>>
 }
+
+type StateEntry = { readonly key: string; readonly value: string }
+
+/**
+ * Reads of a whole table, by table and sign-in. A control plane has a provider for each profile and
+ * most keep their sandboxes in one table, which DynamoDB bills by what is read: every minute's
+ * scheduled wakes read all of it, a few times for each profile. Those that ask at the same time
+ * share a read, which always begins after they asked, so that it has every write made before.
+ */
+const wholeReads: NonNullable<AwsStateOverrides["reads"]> = new Map()
 
 /** How long one call to DynamoDB may take: it answers in milliseconds, or something is wrong between. */
 const CALL_MS = 4_000
@@ -176,28 +189,38 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
       throw said(cause)
     }
   }
+  const scan = async (prefix: string): Promise<ReadonlyArray<StateEntry>> => {
+    const found: StateEntry[] = []
+    let start: Record<string, unknown> | undefined
+    do {
+      const page = await call<{ Items?: Array<Record<string, { S?: string }>>; LastEvaluatedKey?: Record<string, unknown> }>("Scan", {
+        TableName: table,
+        ConsistentRead: true,
+        ...(prefix ? { FilterExpression: "begins_with(k, :p)", ExpressionAttributeValues: { ":p": { S: prefix } } } : {}),
+        ...(start ? { ExclusiveStartKey: start } : {}),
+      })
+      for (const item of page.Items ?? []) if (typeof item.k?.S === "string" && typeof item.v?.S === "string") found.push({ key: item.k.S, value: item.v.S })
+      start = page.LastEvaluatedKey
+    } while (start)
+    return found
+  }
+  // One with stand-ins of its own shares nothing, unless told where.
+  const reads = overrides.reads ?? (overrides.fetch || overrides.run || overrides.now || overrides.timeoutMs !== undefined ? undefined : wholeReads)
+  const whole = (): Promise<ReadonlyArray<StateEntry>> => {
+    if (!reads) return scan("")
+    const id = JSON.stringify([options.profile ?? "", region, table])
+    let shared = reads.get(id)
+    if (!shared) reads.set(id, (shared = oneAtATime(() => scan(""))))
+    return shared()
+  }
   const itemKey = (key: string) => ({ k: { S: key } })
 
   return {
     kind: "state",
     name: "aws",
     description,
-    list: (prefix) =>
-      use(async () => {
-        const found: Array<{ key: string; value: string }> = []
-        let start: Record<string, unknown> | undefined
-        do {
-          const page = await call<{ Items?: Array<Record<string, { S?: string }>>; LastEvaluatedKey?: Record<string, unknown> }>("Scan", {
-            TableName: table,
-            ConsistentRead: true,
-            ...(prefix ? { FilterExpression: "begins_with(k, :p)", ExpressionAttributeValues: { ":p": { S: prefix } } } : {}),
-            ...(start ? { ExclusiveStartKey: start } : {}),
-          })
-          for (const item of page.Items ?? []) if (typeof item.k?.S === "string" && typeof item.v?.S === "string") found.push({ key: item.k.S, value: item.v.S })
-          start = page.LastEvaluatedKey
-        } while (start)
-        return found
-      }),
+    // Each gets a list of its own: the read may be shared.
+    list: (prefix) => use(async () => [...(await (prefix ? scan(prefix) : whole()))]),
     get: (key) =>
       use(async () => {
         const out = await call<{ Item?: Record<string, { S?: string }> }>("GetItem", { TableName: table, Key: itemKey(key), ConsistentRead: true })

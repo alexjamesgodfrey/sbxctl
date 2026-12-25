@@ -32,7 +32,16 @@ export interface ModalOptions {
   readonly environment?: string
   /** The Modal app that instances (Modal Sandboxes) are created in. Identity policies name it, so change it with care. */
   readonly app?: string
+  /** How many of a sandbox's CPUs are kept for it, and billed all the time it is awake; the rest it uses when it needs them. Default: all. */
+  readonly cpuReserved?: number
 }
+
+/** How far over its reserved CPUs Modal lets a sandbox go when it is given no limit. */
+const MODAL_BURST_CPUS = 16
+
+/** The CPUs asked of Modal: with fewer reserved than a sandbox has, the most it may use stays what it was. */
+export const modalCpu = (cpu: number, reserved: number | undefined, runtime?: string): { readonly cpu: number; readonly cpuLimit?: number } =>
+  !reserved || reserved >= cpu || runtime === "vm" ? { cpu } : { cpu: reserved, cpuLimit: cpu + MODAL_BURST_CPUS }
 
 /**
  * The end of a sandbox's outbound routes. Held to a list: the listed domains as TLS on port 443,
@@ -195,6 +204,10 @@ export const keptImageIds = (place: string, directory = join(STATE_DIR, "modal")
 }
 
 export const modal = (options: ModalOptions): ProviderDefinition => {
+  const reserved = options.cpuReserved
+  if (reserved !== undefined && !(typeof reserved === "number" && Number.isFinite(reserved) && reserved >= 0)) {
+    throw new Error(`cpu_reserved is how many of a sandbox's CPUs Modal keeps for it, like 1 or 0.5 (0: all of them), not ${JSON.stringify(reserved)}`)
+  }
   const environment = options.environment ?? "dev"
   const appName = options.app ?? "sbx"
   const secret: SecretRef | undefined =
@@ -582,7 +595,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 command: [...request.command],
                 name: held ? `${request.name}-${randomBytes(3).toString("hex")}` : request.name,
                 env: { ...spec.env },
-                cpu: request.cpu,
+                ...modalCpu(request.cpu, options.cpuReserved, spec.runtime),
                 memoryMiB: request.memoryMiB,
                 timeoutMs: request.timeoutSeconds * 1000,
                 ...(request.region ? { regions: [request.region] } : {}),
