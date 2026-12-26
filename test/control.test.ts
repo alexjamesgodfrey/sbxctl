@@ -274,6 +274,42 @@ const refused = async (work: Promise<unknown>) => {
 
 beforeEach(() => world.reset())
 
+// ---------------------------------------------------------------- how large a request may be
+
+describe("a request that is too large", () => {
+  /** What a raw request is answered, to the end of its connection. */
+  const raw = (head: string, body?: { readonly chunk: Buffer; readonly times: number }) =>
+    new Promise<string>((done) => {
+      const socket = tcpConnect(mine.server.port!, "127.0.0.1")
+      let got = ""
+      socket.on("data", (data) => (got += data))
+      socket.on("error", () => undefined)
+      socket.on("close", () => done(got))
+      socket.write(`${head}Host: 127.0.0.1\r\n\r\n`)
+      let left = body?.times ?? 0
+      const pump = () => {
+        while (left-- > 0 && !socket.destroyed) if (!socket.write(body!.chunk)) return void socket.once("drain", pump)
+      }
+      pump()
+    })
+
+  test("is refused as before, wherever it is not a sandbox's address, before it is there", async () => {
+    for (const path of ["/v1/run", "/v1/call", "/v1/claim", "/v1/hooks/none", "/mcp", "/nothing"]) {
+      const answer = await raw(`POST ${path} HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: ${200 * 1024 ** 2}\r\n`)
+      // Signing in the first admin asks who it is first.
+      expect(answer, path).toStartWith(path === "/v1/claim" ? "HTTP/1.1 401" : "HTTP/1.1 413")
+      expect(answer.toLowerCase(), path).toContain("connection: close")
+    }
+  })
+
+  test("without a length, is refused once more came than may be held", async () => {
+    const size = 1024 ** 2
+    const chunk = Buffer.concat([Buffer.from(`${size.toString(16)}\r\n`), Buffer.alloc(size, 32), Buffer.from("\r\n")])
+    const answer = await raw("POST /v1/run HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n", { chunk, times: 140 })
+    expect(answer).toStartWith("HTTP/1.1 413")
+  }, 20_000)
+})
+
 // ---------------------------------------------------------------- the table
 
 describe("the command table", () => {

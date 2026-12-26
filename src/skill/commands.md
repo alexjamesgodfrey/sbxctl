@@ -178,7 +178,8 @@ of the profile's people: never turn it on, or add `enter` to a port, unless the 
 wants to know who opened it reads the header `X-Sbx-User`, JSON `{"person", "email"}`, on every
 provider; the provider's identity headers do not reach it. Port 9933 in the sandbox is the gateway's:
 no app may publish it. A gateway error page that says the app is not running means nothing listens on
-that port in the sandbox: start the app, don't change the gateway.
+that port in the sandbox: start the app, don't change the gateway. An upload to an app may be up to 5 GB;
+128 MB on the nitro provider and on a public profile, where nobody signs in. Above that: 413.
 
 With `gateway.hosts = "subdomain"` a port is at `https://<port>.<sandbox>.<domain>` instead, and a port
 with `wildcard = true` also at `<label>.<port>.<sandbox>.<domain>` (one label, no more). A profile with
