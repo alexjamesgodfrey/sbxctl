@@ -340,6 +340,13 @@ describe("the ssh plugin", () => {
     expect(step.script).not.toContain("ssh-work-shared")
   })
 
+  test("sshd takes many commands that start at once, and still asks each for a key", async () => {
+    const guest = (await ssh().guest!(context())) as GuestContribution
+    const boot = guest.steps!.find((s) => s.name === "ssh")!.script
+    expect(boot).toContain("MaxStartups 200\nMaxSessions 100\n")
+    expect(boot).toContain("PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nAllowGroups sbx\n")
+  })
+
   test("a port taken on this machine is forwarded from another one, and said so", async () => {
     const taken = await busy()
     try {
