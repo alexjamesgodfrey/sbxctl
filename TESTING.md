@@ -542,7 +542,7 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
   sandbox who is not in the `sbx` group gets `source` saying why it can't reach the control plane.
   With PostgreSQL: `docker run -d --rm -e POSTGRES_PASSWORD=x -p 127.0.0.1:55432:5432 postgres:17`,
   `SBX_SESSIONS_DATABASE_URL=postgres://postgres:x@127.0.0.1:55432/postgres` for `sbx serve`, and
-  `SBX_TEST_POSTGRES_URL` set the same for `bun test test/session-stores.test.ts`.
+  `SBX_TEST_POSTGRES_URL` set the same for `bun test test/session-stores.test.ts test/session-grams.test.ts`.
 - **Antigravity** (on unless `[antigravity] enabled = false`): the first `sbx up` of a new sandbox ends with
   `Antigravity is installed but not signed in…`, and T3 has no "Hello from Antigravity" thread.
   `sbx run t1 -- 'agy --version'` prints a version, and

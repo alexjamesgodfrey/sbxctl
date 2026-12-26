@@ -228,10 +228,11 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
     if (second === "push") {
       const { values } = strict(rest, { json: { type: "boolean" } })
       if (values.help) return console.log(usage()), 0
-      const done = await sessionsPush((line) => console.error(line))
+      const done = await sessionsPush((line) => console.error(line), { retry: true })
       if (values.json) print(done)
-      else console.error(done.sent ? `stored ${done.sent} session(s) (${done.skipped} unchanged)` : "nothing new to store")
-      return 0
+      else if (done.sent || !done.warnings.length) console.error(done.sent ? `stored ${done.sent} session(s) (${done.skipped} unchanged)` : "nothing new to store")
+      for (const warning of done.warnings) console.error(`sbx: ${warning}`)
+      return done.warnings.length ? 1 : 0
     }
     if (second === "receive") {
       // What the sbx that woke a sandbox without a control plane hands it (plugins/sessions).

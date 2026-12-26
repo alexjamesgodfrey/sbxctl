@@ -121,6 +121,78 @@ for (const [kind, make] of kinds) {
   })
 }
 
+describe("a search of the knowledge store over a network", () => {
+  const target = { profile: "work", sandbox: "api", person: "ana", repo: "acme/app" }
+  /** `sizes.length` sessions, s0 the newest, in a store whose transcripts `answer` can stand in for; what was asked of it is counted. */
+  const world = async (sizes: ReadonlyArray<number>, answer: (id: string, read: () => Promise<string | null>, now: number) => Promise<string | null> = async (_, read) => (await Bun.sleep(2), read())) => {
+    const base = localStore({ path: dir() })
+    await knowledgeSessions(base).put(target, sizes.map((size, i) => ({ harness: "claude", id: `s${i}`, title: `t${i}`, updatedAt: new Date(Date.UTC(2026, 11, 1) - i * 60_000).toISOString(), transcript: `needle ${i} `.padEnd(size, ".") })))
+    const seen = { asked: [] as string[], now: 0, most: 0, chars: 0, mostChars: 0 }
+    const get = async (key: string) => {
+      const id = /claude\/(s\d+)\/transcript/.exec(key)?.[1]
+      if (!id) return base.get(key)
+      const size = sizes[Number(id.slice(1))]!
+      seen.asked.push(id)
+      seen.most = Math.max(seen.most, ++seen.now)
+      seen.mostChars = Math.max(seen.mostChars, (seen.chars += size))
+      try {
+        return await answer(id, () => base.get(key), seen.now)
+      } finally {
+        seen.now--
+        seen.chars -= size
+      }
+    }
+    return { seen, search: (query = "needle") => knowledgeSessions({ ...base, get }).search(query, { profile: "work", limit: 1000 }) }
+  }
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `s${i}`)
+
+  test("reads 16 transcripts at once, each one once, and answers in the same order whichever comes first", async () => {
+    const { seen, search } = await world(Array(50).fill(100), async (id, read) => (await Bun.sleep(Number(id.slice(1)) % 7), read()))
+    const found = await search()
+    expect(found.total).toBe(50)
+    expect(found.results.map((s) => s.id)).toEqual(ids(50))
+    expect(found.results.map((s) => s.snippet.slice(0, 9).trim())).toEqual(ids(50).map((_, i) => `needle ${i}`))
+    expect(seen.asked).toEqual(ids(50))
+    expect(seen.most).toBe(16)
+  })
+
+  test("holds no more than two of the longest transcripts", async () => {
+    const { seen, search } = await world([2_000_000, 2_000_000, 2_000_000, 1_500_000, 1_500_000, 1_500_000, 10, 10])
+    expect((await search()).results.map((s) => s.id)).toEqual(ids(8))
+    expect(seen.mostChars).toBe(4_000_000)
+  })
+
+  test("a transcript that can't be read fails the search with its own reason, the first in order", async () => {
+    const { search } = await world(Array(30).fill(100), async (id, read) => {
+      await Bun.sleep(id === "s5" ? 10 : 1)
+      if (id === "s5" || id === "s9") throw new Error(`no ${id}`)
+      return read()
+    })
+    await expect(search()).rejects.toThrow("no s5")
+  })
+
+  test("one that never answers holds up no failure that comes before it", async () => {
+    const { search } = await world(Array(30).fill(100), async (id, read) => {
+      if (id === "s6") return new Promise(() => {})
+      await Bun.sleep(1)
+      if (id === "s4") throw new Error("no s4")
+      return read()
+    })
+    await expect(search()).rejects.toThrow("no s4")
+  })
+
+  test("a store that refuses more than a few at once is read one by one from then on", async () => {
+    const { seen, search } = await world(Array(40).fill(100), async (_, read, now) => {
+      if (now > 3) throw new Error("too many at once")
+      await Bun.sleep(2)
+      return read()
+    })
+    expect((await search()).results.map((s) => s.id)).toEqual(ids(40))
+    // The 13 of the first 16 that were refused, once more.
+    expect(seen.asked.length).toBe(53)
+  })
+})
+
 describe("a list of stores", () => {
   test("each takes every session; a session counts as kept only where all have it; the one with an index answers", async () => {
     const knowledge = knowledgeSessions(localStore({ path: dir() }))
@@ -397,7 +469,7 @@ for (const s of JSON.parse(await Bun.file(${JSON.stringify(retryHarness)}).text(
       }
 
       const first = JSON.parse((await runPush()).stdout)
-      expect(first.warnings).toEqual(["the sql store did not take them: temporary outage"])
+      expect(first.warnings).toEqual(["claude retry-1: the sql store did not take them: temporary outage (tried again in 5 minutes)"])
       expect(calls).toBe(1)
 
       failSql = false
