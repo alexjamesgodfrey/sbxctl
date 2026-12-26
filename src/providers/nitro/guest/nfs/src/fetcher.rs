@@ -1,7 +1,7 @@
 //! Async HTTP Range + local-file chunk fetcher, URL refresh/failover registry,
 //! per-chunk singleflight deduplication, and byte-bounded LRU cache.
 
-use crate::rafs::{decompress_bytes_capped, BlockRef, CompAlgo, PrefetchSpan, MAX_CHUNK_UNCOMP_BYTES};
+use crate::rafs::{decompress_bytes_capped, BlockRef, ChunkPlan, CompAlgo, PrefetchSpan, RafsImage, MAX_CHUNK_UNCOMP_BYTES};
 use crate::toc::{extract_boot_and_meta, TailError, TocInfo, DEFAULT_TOC_HINT_BYTES};
 use lru::LruCache;
 use reqwest::header::RANGE;
@@ -13,8 +13,8 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::Duration;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 
 pub const DEFAULT_CACHE_MB: usize = 64;
 const MAX_HTTP_BODY: usize = 128 * 1024 * 1024;
@@ -390,6 +390,26 @@ impl LayerRegistry {
         Err(last_err)
     }
 
+    /// One try at the bytes `start..=end`, for read-ahead: from the layer's first URL, and only an answer
+    /// that is exactly that range. No refresh and no fallback: a reader that needs the bytes does those.
+    async fn fetch_range_once(&self, part: &str, start: u64, end: u64) -> Option<Vec<u8>> {
+        let url = self.get(part)?.url;
+        if url.is_empty() {
+            return None;
+        }
+        let cli = if is_cluster_local_http(&url) { &self.local_client } else { &self.client };
+        let resp = cli.get(&url).header(RANGE, format!("bytes={start}-{end}")).send().await.ok()?;
+        if resp.status().as_u16() != 206 {
+            return None;
+        }
+        let (s, e, _) = parse_content_range(resp.headers().get("content-range")?.to_str().ok()?).ok()?;
+        let len = usize::try_from(end - start + 1).ok()?;
+        if (s, e) != (start, end) {
+            return None;
+        }
+        read_body_capped(resp, len).await.ok().filter(|b| b.len() == len)
+    }
+
     pub async fn fetch_exact_range(&self, part: &str, offset: u64, len: usize) -> Result<Vec<u8>, String> {
         let cfg = self.get(part).ok_or_else(|| format!("layer {part:?} not registered"))?;
         if !cfg.local_file.is_empty() {
@@ -577,11 +597,158 @@ impl Drop for PendingInflightGuard {
     }
 }
 
+/// So much must be read in a row before anything is fetched ahead of the reader.
+pub(crate) const AHEAD_AFTER_BYTES: u64 = 256 * 1024;
+/// The most that is fetched ahead in a big file (its bytes), and in a tree of small ones (the pack's).
+const AHEAD_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const AHEAD_TREE_BYTES: u64 = 1024 * 1024;
+/// How many reads in a row are followed at once: with these all that is ahead of its readers fits in the
+/// block cache.
+const AHEAD_FILES: usize = 4;
+const AHEAD_TREES: usize = 6;
+/// What one GET of the read-ahead asks for, at most, and how many there are at once.
+const AHEAD_GET_BYTES: u64 = 1024 * 1024;
+const AHEAD_GETS: usize = 8;
+/// A GET of the read-ahead ends after this, long before a reader's own would (25 s): whoever waits for
+/// one that hangs then fetches its block by itself.
+const AHEAD_TIMEOUT: Duration = Duration::from_secs(3);
+/// One slower than this halves what is fetched ahead.
+const AHEAD_SLOW: Duration = Duration::from_secs(1);
+/// After one that failed nothing is fetched ahead for this long.
+const AHEAD_PAUSE: Duration = Duration::from_secs(10);
+
+/// Bytes read in a row: of one file, or of the pack.
+struct Run {
+    of: (u32, u64),
+    /// Where they end, and how many they are.
+    next: u64,
+    bytes: u64,
+    /// Up to where the read-ahead has fetched.
+    ahead: u64,
+}
+
+impl Run {
+    fn new(of: (u32, u64), off: u64) -> Self {
+        Self { of, next: off, bytes: 0, ahead: 0 }
+    }
+
+    /// Whether the bytes `off..end` go on from here. Two reads sent at once arrive in either order.
+    fn goes_on_with(&self, off: u64, end: u64) -> bool {
+        let len = end - off;
+        off <= self.next.saturating_add(len) && end.saturating_add(2 * len) >= self.next
+    }
+}
+
+/// Which reads go on from one another, and how far ahead of them to fetch.
+pub(crate) struct ReadAhead {
+    /// The latest at the end.
+    runs: Vec<Run>,
+    max_runs: usize,
+    /// Several runs in one thing are told apart by where they are; otherwise a jump ends its run.
+    many: bool,
+    max_bytes: u64,
+    /// `max_bytes`, or less while the line is slow.
+    bytes: u64,
+    paused_until: Option<Instant>,
+}
+
+impl ReadAhead {
+    pub(crate) fn in_files() -> Self {
+        Self { runs: Vec::new(), max_runs: AHEAD_FILES, many: false, max_bytes: AHEAD_FILE_BYTES, bytes: AHEAD_FILE_BYTES, paused_until: None }
+    }
+
+    pub(crate) fn in_trees() -> Self {
+        Self { runs: Vec::new(), max_runs: AHEAD_TREES, many: true, max_bytes: AHEAD_TREE_BYTES, bytes: AHEAD_TREE_BYTES, paused_until: None }
+    }
+
+    /// Note a read of the bytes `off..end` of something `size` long. Gives the part of it to fetch now, if
+    /// any: never more than was read in a row before, and nothing for a read that goes on from no other.
+    pub(crate) fn on_read(&mut self, of: (u32, u64), off: u64, end: u64, size: u64, now: Instant) -> Option<(u64, u64)> {
+        let mut run = match self.runs.iter().position(|r| r.of == of && (!self.many || r.goes_on_with(off, end))) {
+            Some(i) => self.runs.remove(i),
+            None => {
+                if self.runs.len() >= self.max_runs {
+                    self.runs.remove(0);
+                }
+                Run::new(of, off)
+            }
+        };
+        if !run.goes_on_with(off, end) {
+            run = Run::new(of, off);
+        }
+        if end > run.next {
+            run.bytes += end - run.next;
+            run.next = end;
+        }
+        let want = self.wanted(&run, size, now);
+        if let Some((_, to)) = want {
+            run.ahead = to;
+        }
+        self.runs.push(run);
+        want
+    }
+
+    /// The run that was told to fetch up to `to` got no further than `from`.
+    fn not_fetched(&mut self, of: (u32, u64), to: u64, from: u64) {
+        if let Some(run) = self.runs.iter_mut().find(|r| r.of == of && r.ahead == to) {
+            run.ahead = from.min(to);
+        }
+    }
+
+    fn is_paused(&self, now: Instant) -> bool {
+        self.paused_until.is_some_and(|t| now < t)
+    }
+
+    fn wanted(&self, run: &Run, size: u64, now: Instant) -> Option<(u64, u64)> {
+        if run.bytes < AHEAD_AFTER_BYTES || self.is_paused(now) {
+            return None;
+        }
+        let window = run.bytes.min(self.bytes);
+        let (from, to) = (run.ahead.max(run.next), run.next.saturating_add(window).min(size));
+        // Not a little with each read: half of it at a time, or what is left.
+        let worth = to > from && (to - from >= (window / 2).min(AHEAD_GET_BYTES) || to == size);
+        worth.then_some((from, to))
+    }
+
+    pub(crate) fn on_fetched(&mut self, ok: bool, took: Duration, now: Instant) {
+        if !ok {
+            self.bytes = AHEAD_AFTER_BYTES;
+            self.paused_until = Some(now + AHEAD_PAUSE);
+        } else if took > AHEAD_SLOW {
+            self.bytes = (self.bytes / 2).max(AHEAD_AFTER_BYTES);
+        } else {
+            self.bytes = (self.bytes * 2).min(self.max_bytes);
+        }
+    }
+}
+
+/// Neighbouring blocks as one span each, so that one GET brings them.
+pub(crate) fn join_blocks(mut blocks: Vec<BlockRef>) -> Vec<PrefetchSpan> {
+    blocks.retain(|b| b.fetch_size > 0 && u64::from(b.fetch_size) <= AHEAD_GET_BYTES);
+    blocks.sort_by_key(|b| (b.blob_index, b.fetch_offset));
+    blocks.dedup_by_key(|b| (b.blob_index, b.fetch_offset));
+    let mut spans: Vec<PrefetchSpan> = Vec::new();
+    for b in blocks {
+        let end = b.fetch_offset + u64::from(b.fetch_size) - 1;
+        match spans.last_mut() {
+            Some(s) if s.end + 1 == b.fetch_offset && s.blocks[0].blob_index == b.blob_index && end - s.start < AHEAD_GET_BYTES => {
+                s.end = end;
+                s.blocks.push(b);
+            }
+            _ => spans.push(PrefetchSpan { start: b.fetch_offset, end, blocks: vec![b] }),
+        }
+    }
+    spans
+}
+
 #[derive(Clone)]
 pub struct ChunkFetcher {
     registry: LayerRegistry,
     cache: Arc<StdMutex<ByteLru>>,
     inflight: Arc<StdMutex<HashMap<CacheKey, InflightWaiter>>>,
+    /// Of files, and of trees.
+    ahead: Option<[Arc<StdMutex<ReadAhead>>; 2]>,
+    ahead_gets: Arc<Semaphore>,
 }
 
 impl ChunkFetcher {
@@ -590,7 +757,15 @@ impl ChunkFetcher {
             registry,
             cache: Arc::new(StdMutex::new(ByteLru::new(cache_mb * 1024 * 1024))),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
+            ahead: prefetch_enabled().then(|| [ReadAhead::in_files(), ReadAhead::in_trees()].map(|a| Arc::new(StdMutex::new(a)))),
+            ahead_gets: Arc::new(Semaphore::new(AHEAD_GETS)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_read_ahead(mut self) -> Self {
+        self.ahead = None;
+        self
     }
 
     fn decode_and_cache(&self, key: CacheKey, raw: Vec<u8>, blk: &BlockRef) -> Result<Arc<Vec<u8>>, String> {
@@ -651,6 +826,91 @@ impl ChunkFetcher {
         res
     }
 
+    /// The blocks that are neither here nor on their way, taken so that readers wait for them.
+    fn claim(&self, layer_id: u32, blocks: Vec<BlockRef>) -> (PendingInflightGuard, Vec<(CacheKey, BlockRef)>) {
+        let mut guard = PendingInflightGuard { inflight: self.inflight.clone(), pending: Vec::new() };
+        let mut active = Vec::new();
+        let cache = self.cache.lock().unwrap();
+        let mut inf = self.inflight.lock().unwrap();
+        for blk in blocks {
+            let key = CacheKey { layer_id, blob_idx: blk.blob_index, fetch_offset: blk.fetch_offset };
+            if cache.map.contains(&key) || inf.contains_key(&key) {
+                continue;
+            }
+            let (tx, rx) = watch::channel(None);
+            inf.insert(key, rx);
+            guard.pending.push((key, tx));
+            active.push((key, blk));
+        }
+        (guard, active)
+    }
+
+    /// Note a read of a file, and fetch what comes next when it goes on from the ones before: the next
+    /// blocks of a big file, and for small ones those that follow in the pack, where files lie in the
+    /// order of their paths. A block that could not be fetched ahead is one its reader fetches by itself,
+    /// as if there were no read-ahead.
+    pub fn read_ahead(&self, layer_id: u32, part: &str, img: &RafsImage, nid: u64, off: u64, plans: &[ChunkPlan]) {
+        let Some([files, trees]) = &self.ahead else { return };
+        let (Some(first), Some(last)) = (plans.first().map(|p| p.block), plans.last().map(|p| p.block)) else { return };
+        let Ok(size) = img.inode_meta(nid).map(|m| m.size) else { return };
+        let now = Instant::now();
+        // Where the blocks of a file are in it; those of a tree go by their place in the pack.
+        let mut places: Vec<(u64, u64)> = Vec::new();
+        let (ahead, of, to, blocks) = if size > AHEAD_AFTER_BYTES {
+            let of = (layer_id, nid);
+            let end = off + plans.iter().map(|p| p.slice_len as u64).sum::<u64>();
+            let Some((from, to)) = files.lock().unwrap().on_read(of, off, end, size, now) else { return };
+            let Ok((next, _)) = img.file_chunk_plans(nid, from, (to - from) as u32) else { return };
+            let mut at = from;
+            for p in &next {
+                places.push((p.block.fetch_offset, at));
+                at += p.slice_len as u64;
+            }
+            (files, of, to, next.into_iter().map(|p| p.block).collect())
+        } else {
+            // Small files share blocks, and these lie apart from the blocks of one file.
+            let shared = first.uncomp_chunk_len as u64 > size;
+            let of = (layer_id, u64::from(first.blob_index) << 1 | u64::from(shared));
+            let end = (last.fetch_offset + u64::from(last.fetch_size)).max(first.fetch_offset);
+            let Some(blob) = img.blobs.get(first.blob_index as usize) else { return };
+            let Some((from, to)) = trees.lock().unwrap().on_read(of, first.fetch_offset, end, blob.ci_offset, now) else { return };
+            (trees, of, to, img.blocks_between(first.blob_index, from, to).to_vec())
+        };
+        let place_of = |start: u64| places.iter().find(|p| p.0 == start).map_or(start, |p| p.1);
+        if self.registry.get(part).is_none_or(|c| !c.local_file.is_empty()) {
+            return;
+        }
+        for span in join_blocks(blocks) {
+            // Nothing waits for its turn: with all GETs busy this and what follows is left to the reader,
+            // whose next read asks again for what is still ahead of it by then.
+            let Ok(permit) = self.ahead_gets.clone().try_acquire_owned() else {
+                ahead.lock().unwrap().not_fetched(of, to, place_of(span.start));
+                return;
+            };
+            let (mut guard, active) = self.claim(layer_id, span.blocks);
+            let (Some(first), Some(last)) = (active.first(), active.last()) else { continue };
+            let (start, end) = (first.1.fetch_offset, last.1.fetch_offset + u64::from(last.1.fetch_size) - 1);
+            let (me, part, ahead) = (self.clone(), part.to_string(), ahead.clone());
+            tokio::spawn(async move {
+                let _permit = permit;
+                let t0 = Instant::now();
+                let body = tokio::time::timeout(AHEAD_TIMEOUT, me.registry.fetch_range_once(&part, start, end)).await.ok().flatten();
+                let mut ok = body.is_some();
+                for (key, blk) in active {
+                    let Some(body) = &body else { break };
+                    let rel = (blk.fetch_offset - start) as usize;
+                    let raw = body.get(rel..rel + blk.fetch_size as usize);
+                    match raw.and_then(|r| me.decode_and_cache(key, r.to_vec(), &blk).ok()) {
+                        Some(arc) => guard.resolve(&key, InflightOutcome::Ready(arc)),
+                        None => ok = false,
+                    }
+                }
+                ahead.lock().unwrap().on_fetched(ok, t0.elapsed(), Instant::now());
+                // What is still in the guard goes back to its readers.
+            });
+        }
+    }
+
     /// Fetch boot-hot coalesced spans asynchronously right after `/mount-stack`, registering
     /// uncached blocks in `inflight` so concurrent NFS READs share the transfer (and retry if needed).
     pub fn spawn_prefetch_spans(&self, layer_id: u32, part_name: String, spans: Vec<PrefetchSpan>) {
@@ -665,22 +925,7 @@ impl ChunkFetcher {
             let mut iter = spans.into_iter();
 
             let launch_span = |fetcher: ChunkFetcher, part_name: String, span: PrefetchSpan| async move {
-                let mut active: Vec<(CacheKey, BlockRef)> = Vec::new();
-                let mut guard = PendingInflightGuard { inflight: fetcher.inflight.clone(), pending: Vec::new() };
-                {
-                    let cache_guard = fetcher.cache.lock().unwrap();
-                    let mut inf = fetcher.inflight.lock().unwrap();
-                    for blk in span.blocks {
-                        let key = CacheKey { layer_id, blob_idx: blk.blob_index, fetch_offset: blk.fetch_offset };
-                        if cache_guard.map.contains(&key) || inf.contains_key(&key) {
-                            continue;
-                        }
-                        let (tx, rx) = watch::channel(None);
-                        inf.insert(key, rx);
-                        guard.pending.push((key, tx));
-                        active.push((key, blk));
-                    }
-                }
+                let (mut guard, active) = fetcher.claim(layer_id, span.blocks);
                 if active.is_empty() {
                     return (0usize, 0u64);
                 }
@@ -740,6 +985,11 @@ impl ChunkFetcher {
             ));
         });
     }
+}
+
+/// `SBX_NFS_PREFETCH=0` turns off all fetching of what nobody has asked for yet.
+pub fn prefetch_enabled() -> bool {
+    std::env::var("SBX_NFS_PREFETCH").as_deref() != Ok("0")
 }
 
 pub fn write_atomic(path: &str, data: &[u8], mode: Option<u32>) -> Result<(), String> {

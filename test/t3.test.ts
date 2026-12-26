@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite"
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { parseEnv } from "node:util"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
@@ -762,6 +762,217 @@ describe("[t3] app = false", () => {
       }
     } finally {
       rmSync(archiveDir, { recursive: true, force: true })
+    }
+  })
+})
+
+// What sleeping saves of T3's threads. The guest's script runs here under this machine's python3,
+// against a database with the tables it reads and a `t3` that prints threads from it as T3 does.
+describe.skipIf(!hasPython)("the transcripts a sleep saves", () => {
+  const FAKE = `#!/usr/bin/env python3
+import json, os, sqlite3, sys
+home = sys.argv[sys.argv.index("--base-dir") + 1]
+open(home + "/asked", "a").write(sys.argv[2] + " " + sys.argv[3] + "\\n")
+if os.path.exists(home + "/down"): sys.exit("t3 is down")
+db = sqlite3.connect(home + "/userdata/statev2.sqlite")
+P = "orchestration_v2_projection_"
+def state(i):
+    runs = [s for (s,) in db.execute(f"SELECT status FROM {P}runs WHERE thread_id = ? ORDER BY rowid", (i,))]
+    return runs[-1] if runs else "idle"
+if sys.argv[2] == "list":
+    print(json.dumps([{"threadId": i, "title": t, "status": state(i), "updatedAt": u} for i, t, u in db.execute(f"SELECT thread_id, title, updated_at FROM {P}threads WHERE deleted_at IS NULL")]))
+else:
+    i = sys.argv[3]
+    print(db.execute(f"SELECT title FROM {P}threads WHERE thread_id = ?", (i,)).fetchone()[0]); print(i, state(i))
+    if os.path.exists(home + "/during"): exec(open(home + "/during").read())
+    source = json.loads(db.execute(f"SELECT payload_json FROM {P}threads WHERE thread_id = ?", (i,)).fetchone()[0])["lineage"]["parentThreadId"]
+    for (p,) in db.execute(f"SELECT payload_json FROM {P}turn_items WHERE thread_id IN (?, ?) AND type LIKE '%_message' ORDER BY ordinal", (i, source)): print("\\n[user]\\n" + json.loads(p)["text"])
+    if os.path.exists(home + "/noisy"): print("a warning", file=sys.stderr)  # before the rest: python prints that when it ends
+`
+  let run = 0
+  const world = (threads = 3) => {
+    const home = join(TMP, `transcripts-${++run}`)
+    const bin = join(home, "bin")
+    mkdirSync(join(home, "userdata"), { recursive: true })
+    mkdirSync(bin)
+    writeFileSync(join(bin, "t3"), FAKE, { mode: 0o755 })
+    const db = new Database(join(home, "userdata/statev2.sqlite"))
+    db.exec(`PRAGMA journal_mode = WAL;
+      CREATE TABLE effect_sql_migrations (migration_id INTEGER);
+      INSERT INTO effect_sql_migrations VALUES (182);
+      CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, aggregate_kind TEXT, stream_id TEXT);
+      CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, updated_at TEXT, deleted_at TEXT, payload_json TEXT);
+      CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT, payload_json TEXT);
+      CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT);
+      CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT);
+      CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, streaming INTEGER, payload_json TEXT);
+      CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, node_id TEXT, parent_item_id TEXT, ordinal INTEGER, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT);`)
+    const add = (id: string, parent: string | null = null) => {
+      db.run("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, 'same time', NULL, ?)", [id, `title of ${id}`, JSON.stringify({ lineage: { parentThreadId: parent }, forkedFrom: null })])
+      db.run("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 'completed', '{}')", [`run-${id}`, id])
+      db.run("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, 0, '{}')", [`message-${id}`, id])
+      db.run("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, NULL, NULL, 1, 'user_message', 'completed', 'same time', ?)", [`item-${id}`, id, `run-${id}`, JSON.stringify({ text: `hello ${id} é漢😀` })])
+    }
+    for (let i = 0; i < threads; i++) add(`th-${i}`)
+    const name = `transcripts-${process.pid}-${run}`
+    const dir = join(STATE_DIR, "archive", name)
+    /** One sleep; what it asked `t3 thread show` for. `alter` stands for what goes wrong on the way. */
+    const slept = async (alter: (command: string, result: { code: number; stdout: string; stderr: string }) => { code: number; stdout: string; stderr: string } = (_c, r) => r) => {
+      rmSync(join(home, "asked"), { force: true })
+      const inst = {
+        exec: async (command: string) => {
+          const proc = Bun.spawn(["bash", "-c", command.replaceAll("/root/.t3", home)], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, stdout: "pipe", stderr: "pipe" })
+          const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
+          return alter(command, { code, stdout, stderr })
+        },
+      } as unknown as Instance
+      await t3().beforeSleep!({ ...ctx, sandbox: { ...ctx.sandbox, name } } as unknown as SandboxContext, inst)
+      return readFileSync(join(home, "asked"), "utf8").split("\n").filter((l) => l.startsWith("show ")).map((l) => l.slice(5)).sort()
+    }
+    const said = (id: string, text: string) => db.run("UPDATE orchestration_v2_projection_turn_items SET payload_json = ? WHERE turn_item_id = ?", [JSON.stringify({ text }), `item-${id}`])
+    const file = (id: string) => join(dir, `${id}.txt`)
+    return { home, db, add, dir, slept, said, file, read: (id: string) => readFileSync(file(id), "utf8"), done: () => { db.close(); rmSync(dir, { recursive: true, force: true }) } }
+  }
+  const ALL = ["th-0", "th-1", "th-2"]
+
+  test("a second sleep reads only the threads that changed, whatever their times say", async () => {
+    const w = world()
+    try {
+      expect(await w.slept()).toEqual(ALL)
+      expect(w.read("th-1")).toBe("title of th-1\nth-1 completed\n\n[user]\nhello th-1 é漢😀\n")
+      expect(await w.slept()).toEqual([])
+      w.said("th-1", "edited") // its updatedAt stays, and is the other threads' too
+      expect(await w.slept()).toEqual(["th-1"])
+      expect(w.read("th-1")).toContain("edited")
+      w.db.run("UPDATE orchestration_v2_projection_threads SET title = 'renamed', updated_at = '1999' WHERE thread_id = 'th-2'") // back in time
+      expect(await w.slept()).toEqual(["th-2"])
+      expect(w.read("th-2")).toContain("renamed")
+      w.db.run("DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = 'th-0'")
+      expect(await w.slept()).toEqual(["th-0"])
+      expect(w.read("th-0")).not.toContain("hello")
+      expect(await w.slept()).toEqual([])
+    } finally {
+      w.done()
+    }
+  })
+
+  test("one that runs, streams or is a fork is always read", async () => {
+    const w = world()
+    try {
+      w.add("fork", "th-2")
+      w.db.run("UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE thread_id = 'th-0'")
+      w.db.run("UPDATE orchestration_v2_projection_messages SET streaming = 1 WHERE thread_id = 'th-1'")
+      await w.slept()
+      expect(await w.slept()).toEqual(["fork", "th-0", "th-1"])
+      w.said("th-2", "said where the fork came from")
+      await w.slept()
+      expect(w.read("fork")).toContain("said where the fork came from")
+    } finally {
+      w.done()
+    }
+  })
+
+  test("one that changed while it was read is read again", async () => {
+    const w = world(1)
+    try {
+      writeFileSync(join(w.home, "during"), `db.execute(f"UPDATE {P}threads SET title = 'new title'"); db.commit()`)
+      await w.slept()
+      expect(w.read("th-0")).toContain("title of th-0") // printed before the change
+      rmSync(join(w.home, "during"))
+      expect(await w.slept()).toEqual(["th-0"])
+      expect(w.read("th-0")).toContain("new title")
+      // Changed before it was printed, and back again after: it is as it was, and what was saved is not.
+      w.db.run("INSERT INTO orchestration_events (aggregate_kind, stream_id) VALUES ('thread', 'th-0')")
+      const there = `db.execute(f"UPDATE {P}runs SET status = 'running'"); db.execute("INSERT INTO orchestration_events (aggregate_kind, stream_id) VALUES ('thread', 'th-0')"); db.commit(); print(state(i))`
+      writeFileSync(join(w.home, "during"), `${there}\ndb.execute(f"UPDATE {P}runs SET status = 'completed'"); db.commit()`)
+      await w.slept()
+      expect(w.read("th-0")).toContain("running")
+      rmSync(join(w.home, "during"))
+      expect(await w.slept()).toEqual(["th-0"])
+      expect(w.read("th-0")).not.toContain("running")
+    } finally {
+      w.done()
+    }
+  })
+
+  test("a saved file that is gone, empty, cut short or not ours is written again, and so is all when the record can't be used", async () => {
+    const w = world()
+    try {
+      await w.slept()
+      const whole = w.read("th-0")
+      for (const text of [null, "", whole.slice(0, -3), "something else"]) {
+        if (text === null) rmSync(w.file("th-0"))
+        else writeFileSync(w.file("th-0"), text)
+        expect(await w.slept()).toEqual(["th-0"])
+        expect(w.read("th-0")).toBe(whole)
+      }
+      const record = join(w.dir, ".saved.json")
+      const good = JSON.parse(readFileSync(record, "utf8"))
+      for (const text of [null, "", "{half", "null", JSON.stringify({ ...good, format: 0 }), JSON.stringify({ ...good, threads: null })]) {
+        if (text === null) rmSync(record)
+        else writeFileSync(record, text)
+        expect(await w.slept()).toEqual(ALL)
+      }
+      expect(await w.slept()).toEqual([])
+      w.db.run("INSERT INTO effect_sql_migrations VALUES (183)") // another T3, which may print them differently
+      expect(await w.slept()).toEqual(ALL)
+      writeFileSync(join(w.home, "bin/t3"), `${FAKE}# another release\n`)
+      expect(await w.slept()).toEqual(ALL)
+      expect(readdirSync(w.dir).filter((f) => f.endsWith(".tmp"))).toEqual([])
+    } finally {
+      w.done()
+    }
+  })
+
+  test("a database this doesn't know, or no python3: every thread is read, as ever", async () => {
+    const w = world()
+    try {
+      await w.slept()
+      const noPython = (command: string, r: { code: number; stdout: string; stderr: string }) => (command.startsWith("python3") ? { code: 127, stdout: "", stderr: "" } : r)
+      expect(await w.slept(noPython)).toEqual(ALL)
+      w.db.run("DROP TABLE orchestration_v2_projection_run_attempts")
+      w.said("th-0", "still saved")
+      expect(await w.slept()).toEqual(ALL)
+      expect(w.read("th-0")).toContain("still saved")
+    } finally {
+      w.done()
+    }
+  })
+
+  test("output that lost something on its way is asked for the way it always was, and not remembered", async () => {
+    const w = world(1)
+    try {
+      writeFileSync(join(w.home, "noisy"), "")
+      const lossy = (command: string, r: { code: number; stdout: string; stderr: string }) => (command.startsWith("python3") && command.includes("'show'") ? { ...r, stdout: r.stdout.slice(0, -20) } : r)
+      expect(await w.slept(lossy)).toEqual(["th-0", "th-0"])
+      expect(w.read("th-0")).toBe("a warning\ntitle of th-0\nth-0 completed\n\n[user]\nhello th-0 é漢😀\n")
+      expect(await w.slept()).toEqual(["th-0"])
+      expect(w.read("th-0")).toStartWith("a warning\n")
+    } finally {
+      w.done()
+    }
+  })
+
+  test("T3 down, or a sleep cut off in the middle: what was saved stays, and the next sleep makes it right", async () => {
+    const w = world()
+    try {
+      await w.slept()
+      const before = ALL.map(w.read)
+      writeFileSync(join(w.home, "down"), "")
+      expect(await w.slept()).toEqual([])
+      expect(ALL.map(w.read)).toEqual(before)
+      rmSync(join(w.home, "down"))
+      for (const id of ALL) w.said(id, `later ${id}`)
+      let shows = 0
+      await expect(w.slept((command, r) => {
+        if (command.includes("'show'") && ++shows === 2) throw new Error("the connection dropped")
+        return r
+      })).rejects.toThrow("the connection dropped")
+      expect(await w.slept()).toEqual(ALL)
+      for (const id of ALL) expect(w.read(id)).toContain(`later ${id}`)
+      expect(await w.slept()).toEqual([])
+    } finally {
+      w.done()
     }
   })
 })

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use time::macros::format_description;
@@ -12,13 +12,14 @@ use tokio_rustls::TlsAcceptor;
 use crate::common::http::{
     build_tls_client_config, connection_nominated_headers, copy_chunked, copy_exactly, dial_upstream,
     format_http_head, parse_and_validate_http_request, read_body_bytes, read_http_head_bytes,
-    read_non100_response_head, send_response, stream_parsed_http_response, BodyReadError, HttpHeaders,
+    read_non100_response_head, read_response_head_noting, send_response, stream_response_noting, BodyReadError, HttpHeaders,
     ParsedHttpRequest, UpstreamConn,
 };
 use crate::common::{ct_eq_str, log_line, sha256_hex};
 use crate::node_proxy::certs::peek_client_hello_sni;
 use crate::node_proxy::exchange::{placeholder_auth, placeholder_person, NotTheMaker, TokenSource, MAX_RETRY_BODY};
 use crate::node_proxy::config::{is_aws_host, is_valid_sni_host, NodeProxyConfig, HOP_BY_HOP_HEADERS, MAX_SIGV4_BUFFER};
+use crate::node_proxy::keep::{self, Kept};
 use crate::node_proxy::session::{EdgeConfig, NodeProxyState, ProxySession};
 use crate::node_proxy::aws_maker::{RoleError, NOT_YOUR_SANDBOX, VISITOR_AKID};
 use crate::node_proxy::sigv4::{extract_presigned_akid, parse_sigv4_authorization, sign_sigv4};
@@ -41,9 +42,29 @@ fn is_valid_aws_region_or_service(s: &str, max_len: usize) -> bool {
     !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// What x-amz-content-sha256 may say for the edge to sign the request again: the body's hash, or
+/// that the body is not signed. STREAMING-UNSIGNED-PAYLOAD-TRAILER is the latter with a checksum
+/// after the body, which goes on as it came: only the headers are signed.
 fn is_valid_payload_hash(s: &str) -> bool {
     let t = s.trim();
-    t == "UNSIGNED-PAYLOAD" || (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+    matches!(t, "UNSIGNED-PAYLOAD" | "STREAMING-UNSIGNED-PAYLOAD-TRAILER") || (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// S3's other values (STREAMING-AWS4-HMAC-SHA256-PAYLOAD, the ECDSA one, and each with -TRAILER):
+/// every chunk of the body carries a signature made with the sandbox's placeholder key, on top of
+/// the one in Authorization, so signing the headers again is not enough.
+fn is_signed_in_chunks(s: &str) -> bool { s.trim().starts_with("STREAMING-AWS4-") }
+
+/// `100 Continue`, for a client that waits for it before it sends its body. Called right before a
+/// body is read and nowhere else, so that a request the edge refuses gets the refusal instead,
+/// and the client keeps its body. Not sent to HTTP/1.0, with no body to wait for, or when the body
+/// is already coming (RFC 9110, 10.1.1). Another expectation is passed over, as it always was.
+async fn send_continue<S: AsyncWrite + Unpin>(stream: &mut S, client_buf: &[u8], req: &ParsedHttpRequest) -> std::io::Result<()> {
+    let has_body = req.has_chunked || req.content_length.is_some_and(|n| n > 0);
+    let waits = req.header_all("Expect").iter().flat_map(|v| v.split(',')).any(|e| e.trim().eq_ignore_ascii_case("100-continue"));
+    if !waits || !has_body || req.is_http10 || !client_buf.is_empty() { return Ok(()); }
+    stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    stream.flush().await
 }
 
 fn parse_https_host_header(raw: Option<&str>) -> (Option<String>, bool) {
@@ -169,6 +190,7 @@ async fn apply_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             send_plain(stream, 503, "sbx edge: proxy buffer busy\n").await;
             return Some(Err(()));
         };
+        if send_continue(stream, client_buf, req).await.is_err() { return Some(Err(())); }
         let Ok(body) = read_body_bytes(stream, client_buf, req, MAX_RETRY_BODY, Duration::from_secs(60)).await else { return Some(Err(())) };
         out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Content-Length"));
         out_headers.push(("Content-Length".into(), body.len().to_string()));
@@ -271,7 +293,10 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let raw_ph = req.header_first("x-amz-content-sha256");
     if let Some(ph) = raw_ph {
-        if ph.starts_with("STREAMING-AWS4-HMAC-SHA256") { send_plain(stream, 501, "sbx edge: signed streaming uploads are not supported\n").await; return Err(()); }
+        if is_signed_in_chunks(ph) {
+            send_aws_err(stream, 501, "NotImplemented", "sbx edge: an upload signed chunk by chunk (x-amz-content-sha256: STREAMING-AWS4-...) cannot be signed again here: turn chunk signing off in the SDK (Java: chunkedEncodingEnabled(false)), so that it sends UNSIGNED-PAYLOAD, STREAMING-UNSIGNED-PAYLOAD-TRAILER or the body's SHA-256").await;
+            return Err(());
+        }
         if !is_valid_payload_hash(ph) { send_aws_err(stream, 400, "InvalidParameterValue", "invalid x-amz-content-sha256 header").await; return Err(()); }
     }
     let got = match (&edge.aws_maker, &edge.aws_creds) {
@@ -312,6 +337,7 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
                     return Err(());
                 }
             };
+            if send_continue(stream, client_buf, req).await.is_err() { return Err(()); }
             let body = match read_body_bytes(stream, client_buf, req, MAX_SIGV4_BUFFER, Duration::from_secs(60)).await {
                 Ok(b) => b,
                 Err(BodyReadError::PayloadTooLarge(_)) => { send_plain(stream, 413, "payload too large\n").await; return Err(()); }
@@ -344,14 +370,37 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(buffered_body)
 }
 
+/// The client's next request head, within 30 s. The kept connection goes when its time is up, and
+/// the client's waits on.
+async fn next_head<S: AsyncRead + Unpin>(stream: &mut S, client_buf: &mut Vec<u8>, kept: &mut Option<Kept>) -> Result<usize, String> {
+    let mut wait = Duration::from_secs(30);
+    if let Some(left) = kept.as_ref().map(Kept::time_left) {
+        if let Ok(head) = tokio::time::timeout(left, read_http_head_bytes(stream, client_buf, MAX_HEAD_BYTES, Some(wait))).await { return head; }
+        *kept = None;
+        wait -= left;
+    }
+    read_http_head_bytes(stream, client_buf, MAX_HEAD_BYTES, Some(wait)).await
+}
+
 async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, session: &Arc<ProxySession>, sni_host: &str, state: &Arc<NodeProxyState>, mode: MitmMode) {
     let label = if mode == MitmMode::Edge { "edge" } else { "egress" };
     let mut client_buf = Vec::with_capacity(4096);
+    // The connection to the origin, between two requests that may share it (keep.rs).
+    let mut kept: Option<Kept> = None;
+    let mut slot = None;
+    let mut served = false;
     loop {
-        let head_end = match read_http_head_bytes(stream, &mut client_buf, MAX_HEAD_BYTES, Some(Duration::from_secs(30))).await {
+        let head = tokio::select! {
+            head = next_head(stream, &mut client_buf, &mut kept) => head,
+            _ = session.wait_ended(), if served => break,
+        };
+        let head_end = match head {
             Ok(n) if n > 0 => n,
             _ => break,
         };
+        // Its session is no longer the one (updated, moved, ended): the connection ends, before
+        // anything of the request is done, and the client connects again, by the rules of now.
+        if served && !state.is_session_still_active(session) { break; }
         if !state.is_session_still_active(session) { send_plain(stream, 403, &format!("sbx {label}: session evicted\n")).await; break; }
         let req = match parse_and_validate_http_request(&client_buf[..head_end], false) {
             Ok(r) => { client_buf.drain(..head_end); r }
@@ -396,30 +445,76 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
             }
         }
         if buffered_body.is_none() && req.has_chunked { out_headers.push(("Transfer-Encoding".into(), "chunked".into())); }
-        out_headers.push(("Connection".into(), "close".into()));
 
-        let mut up = match open_upstream_for_host(&state.config, &host, &state.default_upstream_tls, &state.gateway_tls).await {
-            Ok(c) => c,
-            Err(e) => { log_line(LOG_P, &format!("{label} upstream error: {host} {e}")); send_plain(stream, 502, &format!("sbx {label}: upstream error: {e}\n")).await; break; }
+        let (body_len, left_over) = match &buffered_body {
+            Some((b, _)) => (Some(b.len() as u64), !client_buf.is_empty()),
+            None if req.has_chunked => (None, false),
+            None => { let n = req.content_length.unwrap_or(0); (Some(n), client_buf.len() as u64 > n) }
         };
+        let has_body = body_len != Some(0);
+        let who = keep::who(&host, &req, &out_headers);
+        let plain = keep::is_plain_request(&req, &out_headers, body_len, left_over);
+        let can_repeat = plain && req.method == "GET";
+        // Not after a body on a request that got a secret: an origin that does not read the body
+        // takes it for the start of the next request, which would hand it the next one's secret.
+        let mut keeps = plain && !(who.secret && has_body);
+        if keeps && slot.is_none() { slot = keep::slot(&state.keep_sem, &session.keep_sem); }
+        keeps &= slot.is_some();
+        if !keeps { out_headers.push(("Connection".into(), "close".into())); }
         let req_head = format_http_head(&format!("{} {} HTTP/1.1", req.method, req.target), &out_headers);
+
+        let mut answered = None;
+        let mut reused = kept.take().filter(|_| plain).and_then(|k| k.take(&who, can_repeat));
+        if let Some((up, opened)) = reused.take_if(|_| can_repeat) {
+            answered = keep::ask(up, &req_head, MAX_HEAD_BYTES, Duration::from_secs(300)).await.map(|a| (a, opened));
+        }
+        // A request that must not go twice, on a kept connection.
+        let mut once = false;
+        let (mut up, opened, asked) = match answered {
+            Some((a, opened)) => (a.up, opened, Some((a.up_buf, a.interim, a.head))),
+            None if reused.is_some() => { let (up, opened) = reused.take().unwrap(); once = true; (up, opened, None) }
+            None => match open_upstream_for_host(&state.config, &host, &state.default_upstream_tls, &state.gateway_tls).await {
+                Ok(c) => (c, Instant::now(), None),
+                Err(e) => { log_line(LOG_P, &format!("{label} upstream error: {host} {e}")); send_plain(stream, 502, &format!("sbx {label}: upstream error: {e}\n")).await; break; }
+            }
+        };
         let kept_body: Option<Vec<u8>> = retry.as_ref().and(buffered_body.as_ref().map(|(b, _)| b.clone()));
+        let (mut head_sent, mut trailers) = (false, false);
         let send_res = async {
+            if asked.is_some() { return Ok(()); }
             up.write_all(&req_head).await.map_err(|e| e.to_string())?;
             if let Some((body, _permit)) = buffered_body.take() {
                 if !body.is_empty() { up.write_all(&body).await.map_err(|e| e.to_string())?; }
                 up.flush().await.map_err(|e| e.to_string())
             } else {
                 up.flush().await.map_err(|e| e.to_string())?;
-                if req.has_chunked { copy_chunked(stream, &mut client_buf, &mut up, Some(Duration::from_secs(300))).await }
+                head_sent = true;
+                send_continue(stream, &client_buf, &req).await.map_err(|e| format!("client write error: {e}"))?;
+                if req.has_chunked { copy_chunked(stream, &mut client_buf, &mut up, Some(Duration::from_secs(300)), &mut trailers).await }
                 else if let Some(cl) = req.content_length { copy_exactly(stream, &mut client_buf, &mut up, cl, Some(Duration::from_secs(300))).await }
                 else { Ok(()) }
             }
         }.await;
+        let mut stays_open = keeps;
+        keeps &= client_buf.is_empty() && !trailers;
+        // The origin closed the kept connection under a request that must not go twice, and may
+        // have done it: the client's connection ends without an answer, which is what it would see
+        // of the origin itself, and it knows best whether to ask again.
+        let went = |why: &str| log_line(LOG_P, &format!("{label}: {host} closed a kept connection under a {} ({why})", req.method));
+        if let Some(e) = send_res.as_ref().err().filter(|e| once && (!head_sent || e.starts_with("write error") || e.starts_with("flush error"))) { went(e); break; }
         if let Err(e) = send_res { send_plain(stream, 502, &format!("sbx {label}: upstream error: {e}\n")).await; break; }
 
-        let mut up_buf = Vec::with_capacity(4096);
-        let mut parsed_resp = match read_non100_response_head(&mut up, &mut up_buf, MAX_HEAD_BYTES, Some(Duration::from_secs(300))).await {
+        let (mut up_buf, interim, head) = match asked {
+            Some(a) => a,
+            None => {
+                let (mut buf, mut interim, sent) = (Vec::with_capacity(4096), false, Instant::now());
+                if keeps && has_body && keep::answers_already(&mut up, &mut buf) { keeps = false; }
+                let head = read_response_head_noting(&mut up, &mut buf, MAX_HEAD_BYTES, Some(Duration::from_secs(300)), &mut interim).await;
+                if once && !interim && buf.is_empty() && !matches!(head, Ok(Some(_))) && sent.elapsed() < Duration::from_secs(300) { went("no answer"); break; }
+                (buf, interim, head)
+            }
+        };
+        let mut parsed_resp = match head {
             Ok(Some(r)) => r,
             Ok(None) => { send_plain(stream, 502, &format!("sbx {label}: upstream closed before response head\n")).await; break; }
             Err(e) => { send_plain(stream, 502, &format!("sbx {label}: invalid upstream response: {e}\n")).await; break; }
@@ -443,6 +538,7 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
                     Ok(fresh) => {
                         out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&again.header));
                         out_headers.push((again.header.clone(), again.source.spec.header_value(&fresh, again.form.as_deref())));
+                        if std::mem::take(&mut stays_open) { keeps = false; out_headers.push(("Connection".into(), "close".into())); }
                         let head = format_http_head(&format!("{} {} HTTP/1.1", req.method, req.target), &out_headers);
                         let resent = async {
                             let mut up2 = open_upstream_for_host(&state.config, &host, &state.default_upstream_tls, &state.gateway_tls).await?;
@@ -462,9 +558,19 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
                 }
             }
         }
+        // The origin was not told that this request is the last here, and it is after all: the
+        // client is told, as it was when the origin answered `Connection: close`.
+        if stays_open && (!keeps || interim || !keep::is_plain_answer(&parsed_resp)) {
+            keeps = false;
+            parsed_resp.headers.push(("Connection".into(), "close".into()));
+        }
         let client_close = !req.is_keep_alive(req.is_http10);
-        match stream_parsed_http_response(&req.method, &parsed_resp, &[], &mut up, &mut up_buf, stream, Some(Duration::from_secs(300))).await {
-            Ok((keep, _)) => if !keep || client_close { break; },
+        match stream_response_noting(&req.method, &parsed_resp, &[], &mut up, &mut up_buf, stream, Some(Duration::from_secs(300)), &mut trailers).await {
+            Ok((keep, whole)) => {
+                if !keep || client_close { break; }
+                served = true;
+                if keeps && whole && !trailers { kept = Some(Kept::new(up, who, opened)); }
+            }
             Err(_) => break,
         }
     }
@@ -590,13 +696,14 @@ mod tests {
         };
         let state = Arc::new(NodeProxyState::new(cfg, cert.clone(), key.clone(), certs).unwrap());
         let raw = crate::node_proxy::exchange::tests::raw(&base, "alex");
-        state.upsert_session("s1", &serde_json::json!({
+        let state_spec = serde_json::json!({
             "podIp": "127.0.0.1", "podName": "p", "podUid": "u", "ttlSeconds": 600,
             "edge": { "caCertPem": cert, "caKeyPem": key, "intercept": [], "exchange": serde_json::to_value(serde_json::json!({
                 "exchanges": [{ "id": "svc", "domains": ["api.example.com"], "tokenEndpoint": format!("{base}/token"), "audience": "https://example.com" }],
                 "identityUrl": format!("{base}/identity"), "token": raw.token
             })).unwrap() }
-        })).unwrap();
+        });
+        state.upsert_session("s1", &state_spec).unwrap();
 
         // The maker: what the sandbox sent is thrown away, the service's token goes; the service
         // refuses the first once, and the request goes again with a new one, body and all.
@@ -604,6 +711,13 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
         assert!(out.contains("Bearer svc-id-alex-2|hello"), "{out}");
         assert!(svc_seen.lock().unwrap().iter().all(|l| !l.contains("whatever")));
+
+        // A client that waits for 100 Continue gets it, once, though the request goes twice.
+        state.upsert_session("s1", &state_spec).unwrap();
+        svc_seen.lock().unwrap().clear();
+        let (first, rest) = waiting(&state, "api.example.com", "POST /v1/me HTTP/1.1\r\nHost: api.example.com\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n".into(), "again").await;
+        assert_eq!(first, CONTINUE);
+        assert!(rest.starts_with("HTTP/1.1 200") && rest.contains("|again"), "{rest}");
 
         // A visitor (a placeholder naming anyone but the maker): 403, and nothing reaches the service.
         let before = svc_seen.lock().unwrap().len();
@@ -636,5 +750,374 @@ mod tests {
         let out = through(&state, "GET /user HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: token sbx-gh-bo\r\n\r\n".into()).await;
         assert!(out.starts_with("HTTP/1.1 403") && out.contains("no github token for bo here"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An S3 behind the edge: keeps what it got, byte for byte, and answers 200 when the request
+    /// is whole (by its Content-Length, or by the end of its chunks).
+    async fn s3() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let s2 = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let s3 = s2.clone();
+                tokio::spawn(async move {
+                    let (mut got, mut tmp) = (Vec::new(), [0u8; 4096]);
+                    loop {
+                        let t = String::from_utf8_lossy(&got).to_string();
+                        if let Some((head, body)) = t.split_once("\r\n\r\n") {
+                            let cl = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()));
+                            let whole = if head.contains("Transfer-Encoding: chunked") { body.starts_with("0\r\n") || body.contains("\r\n0\r\n") } else { body.len() >= cl.unwrap_or(0) };
+                            if whole { s3.lock().unwrap().push(t); break; }
+                        }
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        got.extend_from_slice(&tmp[..n]);
+                    }
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    const S3: &str = "s3.us-east-1.amazonaws.com";
+    const CONTINUE: &str = "HTTP/1.1 100 Continue\r\n\r\n";
+
+    /// A sandbox's session with an AWS key, whose S3 is on this port.
+    fn s3_state(name: &str, port: u16) -> Arc<NodeProxyState> {
+        let dir = std::env::temp_dir().join(format!("sbx-edge-{name}-{}", std::process::id()));
+        let base = crate::node_proxy::config::test_node_proxy_state(&dir, None, 1, false, true);
+        let mut cfg = base.config.clone();
+        cfg.upstream_overrides.insert(S3.into(), crate::node_proxy::config::UpstreamOverride { host: Some("127.0.0.1".into()), port: Some(port), tls: false, cafile: None });
+        let (cert, key) = ensure_egress_ca(&dir, None, None).unwrap();
+        let state = Arc::new(NodeProxyState::new(cfg, cert.clone(), key.clone(), Arc::new(CertManager::new(&dir).unwrap())).unwrap());
+        state.upsert_session("s1", &serde_json::json!({
+            "podIp": "127.0.0.1", "podName": "p", "podUid": "u", "ttlSeconds": 600,
+            "edge": { "caCertPem": cert, "caKeyPem": key, "intercept": ["amazonaws.com"],
+                "aws": { "region": "us-east-1", "placeholderAkid": "AKIASBXPLACEHOLDER00", "staticKeys": { "accessKeyId": "AKIAREAL", "secretAccessKey": "secret" } } }
+        })).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        state
+    }
+
+    /// A PUT as an SDK signs it with the placeholder key, with these headers too.
+    fn put(version: &str, akid: &str, extra: &str) -> String {
+        format!("PUT /b/k {version}\r\nHost: {S3}\r\nX-Amz-Date: 20260101T000000Z\r\nAuthorization: AWS4-HMAC-SHA256 Credential={akid}/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer, Signature=ab\r\n{extra}\r\n")
+    }
+
+    /// Sends `head`, waits up to 300 ms for an answer, and sends `body` only if that was
+    /// `100 Continue` or nothing. What came first, and all that came after it.
+    async fn waiting(state: &Arc<NodeProxyState>, host: &'static str, head: String, body: &str) -> (String, String) {
+        let session = state.lookup_by_ip("127.0.0.1").unwrap();
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        let st = state.clone();
+        tokio::spawn(async move { serve_mitm_tls(&mut server, &session, host, &st, MitmMode::Edge).await; });
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut tmp = vec![0u8; 1 << 16];
+        let n = tokio::time::timeout(Duration::from_millis(300), client.read(&mut tmp)).await.map_or(0, |r| r.unwrap());
+        let first = String::from_utf8_lossy(&tmp[..n]).to_string();
+        if n == 0 || first == CONTINUE { client.write_all(body.as_bytes()).await.unwrap(); }
+        client.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest)).await;
+        (first, String::from_utf8_lossy(&rest).to_string())
+    }
+
+    const REAL: &str = "AKIASBXPLACEHOLDER00";
+    const UNSIGNED: &str = "X-Amz-Content-Sha256: UNSIGNED-PAYLOAD\r\n";
+
+    #[tokio::test]
+    async fn test_expect_100_continue_is_answered_before_a_body() {
+        let (port, seen) = s3().await;
+        let state = s3_state("expect", port);
+        let e = "Expect: 100-continue\r\n";
+        // Streamed, streamed in chunks, and kept to be hashed (no x-amz-content-sha256).
+        for (extra, body) in [
+            (format!("{UNSIGNED}{e}Content-Length: 5\r\n"), "hello"),
+            (format!("{UNSIGNED}{e}Transfer-Encoding: chunked\r\n"), "5\r\nhello\r\n0\r\n\r\n"),
+            (format!("{e}Content-Length: 5\r\n"), "hello"),
+            (format!("{UNSIGNED}Expect: 100-Continue\r\nContent-Length: 5\r\n"), "hello"),
+        ] {
+            let (first, rest) = waiting(&state, S3, put("HTTP/1.1", REAL, &extra), body).await;
+            assert_eq!(first, CONTINUE, "{extra}");
+            assert!(rest.starts_with("HTTP/1.1 200") && !rest.contains("100 Continue"), "{rest}");
+            let got = seen.lock().unwrap().pop().unwrap();
+            assert!(got.contains("hello") && !got.to_ascii_lowercase().contains("expect:"), "{got}");
+        }
+        // Nothing to wait for, a client too old for it, and an expectation nobody knows: no 100.
+        for (version, extra, body) in [
+            ("HTTP/1.1", format!("{UNSIGNED}{e}Content-Length: 0\r\n"), ""),
+            ("HTTP/1.0", format!("{UNSIGNED}{e}Content-Length: 5\r\n"), "hello"),
+            ("HTTP/1.1", format!("{UNSIGNED}Expect: something-else\r\nContent-Length: 5\r\n"), "hello"),
+            ("HTTP/1.1", format!("{UNSIGNED}Content-Length: 5\r\n"), "hello"),
+        ] {
+            let (first, rest) = waiting(&state, S3, put(version, REAL, &extra), body).await;
+            assert!(!first.contains("100 Continue") && !rest.contains("100 Continue"), "{first}{rest}");
+            assert!(format!("{first}{rest}").contains("HTTP/1.1 200"), "{first}{rest}");
+            assert!(seen.lock().unwrap().pop().unwrap().ends_with(body));
+        }
+        // The body came with the head: it is taken, and no 100 is needed.
+        let (first, _) = waiting(&state, S3, format!("{}hello", put("HTTP/1.1", REAL, &format!("{UNSIGNED}{e}Content-Length: 5\r\n"))), "").await;
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(seen.lock().unwrap().pop().unwrap().ends_with("hello"));
+        // The next request, sent with that body, is the next request.
+        let next = put("HTTP/1.1", REAL, &format!("{UNSIGNED}Content-Length: 4\r\nConnection: close\r\n"));
+        let (first, rest) = waiting(&state, S3, put("HTTP/1.1", REAL, &format!("{UNSIGNED}{e}Content-Length: 5\r\n")), &format!("hello{next}next")).await;
+        assert_eq!(first, CONTINUE);
+        assert_eq!(rest.matches("HTTP/1.1 200").count(), 2, "{rest}");
+        let got: Vec<String> = seen.lock().unwrap().drain(..).collect();
+        assert!(got.len() == 2 && got[0].ends_with("\r\n\r\nhello") && got[1].ends_with("\r\n\r\nnext"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn test_a_refused_upload_gets_the_refusal_and_no_100() {
+        let (port, seen) = s3().await;
+        let state = s3_state("refused", port);
+        let e = "Expect: 100-continue\r\n";
+        for (akid, extra, status) in [
+            ("AKIASBXSOMEBODYELSE0", format!("{UNSIGNED}{e}Content-Length: 5\r\n"), 403),
+            (REAL, format!("X-Amz-Content-Sha256: nonsense\r\n{e}Content-Length: 5\r\n"), 400),
+            (REAL, format!("X-Amz-Content-Sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD\r\n{e}Content-Length: 5\r\n"), 501),
+            (REAL, format!("{e}Content-Length: {}\r\n", MAX_SIGV4_BUFFER + 1), 413),
+        ] {
+            let (first, _) = waiting(&state, S3, put("HTTP/1.1", akid, &extra), "hello").await;
+            assert!(first.starts_with(&format!("HTTP/1.1 {status} ")), "{extra}: {first}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        // Nor when S3 cannot be reached.
+        let gone = s3_state("gone", 1);
+        let (first, _) = waiting(&gone, S3, put("HTTP/1.1", REAL, &format!("{UNSIGNED}{e}Content-Length: 5\r\n")), "hello").await;
+        assert!(first.starts_with("HTTP/1.1 502"), "{first}");
+    }
+
+    #[tokio::test]
+    async fn test_s3_checksum_trailers_go_on_as_they_came() {
+        let (port, seen) = s3().await;
+        let state = s3_state("trailer", port);
+        let extra = "X-Amz-Content-Sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER\r\nContent-Encoding: aws-chunked\r\nX-Amz-Decoded-Content-Length: 5\r\nX-Amz-Trailer: x-amz-checksum-crc32\r\n";
+        let aws = "5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
+        let chunked = format!("{:x}\r\n{aws}\r\n0\r\n\r\n", aws.len());
+        for (framing, body) in [(format!("Content-Length: {}\r\n", aws.len()), aws), ("Transfer-Encoding: chunked\r\n".to_string(), chunked.as_str())] {
+            let (_, rest) = waiting(&state, S3, put("HTTP/1.1", REAL, &format!("{extra}{framing}")), body).await;
+            assert!(rest.starts_with("HTTP/1.1 200"), "{rest}");
+            let got = seen.lock().unwrap().pop().unwrap();
+            assert!(got.ends_with(body), "{got}");
+            assert!(got.contains("Credential=AKIAREAL/") && got.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer,"), "{got}");
+        }
+        // Signed chunk by chunk: not with the edge's key, so refused, in words.
+        for ph in ["STREAMING-AWS4-HMAC-SHA256-PAYLOAD", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER", "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD", "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER"] {
+            let (first, rest) = waiting(&state, S3, put("HTTP/1.1", REAL, &format!("X-Amz-Content-Sha256: {ph}\r\nContent-Length: 5\r\n")), "hello").await;
+            assert!(first.starts_with("HTTP/1.1 501") && format!("{first}{rest}").contains("turn chunk signing off"), "{first}{rest}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// An origin that counts its connections and answers each request with the number of the
+    /// connection it came on. A request for /bye is answered, and the connection closed 20 ms
+    /// later without a word; for /gone and /408, on a connection that had one before, it closes
+    /// unanswered, or with a 408.
+    async fn counting() -> (u16, Arc<std::sync::Mutex<Vec<(usize, String)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        tokio::spawn(async move {
+            let mut conn = 0;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                conn += 1;
+                let (s3, conn) = (s2.clone(), conn);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut nth = 0;
+                    while let Ok(end) = read_http_head_bytes(&mut sock, &mut buf, MAX_HEAD_BYTES, None).await {
+                        if end == 0 { return; }
+                        let head = String::from_utf8(buf.drain(..end).collect()).unwrap();
+                        let req = parse_and_validate_http_request(head.as_bytes(), false).unwrap();
+                        let _ = read_body_bytes(&mut sock, &mut buf, &req, 1 << 20, Duration::from_secs(5)).await;
+                        nth += 1;
+                        s3.lock().unwrap().push((conn, head));
+                        if nth > 1 && req.target == "/gone" { return; }
+                        if nth > 1 && req.target == "/408" { let _ = sock.write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; return; }
+                        let close = !req.is_keep_alive(false);
+                        let extra = if close { "Connection: close\r\n" } else { "" };
+                        sock.write_all(format!("HTTP/1.1 200 OK\r\n{extra}Content-Length: 2\r\n\r\n{conn:02}").as_bytes()).await.unwrap();
+                        if req.target == "/bye" { tokio::time::sleep(Duration::from_millis(20)).await; return; }
+                        if close { return; }
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// One client connection through the edge: every request in turn, and what came back for it
+    /// ("" when the connection was closed without an answer).
+    struct OneClient { io: tokio::io::DuplexStream, buf: Vec<u8> }
+
+    impl OneClient {
+        fn new(state: &Arc<NodeProxyState>, mode: MitmMode) -> Self {
+            let session = state.lookup_by_ip("127.0.0.1").unwrap();
+            let (io, mut server) = tokio::io::duplex(1 << 16);
+            let st = state.clone();
+            tokio::spawn(async move { serve_mitm_tls(&mut server, &session, S3, &st, mode).await; });
+            Self { io, buf: Vec::new() }
+        }
+        async fn ask(&mut self, line: &str, extra: &str, body: &str) -> String {
+            let len = if body.is_empty() { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
+            let _ = self.io.write_all(format!("{line} HTTP/1.1\r\nHost: {S3}\r\n{extra}{len}\r\n{body}").as_bytes()).await;
+            let Ok(Some(resp)) = crate::common::http::read_non100_response_head(&mut self.io, &mut self.buf, MAX_HEAD_BYTES, Some(Duration::from_secs(5))).await else { return String::new() };
+            let mut body = Vec::new();
+            let _ = crate::common::http::copy_exactly(&mut self.io, &mut self.buf, &mut body, resp.content_length.unwrap_or(0), None).await;
+            format!("{} {}", resp.status, String::from_utf8_lossy(&body))
+        }
+    }
+
+    const SIGNED: &str = "X-Amz-Content-Sha256: UNSIGNED-PAYLOAD\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIASBXPLACEHOLDER00/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=ab\r\n";
+
+    #[tokio::test]
+    async fn test_one_connection_to_the_origin_serves_a_clients_requests() {
+        let (port, seen) = counting().await;
+        let state = s3_state("keep", port);
+        let mut c = OneClient::new(&state, MitmMode::Edge);
+        for (line, body) in [("GET /a", ""), ("PUT /b", "hello"), ("POST /c", "x"), ("GET /d", "")] {
+            assert_eq!(c.ask(line, SIGNED, body).await, "200 01", "{line}");
+        }
+        // In chunks too, as SDKs upload; but not with trailers after them.
+        let chunked = format!("{SIGNED}Transfer-Encoding: chunked\r\n\r\n5;a=b\r\nhello\r\n0\r\n");
+        assert_eq!(c.ask("PUT /b", &chunked, "").await, "200 01");
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "200 01");
+        assert_eq!(c.ask("PUT /b", &format!("{chunked}X-T: 1\r\n"), "").await, "200 01");
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "");
+        let mut c = OneClient::new(&state, MitmMode::Edge);
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "200 02");
+        // Chunks that are not: the proxy says so on a kept connection too.
+        let bad = format!("{SIGNED}Transfer-Encoding: chunked\r\n\r\nzz\r\n");
+        assert!(c.ask("PUT /b", &bad, "").await.starts_with("502 sbx edge: upstream error: invalid chunk size"));
+        let mut c = OneClient::new(&state, MitmMode::Edge);
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "200 03");
+        // Another client has its own.
+        assert_eq!(OneClient::new(&state, MitmMode::Edge).ask("GET /a", SIGNED, "").await, "200 04");
+        // Another identity (the sandbox's own, none) on the first's connection: a new one.
+        assert_eq!(c.ask("GET /e", "", "").await, "200 05");
+        assert_eq!(c.ask("GET /e", "Authorization: token its-own\r\n", "").await, "200 06");
+        assert_eq!(c.ask("GET /e", "Authorization: token its-own\r\n", "").await, "200 06");
+        // Anything in doubt: a new one, closed after it, and the client told so.
+        assert_eq!(c.ask("GET /f", "Authorization: token its-own\r\nX-HTTP-Method-Override: HEAD\r\n", "").await, "200 07");
+        assert_eq!(c.ask("GET /g", "", "").await, "");
+        assert!(seen.lock().unwrap().iter().all(|(conn, h)| (*conn == 7) == h.contains("Connection: close")), "{:?}", seen.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_a_get_on_a_connection_the_origin_closed_goes_again() {
+        let (port, seen) = counting().await;
+        let state = s3_state("keep-closed", port);
+        let mut c = OneClient::new(&state, MitmMode::Edge);
+        // Seen closed before the next request.
+        assert_eq!(c.ask("GET /bye", SIGNED, "").await, "200 01");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(c.ask("GET /a", SIGNED, "").await, "200 02");
+        // Closed under it, without a word or with a 408.
+        assert_eq!(c.ask("GET /gone", SIGNED, "").await, "200 03");
+        assert_eq!(c.ask("GET /408", SIGNED, "").await, "200 04");
+        assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn test_a_write_on_a_connection_the_origin_closed_goes_once() {
+        let (port, seen) = counting().await;
+        let state = s3_state("keep-write", port);
+        let chunked = format!("{SIGNED}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n");
+        for (n, (line, extra, body)) in [("PUT /gone", SIGNED, "hello"), ("POST /gone", SIGNED, "x"), ("DELETE /gone", SIGNED, ""), ("PUT /gone", chunked.as_str(), "")].into_iter().enumerate() {
+            let mut c = OneClient::new(&state, MitmMode::Edge);
+            // Seen closed before it: a new one.
+            assert_eq!(c.ask("GET /bye", SIGNED, "").await, format!("200 {:02}", 2 * n + 1));
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(c.ask("POST /a", SIGNED, "x").await, format!("200 {:02}", 2 * n + 2));
+            // Closed under it: the client's connection ends unanswered.
+            seen.lock().unwrap().clear();
+            assert_eq!(c.ask(line, extra, body).await, "", "{line}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{line}");
+        }
+    }
+
+    /// A request that got a secret and has a body is the last on its connection.
+    #[tokio::test]
+    async fn test_a_body_after_a_secret_is_the_last() {
+        let (port, _) = counting().await;
+        let state = s3_state("keep-secret", port);
+        state.upsert_session("s1", &serde_json::json!({ "podIp": "127.0.0.1", "podName": "p", "podUid": "u", "ttlSeconds": 600, "egress": { "routes": { S3: [["X-Key", "one"]] } } })).unwrap();
+        let mut c = OneClient::new(&state, MitmMode::Egress);
+        assert_eq!(c.ask("GET /a", "", "").await, "200 01");
+        assert_eq!(c.ask("DELETE /b", "", "").await, "200 01");
+        assert_eq!(c.ask("POST /d", "", "GET /x HTTP/1.1\r\nX: ").await, "200 01");
+        assert_eq!(c.ask("GET /e", "", "").await, "");
+    }
+
+    #[tokio::test]
+    async fn test_a_kept_connection_waits_a_short_time_and_less_for_a_post() {
+        let (port, _) = counting().await;
+        let state = s3_state("keep-idle", port);
+        let mut c = OneClient::new(&state, MitmMode::Edge);
+        assert_eq!(c.ask("GET /a", SIGNED, "").await, "200 01");
+        tokio::time::sleep(keep::IDLE_ONCE + Duration::from_millis(100)).await;
+        assert_eq!(c.ask("GET /b", SIGNED, "").await, "200 01");
+        tokio::time::sleep(keep::IDLE_ONCE + Duration::from_millis(100)).await;
+        assert_eq!(c.ask("POST /c", SIGNED, "x").await, "200 02");
+        tokio::time::sleep(keep::IDLE + Duration::from_millis(100)).await;
+        assert_eq!(c.ask("GET /d", SIGNED, "").await, "200 03");
+    }
+
+    /// Whatever happens to the session, a client's connection ends with it: at once when it waits,
+    /// and without a word to the origin when a request was on its way.
+    #[tokio::test]
+    async fn test_a_kept_connection_ends_with_its_session() {
+        let (port, seen) = counting().await;
+        let state = s3_state("keep-session", port);
+        let put = |id: &str, ip: &str, uid: &str, key: Option<&str>| {
+            let routes = key.map_or(serde_json::json!({}), |v| serde_json::json!({ S3: [["X-Key", v]] }));
+            state.upsert_session(id, &serde_json::json!({ "podIp": ip, "podName": "p", "podUid": uid, "ttlSeconds": 600, "egress": { "routes": routes } })).unwrap();
+        };
+        type Change<'a> = (&'a str, Box<dyn Fn() + 'a>);
+        let changes: Vec<Change> = vec![
+            ("the same again", Box::new(|| put("s1", "127.0.0.1", "u", Some("one")))),
+            ("a new secret", Box::new(|| put("s1", "127.0.0.1", "u", Some("two")))),
+            ("a rule less", Box::new(|| put("s1", "127.0.0.1", "u", None))),
+            ("another pod at the address", Box::new(|| put("s1", "127.0.0.1", "u2", Some("one")))),
+            ("another sandbox at the address", Box::new(|| put("s2", "127.0.0.1", "u3", Some("three")))),
+            ("moved to another address", Box::new(|| put("s1", "127.0.0.9", "u4", Some("one")))),
+            ("ended", Box::new(|| { state.delete_session("s1"); })),
+            ("all replaced", Box::new(|| { state.bulk_sessions(&[], true).unwrap(); })),
+        ];
+        for (what, change) in &changes {
+            for waits in [true, false] {
+                let _ = state.bulk_sessions(&[], true);
+                put("s1", "127.0.0.1", "u", Some("one"));
+                let mut c = OneClient::new(&state, MitmMode::Egress);
+                assert!(c.ask("GET /a", "", "").await.starts_with("200"), "{what}");
+                assert!(c.ask("GET /b", "", "").await.starts_with("200"), "{what}");
+                let before = seen.lock().unwrap().len();
+                change();
+                if waits {
+                    let mut one = [0u8; 1];
+                    assert_eq!(tokio::time::timeout(Duration::from_secs(1), c.io.read(&mut one)).await.expect(what).unwrap(), 0, "{what}");
+                }
+                for line in ["GET /c", "POST /c"] { assert_eq!(c.ask(line, "", "").await, "", "{what}"); }
+                assert_eq!(seen.lock().unwrap().len(), before, "{what}");
+            }
+        }
+        assert!(seen.lock().unwrap().iter().all(|(_, h)| h.contains("X-Key: one\r\n")));
+    }
+
+    #[tokio::test]
+    async fn test_no_place_left_is_as_before() {
+        let (port, seen) = counting().await;
+        let state = s3_state("keep-full", port);
+        let _all = state.keep_sem.clone().try_acquire_many_owned(keep::MAX_KEPT as u32).unwrap();
+        let mut c = OneClient::new(&state, MitmMode::Edge);
+        assert_eq!(c.ask("GET /a", SIGNED, "").await, "200 01");
+        assert_eq!(c.ask("GET /b", SIGNED, "").await, "");
+        assert!(seen.lock().unwrap()[0].1.contains("Connection: close"));
     }
 }

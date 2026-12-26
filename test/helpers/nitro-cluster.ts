@@ -727,6 +727,7 @@ export function seedSharedProxiesOnFakeK8s(
 }
 
 export interface StubProxyAndAgentOpts {
+  readonly onHealth?: (target: any) => Promise<any> | any
   readonly onExec?: (target: any, req: { cmd: ReadonlyArray<string>; stdin?: string; stdinB64?: string; inSandbox?: boolean }, execOpts?: any) => { code?: number; exitCode?: number; stdout?: string; stderr?: string } | Promise<{ code?: number; exitCode?: number; stdout?: string; stderr?: string }>
   readonly onClaim?: (target: any, claim: Record<string, any>, onLine?: (l: string) => void) => { status?: number; done?: Promise<void> } | void
   readonly onClaimWithSession?: (target: any, req: any) => any
@@ -828,6 +829,10 @@ export const makeStubProxyAndAgentClients = (
       if (opts.onRollbackStream) return opts.onRollbackStream(target, payload, onLine)
       onLine?.("S:ready")
       return { status: 200 as const, topology: "direct" as const, done: Promise.resolve() }
+    },
+    health: async (target: any) => {
+      agentCalls.push({ op: "health", target })
+      return opts.onHealth ? opts.onHealth(target) : { ok: true, status: 200, topology: "direct" as const }
     },
     exec: async (target: any, req: any, execOpts?: any) => {
       agentCalls.push({ op: "exec", target, payload: safeClone(req) })

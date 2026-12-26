@@ -5,7 +5,7 @@
  */
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expandHome, run, say, sleep, sq, STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, ImageStep, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
@@ -16,6 +16,7 @@ import postProject from "./guest/post-project.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
 import sessions from "./guest/sessions.py" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
+import transcripts from "./guest/transcripts.py" with { type: "text" }
 import welcomeHelper from "./guest/welcome.sh" with { type: "text" }
 import confirmSource from "./t3confirm.swift" with { type: "text" }
 
@@ -48,6 +49,83 @@ const T3_PROVIDERS: Readonly<Record<string, string>> = { claude: "claudeAgent", 
 
 const BASE = "--base-dir /root/.t3"
 const PORT = 3773
+
+/** Runs guest/transcripts.py in the sandbox. */
+const inGuest = (...args: string[]) => `python3 -c ${sq(transcripts)} ${args.map(sq).join(" ")}`
+
+/** What `transcripts.py show` ends with. */
+const TRANSCRIPT_END = /\nsbx-sha256 ([0-9a-f]{64})$/
+
+const sha256 = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex")
+
+/** Beside the transcripts: which thread each was read from, as it was then. */
+const SAVED = ".saved.json"
+const SAVED_FORMAT = 1
+interface SavedThread {
+  /** The thread's mark and its row in the list, when it was read. */
+  readonly mark: string
+  /** The transcript's own hash: a file that is gone, cut short or from elsewhere is read again. */
+  readonly sha256: string
+}
+
+/** Written beside and moved into place, so that a sleep that is cut off leaves the old file or the new one. */
+const writeWhole = (file: string, text: string) => {
+  const beside = `${file}.${process.pid}.tmp`
+  try {
+    writeFileSync(beside, text)
+    renameSync(beside, file)
+  } catch (error) {
+    rmSync(beside, { force: true })
+    throw error
+  }
+}
+
+const fileHash = (file: string) => {
+  try {
+    return sha256(readFileSync(file))
+  } catch {
+    return undefined
+  }
+}
+
+/** The transcripts remembered as saved; none when that can't be read. */
+const readSaved = (dir: string): Readonly<Record<string, SavedThread | undefined>> => {
+  try {
+    const saved = JSON.parse(readFileSync(join(dir, SAVED), "utf8"))
+    return saved?.format === SAVED_FORMAT && saved.threads && typeof saved.threads === "object" ? saved.threads : {}
+  } catch {
+    return {}
+  }
+}
+
+/** A mark for each thread that can be skipped while it stays the same; undefined: read them all. */
+const threadMarks = async (instance: Instance): Promise<Readonly<Record<string, string>> | undefined> => {
+  try {
+    const r = await instance.exec(inGuest("marks"), { timeoutSeconds: 20 })
+    const marks = r.code === 0 ? JSON.parse(r.stdout) : undefined
+    return marks && typeof marks === "object" && !Array.isArray(marks) ? marks : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const parseThreads = (json: string): Thread[] => {
+  try {
+    const list = JSON.parse(json)
+    return Array.isArray(list) ? list : []
+  } catch {
+    return []
+  }
+}
+
+/** What T3 calls a thread that nothing runs in. */
+const ENDED = new Set(["idle", "completed", "failed", "cancelled", "interrupted"])
+
+/** The list's row is part of it: T3 works out a thread's state from more than its own rows. */
+const markOf = (thread: Thread, marks: Readonly<Record<string, string>> | undefined) => {
+  const mark = marks?.[thread.threadId ?? ""]
+  return typeof mark === "string" && ENDED.has(thread.status ?? "") ? sha256(`${mark}\n${JSON.stringify(thread)}`) : undefined
+}
 
 /** The version of the T3 desktop app on this machine; "" where there is none (a CI runner). */
 const desktopVersion = () => {
@@ -223,6 +301,7 @@ interface Thread {
   threadId?: string
   title?: string
   archivedAt?: string | null
+  status?: string
 }
 
 const threads = async (ctx: SandboxContext, instance: Instance): Promise<Thread[] | null> => {
@@ -458,7 +537,9 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     },
     // Transcripts are copied to the broker host, so they survive `sbx rm`.
     beforeSleep: async (ctx, instance) => {
-      const r = await instance.exec(`t3 thread list --json --project ${sq(ctx.sandbox.workdir)} ${BASE}`, { timeoutSeconds: 60 })
+      const listed = (timeoutSeconds: number) => instance.exec(`t3 thread list --json --project ${sq(ctx.sandbox.workdir)} ${BASE}`, { timeoutSeconds })
+      // The marks are taken before anything is read: a thread that changes after is read again next time.
+      const [r, before] = await Promise.all([listed(60), threadMarks(instance)])
       if (r.code !== 0) return
       let list: Thread[]
       try {
@@ -468,19 +549,55 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       }
       const dest = join(STATE_DIR, "archive", ctx.sandbox.name)
       mkdirSync(dest, { recursive: true })
-      writeFileSync(join(dest, "threads.json"), r.stdout)
-      const threadIds = list.map((thread) => thread.threadId).filter((id): id is string => Boolean(id))
-      const concurrency = Math.min(4, threadIds.length)
+      writeWhole(join(dest, "threads.json"), r.stdout)
+      const saved = readSaved(dest)
+      const kept: Record<string, SavedThread> = {}
+      const fresh: Record<string, SavedThread> = {}
+      const marks: Record<string, string | undefined> = {}
+      const unread: string[] = []
+      for (const thread of list) {
+        const id = thread.threadId
+        if (!id) continue
+        const mark = (marks[id] = markOf(thread, before))
+        const last = saved[id]
+        if (mark && last?.mark === mark && last.sha256 === fileHash(join(dest, `${id}.txt`))) kept[id] = last
+        else unread.push(id)
+      }
       let cursor = 0
-      await Promise.all(
-        Array.from({ length: concurrency }, async () => {
-          while (cursor < threadIds.length) {
-            const threadId = threadIds[cursor++]!
-            const shown = await instance.exec(`t3 thread show ${sq(threadId)} ${BASE} 2>&1`, { timeoutSeconds: 60 })
-            if (shown.code === 0) writeFileSync(join(dest, `${threadId}.txt`), shown.stdout)
+      // All end before this does, also when one fails: none goes on reading and writing behind what comes next.
+      const readers = await Promise.allSettled(
+        Array.from({ length: Math.min(4, unread.length) }, async () => {
+          while (cursor < unread.length) {
+            const id = unread[cursor++]!
+            const mark = marks[id]
+            if (mark) {
+              const shown = await instance.exec(inGuest("show", id), { timeoutSeconds: 60 })
+              const end = shown.code === 0 ? TRANSCRIPT_END.exec(shown.stdout) : null
+              const text = end ? shown.stdout.slice(0, end.index) : ""
+              if (text && end![1] === sha256(text)) {
+                writeWhole(join(dest, `${id}.txt`), text)
+                fresh[id] = { mark, sha256: end![1]! }
+                continue
+              }
+              // T3 itself said no: asking again would only wait as long again.
+              if (shown.code !== 0) continue
+            }
+            const shown = await instance.exec(`t3 thread show ${sq(id)} ${BASE} 2>&1`, { timeoutSeconds: 60 })
+            if (shown.code === 0) writeWhole(join(dest, `${id}.txt`), shown.stdout)
           }
         }),
       )
+      const failed = readers.find((one) => one.status === "rejected")
+      if (failed) throw failed.reason
+      // One that changed while it was read may be saved half old, half new: it is not remembered.
+      if (Object.keys(fresh).length) {
+        const [again, after] = await Promise.all([listed(20).catch(() => undefined), threadMarks(instance)])
+        for (const thread of again?.code === 0 ? parseThreads(again.stdout) : []) {
+          const id = thread.threadId ?? ""
+          if (fresh[id] && markOf(thread, after) === fresh[id].mark) kept[id] = fresh[id]
+        }
+      }
+      writeWhole(join(dest, SAVED), JSON.stringify({ format: SAVED_FORMAT, threads: kept }))
     },
     // Once the sandbox is gone, T3 can never archive its threads (its server is what archives),
     // and they linger in the sidebar as an offline environment.

@@ -561,6 +561,310 @@ fn test_rafs_nfs_multi_batch_reads() {
     });
 }
 
+/// What a server does with a GET for more than one block, which only the read-ahead sends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Joined {
+    Answer,
+    Status503,
+    CutOff,
+    WrongBytes,
+    WrongRange,
+    WholeObject,
+    Hang,
+    /// After two seconds and a half: slow, but in time.
+    Late,
+}
+
+/// Serves `blob` by ranges and notes the size of each one asked for.
+async fn spawn_joined_server(blob: Arc<Vec<u8>>, joined: Joined) -> (String, Arc<std::sync::Mutex<Vec<usize>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}/blob.rafs", l.local_addr().unwrap().port());
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let (blob, log) = (blob.clone(), log.clone());
+            tokio::spawn(async move {
+                let (rd, mut wr) = s.split();
+                let mut lines = BufReader::new(rd).lines();
+                // The index at the end of the pack, which the mount asks for, is always answered.
+                let (mut range, mut index) = (None, false);
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(r) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let (a, z) = r.split_once('-').unwrap();
+                        index = a.is_empty();
+                        range = Some(if index {
+                            (blob.len() - z.parse::<usize>().unwrap().min(blob.len()), blob.len() - 1)
+                        } else {
+                            (a.parse().unwrap(), z.parse::<usize>().unwrap().min(blob.len() - 1))
+                        });
+                    }
+                    if !line.is_empty() { continue; }
+                    let (a, z) = range.take().unwrap();
+                    log.lock().unwrap().push(z - a + 1);
+                    let how = if !index && z - a + 1 > 140 * 1024 { joined } else { Joined::Answer };
+                    let mut body = blob[a..=z].to_vec();
+                    let (mut status, mut first, mut sent) = ("206 Partial Content", a, body.len());
+                    match how {
+                        Joined::Answer => {}
+                        Joined::Status503 => { status = "503 Slow Down"; body.clear(); sent = 0; }
+                        Joined::CutOff => sent /= 2,
+                        Joined::WrongBytes => body.fill(0),
+                        Joined::WrongRange => first += 1,
+                        Joined::WholeObject => { status = "200 OK"; body = blob.to_vec(); sent = body.len(); }
+                        Joined::Late => tokio::time::sleep(std::time::Duration::from_millis(2500)).await,
+                        Joined::Hang => { tokio::time::sleep(std::time::Duration::from_secs(60)).await; return; }
+                    }
+                    let cr = if status.starts_with("206") { format!("Content-Range: bytes {first}-{}/{}\r\n", first + z - a, blob.len()) } else { String::new() };
+                    let head = format!("HTTP/1.1 {status}\r\n{cr}Content-Length: {}\r\n\r\n", body.len());
+                    if wr.write_all(head.as_bytes()).await.is_err() || wr.write_all(&body[..sent]).await.is_err() || sent < body.len() { return; }
+                }
+            });
+        }
+    });
+    (url, asked)
+}
+
+/// One big file and many small ones, packed: (what the files hold, the pack). Every `compress_each`th block of
+/// the big one compresses; the others are stored as they are, and only their length can be checked.
+fn read_ahead_pack(tmp: &Path, compress_each: u64) -> (HashMap<String, Vec<u8>>, Arc<Vec<u8>>) {
+    let src = tmp.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut files = HashMap::new();
+    let big: Vec<u8> = (0..96u64).flat_map(|i| { let mut b = det_bytes(i + 1, 128 * 1024); if i % compress_each == 0 { b[90_000..].fill(i as u8); } b }).collect();
+    files.insert("big.bin".to_string(), big[..big.len() - 777].to_vec());
+    for i in 0..60u64 { files.insert(format!("s{i:02}.txt"), det_bytes(1000 + i, 700 * (i as usize + 1))); }
+    for (n, d) in &files { std::fs::write(src.join(n), d).unwrap(); }
+    pack_dir(&src, &tmp.join("p.rafs"), CompAlgo::Lz4Block);
+    (files, Arc::new(std::fs::read(tmp.join("p.rafs")).unwrap()))
+}
+
+async fn mount_url(url: String, read_ahead: bool) -> NfsVfs {
+    let mut map = HashMap::new();
+    map.insert("p".to_string(), LayerConfig { url, ..Default::default() });
+    let reg = LayerRegistry::new(map, None).unwrap();
+    let (boot, meta, _, _) = reg.extract_boot("p", 0).await.unwrap();
+    let mut img = RafsImage::from_boot(boot, meta).unwrap();
+    for (i, bd) in img.missing_blob_metas() {
+        let n = bd.ci_compressed_size as usize;
+        let raw = reg.fetch_exact_range("p", bd.ci_offset, n + rafs::BLOB_CCT_HEADER_SIZE).await.unwrap();
+        img.set_blob_meta(i, crate::rafs::decompress_blob_meta(&raw[..n], &raw[n..], &bd).unwrap()).unwrap();
+    }
+    let f = ChunkFetcher::new(reg, 64);
+    let vfs = NfsVfs::new(if read_ahead { f } else { f.without_read_ahead() }, false);
+    vfs.mount_part("p".into(), "/tmp/fake-p".into(), img, Some(0));
+    vfs
+}
+
+/// `big.bin` as the kernel reads it: 128 KB each, two at once.
+async fn read_big(vfs: &NfsVfs) -> Vec<u8> {
+    let (fid, mut out, mut off) = (vfs.path_to_fid(b"/p/big.bin").unwrap(), Vec::new(), 0u64);
+    loop {
+        let (b, a) = tokio::join!(vfs.read(fid, off + (128 << 10), 128 << 10), vfs.read(fid, off, 128 << 10));
+        let ((a, _), (b, eof)) = (a.unwrap(), b.unwrap());
+        out.extend(a);
+        out.extend(b);
+        off += 256 << 10;
+        if eof { return out; }
+    }
+}
+
+#[test]
+fn a_file_read_in_a_row_is_fetched_ahead_in_joined_blocks() {
+    let tmp = TempDir::new("sbx-nfs-ahead");
+    let (files, blob) = read_ahead_pack(&tmp, 3);
+    mt_rt().block_on(async {
+        let mut gets = Vec::new();
+        for ahead in [false, true] {
+            let (url, asked) = spawn_joined_server(blob.clone(), Joined::Answer).await;
+            let vfs = mount_url(url, ahead).await;
+            asked.lock().unwrap().clear();
+            assert!(read_big(&vfs).await == files["big.bin"]);
+            let a = asked.lock().unwrap().clone();
+            gets.push((a.len(), a.iter().sum::<usize>()));
+        }
+        assert_eq!(gets[0].0, 96);
+        assert!(gets[1].0 <= 32, "GETs: {gets:?}");
+        // Each block is fetched once, and nothing but the file.
+        assert_eq!(gets[0].1, gets[1].1);
+    });
+}
+
+#[test]
+fn read_ahead_that_fails_leaves_every_read_as_it_was() {
+    let tmp = TempDir::new("sbx-nfs-ahead-bad");
+    let (files, blob) = read_ahead_pack(&tmp, 1);
+    mt_rt().block_on(async {
+        for how in [Joined::Status503, Joined::CutOff, Joined::WrongBytes, Joined::WrongRange, Joined::WholeObject, Joined::Hang] {
+            let (url, asked) = spawn_joined_server(blob.clone(), how).await;
+            let vfs = mount_url(url, true).await;
+            asked.lock().unwrap().clear();
+            let t0 = std::time::Instant::now();
+            assert!(read_big(&vfs).await == files["big.bin"], "{how:?}");
+            assert!(t0.elapsed().as_secs() < 8, "{how:?}: {:?}", t0.elapsed());
+            // It stops after the first that failed, and those that were on their way with it.
+            let joined = asked.lock().unwrap().iter().filter(|&&n| n > 140 * 1024).count();
+            assert!((1..=8).contains(&joined), "{how:?}: {joined} joined GETs");
+        }
+    });
+}
+
+#[test]
+fn reads_all_over_give_the_same_bytes_with_and_without_read_ahead() {
+    let tmp = TempDir::new("sbx-nfs-ahead-same");
+    let (files, blob) = read_ahead_pack(&tmp, 3);
+    let mut names: Vec<&String> = files.keys().collect();
+    names.sort();
+    mt_rt().block_on(async {
+        let (url_a, asked_a) = spawn_joined_server(blob.clone(), Joined::Answer).await;
+        let (url_b, asked_b) = spawn_joined_server(blob.clone(), Joined::Answer).await;
+        let (a, b) = (mount_url(url_a, false).await, mount_url(url_b, true).await);
+        asked_a.lock().unwrap().clear();
+        asked_b.lock().unwrap().clear();
+        // Small reads all over the big file, as a database does them: not one byte more is fetched. Then
+        // whole small files in between.
+        let rnd = |i: u64, n: u64| u64::from_le_bytes(det_bytes(i * 7919 + 13, 8)[..].try_into().unwrap()) % n;
+        for i in 0..5000u64 {
+            let name = if i > 300 && i % 4 == 0 { names[rnd(i, names.len() as u64) as usize] } else { "big.bin" };
+            let want = &files[name];
+            let (off, len) = if name == "big.bin" { (rnd(i + 9000, want.len() as u64) & !4095, 4096) } else { (0, 128 << 10) };
+            let path = format!("/p/{name}");
+            let (ra, rb) = (a.read(a.path_to_fid(path.as_bytes()).unwrap(), off, len).await.unwrap(), b.read(b.path_to_fid(path.as_bytes()).unwrap(), off, len).await.unwrap());
+            assert!(ra == rb && ra.0 == want[off as usize..(off as usize + len as usize).min(want.len())]);
+            if i == 300 {
+                assert_eq!(*asked_a.lock().unwrap(), *asked_b.lock().unwrap());
+            }
+        }
+        // Reads of any size and place, eight at once.
+        let mut js = tokio::task::JoinSet::new();
+        for w in 0..8u64 {
+            let (b, want) = (b.clone(), files["big.bin"].clone());
+            js.spawn(async move {
+                let fid = b.path_to_fid(b"/p/big.bin").unwrap();
+                let mut off = 0u64;
+                for i in 0..500u64 {
+                    if rnd(w * 1000 + i, 5) == 0 { off = rnd(w * 1000 + i + 50_000, want.len() as u64); }
+                    let len = 1 + rnd(w * 1000 + i + 90_000, 300_000);
+                    let (got, _) = b.read(fid, off, len as u32).await.unwrap();
+                    assert!(got == want[off as usize..(off + len).min(want.len() as u64) as usize]);
+                    off = (off + len) % want.len() as u64;
+                }
+            });
+        }
+        while let Some(r) = js.join_next().await { r.unwrap(); }
+    });
+}
+
+#[test]
+fn how_far_ahead_goes_by_what_was_read_in_a_row() {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    let now = std::time::Instant::now();
+    let mut ra = crate::fetcher::ReadAhead::in_files();
+    // Never more ahead than was read before, 8 MB at most, no part twice, and to the end of the file.
+    let (size, mut done) = (64 * MB + 5, 0u64);
+    for i in 0..513u64 {
+        let end = ((i + 1) * 128 * KB).min(size);
+        if let Some((from, to)) = ra.on_read((1, 7), i * 128 * KB, end, size, now) {
+            assert!(i > 0 && from >= done && from >= end && to > from);
+            assert!(to - end <= end.min(8 * MB), "read {end}, ahead to {to}");
+            done = to;
+        }
+    }
+    assert_eq!(done, size);
+    // A slow line halves it, down to 256 KB; one GET that failed stops it for ten seconds.
+    let secs = std::time::Duration::from_secs;
+    let after = |ra: &mut crate::fetcher::ReadAhead, nid: u64, at| {
+        ra.on_read((3, nid), 0, 20 * MB, 900 * MB, at).map(|(from, to)| to - from)
+    };
+    assert_eq!(after(&mut ra, 1, now), Some(8 * MB));
+    ra.on_fetched(true, secs(2), now);
+    assert_eq!(after(&mut ra, 2, now), Some(4 * MB));
+    for _ in 0..9 { ra.on_fetched(true, secs(2), now); }
+    assert_eq!(after(&mut ra, 3, now), Some(256 * KB));
+    ra.on_fetched(true, secs(0), now);
+    assert_eq!(after(&mut ra, 4, now), Some(512 * KB));
+    ra.on_fetched(false, secs(0), now);
+    assert_eq!(after(&mut ra, 5, now + secs(9)), None);
+    assert_eq!(after(&mut ra, 6, now + secs(10)), Some(256 * KB));
+    let now = now + secs(10);
+    // Jumps never start it, nor does a file that is over before it would.
+    for i in 0..2000u64 {
+        let off = (i * 7919 % 16000) * 4 * KB;
+        assert_eq!(ra.on_read((1, 8), off, off + 4 * KB, 64 * MB, now), None);
+        assert_eq!(ra.on_read((2, i), 0, 128 * KB, 200 * KB, now), None);
+    }
+}
+
+#[test]
+fn a_tree_of_small_files_is_fetched_ahead_too() {
+    let tmp = TempDir::new("sbx-nfs-ahead-tree");
+    let src = tmp.join("src");
+    let mut files = Vec::new();
+    // Files that share blocks and files with a block of their own: these lie apart in the pack.
+    for i in 0..600u64 {
+        let name = format!("d{:02}/f{i:03}", i / 20);
+        let data = det_bytes(i + 1, if i % 9 == 0 { 100_000 } else { 9_000 });
+        std::fs::create_dir_all(src.join(&name).parent().unwrap()).unwrap();
+        std::fs::write(src.join(&name), &data).unwrap();
+        files.push((name, data));
+    }
+    pack_dir(&src, &tmp.join("p.rafs"), CompAlgo::Lz4Block);
+    let blob = Arc::new(std::fs::read(tmp.join("p.rafs")).unwrap());
+    mt_rt().block_on(async {
+        // The whole tree in order, and the first third of it.
+        for (part, extra) in [(files.len(), 0), (files.len() / 3, 2 << 20)] {
+            let mut gets = Vec::new();
+            for ahead in [false, true] {
+                let (url, asked) = spawn_joined_server(blob.clone(), Joined::Answer).await;
+                let vfs = mount_url(url, ahead).await;
+                asked.lock().unwrap().clear();
+                for (name, data) in &files[..part] {
+                    let fid = vfs.path_to_fid(format!("/p/{name}").as_bytes()).unwrap();
+                    assert!(vfs.read(fid, 0, 128 << 10).await.unwrap().0 == *data);
+                }
+                let a = asked.lock().unwrap().clone();
+                gets.push((a.len(), a.iter().sum::<usize>()));
+            }
+            // Without a delay on the line the reader may get to some blocks first.
+            let most = if extra == 0 { gets[0].0 / 2 } else { gets[0].0 * 3 / 4 };
+            assert!(gets[1].0 <= most, "GETs: {gets:?}");
+            // What nobody read is at most 1 MB for each of the two places in the pack.
+            assert!(gets[1].1 <= gets[0].1 + extra, "bytes: {gets:?}");
+        }
+    });
+}
+
+#[test]
+fn scans_that_start_again_while_gets_are_slow_queue_nothing() {
+    let tmp = TempDir::new("sbx-nfs-ahead-queue");
+    let src = tmp.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    // More files than are followed at once: each turn starts its run again.
+    let data: Vec<Vec<u8>> = (0..8u64).map(|i| det_bytes(i + 1, 2 << 20)).collect();
+    for (i, d) in data.iter().enumerate() { std::fs::write(src.join(format!("f{i}")), d).unwrap(); }
+    pack_dir(&src, &tmp.join("p.rafs"), CompAlgo::Lz4Block);
+    let blob = Arc::new(std::fs::read(tmp.join("p.rafs")).unwrap());
+    let rt = mt_rt();
+    let metrics = rt.metrics();
+    rt.block_on(async {
+        let (url, _) = spawn_joined_server(blob, Joined::Late).await;
+        let vfs = mount_url(url, true).await;
+        let fids: Vec<u64> = (0..8).map(|i| vfs.path_to_fid(format!("/p/f{i}").as_bytes()).unwrap()).collect();
+        let mut most = 0;
+        for _ in 0..300 {
+            for (fid, d) in fids.iter().zip(&data) {
+                for off in [0usize, 128 << 10] {
+                    assert!(vfs.read(*fid, off as u64, 128 << 10).await.unwrap().0 == d[off..off + (128 << 10)]);
+                }
+            }
+            most = most.max(metrics.num_alive_tasks());
+        }
+        // Eight GETs, their connections at either end, and the server.
+        assert!(most <= 60, "{most} tasks");
+    });
+}
+
 #[test]
 fn test_is_cluster_local_http_and_connect_retry() {
     use crate::fetcher::is_cluster_local_http;
@@ -1619,4 +1923,143 @@ fn test_pr189_helpers_merge_and_small_part_fallback_regressions() {
     assert_eq!(*got_body.lock().unwrap(), payload);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
+}
+
+/// Sleep and wake of the Docker directory alone, without the network: `docker_delta` with plain `tar`.
+#[cfg(target_os = "linux")]
+mod docker_delta_round_trip {
+    use super::*;
+    use crate::docker_delta::{after_restore, before_restore, known_to_differ, plan, Plan};
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    const CAT: (&str, &[&str]) = ("cat", &[]);
+
+    fn sh(script: String) -> bool {
+        Command::new("sh").arg("-c").arg(script).status().unwrap().success()
+    }
+
+    /// Unpack `docker.tar` (and what a sleep sent) in a new disk, as a restore does.
+    fn wake(tmp: &Path, name: &str, sent: Option<&Path>) -> Result<PathBuf, String> {
+        let disk = tmp.join(name);
+        std::fs::create_dir_all(disk.join("upper")).unwrap();
+        let parts = ["docker", "delta"].map(String::from).into();
+        let only_archive = before_restore(&disk, &disk, &parts).unwrap();
+        assert!(sh(format!("tar --xattrs --xattrs-include='*' -xpf {0}/docker.tar -C {1}", tmp.display(), disk.display())));
+        if let Some(s) = sent {
+            let exclude = crate::docker_delta::GUARD_MEMBER;
+            assert!(sh(format!("tar --anchored --exclude {exclude} -xpf {} -C {}", s.display(), disk.display())));
+        }
+        after_restore(&disk, &disk, only_archive, "d1")?;
+        std::fs::write(disk.join("meta.json"), br#"{"has_docker":true,"docker_digest":"d1"}"#).unwrap();
+        Ok(disk)
+    }
+
+    fn sleep(disk: &Path) -> Plan {
+        plan(disk, &disk.join("docker"), &disk.join("meta.json").to_string_lossy(), CAT)
+    }
+
+    fn list(dir: &Path) -> String {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("find . -printf '%P|%y|%m|%U|%G|%s|%T@|%l\\n' | sort; find . -type f -exec sha256sum {} + | sort; getfattr -dhR -m- . 2>/dev/null")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn first(tmp: &Path) {
+        let d = tmp.join("docker");
+        std::fs::create_dir_all(d.join("overlay2/a/diff")).unwrap();
+        std::fs::write(d.join("overlay2/a/diff/big"), det_bytes(7, 400_000)).unwrap();
+        std::fs::write(d.join("overlay2/a/diff/one"), b"one").unwrap();
+        std::fs::hard_link(d.join("overlay2/a/diff/one"), d.join("overlay2/a/diff/two")).unwrap();
+        std::fs::write(d.join("db"), det_bytes(9, 4096)).unwrap();
+        assert!(sh(format!("tar --xattrs --xattrs-include='*' -cf {0}/docker.tar -C {0} docker", tmp.display())));
+    }
+
+    #[test]
+    fn what_changed_comes_back_and_is_a_whole_number_of_tar_records() {
+        let tmp = TempDir::new("sbx-docker-delta-rt");
+        first(&tmp);
+        let one = wake(&tmp, "one", None).unwrap();
+        assert!(matches!(sleep(&one), Plan::Same));
+        assert!(!known_to_differ(&one, &one.join("docker")));
+
+        let d = one.join("docker");
+        std::fs::write(d.join("db"), det_bytes(10, 4096)).unwrap();
+        std::fs::remove_file(d.join("overlay2/a/diff/two")).unwrap();
+        // What is made in a setgid directory must not come back setgid.
+        std::fs::set_permissions(d.join("overlay2/a"), std::fs::Permissions::from_mode(0o2755)).unwrap();
+        std::fs::create_dir(d.join("overlay2/a/new")).unwrap();
+        std::fs::set_permissions(d.join("overlay2/a/new"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // tar puts symlinks to absolute paths in place last, and would lose this link between two of them.
+        std::os::unix::fs::symlink("/etc/passwd", d.join("l1")).unwrap();
+        std::fs::hard_link(d.join("l1"), d.join("l2")).unwrap();
+        assert!(sh(format!("mkfifo {0}/p1 && ln {0}/p1 {0}/p2", d.display())));
+        if unsafe { libc::geteuid() } == 0 {
+            // Whiteouts are one inode with many names, which tar gives an inode each.
+            let _ = Command::new("sh").arg("-c").arg("mknod w1 c 0 0 && ln w1 w2; setfattr -n trusted.overlay.opaque -v y overlay2").current_dir(&d).status();
+        }
+        assert!(known_to_differ(&one, &d));
+        let Plan::Changed(sent) = sleep(&one) else { panic!("a small change was not sent as one") };
+        // More than whole records, and tar leaves the end of the next archive unread: see `stage`.
+        assert_eq!(std::fs::metadata(&sent.archive).unwrap().len() % 10240, 0);
+        let two = wake(&tmp, "two", Some(&sent.archive)).unwrap();
+        assert_eq!(list(&two.join("docker")), list(&d));
+        assert_eq!(std::fs::symlink_metadata(two.join("docker/l1")).unwrap().ino(), std::fs::symlink_metadata(two.join("docker/l2")).unwrap().ino());
+        drop(sent);
+        assert!(!one.join(".sbx-docker-delta.out").exists());
+        // Awake with a difference on top, the next one is still to the archive.
+        assert!(matches!(sleep(&two), Plan::Changed(_)));
+    }
+
+    #[test]
+    fn whatever_is_not_as_expected_sends_the_whole() {
+        let tmp = TempDir::new("sbx-docker-delta-whole");
+        first(&tmp);
+        let whole = |disk: &Path, why: &str| match sleep(disk) {
+            Plan::Whole(w) => assert!(w.contains(why), "{w}"),
+            _ => panic!("expected the whole: {why}"),
+        };
+        let a = wake(&tmp, "a", None).unwrap();
+        std::fs::write(a.join("meta.json"), br#"{"docker_digest":"d2"}"#).unwrap();
+        whole(&a, "another archive");
+
+        let b = wake(&tmp, "b", None).unwrap();
+        std::fs::write(b.join("docker/new"), det_bytes(3, 300_000)).unwrap();
+        whole(&b, "bytes changed");
+
+        let c = wake(&tmp, "c", None).unwrap();
+        let index = c.join(".sbx-docker-base");
+        let raw = std::fs::read(&index).unwrap();
+        std::fs::write(&index, &raw[..raw.len() - 1]).unwrap();
+        whole(&c, "damaged");
+        assert!(known_to_differ(&c, &c.join("docker")));
+        std::fs::remove_file(&index).unwrap();
+        assert!(matches!(sleep(&c), Plan::Unknown));
+
+        // Something was there before the archive was unpacked: no index says that this is the archive.
+        std::fs::create_dir_all(tmp.join("d/docker")).unwrap();
+        std::fs::write(tmp.join("d/docker/left"), b"x").unwrap();
+        let d = wake(&tmp, "d", None).unwrap();
+        assert!(!d.join(".sbx-docker-base").exists());
+        assert!(matches!(sleep(&d), Plan::Unknown));
+    }
+
+    #[test]
+    fn a_difference_to_another_archive_is_refused() {
+        let tmp = TempDir::new("sbx-docker-delta-other");
+        first(&tmp);
+        let a = wake(&tmp, "a", None).unwrap();
+        std::fs::write(a.join("docker/db"), b"changed").unwrap();
+        let Plan::Changed(sent) = sleep(&a) else { panic!("not a difference") };
+        std::fs::write(tmp.join("docker/overlay2/a/diff/extra"), b"x").unwrap();
+        assert!(sh(format!("tar -cf {0}/docker.tar -C {0} docker", tmp.display())));
+        assert!(wake(&tmp, "b", Some(&sent.archive)).unwrap_err().contains("another Docker archive"));
+        // tar without the exclude is an older sbx-nfs.
+        std::fs::create_dir(tmp.join("old")).unwrap();
+        assert!(!sh(format!("tar -xf {} -C {}/old 2>/dev/null", sent.archive.display(), tmp.display())));
+    }
 }

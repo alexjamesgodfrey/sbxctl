@@ -461,6 +461,71 @@ describe("Rust sbx-node-daemon node-proxy", () => {
   )
 
   test.skipIf(!DAEMON_BIN)(
+    "Edge S3 uploads: 100 Continue before a body and never before a refusal, checksum trailers signed again, chunk signatures refused",
+    async () => {
+      const dir = scope.mkTmpDir("sbx-np-s3-")
+      const [hmacKey, host] = [randomBytes(32).toString("hex"), "s3.us-west-2.amazonaws.com"]
+      const ca = generateTestCa(dir, "s3")
+      const got: { headers: Record<string, string>; body: string }[] = []
+      const upstream = await listenHttp(scope, (req, body, res) => {
+        got.push({ headers: req.headers as Record<string, string>, body: body.toString("latin1") })
+        res.writeHead(200).end("stored")
+      })
+      const np = await startNodeProxy<{ edgePort: number; adminPort: number }>(scope, dir, {
+        hmac_key: hmacKey, agent_hmac_key: "agent", ca_dir: join(dir, "ca-work"), upstream_overrides: { [host]: { host: "127.0.0.1", port: upstream.port, tls: false } },
+      })
+      expect((await adminReq(np.adminPort, hmacKey, "PUT", "/admin/sessions/s", {
+        podName: "p", podUid: "u", podIp: "127.0.0.1", sandbox: "s", ttlSeconds: 3600,
+        edge: { caCertPem: ca.certPem, caKeyPem: ca.keyPem, intercept: ["amazonaws.com"], aws: { region: "us-west-2", placeholderAkid: "AKIASBXAAAAAAAAAAAAA", staticKeys: { accessKeyId: "AKIA_REAL", secretAccessKey: "secret" } } },
+      })).status).toBe(200)
+
+      // A client as the SDKs are: the head, then nothing until it is answered; the body only after a 100.
+      const put = (headers: Record<string, string>, body: string, akid = "AKIASBXAAAAAAAAAAAAA") => new Promise<{ first: string; all: string }>((done, reject) => {
+        const all = { Host: host, "X-Amz-Date": "20261208T210000Z", ...headers, Authorization: `AWS4-HMAC-SHA256 Credential=${akid}/20261208/us-west-2/s3/aws4_request, SignedHeaders=${["host", "x-amz-date", ...Object.keys(headers).map((h) => h.toLowerCase()).filter((h) => h.startsWith("x-amz-"))].sort().join(";")}, Signature=${"a".repeat(64)}` }
+        const s = tlsConnect({ host: "127.0.0.1", port: np.edgePort, ca: ca.certPem, servername: host }, () => s.write(`PUT /b/k HTTP/1.1\r\n${Object.entries(all).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`))
+        let [first, out] = ["", ""]
+        s.on("data", (d) => {
+          out += d.toString("latin1")
+          if (!first) { first = out; if (first.startsWith("HTTP/1.1 100")) s.write(body, "latin1") }
+          if (out.includes("stored")) s.end() // a refusal is read to its end: the edge closes after it
+        })
+        s.on("close", () => done({ first, all: out }))
+        s.on("error", reject)
+        s.setTimeout(5000, () => s.destroy(new Error(`no answer within 5 s: ${JSON.stringify(out)}`)))
+      })
+      const wait = { Expect: "100-continue" }
+
+      // Streamed, and kept to be hashed.
+      for (const sha of [{ "X-Amz-Content-Sha256": "UNSIGNED-PAYLOAD" }, {}] as Record<string, string>[]) {
+        const sent = await put({ ...wait, ...sha, "Content-Length": "5" }, "hello")
+        expect(sent.first).toBe("HTTP/1.1 100 Continue\r\n\r\n")
+        expect(sent.all).toContain("HTTP/1.1 200")
+        expect(got.pop()?.body).toBe("hello")
+      }
+
+      // What boto3 and the aws CLI send by default: a checksum after the body.
+      const body = "5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n"
+      const trailer = { ...wait, "X-Amz-Content-Sha256": "STREAMING-UNSIGNED-PAYLOAD-TRAILER", "Content-Encoding": "aws-chunked", "X-Amz-Decoded-Content-Length": "5", "X-Amz-Trailer": "x-amz-checksum-crc32" }
+      expect((await put({ ...trailer, "Transfer-Encoding": "chunked" }, `${body.length.toString(16)}\r\n${body}\r\n0\r\n\r\n`)).all).toContain("HTTP/1.1 200")
+      const at = got.pop()!
+      expect(at.body).toBe(body)
+      const [, scope4, signed, signature] = /Credential=AKIA_REAL\/(\S+), SignedHeaders=(\S+), Signature=(\S+)/.exec(at.headers.authorization!)!
+      expect(signed).toBe("host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer")
+      const canonical = ["PUT", "/b/k", "", ...signed!.split(";").map((h) => `${h}:${at.headers[h]}`), "", signed, "STREAMING-UNSIGNED-PAYLOAD-TRAILER"].join("\n")
+      const toSign = ["AWS4-HMAC-SHA256", at.headers["x-amz-date"], scope4, createHash("sha256").update(canonical).digest("hex")].join("\n")
+      const key = scope4!.split("/").reduce<string | Buffer>((k, part) => createHmac("sha256", k).update(part).digest(), "AWS4secret")
+      expect(signature).toBe(createHmac("sha256", key).update(toSign).digest("hex"))
+
+      // A refusal comes instead of the 100, so the body is never sent.
+      const chunkSigned = await put({ ...wait, "X-Amz-Content-Sha256": "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER", "Content-Length": "5" }, "hello")
+      expect(chunkSigned.first).toStartWith("HTTP/1.1 501")
+      expect(chunkSigned.all).toContain("turn chunk signing off")
+      expect((await put({ ...wait, "X-Amz-Content-Sha256": "UNSIGNED-PAYLOAD", "Content-Length": "5" }, "hello", "AKIASBXBBBBBBBBBBBBB")).first).toStartWith("HTTP/1.1 403")
+      expect(got).toEqual([])
+    },
+  )
+
+  test.skipIf(!DAEMON_BIN)(
     ":8082 Agent Gateway enforces public IP block, certSha256 pinning, /v1/claim-session + sharded v2 checkpoint + AgentConnPool reuse + 409/autoStart:false, and WS /v1/tunnel",
     async () => {
       const dir = scope.mkTmpDir("sbx-np-gw-")
