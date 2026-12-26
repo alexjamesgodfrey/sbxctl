@@ -312,7 +312,7 @@ describe("activity", () => {
     const { engine } = await setup()
     await run(engine.up("api"))
     await run(engine.sleep("api"))
-    expect(await refused(engine.activity("api"))).toBe("api is asleep; `sbx up api` first")
+    expect(await refused(engine.activity("api"))).toBe("api is asleep; `sbx up api` first (with --no-open it opens nothing here), and `sbx sleep api` when done")
   })
 
   test("asking a sandbox that went to sleep by itself records that it did", async () => {
@@ -320,7 +320,7 @@ describe("activity", () => {
     await run(engine.up("api"))
     provider.exit(store.get("api")!.instanceId!)
     for (const command of [engine.activity("api"), engine.run("api", "true"), engine.logs("api", 10)]) {
-      expect(await refused(command)).toBe("api is asleep; `sbx up api` first")
+      expect(await refused(command)).toBe("api is asleep; `sbx up api` first (with --no-open it opens nothing here), and `sbx sleep api` when done")
     }
     expect(store.get("api")).toMatchObject({ status: "asleep", instanceId: null, snapshotId: "im-1" })
     expect(said.filter((line) => line.includes("went to sleep by itself"))).toHaveLength(1)

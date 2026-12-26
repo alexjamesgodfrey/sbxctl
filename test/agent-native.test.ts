@@ -20,7 +20,7 @@ import { sandboxReport } from "../src/core/report.ts"
 import { meantSetting } from "../src/core/check.ts"
 import { ABOUT, BEYOND_DEFAULTS, defaultKeys, SETTABLE } from "../src/core/settings.ts"
 import { layered, MACHINE_ONLY, profileInput } from "../src/core/toml.ts"
-import { guide, TOPICS } from "../src/skill/index.ts"
+import { guide, guideAbout, READABLE, TOPICS } from "../src/skill/index.ts"
 import { STUB } from "../src/skill/install.ts"
 import { newProfile, newSandbox, profileActions, sandboxActions, type Action } from "../src/tui/actions.ts"
 import { profiles, sandboxes } from "../src/tui/fixtures.ts"
@@ -170,12 +170,22 @@ describe("the guide", () => {
     for (const key of Object.keys(sandboxReport(sandboxes()[0]!))) expect(fields, key).toContain(`\`${key}\``)
     const section = GUIDE.slice(GUIDE.indexOf("`sbx ls --json` prints"), GUIDE.indexOf("## Commands"))
     for (const status of ["awake", "asleep", "new", "crashed"]) expect(section, status).toContain(`| \`${status}\` |`)
-    expect(section).toContain('`sbx skill show commands`, "A\nsandbox as JSON"')
+    expect(section).toContain('`sbx skill show commands`, "A sandbox as JSON"')
   })
 
   test("is short enough to be read whole in one tool call", () => {
     // Agents' tools cut a command's output at about 30,000 characters.
-    expect(GUIDE.length).toBeLessThan(29_000)
+    expect(GUIDE.length).toBeLessThan(READABLE + 1_000)
+    // The long topics print what is in them, and their parts one at a time.
+    for (const topic of Object.keys(TOPICS)) if (!["guide", "commands", "config"].includes(topic)) expect(TOPICS[topic]!().length, topic).toBeLessThan(29_000)
+  })
+
+  test("a long topic is read in parts, each short enough", () => {
+    expect(guideAbout("config", ["sleep.keep_awake"])).toContain("| `keep_awake` |")
+    expect(guideAbout("config", ["what stays with the person"])).toContain("**Credentials.**")
+    expect(guideAbout("commands", ["webhook", "add"])).toContain("sbx webhook add NAME")
+    expect(guideAbout("config", ["nothingcalledthis"])).toBe("")
+    for (const section of new Set(Object.keys(ABOUT).map((key) => key.split(".")[0]!))) expect(guideAbout("config", [section])!.length, section).toBeLessThan(29_000)
   })
 
   test("only points at topics that exist, and the installed stub at the guide", () => {
@@ -265,7 +275,7 @@ describe("the CLI, as an agent runs it", () => {
     const shown = sbx("skill", "show")
     expect(shown.code).toBe(0)
     expect(shown.stdout).toBe(GUIDE)
-    expect(sbx("skill", "show", "config").stdout).toBe(CONFIG_GUIDE)
+    expect(sbx("skill", "show", "config", "--all").stdout).toBe(CONFIG_GUIDE)
     expect(sbx("skill", "show", "nope").code).toBe(2)
   })
 
@@ -592,8 +602,12 @@ describe("the CLI, as an agent runs it", () => {
   })
 
   test("--help on a command says how that command is used", async () => {
-    expect(sbx("profile", "settings", "--help").stdout).toBe("usage: sbx profile settings NAME [--json]\n  every setting, where it comes from, and which are yours to change\n")
-    expect(sbx("up", "-h").stdout).toStartWith("usage: sbx up NAME [--repo URL]")
+    const settings = sbx("profile", "settings", "--help").stdout
+    expect(settings).toStartWith("usage: sbx profile settings NAME [--json]\n  every setting, where it comes from, and which are yours to change\n")
+    // The fields of its --json, which are guessed when nothing says them.
+    expect(settings).toMatch(/--json prints .*sections: \[\{ name, entries: \[\{ setting, key, value, from/)
+    expect(sbx("ls", "--help").stdout).toMatch(/--json prints .*\{ sandboxes: \[\{ name, profile, status: "new"\|"awake"/)
+    expect(sbx("up", "-h").stdout).toStartWith("usage: sbx up NAME [--no-open] [--repo URL]")
     expect(sbx("profile", "--help").stdout).toContain("  profile set NAME SECTION.KEY VALUE [--team] [--json]")
     // Every command, a few at a time: one after another they take longer than a test may.
     // Some 100 starts of sbx: 8 s on a quiet runner, over 15 on a busy one.

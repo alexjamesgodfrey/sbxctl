@@ -145,7 +145,7 @@ describe("running the CLI", () => {
     const cli = join(import.meta.dir, "../src/cli.ts")
     // `help` is answered before the configuration or the state is read.
     expect(await stream([...selfCommand(cli), "help"], (line) => lines.push(line))).toBe(0)
-    expect(lines.join("\n")).toContain("up NAME [--repo URL] [--branch B]")
+    expect(lines.join("\n")).toContain("up NAME [--no-open] [--repo URL] [--branch B]")
   })
 })
 

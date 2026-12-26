@@ -47,7 +47,10 @@ keeps that true is below, and `test/agent-native.test.ts` fails when one of thes
    that is not everyday goes in the topic it belongs to (`profiles.md`, `schedules.md`,
    `webhooks.md`, `images.md`), which the guide's "Topics" table names. `src/skill/config.md` is the reference
    for the configuration; its table of settings is generated. Say there what an agent must not do
-   by itself as well as what it can.
+   by itself as well as what it can. An agent's shell tool cuts a long output and shows only its
+   start, so the guide stays under 25,000 characters, and a topic longer than `READABLE` (24,000,
+   `src/skill/index.ts`) prints what is in it: `sbx skill show TOPIC WORDS` prints the parts with
+   those words, `--all` everything. A part is found by its heading or its row, so name things there.
 7. **What is installed into agents is only a stub** (`src/skill/install.ts`) that points at
    `sbx skill show`. Keep the guide out of it, so that updating sbxctl updates what agents know.
    When the stub's own text has to change, raise `STUB_VERSION`.

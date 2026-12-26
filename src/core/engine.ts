@@ -1197,7 +1197,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (!instance) {
           // Recorded as awake, so it stopped by itself: note that while we are here.
           yield* Effect.ignore(sharing.exclusive(sandbox.name, "checking on", settle(sandbox, 20), { skipIfBusy: true }))
-          return yield* fail(`${sandbox.name} is asleep; \`sbx up ${sandbox.name}\` first`)
+          return yield* fail(`${sandbox.name} is asleep; \`sbx up ${sandbox.name}\` first (with --no-open it opens nothing here), and \`sbx sleep ${sandbox.name}\` when done`)
         }
         return instance
       })

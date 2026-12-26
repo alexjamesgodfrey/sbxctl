@@ -51,7 +51,7 @@ const main = async (argv: string[]): Promise<number> => {
   if (own.includes("--help") || own.includes("-h")) {
     const usage = usageText(PROG, [command, ...rest.filter((a) => !a.startsWith("-"))])
     if (usage) {
-      process.stdout.write(usage)
+      process.stdout.write(usage + (await import("./control/api/shape.ts")).shapeText([command, ...rest.filter((a) => !a.startsWith("-"))]))
       return 0
     }
   }

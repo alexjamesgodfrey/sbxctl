@@ -481,12 +481,13 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   `sbx secret opencode PROVIDER`, `sbx secret aws` and `sbx secret set NAME` read a secret from stdin and store it with the provider. Tell the person the
   command; do not ask for the token and do not put one in a file. `sbx secret set NAME` keeps
   one that is the person's own: a setting names it `p.{person}.NAME`, which is, in each
-  sandbox, the secret of whoever made it (`sbx secret has NAME --json` says whether theirs is kept; `sbx secret rm NAME` takes it away, only when the person asks). A secret that a setting only
-  names (`secret = "..."` of an MCP server or an egress header) is one the person creates with
-  the provider's own tool, under that name, with the keys the headers use: on Modal,
-  `modal secret create NAME KEY=value --env ENVIRONMENT`. When you were handed a token, do not
-  write it anywhere, and do not give it to an sbx command: name the secret in the config and give
-  the person that command to run.
+  sandbox, the secret of whoever made it (`sbx secret has NAME --json` says whether theirs is kept; `sbx secret rm NAME` takes it away, only when the person asks). `sbx secret set NAME --team` keeps
+  one for everyone, which a setting names as it is: `secret = "NAME"`. Both work for whatever names
+  a secret (an MCP server, an egress header, an OpenCode provider): the keys in it are the ones the
+  headers use. When you were handed a token, do not write it anywhere, and do not give it to any
+  command: name the secret in the config and give the person the command, with the value on stdin
+  and never on the command line, where it would stay in their shell's history:
+  `printf 'TOKEN=%s\n' "$(pbpaste)" | sbx secret set linear -p work`.
 - **The sign-in to Antigravity.** sbx installs Google's Antigravity (`agy`) and gives it no
   credentials: the person signs in to it themselves, inside the sandbox, with their own Google
   account. Asked to sign them in, tell them where they do it: in T3 Code, in that sandbox's

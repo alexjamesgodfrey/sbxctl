@@ -1,6 +1,7 @@
 /**
  * Full CLI execution path, loaded on demand by `cli.ts` when fast-path commands don't apply.
  */
+import { givenLiteral } from "./core/literal.ts"
 import { currentSandboxRequestContext } from "./core/context.ts"
 import { delegationOfContext, sameDelegation } from "./core/delegation.ts"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -11,7 +12,7 @@ import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
 import { COMMANDS, commandLine, helpText, rowsFor, usageText } from "./commands.ts"
 import { NO_PROVIDER, splitCliArgv } from "./cli-parse.ts"
-import { checkConfig, configPaths, lockedProblems, meant, meantSetting } from "./core/check.ts"
+import { checkConfig, configPaths, lockedProblems, meantCommand, meantSetting } from "./core/check.ts"
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./core/names.ts"
 import { accessOf, closedTo, loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type LoadOptions, type ProfileConfig, type Root } from "./core/config.ts"
 import { currentRequestContext, envOf, readStdinText } from "./core/context.ts"
@@ -28,7 +29,7 @@ import { profilesOf, sandboxReport, sandboxReportOf, scheduleReport, wakeReport,
 import { controlOff, runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
 import { readTeamLog } from "./core/team-settings.ts"
-import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
+import { ABOUT, BEYOND_DEFAULTS, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
 import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, parseExternalPluginEntry, PERSON_ONLY, todaysName, tomlPluginPolicyFor, validateAndPreloadProfilePlugins, withAwsProfile, withDefault, withImported, withoutPlugin, withoutProfile, withPlugin, withRenamedProfile, withSetting } from "./core/toml.ts"
 import { assertPluginAllowed, DEFAULT_PLUGIN_POLICY, defaultPluginName, instantiatePreloadedPlugin, loadExternalPlugin, parsePluginSource, PLUGIN_DECL_NAME_RE, pluginPolicyProblems, pluginPolicyViolation, preloadExternalPlugin, readCachedMeta, readCachedSubpathVersion, remoteCacheDir, type ExternalPluginSpec } from "./core/external-plugins.ts"
 import { isFinishing, me, releaseHeld, sandboxVisibleToCurrentCaller, whenFinished } from "./core/shared.ts"
@@ -886,7 +887,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       // is neither is said to be unknown, not that the configuration is missing.
       const own = [...new Set(COMMANDS.map((c) => c.name.split(" ")[0]!))]
       if (!own.includes(command)) {
-        process.stderr.write(`${prog}: unknown command "${command}".${meant(command, own)} \`${prog} commands\` lists every command (a profile's plugins add more, and the configuration they come from did not load: ${text(cause).split("\n")[0]})\n`)
+        process.stderr.write(`${prog}: unknown command "${command}".${meantCommand(command, own)} \`${prog} commands\` lists every command (a profile's plugins add more, and the configuration they come from did not load: ${text(cause).split("\n")[0]})\n`)
         return 2
       }
       throw cause
@@ -896,7 +897,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       throw fail(
         `this repo has a sandbox config, ${root.untrusted.file}, that ${changed ? "changed since you trusted it" : "this machine has not been told to trust"}. ` +
           `It decides what runs in your sandboxes, with your profile's credentials${root.untrusted.kind === "ts" ? ", and it is code that runs on this machine" : ""}. ` +
-          `Read it, then \`${prog} trust\`. (SBX_REPO=off runs a command without it.)`,
+          `Read it, then \`${prog} trust\`: that is for the person whose machine this is to decide, and no sandbox is made for this repo before it.`,
       )
     }
   }
@@ -1125,6 +1126,29 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       const [action] = rest
       // --json goes anywhere after the action. A value that starts with a dash goes after `--`.
       const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" }, team: { type: "boolean" } }, allowPositionals: true, strict: true })
+      // `profile settings -p NAME`, `profile set -p NAME KEY VALUE`: the name, given as every other
+      // command takes it. `profile settings` alone: the default profile's.
+      const takes = { settings: 1, history: 1, set: 3, unset: 2 }[action ?? ""]
+      if (takes !== undefined && given.positionals.length === takes - 1) {
+        const meantBy = parsed.profile ?? (action === "settings" ? root.defaultProfile : undefined)
+        if (meantBy) {
+          given.positionals.unshift(meantBy)
+          rest.splice(1, 0, meantBy)
+        }
+      }
+      // `repo.app.panes '[...]'`: the setting is the repo's table, `repo.app`, with its panes in it.
+      if (action === "set" && given.positionals.length === 3 && /^repo\..+\.panes$/.test(given.positionals[1]!)) {
+        const [, setting = "", panes = ""] = given.positionals
+        const now = [setting.slice(0, -".panes".length), `{ panes = ${givenLiteral(panes)} }`]
+        rest.splice(rest.indexOf(setting), 1, now[0]!)
+        rest.splice(rest.lastIndexOf(panes), 1, now[1]!)
+        given.positionals.splice(1, 2, ...now)
+      }
+      // Taken out by the same name: panes are all that a repo's table holds.
+      if (action === "unset" && given.positionals.length === 2 && /^repo\..+\.panes$/.test(given.positionals[1]!)) {
+        const setting = given.positionals[1]!
+        rest[rest.indexOf(setting)] = given.positionals[1] = setting.slice(0, -".panes".length)
+      }
       const [name, asWritten, value] = given.positionals
       const json = given.values.json ?? false
       // Only `set` and `unset` change a setting for everyone; anything else refuses --team, as it would any option it doesn't have.
@@ -1280,7 +1304,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             const setting = section ? `${section}.${e.key}` : e.key
             return { setting, ...e, ...about(section, e.key), ...(served() ? { scope: scope(setting, e.changeable) } : {}) }
           }
-          printJson({ profile: name, ...settings, ...(served() ? { admin } : {}), sections: settings.sections.map((s) => ({ ...s, entries: s.entries.map((e) => entry(s.name, e)) })) })
+          printJson({ profile: name, ...settings, ...(served() ? { admin } : {}), sections: settings.sections.map((s) => ({ ...s, entries: s.entries.map((e) => entry(s.name, e)) })), named: BEYOND_DEFAULTS.map((setting) => ({ setting, about: ABOUT[setting] })) })
           return 0
         }
         const shown = (value: unknown) => {
@@ -1306,6 +1330,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             console.log(`  ${entry.changeable ? "*" : " "} ${text.padEnd(wide)}  ${entry.from}${note}`)
           }
         }
+        // Settings with a name of your own in them, which no list of what is set can show.
+        console.log("\nalso settings, by a name you give:")
+        for (const setting of BEYOND_DEFAULTS) console.log(`  ${setting}: ${ABOUT[setting]}`)
         if (settings.ignored.length) {
           const why = !settings.locked?.length
             ? "a shared profile's sandboxes are everyone's; the repo decides"
@@ -1373,15 +1400,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             throw fail(`${key} shapes ${name}'s sandboxes, which are everyone's: only the repo's config changes it.${allowed.length ? ` Yours to change: ${allowed.join(", ")}` : ""}`)
           }
         }
-        // A TOML value as given (false, 16384, "x"), else the text as a string.
+        // A TOML value as given (false, 16384, "x"), a list or a table given as JSON, else the text as a string.
         let literal: string | undefined
         if (action === "set") {
-          try {
-            parse(`v = ${value}`)
-            literal = value!
-          } catch {
-            literal = JSON.stringify(value)
-          }
+          literal = givenLiteral(value!)
           if (key === "locked") {
             const problems = lockedProblems((parse(`v = ${literal}`) as { v: unknown }).v, `profiles.${name}`)
             if (problems.length) throw fail(problems[0]!.message)
@@ -1481,9 +1503,27 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           if (json) printJson({ profile: name, setting: key, value: now, changed: false, file: path })
           return 0
         }
+        const resolves = async () => {
+          try {
+            const loaded = await loadRoot()
+            await loaded.preloadProfile?.(name)
+            loaded.profile(name)
+            return undefined
+          } catch (cause) {
+            return text(cause).split("\n")[0]!
+          }
+        }
+        const worked = action === "set" && (await resolves()) === undefined
         mkdirSync(dirname(path), { recursive: true })
         const copy = before ? keepCopy(path, before) : undefined
         writeFileSync(path, after, { mode: 0o600 })
+        // A value of the wrong kind stops every command of the profile, so it is not kept. One that
+        // did not resolve before is being mended: a step of that is kept, whatever is left to do.
+        const broken = worked ? await resolves() : undefined
+        if (broken !== undefined) {
+          writeFileSync(path, before, { mode: 0o600 })
+          throw fail(`${key} = ${literal} was not kept: with it ${broken}`)
+        }
         say(action === "set" ? `${name}: ${key} = ${literal} (in ${path})` : `${name}: ${key} unset (in ${path})`)
         if (json) printJson({ profile: name, setting: key, value: now, changed: true, file: path, ...(copy ? { copy } : {}) })
         return 0
@@ -2423,6 +2463,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         if (v.values.json) printJson({ removed })
         return 0
       }
+      // Of several profiles, a name that is no sandbox is said before any is removed, not with half of them gone.
+      const missing = v.positionals.filter((n) => !store.get(n))
+      if (missing.length && !served() && new Set(v.positionals.flatMap((n) => store.get(n)?.profile ?? [])).size > 1) {
+        throw fail(`no sandbox named ${missing.join(", ")}: nothing was removed (\`${prog} ls\` lists them)`)
+      }
       const owners = v.positionals.map((n) => store.get(n)?.profile ?? profileName)
       await quietly(v.values.json, () => engineEach(v.positionals, (e, n) => e.rm(n, options)))
       v.positionals.forEach((removed, i) => host?.onSandboxMutated?.(owners[i]!, removed))
@@ -2924,17 +2969,25 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       )
     }
     case "plan": {
-      const v = values({ repo: { type: "string", multiple: true }, clone: { type: "string" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, clone: { type: "string" }, tag: { type: "string", multiple: true }, json: { type: "boolean" } }).values
+      // Held to what `up` takes, so that a plan answers for the `up` with the same arguments.
+      let tags: Record<string, string> | undefined
+      try {
+        tags = v.tag?.length ? Object.fromEntries(v.tag.map(parseTag)) : undefined
+      } catch (cause) {
+        throw fail(text(cause))
+      }
       if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
       const clone: GitCloneMode | undefined = v.clone
       const plan = await engine((e) => e.plan(name(), { ...(v.repo?.length ? { repo: v.repo[0]! } : {}), ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}), ...(clone ? { clone } : {}) }))
       if (v.json) {
-        console.log(JSON.stringify(plan, null, 2))
+        console.log(JSON.stringify({ ...plan, ...(tags ? { tags } : {}) }, null, 2))
         return 0
       }
       console.log(`${plan.sandbox} (profile ${plan.profile}, ${plan.provider})`)
       const cloneNote = plan.guest.env.SBX_GIT_CLONE && plan.guest.env.SBX_GIT_CLONE !== "full" ? ` (clone: ${plan.guest.env.SBX_GIT_CLONE})` : ""
       console.log(`  repos: ${plan.repo ?? "none"}${plan.repos.length ? `, and next to it ${plan.repos.join(", ")}` : ""}${cloneNote}`)
+      if (tags) console.log(`  tags: ${Object.entries(tags).map(([key, value]) => `${key}=${value}`).join(", ")}`)
       console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}`)
       const layers = plan.image.steps.map((s) => s.id).join(", ")
       console.log(
@@ -2974,7 +3027,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       console.log(
         !rule ? "idle sleep is off (no sleep plugin)"
         : rule.state === "busy" ? `stays awake: in use (${rule.source})`
-        : rule.state === "idle" ? `stays awake: last used ${ago} ago (${rule.source}); sleeps after ${Math.floor(rule.idleSeconds / 60)}m without use`
+        : rule.state === "idle" ? `sleeps in ${duration(Math.max(0, rule.idleSeconds - rule.seconds) * 1000)} unless it is used: last used ${ago} ago (${rule.source}), and it sleeps after ${Math.floor(rule.idleSeconds / 60)}m without use`
         : rule.state === "sleep" ? `going to sleep: idle ${ago} (last use: ${rule.source})`
         : `going to sleep: awake ${ago}, close to the provider's lifetime limit`,
       )
@@ -3763,7 +3816,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       process.stderr.write(`${prog}: \`${prog} ${command}\` is an external plugin's: ${theirs.join(", ")}. An external plugin's commands are run under \`${prog} external\`, which lists them\n`)
       return 2
     }
-    process.stderr.write(`${prog}: unknown command "${command}".${spaced}${meant(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
+    // A plugin's command that another profile has: `-p` is all that is missing.
+    const having = root.names.filter((other) => {
+      if (other === profileName) return false
+      try {
+        return addedCommands(root.profile(other)).some((c) => !c.internal && c.name.split(" ")[0] === command)
+      } catch {
+        return false
+      }
+    })
+    const elsewhere = having.length ? ` It is there in profile ${having.join(", ")}: \`${prog} -p ${having[0]} ${command} ...\`.` : ""
+    process.stderr.write(`${prog}: unknown command "${command}".${spaced}${elsewhere || meantCommand(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
     return 2
   }
   const own = all.slice(found.name.split(" ").length)
@@ -3834,7 +3897,7 @@ export const runCliArgv = async (argv: ReadonlyArray<string>, prog = "sbx", host
     if (own.includes("--help") || own.includes("-h")) {
       const usage = usageText(prog, [command, ...rest.filter((a) => !a.startsWith("-"))])
       if (usage) {
-        process.stdout.write(usage)
+        process.stdout.write(usage + (await import("./control/api/shape.ts")).shapeText([command, ...rest.filter((a) => !a.startsWith("-"))]))
         return 0
       }
     }

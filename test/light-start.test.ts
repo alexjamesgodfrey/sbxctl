@@ -43,6 +43,8 @@ const ALWAYS = [
   "src/core/repo.ts",
   "src/plugins/ssh/fast.ts",
 ]
+/** What a command's --json has, which its --help says: descriptions, and nothing that runs. */
+const SHAPES = ["src/control/api/command-docs.ts", "src/control/api/operation.ts", "src/control/api/shape.ts", "src/core/toml-literal.ts"]
 const COMPLETION = ["src/completion/engine.ts", "src/completion/index.ts", "src/completion/install.ts", "src/completion/shells.ts", "src/completion/sources.ts", "src/core/found.ts", "src/core/settings-data.ts"]
 
 describe("a command that does little loads little", () => {
@@ -72,7 +74,7 @@ describe("a command that does little loads little", () => {
       const { files, stdout, code } = await loadedBy(args)
       expect(code).toBe(0)
       expect(stdout).toContain("ls")
-      expect(files).toEqual(ALWAYS)
+      expect(files).toEqual(args[0] === "ls" ? [...ALWAYS, ...SHAPES].sort() : ALWAYS)
     })
 
   test("sbx version", async () => {
