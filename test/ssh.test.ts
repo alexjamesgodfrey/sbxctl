@@ -569,6 +569,18 @@ describe("connections that commands share ([ssh] reuse_connections)", () => {
     }
   })
 
+  test("off: a boot whose events come in one turn is prepared once, and forwarded as soon as ssh is there", async () => {
+    const started: string[] = []
+    let minted = 0
+    const plugin = ssh({}, { ...quiet, startForwarder: (_profile, sandbox) => void started.push(sandbox) })
+    const ctx = context({ name: "one-turn", owner: "someone-else" })
+    plugin.register!(ctx)
+    const made: Instance = { ...instance(), connectToken: async () => (minted++, { url: "https://x", token: "t" }) }
+    // As the engine does it with what a control plane streamed before the sandbox was found: neither is waited for.
+    await Promise.all(["created", "ssh:ready"].map((event) => plugin.bootEvent!(ctx, made, event, { pair: false, open: false })))
+    expect([started, minted]).toEqual([["one-turn"], 1])
+  })
+
   test("what sbx keeps running has a connection of its own", () => {
     expect(OWN_CONNECTION).toEqual(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
     for (const file of ["index.ts", "forward.ts"]) {
