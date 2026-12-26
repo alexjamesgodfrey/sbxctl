@@ -53,6 +53,8 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 const RUN_TAG = "schedule"
 /** What git itself allows at least: nothing that reads as an option, no blanks. */
 const BRANCH_RE = /^[^-\s][^\s]*$/
+/** How long `sbx ls` waits for the provider to say whether one sandbox runs. */
+const LOOK_SECONDS = 60
 /** Maximum time a booting sandbox gets to reach "ready" before boot is considered failed / stuck. */
 export const BOOT_DEADLINE_SECONDS = 600
 
@@ -2984,6 +2986,23 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
 
     /**
+     * The ones of these that a look doesn't find running, without their locks: held for as long as
+     * looking at all of them takes, those would keep others from their sandboxes. Nothing is decided
+     * here: `check` looks at these again, with the lock. One there is no answer about is left out.
+     */
+    const notSeenRunning = (awake: ReadonlyArray<Sandbox>): Effect.Effect<ReadonlyArray<Sandbox>> =>
+      Effect.filter(
+        awake,
+        (sandbox) =>
+          running(sandbox).pipe(
+            Effect.timeoutOrElse({ duration: `${LOOK_SECONDS} seconds`, orElse: () => Effect.fail(fail(`${provider.description} did not answer within ${LOOK_SECONDS}s`)) }),
+            Effect.map((instance) => !instance),
+            Effect.catch((e) => Effect.sync(() => (say(`${sandbox.name}: ${e.message}`), false))),
+          ),
+        { concurrency: 8 },
+      )
+
+    /**
      * For the profile's sandboxes recorded as awake: record the ones whose instance has stopped
      * (put itself to sleep, reached the lifetime limit, crashed) as asleep. One whose snapshot is
      * still being written stays awake until the next look.
@@ -2998,7 +3017,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))
       if (!awake.length) return
       const liveIds = provider.listRunning ? yield* provider.listRunning.pipe(Effect.catch(() => Effect.succeed(null))) : null
-      const missing = liveIds ? awake.filter((s) => !s.instanceId || !liveIds.has(s.instanceId)) : awake
+      const missing = liveIds ? awake.filter((s) => !s.instanceId || !liveIds.has(s.instanceId)) : yield* notSeenRunning(awake)
       if (!missing.length) return
       yield* Effect.forEach(
         missing,
