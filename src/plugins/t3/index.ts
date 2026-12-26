@@ -564,7 +564,8 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
         else unread.push(id)
       }
       let cursor = 0
-      await Promise.all(
+      // All end before this does, also when one fails: none goes on reading and writing behind what comes next.
+      const readers = await Promise.allSettled(
         Array.from({ length: Math.min(4, unread.length) }, async () => {
           while (cursor < unread.length) {
             const id = unread[cursor++]!
@@ -586,6 +587,8 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
           }
         }),
       )
+      const failed = readers.find((one) => one.status === "rejected")
+      if (failed) throw failed.reason
       // One that changed while it was read may be saved half old, half new: it is not remembered.
       if (Object.keys(fresh).length) {
         const [again, after] = await Promise.all([listed(20).catch(() => undefined), threadMarks(instance)])
