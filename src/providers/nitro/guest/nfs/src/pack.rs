@@ -1786,7 +1786,9 @@ pub fn run_pack_with_sink(
         let mut t1_large_jobs = jobs_for(&tier1_large);
 
         let (work_tx, work_rx) = mpsc::sync_channel::<WorkItem>(threads * 2);
-        let work_rx = Mutex::new(work_rx);
+        // The workers' alone, so it ends with the last of them: after a failed write, a feeder that
+        // waits for room in it would else wait for ever.
+        let work_rx = Arc::new(Mutex::new(work_rx));
         let (done_tx, done_rx) = mpsc::sync_channel::<Result<CompletedWork, String>>(threads * 2);
         let abort = Arc::new(AtomicBool::new(false));
 
@@ -1895,10 +1897,10 @@ pub fn run_pack_with_sink(
             });
 
             let workers: Vec<_> = (0..threads).map(|_| {
-                let (rx_ref, tx_done, abort_w) = (&work_rx, done_tx.clone(), abort.clone());
+                let (rx, tx_done, abort_w) = (work_rx.clone(), done_tx.clone(), abort.clone());
                 s.spawn(move || {
                     while !abort_w.load(Ordering::Relaxed) {
-                        let Ok(wi) = rx_ref.lock().unwrap().recv() else { break };
+                        let Ok(wi) = rx.lock().unwrap().recv() else { break };
                         let uncomp_len = wi.raw.len();
                         let res = compress_block(&wi.raw, comp).map(|(payload, compressed)| CompletedWork {
                             seq: wi.seq, payload, uncomp_len, compressed, kind: wi.kind,
@@ -1907,6 +1909,7 @@ pub fn run_pack_with_sink(
                     }
                 })
             }).collect();
+            drop(work_rx);
             drop(done_tx);
 
             let (mut next_seq, mut pending, mut stream_err) = (0u64, BTreeMap::new(), None);
@@ -2176,6 +2179,49 @@ mod tests {
                 || !err.to_string().is_empty()
         );
         assert!(t0.elapsed() < Duration::from_millis(500), "expected fast fail on ECONNREFUSED, took {:?}", t0.elapsed());
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// Takes so many bytes, then stalls, so that everything before it fills up, and fails.
+    struct BreaksAfter(usize);
+    impl Write for BreaksAfter {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.0 < b.len() {
+                std::thread::sleep(Duration::from_millis(100));
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.0 -= b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn a_failed_write_ends_the_pack_when_the_work_queue_is_full() {
+        let dir = scratch("sbx-pack-broken-sink");
+        for i in 0..600u32 {
+            fs::write(dir.join(format!("f{i}")), vec![i as u8; 60_000]).unwrap();
+        }
+        fs::write(dir.join("big"), vec![7u8; 64 << 20]).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let src = dir.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            for i in 0..4 {
+                let args = PackArgs { src: src.clone(), threads: 1, compressor: CompAlgo::None, ..Default::default() };
+                let failed = run_pack_with_sink(args, Some(Box::new(BreaksAfter(i * 15_000_000))), None).is_err();
+                tx.send(failed).unwrap();
+            }
+        });
+        for i in 0..4 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(true), "pack {i} did not end");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
