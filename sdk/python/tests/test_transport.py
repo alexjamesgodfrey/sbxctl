@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import random
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -172,6 +174,78 @@ class TransportTests(unittest.TestCase):
                     await tr.call("ping")
 
         asyncio.run(run_all())
+
+
+class _Chunks:
+    """A bridge's stdout that comes in exactly these chunks, then ends."""
+
+    def __init__(self, chunks, wrap=lambda c: c) -> None:
+        self._chunks = iter(chunks)
+        self._wrap = wrap
+
+    def read(self, _size: int):
+        return self._wrap(next(self._chunks, b""))
+
+    def close(self) -> None:
+        pass
+
+
+async def _soon(chunk: bytes) -> bytes:
+    return chunk
+
+
+def _split(data: bytes, size: int) -> list[bytes]:
+    return [data[i : i + size] for i in range(0, len(data), size)]
+
+
+class FramingTests(unittest.TestCase):
+    """Which messages come out must not depend on where the chunks of the pipe end."""
+
+    def _both(self, chunks: list[bytes]) -> list[list[bytes]]:
+        def finished(stdout: _Chunks) -> mock.Mock:
+            return mock.Mock(stdout=stdout, stdin=None, stderr=None, returncode=0, poll=lambda: 0)
+
+        seen: list[list[bytes]] = [[], []]
+        tr = SyncBridgeTransport()
+        with mock.patch.object(tr, "_dispatch_line", lambda _gen, line: seen[0].append(line)):
+            tr._stdout_loop(finished(_Chunks(chunks)), 0)
+        tr.close()
+        atr = AsyncBridgeTransport()
+        with mock.patch.object(atr, "_dispatch_line", lambda _gen, line: seen[1].append(line)):
+            asyncio.run(atr._stdout_loop(finished(_Chunks(chunks, _soon)), 0))
+        return seen
+
+    def _expect(self, chunks: list[bytes]) -> None:
+        want = [line for line in b"".join(chunks).split(b"\n") if line.strip()]
+        self.assertEqual(self._both(chunks), [want, want])
+
+    def test_chunk_edges(self) -> None:
+        self._expect([])
+        self._expect([b"one", b"\n", b"two\n", b"\nthree", b"\n\n"])  # a newline first, last and alone
+        self._expect([b"a\nb\n\n  \nc\nd", b"d\ne\n"])  # many in one chunk, empty ones among them
+        self._expect([b"left over", b" and more\nthe peer ended in the mid"])
+        text = '{"a":"\u00e9\u4e16\U0001f680"}\n\n{"b":1}\n{"cut'.encode()
+        for size in range(1, len(text) + 1):  # 1: a byte at a time, characters split
+            self._expect(_split(text, size))
+
+    def test_random_splits(self) -> None:
+        rng = random.Random(36)
+        for _ in range(300):
+            data = bytes(rng.choice(b"ab \r\n\n\xc3\xa9") for _ in range(rng.randrange(200)))
+            chunks = []
+            while data:
+                n = rng.randrange(1, 40)
+                chunks.append(data[:n])
+                data = data[n:]
+            self._expect(chunks)
+
+    def test_a_large_message_does_not_take_the_square_of_its_size(self) -> None:
+        # Searched from its start at each chunk, this is 300 GB to look through: most of a minute.
+        chunk = b"x" * 4096
+        start = time.monotonic()
+        seen = self._both([chunk] * 12_000 + [b"\n"])
+        self.assertEqual([[len(line) for line in lines] for lines in seen], [[4096 * 12_000]] * 2)
+        self.assertLess(time.monotonic() - start, 5)
 
 
 if __name__ == "__main__":
