@@ -3375,7 +3375,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           return { sandbox, reaped: false }
         }
         const stuckId = sandbox.instanceId
-        const inst = yield* running(sandbox).pipe(Effect.catch(() => Effect.succeed(null)))
+        const looked = yield* running(sandbox).pipe(Effect.result)
+        // No answer: it may still run, and would be recorded as asleep. The next look decides.
+        if (looked._tag === "Failure") return { sandbox, reaped: false }
+        const inst = looked.success
         if (inst) {
           yield* Effect.ignore(sandbox.snapshotId === null ? (inst.destroy ?? inst.terminate) : inst.terminate)
         }
@@ -3464,9 +3467,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 // Said to everyone before the wake, which takes a while and may fail.
                 yield* sharing.flush(name)
                 const checked = yield* reapStuckBoot(sandbox, now, { recordError: false, requireScheduledOrUnattended: false })
-                if (yield* running(checked.sandbox)) return { sandbox: name, outcome: "awake" } satisfies WakeOutcome
-                const woke = yield* waking(name, { open: false, pair: false, unattended: true }).pipe(Effect.result)
-                if (woke._tag === "Success") return { sandbox: name, outcome: "woken" } satisfies WakeOutcome
+                // A provider that can't say whether it runs is a wake that failed, and is noted like one.
+                const woke = yield* running(checked.sandbox).pipe(
+                  Effect.flatMap((up) => (up ? Effect.succeed("awake" as const) : waking(name, { open: false, pair: false, unattended: true }).pipe(Effect.as("woken" as const)))),
+                  Effect.result,
+                )
+                if (woke._tag === "Success") return { sandbox: name, outcome: woke.success } satisfies WakeOutcome
                 const error = woke.failure.message.split("\n")[0]!.slice(0, 400)
                 if (after) notes(name).set({ wake: { ...after, error } })
                 return { sandbox: name, outcome: "failed", error } satisfies WakeOutcome

@@ -174,6 +174,23 @@ describe("a session that grew", () => {
     })
   }
 
+  test("one whose id the stores write in another way is found again when it is asked for whole", async () => {
+    const file = join(TMP, "padded.jsonl")
+    const box = sandbox(`cat ${file}`)
+    const has = (transcript: string, updatedAt: string) => writeFileSync(file, `${JSON.stringify({ id: "padded ", title: "t", updatedAt, transcript })}\n`)
+    has("one", "2026-12-24T00:00:00Z")
+    await box.push()
+    rmSync(KNOWLEDGE, { recursive: true })
+    const db = sqlSessions({ url: process.env.SBX_SESSIONS_DATABASE_URL! })
+    await db.deleteBySandbox!("work", box.name)
+    has("one and two", "2026-12-24T00:01:00Z")
+    expect((await box.push()).status).toBe(0)
+    expect(whole()).toEqual([false, true])
+    const got = await db.get({ profile: "work", sandbox: box.name, harness: "claude" }, "padded")
+    await db.close()
+    expect(got.kind === "found" && got.session.transcript).toBe("one and two")
+  })
+
   test("after an answer that was lost it is sent whole once; a sandbox put back from an older snapshot loses nothing", async () => {
     const box = sandbox()
     box.write("s1", turn("one", 50_000))
@@ -301,15 +318,16 @@ describe("an exporter that hangs", () => {
   }
   const silent = "said nothing for 1s"
   const lingers = "did not end 1s after it had said everything"
-  // PID: where what hangs writes its own, to see that it was ended.
+  // PID: where what hangs writes its own, to see that it was ended. By a shell of its own: macOS's bash has no BASHPID.
+  const own = (what: string) => `sh -c 'echo $$ > PID; exec ${what}'`
   const kinds: Array<[string, string, string | null, boolean]> = [
     ["says nothing at all", "echo $$ > PID; exec sleep 60", silent, false],
-    ["says nothing at all, in a process of its own", "(echo $BASHPID > PID; exec sleep 60); true", silent, false],
+    ["says nothing at all, in a process of its own", `${own("sleep 60")}; true`, silent, false],
     ["says everything, and does not end", `${prints("s1")}; echo $$ > PID; exec sleep 60 >&- 2>&-`, lingers, true],
     ["says everything, and does not end, with stderr open", `${prints("s1")}; echo $$ > PID; exec >&-; sleep 60; true`, lingers, true],
-    ["ends, and leaves a process that holds stdout", `${prints("s1")}; (echo $BASHPID > PID; exec sleep 60) & sleep 0.2`, silent, true],
+    ["ends, and leaves a process that holds stdout", `${prints("s1")}; ${own("sleep 60")} & sleep 0.2`, silent, true],
     // It ended well: what it left behind is its own business.
-    ["ends, and leaves a process that holds stderr", `${prints("s1")}; (echo $BASHPID > PID; exec sleep 60 >&-) & sleep 0.2`, null, true],
+    ["ends, and leaves a process that holds stderr", `${prints("s1")}; ${own("sleep 60 >&-")} & sleep 0.2`, null, true],
   ]
   for (const [kind, command, why, says] of kinds) {
     test.concurrent(`the next harness is read, and what was sent stays remembered: one that ${kind}`, async () => {
@@ -322,6 +340,8 @@ describe("an exporter that hangs", () => {
         const first = await push()
         expect(first).not.toBeNull()
         expect(first).toMatchObject({ status: why ? 1 : 0, sent: says ? 2 : 1, warnings: why ? [expect.stringContaining(`stuck: it ${why}`)] : [] })
+        expect(pids()).toEqual([expect.any(Number)])
+        expect(pids()[0]).toBeGreaterThan(1)
         expect(pids().map(runs)).toEqual([why === null])
         expect(await push()).toMatchObject({ sent: 0 })
       } finally {
@@ -359,6 +379,55 @@ describe("what is not taken", () => {
       await expectStored(box, "bad")
     })
   }
+
+  /** What the push remembers of each session, and `later`: as if the time these wait for had come. */
+  const waits = (box: ReturnType<typeof sandbox>) => {
+    const file = join(box.at, "state/sessions-memory.json")
+    const all = JSON.parse(readFileSync(file, "utf8")) as { claude: Record<string, { failed?: { until: number } }> }
+    return {
+      minutes: (id: string) => Math.round(((all.claude[id]?.failed?.until ?? 0) - Date.now()) / 60_000),
+      later: (...ids: string[]) => {
+        for (const id of ids) if (all.claude[id]?.failed) all.claude[id].failed.until = 0
+        writeFileSync(file, JSON.stringify(all))
+      },
+    }
+  }
+  const down = kinds[0]![1]
+
+  test("a store that was down for hours: each is tried within 20 minutes, and once one is taken the others wait no longer", async () => {
+    const box = sandbox()
+    const ids = ["a", "b", "c"]
+    for (const id of ids) box.write(id, turn(`this is ${id}`))
+    instead = down
+    for (let i = 0; i < 7; i++) {
+      await box.byItself()
+      for (const id of ids) expect(waits(box).minutes(id)).toBeLessThanOrEqual(20)
+      waits(box).later(...ids)
+    }
+    await box.byItself()
+    instead = () => undefined
+    expect((await box.byItself()).bytes).toBe(0)
+    waits(box).later("b")
+    await box.byItself()
+    await expectStored(box, "b")
+    await box.byItself()
+    await expectStored(box, "a")
+    await expectStored(box, "c")
+  }, 60_000)
+
+  test("one that is refused while others are taken is tried ever later, also when it is the only new one", async () => {
+    const box = sandbox()
+    box.write("bad", turn("this is bad"))
+    instead = refuse("bad", down)
+    const waited: number[] = []
+    for (let i = 0; i < 6; i++) {
+      if (i < 2) box.write("live", turn(`turn ${i}`))
+      await box.byItself()
+      waited.push(waits(box).minutes("bad") + 1)
+      waits(box).later("bad")
+    }
+    expect(waited).toEqual([5, 10, 20, 40, 80, 160])
+  }, 60_000)
 
   test("a control plane that is down is asked once, and nothing counts as sent", async () => {
     const box = sandbox()

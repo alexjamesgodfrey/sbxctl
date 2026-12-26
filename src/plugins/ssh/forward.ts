@@ -1,12 +1,21 @@
 /**
  * What sbx and the forwarder's shell (forward.sh) say to each other: a file with the next
- * connection in it. Apart from fast.ts, which a forwarder of an earlier sbx may still have loaded
- * when a checkout is updated under it: such a process loads the rest of the new sbx beside it.
+ * connection in it, and what index.ts needs besides. Apart from fast.ts, which a forwarder of an
+ * earlier sbx may still have loaded when a checkout is updated under it: such a process loads the
+ * rest of the new sbx beside it, and fails on anything that was added to fast.ts since.
  */
 import { mkdirSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { sq } from "../../core/host.ts"
-import { configPath, hostAlias, OWN_CONNECTION, sshDir } from "./fast.ts"
+import { sq, STATE_DIR } from "../../core/host.ts"
+import { configPath, hostAlias, sshDir } from "./fast.ts"
+
+/** Where the connections that commands share are listened for ([ssh] reuse_connections). Short: a socket's path has a limit. */
+export const sharedDir = () => join(STATE_DIR, "cm")
+/**
+ * For an ssh that sbx keeps running itself: a connection of its own. Over a shared one its
+ * forwards would be the shared one's, and stay when it ends.
+ */
+export const OWN_CONNECTION = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
 
 /** The ssh that brings a sandbox's ports to this machine, connected by `proxy` (a ProxyCommand). */
 export const forwardCommand = (name: string, proxy: string, forwards: ReadonlyArray<string>): string[] => [

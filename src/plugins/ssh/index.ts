@@ -38,10 +38,10 @@ import { selfCommand } from "../../core/self.ts"
 import { served, servedPerson } from "../../core/served.ts"
 import { account } from "../../core/shared.ts"
 import {
-  carry, configPath, OWN_CONNECTION, sharedDir, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
+  carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
   cachedToken, noteAsleep, noteAwake, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
 } from "./fast.ts"
-import { forwardCommand, nextPath, writeNext } from "./forward.ts"
+import { forwardCommand, nextPath, OWN_CONNECTION, sharedDir, writeNext } from "./forward.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import forward from "./forward.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -783,11 +783,11 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       const { name } = ctx.sandbox
       const s = regState(ctx.registry)
       if (event === "created") {
-        // What is still open leads to the instance that was there before.
-        if (!served()) await endShared(ctx.profile.name, name)
         if (!ctx.provider.ephemeralConnectTokens && !forwarderPid(name) && !s.preTokens.has(name)) s.preTokens.set(name, mintToken(instance))
         if (!s.createdPrep.has(name)) s.createdPrep.set(name, prepareHost(ctx, name))
-        await s.createdPrep.get(name)
+        // What is still open leads to the instance that was there before. Not awaited before the
+        // lines above: "ssh:ready" can come in the same turn, and goes by what they note.
+        await Promise.all([s.createdPrep.get(name), served() ? undefined : endShared(ctx.profile.name, name)])
         return
       }
       const user = account()

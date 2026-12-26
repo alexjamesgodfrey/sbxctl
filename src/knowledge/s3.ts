@@ -6,8 +6,8 @@
  * Listing and searching go through a copy on this machine, brought up to date once per command
  * (`aws s3 sync`), so that searching thousands of small objects is reading files. One key that is
  * read before anything is listed (a sandbox's index) is one request, and so is a write
- * (s3-requests.ts). At the first answer that isn't clear, the CLI does it, and the rest of the
- * command. The bucket and the rule that each person only writes under their own name are made
+ * (s3-requests.ts). At the first answer that isn't clear, the CLI does it, and what comes in the
+ * minutes after it. The bucket and the rule that each person only writes under their own name are made
  * once, by infra/knowledge.
  */
 import { join } from "node:path"
@@ -34,6 +34,9 @@ export interface S3StoreOverrides {
   readonly timeoutMs?: number
 }
 
+/** How long the CLI does everything after an answer that wasn't clear: longer than a command stores or reads. */
+const CLI_FOR_MS = 5 * 60_000
+
 export const s3Store = (options: S3StoreOptions, overrides: S3StoreOverrides = {}): KnowledgeStore => {
   const { bucket } = options
   if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket ?? "")) throw new Error(`bucket is the name of an S3 bucket, not ${JSON.stringify(bucket)}`)
@@ -53,9 +56,10 @@ export const s3Store = (options: S3StoreOptions, overrides: S3StoreOverrides = {
   /** Once per command: what others wrote since. What this machine wrote is there already. */
   const pull = () => (pulled ??= aws("read", ["s3", "sync", `s3://${bucket}/v1/`, join(dir, "v1"), "--delete", "--only-show-errors", "--no-progress"]))
   const requests = s3Requests({ bucket, region, profile: options.profile, run: overrides.run, fetch: overrides.fetch, timeoutMs: overrides.timeoutMs })
-  /** Whether everything goes through the CLI: from the start, or since the first thing that was unexpected. */
   let cliOnly: boolean | undefined
-  const throughCli = () => (cliOnly ??= overrides.fetch ? false : overrides.run !== undefined || needsCli(bucket, region))
+  let cliUntil = 0
+  /** Whether everything goes through the CLI: always, or for a while after something unexpected. A control plane keeps one store for weeks, so not for good. */
+  const throughCli = () => (cliOnly ??= overrides.fetch ? false : overrides.run !== undefined || needsCli(bucket, region)) || Date.now() < cliUntil
   return {
     kind: "knowledge",
     name: "s3",
@@ -65,7 +69,7 @@ export const s3Store = (options: S3StoreOptions, overrides: S3StoreOverrides = {
       if (!pulled && !throughCli() && isPlainKey(key)) {
         const found = await requests.get(key)
         if (found !== undefined) return found
-        cliOnly = true
+        cliUntil = Date.now() + CLI_FOR_MS
       }
       await pull()
       return copy.get(key)
@@ -75,7 +79,7 @@ export const s3Store = (options: S3StoreOptions, overrides: S3StoreOverrides = {
       let stored = false
       if (!throughCli() && isPlainKey(key) && Buffer.byteLength(body) <= LARGEST) {
         stored = await requests.put(key, body, type)
-        if (!stored) cliOnly = true
+        if (!stored) cliUntil = Date.now() + CLI_FOR_MS
       }
       if (!stored) {
         await aws("write to", ["s3", "cp", "-", `s3://${bucket}/${key}`, "--only-show-errors", "--content-type", type], body)
