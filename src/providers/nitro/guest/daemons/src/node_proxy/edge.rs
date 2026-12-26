@@ -41,9 +41,29 @@ fn is_valid_aws_region_or_service(s: &str, max_len: usize) -> bool {
     !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// What x-amz-content-sha256 may say for the edge to sign the request again: the body's hash, or
+/// that the body is not signed. STREAMING-UNSIGNED-PAYLOAD-TRAILER is the latter with a checksum
+/// after the body, which goes on as it came: only the headers are signed.
 fn is_valid_payload_hash(s: &str) -> bool {
     let t = s.trim();
-    t == "UNSIGNED-PAYLOAD" || (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+    matches!(t, "UNSIGNED-PAYLOAD" | "STREAMING-UNSIGNED-PAYLOAD-TRAILER") || (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// S3's other values (STREAMING-AWS4-HMAC-SHA256-PAYLOAD, the ECDSA one, and each with -TRAILER):
+/// every chunk of the body carries a signature made with the sandbox's placeholder key, on top of
+/// the one in Authorization, so signing the headers again is not enough.
+fn is_signed_in_chunks(s: &str) -> bool { s.trim().starts_with("STREAMING-AWS4-") }
+
+/// `100 Continue`, for a client that waits for it before it sends its body. Called right before a
+/// body is read and nowhere else, so that a request the edge refuses gets the refusal instead,
+/// and the client keeps its body. Not sent to HTTP/1.0, with no body to wait for, or when the body
+/// is already coming (RFC 9110, 10.1.1). Another expectation is passed over, as it always was.
+async fn send_continue<S: AsyncWrite + Unpin>(stream: &mut S, client_buf: &[u8], req: &ParsedHttpRequest) -> std::io::Result<()> {
+    let has_body = req.has_chunked || req.content_length.is_some_and(|n| n > 0);
+    let waits = req.header_all("Expect").iter().flat_map(|v| v.split(',')).any(|e| e.trim().eq_ignore_ascii_case("100-continue"));
+    if !waits || !has_body || req.is_http10 || !client_buf.is_empty() { return Ok(()); }
+    stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    stream.flush().await
 }
 
 fn parse_https_host_header(raw: Option<&str>) -> (Option<String>, bool) {
@@ -169,6 +189,7 @@ async fn apply_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             send_plain(stream, 503, "sbx edge: proxy buffer busy\n").await;
             return Some(Err(()));
         };
+        if send_continue(stream, client_buf, req).await.is_err() { return Some(Err(())); }
         let Ok(body) = read_body_bytes(stream, client_buf, req, MAX_RETRY_BODY, Duration::from_secs(60)).await else { return Some(Err(())) };
         out_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("Content-Length"));
         out_headers.push(("Content-Length".into(), body.len().to_string()));
@@ -271,7 +292,10 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let raw_ph = req.header_first("x-amz-content-sha256");
     if let Some(ph) = raw_ph {
-        if ph.starts_with("STREAMING-AWS4-HMAC-SHA256") { send_plain(stream, 501, "sbx edge: signed streaming uploads are not supported\n").await; return Err(()); }
+        if is_signed_in_chunks(ph) {
+            send_aws_err(stream, 501, "NotImplemented", "sbx edge: an upload signed chunk by chunk (x-amz-content-sha256: STREAMING-AWS4-...) cannot be signed again here: turn chunk signing off in the SDK (Java: chunkedEncodingEnabled(false)), so that it sends UNSIGNED-PAYLOAD, STREAMING-UNSIGNED-PAYLOAD-TRAILER or the body's SHA-256").await;
+            return Err(());
+        }
         if !is_valid_payload_hash(ph) { send_aws_err(stream, 400, "InvalidParameterValue", "invalid x-amz-content-sha256 header").await; return Err(()); }
     }
     let got = match (&edge.aws_maker, &edge.aws_creds) {
@@ -312,6 +336,7 @@ async fn apply_signing<S: AsyncRead + AsyncWrite + Unpin>(
                     return Err(());
                 }
             };
+            if send_continue(stream, client_buf, req).await.is_err() { return Err(()); }
             let body = match read_body_bytes(stream, client_buf, req, MAX_SIGV4_BUFFER, Duration::from_secs(60)).await {
                 Ok(b) => b,
                 Err(BodyReadError::PayloadTooLarge(_)) => { send_plain(stream, 413, "payload too large\n").await; return Err(()); }
@@ -411,6 +436,7 @@ async fn serve_mitm_tls<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, sessi
                 up.flush().await.map_err(|e| e.to_string())
             } else {
                 up.flush().await.map_err(|e| e.to_string())?;
+                send_continue(stream, &client_buf, &req).await.map_err(|e| format!("client write error: {e}"))?;
                 if req.has_chunked { copy_chunked(stream, &mut client_buf, &mut up, Some(Duration::from_secs(300))).await }
                 else if let Some(cl) = req.content_length { copy_exactly(stream, &mut client_buf, &mut up, cl, Some(Duration::from_secs(300))).await }
                 else { Ok(()) }
@@ -590,13 +616,14 @@ mod tests {
         };
         let state = Arc::new(NodeProxyState::new(cfg, cert.clone(), key.clone(), certs).unwrap());
         let raw = crate::node_proxy::exchange::tests::raw(&base, "alex");
-        state.upsert_session("s1", &serde_json::json!({
+        let state_spec = serde_json::json!({
             "podIp": "127.0.0.1", "podName": "p", "podUid": "u", "ttlSeconds": 600,
             "edge": { "caCertPem": cert, "caKeyPem": key, "intercept": [], "exchange": serde_json::to_value(serde_json::json!({
                 "exchanges": [{ "id": "svc", "domains": ["api.example.com"], "tokenEndpoint": format!("{base}/token"), "audience": "https://example.com" }],
                 "identityUrl": format!("{base}/identity"), "token": raw.token
             })).unwrap() }
-        })).unwrap();
+        });
+        state.upsert_session("s1", &state_spec).unwrap();
 
         // The maker: what the sandbox sent is thrown away, the service's token goes; the service
         // refuses the first once, and the request goes again with a new one, body and all.
@@ -604,6 +631,13 @@ mod tests {
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
         assert!(out.contains("Bearer svc-id-alex-2|hello"), "{out}");
         assert!(svc_seen.lock().unwrap().iter().all(|l| !l.contains("whatever")));
+
+        // A client that waits for 100 Continue gets it, once, though the request goes twice.
+        state.upsert_session("s1", &state_spec).unwrap();
+        svc_seen.lock().unwrap().clear();
+        let (first, rest) = waiting(&state, "api.example.com", "POST /v1/me HTTP/1.1\r\nHost: api.example.com\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n".into(), "again").await;
+        assert_eq!(first, CONTINUE);
+        assert!(rest.starts_with("HTTP/1.1 200") && rest.contains("|again"), "{rest}");
 
         // A visitor (a placeholder naming anyone but the maker): 403, and nothing reaches the service.
         let before = svc_seen.lock().unwrap().len();
@@ -636,5 +670,167 @@ mod tests {
         let out = through(&state, "GET /user HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: token sbx-gh-bo\r\n\r\n".into()).await;
         assert!(out.starts_with("HTTP/1.1 403") && out.contains("no github token for bo here"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An S3 behind the edge: keeps what it got, byte for byte, and answers 200 when the request
+    /// is whole (by its Content-Length, or by the end of its chunks).
+    async fn s3() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let s2 = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let s3 = s2.clone();
+                tokio::spawn(async move {
+                    let (mut got, mut tmp) = (Vec::new(), [0u8; 4096]);
+                    loop {
+                        let t = String::from_utf8_lossy(&got).to_string();
+                        if let Some((head, body)) = t.split_once("\r\n\r\n") {
+                            let cl = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()));
+                            let whole = if head.contains("Transfer-Encoding: chunked") { body.starts_with("0\r\n") || body.contains("\r\n0\r\n") } else { body.len() >= cl.unwrap_or(0) };
+                            if whole { s3.lock().unwrap().push(t); break; }
+                        }
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        got.extend_from_slice(&tmp[..n]);
+                    }
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    const S3: &str = "s3.us-east-1.amazonaws.com";
+    const CONTINUE: &str = "HTTP/1.1 100 Continue\r\n\r\n";
+
+    /// A sandbox's session with an AWS key, whose S3 is on this port.
+    fn s3_state(name: &str, port: u16) -> Arc<NodeProxyState> {
+        let dir = std::env::temp_dir().join(format!("sbx-edge-{name}-{}", std::process::id()));
+        let base = crate::node_proxy::config::test_node_proxy_state(&dir, None, 1, false, true);
+        let mut cfg = base.config.clone();
+        cfg.upstream_overrides.insert(S3.into(), crate::node_proxy::config::UpstreamOverride { host: Some("127.0.0.1".into()), port: Some(port), tls: false, cafile: None });
+        let (cert, key) = ensure_egress_ca(&dir, None, None).unwrap();
+        let state = Arc::new(NodeProxyState::new(cfg, cert.clone(), key.clone(), Arc::new(CertManager::new(&dir).unwrap())).unwrap());
+        state.upsert_session("s1", &serde_json::json!({
+            "podIp": "127.0.0.1", "podName": "p", "podUid": "u", "ttlSeconds": 600,
+            "edge": { "caCertPem": cert, "caKeyPem": key, "intercept": ["amazonaws.com"],
+                "aws": { "region": "us-east-1", "placeholderAkid": "AKIASBXPLACEHOLDER00", "staticKeys": { "accessKeyId": "AKIAREAL", "secretAccessKey": "secret" } } }
+        })).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        state
+    }
+
+    /// A PUT as an SDK signs it with the placeholder key, with these headers too.
+    fn put(version: &str, akid: &str, extra: &str) -> String {
+        format!("PUT /b/k {version}\r\nHost: {S3}\r\nX-Amz-Date: 20260101T000000Z\r\nAuthorization: AWS4-HMAC-SHA256 Credential={akid}/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer, Signature=ab\r\n{extra}\r\n")
+    }
+
+    /// Sends `head`, waits up to 300 ms for an answer, and sends `body` only if that was
+    /// `100 Continue` or nothing. What came first, and all that came after it.
+    async fn waiting(state: &Arc<NodeProxyState>, host: &'static str, head: String, body: &str) -> (String, String) {
+        let session = state.lookup_by_ip("127.0.0.1").unwrap();
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        let st = state.clone();
+        tokio::spawn(async move { serve_mitm_tls(&mut server, &session, host, &st, MitmMode::Edge).await; });
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut tmp = vec![0u8; 1 << 16];
+        let n = tokio::time::timeout(Duration::from_millis(300), client.read(&mut tmp)).await.map_or(0, |r| r.unwrap());
+        let first = String::from_utf8_lossy(&tmp[..n]).to_string();
+        if n == 0 || first == CONTINUE { client.write_all(body.as_bytes()).await.unwrap(); }
+        client.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest)).await;
+        (first, String::from_utf8_lossy(&rest).to_string())
+    }
+
+    const REAL: &str = "AKIASBXPLACEHOLDER00";
+    const UNSIGNED: &str = "X-Amz-Content-Sha256: UNSIGNED-PAYLOAD\r\n";
+
+    #[tokio::test]
+    async fn test_expect_100_continue_is_answered_before_a_body() {
+        let (port, seen) = s3().await;
+        let state = s3_state("expect", port);
+        let e = "Expect: 100-continue\r\n";
+        // Streamed, streamed in chunks, and kept to be hashed (no x-amz-content-sha256).
+        for (extra, body) in [
+            (format!("{UNSIGNED}{e}Content-Length: 5\r\n"), "hello"),
+            (format!("{UNSIGNED}{e}Transfer-Encoding: chunked\r\n"), "5\r\nhello\r\n0\r\n\r\n"),
+            (format!("{e}Content-Length: 5\r\n"), "hello"),
+            (format!("{UNSIGNED}Expect: 100-Continue\r\nContent-Length: 5\r\n"), "hello"),
+        ] {
+            let (first, rest) = waiting(&state, S3, put("HTTP/1.1", REAL, &extra), body).await;
+            assert_eq!(first, CONTINUE, "{extra}");
+            assert!(rest.starts_with("HTTP/1.1 200") && !rest.contains("100 Continue"), "{rest}");
+            let got = seen.lock().unwrap().pop().unwrap();
+            assert!(got.contains("hello") && !got.to_ascii_lowercase().contains("expect:"), "{got}");
+        }
+        // Nothing to wait for, a client too old for it, and an expectation nobody knows: no 100.
+        for (version, extra, body) in [
+            ("HTTP/1.1", format!("{UNSIGNED}{e}Content-Length: 0\r\n"), ""),
+            ("HTTP/1.0", format!("{UNSIGNED}{e}Content-Length: 5\r\n"), "hello"),
+            ("HTTP/1.1", format!("{UNSIGNED}Expect: something-else\r\nContent-Length: 5\r\n"), "hello"),
+            ("HTTP/1.1", format!("{UNSIGNED}Content-Length: 5\r\n"), "hello"),
+        ] {
+            let (first, rest) = waiting(&state, S3, put(version, REAL, &extra), body).await;
+            assert!(!first.contains("100 Continue") && !rest.contains("100 Continue"), "{first}{rest}");
+            assert!(format!("{first}{rest}").contains("HTTP/1.1 200"), "{first}{rest}");
+            assert!(seen.lock().unwrap().pop().unwrap().ends_with(body));
+        }
+        // The body came with the head: it is taken, and no 100 is needed.
+        let (first, _) = waiting(&state, S3, format!("{}hello", put("HTTP/1.1", REAL, &format!("{UNSIGNED}{e}Content-Length: 5\r\n"))), "").await;
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(seen.lock().unwrap().pop().unwrap().ends_with("hello"));
+        // The next request, sent with that body, is the next request.
+        let next = put("HTTP/1.1", REAL, &format!("{UNSIGNED}Content-Length: 4\r\nConnection: close\r\n"));
+        let (first, rest) = waiting(&state, S3, put("HTTP/1.1", REAL, &format!("{UNSIGNED}{e}Content-Length: 5\r\n")), &format!("hello{next}next")).await;
+        assert_eq!(first, CONTINUE);
+        assert_eq!(rest.matches("HTTP/1.1 200").count(), 2, "{rest}");
+        let got: Vec<String> = seen.lock().unwrap().drain(..).collect();
+        assert!(got.len() == 2 && got[0].ends_with("\r\n\r\nhello") && got[1].ends_with("\r\n\r\nnext"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn test_a_refused_upload_gets_the_refusal_and_no_100() {
+        let (port, seen) = s3().await;
+        let state = s3_state("refused", port);
+        let e = "Expect: 100-continue\r\n";
+        for (akid, extra, status) in [
+            ("AKIASBXSOMEBODYELSE0", format!("{UNSIGNED}{e}Content-Length: 5\r\n"), 403),
+            (REAL, format!("X-Amz-Content-Sha256: nonsense\r\n{e}Content-Length: 5\r\n"), 400),
+            (REAL, format!("X-Amz-Content-Sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD\r\n{e}Content-Length: 5\r\n"), 501),
+            (REAL, format!("{e}Content-Length: {}\r\n", MAX_SIGV4_BUFFER + 1), 413),
+        ] {
+            let (first, _) = waiting(&state, S3, put("HTTP/1.1", akid, &extra), "hello").await;
+            assert!(first.starts_with(&format!("HTTP/1.1 {status} ")), "{extra}: {first}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        // Nor when S3 cannot be reached.
+        let gone = s3_state("gone", 1);
+        let (first, _) = waiting(&gone, S3, put("HTTP/1.1", REAL, &format!("{UNSIGNED}{e}Content-Length: 5\r\n")), "hello").await;
+        assert!(first.starts_with("HTTP/1.1 502"), "{first}");
+    }
+
+    #[tokio::test]
+    async fn test_s3_checksum_trailers_go_on_as_they_came() {
+        let (port, seen) = s3().await;
+        let state = s3_state("trailer", port);
+        let extra = "X-Amz-Content-Sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER\r\nContent-Encoding: aws-chunked\r\nX-Amz-Decoded-Content-Length: 5\r\nX-Amz-Trailer: x-amz-checksum-crc32\r\n";
+        let aws = "5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
+        let chunked = format!("{:x}\r\n{aws}\r\n0\r\n\r\n", aws.len());
+        for (framing, body) in [(format!("Content-Length: {}\r\n", aws.len()), aws), ("Transfer-Encoding: chunked\r\n".to_string(), chunked.as_str())] {
+            let (_, rest) = waiting(&state, S3, put("HTTP/1.1", REAL, &format!("{extra}{framing}")), body).await;
+            assert!(rest.starts_with("HTTP/1.1 200"), "{rest}");
+            let got = seen.lock().unwrap().pop().unwrap();
+            assert!(got.ends_with(body), "{got}");
+            assert!(got.contains("Credential=AKIAREAL/") && got.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer,"), "{got}");
+        }
+        // Signed chunk by chunk: not with the edge's key, so refused, in words.
+        for ph in ["STREAMING-AWS4-HMAC-SHA256-PAYLOAD", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER", "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD", "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER"] {
+            let (first, rest) = waiting(&state, S3, put("HTTP/1.1", REAL, &format!("X-Amz-Content-Sha256: {ph}\r\nContent-Length: 5\r\n")), "hello").await;
+            assert!(first.starts_with("HTTP/1.1 501") && format!("{first}{rest}").contains("turn chunk signing off"), "{first}{rest}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
     }
 }
