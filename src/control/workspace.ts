@@ -38,6 +38,9 @@ const files: Record<string, string> = {
   "marks/t3.png": t3,
 }
 
+/** Every file `asset` has. */
+export const assetNames: ReadonlyArray<string> = ["marks.js", ...Object.keys(files), ...Object.keys(icons)]
+
 export function asset(name: string) {
   const headers = { "cache-control": "private, no-cache", "x-content-type-options": "nosniff", "cross-origin-resource-policy": "same-origin" }
   if (name === "marks.js")
@@ -89,28 +92,28 @@ function html(body: string, key: string) {
 }
 
 /** The device sign-in page; `unclaimed`: the control plane has no one yet, and asks for its setup code. */
-export function identityPage(issuer: string, unclaimed = false) {
+export function identityPage(issuer: string, unclaimed = false, assets = "/dashboard/assets/") {
   const key = nonce()
   return html(
     signIn
       .replace("__NONCE__", key)
-      .replace("/inter.woff2", "/dashboard/assets/inter.woff2")
+      .replace("/inter.woff2", `${assets}inter.woff2`)
       .replace('id="login"', `id="login" data-native="true"${unclaimed ? ' data-unclaimed="true"' : ""}`)
       .replace("__ISSUER__", () => Bun.escapeHTML(issuer)),
     key,
   )
 }
 
-export function workspacePage(context: Record<string, unknown>) {
+export function workspacePage(context: Record<string, unknown>, assets = "/dashboard/assets/") {
   const key = nonce()
-  const data = JSON.stringify({ stack: controlStack(), ...context, version: pkg.version, workspace: true, signedIn: true, apiBase: "/dashboard/api" }).replaceAll(
+  const data = JSON.stringify({ stack: controlStack(), ...context, version: pkg.version, workspace: true, signedIn: true, apiBase: "/dashboard/api", assets }).replaceAll(
     "<",
     "\\u003c",
   )
   return html(
     dashboard
       .replace('<script type="module">', `<script nonce="${key}" type="module">`)
-      .replace("</head>", '<link rel="stylesheet" href="/dashboard/assets/style.css"></head>')
+      .replace("</head>", `<link rel="stylesheet" href="${assets}style.css"></head>`)
       .replace("__DASHBOARD_CONTEXT__", () => data),
     key,
   )

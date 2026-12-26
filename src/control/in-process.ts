@@ -59,6 +59,9 @@ export interface InProcessResult {
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
+/** The last line an sbx command said on stderr: why it failed. */
+export const lastSaid = (stderr: string): string => stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") ?? ""
+
 /** Direct (unproxied) providers for a profile, falling back to `profile` when already direct. */
 export const directProvidersOf = (profile: ProfileConfig) =>
   providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile)
@@ -152,6 +155,11 @@ const defaultEnvOf = (who: InProcessCaller, extra?: Readonly<Record<string, stri
 })
 
 const MAX_INSTANCE_INDEX = 500
+/** How long a way in may take to make here before a process of its own is asked for it. */
+const WAY_IN_WITHIN_MS = 10_000
+/** After one took longer: how long that instance's are asked of a process of their own at once. */
+const WAY_IN_SLOW_MS = 60_000
+const LOOPBACK_URL = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/
 const HELP = helpText("sbx")
 const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "serve", "login", "logout", "whoami", "state", "uninstall", "update", "bridge", "team", "welcome"])
 
@@ -187,6 +195,17 @@ export interface InProcessRunner {
     metadata: string,
     providerName?: string,
   ) => Promise<{ readonly url: string; readonly token: string; readonly header?: string } | null>
+  /**
+   * What the `_connect` process would answer, made here by the same commands and engine
+   * (`_instance`), for a provider whose way in doesn't live with the process that asked. Null:
+   * ask that process, because the provider's does, or because anything went otherwise than
+   * expected. `refused`: the instance is gone, in the words that process would have used.
+   */
+  readonly wayIn: (
+    who: InProcessCaller,
+    argv: ReadonlyArray<string>,
+    request: { readonly instance: string; readonly port: number; readonly metadata: string },
+  ) => Promise<{ readonly url: string; readonly token: string; readonly header?: string } | { readonly refused: string } | null>
   /** Clear cached runtimes/profiles when `profileName` changed. */
   readonly invalidateProfile: (profileName: string) => void
   /** Clear all cached runtimes/profiles when the served catalog reloads. */
@@ -204,6 +223,8 @@ export const createInProcessRunner = (options: {
   readonly buildEnv?: (who: InProcessCaller, argv: ReadonlyArray<string>, more?: Record<string, string>) => Record<string, string | undefined>
   readonly sessionSearchStore?: (url?: string, stateDir?: string) => SessionSearchStore
   readonly telemetryStore?: (url?: string, retentionHours?: number) => TelemetryStore
+  /** Default: WAY_IN_WITHIN_MS. */
+  readonly wayInWithinMs?: number
 }): InProcessRunner => {
   const currentRoot = () => (options.getRoot ? options.getRoot() : options.root!)
   const ownsStore = !options.store
@@ -215,6 +236,10 @@ export const createInProcessRunner = (options: {
   /** Bounded lookup of `${profileName}\0${instanceId}` -> sandboxName to avoid full-table scans. */
   const instanceIndex = new Map<string, string>()
   const activeFibers = new Set<Fiber.Fiber<unknown, unknown>>()
+  /** Instances whose way in took too long here, and until when they are not tried here. */
+  const slowWays = new Map<string, number>()
+  /** Providers (`profile\0provider`) that gave a loopback way in without saying it lives with its process. */
+  const loopbackWays = new Set<string>()
 
   const retireRuntimes = (keys: Iterable<string>) => {
     for (const key of keys) {
@@ -434,7 +459,7 @@ export const createInProcessRunner = (options: {
       if (res === null) {
         throw fail(`no sandbox of profile ${profile.name} runs as ${instanceId}: it went to sleep or was removed (\`sbx up\` it again)`)
       }
-      if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/.test(res.url)) return null
+      if (LOOPBACK_URL.test(res.url)) return null
       return res
     })
 
@@ -555,6 +580,56 @@ export const createInProcessRunner = (options: {
     return { exit, stdout, stderr, document, ...(result ? { result } : {}) }
   }
 
+  const wayIn: InProcessRunner["wayIn"] = async (who, argv, { instance, port, metadata }) => {
+    const profileName = who.profile.name
+    const record = () => store.all().find((s) => s.profile === profileName && s.instanceId === instance && s.status === "awake")
+    const slowKey = `${profileName}\0${instance}`
+    try {
+      if ((slowWays.get(slowKey) ?? 0) > Date.now()) return null
+      slowWays.delete(slowKey)
+      const sandbox = record()
+      if (!sandbox) return null
+      const made = sandbox.plugins.core?.provider
+      const own = directProvidersOf(who.profile)
+      const provider = own.find((def) => def.name === made)?.name ?? own[0]!.name
+      const providerKey = `${profileName}\0${provider}`
+      if (loopbackWays.has(providerKey)) return null
+      const carries = await runWithCallerCtx(who, ["_connect"], () =>
+        runWithProviderFor(callerProfile(who), (prov) => Effect.succeed(prov.capabilities.has("connectTokens") && !prov.ephemeralConnectTokens), provider),
+      )
+      if (!carries) return null
+
+      const over = new AbortController()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const late = new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          for (const [key, until] of slowWays) if (until <= Date.now()) slowWays.delete(key)
+          slowWays.set(slowKey, Date.now() + WAY_IN_SLOW_MS)
+          over.abort()
+          resolve(null)
+        }, options.wayInWithinMs ?? WAY_IN_WITHIN_MS)
+      })
+      const asked = complete(who, [...argv, "_instance"], JSON.stringify({ id: instance, action: "connect", port, metadata }), undefined, over.signal)
+      asked.catch(() => undefined)
+      const done = await Promise.race([asked, late]).finally(() => clearTimeout(timer))
+      if (!done) return null
+      if (done.exit !== 0) {
+        // Seen to have stopped, and noted: the process would now find no such sandbox, and say less.
+        const refused = record() ? "" : lastSaid(done.stderr)
+        return refused ? { refused } : null
+      }
+      const way = done.document as { url?: unknown; token?: unknown; header?: unknown } | null
+      if (typeof way?.url !== "string" || typeof way.token !== "string") return null
+      if (LOOPBACK_URL.test(way.url)) {
+        loopbackWays.add(providerKey)
+        return null
+      }
+      return { url: way.url, token: way.token, ...(typeof way.header === "string" ? { header: way.header } : {}) }
+    } catch {
+      return null
+    }
+  }
+
   const providerFactsFor = async (profiles: ReadonlyMap<string, ProfileConfig>): Promise<Record<string, Record<string, ProviderFacts>>> => {
     const entries = await Promise.all(
       [...profiles.entries()].map(async ([name, profile]) => {
@@ -588,6 +663,7 @@ export const createInProcessRunner = (options: {
     factsCache.clear()
     resolvedProfiles.clear()
     instanceIndex.clear()
+    loopbackWays.clear()
     retireRuntimes([...runtimes.keys()])
   }
 
@@ -619,5 +695,5 @@ export const createInProcessRunner = (options: {
     }
   }
 
-  return { canHandle, run, complete, providerFactsFor, findInstance, openDirectTunnel, connectToken, invalidateProfile, invalidateAll, flushStore, dispose }
+  return { canHandle, run, complete, providerFactsFor, findInstance, openDirectTunnel, connectToken, wayIn, invalidateProfile, invalidateAll, flushStore, dispose }
 }

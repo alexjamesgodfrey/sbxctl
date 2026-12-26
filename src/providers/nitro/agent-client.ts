@@ -1109,7 +1109,7 @@ export class AgentClient {
   async exec(
     target: AgentTarget,
     req: AgentExecRequest,
-    opts: { readonly onStdout?: (chunk: string) => void; readonly onStderr?: (chunk: string) => void; readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
+    opts: { readonly onStdout?: (chunk: string) => void; readonly onlyStream?: boolean; readonly onStderr?: (chunk: string) => void; readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
   ): Promise<AgentExecResult> {
     const payload: Record<string, unknown> = {
       cmd: req.cmd,
@@ -1135,6 +1135,7 @@ export class AgentClient {
 
     const outDecoder = new TextDecoder("utf-8")
     const errDecoder = new TextDecoder("utf-8")
+    const keepStdout = !(opts.onlyStream && opts.onStdout)
     let stdout = ""
     let stderr = ""
     let exitCode: number | null = null
@@ -1146,7 +1147,7 @@ export class AgentClient {
         const isOut = frame.t === "o"
         const chunk = (isOut ? outDecoder : errDecoder).decode(Buffer.from(frame.d, "base64"), { stream: true })
         if (!chunk) return
-        if (isOut) { stdout += chunk; opts.onStdout?.(chunk) }
+        if (isOut) { if (keepStdout) stdout += chunk; opts.onStdout?.(chunk) }
         else { stderr += chunk; opts.onStderr?.(chunk) }
       } else if (frame.t === "x" && typeof frame.code === "number") {
         exitCode = frame.code
@@ -1162,7 +1163,7 @@ export class AgentClient {
     }
 
     const outTail = outDecoder.decode()
-    if (outTail) { stdout += outTail; opts.onStdout?.(outTail) }
+    if (outTail) { if (keepStdout) stdout += outTail; opts.onStdout?.(outTail) }
     const errTail = errDecoder.decode()
     if (errTail) { stderr += errTail; opts.onStderr?.(errTail) }
     const certSha256 = readCertSha256(res)

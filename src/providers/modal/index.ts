@@ -95,6 +95,7 @@ const readStreamWithCallback = async (
   stream: ReadableStream<Uint8Array>,
   onStdout: (text: string) => void,
   stopOnLine?: string,
+  onlyStream = false,
 ): Promise<{ readonly bytes: Uint8Array; readonly stopped: boolean }> => {
   const chunks: Uint8Array[] = []
   const streamDecoder = new TextDecoder("utf-8", { fatal: false })
@@ -114,7 +115,7 @@ const readStreamWithCallback = async (
     for (;;) {
       const { value, done } = await reader.read()
       if (value) {
-        chunks.push(value)
+        if (!onlyStream) chunks.push(value)
         const text = streamDecoder.decode(value, { stream: true })
         if (text) {
           onStdout(text)
@@ -352,7 +353,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
 
       type SidecarOutcome = { readonly ok: true } | { readonly ok: false; readonly cause: unknown }
 
-      type ExecIn = { readonly timeoutSeconds?: number; readonly stdin?: string; readonly onStdout?: (text: string) => void; readonly stopOnLine?: string; readonly onStarted?: () => void }
+      type ExecIn = { readonly timeoutSeconds?: number; readonly stdin?: string; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean; readonly stopOnLine?: string; readonly onStarted?: () => void }
       const execIn = async (sb: Sandbox, command: string, opts?: ExecIn): Promise<ExecResult> => {
         const p = await sb.exec(["bash", "-c", command], { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000 })
         opts?.onStarted?.()
@@ -365,7 +366,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 })().catch(() => {})
               : Promise.resolve()
           const errPromise = p.stderr.readBytes().catch(() => new Uint8Array())
-          const { bytes: outBytes, stopped } = await readStreamWithCallback(p.stdout, opts.onStdout, opts.stopOnLine)
+          const { bytes: outBytes, stopped } = await readStreamWithCallback(p.stdout, opts.onStdout, opts.stopOnLine, opts.onlyStream)
           if (stopped) {
             await writePromise
             return { code: 0, stdout: decoder.decode(outBytes), stderr: "" }

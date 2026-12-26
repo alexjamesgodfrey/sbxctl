@@ -119,7 +119,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         run(cli, ["exec", "-i", id, "bash", "-c", command], {
           input: opts?.stdin ?? "",
           timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000,
-          ...(opts?.onStdout ? { onStdout: opts.onStdout } : {}),
+          ...(opts?.onStdout ? { onStdout: opts.onStdout, onlyStream: opts.onlyStream === true } : {}),
         }),
       ),
     alive: runs(id),

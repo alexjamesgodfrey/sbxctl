@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { dirname, join } from "node:path"
 import { STATE_DIR } from "../core/host.ts"
 import { DEFAULT_SANDBOX_CAN, NON_ADMIN_USER_CAN, narrowCanHeader, sanitizeBoardProfile } from "./board-token.ts"
+import { BoardLog, heldFor, hold, saysItWakes } from "./board-wait.ts"
 import type { SandboxTokenClaims } from "./sandbox-token.ts"
 
 const INTERNAL_AUTH_HEADER = "x-sbx-board-auth-id"
@@ -67,6 +68,7 @@ export interface BoardHost {
 interface MountedBoard {
   readonly board: Board
   readonly backend: LocalBackend
+  readonly log: BoardLog
   readonly scopes: Map<string, ChannelScopeRule>
   readonly scopesPath: string | null
   /** The scopes file as this process last read or wrote it: another process's write is read again. */
@@ -453,7 +455,8 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
       },
     })
     const scopesStamp = fileStamp(scopesPath)
-    const entry: MountedBoard = { board: b, backend, scopes: loadScopes(scopesPath), scopesPath, scopesStamp, scopeLock: Promise.resolve() }
+    const log = new BoardLog(memory ? null : join(baseDir, profileName))
+    const entry: MountedBoard = { board: b, backend, log, scopes: loadScopes(scopesPath), scopesPath, scopesStamp, scopeLock: Promise.resolve() }
     mounted.set(profileName, entry)
     return entry
   }
@@ -503,7 +506,8 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
     return rule
   }
 
-  return {
+  /** Each request answered as the board is now; a wait in it is the board's own to hold. */
+  const plain: BoardHost = {
     handleRequest: async (profileName, request, auth) => {
       const entry = getOrMount(profileName, request.url)
       const headers = new Headers(request.headers)
@@ -774,7 +778,37 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
       pending.clear()
       const entries = [...mounted.values()]
       mounted.clear()
+      for (const { log } of entries) log.close()
       await Promise.allSettled(entries.map((e) => e.backend.close()))
+    },
+  }
+
+  return {
+    ...plain,
+    handleRequest: async (profileName, request, auth) => {
+      const { log } = getOrMount(profileName, request.url)
+      const seconds = auth.kind === "public" ? null : heldFor(request, `/v1/board/${profileName}`)
+      if (seconds !== null && auth.kind !== "public") {
+        const closing = () => boardError(503, "closing", "the control plane is stopping: ask again")
+        const ask = async (one: Request) => {
+          // Asking a closed board would open it again.
+          if (log.isClosed) return closing()
+          const answer = await plain.handleRequest(profileName, one, auth)
+          return log.isClosed && !answer.ok ? closing() : answer
+        }
+        const actor =
+          auth.kind === "sandbox"
+            ? { id: sandboxActorId(auth.claims.owner, auth.claims.sandbox), exact: true }
+            : { id: safePrincipalId(auth.person), exact: false }
+        return hold({ log, request, seconds, actor, ask })
+      }
+      try {
+        const answer = await plain.handleRequest(profileName, request, auth)
+        const isFeed = request.method === "GET" && new URL(request.url).pathname === `/v1/board/${profileName}/events`
+        return isFeed && answer.ok && !answer.headers.get("content-type")?.includes("event-stream") && log.open() ? saysItWakes(answer) : answer
+      } finally {
+        if (request.method !== "GET" && request.method !== "HEAD") log.look()
+      }
     },
   }
 }

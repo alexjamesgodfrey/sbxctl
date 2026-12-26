@@ -295,6 +295,45 @@ describe("sbx bridge --stdio", () => {
     }
   })
 
+  test("reads its messages the same wherever the chunks end, and a large one in time", async () => {
+    const start = async (feed: (write: (data: string | Uint8Array) => Promise<void>) => Promise<void>) => {
+      const proc = spawn(process.execPath, [resolve(import.meta.dir, "..", "src", "cli.ts"), "bridge", "--stdio"], {
+        cwd: TMP,
+        stdio: ["pipe", "pipe", "ignore"],
+        env: { PATH: process.env.PATH ?? "", HOME: TMP, SBX_NO_PIN: "1", SBX_REPO: "off" },
+      })
+      let out = ""
+      proc.stdout.setEncoding("utf8").on("data", (d: string) => (out += d))
+      const closed = new Promise<number | null>((r) => proc.on("close", r))
+      await feed((data) => new Promise<void>((r) => proc.stdin.write(data, () => r())))
+      proc.stdin.end()
+      expect(await closed).toBe(0)
+      return out.trim().split("\n").map((l) => JSON.parse(l))
+    }
+    const ping = (id: string | number, pad = "") => JSON.stringify({ jsonrpc: "2.0", id, method: "ping", params: { pad } })
+    const ids = ["one", "\u00e9\u4e16\u{1f680}", 3, "last, which has no newline"]
+    const bytes = Buffer.from(`${ping(ids[0]!)}\n\n  \n${ping(ids[1]!)}\r\nnot json\n${ping(ids[2]!)}\n${ping(ids[3]!)}`)
+    const answers = await Promise.all(
+      [1, 7, bytes.length].map((size) =>
+        start(async (write) => {
+          for (let i = 0; i < bytes.length; i += size) {
+            await write(bytes.subarray(i, i + size))
+            await new Promise((r) => setImmediate(r))
+          }
+        }),
+      ),
+    )
+    for (const got of answers) {
+      expect(got.filter((m) => m.result).map((m) => m.id).sort()).toEqual([...ids].sort())
+      expect(got.filter((m) => m.error).map((m) => [m.id, m.error.code])).toEqual([[null, -32700]])
+    }
+    // Joined and searched anew at each chunk, this took over ten seconds.
+    const since = performance.now()
+    const big = await start((write) => write(`${ping("big", "x".repeat(200_000_000))}\n`))
+    expect(big.map((m) => m.id)).toEqual(["big"])
+    expect(performance.now() - since).toBeLessThan(5000)
+  }, 60_000)
+
   test("cancels in-flight slow command cleanly when client sends cancel notification", async () => {
     const env = makeWorld("cancel-test", false)
     const client = startBridge(env)

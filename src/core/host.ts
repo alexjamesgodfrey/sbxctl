@@ -75,11 +75,12 @@ export interface RunResult {
 }
 
 /** Run a local command. Never throws on a non-zero exit; `code` is -1 if it couldn't start, or
- * was stopped for running too long (`timedOut`). */
+ * was stopped for running too long (`timedOut`). `onlyStream`: what `onStdout` was given is not kept
+ * for the result too. */
 export const run = (
   command: string,
   args: ReadonlyArray<string> = [],
-  options: { input?: string; timeoutMs?: number; env?: Record<string, string>; cwd?: string; onStdout?: (text: string) => void } = {},
+  options: { input?: string; timeoutMs?: number; env?: Record<string, string>; cwd?: string; onStdout?: (text: string) => void; onlyStream?: boolean } = {},
 ) =>
   new Promise<RunResult>((done) => {
     let stdout = ""
@@ -93,8 +94,9 @@ export const run = (
         }, options.timeoutMs)
       : undefined
     child.stdout.on("data", (d) => {
-      stdout += d
-      options.onStdout?.(String(d))
+      const text = String(d)
+      if (!(options.onlyStream && options.onStdout)) stdout += text
+      options.onStdout?.(text)
     })
     child.stderr.on("data", (d) => (stderr += d))
     child.on("error", (e) => {

@@ -1281,13 +1281,16 @@ export const runBridge = async (): Promise<number> => {
   let buffer = ""
   process.stdin.setEncoding("utf8")
   process.stdin.on("data", (chunk: string) => {
+    // `buffer` has no newline in it: only the new chunk is searched. Searching all of it at every
+    // chunk joins it anew each time, which made a large message take the square of its size.
+    let nl = chunk.indexOf("\n")
+    if (nl >= 0) nl += buffer.length
     buffer += chunk
-    for (;;) {
-      const nl = buffer.indexOf("\n")
-      if (nl < 0) break
+    while (nl >= 0) {
       const line = buffer.slice(0, nl)
       buffer = buffer.slice(nl + 1)
       handleMessage(line)
+      nl = buffer.indexOf("\n")
     }
   })
   process.stdin.on("end", () => {

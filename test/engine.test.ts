@@ -1663,6 +1663,7 @@ describe("pair, run, logs and finish", () => {
     const provider = fakeProvider()
     const baseSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(provider.layer)))
     const chunks: string[] = []
+    const asked: unknown[] = []
     const wrapInst = (inst: ProviderInstance): ProviderInstance => ({
       ...inst,
       exec: (command, execOpts) =>
@@ -1671,6 +1672,7 @@ describe("pair, run, logs and finish", () => {
             execOpts?.onStdout?.("")
             execOpts?.onStdout?.("first ")
             execOpts?.onStdout?.("second\n")
+            asked.push(execOpts?.onlyStream)
             return { code: 0, stdout: "first second\n", stderr: "" }
           }
           return res
@@ -1696,6 +1698,7 @@ describe("pair, run, logs and finish", () => {
       stdout.mockRestore()
     }
     expect(chunks).toEqual(["first ", "second\n"])
+    expect(asked).toEqual([true])
     expect(provider.execs.at(-1)).toEqual({
       instance: "sb-1",
       command: "cd '/work/my app' || exit $?\nstream-me; true",

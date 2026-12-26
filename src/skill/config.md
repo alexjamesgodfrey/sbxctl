@@ -273,7 +273,8 @@ person asks: it shares every sandbox's ports with all of the profile's people). 
 wildcard point at the control plane, and the client is registered at the issuer with the redirect
 address `https://<domain>/v1/auth/callback`. Apps read who opened them from `X-Sbx-User` (JSON person
 and email); no app may publish port 9933, the gateway's in the sandbox. `enter` (optional) runs once
-per browser, as root in the main repo, and sends the browser to the last address it printed:
+per browser, as root in the main repo, and sends the browser to the last address it printed. An upload
+to an app may be up to 5 GB (128 MB on the nitro provider and on a public profile), and is refused with 413 above that:
 
 ```toml
 [profiles.work.gateway]

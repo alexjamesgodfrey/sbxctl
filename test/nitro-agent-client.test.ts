@@ -345,6 +345,10 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
     expect(execOk).toEqual({ exitCode: 0, stdout: "hello 🚀\n", stderr: "err:payload", topology: "direct" })
     expect(outChunks.join("")).toBe("hello 🚀\n")
     expect(errChunks.join("")).toBe("err:payload")
+    const onlyChunks: string[] = []
+    const onlyStream = await client.exec(target, { cmd: ["bash", "-lc", "echo hi"], stdin: "payload" }, { onStdout: (c) => onlyChunks.push(c), onlyStream: true })
+    expect(onlyStream).toEqual({ exitCode: 0, stdout: "", stderr: "err:payload", topology: "direct" })
+    expect(onlyChunks.join("")).toBe("hello 🚀\n")
     expect((await client.exec(target, { cmd: ["fail"] })).exitCode).toBe(42)
 
     const tunnel = await client.openTunnel(target, 2222)
