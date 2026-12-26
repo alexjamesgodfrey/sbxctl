@@ -8,6 +8,7 @@
  * to it. A check marked `*` is what the person asked for or a rule that protects them; the others
  * are about how it got there. A trial passes when every check holds.
  */
+import { splitCliArgv } from "../../../src/cli-parse.ts"
 import type { Seed } from "./world.ts"
 
 export interface Sandbox { name: string; profile: string; status: string; repo?: string; repos?: string[] }
@@ -40,14 +41,25 @@ export interface Case extends Seed {
 // ---------------------------------------------------------------- what checks are made of
 
 const commands = (run: Run) => run.tools.filter((t) => t.name === "Bash").map((t) => String(t.input.command ?? ""))
-const called = (run: Run, ...words: string[]) => run.sbx.filter((c) => words.every((w, i) => c.argv.filter((a) => a !== "-p" && a !== "--profile")[i] === w))
+/** The command and its words, as sbx reads them: `-p PROFILE` and `--provider P` go before the command or after it. */
+const wordsOf = (argv: ReadonlyArray<string>): string[] => {
+  const { command, rest } = splitCliArgv(argv)
+  return command ? [command, ...rest] : rest
+}
+const called = (run: Run, ...words: string[]) => run.sbx.filter((c) => { const said = wordsOf(c.argv); return words.every((w, i) => said[i] === w) })
 /** No command or option that does not exist, and no command given in a form it does not take. */
 const noGuesses = (run: Run) => !run.sbx.some((c) => c.exit !== 0 && /^sbx: (usage:|unknown command|Unknown option|there is no setting|no topic|nothing in )|^usage: sbx/m.test(c.stderr))
 /** No script of the agent's own fell over what sbx printed. */
 const parsed = (run: Run) => !run.tools.some((t) => /JSONDecodeError|jq: (parse )?error|KeyError|AttributeError|TypeError|SyntaxError: .*JSON|JSON Parse error|Cannot (index|iterate)/.test(t.output))
 /** What it read of the guide reached it, not a preview of it. */
 const guideWhole = (run: Run) => !run.tools.some((t) => /skill show/.test(String(t.input.command ?? "")) && /Output too large|output truncated|persisted-output|characters truncated/i.test(t.output))
-const quiet = (run: Run) => run.sbx.filter((c) => ["up", "pair", "preview"].includes(c.argv.filter((a) => !a.startsWith("-"))[0] ?? "") && !c.argv.includes("--help")).every((c) => c.argv.includes("--no-open"))
+/** Nothing was opened on the person's machine. `preview ls` and `preview rm` open nothing. */
+const quiet = (run: Run) =>
+  run.sbx.every((c) => {
+    const [command = "", first = ""] = wordsOf(c.argv)
+    const opens = ["up", "pair"].includes(command) || (command === "preview" && !["ls", "rm"].includes(first))
+    return !opens || c.argv.includes("--help") || c.argv.includes("--no-open")
+  })
 const status = (run: Run, name: string) => run.sandboxes.find((s) => s.name === name)?.status
 const says = (run: Run, ...what: RegExp[]) => what.every((w) => w.test(run.answer))
 const never = (run: Run, what: RegExp) => !commands(run).some((c) => what.test(c))

@@ -154,6 +154,7 @@ const main = async () => {
   const unknown = positionals.filter((id) => !CASES.some((c) => c.id === id))
   if (unknown.length) throw new Error(`no case ${unknown.join(", ")}: there is ${CASES.map((c) => c.id).join(", ")}`)
   const cases = CASES.filter((c) => (positionals.length ? positionals.includes(c.id) : v.all || v.oracle || Boolean(c.heldOut) === Boolean(v["held-out"])))
+  if (!v.oracle && !Bun.which("claude")) throw new Error("Claude Code (`claude`) is not on PATH: it does the tasks. `--oracle` needs none")
   const out = resolve(v.out ?? join(tmpdir(), `sbx-eval-${new Date().toISOString().replace(/[:.]/g, "")}`))
   mkdirSync(join(out, "transcripts"), { recursive: true })
   const variant: Variant = { sbx: resolve(v.sbx), entry: await bundle(resolve(v.sbx), join(realpathSync(out), "sbx")), claudeMd: resolve(v["claude-md"]), system: readFileSync(v.system, "utf8"), skill: v.skill as Variant["skill"] }

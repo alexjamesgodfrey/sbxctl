@@ -81,7 +81,9 @@ const quote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`
 const seatbelt = (dir: string, sbx: string, entry: string) => {
   const home = homedir()
   const list = (paths: ReadonlyArray<string>) => paths.map((path) => `(subpath ${JSON.stringify(path)})`).join(" ")
-  const programs = [process.execPath, Bun.which("claude") ?? "/usr/local/bin/claude"].flatMap((path) => [dirname(path), dirname(realpathSync(path))])
+  // --oracle runs no agent, and needs no Claude Code.
+  const claude = Bun.which("claude")
+  const programs = [process.execPath, ...(claude ? [claude] : [])].flatMap((path) => [dirname(path), dirname(realpathSync(path))])
   const open = [...new Set([...programs, sbx, realpathSync(join(sbx, "node_modules")), dirname(entry)])]
   // To resolve a path, bun lists the directories above it: those alone, not what is in them.
   const above = [...new Set(open.flatMap((path) => { const up: string[] = []; for (let at = dirname(path); at.startsWith(home); at = dirname(at)) up.push(at); return up }))]
