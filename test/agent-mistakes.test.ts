@@ -10,6 +10,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parse } from "smol-toml"
 import { splitCliArgv } from "../src/cli-parse.ts"
+import { COMMANDS } from "../src/commands.ts"
+import { paramsOf } from "../src/control/api/commands.ts"
 import { meantCommand } from "../src/core/check.ts"
 import { givenLiteral } from "../src/core/literal.ts"
 
@@ -29,6 +31,33 @@ describe("a setting's value", () => {
   test("that starts as a list or a table and is neither is refused, not kept as text", () => {
     for (const given of ["[web:3000]", "{name: web}", '[{"name": null}]']) expect(() => givenLiteral(given), given).toThrow(/neither TOML nor JSON/)
   })
+})
+
+test("a repo's panes are taken out by the name they were set by", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "sbx-panes-")))
+  try {
+    mkdirSync(join(dir, "config"))
+    const file = join(dir, "config/config.toml")
+    writeFileSync(file, 'default_profile = "work"\n\n[profiles.work.modal]\nprofile = "acme"\n')
+    const sbx = (...argv: string[]) => {
+      const r = spawnSync(process.execPath, [join(REPO, "src/cli.ts"), ...argv], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: dir, SBX_CONFIG_DIR: join(dir, "config"), SBX_STATE_DIR: join(dir, "state"), SBX_NO_PIN: "1" } })
+      expect(r.status, r.stderr).toBe(0)
+      return (parse(readFileSync(file, "utf8")) as { profiles: { work: { repo?: unknown } } }).profiles.work.repo
+    }
+    expect(sbx("profile", "set", "work", "repo.app.panes", '[{"label": "dev", "command": "./dev.sh"}]')).toEqual({ app: { panes: [{ label: "dev", command: "./dev.sh" }] } })
+    expect(sbx("profile", "unset", "work", "repo.app.panes") ?? {}).toEqual({})
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("an option given more than once is a list for a caller of the operation too", () => {
+  for (const name of ["up", "plan"]) {
+    const tag = paramsOf(COMMANDS.find((one) => one.name === name)!, undefined).find((one) => one.key === "tag")!
+    const words: string[] = []
+    tag.emit(["team=search", "tier=1"], words, {})
+    expect(words, name).toEqual(["--tag=team=search", "--tag=tier=1"])
+  }
 })
 
 describe("another tool's word", () => {

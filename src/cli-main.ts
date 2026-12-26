@@ -1144,6 +1144,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         rest.splice(rest.lastIndexOf(panes), 1, now[1]!)
         given.positionals.splice(1, 2, ...now)
       }
+      // Taken out by the same name: panes are all that a repo's table holds.
+      if (action === "unset" && given.positionals.length === 2 && /^repo\..+\.panes$/.test(given.positionals[1]!)) {
+        const setting = given.positionals[1]!
+        rest[rest.indexOf(setting)] = given.positionals[1] = setting.slice(0, -".panes".length)
+      }
       const [name, asWritten, value] = given.positionals
       const json = given.values.json ?? false
       // Only `set` and `unset` change a setting for everyone; anything else refuses --team, as it would any option it doesn't have.
