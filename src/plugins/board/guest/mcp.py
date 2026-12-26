@@ -2,7 +2,7 @@
 """Stdio MCP server for `@vercel/board` mounted alongside the sbxctl control plane."""
 from __future__ import annotations
 
-import json, os, re, secrets, sys, time, urllib.error, urllib.parse, urllib.request
+import http.client, json, os, re, secrets, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
@@ -354,6 +354,75 @@ def _register_async_watch(args: dict[str, Any]) -> Any:
     }
 
 
+class _News:
+    """Waits for something to happen on the board: one request that the control plane holds, on a connection that is
+    kept for the read that follows. It only says when to look. Where the control plane doesn't say that it wakes such
+    a request (an older one, an external board), or anything at all goes wrong, it is a pause of 0.25 s, as ever."""
+
+    HOLD_S = 15.0  # under the 20 s a request may take, and under what a proxy lets a quiet one live
+    PAUSE_S = 0.25
+
+    def __init__(self, params: dict[str, str]) -> None:
+        self.params, self.conn, self.cursor, self.held_until = params, None, None, 0.0
+        if TOKEN_FILE == "none":
+            return
+        try:
+            url = urllib.parse.urlsplit(BASE_URL)
+            if not url.hostname or (url.scheme in urllib.request.getproxies() and not urllib.request.proxy_bypass(url.netloc)):
+                return
+            kind = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+            self.path, self.conn = url.path, kind(url.hostname, url.port, timeout=20.0)
+            # From here on, before the first read: what is posted between the two is heard.
+            self._ask({})
+        except Exception:
+            self.close()
+
+    def close(self) -> None:
+        conn, self.conn = self.conn, None
+        if conn:
+            conn.close()
+
+    def _get(self, path: str, params: dict[str, str]) -> tuple[Any, Any]:
+        token, _ = read_token()
+        headers = {"accept": "application/json", "authorization": f"Bearer {token}", **({"x-board-profile": PROFILE} if PROFILE else {})}
+        self.conn.request("GET", f"{self.path}{path}" + (f"?{urllib.parse.urlencode(params)}" if params else ""), headers=headers)
+        resp = self.conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            raise ValueError(f"HTTP {resp.status}")
+        return json.loads(raw), resp
+
+    def _ask(self, more: dict[str, str]) -> bool:
+        res, resp = self._get("/events", {**self.params, **more})
+        if resp.getheader("x-sbx-board-wakes") != "1" or not _s(res.get("cursor")):
+            raise ValueError("a wait here is not woken")
+        self.cursor = _s(res["cursor"])
+        return bool(res.get("events"))
+
+    def read(self, path: str, params: dict[str, str]) -> Any:
+        if self.conn:
+            try:
+                return self._get(path, params)[0]
+            except Exception:
+                self.close()
+        return request_json("GET", path, params=params)
+
+    def wait(self, deadline: float) -> None:
+        """Until something may have come, or `deadline`."""
+        if self.conn:
+            # On a board where much happens that this wait isn't for: no more looks than the pause makes.
+            time.sleep(max(0.0, min(self.held_until + self.PAUSE_S, deadline) - time.monotonic()))
+            try:
+                while (left := deadline - time.monotonic()) > 0:
+                    if self._ask({"after": self.cursor, "wait": f"{min(left, self.HOLD_S):.3f}"}):
+                        break
+                self.held_until = time.monotonic()
+                return
+            except Exception:
+                self.close()
+        time.sleep(min(self.PAUSE_S, max(0.05, deadline - time.monotonic())))
+
+
 def board_wait(args: dict[str, Any]) -> Any:
     if cancel_id := _s(args.get("cancel")):
         if not _WATCH_ID_RE.match(cancel_id):
@@ -389,8 +458,16 @@ def board_wait(args: dict[str, Any]) -> Any:
     deadline = time.monotonic() + timeout_s
     path, key = (f"/messages/{urllib.parse.quote(mid, safe='')}" if mid else "/threads"), ("replies" if mid else "threads")
 
+    news = _News({"channel": ch} if not mid and ch else {})
+    try:
+        return _wait_for(news, path, key, mid, ch, after, want_from, deadline)
+    finally:
+        news.close()
+
+
+def _wait_for(news: _News, path: str, key: str, mid: str, ch: str, after: str | None, want_from: set[str], deadline: float) -> Any:
     def poll(cur: str | None) -> Any:
-        return request_json("GET", path, params={**({"channel": ch} if not mid and ch else {}), **({"after": cur} if cur else {})})
+        return news.read(path, {**({"channel": ch} if not mid and ch else {}), **({"after": cur} if cur else {})})
 
     if not after:
         base = poll(None)
@@ -398,8 +475,11 @@ def board_wait(args: dict[str, Any]) -> Any:
             return base
         if mid:
             seen = {str(r.get("id")) for r in (base.get("replies") or []) if isinstance(r, dict) and r.get("id") is not None}
-            while time.monotonic() < deadline:
-                time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+            root = base["message"] if isinstance(base.get("message"), dict) else {}
+            if _s(root.get("id")):
+                news.params = {"re": _s(root["id"])}
+            while True:
+                news.wait(deadline)
                 res = poll(None)
                 if not isinstance(res, dict) or "error" in res:
                     return res
@@ -408,8 +488,8 @@ def board_wait(args: dict[str, Any]) -> Any:
                     if isinstance(r, dict) and str(r.get("id")) not in seen and _sender_matches(r, want_from)
                 ]:
                     return {**res, "replies": fresh}
-            latest = poll(None)
-            return {**latest, "replies": []} if isinstance(latest, dict) and "error" not in latest else latest
+                if time.monotonic() >= deadline:
+                    return {**res, "replies": []}
         after = _s(base.get("cursor")) or None
 
     while True:
@@ -421,7 +501,7 @@ def board_wait(args: dict[str, Any]) -> Any:
             items = [it for it in items if _sender_matches(it.get("message") if key == "threads" and isinstance(it, dict) else it, want_from)]
         if items or time.monotonic() >= deadline:
             return {**res, key: items} if want_from else res
-        time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+        news.wait(deadline)
 
 
 def board_tasks(args: dict[str, Any]) -> Any:

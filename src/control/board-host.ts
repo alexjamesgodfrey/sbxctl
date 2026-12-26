@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSyn
 import { dirname, join } from "node:path"
 import { STATE_DIR } from "../core/host.ts"
 import { DEFAULT_SANDBOX_CAN, NON_ADMIN_USER_CAN, narrowCanHeader, sanitizeBoardProfile } from "./board-token.ts"
-import { BoardLog, heldFor, hold } from "./board-wait.ts"
+import { BoardLog, heldFor, hold, saysItWakes } from "./board-wait.ts"
 import type { SandboxTokenClaims } from "./sandbox-token.ts"
 
 const INTERNAL_AUTH_HEADER = "x-sbx-board-auth-id"
@@ -803,7 +803,9 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         return hold({ log, request, seconds, actor, ask })
       }
       try {
-        return await plain.handleRequest(profileName, request, auth)
+        const answer = await plain.handleRequest(profileName, request, auth)
+        const isFeed = request.method === "GET" && new URL(request.url).pathname === `/v1/board/${profileName}/events`
+        return isFeed && answer.ok && !answer.headers.get("content-type")?.includes("event-stream") && log.open() ? saysItWakes(answer) : answer
       } finally {
         if (request.method !== "GET" && request.method !== "HEAD") log.look()
       }
