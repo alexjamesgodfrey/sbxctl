@@ -278,7 +278,7 @@ beforeEach(() => world.reset())
 
 describe("a request that is too large", () => {
   /** What a raw request is answered, to the end of its connection. */
-  const raw = (head: string, body?: { readonly chunk: Buffer; readonly times: number }) =>
+  const raw = (head: string, body?: { readonly chunk: Buffer; readonly times: number; readonly last: string }) =>
     new Promise<string>((done) => {
       const socket = tcpConnect(mine.server.port!, "127.0.0.1")
       let got = ""
@@ -289,6 +289,7 @@ describe("a request that is too large", () => {
       let left = body?.times ?? 0
       const pump = () => {
         while (left-- > 0 && !socket.destroyed) if (!socket.write(body!.chunk)) return void socket.once("drain", pump)
+        if (body && !socket.destroyed) socket.write(body.last)
       }
       pump()
     })
@@ -305,7 +306,8 @@ describe("a request that is too large", () => {
   test("without a length, is refused once more came than may be held", async () => {
     const size = 1024 ** 2
     const chunk = Buffer.concat([Buffer.from(`${size.toString(16)}\r\n`), Buffer.alloc(size, 32), Buffer.from("\r\n")])
-    const answer = await raw("POST /v1/run HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n", { chunk, times: 140 })
+    // One byte too many, and no more: macOS drops an answer nobody read yet when more is sent to a closed connection.
+    const answer = await raw("POST /v1/run HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n", { chunk, times: 128, last: "1\r\n \r\n" })
     expect(answer).toStartWith("HTTP/1.1 413")
   }, 20_000)
 })
