@@ -12,7 +12,9 @@
  * Built in: AWS DynamoDB (state/aws.ts) and Cloudflare D1 (state/cloudflare.ts). Anything that can
  * answer these five calls can be another, in a profile written as code. Two rules it must keep:
  * a read sees every write made before it (no copies that lag), and `put` with `ifAbsent` writes
- * only when the key isn't there, at once for everyone. Locks are made of that.
+ * only when the key isn't there, at once for everyone. Locks are made of that. `put` with
+ * `ifValueEquals` it should keep too: old entries are rewritten with it, and a store that passes it
+ * over writes them whatever is there by then, over what a teammate changed in that moment.
  */
 import { Effect } from "effect"
 import { SbxError } from "./provider.ts"
@@ -54,7 +56,7 @@ export interface StateProvider {
 export interface StateStore {
   readonly list: (prefix: string) => Effect.Effect<ReadonlyArray<{ readonly key: string; readonly value: string }>, SbxError>
   readonly get: (key: string) => Effect.Effect<string | null, SbxError>
-  readonly put: (key: string, value: string, options?: { readonly ifAbsent?: boolean }) => Effect.Effect<boolean, SbxError>
+  readonly put: (key: string, value: string, options?: { readonly ifAbsent?: boolean; readonly ifValueEquals?: string }) => Effect.Effect<boolean, SbxError>
   readonly delete: (key: string) => Effect.Effect<void, SbxError>
   readonly transactWrite?: (ops: ReadonlyArray<StateWriteOp>) => Effect.Effect<boolean, SbxError>
 }
