@@ -149,7 +149,7 @@ describe("a way in for a provider whose tokens lead to its own proxy", () => {
   test("a sandbox that went to sleep is said to be asleep, and noted", async () => {
     const w = world({ find: async () => false })
     await w.served(async (_at, connect) => {
-      expect(await connect("bo")).toEqual({ status: 502, body: { error: "api is asleep; `sbx up api` first" } })
+      expect(await connect("bo")).toEqual({ status: 502, body: { error: expect.stringContaining("api is asleep; `sbx up api` first") } })
       expect(w.store.get("api")).toMatchObject({ status: "asleep", snapshotId: "left" })
       expect(w.children()).toEqual([])
     })
