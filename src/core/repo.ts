@@ -24,8 +24,11 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
-import { localPluginPathsInToml, localPluginSymlinkInToml } from "./external-plugins.ts"
 import { STATE_DIR } from "./host.ts"
+
+// Loaded when a repo's config is read, not before: every command looks for one (pin.ts), and this
+// brings effect with it, which would be most of what `sbx help` or a Tab loads (test/light-start.test.ts).
+const localPlugins = () => require("./external-plugins.ts") as typeof import("./external-plugins.ts")
 
 export const REPO_DIR = ".sbxctl"
 
@@ -184,7 +187,7 @@ export const linkIn = (source: RepoSource): string | null => {
     try {
       parsed = parse(readFileSync(source.file, "utf8")) as Record<string, any>
     } catch {}
-    if (parsed) return localPluginSymlinkInToml(parsed, dirname(source.file), source.root)
+    if (parsed) return localPlugins().localPluginSymlinkInToml(parsed, dirname(source.file), source.root)
   }
   return null
 }
@@ -248,7 +251,7 @@ export const contentHash = (source: RepoSource): string => {
       parsed = parse(readFileSync(source.file, "utf8")) as Record<string, any>
     } catch {}
     if (parsed) {
-      const localFiles = localPluginPathsInToml(parsed, dirname(source.file), source.root)
+      const localFiles = localPlugins().localPluginPathsInToml(parsed, dirname(source.file), source.root)
       const allPluginFiles = new Set<string>(localFiles)
       for (const path of localFiles.filter((p) => /\.(ts|tsx|mts|js|mjs)$/.test(p) && existsSync(p)).flatMap(importedBy)) {
         const clean = path.replace(/\?$/, "")

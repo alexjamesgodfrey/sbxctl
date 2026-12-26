@@ -190,6 +190,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     put: async (key, value, opts) => {
       await down()
       if (opts?.ifAbsent && fake.registry.has(key)) return false
+      if (opts?.ifValueEquals !== undefined && fake.registry.get(key) !== opts.ifValueEquals) return false
       fake.registry.set(key, value)
       return true
     },

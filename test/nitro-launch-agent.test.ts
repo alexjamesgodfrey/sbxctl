@@ -167,6 +167,17 @@ sleep 0.2
     },
   )
 
+  test.skipIf(!hasPython)("a claim says why a boot failed in the same words, from the stream or from the file that is there first", async () => {
+    const dir = scope.mkTmpDir("sbx-la-why-")
+    const [claim, stream, failed] = ["claim", "stream", "failed"].map((name) => join(dir, name)) as [string, string, string]
+    expect(spawnSync("mkfifo", [claim, stream]).status).toBe(0)
+    writeFileSync(failed, "sbx: missing standby claim command\n")
+    const reader = scope.trackChild(spawn("cat", [claim], { stdio: "ignore" }))
+    const said = await runCmd("python3", [join(GUEST_DIR, "agent.py"), "--stream-claim", claim, stream, failed], { env: process.env as Record<string, string>, timeoutMs: 8000 })
+    reader.kill()
+    expect(said.stdout).toBe("S:failed: missing standby claim command\n")
+  })
+
   test.skipIf(!hasPython || !hasCurl || !hasJq || !NFS_BIN)(
     "retries HTTP 503 from shared snapshot-proxy on /health and /presign/restore, and fails fast on 403",
     async () => {

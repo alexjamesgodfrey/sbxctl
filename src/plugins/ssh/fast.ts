@@ -1,10 +1,9 @@
 /**
- * Lightweight SSH client helpers: config paths, JSON state, WebSocket proxy (`ssh-proxy`), and
- * fast-start `ssh-forward`. Loaded directly by `cli.ts` without importing `effect`, `modal`,
- * or configuration parsers so `ssh-proxy` and `ssh-forward` start in ~50 ms.
+ * Lightweight SSH client helpers: config paths, JSON state and the WebSocket proxy (`ssh-proxy`).
+ * Loaded directly by `cli.ts` without importing `effect`, `modal`, or configuration parsers so
+ * `ssh-proxy` starts in ~50 ms.
  */
-import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { sleep, STATE_DIR } from "../../core/host.ts"
 
@@ -163,64 +162,4 @@ export const tryCachedProxy = async (name: string): Promise<boolean> => {
     return false
   }
   return result === "done"
-}
-
-/** Fast path for `ssh-forward`: run the initial SSH tunnel immediately when `SBX_FORWARD_READY=1` is passed,
- * returning null to hand off to the full reconnect loop if the tunnel drops. */
-export const tryFastForward = async (name: string): Promise<number | null> => {
-  const ready = process.env.SBX_FORWARD_READY === "1"
-  const rawArgs = process.env.SBX_FORWARD_ARGS
-  const proxy = process.env.SBX_FORWARD_PROXY
-  if (!ready || !rawArgs || !proxy || !existsSync(configPath())) return null
-  let forwards: unknown
-  try {
-    forwards = JSON.parse(rawArgs)
-  } catch {
-    return null
-  }
-  if (!Array.isArray(forwards) || !forwards.every((a) => typeof a === "string")) return null
-  const holder = forwarderPid(name)
-  if (holder && holder !== process.pid) return 0
-  delete process.env.SBX_FORWARD_READY
-  delete process.env.SBX_FORWARD_ARGS
-  delete process.env.SBX_FORWARD_PROXY
-
-  writeJson(pidPath(name), { pid: process.pid })
-  const alloc = readJson<Record<string, { clients?: Record<string, number>; ports?: Record<string, number> }>>(portsPath(), {})[name]
-  const summary = alloc
-    ? [...Object.entries(alloc.clients ?? {}), ...Object.entries(alloc.ports ?? {})].map(([p, n]) => `${p} to 127.0.0.1:${n}`).join(", ")
-    : (forwards as string[]).join(" ")
-  console.log(`${new Date().toISOString()} forwarding ${summary}`)
-
-  const t0 = Date.now()
-  const child = spawn(
-    "ssh",
-    [
-      "-F", configPath(), "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-      "-o", `ProxyCommand=${proxy}`, ...(forwards as string[]), hostAlias(name),
-    ],
-    { stdio: ["ignore", "inherit", "inherit"] },
-  )
-  let interrupted = false
-  const onSignal = (sig: NodeJS.Signals) => {
-    interrupted = true
-    try {
-      child.kill(sig)
-    } catch {
-      // ignore
-    }
-    if (forwarderPid(name) === process.pid) rmSync(pidPath(name), { force: true })
-  }
-  process.on("SIGINT", onSignal)
-  process.on("SIGTERM", onSignal)
-  const code = await new Promise<number | null>((resolve) => {
-    child.once("exit", (c) => resolve(c))
-    child.once("error", () => resolve(1))
-  })
-  process.off("SIGINT", onSignal)
-  process.off("SIGTERM", onSignal)
-  if (interrupted) return 0
-  console.log(`${new Date().toISOString()} ssh ended (exit ${code})`)
-  await sleep(Date.now() - t0 < 10_000 ? 10_000 : 2000)
-  return null
 }

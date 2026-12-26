@@ -7,6 +7,7 @@ import type { Identity } from "../core/auth.ts"
 import type { RunEndpoint } from "../core/plugin.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { tagKey } from "../core/tags.ts"
+import { within } from "../core/within.ts"
 import { OpError } from "./api/operation.ts"
 import type { CommandDone } from "./api/kit.ts"
 
@@ -47,10 +48,14 @@ interface Options {
   /** Remove a run's own sandbox, as the control plane's own work: its maker may be nobody here by then. */
   readonly remove: (profile: string, sandbox: string) => Promise<CommandDone>
   readonly state?: (profile: string) => StateProvider | undefined
+  /** The profiles served now: whose rows in shared state are looked after. */
+  readonly profiles?: () => ReadonlyArray<string>
   readonly say: (message: string) => void
   readonly webhookFile?: string | undefined
   readonly now?: () => number
   readonly busyRetry?: { readonly every: number; readonly within: number }
+  /** How long one write to shared state may take. */
+  readonly stateMs?: number
 }
 const digest = (value: string) => createHash("sha256").update(value).digest("hex")
 const canonical = (value: unknown) => JSON.stringify(value, (_, item) => {
@@ -77,6 +82,16 @@ const summary = (r: Run) => {
   }
 }
 const maxBytes = 96 * 1024
+
+const DAY_MS = 86_400_000
+/** A finished run's row this old is of no run any control plane still keeps: `retention_days` is at most 30. */
+const OLD_ROW_MS = 31 * DAY_MS
+/** Rows taken from shared state each time the queue is looked at (5 s), one after the other for each profile: never a burst. */
+const ROWS_AT_ONCE = 20
+const RETRY_MS = 60_000
+const LONGEST_PAUSE_MS = 600_000
+const STATE_MS = 60_000
+const SWEEP_MS = 300_000
 
 // The only variable content on stdin is the submission. The operator's command runs once,
 // separately from the profile's normal boot command. Only named files cross back to the host.
@@ -157,7 +172,13 @@ export const profileRuns = (options: Options) => {
     CREATE TRIGGER IF NOT EXISTS changed AFTER UPDATE OF status ON runs WHEN new.status!=old.status BEGIN
       UPDATE clock SET n=n+1;
       UPDATE runs SET sequence=(SELECT n FROM clock) WHERE id=new.id;
-    END;`)
+    END;
+    CREATE TABLE IF NOT EXISTS controller (id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS row_deletes (id TEXT PRIMARY KEY, profile TEXT NOT NULL, due INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS row_deletes_due ON row_deletes(due);
+    CREATE TABLE IF NOT EXISTS row_sweeps (profile TEXT PRIMARY KEY, at INTEGER NOT NULL);`)
+  db.run("INSERT INTO controller SELECT ? WHERE NOT EXISTS (SELECT 1 FROM controller)", [randomUUID()])
+  const controller = db.query<{ id: string }, []>("SELECT id FROM controller").get()!.id
   const cols = db.query<{ name: string }, []>("PRAGMA table_info(runs)").all()
   if (!cols.some((c) => c.name === "tags")) db.exec("ALTER TABLE runs ADD COLUMN tags TEXT NOT NULL DEFAULT '{}'")
   const byId = db.query<Run, [string]>("SELECT * FROM runs WHERE id=?")
@@ -168,6 +189,17 @@ export const profileRuns = (options: Options) => {
   let closed = false
   let scanning = false
   const report = (id: string, message: string) => options.say(`profile run ${id}: ${message}`)
+  const rowKey = (profile: string, id: string) => `run/${profile}/${id}`
+  /** The last write of each run's row in shared state: they are made in order, so that none lands on a later one. */
+  const rowWrites = new Map<string, Promise<void>>()
+  const writeRow = (id: string, work: () => Promise<unknown>): Promise<void> => {
+    const mine = (rowWrites.get(id) ?? Promise.resolve()).then(async () => void (await within(options.stateMs ?? STATE_MS, "shared state did not answer", work)))
+    const over = mine.catch(() => {}).then(() => {
+      if (rowWrites.get(id) === over) rowWrites.delete(id)
+    })
+    rowWrites.set(id, over)
+    return mine
+  }
   const mirrorRun = (run: Run | null | undefined) => {
     const store = run ? options.state?.(run.profile) : undefined
     if (!store || !run) return
@@ -176,10 +208,126 @@ export const profileRuns = (options: Options) => {
       ...summary(run),
       owner: run.owner,
       key: run.request,
+      // Whose it is: another control plane may keep its runs in the same store.
+      controller,
       ...(run.status === "succeeded" ? { outputs: JSON.parse(run.outputs || "{}") } : {}),
     }
-    void store.put(`run/${run.profile}/${run.id}`, JSON.stringify(doc)).catch(() => {})
+    void writeRow(run.id, () => store.put(rowKey(run.profile, run.id), JSON.stringify(doc))).catch(() => {})
   }
+
+  // A run's row in shared state goes when the run does. What has to go is kept in `row_deletes`
+  // until the store has said it is gone, so that neither a failure nor a restart loses it.
+  const clearing = new Set<string>()
+  type Paused = Map<string, { readonly until: number; readonly times: number }>
+  /** Profiles whose store failed, at deleting and at listing: left alone until then, for longer each time. */
+  const noDeletes: Paused = new Map()
+  const noSweeps: Paused = new Map()
+  const troubleSaid = new Map<string, number>()
+  const resting = (paused: Paused, profile: string) => (paused.get(profile)?.until ?? 0) > now()
+  const pause = (paused: Paused, profile: string, cause: unknown) => {
+    const times = (paused.get(profile)?.times ?? 0) + 1
+    paused.set(profile, { until: now() + Math.min(5_000 * 2 ** times, LONGEST_PAUSE_MS), times })
+    // A connection that comes and goes fails often, and says so once an hour.
+    if ((troubleSaid.get(profile) ?? -Infinity) > now() - 3_600_000) return
+    troubleSaid.set(profile, now())
+    options.say(`profile runs: could not clear old runs of ${profile} from shared state, will retry: ${cause instanceof Error ? cause.message : String(cause)}`)
+  }
+  const clearRows = async (profile: string, store: StateProvider, ids: ReadonlyArray<string>) => {
+    for (const id of ids) {
+      if (closed) return
+      try {
+        await writeRow(id, () => store.delete(rowKey(profile, id)))
+      } catch (cause) {
+        if (closed) return
+        // Behind the others, so that one that always fails does not hold them up.
+        db.run("UPDATE row_deletes SET due=? WHERE id=?", [now() + RETRY_MS, id])
+        return pause(noDeletes, profile, cause)
+      }
+      if (closed) return
+      db.run("DELETE FROM row_deletes WHERE id=?", [id])
+      noDeletes.delete(profile)
+    }
+  }
+  const clearDue = (served: ReadonlyMap<string, StateProvider>) => {
+    const ready = [...served.keys()].filter((profile) => !clearing.has(profile) && !resting(noDeletes, profile))
+    if (!ready.length) return
+    const due = db.query<{ id: string; profile: string }, [number, string, number]>(
+      "SELECT id,profile FROM row_deletes WHERE due<=? AND profile IN (SELECT value FROM json_each(?)) ORDER BY due LIMIT ?",
+    ).all(now(), JSON.stringify(ready), ROWS_AT_ONCE)
+    for (const profile of new Set(due.map((row) => row.profile))) {
+      clearing.add(profile)
+      void clearRows(profile, served.get(profile)!, due.filter((row) => row.profile === profile).map((row) => row.id))
+        .catch((cause) => options.say(`profile runs: ${cause instanceof Error ? cause.message : String(cause)}`))
+        .finally(() => clearing.delete(profile))
+    }
+  }
+
+  /**
+   * Rows whose run went without them, as before `row_deletes`: looked for once a day in each profile.
+   * An old row does not say whose it is, so only one that is of no run any more, here or on
+   * another control plane, is taken: finished, and older than the longest retention. It also finds
+   * a row that a write given up on made after all.
+   */
+  const sweep = async (profile: string, store: StateProvider) => {
+    const rows = await within(SWEEP_MS, "shared state did not answer", () => store.list(`run/${profile}/`))
+    let found = 0
+    for (const [i, { key, value }] of rows.entries()) {
+      // There may be thousands, with their outputs: others get their turn in between.
+      if (i % 100 === 99) await Bun.sleep(0)
+      if (closed) return
+      let row: Partial<Record<string, unknown>> | null
+      try {
+        row = JSON.parse(value)
+      } catch {
+        continue
+      }
+      if (!row || typeof row.id !== "string" || key !== rowKey(profile, row.id)) continue
+      if (row.controller !== undefined && row.controller !== controller) continue
+      // One of ours that is not here is over, whatever its last write said.
+      if (row.controller !== controller && row.status !== "succeeded" && row.status !== "failed" && row.status !== "cancelled") continue
+      // A date that can't be read is NaN, which is not older than anything.
+      if (!(Date.parse(String(row.updatedAt)) < now() - OLD_ROW_MS) || byId.get(row.id)) continue
+      found += db.run("INSERT OR IGNORE INTO row_deletes VALUES(?,?,?)", [row.id, profile, now()]).changes
+    }
+    if (closed) return
+    db.run("INSERT OR REPLACE INTO row_sweeps VALUES(?,?)", [profile, now()])
+    noSweeps.delete(profile)
+    if (!found) return
+    options.say(`profile runs: clearing ${found} old run${found === 1 ? "" : "s"} of ${profile} from shared state`)
+    queueMicrotask(pump)
+  }
+  let sweeping = false
+  const sweepDue = (served: ReadonlyMap<string, StateProvider>) => {
+    if (sweeping) return
+    const swept = new Map(db.query<{ profile: string; at: number }, []>("SELECT profile,at FROM row_sweeps").all().map((row) => [row.profile, row.at]))
+    const next = [...served].find(([profile]) => !resting(noSweeps, profile) && (swept.get(profile) ?? 0) <= now() - DAY_MS)
+    if (!next) return
+    sweeping = true
+    void sweep(...next)
+      .catch((cause) => {
+        if (!closed) pause(noSweeps, next[0], cause)
+      })
+      .finally(() => (sweeping = false))
+  }
+  const tidyRows = () => {
+    const served = new Map<string, StateProvider>()
+    const unshared: string[] = []
+    for (const profile of options.profiles?.() ?? []) {
+      const store = options.state?.(profile)
+      if (store) served.set(profile, store)
+      else unshared.push(profile)
+    }
+    // These keep nothing in shared state. One that isn't served now is another matter: its rows wait until it is.
+    if (unshared.length && db.query("SELECT 1 FROM row_deletes LIMIT 1").get()) db.run("DELETE FROM row_deletes WHERE profile IN (SELECT value FROM json_each(?))", [JSON.stringify(unshared)])
+    clearDue(served)
+    sweepDue(served)
+  }
+  /** Runs past their retention go, and with them, in the same transaction, the note that their rows have to. */
+  const expire = db.transaction((time: number) => {
+    const over = "updated+retention<? AND cleanup=0 AND status IN ('succeeded','cancelled','failed')"
+    db.run(`INSERT OR IGNORE INTO row_deletes SELECT id,profile,? FROM runs WHERE ${over}`, [time, time])
+    db.run(`DELETE FROM runs WHERE ${over}`, [time])
+  })
   const end = (id: string, status: "succeeded" | "cancelled" | "failed", error: string | null, outputs = {}, scheduleCleanup = false) => {
     transientContexts.delete(id)
     db.run(`UPDATE runs SET status=?,error=?,outputs=?,payload='',updated=?,notify=?,cleanup=CASE WHEN ? THEN ? ELSE cleanup END
@@ -304,7 +452,8 @@ export const profileRuns = (options: Options) => {
     scanning = true
     try {
       const time = now()
-      db.run("DELETE FROM runs WHERE updated+retention<? AND cleanup=0 AND status IN ('succeeded','cancelled','failed')", [time])
+      expire(time)
+      tidyRows()
       const slots = new Map<string, number>()
       for (const profile of active.values()) slots.set(profile, (slots.get(profile) ?? 0) + 1)
       const due = db.query<Pick<Run, "id" | "profile" | "status">, [number, number]>(`SELECT id,profile,status FROM runs WHERE status='queued' OR
