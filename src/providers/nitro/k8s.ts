@@ -484,7 +484,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
 
   const execWs = options.execWs
   const exec = execWs
-    ? (pod: string, container: string, command: ReadonlyArray<string>, opts: { readonly stdin?: string; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void } = {}) => {
+    ? (pod: string, container: string, command: ReadonlyArray<string>, opts: { readonly stdin?: string; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean } = {}) => {
         const params = new URLSearchParams({ container, stdout: "true", stderr: "true" })
         if (opts.stdin !== undefined) params.set("stdin", "true")
         for (const arg of command) params.append("command", arg)
@@ -496,7 +496,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
             ca,
             ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
             ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-            ...(opts.onStdout ? { onStdout: opts.onStdout } : {}),
+            ...(opts.onStdout ? { onStdout: opts.onStdout, onlyStream: opts.onlyStream === true } : {}),
           })
           return res.upgradeStatus === 401 && refusedAt === undefined ? runExec(usedAt) : res
         }

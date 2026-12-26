@@ -573,6 +573,32 @@ describe("sbx serve --dashboard and /v1/dashboard/* endpoints", () => {
         expect(asset.status, path).toBe(200)
         expect((await asset.arrayBuffer()).byteLength).toBeGreaterThan(20)
       }
+      // The page names its files by what is in them, and they are kept; a sign-in is still asked for.
+      const named = /"assets":"([^"]+)"/.exec(html)![1]!
+      expect(named).toMatch(/^\/dashboard\/assets\/[0-9a-f]{16}\/$/)
+      expect((await fetch(`${base}${named}app.js`, { headers: { host: DOMAIN } })).status).toBe(401)
+      expect((await fetch(`${base}${named}inter.woff2`, { headers: { host: DOMAIN } })).status).toBe(200)
+      const app = await fetch(`${base}${named}app.js`, { headers: authHeaders })
+      expect(app.headers.get("cache-control")).toContain("immutable")
+      const again304 = { "if-none-match": app.headers.get("etag")! }
+      expect((await fetch(`${base}/dashboard/assets/app.js`, { headers: { ...authHeaders, ...again304 } })).status).toBe(304)
+      expect((await fetch(`${base}/dashboard/assets/app.js`, { headers: { host: DOMAIN, ...again304 } })).status).toBe(401)
+      // The page and its data are compressed when asked; what `sbx` and sandboxes call never is.
+      const encoding = async (path: string, headers: Record<string, string>) => {
+        const answer = await fetch(base + path, { headers })
+        expect(answer.status, path).toBe(200)
+        return answer.headers.get("content-encoding")
+      }
+      const gzip = { "accept-encoding": "gzip" }
+      for (const path of ["/dashboard", `${named}app.js`, "/dashboard/api/sandboxes", "/dashboard/api/history?range=7d"]) {
+        expect(await encoding(path, { ...authHeaders, ...gzip }), path).toBe("gzip")
+        expect(await encoding(path, { ...authHeaders, "accept-encoding": "identity" }), path).toBeNull()
+      }
+      for (const path of ["/v1/dashboard/sandboxes", "/v1/dashboard/history?range=7d"]) {
+        expect(await encoding(path, { Authorization: `Bearer ${READ_TOKEN}`, ...gzip }), path).toBeNull()
+      }
+      for (const path of ["/v1/marks.json", "/v1", "/v1/openapi.json"]) expect(await encoding(path, gzip), path).toBeNull()
+      expect(await encoding("/dashboard/workspace/v1/profiles", { ...authHeaders, ...gzip })).toBeNull()
       const workspace = base + "/dashboard/workspace"
       expect((await fetch(workspace + "/v1/team", { headers: { Authorization: `Bearer ${READ_TOKEN}` } })).status).toBe(403)
       expect((await fetch(base + "/v1/team", { headers: authHeaders })).status).toBe(401)

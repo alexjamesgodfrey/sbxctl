@@ -2232,7 +2232,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     // Internal: something asked of a running instance by its id (stdin: the request, as JSON).
     case "_instance": {
       values({})
-      let request: { id: string; action: string; command?: string; stdin?: string; timeoutSeconds?: number; port?: number }
+      let request: { id: string; action: string; command?: string; stdin?: string; timeoutSeconds?: number; port?: number; metadata?: string }
       try {
         request = JSON.parse(await readStdin()) as typeof request
       } catch {

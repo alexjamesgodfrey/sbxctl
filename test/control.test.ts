@@ -274,6 +274,42 @@ const refused = async (work: Promise<unknown>) => {
 
 beforeEach(() => world.reset())
 
+// ---------------------------------------------------------------- how large a request may be
+
+describe("a request that is too large", () => {
+  /** What a raw request is answered, to the end of its connection. */
+  const raw = (head: string, body?: { readonly chunk: Buffer; readonly times: number }) =>
+    new Promise<string>((done) => {
+      const socket = tcpConnect(mine.server.port!, "127.0.0.1")
+      let got = ""
+      socket.on("data", (data) => (got += data))
+      socket.on("error", () => undefined)
+      socket.on("close", () => done(got))
+      socket.write(`${head}Host: 127.0.0.1\r\n\r\n`)
+      let left = body?.times ?? 0
+      const pump = () => {
+        while (left-- > 0 && !socket.destroyed) if (!socket.write(body!.chunk)) return void socket.once("drain", pump)
+      }
+      pump()
+    })
+
+  test("is refused as before, wherever it is not a sandbox's address, before it is there", async () => {
+    for (const path of ["/v1/run", "/v1/call", "/v1/claim", "/v1/hooks/none", "/mcp", "/nothing"]) {
+      const answer = await raw(`POST ${path} HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: ${200 * 1024 ** 2}\r\n`)
+      // Signing in the first admin asks who it is first.
+      expect(answer, path).toStartWith(path === "/v1/claim" ? "HTTP/1.1 401" : "HTTP/1.1 413")
+      expect(answer.toLowerCase(), path).toContain("connection: close")
+    }
+  })
+
+  test("without a length, is refused once more came than may be held", async () => {
+    const size = 1024 ** 2
+    const chunk = Buffer.concat([Buffer.from(`${size.toString(16)}\r\n`), Buffer.alloc(size, 32), Buffer.from("\r\n")])
+    const answer = await raw("POST /v1/run HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n", { chunk, times: 140 })
+    expect(answer).toStartWith("HTTP/1.1 413")
+  }, 20_000)
+})
+
 // ---------------------------------------------------------------- the table
 
 describe("the command table", () => {
@@ -1649,6 +1685,61 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       relaySrv.stop(true); await srv.stop()
     }
   })
+
+  test("a reader slower than the sandbox gets every byte, over a way in it carries and through the gateway", async () => {
+    const [frames, size] = [640, 65_536]
+    const frame = (i: number) => {
+      const bytes = Buffer.alloc(size, i & 255)
+      bytes.writeUInt32LE(i, 0)
+      return bytes
+    }
+    const wanted = new Bun.CryptoHasher("sha256")
+    for (let i = 0; i < frames; i++) wanted.update(frame(i))
+    const all = wanted.digest("hex")
+    const pump = (ws: { data: { next: number }; send: (data: Buffer) => number }) => {
+      while (ws.data.next < frames) if (ws.send(frame(ws.data.next++)) <= 0) return
+    }
+    const app = Bun.serve<{ next: number }>({
+      hostname: "127.0.0.1", port: 0,
+      fetch: (req, bun) => (bun.upgrade(req, { data: { next: 0 } }) ? undefined : new Response(null, { status: 204, headers: { "x-sbx-forwarder": "ok" } })),
+      websocket: { backpressureLimit: 1 << 30, open: pump, drain: pump, message: () => undefined },
+    })
+    const script = join(TMP, "slow-reader-self.mjs")
+    const record = { name: "app", profile: "own", repo: null, branch: null, workdir: "/w", status: "awake", instanceId: "i-1", snapshotId: null, snapshotHistory: [], createdAt: 1, wokeAt: 1, sleptAt: null, kind: "dev", owner: "me", rev: 0, plugins: { core: { provider: "fake" }, gateway: { secret: "s".repeat(40) } } }
+    writeFileSync(script, `if (process.argv.includes("_connect")) {
+  console.log(JSON.stringify({ url: "http://127.0.0.1:${app.port}", token: "t", held: true }))
+  setInterval(() => {}, 1000)
+} else console.log(JSON.stringify({ sandboxes: [${JSON.stringify(record)}] }))
+`)
+    const auth = { kind: "auth" as const, name: "oidc", description: "", signIn: () => ({ kind: "oidc" as const, issuer: ISSUER, clientId: "sbx", scopes: [] }), verify: async () => ({ subject: "s", person: "me", admin: true }) }
+    const root = rootFromInput(join(TMP, "slow-reader.ts"), { profiles: { own: { provider: fakeProvider().definition, ...SETTINGS, auth, ports: [{ name: "web", port: 3000 }], gateway: { domain: "slow.example.com", hosts: "subdomain", public: true, clientId: "" } } } })
+    const { srv, base } = startSrv(root, { self: [process.execPath, script], inProcess: false, catalog: null })
+    try {
+      const made = (await (await fetch(`${base}/v1/connect`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer x" }, body: JSON.stringify({ instance: "i-1", port: 2222 }) })).json()) as { carry: string; token: string }
+      for (const [path, headers] of [[made.carry, { authorization: `Bearer ${made.token}` }], ["/", { host: "web.app.slow.example.com" }]] as const) {
+        const ws = new WebSocket(`${base.replace("http", "ws")}${path}`, { headers } as unknown as string[])
+        ws.binaryType = "arraybuffer"
+        const [got, seen] = [new Bun.CryptoHasher("sha256"), { bytes: 0, closed: 0 }]
+        ws.onclose = (event) => (seen.closed = event.code)
+        ws.onmessage = (event) => {
+          if (!seen.bytes) {
+            // It reads nothing for a while: long enough for all of it to be sent, if nothing held it back.
+            ws.pause()
+            setTimeout(() => ws.resume(), 700)
+          }
+          seen.bytes += (event.data as ArrayBuffer).byteLength
+          got.update(event.data as ArrayBuffer)
+        }
+        await waitUntil(() => seen.bytes >= frames * size || seen.closed > 0, 6000).catch(() => undefined)
+        expect([path, seen]).toEqual([path, { bytes: frames * size, closed: 0 }])
+        expect(got.digest("hex")).toBe(all)
+        ws.close()
+      }
+    } finally {
+      app.stop(true)
+      await srv.stop()
+    }
+  }, 30_000)
 
   test("openDirectTunnel runs in RequestContext and bridgeDirectTunnelLoopback rejects bad secrets", async () => {
     const teamToml = writeModalTomlRoot("pr96-tunnel-ctx.toml", modalToml({ t: { app: "base-app", modal: "base-p", open: ["ada"] } }))

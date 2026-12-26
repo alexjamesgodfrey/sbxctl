@@ -74,7 +74,9 @@ export interface ProviderInstance {
    * `--claim`), so the engine can watch readiness directly without re-uploading the bundle.
    */
   readonly bundleDelivered?: boolean
-  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
+  /** `onlyStream`: what `onStdout` was given is not wanted in the result too, which then has no
+   * stdout. A provider may pass over it, and gives both. */
+  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
   readonly alive: Effect.Effect<boolean, SbxError>
   readonly awaitSidecars?: Effect.Effect<void, SbxError>
   readonly streamBoot?: (
@@ -188,6 +190,8 @@ export interface SandboxProviderShape {
       readonly timeoutSeconds?: number
       readonly stdin?: string
       readonly onStdout?: (text: string) => void
+      /** As in `ProviderInstance.exec`. */
+      readonly onlyStream?: boolean
       /** Told once the command may have run: a failure after that is the command's, and it is not run again. */
       readonly onStarted?: () => void
     },
