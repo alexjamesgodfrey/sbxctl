@@ -216,4 +216,24 @@ describe.skipIf(!NFS_BIN)("the Docker directory at a Nitro sleep", () => {
     chmodSync(join(box.docker, "containers", "c1", "config"), 0o600)
     expect(await digest()).toBe("")
   }, 60_000)
+
+  test("a whole archive never goes by the digest of another one", async () => {
+    const box = await awake()
+    // More than a quarter changed, and neither a size nor an mtime.
+    for (let i = 0; i < 4; i++) chmodSync(join(box.docker, "overlay2", "one", "diff", "usr", `lib${i}`), 0o600)
+    const second = await sleep(box.disk, box.run, box.first)
+    expect(second.mode).toBe("new")
+    expect(second.digest).toMatch(/^[0-9a-f]{64}$/)
+    expect(second.digest).not.toBe(box.first.digest)
+
+    const again = await wake(second)
+    expect(again).toMatchObject({ code: 0 })
+    expect(await sleep(again.disk, again.run, second)).toMatchObject({ mode: "inherit", docker: second.docker })
+    writeFileSync(join(again.disk, "docker", "containers", "c1", "config"), "after")
+    const third = await sleep(again.disk, again.run, second)
+    expect(third).toMatchObject({ mode: "inherit", docker: second.docker })
+    const last = await wake(third)
+    expect(last).toMatchObject({ code: 0 })
+    expect(tree(join(last.disk, "docker"))).toEqual(tree(join(again.disk, "docker")))
+  }, 60_000)
 })

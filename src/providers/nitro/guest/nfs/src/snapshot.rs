@@ -778,6 +778,11 @@ async fn run_snapshot_async(args: SnapshotArgs) -> Result<(), (i32, String)> {
             plan.docker_bytes = measure_dir_bytes(&cow.docker_dir, false);
         }
     }
+    // Size and mtime are the same, the content is not: under the digest of the archive it came from, a
+    // rollback would take one for the other, and the next difference would be to the wrong one.
+    if plan.docker_mode == "new" && docker_delta::differs_under(&plan.docker_digest, &args.disk, &meta_path) {
+        plan.docker_digest = docker_delta::digest_of_its_own(&plan.docker_digest, &args.snap_id);
+    }
     let plan_ms = t_plan.elapsed().as_millis();
 
     if plan.needs_merge {
