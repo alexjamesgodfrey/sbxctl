@@ -17,8 +17,7 @@ import { knownAsleep, noteAsleep, noteAwake, OWN_CONNECTION, sharedDir, tryCache
 import { writeNext } from "../src/plugins/ssh/forward.ts"
 import { hostAlias, lendWait, paths, sharedPath, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
-// Not in macOS's own temp directory: its path is too long for the socket of a shared connection.
-const HOME = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "sbxctl-ssh-home-"))
+const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
 const HOME_BEFORE = process.env.HOME
 process.env.HOME = HOME
 afterAll(() => {

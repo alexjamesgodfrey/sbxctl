@@ -3,8 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-// A short name: a socket's path has 104 bytes on a Mac, whose temp directory takes 49 of them.
-const root = mkdtempSync(join(tmpdir(), "sbxt-"))
+// A short path: a socket's has 104 bytes on a Mac, whose own temp directory takes 49 of them, too many for
+// the socket of a shared ssh connection.
+const root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "sbxt-"))
 // Everything a test or an sbx it starts puts in the temp directory goes in here, and with it at the end:
 // each scratch HOME gets Bun's compile cache (7 MB), and a machine that runs the suite all day kept them all.
 process.env.TMPDIR = root
