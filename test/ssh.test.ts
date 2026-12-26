@@ -3,8 +3,8 @@
  * instance is a stand-in that records what it is asked, and the forwarder is never started.
  */
 import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { spawn, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -13,8 +13,9 @@ import { runWithServedContext } from "../src/core/served.ts"
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
-import { knownAsleep, noteAsleep, noteAwake, tryCachedProxy, writeJson } from "../src/plugins/ssh/fast.ts"
-import { hostAlias, lendWait, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
+import { knownAsleep, noteAsleep, noteAwake, OWN_CONNECTION, sharedDir, tryCachedProxy, writeJson } from "../src/plugins/ssh/fast.ts"
+import { writeNext } from "../src/plugins/ssh/forward.ts"
+import { hostAlias, lendWait, paths, sharedPath, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
 const HOME_BEFORE = process.env.HOME
@@ -340,6 +341,13 @@ describe("the ssh plugin", () => {
     expect(step.script).not.toContain("ssh-work-shared")
   })
 
+  test("sshd takes many commands that start at once, and still asks each for a key", async () => {
+    const guest = (await ssh().guest!(context())) as GuestContribution
+    const boot = guest.steps!.find((s) => s.name === "ssh")!.script
+    expect(boot).toContain("MaxStartups 200\nMaxSessions 100\n")
+    expect(boot).toContain("PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nAllowGroups sbx\n")
+  })
+
   test("a port taken on this machine is forwarded from another one, and said so", async () => {
     const taken = await busy()
     try {
@@ -497,6 +505,76 @@ describe("the ssh plugin", () => {
     const ok = await tryCachedProxy("stale")
     expect(ok).toBe(false)
     expect(existsSync(paths.tokenPath("stale"))).toBe(false)
+  })
+})
+
+describe("connections that commands share ([ssh] reuse_connections)", () => {
+  const quiet = { startForwarder: () => {}, reachable: async () => true }
+  const block = (alias: string) => readFileSync(paths.configPath(), "utf8").split(/^(?=Host )/m).find((b) => b.startsWith(`Host ${alias}\n`)) ?? ""
+
+  test("off unless asked for: no command shares one, and a person's own ControlMaster is left to them", async () => {
+    await ssh({}, quiet).ready!(context({ name: "plain" }), instance(), { pair: false, open: false })
+    expect(block("sbx-plain")).toContain("  ServerAliveInterval 30\n")
+    expect(block("sbx-plain")).not.toContain("Control")
+  })
+
+  test("on: for the usual name only, by account, in a directory only its owner can use; off again with the setting", async () => {
+    await ssh({ reuseConnections: true }, quiet).ready!(context({ name: "far" }), instance(), { pair: false, open: false })
+    expect(block("sbx-far")).toContain(`  ServerAliveInterval 10\n  ServerAliveCountMax 3\n  ControlMaster auto\n  ControlPath ${sharedPath("team", "far")}\n  ControlPersist 60\n`)
+    expect(sharedPath("team", "far")).toEndWith("%r")
+    expect(block("sbx-far.nowake")).not.toContain("Control")
+    expect(statSync(sharedDir()).mode & 0o777).toBe(0o700)
+    await ssh({}, quiet).ready!(context({ name: "far" }), instance(), { pair: false, open: false })
+    expect(block("sbx-far")).not.toContain("Control")
+  })
+
+  test("a path of its own for each profile and sandbox, whatever their names' length; none where ssh would refuse it", () => {
+    const at = (profile: string, sandbox: string, dir = "/Users/alice/.local/state/sbx/cm", platform = "darwin") => sharedPath(profile, sandbox, dir, platform)
+    expect(new Set([at("a", "api"), at("b", "api"), at("a", "web")]).size).toBe(3)
+    // The account and what ssh adds while it makes the socket still fit in macOS's 104 bytes.
+    expect(at("p".repeat(200), "s".repeat(200))!.length - 2 + 32 + 17 + 1).toBeLessThanOrEqual(104)
+    expect(at("a", "api", `/Users/${"x".repeat(60)}/cm`)).toBeUndefined()
+    expect(at("a", "api", "/Users/alice/My State/cm")).toBeUndefined()
+    expect(at("a", "api", "/tmp/%h/cm")).toBeUndefined()
+    expect(at("a", "api", "C:/sbx/cm", "win32")).toBeUndefined()
+  })
+
+  test("sbx ends them at sleep, at removal and when a new instance is made, and only that sandbox's", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "sbx-fake-ssh-"))
+    const log = join(bin, "log")
+    writeFileSync(join(bin, "ssh"), `#!/bin/sh\necho "$*" >> '${log}'\n`, { mode: 0o755 })
+    const before = process.env.PATH
+    process.env.PATH = `${bin}:${before}`
+    try {
+      const plugin = ssh({ reuseConnections: true }, quiet)
+      const ctx = context({ name: "shared" })
+      plugin.register!(ctx)
+      const socket = (sandbox: string, user: string) => join(sharedDir(), sharedPath("team", sandbox)!.split("/").at(-1)!.replace("%r", user))
+      const ended = async (what: () => unknown) => {
+        mkdirSync(sharedDir(), { recursive: true })
+        const [mine, other, web] = [socket("shared", "alice"), socket("shared", "bob"), socket("web", "alice")]
+        for (const path of [mine, other, web]) writeFileSync(path, "")
+        writeFileSync(log, "")
+        await what()
+        expect([mine, other, web].map((path) => existsSync(path))).toEqual([false, false, true])
+        const asked = readFileSync(log, "utf8")
+        for (const path of [mine, other]) expect(asked).toContain(`ControlPath=${path} -O exit sbx-shared\n`)
+        expect(asked).not.toContain(web)
+      }
+      await ended(() => plugin.beforeSleep!(ctx, instance()))
+      await ended(() => plugin.bootEvent!(ctx, instance(), "created", { pair: false, open: false }))
+      await ended(() => plugin.removed!(ctx))
+    } finally {
+      process.env.PATH = before
+    }
+  })
+
+  test("what sbx keeps running has a connection of its own", () => {
+    expect(OWN_CONNECTION).toEqual(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
+    for (const file of ["index.ts", "forward.ts"]) {
+      const source = readFileSync(join(import.meta.dir, "../src/plugins/ssh", file), "utf8")
+      expect(source.match(/configPath\(\), "-N",.*/g)!.every((line) => line.startsWith(`configPath(), "-N", ...OWN_CONNECTION,`))).toBe(true)
+    }
   })
 })
 
@@ -882,5 +960,165 @@ describe("ephemeralConnectTokens providers (such as Nitro)", () => {
     plugin.register!(withOpen)
     await plugin.ready!(withOpen, instance(), { pair: false, open: true })
     expect(probed).toHaveLength(1)
+  })
+})
+
+describe("the forwarder, a shell that runs ssh and asks sbx only between two connections", () => {
+  /** A machine with its own state, a stand-in `ssh` and a stand-in `sbx`, in a directory whose name needs quoting. */
+  const machine = (sbx: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx it's $HOME-"))
+    const [pid, next, calls] = [join(dir, "api.pid"), join(dir, "api.next"), join(dir, "calls")]
+    writeFileSync(calls, "")
+    const command = ["sh", "-c", `echo "$*" >> "$CALLS"; ${sbx}`, "sbx"]
+    const start = () => {
+      const child = spawn("/bin/sh", [join(import.meta.dir, "../src/plugins/ssh/forward.sh"), pid, next, ...command, "ssh-forward", "api"], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CALLS: calls } })
+      let said = ""
+      child.stdout!.on("data", (d) => (said += d))
+      child.stderr!.on("data", (d) => (said += d))
+      const ended = new Promise<number | null>((r) => child.once("exit", (code) => r(code)))
+      return { child, ended, said: () => said }
+    }
+    return { dir, pid, next, calls: () => readFileSync(calls, "utf8").split("\n").filter(Boolean), start }
+  }
+  const until = async (what: () => boolean, ms = 8000) => {
+    for (const end = Date.now() + ms; !what() && Date.now() < end; ) await Bun.sleep(20)
+    expect(what()).toBe(true)
+  }
+  const running = (pid: number) => {
+    try {
+      // One that ended and was not collected yet is over too.
+      process.kill(pid, 0)
+      return !spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim().startsWith("Z")
+    } catch {
+      return false
+    }
+  }
+
+  test("connects as sbx up said, with every argument as it was, holds the pid file, and starts no sbx", async () => {
+    const m = machine("exit 1")
+    const seen = join(m.dir, "seen")
+    const odd = ["-o", "ProxyCommand=env 'A=it'\\''s $HOME `x`' sbx", "a\nb", ""]
+    writeNext(m.next, { summary: "web to 127.0.0.1:3010, it's", command: ["sh", "-c", `printf '%s\\0' "$@" > "$0.part"; mv "$0.part" "$0"; exec sleep 30`, seen, ...odd] })
+    const f = m.start()
+    await until(() => existsSync(seen))
+    expect(readFileSync(seen, "utf8").split("\0").slice(0, -1)).toEqual(odd)
+    expect(JSON.parse(readFileSync(m.pid, "utf8"))).toEqual({ pid: f.child.pid! })
+    expect(f.said()).toMatch(/^\d{4}-\d\d-\d\dT[\d:]{8}Z forwarding web to 127\.0\.0\.1:3010, it's\n$/)
+    expect([existsSync(m.next), m.calls()]).toEqual([false, []])
+    process.kill(-f.child.pid!, "SIGTERM")
+    expect(await f.ended).toBe(0)
+    expect(existsSync(m.pid)).toBe(false)
+  })
+
+  test("a second one leaves the first alone; ended by its pid alone, it takes its ssh with it", async () => {
+    const m = machine("exit 1")
+    const ssh = join(m.dir, "ssh")
+    writeNext(m.next, { summary: "x", command: ["sh", "-c", `echo $$ > '${ssh.replaceAll("'", `'\\''`)}'; exec sleep 30`] })
+    const first = m.start()
+    await until(() => existsSync(ssh) && readFileSync(ssh, "utf8").endsWith("\n"))
+    expect(await m.start().ended).toBe(0)
+    expect(JSON.parse(readFileSync(m.pid, "utf8")).pid).toBe(first.child.pid)
+    first.child.kill("SIGTERM")
+    await first.ended
+    await until(() => !running(Number(readFileSync(ssh, "utf8"))))
+    expect(existsSync(m.pid)).toBe(false)
+  })
+
+  test("of many started at once, one stays; the pid file of one that is over holds nobody up", async () => {
+    const over = spawn("true")
+    await new Promise((r) => over.once("exit", r))
+    for (const left of [undefined, over.pid]) {
+      const m = machine("exit 1")
+      if (left) writeJson(m.pid, { pid: left })
+      const word = { summary: "x", command: ["sleep", "30"] }
+      writeNext(m.next, word)
+      const first = m.start()
+      // After a stale file they start one after the other: it is given back in two steps.
+      if (left) await until(() => first.said().includes("forwarding"))
+      const all = [first, ...Array.from({ length: 11 }, () => m.start())]
+      await until(() => all.filter((f) => f.child.exitCode === null).length === 1)
+      const [stays] = all.filter((f) => f.child.exitCode === null)
+      await Bun.sleep(100)
+      expect(JSON.parse(readFileSync(m.pid, "utf8"))).toEqual({ pid: stays!.child.pid! })
+      expect(readdirSync(m.dir).filter((f) => f.includes("tmp-"))).toEqual([])
+      process.kill(-stays!.child.pid!, "SIGTERM")
+      await stays!.ended
+    }
+  }, 20_000)
+
+  test("another forwarder's pid file is not taken away", async () => {
+    const m = machine("exit 1")
+    writeNext(m.next, { summary: "x", command: ["sleep", "30"] })
+    const f = m.start()
+    await until(() => f.said().includes("forwarding"))
+    writeJson(m.pid, { pid: process.pid })
+    process.kill(-f.child.pid!, "SIGTERM")
+    await f.ended
+    expect(JSON.parse(readFileSync(m.pid, "utf8"))).toEqual({ pid: process.pid })
+  })
+
+  test("without a word from sbx up it asks sbx, connects, and is over when the sandbox sleeps", async () => {
+    // The first answer is a connection that lasts, the next one "asleep".
+    const m = machine(`if [ -e "$CALLS.2" ]; then echo asleep=1 > "$SBX_FORWARD_NEXT"; else : > "$CALLS.2"; echo 'summary=web; connection() { exec sleep 0.2; }' > "$SBX_FORWARD_NEXT"; fi; echo "a configuration that prints; exit 7"`)
+    const f = m.start()
+    await until(() => f.said().includes("ssh ended (exit 0)"))
+    expect(m.calls()).toEqual(["ssh-forward api"])
+    expect(await f.ended).toBe(0)
+    expect(m.calls()).toEqual(["ssh-forward api", "ssh-forward api"])
+    expect([existsSync(m.pid), existsSync(m.next)]).toEqual([false, false])
+  }, 20_000)
+
+  test("an older sbx, which leaves no word, becomes the forwarder itself under the same pid", async () => {
+    const m = machine(`[ -n "$SBX_FORWARD_NEXT" ] || { echo "itself $$"; exec sleep 30; }`)
+    const f = m.start()
+    await until(() => f.said().includes("itself"))
+    expect(f.said()).toBe(`itself ${f.child.pid}\n`)
+    process.kill(-f.child.pid!, "SIGTERM")
+    await f.ended
+  })
+
+  test("sbx leaves word how to connect, or that the sandbox sleeps, and is gone; the pid file stays the shell's", async () => {
+    const forward = ssh().commands!.find((c) => c.name === "ssh-forward")!
+    const word = join(mkdtempSync(join(tmpdir(), "sbx-next-")), "api.next")
+    writeJson(paths.pidPath("word"), { pid: process.pid })
+    writeJson(paths.portsPath(), { word: { clients: { t3: 37731 }, ports: { web: 3011 } } })
+    const ctx = context({ name: "word", ports: [{ name: "web", port: 3010 }] })
+    const ask = async (opened: unknown) => {
+      process.env.SBX_FORWARD_NEXT = word
+      const code = await forward.run({ profile: ctx.profile, open: async () => opened } as unknown as CommandContext, { values: {}, positionals: ["word"] })
+      expect([code, process.env.SBX_FORWARD_NEXT]).toEqual([0, undefined])
+      return readFileSync(word, "utf8")
+    }
+    const text = await ask({ ctx, instance: instance() })
+    expect(text).toStartWith("summary='t3 to 127.0.0.1:37731, web to 127.0.0.1:3011'\nconnection() { exec 'ssh' '-F' ")
+    expect(text).toContain("'-L' '127.0.0.1:37731:127.0.0.1:3773' '-L' '127.0.0.1:3011:127.0.0.1:3010' 'sbx-word'; }\n")
+    expect(text).not.toContain("SBX_FORWARD_NEXT")
+    expect(spawnSync("sh", ["-n"], { input: text }).status).toBe(0)
+    expect(await ask(null)).toBe("asleep=1\n")
+    expect(JSON.parse(readFileSync(paths.pidPath("word"), "utf8"))).toEqual({ pid: process.pid })
+    rmSync(paths.pidPath("word"))
+  })
+
+  test("sbx up starts it for real: ssh is run by a shell, not by an sbx that waits, and sleep ends both", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "sbx-fake-ssh-"))
+    writeFileSync(join(bin, "ssh"), `#!/bin/sh\necho "$$ $PPID $*" > '${bin}/ran.part'; mv '${bin}/ran.part' '${bin}/ran'; exec sleep 30\n`, { mode: 0o755 })
+    const before = process.env.PATH
+    process.env.PATH = `${bin}:${before}`
+    try {
+      const plugin = ssh({}, { reachable: async () => true })
+      const ctx = context({ name: "real", ports: [{ name: "web", port: 3010 }] })
+      plugin.register!(ctx)
+      await plugin.ready!(ctx, instance(), { pair: false, open: false })
+      await until(() => existsSync(join(bin, "ran")))
+      const [pid, parent, ...args] = readFileSync(join(bin, "ran"), "utf8").trim().split(" ")
+      expect(JSON.parse(readFileSync(paths.pidPath("real"), "utf8"))).toEqual({ pid: Number(parent) })
+      expect(spawnSync("ps", ["-o", "args=", "-p", parent!], { encoding: "utf8" }).stdout).toContain("forward.sh")
+      expect(args.join(" ")).toContain("ssh-proxy 'real' --no-wake")
+      await plugin.beforeSleep!(ctx, instance())
+      await until(() => !running(Number(pid)) && !running(Number(parent)))
+      expect(existsSync(paths.pidPath("real"))).toBe(false)
+    } finally {
+      process.env.PATH = before
+    }
   })
 })
