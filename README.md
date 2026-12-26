@@ -1697,7 +1697,7 @@ the bucket may read that too.
 | store | |
 | --- | --- |
 | `"knowledge"` (the default) | the profile's knowledge store, below: transcripts, and the harness's own record for `restore`. Search reads every transcript it is asked about: fine for hundreds of sessions |
-| `"sql"` | a database with a full-text index: PostgreSQL (`SBX_SESSIONS_DATABASE_URL`, or `SBX_SESSIONS_DATABASE_URL_FILE`, with its password in the URL or in Secrets Manager, `SBX_SESSIONS_DATABASE_SECRET`, on the machine that stores sessions: the control plane, for a shared profile; never in a config file or a sandbox), else a SQLite file in sbx's state directory. Words are stemmed and ranked; `"a phrase"` and `-word` work |
+| `"sql"` | a database with a full-text index: PostgreSQL (`SBX_SESSIONS_DATABASE_URL`, or `SBX_SESSIONS_DATABASE_URL_FILE`, with its password in the URL or in Secrets Manager, `SBX_SESSIONS_DATABASE_SECRET`, on the machine that stores sessions: the control plane, for a shared profile; never in a config file or a sandbox), else a SQLite file in sbx's state directory. Words are stemmed and ranked; `"a phrase"` and `-word` work. What that does not find is looked for as it is written, a file name or a part of a word: with PostgreSQL, `sbx serve` keeps two tables of its own beside the sessions (`sandbox_session_grams`, `sandbox_session_grams_done`) so that this need not read every transcript. They change no answer, and may be dropped |
 
 The first store with an index answers `ls`, `search` and `show`. A session that comes twice is skipped
 where a store can tell, so the two ways in can overlap. A new `"sql"` store is filled from the knowledge
@@ -1708,7 +1708,9 @@ store with `sbx sessions reindex`, which is also how to rebuild one after its sc
 `read_session`, with `offset` + `max_chars` chunking), which is the same commands. With a control plane the sandbox can reach, they ask it as the
 sandbox, with a token it gets at each boot; the sandbox holds no credential of the store. Its daemon also
 sends what is new every `push_seconds`, and once more before a sleep, so a session is found while the
-sandbox is still awake. Without one, when a sandbox you made wakes it is handed the newest stored sessions
+sandbox is still awake: of a session that only grew, only what was added. One that is not taken holds up no
+other, and is tried again after 5 minutes, then 10, 20, up to 6 hours. Kept of a session are the first
+2,000,000 characters of its text and 8,000,000 of the harness's own record. Without one, when a sandbox you made wakes it is handed the newest stored sessions
 of its repo as files under `/var/lib/sbx/knowledge/sessions/`, and its `sbx sessions` reads those. A
 sandbox someone else made is handed nothing by you. `[sessions] in_sandbox = false` turns both off.
 
@@ -1729,7 +1731,7 @@ writing next to `sessions/`, with the same kind of index.
 | `[knowledge] backend` | |
 | --- | --- |
 | `"local"` (the default) | a directory on this machine: `path`, or `knowledge/` in sbx's state directory |
-| `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't the sign-in you named for every profile (`sbx config aws-profile`). [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx keeps a copy on your machine and brings it up to date once per command, so listing and searching are fast |
+| `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't the sign-in you named for every profile (`sbx config aws-profile`). [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx keeps a copy on your machine and brings it up to date once per command that lists or searches, so both are fast; one sandbox's index it asks S3 for by itself |
 | `"modal"` | a Modal Volume v2 in `[modal]`'s workspace and environment: `volume` (default `"sbx-knowledge"`, created on first use). Reached through Modal's API with the profile's Modal credentials — nothing is mounted into sandboxes. sbx keeps a local copy keyed by each file's remote mtime and size, so listing and searching only download what changed |
 
 In `sbxctl.config.ts` anything that can `list`, `get` and `put` text by key can be a knowledge store
@@ -1745,7 +1747,7 @@ outside. It is not the sbx on your machine: it can't make or wake sandboxes, and
 | Inside a sandbox | |
 | --- | --- |
 | `sbx sessions search QUERY`, `ls`, `show ID` | the profile's stored [sessions](#sessions), every sandbox's and person's (`--json`, and the same filters as outside) |
-| `sbx sessions push` | send what is new in this sandbox's sessions now |
+| `sbx sessions push` | send what is new in this sandbox's sessions now; exit 1, and why, when some of it was not taken |
 | `sbx status` | this sandbox's hardware use and its agents' status, now ([telemetry](#plugins)) |
 | `sbx psp STATE --app A --msg M` | say an agent's status by the Program Status Protocol (OSC 7501) |
 | `sbx mcp` | the sessions commands as an MCP server (every agent has it as `sessions`: `search_sessions`, `list_sessions`, `read_session`) |

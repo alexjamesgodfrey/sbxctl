@@ -9,11 +9,14 @@
  *                      to /run/sbx/guest.d/sessions.json) for what is new since the last push,
  *                      and send it to the control plane (`sbx sessions ingest`).
  *
- * What was sent is remembered here (in the snapshot), so a push sends only what changed. The sbx
- * that puts the sandbox to sleep reads the stores themselves, so what a push missed is caught
- * then.
+ * What was sent is remembered here (in the snapshot), so a push sends only what changed, and of a
+ * session that only grew, only what was added, to a control plane that says it takes that. The
+ * control plane checks the hash of the whole before it stores it. At anything unexpected the session
+ * is sent whole, as an older sbx does, in the same push and in every one after it. The sbx that puts
+ * the sandbox to sleep reads the stores themselves, so what a push missed is caught then.
  */
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, sep } from "node:path"
 import { ask, reachable } from "./api.ts"
@@ -44,10 +47,21 @@ export interface Hit extends Summary {
   readonly snippet: string
 }
 
-/** What a request carries at most; a session longer than this goes alone. */
+/** The sessions of one request, whole: a session longer than this goes alone. It bounds what is held in memory too. */
 const BATCH_CHARS = 3_000_000
 const BATCH_SESSIONS = 25
-const EXPORT_TIMEOUT_MS = 180_000
+/** How long an exporter may say nothing, and how long it may take to end once it has said everything. The variable is for tests. */
+const EXPORT_TIMEOUT_MS = Number(process.env.SBX_SESSIONS_EXPORT_TIMEOUT_MS) || 180_000
+/** Longer than any session an exporter prints: a line that does not end is not kept in memory. */
+const MAX_LINE_BYTES = 128 * 1024 * 1024
+/** What the stores keep of a transcript (MAX_TRANSCRIPT_CHARS in sessions/stores.ts). */
+const MAX_TRANSCRIPT_CHARS = 2_000_000
+/** A session that was not taken is tried again after 5 minutes, then 10, 20, ... up to this. */
+const RETRY_MS = 5 * 60_000
+const MAX_RETRY_MS = 6 * 60 * 60_000
+const retryAfter = (times: number) => Math.min(RETRY_MS * 2 ** (times - 1), MAX_RETRY_MS)
+/** This many refused one after the other: it is not the sessions, so the rest waits for the next push. */
+const REFUSED_IN_A_ROW = 3
 
 const handedDir = () => process.env.SBX_SESSIONS_DIR ?? readPart<SessionsPart>("sessions")?.handed ?? "/var/lib/sbx/knowledge/sessions"
 
@@ -262,19 +276,39 @@ export const sessionsReceive = async (): Promise<number> => {
 // ---------------------------------------------------------------- push
 
 type Known = Record<string, Record<string, string>>
-const stateFile = () => join(paths().state, "sessions-sent.json")
-const readSent = (): Known => {
+/** One part of a session as the control plane took it: how long it was, and its hash. */
+interface Part {
+  readonly chars: number
+  readonly sha256: string
+}
+/** What a push remembers of a session besides when it changed (sessions-sent.json, which an older sbx reads too). */
+interface Memory {
+  /** What a control plane that takes only what was added has of it. Without this it is sent whole. */
+  readonly took?: { readonly transcript: Part; readonly native?: Part }
+  /** Sending only what was added went wrong once: it is sent whole from then on. */
+  readonly whole?: boolean
+  /** It was not taken: how often it was refused, and when to try again. */
+  readonly failed?: { readonly times: number; readonly until: number }
+  /** It was said that it is longer than what is kept. */
+  readonly cut?: boolean
+}
+type Memories = Record<string, Record<string, Memory>>
+const readState = <A extends object>(name: string): A => {
   try {
-    return JSON.parse(readFileSync(stateFile(), "utf8")) as Known
+    const got = JSON.parse(readFileSync(join(paths().state, name), "utf8")) as A | null
+    return got && typeof got === "object" ? got : ({} as A)
   } catch {
-    return {}
+    return {} as A
   }
 }
-const writeSent = (sent: Known) => {
-  mkdirSync(dirname(stateFile()), { recursive: true })
-  writeFileSync(`${stateFile()}.tmp`, JSON.stringify(sent))
-  renameSync(`${stateFile()}.tmp`, stateFile())
+const writeState = (name: string, value: object) => {
+  const file = join(paths().state, name)
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(`${file}.tmp`, JSON.stringify(value))
+  renameSync(`${file}.tmp`, file)
 }
+const SENT = "sessions-sent.json"
+const MEMORY = "sessions-memory.json"
 
 const git = (workdir: string, ...args: string[]) => {
   if (!workdir || !existsSync(workdir)) return ""
@@ -286,78 +320,283 @@ interface Exported {
   readonly harness: string
   readonly id: string
   readonly updatedAt: string
+  readonly transcript: string
+  readonly native?: string
+  /** The exporter left out the end of the harness's own record, which is longer than it prints. */
+  readonly nativeCut?: boolean
   readonly [more: string]: unknown
 }
 
-/** What each harness has that is new since `sent`, by running its exporter. */
-const exportNew = (part: SessionsPart, sent: Known, warnings: string[]): Exported[] => {
-  const out: Exported[] = []
-  for (const source of part.sources) {
-    const ran = spawnSync("bash", ["-c", source.command], { input: JSON.stringify(sent[source.harness] ?? {}), encoding: "utf8", timeout: EXPORT_TIMEOUT_MS, maxBuffer: 512 * 1024 * 1024 })
-    if (ran.status !== 0) {
-      warnings.push(`${source.harness}: ${(ran.stderr || ran.stdout || "").trim().split("\n").pop()?.slice(0, 200) || (ran.error ? ran.error.message : `exit ${ran.status}`)}`)
-      continue
-    }
-    for (const line of ran.stdout.split("\n")) {
-      if (!line.trim()) continue
-      try {
-        const got = JSON.parse(line) as Record<string, unknown>
-        if (typeof got.id === "string" && got.id && typeof got.transcript === "string" && got.transcript.trim()) out.push({ ...got, harness: source.harness, id: got.id, updatedAt: typeof got.updatedAt === "string" && got.updatedAt ? got.updatedAt : new Date().toISOString() })
-      } catch {
-        // Not a session: an exporter's stray line.
-      }
+/** The lines a command prints, as they come: it waits while they are sent, so they are never all in memory. */
+async function* linesOf(command: string, input: string): AsyncGenerator<string> {
+  // A process group of its own, so that what it started is ended with it.
+  const child = spawn("bash", ["-c", command], { stdio: ["pipe", "pipe", "pipe"], detached: true })
+  let over = false
+  // Its exit, not `close`: a process it left behind may hold its stderr open for as long as it likes.
+  const ended = new Promise<string>((resolve) => {
+    child.on("error", (cause) => ((over = true), resolve(cause.message)))
+    child.on("exit", (code, signal) => ((over = true), resolve(code === 0 ? "" : `exit ${code ?? signal}`)))
+  })
+  const closed = new Promise<void>((resolve) => child.on("close", () => resolve()))
+  const kill = () => {
+    try {
+      if (child.pid) process.kill(-child.pid, "SIGKILL")
+    } catch {
+      // Nothing of it is left.
     }
   }
-  return out
+  let said = ""
+  child.stderr.on("data", (chunk: Buffer) => (said = (said + chunk.toString()).slice(-4000)))
+  child.stdin.on("error", () => {})
+  child.stdin.end(input)
+  const chunks = child.stdout[Symbol.asyncIterator]() as AsyncIterator<Buffer>
+  /** What it is waited for, or, when that takes too long, its end and `why`. */
+  const within = async <A>(what: Promise<A>, why: string): Promise<A> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        kill()
+        reject(new Error(`it ${why}`))
+      }, EXPORT_TIMEOUT_MS)
+    })
+    try {
+      return await Promise.race([what, late])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  const seconds = EXPORT_TIMEOUT_MS / 1000
+  const next = () => within(chunks.next(), `said nothing for ${seconds}s`)
+  try {
+    let held: Buffer[] = []
+    let size = 0
+    for (let got = await next(); !got.done; got = await next()) {
+      let rest = got.value
+      for (let at = rest.indexOf(10); at >= 0; at = rest.indexOf(10)) {
+        held.push(rest.subarray(0, at))
+        const line = Buffer.concat(held).toString("utf8")
+        held = []
+        size = 0
+        rest = rest.subarray(at + 1)
+        yield line
+      }
+      held.push(rest)
+      size += rest.length
+      if (size > MAX_LINE_BYTES) throw new Error(`it printed a line of more than ${MAX_LINE_BYTES} bytes`)
+    }
+    if (size) yield Buffer.concat(held).toString("utf8")
+    const why = await within(ended, `did not end ${seconds}s after it had said everything`)
+    // Why it failed may still be on its way: a moment for it.
+    if (why) await Promise.race([closed, Bun.sleep(500)])
+    if (why) throw new Error(said.trim().split("\n").pop()?.slice(0, 200) || why)
+  } finally {
+    // What one that ended by itself left running is not ours to end.
+    if (!over) kill()
+    child.stdout.destroy()
+    child.stderr.destroy()
+  }
 }
 
-export const sessionsPush = async (say: (line: string) => void): Promise<{ sent: number; skipped: number; batches: number; warnings: string[] }> => {
+/** What each harness has that is new since `sent`, by running its exporter. */
+async function* exportNew(part: SessionsPart, sent: Known, warnings: string[]): AsyncGenerator<Exported> {
+  for (const source of part.sources) {
+    const lines = linesOf(source.command, JSON.stringify(sent[source.harness] ?? {}))
+    try {
+      for (;;) {
+        // Only the exporter's own failure is caught here, not one of what is done with a session.
+        let next: IteratorResult<string>
+        try {
+          next = await lines.next()
+        } catch (cause) {
+          warnings.push(`${source.harness}: ${cause instanceof Error ? cause.message : String(cause)}`)
+          break
+        }
+        if (next.done) break
+        let got: Record<string, unknown>
+        try {
+          got = JSON.parse(next.value) as Record<string, unknown>
+        } catch {
+          continue // Not a session: an exporter's stray line.
+        }
+        if (typeof got?.id !== "string" || !got.id || typeof got.transcript !== "string" || !got.transcript.trim()) continue
+        const { native, ...rest } = got
+        yield { ...rest, ...(typeof native === "string" && native ? { native } : {}), harness: source.harness, id: got.id, transcript: got.transcript, updatedAt: typeof got.updatedAt === "string" && got.updatedAt ? got.updatedAt : new Date().toISOString() }
+      }
+    } finally {
+      await lines.return(undefined)
+    }
+  }
+}
+
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
+const partOf = (text: string): Part => ({ chars: text.length, sha256: sha256(text) })
+/** What was added to a part since it was taken, or null when it did not only grow (a session made shorter, or written again). */
+const addedTo = (took: Part, text: string) =>
+  text.length >= took.chars && sha256(text.slice(0, took.chars)) === took.sha256 ? { from: took.chars, text: text.slice(took.chars), sha256: sha256(text) } : null
+
+interface Answer {
+  readonly stored?: Record<string, number>
+  readonly skipped?: Record<string, number>
+  readonly failed?: Record<string, string>
+  readonly received?: number
+  /** This control plane takes only what was added to a session. An older one does not say it. */
+  readonly added?: boolean
+  /** Those it did not take, since it has not the start of them: it wants them whole. */
+  readonly whole?: ReadonlyArray<{ readonly harness: string; readonly id: string }>
+}
+
+export interface Pushed {
+  readonly sent: number
+  readonly skipped: number
+  readonly batches: number
+  /** What went wrong: a harness that could not be read, a session that was not taken. */
+  readonly warnings: string[]
+  /** Sessions longer than what is kept: the end of them is not stored. */
+  readonly cut: ReadonlyArray<{ readonly harness: string; readonly id: string }>
+}
+
+/** `retry`: also what was not taken a moment ago, and would wait for its next try (a person or an agent asks). */
+export const sessionsPush = async (say: (line: string) => void, options: { readonly retry?: boolean } = {}): Promise<Pushed> => {
   const config = readConfig()
   const part = readPart<SessionsPart>("sessions")
   if (!part) throw new GuestError("this sandbox's profile does not keep sessions ([sessions] enabled = true)")
   const can = reachable(config)
   if (!can.ok) throw new GuestError(`${can.why}; its sessions are stored when it sleeps and wakes instead`)
-  const sent = readSent()
+  const sent = readState<Known>(SENT)
+  const memory = readState<Memories>(MEMORY)
   const warnings: string[] = []
-  const found = exportNew(part, sent, warnings)
-  if (!found.length) return { sent: 0, skipped: 0, batches: 0, warnings }
-  const branch = git(config.workdir, "rev-parse", "--abbrev-ref", "HEAD")
-  const commit = git(config.workdir, "rev-parse", "HEAD")
-  // Batches a request can carry: a few sessions, a few megabytes.
-  const batches: Exported[][] = []
-  let batch: Exported[] = []
-  let chars = 0
-  for (const one of found) {
-    const size = JSON.stringify(one).length
-    if (batch.length && (batch.length >= BATCH_SESSIONS || chars + size > BATCH_CHARS)) {
-      batches.push(batch)
-      batch = []
-      chars = 0
-    }
-    batch.push(one)
-    chars += size
-  }
-  if (batch.length) batches.push(batch)
+  const cut: Array<{ harness: string; id: string }> = []
   let stored = 0
   let skipped = 0
-  for (const each of batches) {
-    const done = await ask<{ received: number; stored: Record<string, number>; skipped: Record<string, number>; failed: Record<string, string> }>(
-      config,
-      "sessions ingest",
-      [],
-      {},
-      JSON.stringify({ repo: config.repo ?? "", branch: branch && branch !== "HEAD" ? branch : (config.branch ?? ""), commit: /^[0-9a-f]{40}$/.test(commit) ? commit : "", sessions: each }),
-    )
-    const failedStores = Object.entries(done.failed ?? {})
-    for (const [store, why] of failedStores) warnings.push(`the ${store} store did not take them: ${why}`)
+  let requests = 0
+  let taken = 0
+  let refusedInARow = 0
+
+  const recall = (one: Exported): Memory => memory[one.harness]?.[one.id] ?? {}
+  const remember = (one: Exported, what: Memory) => ((memory[one.harness] ??= {})[one.id] = what)
+  const save = () => {
+    writeState(MEMORY, memory)
+    writeState(SENT, sent)
+  }
+  /** `added`: by a control plane that takes only what is added to it from here on. */
+  const took = (one: Exported, added: boolean) => {
+    const { cut, whole } = recall(one)
+    remember(one, { ...(cut ? { cut } : {}), ...(whole ? { whole } : added ? { took: { transcript: partOf(one.transcript), ...(one.native ? { native: partOf(one.native) } : {}) } } : {}) })
+    ;(sent[one.harness] ??= {})[one.id] = one.updatedAt
+  }
+  /** Tried again later: a refused one ever later, any other after the next push, so that those behind it get their turn. */
+  const notTaken = (batch: ReadonlyArray<Exported>, refused: boolean) => {
+    for (const one of batch) {
+      const times = (recall(one).failed?.times ?? 0) + (refused ? 1 : 0)
+      // A minute less, so that the push that comes after that long is not just too early.
+      // What the control plane has of it now is not known (the answer may be what was lost): whole, the next time.
+      const { took: _took, ...rest } = recall(one)
+      remember(one, { ...rest, failed: { times, until: Date.now() + (refused ? retryAfter(times) : 2 * RETRY_MS) - 60_000 } })
+    }
+    save()
+  }
+
+  let head: { branch: string; commit: string } | undefined
+  const where = () => (head ??= { branch: git(config.workdir, "rev-parse", "--abbrev-ref", "HEAD"), commit: git(config.workdir, "rev-parse", "HEAD") })
+  /** What goes over the wire in place of a session of which only the end is new, or null: all of it. */
+  const endOf = (one: Exported): object | null => {
+    const { took, whole } = recall(one)
+    if (whole || !took || Boolean(took.native) !== Boolean(one.native)) return null
+    const text = addedTo(took.transcript, one.transcript)
+    const record = took.native && one.native ? addedTo(took.native, one.native) : undefined
+    if (!text || record === null) return null
+    const { transcript: _t, native: _n, ...rest } = one
+    return { ...rest, added: { transcript: text, ...(record ? { native: record } : {}) } }
+  }
+  /** Only what was added to these was sent, and it did not go as it should: whole, now and from now on. */
+  const sendWhole = async (batch: ReadonlyArray<Exported>) => {
+    for (const one of batch) remember(one, { ...recall(one), whole: true })
+    save()
+    await send(batch)
+  }
+  const send = async (batch: ReadonlyArray<Exported>): Promise<void> => {
+    const { branch, commit } = where()
+    const ends = batch.map(endOf)
+    const shortened = batch.filter((_, i) => ends[i])
+    const body = JSON.stringify({ repo: config.repo ?? "", branch: branch && branch !== "HEAD" ? branch : (config.branch ?? ""), commit: /^[0-9a-f]{40}$/.test(commit) ? commit : "", sessions: batch.map((one, i) => ends[i] ?? one) })
+    requests++
+    let done: Answer = {}
+    let why: string[] = []
+    try {
+      // A minute, and more for what takes longer to send: 100 KB a second.
+      done = await ask<Answer>(config, "sessions ingest", [], {}, body, 60_000 + body.length / 100)
+      why = Object.entries(done.failed ?? {}).map(([store, reason]) => `the ${store} store did not take them: ${reason}`)
+    } catch (cause) {
+      const status = cause instanceof GuestError ? cause.status : undefined
+      // Refused for what is in it (too large, a session no store takes). Anything else (it is down,
+      // this sandbox may not) is the same for every session: the rest waits for the next push.
+      if (status !== 200 && status !== 400 && status !== 413 && status !== 422) {
+        if (status !== 401 && status !== 403 && status !== 404) notTaken(batch, false)
+        throw cause
+      }
+      why = [(cause as Error).message]
+    }
+    if (why.length) {
+      // Remembered only once every configured store took it. One bad session does not hold up the others: each by itself.
+      if (batch.length > 1) {
+        for (const one of batch) await send([one])
+        return
+      }
+      if (shortened.length) return sendWhole(batch)
+      const one = batch[0]!
+      notTaken(batch, true)
+      const { times } = recall(one).failed!
+      for (const reason of why) warnings.push(`${one.harness} ${one.id}: ${reason} (tried again in ${retryAfter(times) / 60_000} minutes)`)
+      // One that was refused before says nothing about the others.
+      if (times === 1 && ++refusedInARow >= REFUSED_IN_A_ROW) throw new GuestError(`${warnings.join("; ")}; the rest waits for the next push`)
+      return
+    }
+    refusedInARow = 0
     stored += Math.max(0, ...Object.values(done.stored ?? {}))
     skipped += Math.max(0, ...Object.values(done.skipped ?? {}))
-    // Remembered only once every configured store took (or already held) the batch, so partial failures are retried.
-    if (!failedStores.length) {
-      for (const one of each) (sent[one.harness] ??= {})[one.id] = one.updatedAt
-      writeSent(sent)
-    }
+    // Every session is accounted for: stored, or asked for whole. If not (an older control plane passes
+    // over what it does not know), none of those that were sent short counts as taken.
+    const wanted = Array.isArray(done.whole) ? done.whole.map((one) => `${one?.harness}/${one?.id}`) : []
+    const sure = done.added === true && done.received === batch.length - wanted.length
+    const again = shortened.filter((one) => !sure || wanted.includes(`${one.harness}/${one.id}`))
+    const kept = batch.filter((one) => !again.includes(one))
+    for (const one of kept) took(one, sure)
+    taken += kept.length
+    save()
+    if (again.length) await sendWhole(again)
   }
-  say(`sessions: sent ${found.length} in ${batches.length} request(s)`)
-  return { sent: stored, skipped, batches: batches.length, warnings }
+
+  let batch: Exported[] = []
+  let chars = 0
+  let waiting = 0
+  const flush = async () => {
+    const now = batch
+    batch = []
+    chars = 0
+    if (now.length) await send(now)
+  }
+  for await (const got of exportNew(part, sent, warnings)) {
+    const known = recall(got)
+    if (got.nativeCut || got.transcript.length > MAX_TRANSCRIPT_CHARS) {
+      cut.push({ harness: got.harness, id: got.id })
+      if (!known.cut) {
+        say(`sessions: ${got.harness} ${got.id} is longer than what is kept of a session: the end of it is not stored`)
+        remember(got, { ...known, cut: true })
+      }
+    }
+    if (!options.retry && known.failed && Date.now() < known.failed.until) {
+      waiting++
+      continue
+    }
+    // Cut here as the stores do, so that what is never kept is not sent.
+    const { nativeCut: _cut, ...all } = got
+    const session: Exported = { ...all, transcript: got.transcript.slice(0, MAX_TRANSCRIPT_CHARS) }
+    const size = session.transcript.length + (session.native?.length ?? 0)
+    if (batch.length && (batch.length >= BATCH_SESSIONS || chars + size > BATCH_CHARS)) await flush()
+    batch.push(session)
+    chars += size
+  }
+  await flush()
+  if (requests) say(`sessions: sent ${taken} in ${requests} request(s)${waiting ? `; ${waiting} not taken before wait(s) for the next try` : ""}`)
+  return { sent: stored, skipped, batches: requests, warnings, cut }
 }

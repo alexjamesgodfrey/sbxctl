@@ -91,15 +91,15 @@ export const readIndex = async (store: KnowledgeStore, repo: string, person: str
 export const writeIndex = (store: KnowledgeStore, repo: string, person: string, folder: string, source: string, entries: ReadonlyArray<Entry>) =>
   store.put(indexKey(repo, person, folder, source), entries.map((e) => JSON.stringify(e)).join("\n") + (entries.length ? "\n" : ""))
 
-/** Everyone's entries in a folder that this store lets us read, newest first; of one repo, or of all. */
-export const allEntries = async (store: KnowledgeStore, folder: string, repo?: string): Promise<Entry[]> => {
+/** Everyone's entries in a folder that this store lets us read, newest first; of one repo, or of all. `read` stands in for the store's `get`. */
+export const allEntries = async (store: KnowledgeStore, folder: string, repo?: string, read: KnowledgeStore["get"] = (key) => store.get(key)): Promise<Entry[]> => {
   const prefix = repo ? `v1/repos/${repo.split("/").map(part).join("/")}/people/` : "v1/repos/"
   // v1/repos/<owner>/<name>/people/<person>/<folder>/_index/<source>.jsonl
   const keys = (await store.list(prefix)).filter((key) => {
     const names = key.split("/")
     return names.length === 9 && names[4] === "people" && names[6] === part(folder) && names[7] === "_index" && key.endsWith(".jsonl")
   })
-  const lists = await Promise.all(keys.map(async (key) => parse(await store.get(key))))
+  const lists = await Promise.all(keys.map(async (key) => parse(await read(key))))
   return lists.flat().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
 

@@ -44,7 +44,15 @@ export interface GuestConfig {
   readonly selfResize?: boolean
 }
 
-export class GuestError extends Error {}
+export class GuestError extends Error {
+  /** `status`: what the control plane answered, when it answered and refused. */
+  constructor(
+    message: string,
+    readonly status?: number,
+  ) {
+    super(message)
+  }
+}
 
 export const readConfig = (): GuestConfig => {
   const file = paths().config
