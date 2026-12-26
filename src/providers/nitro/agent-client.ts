@@ -84,6 +84,13 @@ export class AgentRequestError extends Error {
   }
 }
 
+/**
+ * What the gateway says when the pod's agent certainly started nothing: it was not reached, or it closed
+ * the connection without answering (it answers before it starts a command). After any other 502 (a reset,
+ * a timeout) the command may be running, so it is not run again another way.
+ */
+const NEVER_REACHED_AGENT_RE = /agent gateway error: (agent gateway |invalid agent gateway |pod agent TLS certificate|failed writing to pod agent|empty response from pod agent|.*without sending TLS close_notify)/
+
 class CrossNodeGatewayError extends Error {}
 class SandboxPortUnavailableError extends AgentUnavailableError {}
 
@@ -1119,6 +1126,11 @@ export class AgentClient {
       ...(opts.signal ? { signal: opts.signal } : {}),
       idempotent: false,
     })
+    if (res.status === 502) {
+      const said = await res.text().catch(() => "")
+      const message = `agent exec unavailable (HTTP 502): ${said.slice(0, 200)}`
+      throw NEVER_REACHED_AGENT_RE.test(said) ? new AgentUnavailableError(message) : new AgentRequestError(message, 502, said)
+    }
     await this.assertGatewayStatus(res, "exec")
 
     const outDecoder = new TextDecoder("utf-8")
