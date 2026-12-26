@@ -174,6 +174,23 @@ describe("a session that grew", () => {
     })
   }
 
+  test("one whose id the stores write in another way is found again when it is asked for whole", async () => {
+    const file = join(TMP, "padded.jsonl")
+    const box = sandbox(`cat ${file}`)
+    const has = (transcript: string, updatedAt: string) => writeFileSync(file, `${JSON.stringify({ id: "padded ", title: "t", updatedAt, transcript })}\n`)
+    has("one", "2026-12-24T00:00:00Z")
+    await box.push()
+    rmSync(KNOWLEDGE, { recursive: true })
+    const db = sqlSessions({ url: process.env.SBX_SESSIONS_DATABASE_URL! })
+    await db.deleteBySandbox!("work", box.name)
+    has("one and two", "2026-12-24T00:01:00Z")
+    expect((await box.push()).status).toBe(0)
+    expect(whole()).toEqual([false, true])
+    const got = await db.get({ profile: "work", sandbox: box.name, harness: "claude" }, "padded")
+    await db.close()
+    expect(got.kind === "found" && got.session.transcript).toBe("one and two")
+  })
+
   test("after an answer that was lost it is sent whole once; a sandbox put back from an older snapshot loses nothing", async () => {
     const box = sandbox()
     box.write("s1", turn("one", 50_000))

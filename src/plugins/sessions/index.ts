@@ -548,7 +548,8 @@ export const sessions = (options: SessionsOptions): SessionsPlugin => {
                 const transcript = await join("transcript")
                 const native = transcript !== null && got.added.native && keepsNative ? await join("native") : undefined
                 if (transcript === null || native === null) {
-                  whole.push({ harness, id })
+                  // In the sandbox's own words, by which it finds it again.
+                  whole.push({ harness: text(got.harness), id: text(got.id) })
                   continue
                 }
                 full = { ...got, transcript, native }
