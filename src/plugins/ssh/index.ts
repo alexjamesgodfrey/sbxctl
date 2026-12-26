@@ -38,10 +38,10 @@ import { selfCommand } from "../../core/self.ts"
 import { served, servedPerson } from "../../core/served.ts"
 import { account } from "../../core/shared.ts"
 import {
-  carry, configPath, OWN_CONNECTION, sharedDir, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
+  carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
   cachedToken, noteAsleep, noteAwake, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
 } from "./fast.ts"
-import { forwardCommand, nextPath, writeNext } from "./forward.ts"
+import { forwardCommand, nextPath, OWN_CONNECTION, sharedDir, writeNext } from "./forward.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import forward from "./forward.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }

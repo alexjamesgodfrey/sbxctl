@@ -13,8 +13,8 @@ import { runWithServedContext } from "../src/core/served.ts"
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
-import { knownAsleep, noteAsleep, noteAwake, OWN_CONNECTION, sharedDir, tryCachedProxy, writeJson } from "../src/plugins/ssh/fast.ts"
-import { writeNext } from "../src/plugins/ssh/forward.ts"
+import { knownAsleep, noteAsleep, noteAwake, tryCachedProxy, writeJson } from "../src/plugins/ssh/fast.ts"
+import { OWN_CONNECTION, sharedDir, writeNext } from "../src/plugins/ssh/forward.ts"
 import { hostAlias, lendWait, paths, sharedPath, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
@@ -1079,6 +1079,16 @@ describe("the forwarder, a shell that runs ssh and asks sbx only between two con
     expect(m.calls()).toEqual(["ssh-forward api", "ssh-forward api"])
     expect([existsSync(m.pid), existsSync(m.next)]).toEqual([false, false])
   }, 20_000)
+
+  test("a forwarder of an earlier sbx can load this one: nothing is asked of fast.ts that it did not have", () => {
+    // What fast.ts exported in v0.5.113, whose forwarders have it loaded when a checkout is updated under them.
+    const had = ["sshDir", "keyPath", "configPath", "hostsPath", "portsPath", "tokenPath", "pidPath", "logPath", "lendPidPath", "lendLogPath", "hostAlias", "knownAsleep", "noteAsleep", "noteAwake", "readJson", "writeJson", "alive", "forwarderPid", "lenderPid", "cachedToken", "secondsLeft", "carry", "tryCachedProxy"]
+    for (const file of ["index.ts", "forward.ts"]) {
+      const source = readFileSync(join(import.meta.dir, "../src/plugins/ssh", file), "utf8")
+      const names = source.match(/import \{([^}]*)\} from "\.\/fast\.ts"/)![1]!.split(",").map((name) => name.trim()).filter((name) => name && !name.startsWith("type "))
+      expect(names.filter((name) => !had.includes(name))).toEqual([])
+    }
+  })
 
   test("an older sbx, which leaves no word, becomes the forwarder itself under the same pid", async () => {
     const m = machine(`[ -n "$SBX_FORWARD_NEXT" ] || { echo "itself $$"; exec sleep 30; }`)
