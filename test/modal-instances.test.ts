@@ -29,6 +29,8 @@ let creates: Array<{ name: string; cpu?: number; cpuLimit?: number }> = []
 let refuse = new Map<string, number>()
 let breaks = new Map<string, number>()
 let stopped = new Set<string>()
+/** What Modal answers when asked whether an instance runs, in place of saying so. */
+let unsure = new Map<string, number>()
 
 const bytes = (text: string) => ({
   readBytes: async () => new TextEncoder().encode(text),
@@ -36,7 +38,12 @@ const bytes = (text: string) => ({
 })
 const sandbox = (sandboxId: string, how: string) => ({
   sandboxId,
-  poll: async () => (calls.push(`poll ${sandboxId}`), stopped.has(sandboxId) ? 137 : null),
+  poll: async () => {
+    calls.push(`poll ${sandboxId}`)
+    const code = unsure.get(sandboxId)
+    if (code !== undefined) throw new Grpc(code)
+    return stopped.has(sandboxId) ? 137 : null
+  },
   terminate: async () => void (calls.push(`terminate ${sandboxId}`), stopped.add(sandboxId)),
   exec: async (command: string[]) => {
     calls.push(`exec ${sandboxId} (${how}): ${command[2]}`)
@@ -103,6 +110,7 @@ afterAll(async () => {
   rmSync(TMP, { recursive: true, force: true })
 })
 beforeEach(() => {
+  unsure = new Map()
   calls = []
   creates = []
   taken = new Set()
@@ -126,6 +134,22 @@ describe("the CPUs of a Modal sandbox", () => {
     expect(modalCpu(4, 1, "vm")).toEqual({ cpu: 4 })
     expect(() => modal({ profile: "work", cpuReserved: -1 })).toThrow("cpu_reserved is how many of a sandbox's CPUs")
     expect(() => modal({ profile: "work", cpuReserved: "1" as never })).toThrow("cpu_reserved is how many")
+  })
+})
+
+describe("looking a Modal sandbox up", () => {
+  const found = async (code: number) => {
+    const p = await provider()
+    unsure = new Map([["sb-other", code]])
+    return Effect.runPromise(p.find("sb-other").pipe(Effect.match({ onSuccess: (instance) => instance, onFailure: (e) => e.message })))
+  }
+
+  test("a refusal that is about the instance means that it doesn't run", async () => {
+    for (const code of [3, 5, 9]) expect(await found(code)).toBeNull()
+  })
+
+  test("one that is about the call says nothing of the instance, and is a failure", async () => {
+    for (const code of [1, 2, 4, 7, 8, 13, 14, 16]) expect(await found(code)).toBe(`Modal find: grpc ${code}`)
   })
 })
 

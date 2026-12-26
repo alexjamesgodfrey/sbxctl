@@ -48,7 +48,7 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    it, put it back to sleep when you are done. A sandbox also sleeps by itself when it is idle (30
    minutes by default).
 5. **Ask before `sbx rm`.** It deletes the sandbox and its snapshots, and nothing brings them
-   back. Uncommitted work in it is gone. Never add `--force` unless the person said to. `sbx rm`
+   back. Uncommitted work in it is gone. No `--force` or `--forget` unless they said so. `sbx rm`
    also relaunches Rex.app on the person's machine when it is running.
 6. **Ask before `sbx trust`.** It lets a repo's config decide what runs with the person's
    credentials. That is the person's decision, never yours. When a command stops because a repo's
