@@ -5,6 +5,8 @@
  * & `doctor`), and guest CLI / MCP server (`search_sessions`, `list_sessions`, `read_session`).
  */
 import { peopleOf } from "./people.ts"
+import { SQL } from "bun"
+import { Database } from "bun:sqlite"
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -352,6 +354,155 @@ describe("SQLite FTS5 session search store", () => {
     expect(await store.deleteBySandbox("work", "api")).toBe(1)
     expect((await store.list({ profile: "work" })).total).toBe(1)
 
+    await store.close()
+  })
+
+  /** One index row for each session and none without one, and the same text in both. */
+  const fileWithBothTables = (name: string) => {
+    const path = join(TMP, name)
+    const read = <T>(sql: string): T[] => {
+      const db = new Database(path)
+      try {
+        return db.query(sql).all() as T[]
+      } finally {
+        db.close()
+      }
+    }
+    const rows = (table: string) => read<{ row: string }>(`SELECT profile || '/' || sandbox || '/' || harness || '/' || session_id || ' ' || title || ': ' || transcript AS row FROM ${table} ORDER BY row`).map((r) => r.row)
+    return {
+      path,
+      read,
+      inStep: () => {
+        const sessions = rows("sandbox_session_transcripts")
+        expect(rows("sandbox_session_transcripts_fts")).toEqual(sessions)
+        expect(read("PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }])
+        return sessions
+      },
+    }
+  }
+  const put = (store: ReturnType<typeof openSessionSearchStore>, sandbox: string, id: string, transcript: string, harness = "claude") =>
+    store.ingest({ profile: "work", sandbox, owner: "ada" }, validateSessionIngestPayload({ sessions: [{ harness, id, title: id, transcript, updatedAt: "2026-06-01T10:00:00.000Z" }] }))
+
+  test("a write finds its full-text rows by an index, never by reading them all", async () => {
+    const file = fileWithBothTables("fts-plan.db")
+    const client = new SQL(`sqlite://${file.path}`) as unknown as SqlClient
+    const removals: string[] = []
+    const noted: SqlClient = {
+      unsafe: (sql, params) => client.unsafe(sql, params),
+      begin: (fn) => client.begin((tx) => fn({
+        unsafe: (sql, params) => {
+          if (sql.includes("DELETE FROM sandbox_session_transcripts_fts")) removals.push(sql)
+          return tx.unsafe(sql, params)
+        },
+      })),
+      close: () => client.close(),
+    }
+    const store = openSessionSearchStore({ url: `sqlite://${file.path}`, client: noted })
+    await put(store, "api", "one", "first words")
+    await put(store, "api", "one", "second words")
+    await put(store, "api", "two", "more words")
+    await store.deleteSession("work", "one")
+    await store.deleteBySandbox("work", "api")
+    expect(removals.length).toBe(5)
+    for (const sql of new Set(removals)) {
+      const db = new Database(file.path)
+      const plan = (db.query(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail)
+      db.close()
+      expect(plan.join("\n")).toContain("USING COVERING INDEX idx_session_transcripts_fts_rows (c2=? AND c3=?")
+      // By rowid ("0:="), where "0:" alone is every row.
+      expect(plan).toContain("SCAN sandbox_session_transcripts_fts VIRTUAL TABLE INDEX 0:=")
+    }
+    await store.close()
+  })
+
+  test("a file of an older sbx is brought over, and an older sbx can go on writing to it", async () => {
+    const file = fileWithBothTables("fts-older.db")
+    // What sbx wrote before there was an index: rows of its own numbering, found by their columns.
+    const older = (write: (db: Database) => void) => {
+      const db = new Database(file.path)
+      db.transaction(() => write(db))()
+      db.close()
+    }
+    const olderRemove = (db: Database, id: string) => {
+      for (const table of ["sandbox_session_transcripts", "sandbox_session_transcripts_fts"]) db.query(`DELETE FROM ${table} WHERE profile = 'work' AND session_id = ?`).run(id)
+    }
+    const olderPut = (db: Database, id: string, transcript: string) => {
+      olderRemove(db, id)
+      db.query(`INSERT INTO sandbox_session_transcripts VALUES ('work', 'api', 'ada', '-', NULL, NULL, 'claude', ?, ?, NULL, ?, ?, 'x', NULL, '2026-06-01', '2026-06-01')`).run(id, id, transcript, transcript.length)
+      db.query(`INSERT INTO sandbox_session_transcripts_fts (title, transcript, profile, sandbox, harness, session_id) VALUES (?, ?, 'work', 'api', 'claude', ?)`).run(id, transcript, id)
+    }
+    older((db) => {
+      for (const sql of sqliteSessionSearchSchemaSql()) db.run(sql)
+      for (const id of ["a", "b", "c", "d"]) olderPut(db, id, `apple ${id}`)
+      olderRemove(db, "a")
+    })
+
+    const store = openSessionSearchStore({ url: `sqlite://${file.path}` })
+    await put(store, "api", "b", "banana")
+    expect(file.read("SELECT name FROM sqlite_master WHERE name = 'idx_session_transcripts_fts_rows'").length).toBe(1)
+    expect((await store.search({ profile: "work", q: "apple" })).total).toBe(2)
+    file.inStep()
+
+    older((db) => {
+      olderPut(db, "b", "cherry")
+      olderPut(db, "e", "cherry too")
+      olderRemove(db, "c")
+    })
+    // VACUUM may number the sessions' own rows anew.
+    const db = new Database(file.path)
+    db.run("VACUUM")
+    db.close()
+    await put(store, "api", "e", "damson")
+    await store.deleteSession("work", "d")
+    expect(file.inStep()).toEqual(["work/api/claude/b b: cherry", "work/api/claude/e e: damson"])
+    expect((await store.search({ profile: "work", q: "cherry" })).results.map((r) => r.id)).toEqual(["b"])
+    await store.close()
+  })
+
+  test("removing takes only what was named, and a write that fails half-way leaves both tables as they were", async () => {
+    const file = fileWithBothTables("fts-half.db")
+    const client = new SQL(`sqlite://${file.path}`) as unknown as SqlClient
+    let fail = false
+    const breaking: SqlClient = {
+      unsafe: (sql, params) => client.unsafe(sql, params),
+      begin: (fn) => client.begin((tx) => fn({
+        unsafe: (sql, params) => (fail && sql.includes("sandbox_session_transcripts_fts") ? Promise.reject(new Error("cut off")) : tx.unsafe(sql, params)),
+      })),
+      close: () => client.close(),
+    }
+    const store = openSessionSearchStore({ url: `sqlite://${file.path}`, client: breaking })
+    for (const sandbox of ["api", "web"]) for (const harness of ["claude", "codex"]) await put(store, sandbox, "same", `${sandbox} ${harness}`, harness)
+    const before = file.inStep()
+    fail = true
+    await expect(put(store, "api", "same", "changed")).rejects.toThrow("cut off")
+    await expect(store.deleteSession("work", "same")).rejects.toThrow("cut off")
+    await expect(store.deleteBySandbox("work", "api")).rejects.toThrow("cut off")
+    expect(file.inStep()).toEqual(before)
+    fail = false
+    expect(await store.deleteSession("work", "same", { sandbox: "api", harness: "codex" })).toBe(1)
+    expect(file.inStep().length).toBe(3)
+    expect(await store.deleteBySandbox("work", "web")).toBe(2)
+    expect(file.inStep()).toEqual(["work/api/claude/same same: api claude"])
+    await store.close()
+  })
+
+  test("where the index can't be made, sessions are still stored, found and removed", async () => {
+    const file = fileWithBothTables("fts-no-index.db")
+    const client = new SQL(`sqlite://${file.path}`) as unknown as SqlClient
+    const store = openSessionSearchStore({
+      url: `sqlite://${file.path}`,
+      client: {
+        unsafe: (sql, params) => (sql.includes("idx_session_transcripts_fts_rows") ? Promise.reject(new Error("attempt to write a readonly database")) : client.unsafe(sql, params)),
+        begin: (fn) => client.begin(fn),
+        close: () => client.close(),
+      },
+    })
+    await put(store, "api", "one", "first")
+    await put(store, "api", "one", "second")
+    expect((await store.search({ profile: "work", q: "second" })).total).toBe(1)
+    expect(file.inStep().length).toBe(1)
+    expect(await store.deleteSession("work", "one")).toBe(1)
+    expect(file.inStep()).toEqual([])
     await store.close()
   })
 })
