@@ -134,6 +134,13 @@ describe("a command in a Modal sandbox", () => {
     const p = await provider()
     const it = await start(p)
     expect(await Effect.runPromise(p.directExec!(it.id, "id"))).toEqual({ code: 0, stdout: "out\n", stderr: "" })
+    calls.pop()
+    const heard: string[] = []
+    const onStdout = (text: string) => void heard.push(text)
+    expect((await Effect.runPromise(p.directExec!(it.id, "id", { onStdout })))?.stdout).toBe("out\n")
+    calls.pop()
+    expect(await Effect.runPromise(p.directExec!(it.id, "id", { onStdout, onlyStream: true }))).toEqual({ code: 0, stdout: "", stderr: "" })
+    expect(heard).toEqual(["out\n", "out\n"])
     expect(calls).toEqual([`exec ${it.id} (kept): id`])
   })
 

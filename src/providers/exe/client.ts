@@ -31,11 +31,12 @@ export interface ExeTransport {
    * without its arguments ("integrations add"): the token is good for that only. */
   readonly lobbyPrivately: (command: string, verb: string) => Promise<string>
   /** Run a shell command (bash -c) in a VM, as root. A non-zero exit is a result; it rejects when
-   * the VM can't be reached or isn't running. `onStdout` gets its output as it comes. */
+   * the VM can't be reached or isn't running. `onStdout` gets its output as it comes; with
+   * `onlyStream` the result has none of it. */
   readonly vm: (
     name: string,
     command: string,
-    options?: { readonly stdin?: string; readonly timeoutSeconds?: number; readonly onStdout?: (text: string) => void },
+    options?: { readonly stdin?: string; readonly timeoutSeconds?: number; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean },
   ) => Promise<VmResult>
   /** A token signed with the account's key: for the HTTPS API, or with `vm` for that VM's HTTPS
    * endpoints. */
@@ -326,7 +327,10 @@ export const makeTransport = (credentials: ExeCredentials): ExeTransport => {
       const baseOpts = await sshOptions()
       const ctl = vmCtlSocket(name)
       const remoteCmd = `exec timeout -k 5 ${seconds} bash -c ${sq(command)}`
+      let printed = false
+      const onStdout = options.onStdout
       const execOnce = async () => {
+        printed = false
         const ctlOpts = ctl
           ? (() => {
               mkdirSync(ctl.dir, { recursive: true, mode: 0o700 })
@@ -336,7 +340,7 @@ export const makeTransport = (credentials: ExeCredentials): ExeTransport => {
         return run("ssh", [...baseOpts, ...ctlOpts, `root@${name}.exe.xyz`, remoteCmd], {
           input: options.stdin ?? "",
           timeoutMs: (seconds + 20) * 1000,
-          ...(options.onStdout ? { onStdout: options.onStdout } : {}),
+          ...(onStdout ? { onStdout: (text: string) => ((printed ||= text.length > 0), onStdout(text)), onlyStream: options.onlyStream === true } : {}),
         })
       }
       const hadCtl = Boolean(ctl && existsSync(ctl.path))
@@ -346,7 +350,7 @@ export const makeTransport = (credentials: ExeCredentials): ExeTransport => {
         out = await execOnce()
       }
       if (out.code === -1) throw new Error(`no answer from ${name} within ${seconds}s`)
-      if (out.code === 255 || (out.code !== 0 && !out.stdout && NOT_RUNNING.test(out.stderr))) throw new Error(lastLine(out.stderr.replace(/\n\s*To (resume|see)[\s\S]*$/, "")) || `ssh to ${name} failed`)
+      if (out.code === 255 || (out.code !== 0 && !out.stdout && !printed && NOT_RUNNING.test(out.stderr))) throw new Error(lastLine(out.stderr.replace(/\n\s*To (resume|see)[\s\S]*$/, "")) || `ssh to ${name} failed`)
       return out
     },
   }

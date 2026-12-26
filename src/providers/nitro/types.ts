@@ -148,6 +148,8 @@ export interface NitroExecWsOptions {
   readonly stdin?: string
   readonly timeoutMs?: number
   readonly onStdout?: (text: string) => void
+  /** What `onStdout` was given is not kept for the result too. */
+  readonly onlyStream?: boolean
 }
 
 export interface NitroExecWsResult {
@@ -183,7 +185,7 @@ export interface NitroTransport {
   readonly exec: (
     command: string,
     args: ReadonlyArray<string>,
-    options?: { readonly input?: string; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void },
+    options?: { readonly input?: string; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean },
   ) => Promise<RunResult>
   readonly sleep: (ms: number) => Promise<void>
   readonly forward: (command: string, args: ReadonlyArray<string>) => Promise<number>
@@ -247,6 +249,7 @@ const nitroExecWs: NitroExecWs = (url, options = {}) =>
     }
     const outDec = new TextDecoder("utf-8", { fatal: false })
     const errDec = new TextDecoder("utf-8", { fatal: false })
+    const keepStdout = !(options.onlyStream && options.onStdout)
     let stdout = ""
     let stderr = ""
     let exitCode: number | null = null
@@ -265,7 +268,7 @@ const nitroExecWs: NitroExecWs = (url, options = {}) =>
       if (timeoutTimer) clearTimeout(timeoutTimer)
       if (closeGraceTimer) clearTimeout(closeGraceTimer)
       const outTail = outDec.decode()
-      if (outTail) { stdout += outTail; options.onStdout?.(outTail) }
+      if (outTail) { if (keepStdout) stdout += outTail; options.onStdout?.(outTail) }
       const errTail = errDec.decode()
       if (errTail) stderr += errTail
       if (fallbackToKubectl) {
@@ -317,7 +320,7 @@ const nitroExecWs: NitroExecWs = (url, options = {}) =>
       const [ch, body] = [frame[0], frame.subarray(1)]
       if (ch === 1 && body.length > 0) {
         const chunk = outDec.decode(body, { stream: true })
-        if (chunk) { stdout += chunk; options.onStdout?.(chunk) }
+        if (chunk) { if (keepStdout) stdout += chunk; options.onStdout?.(chunk) }
       } else if (ch === 2 && body.length > 0) {
         const chunk = errDec.decode(body, { stream: true })
         if (chunk) stderr += chunk

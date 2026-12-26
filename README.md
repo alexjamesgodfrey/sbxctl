@@ -765,7 +765,7 @@ drives sbx through it without spawning it:
 | `GET /v1` | what it is, the profiles it serves, how to sign in |
 | `GET /v1/commands` | every command, with its options and where it runs |
 | `POST /v1/call` | one command, answered at its end: `{ "command": "up", "args": ["api"], "options": { "repo": "acme/app", "json": true } }` (or `"argv": [...]`) gives `{ exit, stdout, stderr, document }`, `document` being what `--json` printed |
-| `POST /v1/run` | the same, answered as it runs: a line of JSON for each piece it prints (`{"out": ...}`, `{"err": ...}`) and one for how it ended (`{"exit": 0}`) |
+| `POST /v1/run` | the same, answered as it runs: a line of JSON for each piece it prints (`{"out": ...}`, `{"err": ...}`) and one for how it ended (`{"exit": 0}`). For a command that prints a lot: the command does not wait for its reader, and what a slow one has not read yet waits on the control plane's disk |
 | `POST /v1/connect`, `POST /v1/secret`, `GET /v1/me` | a way in to a port of a running sandbox; keep or look for a provider secret; who you are |
 
 A request to a team's control plane carries the issuer's ID token as `Authorization: Bearer`

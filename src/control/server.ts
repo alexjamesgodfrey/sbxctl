@@ -99,6 +99,7 @@ import {
 import dashboardHtml from "./dashboard-ui.txt" with { type: "text" }
 import { drained, passOn } from "./slow-reader.ts"
 import { PROFILE_NAME_PATTERN } from "../core/names.ts"
+import { waitingOutput } from "./waiting-output.ts"
 import { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroScheduler } from "../providers/nitro/scheduler.ts"
 
 /** /v1/profiles/NAME, /v1/profiles/NAME/history and /v1/profiles/NAME/rename. */
@@ -1343,7 +1344,7 @@ export const serve = (options: ServeOptions) => {
       const forwardAbort = () => {
         if (!alone) ac.abort()
       }
-      const body = new ReadableStream<Uint8Array>({
+      const body = waitingOutput({
         start(controller) {
           const send = (event: Record<string, unknown>) => {
             if (closed) return
@@ -1388,12 +1389,12 @@ export const serve = (options: ServeOptions) => {
           closed = true
           if (!alone) ac.abort()
         },
-      })
+      }, { signal })
       return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" } })
     }
     const child = start(who, argv, stdin, more)
     const invalidateAfter = mutatesSettings(argv)
-    const body = new ReadableStream<Uint8Array>({
+    const body = waitingOutput({
       start(controller) {
         const send = (event: Record<string, unknown>) => {
           if (closed) return
@@ -1447,7 +1448,7 @@ export const serve = (options: ServeOptions) => {
         closed = true
         if (!alone) child.kill("SIGINT")
       },
-    })
+    }, { signal })
     return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" } })
   }
 
