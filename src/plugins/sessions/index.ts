@@ -24,7 +24,7 @@ import { sq } from "../../core/host.ts"
 import type { CommandContext, Finding, Instance, ProfileContext, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import { sandboxCaller, served } from "../../core/served.ts"
 import { account } from "../../core/shared.ts"
-import { MAX_TRANSCRIPT_CHARS, repoOf, sessionStores, type Filter, type IncomingSession, type SessionStore, type SessionSummary, type Target } from "../../sessions/stores.ts"
+import { joinAdded, MAX_TRANSCRIPT_CHARS, repoOf, sessionStores, type Added, type Filter, type IncomingSession, type SessionStore, type SessionSummary, type Target } from "../../sessions/stores.ts"
 
 export interface SessionsOptions {
   /** Where they are kept: every one takes every session; the first with an index answers searches. */
@@ -44,8 +44,8 @@ const HAND_OVER = { sessions: 200, chars: 8_000_000 }
 /** Outside the repos: a restored transcript is not something to commit. */
 const RESTORED = "/var/lib/sbx/knowledge/restored"
 /**
- * What the control plane takes from a sandbox in one request: room for the longest session an
- * exporter prints (8,000,000 characters of its own record, 2,000,000 of text), as JSON.
+ * What the control plane takes from a sandbox in one request, and makes of one: room for the longest
+ * session an exporter prints (8,000,000 characters of its own record, 2,000,000 of text), as JSON.
  */
 const MAX_INGEST_CHARS = 24_000_000
 
@@ -81,6 +81,12 @@ const incoming = (harness: string, got: Exported): IncomingSession | null => {
     transcript: transcript.slice(0, MAX_TRANSCRIPT_CHARS),
     ...(text(got.native) ? { native: text(got.native) } : {}),
   }
+}
+
+/** A part of which only the end was sent (src/guest/sessions.ts), or null for anything else. */
+const addedPart = (value: unknown): Added | null => {
+  const got = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>
+  return typeof got.from === "number" && Number.isInteger(got.from) && got.from >= 0 && typeof got.text === "string" && typeof got.sha256 === "string" ? { from: got.from, text: got.text, sha256: got.sha256 } : null
 }
 
 /** The plugin, with the stores it keeps sessions in: what `sbx team merge` moves to the new name (core/merge-sessions.ts). */
@@ -487,7 +493,7 @@ export const sessions = (options: SessionsOptions): SessionsPlugin => {
       },
       {
         name: "sessions ingest",
-        summary: "store sessions a sandbox sends (stdin: { repo, branch, commit, sessions: [...] }); only a sandbox runs this, through its control plane",
+        summary: "store sessions a sandbox sends (stdin: { repo, branch, commit, sessions: [...] }, a session whole or only what was added to it); only a sandbox runs this, through its control plane",
         internal: true,
         remote: true,
         sandbox: true,
@@ -504,10 +510,9 @@ export const sessions = (options: SessionsOptions): SessionsPlugin => {
             throw new Error("stdin is one JSON object: { repo, branch, commit, sessions: [...] }")
           }
           if (!Array.isArray(body.sessions) || body.sessions.length > 100) throw new Error("sessions is a list of at most 100")
-          const found = (body.sessions as Array<Exported & { harness?: unknown }>).flatMap((got) => {
+          const asked = (body.sessions as Array<Exported & { harness?: unknown; added?: { transcript?: unknown; native?: unknown } | null }>).flatMap((got) => {
             const harness = text(got?.harness).trim().toLowerCase()
-            const one = /^[a-z0-9][a-z0-9._-]{0,31}$/.test(harness) ? incoming(harness, got) : null
-            return one ? [one] : []
+            return /^[a-z0-9][a-z0-9._-]{0,31}$/.test(harness) ? [{ harness, got }] : []
           })
           const commit = text(body.commit)
           const target: Target = {
@@ -518,8 +523,39 @@ export const sessions = (options: SessionsOptions): SessionsPlugin => {
             branch: text(body.branch).slice(0, 200) || null,
             commit: /^[0-9a-f]{40}$/i.test(commit) ? commit.toLowerCase() : null,
           }
-          const done = found.length ? await withStores((stores) => stores.put(target, found)) : { stored: {}, skipped: {}, failed: {} }
-          const result = { sandbox: caller.sandbox, received: found.length, ...done }
+          const found: IncomingSession[] = []
+          /** Those whose start no store has as the sandbox does: it sends them again, whole. */
+          const whole: Array<{ harness: string; id: string }> = []
+          const done = await withStores(async (stores) => {
+            const helds = asked.some(({ got }) => got.added) ? await Promise.all(stores.stores.map((store) => store.held?.(target).catch(() => undefined))) : []
+            const keepsNative = stores.stores.some((store) => store.native)
+            let chars = 0
+            for (const { harness, got } of asked) {
+              let full: Exported = got
+              if (got.added) {
+                const id = text(got.id).trim().slice(0, 200)
+                const join = async (part: "transcript" | "native") => {
+                  const added = addedPart(got.added?.[part])
+                  if (!added || chars + added.from + added.text.length > MAX_INGEST_CHARS) return null
+                  const all = await joinAdded(helds.flatMap((held) => (held ? [() => held(harness, id, part)] : [])), added)
+                  chars += all?.length ?? 0
+                  return all
+                }
+                const transcript = await join("transcript")
+                const native = transcript !== null && got.added.native && keepsNative ? await join("native") : undefined
+                if (transcript === null || native === null) {
+                  whole.push({ harness, id })
+                  continue
+                }
+                full = { ...got, transcript, native }
+              }
+              const one = incoming(harness, full)
+              if (one) found.push(one)
+            }
+            return found.length ? stores.put(target, found) : { stored: {}, skipped: {}, failed: {} }
+          })
+          // `added`: this control plane takes the end of a session it has the start of.
+          const result = { sandbox: caller.sandbox, received: found.length, ...done, added: true, whole }
           if (values.json) return console.log(JSON.stringify(result, null, 2))
           ctx.say(`stored ${found.length} session(s) from ${caller.sandbox}`)
         },

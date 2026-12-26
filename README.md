@@ -1693,8 +1693,8 @@ store with `sbx sessions reindex`, which is also how to rebuild one after its sc
 `read_session`, with `offset` + `max_chars` chunking), which is the same commands. With a control plane the sandbox can reach, they ask it as the
 sandbox, with a token it gets at each boot; the sandbox holds no credential of the store. Its daemon also
 sends what is new every `push_seconds`, and once more before a sleep, so a session is found while the
-sandbox is still awake. One that is not taken holds up no other, and is tried again after 5 minutes, then 10,
-20, up to 6 hours. Kept of a session are the first
+sandbox is still awake: of a session that only grew, only what was added. One that is not taken holds up no
+other, and is tried again after 5 minutes, then 10, 20, up to 6 hours. Kept of a session are the first
 2,000,000 characters of its text and 8,000,000 of the harness's own record. Without one, when a sandbox you made wakes it is handed the newest stored sessions
 of its repo as files under `/var/lib/sbx/knowledge/sessions/`, and its `sbx sessions` reads those. A
 sandbox someone else made is handed nothing by you. `[sessions] in_sandbox = false` turns both off.

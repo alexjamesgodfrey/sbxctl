@@ -13,6 +13,7 @@
  * a store can tell (the same updatedAt, the same text), and written again where it cannot,
  * which changes nothing.
  */
+import { createHash } from "node:crypto"
 import { allEntries, indexKey, itemPrefix, part, readIndex, writeIndex, type Entry, type KnowledgeStore } from "../core/knowledge.ts"
 import { currentRequestContext } from "../core/context.ts"
 import { normalizeRepoKey, openSessionSearchStore, type SessionSearchStore } from "./sql.ts"
@@ -34,6 +35,15 @@ export interface IncomingSession {
   readonly transcript: string
   /** The harness's own record, for a harness that can take a session back. */
   readonly native?: string | null
+}
+
+/** What a session is made of that grows: its text, and the harness's own record. */
+export type SessionPart = "transcript" | "native"
+/** One of them as a sandbox sends it: `text` comes after the first `from` characters, and `sha256` is of the whole. */
+export interface Added {
+  readonly from: number
+  readonly text: string
+  readonly sha256: string
 }
 
 /** Whose sessions, from where: the sandbox they came from. */
@@ -98,6 +108,8 @@ export interface SessionStore {
   /** What it has of one sandbox: harness -> id -> updatedAt. */
   readonly known: (target: Target) => Promise<Record<string, Record<string, string>>>
   readonly put: (target: Target, sessions: ReadonlyArray<IncomingSession>) => Promise<{ readonly stored: number; readonly skipped: number }>
+  /** Reads one part of one session of a sandbox as it is kept, for `joinAdded`. A store without it is sent whole sessions. */
+  readonly held?: (target: Target) => Promise<(harness: string, id: string, part: SessionPart) => Promise<string | null>>
   readonly list: (filter: Filter) => Promise<{ readonly total: number; readonly sessions: ReadonlyArray<SessionSummary> }>
   readonly search: (query: string, filter: Filter) => Promise<{ readonly total: number; readonly results: ReadonlyArray<SessionHit> }>
   readonly get: (filter: Filter, id: string, maxChars?: number, offset?: number) => Promise<Found>
@@ -179,6 +191,14 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
       const out: Record<string, Record<string, string>> = {}
       for (const e of await readIndex(store, target.repo, target.person, FOLDER, target.sandbox)) (out[e.extra?.harness ?? ""] ??= {})[e.id] = e.updatedAt
       return out
+    },
+    held: async (target) => {
+      const entries = new Map((await readIndex(store, target.repo, target.person, FOLDER, target.sandbox)).map((e) => [`${e.extra?.harness}/${e.id}`, e]))
+      return async (harness, id, part) => {
+        const e = entries.get(`${harness}/${id}`)
+        const key = part === "native" ? e?.extra?.nativeKey : e?.bodyKey
+        return key ? store.get(key) : null
+      }
     },
     put: async (target, sessions) => {
       const before = await readIndex(store, target.repo, target.person, FOLDER, target.sandbox)
@@ -355,6 +375,11 @@ export const sqlSessions = (options: { readonly url?: string; readonly stateDir?
       const raw = await open().known(target.profile, target.sandbox)
       return Object.fromEntries(Object.entries(raw).map(([harness, ids]) => [harness, Object.fromEntries(Object.entries(ids).map(([id, at]) => [id, sameTime(at)]))]))
     },
+    held: async (target) => async (harness, id, part) => {
+      if (part === "native") return null
+      const got = await open().get(target.profile, id, { sandbox: target.sandbox, harness })
+      return got.kind === "found" && got.session.id === id ? got.session.transcript : null
+    },
     put: async (target, sessions) => {
       let stored = 0
       let skipped = 0
@@ -472,6 +497,26 @@ export const sessionStores = (stores: ReadonlyArray<SessionStore>): SessionStore
       await Promise.all(stores.map((store) => store.close().catch(() => {})))
     },
   }
+}
+
+/**
+ * The whole of what a sandbox sent only the end of: the start is read from the first store that has
+ * the right one, and what comes out must be, to the letter, what the sandbox has (`sha256`). null when
+ * no store has it (one that was emptied, or put back from an older copy): the sandbox then sends it whole.
+ */
+export const joinAdded = async (readers: ReadonlyArray<() => Promise<string | null>>, added: Added): Promise<string | null> => {
+  const whole = (start: string) => {
+    const all = start + added.text
+    return createHash("sha256").update(all).digest("hex") === added.sha256 ? all : null
+  }
+  if (added.from === 0) return whole("")
+  for (const read of readers) {
+    const has = await read().catch(() => null)
+    // It may have more than the sandbox knows: a push that was stored, and whose answer was lost.
+    const all = has !== null && has.length >= added.from ? whole(has.slice(0, added.from)) : null
+    if (all !== null) return all
+  }
+  return null
 }
 
 /** The repo of a sandbox as the stores name it. */

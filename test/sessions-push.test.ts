@@ -1,11 +1,13 @@
 /**
- * What a sandbox's push does with what is not taken: one session holds up no other, it is tried again
- * later, and it is said. And with an exporter that prints a lot, fails or hangs.
+ * What a sandbox sends of its sessions, and what is stored for it: only what was added to a session
+ * that grew, and to the letter what the sandbox has whatever happened in between (a store that was
+ * emptied or put back from an older copy, a session made shorter, an answer that was lost, an older
+ * control plane). And one session that is not taken holds up no other.
  *
- * The control plane is the real one, behind a proxy that counts and refuses.
+ * The control plane is the real one, behind a proxy that counts, refuses and loses answers.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -21,16 +23,17 @@ afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 const { signSandboxToken } = await import("../src/control/sandbox-token.ts")
 const { serve } = await import("../src/control/server.ts")
 const { tomlRoot } = await import("../src/core/toml.ts")
-const { sqlSessions } = await import("../src/sessions/stores.ts")
+const { joinAdded, sqlSessions } = await import("../src/sessions/stores.ts")
 
 const GUEST = join(import.meta.dir, "../src/guest/main.ts")
 const EXPORTER = join(import.meta.dir, "../src/plugins/claude/guest/sessions.py")
 const KNOWLEDGE = join(TMP, "knowledge")
 
 type Body = { command: string; stdin: string }
-type Sent = { sessions: Array<{ id: string; transcript?: string }> }
+type Sent = { sessions: Array<{ id: string; transcript?: string; added?: { transcript: { from: number; text: string } } }> }
 /** What the proxy does with a request: an answer of its own, or undefined to hand it on. */
 let instead: (sent: Sent) => Response | undefined = () => undefined
+let loseAnswer = false
 let requests: Array<{ bytes: number; sent: Sent }> = []
 let cp: ReturnType<typeof serve>
 let proxy: ReturnType<typeof Bun.serve>
@@ -52,7 +55,7 @@ beforeAll(() => {
       if (own) return own
       const got = await fetch(`http://127.0.0.1:${cp.server.port}/v1/call`, { method: "POST", headers: req.headers, body: raw })
       const answer = await got.text()
-      return new Response(answer, { status: got.status })
+      return loseAnswer ? new Response("bad gateway", { status: 502 }) : new Response(answer, { status: got.status })
     },
   })
 })
@@ -74,6 +77,7 @@ const sandbox = (command?: string) => {
   writeFileSync(join(at, "token"), signSandboxToken({ profile: "work", sandbox: name, owner: "ada", bootId: "b1" }, SECRET))
   requests = []
   instead = () => undefined
+  loseAnswer = false
   let clock = 1_800_000_000
   const files = new Map<string, string>()
   const run = async (...args: string[]) => {
@@ -101,8 +105,9 @@ const sandbox = (command?: string) => {
 }
 const turn = (text: string, tool = 0) =>
   `${JSON.stringify({ type: "user", timestamp: "2026-12-24T00:00:00Z", cwd: "/work/app", message: { content: text } })}\n${tool ? `${JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: "x".repeat(tool) }] } })}\n` : ""}`
+/** Half a surrogate pair is kept as U+FFFD: that is how text is written to a file. */
 const said = (raw: string) =>
-  `${raw.split("\n").filter(Boolean).flatMap((line) => { const { content } = (JSON.parse(line) as { message: { content: unknown } }).message; return typeof content === "string" ? [`## User\n\n${content}`] : [] }).join("\n\n")}\n`
+  Buffer.from(`${raw.split("\n").filter(Boolean).flatMap((line) => { const { content } = (JSON.parse(line) as { message: { content: unknown } }).message; return typeof content === "string" ? [`## User\n\n${content}`] : [] }).join("\n\n")}\n`).toString()
 
 /** Both stores have the session as the sandbox does, to the letter. */
 const expectStored = async (box: ReturnType<typeof sandbox>, id: string) => {
@@ -115,19 +120,165 @@ const expectStored = async (box: ReturnType<typeof sandbox>, id: string) => {
   expect(got.kind === "found" && got.session.transcript === said(box.has(id))).toBe(true)
 }
 
-describe("a session", () => {
-  test("is stored to the letter, one longer than what is kept too, and that is said once", async () => {
+describe("a session that grew", () => {
+  test("only what was added is sent, and the stores have all of it", async () => {
     const box = sandbox()
     box.write("s1", turn("the first question, é and 🙂", 300_000))
+    expect((await box.push()).bytes).toBeGreaterThan(300_000)
+    for (const more of ["a second", "a third 🙂"]) {
+      box.write("s1", box.has("s1") + turn(more, 2_000))
+      const ran = await box.push()
+      expect(ran.status).toBe(0)
+      expect(requests).toHaveLength(1)
+      expect(ran.bytes).toBeLessThan(6_000)
+      await expectStored(box, "s1")
+    }
+    expect((await box.push()).bytes).toBe(0)
+  })
+
+  test("one that was made shorter, or written again, is sent whole", async () => {
+    const box = sandbox()
+    box.write("s1", turn("one", 50_000) + turn("two"))
+    await box.push()
+    for (const text of [turn("a summary of one and two"), turn("another start", 60_000) + turn("two")]) {
+      box.write("s1", text)
+      expect((await box.push()).status).toBe(0)
+      await expectStored(box, "s1")
+    }
+  })
+
+  /** Whether each request had the session whole. */
+  const whole = () => requests.map(({ sent }) => sent.sessions.every((one) => one.transcript !== undefined))
+
+  for (const kind of ["emptied", "put back from an older copy"]) {
+    test(`stores that were ${kind} get it whole, in the same push and from then on`, async () => {
+      const box = sandbox()
+      box.write("s1", turn("one", 50_000))
+      await box.push()
+      const older = join(TMP, `older-${box.name}`)
+      cpSync(KNOWLEDGE, older, { recursive: true })
+      box.write("s1", box.has("s1") + turn("two"))
+      await box.push()
+      expect(whole()).toEqual([false])
+      rmSync(KNOWLEDGE, { recursive: true })
+      if (kind !== "emptied") cpSync(older, KNOWLEDGE, { recursive: true })
+      const db = sqlSessions({ url: process.env.SBX_SESSIONS_DATABASE_URL! })
+      await db.deleteBySandbox!("work", box.name)
+      await db.close()
+      for (const requested of [[false, true], [true]]) {
+        box.write("s1", box.has("s1") + turn("more"))
+        expect((await box.push()).status).toBe(0)
+        expect(whole()).toEqual(requested)
+        await expectStored(box, "s1")
+      }
+    })
+  }
+
+  test("after an answer that was lost it is sent whole once; a sandbox put back from an older snapshot loses nothing", async () => {
+    const box = sandbox()
+    box.write("s1", turn("one", 50_000))
+    await box.push()
+    cpSync(join(box.at, "state"), join(box.at, "state-older"), { recursive: true })
+    box.write("s1", box.has("s1") + turn("two"))
+    loseAnswer = true
+    expect((await box.push()).status).toBe(1)
+    loseAnswer = false
+    for (const requested of [[true], [false]]) {
+      box.write("s1", box.has("s1") + turn("three"))
+      expect((await box.push()).status).toBe(0)
+      expect(whole()).toEqual(requested)
+      await expectStored(box, "s1")
+    }
+    rmSync(join(box.at, "state"), { recursive: true })
+    cpSync(join(box.at, "state-older"), join(box.at, "state"), { recursive: true })
+    box.write("s1", turn("one", 50_000) + turn("another two"))
     expect((await box.push()).status).toBe(0)
     await expectStored(box, "s1")
-    expect((await box.push()).bytes).toBe(0)
+  })
+
+  const document = (more: object) => () => Response.json({ exit: 0, stdout: "", stderr: "", document: { stored: {}, skipped: {}, failed: {}, ...more } })
+  const surprises: Array<[string, () => Response]> = [
+    ["that does not say it takes only the end", document({ received: 0 })],
+    ["that does not account for every session", document({ received: 0, added: true, whole: [] })],
+    ["whose list is not one", document({ received: 1, added: true, whole: [null] })],
+    ["that refuses it", () => Response.json({ exit: 1, stdout: "", stderr: "sbx: no", document: null })],
+    ["that is a 413", () => new Response("too large", { status: 413 })],
+    ["of a store that failed", document({ received: 1, added: true, whole: [], failed: { sql: "no" } })],
+  ]
+  for (const [kind, answer] of surprises) {
+    test(`an answer ${kind}: whole in the same push, and from then on`, async () => {
+      const box = sandbox()
+      box.write("s1", turn("one", 50_000))
+      await box.push()
+      instead = (sent) => (sent.sessions[0]!.added ? answer() : undefined)
+      for (const requested of [[false, true], [true]]) {
+        box.write("s1", box.has("s1") + turn("more"))
+        const ran = await box.push()
+        expect([ran.status, whole()]).toEqual([0, requested])
+        await expectStored(box, "s1")
+      }
+    })
+  }
+
+  test("whatever happens to them, in any order, the stores have what the sandbox has", async () => {
+    let seed = 20261225
+    const pick = (below: number) => (seed = (seed * 48271) % 2147483647) % below
+    const words = ["é", "🙂", "plain", "\ud83d", "\ude42", "\u0000x".slice(1), "line\nline", '"quoted"\\']
+    const text = () => Array.from({ length: 1 + pick(40) }, () => words[pick(words.length)]).join(" ")
+    const box = sandbox()
+    const ids = ["a", "b", "c"]
+    for (const id of ids) box.write(id, turn(text()))
+    for (let step = 0; step < 60; step++) {
+      for (const id of ids) {
+        const what = pick(6)
+        if (what < 3) box.write(id, box.has(id) + turn(text(), pick(500)))
+        else if (what === 3) box.write(id, box.has(id).split("\n").slice(0, 1).join("\n") + "\n")
+        else if (what === 4) box.write(id, turn(text()))
+      }
+      const fault = pick(8)
+      loseAnswer = fault === 0
+      if (fault === 1) instead = () => Response.json({ error: "down" }, { status: 500 })
+      if (fault === 2) rmSync(KNOWLEDGE, { recursive: true, force: true })
+      if (fault === 3) writeFileSync(join(box.at, "state/sessions-memory.json"), '{"claude":{"a":{"took"')
+      await box.push()
+      loseAnswer = false
+      instead = () => undefined
+      for (const id of ids) box.write(id, box.has(id) + turn(text()))
+      expect((await box.push()).status).toBe(0)
+      for (const id of ids) await expectStored(box, id)
+    }
+  }, 60_000)
+
+  test("past what is kept of a session: a few bytes, and it is said once that the end is not stored", async () => {
+    const box = sandbox()
     box.write("s1", turn("one", 8_100_000))
     expect(JSON.parse((await box.push()).stdout).cut).toEqual([{ harness: "claude", id: "s1" }])
-    box.write("s1", box.has("s1") + turn("two"))
+    box.write("s1", box.has("s1") + turn("tool", 1_000).split("\n")[1] + "\n")
     const again = await box.push()
     expect(again.status).toBe(0)
+    expect(again.bytes).toBeLessThan(2_000)
     expect(again.stderr).not.toContain("longer than what is kept")
+  })
+
+  test("a start that is not the sandbox's is never joined", async () => {
+    const added = { from: 3, text: "def", sha256: new Bun.CryptoHasher("sha256").update("abcdef").digest("hex") }
+    expect(await joinAdded([async () => "abX", async () => null, async () => Promise.reject(new Error("down"))], added)).toBeNull()
+    expect(await joinAdded([async () => "ab", async () => "abcdef and more"], added)).toBe("abcdef")
+  })
+})
+
+describe("an older control plane", () => {
+  test("is sent sessions whole, always", async () => {
+    const box = sandbox()
+    instead = (sent) => {
+      const received = sent.sessions.filter((one) => one.transcript).length
+      return Response.json({ exit: 0, stdout: "", stderr: "", document: { received, stored: { sql: received }, skipped: {}, failed: {} } })
+    }
+    for (const text of ["one", "two", "three"]) {
+      box.write("s1", box.has("s1") + turn(text))
+      expect((await box.push()).status).toBe(0)
+      expect(requests.map(({ sent }) => Boolean(sent.sessions[0]!.transcript))).toEqual([true])
+    }
   })
 })
 
@@ -183,7 +334,7 @@ describe("an exporter that hangs", () => {
 describe("what is not taken", () => {
   const refuse = (id: string, answer: () => Response) => (sent: Sent) => (sent.sessions.some((one) => one.id === id) ? answer() : undefined)
   const kinds: Array<[string, () => Response]> = [
-    ["a store that cannot keep it", () => Response.json({ exit: 0, stdout: "", stderr: "", document: { received: 1, stored: { knowledge: 1 }, skipped: {}, failed: { sql: "string is too long for tsvector" } } })],
+    ["a store that cannot keep it", () => Response.json({ exit: 0, stdout: "", stderr: "", document: { received: 1, stored: { knowledge: 1 }, skipped: {}, failed: { sql: "string is too long for tsvector" }, added: true, whole: [] } })],
     ["a command that failed", () => Response.json({ exit: 1, stdout: "", stderr: "sbx: no store took the sessions", document: null })],
     ["a proxy's 413", () => new Response("<html>too large</html>", { status: 413 })],
   ]
