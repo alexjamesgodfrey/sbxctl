@@ -439,6 +439,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     params: {
       names: "the sandboxes to remove, by name",
       force: "remove it even while T3 lists unarchived threads in it: only when the person said so",
+      forget: "take it off the list even while the provider can't say whether it runs; what runs there stays, is billed, and is no longer known to sbx: only when the person said so",
       keepSnapshot: "keep its last snapshot at the provider",
       tree: "remove descendants in the spawn tree first, bottom-up, then NAME",
     },

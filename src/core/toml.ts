@@ -178,7 +178,7 @@ export const DEFAULTS: Record<string, Section> = {
   // (oauth_file: default <config dir>/tailscale-oauth.json). ssh: plain ssh through the
   // provider's proxy, with nothing to install and nothing public (needs connect tokens).
   tailscale: { enabled: false, tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
-  ssh: { enabled: false, relay_port: 2222 },
+  ssh: { enabled: false, relay_port: 2222, reuse_connections: false },
   // The coding agents, each in a section of its own. model: for its first-boot pane and thread.
   // [codex] auth: "proxy" (through your model proxy, like Claude; see [models]) or "api-key"
   // (straight to OpenAI, with the key in the provider secret `secret`, added at the egress:
@@ -1003,7 +1003,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           ...(c.tailscale!.hostname_prefix !== "" ? { hostnamePrefix: c.tailscale!.hostname_prefix } : {}),
           ...(c.tailscale!.oauth_file ? { oauthFile: c.tailscale!.oauth_file } : {}),
         }),
-      sshOn && ssh({ relayPort: c.ssh!.relay_port }),
+      sshOn && ssh({ relayPort: c.ssh!.relay_port, reuseConnections: c.ssh!.reuse_connections }),
       tailnet && xt.name && tailscaleSsh({ name: xt.name, tag: xt.tag, oauthFile: xt.oauth_file, ssh: xt.ssh }),
       // In a shared profile also without a proxy of one's own: a sandbox is woken with its
       // maker's, which is kept with it (plugins/models).

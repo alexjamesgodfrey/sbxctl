@@ -51,6 +51,18 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
       catch: (cause) => new SbxError({ message: `docker ${what}: ${(cause as Error).message}`, cause }),
     })
 
+  /** One field of a container; null when there is no such container. A Docker that can't be reached
+   * exits with the same code, and says nothing about the container: that is a failure. */
+  const inspect = (id: string, field: string) =>
+    Effect.promise(() => run(cli, ["inspect", "-f", `{{${field}}}`, id])).pipe(
+      Effect.flatMap((r) => {
+        if (r.code === 0) return Effect.succeed(r.stdout.trim())
+        if (/no such (object|container)/i.test(r.stderr)) return Effect.succeed(null)
+        return Effect.fail(new SbxError({ message: `docker inspect: ${r.stderr.trim().split("\n").pop() || `exit ${r.code}`}` }))
+      }),
+    )
+  const runs = (id: string) => inspect(id, ".State.Running").pipe(Effect.map((state) => state === "true"))
+
   const snapshotTag = (image: string) => `sbxctl-snapshot:${image.replace("sha256:", "").slice(0, 16)}`
   /** What `FROM` takes for an image of this provider's own: one `build` tagged, or one `commit`
    * made. A build can't start from a bare image id, so a commit goes by the tag it was given. */
@@ -110,7 +122,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
           ...(opts?.onStdout ? { onStdout: opts.onStdout } : {}),
         }),
       ),
-    alive: Effect.promise(async () => (await run(cli, ["inspect", "-f", "{{.State.Running}}", id])).stdout.trim() === "true"),
+    alive: runs(id),
     snapshot: commit(id),
     terminate: docker("rm", ["rm", "-f", id]).pipe(Effect.asVoid),
     tunnelUrl: () => Effect.fail(new SbxError({ message: "the docker provider has no public tunnels" })),
@@ -152,14 +164,14 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         return wrap(id)
       }),
 
-    find: (id) => Effect.promise(async () => ((await run(cli, ["inspect", "-f", "{{.State.Running}}", id])).stdout.trim() === "true" ? wrap(id) : null)),
+    find: (id) => runs(id).pipe(Effect.map((up) => (up ? wrap(id) : null))),
     deleteSnapshot: (id) => docker("rmi", ["rmi", "-f", id]).pipe(Effect.asVoid),
     // A container whose main process ended is still there, stopped, with its filesystem.
     exitSnapshot: (id) =>
       Effect.gen(function* () {
-        const state = yield* Effect.promise(() => run(cli, ["inspect", "-f", "{{.State.Status}}", id]))
-        if (state.code !== 0) return { none: "the container is gone" }
-        if (state.stdout.trim() !== "exited") return yield* new SbxError({ message: `docker: container ${id.slice(0, 12)} is ${state.stdout.trim()}, not stopped yet` })
+        const state = yield* inspect(id, ".State.Status")
+        if (state === null) return { none: "the container is gone" }
+        if (state !== "exited") return yield* new SbxError({ message: `docker: container ${id.slice(0, 12)} is ${state}, not stopped yet` })
         const snapshot = yield* commit(id)
         yield* docker("rm", ["rm", id])
         return { snapshot }

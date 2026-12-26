@@ -15,7 +15,7 @@ import { dirname, join, resolve } from "node:path"
 import { parse } from "smol-toml"
 import { COMPILED } from "../core/build.ts"
 import { expandHome } from "../core/host.ts"
-import { awsProfiles, modalProfiles, sshKeys } from "../core/new-profile.ts"
+import { awsProfiles, modalProfiles, sshKeys } from "../core/found.ts"
 
 const HANDED_SECONDS = 600
 const REFRESH_COOLDOWN_SECONDS = 60
