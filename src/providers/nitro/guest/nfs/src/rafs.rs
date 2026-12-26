@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{Cursor, Read};
+use std::sync::OnceLock;
 
 pub const EROFS_SUPER_OFFSET: usize = 1024;
 pub const EROFS_SUPER_BLOCK_SIZE: usize = 128;
@@ -188,6 +189,55 @@ struct BlobMetaIndex {
     batch_count: u32,
 }
 
+impl BlobMetaIndex {
+    /// The block a chunk lies in, where in it (its bytes unpacked), and how long the chunk is.
+    fn block_of(&self, blob_index: u32, ci_index: u32, comp_algo: CompAlgo) -> Result<(BlockRef, usize, usize), String> {
+        if ci_index >= self.chunk_count {
+            return Err(format!("chunk info index {ci_index} >= {}", self.chunk_count));
+        }
+        let ci_off = (ci_index as usize) * BLOB_CHUNK_V2_SIZE;
+        let (uncomp_info, comp_info, data) = (
+            le_u64(&self.uncompressed, ci_off),
+            le_u64(&self.uncompressed, ci_off + 8),
+            le_u64(&self.uncompressed, ci_off + 16),
+        );
+        let flags = uncomp_info & (0xff << 56);
+        if flags & (CHUNK_V2_FLAG_ZRAN | CHUNK_V2_FLAG_ENCRYPTED) != 0 {
+            return Err(format!("unsupported chunk flags {flags:#x}"));
+        }
+        let chunk_uncomp_size = (((uncomp_info >> 32) & 0xff_ffff) as usize) + 1;
+        let fetch_offset = comp_info & 0xff_ffff_ffff;
+        let comp_size = ((comp_info >> 40) & 0xff_ffff) as u32;
+
+        let (fetch_size, batch_off, uncomp_chunk_len, compressed) = if (flags & CHUNK_V2_FLAG_BATCH) != 0 {
+            if !self.has_batch {
+                return Err("batch chunk encountered without BATCH feature".into());
+            }
+            let batch_idx = (data >> 32) as u32;
+            let off_in_batch = (data & 0xffff_ffff) as usize;
+            if batch_idx >= self.batch_count {
+                return Err(format!("batch index {batch_idx} >= {}", self.batch_count));
+            }
+            let boff = self.batch_offset + (batch_idx as usize) * BATCH_CTX_SIZE;
+            let (b_comp_sz, b_uncomp_sz) = (
+                le_u32(&self.uncompressed, boff),
+                le_u32(&self.uncompressed, boff + 4) as usize,
+            );
+            if off_in_batch.checked_add(chunk_uncomp_size).is_none_or(|e| e > b_uncomp_sz) {
+                return Err("batch chunk offset exceeds uncompressed_batch_size".into());
+            }
+            if b_uncomp_sz > MAX_CHUNK_UNCOMP_BYTES {
+                return Err(format!("batch chunk size {b_uncomp_sz} exceeds cap {MAX_CHUNK_UNCOMP_BYTES}"));
+            }
+            (b_comp_sz, off_in_batch, b_uncomp_sz, (b_comp_sz as usize) != b_uncomp_sz)
+        } else {
+            (comp_size, 0, chunk_uncomp_size, (flags & CHUNK_V2_FLAG_COMPRESSED) != 0)
+        };
+        let block = BlockRef { blob_index, fetch_offset, fetch_size, uncomp_chunk_len, comp_algo, compressed };
+        Ok((block, batch_off, chunk_uncomp_size))
+    }
+}
+
 struct RawInode {
     off: usize,
     datalayout: u16,
@@ -213,6 +263,8 @@ pub struct RafsImage {
     default_mtime_nsec: u32,
     pub blobs: Vec<BlobDesc>,
     blob_metas: Vec<Option<BlobMetaIndex>>,
+    /// Every block of each blob in the order they lie in it, made when it is first asked for.
+    blocks: OnceLock<Vec<Vec<BlockRef>>>,
 }
 
 #[inline]
@@ -398,6 +450,7 @@ impl RafsImage {
             default_mtime_nsec: build_time_nsec.min(999_999_999),
             blobs,
             blob_metas,
+            blocks: OnceLock::new(),
         })
     }
 
@@ -405,6 +458,23 @@ impl RafsImage {
         let blob = self.blobs.get(blob_idx).ok_or_else(|| format!("blob index {blob_idx} out of range"))?;
         self.blob_metas[blob_idx] = Some(Self::parse_blob_meta(blob, combined_meta)?);
         Ok(())
+    }
+
+    /// The blocks that begin in the bytes `from..to` of a blob.
+    pub fn blocks_between(&self, blob_index: u32, from: u64, to: u64) -> &[BlockRef] {
+        let all = self.blocks.get_or_init(|| {
+            self.blobs.iter().zip(&self.blob_metas).enumerate().map(|(i, (blob, meta))| {
+                let Some(meta) = meta else { return Vec::new() };
+                let mut v: Vec<BlockRef> = (0..meta.chunk_count).filter_map(|c| Some(meta.block_of(i as u32, c, blob.comp_algo).ok()?.0)).collect();
+                v.sort_by_key(|b| b.fetch_offset);
+                v.dedup_by_key(|b| b.fetch_offset);
+                v.shrink_to_fit();
+                v
+            }).collect()
+        });
+        let Some(v) = all.get(blob_index as usize) else { return &[] };
+        let at = |off| v.partition_point(|b| b.fetch_offset < off);
+        &v[at(from)..at(to.max(from))]
     }
 
     pub fn missing_blob_metas(&self) -> Vec<(usize, BlobDesc)> {
@@ -769,47 +839,7 @@ impl RafsImage {
                 .ok_or_else(|| format!("blob index {blob_index} out of bounds"))?;
             let meta = self.blob_metas.get(blob_index as usize).and_then(|o| o.as_ref())
                 .ok_or_else(|| format!("blob.meta not loaded for blob {blob_index}"))?;
-            if ci_index >= meta.chunk_count {
-                return Err(format!("chunk info index {ci_index} >= {}", meta.chunk_count));
-            }
-            let ci_off = (ci_index as usize) * BLOB_CHUNK_V2_SIZE;
-            let (uncomp_info, comp_info, data) = (
-                le_u64(&meta.uncompressed, ci_off),
-                le_u64(&meta.uncompressed, ci_off + 8),
-                le_u64(&meta.uncompressed, ci_off + 16),
-            );
-            let flags = uncomp_info & (0xff << 56);
-            if flags & (CHUNK_V2_FLAG_ZRAN | CHUNK_V2_FLAG_ENCRYPTED) != 0 {
-                return Err(format!("unsupported chunk flags {flags:#x}"));
-            }
-            let chunk_uncomp_size = (((uncomp_info >> 32) & 0xff_ffff) as usize) + 1;
-            let comp_off = comp_info & 0xff_ffff_ffff;
-            let comp_size = ((comp_info >> 40) & 0xff_ffff) as u32;
-
-            let (fetch_size, batch_off, uncomp_chunk_len, compressed) = if (flags & CHUNK_V2_FLAG_BATCH) != 0 {
-                if !meta.has_batch {
-                    return Err("batch chunk encountered without BATCH feature".into());
-                }
-                let batch_idx = (data >> 32) as u32;
-                let off_in_batch = (data & 0xffff_ffff) as usize;
-                if batch_idx >= meta.batch_count {
-                    return Err(format!("batch index {batch_idx} >= {}", meta.batch_count));
-                }
-                let boff = meta.batch_offset + (batch_idx as usize) * BATCH_CTX_SIZE;
-                let (b_comp_sz, b_uncomp_sz) = (
-                    le_u32(&meta.uncompressed, boff),
-                    le_u32(&meta.uncompressed, boff + 4) as usize,
-                );
-                if off_in_batch.checked_add(chunk_uncomp_size).is_none_or(|e| e > b_uncomp_sz) {
-                    return Err("batch chunk offset exceeds uncompressed_batch_size".into());
-                }
-                if b_uncomp_sz > MAX_CHUNK_UNCOMP_BYTES {
-                    return Err(format!("batch chunk size {b_uncomp_sz} exceeds cap {MAX_CHUNK_UNCOMP_BYTES}"));
-                }
-                (b_comp_sz, off_in_batch, b_uncomp_sz, (b_comp_sz as usize) != b_uncomp_sz)
-            } else {
-                (comp_size, 0, chunk_uncomp_size, (flags & CHUNK_V2_FLAG_COMPRESSED) != 0)
-            };
+            let (block, batch_off, chunk_uncomp_size) = meta.block_of(blob_index, ci_index, blob.comp_algo)?;
 
             let chunk_start = (cidx as u64) * chunk_size;
             let chunk_end = chunk_start.saturating_add(chunk_uncomp_size as u64);
@@ -819,14 +849,7 @@ impl RafsImage {
                 return Err(format!("invalid chunk span on nid {nid} chunk {cidx}: seg_end {seg_end} < seg_start {seg_start}"));
             }
             plans.push(ChunkPlan {
-                block: BlockRef {
-                    blob_index,
-                    fetch_offset: comp_off,
-                    fetch_size,
-                    uncomp_chunk_len,
-                    comp_algo: blob.comp_algo,
-                    compressed,
-                },
+                block,
                 slice_off: batch_off.checked_add((seg_start - chunk_start) as usize)
                     .ok_or_else(|| "slice_off overflow".to_string())?,
                 slice_len: (seg_end - seg_start) as usize,
