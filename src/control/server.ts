@@ -2302,6 +2302,7 @@ export const serve = (options: ServeOptions) => {
   const runQueue = () => runs ??= profileRuns({
     path: runsPath,
     state: (name) => now.profiles.get(name)?.state,
+    profiles: () => [...now.profiles.keys()],
     webhookFile: process.env.SBX_RUN_WEBHOOKS_FILE,
     say,
     resolve: async (name, identity) => {

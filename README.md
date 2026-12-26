@@ -305,6 +305,19 @@ A profile has one network, switched on by its section: how people reach its sand
     loopback. It ends and comes back with the sandbox like the forwarder, reconnects by itself
     after your machine was offline, and neither can take the other down.
 
+  **From far away**, most of a short command's time is making its connection. With `[ssh]
+  reuse_connections = true`, later `ssh`, `rsync` and `git` commands to `sbx-<name>` go over the
+  first one's connection, which stays for a minute after the last (OpenSSH's `ControlMaster`; not on
+  Windows, nor for `sbx-<name>.nowake`). `scp` uses one that is there, but never opens it. It takes effect at the next `sbx up`; sbx ends the connection
+  when it puts the sandbox to sleep, removes it or makes it anew, and an idle one does not keep a
+  sandbox awake. It is off by default, because ssh then behaves differently:
+  - A forward (`ssh -L`) belongs to the shared connection and stays after its command ends: the same
+    local port may then still lead to the earlier app. `ssh -S none -L ...` has a connection of its own.
+  - `ssh -A` finds no agent when the first command had none; `-S none` helps here too.
+  - When a connection can't be made, ssh ends with 255 and doesn't print sbx's reason (`sbx up NAME` does).
+  - After your network changed, or your laptop slept, the next command can wait up to 40 seconds.
+  - For up to a minute more you count as connected, which [co-authors](#co-authors) goes by.
+
   What the sandbox itself runs (its agents, T3, Rex and their panes) is shared by everyone who joins it.
 
 ## In a repo: one sandbox definition for everyone
@@ -1037,7 +1050,7 @@ starts a new one from the latest snapshot.
 | `sbx login [URL] [--token-stdin] [--setup-code-stdin] [--no-open]`, `sbx logout [URL]`, `sbx whoami [URL]` | sign in to a profile's [control plane](#a-control-plane), forget the sign-in, say who it takes you to be |
 | `sbx serve [--host H] [--port N] [--telemetry-db URL] [--sessions-db URL] [--board-dir DIR]` | sbx's commands and agent board over HTTP: for programs on this machine, as a team's [control plane](#a-control-plane), and for [sandboxes' own sbx](#the-sandboxs-own-sbx) |
 | `sbx board status\|channels\|read\|post\|reply\|tasks\|actors\|grants\|inbox [--json]` | read, post, scope channels to member sandboxes, and follow channels/inboxes on the profile's cross-agent message board (`[board] enabled = true`) |
-| `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
+| `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override), and while the provider can't say whether it runs (`--forget` takes it off the list anyway, and leaves what runs there); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo, and which provider it is on once a profile has several. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
@@ -1398,6 +1411,8 @@ The command reads a private JSON file, never an argument or a tag. `SBX_RUN_ID` 
 the job. The sandbox's ordinary start command is skipped. The controller keeps only the named
 UTF-8 files (96 KiB total) after success, discards the input at completion and removes the sandbox.
 An interrupted job fails without replay when the controller restarts. It retries cleanup.
+A profile with shared state (`[state]`) also has a copy of each run there, `run/<profile>/<id>`,
+which goes when the run does, after `retention_days`: it is not a lasting record.
 The profile's permissions apply to its jobs. Disable unnecessary plugins, credentials and
 network access. Treat the submitted data and the returned files as untrusted.
 

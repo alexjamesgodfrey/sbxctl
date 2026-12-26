@@ -53,6 +53,8 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 const RUN_TAG = "schedule"
 /** What git itself allows at least: nothing that reads as an option, no blanks. */
 const BRANCH_RE = /^[^-\s][^\s]*$/
+/** How long `sbx ls` waits for the provider to say whether one sandbox runs. */
+const LOOK_SECONDS = 60
 /** Maximum time a booting sandbox gets to reach "ready" before boot is considered failed / stuck. */
 export const BOOT_DEADLINE_SECONDS = 600
 
@@ -2133,14 +2135,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         say(`${name} asleep (snapshot ${snapshot}, ${Math.round((Date.now() - t0) / 1000)}s${detail ? `: ${detail}` : ""})`)
       })
 
-    const rm = (name: string, options: { keepSnapshot?: boolean; force?: boolean; tree?: boolean } = {}): Effect.Effect<void, SbxError> =>
+    const rm = (name: string, options: { keepSnapshot?: boolean; force?: boolean; forget?: boolean; tree?: boolean } = {}): Effect.Effect<void, SbxError> =>
       options.tree
         ? rmTree(name, options).pipe(Effect.asVoid)
         : control
           ? Effect.gen(function* () {
               // As this machine has it now: what it set up for the sandbox goes once the sandbox has.
               const sandbox = yield* need(name)
-              const { exit } = yield* ask(["rm", name, ...(options.force ? ["--force"] : []), ...(options.keepSnapshot ? ["--keep-snapshot"] : [])])
+              const { exit } = yield* ask(["rm", name, ...(options.force ? ["--force"] : []), ...(options.forget ? ["--forget"] : []), ...(options.keepSnapshot ? ["--keep-snapshot"] : [])])
               if (exit !== 0) return yield* fail(`${profile.name}'s control plane did not remove ${name}: what it said is above`)
               yield* eachSoft("cleaning up", (p) => (p.removed ? lift(p.id, () => p.removed!(wctx(p, sandbox))) : undefined))
               store.delete(name)
@@ -2181,14 +2183,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const rmTree = (
       name: string,
-      options: { keepSnapshot?: boolean; force?: boolean; elsewhere?: (sandbox: string, provider: string) => Effect.Effect<unknown, SbxError> } = {},
+      options: { keepSnapshot?: boolean; force?: boolean; forget?: boolean; elsewhere?: (sandbox: string, provider: string) => Effect.Effect<unknown, SbxError> } = {},
     ): Effect.Effect<ReadonlyArray<string>, SbxError> =>
       control
         ? Effect.gen(function* () {
             const target = yield* need(name)
             yield* sync
             const nodes = collectTreePostOrder(target.name)
-            const { exit } = yield* ask(["rm", name, "--tree", ...(options.force ? ["--force"] : []), ...(options.keepSnapshot ? ["--keep-snapshot"] : [])])
+            const { exit } = yield* ask(["rm", name, "--tree", ...(options.force ? ["--force"] : []), ...(options.forget ? ["--forget"] : []), ...(options.keepSnapshot ? ["--keep-snapshot"] : [])])
             if (exit !== 0) return yield* fail(`${profile.name}'s control plane did not remove ${name}: what it said is above`)
             for (const s of nodes) {
               yield* eachSoft("cleaning up", (p) => (p.removed ? lift(p.id, () => p.removed!(wctx(p, s))) : undefined))
@@ -2353,12 +2355,21 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         )
       })
 
-    const removing = (name: string, options: { keepSnapshot?: boolean; force?: boolean }) =>
+    const removing = (name: string, options: { keepSnapshot?: boolean; force?: boolean; forget?: boolean }) =>
       Effect.gen(function* () {
         const denied = sandboxCallerCanManage(name)
         if (denied) return yield* fail(denied)
         let sandbox = yield* need(name)
-        const instance = yield* running(sandbox)
+        // While the provider can't say whether it runs, only `--forget` takes it off the list: for
+        // someone whose account there is gone. Not `--force`, which is also what clean-ups that
+        // nobody watches say: one "too many requests" would leave a sandbox running unknown to all.
+        const instance = yield* running(sandbox).pipe(
+          Effect.catch((e) => {
+            if (!options.forget) return Effect.fail(fail(`${e.message}. ${name} is not removed, since it may still run: try again once ${provider.description} answers (\`sbx rm --force --forget ${name}\` takes it off the list anyway, and what runs there stays)`))
+            say(`warning: ${e.message}. ${name} is forgotten all the same: what is left of it at ${provider.description} (${sandbox.instanceId}) is yours to remove there`)
+            return Effect.succeed(null)
+          }),
+        )
         // An instance that stopped by itself may have left a snapshot: know about it, to delete it too.
         if (!instance) sandbox = yield* settle(sandbox, 60).pipe(Effect.catch((e) => Effect.sync(() => (say(`warning: ${e.message}`), sandbox))))
         const part = partOf(sandbox)
@@ -2988,6 +2999,23 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
 
     /**
+     * The ones of these that a look doesn't find running, without their locks: held for as long as
+     * looking at all of them takes, those would keep others from their sandboxes. Nothing is decided
+     * here: `check` looks at these again, with the lock. One there is no answer about is left out.
+     */
+    const notSeenRunning = (awake: ReadonlyArray<Sandbox>): Effect.Effect<ReadonlyArray<Sandbox>> =>
+      Effect.filter(
+        awake,
+        (sandbox) =>
+          running(sandbox).pipe(
+            Effect.timeoutOrElse({ duration: `${LOOK_SECONDS} seconds`, orElse: () => Effect.fail(fail(`${provider.description} did not answer within ${LOOK_SECONDS}s`)) }),
+            Effect.map((instance) => !instance),
+            Effect.catch((e) => Effect.sync(() => (say(`${sandbox.name}: ${e.message}`), false))),
+          ),
+        { concurrency: 8 },
+      )
+
+    /**
      * For the profile's sandboxes recorded as awake: record the ones whose instance has stopped
      * (put itself to sleep, reached the lifetime limit, crashed) as asleep. One whose snapshot is
      * still being written stays awake until the next look.
@@ -3002,7 +3030,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))
       if (!awake.length) return
       const liveIds = provider.listRunning ? yield* provider.listRunning.pipe(Effect.catch(() => Effect.succeed(null))) : null
-      const missing = liveIds ? awake.filter((s) => !s.instanceId || !liveIds.has(s.instanceId)) : awake
+      const missing = liveIds ? awake.filter((s) => !s.instanceId || !liveIds.has(s.instanceId)) : yield* notSeenRunning(awake)
       if (!missing.length) return
       yield* Effect.forEach(
         missing,
@@ -3347,7 +3375,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           return { sandbox, reaped: false }
         }
         const stuckId = sandbox.instanceId
-        const inst = yield* running(sandbox).pipe(Effect.catch(() => Effect.succeed(null)))
+        const looked = yield* running(sandbox).pipe(Effect.result)
+        // No answer: it may still run, and would be recorded as asleep. The next look decides.
+        if (looked._tag === "Failure") return { sandbox, reaped: false }
+        const inst = looked.success
         if (inst) {
           yield* Effect.ignore(sandbox.snapshotId === null ? (inst.destroy ?? inst.terminate) : inst.terminate)
         }
@@ -3436,9 +3467,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 // Said to everyone before the wake, which takes a while and may fail.
                 yield* sharing.flush(name)
                 const checked = yield* reapStuckBoot(sandbox, now, { recordError: false, requireScheduledOrUnattended: false })
-                if (yield* running(checked.sandbox)) return { sandbox: name, outcome: "awake" } satisfies WakeOutcome
-                const woke = yield* waking(name, { open: false, pair: false, unattended: true }).pipe(Effect.result)
-                if (woke._tag === "Success") return { sandbox: name, outcome: "woken" } satisfies WakeOutcome
+                // A provider that can't say whether it runs is a wake that failed, and is noted like one.
+                const woke = yield* running(checked.sandbox).pipe(
+                  Effect.flatMap((up) => (up ? Effect.succeed("awake" as const) : waking(name, { open: false, pair: false, unattended: true }).pipe(Effect.as("woken" as const)))),
+                  Effect.result,
+                )
+                if (woke._tag === "Success") return { sandbox: name, outcome: woke.success } satisfies WakeOutcome
                 const error = woke.failure.message.split("\n")[0]!.slice(0, 400)
                 if (after) notes(name).set({ wake: { ...after, error } })
                 return { sandbox: name, outcome: "failed", error } satisfies WakeOutcome

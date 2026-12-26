@@ -1381,7 +1381,7 @@ What the engine expects of each part, with how the Docker provider does it:
 | a name still in use | Fail with `NameInUse`. A wake right after a sleep can come before the previous instance has gone; the engine retries every 3 seconds for 2 minutes. | A running container of that name is `NameInUse`; a stopped leftover is removed |
 | what it can't honour | Fail with an `SbxError`, don't ignore it. | Refuses a spec with egress rules or sidecars |
 | `exec` | `bash -c` as root, with `stdin` and a timeout. A non-zero exit is a result, not a failure. The engine uploads each boot's files through `exec("bash -s", { stdin })`, so stdin must work. | `docker exec -i` |
-| `alive`, `find(id)` | Whether it still runs. `find` resolves to `null` for one that doesn't: that is how the engine notices an instance that stopped by itself. | `docker inspect` |
+| `alive`, `find(id)` | Whether it still runs. `find` resolves to `null` for one that doesn't: that is how the engine notices an instance that stopped by itself. Fail when you can't tell (no connection, "too many requests"): `null` is never a guess. | `docker inspect`, where only "no such object" means gone |
 | `snapshot` | The whole filesystem, kept until `deleteSnapshot`. A sandbox's installs, repos and device identities live there. | `docker commit`, plus a tag so `docker image prune` leaves it alone |
 | `terminate` | Stop it and free the name. | `docker rm -f` |
 | `buildImage(spec)` (optional) | With the capability `images`: build an image now, start nothing from it, and return what you call it. Two promises go with it. A spec may then name such an image, or a snapshot your `snapshot` returned, as `spec.prebuilt`: start from that in place of `spec.base`, with the steps on top. And any number of sandboxes can be started from one, which stays as it was. Where a snapshot is one sandbox's own VM (exe.dev), leave both out. | The same build as for `create`; a commit is named by its tag |
@@ -1498,7 +1498,7 @@ export const ourStore = (options: { url: string; token: string }): StateProvider
     description: `our store at ${options.url}`,
     list: (prefix) => call({ op: "list", prefix }),        // [{ key, value }]
     get: (key) => call({ op: "get", key }),                // the value, or null
-    put: (key, value, opts) => call({ op: "put", key, value, ifAbsent: opts?.ifAbsent ?? false }), // whether it wrote
+    put: (key, value, opts) => call({ op: "put", key, value, ...opts }), // ifAbsent, ifValueEquals; whether it wrote
     delete: (key) => call({ op: "delete", key }),
     setup: async () => ({ made: false, said: "the service makes its table itself" }),
   }
@@ -1513,6 +1513,13 @@ Things to know:
   And `put` with `ifAbsent` writes only when the key isn't there, at once for everyone, and says whether
   it wrote. sbxctl's locks, which serve two people who wake one sandbox one after the other, are made of
   that. Workers KV, S3 without conditional writes, and anything eventually consistent are not enough.
+- **`put` with `ifValueEquals` writes only when the key holds exactly that text**, at once for everyone, and
+  says whether it wrote; a key that isn't there is not written. `sbx ls` writes entries nobody touched for
+  two days again, at most 32 each time and 8 at once, each only if it is still what was read. A store that passes the
+  condition over still works, but such a write can then undo what a teammate did in that moment: bring back
+  a sandbox they removed, or put one they woke back to asleep. Give values back as they were written,
+  character for character: one that was parsed and written out anew (a `jsonb` column) never matches, and
+  its entry is not renewed.
 - **Keys and values are short texts**: `sandbox/<name>`, `lock/<name>` and `gone/<name>`, each a JSON
   document of a few kilobytes. `list("")` is every key; `list("sandbox/")` the ones that start so.
 - **Throw an `Error` whose message says what is wrong and what to do.** It is shown with `description` in

@@ -39,6 +39,13 @@ const behaves = async (state: StateProvider) => {
   await state.delete("lock/never-there")
   expect(await state.get("lock/api")).toBeNull()
   expect(await state.put("lock/api", "bob", { ifAbsent: true })).toBe(true)
+  // Compare and swap: only over exactly what was read, and never where nothing is.
+  expect(await state.put("sandbox/api", '{"rev":3}', { ifValueEquals: '{"rev":1}' })).toBe(false)
+  expect(await state.put("sandbox/api", '{"rev":2,"at":1}', { ifValueEquals: '{"rev":2}' })).toBe(true)
+  expect(await state.get("sandbox/api")).toBe('{"rev":2,"at":1}')
+  await state.put("sandbox/api", '{"rev":2}')
+  expect(await state.put("sandbox/never-there", "x", { ifValueEquals: "x" })).toBe(false)
+  expect(await state.get("sandbox/never-there")).toBeNull()
 }
 
 // ---------------------------------------------------------------- AWS: a DynamoDB table
@@ -69,6 +76,7 @@ const fakeDynamo = (options: { pageSize?: number } = {}) => {
       }
       case "PutItem":
         if (body.ConditionExpression === "attribute_not_exists(k)" && table.has(body.Item.k.S)) return fail("ConditionalCheckFailedException", "The conditional request failed")
+        if (body.ConditionExpression === "v = :expected" && table.get(body.Item.k.S) !== body.ExpressionAttributeValues[":expected"].S) return fail("ConditionalCheckFailedException", "The conditional request failed")
         table.set(body.Item.k.S, body.Item.v.S)
         return answer(200, {})
       case "DeleteItem":

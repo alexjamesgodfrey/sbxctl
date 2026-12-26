@@ -158,6 +158,17 @@ const NAME_HELD_MS = 15_000
  * stopping or gone. Such a command never ran. */
 const NEVER_RAN = new Set([9, 5])
 
+/** gRPC's codes that are about the call and not about the instance asked after: CANCELLED, UNKNOWN,
+ * DEADLINE_EXCEEDED, PERMISSION_DENIED, RESOURCE_EXHAUSTED ("too many requests"), INTERNAL,
+ * UNAVAILABLE and UNAUTHENTICATED. */
+const NO_ANSWER = new Set([1, 2, 4, 7, 8, 13, 14, 16])
+/** Whether Modal's refusal says that it has no such instance running. */
+const saysGone = (cause: unknown) => {
+  if (modalSdk && (cause instanceof modalSdk.NotFoundError || cause instanceof modalSdk.InvalidError)) return true
+  const code = (cause as { code?: unknown } | null)?.code
+  return typeof code === "number" && !NO_ANSWER.has(code)
+}
+
 /** How many built images' ids are kept: a few profiles' last ones. */
 const KEPT_IMAGES = 64
 
@@ -670,7 +681,9 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               return wrap(sb)
             },
             catch: (cause) => (resetOnAuthError(cause), cause),
-          }).pipe(Effect.catch(() => Effect.succeed(null))),
+          }).pipe(
+            Effect.catch((cause) => (saysGone(cause) ? Effect.succeed(null) : Effect.fail(new SbxError({ message: `Modal find: ${message(cause)}`, cause })))),
+          ),
 
         // On an instance whose connection is open: whether it still runs is what the command says.
         directExec: (id, command, opts) =>
