@@ -2,7 +2,7 @@
  * What the S3 knowledge store does by itself (reads one key before anything is listed, writes one), and that
  * everything it is not sure of goes to the `aws` CLI. The CLI's own way is in sessions.test.ts.
  */
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, setSystemTime, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
@@ -132,6 +132,21 @@ describe("whatever is unexpected goes to the aws CLI, for the rest of the comman
       expect(writing.aws.filter((one) => one === "cp").length).toBe(2)
       expect(writing.asked.length).toBe(what === "busy for long" ? 2 : 1)
     })
+
+  test("but not for good: a control plane keeps its store for weeks", async () => {
+    const s3 = world({}, (nth) => (nth === 1 ? refuses(403, "AccessDenied") : undefined))
+    const store = s3.store()
+    try {
+      await store.put(KEY, "one")
+      await store.put(KEY, "two")
+      expect([s3.asked.length, s3.aws.filter((one) => one === "cp").length]).toEqual([1, 2])
+      setSystemTime(new Date(Date.now() + 5 * 60_000 + 1))
+      await store.put(KEY, "three")
+      expect([s3.asked.length, s3.aws.filter((one) => one === "cp").length]).toEqual([2, 2])
+    } finally {
+      setSystemTime()
+    }
+  })
 
   test("encrypted with a key of KMS, or put in parts, the ETag is no checksum, and the body is taken", async () => {
     const answers: Array<Record<string, string>> = [{ etag: `"${md5("else")}"`, "x-amz-server-side-encryption": "aws:kms" }, { etag: `"${md5("else")}-3"` }]
