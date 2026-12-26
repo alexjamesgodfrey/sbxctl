@@ -116,6 +116,27 @@ describe("a way in for a provider whose tokens lead to its own proxy", () => {
     })
   })
 
+  test("the internal command that makes one says who asked too, whatever name was sent, to its end and streamed", async () => {
+    for (const path of ["/v1/call", "/v1/run"]) {
+      const w = world()
+      await w.served(async (at) => {
+        const send = async (who: string, argv: string[], stdin: string) =>
+          (await fetch(`${at}${path}`, { method: "POST", headers: { authorization: `Bearer ${who}`, "content-type": "application/json" }, body: JSON.stringify({ profile: "team", argv, stdin }) })).text()
+        const asked = (metadata: unknown) => JSON.stringify({ id: "i-api", action: "connect", port: 2222, metadata })
+        await send("bo", ["_instance"], asked('{"user":"ada","from":"laptop"}'))
+        await send("bo", ["--provider", "fake", "_instance"], asked('{"user":"ada"}'))
+        await send("bo", ["--provider=fake", "_instance"], asked("not JSON"))
+        // Two of a name: the last one counts, here and where it is read.
+        await send("bo", ["_instance"], '{"id":"i-api","action":"exec","port":2222,"metadata":"{}","action":"connect","metadata":"{\\"user\\":\\"ada\\"}"}')
+        expect(w.tokens.map((one) => one.metadata)).toEqual([{ user: "bo", from: "laptop" }, { user: "bo" }, { user: "bo" }, { user: "bo" }])
+        // What is no connection goes on as it was sent.
+        expect(await send("bo", ["_instance"], JSON.stringify({ id: "i-api", action: "alive" }))).toContain("alive")
+        expect(await send("bo", ["_instance"], "not JSON")).toContain("reads a JSON request")
+        expect(w.tokens).toHaveLength(4)
+      })
+    }
+  })
+
   test("someone who may not see the sandbox gets none", async () => {
     const w = world()
     await w.served(async (_at, connect) => {

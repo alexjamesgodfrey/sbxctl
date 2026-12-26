@@ -1332,12 +1332,35 @@ export const serve = (options: ServeOptions) => {
     if (who.identity && !theirs.remote) throw new Refused(400, `\`sbx ${theirs.name}\` is about the machine it is typed on, so this control plane does not run it: run it there`)
   }
 
+  /** Who connects is this process's to say: what the sandbox hears of it, a client can't make up. Of what it sent, only where from is kept. */
+  const connectingAs = (who: Caller, sent: unknown): string => {
+    let from = ""
+    try {
+      from = String((JSON.parse(String(sent ?? "{}")) as { from?: unknown }).from ?? "").slice(0, 100)
+    } catch {
+      from = ""
+    }
+    return JSON.stringify({ user: account(who.identity?.person ?? me()), ...(from ? { from } : {}) })
+  }
+  /** What a client's command reads on stdin: as it was sent, but for who connects (`_instance`, "connect"), which is said here as for /v1/connect. */
+  const stdinFrom = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined): string | undefined => {
+    if (stdin === undefined || wordsOf(argv)[0] !== "_instance") return stdin
+    let request: { action?: unknown; metadata?: unknown } | null
+    try {
+      request = JSON.parse(stdin) as typeof request
+    } catch {
+      return stdin
+    }
+    return request?.action === "connect" ? JSON.stringify({ ...request, metadata: connectingAs(who, request.metadata) }) : stdin
+  }
+
   /**
    * One command, answered as it runs: a line of JSON for each piece it prints, and one for how it
    * ended. `more`: what the command is told besides who asked (a sandbox's own call, as itself).
    */
-  const run = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, signal: AbortSignal, more: Record<string, string> = {}): Response => {
+  const run = (who: Caller, argv: ReadonlyArray<string>, sent: string | undefined, signal: AbortSignal, more: Record<string, string> = {}): Response => {
     takes(who, argv)
+    const stdin = stdinFrom(who, argv, sent)
     const alone = finishesAlone(argv)
     const encoder = new TextEncoder()
     // The end of what it says on stderr: whether it may have written is said there.
@@ -1463,7 +1486,7 @@ export const serve = (options: ServeOptions) => {
   const finish = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, opts?: CompleteOpts) => {
     takes(who, argv)
     const effOpts = typeof opts === "function" ? opts : opts?.signal && finishesAlone(argv) ? { ...(opts.progress ? { progress: opts.progress } : {}) } : opts
-    const done = await complete(who, argv, stdin, {}, effOpts)
+    const done = await complete(who, argv, stdinFrom(who, argv, stdin), {}, effOpts)
     await settled(who, argv, done.exit, done.stderr)
     return done
   }
@@ -1549,14 +1572,7 @@ export const serve = (options: ServeOptions) => {
     if (!instance || !Number.isInteger(port) || port < 1 || port > 65535) throw new Refused(400, 'a way in is asked for with { "instance": ID, "port": N }')
     const provFlag = providerOf(who, body.provider)
     const requestedProvider = typeof body.provider === "string" && body.provider ? body.provider : undefined
-    // Who connects is this process's to say: what the sandbox hears of it, a client can't make up.
-    let from = ""
-    try {
-      from = String((JSON.parse(String(body.metadata ?? "{}")) as { from?: unknown }).from ?? "").slice(0, 100)
-    } catch {
-      from = ""
-    }
-    const metadata = JSON.stringify({ user: account(who.identity?.person ?? me()), ...(from ? { from } : {}) })
+    const metadata = connectingAs(who, body.metadata)
     if (inProcess) {
       const foundSandbox = await inProcess.findInstance(who, instance, requestedProvider).catch((cause) => {
         throw new Refused(404, text(cause))
