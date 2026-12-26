@@ -721,7 +721,6 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     }
   }
 
-  const sharedPorts = new Map<string, number>()
   const wrap = (
     vm: string,
     boot: string,
@@ -729,6 +728,9 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     /** What `create` left going on while the sandbox boots: `up` is over only once it is. */
     more: { readonly rest?: Promise<unknown>; readonly streamBoot?: ProviderInstance["streamBoot"] } = {},
   ): ProviderInstance => {
+    /** The port this one shared as the VM's own address. Not kept for longer than the instance is
+     * held: another sbx may share another port of the VM, and a token would then lead there. */
+    let sharedPort: number | undefined
     let sidecarsReady: Promise<void> | undefined
     const ensureSidecarsReady = () =>
       (sidecarsReady ??= (async () => {
@@ -770,9 +772,9 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
         attempt("connect token", async () => {
           // exe.dev's proxy carries ports 3000 to 9999 by number, and one other port as the VM's own address.
           const numbered = port >= 3000 && port <= 9999
-          if (!numbered && sharedPorts.get(vm) !== port) {
+          if (!numbered && sharedPort !== port) {
             await lobby(`share port ${q(vm)} ${port}`)
-            sharedPorts.set(vm, port)
+            sharedPort = port
           }
           let context: unknown = metadata
           try {
