@@ -605,7 +605,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         throw fail(`${path} is not valid TOML: ${text(cause).split("\n")[0]}`)
       }
       const current = typeof file.aws_profile === "string" && file.aws_profile ? file.aws_profile : null
-      const { awsProfiles } = await import("./core/new-profile.ts")
+      const { awsProfiles } = await import("./core/found.ts")
       const onThisMachine = awsProfiles()
       // A profile that names a sign-in of its own keeps it: say which, so that nobody wonders.
       const own = Object.entries(table(file.profiles)).flatMap(([profile, sections]) =>
@@ -2450,12 +2450,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "rm": {
-      const v = values({ force: { type: "boolean" }, "keep-snapshot": { type: "boolean" }, tree: { type: "boolean" }, json: { type: "boolean" } })
+      const v = values({ force: { type: "boolean" }, forget: { type: "boolean" }, "keep-snapshot": { type: "boolean" }, tree: { type: "boolean" }, json: { type: "boolean" } })
       if (!v.positionals.length) throw fail(`usage: ${prog} rm NAME [MORE...]`)
+      const options = { force: v.values.force ?? false, forget: v.values.forget ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false }
       if (v.values.tree) {
         if (v.positionals.length !== 1) throw fail(`usage: ${prog} rm NAME --tree`)
         const targetName = v.positionals[0]!
-        const options = { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false }
         // A child spawned on another of the profile's providers is removed by that provider's engine.
         const elsewhere = (sandbox: string, provider: string) =>
           Effect.tryPromise({ try: () => runEngine(profileName, (e) => e.rm(sandbox, options), provider), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) })
@@ -2469,7 +2469,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         throw fail(`no sandbox named ${missing.join(", ")}: nothing was removed (\`${prog} ls\` lists them)`)
       }
       const owners = v.positionals.map((n) => store.get(n)?.profile ?? profileName)
-      await quietly(v.values.json, () => engineEach(v.positionals, (e, n) => e.rm(n, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false })))
+      await quietly(v.values.json, () => engineEach(v.positionals, (e, n) => e.rm(n, options)))
       v.positionals.forEach((removed, i) => host?.onSandboxMutated?.(owners[i]!, removed))
       if (v.values.json) printJson({ removed: v.positionals })
       return 0
@@ -3906,7 +3906,7 @@ export const runCliArgv = async (argv: ReadonlyArray<string>, prog = "sbx", host
       return 2
     }
     if (command === "skill") return (await import("./skill/index.ts")).runSkill(rest, prog)
-    if (command === "version" || command === "--version") return (await import("./skill/index.ts")).runVersion(rest)
+    if (command === "version" || command === "--version") return (await import("./version.ts")).runVersion(rest)
     return await runCli({ ...parsed, command }, prog, help, host)
   } catch (error) {
     if (String((error as { code?: unknown })?.code).startsWith("ERR_PARSE_ARGS")) {
