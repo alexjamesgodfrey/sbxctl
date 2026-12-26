@@ -1609,9 +1609,9 @@ describe("pair, run, logs and finish", () => {
     ])
 
     await run(engine.sleep("api"))
-    expect(await refused(engine.pair("api"))).toBe("api is asleep; `sbx up api` first")
-    expect(await refused(engine.run("api", "true"))).toBe("api is asleep; `sbx up api` first")
-    expect(await refused(engine.logs("api", 10))).toBe("api is asleep; `sbx up api` first")
+    expect(await refused(engine.pair("api"))).toBe("api is asleep; `sbx up api` first (with --no-open it opens nothing here), and `sbx sleep api` when done")
+    expect(await refused(engine.run("api", "true"))).toBe("api is asleep; `sbx up api` first (with --no-open it opens nothing here), and `sbx sleep api` when done")
+    expect(await refused(engine.logs("api", 10))).toBe("api is asleep; `sbx up api` first (with --no-open it opens nothing here), and `sbx sleep api` when done")
     expect(await refused(engine.pair("ghost"))).toBe("no sandbox named ghost")
   })
 
@@ -1636,7 +1636,7 @@ describe("pair, run, logs and finish", () => {
     provider.exec = () => ({ stdout: "" })
     expect(await refused(engine.inspect("api"))).toBe("api: the sandbox did not answer the read")
     await run(engine.sleep("api"))
-    expect(await refused(engine.inspect("api"))).toBe("api is asleep; `sbx up api` first")
+    expect(await refused(engine.inspect("api"))).toBe("api is asleep; `sbx up api` first (with --no-open it opens nothing here), and `sbx sleep api` when done")
   })
 
   test("run passes the command's output and exit code through", async () => {

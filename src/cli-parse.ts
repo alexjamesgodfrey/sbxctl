@@ -8,6 +8,21 @@ export interface ParsedCliArgv {
   rest: string[]
 }
 
+/** The commands with an `ls` of their own: `sbx profile list` is `sbx profile ls`. */
+const LISTS = new Set(["profile", "preview", "plugin", "webhook", "team"])
+
+/** Another tool's word for a command that only reads or runs, taken as the command. One that removes is never guessed at. */
+const sameAs = (command: string | undefined, rest: string[]): string | undefined => {
+  if (command === "list") return "ls"
+  if (command === "exec") return "run"
+  if (command === "profiles") {
+    rest.unshift("ls")
+    return "profile"
+  }
+  if (command && LISTS.has(command) && rest[0] === "list") rest[0] = "ls"
+  return command
+}
+
 /** `-p/--profile` and `--provider` are accepted before or after the command, up to a `--`. */
 export const splitCliArgv = (argv: ReadonlyArray<string>): ParsedCliArgv => {
   const rest: string[] = []
@@ -25,7 +40,8 @@ export const splitCliArgv = (argv: ReadonlyArray<string>): ParsedCliArgv => {
     else if (arg.startsWith("--provider=")) provider = arg.slice("--provider=".length)
     else rest.push(arg)
   }
-  const [command, ...more] = rest
+  const [typed, ...more] = rest
+  const command = sameAs(typed, more)
   return { ...(profile ? { profile } : {}), ...(provider !== undefined ? { provider } : {}), ...(command ? { command } : {}), rest: more }
 }
 

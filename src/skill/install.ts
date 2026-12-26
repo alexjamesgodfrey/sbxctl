@@ -17,7 +17,7 @@ import { delimiter, join } from "node:path"
 
 export const SKILL_NAME = "sbxctl"
 /** Goes up when the stub's text changes, which is what makes an installed one "outdated". */
-export const STUB_VERSION = "3"
+export const STUB_VERSION = "4"
 const MARKER = "sbxctl-stub:"
 
 export const STUB = `---
@@ -29,8 +29,9 @@ metadata:
 <!-- Installed by "sbx skill setup". Remove it with "sbx skill remove". -->
 
 Run \`sbx skill show\` and follow the guide it prints. The guide comes from the installed sbxctl,
-so it describes the commands available in that version. \`sbx skill show config\` is the reference
-for the configuration.
+so it describes the commands available in that version. Run it by itself: read together with
+another command it is longer than a tool shows, and is cut off. \`sbx skill show config WORDS\` prints
+what the reference for the configuration says about something (\`sbx skill show config sleep\`).
 
 Where \`sbx\` is not on PATH, the command may be \`sbxctl\`, or a launcher in the repo: \`./sbx\`.
 When none is there, sbxctl is not installed: \`curl -fsSL https://sbxctl.dev/install | bash\`

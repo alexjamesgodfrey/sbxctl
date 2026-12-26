@@ -175,7 +175,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "welcome.prompt": "what each agent is sent on first boot",
   "welcome.threads": "a first T3 thread per agent, titled \"Hello from <agent>\" (off by default)",
   "welcome.starter": "built-in first-boot welcome layout starter: \"default\", \"editor-focus\", \"agent-shell\", \"agents-only\", \"multi-window\", \"workbench\" or \"clean-shell\" (`sbx welcome starters` lists them; yours)",
-  "welcome.script": "a custom first-boot welcome shell script (overrides welcome.starter and a repo's .sbxctl/welcome.sh; set cleanly from a file or stdin with `sbx welcome set`; yours)",
+  "welcome.script": "a custom first-boot welcome shell script (overrides welcome.starter and a repo's .sbxctl/welcome.sh; set cleanly from a file or stdin with `sbx welcome set`; yours). To add a pane of your own for a repo, set `repo.<repo>.panes` instead",
 
   "github.enabled": "GitHub access: a token added to requests outside the sandbox (`sbx secret github`)",
   "github.secret": "the provider secret holding the token",

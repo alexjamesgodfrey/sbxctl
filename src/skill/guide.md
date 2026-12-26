@@ -9,79 +9,74 @@ read or change its configuration.
 - **A profile** is a work context (provider: Modal, exe.dev, AWS Nitro, or local Docker; network: Tailscale or ssh; credentials and settings). Existing sandboxes use their recorded profile; new ones use `-p PROFILE` or the default.
 - **A provider** runs a profile's sandboxes. A sandbox stays on the provider it was made on (`provider` in `sbx ls --json`), so pass `--provider NAME` only when creating a new one.
 - **The broker host** is where `sbx` runs with config and credentials. Inside a sandbox, `/run/sbx/guest.json` exists and the smaller guest `sbx` manages that sandbox; read `sbx skill show commands`, "Inside a sandbox", before running commands there.
-- **A control plane** is an `sbx` that runs where a team's credentials are (`sbx serve`), for a
-  profile that names it (`control.url` in `sbx profile settings NAME --json`; its `provider` in
-  `sbx profile ls --json` then ends with "through https://..."). Their machine has none
-  of its credentials, only a sign-in to it (`sbx login`, the person's to run). The
-  commands are the same: the control plane makes, wakes and removes them as whoever is
-  signed in, and this machine keeps its half (ssh host entry, apps). What differs through one (no `sbx preview`; secrets and team settings an admin's):
-  `sbx skill show profiles`, "A profile that has a control plane".
+- **A control plane** is an `sbx` that runs where a team's credentials are, for a profile that names
+  it (its `provider` in `sbx profile ls --json` ends with "through https://..."). The commands are
+  the same; this machine has only a sign-in to it, which is the person's to make (rule 10). What
+  differs: `sbx skill show profiles`, "A profile that has a control plane".
 - **Credentials are never inside a sandbox.** Tokens are added to requests outside it. Do not copy
-  a token into a sandbox, a config file or a command line. The one login that is ever inside is
-  the person's own sign-in to Google Antigravity (`agy`), which they make there themselves and
-  only in a sandbox that is theirs alone: never start it, finish it or copy it for them
-  (`sbx skill show config`, "What stays with the person"). **A secret's value is never yours to
+  one into a sandbox, a config file or a command line. **A secret's value is never yours to
   handle**, even when the person pastes one: give them the command that keeps it (`sbx secret
-  github -p work`, the value on stdin from their own terminal) and let them run it.
+  github -p work`, `sbx secret set NAME -p work`), with the value on stdin from their own terminal.
+  The one login ever inside is their own sign-in to Google Antigravity (`agy`): never start it,
+  finish it or copy it for them.
 
 The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can carry a launcher,
 `./sbx`: use it when you are in that repo.
 
 ## Rules
 
-1. **Read with `--json`.** A result prints on stdout as one JSON document. Progress prints on
-   stderr as `sbx: ...` lines, so read stdout alone when you parse (`2>/dev/null`). Exit 0 is
-   success. Exit 1 is a failure, and the last stderr line says why and often what to run instead.
-   (`doctor`, `config check` and `skill setup` also exit 1 when what they report is not in order,
-   and still print the report.) Exit 2 is a command or an option that does not exist: an option
-   a command does not have is refused, not passed over. A command and each of its options are
-   separate words: `sbx ls --json`.
+1. **Read with `--json`, and never `2>&1` into a parser.** The result is one JSON document on
+   stdout; progress, warnings and the reason of a failure are `sbx: ...` lines on stderr. Exit 0 is
+   success. Exit 1 is a failure: the last stderr line says why and often what to run instead.
+   (`doctor` and `config check` also exit 1 when what they report is not in order.) Exit 2 is a
+   command or an option that does not exist. Do not guess either, or a field: `sbx COMMAND --help`
+   prints the options and the fields of its `--json`. The two read most:
+
+   ```sh
+   sbx ls --json | jq -r '.sandboxes[] | [.name, .profile, .status] | @tsv'
+   sbx profile settings work --json | jq -c '.sections[].entries[] | select(.from != "default") | [.setting, .value]'
+   ```
+
+   A pipe hides a failure: after `sbx ... | tail` the exit status is `tail`'s. When it matters
+   whether a command worked (`sbx run NAME -- npm test`), write its output to a file, look at
+   `$?`, then read the file.
 2. **Nothing prompts.** No command you run waits for an answer. A few are for a person at a
    terminal, and you never run them: `sbx tui` and `sbx config setup` (the commands below do what
    they do), `sbx login` (rule 10), and `sbx ssh NAME` without a command, which opens a shell;
    always give `sbx ssh` a command after `--`. Commands that take a secret read it from stdin.
 3. **Pass `--no-open` to `sbx up`, `sbx pair` and `sbx preview`** unless the person asked to have
-   the sandbox in their apps. Without it sbx opens a pairing prompt in T3 Code on the person's
-   machine, quits and relaunches Rex.app there, and, where `[codex_app]` is on, adds the sandbox
-   to the Codex desktop app, and where `[t3_link]` is on, links T3 Code there to it.
+   the sandbox in their apps. Without it sbx opens a pairing prompt in T3 Code on their machine,
+   and quits and relaunches Rex.app there.
 4. **An awake sandbox costs money.** When you wake a sandbox for a task and nobody else is using
    it, put it back to sleep when you are done. A sandbox also sleeps by itself when it is idle (30
    minutes by default).
 5. **Ask before `sbx rm`.** It deletes the sandbox and its snapshots, and nothing brings them
-   back. Uncommitted work in it is gone. Never add `--force` unless the person said to. `sbx rm`
-   also relaunches Rex.app on the person's machine when it is running.
+   back. Uncommitted work in it is gone. Never add `--force` unless the person said that word: "yes,
+   delete it" is not it. Without it `sbx rm` stops when a sandbox still has open threads, which is
+   for the person to hear. It also relaunches Rex.app on their machine when it is running.
 6. **Ask before `sbx trust`.** It lets a repo's config decide what runs with the person's
    credentials. That is the person's decision, never yours. When a command stops because a repo's
-   config is not trusted, say so and stop: do not get around it. (`SBX_REPO=off`, which the
-   message names, runs a command as if the repo had no config. That is for a task that has
-   nothing to do with the repo's own sandboxes, not a way to make one for it.)
-7. **In a shared profile the sandboxes are everyone's.** A profile is shared when it has a state
-   provider (`[state]`), the store its sandboxes are kept in for everyone; `sbx profile ls --json`
-   gives a shared one's `state`. `sbx ls --json` shows who made each sandbox (`owner`). Do not
-   sleep or remove someone else's sandbox unless asked. Add a profile's `[state]` when the person
-   asks for its sandboxes to be shared (`sbx skill show profiles`, "Share a profile's sandboxes"), and do not
-   change or remove one otherwise. `sbx state setup` makes a table or database in the team's
-   account: run it only when the person asks for that.
+   config is not trusted, say so and stop: no other profile, no `--repo` from another directory,
+   and not `SBX_REPO=off`, which runs a command as if the repo had no config and is only for a task
+   that has nothing to do with that repo.
+7. **In a shared profile the sandboxes are everyone's** (it has a `state` in `sbx profile ls --json`).
+   `owner` in `sbx ls --json` is who made one: do not sleep or remove someone else's unless asked.
+   Add, change or remove a profile's `[state]`, or run `sbx state setup`, only when the person asks
+   (`sbx skill show profiles`, "Share a profile's sandboxes").
 8. **A schedule or a webhook wakes a sandbox with nobody watching, and each wake is billed.** Make
    one (`sbx wake NAME --cron ...`, `sbx webhook add`) only when the person asks, and say what you
-   set. `sbx cron setup` and `sbx cron rm` change the team's cloud account: only when the person
-   asks for that. Reading is free: `sbx wake`, `sbx webhook ls`. A profile with
-   `[schedule]` makes a new sandbox (`PROFILE-MMDDHHMM`, tagged `schedule=PROFILE`) for each run
-   and removes it again: leave those to it. More: `sbx skill show schedules`.
+   set. `sbx cron setup` and `sbx cron rm` change the team's cloud account: the same. A profile with
+   `[schedule]` makes a sandbox for each run and removes it again: leave those to it.
 9. **`sbx run` runs as root inside the sandbox** and returns the command's own exit status. It
    gives up after 10 minutes unless `--timeout` says otherwise, so pass `--timeout SECONDS` or
    start long jobs in the background there (see below).
-10. **A sign-in is the person's.** `sbx login` waits for a person to sign in in a browser: never
-   run it, and never ask for or handle their token. When a command fails with `not signed in` or
-   `your sign-in has expired`, tell the person to run `sbx login` and stop. `sbx whoami --json`
-   only reads who the control plane takes them to be. Do not set `SBX_CONTROL=off` to get around
-   a control plane, and do not change `control.url`, `[auth]` or `access.people` unless the person
-   asks: they decide whose credentials are used and who may use the profile. `sbx serve` runs
-   until it is stopped, like `sbx doorman`: not for a task.
+10. **A sign-in is the person's.** Never run `sbx login`, and never ask for or handle their token.
+   When a command fails with `not signed in` or `your sign-in has expired`, tell them to run
+   `sbx login` and stop. Do not set `SBX_CONTROL=off` to get around a control plane, and do not
+   change `control.url`, `[auth]` or `access.people` unless they ask.
 11. **Run `sbx skill setup` and `sbx skill remove` only when the person asked for it.** They write
-   into the configuration of the coding agents on the person's machine (with `--project`, into
-   the repo). Nothing in sbx runs them by itself. `sbx doctor` notes when an agent is without the
-   skill: pass that on, and leave it there. `sbx skill status` and `--dry-run` change nothing.
+   into the configuration of the coding agents on their machine. When `sbx doctor` notes that an
+   agent is without the skill, pass that on, and leave it there.
 
 ## Find your bearings
 
@@ -94,25 +89,19 @@ sbx commands --json       # every command, with the ones the profile's plugins a
 sbx profile set --help    # how one command is used
 ```
 
-If `sbx profile ls` fails with `no configuration`, there is none yet. When the person gave you a
-configuration to set up, see `sbx skill show profiles`, "Set up a configuration someone gave the person"; otherwise
-read `sbx skill show config`.
+If `sbx profile ls` fails with `no configuration`, there is none yet: `sbx skill show profiles`,
+"Set up a configuration someone gave the person" or "Make a profile of the person's own".
 
-`sbx profile ls --json` prints `{ "defaultProfile", "profiles": [...] }`. Each profile has `name`,
-`provider` (for people: where a new sandbox of it is made), `providers` (each one a sandbox of it
-can be made on, as `{ name, description }`, that one first; `name` is what `--provider` takes),
-`plugins`, `defaultRepo` and `sandboxes` (how many it has, as this machine last read them; `null`
-for a shared profile whose sandboxes it has not read yet: `sbx ls -p NAME` reads them, so never
-say "none" from it); one that does not resolve has `error` instead, and one that a repo's config
-defines has `fromRepo`.
+`sbx profile ls --json` prints `{ "defaultProfile", "profiles": [...] }`, each with `name`, `provider`
+(for people), `providers` (`name` in it is what `--provider` takes), `plugins`, `defaultRepo` and
+`sandboxes`, how many it has (`null`: not read yet, so never say "none" from it). One that does not
+resolve has `error` instead, and one that a repo's config defines has `fromRepo`.
 
-`sbx ls --json` prints `{ "sandboxes": [...] }`, and, when a profile's sandboxes could not be
-read just now, `"unread": [{ profile, why }]`: what the list has of that profile is then only
-what this machine last saw, which may be nothing, so say `why` (for a control plane it is
-usually that the person has to run `sbx login`) and do not report the list as complete. Each sandbox has, among others, `name`, `profile`, `status`, `repo` (its main repo) and `repos` (the
-others next to it), `workdir`, `owner`, `provider` and `tags`; `sbx skill show commands`, "A
-sandbox as JSON", has every field. `sbx up --json` and `sbx sleep --json` print the same record
-as `sandbox`. `sbx ls --tag team=search --json` lists only the sandboxes with that tag.
+`sbx ls --json` prints `{ "sandboxes": [...] }`, each with, among others, `name`, `profile`, `status`,
+`repo` (its main repo) and `repos` (the others next to it), `workdir`, `owner`, `provider` and `tags`
+(`sbx skill show commands`, "A sandbox as JSON", has every field; `sbx up --json` and `sbx sleep
+--json` print the same record as `sandbox`). With `"unread": [{ profile, why }]` the list is not
+complete: say `why`, which for a control plane is usually that the person has to run `sbx login`.
 `status` is one of:
 
 | status | meaning | what you can do |
@@ -131,65 +120,50 @@ are current. `sbx ls --local --json` skips that and is instant.
 and dashes, 31 at most, unique across profiles. `--provider P` picks one of the profile's
 providers, and only for something that is not an existing sandbox (a new one, `plan`, `doctor`).
 
-Each command in a line. **`sbx skill show commands`** has every option of each and what its
-`--json` prints; `sbx COMMAND --help` prints how one is used.
+`sbx COMMAND --help` has a command's options and the fields of its `--json`; `sbx skill show commands
+WORDS` more about it.
 
 | sandboxes | |
 | --- | --- |
-| `sbx up NAME [--repo R]... [--branch B] [--clone full\|thin\|blobless] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--no-open]` | create it, or wake it ("Create a sandbox for a repo" below) |
-| `sbx sleep NAME` | snapshot it and stop it |
-| `sbx rm NAME [--tree]` | delete it for good (`--tree`: descendants first). Ask first (rule 5) |
-| `sbx spawn [PARENT] [--name N] [--prompt TEXT] [--tag KEY=VALUE] [--harness NAME]` | spawn a depth-bounded child sandbox from PARENT (or calling sandbox) |
-| `sbx children [PARENT]` | list direct child sandboxes spawned from PARENT |
-| `sbx ls [--tag KEY[=VALUE]]` | every sandbox of every profile |
-| `sbx inspect NAME`, `sbx activity NAME`, `sbx url NAME`, `sbx logs NAME` | boot state, usage/idle rule, URLs, and log tail |
-| `sbx run NAME [--cwd DIR] [--timeout SECONDS] -- COMMAND...` | run a command in it, as root |
-| `sbx plan NAME [--repo R]...` | what it would be made of. Creates nothing |
-| `sbx repos NAME [--add REPO[#BRANCH]]... [--rm REPO]...` | its repos next to the main one: read them, add one, take one away. Wakes nothing |
-| `sbx tag NAME [KEY=VALUE...] [--rm KEY]` | notes on it, as tags |
-| `sbx setup NAME` | run the setup scripts again |
-| `sbx welcome run NAME [--reset]` | upload and run the current welcome script on an awake sandbox (`--reset`: rebuild its Rex session) |
-| `sbx pair NAME` | add it to the person's apps again, when they ask |
-| `sbx t3-link ls`, `add NAME`, `rm NAME`; `sbx t3-link sandbox ls FROM`, `add FROM NAME`, `rm FROM NAME` | link person's T3 Code (`t3_link.enabled`) or sandbox FROM (`t3_link.sandboxes`; needs S3 Connect or tailnet). `sandbox add` only when asked |
-| `sbx snapshot NAME`, `sbx restore NAME [SNAPSHOT]` | snapshot it while it runs; roll it back |
-| `sbx resize NAME [--cpu N] [--memory M] [--reset]` | change its CPU or memory (stages, snapshots, sleeps and wakes) |
+| `sbx up NAME --no-open` | create it, or wake it (`--repo R`..., `--branch B`, `--tag KEY=VALUE`..., `--wait-setup`) |
+| `sbx sleep NAME`; `sbx rm NAME...` | snapshot and stop it; delete it for good: ask first (rule 5) |
+| `sbx ls`; `sbx inspect NAME`; `sbx activity NAME` | all of them; what runs in one; what is in use in it, and when it sleeps |
+| `sbx run NAME [--cwd DIR] -- COMMAND` | run a command in it, as root |
+| `sbx logs NAME`, `sbx url NAME`, `sbx plan NAME` | its logs; where it is reached; what it would be made of (creates nothing) |
+| `sbx repos NAME`, `sbx tag NAME` | its repos next to the main one; notes on it: read, add, take away. Wakes nothing |
+| `sbx snapshot NAME`, `sbx restore NAME`, `sbx resize NAME` | snapshot it while it runs; roll it back; change its CPU or memory |
+| `sbx spawn PARENT`, `sbx children PARENT` | a child sandbox of one; its children |
+| `sbx setup NAME`, `sbx welcome run NAME` | run its setup scripts, or its welcome script, again |
 | `sbx preview [BRANCH]`, `sbx preview ls`, `sbx preview rm NAME` | a sandbox for one branch, to look at the app |
 | `sbx wake NAME --cron "..."`, `sbx wake` | when it wakes by itself (`sbx skill show schedules`) |
-| `sbx webhook add NAME`, `sbx webhook change NAME`, `sbx webhook rm NAME`, `sbx webhook ls`, `sbx webhook test NAME`, `sbx webhook deliveries NAME` | wake it by a service's request (`sbx skill show webhooks`) |
+| `sbx webhook add NAME`, `sbx webhook change`, `sbx webhook rm`, `sbx webhook ls`, `sbx webhook test`, `sbx webhook deliveries` | wake it by a service's request (`sbx skill show webhooks`) |
+| `sbx pair NAME`, `sbx t3-link` | put it in the person's apps, link T3 Codes: only when they ask |
 
 | profiles and configuration | |
 | --- | --- |
 | `sbx profile ls`, `sbx profile show NAME`, `sbx profile settings NAME` | the profiles; one, resolved; its settings, each with what it is for |
 | `sbx profile set NAME SECTION.KEY VALUE`, `sbx profile unset NAME SECTION.KEY` | change one setting ("Change a setting" below) |
-| `sbx profile add NAME [--control]`, `sbx profile default NAME`, `sbx profile rename NAME NEW_NAME`, `sbx profile rm NAME`, `sbx profile history NAME` | make (`--control`: on the control plane), set default, rename (when asked), remove, history (`sbx skill show profiles`) |
-| `sbx plugin add SOURCE`, `sbx plugin ls`, `sbx plugin update`, `sbx plugin rm NAME` | external plugins; add/update runs host code: only when asked |
-| `sbx welcome starters`, `sbx welcome show [STARTER]`, `sbx welcome set`, `sbx welcome unset` | welcome starters; show, set (`--starter`, `--file`, `--stdin`) or clear the script |
-| `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | check; paths; import (`sbx skill show profiles`); AWS profile |
+| `sbx profile add NAME`, `sbx profile default`, `sbx profile rename`, `sbx profile rm`, `sbx profile history` | make one, and the rest (`sbx skill show profiles`) |
+| `sbx config check`, `sbx config path`, `sbx config import FILE`, `sbx config aws-profile [NAME]` | is it in order; where it is; add someone's; the AWS sign-in |
 | `sbx doctor` | is the profile ready: credentials, and what each plugin needs |
-| `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME`, `sbx secret migrate` | a secret of the person's own, for sandboxes (`sbx skill show profiles`) |
+| `sbx secret set NAME`, `sbx secret has NAME`, `sbx secret rm NAME`, `sbx secret migrate` | a secret of the person's own. `has` is yours to run, the others theirs |
+| `sbx plugin ls`, `sbx plugin add SOURCE`, `sbx plugin update`, `sbx plugin rm NAME` | external plugins, which run code on this machine: only when asked |
+| `sbx welcome starters`, `sbx welcome show`, `sbx welcome set`, `sbx welcome unset` | the script a new sandbox opens with. A pane for a repo is a setting: `repo.REPO` (below) |
 | `sbx team ls`, `sbx team add`, `sbx team change`, `sbx team rm`, `sbx team email add`, `sbx team email rm`, `sbx team merge`, `sbx team domain`, `sbx team settings`, `sbx team set`, `sbx team unset`, `sbx team history` | a control plane's people and settings: an admin's |
-| `sbx team recover` | on its machine: never yours |
-| `sbx state setup`, `sbx cron setup`, `sbx cron status`, `sbx cron rm` | a shared profile's setup in the team's account. Only `cron status` is yours unasked |
-| `sbx whoami`, `sbx login`, `sbx logout` | the sign-in to a control plane. `login` is the person's (rule 10) |
-| `sbx trust` | use a repo's own config. The person's decision, never yours (rule 6) |
+| `sbx whoami`; `sbx login`, `sbx logout`, `sbx team recover`, `sbx trust` | who a control plane takes them to be; the person's own, never yours (rules 6 and 10) |
+| `sbx cron status`; `sbx state setup`, `sbx cron setup`, `sbx cron rm` | a shared profile's setup in the team's account: only `status` is yours unasked |
 
-| for agents, and the rest | |
+| the rest | |
 | --- | --- |
-| `sbx commands`, `sbx version`, `sbx skill show [TOPIC]` | every command (with the plugins'); which sbxctl this is; this guide and its topics |
-| `sbx external` | external plugins' commands, run only as `sbx external NAME ...` |
-| `sbx skill status`, `sbx skill setup`, `sbx skill remove` | the skill in the person's coding agents. Only when asked (rule 11) |
-| `sbx bridge` | JSON-RPC over stdin and stdout, for programs. Not for a task |
-| `sbx tui`, `sbx config setup` | screens for a person. Never run them |
-| `sbx serve`, `sbx doorman` | servers that run until stopped. Not for a task |
-| `sbx completion SHELL`, `sbx completion setup`, `sbx completion remove` | shell tab completion (`zsh`/`bash`/`fish`/`pwsh`/`nu`/`elvish`); `setup`/`remove` only when asked |
-| `sbx update`, `sbx uninstall` | update or remove sbx itself. Only when the person asks |
+| `sbx commands`, `sbx version`, `sbx skill show [TOPIC]`, `sbx external` | every command, with the plugins'; which sbxctl; this guide; external plugins' commands |
+| `sbx skill status`; `sbx skill setup`, `sbx skill remove`, `sbx completion`, `sbx completion setup`, `sbx completion remove`, `sbx update`, `sbx uninstall` | on the person's machine: only `status` is yours unasked (rule 11) |
+| `sbx tui`, `sbx config setup`, `sbx serve`, `sbx doorman`, `sbx bridge` | screens for a person, and servers: never for a task |
 
 A profile's plugins add more, there only while the plugin is on (`pluginCommands` in `sbx commands
---json`): `sbx ssh NAME -- COMMAND`, `sbx secret github` and other credentials, `sbx github token`,
-`sbx sessions search QUERY` (what agents said in earlier sandboxes), `sbx runs ls`, `sbx board`,
-`sbx browse`, `sbx telemetry`, `sbx init`; and `sbx image bake` and `sbx reserve`, which cost
-money: the person's decision (`sbx skill show images`). Each is in `sbx skill show
-commands`.
+--json`): `sbx ssh NAME -- COMMAND`, `sbx secret github` and other credentials, `sbx sessions search
+QUERY` (what agents said in earlier sandboxes), `sbx runs ls`, `sbx board`, `sbx browse`, `sbx
+telemetry`, `sbx init`; and `sbx image bake` and `sbx reserve`, which cost money: the person's
+decision (`sbx skill show images`). One that is unknown may be another profile's: `-p PROFILE`.
 
 ## Common tasks
 
@@ -203,14 +177,13 @@ sbx run api --stdin -- 'cat > /tmp/data.json' < data.json  # forward stdin; stdo
 sbx sleep api --json                                       # when you woke it and are done
 ```
 
-Leave a sandbox as you found it: asleep again when you woke it, still awake when it was awake.
+Leave a sandbox as you found it: asleep again when you woke it, still awake when it was awake. To
+look into an asleep one, wake it (`sbx run` and `sbx inspect` refuse until then), look, and put it
+back: that is part of the question, not something to ask about first.
 
-`sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- CMD ARG...` with several words runs
-that program with those arguments, quoted as given. One quoted word is run by `bash -c`, so
-pipes, `&&` and `cd` work in it. Without `--cwd`, the command does not start in the repo: pass
-`--cwd` (or `cd` to the sandbox's `workdir` from `sbx ls --json`). Standard output streams as the
-command runs. `--timeout` replaces the default 10-minute limit, and `--stdin` passes standard input
-through to the command.
+One quoted word after `--` is run by `bash -c`, so pipes, `&&` and `cd` work in it; several words are
+a program and its arguments, quoted as given. **It does not start in the repo**: pass `--cwd` with
+the sandbox's `workdir`. `--timeout` replaces the 10-minute limit.
 
 For something longer than 10 minutes, start it detached and read its log later:
 
@@ -251,14 +224,11 @@ from the profile's `providers` (`sbx profile ls --json`): `sbx up web -p work --
 --json` says before the first sandbox there whether it would get that far.
 
 **In a repo that has a sandbox config of its own** (`.sbxctl/config.toml`), run `sbx` from inside
-the repo: the repo's profile is then the default, and `sbx up NAME --no-open` makes a sandbox of
-that profile with the repo cloned into it, without `-p` or `--repo`. `sbx profile ls --json`
-shows such a profile with `fromRepo`. While the config is not trusted on this machine,
-`sbx profile ls --json` has `untrusted` (the file) and every command but `ls`, `profile ls`,
-`config`, `commands`, `version` and `skill` stops and says so. Then it is the person's turn
-(rule 6).
+the repo: `sbx up NAME --no-open` then makes a sandbox of the repo's profile with the repo in it.
+While that config is not trusted on this machine (`untrusted` in `sbx profile ls --json`), commands
+stop and say so: then it is the person's turn (rule 6).
 
-**Slow or many new sandboxes**: `--clone thin` (`git.clone`) clones HEAD only; `sbx skill show images` says where the time goes, and what a prebuilt image, a cache or AWS room costs (the person's decision).
+**Slow or many new sandboxes**: `--clone thin` clones HEAD only; more in `sbx skill show images`.
 
 ### Several repos in one sandbox
 
@@ -280,19 +250,13 @@ repos: `sbx up dev1` wakes it with all of them.
 
 ```sh
 sbx repos dev1 --add acme/docs --json   # awake: cloned now (`cloned`); asleep: when it wakes
-sbx repos dev1 --rm api --json          # the repo, its URL or its directory name
+sbx repos dev1 --rm api --json          # no longer cloned or listed; its checkout stays in /work
 ```
 
-A repo taken away is no longer cloned or listed; its checkout stays in `/work` as it was, with
-whatever is in it. A repo added while the sandbox is awake is in T3 Code from its next boot. In
-the JSON, `own` is the sandbox's own repos (not the main one) and `repos` those and the
-profile's. Two repos in one directory (`acme/api`, `other/api`) are refused, for `up` and `--add`.
 A sandbox's main repo never changes.
 
-**One sandbox or all of them.** For one sandbox: `sbx up` or `sbx repos`. For every sandbox of a
-profile: `sandbox.repos` (`sbx profile set work sandbox.repos '["acme/api"]'`), when the person
-asks for that. A sandbox has its own repos first, then the profile's, which are not its to take
-away.
+For every sandbox of a profile, when the person asks for that: `sandbox.repos` (`sbx profile set
+work sandbox.repos '["acme/api"]'`).
 
 ### When `sbx up` fails
 
@@ -306,6 +270,9 @@ Look at its `status` in `sbx ls --json`. Do not make another under a new name.
   `sbx logs NAME`, then `sbx sleep NAME` and, once the cause is fixed, `sbx up NAME --no-open`;
   or tell the person, who may rather `sbx rm` it.
 
+Then say what failed, in the words of the `sbx:` line, that NAME is still there, and the one
+command that goes on from there.
+
 ### See what is going on in one
 
 ```sh
@@ -315,18 +282,11 @@ sbx logs api -n 200        # boot log (each step and how long it took), T3, netw
 sbx doctor -p work --json  # is the profile itself in order: findings with level ok | info | fix
 ```
 
-In `inspect`, a part is null when it was not there to read: `threads` null means T3 did not
-answer or the profile has none, `containers` null means the sandbox has no Docker. In
-`activity`, `sources` lists what counts as use, each `{ name, use }` with `use` either `"busy"`
-or the time it was last used; an empty list means nothing in it counts as use right now.
-`verdict` is the sleep rule applied to them: `state`, the `source` that decided it (`woke`:
-nothing has been used since it woke), `seconds` unused so far and `idleSeconds`, how long unused
-before it sleeps. While `state` is `idle` it sleeps in `idleSeconds - seconds` seconds unless
-something uses it. In `doctor`, a finding with level `fix` has a `fix` field saying what to run. Inside a sandbox, `/var/log/sbx-boot.log`,
-`/var/log/sbx-setup.log` and `/var/log/sbx-sleep.log` have the whole story.
-
-When a command says a sandbox `is asleep`, wake it with `sbx up NAME --no-open` and run the
-command again.
+In `inspect`, a part is null when it was not there to read (`setup` null: not run yet, or the profile
+has no setup script). In `activity`, `sources` is what counts as use, and `verdict` the sleep rule
+applied to it: while `state` is `idle` it sleeps in `idleSeconds - seconds` seconds unless something
+uses it. In `doctor`, a finding with level `fix` has a `fix` field saying what to run. Inside a
+sandbox, `/var/log/sbx-boot.log`, `sbx-setup.log` and `sbx-sleep.log` there have the whole story.
 
 ### Too many sandboxes
 
@@ -335,10 +295,9 @@ sbx ls --json               # name, profile, status, owner, repo, sleptAt
 sbx preview rm --closed     # previews whose pull request was merged or closed: safe to run when asked to tidy
 ```
 
-What a sandbox costs is being awake. An asleep one keeps a snapshot and nothing else, so
-"tidying" is mostly a question of which to remove, and that is the person's to answer (rule 5):
-show them the list with how long each has been asleep, and ask. Do not wake sandboxes to look
-inside them unless asked: a wake is billed, and the list no longer says when each was last used.
+An asleep sandbox costs next to nothing, so "tidying" is a question of which to remove, and that is
+the person's to answer (rule 5): show them the list with how long each has been asleep, and ask.
+Do not wake them all for that; when the person asks what is in one, do ("Run something", above).
 
 ### Show the person a running app
 
@@ -350,11 +309,8 @@ a port is at the sandbox's tailnet name, and inside the sandbox the same address
 which is not an address inside the sandbox; there `url` is null, with a `note`, while the port
 is not forwarded to this machine yet, and `sbx up NAME --no-open` brings the forwards back.
 
-A profile with the gateway on (`gateway.enabled`) also has each port at an address of its control
-plane's, listed under `gateway` in `sbx url NAME --json`: on any device, and while the sandbox
-sleeps. Never turn it on, or add `enter` to a port, unless the person asks: it shares every
-sandbox's ports with all of the profile's people (`gateway.public`: with everyone; only if an
-admin asks). More: `sbx skill show commands`, "The gateway".
+Never turn the gateway on (`gateway.enabled`, `gateway.public`), or add `enter` to a port, unless
+the person asks: it shares every sandbox's ports with others (`sbx skill show commands gateway`).
 
 ### A preview of a branch
 
@@ -364,9 +320,8 @@ sbx preview ls --json
 sbx preview rm --closed                 # those whose pull request was merged or closed
 ```
 
-A preview is made from what is on the remote, so push first. Running `sbx preview` again brings
-it to the branch's new head. `--comment` writes its address on the branch's pull request: only
-when asked, since everyone on the pull request sees it.
+Made from what is on the remote; running it again brings it to the branch's new head. `--comment`
+writes its address on the branch's pull request: only when asked, since everyone there sees it.
 
 ### Change a setting
 
@@ -379,15 +334,16 @@ sbx profile unset work sandbox.memory            # back to what it was
 sbx config check --json                          # after any change: is everything still in order
 ```
 
-`profile settings --json` lists each setting in `sections[].entries`: `setting` (what `profile
-set` takes), `value`, `from`, `changeable`, `locked` and `about` (what it is for, in which unit).
-`profile set` changes the person's `config.toml` and keeps the rest of it, with a dated copy of
+`profile settings --json` has them in `sections[].entries`; `about` says what each is for, in which
+unit. `profile set` changes the person's `config.toml` and keeps the rest of it, with a dated copy of
 the old file beside it. A profile defined in code (`sbxctl.config.ts`) refuses both: `sbx profile
-show NAME` reads it, and its code is the person's to change. What no command writes (`[defaults.*]`,
-an MCP server) is edited in the file: `sbx skill show config` has every setting and the layout.
+show NAME` reads it, and its code is the person's to change. What no command writes (`[defaults.*]`)
+is edited in the file. `sbx skill show config WORDS` has what a setting is for and its forms.
 
-A setting that seems to have no effect is usually a mistyped key, which sbx ignores without a
-word: `sbx config check --json` names it.
+A list or a table is one argument, in TOML or JSON, and replaces the whole of it: read what is
+there first. A nested one is set as its table: `sbx profile set work mcp.servers '{ docs = { url =
+"https://docs.example.com/mcp" } }'`. A setting that seems to have no effect is usually a mistyped
+key in the file, which sbx ignores without a word: `sbx config check --json` names it.
 
 A changed setting reaches a sandbox on its next wake (`sbx sleep NAME`, then `sbx up NAME`).
 Image settings (`sandbox.image`, `image.base`, `image.prebuilt`) only reach sandboxes made
@@ -395,7 +351,10 @@ afterwards. New `sandbox.repos` are cloned into a sandbox that exists on its nex
 
 ## Topics
 
-Read one when a task is about it. Each is `sbx skill show TOPIC`:
+Read one when a task is about it: `sbx skill show TOPIC`, by itself, since a tool that shows only
+so much of an output cuts what is chained. `commands` and `config` are long and print what is in
+them: **`sbx skill show TOPIC WORDS` prints the parts about something** (`sbx skill show config
+sleep`, `sbx skill show commands webhook add`).
 
 | topic | what is in it |
 | --- | --- |

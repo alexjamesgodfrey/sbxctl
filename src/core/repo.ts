@@ -56,7 +56,8 @@ const realpathOr = (path: string) => {
 
 /** The nearest repo config at or above `from`. `SBX_REPO=off` turns the lookup off; a path names the repo. */
 export const findRepo = (from: string = process.cwd()): RepoSource | null => {
-  const given = process.env.SBX_REPO
+  // Inside a sandbox SBX_REPO is something else, the address of its main repo: no path to look at.
+  const given = /^[a-z+]+:\/\/|^[\w.-]+@[\w.-]+:/.test(process.env.SBX_REPO ?? "") ? undefined : process.env.SBX_REPO
   if (given === "off") return null
   if (given) return sourceAt(realpathSync(given))
   let dir: string

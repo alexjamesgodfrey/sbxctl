@@ -9,6 +9,7 @@
  *   - client: what a person's machine does with the same commands: finds the control plane it is
  *     signed in to and runs them there (`--control`, `team`).
  */
+import { givenLiteral } from "../core/literal.ts"
 import { readFileSync } from "node:fs"
 import { parse, stringify } from "smol-toml"
 import { lockedProblems } from "../core/check.ts"
@@ -71,14 +72,8 @@ export const parseSections = (given: string): ProfileSections => {
   return parsed
 }
 
-/** A value as `sbx profile set` takes it: TOML (false, 16384, "x", ["a"]), else the text as a string. */
-export const valueOf = (given: string): unknown => {
-  try {
-    return (parse(`v = ${given}`) as { v: unknown }).v
-  } catch {
-    return given
-  }
-}
+/** A value as `sbx profile set` takes it: TOML (false, 16384, "x", ["a"]), a list or table as JSON, else the text as a string. */
+export const valueOf = (given: string): unknown => (parse(`v = ${givenLiteral(given)}`) as { v: unknown }).v
 
 const isTagSetting = (key: string) => key.startsWith("tags.") && isConfigTagKey(key.slice("tags.".length))
 const isPluginSetting = (key: string) => key.startsWith("plugins.") && PLUGIN_DECL_NAME_RE.test(key.slice("plugins.".length))

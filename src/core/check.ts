@@ -95,6 +95,25 @@ const nearest = (given: string, known: ReadonlyArray<string>): string | undefine
   return best && best.d <= Math.max(1, Math.floor(given.length / 3)) ? best.name : undefined
 }
 
+/** What sbx calls what other tools have another word for. */
+const OTHER_WORDS: Readonly<Record<string, string>> = {
+  ...Object.fromEntries(["create", "new", "start", "launch", "boot", "resume"].map((word) => [word, "`sbx up NAME --no-open` makes a sandbox or wakes it"])),
+  ...Object.fromEntries(["stop", "pause", "suspend", "halt", "down", "shutdown"].map((word) => [word, "`sbx sleep NAME` snapshots a sandbox and stops it"])),
+  ...Object.fromEntries(["delete", "remove", "destroy", "kill", "terminate"].map((word) => [word, "`sbx rm NAME` deletes a sandbox for good"])),
+  ...Object.fromEntries(["status", "info", "show", "describe", "get", "ps"].map((word) => [word, "`sbx ls --json` has every sandbox and its status, `sbx inspect NAME --json` what runs in one, `sbx activity NAME --json` when it sleeps"])),
+  ...Object.fromEntries(["shell", "connect", "attach"].map((word) => [word, "`sbx run NAME -- COMMAND` runs a command in a sandbox"])),
+  ...Object.fromEntries(["settings", "set"].map((word) => [word, "`sbx profile settings NAME` lists a profile's settings, `sbx profile set NAME SECTION.KEY VALUE` changes one"])),
+  ...Object.fromEntries(["port", "ports", "expose", "publish", "forward"].map((word) => [word, "The ports a profile's sandboxes publish are its setting sandbox.ports (`sbx skill show config ports`), `sbx url NAME` says where they are"])),
+  mcp: "A profile's MCP servers are its setting mcp.servers (`sbx skill show config mcp.servers`)",
+  ...Object.fromEntries(["pane", "panes", "layout"].map((word) => [word, "The panes a repo opens are the setting repo.REPO, a table with `panes` (`sbx skill show config panes`)"])),
+  snapshots: "`sbx snapshot NAME --ls` lists a sandbox's snapshots",
+  guide: "`sbx skill show` prints the guide",
+}
+
+/** For a command sbx does not have: what it calls that, else a name close to it, else nothing. */
+export const meantCommand = (given: string, known: ReadonlyArray<string>): string =>
+  Object.hasOwn(OTHER_WORDS, given) ? ` ${OTHER_WORDS[given]}.` : meant(given, known)
+
 /** " Did you mean X?" when a known name is close to the one given, else nothing. */
 export const meant = (given: string, known: ReadonlyArray<string>) => {
   const close = nearest(given, known)

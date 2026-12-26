@@ -74,7 +74,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--clone full|thin|blobless] [--snapshot ID] [--reserve-key KEY] [--cpu N] [--memory M] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --clone picks full, thin, or blobless repo cloning; --snapshot forks from an existing snapshot; --reserve-key targets a keyed nitro reservation; --cpu/--memory set resources on creation or wake) or wake; the first --repo is its main repo, each one after it (REPO#BRANCH for a branch of its own) is cloned next to it and kept for every wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
+  command("sandboxes", "change", "flag", "up NAME [--no-open] [--repo URL] [--branch B] [--clone full|thin|blobless] [--snapshot ID] [--reserve-key KEY] [--cpu N] [--memory M] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--json]", "create a sandbox, or wake it. It then opens T3 Code and Rex on this machine for the person: with --no-open it opens nothing, which is what a script or a coding agent wants. (Created in PROFILE, on its provider or on P; --clone picks full, thin, or blobless repo cloning; --snapshot forks from an existing snapshot; --reserve-key targets a keyed nitro reservation; --cpu/--memory set resources on creation or wake) or wake; the first --repo is its main repo, each one after it (REPO#BRANCH for a branch of its own) is cloned next to it and kept for every wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--until TIME] [--tz ZONE] [--json]", "snapshot and stop; --until: wake again by itself then, once (as `wake --at`; a cron line it has stays)"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--tree] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "change", "flag", "spawn [PARENT] [--name NAME] [--prompt TEXT] [--tag KEY=VALUE] [--harness NAME] [--provider P] [--wait-setup] [--json]", "spawn a child sandbox bounded by max_depth and max_children, inheriting owner and running plugin spawn hooks; --provider: on which of the profile's providers (else its parent's)"),
@@ -87,7 +87,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
-  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--clone full|thin|blobless] [--provider P] [--json]", "what it would be made of (--repo and --clone as for up)"),
+  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--clone full|thin|blobless] [--tag KEY=VALUE] [--provider P] [--json]", "what it would be made of, creating nothing (--repo, --clone and --tag as for up)"),
   command("sandboxes", "change", "no", "run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...", "run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),
@@ -114,7 +114,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "always", "profile show NAME", "one profile resolved, as JSON"),
   command("profiles", "read", "flag", "profile settings NAME [--json]", "every setting, where it comes from, and which are yours to change"),
   command("profiles", "change", "flag", "profile default NAME [--json]", "make NAME the profile commands use without -p (written to your config.toml)"),
-  command("profiles", "change", "flag", "profile set NAME SECTION.KEY VALUE [--team] [--json]", "change a setting of yours (written to your config.toml). Through a control plane: kept there for you, or, for a setting that is not each person's own, in the profile for everyone, by its maker or an admin (--team: also one that is otherwise each person's own)"),
+  command("profiles", "change", "flag", "profile set NAME SECTION.KEY VALUE [--team] [--json]", "change a setting of yours (written to your config.toml). VALUE is one argument, TOML or JSON: 16384, true, '[\"a\", \"b\"]', '[{ name = \"web\", port = 3000 }]'; anything else is text; a list or a table replaces the whole of it. `skill show config KEY` says what a setting takes. Through a control plane: kept there for you, or, for a setting that is not each person's own, in the profile for everyone, by its maker or an admin (--team: also one that is otherwise each person's own)"),
   command("profiles", "change", "flag", "profile unset NAME SECTION.KEY [--team] [--json]", "take a setting of yours out again (through a control plane, the profile's: the team's value counts again)"),
   command("profiles", "read", "flag", "profile history NAME [--json]", "through a control plane: every change to the profile, the newest first, with who made it"),
   command("profiles", "change", "flag", "profile rename NAME NEW_NAME [--json]", "give one of your profiles another name, once it has no sandboxes: your default, your settings of it and the repos you trusted on it follow (through a control plane: one made there, by whoever made it or an admin, with its team's and everyone's settings and its history)"),
@@ -156,7 +156,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "change", "flag", "logout [URL] [--json]", "forget this machine's sign-in to it"),
   command("profiles", "read", "flag", "whoami [URL] [--json]", "who the control plane takes you to be, and whether this machine is signed in to it"),
 
-  command("agents", "read", "no", "skill show [TOPIC]", "the guide for coding agents: how to drive sbx (topics: config)"),
+  command("agents", "read", "no", "skill show [TOPIC] [WORD...] [--all]", "the guide for coding agents: how to drive sbx; with a TOPIC, more on that (commands, profiles, config ...), and with words after it, the parts of the topic about them: `skill show config sleep`"),
   command("agents", "read", "flag", "skill status [--project] [--json]", "whether the skill is installed in each agent"),
   command("agents", "change", "flag", "skill setup [--agent A] [--project] [--dry-run] [--force] [--json]", "install the skill into the agents on this machine"),
   command("agents", "change", "flag", "skill remove [--agent A] [--project] [--dry-run] [--json]", "take the skill out again"),
@@ -183,7 +183,8 @@ export const commandLine = (c: { readonly name: string; readonly args?: string; 
 }
 
 export const helpText = (prog: string) =>
-  `usage: ${prog} [-p PROFILE] COMMAND ...\n\nSleepable cloud dev sandboxes for T3 Code and Rex\n` +
+  `usage: ${prog} [-p PROFILE] COMMAND ...\n\nSleepable cloud dev sandboxes for T3 Code and Rex\n\n` +
+  `A coding agent: run \`${prog} skill show\` first, as a command by itself (with another's output it is cut\noff). It is the guide to all of this, and has the rules (what is the person's to decide).\n\`${prog} COMMAND --help\` says how one command is used and what its --json prints.\n` +
   GROUPS.map(({ id, title }) => `\n${title}\n${COMMANDS.filter((c) => c.group === id).map(commandLine).join("\n")}\n`).join("") +
   `\nA profile's plugins add commands of their own (secret github, ssh, browse ...): \`${prog} commands\` lists them.\n` +
   `An external plugin's (one loaded from a source) are run under \`${prog} external\`: \`${prog} external acme auth\`.\n` +

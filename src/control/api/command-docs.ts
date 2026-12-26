@@ -8,6 +8,7 @@
  * `required`, and an object may have more than is said (what sbx prints grows), so they are never
  * closed. A field that is sometimes absent is not required.
  */
+import { tomlLiteral } from "../../core/literal.ts"
 import type { CommandDone } from "./kit.ts"
 import { bool, extend, int, list, num, open, str, type Effect, type JsonSchema, type ListOf } from "./operation.ts"
 
@@ -150,12 +151,7 @@ export const STDIN = {
   },
 } as const
 
-/** A JSON value as TOML, the way `sbx profile set` takes it: a table (also one in a list) inline, in one argument. */
-export const tomlLiteral = (value: unknown): string => {
-  if (Array.isArray(value)) return `[${value.map(tomlLiteral).join(", ")}]`
-  if (value !== null && typeof value === "object") return `{ ${Object.entries(value).map(([key, one]) => `${JSON.stringify(key)} = ${tomlLiteral(one)}`).join(", ")} }`
-  return JSON.stringify(value)
-}
+export { tomlLiteral }
 
 // ---------------------------------------------------------------- what the documents are made of
 
@@ -608,12 +604,13 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   plan: {
     title: "What a sandbox would be made of",
     more: "Creates nothing, and the sandbox need not exist.",
-    params: { name: P.name, repo: "the repos, as for up: the first its main one", clone: "how repos would be cloned (`full`, `thin`, or `blobless`), as for up", provider: P.provider },
+    params: { name: P.name, repo: "the repos, as for up: the first its main one", clone: "how repos would be cloned (`full`, `thin`, or `blobless`), as for up", tag: "the tags `up` would set, each KEY=VALUE", provider: P.provider },
     output: open(
       {
         sandbox: str("the sandbox"),
         profile: str("its profile"),
         provider: str("the provider it would be made on"),
+        tags: { type: "object", description: "the tags given, as `up` would set them" },
         repo: strOrNull("its main repo, as a git URL; null for none"),
         repos: strings("the repos it would clone next to its main one, as URLs"),
         image: open(
@@ -1058,6 +1055,7 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
         ignored: strings("your own settings that are left out here"),
         locked: strings("settings personal ones may not overwrite"),
         admin: bool("on a control plane: whether you are an admin there"),
+        named: list(open({ setting: str("the setting, with the part you name in <>"), about: str("what it is for") }, ["setting"]), "settings with a name of your own in them, which `sections` has only once they are set"),
         sections: list(
           open(
             {
@@ -1666,7 +1664,11 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   // ---------------------------------------------------------------- for coding agents
   "skill show": {
     title: "The guide for coding agents",
-    params: { topic: "a topic: config, the reference for the configuration; without it, the guide" },
+    params: {
+      topic: "a topic: commands, profiles, schedules, webhooks, images or config (the reference for the configuration); without it, the guide",
+      words: "the parts of the topic about these words: a setting (sleep.keep_awake), a command, a title. The long topics (commands, config) print what is in them without any",
+      all: "the whole of a long topic at once",
+    },
     output: PRINTED(DONE, "the guide, as Markdown"),
   },
   "skill status": {
