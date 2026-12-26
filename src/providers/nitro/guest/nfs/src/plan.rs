@@ -522,7 +522,13 @@ pub fn run_docker_digest(args: &[String]) -> Result<(), (i32, String)> {
     if args.len() != 1 {
         return Err((2, "usage: sbx-nfs docker-digest <dir>".into()));
     }
-    let (digest, _) = compute_docker_digest_and_bytes(Path::new(&args[0]));
+    let dir = Path::new(&args[0]);
+    // A rollback keeps the directory when this is the digest of the archive it goes back to.
+    if dir.parent().is_some_and(|disk| crate::docker_delta::known_to_differ(disk, dir)) {
+        println!();
+        return Ok(());
+    }
+    let (digest, _) = compute_docker_digest_and_bytes(dir);
     println!("{digest}");
     Ok(())
 }

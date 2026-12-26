@@ -1924,3 +1924,142 @@ fn test_pr189_helpers_merge_and_small_part_fallback_regressions() {
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
 }
+
+/// Sleep and wake of the Docker directory alone, without the network: `docker_delta` with plain `tar`.
+#[cfg(target_os = "linux")]
+mod docker_delta_round_trip {
+    use super::*;
+    use crate::docker_delta::{after_restore, before_restore, known_to_differ, plan, Plan};
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    const CAT: (&str, &[&str]) = ("cat", &[]);
+
+    fn sh(script: String) -> bool {
+        Command::new("sh").arg("-c").arg(script).status().unwrap().success()
+    }
+
+    /// Unpack `docker.tar` (and what a sleep sent) in a new disk, as a restore does.
+    fn wake(tmp: &Path, name: &str, sent: Option<&Path>) -> Result<PathBuf, String> {
+        let disk = tmp.join(name);
+        std::fs::create_dir_all(disk.join("upper")).unwrap();
+        let parts = ["docker", "delta"].map(String::from).into();
+        let only_archive = before_restore(&disk, &disk, &parts).unwrap();
+        assert!(sh(format!("tar --xattrs --xattrs-include='*' -xpf {0}/docker.tar -C {1}", tmp.display(), disk.display())));
+        if let Some(s) = sent {
+            let exclude = crate::docker_delta::GUARD_MEMBER;
+            assert!(sh(format!("tar --anchored --exclude {exclude} -xpf {} -C {}", s.display(), disk.display())));
+        }
+        after_restore(&disk, &disk, only_archive, "d1")?;
+        std::fs::write(disk.join("meta.json"), br#"{"has_docker":true,"docker_digest":"d1"}"#).unwrap();
+        Ok(disk)
+    }
+
+    fn sleep(disk: &Path) -> Plan {
+        plan(disk, &disk.join("docker"), &disk.join("meta.json").to_string_lossy(), CAT)
+    }
+
+    fn list(dir: &Path) -> String {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("find . -printf '%P|%y|%m|%U|%G|%s|%T@|%l\\n' | sort; find . -type f -exec sha256sum {} + | sort; getfattr -dhR -m- . 2>/dev/null")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn first(tmp: &Path) {
+        let d = tmp.join("docker");
+        std::fs::create_dir_all(d.join("overlay2/a/diff")).unwrap();
+        std::fs::write(d.join("overlay2/a/diff/big"), det_bytes(7, 400_000)).unwrap();
+        std::fs::write(d.join("overlay2/a/diff/one"), b"one").unwrap();
+        std::fs::hard_link(d.join("overlay2/a/diff/one"), d.join("overlay2/a/diff/two")).unwrap();
+        std::fs::write(d.join("db"), det_bytes(9, 4096)).unwrap();
+        assert!(sh(format!("tar --xattrs --xattrs-include='*' -cf {0}/docker.tar -C {0} docker", tmp.display())));
+    }
+
+    #[test]
+    fn what_changed_comes_back_and_is_a_whole_number_of_tar_records() {
+        let tmp = TempDir::new("sbx-docker-delta-rt");
+        first(&tmp);
+        let one = wake(&tmp, "one", None).unwrap();
+        assert!(matches!(sleep(&one), Plan::Same));
+        assert!(!known_to_differ(&one, &one.join("docker")));
+
+        let d = one.join("docker");
+        std::fs::write(d.join("db"), det_bytes(10, 4096)).unwrap();
+        std::fs::remove_file(d.join("overlay2/a/diff/two")).unwrap();
+        // What is made in a setgid directory must not come back setgid.
+        std::fs::set_permissions(d.join("overlay2/a"), std::fs::Permissions::from_mode(0o2755)).unwrap();
+        std::fs::create_dir(d.join("overlay2/a/new")).unwrap();
+        std::fs::set_permissions(d.join("overlay2/a/new"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // tar puts symlinks to absolute paths in place last, and would lose this link between two of them.
+        std::os::unix::fs::symlink("/etc/passwd", d.join("l1")).unwrap();
+        std::fs::hard_link(d.join("l1"), d.join("l2")).unwrap();
+        assert!(sh(format!("mkfifo {0}/p1 && ln {0}/p1 {0}/p2", d.display())));
+        if unsafe { libc::geteuid() } == 0 {
+            // Whiteouts are one inode with many names, which tar gives an inode each.
+            let _ = Command::new("sh").arg("-c").arg("mknod w1 c 0 0 && ln w1 w2; setfattr -n trusted.overlay.opaque -v y overlay2").current_dir(&d).status();
+        }
+        assert!(known_to_differ(&one, &d));
+        let Plan::Changed(sent) = sleep(&one) else { panic!("a small change was not sent as one") };
+        // More than whole records, and tar leaves the end of the next archive unread: see `stage`.
+        assert_eq!(std::fs::metadata(&sent.archive).unwrap().len() % 10240, 0);
+        let two = wake(&tmp, "two", Some(&sent.archive)).unwrap();
+        assert_eq!(list(&two.join("docker")), list(&d));
+        assert_eq!(std::fs::symlink_metadata(two.join("docker/l1")).unwrap().ino(), std::fs::symlink_metadata(two.join("docker/l2")).unwrap().ino());
+        drop(sent);
+        assert!(!one.join(".sbx-docker-delta.out").exists());
+        // Awake with a difference on top, the next one is still to the archive.
+        assert!(matches!(sleep(&two), Plan::Changed(_)));
+    }
+
+    #[test]
+    fn whatever_is_not_as_expected_sends_the_whole() {
+        let tmp = TempDir::new("sbx-docker-delta-whole");
+        first(&tmp);
+        let whole = |disk: &Path, why: &str| match sleep(disk) {
+            Plan::Whole(w) => assert!(w.contains(why), "{w}"),
+            _ => panic!("expected the whole: {why}"),
+        };
+        let a = wake(&tmp, "a", None).unwrap();
+        std::fs::write(a.join("meta.json"), br#"{"docker_digest":"d2"}"#).unwrap();
+        whole(&a, "another archive");
+
+        let b = wake(&tmp, "b", None).unwrap();
+        std::fs::write(b.join("docker/new"), det_bytes(3, 300_000)).unwrap();
+        whole(&b, "bytes changed");
+
+        let c = wake(&tmp, "c", None).unwrap();
+        let index = c.join(".sbx-docker-base");
+        let raw = std::fs::read(&index).unwrap();
+        std::fs::write(&index, &raw[..raw.len() - 1]).unwrap();
+        whole(&c, "damaged");
+        assert!(known_to_differ(&c, &c.join("docker")));
+        std::fs::remove_file(&index).unwrap();
+        assert!(matches!(sleep(&c), Plan::Unknown));
+
+        // Something was there before the archive was unpacked: no index says that this is the archive.
+        std::fs::create_dir_all(tmp.join("d/docker")).unwrap();
+        std::fs::write(tmp.join("d/docker/left"), b"x").unwrap();
+        let d = wake(&tmp, "d", None).unwrap();
+        assert!(!d.join(".sbx-docker-base").exists());
+        assert!(matches!(sleep(&d), Plan::Unknown));
+    }
+
+    #[test]
+    fn a_difference_to_another_archive_is_refused() {
+        let tmp = TempDir::new("sbx-docker-delta-other");
+        first(&tmp);
+        let a = wake(&tmp, "a", None).unwrap();
+        std::fs::write(a.join("docker/db"), b"changed").unwrap();
+        let Plan::Changed(sent) = sleep(&a) else { panic!("not a difference") };
+        std::fs::write(tmp.join("docker/overlay2/a/diff/extra"), b"x").unwrap();
+        assert!(sh(format!("tar -cf {0}/docker.tar -C {0} docker", tmp.display())));
+        assert!(wake(&tmp, "b", Some(&sent.archive)).unwrap_err().contains("another Docker archive"));
+        // tar without the exclude is an older sbx-nfs.
+        std::fs::create_dir(tmp.join("old")).unwrap();
+        assert!(!sh(format!("tar -xf {} -C {}/old 2>/dev/null", sent.archive.display(), tmp.display())));
+    }
+}

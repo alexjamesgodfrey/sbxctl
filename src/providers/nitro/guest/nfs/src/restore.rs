@@ -226,7 +226,10 @@ fn decompress_argv(comp: &str) -> Result<Vec<&'static str>, String> {
 
 fn tar_xattr_args() -> &'static [&'static str] {
     if cfg!(target_os = "linux") {
-        &["--xattrs", "--xattrs-include=*", "--xattrs-exclude=security.selinux"]
+        &[
+            "--xattrs", "--xattrs-include=*", "--xattrs-exclude=security.selinux",
+            "--anchored", "--exclude", crate::docker_delta::GUARD_MEMBER,
+        ]
     } else {
         &[]
     }
@@ -1996,6 +1999,8 @@ async fn restore_direct_inner(
         return Ok(true);
     }
 
+    let names: HashSet<String> = selected.iter().map(|l| l.name.clone()).collect();
+    let only_archive = crate::docker_delta::before_restore(&opts.disk, &opts.upper_parent, &names).map_err(|e| (1, e))?;
     let _ = fs::create_dir_all(opts.upper_parent.join("upper"));
     let _ = fs::create_dir_all(opts.disk.join("docker"));
 
@@ -2077,7 +2082,6 @@ async fn restore_direct_inner(
         .map(|(_, l, _)| l.owned_dir.clone())
         .filter(|p| !p.as_os_str().is_empty() && realpath_lex(p) != disk_real)
         .collect();
-    let names: HashSet<String> = selected.iter().map(|l| l.name.clone()).collect();
     let lazy_arc = Arc::new(lazy);
     let sem = Arc::new(Semaphore::new(opts.workers.max(1).min(indexed.len())));
     let is_core = |n: &str| matches!(n, "base" | "delta" | "docker");
@@ -2182,6 +2186,15 @@ async fn restore_direct_inner(
                 Ok(Err(e)) => record_err(&mut first_err, e),
                 Err(e) => record_err(&mut first_err, RestoreErr::Other { message: e.to_string(), no_extract: true }),
             }
+        }
+    }
+
+    if first_err.is_none() {
+        let digest = crate::docker_delta::digest_beside(opts.restore_json.as_deref());
+        if let Err(message) =
+            crate::docker_delta::after_restore(&opts.disk, &opts.upper_parent, only_archive, &digest)
+        {
+            first_err = Some(RestoreErr::Other { message, no_extract: true });
         }
     }
 
@@ -2361,6 +2374,8 @@ async fn restore_sidecar_inner(
     };
 
     let owned_dirs: Vec<PathBuf> = tasks.iter().map(|(_, _, _, own, _)| own.clone()).collect();
+    let names: HashSet<String> = tasks.iter().map(|(p, ..)| p.clone()).collect();
+    let only_archive = crate::docker_delta::before_restore(&opts.disk, &opts.upper_parent, &names).map_err(|e| (1, e))?;
     let sem = Arc::new(Semaphore::new(opts.workers.max(1).min(tasks.len())));
     let mut set = JoinSet::new();
     for (part, comp, tgt, own, pfmt) in tasks {
@@ -2404,6 +2419,12 @@ async fn restore_sidecar_inner(
                 }
             }
         }
+    }
+    if first_err.is_none() && disk_full_err.is_none() {
+        let digest = crate::docker_delta::digest_beside(Some(restore_path));
+        first_err = crate::docker_delta::after_restore(&opts.disk, &opts.upper_parent, only_archive, &digest)
+            .err()
+            .map(|m| (1, m));
     }
     if first_err.is_some() || disk_full_err.is_some() {
         let full_msg = if let Some(m) = disk_full_err {
