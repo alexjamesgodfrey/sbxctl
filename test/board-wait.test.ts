@@ -246,7 +246,8 @@ describe("board_wait in a sandbox", () => {
     const external = served(host)
     const waits = [older, cutting, without].map((board) => boardWait(board.url, { id: root, timeout_seconds: 10 }))
     waits.push(boardWait(external.url, { id: root, timeout_seconds: 10 }, { SBX_BOARD_TOKEN_FILE: "none" }))
-    await Bun.sleep(1_500)
+    // Each has asked again and again by itself before there is anything to hear, however slow this machine is.
+    for (const end = Date.now() + 8_000; Date.now() < end && [older, cutting, without, external].some((board) => board.asked.length <= 5); ) await Bun.sleep(20)
     const id = await reply(host, root, "here")
     for (const { replies } of await Promise.all(waits)) expect(replies.map((one: any) => one.id)).toEqual([id])
     expect(external.asked.filter((path) => path === "/events")).toEqual([])

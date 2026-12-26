@@ -8,10 +8,14 @@
 export const MOST_HELD = 128 * 1024 ** 2
 export const MOST_CARRIED = 5 * 1024 ** 3
 
-/** The length a request says its body has; undefined for one that says none (chunked, or no body). */
+/**
+ * The length a request says its body has; undefined for one that says none (chunked, or no body).
+ * Said twice, the same, it is that length (RFC 9112, 6.3): Bun takes it, and joins the two with a comma.
+ */
 export const lengthOf = (request: Request): number | undefined => {
   const said = request.headers.get("content-length")
-  return said !== null && /^\d+$/.test(said) ? Number(said) : undefined
+  const [one, ...more] = new Set(said?.split(",").map((each) => each.trim()))
+  return one !== undefined && !more.length && /^\d+$/.test(one) ? Number(one) : undefined
 }
 
 /** Answered with 413. */
@@ -55,7 +59,7 @@ const cut = new WeakSet<Request>()
 export const bounded = (request: Request): Request => {
   if (request.method === "GET" || request.method === "HEAD") return request
   const length = lengthOf(request)
-  if (length === undefined ? !request.headers.has("transfer-encoding") : length <= MOST_HELD) return request
+  if (length === undefined ? !request.headers.has("transfer-encoding") && !request.headers.has("content-length") : length <= MOST_HELD) return request
   return new Request(request.url, { method: request.method, headers: request.headers, signal: request.signal, body: atMost(() => request.body, length === undefined ? MOST_HELD : 0, () => void cut.add(request)), duplex: "half" } as RequestInit)
 }
 
