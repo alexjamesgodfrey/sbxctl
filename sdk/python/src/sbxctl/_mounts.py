@@ -165,7 +165,8 @@ def pack_directory_tar_gz(local_dir: Path, *, exclude: Sequence[str] = ()) -> tu
 
     buf = io.BytesIO()
     file_count = 0
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    # 9, the default, takes twice as long as 6 to save 1% of the bytes.
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tf:
         for dirpath, dirnames, filenames in os.walk(root):
             cur_dir = Path(dirpath)
             rel_dir = cur_dir.relative_to(root)

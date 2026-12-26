@@ -27,7 +27,8 @@ import { parse } from "smol-toml"
 import { join, resolve } from "node:path"
 import { isExternalCommand } from "../core/plugin.ts"
 import { deviceLogin } from "./dashboard-login.ts"
-import { asset, markCatalog, availableRelease, browserId, browserSessions, dashboardHost, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
+import { assetBase, assetOf, compressed, serveAsset } from "./dashboard-assets.ts"
+import { markCatalog, availableRelease, browserId, browserSessions, dashboardHost, identityPage, workspacePage, type BrowserLogin } from "./workspace.ts"
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import { sanitizeRequestContext, verifyDelegatedToken } from "../auth/delegated.ts"
@@ -56,10 +57,11 @@ import { oneAtATime } from "../core/one-at-a-time.ts"
 import { reader } from "./reader.ts"
 import { createUpkeep } from "../core/upkeep.ts"
 import { catalogSnapshot, readCatalogParts, readPeople, readStoredProfile, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
-import { createInProcessRunner, directProvidersOf, profileCommands } from "./in-process.ts"
+import { createInProcessRunner, directProvidersOf, lastSaid, profileCommands } from "./in-process.ts"
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
 import { boardSettingsOf } from "../plugins/board/index.ts"
+import { answered, bounded, lengthOf, MOST_CARRIED, MOST_HELD, TooLarge } from "./body-limit.ts"
 import { gateway, gatewayKey, hostOf, SESSION_COOKIE, page as gatewayPage, type GatewaySocket } from "./gateway.ts"
 import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
 import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryLatest, type TelemetryStore } from "./telemetry-db.ts"
@@ -97,7 +99,9 @@ import {
   type TrackingReader,
 } from "./dashboard.ts"
 import dashboardHtml from "./dashboard-ui.txt" with { type: "text" }
+import { drained, passOn } from "./slow-reader.ts"
 import { PROFILE_NAME_PATTERN } from "../core/names.ts"
+import { waitingOutput } from "./waiting-output.ts"
 import { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroScheduler } from "../providers/nitro/scheduler.ts"
 
 /** /v1/profiles/NAME, /v1/profiles/NAME/history and /v1/profiles/NAME/rename. */
@@ -358,6 +362,8 @@ interface Carry {
   readonly metadata?: string
   readonly child?: { kill: (signal?: number | NodeJS.Signals) => void }
   readonly close?: () => void
+  /** It leads through a bridge in this process, which can't be held back (slow-reader.ts). */
+  readonly bridged?: boolean
   /** Whose it is, for the profile it leads into: it ends when they may no longer use that (cutClosed). */
   readonly of: { readonly profile: string; readonly identity: Identity | null }
   readonly sockets: Set<{ close: (code?: number, reason?: string) => void }>
@@ -1343,7 +1349,7 @@ export const serve = (options: ServeOptions) => {
       const forwardAbort = () => {
         if (!alone) ac.abort()
       }
-      const body = new ReadableStream<Uint8Array>({
+      const body = waitingOutput({
         start(controller) {
           const send = (event: Record<string, unknown>) => {
             if (closed) return
@@ -1388,12 +1394,12 @@ export const serve = (options: ServeOptions) => {
           closed = true
           if (!alone) ac.abort()
         },
-      })
+      }, { signal })
       return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" } })
     }
     const child = start(who, argv, stdin, more)
     const invalidateAfter = mutatesSettings(argv)
-    const body = new ReadableStream<Uint8Array>({
+    const body = waitingOutput({
       start(controller) {
         const send = (event: Record<string, unknown>) => {
           if (closed) return
@@ -1447,7 +1453,7 @@ export const serve = (options: ServeOptions) => {
         closed = true
         if (!alone) child.kill("SIGINT")
       },
-    })
+    }, { signal })
     return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" } })
   }
 
@@ -1572,6 +1578,7 @@ export const serve = (options: ServeOptions) => {
           header: BRIDGE_AUTH_HEADER,
           metadata,
           close: bridge.close,
+          bridged: true,
           of: { profile: who.profile.name, identity: who.identity },
           sockets: new Set(),
           connections: 0,
@@ -1588,7 +1595,7 @@ export const serve = (options: ServeOptions) => {
       if (tok) return { url: tok.url, token: tok.token, ...(tok.header ? { header: tok.header } : {}) }
     }
     const { made, child } = await wayIn(who, { provFlag, instance, port, metadata })
-    if (!made.held) {
+    if (!child) {
       theirsStill(who)
       return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }
     }
@@ -1598,10 +1605,14 @@ export const serve = (options: ServeOptions) => {
     return keepCarry(id, who, carry)
   }
 
-  /** The way in itself, and the process that holds it (for one that lives with it). */
-  const wayIn = async (who: Caller, body: { provider?: unknown; provFlag?: string[]; instance: string; port: number; from?: string; metadata?: string }) => {
+  /** The way in itself, and the process that holds it (`child`, only for one that lives with it). */
+  const wayIn = async (who: Caller, body: { provider?: unknown; provFlag?: string[]; instance: string; port: number; from?: string; metadata?: string }): Promise<{ readonly made: { readonly url: string; readonly token: string; readonly header?: string }; readonly child?: ReturnType<typeof start> }> => {
     const metadata = body.metadata ?? JSON.stringify({ user: account(who.identity?.person ?? me()), ...(body.from ? { from: body.from } : {}) })
     const provFlag = body.provFlag ?? providerOf(who, body.provider)
+    // Made here where it can be; a process of its own is for one that lives with it, and for anything unexpected.
+    const here = await inProcess?.wayIn(who, provFlag, { instance: body.instance, port: body.port, metadata })
+    if (here && "refused" in here) throw new Refused(502, here.refused)
+    if (here) return { made: here }
     const child = start(who, [...provFlag, "_connect", body.instance, "--port", String(body.port), "--metadata", metadata], "")
     // Its first line is the way in. It then stays for as long as that way in needs it to.
     const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
@@ -1619,9 +1630,9 @@ export const serve = (options: ServeOptions) => {
     } catch {
       const said = await new Response(child.stderr as ReadableStream<Uint8Array>).text()
       child.kill()
-      throw new Refused(502, said.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || "no way in to that sandbox")
+      throw new Refused(502, lastSaid(said) || "no way in to that sandbox")
     }
-    return { made, child }
+    return { made, ...(made.held ? { child } : {}) }
   }
 
   /** A provider secret: kept, looked for or taken away. A person keeps (and takes away) their own; what is the team's, an admin. */
@@ -1903,11 +1914,11 @@ export const serve = (options: ServeOptions) => {
         if (direct) {
           const bridgeSecret = randomBytes(24).toString("base64url")
           const bridge = await bridgeDirectTunnelLoopback(direct.first, direct.openTunnel, { secret: bridgeSecret })
-          return { url: bridge.url, token: bridgeSecret, header: BRIDGE_AUTH_HEADER, close: bridge.close }
+          return { url: bridge.url, token: bridgeSecret, header: BRIDGE_AUTH_HEADER, bridged: true, close: bridge.close }
         }
       }
       const { made, child } = await wayIn(who, { provider: request.provider, instance: request.instance, port: request.port, from: "gateway" })
-      return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(made.held ? { held: true, close: () => child.kill() } : {}) }
+      return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(child ? { held: true, close: () => child.kill() } : {}) }
     },
     // A cookie says who signed in, up to twelve hours ago: who they are here is the record's to say, each time.
     admit: (name, who) => {
@@ -2795,7 +2806,9 @@ export const serve = (options: ServeOptions) => {
    * board as the board itself serves it, and any command by its words (/v1/call, /v1/run).
    * `bun run lint` holds the routes here to that list (scripts/lint.ts, TRANSPORT_ROUTES).
    */
-  const handle = async (request: Request, upgrade: (data: SocketData, headers?: Record<string, string>) => boolean, client?: string): Promise<Response | undefined> => {
+  const handle = async (whole: Request, upgrade: (data: SocketData, headers?: Record<string, string>) => boolean, client?: string): Promise<Response | undefined> => {
+    // Only the gateway passes a large body on, and gets `whole`: nothing else here can read one.
+    const request = bounded(whole)
     const url = new URL(request.url)
     const path = url.pathname.replace(/\/+$/, "") || "/"
     if (path === "/healthz" && !gate.claims(hostOf(request))) return new Response("ok\n")
@@ -2847,8 +2860,9 @@ export const serve = (options: ServeOptions) => {
       return json(await claim({ token, ...(accessToken ? { accessToken } : {}) }, body.code as string, body.name as string | undefined))
     }
     // A sandbox's address, or the sign-in for one: the gateway's.
-    const gated = await gate.handle(request, upgrade, client)
+    const gated = await gate.handle(whole, upgrade, client)
     if (gated !== "not-mine") return gated
+    if ((lengthOf(whole) ?? 0) > MOST_HELD) throw new TooLarge()
     // Not a sandbox's address after all.
     if (changing && sandboxes) {
       need = await fresh(await current(need))
@@ -2888,9 +2902,9 @@ export const serve = (options: ServeOptions) => {
         })
       }
       if (path.startsWith("/dashboard/assets/") && request.method === "GET") {
-        const name = path.slice("/dashboard/assets/".length)
-        if (name !== "inter.woff2" && !sessions.read(request, true)) throw new Refused(401, "Sign in to continue.")
-        return asset(name)
+        const wanted = assetOf(path)
+        if (wanted.name !== "inter.woff2" && !sessions.read(request, true)) throw new Refused(401, "Sign in to continue.")
+        return serveAsset(request, wanted)
       }
       if (path.startsWith("/dashboard/workspace/")) return workspaceApi(request, path.slice("/dashboard/workspace".length), url)
       if (path === "/dashboard/sign-out" && (request.method === "GET" || request.method === "POST")) {
@@ -2906,7 +2920,7 @@ export const serve = (options: ServeOptions) => {
       if (path.startsWith("/dashboard/api/")) {
         const sub = path.slice("/dashboard/api".length)
         const answered = await handleDashboardApi(request, sub, url)
-        if (answered) return answered
+        if (answered) return compressed(request, answered)
         return json({ error: `there is nothing at ${request.method} ${path}` }, 404)
       }
       if (path === "/dashboard" && request.method === "GET") {
@@ -2916,11 +2930,11 @@ export const serve = (options: ServeOptions) => {
         } catch (cause) {
           if (cause instanceof Refused && cause.status === 401) {
             // With no one yet, the page that asks for the setup code, which the issuer's does not.
-            if (device && setup) return identityPage(device.issuer, true)
+            if (device && setup) return identityPage(device.issuer, true, await assetBase())
             const redirect = dashboardHost(request) === hostOf(request) ? await gate.dashboardSignIn(request) : null
             // With a browser sign-in, straight to the issuer: no page of our own to click through.
             if (redirect && now.signIn) return redirect
-            if (device) return identityPage(device.issuer, setup !== undefined)
+            if (device) return identityPage(device.issuer, setup !== undefined, await assetBase())
             return gatewayPage(
               "Sign in required",
               "<p>This dashboard requires authentication. Configure <code>[gateway] domain</code> and <code>client_id</code> on the control plane for browser sign-in, or query <code>/v1/dashboard/sandboxes</code> with <code>Authorization: Bearer</code>.</p>",
@@ -2929,11 +2943,11 @@ export const serve = (options: ServeOptions) => {
           }
           throw cause
         }
-        if (access.kind === "browser") return workspacePage({
+        if (access.kind === "browser") return compressed(request, workspacePage({
           control: origin, issuer: now.signIn!.issuer, person: access.person, email: access.email,
           admin: access.who.identity!.admin, expires: access.session.expires, picture: access.session.picture,
           environment: process.env.SBX_DASHBOARD_LABEL?.trim() || hostOf(request),
-        })
+        }, await assetBase()))
         const ctxJson = JSON.stringify({
           signedIn: access.signedIn,
           person: access.person ?? null,
@@ -2941,7 +2955,7 @@ export const serve = (options: ServeOptions) => {
           apiBase: "/dashboard/api",
         }).replace(/</g, "\\u003c")
         const html = dashboardHtml.replace("__DASHBOARD_CONTEXT__", ctxJson)
-        return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } })
+        return compressed(request, new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } }))
       }
     }
     const carried = /^\/v1\/carry\/([A-Za-z0-9_-]+)$/.exec(path)
@@ -3227,15 +3241,20 @@ export const serve = (options: ServeOptions) => {
     hostname: options.host,
     port: options.port,
     idleTimeout: 255,
+    maxRequestBodySize: MOST_CARRIED,
     fetch: async (request, bun) => {
       try {
-        return (await handle(request, (data, headers) => bun.upgrade(request, { data, ...(headers ? { headers } : {}) }), bun.requestIP(request)?.address)) as Response
+        const answer = await handle(request, (data, headers) => bun.upgrade(request, { data, ...(headers ? { headers } : {}) }), bun.requestIP(request)?.address)
+        return (answer && answered(request, answer)) as Response
       } catch (cause) {
-        if (cause instanceof Refused) return json({ error: cause.message }, cause.status)
-        return json({ error: text(cause) }, 500)
+        if (cause instanceof Refused) return answered(request, json({ error: cause.message }, cause.status))
+        if (cause instanceof TooLarge) return answered(request, json({ error: cause.message }, 413))
+        return answered(request, json({ error: text(cause) }, 500))
       }
     },
     websocket: {
+      // None of Bun's, which drops what is over it: slow-reader.ts has the limit.
+      backpressureLimit: 0,
       // A way in this process carries: what comes from the client goes to the sandbox's port, and back.
       // The gateway's own sockets (an app's, in a browser) are the gateway's to carry.
       open(socket) {
@@ -3264,7 +3283,7 @@ export const serve = (options: ServeOptions) => {
           delete carried.data.waiting
           delete carried.data.waitingBytes
         }
-        upstream.onmessage = (event) => void carried.send(event.data as ArrayBuffer)
+        upstream.onmessage = (event) => passOn(carried, upstream, event.data as string | ArrayBuffer, carry.bridged)
         upstream.onclose = () => carried.close()
         upstream.onerror = () => carried.close(1011, "the sandbox's port did not answer")
       },
@@ -3287,6 +3306,9 @@ export const serve = (options: ServeOptions) => {
         } else {
           upstream?.send(message)
         }
+      },
+      drain(socket) {
+        drained(socket, socket.data.upstream)
       },
       close(socket) {
         if ("gateway" in socket.data) return gate.socket.close(socket as ServerWebSocket<GatewaySocket>)

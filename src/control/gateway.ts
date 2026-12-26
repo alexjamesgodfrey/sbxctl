@@ -42,9 +42,12 @@ import { discover } from "../auth/oidc.ts"
 import type { Identity } from "../core/auth.ts"
 import type { Gateway, ProfileConfig } from "../core/config.ts"
 import { publishedPorts, type PublishedPort } from "../core/plugin.ts"
+import { BRIDGE_AUTH_HEADER } from "../core/loopback-bridge.ts"
 import { account, sameOwner } from "../core/shared.ts"
 import type { Sandbox } from "../core/state.ts"
+import { passOn } from "./slow-reader.ts"
 import { forwardSecret, GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
+import { atMost, lengthOf, MOST_HELD, TooLarge } from "./body-limit.ts"
 
 /** The gateway's own path prefix on a sandbox host. */
 export const OWN = "/__sbx/"
@@ -61,6 +64,8 @@ const WAY_IN_MS = 20 * 60_000
 const ENTER_SECONDS = 120
 /** How soon a host that named nothing reads the sandboxes again: a public host is anyone's to ask for. */
 const AGAIN_MS = 2_000
+/** A body up to this long is read whole before it goes on: forms and API calls. A longer one goes on as it comes. */
+export const WHOLE = 1024 ** 2
 
 // ---------------------------------------------------------------- what can be said without a network
 
@@ -323,6 +328,8 @@ export interface WayIn {
   readonly header?: string
   /** One this process holds (a loopback port-forward): it takes no token. */
   readonly held?: boolean
+  /** It leads through a bridge in this process, which can't be held back (slow-reader.ts). */
+  readonly bridged?: boolean
   /** Ends what keeps it open, for one that this process holds (a port-forward). */
   readonly close?: () => void
 }
@@ -364,6 +371,7 @@ export interface GatewayDeps {
 export interface GatewaySocket {
   readonly gateway: true
   readonly upstream: WebSocket
+  readonly bridged?: boolean
   pending?: Array<string | ArrayBuffer>
   /** Whose it is: undefined for a public visit, which is nobody's. */
   readonly of: Held
@@ -713,6 +721,9 @@ export const gateway = (deps: GatewayDeps) => {
         const protocols = (request.headers.get("sec-websocket-protocol") ?? "").split(",").map((one) => one.trim()).filter(Boolean)
         const upstream = new WebSocket(at.replace(/^http/, "ws"), { headers: Object.fromEntries(send), ...(protocols.length ? { protocols } : {}) } as unknown as string[])
         upstream.binaryType = "arraybuffer"
+        const data: GatewaySocket = { gateway: true, upstream, pending: [], of: held, ...(way.bridged ? { bridged: true } : {}) }
+        // From the first on: it may send before it is known here that it opened.
+        upstream.onmessage = (event) => void data.pending?.push(event.data as string | ArrayBuffer)
         const opened = await new Promise<boolean>((done) => {
           const timer = setTimeout(() => done(false), 20_000)
           upstream.onopen = () => (clearTimeout(timer), done(true))
@@ -731,18 +742,37 @@ export const gateway = (deps: GatewayDeps) => {
           upstream.close()
           return plain("not open to you any more", 403)
         }
-        const data: GatewaySocket = { gateway: true, upstream, pending: [], of: held }
-        upstream.onmessage = (event) => void data.pending?.push(event.data as string | ArrayBuffer)
         return upgrade(data, upstream.protocol ? { "sec-websocket-protocol": upstream.protocol } : {}) ? undefined : plain("this is a WebSocket", 426)
       }
       const bodied = request.method !== "GET" && request.method !== "HEAD"
-      // A body the browser gave a length goes on with that length: streamed, it would go chunked,
-      // which some apps (Python's http.server among them) read as empty.
-      const body = bodied ? (request.headers.has("content-length") ? await request.arrayBuffer() : request.body) : undefined
+      const length = lengthOf(request)
+      // A way in through a bridge (Nitro's, in this process or the one that holds it) can't hold back who
+      // sends, and does not end a connection of its own: there a body is held whole, as large as ever.
+      const bridged = way.held === true || way.header === BRIDGE_AUTH_HEADER
+      // A visit has no more than that either: nobody signed in to it. (Its length was looked at already.)
+      const limited = bridged || visit !== undefined
+      const tooLong = () => (visit ? plain(new TooLarge().message, 413) : failed(`Too large for ${what}`, `an upload to a sandbox on this provider can be at most ${MOST_HELD / 1024 ** 2} MB`, 413))
+      if (bodied && limited && length !== undefined && length > MOST_HELD) return tooLong()
+      // A body the browser gave a length goes on with that length, never chunked, which some apps
+      // (Python's http.server among them) read as empty. A long one goes on as it comes, held back by
+      // how fast the app takes it. It can be sent only once, so it gets a connection of its own: one
+      // kept from before may have been closed by the other side just now.
+      const long = bodied && !bridged && length !== undefined && length > WHOLE && request.body !== null
+      if (long) {
+        send.set("content-length", String(length))
+        send.set("connection", "keep-alive")
+      }
+      // One without a length is counted as it comes; `coming` until all of it did.
+      const counted = bodied && limited && length === undefined && request.body !== null
+      let coming = counted
+      const body = !bodied ? undefined : counted ? atMost(() => request.body, MOST_HELD, undefined, () => void (coming = false)) : long || length === undefined ? request.body : await request.arrayBuffer()
       let answer: Response
       try {
-        answer = await get(at, { method: request.method, headers: send, redirect: "manual", decompress: false, ...(body instanceof ArrayBuffer ? { body } : body ? { body, duplex: "half" } : {}) } as unknown as RequestInit)
+        answer = await get(at, { method: request.method, headers: send, redirect: "manual", decompress: false, ...(long ? { keepalive: false } : {}), ...(body instanceof ArrayBuffer ? { body } : body ? { body, duplex: "half" } : {}) } as unknown as RequestInit)
       } catch (cause) {
+        if (cause instanceof TooLarge) return tooLong()
+        // The client went away in the middle of its upload, which ended it to the app too: nobody is there to be told.
+        if (long && request.signal.aborted) throw cause
         if (bodied) throw new GatewayFailure("proxy", `the provider's proxy did not answer (${cause instanceof Error ? cause.message : String(cause)})`)
         return "again"
       }
@@ -768,7 +798,10 @@ export const gateway = (deps: GatewayDeps) => {
         return plain("not open to you any more", 403)
       }
       const streamed = follows ? following(answer.body!, held) : answer.body
-      return new Response(streamed, { status: answer.status, statusText: answer.statusText, headers: downstreamHeaders(answer.headers, origin, visit ? [] : appPorts(target.port)) })
+      const back = downstreamHeaders(answer.headers, origin, visit ? [] : appPorts(target.port))
+      // Answered before all of a counted body came: nobody counts the rest, so the connection ends with the answer.
+      if (coming) back.set("connection", "close")
+      return new Response(streamed, { status: answer.status, statusText: answer.statusText, headers: back })
     }
     try {
       const first = await once()
@@ -789,6 +822,8 @@ export const gateway = (deps: GatewayDeps) => {
   /** A request to a public profile's sandbox: no sign-in, no cookie of the gateway's, woken and reached as the sandbox's maker. */
   const visit = async (request: Request, target: Target, host: string, upgrade: (data: GatewaySocket, headers: Record<string, string>) => boolean, client?: string): Promise<Response | undefined> => {
     const origin = `https://${host}`
+    // Before anything is woken or taken for it.
+    if ((lengthOf(request) ?? 0) > MOST_HELD) return plain(new TooLarge().message, 413)
     if (new URL(request.url).pathname.startsWith(OWN)) return plain("the gateway has nothing there", 404)
     const maker = target.sandbox.owner ? account(target.sandbox.owner) : ""
     if (!maker) {
@@ -945,10 +980,10 @@ export const gateway = (deps: GatewayDeps) => {
         return client.close(1008, "not open to you any more")
       }
       hold(client.data, { of, end: () => client.close(1008, "not open to you any more") })
-      const { upstream } = client.data
+      const { upstream, bridged } = client.data
       for (const message of client.data.pending ?? []) client.send(message)
       delete client.data.pending
-      upstream.onmessage = (event) => void client.send(event.data as string | ArrayBuffer)
+      upstream.onmessage = (event) => passOn(client, upstream, event.data as string | ArrayBuffer, bridged)
       upstream.onclose = (event) => client.close(event.code === 1005 || event.code === 1006 ? 1000 : event.code, event.reason)
       upstream.onerror = () => client.close(1011, "the sandbox's port went away")
     },

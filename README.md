@@ -722,7 +722,10 @@ What changes with it:
   Modal and exe.dev that is a token for the provider's own proxy, and the connection goes there
   straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the
   connection itself. Either way it is ssh end to end, with your key: the control plane cannot read
-  it.
+  it. When a client of a connection it carries reads more slowly than the sandbox sends, up to 16 MB
+  waits for it, and past that the sandbox's side is held back until the client caught up. On Nitro
+  that can't be done yet: there the connection is closed with code 1013 once 24 MB waits. The WebSockets of
+  [the gateway](#the-gateway) are held to the same.
 - **Schedules need no cron.** The control plane acts on the [scheduled wakes](#scheduled-wakes) of the
   shared profiles it serves that have no cron provider of their own, every minute: for each person who made a sandbox with a
   schedule, it runs `sbx wake --due` as them, so a sandbox it wakes comes up as its maker's (their
@@ -775,7 +778,7 @@ drives sbx through it without spawning it:
 | `GET /v1` | what it is, the profiles it serves, how to sign in |
 | `GET /v1/commands` | every command, with its options and where it runs |
 | `POST /v1/call` | one command, answered at its end: `{ "command": "up", "args": ["api"], "options": { "repo": "acme/app", "json": true } }` (or `"argv": [...]`) gives `{ exit, stdout, stderr, document }`, `document` being what `--json` printed |
-| `POST /v1/run` | the same, answered as it runs: a line of JSON for each piece it prints (`{"out": ...}`, `{"err": ...}`) and one for how it ended (`{"exit": 0}`) |
+| `POST /v1/run` | the same, answered as it runs: a line of JSON for each piece it prints (`{"out": ...}`, `{"err": ...}`) and one for how it ended (`{"exit": 0}`). For a command that prints a lot: the command does not wait for its reader, and what a slow one has not read yet waits on the control plane's disk |
 | `POST /v1/connect`, `POST /v1/secret`, `GET /v1/me` | a way in to a port of a running sandbox; keep or look for a provider secret; who you are |
 
 A request to a team's control plane carries the issuer's ID token as `Authorization: Bearer`
@@ -972,6 +975,8 @@ only the gateway's requests, which carry a secret of the sandbox's own, and reac
 ports, so nothing else on the provider's network gets in through it. No app may publish 9933. The app
 may listen on loopback or on every address at its own port, and a connection through the gateway
 counts as use of the port. A sandbox started by an older sbx gets this when it next wakes.
+An upload goes on to the app as it comes, up to 5 GB (128 MB on the nitro provider, and
+where nobody signs in: a public profile); larger ones are refused with 413.
 A profile without a control plane may have `[gateway] enabled` (one shared with a control plane, say):
 there it does nothing.
 `/__sbx/enter` runs `enter` again, `/__sbx/sign-out` signs the browser out. `sbx url NAME` lists the

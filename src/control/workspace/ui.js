@@ -31,7 +31,7 @@ export function github(repo) {
 }
 
 export async function api(path, method = "GET", body = {}) {
-  if (assets === "/dashboard/assets/") {
+  if (assets.startsWith("/dashboard/assets/")) {
     if (path === "/sign-out") path = "/dashboard/sign-out"
     else if (path.startsWith("/v1/dashboard/")) path = path.replace("/v1/dashboard/", "/dashboard/api/")
     else path = "/dashboard/workspace" + path

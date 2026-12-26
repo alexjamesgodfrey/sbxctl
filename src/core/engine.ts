@@ -218,6 +218,8 @@ export interface RunOptions {
 
 export interface ExecOptions extends RunOptions {
   readonly onStdout?: (chunk: string) => void
+  /** What `onStdout` was given is not wanted in the result too (`ProviderInstance.exec`). */
+  readonly onlyStream?: boolean
 }
 
 export interface UpOptions {
@@ -2958,6 +2960,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   if (chunk) streamed = true
                   options.onStdout!(chunk)
                 },
+                ...(options.onlyStream ? { onlyStream: true } : {}),
               }
             : {}),
         }
@@ -2975,6 +2978,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         let streamed = false
         const out = yield* exec(name, command, {
           ...options,
+          onlyStream: true,
           onStdout: (chunk) => {
             if (!chunk) return
             streamed = true

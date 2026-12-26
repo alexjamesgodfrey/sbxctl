@@ -168,9 +168,11 @@ class SyncBridgeTransport:
                 chunk = _read_unbuffered(pipe, 65536)
                 if not chunk:
                     break
+                searched = len(buf)  # what is left over has no newline: search only the new chunk
                 buf.extend(chunk)
                 while True:
-                    idx = buf.find(b"\n")
+                    idx = buf.find(b"\n", searched)
+                    searched = 0
                     if idx < 0:
                         break
                     raw_line = bytes(buf[:idx])
@@ -550,9 +552,11 @@ class AsyncBridgeTransport:
                 chunk = await pipe.read(65536)
                 if not chunk:
                     break
+                searched = len(buf)  # what is left over has no newline: search only the new chunk
                 buf.extend(chunk)
                 while True:
-                    idx = buf.find(b"\n")
+                    idx = buf.find(b"\n", searched)
+                    searched = 0
                     if idx < 0:
                         break
                     raw_line = bytes(buf[:idx])
