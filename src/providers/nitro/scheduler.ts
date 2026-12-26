@@ -1056,7 +1056,6 @@ export class NitroSchedulerRegistry {
         ...(request.baseSnapshotKey ? { baseSnapshotKey: request.baseSnapshotKey } : {}),
         ...(request.reserveKey ? { reserveKey: request.reserveKey } : {}),
         ...(request.reservePriorityClass ? { reservePriorityClass: request.reservePriorityClass } : {}),
-        ...(request.runtimeClass ? { runtimeClass: request.runtimeClass } : {}),
         ...(readyStandby.length ? { standbyCandidates: readyStandby } : {}),
         ...(readyHolds.length ? { holdCandidates: readyHolds } : {}),
       },

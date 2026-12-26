@@ -171,35 +171,6 @@ describe("scheduling.ts: pure resource parsing, ranking, headroom, preemption & 
     expect(buildRequiredNodeAffinity(["n-img-blob"])?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.nodeSelectorTerms?.[0]?.matchExpressions?.[0]?.values).toEqual(["n-img-blob"])
   })
 
-  test("counts what the runtime class adds to each pod, in the pods that are there and in the next one", () => {
-    const withOverhead = (name: string, nodeName = "n1", runtimeClassName = "isolated-sandbox", memory = "256Mi") => {
-      const pod = mkPod(name, { nodeName, cpu: "4", memory: "8192Mi" })
-      return { ...pod, spec: { ...pod.spec, runtimeClassName, overhead: { memory } } }
-    }
-    const five = ["a", "b", "c", "d", "e"].map((name) => withOverhead(name))
-    expect(podRequests(five[0]!)).toEqual({ cpuMilli: 4000, memoryMiB: 8448 })
-    // The scheduler keeps projected pods, so the projection has to carry it.
-    expect(podRequests(projectPod(five[0]!))).toEqual({ cpuMilli: 4000, memoryMiB: 8448 })
-
-    // 50500 - 5 x 8448 = 8260 MiB: 8192 would go in, a sandbox of 8192 with its 256 does not.
-    const full = [mkNode("n1", { cpu: "64", memory: "50500Mi", arch: "arm64" })]
-    const ask = { arch: "arm64", cpuMilli: 4000, memoryMiB: 8192, runtimeClass: "isolated-sandbox" }
-    const next = { ...ask, podName: "next", app: "sbx", image: TEST_IMAGE }
-    expect(existingNodesHeadroom(full, five, ask).totalSlots).toBe(0)
-    expect(rankNodes(full, five, next)).toEqual([])
-    const roomy = [mkNode("n1", { cpu: "64", memory: "50688Mi", arch: "arm64" })]
-    expect(existingNodesHeadroom(roomy, five, ask).totalSlots).toBe(1)
-    expect(rankNodes(roomy, five, next).map((n) => n.nodeName)).toEqual(["n1"])
-    // Another runtime class's pods say nothing of a sandbox's, projected or not.
-    const other = withOverhead("other", "n2", "gvisor", "4Gi")
-    expect(existingNodesHeadroom(roomy, [...five, other], ask).totalSlots).toBe(1)
-    expect(rankNodes(roomy, [...five, other].map(projectPod), next).map((n) => n.nodeName)).toEqual(["n1"])
-    expect(rankNodes(full, five.map(projectPod), next)).toEqual([])
-    // One on its way there takes its overhead too.
-    const leases = [{ podName: "coming", nodeName: "n1", cpuMilli: 4000, memoryMiB: 8192, expiresAtMs: Date.now() + 60_000 }]
-    expect(rankNodes(roomy, five, next, { leases })).toEqual([])
-  })
-
   test("rankNodes prefers direct-fit over standby eviction and only reclaims unkeyed same-app unleased standbys soonest-expiring first", () => {
     const nodes = [
       mkNode("n-direct", { cpu: "4", memory: "8Gi", images: [TEST_IMAGE] }),

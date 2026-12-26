@@ -77,29 +77,7 @@ const containerResources = (c: KubeObject) => ({
   memoryMiB: parseMemoryMiB(c?.resources?.requests?.memory ?? c?.resources?.limits?.memory),
 })
 
-/** What the cluster adds to a pod for its runtime class (`spec.overhead`): the microVM around a sandbox. */
-const podOverhead = (pod: KubeObject) => ({
-  cpuMilli: parseCpuMilli(pod.spec?.overhead?.cpu),
-  memoryMiB: parseMemoryMiB(pod.spec?.overhead?.memory),
-})
-
-/**
- * What the next sandbox will have added to it: what the pods of its runtime class have. Only the
- * cluster knows the figure and writes it on each pod it admits, so with none here yet it is nothing.
- */
-const overheadSeen = (pods: ReadonlyArray<KubeObject>, runtimeClass: string | undefined) => {
-  let cpuMilli = 0
-  let memoryMiB = 0
-  for (const pod of runtimeClass ? pods : []) {
-    if (pod.spec?.runtimeClassName !== runtimeClass) continue
-    const over = podOverhead(pod)
-    cpuMilli = Math.max(cpuMilli, over.cpuMilli)
-    memoryMiB = Math.max(memoryMiB, over.memoryMiB)
-  }
-  return { cpuMilli, memoryMiB }
-}
-
-/** Effective Kubernetes resource request of a pod across containers and initContainers, with its overhead. */
+/** Effective Kubernetes resource request of a pod across containers and initContainers. */
 export const podRequests = (pod: KubeObject): { readonly cpuMilli: number; readonly memoryMiB: number } => {
   let cpuMilli = 0
   let memoryMiB = 0
@@ -115,8 +93,7 @@ export const podRequests = (pod: KubeObject): { readonly cpuMilli: number; reado
     maxInitCpu = Math.max(maxInitCpu, res.cpuMilli)
     maxInitMem = Math.max(maxInitMem, res.memoryMiB)
   }
-  const over = podOverhead(pod)
-  return { cpuMilli: Math.max(cpuMilli, maxInitCpu) + over.cpuMilli, memoryMiB: Math.max(memoryMiB, maxInitMem) + over.memoryMiB }
+  return { cpuMilli: Math.max(cpuMilli, maxInitCpu), memoryMiB: Math.max(memoryMiB, maxInitMem) }
 }
 
 export const isTerminalPod = (pod: KubeObject): boolean => {
@@ -225,8 +202,6 @@ export interface ScheduleRequest {
   readonly reserveKey?: string
   readonly reserveOwner?: string
   readonly reservePriorityClass?: string
-  /** The runtime class the sandbox runs in: its pods say what is added to each. */
-  readonly runtimeClass?: string
   readonly standbyCandidates?: ReadonlyArray<StandbyCandidate>
   readonly holdCandidates?: ReadonlyArray<StandbyCandidate>
 }
@@ -291,7 +266,6 @@ const computeNodeFreeCapacity = (
   node: KubeObject,
   podsOnNode: ReadonlyArray<KubeObject>,
   leasesOnNode: ReadonlyArray<InFlightLease>,
-  over: { readonly cpuMilli: number; readonly memoryMiB: number },
   ignorePod?: (pod: KubeObject) => boolean,
 ) => {
   const alloc = node.status?.allocatable ?? node.status?.capacity ?? {}
@@ -306,8 +280,8 @@ const computeNodeFreeCapacity = (
     freePods -= 1
   }
   for (const lease of leasesOnNode) {
-    freeCpuMilli -= lease.cpuMilli + over.cpuMilli
-    freeMemoryMiB -= lease.memoryMiB + over.memoryMiB
+    freeCpuMilli -= lease.cpuMilli
+    freeMemoryMiB -= lease.memoryMiB
     freePods -= 1
   }
   return { freeCpuMilli, freeMemoryMiB, freePods }
@@ -343,10 +317,6 @@ export const rankNodes = (
   const { byNode, scheduledNames } = grouped ?? groupPodsByNode(pods)
   const leasesByNode = groupLeasesByNode(state?.leases, scheduledNames, request.podName)
 
-  const over = overheadSeen(pods, request.runtimeClass)
-  const needCpuMilli = request.cpuMilli + over.cpuMilli
-  const needMemoryMiB = request.memoryMiB + over.memoryMiB
-
   const candidates: Array<Omit<RankedNode, "weight">> = []
   for (const node of nodes) {
     const nodeName = nameOf(node)
@@ -356,7 +326,6 @@ export const rankNodes = (
       node,
       podsOnNode,
       leasesByNode.get(nodeName) ?? [],
-      over,
       (pod) => {
         const pName = nameOf(pod)
         return isPreemptibleReservation(pod, request.reservePriorityClass) || Boolean(pName && state?.evictingStandbyNames?.has(pName))
@@ -364,7 +333,7 @@ export const rankNodes = (
     )
 
     let evictStandbyPods: string[] | undefined
-    if (freeCpuMilli < needCpuMilli || freeMemoryMiB < needMemoryMiB || freePods < 1) {
+    if (freeCpuMilli < request.cpuMilli || freeMemoryMiB < request.memoryMiB || freePods < 1) {
       if (request.reserveKey) continue
       const reclaimable = podsOnNode
         .filter((p) => {
@@ -383,9 +352,9 @@ export const rankNodes = (
         freeMemoryMiB += req.memoryMiB
         freePods += 1
         victims.push(nameOf(victim))
-        if (freeCpuMilli >= needCpuMilli && freeMemoryMiB >= needMemoryMiB && freePods >= 1) break
+        if (freeCpuMilli >= request.cpuMilli && freeMemoryMiB >= request.memoryMiB && freePods >= 1) break
       }
-      if (freeCpuMilli < needCpuMilli || freeMemoryMiB < needMemoryMiB || freePods < 1) continue
+      if (freeCpuMilli < request.cpuMilli || freeMemoryMiB < request.memoryMiB || freePods < 1) continue
       evictStandbyPods = victims
     }
 
@@ -420,13 +389,11 @@ export const rankNodes = (
 export const existingNodesHeadroom = (
   nodes: ReadonlyArray<KubeObject>,
   pods: ReadonlyArray<KubeObject>,
-  request: { readonly arch: string; readonly cpuMilli: number; readonly memoryMiB: number; readonly runtimeClass?: string },
+  request: { readonly arch: string; readonly cpuMilli: number; readonly memoryMiB: number },
   state?: Pick<NodeHistoryState, "leases">,
 ): ExistingNodeHeadroom => {
   const { byNode, scheduledNames } = groupPodsByNode(pods)
   const leasesByNode = groupLeasesByNode(state?.leases, scheduledNames)
-
-  const over = overheadSeen(pods, request.runtimeClass)
 
   const perNode: NodeHeadroom[] = []
   let totalSlots = 0
@@ -437,11 +404,10 @@ export const existingNodesHeadroom = (
       node,
       byNode.get(nodeName) ?? [],
       leasesByNode.get(nodeName) ?? [],
-      over,
     )
     const slots =
       request.cpuMilli > 0 && request.memoryMiB > 0
-        ? Math.max(0, Math.min(Math.floor(freeCpuMilli / (request.cpuMilli + over.cpuMilli)), Math.floor(freeMemoryMiB / (request.memoryMiB + over.memoryMiB)), freePods))
+        ? Math.max(0, Math.min(Math.floor(freeCpuMilli / request.cpuMilli), Math.floor(freeMemoryMiB / request.memoryMiB), freePods))
         : 0
     totalSlots += slots
     perNode.push({ nodeName, freeCpuMilli, freeMemoryMiB, freePods, slots })
@@ -711,8 +677,6 @@ export const projectPod = (pod: KubeObject): ProjectedPod => {
       ...(pod.spec?.nodeName ? { nodeName: pod.spec.nodeName } : {}),
       ...(pod.spec?.priorityClassName ? { priorityClassName: pod.spec.priorityClassName } : {}),
       ...(pod.spec?.activeDeadlineSeconds !== undefined ? { activeDeadlineSeconds: pod.spec.activeDeadlineSeconds } : {}),
-      ...(pod.spec?.runtimeClassName ? { runtimeClassName: pod.spec.runtimeClassName } : {}),
-      ...(pod.spec?.overhead ? { overhead: { cpu: pod.spec.overhead.cpu, memory: pod.spec.overhead.memory } } : {}),
       ...(containers ? { containers } : {}),
       ...(initContainers ? { initContainers } : {}),
     },
@@ -746,8 +710,6 @@ export interface PlanCreateRequest {
   readonly reserveKey?: string
   readonly reserveOwner?: string
   readonly reservePriorityClass?: string
-  /** The runtime class the sandbox runs in: its pods say what is added to each. */
-  readonly runtimeClass?: string
   readonly ephemeralDisk?: boolean
   readonly legacyDisk?: boolean
   readonly standbyFilter?: {
