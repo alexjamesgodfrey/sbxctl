@@ -156,6 +156,28 @@ for (const meanwhile of ["runs on", "stops"] as const) {
       expect(w.known().status).toBe("awake")
     })
 
+    test("the wake tick: a wake that comes again has its failure noted with it, as `sbx ls` shows it", async () => {
+      const w = await world(meanwhile)
+      w.back()
+      await w.go(w.engine.schedule("api", { cron: "* * * * *", tz: "UTC" }))
+      w.down()
+      const later = Math.floor(Date.now() / 1000) + 120
+      expect((await w.go(w.engine.wakeDue(later)))[0]).toMatchObject({ sandbox: "api", outcome: "failed" })
+      expect((w.store.get("api")!.plugins.core!.wake as { error?: string }).error).toContain(WHY)
+    })
+
+    test("the wake tick: one whose boot never got ready is not taken for stopped, and is once there is an answer", async () => {
+      const w = await world(meanwhile)
+      w.store.plugin("api", "core").set({ boot: { id: w.id, at: NOW - 3600 } })
+      await w.go(w.engine.wakeDue(NOW))
+      expect(w.known()).toEqual(w.before)
+      w.back()
+      w.store.plugin("api", "core").set({ boot: { id: w.id, at: NOW - 3600, unattended: true } })
+      await w.go(w.engine.wakeDue(NOW))
+      expect(w.known()).toMatchObject({ status: "asleep", instanceId: null })
+      expect(w.fake.running()).toEqual([])
+    })
+
     test("rm --forget: takes it off the list all the same, and says what may be left", async () => {
       const w = await world(meanwhile)
       await w.go(w.engine.rm("api", { force: true, forget: true }))
