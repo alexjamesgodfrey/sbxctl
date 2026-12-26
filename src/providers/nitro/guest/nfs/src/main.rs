@@ -1,5 +1,6 @@
 //! `sbx-nfs` daemon: RAFS v6 NFSv3 server + UNIX control socket + streaming `pack`.
 
+mod docker_delta;
 mod fetcher;
 mod helpers;
 mod merge;
@@ -17,7 +18,7 @@ mod vfs_impl;
 mod tests;
 
 use fetcher::{
-    valid_part_name, write_atomic, ChunkFetcher, LayerConfig, LayerRegistry, LayersFileConfig,
+    prefetch_enabled, valid_part_name, write_atomic, ChunkFetcher, LayerConfig, LayerRegistry, LayersFileConfig,
     DEFAULT_CACHE_MB,
 };
 use nfs3::NfsServer;
@@ -352,7 +353,7 @@ async fn handle_mount_stack(ctx: &Arc<AppCtx>, req: MountStackReq) -> Result<ser
         let (l, img, tot_sz, rtts, prep_ms) = entry.unwrap();
         max_rtts = max_rtts.max(rtts);
         let rank = (l.part == "base").then_some(0);
-        let prefetch_spans = if std::env::var("SBX_NFS_PREFETCH").as_deref() != Ok("0") {
+        let prefetch_spans = if prefetch_enabled() {
             img.collect_boot_hot_spans(4 * 1024 * 1024, 2 * 1024 * 1024, 64 * 1024, 4)
         } else {
             Vec::new()

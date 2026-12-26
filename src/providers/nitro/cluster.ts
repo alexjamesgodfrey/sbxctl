@@ -102,6 +102,9 @@ const ABANDONED_PENDING_MS = 600_000
 const UNMARKED_MS = 60_000
 const IN_SANDBOX = ["bash", "/run/sbx-nitro/launch.sh", "--in"]
 const TOKEN_KEPT_MS = 600_000
+/** How long a pod's agent has to answer when it is first asked, and when one that did not is asked again. */
+const AGENT_LOOK_MS = 5_000
+const AGENT_LOOK_AGAIN_MS = 60_000
 const IMAGE_TROUBLE = new Set(["ErrImagePull", "ImagePullBackOff", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError"])
 const TRANSIENT_UPGRADE_STATUSES = new Set([400, 500, 503])
 const TRANSIENT_EXEC_RE = /ContainerCreating|PodInitializing|container .* is not running|not found|unable to upgrade connection|error dialing backend/i
@@ -494,13 +497,61 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return runPodExec(podName, container, [...(container === "sandbox" ? IN_SANDBOX : []), "bash", "-c", command], execOpts)
   }
 
-  const directExec = async (id: string, command: string, options: ExecOptions = {}): Promise<ExecResult | null> => {
+  /** Instances whose agent is being tried (Infinity) or could not be used (until when it is not tried again). */
+  const agentLooks = new Map<string, number>()
+  let startedInformer = false
+  /**
+   * Whether a command for this instance may go to its agent. A control plane that has just started knows
+   * no pod made before it, and nothing would tell it of them until something is made. So the first command
+   * for such a pod goes through the Kubernetes API as ever, and `lookForAgent` runs behind it: only a pod
+   * whose agent has answered gets its commands sent there, so no command waits for a lookup or a try.
+   */
+  const agentMayTake = (id: string, pod: string, boot: string): boolean => {
+    const sched = getInProcessNitroScheduler()
+    if (!k8s || !sched || sharedProxies.podRuntimeMeta.get(pod)?.boot === boot) return true
+    if (!startedInformer && sched.isSnapshotFresh(clusterKey)) return true
+    if (Date.now() >= (agentLooks.get(id) ?? 0)) void lookForAgent(id, pod, boot)
+    return false
+  }
+  const lookForAgent = async (id: string, pod: string, boot: string): Promise<void> => {
+    agentLooks.set(id, Infinity)
+    startedInformer = true
+    const usable = await (async () => {
+      const sched = getInProcessNitroScheduler()
+      if (!k8s || !sched) return false
+      sharedProxies.ensureProxyRestartHook(sched)
+      const sysNs = getDetectedSystemNamespace() ?? (detectedSystemNs === undefined ? await detectSystemNamespace() : undefined)
+      if (!(await sched.ensureInformer(clusterKey, sysNs ? { ...k8s, systemNamespace: sysNs } : k8s))) return false
+      const resolved = await sharedProxies.resolveAgentTarget(pod, { pod, expectedBoot: boot })
+      if (!resolved) return false
+      const health = await resolved.client.health(resolved.target, { timeoutMs: AGENT_LOOK_MS })
+      // Through the API server's port-forward it is no shorter a way than the exec it would replace.
+      if (!health.ok || health.topology !== "direct" || (health.pod !== undefined && health.pod !== pod)) return false
+      // Read again: it may have gone, or come back as another, while its agent was asked.
+      const live = sched.getPod(clusterKey, pod)
+      if (live?.status?.phase !== "Running" || live.metadata?.deletionTimestamp || live.metadata?.labels?.[BOOT] !== boot) return false
+      sharedProxies.podRuntimeMeta.set(pod, podToRuntimeMeta(pod, boot, live))
+      return true
+    })().catch(() => false)
+    const now = Date.now()
+    for (const [seen, until] of agentLooks) if (until <= now) agentLooks.delete(seen)
+    if (usable) agentLooks.delete(id)
+    else agentLooks.set(id, now + AGENT_LOOK_AGAIN_MS)
+  }
+
+  const directExec = async (id: string, command: string, options: ExecOptions & { readonly onStarted?: () => void } = {}): Promise<ExecResult | null> => {
     const parsed = parseInstanceId(id)
     if (!parsed) return null
     const timeoutMs = (options.timeoutSeconds ?? 120) * 1000
     const execOpts = { timeoutMs, ...(options.stdin !== undefined ? { stdin: options.stdin } : {}), ...(options.onStdout ? { onStdout: options.onStdout, onlyStream: options.onlyStream === true } : {}) }
-    const viaAgent = await sharedProxies.tryAgentExec(parsed.pod, ["bash", "-c", command], true, execOpts, { pod: parsed.pod, expectedBoot: parsed.boot })
-    if (viaAgent) return viaAgent
+    if (agentMayTake(id, parsed.pod, parsed.boot)) {
+      const viaAgent = await sharedProxies.tryAgentExec(parsed.pod, ["bash", "-c", command], true, execOpts, { pod: parsed.pod, expectedBoot: parsed.boot }).catch((cause) => {
+        // It answers null when the command certainly never ran. Anything else may have run it: not again.
+        options.onStarted?.()
+        throw cause
+      })
+      if (viaAgent) return viaAgent
+    }
     if (!k8s?.exec) return null
     let emittedStdout = false
     const res = await k8s.exec(parsed.pod, "sandbox", [...IN_SANDBOX, "bash", "-c", command], {

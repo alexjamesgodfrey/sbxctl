@@ -5,6 +5,7 @@ pub mod edge;
 pub mod exchange;
 pub mod gateway;
 pub mod k8s_watch;
+pub mod keep;
 pub mod session;
 pub mod sigv4;
 pub mod store;
