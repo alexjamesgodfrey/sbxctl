@@ -604,7 +604,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         throw fail(`${path} is not valid TOML: ${text(cause).split("\n")[0]}`)
       }
       const current = typeof file.aws_profile === "string" && file.aws_profile ? file.aws_profile : null
-      const { awsProfiles } = await import("./core/new-profile.ts")
+      const { awsProfiles } = await import("./core/found.ts")
       const onThisMachine = awsProfiles()
       // A profile that names a sign-in of its own keeps it: say which, so that nobody wonders.
       const own = Object.entries(table(file.profiles)).flatMap(([profile, sections]) =>
@@ -3843,7 +3843,7 @@ export const runCliArgv = async (argv: ReadonlyArray<string>, prog = "sbx", host
       return 2
     }
     if (command === "skill") return (await import("./skill/index.ts")).runSkill(rest, prog)
-    if (command === "version" || command === "--version") return (await import("./skill/index.ts")).runVersion(rest)
+    if (command === "version" || command === "--version") return (await import("./version.ts")).runVersion(rest)
     return await runCli({ ...parsed, command }, prog, help, host)
   } catch (error) {
     if (String((error as { code?: unknown })?.code).startsWith("ERR_PARSE_ARGS")) {
