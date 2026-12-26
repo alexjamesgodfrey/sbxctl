@@ -209,6 +209,55 @@ describe("what is not taken", () => {
     })
   }
 
+  /** What the push remembers of each session, and `later`: as if the time these wait for had come. */
+  const waits = (box: ReturnType<typeof sandbox>) => {
+    const file = join(box.at, "state/sessions-memory.json")
+    const all = JSON.parse(readFileSync(file, "utf8")) as { claude: Record<string, { failed?: { until: number } }> }
+    return {
+      minutes: (id: string) => Math.round(((all.claude[id]?.failed?.until ?? 0) - Date.now()) / 60_000),
+      later: (...ids: string[]) => {
+        for (const id of ids) if (all.claude[id]?.failed) all.claude[id].failed.until = 0
+        writeFileSync(file, JSON.stringify(all))
+      },
+    }
+  }
+  const down = kinds[0]![1]
+
+  test("a store that was down for hours: each is tried within 20 minutes, and once one is taken the others wait no longer", async () => {
+    const box = sandbox()
+    const ids = ["a", "b", "c"]
+    for (const id of ids) box.write(id, turn(`this is ${id}`))
+    instead = down
+    for (let i = 0; i < 7; i++) {
+      await box.byItself()
+      for (const id of ids) expect(waits(box).minutes(id)).toBeLessThanOrEqual(20)
+      waits(box).later(...ids)
+    }
+    await box.byItself()
+    instead = () => undefined
+    expect((await box.byItself()).bytes).toBe(0)
+    waits(box).later("b")
+    await box.byItself()
+    await expectStored(box, "b")
+    await box.byItself()
+    await expectStored(box, "a")
+    await expectStored(box, "c")
+  }, 60_000)
+
+  test("one that is refused while others are taken is tried ever later, also when it is the only new one", async () => {
+    const box = sandbox()
+    box.write("bad", turn("this is bad"))
+    instead = refuse("bad", down)
+    const waited: number[] = []
+    for (let i = 0; i < 6; i++) {
+      if (i < 2) box.write("live", turn(`turn ${i}`))
+      await box.byItself()
+      waited.push(waits(box).minutes("bad") + 1)
+      waits(box).later("bad")
+    }
+    expect(waited).toEqual([5, 10, 20, 40, 80, 160])
+  }, 60_000)
+
   test("a control plane that is down is asked once, and nothing counts as sent", async () => {
     const box = sandbox()
     for (const id of ["a", "b"]) box.write(id, turn(`this is ${id}`))
