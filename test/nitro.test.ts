@@ -715,27 +715,6 @@ describe("room held ahead of time (sbx reserve)", () => {
     expect(said.join("\n")).toContain(`sbx reserve rm ${made.id} -p work`)
   })
 
-  test("holds a sandbox's own size when it has no pods of its own next to it, and more when it does or that is not known", async () => {
-    const size = async (companionSpecs: (() => Promise<unknown>) | undefined, values: Record<string, unknown> = {}) => {
-      const { fake, def } = holding()
-      const log = spyOn(console, "log").mockImplementation(() => {})
-      try {
-        const ctx = { profile: { name: "work", flags: "-p work" }, settings: { cpu: 4, memoryMiB: 8192 }, imageSpec: () => IMAGE, say: () => {}, ...(companionSpecs ? { companionSpecs } : {}) }
-        await def.commands!.find((c) => c.name === "reserve")!.run(ctx as never, { values: { count: "1", ...values }, positionals: [] })
-      } finally {
-        log.mockRestore()
-      }
-      return fake.the("pod", fake.names("pod").find((name) => name.startsWith("hold-"))!)!.spec.containers[0].resources.requests
-    }
-    const says = (ownCompanions: boolean) => async () => ({ sidecarImages: [], hasEgress: true, ownCompanions })
-    // The edge and the snapshots run once on each node.
-    expect(await size(says(false))).toEqual({ cpu: "4000m", memory: "8192Mi" })
-    expect(await size(says(false), { "no-image": true })).toEqual({ cpu: "4000m", memory: "8192Mi" })
-    expect(await size(says(true))).toEqual({ cpu: "4500m", memory: "9216Mi" })
-    expect(await size(async () => Promise.reject(new Error("no plan")))).toEqual({ cpu: "4500m", memory: "9216Mi" })
-    expect(await size(undefined)).toEqual({ cpu: "4500m", memory: "9216Mi" })
-  })
-
   test("without the image it holds the nodes only, and builds nothing", async () => {
     const { fake, sbx, slots } = holding()
     const id = await sbx("reserve", { count: "1", "no-image": true })

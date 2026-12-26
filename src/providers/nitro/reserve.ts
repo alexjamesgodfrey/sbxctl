@@ -19,9 +19,7 @@ const ROLE = "sbxctl.dev/role"
 const RESERVATION = "sbxctl.dev/reservation"
 const PROFILE = "sbxctl.dev/profile"
 const EXPIRES = "sbxctl.dev/expires"
-/** Room for the pods next to a sandbox that has some of its own. The edge and the snapshots are the nodes' (DaemonSets). */
 const BESIDE = { cpuMilli: 500, memoryMiB: 1024 }
-const NOTHING = { cpuMilli: 0, memoryMiB: 0 }
 const SMALL_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-trixie"
 const TTL = { usual: 30 * 60, least: 60, most: 12 * 3600 }
 
@@ -110,8 +108,6 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       readonly image?: ImageSpec
       readonly warmImages?: ReadonlyArray<ImageSpec>
       readonly hasEgress?: boolean
-      /** Whether the profile's sandboxes have pods of their own next to them. Not known: room is held for them. */
-      readonly ownCompanions?: boolean
       readonly warm?: boolean
       readonly key?: string
       readonly noScale?: boolean
@@ -154,7 +150,6 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     const profileLabel = labelOf(profile)
     const ownerLabel = labelOf(me())
 
-    const beside = request.warm || request.ownCompanions === false ? NOTHING : BESIDE
     let effectiveCount = request.count
     let eligibleNodes: string[] | undefined
     if (request.noScale) {
@@ -162,8 +157,8 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       if (!snap) {
         throw fail(`--no-scale needs permission to read cluster nodes to measure spare headroom on ${config.description}: omit --no-scale or grant nodes read permission`)
       }
-      const slotCpuMilli = Math.round(request.cpu * 1000) + beside.cpuMilli
-      const slotMemoryMiB = request.memoryMiB + beside.memoryMiB
+      const slotCpuMilli = Math.round(request.cpu * 1000) + (request.warm ? 0 : BESIDE.cpuMilli)
+      const slotMemoryMiB = request.memoryMiB + (request.warm ? 0 : BESIDE.memoryMiB)
       const headroom = existingNodesHeadroom(snap.nodes, snap.pods, { arch, cpuMilli: slotCpuMilli, memoryMiB: slotMemoryMiB, runtimeClass: config.runtimeClass })
       effectiveCount = Math.min(request.count, headroom.totalSlots, Math.max(0, config.reserve - held))
       if (effectiveCount === 0) {
@@ -203,7 +198,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         }),
       )
     } else {
-      const asked = { cpu: `${Math.round(request.cpu * 1000) + beside.cpuMilli}m`, memory: `${request.memoryMiB + beside.memoryMiB}Mi` }
+      const asked = { cpu: `${Math.round(request.cpu * 1000) + BESIDE.cpuMilli}m`, memory: `${request.memoryMiB + BESIDE.memoryMiB}Mi` }
       const reservePriorityClass = !key && cluster.resolveReservePriorityClass ? await cluster.resolveReservePriorityClass() : config.reservePriorityClass
       pods = Array.from({ length: effectiveCount }, (_, i) =>
         holdPodSpec({
@@ -402,7 +397,7 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
       const noScale = values["no-scale"] === true
       if (warm && noImage) throw new Error(`${usage}: --warm cannot be combined with --no-image`)
       const startImage = noImage ? undefined : await (ctx.startSpec ? ctx.startSpec() : ctx.imageSpec())
-      const companions = await ctx.companionSpecs?.().catch(() => undefined)
+      const companions = noImage ? undefined : await ctx.companionSpecs?.().catch(() => undefined)
       let made = await held.reserve(
         ctx.profile.name,
         {
@@ -413,7 +408,6 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
           ...(warm ? { warm: true } : {}),
           ...(key ? { key } : {}),
           ...(noScale ? { noScale: true } : {}),
-          ...(companions?.ownCompanions !== undefined ? { ownCompanions: companions.ownCompanions } : {}),
           ...(startImage ? { image: startImage, ...(companions ? { warmImages: companions.sidecarImages, hasEgress: companions.hasEgress } : {}) } : {}),
         },
         ctx.say,
