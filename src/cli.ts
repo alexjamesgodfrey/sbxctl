@@ -15,7 +15,7 @@ import { basename } from "node:path"
 import { NO_PROVIDER, splitCliArgv } from "./cli-parse.ts"
 import { helpText, usageText } from "./commands.ts"
 import { runPinned } from "./core/pin.ts"
-import { knownAsleep, tryCachedProxy, tryFastForward } from "./plugins/ssh/fast.ts"
+import { knownAsleep, tryCachedProxy } from "./plugins/ssh/fast.ts"
 
 // The name it was run as: shells leave the invoked path in `_`; a compiled binary is its own name.
 const PROG = [process.env.SBXCTL_PROG, basename(process.env._ ?? ""), basename(process.argv[1] ?? ""), basename(process.execPath)].find((n) => n === "sbx" || n === "sbxctl") ?? "sbxctl"
@@ -74,13 +74,6 @@ const main = async (argv: string[]): Promise<number> => {
       return 255
     }
     if (target && (await tryCachedProxy(target))) return 0
-  }
-  if (command === "ssh-forward") {
-    const target = rest.find((a) => !a.startsWith("-"))
-    if (target) {
-      const code = await tryFastForward(target)
-      if (code !== null) return code
-    }
   }
   // Before the configuration is loaded, so a broken one shows inside the TUI. Imported only here:
   // OpenTUI's native library stays out of every other command.
