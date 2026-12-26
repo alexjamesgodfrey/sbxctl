@@ -74,7 +74,7 @@ impl BlobCacheConfig {
         let cache_dir = PathBuf::from(non_empty_trim(raw.cache_dir.as_deref()).unwrap_or_else(|| "/var/lib/sbx-blob-cache".into()));
         let hmac_key = load_hmac_key(raw.hmac_key.as_deref(), raw.hmac_key_file.as_deref())
             .map_err(|_| "blob-cache: hmac_key or hmac_key_file is required".to_string())?;
-        let max_fs_fraction = raw.max_fs_fraction.filter(|v| v.is_finite() && *v > 0.0 && *v <= 0.95).unwrap_or(0.75);
+        let max_fs_fraction = raw.max_fs_fraction.filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0).unwrap_or(0.75);
         let max_bytes = raw.max_bytes.filter(|&v| v > 0).unwrap_or_else(|| {
             statvfs_space(&cache_dir)
                 .map(|(tot, _)| (((tot as f64) * max_fs_fraction) as u64).clamp(100 * 1024 * 1024, DEFAULT_MAX_BYTES))
