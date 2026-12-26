@@ -59,7 +59,9 @@ const MAX_TRANSCRIPT_CHARS = 2_000_000
 /** A session that was not taken is tried again after 5 minutes, then 10, 20, ... up to this. */
 const RETRY_MS = 5 * 60_000
 const MAX_RETRY_MS = 6 * 60 * 60_000
-const retryAfter = (times: number) => Math.min(RETRY_MS * 2 ** (times - 1), MAX_RETRY_MS)
+/** Up to this while no other session was taken: then it may be the store that is down, not the session. */
+const MAX_UNSURE_MS = 20 * 60_000
+const retryAfter = ({ times, sure }: { readonly times: number; readonly sure?: boolean }) => Math.min(RETRY_MS * 2 ** (times - 1), sure ? MAX_RETRY_MS : MAX_UNSURE_MS)
 /** This many refused one after the other: it is not the sessions, so the rest waits for the next push. */
 const REFUSED_IN_A_ROW = 3
 
@@ -287,8 +289,8 @@ interface Memory {
   readonly took?: { readonly transcript: Part; readonly native?: Part }
   /** Sending only what was added went wrong once: it is sent whole from then on. */
   readonly whole?: boolean
-  /** It was not taken: how often it was refused, and when to try again. */
-  readonly failed?: { readonly times: number; readonly until: number }
+  /** It was not taken: how often it was refused, and when to try again. `sure`: a push that refused it took others, so it is the session. */
+  readonly failed?: { readonly times: number; readonly until: number; readonly sure?: boolean }
   /** It was said that it is longer than what is kept. */
   readonly cut?: boolean
 }
@@ -471,6 +473,7 @@ export const sessionsPush = async (say: (line: string) => void, options: { reado
   let requests = 0
   let taken = 0
   let refusedInARow = 0
+  const refusedNow = new Set<string>()
 
   const recall = (one: Exported): Memory => memory[one.harness]?.[one.id] ?? {}
   const remember = (one: Exported, what: Memory) => ((memory[one.harness] ??= {})[one.id] = what)
@@ -487,11 +490,23 @@ export const sessionsPush = async (say: (line: string) => void, options: { reado
   /** Tried again later: a refused one ever later, any other after the next push, so that those behind it get their turn. */
   const notTaken = (batch: ReadonlyArray<Exported>, refused: boolean) => {
     for (const one of batch) {
-      const times = (recall(one).failed?.times ?? 0) + (refused ? 1 : 0)
+      const before = recall(one).failed
+      const failed = { times: (before?.times ?? 0) + (refused ? 1 : 0), ...(before?.sure || (refused && taken) ? { sure: true } : {}) }
+      if (refused) refusedNow.add(`${one.harness}/${one.id}`)
       // A minute less, so that the push that comes after that long is not just too early.
       // What the control plane has of it now is not known (the answer may be what was lost): whole, the next time.
       const { took: _took, ...rest } = recall(one)
-      remember(one, { ...rest, failed: { times, until: Date.now() + (refused ? retryAfter(times) : 2 * RETRY_MS) - 60_000 } })
+      remember(one, { ...rest, failed: { ...failed, until: Date.now() + (refused ? retryAfter(failed) : 2 * RETRY_MS) - 60_000 } })
+    }
+    save()
+  }
+  /** Something was taken, so the stores work: what was refused beside it is refused for what it is, and what only waits for them to work again waits no longer. */
+  const storesWork = () => {
+    for (const [harness, sessions] of Object.entries(memory)) {
+      for (const [id, { failed, ...rest }] of Object.entries(sessions)) {
+        if (!failed || failed.sure) continue
+        sessions[id] = refusedNow.has(`${harness}/${id}`) ? { ...rest, failed: { ...failed, sure: true } } : rest
+      }
     }
     save()
   }
@@ -545,10 +560,10 @@ export const sessionsPush = async (say: (line: string) => void, options: { reado
       if (shortened.length) return sendWhole(batch)
       const one = batch[0]!
       notTaken(batch, true)
-      const { times } = recall(one).failed!
-      for (const reason of why) warnings.push(`${one.harness} ${one.id}: ${reason} (tried again in ${retryAfter(times) / 60_000} minutes)`)
+      const failed = recall(one).failed!
+      for (const reason of why) warnings.push(`${one.harness} ${one.id}: ${reason} (tried again in ${retryAfter(failed) / 60_000} minutes)`)
       // One that was refused before says nothing about the others.
-      if (times === 1 && ++refusedInARow >= REFUSED_IN_A_ROW) throw new GuestError(`${warnings.join("; ")}; the rest waits for the next push`)
+      if (failed.times === 1 && ++refusedInARow >= REFUSED_IN_A_ROW) throw new GuestError(`${warnings.join("; ")}; the rest waits for the next push`)
       return
     }
     refusedInARow = 0
@@ -575,28 +590,32 @@ export const sessionsPush = async (say: (line: string) => void, options: { reado
     chars = 0
     if (now.length) await send(now)
   }
-  for await (const got of exportNew(part, sent, warnings)) {
-    const known = recall(got)
-    if (got.nativeCut || got.transcript.length > MAX_TRANSCRIPT_CHARS) {
-      cut.push({ harness: got.harness, id: got.id })
-      if (!known.cut) {
-        say(`sessions: ${got.harness} ${got.id} is longer than what is kept of a session: the end of it is not stored`)
-        remember(got, { ...known, cut: true })
+  try {
+    for await (const got of exportNew(part, sent, warnings)) {
+      const known = recall(got)
+      if (got.nativeCut || got.transcript.length > MAX_TRANSCRIPT_CHARS) {
+        cut.push({ harness: got.harness, id: got.id })
+        if (!known.cut) {
+          say(`sessions: ${got.harness} ${got.id} is longer than what is kept of a session: the end of it is not stored`)
+          remember(got, { ...known, cut: true })
+        }
       }
+      if (!options.retry && known.failed && Date.now() < known.failed.until) {
+        waiting++
+        continue
+      }
+      // Cut here as the stores do, so that what is never kept is not sent.
+      const { nativeCut: _cut, ...all } = got
+      const session: Exported = { ...all, transcript: got.transcript.slice(0, MAX_TRANSCRIPT_CHARS) }
+      const size = session.transcript.length + (session.native?.length ?? 0)
+      if (batch.length && (batch.length >= BATCH_SESSIONS || chars + size > BATCH_CHARS)) await flush()
+      batch.push(session)
+      chars += size
     }
-    if (!options.retry && known.failed && Date.now() < known.failed.until) {
-      waiting++
-      continue
-    }
-    // Cut here as the stores do, so that what is never kept is not sent.
-    const { nativeCut: _cut, ...all } = got
-    const session: Exported = { ...all, transcript: got.transcript.slice(0, MAX_TRANSCRIPT_CHARS) }
-    const size = session.transcript.length + (session.native?.length ?? 0)
-    if (batch.length && (batch.length >= BATCH_SESSIONS || chars + size > BATCH_CHARS)) await flush()
-    batch.push(session)
-    chars += size
+    await flush()
+  } finally {
+    if (taken) storesWork()
   }
-  await flush()
   if (requests) say(`sessions: sent ${taken} in ${requests} request(s)${waiting ? `; ${waiting} not taken before wait(s) for the next try` : ""}`)
   return { sent: stored, skipped, batches: requests, warnings, cut }
 }
