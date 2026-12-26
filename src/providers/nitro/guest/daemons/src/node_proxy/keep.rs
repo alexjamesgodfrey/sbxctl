@@ -25,6 +25,7 @@ pub const IDLE_ONCE: Duration = Duration::from_millis(1800);
 /// Then a new one, so that a new address or certificate of the origin is seen.
 pub const MAX_AGE: Duration = Duration::from_secs(60);
 /// An origin that does not even acknowledge what was sent for so long is gone.
+#[cfg(target_os = "linux")]
 const GONE: Duration = Duration::from_secs(10);
 /// Sandbox connections, on this node and of one sandbox, that may keep one. Past it: as before.
 pub const MAX_KEPT: usize = 2048;
@@ -157,6 +158,7 @@ pub struct Answered { pub up: UpstreamConn, pub up_buf: Vec<u8>, pub interim: bo
 /// it, or is gone: it ended without a byte of an answer, or with the 408 that some servers send to
 /// a connection that asked nothing for long. The GET then goes again, on a new connection.
 pub async fn ask(mut up: UpstreamConn, req_head: &[u8], max_head: usize, timeout: Duration) -> Option<Answered> {
+    #[cfg(target_os = "linux")]
     let _ = socket2::SockRef::from(up.tcp_ref()).set_tcp_user_timeout(Some(GONE));
     async { up.write_all(req_head).await?; up.flush().await }.await.ok()?;
     let (mut up_buf, mut interim, asked) = (Vec::with_capacity(4096), false, Instant::now());
