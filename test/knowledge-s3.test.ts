@@ -1,5 +1,5 @@
 /**
- * What the S3 knowledge store asks S3 for by itself (one key, before anything is listed), and that
+ * What the S3 knowledge store does by itself (reads one key before anything is listed, writes one), and that
  * everything it is not sure of goes to the `aws` CLI. The CLI's own way is in sessions.test.ts.
  */
 import { afterAll, describe, expect, test } from "bun:test"
@@ -29,9 +29,18 @@ const refuses = (status: number, code: string) => new Response(`<Error><Code>${c
 const world = (objects: Record<string, string>, answer?: (nth: number) => Response | Promise<Response> | undefined, cli?: { code: number; stderr: string }) => {
   const asked: string[] = []
   const aws: string[] = []
-  const fetch = async (url: string) => {
+  const types: Record<string, string> = {}
+  const fetch = async (url: string, init: { method: string; body?: string; headers: Record<string, string> }) => {
     asked.push(url)
     const key = decodeURIComponent(new URL(url).pathname.slice(1))
+    if (init.method === "PUT") {
+      const instead = await answer?.(asked.length)
+      if (instead) return instead
+      expect(init.headers["content-md5"]).toBe(createHash("md5").update(init.body!).digest("base64"))
+      objects[key] = init.body!
+      types[key] = init.headers["content-type"]!
+      return new Response("", { headers: { "x-amz-request-id": "R", etag: `"${md5(init.body!)}"` } })
+    }
     return (await answer?.(asked.length)) ?? (key in objects ? good(objects[key]!) : refuses(404, "NoSuchKey"))
   }
   const run = async (_command: string, args: ReadonlyArray<string>, options?: { input?: string }) => {
@@ -46,7 +55,7 @@ const world = (objects: Record<string, string>, answer?: (nth: number) => Respon
     } else objects[args[3]!.replace("s3://team-knowledge/", "")] = options?.input ?? ""
     return { code: 0, stdout: "", stderr: "" }
   }
-  return { asked, aws, store: (timeoutMs = 1000) => s3Store({ bucket: "team-knowledge", profile: "work" }, { run: run as never, fetch: fetch as never, dir: newDir(), timeoutMs }) }
+  return { asked, aws, types, store: (timeoutMs = 1000) => s3Store({ bucket: "team-knowledge", profile: "work" }, { run: run as never, fetch: fetch as never, dir: newDir(), timeoutMs }) }
 }
 
 describe("one key is one request", () => {
@@ -68,7 +77,8 @@ describe("one key is one request", () => {
     const s3 = world(objects)
     const target = { profile: "p", sandbox: "api", person: "ana", repo: "acme/app", branch: null, commit: null }
     expect(await knowledgeSessions(s3.store()).put(target, [{ harness: "claude", id: "s2", title: "Two", updatedAt: "2026-12-01T00:00:00Z", transcript: "x" }])).toEqual({ stored: 1, skipped: 0 })
-    expect(s3.aws).toEqual(["export-credentials", "cp", "cp"])
+    expect(s3.aws).toEqual(["export-credentials", "export-credentials", "export-credentials"])
+    expect(s3.types).toEqual({ [KEY]: "application/json", "v1/repos/acme/app/people/ana/sessions/items/api/claude/s2/transcript.md": "text/markdown; charset=utf-8" })
     expect(objects[KEY]!.trim().split("\n").length).toBe(2)
   })
 
@@ -112,6 +122,15 @@ describe("whatever is unexpected goes to the aws CLI, for the rest of the comman
       expect(await store.get("v1/not/there")).toBeNull()
       expect(s3.asked.length).toBe(what === "busy for long" ? 2 : 1)
       expect(s3.aws.filter((one) => one === "sync").length).toBe(1)
+
+      const objects: Record<string, string> = {}
+      const writing = world(objects, answer)
+      const other = writing.store(50)
+      await other.put(KEY, "one")
+      await other.put(KEY, "two")
+      expect(objects).toEqual({ [KEY]: "two" })
+      expect(writing.aws.filter((one) => one === "cp").length).toBe(2)
+      expect(writing.asked.length).toBe(what === "busy for long" ? 2 : 1)
     })
 
   test("encrypted with a key of KMS, or put in parts, the ETag is no checksum, and the body is taken", async () => {
@@ -145,6 +164,43 @@ describe("whatever is unexpected goes to the aws CLI, for the rest of the comman
     } finally {
       server.close()
     }
+  })
+})
+
+describe("a write", () => {
+  test("is read back, from the bucket and from the copy after a listing", async () => {
+    const s3 = world({})
+    const store = s3.store()
+    await store.put(KEY, "hé\n")
+    expect(await store.get(KEY)).toBe("hé\n")
+    expect(await store.list("v1/")).toEqual([KEY])
+    await store.put(KEY, "two")
+    expect(await store.get(KEY)).toBe("two")
+    expect(s3.aws).not.toContain("cp")
+  })
+
+  test("that may have gone through is made again by the CLI, whole and the same", async () => {
+    const objects: Record<string, string> = {}
+    // Stored, and the answer lost.
+    const s3 = world(objects, () => {
+      objects[KEY] = "body"
+      return Promise.reject(new Error("ECONNRESET"))
+    })
+    await s3.store().put(KEY, "body")
+    expect(objects).toEqual({ [KEY]: "body" })
+    expect(s3.aws).toEqual(["export-credentials", "cp"])
+  })
+
+  test("a large object, and a key the layout doesn't make, are the CLI's, and the next write isn't", async () => {
+    const objects: Record<string, string> = {}
+    const s3 = world(objects)
+    const store = s3.store()
+    await store.put("v1/large", "x".repeat(5_000_001))
+    await store.put("v1/a b", "x")
+    expect([s3.asked.length, s3.aws]).toEqual([0, ["cp", "cp"]])
+    await store.put(KEY, "x")
+    expect([s3.asked.length, s3.aws.length]).toEqual([1, 3])
+    expect(objects[KEY]).toBe("x")
   })
 })
 

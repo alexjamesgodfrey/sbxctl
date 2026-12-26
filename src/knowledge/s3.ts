@@ -4,18 +4,18 @@
  * providers use.
  *
  * Listing and searching go through a copy on this machine, brought up to date once per command
- * (`aws s3 sync`), so that searching thousands of small objects is reading files; a write goes to
- * the copy and to the bucket. One key that is read before anything is listed (a sandbox's index)
- * is one request (s3-requests.ts). At the first answer that isn't clear, the copy is used, for
- * the rest of the command. The bucket and the rule that each person only writes under their own
- * name are made once, by infra/knowledge.
+ * (`aws s3 sync`), so that searching thousands of small objects is reading files. One key that is
+ * read before anything is listed (a sandbox's index) is one request, and so is a write
+ * (s3-requests.ts). At the first answer that isn't clear, the CLI does it, and the rest of the
+ * command. The bucket and the rule that each person only writes under their own name are made
+ * once, by infra/knowledge.
  */
 import { join } from "node:path"
 import { run as runLocal, STATE_DIR, type RunResult } from "../core/host.ts"
 import type { KnowledgeStore } from "../core/knowledge.ts"
 import { signIn } from "../secrets/aws.ts"
 import { localStore } from "./local.ts"
-import { isPlainKey, needsCli, s3Requests, type S3Fetch } from "./s3-requests.ts"
+import { isPlainKey, LARGEST, needsCli, s3Requests, type S3Fetch } from "./s3-requests.ts"
 
 export interface S3StoreOptions {
   readonly bucket: string
@@ -71,7 +71,15 @@ export const s3Store = (options: S3StoreOptions, overrides: S3StoreOverrides = {
       return copy.get(key)
     },
     put: async (key, body) => {
-      await aws("write to", ["s3", "cp", "-", `s3://${bucket}/${key}`, "--only-show-errors", "--content-type", key.endsWith(".jsonl") || key.endsWith(".json") ? "application/json" : "text/markdown; charset=utf-8"], body)
+      const type = key.endsWith(".jsonl") || key.endsWith(".json") ? "application/json" : "text/markdown; charset=utf-8"
+      let stored = false
+      if (!throughCli() && isPlainKey(key) && Buffer.byteLength(body) <= LARGEST) {
+        stored = await requests.put(key, body, type)
+        if (!stored) cliOnly = true
+      }
+      if (!stored) {
+        await aws("write to", ["s3", "cp", "-", `s3://${bucket}/${key}`, "--only-show-errors", "--content-type", type], body)
+      }
       await copy.put(key, body)
     },
   }
