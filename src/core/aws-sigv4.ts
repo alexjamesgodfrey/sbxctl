@@ -449,7 +449,9 @@ const diskCredsPath = (profile: string | undefined): string => {
   const credsFile = expandHome(process.env.AWS_SHARED_CREDENTIALS_FILE ?? "~/.aws/credentials")
   const keyHash = sha256(
     JSON.stringify({
-      profile: profile ?? process.env.AWS_PROFILE ?? "",
+      profile: profile ?? process.env.AWS_PROFILE ?? process.env.AWS_DEFAULT_PROFILE ?? "",
+      // Left out when unset, so that everyone else's cached credentials keep their name.
+      webIdentity: process.env.AWS_WEB_IDENTITY_TOKEN_FILE ? [process.env.AWS_WEB_IDENTITY_TOKEN_FILE, process.env.AWS_ROLE_ARN ?? ""] : undefined,
       configFile,
       configStamp: fileStamp(configFile),
       credsFile,
