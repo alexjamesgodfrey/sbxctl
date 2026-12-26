@@ -149,6 +149,20 @@ is the point. Fix what it names in `src/skill/guide.md`, the topic it belongs to
 itself, make a new world and run the task again with a new agent, until it has nothing left to
 say that matters. Run the tasks on a small model too.
 
+What agents got wrong again and again in real use is an eval that scores itself: Claude Code does
+each task a few times against a stand-in cloud, and two checkouts, prompts or models are compared
+by how often every check held. Run it on the version before a change and after it:
+
+```sh
+bun test/agent/eval/run.ts --oracle                                       # are the checks right: no agent
+bun test/agent/eval/run.ts --all --trials 5 --out /tmp/before --sbx ../sbxctl-main
+bun test/agent/eval/run.ts --all --trials 5 --out /tmp/after
+bun test/agent/eval/run.ts compare /tmp/before /tmp/after
+```
+
+[test/agent/eval/README.md](test/agent/eval/README.md) says where it is safe to run, how to read
+the result and how to add a case.
+
 For the `docker` world, build the image first by making a sandbox yourself (`bin/sbx up warm
 --no-open`, a few minutes the first time), and give every run sandbox names of its own. When you
 are done, `bin/sbx ls` in each world shows what is left to remove.
