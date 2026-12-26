@@ -318,15 +318,16 @@ describe("an exporter that hangs", () => {
   }
   const silent = "said nothing for 1s"
   const lingers = "did not end 1s after it had said everything"
-  // PID: where what hangs writes its own, to see that it was ended.
+  // PID: where what hangs writes its own, to see that it was ended. By a shell of its own: macOS's bash has no BASHPID.
+  const own = (what: string) => `sh -c 'echo $$ > PID; exec ${what}'`
   const kinds: Array<[string, string, string | null, boolean]> = [
     ["says nothing at all", "echo $$ > PID; exec sleep 60", silent, false],
-    ["says nothing at all, in a process of its own", "(echo $BASHPID > PID; exec sleep 60); true", silent, false],
+    ["says nothing at all, in a process of its own", `${own("sleep 60")}; true`, silent, false],
     ["says everything, and does not end", `${prints("s1")}; echo $$ > PID; exec sleep 60 >&- 2>&-`, lingers, true],
     ["says everything, and does not end, with stderr open", `${prints("s1")}; echo $$ > PID; exec >&-; sleep 60; true`, lingers, true],
-    ["ends, and leaves a process that holds stdout", `${prints("s1")}; (echo $BASHPID > PID; exec sleep 60) & sleep 0.2`, silent, true],
+    ["ends, and leaves a process that holds stdout", `${prints("s1")}; ${own("sleep 60")} & sleep 0.2`, silent, true],
     // It ended well: what it left behind is its own business.
-    ["ends, and leaves a process that holds stderr", `${prints("s1")}; (echo $BASHPID > PID; exec sleep 60 >&-) & sleep 0.2`, null, true],
+    ["ends, and leaves a process that holds stderr", `${prints("s1")}; ${own("sleep 60 >&-")} & sleep 0.2`, null, true],
   ]
   for (const [kind, command, why, says] of kinds) {
     test.concurrent(`the next harness is read, and what was sent stays remembered: one that ${kind}`, async () => {
@@ -339,6 +340,8 @@ describe("an exporter that hangs", () => {
         const first = await push()
         expect(first).not.toBeNull()
         expect(first).toMatchObject({ status: why ? 1 : 0, sent: says ? 2 : 1, warnings: why ? [expect.stringContaining(`stuck: it ${why}`)] : [] })
+        expect(pids()).toEqual([expect.any(Number)])
+        expect(pids()[0]).toBeGreaterThan(1)
         expect(pids().map(runs)).toEqual([why === null])
         expect(await push()).toMatchObject({ sent: 0 })
       } finally {
