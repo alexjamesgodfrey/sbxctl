@@ -1741,7 +1741,8 @@ def _run_stream_claim_cli(claim_fifo: str, stream_fifo: str, failed_file: str) -
         while not done and time.monotonic() < deadline:
             if not select.select([rfd], [], [], 0.2)[0]:
                 if os.path.exists(failed_file):
-                    sys.stdout.write(f"S:failed: {_read_text_or(failed_file, 'boot failed')}\n")
+                    # launch.sh's die() writes "sbx: why" here before it sends "why" down the stream: the same words either way.
+                    sys.stdout.write(f"S:failed: {_read_text_or(failed_file, 'boot failed').removeprefix('sbx: ')}\n")
                     sys.stdout.flush()
                     done = True
                 continue
