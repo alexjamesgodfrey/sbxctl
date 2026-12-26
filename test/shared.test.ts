@@ -7,10 +7,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mo
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Cause, Clock, Duration, Effect, Exit, Fiber } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import type { Engine } from "../src/core/engine.ts"
 import type { CoreSettings, SandboxPlugin } from "../src/core/plugin.ts"
-import { SbxError } from "../src/core/provider.ts"
+import { SandboxProvider, SbxError, type SandboxProviderShape } from "../src/core/provider.ts"
 import type { Store } from "../src/core/state.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
 import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
@@ -282,6 +282,134 @@ describe("a shared profile", () => {
     await bob.does((e) => e.sync)
     await alice.does((e) => e.rm("api"))
     expect(await bob.refused((e) => e.sleep("api"))).toBe("no sandbox named api")
+  })
+
+  describe("looking at the awake ones", () => {
+    /** `count` awake sandboxes of alice's, and bob, whose `find` is `look`. */
+    const awake = async (count: number, change: (base: SandboxProviderShape) => Partial<SandboxProviderShape>) => {
+      const provider = account()
+      const alice = await person("alice", provider)
+      const names = Array.from({ length: count }, (_, i) => `box-${i}`)
+      for (const name of names) await alice.does((e) => e.up(name))
+      const base = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(provider.layer)))
+      const locks: string[] = []
+      const state: StateProvider = { ...provider.state, put: (key, ...rest) => (key.startsWith("lock/") && process.env.SBX_USER === "bob" && locks.push(key.slice(5)), provider.state.put(key, ...rest)) }
+      const bob = await person("bob", { ...provider, state, layer: Layer.succeed(SandboxProvider, { ...base, ...change(base) }) })
+      said = []
+      return { provider, alice, bob, names, locks }
+    }
+    /** What a teammate does while bob's first look at a sandbox is under way: it answers what was true before. */
+    const during = (act: () => Promise<unknown>) => {
+      let first = true
+      return (base: SandboxProviderShape): Partial<SandboxProviderShape> => ({
+        find: (id) =>
+          Effect.gen(function* () {
+            const seen = yield* base.find(id)
+            if (first) {
+              first = false
+              yield* Effect.promise(act)
+              process.env.SBX_USER = "bob"
+            }
+            return seen
+          }),
+      })
+    }
+
+    test("takes no lock of one that runs, and only that of one that stopped", async () => {
+      const { provider, bob, names, locks } = await awake(12, () => ({}))
+      await bob.does((e) => e.check)
+      expect(locks).toEqual([])
+      provider.exit(bob.store.get(names[4]!)!.instanceId!)
+      await bob.does((e) => e.check)
+      expect(locks).toEqual([names[4]!])
+      expect(entry(provider, names[4]!)).toMatchObject({ by: "bob", sandbox: { status: "asleep" } })
+    })
+
+    test("a teammate's command is not refused meanwhile", async () => {
+      let act = async () => {}
+      const { alice, bob } = await awake(1, during(() => act()))
+      act = () => alice.does((e) => e.sleep("box-0"))
+      await bob.does((e) => e.check)
+      expect(alice.store.get("box-0")).toMatchObject({ status: "asleep", snapshotId: "im-1" })
+    })
+
+    test("one that stopped, and that a teammate woke before the lock was had, stays awake", async () => {
+      let act = async () => {}
+      const { provider, alice, bob, locks } = await awake(1, during(() => act()))
+      provider.exit("sb-1")
+      act = () => alice.does((e) => e.up("box-0"))
+      await bob.does((e) => e.check)
+      expect(locks).toEqual(["box-0"])
+      expect(entry(provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "awake", instanceId: "sb-2" } })
+      expect(bob.store.get("box-0")).toMatchObject({ status: "awake", instanceId: "sb-2" })
+    })
+
+    test("one that a teammate slept or removed before the lock was had is left as they left it", async () => {
+      for (const how of ["sleep", "rm"] as const) {
+        let act = async () => {}
+        const { provider, alice, bob } = await awake(1, during(() => act()))
+        provider.exit("sb-1")
+        act = () => alice.does((e) => (how === "sleep" ? e.sleep("box-0") : e.rm("box-0", { force: true })))
+        await bob.does((e) => e.check)
+        if (how === "sleep") expect(entry(provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "asleep", snapshotId: "im-1" } })
+        else {
+          expect(entry(provider, "box-0")).toBeNull()
+          expect(bob.store.get("box-0")).toBeNull()
+        }
+      }
+    })
+
+    test("one that a teammate is changing right now is left alone", async () => {
+      const { provider, bob } = await awake(1, () => ({}))
+      provider.exit("sb-1")
+      provider.registry.set("lock/box-0", JSON.stringify({ id: "x", by: "alice", host: "elsewhere", pid: 1, what: "waking", at: Date.now() / 1000 }))
+      await bob.does((e) => e.check)
+      expect(entry(provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "awake", instanceId: "sb-1" } })
+    })
+
+    test("one whose snapshot is still being written stays awake", async () => {
+      const { provider, bob } = await awake(1, () => ({}))
+      provider.exit("sb-1")
+      provider.failing.exitSnapshot = "not written yet"
+      await bob.does((e) => e.check)
+      expect(entry(provider, "box-0")).toMatchObject({ by: "alice", sandbox: { status: "awake", instanceId: "sb-1" } })
+    })
+
+    test("one there is no answer about is said, not locked, and stays as it was; the others are looked at", async () => {
+      const { provider, bob, names, locks } = await awake(12, (base) => ({
+        find: (id) => (id === "sb-1" ? Effect.fail(new SbxError({ message: "fake find: 429 too many requests" })) : id === "sb-2" ? Effect.never : base.find(id)),
+      }))
+      for (const id of ["sb-1", "sb-2", "sb-12"]) provider.exit(id)
+      await bob.does((e) => e.check)
+      expect(locks).toEqual(["box-11"])
+      expect(statuses(bob.store)).toEqual(Object.fromEntries(names.map((name) => [name, name === "box-11" ? "asleep" : "awake"])))
+      expect(said.filter((line) => /^box-[01]:/.test(line)).sort()).toEqual(["box-0: fake find: 429 too many requests", "box-1: Fake fake did not answer within 60s"])
+    })
+
+    test("one that a look took for stopped by mistake is found running with the lock, and nothing is recorded", async () => {
+      let asked = 0
+      const { provider, bob, locks } = await awake(1, (base) => ({ find: (id) => (asked++ ? base.find(id) : Effect.succeed(null)) }))
+      const before = provider.registry.get("sandbox/box-0")
+      await bob.does((e) => e.check)
+      expect(locks).toEqual(["box-0"])
+      expect(provider.registry.get("sandbox/box-0")).toBe(before)
+    })
+
+    test("no more than eight at once, as before", async () => {
+      let now = 0, most = 0
+      const { bob, locks } = await awake(20, (base) => ({
+        listRunning: Effect.fail(new SbxError({ message: "no list" })),
+        find: (id) => Effect.gen(function* () {
+          most = Math.max(most, ++now)
+          yield* Effect.promise(() => Bun.sleep(2))
+          now--
+          return yield* base.find(id)
+        }),
+      }))
+      await bob.does((e) => e.check)
+      expect(most).toBe(8)
+      expect(locks).toEqual([])
+    })
   })
 
   test("looking from one machine takes over a sandbox another person woke", async () => {
@@ -594,6 +722,135 @@ describe("the registry", () => {
     await alice.does((e) => e.sync)
     expect(entry(provider, "api")!.at).toBeGreaterThan(old.at - 60)
     expect(entry(provider, "api")!.sandbox.rev).toBe(old.sandbox.rev)
+  })
+
+  describe("writing many old entries again", () => {
+    const DAY = 86_400
+    /** A store with `count` sandboxes nobody touched for three days, and a machine that has none of them. */
+    const oldOnes = async (count: number) => {
+      const provider = account()
+      const alice = await person("alice", provider)
+      await alice.does((e) => e.up("api"))
+      await alice.does((e) => e.sleep("api"))
+      const one = entry(provider, "api")!
+      provider.registry.clear()
+      said = []
+      const names = Array.from({ length: count }, (_, i) => `box-${String(i).padStart(3, "0")}`)
+      const at = Date.now() / 1000 - 3 * DAY
+      for (const name of names) provider.registry.set(`sandbox/${name}`, JSON.stringify({ ...one, at, sandbox: { ...one.sandbox, name } }))
+      const renewed = () => names.filter((name) => (entry(provider, name)?.at ?? 0) > at + DAY)
+      return { provider, names, renewed, at }
+    }
+    const withState = (provider: FakeProvider, more: Partial<StateProvider>) => person("bob", { ...provider, state: { ...provider.state, ...more } })
+
+    test("goes side by side, some at a time, and the oldest first: the rest is for the next read", async () => {
+      const { provider, names, renewed } = await oldOnes(60)
+      let now = 0, most = 0
+      const bob = await withState(provider, {
+        put: async (...args) => {
+          most = Math.max(most, ++now)
+          await Bun.sleep(2)
+          now--
+          return provider.state.put(...args)
+        },
+      })
+      const oldest = names[59]!
+      provider.registry.set(`sandbox/${oldest}`, JSON.stringify({ ...entry(provider, oldest)!, at: Date.now() / 1000 - 5 * DAY }))
+      await bob.does((e) => e.sync)
+      expect(bob.store.all()).toHaveLength(60)
+      expect(renewed()).toHaveLength(32)
+      expect(renewed()).toContain(oldest)
+      expect(most).toBe(8)
+      await bob.does((e) => e.sync)
+      expect(renewed()).toEqual(names)
+      expect(said).toEqual([])
+    })
+
+    test("leaves what a teammate removed or changed since they were read", async () => {
+      const { provider, names, renewed } = await oldOnes(20)
+      const [removed, woken] = [names[6]!, names[7]!]
+      const theirs = JSON.stringify({ ...entry(provider, woken)!, by: "carol", at: Date.now() / 1000, sandbox: { ...entry(provider, woken)!.sandbox, status: "awake", instanceId: "sb-9", rev: 9 } })
+      let first = true
+      const bob = await withState(provider, {
+        put: async (...args) => {
+          if (first) {
+            first = false
+            provider.registry.set(`gone/${removed}`, JSON.stringify({ by: "carol", at: Date.now() / 1000 }))
+            provider.registry.delete(`sandbox/${removed}`)
+            provider.registry.set(`sandbox/${woken}`, theirs)
+          }
+          return provider.state.put(...args)
+        },
+      })
+      await bob.does((e) => e.sync)
+      expect(provider.registry.has(`sandbox/${removed}`)).toBe(false)
+      expect(provider.registry.get(`sandbox/${woken}`)).toBe(theirs)
+      expect(entry(provider, names[0]!)!.at).toBeGreaterThan(Date.now() / 1000 - 60)
+      await bob.does((e) => e.sync)
+      expect(renewed()).toEqual(names.filter((name) => name !== removed))
+      expect(bob.store.get(removed)).toBeNull()
+      expect(bob.store.get(woken)).toMatchObject({ status: "awake", instanceId: "sb-9" })
+    })
+
+    test("a store that passes the condition over still has them written again", async () => {
+      const { provider, names, renewed } = await oldOnes(20)
+      const bob = await withState(provider, { put: (key, value, options) => provider.state.put(key, value, options?.ifAbsent ? { ifAbsent: true } : undefined) })
+      await bob.does((e) => e.sync)
+      expect(renewed()).toEqual(names)
+    })
+
+    test("a store that refuses in the middle is asked no more, and every sandbox is listed", async () => {
+      const { provider, names, renewed } = await oldOnes(100)
+      let asked = 0
+      const refusing = async (...args: Parameters<StateProvider["put"]>) => {
+        if (++asked > 10) {
+          await Bun.sleep(1)
+          throw new Error("ThrottlingException")
+        }
+        return provider.state.put(...args)
+      }
+      const bob = await withState(provider, { put: refusing })
+      await bob.does((e) => e.sync)
+      expect(bob.store.all().map((s) => s.name).sort()).toEqual(names)
+      expect(bob.store.syncedAt("team")).toBeGreaterThan(0)
+      expect(asked).toBeLessThanOrEqual(10 + 8)
+      expect(renewed()).toHaveLength(10)
+      expect(said).toEqual([])
+      // The next look goes on with the rest.
+      asked = -1000
+      for (let i = 0; i < 3; i++) await bob.does((e) => e.sync)
+      expect(renewed()).toEqual(names)
+    })
+
+    test("old notes of removals go side by side; one written anew since is left, and a refusal is nobody's trouble", async () => {
+      const { provider } = await oldOnes(0)
+      const old = JSON.stringify({ by: "carol", at: Date.now() / 1000 - 31 * DAY })
+      const fresh = JSON.stringify({ by: "carol", at: Date.now() / 1000 })
+      for (let i = 0; i < 20; i++) provider.registry.set(`gone/box-${i}`, old)
+      let now = 0, most = 0, refuse = true
+      const bob = await withState(provider, {
+        transactWrite: async (ops) => {
+          most = Math.max(most, ++now)
+          provider.registry.set("gone/box-19", fresh)
+          await Bun.sleep(2)
+          now--
+          if (refuse) throw new Error("ThrottlingException")
+          for (const op of ops) {
+            if (op.op !== "delete" || provider.registry.get(op.key) !== op.ifValueEquals) return false
+            provider.registry.delete(op.key)
+          }
+          return true
+        },
+      })
+      await bob.does((e) => e.sync)
+      expect(said).toEqual([])
+      expect(provider.registry.size).toBe(20)
+      refuse = false
+      provider.registry.set("gone/box-19", old)
+      await bob.does((e) => e.sync)
+      expect(most).toBe(8)
+      expect([...provider.registry]).toEqual([["gone/box-19", fresh]])
+    })
   })
 
   test("flush publishes during exclusive, settled skips duplicate put, and release skips redundant lock get", async () => {

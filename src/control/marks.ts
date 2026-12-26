@@ -72,7 +72,7 @@ const fields: Record<string, string[]> = {
   lazyvim: ["editor.nvim_version", "editor.lazygit_version"],
   browse: ["browse.version", "browse.lend"],
   github: ["github.per_person"],
-  ssh: ["ssh.relay_port"],
+  ssh: ["ssh.relay_port", "ssh.reuse_connections"],
   sleep: ["sleep.idle_minutes", "sleep.check_seconds"],
   sessions: ["sessions.push_seconds", "sessions.in_sandbox"],
   start: ["start.timeout_minutes"],

@@ -169,7 +169,8 @@ export interface SandboxProviderShape {
   readonly buildImage?: (spec: ImageSpec, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<string, SbxError>
   /** Provider-specific image layers merged into `imageSpec()` (e.g. Nitro's `sbx-nfs` lazy loader). */
   readonly imageSteps?: () => ReadonlyArray<ImageStep>
-  /** A running instance by id, or null when it no longer runs. */
+  /** A running instance by id, or null when it no longer runs. Fails when the provider can't say:
+   * null is taken for an instance that stopped. */
   readonly find: (id: string) => Effect.Effect<ProviderInstance | null, SbxError>
   /** Acquire a connect token directly by provider instance id without a prior `find` lookup. */
   readonly connectTokenById?: (
