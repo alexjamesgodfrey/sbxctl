@@ -83,3 +83,6 @@ error message, run the tasks in `test/agent/scenarios.md` with fresh agents in a
 (`test/agent/scratch.sh`; TESTING.md, "With a coding agent"), on a small model as well as a large
 one. What an agent got wrong, guessed or could not find is a defect in the guide or in the
 command, not in the agent: fix it there, and run the task again.
+
+`test/agent/eval` scores the failures that were seen most in real use, with Claude Code itself: run
+it before and after such a change, and add a case when a new failure keeps coming back (its README.md).
