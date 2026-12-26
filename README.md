@@ -709,7 +709,10 @@ What changes with it:
   Modal and exe.dev that is a token for the provider's own proxy, and the connection goes there
   straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the
   connection itself. Either way it is ssh end to end, with your key: the control plane cannot read
-  it.
+  it. When a client of a connection it carries reads more slowly than the sandbox sends, up to 16 MB
+  waits for it, and past that the sandbox's side is held back until the client caught up. On Nitro
+  that can't be done yet: there the connection is closed with code 1013 once 24 MB waits. The WebSockets of
+  [the gateway](#the-gateway) are held to the same.
 - **Schedules need no cron.** The control plane acts on the [scheduled wakes](#scheduled-wakes) of the
   shared profiles it serves that have no cron provider of their own, every minute: for each person who made a sandbox with a
   schedule, it runs `sbx wake --due` as them, so a sandbox it wakes comes up as its maker's (their

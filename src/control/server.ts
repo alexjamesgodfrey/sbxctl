@@ -97,6 +97,7 @@ import {
   type TrackingReader,
 } from "./dashboard.ts"
 import dashboardHtml from "./dashboard-ui.txt" with { type: "text" }
+import { drained, passOn } from "./slow-reader.ts"
 import { PROFILE_NAME_PATTERN } from "../core/names.ts"
 import { getInProcessNitroScheduler, NitroSchedulerRegistry, setInProcessNitroScheduler } from "../providers/nitro/scheduler.ts"
 
@@ -358,6 +359,8 @@ interface Carry {
   readonly metadata?: string
   readonly child?: { kill: (signal?: number | NodeJS.Signals) => void }
   readonly close?: () => void
+  /** It leads through a bridge in this process, which can't be held back (slow-reader.ts). */
+  readonly bridged?: boolean
   /** Whose it is, for the profile it leads into: it ends when they may no longer use that (cutClosed). */
   readonly of: { readonly profile: string; readonly identity: Identity | null }
   readonly sockets: Set<{ close: (code?: number, reason?: string) => void }>
@@ -1569,6 +1572,7 @@ export const serve = (options: ServeOptions) => {
           header: BRIDGE_AUTH_HEADER,
           metadata,
           close: bridge.close,
+          bridged: true,
           of: { profile: who.profile.name, identity: who.identity },
           sockets: new Set(),
           connections: 0,
@@ -1900,7 +1904,7 @@ export const serve = (options: ServeOptions) => {
         if (direct) {
           const bridgeSecret = randomBytes(24).toString("base64url")
           const bridge = await bridgeDirectTunnelLoopback(direct.first, direct.openTunnel, { secret: bridgeSecret })
-          return { url: bridge.url, token: bridgeSecret, header: BRIDGE_AUTH_HEADER, close: bridge.close }
+          return { url: bridge.url, token: bridgeSecret, header: BRIDGE_AUTH_HEADER, bridged: true, close: bridge.close }
         }
       }
       const { made, child } = await wayIn(who, { provider: request.provider, instance: request.instance, port: request.port, from: "gateway" })
@@ -3232,6 +3236,8 @@ export const serve = (options: ServeOptions) => {
       }
     },
     websocket: {
+      // None of Bun's, which drops what is over it: slow-reader.ts has the limit.
+      backpressureLimit: 0,
       // A way in this process carries: what comes from the client goes to the sandbox's port, and back.
       // The gateway's own sockets (an app's, in a browser) are the gateway's to carry.
       open(socket) {
@@ -3260,7 +3266,7 @@ export const serve = (options: ServeOptions) => {
           delete carried.data.waiting
           delete carried.data.waitingBytes
         }
-        upstream.onmessage = (event) => void carried.send(event.data as ArrayBuffer)
+        upstream.onmessage = (event) => passOn(carried, upstream, event.data as string | ArrayBuffer, carry.bridged)
         upstream.onclose = () => carried.close()
         upstream.onerror = () => carried.close(1011, "the sandbox's port did not answer")
       },
@@ -3283,6 +3289,9 @@ export const serve = (options: ServeOptions) => {
         } else {
           upstream?.send(message)
         }
+      },
+      drain(socket) {
+        drained(socket, socket.data.upstream)
       },
       close(socket) {
         if ("gateway" in socket.data) return gate.socket.close(socket as ServerWebSocket<GatewaySocket>)
