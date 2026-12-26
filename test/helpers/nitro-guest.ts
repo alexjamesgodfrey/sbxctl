@@ -634,8 +634,9 @@ export async function startRustBlobCache(
   const { child, stdout, stderr } = spawnConfiguredDaemon(scope, DAEMON_BIN, ["blob-cache", cfgPath], cfgPath, {
     // The cache keeps (1 - max_fs_fraction) of its filesystem free, 25% by default: right on a
     // node's own NVMe, but here it is on the developer's or the runner's disk, and a disk more
-    // than 75% full had it evict every entry at once. Tests let it use up to 95%.
-    max_fs_fraction: 0.95,
+    // than 75% full had it evict every entry at once. Tests let it use nearly all: 95% was not
+    // enough on the Mac that makes the releases.
+    max_fs_fraction: 0.999,
     listen: "127.0.0.1", port: 0, ready_file: readyPath, allow_insecure_origin: true, allow_private_origin: true, allow_loopback_peer: true, drain_timeout_seconds: 0, ...cfg,
   }, readyPath)
   const port = await waitReadyPort(readyPath, child)
