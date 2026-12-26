@@ -482,6 +482,17 @@ pub fn known_to_differ(disk: &Path, docker: &Path) -> bool {
     !(diff.send.is_empty() && diff.gone.is_empty())
 }
 
+/// Whether this is the digest of the archive the directory was restored from, though it holds something else now.
+pub fn differs_under(digest: &str, disk: &Path, meta_path: &str) -> bool {
+    !digest.is_empty()
+        && load_json_dict(meta_path).get("docker_digest").and_then(Value::as_str) == Some(digest)
+        && known_to_differ(disk, &disk.join("docker"))
+}
+
+pub fn digest_of_its_own(digest: &str, snap_id: &str) -> String {
+    Sha256::digest(format!("{digest}\n{snap_id}")).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // ---- wake ----
 
 /// Before the parts are unpacked: nothing of an earlier restore may be taken for this one's. True when the
