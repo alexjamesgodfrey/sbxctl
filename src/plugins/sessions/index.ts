@@ -164,6 +164,14 @@ export const sessions = (options: SessionsOptions): SessionsPlugin => {
   /** Whether a sandbox's own sbx can reach a control plane, so it asks there and is handed nothing. */
   const reaches = (ctx: SandboxContext) => Boolean(ctx.profile.sandboxUrl)
 
+  /** The newest sessions with their transcripts: at once where a store can, else listed and read one by one. */
+  const newestOf = async (reader: SessionStore, filter: Filter) => {
+    if (reader.newest) return reader.newest(filter)
+    const { sessions: listed } = await reader.list(filter)
+    const loaded = await Promise.all(listed.map((e) => reader.get({ profile: filter.profile, sandbox: e.sandbox, harness: e.harness, person: e.person }, e.id)))
+    return { sessions: loaded.flatMap((got, i) => (got.kind === "found" ? [{ summary: listed[i]!, transcript: got.session.transcript }] : [])), unread: [] }
+  }
+
   /**
    * Hand a sandbox that reaches no control plane what is stored about its repo: the newest
    * sessions, anyone's that this machine can read, as files. Only into a sandbox this person made:
@@ -177,15 +185,11 @@ export const sessions = (options: SessionsOptions): SessionsPlugin => {
       const files: Record<string, string> = {}
       const index: string[] = []
       let chars = 0
-      const { sessions: newest } = await reader.list({ profile: ctx.profile.name, repo: repoOf(ctx.sandbox.repo), limit: HAND_OVER.sessions })
-      const loaded = await Promise.all(
-        newest.map((e) => reader.get({ profile: ctx.profile.name, sandbox: e.sandbox, harness: e.harness, person: e.person }, e.id)),
-      )
-      for (let i = 0; i < newest.length; i++) {
-        const e = newest[i]!
-        const got = loaded[i]!
-        if (got.kind !== "found") continue
-        const body = got.session.transcript
+      const { sessions: newest, unread } = await newestOf(reader, { profile: ctx.profile.name, repo: repoOf(ctx.sandbox.repo), limit: HAND_OVER.sessions })
+      // Nothing could be read: what the sandbox was handed before is better than nothing in its place.
+      if (!newest.length && unread.length) throw new Error(`could not read the stored sessions: ${unread[0]}`)
+      if (unread.length) ctx.say(`sessions: handed over without what could not be read: ${unread[0]}${unread.length > 1 ? ` (and ${unread.length - 1} more)` : ""}`)
+      for (const { summary: e, transcript: body } of newest) {
         if (!body || chars + body.length > HAND_OVER.chars) continue
         chars += body.length
         const file = `${e.person}/${e.sandbox}/${e.harness || "agent"}/${e.id}.md`.replace(/[^A-Za-z0-9._@:+/-]/g, "_").replace(/(^|\/)\.+/g, "$1_")
