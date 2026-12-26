@@ -20,7 +20,9 @@ import {
   detectDialect,
   redactDatabaseUrl,
   type SqlClient,
+  type SqlExecutor,
 } from "../control/telemetry-db.ts"
+import { gramsReady, keepGramsFilled, mayHoldSql } from "./sql-grams.ts"
 
 const MAX_SESSIONS_PER_INGEST = 100
 const MAX_TRANSCRIPT_CHARS = 2_000_000
@@ -120,6 +122,8 @@ export interface SessionSearchStore {
   readonly dialect: "postgres" | "sqlite"
   readonly description: string
   readonly setup: () => Promise<void>
+  /** Keep what makes searches for file names fast (src/sessions/sql-grams.ts), after `setup`, until the store is closed. Only a PostgreSQL store has it. */
+  readonly keepIndexed?: (say: (line: string) => void) => void
   readonly ingest: (
     target: { readonly profile: string; readonly sandbox: string; readonly owner: string },
     payload: SessionIngestPayload,
@@ -239,6 +243,30 @@ export const sqliteSessionSearchSchemaSql = (): string[] => [
     tokenize='porter unicode61'
   )`,
 ]
+
+/**
+ * FTS5 finds rows by their words or their rowid, by nothing else: removing one session's row by its
+ * profile and id reads every transcript there is. The rows themselves are in an ordinary table FTS5
+ * keeps (`_content`: `id` is the rowid, `c0`... the columns in their order above, so `c2` is the
+ * profile and `c5` the session's id), and an index on that one finds them. SQLite keeps the index
+ * right whoever writes, an older sbx too, and VACUUM does not renumber `id`.
+ */
+export const SQLITE_FTS_ROWS_INDEX_SQL = `CREATE INDEX IF NOT EXISTS idx_session_transcripts_fts_rows ON sandbox_session_transcripts_fts_content (c2, c3, c4, c5)`
+
+/** Remove from SQLite's full-text table a sandbox's rows, or those of one session of it. */
+const dropSqliteFtsRows = async (
+  tx: SqlExecutor,
+  profile: string,
+  sandbox: string,
+  session?: { readonly harness: string; readonly id: string },
+): Promise<void> => {
+  await tx.unsafe(
+    `DELETE FROM sandbox_session_transcripts_fts WHERE rowid IN (
+      SELECT id FROM sandbox_session_transcripts_fts_content WHERE c2 = $1 AND c3 = $2${session ? " AND c4 = $3 AND c5 = $4" : ""}
+    )`,
+    session ? [profile, sandbox, session.harness, session.id] : [profile, sandbox],
+  )
+}
 
 const parseOptionalIso = (value: unknown, field: string): string | null => {
   if (value === undefined || value === null) return null
@@ -491,6 +519,10 @@ export const openSessionSearchStore = (options: {
     return client
   }
 
+  /** Whether the tables of sql-grams.ts are there: asked until they are, or when they stop answering. */
+  let grams = false
+  let stopFilling: (() => void) | undefined
+
   const tsCast = (idx: number) => (dialect === "postgres" ? `$${idx}::timestamptz` : `$${idx}`)
 
   const setup = (): Promise<void> => {
@@ -503,6 +535,10 @@ export const openSessionSearchStore = (options: {
       const statements = dialect === "postgres" ? postgresSessionSearchSchemaSql() : sqliteSessionSearchSchemaSql()
       for (const stmt of statements) {
         await sql.unsafe(stmt)
+      }
+      if (dialect === "sqlite") {
+        // Only speed: without it (a file that can't be written, another sbx that holds it) all is still right.
+        await sql.unsafe(SQLITE_FTS_ROWS_INDEX_SQL).catch(() => {})
       }
     })().catch((cause) => {
       schemaDone = undefined
@@ -534,6 +570,13 @@ export const openSessionSearchStore = (options: {
     dialect,
     description,
     setup,
+    ...(dialect === "postgres"
+      ? {
+          keepIndexed: (say: (line: string) => void) => {
+            stopFilling ??= keepGramsFilled(db, say)
+          },
+        }
+      : {}),
 
     known: async (profile, sandbox) => {
       await setup()
@@ -593,10 +636,7 @@ export const openSessionSearchStore = (options: {
           )
 
           if (dialect === "sqlite") {
-            await tx.unsafe(
-              `DELETE FROM sandbox_session_transcripts_fts WHERE profile = $1 AND sandbox = $2 AND harness = $3 AND session_id = $4`,
-              [target.profile, target.sandbox, s.harness, s.id],
-            )
+            await dropSqliteFtsRows(tx, target.profile, target.sandbox, s)
             await tx.unsafe(
               `INSERT INTO sandbox_session_transcripts_fts (title, transcript, profile, sandbox, harness, session_id)
                VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -673,26 +713,41 @@ export const openSessionSearchStore = (options: {
         // Exact-substring ILIKE fallback on page 0 when websearch_to_tsquery drops stopwords or punctuation identifiers.
         const terms = searchTerms(rawQ)
         if (!terms.length) return { total: 0, limit, offset, results: [] }
-        const fb = buildFilterClauses(query, "t")
-        for (const term of terms) {
-          fb.params.push(`%${escapeLike(term)}%`)
-          const idx = fb.params.length
-          fb.where.push(`(t.title ILIKE $${idx} ESCAPE '\\' OR t.transcript ILIKE $${idx} ESCAPE '\\')`)
+        /** `narrow`: read only the transcripts that can hold the terms. The answer is the same. */
+        const readFor = async (narrow: boolean): Promise<Record<string, unknown>[] | undefined> => {
+          const fb = buildFilterClauses(query, "t")
+          if (narrow) {
+            const among = mayHoldSql(terms, fb.where.join(" AND "), (value) => fb.params.push(value))
+            if (!among) return undefined
+            fb.where.push(`t.ctid = ANY(ARRAY(${among}))`)
+          }
+          for (const term of terms) {
+            fb.params.push(`%${escapeLike(term)}%`)
+            const idx = fb.params.length
+            fb.where.push(`(t.title ILIKE $${idx} ESCAPE '\\' OR t.transcript ILIKE $${idx} ESCAPE '\\')`)
+          }
+          const fbLimitIdx = fb.params.length + 1
+          const fbOffsetIdx = fb.params.length + 2
+          return (await db().unsafe(
+            `SELECT
+              t.profile, t.sandbox, t.owner, t.repo, t.branch, t.commit_sha,
+              t.harness, t.session_id, t.title, t.cwd, t.transcript, t.transcript_chars,
+              t.created_at, t.updated_at, t.indexed_at,
+              COUNT(*) OVER() AS total_count
+            FROM sandbox_session_transcripts t
+            WHERE ${fb.where.join(" AND ")}
+            ORDER BY t.updated_at DESC
+            LIMIT $${fbLimitIdx} OFFSET $${fbOffsetIdx}`,
+            [...fb.params, limit, offset],
+          )) as Record<string, unknown>[]
         }
-        const fbLimitIdx = fb.params.length + 1
-        const fbOffsetIdx = fb.params.length + 2
-        const fbRows = (await db().unsafe(
-          `SELECT
-            t.profile, t.sandbox, t.owner, t.repo, t.branch, t.commit_sha,
-            t.harness, t.session_id, t.title, t.cwd, t.transcript, t.transcript_chars,
-            t.created_at, t.updated_at, t.indexed_at,
-            COUNT(*) OVER() AS total_count
-          FROM sandbox_session_transcripts t
-          WHERE ${fb.where.join(" AND ")}
-          ORDER BY t.updated_at DESC
-          LIMIT $${fbLimitIdx} OFFSET $${fbOffsetIdx}`,
-          [...fb.params, limit, offset],
-        )) as Record<string, unknown>[]
+        let fbRows: Record<string, unknown>[] | undefined
+        try {
+          if ((grams ||= await gramsReady(db()))) fbRows = await readFor(true)
+        } catch {
+          grams = false
+        }
+        fbRows ??= (await readFor(false))!
         const total = fbRows.length ? num(fbRows[0]!.total_count) : 0
         return {
           total,
@@ -904,7 +959,9 @@ export const openSessionSearchStore = (options: {
         if (!deleted) return
         await tx.unsafe(`DELETE FROM sandbox_session_transcripts WHERE ${whereSql}`, params)
         if (dialect === "sqlite") {
-          await tx.unsafe(`DELETE FROM sandbox_session_transcripts_fts WHERE ${whereSql}`, params)
+          for (const row of rows) {
+            await dropSqliteFtsRows(tx, profile, String(row.sandbox), { harness: String(row.harness), id: cleanId })
+          }
         }
       })
       return deleted
@@ -922,7 +979,7 @@ export const openSessionSearchStore = (options: {
         if (!deleted) return
         await tx.unsafe(`DELETE FROM sandbox_session_transcripts WHERE profile = $1 AND sandbox = $2`, [profile, sandbox])
         if (dialect === "sqlite") {
-          await tx.unsafe(`DELETE FROM sandbox_session_transcripts_fts WHERE profile = $1 AND sandbox = $2`, [profile, sandbox])
+          await dropSqliteFtsRows(tx, profile, sandbox)
         }
       })
       return deleted
@@ -945,6 +1002,8 @@ export const openSessionSearchStore = (options: {
     },
 
     close: async () => {
+      stopFilling?.()
+      stopFilling = undefined
       if (client) {
         const c = client
         client = undefined

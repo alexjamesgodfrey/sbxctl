@@ -13,13 +13,18 @@
  * a store can tell (the same updatedAt, the same text), and written again where it cannot,
  * which changes nothing.
  */
+import { createHash } from "node:crypto"
 import { allEntries, indexKey, itemPrefix, part, readIndex, writeIndex, type Entry, type KnowledgeStore } from "../core/knowledge.ts"
 import { currentRequestContext } from "../core/context.ts"
+import { within } from "../core/within.ts"
 import { normalizeRepoKey, openSessionSearchStore, type SessionSearchStore } from "./sql.ts"
+import { readAhead } from "../core/read-ahead.ts"
 
 const FOLDER = "sessions"
 /** A transcript longer than this is cut, in every store. */
 export const MAX_TRANSCRIPT_CHARS = 2_000_000
+/** `newest`: how long one read may take, with a second try after `againMs` when it fails, and how many transcripts it reads at once. */
+const READ = { ms: 60_000, againMs: 500, atOnce: 50 }
 
 /** One session as a harness's exporter printed it (core/knowledge.ts, SessionSource). */
 export interface IncomingSession {
@@ -34,6 +39,15 @@ export interface IncomingSession {
   readonly transcript: string
   /** The harness's own record, for a harness that can take a session back. */
   readonly native?: string | null
+}
+
+/** What a session is made of that grows: its text, and the harness's own record. */
+export type SessionPart = "transcript" | "native"
+/** One of them as a sandbox sends it: `text` comes after the first `from` characters, and `sha256` is of the whole. */
+export interface Added {
+  readonly from: number
+  readonly text: string
+  readonly sha256: string
 }
 
 /** Whose sessions, from where: the sandbox they came from. */
@@ -90,6 +104,12 @@ export interface Filter {
 
 export type Found = { readonly kind: "found"; readonly session: SessionFull } | { readonly kind: "not_found" } | { readonly kind: "ambiguous"; readonly matches: ReadonlyArray<SessionSummary> }
 
+/** The newest sessions with their transcripts, and what could not be read: such a session is left out. */
+export interface Newest {
+  readonly sessions: ReadonlyArray<{ readonly summary: SessionSummary; readonly transcript: string }>
+  readonly unread: ReadonlyArray<string>
+}
+
 export interface SessionStore {
   readonly name: "knowledge" | "sql"
   readonly description: string
@@ -98,9 +118,16 @@ export interface SessionStore {
   /** What it has of one sandbox: harness -> id -> updatedAt. */
   readonly known: (target: Target) => Promise<Record<string, Record<string, string>>>
   readonly put: (target: Target, sessions: ReadonlyArray<IncomingSession>) => Promise<{ readonly stored: number; readonly skipped: number }>
+  /** Reads one part of one session of a sandbox as it is kept, for `joinAdded`. A store without it is sent whole sessions. */
+  readonly held?: (target: Target) => Promise<(harness: string, id: string, part: SessionPart) => Promise<string | null>>
   readonly list: (filter: Filter) => Promise<{ readonly total: number; readonly sessions: ReadonlyArray<SessionSummary> }>
   readonly search: (query: string, filter: Filter) => Promise<{ readonly total: number; readonly results: ReadonlyArray<SessionHit> }>
   readonly get: (filter: Filter, id: string, maxChars?: number, offset?: number) => Promise<Found>
+  /**
+   * What `list`, and then `get` of each by its sandbox, harness, person and id, would answer, for a store
+   * where each `get` reads the whole index. One read that fails or hangs does not cost the others.
+   */
+  readonly newest?: (filter: Filter) => Promise<Newest>
   /** Initialize or verify the store's backing schema, where the store has one. */
   readonly setup?: () => Promise<{ readonly dialect?: string; readonly description: string }>
   readonly deleteSession?: (
@@ -130,11 +157,14 @@ export const sameTime = (when: string) => {
 
 // ---------------------------------------------------------------- the knowledge store
 
+/** A search of the knowledge store: how many transcripts it reads at once, and how many characters of them it holds. */
+const SEARCH = { atOnce: 16, room: 2 * MAX_TRANSCRIPT_CHARS }
+
 /**
  * The knowledge store's layout: one index per (repo, person, sandbox), transcripts beside it.
  * Not scoped by profile: a knowledge store holds what every profile that uses it put there.
  */
-export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
+export const knowledgeSessions = (store: KnowledgeStore, limits: Partial<typeof READ> = {}): SessionStore => {
   const summary = (e: Entry): SessionSummary => ({
     id: e.id,
     title: e.title,
@@ -150,23 +180,24 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
     updatedAt: e.updatedAt,
     chars: e.extra?.chars ? Number(e.extra.chars) : null,
   })
-  const chosen = async (filter: Filter) => {
-    const repo = filter.repo ? normalizeRepoKey(filter.repo) : undefined
+  /** Whether an entry is one a filter asks for, but for its repo, which is where its index is. */
+  const matching = (filter: Filter) => {
     const since = filter.since ? Date.parse(filter.since) : undefined
     const until = filter.until ? Date.parse(filter.until) : undefined
-    return (await allEntries(store, FOLDER, repo)).filter(
-      (e) =>
-        (!filter.person || e.person === filter.person) &&
-        (!filter.sandbox || e.source === filter.sandbox) &&
-        (!filter.harness || e.extra?.harness === filter.harness.toLowerCase()) &&
-        (!filter.branch || e.extra?.branch === filter.branch) &&
-        (since === undefined || Date.parse(e.updatedAt) >= since) &&
-        (until === undefined || Date.parse(e.updatedAt) <= until),
-    )
+    return (e: Entry) =>
+      (!filter.person || e.person === filter.person) &&
+      (!filter.sandbox || e.source === filter.sandbox) &&
+      (!filter.harness || e.extra?.harness === filter.harness.toLowerCase()) &&
+      (!filter.branch || e.extra?.branch === filter.branch) &&
+      (since === undefined || Date.parse(e.updatedAt) >= since) &&
+      (until === undefined || Date.parse(e.updatedAt) <= until)
   }
+  const chosen = async (filter: Filter, read?: KnowledgeStore["get"]) =>
+    (await allEntries(store, FOLDER, filter.repo ? normalizeRepoKey(filter.repo) : undefined, read)).filter(matching(filter))
   const page = <A>(all: ReadonlyArray<A>, filter: Filter) => all.slice(filter.offset ?? 0, (filter.offset ?? 0) + (filter.limit ?? DEFAULT_LIMIT))
-  const entryOf = async (filter: Filter, id: string) => {
-    const all = (await chosen({ ...filter, limit: undefined, offset: undefined })).filter((e) => e.id === id || e.id.startsWith(id))
+  /** Those an id names: the ones with that id, or else the ones it is the start of. */
+  const named = (entries: ReadonlyArray<Entry>, id: string) => {
+    const all = entries.filter((e) => e.id.startsWith(id))
     const exact = all.filter((e) => e.id === id)
     return exact.length ? exact : all
   }
@@ -179,6 +210,14 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
       const out: Record<string, Record<string, string>> = {}
       for (const e of await readIndex(store, target.repo, target.person, FOLDER, target.sandbox)) (out[e.extra?.harness ?? ""] ??= {})[e.id] = e.updatedAt
       return out
+    },
+    held: async (target) => {
+      const entries = new Map((await readIndex(store, target.repo, target.person, FOLDER, target.sandbox)).map((e) => [`${e.extra?.harness}/${e.id}`, e]))
+      return async (harness, id, part) => {
+        const e = entries.get(`${harness}/${id}`)
+        const key = part === "native" ? e?.extra?.nativeKey : e?.bodyKey
+        return key ? store.get(key) : null
+      }
     },
     put: async (target, sessions) => {
       const before = await readIndex(store, target.repo, target.person, FOLDER, target.sandbox)
@@ -232,8 +271,12 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
     search: async (query, filter) => {
       const words = query.toLowerCase().split(/\s+/).filter(Boolean)
       const found: SessionHit[] = []
-      for (const e of await chosen(filter)) {
-        const body = (await store.get(e.bodyKey)) ?? ""
+      const entries = await chosen(filter)
+      // One whose length its index doesn't say is taken for the longest there is.
+      const chars = (e: Entry) => (Number(e.extra?.chars) > 0 ? Math.min(Number(e.extra!.chars), SEARCH.room) : MAX_TRANSCRIPT_CHARS)
+      const bodies = readAhead(entries, async (e) => (await store.get(e.bodyKey)) ?? "", chars, SEARCH)
+      for (const e of entries) {
+        const body = (await bodies.next()).value ?? ""
         const all = `${e.title}\n${body}`.toLowerCase()
         if (!words.every((w) => all.includes(w))) continue
         const hit = body.toLowerCase().indexOf(words[0]!)
@@ -242,7 +285,7 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
       return { total: found.length, results: page(found, filter) }
     },
     get: async (filter, id, maxChars, offset) => {
-      const found = await entryOf(filter, id)
+      const found = named(await chosen(filter), id)
       if (!found.length) return { kind: "not_found" }
       if (found.length > 1) return { kind: "ambiguous", matches: found.slice(0, 20).map(summary) }
       const e = found[0]!
@@ -252,6 +295,39 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
       const slice = body.slice(start, start + cap)
       const truncated = start + slice.length < body.length
       return { kind: "found", session: { ...summary(e), chars: body.length, transcript: slice, truncated } }
+    },
+    newest: async (filter) => {
+      const { ms, againMs, atOnce } = { ...READ, ...limits }
+      const unread = new Map<string, string>()
+      const read = async (key: string) => {
+        if (unread.has(key)) return null
+        try {
+          return await within(ms, "it did not answer", () => store.get(key).catch(() => Bun.sleep(againMs).then(() => store.get(key))))
+        } catch (e) {
+          unread.set(key, e instanceof Error ? e.message : String(e))
+          return null
+        }
+      }
+      const failed = () => [...unread].map(([key, why]) => `${key}: ${why}`)
+      const look = (which: Filter) => chosen(which, read).catch(() => Bun.sleep(againMs).then(() => chosen(which, read)))
+      const listed = page(await look(filter), filter)
+      if (!listed.length) return { sessions: [], unread: failed() }
+      // Looked at again, once for all of them, as `get` does: what was deleted since is not handed out,
+      // and one whose id is in two repos' indexes is as ambiguous here as there.
+      const now = await look({ profile: filter.profile })
+      const bodies: Array<string | null> = []
+      let next = 0
+      const reader = async () => {
+        while (next < listed.length) {
+          const i = next++
+          const e = listed[i]!
+          const found = named(now.filter(matching({ profile: filter.profile, sandbox: e.source, harness: e.extra?.harness, person: e.person })), e.id)
+          // Never another repo's in its place, when its own index lost it or could not be read again.
+          bodies[i] = found.length === 1 && found[0]!.repo === e.repo ? await read(found[0]!.bodyKey) : null
+        }
+      }
+      await Promise.all(Array.from({ length: atOnce }, reader))
+      return { sessions: listed.flatMap((e, i) => (bodies[i] ? [{ summary: summary(e), transcript: bodies[i]! }] : [])), unread: failed() }
     },
     deleteSession: async (filter, id) => {
       const repo = filter.repo ? normalizeRepoKey(filter.repo) : undefined
@@ -354,6 +430,11 @@ export const sqlSessions = (options: { readonly url?: string; readonly stateDir?
     known: async (target) => {
       const raw = await open().known(target.profile, target.sandbox)
       return Object.fromEntries(Object.entries(raw).map(([harness, ids]) => [harness, Object.fromEntries(Object.entries(ids).map(([id, at]) => [id, sameTime(at)]))]))
+    },
+    held: async (target) => async (harness, id, part) => {
+      if (part === "native") return null
+      const got = await open().get(target.profile, id, { sandbox: target.sandbox, harness })
+      return got.kind === "found" && got.session.id === id ? got.session.transcript : null
     },
     put: async (target, sessions) => {
       let stored = 0
@@ -472,6 +553,26 @@ export const sessionStores = (stores: ReadonlyArray<SessionStore>): SessionStore
       await Promise.all(stores.map((store) => store.close().catch(() => {})))
     },
   }
+}
+
+/**
+ * The whole of what a sandbox sent only the end of: the start is read from the first store that has
+ * the right one, and what comes out must be, to the letter, what the sandbox has (`sha256`). null when
+ * no store has it (one that was emptied, or put back from an older copy): the sandbox then sends it whole.
+ */
+export const joinAdded = async (readers: ReadonlyArray<() => Promise<string | null>>, added: Added): Promise<string | null> => {
+  const whole = (start: string) => {
+    const all = start + added.text
+    return createHash("sha256").update(all).digest("hex") === added.sha256 ? all : null
+  }
+  if (added.from === 0) return whole("")
+  for (const read of readers) {
+    const has = await read().catch(() => null)
+    // It may have more than the sandbox knows: a push that was stored, and whose answer was lost.
+    const all = has !== null && has.length >= added.from ? whole(has.slice(0, added.from)) : null
+    if (all !== null) return all
+  }
+  return null
 }
 
 /** The repo of a sandbox as the stores name it. */

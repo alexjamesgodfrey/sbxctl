@@ -44,9 +44,9 @@ export const call = async (config: GuestConfig, command: string, args: ReadonlyA
   try {
     body = JSON.parse(text) as Record<string, unknown>
   } catch {
-    throw new GuestError(`the control plane answered ${answer.status} with something that is not JSON: ${text.slice(0, 200)}`)
+    throw new GuestError(`the control plane answered ${answer.status} with something that is not JSON: ${text.slice(0, 200)}`, answer.status)
   }
-  if (!answer.ok) throw new GuestError(`the control plane refused \`sbx ${command}\`: ${String(body.error ?? answer.status)}`)
+  if (!answer.ok) throw new GuestError(`the control plane refused \`sbx ${command}\`: ${String(body.error ?? answer.status)}`, answer.status)
   return { exit: Number(body.exit ?? 1), stdout: String(body.stdout ?? ""), stderr: String(body.stderr ?? ""), document: body.document ?? null }
 }
 
@@ -120,11 +120,11 @@ export const stream = async (
 }
 
 /** The same, for a command that prints one JSON document: that document, or what went wrong. */
-export const ask = async <A>(config: GuestConfig, command: string, args: ReadonlyArray<string>, options: Record<string, unknown> = {}, stdin?: string): Promise<A> => {
-  const done = await call(config, command, args, { ...options, json: true }, stdin)
+export const ask = async <A>(config: GuestConfig, command: string, args: ReadonlyArray<string>, options: Record<string, unknown> = {}, stdin?: string, timeoutMs?: number): Promise<A> => {
+  const done = await call(config, command, args, { ...options, json: true }, stdin, timeoutMs)
   if (done.exit !== 0 || done.document === null) {
     const said = done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "")
-    throw new GuestError(said || `sbx ${command} failed on the control plane (exit ${done.exit})`)
+    throw new GuestError(said || `sbx ${command} failed on the control plane (exit ${done.exit})`, 200)
   }
   return done.document as A
 }

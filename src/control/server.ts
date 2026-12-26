@@ -809,7 +809,10 @@ export const serve = (options: ServeOptions) => {
   if (explicitSessionsDb) {
     const store = getSessionSearchStore()
     void store.setup().then(
-      () => say(`session search store (${store.dialect}): ${store.description}`),
+      () => {
+        say(`session search store (${store.dialect}): ${store.description}`)
+        if ([...sessionSearchStores.values()].includes(store)) store.keepIndexed?.(say)
+      },
       (cause) => say(`warning: session search store (${store.dialect}) setup failed: ${text(cause)}`),
     )
   }
