@@ -15,7 +15,7 @@ process.env.SBX_STATE_DIR = join(TMP, "state")
 import type { ProfileConfig } from "../src/core/config.ts"
 import { BRIDGE_AUTH_HEADER } from "../src/core/loopback-bridge.ts"
 import type { Sandbox } from "../src/core/state.ts"
-import { answered, atMost, bounded, MOST_CARRIED, MOST_HELD, TooLarge } from "../src/control/body-limit.ts"
+import { lengthOf, answered, atMost, bounded, MOST_CARRIED, MOST_HELD, TooLarge } from "../src/control/body-limit.ts"
 import { gateway, gatewayKey, SESSION_COOKIE, sign, WHOLE, type WayIn } from "../src/control/gateway.ts"
 
 const ends: Array<() => void> = []
@@ -88,7 +88,7 @@ const world = async (onRequest: (seen: Seen) => void = () => undefined, way: Par
   })
   ends.push(() => (gate.stop(), server.stop(true), app.close(), seen.forEach((one) => one.socket.destroy())))
   /** A client that sent this much of an upload of `length` (chunked, without one), and may send more. */
-  const upload = (length: number | undefined, first = 0, cookie = !open) => {
+  const upload = (length: number | string | undefined, first = 0, cookie = !open) => {
     const client = { socket: connect(server.port!, "127.0.0.1"), answer: "", closed: false }
     client.socket.on("data", (data) => (client.answer += data))
     client.socket.on("error", () => undefined)
@@ -228,6 +228,19 @@ describe("how much a visitor who did not sign in may send", () => {
     client.socket.destroy()
   })
 
+  test("a promise made twice is the same promise: refused over 128 MB, and passed on with its length under it", async () => {
+    const { seen, upload } = await world(undefined, {}, true)
+    const client = upload(`${MOST_HELD + 1}\r\nContent-Length: ${MOST_HELD + 1}`, 1000)
+    await until(() => client.closed)
+    expect(client.answer).toStartWith("HTTP/1.1 413")
+    expect(seen).toHaveLength(0)
+    const fine = upload(`${2 * WHOLE}\r\nContent-Length: ${2 * WHOLE}`, 1000)
+    await until(() => seen.length === 1)
+    expect(seen[0]!.head).toContain(`content-length: ${2 * WHOLE}`)
+    expect(seen[0]!.head).not.toContain("chunked")
+    fine.socket.destroy()
+  })
+
   test("without a length it is counted, and cut off at 128 MB with a 413; someone signed in goes on", async () => {
     const { seen, upload } = await world(undefined, {}, true)
     const client = upload(undefined)
@@ -290,6 +303,14 @@ describe("how large a request may be", () => {
     for (const same of [post({}), post({ "content-length": "0" }), post({ "content-length": String(MOST_HELD) }), new Request("http://x/")]) expect(bounded(same)).toBe(same)
     await expect(bounded(post({ "content-length": String(MOST_HELD + 1) }, chunks(1, 10))).arrayBuffer()).rejects.toBeInstanceOf(TooLarge)
     expect(await bounded(post({ "transfer-encoding": "chunked" }, chunks(3, 10))).arrayBuffer()).toHaveProperty("byteLength", 30)
+  })
+
+  test("a length said twice is that length, and one that can't be read lifts no limit", async () => {
+    const over = String(MOST_HELD + 1)
+    expect(lengthOf(post({ "content-length": "12, 12" }))).toBe(12)
+    expect(lengthOf(post({ "content-length": "12, 13" }))).toBeUndefined()
+    await expect(bounded(post({ "content-length": `${over}, ${over}` }, chunks(1, 10))).arrayBuffer()).rejects.toBeInstanceOf(TooLarge)
+    await expect(bounded(post({ "content-length": "12, 13" }, chunks(MOST_HELD / WHOLE + 1, WHOLE))).arrayBuffer()).rejects.toBeInstanceOf(TooLarge)
   })
 
   test("a body without a length is counted as it comes", async () => {
