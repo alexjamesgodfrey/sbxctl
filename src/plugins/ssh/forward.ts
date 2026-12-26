@@ -6,13 +6,13 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { sq } from "../../core/host.ts"
-import { configPath, hostAlias, sshDir } from "./fast.ts"
+import { configPath, hostAlias, OWN_CONNECTION, sshDir } from "./fast.ts"
 
 /** The ssh that brings a sandbox's ports to this machine, connected by `proxy` (a ProxyCommand). */
 export const forwardCommand = (name: string, proxy: string, forwards: ReadonlyArray<string>): string[] => [
   "ssh",
   ...[
-    "-F", configPath(), "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+    "-F", configPath(), "-N", ...OWN_CONNECTION, "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
     "-o", `ProxyCommand=${proxy}`, ...forwards, hostAlias(name),
   ],
 ]

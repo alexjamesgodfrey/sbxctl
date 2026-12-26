@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -13,9 +13,9 @@ import { runWithServedContext } from "../src/core/served.ts"
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
-import { knownAsleep, noteAsleep, noteAwake, tryCachedProxy, writeJson } from "../src/plugins/ssh/fast.ts"
+import { knownAsleep, noteAsleep, noteAwake, OWN_CONNECTION, sharedDir, tryCachedProxy, writeJson } from "../src/plugins/ssh/fast.ts"
 import { writeNext } from "../src/plugins/ssh/forward.ts"
-import { hostAlias, lendWait, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
+import { hostAlias, lendWait, paths, sharedPath, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
 const HOME_BEFORE = process.env.HOME
@@ -505,6 +505,76 @@ describe("the ssh plugin", () => {
     const ok = await tryCachedProxy("stale")
     expect(ok).toBe(false)
     expect(existsSync(paths.tokenPath("stale"))).toBe(false)
+  })
+})
+
+describe("connections that commands share ([ssh] reuse_connections)", () => {
+  const quiet = { startForwarder: () => {}, reachable: async () => true }
+  const block = (alias: string) => readFileSync(paths.configPath(), "utf8").split(/^(?=Host )/m).find((b) => b.startsWith(`Host ${alias}\n`)) ?? ""
+
+  test("off unless asked for: no command shares one, and a person's own ControlMaster is left to them", async () => {
+    await ssh({}, quiet).ready!(context({ name: "plain" }), instance(), { pair: false, open: false })
+    expect(block("sbx-plain")).toContain("  ServerAliveInterval 30\n")
+    expect(block("sbx-plain")).not.toContain("Control")
+  })
+
+  test("on: for the usual name only, by account, in a directory only its owner can use; off again with the setting", async () => {
+    await ssh({ reuseConnections: true }, quiet).ready!(context({ name: "far" }), instance(), { pair: false, open: false })
+    expect(block("sbx-far")).toContain(`  ServerAliveInterval 10\n  ServerAliveCountMax 3\n  ControlMaster auto\n  ControlPath ${sharedPath("team", "far")}\n  ControlPersist 60\n`)
+    expect(sharedPath("team", "far")).toEndWith("%r")
+    expect(block("sbx-far.nowake")).not.toContain("Control")
+    expect(statSync(sharedDir()).mode & 0o777).toBe(0o700)
+    await ssh({}, quiet).ready!(context({ name: "far" }), instance(), { pair: false, open: false })
+    expect(block("sbx-far")).not.toContain("Control")
+  })
+
+  test("a path of its own for each profile and sandbox, whatever their names' length; none where ssh would refuse it", () => {
+    const at = (profile: string, sandbox: string, dir = "/Users/alice/.local/state/sbx/cm", platform = "darwin") => sharedPath(profile, sandbox, dir, platform)
+    expect(new Set([at("a", "api"), at("b", "api"), at("a", "web")]).size).toBe(3)
+    // The account and what ssh adds while it makes the socket still fit in macOS's 104 bytes.
+    expect(at("p".repeat(200), "s".repeat(200))!.length - 2 + 32 + 17 + 1).toBeLessThanOrEqual(104)
+    expect(at("a", "api", `/Users/${"x".repeat(60)}/cm`)).toBeUndefined()
+    expect(at("a", "api", "/Users/alice/My State/cm")).toBeUndefined()
+    expect(at("a", "api", "/tmp/%h/cm")).toBeUndefined()
+    expect(at("a", "api", "C:/sbx/cm", "win32")).toBeUndefined()
+  })
+
+  test("sbx ends them at sleep, at removal and when a new instance is made, and only that sandbox's", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "sbx-fake-ssh-"))
+    const log = join(bin, "log")
+    writeFileSync(join(bin, "ssh"), `#!/bin/sh\necho "$*" >> '${log}'\n`, { mode: 0o755 })
+    const before = process.env.PATH
+    process.env.PATH = `${bin}:${before}`
+    try {
+      const plugin = ssh({ reuseConnections: true }, quiet)
+      const ctx = context({ name: "shared" })
+      plugin.register!(ctx)
+      const socket = (sandbox: string, user: string) => join(sharedDir(), sharedPath("team", sandbox)!.split("/").at(-1)!.replace("%r", user))
+      const ended = async (what: () => unknown) => {
+        mkdirSync(sharedDir(), { recursive: true })
+        const [mine, other, web] = [socket("shared", "alice"), socket("shared", "bob"), socket("web", "alice")]
+        for (const path of [mine, other, web]) writeFileSync(path, "")
+        writeFileSync(log, "")
+        await what()
+        expect([mine, other, web].map((path) => existsSync(path))).toEqual([false, false, true])
+        const asked = readFileSync(log, "utf8")
+        for (const path of [mine, other]) expect(asked).toContain(`ControlPath=${path} -O exit sbx-shared\n`)
+        expect(asked).not.toContain(web)
+      }
+      await ended(() => plugin.beforeSleep!(ctx, instance()))
+      await ended(() => plugin.bootEvent!(ctx, instance(), "created", { pair: false, open: false }))
+      await ended(() => plugin.removed!(ctx))
+    } finally {
+      process.env.PATH = before
+    }
+  })
+
+  test("what sbx keeps running has a connection of its own", () => {
+    expect(OWN_CONNECTION).toEqual(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
+    for (const file of ["index.ts", "forward.ts"]) {
+      const source = readFileSync(join(import.meta.dir, "../src/plugins/ssh", file), "utf8")
+      expect(source.match(/configPath\(\), "-N",.*/g)!.every((line) => line.startsWith(`configPath(), "-N", ...OWN_CONNECTION,`))).toBe(true)
+    }
   })
 })
 

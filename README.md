@@ -305,6 +305,19 @@ A profile has one network, switched on by its section: how people reach its sand
     loopback. It ends and comes back with the sandbox like the forwarder, reconnects by itself
     after your machine was offline, and neither can take the other down.
 
+  **From far away**, most of a short command's time is making its connection. With `[ssh]
+  reuse_connections = true`, later `ssh`, `rsync` and `git` commands to `sbx-<name>` go over the
+  first one's connection, which stays for a minute after the last (OpenSSH's `ControlMaster`; not on
+  Windows, nor for `sbx-<name>.nowake`). `scp` uses one that is there, but never opens it. It takes effect at the next `sbx up`; sbx ends the connection
+  when it puts the sandbox to sleep, removes it or makes it anew, and an idle one does not keep a
+  sandbox awake. It is off by default, because ssh then behaves differently:
+  - A forward (`ssh -L`) belongs to the shared connection and stays after its command ends: the same
+    local port may then still lead to the earlier app. `ssh -S none -L ...` has a connection of its own.
+  - `ssh -A` finds no agent when the first command had none; `-S none` helps here too.
+  - When a connection can't be made, ssh ends with 255 and doesn't print sbx's reason (`sbx up NAME` does).
+  - After your network changed, or your laptop slept, the next command can wait up to 40 seconds.
+  - For up to a minute more you count as connected, which [co-authors](#co-authors) goes by.
+
   What the sandbox itself runs (its agents, T3, Rex and their panes) is shared by everyone who joins it.
 
 ## In a repo: one sandbox definition for everyone
