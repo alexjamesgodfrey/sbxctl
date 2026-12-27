@@ -109,10 +109,13 @@ const ASK = `set -euo pipefail
 cache=/run/sbx/s3-relay.token
 issue() {
   local issued
-  issued=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null)
-  mkdir -p /run/sbx
-  install -m 600 /dev/null "$cache"
-  printf '%s\\n' "$issued" > "$cache"
+  # Right after a wake the server may not issue yet: an empty token is retried below, never cached.
+  issued=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null) || issued=""
+  if [ -n "$issued" ]; then
+    mkdir -p /run/sbx
+    install -m 600 /dev/null "$cache"
+    printf '%s\\n' "$issued" > "$cache"
+  fi
   printf '%s' "$issued"
 }
 case "$1" in
@@ -132,7 +135,7 @@ if [ -r "$cache" ]; then
   IFS= read -r token < "$cache" || token=""
   [ -n "$token" ] && from_cache=1
 fi
-[ -n "$token" ] || token=$(issue)
+[ -n "$token" ] || token=$(issue) || token=""
 call() {
   if [ "$method" = GET ]; then
     curl -sS -w '\\n%{http_code}' -H "authorization: Bearer $1" "${T3}$path"
@@ -143,13 +146,18 @@ call() {
 out=""
 code=""
 i=0
+reissued=0
 while true; do
   out=\$(call "\$token") || true
   code=\${out##*\$'\\n'}
   resp=\${out%\$'\\n'*}
-  if [ "\$from_cache" = 1 ] && { [ "\$code" = 401 ] || [ "\$code" = 403 ]; }; then
+  # A refused token is issued again: a cached one may have expired, and a fresh one may have come
+  # back empty, or not be known yet, while the server is still starting after a wake.
+  if { [ "\$code" = 401 ] || [ "\$code" = 403 ]; } && [ "\$reissued" -lt 8 ]; then
+    [ "\$from_cache" = 1 ] || sleep 0.5
     token=\$(issue)
     from_cache=0
+    reissued=\$((reissued + 1))
     continue
   fi
   [ "\$code" != "000" ] && [ "\$code" != "503" ] && [ -n "\$code" ] && break

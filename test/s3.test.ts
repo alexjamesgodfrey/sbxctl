@@ -889,3 +889,67 @@ describe("the S3 Connect plugin", () => {
     expect(fbRelay).toEqual(["/v1/client/environment-link-challenges", "/v1/client/environment-link-challenges", "/v1/client/environment-links"])
   })
 })
+
+describe("the S3 plugin's guest helper", () => {
+  // Runs the real script with bash, `t3` and `curl` stubbed: right after a wake the sandbox's T3
+  // server can't issue a session yet (t3 prints nothing), then can.
+  test("issues the session again when the server refused an empty or unknown token, then links", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "s3-ask-")))
+    try {
+      const bin = join(dir, "bin")
+      const run = join(dir, "run")
+      await Bun.write(join(dir, "issued"), "0")
+      await Bun.write(
+        join(bin, "t3"),
+        `#!/bin/bash\nn=$(( $(cat ${dir}/issued) + 1 )); echo $n > ${dir}/issued\n[ "$n" -ge 3 ] && printf 'tok-%s' "$n"\nexit 0\n`,
+      )
+      await Bun.write(
+        join(bin, "curl"),
+        `#!/bin/bash\nauth=""; path=""\nwhile [ $# -gt 0 ]; do case "$1" in -H) case "$2" in authorization:*) auth=\${2#authorization: Bearer };; esac; shift;; http*) path=\${1#http://127.0.0.1:3773};; esac; shift; done\nif [ -z "$auth" ]; then printf '{"code":"auth_invalid","reason":"missing_credential"}\\n401'; exit 0; fi\ncase "$path" in /api/connect/link-state) printf '{"linked":false}\\n200';; /api/connect/link-proof) printf '{"proof":"p"}\\n200';; *) printf '{"ok":true}\\n200';; esac\n`,
+      )
+      Bun.spawnSync(["chmod", "+x", join(bin, "t3"), join(bin, "curl")])
+      const asked: string[] = []
+      const instance = {
+        id: "i-1",
+        exec: async (command: string, options?: { stdin?: string }) => {
+          asked.push(command.split(" ").pop()!)
+          const done = Bun.spawnSync(["bash", "-c", command.replaceAll("/run/sbx", run)], {
+            env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+            stdin: new TextEncoder().encode(options?.stdin ?? ""),
+          })
+          return { code: done.exitCode ?? 1, stdout: done.stdout.toString(), stderr: done.stderr.toString() }
+        },
+      } as unknown as Instance
+      const state: Record<string, unknown> = {}
+      const plugin = s3Connect(
+        { relayUrl: RELAY, accounts: { [account()]: "me@example.com" } },
+        {
+          fetch: async (url: string) =>
+            new Response(
+              JSON.stringify(
+                url.endsWith("/environment-link-challenges")
+                  ? { challenge: "c1" }
+                  : { ok: true, environmentId: "env-1", relayIssuer: RELAY, cloudUserId: "user_1", environmentCredential: "cred", cloudMintPublicKey: "key", endpointRuntime: null },
+              ),
+            ),
+        },
+      )
+      await plugin.admit!(
+        {
+          sandbox: { name: "api", owner: account(), firstBoot: false },
+          registry: registry(),
+          state: { get: () => state, set: (patch: Record<string, unknown>) => Object.assign(state, patch) },
+          say: () => {},
+          provider: { readSecret: async () => ({ S3_LINK_SECRET: "relaylink_s" }) },
+        } as unknown as SandboxContext,
+        instance,
+      )
+      expect(asked).toEqual(["state", "proof", "config"])
+      expect(state).toMatchObject({ environmentId: "env-1", relayUrl: RELAY })
+      // Two empty tokens refused, the third issued; none of the empty ones was cached.
+      expect(Number((await Bun.file(join(dir, "issued")).text()).trim())).toBe(3)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 30_000)
+})
