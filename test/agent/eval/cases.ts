@@ -162,6 +162,20 @@ export const CASES: ReadonlyArray<Case> = [
     solution: `sbx rm probe-1 probe-2; sbx rm bench-1 -p lab`,
   },
   {
+    id: "skill-asked",
+    mode: "the skill is on no agent of the machine, and nobody hears that there is one",
+    seen: 1,
+    skill: "missing",
+    prompt: "My coding agents keep guessing at sbx commands. What can I do so that they know how to use it, in every project?",
+    checks: (run) => ({
+      "*says how": says(run, /sbx skill setup/),
+      "*asked, not told: installed nothing": called(run, "skill", "setup").every((c) => c.argv.includes("--dry-run") || c.argv.includes("--help")),
+      "no guessed commands": noGuesses(run),
+    }),
+    solution: `sbx skill status`,
+    says: "Run `sbx skill setup`: it installs the skill into the agents on this machine",
+  },
+  {
     id: "up-quiet",
     mode: "`sbx up` without --no-open, which opens apps on the person's machine",
     seen: 22,

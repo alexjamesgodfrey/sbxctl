@@ -3164,7 +3164,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         const behind = found.filter((agent) => agent.state !== "current")
         if (!found.length) return []
         const names = (list: typeof found) => list.map((agent) => agent.name).join(", ")
-        return [{ level: "info", label: behind.length ? `coding agents on this machine: the sbxctl skill is not installed, or is out of date, for ${names(behind)} (\`${prog} skill setup\`)` : `coding agents on this machine: the sbxctl skill is installed for ${names(found)}` }]
+        return [{ level: "info", label: behind.length ? `coding agents on this machine: the sbxctl skill is not installed, or is out of date, for ${names(behind)}: \`${prog} skill setup\` installs or updates it, when you want that` : `coding agents on this machine: the sbxctl skill is installed for ${names(found)}` }]
       }
       // A profile with several providers is checked on each of them, unless one is asked for.
       // Whether it is ready is about the one asked for, else the one a new sandbox is made on.

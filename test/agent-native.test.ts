@@ -213,6 +213,9 @@ describe("the guide", () => {
     const scripts = JSON.parse(readFileSync(join(SRC, "..", "package.json"), "utf8")).scripts ?? {}
     for (const hook of ["preinstall", "install", "postinstall", "prepare"]) expect(scripts[hook], hook).toBeUndefined()
     expect(GUIDE).toContain("only when the person asked for it")
+    // Suggested, though: to a person who reads the help, and by an agent that is asked.
+    expect(helpText("sbx")).toContain("`sbx skill setup`, once per machine")
+    expect(GUIDE).toContain("Suggest it, once, when they ask")
   })
 })
 
