@@ -75,8 +75,8 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    `sbx login` and stop. Do not set `SBX_CONTROL=off` to get around a control plane, and do not
    change `control.url`, `[auth]` or `access.people` unless they ask.
 11. **Run `sbx skill setup` and `sbx skill remove` only when the person asked for it.** They write
-   into the configuration of the coding agents on their machine. When `sbx doctor` notes that an
-   agent is without the skill, pass that on, and leave it there.
+   into their coding agents' configuration. Suggest it, once, when they ask how an agent gets to
+   know sbx, or when `sbx doctor` says one is without the skill or has an old one.
 
 ## Find your bearings
 

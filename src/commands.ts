@@ -185,6 +185,7 @@ export const commandLine = (c: { readonly name: string; readonly args?: string; 
 export const helpText = (prog: string) =>
   `usage: ${prog} [-p PROFILE] COMMAND ...\n\nSleepable cloud dev sandboxes for T3 Code and Rex\n\n` +
   `A coding agent: run \`${prog} skill show\` first, as a command by itself (with another's output it is cut\noff). It is the guide to all of this, and has the rules (what is the person's to decide).\n\`${prog} COMMAND --help\` says how one command is used and what its --json prints.\n` +
+  `\nFor your coding agents to know sbx by themselves: \`${prog} skill setup\`, once per machine, puts a small\nskill into those found on it. An agent suggests it, and runs it only when you ask.\n` +
   GROUPS.map(({ id, title }) => `\n${title}\n${COMMANDS.filter((c) => c.group === id).map(commandLine).join("\n")}\n`).join("") +
   `\nA profile's plugins add commands of their own (secret github, ssh, browse ...): \`${prog} commands\` lists them.\n` +
   `An external plugin's (one loaded from a source) are run under \`${prog} external\`: \`${prog} external acme auth\`.\n` +

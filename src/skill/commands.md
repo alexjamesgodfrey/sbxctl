@@ -248,7 +248,9 @@ Every action of the terminal UI is one of the commands above.
 
 ## Install this guide for other agents
 
-Only when the person asked for it (rule 11).
+Only when the person asked for it (rule 11). Asked how to install the skill, or how their agents
+get to know sbx, give them the command, say which agents lack it (`sbx skill status --json`), and
+offer to run it.
 
 ```sh
 sbx skill status --json     # per agent: detected, path, state

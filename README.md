@@ -1484,8 +1484,9 @@ says what would change; an agent's files go where its own variable says (`CLAUDE
 `--force`. `sbx skill remove` takes out only what sbx put there.
 
 Nothing installs the skill by itself: not `sbx up`, not `sbx init`, not a plugin, and the guide
-tells agents to run `sbx skill setup` only when you asked for it. `sbx doctor` notes when an agent
-on the machine is without it, and leaves it at that.
+tells agents to run `sbx skill setup` only when you asked for it. It is suggested: by `sbx --help`,
+by `sbx doctor` when an agent on the machine is without it or has an old one, and by an agent you
+ask how to get it.
 
 The guide tells an agent, among other things, to pass `--no-open` (so that your T3 Code and Rex.app
 are left alone unless you asked), to put a sandbox back to sleep when it woke it, and to leave
