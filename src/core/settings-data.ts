@@ -230,7 +230,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "board.url": "external https:// board URL instead of the profile's own control-plane board (`/v1/board/<profile>`)",
   "board.secret": "provider secret holding the bearer token (`BOARD_TOKEN`) for an external https:// board, added at the egress",
   "board.can": "per-boot permission scope (`x-board-can`, e.g. \"*=read,post,react,label\"); sandboxes may never be given manage, sync, or all",
-  "board.channels": "default channel names advertised to sandboxes via SBX_BOARD_CHANNELS",
+  "board.channels": "shared public channel names (or trailing-`/` prefixes) visible to all sandboxes and advertised via SBX_BOARD_CHANNELS; other ad-hoc channels are private by default",
   "board.mcp": "register the `board` stdio MCP server inside sandboxes",
   "board.cli": "install `@vercel/board` (`vb`) into sandbox images",
   "board.wake_on_inbox": "automatically wake a sleeping sandbox in this profile when a new message or mention lands in its board inbox (true by default)",

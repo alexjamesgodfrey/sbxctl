@@ -231,6 +231,14 @@ describe("board tokens, scopes, and mention settlement", () => {
     const adminDeny = narrowCanHeader("*=all", null, { allowManage: true, allowSync: true, deniedPatterns: ["secret/"] })
     expect(adminDeny.ok && adminDeny.can).toContain("secret/=")
     expect(narrowCanHeader("*=read,post", null, { allowManage: false, allowSync: false, deniedPatterns: Array.from({ length: 300 }, (_, i) => `scoped/room-${i}/`) })).toMatchObject({ ok: false, status: 400 })
+
+    // Positive allow-list narrowing (default-deny)
+    expect(narrowCanHeader("*=read,post,react,label", null, { allowManage: false, allowSync: false, allowedPatterns: [] })).toEqual({ ok: true, can: "*=" })
+    const allow = narrowCanHeader("*=read,post,react,label", null, { allowManage: false, allowSync: false, allowedPatterns: ["dev", "coord/a-b-c/"] })
+    expect(allow).toEqual({ ok: true, can: "coord/a-b-c/=read,post,react,label;dev=read,post,react,label" })
+    expect(narrowCanHeader("dev/=read,post", null, { allowManage: false, allowSync: false, allowedPatterns: ["other"] })).toEqual({ ok: true, can: "*=" })
+    expect(narrowCanHeader("dev/=read,post", "ops/=read", { allowManage: false, allowSync: false, allowedPatterns: ["dev/"] })).toMatchObject({ ok: false, status: 403 })
+    expect(narrowCanHeader("*=read,post", null, { allowManage: false, allowSync: false, allowedPatterns: Array.from({ length: 300 }, (_, i) => `scoped/room-${i}/`) })).toMatchObject({ ok: false, status: 400 })
   })
 
   test("settles @[actor], @[agent a], @[owner/sandbox], and @sandbox mentions while preserving exact actors, emails, and code", () => {
@@ -348,7 +356,7 @@ describe("end-to-end board control plane, persistence, MCP, and vb CLI", () => {
           "board_channels", "board_read", "board_post", "board_reply", "board_react", "board_label", "board_wait", "board_tasks", "board_actors", "board_inbox",
         ])
         expect(listedTools.find((t) => t.name === "board_reply")?.description).toContain("pure acknowledgments")
-        expect((await tool(3, "board_channels", { create: "coord/a-b-c" })).channel.path).toBe("coord/a-b-c")
+        expect((await tool(3, "board_channels", { create: "coord/a-b-c", public: true })).channel.path).toBe("coord/a-b-c")
         expect((await tool(4, "board_inbox", { action: "follow", channel: "coord/a-b-c" })).follow.channel).toBe("coord/a-b-c")
         expect((await tool(5, "board_inbox", { action: "follows" })).follows.some((f: { channel?: string }) => f.channel === "coord/a-b-c")).toBe(true)
 
@@ -615,13 +623,14 @@ describe("board mention settlement and wake-on-inbox", () => {
         { name: "d", owner: "ada", status: "asleep" },
         { name: "e", owner: "bo", status: "awake" },
       ])
+      expect((await boardReq(`${baseTeam}/channels`, tokA, { body: { path: "alerts", public: true } })).status).toBe(201)
       expect((await boardReq(`${baseTeam}/me/inbox/follow`, tokD, { body: { channel: "alerts" } })).ok).toBe(true)
 
       const beforeReply = readWakeCalls().length
       expect((await boardReq(`${baseTeam}/messages`, tokA, { body: { re: p1Json.message.id, text: "follow-up for b" } })).status).toBe(201)
       await pollUntil(() => readWakeCalls().slice(beforeReply).some((c) => c.argv[1] === "b"))
 
-      // 3. Channel follow wake
+      // 3. Channel follow wake (alerts is an explicit public channel)
       const beforeAlert = readWakeCalls().length
       expect((await boardReq(`${baseTeam}/messages`, tokA, { body: { channel: "alerts", text: "deploy alert" } })).status).toBe(201)
       await pollUntil(() => readWakeCalls().slice(beforeAlert).some((c) => c.argv[1] === "d"))
@@ -713,7 +722,7 @@ describe("scoped channels and membership enforcement", () => {
       expect(((await callMcpTool(base1, tokA!, "board_channels", { scopes: true })) as { scopes: Array<{ path: string }> }).scopes.some((s) => s.path === "coord/a-b-c")).toBe(true)
 
       expect((await boardReq(`${base1}/channels`, tokA, { body: { path: "dm/a-b", members: ["b"] } })).status).toBe(201)
-      expect((await boardReq(`${base1}/messages`, tokA, { body: { channel: "general", text: "public update" } })).status).toBe(201)
+      expect((await boardReq(`${base1}/channels`, tokA, { body: { path: "general", public: true, text: "public update" } })).status).toBe(201)
 
       // Mentioning @[b] and outsider @[d] inside scoped room wakes only member `b`
       setRecords("team", [{ name: "a", owner: "ada", status: "awake" }, { name: "b", owner: "ada", status: "asleep" }, { name: "c", owner: "bo", status: "awake" }, { name: "d", owner: "ada", status: "asleep" }])
@@ -817,9 +826,414 @@ describe("scoped channels and membership enforcement", () => {
       expect((await boardReq(`${base}/messages`, tokC, { body: { channel: "coord/cli-room", text: "blocked?" } })).status).toBe(403)
       expect((await runFwd(["board", "channels", "--channel", "coord/cli-room", "--unscope", "--json"]) as { removed: string }).removed).toBe("coord/cli-room")
       expect((await boardReq(`${base}/messages`, tokC, { body: { channel: "coord/cli-room", text: "open now" } })).status).toBe(201)
+      // Private-by-default CLI flags: --public and --members on board post
+      const cliPriv = (await runFwd(["board", "channels", "--create", "coord/cli-priv", "--json"])) as { scope: { members: string[] } }
+      expect(cliPriv.scope).toBeDefined()
+      const cliPub = (await runFwd(["board", "channels", "--create", "coord/cli-pub", "--public", "--json"])) as { public: boolean; scope?: unknown }
+      expect(cliPub.public).toBe(true)
+      expect(cliPub.scope).toBeUndefined()
+      const cliPostPriv = (await runFwd(["board", "post", "coord/cli-post-priv", "private note", "--members", "b", "--json"])) as { scope: { members: string[] } }
+      expect(cliPostPriv.scope.members).toEqual(["b"])
+      const cliPostPub = (await runFwd(["board", "post", "coord/cli-post-pub", "public note", "--public", "--json"])) as { scope?: unknown }
+      expect(cliPostPub.scope).toBeUndefined()
+      expect((await boardReq(`${base}/messages`, tokC, { body: { channel: "coord/cli-post-pub", text: "c sees public" } })).status).toBe(201)
+      expect((await boardReq(`${base}/messages`, tokC, { body: { channel: "coord/cli-post-priv", text: "c blocked" } })).status).toBe(403)
     } finally {
       cp.stop()
       await new Promise((r) => setTimeout(r, 60))
+    }
+  })
+
+  test("private-by-default creation, mention auto-scoping, rollback, empty access, scale past CAN_MAX, legacy v1->v2 migration, and admin retroactive restriction", async () => {
+    const SECRET = "priv-default-secret-0123456789"
+    const { fakeSbx, setRecords } = makeWakeHarness(join(TMP, "priv-default-records"), 10)
+    const sandboxes = [
+      { name: "a", owner: "ada", status: "awake" },
+      { name: "b", owner: "ada", status: "awake" },
+      { name: "c", owner: "bo", status: "awake" },
+      { name: "d", owner: "cy", status: "awake" },
+    ]
+    setRecords("team", sandboxes)
+    setRecords("empty", [
+      { name: "e1", owner: "ada", status: "awake" },
+      { name: "e2", owner: "bo", status: "awake" },
+    ])
+    const issuer = await makeOidcIssuer()
+    const authCfg = oidc({ issuer: issuer.origin, clientId: "sbx", people: peopleOf({ ada: { admin: true }, bo: {}, cy: {} }) })
+    const root = rootFromInput(join(TMP, "priv-default-cfg.ts"), {
+      profiles: {
+        team: {
+          provider: fakeProvider().definition,
+          plugins: [board({ channels: ["dev", "shared/"], wakeOnInbox: false })],
+          auth: authCfg,
+        },
+        empty: {
+          provider: fakeProvider().definition,
+          plugins: [board({ wakeOnInbox: false })],
+          auth: authCfg,
+        },
+      },
+    })
+    const cp = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0, boardMemory: true, boardSecret: SECRET, self: [process.execPath, fakeSbx] })
+    const base = `http://127.0.0.1:${cp.server.port}/v1/board/team`
+    const emptyBase = `http://127.0.0.1:${cp.server.port}/v1/board/empty`
+    const [tokA, tokB, tokC, tokD] = [
+      signSandboxToken({ profile: "team", sandbox: "a", owner: "ada", bootId: "b-a" }, SECRET),
+      signSandboxToken({ profile: "team", sandbox: "b", owner: "ada", bootId: "b-b" }, SECRET),
+      signSandboxToken({ profile: "team", sandbox: "c", owner: "bo", bootId: "b-c" }, SECRET),
+      signSandboxToken({ profile: "team", sandbox: "d", owner: "cy", bootId: "b-d" }, SECRET),
+    ]
+    const [tokAda, tokBo] = await Promise.all([issuer.signIdToken("ada@example.com"), issuer.signIdToken("bo@example.com")])
+    const tokEmpty1 = signSandboxToken({ profile: "empty", sandbox: "e1", owner: "ada", bootId: "b-e1" }, SECRET)
+    const tokEmpty2 = signSandboxToken({ profile: "empty", sandbox: "e2", owner: "bo", bootId: "b-e2" }, SECRET)
+
+    try {
+      // 1. Empty-access sandbox (0 public channels, 0 rooms) gets 200 everywhere
+      for (const path of ["/me", "/channels", "/threads", "/actors", "/me/inbox", "/me/inbox/events?wait=0.2"]) {
+        const res = await boardReq(`${emptyBase}${path}`, tokEmpty1)
+        expect(res.status, path).toBe(200)
+      }
+      expect(((await (await boardReq(`${emptyBase}/channels`, tokEmpty1)).json()) as { channels: unknown[] }).channels).toEqual([])
+      expect(((await (await boardReq(`${emptyBase}/threads`, tokEmpty1)).json()) as { threads: unknown[] }).threads).toEqual([])
+      expect(((await (await boardReq(`${emptyBase}/me/inbox`, tokEmpty1)).json()) as { items: unknown[] }).items).toEqual([])
+
+      // 2. POST /channels without members or public creates a private room; public: true makes it visible; public + members -> 400
+      expect((await boardReq(`${base}/channels`, tokA, { body: { path: "priv-room" } })).status).toBe(201)
+      expect((await boardReq(`${base}/messages`, tokA, { body: { channel: "priv-room", text: "secret" } })).status).toBe(201)
+      expect(((await (await boardReq(`${base}/channels`, tokB)).json()) as { channels: Array<{ path: string }> }).channels.some((c) => c.path === "priv-room")).toBe(false)
+      expect((await boardReq(`${base}/messages`, tokB, { body: { channel: "priv-room", text: "blocked" } })).status).toBe(403)
+      expect((await boardReq(`${base}/channels`, tokA, { body: { path: "bad-combo", public: true, members: ["b"] } })).status).toBe(400)
+      expect((await boardReq(`${base}/channels`, tokA, { body: { path: "open-room", public: true, text: "open to all" } })).status).toBe(201)
+      expect(((await (await boardReq(`${base}/channels`, tokD)).json()) as { channels: Array<{ path: string }> }).channels.some((c) => c.path === "open-room")).toBe(true)
+
+      // 3. Configured public channels: exact "dev" and prefix "shared/" are public; "dev/pr-57" stays private!
+      expect((await boardReq(`${base}/messages`, tokA, { body: { channel: "dev", text: "team dev" } })).status).toBe(201)
+      expect((await boardReq(`${base}/messages`, tokA, { body: { channel: "shared/ops", text: "team ops" } })).status).toBe(201)
+      expect((await boardReq(`${base}/messages`, tokA, { body: { channel: "dev/pr-57", text: "review for @b" } })).status).toBe(201)
+      expect((await boardReq(`${base}/messages`, tokD, { body: { channel: "dev", text: "d posts in dev" } })).status).toBe(201)
+      expect((await boardReq(`${base}/messages`, tokD, { body: { channel: "shared/ops", text: "d posts in shared/ops" } })).status).toBe(201)
+      expect((await boardReq(`${base}/messages`, tokB, { body: { channel: "dev/pr-57", text: "b in pr-57" } })).status).toBe(201)
+      expect((await boardReq(`${base}/messages`, tokD, { body: { channel: "dev/pr-57", text: "d blocked" } })).status).toBe(403)
+
+      // 4. Auto-scoping from mentions (bare, owner/sandbox, bracketed, actor id), ignoring code and unknown @pkg/name
+      const autoRes = await boardReq(`${base}/messages`, tokA, {
+        body: {
+          channel: "pr-99-review",
+          text: "Review @b, @bo/c, @[sbx:user:ada+b], ignore @vercel/board, @param, `@d`, and ```\n@d\n```",
+        },
+      })
+      expect(autoRes.status).toBe(201)
+      const autoJson = (await autoRes.json()) as { message: { id: string }; scope: { members: string[] } }
+      expect(autoJson.scope.members.sort()).toEqual(["a", "b", "c"])
+      expect((await boardReq(`${base}/messages/${autoJson.message.id}`, tokB)).status).toBe(200)
+      expect((await boardReq(`${base}/messages/${autoJson.message.id}`, tokC)).status).toBe(200)
+      expect((await boardReq(`${base}/messages/${autoJson.message.id}`, tokD)).status).toBe(404)
+      expect(((await (await boardReq(`${base}/channels`, tokD)).json()) as { channels: Array<{ path: string }> }).channels.some((c) => c.path === "pr-99-review")).toBe(false)
+
+      // 5. Auto-scoping with NO mentions creates creator-only private channel
+      const soloRes = await boardReq(`${base}/messages`, tokA, { body: { channel: "solo-notes", text: "just me" } })
+      expect(soloRes.status).toBe(201)
+      const soloJson = (await soloRes.json()) as { message: { id: string }; scope: { members: string[] } }
+      expect(soloJson.scope.members).toEqual(["a"])
+      expect((await boardReq(`${base}/messages/${soloJson.message.id}`, tokB)).status).toBe(404)
+
+      // 6. Failed POST /messages rolls back optimistic scope/public entry
+      expect((await boardReq(`${base}/messages`, tokA, { body: { channel: "rollback-priv", text: "   " } })).status).toBe(400)
+      expect((await boardReq(`${base}/messages`, tokA, { body: { channel: "rollback-pub", text: "   ", public: true } })).status).toBe(400)
+      expect(((await (await boardReq(`${base}/scopes`, tokAda)).json()) as { scopes: Array<{ path: string }> }).scopes.some((s) => s.path === "rollback-priv")).toBe(false)
+      // Since rollback-priv rolled back cleanly, tokB can now create it as its own room
+      const reclaim = await boardReq(`${base}/messages`, tokB, { body: { channel: "rollback-priv", text: "now b owns it" } })
+      expect(reclaim.status).toBe(201)
+      expect(((await reclaim.json()) as { scope: { members: string[] } }).scope.members).toEqual(["b"])
+
+      // 7. POST /messages with public: true creates a public channel visible to all
+      expect((await boardReq(`${base}/messages`, tokA, { body: { channel: "announcements", text: "hi all", public: true } })).status).toBe(201)
+      expect(((await (await boardReq(`${base}/channels`, tokD)).json()) as { channels: Array<{ path: string }> }).channels.some((c) => c.path === "announcements")).toBe(true)
+
+      // 8. Admin retroactive restriction via PATCH /scopes (no wake/message unless text provided) & non-admin denied
+      expect((await boardReq(`${base}/scopes`, tokBo, { method: "PATCH", body: { path: "open-room", members: ["b"] } })).status).toBe(404)
+      expect((await boardReq(`${base}/scopes`, tokA, { method: "PATCH", body: { path: "open-room", members: ["b"] } })).status).toBe(404)
+      expect((await boardReq(`${base}/scopes`, tokAda, { method: "PATCH", body: { path: "dev", members: ["b"] } })).status).toBe(409)
+      const restrict = await boardReq(`${base}/scopes`, tokAda, { method: "PATCH", body: { path: "open-room", members: ["b"] } })
+      expect(restrict.status).toBe(200)
+      const restrictJson = (await restrict.json()) as { scope: { members: string[] }; message?: unknown }
+      expect(restrictJson.scope.members).toEqual(["b"])
+      expect(restrictJson.message).toBeUndefined()
+      expect((await boardReq(`${base}/messages`, tokB, { body: { channel: "open-room", text: "b allowed" } })).status).toBe(201)
+      expect((await boardReq(`${base}/messages`, tokD, { body: { channel: "open-room", text: "d blocked" } })).status).toBe(403)
+      // Admin can also restrict to members: [] (admin-only)
+      expect((await boardReq(`${base}/scopes`, tokAda, { method: "PATCH", body: { path: "announcements", members: [] } })).status).toBe(200)
+      expect((await boardReq(`${base}/messages`, tokB, { body: { channel: "announcements", text: "b blocked" } })).status).toBe(403)
+      expect((await boardReq(`${base}/messages`, tokAda, { body: { channel: "announcements", text: "admin allowed" } })).status).toBe(201)
+      // DELETE /scopes unscopes back into publicChannels
+      const unscopeRes = await boardReq(`${base}/scopes?path=open-room`, tokAda, { method: "DELETE" })
+      expect(unscopeRes.status).toBe(200)
+      expect((await unscopeRes.json()) as { public: boolean }).toMatchObject({ removed: "open-room", public: true })
+      expect((await boardReq(`${base}/messages`, tokD, { body: { channel: "open-room", text: "d public again" } })).status).toBe(201)
+
+      // 9. Scale past CAN_MAX: 310 scoped rooms across distinct sandboxes do not hit scope_limit
+      for (let i = 0; i < 310; i++) {
+        const sbxName = `w-${i}`
+        const sbxTok = signSandboxToken({ profile: "empty", sandbox: sbxName, owner: "ada", bootId: `b-${i}` }, SECRET)
+        const r = await boardReq(`${emptyBase}/channels`, sbxTok, { body: { path: `rooms/r-${i}`, members: [] } })
+        expect(r.status, `room ${i}`).toBe(201)
+      }
+      // Non-member sandboxes still work with tiny allow-lists
+      expect(((await (await boardReq(`${emptyBase}/channels`, tokEmpty1)).json()) as { channels: unknown[] }).channels).toEqual([])
+      expect((await boardReq(`${emptyBase}/me`, tokEmpty1)).status).toBe(200)
+      expect((await boardReq(`${emptyBase}/me/inbox`, tokEmpty1)).status).toBe(200)
+      expect((await boardReq(`${emptyBase}/messages`, tokEmpty1, { body: { channel: "rooms/new-chat", text: "ping @e2" } })).status).toBe(201)
+      expect(((await (await boardReq(`${emptyBase}/channels`, tokEmpty2)).json()) as { channels: Array<{ path: string }> }).channels.map((c) => c.path)).toEqual(["rooms/new-chat"])
+
+      // 10. MCP server exposes public/members and private-by-default instructions
+      const mcpInit = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const child = spawn("python3", [MCP_PY], {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { PATH: process.env.PATH, HOME: process.env.HOME, SBX_BOARD_URL: base, SBX_BOARD_TOKEN: tokA },
+        })
+        let stdout = ""
+        child.stdout.on("data", (d) => (stdout += Buffer.from(d).toString("utf8")))
+        child.on("error", reject)
+        child.on("exit", () => resolve(JSON.parse(stdout.trim().split("\n")[0]!) as Record<string, unknown>))
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n")
+        child.stdin.end()
+      })
+      expect(String((mcpInit.result as { instructions: string }).instructions)).toContain("private (member-scoped) by default")
+      const mcpPub = (await callMcpTool(base, tokA, "board_channels", { create: "mcp-open", public: true })) as { public: boolean }
+      expect(mcpPub.public).toBe(true)
+      const mcpPost = (await callMcpTool(base, tokA, "board_post", { channel: "mcp-priv", text: "hi", members: ["b"] })) as { scope: { members: string[] } }
+      expect(mcpPost.scope.members).toEqual(["a", "b"])
+      expect((await boardReq(`${base}/messages`, tokD, { body: { channel: "mcp-priv", text: "d blocked" } })).status).toBe(403)
+    } finally {
+      cp.stop()
+      issuer.stop()
+      await new Promise((r) => setTimeout(r, 60))
+    }
+  })
+
+  test("legacy v1 SQLite board migrates existing unscoped channels to publicChannels while new channels default to private", async () => {
+    const migDir = join(TMP, "legacy-v1-migration")
+    mkdirSync(join(migDir, "team"), { recursive: true })
+    const { createBoardHost } = await import("../src/control/board-host.ts")
+    const host1 = createBoardHost({ dir: migDir })
+    try {
+      const adminAuth = { kind: "user" as const, person: "ada", admin: true }
+      await host1.handleRequest("team", new Request("http://127.0.0.1/v1/board/team/messages", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ channel: "legacy-pub", text: "old public" }) }), adminAuth)
+      await host1.handleRequest("team", new Request("http://127.0.0.1/v1/board/team/channels", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path: "legacy-scoped", members: ["a"] }) }), adminAuth)
+    } finally {
+      await host1.close()
+    }
+    // Overwrite sbx-scopes.json back to v1 shape (no publicChannels) to simulate upgrade
+    const scopesFile = join(migDir, "team", "sbx-scopes.json")
+    const v2 = JSON.parse(readFileSync(scopesFile, "utf8")) as { scopes: Array<{ path?: string }> }
+    writeFileSync(scopesFile, JSON.stringify({ version: 1, scopes: v2.scopes.filter((s) => s.path !== "legacy-pub") }, null, 2) + "\n")
+
+    const host2 = createBoardHost({ dir: migDir })
+    const sbxA = { kind: "sandbox" as const, claims: { profile: "team", sandbox: "a", owner: "ada", bootId: "b", can: DEFAULT_SANDBOX_CAN, iat: 1, exp: 9999999999 } }
+    const sbxB = { kind: "sandbox" as const, claims: { profile: "team", sandbox: "b", owner: "bo", bootId: "b", can: DEFAULT_SANDBOX_CAN, iat: 1, exp: 9999999999 } }
+    try {
+      const bCh = (await (await host2.handleRequest("team", new Request("http://127.0.0.1/v1/board/team/channels"), sbxB)).json()) as { channels: Array<{ path: string }> }
+      expect(bCh.channels.map((c) => c.path)).toEqual(["legacy-pub"])
+      const persisted = JSON.parse(readFileSync(scopesFile, "utf8")) as { version: number; publicChannels: string[]; scopes: Array<{ path: string }> }
+      expect(persisted.version).toBe(2)
+      expect(persisted.publicChannels).toEqual(["legacy-pub"])
+      expect(persisted.scopes.map((s) => s.path)).toEqual(["legacy-scoped"])
+
+      // Brand-new channel after migration defaults to private
+      await host2.handleRequest("team", new Request("http://127.0.0.1/v1/board/team/messages", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ channel: "fresh-priv", text: "only a" }) }), sbxA)
+      const bChAfter = (await (await host2.handleRequest("team", new Request("http://127.0.0.1/v1/board/team/channels"), sbxB)).json()) as { channels: Array<{ path: string }> }
+      expect(bChAfter.channels.map((c) => c.path)).toEqual(["legacy-pub"])
+    } finally {
+      await host2.close()
+    }
+  })
+
+  test("PR #287 review regressions: corrupt scopes, legacy CAN_MAX cap, /scopes bypass, hidden channel hijack, bidirectional overlap, and concurrent POST race", async () => {
+    const { createBoardHost } = await import("../src/control/board-host.ts")
+    const sbx = (name: string, owner = "ada") => ({
+      kind: "sandbox" as const,
+      claims: { profile: "team", sandbox: name, owner, bootId: "b", can: DEFAULT_SANDBOX_CAN, iat: 1, exp: 9999999999 },
+    })
+    const admin = { kind: "user" as const, person: "ada", admin: true }
+    const user = (person: string) => ({ kind: "user" as const, person, admin: false })
+    const call = (host: Awaited<ReturnType<typeof createBoardHost>>, auth: unknown, method: string, path: string, body?: unknown) =>
+      host.handleRequest(
+        "team",
+        new Request(`http://127.0.0.1/v1/board/team${path}`, {
+          method,
+          ...(body !== undefined ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+        }),
+        auth as never,
+      )
+
+    // 1. Corrupt sbx-scopes.json next to an existing .db is neither auto-migrated nor overwritten.
+    const corruptDir = join(TMP, "corrupt-scopes")
+    const seedHost = createBoardHost({ dir: corruptDir })
+    try {
+      await call(seedHost, admin, "POST", "/messages", { channel: "secret-ch", text: "do not leak" })
+    } finally {
+      await seedHost.close()
+    }
+    const corruptFile = join(corruptDir, "team", "sbx-scopes.json")
+    writeFileSync(corruptFile, "{broken json")
+    const corruptHost = createBoardHost({ dir: corruptDir })
+    try {
+      expect(((await (await call(corruptHost, sbx("b"), "GET", "/channels")).json()) as { channels: unknown[] }).channels).toEqual([])
+      expect((await call(corruptHost, sbx("b"), "POST", "/channels", { path: "other" })).status).toBe(500)
+      expect((await call(corruptHost, admin, "POST", "/messages", { channel: "new-ch", text: "hi" })).status).toBe(500)
+      expect(readFileSync(corruptFile, "utf8")).toBe("{broken json")
+    } finally {
+      await corruptHost.close()
+    }
+
+    // 2. Legacy v1 migration with >110 channels skips configured public channels and stays under CAN_MAX.
+    const bigMigDir = join(TMP, "big-legacy-mig")
+    mkdirSync(join(bigMigDir, "team"), { recursive: true })
+    const { board: rawBoard } = await import("@vercel/board")
+    const { local: rawLocal } = await import("@vercel/board/backend-local")
+    const rawBackend = rawLocal({ dir: join(bigMigDir, "team") })
+    const rawB = rawBoard({
+      backend: rawBackend,
+      name: "team",
+      basePath: "/v1/board/team",
+      url: "http://127.0.0.1/v1/board/team",
+      authenticate: () => ({ id: "sbx:user:ada", kind: "person", handle: "ada" }),
+    })
+    try {
+      for (let i = 0; i < 120; i++) {
+        await rawB.fetch(
+          new Request("http://127.0.0.1/v1/board/team/messages", {
+            method: "POST",
+            headers: { authorization: "Bearer x", "content-type": "application/json" },
+            body: JSON.stringify({ channel: `legacy-room-${String(i).padStart(3, "0")}`, text: `msg ${i}` }),
+          }),
+        )
+      }
+      await rawB.fetch(
+        new Request("http://127.0.0.1/v1/board/team/messages", {
+          method: "POST",
+          headers: { authorization: "Bearer x", "content-type": "application/json" },
+          body: JSON.stringify({ channel: "cfg-pub/sub", text: "covered by config" }),
+        }),
+      )
+    } finally {
+      await rawBackend.close()
+    }
+    const bigScopesFile = join(bigMigDir, "team", "sbx-scopes.json")
+    writeFileSync(bigScopesFile, JSON.stringify({ version: 1, scopes: [] }, null, 2) + "\n")
+    const origErr = console.error
+    const warnings: string[] = []
+    console.error = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    const bigHost = createBoardHost({ dir: bigMigDir, resolvePublicChannels: () => ["cfg-pub/"] })
+    try {
+      expect((await call(bigHost, sbx("b"), "GET", "/channels")).status).toBe(200)
+      expect((await call(bigHost, sbx("b"), "GET", "/me")).status).toBe(200)
+      expect((await call(bigHost, sbx("b"), "GET", "/scopes")).status).toBe(200)
+      const persisted = JSON.parse(readFileSync(bigScopesFile, "utf8")) as { version: number; publicChannels: string[] }
+      expect(persisted.version).toBe(2)
+      expect(persisted.publicChannels.some((p) => p.startsWith("cfg-pub/"))).toBe(false)
+      expect(persisted.publicChannels.length).toBeLessThan(120)
+      expect(warnings.some((w) => w.includes("CAN_MAX"))).toBe(true)
+    } finally {
+      console.error = origErr
+      await bigHost.close()
+    }
+
+    // 3. /scopes bypasses initialHeaders CAN_MAX failure even when publicChannels exceeds CAN_MAX.
+    const overDir = join(TMP, "over-can-max-scopes")
+    mkdirSync(join(overDir, "team"), { recursive: true })
+    writeFileSync(
+      join(overDir, "team", "sbx-scopes.json"),
+      JSON.stringify({
+        version: 2,
+        publicChannels: Array.from({ length: 140 }, (_, i) => `pub-${String(i).padStart(3, "0")}`),
+        scopes: [{ path: "my-room", pattern: "my-room/", createdBy: "sandbox:a", members: ["a"], createdAt: new Date().toISOString() }],
+      }),
+    )
+    const overHost = createBoardHost({ dir: overDir })
+    try {
+      expect((await call(overHost, sbx("a"), "GET", "/channels")).status).toBe(400)
+      const scRes = await call(overHost, sbx("a"), "GET", "/scopes")
+      expect(scRes.status).toBe(200)
+      expect(((await scRes.json()) as { scopes: Array<{ path: string }> }).scopes.map((s) => s.path)).toEqual(["my-room"])
+    } finally {
+      await overHost.close()
+    }
+
+    // 4. Headroom checks non-admin user creators (members: []) and existing scoped members on extraPublic.
+    const hrHost = createBoardHost({ memory: true, resolvePublicChannels: () => [] })
+    try {
+      const bob = user("bob")
+      let hitLimit = false
+      for (let i = 0; i < 160; i++) {
+        const r = await call(hrHost, bob, "POST", "/channels", { path: `user-room-${String(i).padStart(3, "0")}`, members: [] })
+        if (r.status === 409) {
+          expect(((await r.json()) as { error: { code: string } }).error.code).toBe("scope_limit")
+          hitLimit = true
+          break
+        }
+        expect(r.status).toBe(201)
+      }
+      expect(hitLimit).toBe(true)
+      // Adding a new public channel now pushes bob (who is near CAN_MAX) over CAN_MAX -> 409 scope_limit.
+      let pubHitLimit = false
+      for (let i = 0; i < 30; i++) {
+        const r = await call(hrHost, admin, "POST", "/channels", { path: `extra-pub-${i}`, public: true })
+        if (r.status === 409) {
+          expect(((await r.json()) as { error: { code: string } }).error.code).toBe("scope_limit")
+          pubHitLimit = true
+          break
+        }
+      }
+      expect(pubHitLimit).toBe(true)
+    } finally {
+      await hrHost.close()
+    }
+
+    // 5. Hidden existing channel hijack protection, bidirectional public overlap, trailing-/ prefix restriction, and concurrent POST race.
+    const secDir = join(TMP, "sec-and-race")
+    const preHost = createBoardHost({ dir: secDir, resolvePublicChannels: () => ["removed-pub"] })
+    try {
+      expect((await call(preHost, admin, "POST", "/messages", { channel: "removed-pub", text: "former public secret" })).status).toBe(201)
+    } finally {
+      await preHost.close()
+    }
+    // Simulate removing "removed-pub" from [board] channels on v2 scopes.
+    writeFileSync(join(secDir, "team", "sbx-scopes.json"), JSON.stringify({ version: 2, publicChannels: ["pub/"], scopes: [] }))
+    const secHost = createBoardHost({ dir: secDir, resolvePublicChannels: () => ["cfg/child"] })
+    try {
+      // Non-admin cannot hijack "removed-pub" via POST /channels { public: true }, POST /messages, or POST /messages { public: true }.
+      expect((await call(secHost, sbx("b"), "POST", "/channels", { path: "removed-pub", public: true })).status).toBe(409)
+      expect((await call(secHost, sbx("b"), "POST", "/messages", { channel: "removed-pub", text: "hijack" })).status).toBe(409)
+      expect((await call(secHost, sbx("b"), "POST", "/messages", { channel: "removed-pub", text: "hijack", public: true })).status).toBe(409)
+      // Admin can explicitly restrict "removed-pub".
+      expect((await call(secHost, admin, "PATCH", "/scopes", { path: "removed-pub", members: ["a"] })).status).toBe(200)
+      expect((await call(secHost, sbx("a"), "GET", "/channels")).status).toBe(200)
+
+      // Bidirectional public overlap: parent "cfg" conflicts with configured "cfg/child".
+      expect((await call(secHost, sbx("a"), "POST", "/channels", { path: "cfg", members: ["a"] })).status).toBe(409)
+      expect((await call(secHost, sbx("a"), "POST", "/messages", { channel: "cfg", text: "overlap" })).status).toBe(409)
+      expect((await call(secHost, admin, "PATCH", "/scopes", { path: "cfg", members: ["a"] })).status).toBe(409)
+
+      // Trailing-/ prefix "pub/" in publicChannels: restricting child "pub/sub" returns 409; restricting "pub" removes "pub/".
+      expect((await call(secHost, admin, "PATCH", "/scopes", { path: "pub/sub", members: ["a"] })).status).toBe(409)
+      expect((await call(secHost, admin, "PATCH", "/scopes", { path: "pub", members: ["a"] })).status).toBe(200)
+      expect((await call(secHost, sbx("b"), "POST", "/messages", { channel: "pub/sub", text: "blocked" })).status).toBe(403)
+
+      // Concurrent invalid + valid POST /messages to brand-new channel does not orphan the valid post's channel,
+      // and concurrent valid POSTs do not hit stale-header 403.
+      const [badRes, ok1, ok2] = await Promise.all([
+        call(secHost, sbx("a"), "POST", "/messages", { channel: "race-room", text: "   " }),
+        call(secHost, sbx("a"), "POST", "/messages", { channel: "race-room", text: "valid 1 @[sbx:user:ada+b]" }),
+        call(secHost, sbx("a"), "POST", "/messages", { channel: "race-room", text: "valid 2" }),
+      ])
+      expect(badRes.status).toBe(400)
+      expect(ok1.status).toBe(201)
+      expect(ok2.status).toBe(201)
+      expect(((await (await call(secHost, sbx("a"), "GET", "/channels")).json()) as { channels: Array<{ path: string }> }).channels.some((c) => c.path === "race-room")).toBe(true)
+      expect(((await (await call(secHost, sbx("b"), "GET", "/channels")).json()) as { channels: Array<{ path: string }> }).channels.some((c) => c.path === "race-room")).toBe(true)
+    } finally {
+      await secHost.close()
     }
   })
 })

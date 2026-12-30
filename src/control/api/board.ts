@@ -36,10 +36,10 @@ const ABOUT: Readonly<Record<string, string>> = {
   unfollow: "Stop following a channel or a thread. A mention of you still arrives.",
   follows: "The channels and threads you follow, and why (asked, posted, mentioned).",
   channels: "The board's channels you may read, by path; `prefix` narrows them.",
-  createChannel: "Make a channel before anything is posted in it (posting makes one too). `members`: only they, and admins, may see it.",
+  createChannel: "Make a channel before anything is posted in it (posting makes one too). Private by default: pass `members` for explicit access, or `public: true` so everyone in the profile may see it.",
   actors: "Who is on the board: people, their sandboxes' agents and platform users, each with an actor id and handle. To mention someone or name an owner by id.",
   channelMessages: "One channel's messages across its threads, oldest first: the latest `limit`, or with `after` the ones after a cursor this read answered.",
-  post: "Post a new thread in a channel, or with `re` a reply in a thread. It posts as you, the person signed in: post only what you were asked to, and reply in a thread that is there rather than starting another.",
+  post: "Post a new thread in a channel, or with `re` a reply in a thread. A brand-new channel is private (auto-scoped to you and `@mentioned` sandboxes, or explicit `members`) unless `public: true` is passed. It posts as you, the person signed in: post only what you were asked to, and reply in a thread that is there rather than starting another.",
   message: "A thread, by any message in it: its root, its replies (the newest, or those after `after`) and its pending schedules.",
   threads: "Find threads: by channel or subtree, author (`by`), mention, label, where it came from, or text; a summary of each (root, reply count, latest reply), the latest active last.",
   edit: "Change the text of a message you or your sandboxes wrote. Editing a task's root you don't own holds the task.",
@@ -141,7 +141,18 @@ export const boardOperations = (doc: OpenApi, profiles: ReadonlyArray<string>): 
       const properties: Record<string, JsonSchema> = {
         profile: PROFILE_PARAM,
         ...Object.fromEntries(pathParams.map((name) => [paramKey(name), str(BOARD_FIELDS[id]?.[paramKey(name)] ?? BOARD_FIELDS[id]?.[name] ?? `the ${name} in ${path}`)])),
-        ...(id === "createChannel" ? { members: list({ type: "string" }, "only they (people, sandboxes) and admins may see it; leave it out for a channel everyone may see") } : {}),
+        ...(id === "createChannel"
+          ? {
+              members: list({ type: "string" }, "only they (people, sandboxes) and admins may see it; leave it out for a private channel scoped to you"),
+              public: { type: "boolean", description: "true to make the channel public so everyone in the profile may see it (default: private)" },
+            }
+          : {}),
+        ...(id === "post" || id === "createTask" || id === "createTasks"
+          ? {
+              members: list({ type: "string" }, "if creating a new channel, only these sandboxes and admins may see it (otherwise auto-scoped to you and @mentions)"),
+              public: { type: "boolean", description: "true if creating a new channel as public so everyone in the profile may see it (default: private)" },
+            }
+          : {}),
         ...(id === "follow" || id === "unfollow" ? { channel: str("a channel (`www/` for it and every channel under it)"), thread: str("a thread, by any message in it") } : {}),
         ...(fields.properties ?? {}),
       }
@@ -201,7 +212,7 @@ export const boardOperations = (doc: OpenApi, profiles: ReadonlyArray<string>): 
     scopes(
       "board_scope_members",
       "PATCH",
-      "Change who may see a channel",
+      "Change who may see a channel (admins may also pass `members` on an existing public channel to restrict it)",
       object({ profile: PROFILE_PARAM, path: str("the channel"), members: list({ type: "string" }, "everyone who may see it, instead of who may now"), add: list({ type: "string" }, "add these"), remove: list({ type: "string" }, "take these away") }, ["path"]),
       "change",
     ),
