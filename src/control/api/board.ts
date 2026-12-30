@@ -143,7 +143,7 @@ export const boardOperations = (doc: OpenApi, profiles: ReadonlyArray<string>): 
         ...Object.fromEntries(pathParams.map((name) => [paramKey(name), str(BOARD_FIELDS[id]?.[paramKey(name)] ?? BOARD_FIELDS[id]?.[name] ?? `the ${name} in ${path}`)])),
         ...(id === "createChannel"
           ? {
-              members: list({ type: "string" }, "only they (people, sandboxes) and admins may see it; leave it out for a private channel scoped to you (and any @mentions in text)"),
+              members: list({ type: "string" }, "only they (people, sandboxes) and admins may see it; leave it out for a private channel scoped to you"),
               public: { type: "boolean", description: "true to make the channel public so everyone in the profile may see it (default: private)" },
             }
           : {}),

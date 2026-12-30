@@ -35,8 +35,6 @@ const READERS = "board-readers\u001f"
 interface Waiter {
   /** Something came since the last look began. */
   news: boolean
-  /** The log can't be read any more: the board has to hold this request itself. */
-  lost: boolean
   readonly concerns: (session: string) => boolean
   wake: () => void
 }
@@ -83,6 +81,15 @@ export class BoardLog {
     } catch {}
   }
 
+  private hasUnreadableDb(): boolean {
+    if (!this.dir) return false
+    try {
+      return readdirSync(this.dir).some((name) => name.endsWith(".db"))
+    } catch {
+      return false
+    }
+  }
+
   /** Wait on this log from now on. Always returns a waiter, even for in-memory or unreadable logs. */
   enter(concerns: Waiter["concerns"]): Waiter {
     if (this.waiters.size === 0) {
@@ -96,7 +103,7 @@ export class BoardLog {
       this.timer = setInterval(() => this.look(false), LOOK_MS)
       this.timer.unref?.()
     }
-    const waiter: Waiter = { news: false, lost: false, concerns, wake: () => {} }
+    const waiter: Waiter = { news: false, concerns, wake: () => {} }
     this.waiters.add(waiter)
     return waiter
   }
@@ -124,7 +131,7 @@ export class BoardLog {
         }
         return
       }
-      if (localWrite || this.dir !== null) {
+      if (localWrite || this.hasUnreadableDb()) {
         for (const waiter of [...this.waiters]) {
           waiter.news = true
           waiter.wake()
@@ -154,7 +161,6 @@ export class BoardLog {
   private lose() {
     this.release()
     for (const waiter of [...this.waiters]) {
-      waiter.lost = true
       waiter.news = true
       waiter.wake()
     }
@@ -162,7 +168,7 @@ export class BoardLog {
 
   /** Until something came for `waiter`, `ms` passed, or `signal` stopped it. */
   sleep(waiter: Waiter, ms: number, signal: AbortSignal): Promise<void> {
-    if (waiter.news || waiter.lost || signal.aborted || ms <= 0) return Promise.resolve()
+    if (waiter.news || this.closed || signal.aborted || ms <= 0) return Promise.resolve()
     return new Promise((resolve) => {
       const done = () => {
         clearTimeout(timer)
@@ -196,7 +202,6 @@ export class BoardLog {
     clearInterval(this.timer)
     this.timer = undefined
     for (const waiter of [...this.waiters]) {
-      waiter.lost = true
       waiter.wake()
     }
   }
@@ -252,7 +257,7 @@ export const hold = async ({ log, request, seconds, actor, ask }: HoldOptions): 
 
   const headers = new Headers(request.headers)
   const asked = (path: URL) => ask(new Request(path.toString(), { headers, signal }))
-  /** Milliseconds until the caller's earliest snooze ends (capped to 5s), or null when none are snoozed. */
+  /** Milliseconds until the caller's earliest snooze ends (capped to RECHECK_MS), or null when none are snoozed. */
   const nextSnoozeMs = async (): Promise<number | null> => {
     const list = new URL(url)
     list.pathname = list.pathname.replace(/\/events$/, "")
@@ -267,7 +272,7 @@ export const hold = async ({ log, request, seconds, actor, ask }: HoldOptions): 
       const at = Date.parse(item.snoozed)
       if (Number.isFinite(at) && at < earliest) earliest = at
     }
-    return Number.isFinite(earliest) ? Math.max(25, Math.min(5_000, earliest - Date.now() + 25)) : 500
+    return Number.isFinite(earliest) ? Math.max(25, Math.min(RECHECK_MS, earliest - Date.now() + 25)) : 500
   }
 
   url.searchParams.delete("wait")
@@ -295,6 +300,7 @@ export const hold = async ({ log, request, seconds, actor, ask }: HoldOptions): 
         snoozeChecked = true
       }
       await log.sleep(waiter, Math.min(deadline - Date.now(), snoozeMs ?? RECHECK_MS), signal)
+      if (snoozeMs !== null) snoozeChecked = !inbox
       if (signal.aborted || log.isClosed) return now()
       // The time is over: only a row that came since the last look is worth another.
       if (Date.now() >= deadline - 2) {

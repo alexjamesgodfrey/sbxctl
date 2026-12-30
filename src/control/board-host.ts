@@ -74,6 +74,7 @@ interface MountedBoard {
   readonly scopes: Map<string, ChannelScopeRule>
   readonly publicChannels: Set<string>
   needsLegacyMigration: boolean
+  scopesCorrupt: boolean
   readonly scopesPath: string | null
   /** The scopes file as this process last read or wrote it: another process's write is read again. */
   scopesStamp: string | null
@@ -230,6 +231,13 @@ const normalizePublicConfigEntry = (raw: string): string | null => {
 
 const isCoveredByPublic = (path: string, publicPatterns: ReadonlyArray<string>): boolean =>
   publicPatterns.some((p) => (p.endsWith("/") ? path === p.slice(0, -1) || path.startsWith(p) : path === p))
+
+const overlapsPublic = (path: string, publicPatterns: ReadonlyArray<string>): boolean =>
+  isCoveredByPublic(path, publicPatterns) ||
+  publicPatterns.some((p) => {
+    const base = p.endsWith("/") ? p.slice(0, -1) : p
+    return base === path || base.startsWith(`${path}/`)
+  })
 
 const coveringScopeOf = (entry: MountedBoard, path: string): ChannelScopeRule | undefined => {
   for (const rule of entry.scopes.values()) {
@@ -389,13 +397,22 @@ const canAccessScope = (rule: ChannelScopeRule, auth: AuthedAuth, sandboxes: Rea
 const canModifyScope = (rule: ChannelScopeRule, auth: AuthedAuth): boolean =>
   (auth.kind === "user" && auth.admin) || rule.createdBy === callerKey(auth)
 
-const loadScopes = (scopesPath: string | null): { readonly scopes: Map<string, ChannelScopeRule>; readonly publicChannels: Set<string>; readonly hasV2: boolean } => {
+const loadScopes = (scopesPath: string | null): {
+  readonly scopes: Map<string, ChannelScopeRule>
+  readonly publicChannels: Set<string>
+  readonly hasV2: boolean
+  readonly parseError: boolean
+} => {
   const scopes = new Map<string, ChannelScopeRule>()
   const publicChannels = new Set<string>()
   let hasV2 = false
-  if (!scopesPath || !existsSync(scopesPath)) return { scopes, publicChannels, hasV2 }
+  if (!scopesPath || !existsSync(scopesPath)) return { scopes, publicChannels, hasV2, parseError: false }
   try {
-    const raw = JSON.parse(readFileSync(scopesPath, "utf8")) as { version?: unknown; publicChannels?: unknown; scopes?: unknown }
+    const parsed: unknown = JSON.parse(readFileSync(scopesPath, "utf8"))
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { scopes, publicChannels, hasV2: false, parseError: true }
+    }
+    const raw = parsed as { version?: unknown; publicChannels?: unknown; scopes?: unknown }
     hasV2 = (typeof raw?.version === "number" && raw.version >= 2) || Array.isArray(raw?.publicChannels)
     for (const item of Array.isArray(raw?.publicChannels) ? raw.publicChannels : []) {
       const normalized = typeof item === "string" ? normalizePublicConfigEntry(item) : null
@@ -413,11 +430,14 @@ const loadScopes = (scopesPath: string | null): { readonly scopes: Map<string, C
         createdAt: typeof row.createdAt === "string" ? row.createdAt : new Date().toISOString(),
       })
     }
+    return { scopes, publicChannels, hasV2, parseError: false }
   } catch {
-    // Start cleanly if scopes file is missing or unreadable.
+    return { scopes, publicChannels, hasV2: false, parseError: true }
   }
-  return { scopes, publicChannels, hasV2 }
 }
+
+const assertScopesWritable = (entry: MountedBoard): Response | null =>
+  entry.scopesCorrupt ? boardError(500, "internal_error", "board scopes file is unreadable or corrupt; refusing to overwrite") : null
 
 const saveScopes = (
   scopesPath: string | null,
@@ -446,6 +466,12 @@ const freshScopes = (entry: MountedBoard): void => {
   const stamp = fileStamp(entry.scopesPath)
   if (stamp === entry.scopesStamp) return
   const loaded = loadScopes(entry.scopesPath)
+  if (loaded.parseError) {
+    entry.scopesCorrupt = true
+    entry.scopesStamp = stamp
+    return
+  }
+  entry.scopesCorrupt = false
   entry.scopes.clear()
   for (const [path, rule] of loaded.scopes) entry.scopes.set(path, rule)
   entry.publicChannels.clear()
@@ -553,7 +579,7 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
     })
     const scopesStamp = fileStamp(scopesPath)
     const loaded = loadScopes(scopesPath)
-    const needsLegacyMigration = !memory && hasExistingDb && !loaded.hasV2
+    const needsLegacyMigration = !memory && hasExistingDb && !loaded.hasV2 && !loaded.parseError
     const log = new BoardLog(memory ? null : profileDir)
     const entry: MountedBoard = {
       board: b,
@@ -562,6 +588,7 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
       scopes: loaded.scopes,
       publicChannels: loaded.publicChannels,
       needsLegacyMigration,
+      scopesCorrupt: loaded.parseError,
       scopesPath,
       scopesStamp,
       scopeLock: Promise.resolve(),
@@ -634,22 +661,64 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
     extraPublic: ReadonlyArray<string>,
     membersToCheck: ReadonlyArray<string> = [],
     extraScoped: ReadonlyArray<string> = [],
+    opts: {
+      readonly creatorAuth?: AuthedAuth
+      readonly creatorSandboxes?: ReadonlyArray<BoardSandboxRecord>
+      readonly excludeScopePath?: string
+    } = {},
   ): Response | null => {
     const publicPats = [...new Set([...effectivePublicPatterns(profileName, entry), ...extraPublic])]
+    const activeScopes = [...entry.scopes.values()].filter((r) => r.path !== opts.excludeScopePath)
+    const fits = (baseCan: string, allowSync: boolean, patterns: ReadonlyArray<string>): boolean => {
+      const check = narrowCanHeader(baseCan, null, { allowManage: false, allowSync, allowedPatterns: [...new Set(patterns)] })
+      return check.ok && (check.can?.length ?? 0) <= CAN_MAX - 256
+    }
+
     if (extraPublic.length > 0) {
-      const check = narrowCanHeader(DEFAULT_SANDBOX_CAN, null, { allowManage: false, allowSync: false, allowedPatterns: publicPats })
-      if (!check.ok || (check.can?.length ?? 0) > CAN_MAX - 256) {
+      if (!fits(DEFAULT_SANDBOX_CAN, false, publicPats)) {
         return boardError(409, "scope_limit", "too many public channels on this board profile")
+      }
+      const allMembers = new Set<string>()
+      const allUserCreators = new Set<string>()
+      for (const rule of activeScopes) {
+        for (const m of rule.members) allMembers.add(m.toLowerCase())
+        if (rule.createdBy.startsWith("user:")) allUserCreators.add(rule.createdBy)
+      }
+      for (const memberKey of allMembers) {
+        const memberPats = [...publicPats]
+        for (const rule of activeScopes) {
+          if (rule.members.some((rm) => matchesMember(rm, memberKey))) memberPats.push(rule.pattern)
+        }
+        if (!fits(DEFAULT_SANDBOX_CAN, false, memberPats)) {
+          return boardError(409, "scope_limit", `too many public and scoped channels for member ${memberKey}`)
+        }
+      }
+      for (const userKey of allUserCreators) {
+        const userPats = [...publicPats]
+        for (const rule of activeScopes) {
+          if (rule.createdBy === userKey) userPats.push(rule.pattern)
+        }
+        if (!fits(NON_ADMIN_USER_CAN, true, userPats)) {
+          return boardError(409, "scope_limit", `too many public and scoped channels for ${userKey}`)
+        }
       }
     }
     for (const member of membersToCheck) {
-      const memberPats = [...new Set([...publicPats, ...extraScoped])]
-      for (const rule of entry.scopes.values()) {
+      const memberPats = [...publicPats, ...extraScoped]
+      for (const rule of activeScopes) {
         if (rule.members.some((rm) => matchesMember(rm, member))) memberPats.push(rule.pattern)
       }
-      const check = narrowCanHeader(DEFAULT_SANDBOX_CAN, null, { allowManage: false, allowSync: false, allowedPatterns: [...new Set(memberPats)] })
-      if (!check.ok || (check.can?.length ?? 0) > CAN_MAX - 256) {
+      if (!fits(DEFAULT_SANDBOX_CAN, false, memberPats)) {
         return boardError(409, "scope_limit", `too many scoped channels for member ${member}`)
+      }
+    }
+    if (opts.creatorAuth?.kind === "user" && !opts.creatorAuth.admin) {
+      const creatorPats = [...publicPats, ...extraScoped]
+      for (const rule of activeScopes) {
+        if (canAccessScope(rule, opts.creatorAuth, opts.creatorSandboxes ?? [])) creatorPats.push(rule.pattern)
+      }
+      if (!fits(NON_ADMIN_USER_CAN, true, creatorPats)) {
+        return boardError(409, "scope_limit", `too many scoped channels for ${opts.creatorAuth.person}`)
       }
     }
     return null
@@ -659,17 +728,38 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
     entry: MountedBoard,
     profileName: string,
     query: string,
-  ): Promise<{ readonly ok: true; readonly channels: Array<{ path?: string }>; readonly next: string | null } | { readonly ok: false }> => {
+  ): Promise<{ readonly ok: true; readonly channels: Array<{ path?: string; lastIndex?: number }>; readonly next: string | null } | { readonly ok: false }> => {
     const internalBase = `http://127.0.0.1/v1/board/${encodeURIComponent(profileName)}`
     const sys: HostPrincipal = { id: "sbx:user:sbx-system", kind: "person", handle: "sbx-system" }
     const res = await forwardBoard(entry, `${internalBase}/channels?${query}`, "GET", new Headers(), sys)
     if (!res.ok) return { ok: false }
-    const data = (await res.json()) as { channels?: Array<{ path?: string }>; next?: string | null }
+    const data = (await res.json()) as { channels?: Array<{ path?: string; lastIndex?: number }>; next?: string | null }
     return { ok: true, channels: data.channels ?? [], next: typeof data.next === "string" && data.next ? data.next : null }
   }
 
-  const listAllChannels = async (entry: MountedBoard, profileName: string, prefix?: string): Promise<string[] | null> => {
-    const paths: string[] = []
+  const channelExistsInBoard = async (
+    entry: MountedBoard,
+    profileName: string,
+    path: string,
+    includeSubchannels: boolean,
+  ): Promise<{ readonly ok: true; readonly exists: boolean } | { readonly ok: false }> => {
+    const pRes = await listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(path)}&limit=100`)
+    if (!pRes.ok) return { ok: false }
+    if (pRes.channels.some((ch) => ch.path === path || (includeSubchannels && ch.path?.startsWith(`${path}/`)))) {
+      return { ok: true, exists: true }
+    }
+    if (!includeSubchannels) return { ok: true, exists: false }
+    const sRes = await listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(`${path}/`)}&limit=1`)
+    if (!sRes.ok) return { ok: false }
+    return { ok: true, exists: sRes.channels.length > 0 }
+  }
+
+  const listAllChannelEntries = async (
+    entry: MountedBoard,
+    profileName: string,
+    prefix?: string,
+  ): Promise<Array<{ path: string; lastIndex: number }> | null> => {
+    const items: Array<{ path: string; lastIndex: number }> = []
     const seen = new Set<string>()
     let after: string | null = null
     for (;;) {
@@ -678,23 +768,46 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
       if (after) params.set("after", after)
       const page = await listChannelsPage(entry, profileName, params.toString())
       if (!page.ok) return null
-      for (const ch of page.channels) if (typeof ch.path === "string" && ch.path) paths.push(ch.path)
+      for (const ch of page.channels) {
+        if (typeof ch.path === "string" && ch.path) {
+          items.push({ path: ch.path, lastIndex: typeof ch.lastIndex === "number" ? ch.lastIndex : 0 })
+        }
+      }
       if (!page.next || seen.has(page.next)) break
       seen.add(page.next)
       after = page.next
     }
-    return paths
+    return items
+  }
+
+  const listAllChannels = async (entry: MountedBoard, profileName: string, prefix?: string): Promise<string[] | null> => {
+    const entries = await listAllChannelEntries(entry, profileName, prefix)
+    return entries ? entries.map((e) => e.path) : null
   }
 
   const ensureMigrated = async (profileName: string, entry: MountedBoard): Promise<void> => {
-    if (!entry.needsLegacyMigration) return
+    if (!entry.needsLegacyMigration || entry.scopesCorrupt) return
     await withScopeLock(entry, async () => {
-      if (!entry.needsLegacyMigration) return
-      const existing = await listAllChannels(entry, profileName)
+      if (!entry.needsLegacyMigration || entry.scopesCorrupt) return
+      const existing = await listAllChannelEntries(entry, profileName)
       if (existing === null) return
-      for (const rawPath of existing) {
-        const normalized = normalizeScopePath(rawPath)
-        if (normalized && !coveringScopeOf(entry, normalized)) entry.publicChannels.add(normalized)
+      existing.sort((a, b) => b.lastIndex - a.lastIndex)
+      const configuredPublic = configuredPublicPatternsOf(profileName)
+      let skippedForLimit = 0
+      for (const ch of existing) {
+        const normalized = normalizeScopePath(ch.path)
+        if (!normalized || coveringScopeOf(entry, normalized)) continue
+        if (isCoveredByPublic(normalized, configuredPublic) || isCoveredByPublic(normalized, [...entry.publicChannels])) continue
+        if (checkAllowListHeadroom(profileName, entry, [normalized])) {
+          skippedForLimit++
+          continue
+        }
+        entry.publicChannels.add(normalized)
+      }
+      if (skippedForLimit > 0) {
+        console.error(
+          `board(${profileName}): legacy migration skipped ${skippedForLimit} channel(s) to stay within CAN_MAX; they remain visible to admins`,
+        )
       }
       entry.needsLegacyMigration = false
       persistScopes(entry)
@@ -764,10 +877,6 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         return { ok: true, headers: nextHeaders }
       }
 
-      const initialHeaders = buildForwardHeaders(origReqCan)
-      if (!initialHeaders.ok) return initialHeaders.response
-      const headers = initialHeaders.headers
-
       const principal: HostPrincipal =
         auth.kind === "sandbox"
           ? { id: safePrincipalId(auth.claims.owner || auth.claims.sandbox), kind: "person", handle: safeHandle(auth.claims.owner || auth.claims.sandbox) }
@@ -784,7 +893,7 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         channelPath: string,
         messageText: string,
         labels: Record<string, string> | undefined,
-        fwdHeaders: Headers = headers,
+        fwdHeaders: Headers,
       ): Promise<{ readonly ok: true; readonly message?: Record<string, unknown> } | { readonly ok: false; readonly response: Response }> => {
         const internalBase = `http://127.0.0.1/v1/board/${encodeURIComponent(profileName)}`
         const postBody = JSON.stringify({ channel: channelPath, text: messageText, ...(labels && Object.keys(labels).length ? { labels } : {}) })
@@ -816,6 +925,14 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         return null
       }
 
+      // Allow /scopes management endpoints to inspect/prune scopes even if an allow-list exceeds CAN_MAX.
+      if (sub === "/scopes" && (request.method === "GET" || request.method === "PATCH" || request.method === "DELETE")) {
+        const baseOnly = narrowFor(auth, origReqCan, undefined)
+        if (!baseOnly.ok) {
+          return boardError(baseOnly.status, baseOnly.status === 400 ? "invalid_scope" : "forbidden", baseOnly.reason)
+        }
+      }
+
       if (sub === "/scopes" && request.method === "GET") {
         return jsonResponse({ scopes: [...entry.scopes.values()].filter((r) => canAccessScope(r, auth, sandboxes)) })
       }
@@ -840,6 +957,8 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         if (toRemove instanceof Response) return toRemove
 
         const updatedRes = await withScopeLock(entry, async () => {
+          const corrupt = assertScopesWritable(entry)
+          if (corrupt) return corrupt
           const existing = entry.scopes.get(path)
           if (existing) {
             const rule = checkEditableScope(entry, path, auth, sandboxes)
@@ -857,7 +976,10 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
                 !(auth.kind === "sandbox" && matchesMember(auth.claims.sandbox, m)),
             )
             if (newlyAdded.length > 0) {
-              const headroom = checkAllowListHeadroom(profileName, entry, [], newlyAdded, [rule.pattern])
+              const headroom = checkAllowListHeadroom(profileName, entry, [], newlyAdded, [rule.pattern], {
+                creatorAuth: auth,
+                creatorSandboxes: sandboxes,
+              })
               if (headroom) return headroom
             }
             entry.scopes.set(path, updated)
@@ -865,30 +987,41 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
             return { updated, newlyAdded }
           }
           if (auth.kind === "user" && auth.admin && hasSet) {
-            if (isCoveredByPublic(path, configuredPublicPatterns)) {
-              return boardError(409, "scope_conflict", `channel ${path} is configured public in [board] channels`)
+            if (overlapsPublic(path, configuredPublicPatterns)) {
+              return boardError(409, "scope_conflict", `channel ${path} overlaps a public channel configured in [board] channels`)
+            }
+            const coveringPrefix = [...entry.publicChannels].find((p) => p.endsWith("/") && path.startsWith(p))
+            if (coveringPrefix) {
+              return boardError(
+                409,
+                "scope_conflict",
+                `channel ${path} is covered by public prefix ${coveringPrefix}; restrict ${coveringPrefix.slice(0, -1)} instead`,
+              )
             }
             for (const ex of entry.scopes.values()) {
               if (path === ex.path || path.startsWith(`${ex.path}/`) || ex.path.startsWith(`${path}/`)) {
                 return boardError(409, "scope_conflict", `channel scope overlaps existing scope ${ex.path}`)
               }
             }
-            const inPublic = entry.publicChannels.has(path) || [...entry.publicChannels].some((p) => p.startsWith(`${path}/`))
+            const inPublic =
+              isCoveredByPublic(path, [...entry.publicChannels]) ||
+              [...entry.publicChannels].some((p) => p === `${path}/` || p.startsWith(`${path}/`))
             let existsInBoard = inPublic
             if (!existsInBoard) {
-              const [pRes, sRes] = await Promise.all([
-                listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(path)}&limit=100`),
-                listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(`${path}/`)}&limit=1`),
-              ])
-              if (!pRes.ok || !sRes.ok) return boardError(500, "internal_error", "could not inspect existing channels before scoping")
-              existsInBoard = sRes.channels.length > 0 || pRes.channels.some((ch) => ch.path === path || ch.path?.startsWith(`${path}/`))
+              const check = await channelExistsInBoard(entry, profileName, path, true)
+              if (!check.ok) return boardError(500, "internal_error", "could not inspect existing channels before scoping")
+              existsInBoard = check.exists
             }
             if (!existsInBoard) return boardError(404, "not_found", `channel scope ${path} not found`)
             const nextMembers = dedupeMembers(nextSet!)
             const pattern = `${path}/`
-            const headroom = checkAllowListHeadroom(profileName, entry, [], nextMembers, [pattern])
+            const headroom = checkAllowListHeadroom(profileName, entry, [], nextMembers, [pattern], {
+              creatorAuth: auth,
+              creatorSandboxes: sandboxes,
+            })
             if (headroom) return headroom
             entry.publicChannels.delete(path)
+            entry.publicChannels.delete(`${path}/`)
             for (const p of [...entry.publicChannels]) {
               if (p.startsWith(`${path}/`)) entry.publicChannels.delete(p)
             }
@@ -929,6 +1062,8 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         const path = normalizeScopePath(rawPath)
         if (!path) return boardError(400, "invalid_request", "path must be a valid channel path")
         return withScopeLock(entry, async () => {
+          const corrupt = assertScopesWritable(entry)
+          if (corrupt) return corrupt
           const rule = checkEditableScope(entry, path, auth, sandboxes)
           if (rule instanceof Response) return rule
           const subchannels = await listAllChannels(entry, profileName, `${path}/`)
@@ -936,7 +1071,7 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
           const toPublic = [path, ...subchannels.map(normalizeScopePath).filter((p): p is string => p !== null)]
           const extraPublic = toPublic.filter((p) => !isCoveredByPublic(p, effectivePublicPatterns(profileName, entry)))
           if (extraPublic.length > 0) {
-            const headroom = checkAllowListHeadroom(profileName, entry, extraPublic)
+            const headroom = checkAllowListHeadroom(profileName, entry, extraPublic, [], [], { excludeScopePath: path })
             if (headroom) return headroom
           }
           entry.scopes.delete(path)
@@ -945,6 +1080,10 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
           return jsonResponse({ removed: path, public: true })
         })
       }
+
+      const initialHeaders = buildForwardHeaders(origReqCan)
+      if (!initialHeaders.ok) return initialHeaders.response
+      const headers = initialHeaders.headers
 
       if (sub === "/channels" && request.method === "POST") {
         const body = await readJsonBody(request)
@@ -959,8 +1098,8 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         if (labels instanceof Response) return labels
         const path = typeof body.path === "string" ? normalizeScopePath(body.path) : null
         if (!path) return boardError(400, "invalid_request", "path must be a valid non-wildcard channel path without trailing /")
-        if (body.members !== undefined && isCoveredByPublic(path, configuredPublicPatterns)) {
-          return boardError(409, "scope_conflict", `channel ${path} is configured public in [board] channels`)
+        if (body.members !== undefined && overlapsPublic(path, configuredPublicPatterns)) {
+          return boardError(409, "scope_conflict", `channel ${path} overlaps a public channel configured in [board] channels`)
         }
 
         const wantPublic = body.public === true || (body.members === undefined && isCoveredByPublic(path, configuredPublicPatterns))
@@ -973,12 +1112,22 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
           delete forwardPayload.public
           delete forwardPayload.members
           const pubRes = await withScopeLock(entry, async () => {
+            const corrupt = assertScopesWritable(entry)
+            if (corrupt) return corrupt
             if (coveringScopeOf(entry, path)) {
               return boardError(409, "scope_conflict", `channel ${path} already exists as a scoped room; unscope it instead`)
             }
             const alreadyPublic = isCoveredByPublic(path, effectivePublicPatterns(profileName, entry))
             if (!alreadyPublic) {
-              const headroom = checkAllowListHeadroom(profileName, entry, [path])
+              const existsCheck = await channelExistsInBoard(entry, profileName, path, false)
+              if (!existsCheck.ok) return boardError(500, "internal_error", "could not inspect existing channels before creating public channel")
+              if (existsCheck.exists && !(auth.kind === "user" && auth.admin)) {
+                return boardError(409, "channel_exists", `channel ${path} already exists; only a profile admin can make an existing channel public`)
+              }
+              const headroom = checkAllowListHeadroom(profileName, entry, [path], [], [], {
+                creatorAuth: auth,
+                creatorSandboxes: sandboxes,
+              })
               if (headroom) return headroom
               entry.publicChannels.add(path)
             }
@@ -994,29 +1143,35 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
               if (!alreadyPublic) entry.publicChannels.delete(path)
               throw err
             }
+            const createText = await createRes.text()
+            let createJson: Record<string, unknown> = {}
+            try {
+              createJson = createText ? (JSON.parse(createText) as Record<string, unknown>) : {}
+            } catch {
+              if (!createRes.ok && !alreadyPublic) entry.publicChannels.delete(path)
+              else if (!alreadyPublic) persistScopes(entry)
+              return new Response(createText, { status: createRes.status, headers: createRes.headers })
+            }
             if (!createRes.ok) {
               if (!alreadyPublic) entry.publicChannels.delete(path)
-              return createRes
+              return jsonResponse(createJson, createRes.status)
+            }
+            if (!alreadyPublic && createJson.created === false && !(auth.kind === "user" && auth.admin)) {
+              entry.publicChannels.delete(path)
+              return boardError(409, "channel_exists", `channel ${path} already exists; only a profile admin can make an existing channel public`)
             }
             if (!alreadyPublic) persistScopes(entry)
-            return { createRes, fwdHeaders: fwd.headers }
+            return { createJson, status: createRes.status, fwdHeaders: fwd.headers }
           })
           if (pubRes instanceof Response) return pubRes
-          const { createRes, fwdHeaders } = pubRes
-          const createText = await createRes.text()
-          let createJson: Record<string, unknown> = {}
-          try {
-            createJson = createText ? (JSON.parse(createText) as Record<string, unknown>) : {}
-          } catch {
-            return new Response(createText, { status: createRes.status, headers: createRes.headers })
-          }
-          if (!rawText) return jsonResponse({ ...createJson, public: true }, createRes.status)
+          const { createJson, status, fwdHeaders } = pubRes
+          if (!rawText) return jsonResponse({ ...createJson, public: true }, status)
           const createdPath = typeof (createJson.channel as { path?: unknown } | undefined)?.path === "string"
             ? (createJson.channel as { path: string }).path
             : path
           const posted = await postChannelMessage(createdPath, rawText, labels, fwdHeaders)
           if (!posted.ok) return posted.response
-          return jsonResponse({ ...createJson, public: true, ...(posted.message ? { message: posted.message } : {}) }, createRes.status)
+          return jsonResponse({ ...createJson, public: true, ...(posted.message ? { message: posted.message } : {}) }, status)
         }
 
         let rawMembers: string[]
@@ -1035,26 +1190,32 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         if (deniedBase) return deniedBase
 
         const createdRes = await withScopeLock(entry, async () => {
+          const corrupt = assertScopesWritable(entry)
+          if (corrupt) return corrupt
           for (const ex of entry.scopes.values()) {
             if (path === ex.path || path.startsWith(`${ex.path}/`) || ex.path.startsWith(`${path}/`)) {
               return boardError(409, "scope_conflict", `channel scope overlaps existing scope ${ex.path}`)
             }
           }
-          if (isCoveredByPublic(path, effectivePublicPatterns(profileName, entry))) {
+          const publicPatterns = effectivePublicPatterns(profileName, entry)
+          if (isCoveredByPublic(path, publicPatterns)) {
             return boardError(409, "channel_exists", `channel ${path} already exists; scoped channels must be created new`)
           }
-          const [pData, sData] = await Promise.all([
-            listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(path)}&limit=100`),
-            listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(`${path}/`)}&limit=1`),
-          ])
-          if (!pData.ok || !sData.ok) return boardError(500, "internal_error", "could not inspect existing channels before scoping")
-          if (sData.channels.length > 0 || pData.channels.some((ch) => ch.path === path || ch.path?.startsWith(`${path}/`))) {
+          if (overlapsPublic(path, publicPatterns)) {
+            return boardError(409, "scope_conflict", `channel scope overlaps public channel under ${path}/`)
+          }
+          const existsCheck = await channelExistsInBoard(entry, profileName, path, true)
+          if (!existsCheck.ok) return boardError(500, "internal_error", "could not inspect existing channels before scoping")
+          if (existsCheck.exists) {
             return boardError(409, "channel_exists", `channel ${path} already exists; scoped channels must be created new`)
           }
 
           const members = dedupeMembers(auth.kind === "sandbox" ? [auth.claims.sandbox, ...rawMembers] : rawMembers)
           const rule: ChannelScopeRule = { path, pattern: `${path}/`, createdBy: callerKey(auth), members, createdAt: new Date().toISOString() }
-          const headroom = checkAllowListHeadroom(profileName, entry, [], members, [rule.pattern])
+          const headroom = checkAllowListHeadroom(profileName, entry, [], members, [rule.pattern], {
+            creatorAuth: auth,
+            creatorSandboxes: sandboxes,
+          })
           if (headroom) return headroom
 
           entry.scopes.set(path, rule)
@@ -1134,13 +1295,30 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
           if (!path) return boardError(400, "invalid_request", "channel must be a valid non-wildcard channel path without trailing /")
           const wantPublic = body.public === true
 
+          // Fast path outside scopeLock for already-known channels.
+          freshScopes(entry)
+          const fastScope = coveringScopeOf(entry, path)
+          const fastPublic = isCoveredByPublic(path, effectivePublicPatterns(profileName, entry))
+          if (fastScope || fastPublic) {
+            if (fastScope && wantPublic) return boardError(409, "scope_conflict", `channel ${path} is scoped; unscope it to make it public`)
+            if (explicitMembers !== undefined) {
+              return boardError(409, "channel_exists", fastScope ? `channel ${path} already exists; use PATCH /scopes to update members` : `channel ${path} already exists as public`)
+            }
+            const fwd = buildForwardHeaders(origReqCan)
+            if (!fwd.ok) return fwd.response
+            const response = await forwardBoard(entry, request.url, "POST", fwd.headers, principal, JSON.stringify(cleanBody))
+            if (options.onMessagesPosted && response.ok) {
+              void response
+                .clone()
+                .json()
+                .then((data) => notifyPosted(data))
+                .catch(() => {})
+            }
+            return response
+          }
+
           let preResolvedSandboxes: ReadonlyArray<BoardSandboxRecord> = []
-          const needsMentions =
-            !wantPublic &&
-            explicitMembers === undefined &&
-            !coveringScopeOf(entry, path) &&
-            !isCoveredByPublic(path, effectivePublicPatterns(profileName, entry))
-          if (needsMentions && options.resolveSandboxes) {
+          if (!wantPublic && explicitMembers === undefined && options.resolveSandboxes) {
             preResolvedSandboxes = await resolveSandboxesForMentions()
           }
 
@@ -1154,94 +1332,130 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
             return typeof body.text === "string" ? body.text : ""
           }
 
-          const setup = await withScopeLock(entry, async (): Promise<Response | { readonly fwdHeaders: Headers; readonly createdScope?: ChannelScopeRule; readonly addedPublic?: string }> => {
-            const existingScope = coveringScopeOf(entry, path)
-            const existingPublic = isCoveredByPublic(path, effectivePublicPatterns(profileName, entry))
-            if (existingScope) {
-              if (wantPublic) return boardError(409, "scope_conflict", `channel ${path} is scoped; unscope it to make it public`)
-              if (explicitMembers !== undefined) return boardError(409, "channel_exists", `channel ${path} already exists; use PATCH /scopes to update members`)
-              return { fwdHeaders: headers }
-            }
-            if (existingPublic) {
-              if (explicitMembers !== undefined) return boardError(409, "channel_exists", `channel ${path} already exists as public`)
-              return { fwdHeaders: headers }
-            }
+          const created = await withScopeLock(
+            entry,
+            async (): Promise<
+              | Response
+              | { readonly forwardOutside: true; readonly fwdHeaders: Headers }
+              | { readonly forwardOutside: false; readonly response: Response; readonly createdScope?: ChannelScopeRule }
+            > => {
+              const existingScope = coveringScopeOf(entry, path)
+              const publicPatterns = effectivePublicPatterns(profileName, entry)
+              const existingPublic = isCoveredByPublic(path, publicPatterns)
+              if (existingScope || existingPublic) {
+                if (existingScope && wantPublic) return boardError(409, "scope_conflict", `channel ${path} is scoped; unscope it to make it public`)
+                if (explicitMembers !== undefined) {
+                  return boardError(409, "channel_exists", existingScope ? `channel ${path} already exists; use PATCH /scopes to update members` : `channel ${path} already exists as public`)
+                }
+                const fwd = buildForwardHeaders(origReqCan)
+                if (!fwd.ok) return fwd.response
+                return { forwardOutside: true, fwdHeaders: fwd.headers }
+              }
 
-            const deniedBase = checkBaseAccess(path, !wantPublic)
-            if (deniedBase) return deniedBase
+              const corrupt = assertScopesWritable(entry)
+              if (corrupt) return corrupt
 
-            if (wantPublic) {
-              const headroom = checkAllowListHeadroom(profileName, entry, [path])
+              const deniedBase = checkBaseAccess(path, !wantPublic)
+              if (deniedBase) return deniedBase
+
+              const existsCheck = await channelExistsInBoard(entry, profileName, path, !wantPublic)
+              if (!existsCheck.ok) return boardError(500, "internal_error", "could not inspect existing channels before posting")
+              if (existsCheck.exists && (!wantPublic || !(auth.kind === "user" && auth.admin))) {
+                return boardError(409, "channel_exists", `channel ${path} already exists`)
+              }
+
+              if (wantPublic) {
+                const headroom = checkAllowListHeadroom(profileName, entry, [path], [], [], {
+                  creatorAuth: auth,
+                  creatorSandboxes: sandboxes,
+                })
+                if (headroom) return headroom
+                entry.publicChannels.add(path)
+                const fwd = buildForwardHeaders(origReqCan)
+                if (!fwd.ok) {
+                  entry.publicChannels.delete(path)
+                  return fwd.response
+                }
+                let response: Response
+                try {
+                  response = await forwardBoard(entry, request.url, "POST", fwd.headers, principal, JSON.stringify(cleanBody))
+                } catch (err) {
+                  entry.publicChannels.delete(path)
+                  throw err
+                }
+                if (!response.ok) {
+                  entry.publicChannels.delete(path)
+                  return response
+                }
+                persistScopes(entry)
+                return { forwardOutside: false, response }
+              }
+
+              for (const ex of entry.scopes.values()) {
+                if (ex.path.startsWith(`${path}/`)) {
+                  return boardError(409, "scope_conflict", `channel scope overlaps existing scope ${ex.path}`)
+                }
+              }
+              if (overlapsPublic(path, publicPatterns)) {
+                return boardError(409, "scope_conflict", `channel scope overlaps public channel under ${path}/`)
+              }
+              const rawMembers =
+                explicitMembers !== undefined
+                  ? explicitMembers
+                  : extractMentionedSandboxes(mentionSourceText(), preResolvedSandboxes, Boolean(options.resolveSandboxes))
+              const members = dedupeMembers(auth.kind === "sandbox" ? [auth.claims.sandbox, ...rawMembers] : rawMembers)
+              const rule: ChannelScopeRule = { path, pattern: `${path}/`, createdBy: callerKey(auth), members, createdAt: new Date().toISOString() }
+              const headroom = checkAllowListHeadroom(profileName, entry, [], members, [rule.pattern], {
+                creatorAuth: auth,
+                creatorSandboxes: sandboxes,
+              })
               if (headroom) return headroom
-              entry.publicChannels.add(path)
-              const fwd = buildForwardHeaders(origReqCan)
+
+              entry.scopes.set(path, rule)
+              const fwd = buildForwardHeaders(origReqCan, [rule.pattern])
               if (!fwd.ok) {
-                entry.publicChannels.delete(path)
+                entry.scopes.delete(path)
                 return fwd.response
               }
-              persistScopes(entry)
-              return { fwdHeaders: fwd.headers, addedPublic: path }
-            }
-
-            for (const ex of entry.scopes.values()) {
-              if (ex.path.startsWith(`${path}/`)) {
-                return boardError(409, "scope_conflict", `channel scope overlaps existing scope ${ex.path}`)
+              let response: Response
+              try {
+                response = await forwardBoard(entry, request.url, "POST", fwd.headers, principal, JSON.stringify(cleanBody))
+              } catch (err) {
+                entry.scopes.delete(path)
+                throw err
               }
-            }
-            const rawMembers =
-              explicitMembers !== undefined
-                ? explicitMembers
-                : extractMentionedSandboxes(mentionSourceText(), preResolvedSandboxes, Boolean(options.resolveSandboxes))
-            const members = dedupeMembers(auth.kind === "sandbox" ? [auth.claims.sandbox, ...rawMembers] : rawMembers)
-            const rule: ChannelScopeRule = { path, pattern: `${path}/`, createdBy: callerKey(auth), members, createdAt: new Date().toISOString() }
-            const headroom = checkAllowListHeadroom(profileName, entry, [], members, [rule.pattern])
-            if (headroom) return headroom
-
-            entry.scopes.set(path, rule)
-            const fwd = buildForwardHeaders(origReqCan, [rule.pattern])
-            if (!fwd.ok) {
-              entry.scopes.delete(path)
-              return fwd.response
-            }
-            persistScopes(entry)
-            return { fwdHeaders: fwd.headers, createdScope: rule }
-          })
-          if (setup instanceof Response) return setup
-
-          const rollback = async () => {
-            if (!setup.createdScope && !setup.addedPublic) return
-            await withScopeLock(entry, async () => {
-              if (setup.createdScope && entry.scopes.get(setup.createdScope.path) === setup.createdScope) {
-                entry.scopes.delete(setup.createdScope.path)
+              if (!response.ok) {
+                entry.scopes.delete(path)
+                return response
               }
-              if (setup.addedPublic) entry.publicChannels.delete(setup.addedPublic)
               persistScopes(entry)
-            })
-          }
-
-          let response: Response
-          try {
-            response = await forwardBoard(entry, request.url, "POST", setup.fwdHeaders, principal, JSON.stringify(cleanBody))
-          } catch (err) {
-            await rollback()
-            throw err
-          }
-          if (!response.ok) {
-            await rollback()
+              return { forwardOutside: false, response, createdScope: rule }
+            },
+          )
+          if (created instanceof Response) return created
+          if (created.forwardOutside) {
+            const response = await forwardBoard(entry, request.url, "POST", created.fwdHeaders, principal, JSON.stringify(cleanBody))
+            if (options.onMessagesPosted && response.ok) {
+              void response
+                .clone()
+                .json()
+                .then((data) => notifyPosted(data))
+                .catch(() => {})
+            }
             return response
           }
-          const respText = await response.text()
+          const respText = await created.response.text()
           let respJson: unknown
           try {
             respJson = respText ? JSON.parse(respText) : {}
           } catch {
-            return new Response(respText, { status: response.status, headers: response.headers })
+            return new Response(respText, { status: created.response.status, headers: created.response.headers })
           }
           notifyPosted(respJson)
-          if (setup.createdScope && typeof respJson === "object" && respJson !== null && !Array.isArray(respJson)) {
-            return jsonResponse({ ...(respJson as Record<string, unknown>), scope: setup.createdScope }, response.status)
+          if (created.createdScope && typeof respJson === "object" && respJson !== null && !Array.isArray(respJson)) {
+            return jsonResponse({ ...(respJson as Record<string, unknown>), scope: created.createdScope }, created.response.status)
           }
-          return new Response(respText, { status: response.status, headers: response.headers })
+          return new Response(respText, { status: created.response.status, headers: created.response.headers })
         }
 
         if (body.public !== undefined || body.members !== undefined) {

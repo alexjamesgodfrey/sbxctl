@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite"
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { BoardLog, hold } from "../src/control/board-wait.ts"
 import { createBoardHost, sandboxActorId, type BoardHost, type BoardRequestAuth } from "../src/control/board-host.ts"
 import { DEFAULT_SANDBOX_CAN } from "../src/control/board-token.ts"
 
@@ -195,6 +196,84 @@ describe("a request that waits on a board", () => {
     expect((await ask(host, "b", "GET", "/channels")).json.channels.map((c: { path: string }) => c.path)).toEqual(["pr-new-room"])
     expect((await ask(host, "x", "GET", "/channels")).json.channels).toEqual([])
   }, 10_000)
+
+  test("lose() does not busy-loop sleep(), empty dir does not wake every 1s, and snooze recomputes cleanly past 5s", async () => {
+    // 1. After lose(), sleep() still waits for the timer instead of spinning at 0ms.
+    const errDir = newDir()
+    const errLog = new BoardLog(errDir)
+    hosts.push({ handleRequest: async () => new Response(), close: async () => errLog.close() })
+    const w1 = errLog.enter(() => true)
+    ;(errLog as unknown as { lose: () => void }).lose()
+    w1.news = false
+    const ac1 = new AbortController()
+    const t0 = performance.now()
+    await errLog.sleep(w1, 120, ac1.signal)
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(100)
+    errLog.leave(w1)
+
+    // 2. Empty directory with 0 .db files does not wake waiters on look(false).
+    const emptyLog = new BoardLog(newDir())
+    hosts.push({ handleRequest: async () => new Response(), close: async () => emptyLog.close() })
+    const w2 = emptyLog.enter(() => true)
+    let woken = false
+    const sleeping = emptyLog.sleep(w2, 400, new AbortController().signal).then(() => {
+      if (w2.news) woken = true
+    })
+    await Bun.sleep(50)
+    emptyLog.look(false)
+    await sleeping
+    expect(woken).toBe(false)
+    emptyLog.leave(w2)
+
+    // 3. Clearing a short snooze recomputes snoozeMs instead of getting stuck polling at 25ms.
+    const snoozeLog = new BoardLog(null)
+    hosts.push({ handleRequest: async () => new Response(), close: async () => snoozeLog.close() })
+    let listCalls = 0
+    const res = await hold({
+      log: snoozeLog,
+      request: new Request("http://127.0.0.1/v1/board/p/me/inbox/events?wait=0.5"),
+      seconds: 0.5,
+      actor: { id: "sbx:user:ada+b", exact: true },
+      ask: async (req) => {
+        if (req.url.includes("snoozed=true")) {
+          listCalls++
+          return new Response(JSON.stringify({ items: listCalls === 1 ? [{ snoozed: new Date(Date.now() + 80).toISOString() }] : [] }), { headers: { "content-type": "application/json" } })
+        }
+        return new Response(JSON.stringify({ events: [], cursor: "0" }), { headers: { "content-type": "application/json" } })
+      },
+    })
+    expect(res.status).toBe(200)
+    expect(listCalls).toBe(2)
+
+    // 4. A snooze longer than 5s wakes near its actual expiry instead of slipping by a second 5s cap.
+    const longLog = new BoardLog(null)
+    hosts.push({ handleRequest: async () => new Response(), close: async () => longLog.close() })
+    const targetAt = Date.now() + 6_200
+    let longListCalls = 0
+    const longStart = Date.now()
+    const longRes = await hold({
+      log: longLog,
+      request: new Request("http://127.0.0.1/v1/board/p/me/inbox/events?wait=8"),
+      seconds: 8,
+      actor: { id: "sbx:user:ada+b", exact: true },
+      ask: async (req) => {
+        if (req.url.includes("snoozed=true")) {
+          longListCalls++
+          return new Response(JSON.stringify({ items: Date.now() < targetAt ? [{ snoozed: new Date(targetAt).toISOString() }] : [] }), { headers: { "content-type": "application/json" } })
+        }
+        const woke = Date.now() >= targetAt
+        return new Response(
+          JSON.stringify({ events: woke ? [{ type: "inbox.item", cursor: "1", change: "woke" }] : [], cursor: woke ? "1" : "0" }),
+          { headers: { "content-type": "application/json" } },
+        )
+      },
+    })
+    const elapsed = Date.now() - longStart
+    expect(longRes.status).toBe(200)
+    expect(longListCalls).toBe(1)
+    expect(elapsed).toBeGreaterThanOrEqual(6_000)
+    expect(elapsed).toBeLessThan(7_500)
+  }, 15_000)
 })
 
 const MCP_PY = join(import.meta.dir, "..", "src/plugins/board/guest/mcp.py")

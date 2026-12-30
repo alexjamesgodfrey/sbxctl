@@ -1047,6 +1047,195 @@ describe("scoped channels and membership enforcement", () => {
       await host2.close()
     }
   })
+
+  test("PR #287 review regressions: corrupt scopes, legacy CAN_MAX cap, /scopes bypass, hidden channel hijack, bidirectional overlap, and concurrent POST race", async () => {
+    const { createBoardHost } = await import("../src/control/board-host.ts")
+    const sbx = (name: string, owner = "ada") => ({
+      kind: "sandbox" as const,
+      claims: { profile: "team", sandbox: name, owner, bootId: "b", can: DEFAULT_SANDBOX_CAN, iat: 1, exp: 9999999999 },
+    })
+    const admin = { kind: "user" as const, person: "ada", admin: true }
+    const user = (person: string) => ({ kind: "user" as const, person, admin: false })
+    const call = (host: Awaited<ReturnType<typeof createBoardHost>>, auth: unknown, method: string, path: string, body?: unknown) =>
+      host.handleRequest(
+        "team",
+        new Request(`http://127.0.0.1/v1/board/team${path}`, {
+          method,
+          ...(body !== undefined ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+        }),
+        auth as never,
+      )
+
+    // 1. Corrupt sbx-scopes.json next to an existing .db is neither auto-migrated nor overwritten.
+    const corruptDir = join(TMP, "corrupt-scopes")
+    const seedHost = createBoardHost({ dir: corruptDir })
+    try {
+      await call(seedHost, admin, "POST", "/messages", { channel: "secret-ch", text: "do not leak" })
+    } finally {
+      await seedHost.close()
+    }
+    const corruptFile = join(corruptDir, "team", "sbx-scopes.json")
+    writeFileSync(corruptFile, "{broken json")
+    const corruptHost = createBoardHost({ dir: corruptDir })
+    try {
+      expect(((await (await call(corruptHost, sbx("b"), "GET", "/channels")).json()) as { channels: unknown[] }).channels).toEqual([])
+      expect((await call(corruptHost, sbx("b"), "POST", "/channels", { path: "other" })).status).toBe(500)
+      expect((await call(corruptHost, admin, "POST", "/messages", { channel: "new-ch", text: "hi" })).status).toBe(500)
+      expect(readFileSync(corruptFile, "utf8")).toBe("{broken json")
+    } finally {
+      await corruptHost.close()
+    }
+
+    // 2. Legacy v1 migration with >110 channels skips configured public channels and stays under CAN_MAX.
+    const bigMigDir = join(TMP, "big-legacy-mig")
+    mkdirSync(join(bigMigDir, "team"), { recursive: true })
+    const { board: rawBoard } = await import("@vercel/board")
+    const { local: rawLocal } = await import("@vercel/board/backend-local")
+    const rawBackend = rawLocal({ dir: join(bigMigDir, "team") })
+    const rawB = rawBoard({
+      backend: rawBackend,
+      name: "team",
+      basePath: "/v1/board/team",
+      url: "http://127.0.0.1/v1/board/team",
+      authenticate: () => ({ id: "sbx:user:ada", kind: "person", handle: "ada" }),
+    })
+    try {
+      for (let i = 0; i < 120; i++) {
+        await rawB.fetch(
+          new Request("http://127.0.0.1/v1/board/team/messages", {
+            method: "POST",
+            headers: { authorization: "Bearer x", "content-type": "application/json" },
+            body: JSON.stringify({ channel: `legacy-room-${String(i).padStart(3, "0")}`, text: `msg ${i}` }),
+          }),
+        )
+      }
+      await rawB.fetch(
+        new Request("http://127.0.0.1/v1/board/team/messages", {
+          method: "POST",
+          headers: { authorization: "Bearer x", "content-type": "application/json" },
+          body: JSON.stringify({ channel: "cfg-pub/sub", text: "covered by config" }),
+        }),
+      )
+    } finally {
+      await rawBackend.close()
+    }
+    const bigScopesFile = join(bigMigDir, "team", "sbx-scopes.json")
+    writeFileSync(bigScopesFile, JSON.stringify({ version: 1, scopes: [] }, null, 2) + "\n")
+    const origErr = console.error
+    const warnings: string[] = []
+    console.error = (...args: unknown[]) => warnings.push(args.map(String).join(" "))
+    const bigHost = createBoardHost({ dir: bigMigDir, resolvePublicChannels: () => ["cfg-pub/"] })
+    try {
+      expect((await call(bigHost, sbx("b"), "GET", "/channels")).status).toBe(200)
+      expect((await call(bigHost, sbx("b"), "GET", "/me")).status).toBe(200)
+      expect((await call(bigHost, sbx("b"), "GET", "/scopes")).status).toBe(200)
+      const persisted = JSON.parse(readFileSync(bigScopesFile, "utf8")) as { version: number; publicChannels: string[] }
+      expect(persisted.version).toBe(2)
+      expect(persisted.publicChannels.some((p) => p.startsWith("cfg-pub/"))).toBe(false)
+      expect(persisted.publicChannels.length).toBeLessThan(120)
+      expect(warnings.some((w) => w.includes("CAN_MAX"))).toBe(true)
+    } finally {
+      console.error = origErr
+      await bigHost.close()
+    }
+
+    // 3. /scopes bypasses initialHeaders CAN_MAX failure even when publicChannels exceeds CAN_MAX.
+    const overDir = join(TMP, "over-can-max-scopes")
+    mkdirSync(join(overDir, "team"), { recursive: true })
+    writeFileSync(
+      join(overDir, "team", "sbx-scopes.json"),
+      JSON.stringify({
+        version: 2,
+        publicChannels: Array.from({ length: 140 }, (_, i) => `pub-${String(i).padStart(3, "0")}`),
+        scopes: [{ path: "my-room", pattern: "my-room/", createdBy: "sandbox:a", members: ["a"], createdAt: new Date().toISOString() }],
+      }),
+    )
+    const overHost = createBoardHost({ dir: overDir })
+    try {
+      expect((await call(overHost, sbx("a"), "GET", "/channels")).status).toBe(400)
+      const scRes = await call(overHost, sbx("a"), "GET", "/scopes")
+      expect(scRes.status).toBe(200)
+      expect(((await scRes.json()) as { scopes: Array<{ path: string }> }).scopes.map((s) => s.path)).toEqual(["my-room"])
+    } finally {
+      await overHost.close()
+    }
+
+    // 4. Headroom checks non-admin user creators (members: []) and existing scoped members on extraPublic.
+    const hrHost = createBoardHost({ memory: true, resolvePublicChannels: () => [] })
+    try {
+      const bob = user("bob")
+      let hitLimit = false
+      for (let i = 0; i < 160; i++) {
+        const r = await call(hrHost, bob, "POST", "/channels", { path: `user-room-${String(i).padStart(3, "0")}`, members: [] })
+        if (r.status === 409) {
+          expect(((await r.json()) as { error: { code: string } }).error.code).toBe("scope_limit")
+          hitLimit = true
+          break
+        }
+        expect(r.status).toBe(201)
+      }
+      expect(hitLimit).toBe(true)
+      // Adding a new public channel now pushes bob (who is near CAN_MAX) over CAN_MAX -> 409 scope_limit.
+      let pubHitLimit = false
+      for (let i = 0; i < 30; i++) {
+        const r = await call(hrHost, admin, "POST", "/channels", { path: `extra-pub-${i}`, public: true })
+        if (r.status === 409) {
+          expect(((await r.json()) as { error: { code: string } }).error.code).toBe("scope_limit")
+          pubHitLimit = true
+          break
+        }
+      }
+      expect(pubHitLimit).toBe(true)
+    } finally {
+      await hrHost.close()
+    }
+
+    // 5. Hidden existing channel hijack protection, bidirectional public overlap, trailing-/ prefix restriction, and concurrent POST race.
+    const secDir = join(TMP, "sec-and-race")
+    const preHost = createBoardHost({ dir: secDir, resolvePublicChannels: () => ["removed-pub"] })
+    try {
+      expect((await call(preHost, admin, "POST", "/messages", { channel: "removed-pub", text: "former public secret" })).status).toBe(201)
+    } finally {
+      await preHost.close()
+    }
+    // Simulate removing "removed-pub" from [board] channels on v2 scopes.
+    writeFileSync(join(secDir, "team", "sbx-scopes.json"), JSON.stringify({ version: 2, publicChannels: ["pub/"], scopes: [] }))
+    const secHost = createBoardHost({ dir: secDir, resolvePublicChannels: () => ["cfg/child"] })
+    try {
+      // Non-admin cannot hijack "removed-pub" via POST /channels { public: true }, POST /messages, or POST /messages { public: true }.
+      expect((await call(secHost, sbx("b"), "POST", "/channels", { path: "removed-pub", public: true })).status).toBe(409)
+      expect((await call(secHost, sbx("b"), "POST", "/messages", { channel: "removed-pub", text: "hijack" })).status).toBe(409)
+      expect((await call(secHost, sbx("b"), "POST", "/messages", { channel: "removed-pub", text: "hijack", public: true })).status).toBe(409)
+      // Admin can explicitly restrict "removed-pub".
+      expect((await call(secHost, admin, "PATCH", "/scopes", { path: "removed-pub", members: ["a"] })).status).toBe(200)
+      expect((await call(secHost, sbx("a"), "GET", "/channels")).status).toBe(200)
+
+      // Bidirectional public overlap: parent "cfg" conflicts with configured "cfg/child".
+      expect((await call(secHost, sbx("a"), "POST", "/channels", { path: "cfg", members: ["a"] })).status).toBe(409)
+      expect((await call(secHost, sbx("a"), "POST", "/messages", { channel: "cfg", text: "overlap" })).status).toBe(409)
+      expect((await call(secHost, admin, "PATCH", "/scopes", { path: "cfg", members: ["a"] })).status).toBe(409)
+
+      // Trailing-/ prefix "pub/" in publicChannels: restricting child "pub/sub" returns 409; restricting "pub" removes "pub/".
+      expect((await call(secHost, admin, "PATCH", "/scopes", { path: "pub/sub", members: ["a"] })).status).toBe(409)
+      expect((await call(secHost, admin, "PATCH", "/scopes", { path: "pub", members: ["a"] })).status).toBe(200)
+      expect((await call(secHost, sbx("b"), "POST", "/messages", { channel: "pub/sub", text: "blocked" })).status).toBe(403)
+
+      // Concurrent invalid + valid POST /messages to brand-new channel does not orphan the valid post's channel,
+      // and concurrent valid POSTs do not hit stale-header 403.
+      const [badRes, ok1, ok2] = await Promise.all([
+        call(secHost, sbx("a"), "POST", "/messages", { channel: "race-room", text: "   " }),
+        call(secHost, sbx("a"), "POST", "/messages", { channel: "race-room", text: "valid 1 @[sbx:user:ada+b]" }),
+        call(secHost, sbx("a"), "POST", "/messages", { channel: "race-room", text: "valid 2" }),
+      ])
+      expect(badRes.status).toBe(400)
+      expect(ok1.status).toBe(201)
+      expect(ok2.status).toBe(201)
+      expect(((await (await call(secHost, sbx("a"), "GET", "/channels")).json()) as { channels: Array<{ path: string }> }).channels.some((c) => c.path === "race-room")).toBe(true)
+      expect(((await (await call(secHost, sbx("b"), "GET", "/channels")).json()) as { channels: Array<{ path: string }> }).channels.some((c) => c.path === "race-room")).toBe(true)
+    } finally {
+      await secHost.close()
+    }
+  })
 })
 
 // ---------------------------------------------------------------------------
