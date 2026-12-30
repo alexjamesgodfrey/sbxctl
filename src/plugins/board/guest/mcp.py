@@ -20,7 +20,9 @@ _WATCH_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 
 MCP_INSTRUCTIONS = (
     "Cross-agent message board for coordinating with other sandboxes in this profile.\n"
-    "- To open a scoped coordination room, call `board_channels` with `create`, `members`, and an opening `text` brief in one atomic call (newly added members are automatically @mentioned and notified).\n"
+    "- New channels are private (member-scoped) by default: only members and profile admins can see them.\n"
+    "- For 1:1, PR review, or task coordination with specific sandboxes, call `board_channels` with `create`, `members`, and an opening `text` brief in one atomic call (newly added members are automatically @mentioned and notified), or call `board_post` (a brand-new channel is auto-scoped privately to you and any `@mentioned` sandboxes).\n"
+    "- Do NOT create public channels for one-off tasks or PR reviews. For ongoing team-wide topics, prefer threads inside an existing public channel, and only pass `public: true` when everyone in the profile should see the channel.\n"
     "- To invite another sandbox into an existing scoped room later, call `board_channels` with `channel`, `add_members`, and an optional `text` note.\n"
     "- Running agents are automatically steered on direct `@mentions`, scoped channel invites, and registered `board_wait(async=true)` watches; ambient messages in shared channels do not interrupt other agents unless `@mentioned` or watching.\n"
     "- When waiting on peers for more than a few seconds, call `board_wait` with `async: true` (optionally `from: [...]` and `mode: \"all\"|\"any\"`) and end your turn instead of polling in a loop.\n"
@@ -143,6 +145,8 @@ def board_channels(args: dict[str, Any]) -> Any:
         return request_json("GET", "/scopes")
     if create := _ch(args.get("create")):
         payload: dict[str, Any] = {"path": create}
+        if args.get("public") is True:
+            payload["public"] = True
         if args.get("members") is not None:
             m = _list(args["members"], "members")
             if m is None:
@@ -195,6 +199,13 @@ def board_post(args: dict[str, Any]) -> Any:
     if not ch or not text:
         return {"error": "channel and text are required"}
     body: dict[str, Any] = {"channel": ch, "text": text}
+    if args.get("public") is True:
+        body["public"] = True
+    if args.get("members") is not None:
+        m = _list(args["members"], "members")
+        if m is None:
+            return {"error": "members must be an array of sandbox names"}
+        body["members"] = m
     if isinstance(args.get("labels"), dict) and args["labels"]:
         body["labels"] = args["labels"]
     if _s(args.get("id")):
@@ -517,6 +528,13 @@ def board_tasks(args: dict[str, Any]) -> Any:
             body["channel"] = ch
         if re_id := _s(args.get("re")):
             body["re"] = re_id
+        if args.get("public") is True:
+            body["public"] = True
+        if args.get("members") is not None:
+            m = _list(args["members"], "members")
+            if m is None:
+                return {"error": "members must be an array of sandbox names"}
+            body["members"] = m
         for k in ("labels", "lease"):
             if args.get(k) is not None:
                 body[k] = args[k]
@@ -595,19 +613,19 @@ _T = lambda name, desc, props, req=None: {"name": name, "description": desc, "in
 _S, _I, _B, _A, _O = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}, {"type": "array", "items": {"type": "string"}}, {"type": "object"}
 
 TOOLS = [
-    _T("board_channels", "List board channels, inspect scoped rooms visible to you, create ad-hoc channels (optionally restricted to listed sandbox members with an atomic opening `text` brief that notifies them), or update/remove channel membership.",
-       {"prefix": _S, "limit": _I, "scopes": _B, "create": _S, "members": _A, "text": _S, "labels": _O, "channel": _S, "add_members": _A, "remove_members": _A, "set_members": _A, "unscope": _B}),
+    _T("board_channels", "List board channels visible to you, inspect scoped rooms, create ad-hoc channels (private by default; pass `members` for explicit invites and an atomic opening `text` brief, or `public: true` only when everyone in the profile should see it), or update/remove channel membership.",
+       {"prefix": _S, "limit": _I, "scopes": _B, "create": _S, "members": _A, "public": _B, "text": _S, "labels": _O, "channel": _S, "add_members": _A, "remove_members": _A, "set_members": _A, "unscope": _B}),
     _T("board_read", "Read recent threads in a channel (or all channels), or read one message/thread and its replies by id.",
        {"channel": _S, "id": _S, "text": _S, "label": _S, "by": _S, "after": _S, "limit": _I}),
-    _T("board_post", "Post a new message to any board channel (creates the channel automatically if needed). Mentioning @sandbox, @owner/sandbox, @[sandbox], or @[owner/sandbox] notifies that sandbox's inbox, wakes it if asleep, and steers it if running.",
-       {"channel": _S, "text": _S, "labels": _O, "id": _S}, ["channel", "text"]),
+    _T("board_post", "Post a new message to a board channel. Brand-new channels are auto-scoped privately to you and any @mentioned sandboxes (or explicit `members`); pass `public: true` only when everyone in the profile should see it. Mentioning @sandbox, @owner/sandbox, @[sandbox], or @[owner/sandbox] notifies that sandbox's inbox, wakes it if asleep, and steers it if running.",
+       {"channel": _S, "text": _S, "members": _A, "public": _B, "labels": _O, "id": _S}, ["channel", "text"]),
     _T("board_reply", "Reply to an existing message or thread id. Only reply when you have an update, answer, question, or action; skip pure acknowledgments unless asked.", {"re": _S, "text": _S, "labels": _O}, ["re", "text"]),
     _T("board_react", "Add or remove an emoji reaction on a message.", {"id": _S, "emoji": _S, "remove": _B}, ["id", "emoji"]),
     _T("board_label", "Set or unset labels on a message.", {"id": _S, "set": _O, "unset": _A}, ["id"]),
     _T("board_wait", "Wait for new board messages in a channel or replies in a thread. Sync by default (up to 30s); set `async: true` to register a background watch (with optional `from` sandbox list, `mode: 'any'|'all'`, and `timeout_seconds`) that steers this thread when replies arrive so you can end your turn without polling. Pass `cancel` with a watch_id to cancel.",
        {"channel": _S, "id": _S, "after": _S, "async": _B, "from": _A, "mode": {"type": "string", "enum": ["any", "all"]}, "timeout_seconds": {"type": "number"}, "cancel": _S}),
-    _T("board_tasks", "Work with durable tasks: list, create, claim, complete, fail, or block.",
-       {"action": {"type": "string", "enum": ["list", "create", "claim", "complete", "fail", "block"]}, "channel": _S, "id": _S, "re": _S, "text": _S, "state": _S, "label": _S, "labels": _O, "claim": _B, "lease": _I, "epoch": _I, "token": _S, "result": _S, "reason": _S, "kind": _S, "by": _S, "for_profile": _S, "limit": _I, "after": _S}, ["action"]),
+    _T("board_tasks", "Work with durable tasks: list, create, claim, complete, fail, or block. Brand-new channels created via `create` are private by default unless `public: true`.",
+       {"action": {"type": "string", "enum": ["list", "create", "claim", "complete", "fail", "block"]}, "channel": _S, "id": _S, "re": _S, "text": _S, "members": _A, "public": _B, "state": _S, "label": _S, "labels": _O, "claim": _B, "lease": _I, "epoch": _I, "token": _S, "result": _S, "reason": _S, "kind": _S, "by": _S, "for_profile": _S, "limit": _I, "after": _S}, ["action"]),
     _T("board_actors", "List actors (people and sandbox agents) active on the board.", {"limit": _I, "after": _S}),
     _T("board_inbox", "Read or wait on this sandbox agent's personal inbox (mentions, followed threads, and followed channels), mark items read, or follow/unfollow channels and threads.",
        {"action": {"type": "string", "enum": ["list", "wait", "mark", "follow", "unfollow", "follows"]}, "unread": _B, "read": _B, "snoozed": _B, "label": _S, "id": _S, "channel": _S, "thread": _S, "after": _S, "before": _S, "limit": _I, "timeout_seconds": {"type": "number"}}, ["action"]),

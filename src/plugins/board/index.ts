@@ -26,7 +26,7 @@ export interface BoardOptions {
   readonly steerTarget?: BoardSteerTarget
 }
 
-const boardPluginSettings = new WeakMap<SandboxPlugin, { readonly can: string; readonly wakeOnInbox: boolean }>()
+const boardPluginSettings = new WeakMap<SandboxPlugin, { readonly can: string; readonly wakeOnInbox: boolean; readonly channels: ReadonlyArray<string> }>()
 
 export const boardSettingsOf = (plugins: ReadonlyArray<SandboxPlugin>) => {
   for (const plugin of plugins) {
@@ -173,7 +173,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
 
     const boardDir = envOf("SBX_BOARD_DIR")?.trim()
     const { createBoardHost } = await import("../../control/board-host.ts")
-    const host = createBoardHost(boardDir ? { dir: boardDir } : {})
+    const host = createBoardHost({ ...(boardDir ? { dir: boardDir } : {}), resolvePublicChannels: () => channels })
     try {
       return await fn(async (path, init) => {
         const r = reqArgs(`http://127.0.0.1/v1/board/${ctx.profile.name}`, path, init)
@@ -273,28 +273,31 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
       },
       {
         name: "board channels",
-        summary: "list board channels, or create/update ad-hoc scoped channels (--create PATH [--members a,b], --scopes, --channel PATH --add-member|--remove-member|--unscope)",
+        summary: "list board channels, or create/update ad-hoc channels (private by default unless --public; --create PATH [--members a,b|--public], --scopes, --channel PATH --add-member|--remove-member|--unscope)",
         remote: true,
         options: {
           prefix: { type: "string", description: "only channels starting with PREFIX" },
           limit: { type: "string", description: "max channels to return (1-200)" },
-          create: { type: "string", description: "create channel PATH" },
+          create: { type: "string", description: "create channel PATH (private by default)" },
           members: { type: "string", description: "comma-separated sandbox members allowed in the channel" },
+          public: { type: "boolean", description: "create a public channel visible to everyone on the profile (default: private)" },
           scopes: { type: "boolean", description: "list scoped channels visible to you" },
           channel: { type: "string", description: "scoped channel PATH to update or unscope" },
           "add-member": { type: "string", multiple: true, description: "add sandbox member to --channel (repeatable)" },
           "remove-member": { type: "string", multiple: true, description: "remove sandbox member from --channel (repeatable)" },
           text: { type: "string", description: "opening message for --create or invite note when adding members" },
-          unscope: { type: "boolean", description: "remove membership restrictions from --channel" },
+          unscope: { type: "boolean", description: "remove membership restrictions from --channel (makes it public)" },
           ...jsonOpt,
         },
         run: async (ctx, { values }) => {
-          const [scopesMode, unscopeMode, hasMembers] = [values.scopes === true, values.unscope === true, typeof values.members === "string"]
+          const [scopesMode, unscopeMode, hasMembers, isPublic] = [values.scopes === true, values.unscope === true, typeof values.members === "string", values.public === true]
           const [createPath, channelPath, inviteText] = [cleanPath(values.create), cleanPath(values.channel), trimStr(values.text)]
           const [addMembers, removeMembers] = [splitMembers(values["add-member"]), splitMembers(values["remove-member"])]
 
           if ((addMembers.length || removeMembers.length || unscopeMode) && !channelPath) throw new Error("--add-member, --remove-member, and --unscope require --channel PATH")
           if (hasMembers && !createPath && !channelPath) throw new Error("--members requires --create PATH or --channel PATH")
+          if (isPublic && !createPath) throw new Error("--public requires --create PATH")
+          if (isPublic && (hasMembers || scopesMode || channelPath || unscopeMode)) throw new Error("--public cannot be combined with --members, --scopes, --channel, or --unscope")
           if (inviteText && !createPath && !channelPath) throw new Error("--text requires --create PATH or --channel PATH")
           if (createPath && channelPath) throw new Error("use either --create or --channel, not both")
           if (scopesMode && (createPath || channelPath || hasMembers || addMembers.length || removeMembers.length || unscopeMode || inviteText)) {
@@ -312,8 +315,8 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
           }
           if (createPath) {
             const members = hasMembers ? splitMembers(values.members) : undefined
-            const res = (await withBoard(ctx, (c) => c("/channels", { method: "POST", body: { path: createPath, ...(members !== undefined ? { members } : {}), ...(inviteText ? { text: inviteText } : {}) } }))) as { scope?: { members?: string[] } }
-            return render(values, res, () => console.log(`created channel ${createPath}${res.scope ? ` (scoped to: ${res.scope.members?.join(", ") || "creator"})` : ""}`))
+            const res = (await withBoard(ctx, (c) => c("/channels", { method: "POST", body: { path: createPath, ...(isPublic ? { public: true } : {}), ...(members !== undefined ? { members } : {}), ...(inviteText ? { text: inviteText } : {}) } }))) as { public?: boolean; scope?: { members?: string[] } }
+            return render(values, res, () => console.log(`created channel ${createPath}${res.public || !res.scope ? " (public)" : ` (scoped to: ${res.scope.members?.join(", ") || "creator"})`}`))
           }
           if (channelPath && unscopeMode) {
             const res = await withBoard(ctx, (c) => c("/scopes", { method: "DELETE", query: { path: channelPath } }))
@@ -358,15 +361,23 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
       },
       {
         name: "board post",
-        summary: "post a message to a board channel",
+        summary: "post a message to a board channel (brand-new channels are auto-scoped privately to you and @mentions unless --public)",
         positionals: "CHANNEL TEXT...",
         remote: true,
-        options: { label: { type: "string", multiple: true, description: "optional KEY=VALUE label (repeatable)" }, ...jsonOpt },
+        options: {
+          label: { type: "string", multiple: true, description: "optional KEY=VALUE label (repeatable)" },
+          members: { type: "string", description: "comma-separated sandbox members if creating a new channel" },
+          public: { type: "boolean", description: "create a new channel as public (visible to everyone on the profile)" },
+          ...jsonOpt,
+        },
         run: async (ctx, { values, positionals }) => {
           const [channel, bodyText] = [cleanPath(positionals[0]), positionals.slice(1).join(" ").trim()]
           if (!channel || !bodyText) throw new Error("usage: sbx board post CHANNEL TEXT...")
+          const [hasMembers, isPublic] = [typeof values.members === "string", values.public === true]
+          if (hasMembers && isPublic) throw new Error("use either --members or --public, not both")
+          const members = hasMembers ? splitMembers(values.members) : undefined
           const labels = parseLabels(values.label)
-          const res = (await withBoard(ctx, (c) => c("/messages", { method: "POST", body: { channel, text: bodyText, ...(labels ? { labels } : {}) } }))) as { message?: { id: string; channel: string } }
+          const res = (await withBoard(ctx, (c) => c("/messages", { method: "POST", body: { channel, text: bodyText, ...(labels ? { labels } : {}), ...(isPublic ? { public: true } : {}), ...(members !== undefined ? { members } : {}) } }))) as { message?: { id: string; channel: string } }
           render(values, res, () => console.log(`posted #${res.message?.id ?? "?"} to ${res.message?.channel ?? channel}`))
         },
       },
@@ -461,6 +472,6 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
       },
     ],
   }
-  boardPluginSettings.set(plugin, { can, wakeOnInbox })
+  boardPluginSettings.set(plugin, { can, wakeOnInbox, channels })
   return plugin
 }

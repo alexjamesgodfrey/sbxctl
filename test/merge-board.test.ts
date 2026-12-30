@@ -33,7 +33,7 @@ const writeScopes = (dir: string, profile: string, scopes: unknown[], extra: Rec
   writeFileSync(scopesFile(dir, profile), `${JSON.stringify({ version: 1, ...extra, scopes }, null, 2)}\n`)
 }
 
-const readScopes = (dir: string, profile: string) => JSON.parse(readFileSync(scopesFile(dir, profile), "utf8")) as { version: number; note?: string; scopes: Array<Record<string, unknown>> }
+const readScopes = (dir: string, profile: string) => JSON.parse(readFileSync(scopesFile(dir, profile), "utf8")) as { version: number; publicChannels?: string[]; note?: string; scopes: Array<Record<string, unknown>> }
 
 const SCOPES = [
   { path: "ops", pattern: "ops/", createdBy: "user:sbx:user:kim-l", members: ["api", "web"], createdAt: "2026-12-01T00:00:00.000Z" },
@@ -105,6 +105,15 @@ describe("mergeBoardPerson", () => {
     expect(report.left).toHaveLength(3)
   })
 
+  test("mergeBoardPerson preserves version 2 and publicChannels", () => {
+    const dir = join(TMP, "boards-v2")
+    writeScopes(dir, "app", SCOPES, { version: 2, publicChannels: ["dev", "shared/"] })
+    expect(mergeBoardPerson({ profile: "app", dir, from: "kim-l", to: "kim", dryRun: false })!.scopes).toBe(2)
+    const after = readScopes(dir, "app")
+    expect(after.version).toBe(2)
+    expect(after.publicChannels).toEqual(["dev", "shared/"])
+  })
+
   test("the default place is the control plane's: SBX_BOARD_DIR, else the state's board", () => {
     writeScopes(join(STATE_DIR, "board"), "def", [SCOPES[0]])
     expect(mergeBoardPerson({ profile: "def", from: "kim-l", to: "kim", dryRun: true })!.scopes).toBe(1)
@@ -141,7 +150,10 @@ describe("a running board host", () => {
       // A change the host makes now starts from the merged file, so the merge stays.
       const removed = await host.handleRequest("app", new Request("http://127.0.0.1/v1/board/app/scopes", { method: "DELETE", body: JSON.stringify({ path: "bots" }), headers: { "content-type": "application/json" } }), { kind: "user", person: "ada", admin: true })
       expect(removed.status).toBeLessThan(300)
-      expect(readScopes(dir, "app").scopes.map((one) => [one.path, one.createdBy])).toEqual([["ops", "user:sbx:user:kim"]])
+      const after = readScopes(dir, "app")
+      expect(after.version).toBe(2)
+      expect(after.publicChannels).toEqual(["bots"])
+      expect(after.scopes.map((one) => [one.path, one.createdBy])).toEqual([["ops", "user:sbx:user:kim"]])
     } finally {
       await host.close()
     }

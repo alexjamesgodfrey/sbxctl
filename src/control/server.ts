@@ -899,6 +899,10 @@ export const serve = (options: ServeOptions) => {
         const profile = now.profiles.get(profileName)
         return profile ? sandboxesOf(profile, opts?.maxAgeMs) : Promise.resolve([])
       },
+      resolvePublicChannels: (profileName) => {
+        const profile = now.profiles.get(profileName)
+        return profile ? (boardSettingsOf(profile.plugins)?.channels ?? []) : []
+      },
       onMessagesPosted: (profileName, event) => {
         void wakeForInbox(profileName, event)
       },

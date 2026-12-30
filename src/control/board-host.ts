@@ -8,10 +8,10 @@ import { board, type Board, type Middleware } from "@vercel/board"
 import { CAN_MAX, compileAccess, parseCan, type HostPrincipal } from "@vercel/board/access"
 import { local, type LocalBackend } from "@vercel/board/backend-local"
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { STATE_DIR } from "../core/host.ts"
-import { DEFAULT_SANDBOX_CAN, NON_ADMIN_USER_CAN, narrowCanHeader, sanitizeBoardProfile } from "./board-token.ts"
+import { DEFAULT_SANDBOX_CAN, EMPTY_BOARD_CAN, NON_ADMIN_USER_CAN, narrowCanHeader, sanitizeBoardProfile } from "./board-token.ts"
 import { BoardLog, heldFor, hold, saysItWakes } from "./board-wait.ts"
 import type { SandboxTokenClaims } from "./sandbox-token.ts"
 
@@ -21,6 +21,7 @@ const INLINE_CODE_RE = /`[^`\n]*`/g
 const BRACKET_MENTION_RE = /(?<![\w@.-])@\[([^\]\n]+)\]/g
 const SANDBOX_MENTION_RE = /(?<![\w@.-])@([a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9_-]*)?)(?![\w/-]|\.[a-z0-9])/gi
 const EMAIL_RE = /^[^\s@:]+@[^\s@:]+$/
+const ACTOR_MENTION_RE = /^sbx:user:([^+\s\]]+)\+([^\s\]]+)$/i
 const AVATAR_PARAM_RE = /;\s*avatar="([^"]+)"/i
 
 export type BoardSandboxClaims = SandboxTokenClaims & { readonly can: string }
@@ -57,6 +58,7 @@ export interface BoardHostOptions {
   readonly memory?: boolean
   readonly publicBaseUrl?: string
   readonly resolveSandboxes?: (profileName: string, opts?: { readonly maxAgeMs?: number }) => Promise<ReadonlyArray<BoardSandboxRecord>>
+  readonly resolvePublicChannels?: (profileName: string) => ReadonlyArray<string>
   readonly onMessagesPosted?: (profileName: string, event: { readonly messages: ReadonlyArray<BoardPostedMessage>; readonly senderSandbox?: string }) => void
 }
 
@@ -70,6 +72,8 @@ interface MountedBoard {
   readonly backend: LocalBackend
   readonly log: BoardLog
   readonly scopes: Map<string, ChannelScopeRule>
+  readonly publicChannels: Set<string>
+  needsLegacyMigration: boolean
   readonly scopesPath: string | null
   /** The scopes file as this process last read or wrote it: another process's write is read again. */
   scopesStamp: string | null
@@ -132,6 +136,40 @@ const ownersMatch = (a: string, b: string): boolean => {
   return ownerAliasesOf(a).some((x) => setB.has(x))
 }
 
+const resolveSandboxMatch = (
+  rawToken: string,
+  sandboxes: ReadonlyArray<BoardSandboxRecord>,
+  allowOwner: boolean,
+): { readonly actor: string; readonly sandbox?: string } | null => {
+  const clean = rawToken.trim()
+  if (!clean) return null
+  const allOwners = new Set(sandboxes.flatMap((s) => (s.owner ? ownerAliasesOf(s.owner) : [])))
+  const sbxMatches = (s: BoardSandboxRecord, want: string) =>
+    s.name.toLowerCase() === want || sanitizeBoardProfile(s.name).toLowerCase() === want
+  const slash = clean.indexOf("/")
+  if (slash > 0) {
+    const [wantOwner, rawSbx] = [clean.slice(0, slash).trim().toLowerCase(), clean.slice(slash + 1).trim()]
+    const [wantSbx, wantSan] = [rawSbx.toLowerCase(), sanitizeBoardProfile(rawSbx).toLowerCase()]
+    if (!wantOwner || !wantSbx) return null
+    const hits = sandboxes.filter((s) => s.owner && ownerAliasesOf(s.owner).includes(wantOwner) && (sbxMatches(s, wantSbx) || sbxMatches(s, wantSan)))
+    return hits.length === 1 ? { actor: sandboxActorId(hits[0]!.owner || hits[0]!.name, hits[0]!.name), sandbox: hits[0]!.name } : null
+  }
+  const [want, wantSan] = [clean.toLowerCase(), sanitizeBoardProfile(clean).toLowerCase()]
+  if (!allOwners.has(want)) {
+    const exact = sandboxes.filter((s) => sbxMatches(s, want))
+    if (exact.length === 1) return { actor: sandboxActorId(exact[0]!.owner || exact[0]!.name, exact[0]!.name), sandbox: exact[0]!.name }
+    if (exact.length === 0 && wantSan !== want && !allOwners.has(wantSan)) {
+      const sanitized = sandboxes.filter((s) => sbxMatches(s, wantSan))
+      if (sanitized.length === 1) return { actor: sandboxActorId(sanitized[0]!.owner || sanitized[0]!.name, sanitized[0]!.name), sandbox: sanitized[0]!.name }
+    }
+  }
+  if (allowOwner && allOwners.has(want)) {
+    const ids = [...new Set(sandboxes.map((s) => s.owner?.trim() ?? "").filter((o) => o && ownerAliasesOf(o).includes(want)).map(safePrincipalId))]
+    if (ids.length === 1) return { actor: ids[0]! }
+  }
+  return null
+}
+
 /**
  * Resolve bare (`@sandbox`, `@owner/sandbox`) and bracketed (`@[sandbox]`, `@[agent a]`,
  * `@[owner/sandbox]`, `@[owner]`) prose mentions into `@[actor-id]` so sleeping recipients
@@ -141,36 +179,6 @@ export const rewriteSandboxMentions = (text: string, sandboxes: ReadonlyArray<Bo
   if (!sandboxes.length) return text
   const blank = (raw: string, re: RegExp) => raw.replace(re, (m) => " ".repeat(m.length))
   let prose = blank(blank(text, FENCED_CODE_RE), INLINE_CODE_RE)
-  const allOwners = new Set(sandboxes.flatMap((s) => (s.owner ? ownerAliasesOf(s.owner) : [])))
-  const sbxMatches = (s: BoardSandboxRecord, want: string) =>
-    s.name.toLowerCase() === want || sanitizeBoardProfile(s.name).toLowerCase() === want
-
-  const resolveToken = (rawToken: string, allowOwner: boolean): string | null => {
-    const clean = rawToken.trim()
-    if (!clean) return null
-    const slash = clean.indexOf("/")
-    if (slash > 0) {
-      const [wantOwner, rawSbx] = [clean.slice(0, slash).trim().toLowerCase(), clean.slice(slash + 1).trim()]
-      const [wantSbx, wantSan] = [rawSbx.toLowerCase(), sanitizeBoardProfile(rawSbx).toLowerCase()]
-      if (!wantOwner || !wantSbx) return null
-      const hits = sandboxes.filter((s) => s.owner && ownerAliasesOf(s.owner).includes(wantOwner) && (sbxMatches(s, wantSbx) || sbxMatches(s, wantSan)))
-      return hits.length === 1 ? sandboxActorId(hits[0]!.owner || hits[0]!.name, hits[0]!.name) : null
-    }
-    const [want, wantSan] = [clean.toLowerCase(), sanitizeBoardProfile(clean).toLowerCase()]
-    if (!allOwners.has(want)) {
-      const exact = sandboxes.filter((s) => sbxMatches(s, want))
-      if (exact.length === 1) return sandboxActorId(exact[0]!.owner || exact[0]!.name, exact[0]!.name)
-      if (exact.length === 0 && wantSan !== want && !allOwners.has(wantSan)) {
-        const sanitized = sandboxes.filter((s) => sbxMatches(s, wantSan))
-        if (sanitized.length === 1) return sandboxActorId(sanitized[0]!.owner || sanitized[0]!.name, sanitized[0]!.name)
-      }
-    }
-    if (allowOwner && allOwners.has(want)) {
-      const ids = [...new Set(sandboxes.map((s) => s.owner?.trim() ?? "").filter((o) => o && ownerAliasesOf(o).includes(want)).map(safePrincipalId))]
-      if (ids.length === 1) return ids[0]!
-    }
-    return null
-  }
 
   const edits: Array<{ start: number; end: number; replacement: string }> = []
   const collect = (re: RegExp, allowOwner: boolean) => {
@@ -178,8 +186,8 @@ export const rewriteSandboxMentions = (text: string, sandboxes: ReadonlyArray<Bo
       const tok = m[1]?.trim() ?? ""
       if (!tok || m.index === undefined) continue
       if (allowOwner && (tok.includes(":") || EMAIL_RE.test(tok))) continue
-      const actor = resolveToken(tok, allowOwner)
-      if (actor && !/[\s\]]/.test(actor)) edits.push({ start: m.index, end: m.index + m[0].length, replacement: `@[${actor}]` })
+      const resolved = resolveSandboxMatch(tok, sandboxes, allowOwner)
+      if (resolved && !/[\s\]]/.test(resolved.actor)) edits.push({ start: m.index, end: m.index + m[0].length, replacement: `@[${resolved.actor}]` })
     }
   }
   collect(BRACKET_MENTION_RE, true)
@@ -210,6 +218,26 @@ const normalizeScopePath = (raw: string): string | null => {
   }
 }
 
+const normalizePublicConfigEntry = (raw: string): string | null => {
+  const clean = raw.trim().replace(/^#+/, "")
+  if (!clean) return null
+  if (clean.endsWith("/")) {
+    const base = normalizeScopePath(clean.slice(0, -1))
+    return base ? `${base}/` : null
+  }
+  return normalizeScopePath(clean)
+}
+
+const isCoveredByPublic = (path: string, publicPatterns: ReadonlyArray<string>): boolean =>
+  publicPatterns.some((p) => (p.endsWith("/") ? path === p.slice(0, -1) || path.startsWith(p) : path === p))
+
+const coveringScopeOf = (entry: MountedBoard, path: string): ChannelScopeRule | undefined => {
+  for (const rule of entry.scopes.values()) {
+    if (path === rule.path || path.startsWith(`${rule.path}/`)) return rule
+  }
+  return undefined
+}
+
 const normalizeMember = (raw: unknown): string | null => {
   if (typeof raw !== "string") return null
   let clean = raw.trim()
@@ -238,6 +266,58 @@ const dedupeMembers = (members: ReadonlyArray<string>): string[] => {
     seen.add(k)
     return true
   })
+}
+
+const extractMentionedSandboxes = (
+  text: string,
+  sandboxes: ReadonlyArray<BoardSandboxRecord>,
+  hasRegistry: boolean,
+): string[] => {
+  if (!text) return []
+  const blank = (raw: string, re: RegExp) => raw.replace(re, (m) => " ".repeat(m.length))
+  let prose = blank(blank(text, FENCED_CODE_RE), INLINE_CODE_RE)
+  const found: string[] = []
+  const collect = (re: RegExp, allowBracket: boolean) => {
+    for (const m of prose.matchAll(re)) {
+      const tok = m[1]?.trim() ?? ""
+      if (!tok) continue
+      const actorMatch = ACTOR_MENTION_RE.exec(tok)
+      if (actorMatch) {
+        const [, ownerSlug, sbxSlug] = actorMatch
+        if (sandboxes.length > 0 && ownerSlug && sbxSlug) {
+          const wantOwner = ownerSlug.toLowerCase()
+          const wantSbx = sbxSlug.toLowerCase()
+          const wantSan = sanitizeBoardProfile(sbxSlug).toLowerCase()
+          const hits = sandboxes.filter(
+            (s) =>
+              ownerAliasesOf(s.owner || s.name).includes(wantOwner) &&
+              (s.name.toLowerCase() === wantSbx || sanitizeBoardProfile(s.name).toLowerCase() === wantSan),
+          )
+          if (hits.length === 1) {
+            found.push(hits[0]!.name)
+            continue
+          }
+        }
+        if (!hasRegistry && sbxSlug) {
+          const norm = normalizeMember(sbxSlug)
+          if (norm) found.push(norm)
+        }
+        continue
+      }
+      if (allowBracket && (tok.includes(":") || EMAIL_RE.test(tok))) continue
+      if (hasRegistry) {
+        const resolved = resolveSandboxMatch(tok, sandboxes, false)
+        if (resolved?.sandbox) found.push(resolved.sandbox)
+      } else {
+        const norm = normalizeMember(tok)
+        if (norm) found.push(norm)
+      }
+    }
+  }
+  collect(BRACKET_MENTION_RE, true)
+  prose = blank(prose, BRACKET_MENTION_RE)
+  collect(SANDBOX_MENTION_RE, false)
+  return dedupeMembers(found)
 }
 
 const matchesMember = (sandboxName: string, member: string): boolean => {
@@ -309,16 +389,23 @@ const canAccessScope = (rule: ChannelScopeRule, auth: AuthedAuth, sandboxes: Rea
 const canModifyScope = (rule: ChannelScopeRule, auth: AuthedAuth): boolean =>
   (auth.kind === "user" && auth.admin) || rule.createdBy === callerKey(auth)
 
-const loadScopes = (scopesPath: string | null): Map<string, ChannelScopeRule> => {
-  const map = new Map<string, ChannelScopeRule>()
-  if (!scopesPath || !existsSync(scopesPath)) return map
+const loadScopes = (scopesPath: string | null): { readonly scopes: Map<string, ChannelScopeRule>; readonly publicChannels: Set<string>; readonly hasV2: boolean } => {
+  const scopes = new Map<string, ChannelScopeRule>()
+  const publicChannels = new Set<string>()
+  let hasV2 = false
+  if (!scopesPath || !existsSync(scopesPath)) return { scopes, publicChannels, hasV2 }
   try {
-    const raw = JSON.parse(readFileSync(scopesPath, "utf8")) as { scopes?: unknown }
+    const raw = JSON.parse(readFileSync(scopesPath, "utf8")) as { version?: unknown; publicChannels?: unknown; scopes?: unknown }
+    hasV2 = (typeof raw?.version === "number" && raw.version >= 2) || Array.isArray(raw?.publicChannels)
+    for (const item of Array.isArray(raw?.publicChannels) ? raw.publicChannels : []) {
+      const normalized = typeof item === "string" ? normalizePublicConfigEntry(item) : null
+      if (normalized) publicChannels.add(normalized)
+    }
     for (const item of Array.isArray(raw?.scopes) ? raw.scopes : []) {
       const row = typeof item === "object" && item !== null ? (item as Record<string, unknown>) : null
       const path = typeof row?.path === "string" ? normalizeScopePath(row.path) : null
       if (!row || !path || !Array.isArray(row.members)) continue
-      map.set(path, {
+      scopes.set(path, {
         path,
         pattern: `${path}/`,
         createdBy: typeof row.createdBy === "string" ? row.createdBy : "",
@@ -329,20 +416,24 @@ const loadScopes = (scopesPath: string | null): Map<string, ChannelScopeRule> =>
   } catch {
     // Start cleanly if scopes file is missing or unreadable.
   }
-  return map
+  return { scopes, publicChannels, hasV2 }
 }
 
-const saveScopes = (scopesPath: string | null, scopes: ReadonlyMap<string, ChannelScopeRule>): void => {
+const saveScopes = (
+  scopesPath: string | null,
+  scopes: ReadonlyMap<string, ChannelScopeRule>,
+  publicChannels: ReadonlySet<string>,
+): void => {
   if (!scopesPath) return
   mkdirSync(dirname(scopesPath), { recursive: true })
   const tmp = `${scopesPath}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(tmp, `${JSON.stringify({ version: 1, scopes: [...scopes.values()] }, null, 2)}\n`, { mode: 0o600 })
+  writeFileSync(tmp, `${JSON.stringify({ version: 2, publicChannels: [...publicChannels].sort(), scopes: [...scopes.values()] }, null, 2)}\n`, { mode: 0o600 })
   renameSync(tmp, scopesPath)
 }
 
-/** Keep a board's scopes, and note the file as written here. */
+/** Keep a board's scopes and public channels, and note the file as written here. */
 const persistScopes = (entry: MountedBoard): void => {
-  saveScopes(entry.scopesPath, entry.scopes)
+  saveScopes(entry.scopesPath, entry.scopes, entry.publicChannels)
   entry.scopesStamp = fileStamp(entry.scopesPath)
 }
 
@@ -354,8 +445,12 @@ const persistScopes = (entry: MountedBoard): void => {
 const freshScopes = (entry: MountedBoard): void => {
   const stamp = fileStamp(entry.scopesPath)
   if (stamp === entry.scopesStamp) return
+  const loaded = loadScopes(entry.scopesPath)
   entry.scopes.clear()
-  for (const [path, rule] of loadScopes(entry.scopesPath)) entry.scopes.set(path, rule)
+  for (const [path, rule] of loaded.scopes) entry.scopes.set(path, rule)
+  entry.publicChannels.clear()
+  for (const path of loaded.publicChannels) entry.publicChannels.add(path)
+  if (loaded.hasV2) entry.needsLegacyMigration = false
   entry.scopesStamp = stamp
 }
 
@@ -420,10 +515,12 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
       return existing
     }
     const basePath = `/v1/board/${profileName}`
+    const profileDir = join(baseDir, profileName)
+    const hasExistingDb = !memory && existsSync(profileDir) && readdirSync(profileDir).some((name) => name.endsWith(".db"))
     const scopesPath = memory ? null : boardScopesPath(baseDir, profileName)
     const backend: LocalBackend = memory
       ? local({ memory: true })
-      : (mkdirSync(join(baseDir, profileName), { recursive: true }), local({ dir: join(baseDir, profileName) }))
+      : (mkdirSync(profileDir, { recursive: true }), local({ dir: profileDir }))
 
     const settleMiddleware: Middleware = async ({ write, next }) => {
       if ((write.kind === "post" || write.kind === "edit") && options.resolveSandboxes && /@(?:[a-z0-9]|\[)/i.test(write.text)) {
@@ -455,8 +552,20 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
       },
     })
     const scopesStamp = fileStamp(scopesPath)
-    const log = new BoardLog(memory ? null : join(baseDir, profileName))
-    const entry: MountedBoard = { board: b, backend, log, scopes: loadScopes(scopesPath), scopesPath, scopesStamp, scopeLock: Promise.resolve() }
+    const loaded = loadScopes(scopesPath)
+    const needsLegacyMigration = !memory && hasExistingDb && !loaded.hasV2
+    const log = new BoardLog(memory ? null : profileDir)
+    const entry: MountedBoard = {
+      board: b,
+      backend,
+      log,
+      scopes: loaded.scopes,
+      publicChannels: loaded.publicChannels,
+      needsLegacyMigration,
+      scopesPath,
+      scopesStamp,
+      scopeLock: Promise.resolve(),
+    }
     mounted.set(profileName, entry)
     return entry
   }
@@ -489,10 +598,108 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
     }
   }
 
-  const narrowFor = (auth: AuthedAuth, requested: string | null, denied: ReadonlyArray<string>) =>
+  const configuredPublicPatternsOf = (profileName: string): string[] => {
+    const raw = options.resolvePublicChannels?.(profileName) ?? []
+    return [...new Set(raw.map(normalizePublicConfigEntry).filter((p): p is string => p !== null))]
+  }
+
+  const effectivePublicPatterns = (profileName: string, entry: MountedBoard): string[] => [
+    ...new Set([...entry.publicChannels, ...configuredPublicPatternsOf(profileName)]),
+  ]
+
+  const allowedPatternsFor = (
+    profileName: string,
+    entry: MountedBoard,
+    auth: AuthedAuth,
+    sandboxes: ReadonlyArray<BoardSandboxRecord>,
+    extraAllowed: ReadonlyArray<string> = [],
+  ): string[] | undefined => {
+    if (auth.kind === "user" && auth.admin) return undefined
+    const allowed = new Set<string>(effectivePublicPatterns(profileName, entry))
+    for (const rule of entry.scopes.values()) {
+      if (canAccessScope(rule, auth, sandboxes)) allowed.add(rule.pattern)
+    }
+    for (const pat of extraAllowed) allowed.add(pat)
+    return [...allowed]
+  }
+
+  const narrowFor = (auth: AuthedAuth, requested: string | null, allowedPatterns: ReadonlyArray<string> | undefined) =>
     auth.kind === "sandbox"
-      ? narrowCanHeader(auth.claims.can, requested, { allowManage: false, allowSync: false, deniedPatterns: denied })
-      : narrowCanHeader(NON_ADMIN_USER_CAN, requested, { allowManage: auth.admin, allowSync: true, deniedPatterns: denied })
+      ? narrowCanHeader(auth.claims.can, requested, { allowManage: false, allowSync: false, ...(allowedPatterns !== undefined ? { allowedPatterns } : {}) })
+      : narrowCanHeader(NON_ADMIN_USER_CAN, requested, { allowManage: auth.admin, allowSync: true, ...(allowedPatterns !== undefined ? { allowedPatterns } : {}) })
+
+  const checkAllowListHeadroom = (
+    profileName: string,
+    entry: MountedBoard,
+    extraPublic: ReadonlyArray<string>,
+    membersToCheck: ReadonlyArray<string> = [],
+    extraScoped: ReadonlyArray<string> = [],
+  ): Response | null => {
+    const publicPats = [...new Set([...effectivePublicPatterns(profileName, entry), ...extraPublic])]
+    if (extraPublic.length > 0) {
+      const check = narrowCanHeader(DEFAULT_SANDBOX_CAN, null, { allowManage: false, allowSync: false, allowedPatterns: publicPats })
+      if (!check.ok || (check.can?.length ?? 0) > CAN_MAX - 256) {
+        return boardError(409, "scope_limit", "too many public channels on this board profile")
+      }
+    }
+    for (const member of membersToCheck) {
+      const memberPats = [...new Set([...publicPats, ...extraScoped])]
+      for (const rule of entry.scopes.values()) {
+        if (rule.members.some((rm) => matchesMember(rm, member))) memberPats.push(rule.pattern)
+      }
+      const check = narrowCanHeader(DEFAULT_SANDBOX_CAN, null, { allowManage: false, allowSync: false, allowedPatterns: [...new Set(memberPats)] })
+      if (!check.ok || (check.can?.length ?? 0) > CAN_MAX - 256) {
+        return boardError(409, "scope_limit", `too many scoped channels for member ${member}`)
+      }
+    }
+    return null
+  }
+
+  const listChannelsPage = async (
+    entry: MountedBoard,
+    profileName: string,
+    query: string,
+  ): Promise<{ readonly ok: true; readonly channels: Array<{ path?: string }>; readonly next: string | null } | { readonly ok: false }> => {
+    const internalBase = `http://127.0.0.1/v1/board/${encodeURIComponent(profileName)}`
+    const sys: HostPrincipal = { id: "sbx:user:sbx-system", kind: "person", handle: "sbx-system" }
+    const res = await forwardBoard(entry, `${internalBase}/channels?${query}`, "GET", new Headers(), sys)
+    if (!res.ok) return { ok: false }
+    const data = (await res.json()) as { channels?: Array<{ path?: string }>; next?: string | null }
+    return { ok: true, channels: data.channels ?? [], next: typeof data.next === "string" && data.next ? data.next : null }
+  }
+
+  const listAllChannels = async (entry: MountedBoard, profileName: string, prefix?: string): Promise<string[] | null> => {
+    const paths: string[] = []
+    const seen = new Set<string>()
+    let after: string | null = null
+    for (;;) {
+      const params = new URLSearchParams({ limit: "500" })
+      if (prefix) params.set("prefix", prefix)
+      if (after) params.set("after", after)
+      const page = await listChannelsPage(entry, profileName, params.toString())
+      if (!page.ok) return null
+      for (const ch of page.channels) if (typeof ch.path === "string" && ch.path) paths.push(ch.path)
+      if (!page.next || seen.has(page.next)) break
+      seen.add(page.next)
+      after = page.next
+    }
+    return paths
+  }
+
+  const ensureMigrated = async (profileName: string, entry: MountedBoard): Promise<void> => {
+    if (!entry.needsLegacyMigration) return
+    await withScopeLock(entry, async () => {
+      if (!entry.needsLegacyMigration) return
+      const existing = await listAllChannels(entry, profileName)
+      if (existing === null) return
+      for (const rawPath of existing) {
+        const normalized = normalizeScopePath(rawPath)
+        if (normalized && !coveringScopeOf(entry, normalized)) entry.publicChannels.add(normalized)
+      }
+      entry.needsLegacyMigration = false
+      persistScopes(entry)
+    })
+  }
 
   const checkEditableScope = (
     entry: MountedBoard,
@@ -510,14 +717,14 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
   const plain: BoardHost = {
     handleRequest: async (profileName, request, auth) => {
       const entry = getOrMount(profileName, request.url)
-      const headers = new Headers(request.headers)
-      headers.delete(INTERNAL_AUTH_HEADER)
 
       if (auth.kind === "public") {
-        headers.delete("authorization")
-        headers.delete("x-board-can")
-        headers.delete("x-board-profile")
-        return entry.board.fetch(new Request(request, { headers }))
+        const pubHeaders = new Headers(request.headers)
+        pubHeaders.delete(INTERNAL_AUTH_HEADER)
+        pubHeaders.delete("authorization")
+        pubHeaders.delete("x-board-can")
+        pubHeaders.delete("x-board-profile")
+        return entry.board.fetch(new Request(request, { headers: pubHeaders }))
       }
 
       let pathname: string
@@ -529,36 +736,59 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
       const basePrefix = `/v1/board/${profileName}`
       const sub = pathname === basePrefix || pathname.startsWith(`${basePrefix}/`) ? pathname.slice(basePrefix.length) : ""
 
+      await ensureMigrated(profileName, entry)
+
+      const configuredPublicPatterns = configuredPublicPatternsOf(profileName)
       const sandboxes =
         entry.scopes.size > 0 && auth.kind === "user" && !auth.admin && options.resolveSandboxes
           ? await options.resolveSandboxes(profileName, { maxAgeMs: 5_000 }).catch(() => [] as BoardSandboxRecord[])
           : []
-      const denied =
-        entry.scopes.size === 0 || (auth.kind === "user" && auth.admin)
-          ? []
-          : [...entry.scopes.values()].filter((r) => !canAccessScope(r, auth, sandboxes)).map((r) => r.pattern)
+      const origReqCan = request.headers.get("x-board-can")
+      const origProfileHeader = request.headers.get("x-board-profile")
+      const buildForwardHeaders = (
+        requestedCan: string | null,
+        extraAllowed: ReadonlyArray<string> = [],
+      ): { readonly ok: true; readonly headers: Headers } | { readonly ok: false; readonly response: Response } => {
+        const nextHeaders = new Headers(request.headers)
+        nextHeaders.delete(INTERNAL_AUTH_HEADER)
+        const allowed = allowedPatternsFor(profileName, entry, auth, sandboxes, extraAllowed)
+        const narrowed = narrowFor(auth, requestedCan, allowed)
+        if (!narrowed.ok) {
+          return { ok: false, response: boardError(narrowed.status, narrowed.status === 400 ? "invalid_scope" : "forbidden", narrowed.reason) }
+        }
+        if (narrowed.can === null) nextHeaders.delete("x-board-can")
+        else nextHeaders.set("x-board-can", narrowed.can)
+        if (auth.kind === "sandbox") {
+          nextHeaders.set("x-board-profile", pinnedSandboxProfile(auth.claims.sandbox, origProfileHeader))
+        }
+        return { ok: true, headers: nextHeaders }
+      }
 
-      const narrowed = narrowFor(auth, headers.get("x-board-can"), denied)
-      if (!narrowed.ok) return boardError(narrowed.status, narrowed.status === 400 ? "invalid_scope" : "forbidden", narrowed.reason)
-      if (narrowed.can === null) headers.delete("x-board-can")
-      else headers.set("x-board-can", narrowed.can)
+      const initialHeaders = buildForwardHeaders(origReqCan)
+      if (!initialHeaders.ok) return initialHeaders.response
+      const headers = initialHeaders.headers
 
       const principal: HostPrincipal =
         auth.kind === "sandbox"
           ? { id: safePrincipalId(auth.claims.owner || auth.claims.sandbox), kind: "person", handle: safeHandle(auth.claims.owner || auth.claims.sandbox) }
           : { id: safePrincipalId(auth.person), kind: "person", handle: safeHandle(auth.person) }
-      if (auth.kind === "sandbox") {
-        headers.set("x-board-profile", pinnedSandboxProfile(auth.claims.sandbox, headers.get("x-board-profile")))
+
+      const notifyPosted = (postJson: unknown) => {
+        if (!options.onMessagesPosted) return
+        const messages = extractPostedMessages(postJson)
+        const senderSandbox = auth.kind === "sandbox" ? auth.claims.sandbox : undefined
+        if (messages.length > 0) options.onMessagesPosted(profileName, { messages, senderSandbox })
       }
 
       const postChannelMessage = async (
         channelPath: string,
         messageText: string,
         labels: Record<string, string> | undefined,
+        fwdHeaders: Headers = headers,
       ): Promise<{ readonly ok: true; readonly message?: Record<string, unknown> } | { readonly ok: false; readonly response: Response }> => {
         const internalBase = `http://127.0.0.1/v1/board/${encodeURIComponent(profileName)}`
         const postBody = JSON.stringify({ channel: channelPath, text: messageText, ...(labels && Object.keys(labels).length ? { labels } : {}) })
-        const postRes = await forwardBoard(entry, `${internalBase}/messages`, "POST", headers, principal, postBody)
+        const postRes = await forwardBoard(entry, `${internalBase}/messages`, "POST", fwdHeaders, principal, postBody)
         if (!postRes.ok) return { ok: false, response: postRes }
         let postJson: Record<string, unknown> = {}
         try {
@@ -566,13 +796,24 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         } catch {
           return { ok: true }
         }
-        if (options.onMessagesPosted) {
-          const messages = extractPostedMessages(postJson)
-          const senderSandbox = auth.kind === "sandbox" ? auth.claims.sandbox : undefined
-          if (messages.length > 0) options.onMessagesPosted(profileName, { messages, senderSandbox })
-        }
+        notifyPosted(postJson)
         const msg = typeof postJson.message === "object" && postJson.message !== null ? (postJson.message as Record<string, unknown>) : undefined
         return { ok: true, ...(msg ? { message: msg } : {}) }
+      }
+
+      const resolveSandboxesForMentions = async (): Promise<ReadonlyArray<BoardSandboxRecord>> => {
+        if (!options.resolveSandboxes) return []
+        return options.resolveSandboxes(profileName, { maxAgeMs: 5_000 }).catch(() => [] as BoardSandboxRecord[])
+      }
+
+      const checkBaseAccess = (path: string, requireRead: boolean): Response | null => {
+        const baseCheck = narrowFor(auth, origReqCan, undefined)
+        if (!baseCheck.ok) return boardError(baseCheck.status, baseCheck.status === 400 ? "invalid_scope" : "forbidden", baseCheck.reason)
+        const baseAccess = compileAccess(baseCheck.can ? parseCan(baseCheck.can) : { "*": "all" })
+        if ((requireRead && !baseAccess.can("read", path)) || !baseAccess.can("post", path)) {
+          return boardError(403, "forbidden", `this token lacks ${requireRead ? "read+post" : "post"} permission on ${path}`)
+        }
+        return null
       }
 
       if (sub === "/scopes" && request.method === "GET") {
@@ -599,23 +840,64 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         if (toRemove instanceof Response) return toRemove
 
         const updatedRes = await withScopeLock(entry, async () => {
-          const rule = checkEditableScope(entry, path, auth, sandboxes)
-          if (rule instanceof Response) return rule
-          const prevMembers = rule.members
-          const removeSet = new Set((toRemove ?? []).map((m) => m.toLowerCase()))
-          const nextMembers = nextSet ? [...nextSet] : [...prevMembers.filter((m) => !removeSet.has(m.toLowerCase())), ...(toAdd ?? [])]
-          if (auth.kind === "sandbox" && !nextMembers.some((m) => matchesMember(auth.claims.sandbox, m))) {
-            nextMembers.unshift(auth.claims.sandbox)
+          const existing = entry.scopes.get(path)
+          if (existing) {
+            const rule = checkEditableScope(entry, path, auth, sandboxes)
+            if (rule instanceof Response) return rule
+            const prevMembers = rule.members
+            const removeSet = new Set((toRemove ?? []).map((m) => m.toLowerCase()))
+            const nextMembers = nextSet ? [...nextSet] : [...prevMembers.filter((m) => !removeSet.has(m.toLowerCase())), ...(toAdd ?? [])]
+            if (auth.kind === "sandbox" && !nextMembers.some((m) => matchesMember(auth.claims.sandbox, m))) {
+              nextMembers.unshift(auth.claims.sandbox)
+            }
+            const updated: ChannelScopeRule = { ...rule, members: dedupeMembers(nextMembers) }
+            const newlyAdded = updated.members.filter(
+              (m) =>
+                !prevMembers.some((prev) => matchesMember(prev, m)) &&
+                !(auth.kind === "sandbox" && matchesMember(auth.claims.sandbox, m)),
+            )
+            if (newlyAdded.length > 0) {
+              const headroom = checkAllowListHeadroom(profileName, entry, [], newlyAdded, [rule.pattern])
+              if (headroom) return headroom
+            }
+            entry.scopes.set(path, updated)
+            persistScopes(entry)
+            return { updated, newlyAdded }
           }
-          const updated: ChannelScopeRule = { ...rule, members: dedupeMembers(nextMembers) }
-          const newlyAdded = updated.members.filter(
-            (m) =>
-              !prevMembers.some((prev) => matchesMember(prev, m)) &&
-              !(auth.kind === "sandbox" && matchesMember(auth.claims.sandbox, m)),
-          )
-          entry.scopes.set(path, updated)
-          persistScopes(entry)
-          return { updated, newlyAdded }
+          if (auth.kind === "user" && auth.admin && hasSet) {
+            if (isCoveredByPublic(path, configuredPublicPatterns)) {
+              return boardError(409, "scope_conflict", `channel ${path} is configured public in [board] channels`)
+            }
+            for (const ex of entry.scopes.values()) {
+              if (path === ex.path || path.startsWith(`${ex.path}/`) || ex.path.startsWith(`${path}/`)) {
+                return boardError(409, "scope_conflict", `channel scope overlaps existing scope ${ex.path}`)
+              }
+            }
+            const inPublic = entry.publicChannels.has(path) || [...entry.publicChannels].some((p) => p.startsWith(`${path}/`))
+            let existsInBoard = inPublic
+            if (!existsInBoard) {
+              const [pRes, sRes] = await Promise.all([
+                listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(path)}&limit=100`),
+                listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(`${path}/`)}&limit=1`),
+              ])
+              if (!pRes.ok || !sRes.ok) return boardError(500, "internal_error", "could not inspect existing channels before scoping")
+              existsInBoard = sRes.channels.length > 0 || pRes.channels.some((ch) => ch.path === path || ch.path?.startsWith(`${path}/`))
+            }
+            if (!existsInBoard) return boardError(404, "not_found", `channel scope ${path} not found`)
+            const nextMembers = dedupeMembers(nextSet!)
+            const pattern = `${path}/`
+            const headroom = checkAllowListHeadroom(profileName, entry, [], nextMembers, [pattern])
+            if (headroom) return headroom
+            entry.publicChannels.delete(path)
+            for (const p of [...entry.publicChannels]) {
+              if (p.startsWith(`${path}/`)) entry.publicChannels.delete(p)
+            }
+            const updated: ChannelScopeRule = { path, pattern, createdBy: callerKey(auth), members: nextMembers, createdAt: new Date().toISOString() }
+            entry.scopes.set(path, updated)
+            persistScopes(entry)
+            return { updated, newlyAdded: [] as string[] }
+          }
+          return boardError(404, "not_found", `channel scope ${path} not found`)
         })
         if (updatedRes instanceof Response) return updatedRes
 
@@ -627,7 +909,9 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
             const eventLabels = updatedRes.newlyAdded.length > 0
               ? { ...(labels ?? {}), "sbx.event": "member_added" }
               : labels
-            const posted = await postChannelMessage(path, inviteText, eventLabels)
+            const postFwd = buildForwardHeaders(origReqCan, [updatedRes.updated.pattern])
+            if (!postFwd.ok) return postFwd.response
+            const posted = await postChannelMessage(path, inviteText, eventLabels, postFwd.headers)
             if (posted.ok) inviteMessage = posted.message
             else if (rawText) return posted.response
           }
@@ -647,9 +931,18 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         return withScopeLock(entry, async () => {
           const rule = checkEditableScope(entry, path, auth, sandboxes)
           if (rule instanceof Response) return rule
+          const subchannels = await listAllChannels(entry, profileName, `${path}/`)
+          if (subchannels === null) return boardError(500, "internal_error", "could not inspect subchannels before unscoping")
+          const toPublic = [path, ...subchannels.map(normalizeScopePath).filter((p): p is string => p !== null)]
+          const extraPublic = toPublic.filter((p) => !isCoveredByPublic(p, effectivePublicPatterns(profileName, entry)))
+          if (extraPublic.length > 0) {
+            const headroom = checkAllowListHeadroom(profileName, entry, extraPublic)
+            if (headroom) return headroom
+          }
           entry.scopes.delete(path)
+          for (const p of toPublic) entry.publicChannels.add(p)
           persistScopes(entry)
-          return jsonResponse({ removed: path })
+          return jsonResponse({ removed: path, public: true })
         })
       }
 
@@ -657,16 +950,59 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         const body = await readJsonBody(request)
         if (body instanceof Response) return body
         if (body.text !== undefined && typeof body.text !== "string") return boardError(400, "invalid_request", "text must be a string")
+        if (body.public !== undefined && typeof body.public !== "boolean") return boardError(400, "invalid_request", "public must be a boolean")
+        if (body.public === true && body.members !== undefined) {
+          return boardError(400, "invalid_request", "pass either public: true or members, not both")
+        }
         const rawText = typeof body.text === "string" ? body.text.trim() : ""
         const labels = parseOptionalLabels(body.labels)
         if (labels instanceof Response) return labels
+        const path = typeof body.path === "string" ? normalizeScopePath(body.path) : null
+        if (!path) return boardError(400, "invalid_request", "path must be a valid non-wildcard channel path without trailing /")
+        if (body.members !== undefined && isCoveredByPublic(path, configuredPublicPatterns)) {
+          return boardError(409, "scope_conflict", `channel ${path} is configured public in [board] channels`)
+        }
 
-        if (body.members === undefined) {
+        const wantPublic = body.public === true || (body.members === undefined && isCoveredByPublic(path, configuredPublicPatterns))
+        if (wantPublic) {
+          const deniedBase = checkBaseAccess(path, false)
+          if (deniedBase) return deniedBase
           const forwardPayload: Record<string, unknown> = { ...body }
           delete forwardPayload.text
           delete forwardPayload.labels
-          const createRes = await forwardBoard(entry, request.url, "POST", headers, principal, JSON.stringify(forwardPayload))
-          if (!rawText || !createRes.ok) return createRes
+          delete forwardPayload.public
+          delete forwardPayload.members
+          const pubRes = await withScopeLock(entry, async () => {
+            if (coveringScopeOf(entry, path)) {
+              return boardError(409, "scope_conflict", `channel ${path} already exists as a scoped room; unscope it instead`)
+            }
+            const alreadyPublic = isCoveredByPublic(path, effectivePublicPatterns(profileName, entry))
+            if (!alreadyPublic) {
+              const headroom = checkAllowListHeadroom(profileName, entry, [path])
+              if (headroom) return headroom
+              entry.publicChannels.add(path)
+            }
+            const fwd = buildForwardHeaders(origReqCan)
+            if (!fwd.ok) {
+              if (!alreadyPublic) entry.publicChannels.delete(path)
+              return fwd.response
+            }
+            let createRes: Response
+            try {
+              createRes = await forwardBoard(entry, request.url, "POST", fwd.headers, principal, JSON.stringify(forwardPayload))
+            } catch (err) {
+              if (!alreadyPublic) entry.publicChannels.delete(path)
+              throw err
+            }
+            if (!createRes.ok) {
+              if (!alreadyPublic) entry.publicChannels.delete(path)
+              return createRes
+            }
+            if (!alreadyPublic) persistScopes(entry)
+            return { createRes, fwdHeaders: fwd.headers }
+          })
+          if (pubRes instanceof Response) return pubRes
+          const { createRes, fwdHeaders } = pubRes
           const createText = await createRes.text()
           let createJson: Record<string, unknown> = {}
           try {
@@ -674,25 +1010,29 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
           } catch {
             return new Response(createText, { status: createRes.status, headers: createRes.headers })
           }
+          if (!rawText) return jsonResponse({ ...createJson, public: true }, createRes.status)
           const createdPath = typeof (createJson.channel as { path?: unknown } | undefined)?.path === "string"
             ? (createJson.channel as { path: string }).path
-            : typeof body.path === "string" ? normalizeScopePath(body.path) : null
-          if (!createdPath) return jsonResponse(createJson, createRes.status)
-          const posted = await postChannelMessage(createdPath, rawText, labels)
+            : path
+          const posted = await postChannelMessage(createdPath, rawText, labels, fwdHeaders)
           if (!posted.ok) return posted.response
-          return jsonResponse({ ...createJson, ...(posted.message ? { message: posted.message } : {}) }, createRes.status)
+          return jsonResponse({ ...createJson, public: true, ...(posted.message ? { message: posted.message } : {}) }, createRes.status)
         }
-        const rawMembers = parseMembers(body.members, "members")
-        if (rawMembers instanceof Response) return rawMembers
-        const path = typeof body.path === "string" ? normalizeScopePath(body.path) : null
-        if (!path) return boardError(400, "invalid_request", "path must be a valid non-wildcard channel path without trailing /")
 
-        const baseCheck = narrowFor(auth, request.headers.get("x-board-can"), [])
-        if (!baseCheck.ok) return boardError(baseCheck.status, baseCheck.status === 400 ? "invalid_scope" : "forbidden", baseCheck.reason)
-        const baseAccess = compileAccess(baseCheck.can ? parseCan(baseCheck.can) : { "*": "all" })
-        if (!baseAccess.can("read", path) || !baseAccess.can("post", path)) {
-          return boardError(403, "forbidden", `this token lacks read+post permission on ${path}`)
+        let rawMembers: string[]
+        if (body.members !== undefined) {
+          const parsed = parseMembers(body.members, "members")
+          if (parsed instanceof Response) return parsed
+          rawMembers = parsed
+        } else if (rawText) {
+          const resolved = await resolveSandboxesForMentions()
+          rawMembers = extractMentionedSandboxes(rawText, resolved, Boolean(options.resolveSandboxes))
+        } else {
+          rawMembers = []
         }
+
+        const deniedBase = checkBaseAccess(path, true)
+        if (deniedBase) return deniedBase
 
         const createdRes = await withScopeLock(entry, async () => {
           for (const ex of entry.scopes.values()) {
@@ -700,46 +1040,57 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
               return boardError(409, "scope_conflict", `channel scope overlaps existing scope ${ex.path}`)
             }
           }
-          const headroom = narrowCanHeader(DEFAULT_SANDBOX_CAN, null, {
-            allowManage: false,
-            allowSync: false,
-            deniedPatterns: [...entry.scopes.values()].map((r) => r.pattern).concat(`${path}/`),
-          })
-          if (!headroom.ok || (headroom.can?.length ?? 0) > CAN_MAX - 256) {
-            return boardError(409, "scope_limit", "too many active channel scopes on this board profile")
-          }
-
-          const internalBase = `http://127.0.0.1/v1/board/${encodeURIComponent(profileName)}`
-          const sys: HostPrincipal = { id: "sbx:user:sbx-system", kind: "person", handle: "sbx-system" }
-          const [pRes, sRes] = await Promise.all([
-            forwardBoard(entry, `${internalBase}/channels?prefix=${encodeURIComponent(path)}&limit=100`, "GET", new Headers(), sys),
-            forwardBoard(entry, `${internalBase}/channels?prefix=${encodeURIComponent(`${path}/`)}&limit=1`, "GET", new Headers(), sys),
-          ])
-          if (!pRes.ok || !sRes.ok) return boardError(500, "internal_error", "could not inspect existing channels before scoping")
-          const pData = (await pRes.json()) as { channels?: Array<{ path?: string }> }
-          const sData = (await sRes.json()) as { channels?: Array<{ path?: string }> }
-          if ((sData.channels?.length ?? 0) > 0 || (pData.channels ?? []).some((ch) => ch.path === path || ch.path?.startsWith(`${path}/`))) {
+          if (isCoveredByPublic(path, effectivePublicPatterns(profileName, entry))) {
             return boardError(409, "channel_exists", `channel ${path} already exists; scoped channels must be created new`)
           }
-
-          const createRes = await forwardBoard(entry, `${internalBase}/channels`, "POST", headers, principal, JSON.stringify({ path }))
-          const createText = await createRes.text()
-          let createJson: Record<string, unknown> = {}
-          try {
-            createJson = createText ? (JSON.parse(createText) as Record<string, unknown>) : {}
-          } catch {
-            return new Response(createText, { status: createRes.status, headers: createRes.headers })
-          }
-          if (!createRes.ok) return jsonResponse(createJson, createRes.status)
-          if (createJson.created === false) {
+          const [pData, sData] = await Promise.all([
+            listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(path)}&limit=100`),
+            listChannelsPage(entry, profileName, `prefix=${encodeURIComponent(`${path}/`)}&limit=1`),
+          ])
+          if (!pData.ok || !sData.ok) return boardError(500, "internal_error", "could not inspect existing channels before scoping")
+          if (sData.channels.length > 0 || pData.channels.some((ch) => ch.path === path || ch.path?.startsWith(`${path}/`))) {
             return boardError(409, "channel_exists", `channel ${path} already exists; scoped channels must be created new`)
           }
 
           const members = dedupeMembers(auth.kind === "sandbox" ? [auth.claims.sandbox, ...rawMembers] : rawMembers)
           const rule: ChannelScopeRule = { path, pattern: `${path}/`, createdBy: callerKey(auth), members, createdAt: new Date().toISOString() }
+          const headroom = checkAllowListHeadroom(profileName, entry, [], members, [rule.pattern])
+          if (headroom) return headroom
+
           entry.scopes.set(path, rule)
+          const fwd = buildForwardHeaders(origReqCan, [rule.pattern])
+          if (!fwd.ok) {
+            entry.scopes.delete(path)
+            return fwd.response
+          }
+          const internalBase = `http://127.0.0.1/v1/board/${encodeURIComponent(profileName)}`
+          let createRes: Response
+          try {
+            createRes = await forwardBoard(entry, `${internalBase}/channels`, "POST", fwd.headers, principal, JSON.stringify({ path }))
+          } catch (err) {
+            entry.scopes.delete(path)
+            throw err
+          }
+          const createText = await createRes.text()
+          let createJson: Record<string, unknown> = {}
+          try {
+            createJson = createText ? (JSON.parse(createText) as Record<string, unknown>) : {}
+          } catch {
+            if (!createRes.ok) entry.scopes.delete(path)
+            else persistScopes(entry)
+            return new Response(createText, { status: createRes.status, headers: createRes.headers })
+          }
+          if (!createRes.ok) {
+            entry.scopes.delete(path)
+            return jsonResponse(createJson, createRes.status)
+          }
+          if (createJson.created === false) {
+            entry.scopes.delete(path)
+            return boardError(409, "channel_exists", `channel ${path} already exists; scoped channels must be created new`)
+          }
+
           persistScopes(entry)
-          return { createJson, status: createRes.status, rule }
+          return { createJson, status: createRes.status, rule, fwdHeaders: fwd.headers }
         })
         if (createdRes instanceof Response) return createdRes
 
@@ -751,7 +1102,7 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
             const eventLabels = invited.length > 0
               ? { ...(labels ?? {}), "sbx.event": rawText ? "channel_invite" : "member_added" }
               : labels
-            const posted = await postChannelMessage(path, inviteText, eventLabels)
+            const posted = await postChannelMessage(path, inviteText, eventLabels, createdRes.fwdHeaders)
             if (posted.ok) inviteMessage = posted.message
             else if (rawText) return posted.response
           }
@@ -759,19 +1110,155 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
         return jsonResponse({ ...createdRes.createJson, scope: createdRes.rule, ...(inviteMessage ? { message: inviteMessage } : {}) }, createdRes.status)
       }
 
-      const response = await forwardBoard(entry, request, request.method, headers, principal)
-      if (options.onMessagesPosted && request.method === "POST" && response.ok && (sub === "/messages" || sub === "/tasks" || sub === "/tasks/batch")) {
-        const senderSandbox = auth.kind === "sandbox" ? auth.claims.sandbox : undefined
-        void response
-          .clone()
-          .json()
-          .then((data) => {
-            const messages = extractPostedMessages(data)
-            if (messages.length > 0) options.onMessagesPosted!(profileName, { messages, senderSandbox })
+      if (request.method === "POST" && (sub === "/messages" || sub === "/tasks" || sub === "/tasks/batch")) {
+        const body = await readJsonBody(request)
+        if (body instanceof Response) return body
+        if (body.public !== undefined && typeof body.public !== "boolean") return boardError(400, "invalid_request", "public must be a boolean")
+        if (body.public === true && body.members !== undefined) {
+          return boardError(400, "invalid_request", "pass either public: true or members, not both")
+        }
+        let explicitMembers: string[] | undefined
+        if (body.members !== undefined) {
+          const parsed = parseMembers(body.members, "members")
+          if (parsed instanceof Response) return parsed
+          explicitMembers = parsed
+        }
+        const rawChannel = typeof body.channel === "string" ? body.channel : ""
+        const hasRe = body.re !== undefined && body.re !== null && String(body.re).trim() !== ""
+        const cleanBody: Record<string, unknown> = { ...body }
+        delete cleanBody.public
+        delete cleanBody.members
+
+        if (rawChannel && !hasRe) {
+          const path = normalizeScopePath(rawChannel)
+          if (!path) return boardError(400, "invalid_request", "channel must be a valid non-wildcard channel path without trailing /")
+          const wantPublic = body.public === true
+
+          let preResolvedSandboxes: ReadonlyArray<BoardSandboxRecord> = []
+          const needsMentions =
+            !wantPublic &&
+            explicitMembers === undefined &&
+            !coveringScopeOf(entry, path) &&
+            !isCoveredByPublic(path, effectivePublicPatterns(profileName, entry))
+          if (needsMentions && options.resolveSandboxes) {
+            preResolvedSandboxes = await resolveSandboxesForMentions()
+          }
+
+          const mentionSourceText = (): string => {
+            if (sub === "/tasks/batch" && Array.isArray(body.tasks)) {
+              return body.tasks
+                .map((t) => (typeof t === "object" && t !== null && typeof (t as { text?: unknown }).text === "string" ? (t as { text: string }).text : ""))
+                .filter(Boolean)
+                .join("\n")
+            }
+            return typeof body.text === "string" ? body.text : ""
+          }
+
+          const setup = await withScopeLock(entry, async (): Promise<Response | { readonly fwdHeaders: Headers; readonly createdScope?: ChannelScopeRule; readonly addedPublic?: string }> => {
+            const existingScope = coveringScopeOf(entry, path)
+            const existingPublic = isCoveredByPublic(path, effectivePublicPatterns(profileName, entry))
+            if (existingScope) {
+              if (wantPublic) return boardError(409, "scope_conflict", `channel ${path} is scoped; unscope it to make it public`)
+              if (explicitMembers !== undefined) return boardError(409, "channel_exists", `channel ${path} already exists; use PATCH /scopes to update members`)
+              return { fwdHeaders: headers }
+            }
+            if (existingPublic) {
+              if (explicitMembers !== undefined) return boardError(409, "channel_exists", `channel ${path} already exists as public`)
+              return { fwdHeaders: headers }
+            }
+
+            const deniedBase = checkBaseAccess(path, !wantPublic)
+            if (deniedBase) return deniedBase
+
+            if (wantPublic) {
+              const headroom = checkAllowListHeadroom(profileName, entry, [path])
+              if (headroom) return headroom
+              entry.publicChannels.add(path)
+              const fwd = buildForwardHeaders(origReqCan)
+              if (!fwd.ok) {
+                entry.publicChannels.delete(path)
+                return fwd.response
+              }
+              persistScopes(entry)
+              return { fwdHeaders: fwd.headers, addedPublic: path }
+            }
+
+            for (const ex of entry.scopes.values()) {
+              if (ex.path.startsWith(`${path}/`)) {
+                return boardError(409, "scope_conflict", `channel scope overlaps existing scope ${ex.path}`)
+              }
+            }
+            const rawMembers =
+              explicitMembers !== undefined
+                ? explicitMembers
+                : extractMentionedSandboxes(mentionSourceText(), preResolvedSandboxes, Boolean(options.resolveSandboxes))
+            const members = dedupeMembers(auth.kind === "sandbox" ? [auth.claims.sandbox, ...rawMembers] : rawMembers)
+            const rule: ChannelScopeRule = { path, pattern: `${path}/`, createdBy: callerKey(auth), members, createdAt: new Date().toISOString() }
+            const headroom = checkAllowListHeadroom(profileName, entry, [], members, [rule.pattern])
+            if (headroom) return headroom
+
+            entry.scopes.set(path, rule)
+            const fwd = buildForwardHeaders(origReqCan, [rule.pattern])
+            if (!fwd.ok) {
+              entry.scopes.delete(path)
+              return fwd.response
+            }
+            persistScopes(entry)
+            return { fwdHeaders: fwd.headers, createdScope: rule }
           })
-          .catch(() => {})
+          if (setup instanceof Response) return setup
+
+          const rollback = async () => {
+            if (!setup.createdScope && !setup.addedPublic) return
+            await withScopeLock(entry, async () => {
+              if (setup.createdScope && entry.scopes.get(setup.createdScope.path) === setup.createdScope) {
+                entry.scopes.delete(setup.createdScope.path)
+              }
+              if (setup.addedPublic) entry.publicChannels.delete(setup.addedPublic)
+              persistScopes(entry)
+            })
+          }
+
+          let response: Response
+          try {
+            response = await forwardBoard(entry, request.url, "POST", setup.fwdHeaders, principal, JSON.stringify(cleanBody))
+          } catch (err) {
+            await rollback()
+            throw err
+          }
+          if (!response.ok) {
+            await rollback()
+            return response
+          }
+          const respText = await response.text()
+          let respJson: unknown
+          try {
+            respJson = respText ? JSON.parse(respText) : {}
+          } catch {
+            return new Response(respText, { status: response.status, headers: response.headers })
+          }
+          notifyPosted(respJson)
+          if (setup.createdScope && typeof respJson === "object" && respJson !== null && !Array.isArray(respJson)) {
+            return jsonResponse({ ...(respJson as Record<string, unknown>), scope: setup.createdScope }, response.status)
+          }
+          return new Response(respText, { status: response.status, headers: response.headers })
+        }
+
+        if (body.public !== undefined || body.members !== undefined) {
+          return boardError(400, "invalid_request", "public and members only apply when creating a new channel (not replies)")
+        }
+        const response = await forwardBoard(entry, request.url, "POST", headers, principal, JSON.stringify(cleanBody))
+        if (options.onMessagesPosted && response.ok) {
+          void response
+            .clone()
+            .json()
+            .then((data) => notifyPosted(data))
+            .catch(() => {})
+        }
+        return response
       }
-      return response
+
+      return forwardBoard(entry, request, request.method, headers, principal)
     },
 
     close: async () => {
@@ -805,9 +1292,9 @@ export const createBoardHost = (options: BoardHostOptions = {}): BoardHost => {
       try {
         const answer = await plain.handleRequest(profileName, request, auth)
         const isFeed = request.method === "GET" && new URL(request.url).pathname === `/v1/board/${profileName}/events`
-        return isFeed && answer.ok && !answer.headers.get("content-type")?.includes("event-stream") && log.open() ? saysItWakes(answer) : answer
+        return isFeed && answer.ok && !answer.headers.get("content-type")?.includes("event-stream") && !log.isClosed ? saysItWakes(answer) : answer
       } finally {
-        if (request.method !== "GET" && request.method !== "HEAD") log.look()
+        if (request.method !== "GET" && request.method !== "HEAD") log.look(true)
       }
     },
   }

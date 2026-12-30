@@ -12,6 +12,8 @@ const PROFILE_LABEL_RE = /^[A-Za-z][A-Za-z0-9-]{0,31}$/
 
 export const DEFAULT_SANDBOX_CAN = "*=read,post,react,label"
 export const NON_ADMIN_USER_CAN = "*=read,post,react,label,sync"
+/** Valid `@vercel/board` `x-board-can` value granting no channel access (reads return empty lists, inbox works with `x-board-profile`). */
+export const EMPTY_BOARD_CAN = "*="
 
 export interface BoardUserTokenClaims {
   readonly profile: string
@@ -69,15 +71,21 @@ const formatSummary = (
   return hasAllowed ? parts.join(";") : ""
 }
 
-/** Intersect an optional `x-board-can` header and deny patterns against a credential's ceiling. */
+/** Intersect an optional `x-board-can` header, deny patterns, and/or positive allow-list patterns against a credential's ceiling. */
 export const narrowCanHeader = (
   baseCan: string,
   requestedHeader: string | null,
-  opts: { readonly allowManage: boolean; readonly allowSync: boolean; readonly deniedPatterns?: ReadonlyArray<string> },
+  opts: {
+    readonly allowManage: boolean
+    readonly allowSync: boolean
+    readonly deniedPatterns?: ReadonlyArray<string>
+    readonly allowedPatterns?: ReadonlyArray<string>
+  },
 ): { readonly ok: true; readonly can: string | null } | { readonly ok: false; readonly status: 400 | 403; readonly reason: string } => {
   const trimmedReq = requestedHeader?.trim() ?? ""
   const denied = opts.deniedPatterns ?? []
-  if (opts.allowManage && opts.allowSync && denied.length === 0) {
+  const allowed = opts.allowedPatterns
+  if (opts.allowManage && opts.allowSync && denied.length === 0 && allowed === undefined) {
     if (!trimmedReq) return { ok: true, can: null }
     try {
       parseCan(trimmedReq)
@@ -94,11 +102,24 @@ export const narrowCanHeader = (
     } catch (cause) {
       return { ok: false, status: 400, reason: cause instanceof Error ? cause.message : String(cause) }
     }
+    if (!formatSummary(access.summary() as Record<string, readonly Permission[]>, opts)) {
+      return { ok: false, status: 403, reason: "requested x-board-can leaves no permitted operations for this credential" }
+    }
   }
   if (denied.length > 0) {
     const denyMap: Record<string, readonly Permission[]> = { "*": [...PERMISSIONS] }
     for (const pat of denied) denyMap[pat] = []
     access = access.narrow(denyMap)
+  }
+  if (allowed !== undefined) {
+    if (allowed.length === 0) return { ok: true, can: EMPTY_BOARD_CAN }
+    const allowMap: Record<string, readonly Permission[]> = { "*": [] }
+    for (const pat of allowed) allowMap[pat] = [...PERMISSIONS]
+    access = access.narrow(allowMap)
+    const formatted = formatSummary(access.summary() as Record<string, readonly Permission[]>, opts)
+    if (!formatted) return { ok: true, can: EMPTY_BOARD_CAN }
+    if (formatted.length > CAN_MAX) return { ok: false, status: 400, reason: `effective x-board-can exceeds ${CAN_MAX} characters` }
+    return { ok: true, can: formatted }
   }
 
   const formatted = formatSummary(access.summary() as Record<string, readonly Permission[]>, opts)

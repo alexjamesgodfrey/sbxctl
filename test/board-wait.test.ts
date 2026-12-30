@@ -21,8 +21,8 @@ const SOON = 900
 const ELSEWHERE = 1_200
 
 const newDir = () => mkdtempSync(join(TMP, "board-"))
-const hostOn = (dir: string) => {
-  const host = createBoardHost({ dir })
+const hostOn = (dir: string, publicChannels: ReadonlyArray<string> = ["c", "elsewhere"]) => {
+  const host = createBoardHost({ dir, resolvePublicChannels: () => publicChannels })
   hosts.push(host)
   return host
 }
@@ -182,6 +182,19 @@ describe("a request that waits on a board", () => {
     expect(sessions).toContain("board\u001fboard")
     for (const [name, owner] of names) expect(sessions).toContain(`board-readers\u001freader:${sandboxActorId(owner, name).toLowerCase()}`)
   })
+
+  test("a sandbox with zero visible channels wakes on /me/inbox/events when mentioned in a brand-new auto-scoped channel", async () => {
+    const host = hostOn(newDir(), [])
+    const inboxWait = ask(host, "b", "GET", "/me/inbox/events?wait=20")
+    await Bun.sleep(300)
+    const id = await post(host, "a", "pr-new-room", "hey @[sbx:user:ada+b] review please")
+    const answer = await inboxWait
+    expect(answer.status).toBe(200)
+    expect(answer.json.events).toHaveLength(1)
+    expect(answer.json.events[0].item.last.id).toBe(id)
+    expect((await ask(host, "b", "GET", "/channels")).json.channels.map((c: { path: string }) => c.path)).toEqual(["pr-new-room"])
+    expect((await ask(host, "x", "GET", "/channels")).json.channels).toEqual([])
+  }, 10_000)
 })
 
 const MCP_PY = join(import.meta.dir, "..", "src/plugins/board/guest/mcp.py")
