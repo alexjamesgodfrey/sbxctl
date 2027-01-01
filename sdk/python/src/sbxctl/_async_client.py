@@ -6,11 +6,13 @@ import asyncio
 import base64
 import contextlib
 import inspect
+import io
+import secrets
 import shlex
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence, TypeVar, overload
+from typing import Any, AsyncIterable, AsyncIterator, BinaryIO, Callable, Iterable, Mapping, Optional, Sequence, TypeVar, overload
 
-from ._client import _apply_resource_params, _apply_stdin_param, _auto_name, _merge_setup_cmds, _rpc_timeout
+from ._client import STREAM_CHUNK_BYTES, STREAM_THRESHOLD_BYTES, _apply_resource_params, _apply_stdin_param, _auto_name, _merge_setup_cmds, _rpc_timeout
 from ._mounts import (
     MountSpec,
     apply_mounts_async,
@@ -216,6 +218,9 @@ class AsyncSandboxInstance:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         pair: bool = False,
@@ -241,6 +246,12 @@ class AsyncSandboxInstance:
         if reserve_key is not None:
             params["reserveKey"] = reserve_key
         _apply_resource_params(params, cpu=cpu, memory=memory)
+        if ephemeral is not None:
+            params["ephemeral"] = ephemeral
+        if no_snapshot is not None:
+            params["noSnapshot"] = no_snapshot
+        if ttl is not None:
+            params["ttl"] = ttl
         if tags:
             params["tags"] = dict(tags)
         data = await self._client._call("sandbox.up", params)
@@ -528,6 +539,34 @@ class AsyncSandboxInstance:
             command=getattr(fn, "__name__", "<callable>"),
         )
 
+    async def iter_bytes(
+        self,
+        path: str,
+        *,
+        user: Optional[str] = None,
+        timeout: Optional[float] = None,
+        chunk_size: int = STREAM_CHUNK_BYTES,
+    ) -> AsyncIterator[bytes]:
+        params: dict[str, Any] = {
+            "name": self.name,
+            "path": path,
+            "chunkSize": int(chunk_size),
+            **self._pargs(),
+        }
+        if user is not None:
+            params["user"] = user
+        if timeout is not None:
+            params["timeoutSeconds"] = float(timeout)
+        async for kind, payload in self._client._ensure_transport().stream(
+            "file.read.stream",
+            params,
+            timeout=_rpc_timeout(timeout),
+        ):
+            if kind == "chunk":
+                stream_name, b64_chunk = payload
+                if stream_name == "data" and b64_chunk:
+                    yield base64.b64decode(b64_chunk)
+
     async def read_bytes(
         self,
         path: str,
@@ -535,6 +574,11 @@ class AsyncSandboxInstance:
         user: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> bytes:
+        if await self._client._supports_capability("file.stream"):
+            parts: list[bytes] = []
+            async for chunk in self.iter_bytes(path, user=user, timeout=timeout):
+                parts.append(chunk)
+            return b"".join(parts)
         params: dict[str, Any] = {"name": self.name, "path": path, **self._pargs()}
         if user is not None:
             params["user"] = user
@@ -555,6 +599,84 @@ class AsyncSandboxInstance:
         raw = await self.read_bytes(path, user=user, timeout=timeout)
         return raw.decode(encoding, errors=errors)
 
+    async def upload_stream(
+        self,
+        source: BinaryIO | Iterable[bytes | bytearray | memoryview] | AsyncIterable[bytes | bytearray | memoryview],
+        remote_path: str,
+        *,
+        mode: Optional[str] = None,
+        mkdir: bool = True,
+        user: Optional[str] = None,
+        timeout: Optional[float] = None,
+        chunk_size: int = STREAM_CHUNK_BYTES,
+    ) -> int:
+        open_params: dict[str, Any] = {
+            "name": self.name,
+            "path": remote_path,
+            "mkdir": mkdir,
+            **self._pargs(),
+        }
+        if mode is not None:
+            open_params["mode"] = mode
+        if user is not None:
+            open_params["user"] = user
+        if timeout is not None:
+            open_params["timeoutSeconds"] = float(timeout)
+        handle_id = str((await self._client._call("file.write.open", open_params, timeout=_rpc_timeout(timeout)))["handleId"])
+        seq = 0
+        total = 0
+        try:
+            read_fn = getattr(source, "read", None)
+            if callable(read_fn):
+                while True:
+                    chunk = await asyncio.to_thread(read_fn, chunk_size)
+                    if not chunk:
+                        break
+                    raw_chunk = bytes(chunk)
+                    await self._client._call(
+                        "file.write.chunk",
+                        {"handleId": handle_id, "seq": seq, "dataBase64": base64.b64encode(raw_chunk).decode("ascii")},
+                        timeout=_rpc_timeout(timeout),
+                    )
+                    seq += 1
+                    total += len(raw_chunk)
+            elif hasattr(source, "__aiter__"):
+                async for chunk in source:  # type: ignore[union-attr]
+                    raw_chunk = bytes(chunk)
+                    if not raw_chunk:
+                        continue
+                    await self._client._call(
+                        "file.write.chunk",
+                        {"handleId": handle_id, "seq": seq, "dataBase64": base64.b64encode(raw_chunk).decode("ascii")},
+                        timeout=_rpc_timeout(timeout),
+                    )
+                    seq += 1
+                    total += len(raw_chunk)
+            else:
+                for chunk in source:  # type: ignore[union-attr]
+                    raw_chunk = bytes(chunk)
+                    if not raw_chunk:
+                        continue
+                    await self._client._call(
+                        "file.write.chunk",
+                        {"handleId": handle_id, "seq": seq, "dataBase64": base64.b64encode(raw_chunk).decode("ascii")},
+                        timeout=_rpc_timeout(timeout),
+                    )
+                    seq += 1
+                    total += len(raw_chunk)
+            res = await self._client._call(
+                "file.write.close",
+                {"handleId": handle_id, "abort": False},
+                timeout=_rpc_timeout(timeout),
+            )
+            return int(res.get("size", total))
+        except BaseException:
+            try:
+                await self._client._call("file.write.close", {"handleId": handle_id, "abort": True}, timeout=15.0)
+            except Exception:
+                pass
+            raise
+
     async def write_bytes(
         self,
         path: str,
@@ -566,6 +688,8 @@ class AsyncSandboxInstance:
         timeout: Optional[float] = None,
     ) -> int:
         raw = bytes(data)
+        if len(raw) >= STREAM_THRESHOLD_BYTES and await self._client._supports_capability("file.stream"):
+            return await self.upload_stream(io.BytesIO(raw), path, mode=mode, mkdir=mkdir, user=user, timeout=timeout)
         params: dict[str, Any] = {
             "name": self.name,
             "path": path,
@@ -610,6 +734,9 @@ class AsyncSandboxInstance:
         p = Path(local_path).expanduser()
         if await asyncio.to_thread(p.is_dir):
             return await self.upload_dir(p, remote_path, exclude=exclude, mkdir=mkdir, user=user, clean=clean, timeout=timeout)
+        if await self._client._supports_capability("file.stream"):
+            with p.open("rb") as f:
+                return await self.upload_stream(f, remote_path, mode=mode, mkdir=mkdir, user=user, timeout=timeout)
         raw = await asyncio.to_thread(p.read_bytes)
         return await self.write_bytes(remote_path, raw, mode=mode, mkdir=mkdir, user=user, timeout=timeout)
 
@@ -625,10 +752,23 @@ class AsyncSandboxInstance:
         timeout: Optional[float] = None,
     ) -> int:
         archive, file_count = await asyncio.to_thread(pack_directory_tar_gz, Path(local_dir), exclude=exclude)
-        encoded = base64.b64encode(archive).decode("ascii")
         q_remote = shlex.quote(remote_dir)
         clean_step = 'rm -rf "$p" && ' if clean else ""
         mkdir_step = 'mkdir -p "$p" && ' if (mkdir or clean) else ""
+        if len(archive) >= STREAM_THRESHOLD_BYTES and await self._client._supports_capability("file.stream"):
+            tmp_tar = f"/tmp/sbx-upload-{secrets.token_hex(8)}.tar.gz"
+            await self.upload_stream(io.BytesIO(archive), tmp_tar, user=user, timeout=timeout)
+            try:
+                cmd = f"p={q_remote}\nt={shlex.quote(tmp_tar)}\n{clean_step}{mkdir_step}tar -xzf \"$t\" -C \"$p\" && rm -f \"$t\""
+                await self.run(cmd, user=user, timeout=timeout, check=True)
+            except BaseException:
+                try:
+                    await self.rm_file(tmp_tar, user=user)
+                except Exception:
+                    pass
+                raise
+            return file_count
+        encoded = base64.b64encode(archive).decode("ascii")
         cmd = f"p={q_remote}\n{clean_step}{mkdir_step}base64 -d | tar -xzf - -C \"$p\""
         await self.run(cmd, stdin=encoded, user=user, timeout=timeout, check=True)
         return file_count
@@ -641,15 +781,37 @@ class AsyncSandboxInstance:
         user: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> int:
-        data = await self.read_bytes(remote_path, user=user, timeout=timeout)
+        import tempfile
 
-        def _save() -> None:
-            dest = Path(local_path)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-
-        await asyncio.to_thread(_save)
-        return len(data)
+        dest = Path(local_path)
+        await asyncio.to_thread(dest.parent.mkdir, parents=True, exist_ok=True)
+        tmp_path: Optional[Path] = None
+        try:
+            f = await asyncio.to_thread(
+                lambda: tempfile.NamedTemporaryFile(dir=dest.parent, prefix=f".{dest.name}.sbx-tmp-", delete=False)
+            )
+            tmp_path = Path(f.name)
+            try:
+                if await self._client._supports_capability("file.stream"):
+                    total = 0
+                    async for chunk in self.iter_bytes(remote_path, user=user, timeout=timeout):
+                        await asyncio.to_thread(f.write, chunk)
+                        total += len(chunk)
+                else:
+                    data = await self.read_bytes(remote_path, user=user, timeout=timeout)
+                    await asyncio.to_thread(f.write, data)
+                    total = len(data)
+            finally:
+                await asyncio.to_thread(f.close)
+            await asyncio.to_thread(tmp_path.replace, dest)
+            return total
+        except BaseException:
+            if tmp_path is not None:
+                try:
+                    await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     async def download_dir(
         self,
@@ -802,6 +964,8 @@ class AsyncSandboxInstance:
                 wake=self.info.wake,
                 tags=tags_dict,
                 resources=self.info.resources,
+                ephemeral=self.info.ephemeral,
+                expires_at=self.info.expires_at,
             )
         return tags_dict
 
@@ -941,6 +1105,7 @@ class AsyncSandbox:
         self.max_concurrency = max_concurrency
 
         self._transport: Optional[AsyncBridgeTransport] = None
+        self._capabilities: Optional[frozenset[str]] = None
         self._functions: list[AsyncRemoteFunction[Any]] = []
         self._owned_pools: list[AsyncSandboxPool] = []
         self._shared_pool: Optional[AsyncSandboxPool] = None
@@ -991,6 +1156,16 @@ class AsyncSandbox:
         timeout: Optional[float] = None,
     ) -> Any:
         return await self._ensure_transport().call(method, params, timeout=timeout)
+
+    async def _supports_capability(self, cap: str) -> bool:
+        if self._capabilities is not None:
+            return cap in self._capabilities
+        try:
+            info = await self.ping()
+            self._capabilities = frozenset(str(x) for x in (info.get("capabilities") or ()))
+        except Exception:
+            return False
+        return cap in self._capabilities
 
     def _resolve_reserve_key(self, reserve_key: Optional[str]) -> Optional[str]:
         if reserve_key is not None:
@@ -1189,8 +1364,11 @@ class AsyncSandbox:
         profile: Optional[str] = None,
         tags: Optional[Mapping[str, Optional[str]] | Sequence[str]] = None,
         local: bool = False,
+        include_ephemeral: bool = False,
     ) -> tuple[SandboxInfo, ...]:
         params: dict[str, Any] = {"local": local}
+        if include_ephemeral:
+            params["includeEphemeral"] = True
         p = self._profile(profile)
         if p is not None:
             params["profile"] = p
@@ -1223,6 +1401,9 @@ class AsyncSandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         pair: bool = False,
@@ -1259,6 +1440,12 @@ class AsyncSandbox:
         if eff_reserve_key is not None:
             params["reserveKey"] = eff_reserve_key
         _apply_resource_params(params, cpu=eff_cpu, memory=eff_memory)
+        if ephemeral is not None:
+            params["ephemeral"] = ephemeral
+        if no_snapshot is not None:
+            params["noSnapshot"] = no_snapshot
+        if ttl is not None:
+            params["ttl"] = ttl
         if merged_tags:
             params["tags"] = merged_tags
         data = await self._call("sandbox.up", params)
@@ -1279,6 +1466,9 @@ class AsyncSandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1297,6 +1487,9 @@ class AsyncSandbox:
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
+            ephemeral=ephemeral,
+            no_snapshot=no_snapshot,
+            ttl=ttl,
             tags=tags,
             wait_setup=wait_setup,
             pair=pair,
@@ -1320,6 +1513,9 @@ class AsyncSandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1337,6 +1533,9 @@ class AsyncSandbox:
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
+            ephemeral=ephemeral,
+            no_snapshot=no_snapshot,
+            ttl=ttl,
             tags=tags,
             mounts=mounts,
             wait_setup=wait_setup,
@@ -1461,6 +1660,9 @@ class AsyncSandbox:
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
+        ephemeral: Optional[bool] = None,
+        no_snapshot: Optional[bool] = None,
+        ttl: Optional[str | int] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1469,6 +1671,7 @@ class AsyncSandbox:
         if on_exit not in ("rm", "sleep", "keep"):
             raise ValueError(f"on_exit must be 'rm', 'sleep', or 'keep', got {on_exit!r}")
         merged_mounts = merge_mounts(self.mounts, mounts)
+        eff_ephemeral = (on_exit == "rm") if ephemeral is None else ephemeral
         box = await self._up_raw(
             name or _auto_name(prefix),
             profile=profile,
@@ -1480,6 +1683,9 @@ class AsyncSandbox:
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
+            ephemeral=eff_ephemeral,
+            no_snapshot=no_snapshot,
+            ttl=ttl,
             tags=tags,
             wait_setup=wait_setup,
             pair=False,

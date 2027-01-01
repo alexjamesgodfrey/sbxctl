@@ -84,6 +84,8 @@ class SandboxInfo:
     wake: Optional[WakeInfo] = None
     tags: dict[str, str] = field(default_factory=dict)
     resources: Optional[SandboxResources] = None
+    ephemeral: bool = False
+    expires_at: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SandboxInfo:
@@ -106,6 +108,8 @@ class SandboxInfo:
             wake=WakeInfo.from_dict(raw_wake) if isinstance(raw_wake, Mapping) else None,
             tags={str(k): str(v) for k, v in raw_tags.items()},
             resources=SandboxResources.from_dict(raw_res) if isinstance(raw_res, Mapping) else None,
+            ephemeral=bool(data.get("ephemeral", False)),
+            expires_at=data.get("expiresAt"),
         )
 
 

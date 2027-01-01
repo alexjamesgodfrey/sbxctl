@@ -24,6 +24,7 @@ import { Cause, Effect, Exit } from "effect"
 import type { ProfileConfig } from "./config.ts"
 import type { McpServer } from "./plugin.ts"
 import { currentRequestContext, envOf } from "./context.ts"
+import { served } from "./served.ts"
 import { duration, say } from "./host.ts"
 import { accountOf } from "./names.ts"
 import { fail, SbxError } from "./provider.ts"
@@ -249,6 +250,8 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
     Effect.gen(function* () {
       const sandbox = store.get(name)
       if (!sandbox || sandbox.profile !== profile.name) return
+      // Local ephemeral sandboxes stay on this machine; control-plane ones publish normally.
+      if (sandbox.plugins.core?.ephemeral === true && !served()) return
       const next = rev ?? sandbox.rev + 1
       const entry: Entry = { v: 1, by: me(), at: now(), sandbox: { ...sandbox, rev: next } }
       const written = content(entry.sandbox)

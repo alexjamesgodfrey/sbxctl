@@ -103,6 +103,18 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
         }
       : {}),
     exec: (command, options) => attempt("exec", () => cluster.execIn(running.pod, "sandbox", command, options, running)),
+    openFileWrite: (filePath, options) =>
+      attempt("openFileWrite", async () => {
+        const viaAgent = await cluster.openFileWrite(running, filePath, options)
+        if (viaAgent) return viaAgent
+        throw new SbxError({ message: "nitro agent does not support streaming /v1/files yet" })
+      }),
+    readFileStream: (filePath, options) =>
+      attempt("readFileStream", async () => {
+        const viaAgent = await cluster.readFileStream(running, filePath, options)
+        if (viaAgent) return viaAgent
+        throw new SbxError({ message: "nitro agent does not support streaming /v1/files yet" })
+      }),
     alive: attempt("alive", () => cluster.alive(running)),
     ...(running.companions.length
       ? { awaitSidecars: attempt("sidecars", () => Promise.all(running.companions.map((name) => cluster.waitRunning(name, "a pod next to the sandbox"))).then(() => undefined)) }

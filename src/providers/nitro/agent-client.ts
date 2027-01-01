@@ -841,7 +841,7 @@ export class AgentClient {
     target: AgentTarget,
     method: string,
     pathWithQuery: string,
-    body?: string,
+    body?: string | Uint8Array,
     extra?: Record<string, string>,
     adminKey?: Buffer | Uint8Array | string,
   ): Record<string, string> {
@@ -880,7 +880,7 @@ export class AgentClient {
     method: string,
     pathWithQuery: string,
     opts: {
-      readonly body?: string
+      readonly body?: string | Uint8Array
       readonly extraHeaders?: Record<string, string>
       readonly adminKey?: Buffer | Uint8Array | string
       readonly expectedGatewayPodName?: string
@@ -1175,6 +1175,51 @@ export class AgentClient {
     const certSha256 = readCertSha256(res)
     if (exitCode === null) throw new AgentRequestError("agent exec stream closed without exit code frame", 502)
     return { exitCode, stdout, stderr, topology, ...(certSha256 ? { certSha256 } : {}) }
+  }
+
+  async putFileChunk(
+    target: AgentTarget,
+    opts: {
+      readonly path: string
+      readonly uploadId: string
+      readonly op: "append" | "commit" | "abort"
+      readonly mode?: string
+      readonly mkdir?: boolean
+      readonly user?: string
+      readonly chunk?: Uint8Array
+      readonly timeoutMs?: number
+    },
+  ): Promise<{ readonly path: string; readonly size: number }> {
+    const qs = new URLSearchParams({ path: opts.path, uploadId: opts.uploadId, op: opts.op })
+    if (opts.mode) qs.set("mode", opts.mode)
+    if (opts.mkdir !== undefined) qs.set("mkdir", opts.mkdir ? "1" : "0")
+    if (opts.user) qs.set("user", opts.user)
+    const pathWithQuery = `/pods/${target.podIp}/v1/files?${qs}`
+    const { res } = await this.fetchGateway(target, "PUT", pathWithQuery, {
+      body: opts.chunk ?? new Uint8Array(),
+      extraHeaders: { "Content-Type": "application/octet-stream" },
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      idempotent: opts.op === "abort",
+    })
+    await this.assertGatewayStatus(res, "file put")
+    return (await res.json()) as { path: string; size: number }
+  }
+
+  async getFileStream(
+    target: AgentTarget,
+    opts: { readonly path: string; readonly user?: string; readonly timeoutMs?: number; readonly signal?: AbortSignal },
+  ): Promise<ReadableStream<Uint8Array>> {
+    const qs = new URLSearchParams({ path: opts.path })
+    if (opts.user) qs.set("user", opts.user)
+    const pathWithQuery = `/pods/${target.podIp}/v1/files?${qs}`
+    const { res } = await this.fetchGateway(target, "GET", pathWithQuery, {
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      idempotent: true,
+    })
+    await this.assertGatewayStatus(res, "file get")
+    if (!res.body) return new ReadableStream({ start(c) { c.close() } })
+    return res.body as ReadableStream<Uint8Array>
   }
 
   async openTunnel(target: AgentTarget, port: number, signal?: AbortSignal, opts: { readonly timeoutMs?: number } = {}): Promise<AgentTunnel> {

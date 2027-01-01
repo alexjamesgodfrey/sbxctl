@@ -116,6 +116,23 @@ export const say = (message: string) => process.stderr.write(`sbx: ${message}\n`
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
+const DURATION_RE = /^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)?$/i
+
+/** Parse a duration like `90s`, `30m`, `2h`, `1d`, or plain positive seconds into integer seconds. */
+export const parseDurationSeconds = (raw: string | number): number => {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) throw new Error(`duration must be positive seconds, not ${JSON.stringify(raw)}`)
+    return Math.ceil(raw)
+  }
+  const m = DURATION_RE.exec(raw.trim())
+  if (!m) throw new Error(`invalid duration ${JSON.stringify(raw)}: expected e.g. 90s, 30m, 2h, 1d, or seconds`)
+  const val = Number(m[1])
+  if (!Number.isFinite(val) || val <= 0) throw new Error(`duration must be positive, not ${JSON.stringify(raw)}`)
+  const unit = (m[2] ?? "s").toLowerCase()[0]!
+  const mult = unit === "d" ? 86_400 : unit === "h" ? 3600 : unit === "m" ? 60 : 1
+  return Math.ceil(val * mult)
+}
+
 /**
  * A repo as a config or a command may name it: "owner/name", or a git URL. Nothing that git
  * would read as an option: the value reaches `git` on this machine and inside sandboxes.

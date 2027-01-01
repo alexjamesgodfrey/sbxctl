@@ -444,4 +444,62 @@ describe("sbx bridge --stdio", () => {
       expect(await client.close()).toBe(0)
     }
   })
+
+  test("streams binary files >2 MiB, rejects out-of-order seq, cleans up on abort, and hides/reaps ephemeral sandboxes on EOF", async () => {
+    const env = makeWorld("m2-stream-eph", false)
+    const client = startBridge(env)
+    try {
+      const ping = await client.call("ping")
+      expect(ping.capabilities).toContain("file.stream")
+      expect(ping.capabilities).toContain("sandbox.ephemeral")
+
+      // Ephemeral sandbox hidden from default list, shown with includeEphemeral: true
+      const up = await client.call("sandbox.up", { name: "eph-s2", ephemeral: true, ttl: "10m" })
+      expect(up.sandbox.ephemeral).toBe(true)
+      expect(typeof up.sandbox.expiresAt).toBe("string")
+      expect((await client.call("sandbox.list")).sandboxes.map((s: any) => s.name)).toEqual([])
+      expect((await client.call("sandbox.list", { includeEphemeral: true })).sandboxes.map((s: any) => s.name)).toEqual(["eph-s2"])
+
+      // Stream write >2 MiB binary payload across chunks
+      const totalBytes = 2 * 1024 * 1024 + 137
+      const payload = Buffer.allocUnsafe(totalBytes)
+      for (let i = 0; i < totalBytes; i++) payload[i] = (i * 31 + 7) & 0xff
+      const { handleId } = await client.call("file.write.open", { name: "eph-s2", path: "big/blob.bin", mode: "0640" })
+      // Out-of-order seq is rejected
+      await expect(client.call("file.write.chunk", { handleId, seq: 1, dataBase64: "YQ==" })).rejects.toMatchObject({ kind: "invalid_params" })
+      const chunkSz = 256 * 1024
+      let seq = 0
+      for (let off = 0; off < totalBytes; off += chunkSz) {
+        const slice = payload.subarray(off, Math.min(off + chunkSz, totalBytes))
+        const res = await client.call("file.write.chunk", { handleId, seq: seq++, dataBase64: slice.toString("base64") })
+        expect(res.ok).toBe(true)
+      }
+      const closed = await client.call("file.write.close", { handleId })
+      expect(closed).toEqual({ path: "big/blob.bin", size: totalBytes, aborted: false })
+
+      // Stream read back and verify exact byte match
+      const rd = await client.stream("file.read.stream", { name: "eph-s2", path: "big/blob.bin", chunkSize: chunkSz })
+      const received = Buffer.concat(rd.chunks.filter((c) => c.stream === "data").map((c) => Buffer.from(c.data, "base64")))
+      expect(rd.result.size).toBe(totalBytes)
+      expect(received.equals(payload)).toBe(true)
+
+      // Abort leaves no committed file
+      const abortHandle = (await client.call("file.write.open", { name: "eph-s2", path: "big/aborted.bin" })).handleId
+      await client.call("file.write.chunk", { handleId: abortHandle, seq: 0, dataBase64: Buffer.from("partial").toString("base64") })
+      expect(await client.call("file.write.close", { handleId: abortHandle, abort: true })).toEqual({ path: "big/aborted.bin", size: 0, aborted: true })
+      expect((await client.call("file.stat", { name: "eph-s2", path: "big/aborted.bin" })).exists).toBe(false)
+
+      // Closing the bridge WITHOUT calling sandbox.rm reaps the ephemeral sandbox automatically!
+    } finally {
+      expect(await client.close()).toBe(0)
+    }
+
+    // Verify in a fresh bridge session that eph-s2 was reaped
+    const verify = startBridge(env)
+    try {
+      expect((await verify.call("sandbox.list", { includeEphemeral: true })).sandboxes).toEqual([])
+    } finally {
+      expect(await verify.close()).toBe(0)
+    }
+  })
 })
