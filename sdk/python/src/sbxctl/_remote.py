@@ -540,6 +540,7 @@ class RemoteFunction(Generic[T]):
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Any] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -592,6 +593,7 @@ class RemoteFunction(Generic[T]):
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.image = image
         self.reserve_key = reserve_key
         self.cpu = cpu
         self.memory = memory
@@ -647,6 +649,7 @@ class RemoteFunction(Generic[T]):
             "branch": self.branch,
             "clone": self.clone,
             "snapshot": self.snapshot,
+            "image": self.image,
             "reserve_key": self.reserve_key,
             "cpu": self.cpu,
             "memory": self.memory,
@@ -731,6 +734,7 @@ class RemoteFunction(Generic[T]):
                 branch=self.branch,
                 snapshot=self.snapshot,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": self.image} if self.image is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
                 **({"cpu": self.cpu} if self.cpu is not None else {}),
                 **({"memory": self.memory} if self.memory is not None else {}),
@@ -862,6 +866,7 @@ class RemoteFunction(Generic[T]):
             mounts=self.mounts,
             on_exit=self.on_exit,
             **({"clone": self.clone} if self.clone is not None else {}),
+            **({"image": self.image} if self.image is not None else {}),
             **({"reserve_key": eff_key} if eff_key is not None else {}),
             **({"cpu": self.cpu} if self.cpu is not None else {}),
             **({"memory": self.memory} if self.memory is not None else {}),
@@ -896,6 +901,7 @@ class RemoteFunction(Generic[T]):
                 branch=self.branch,
                 snapshot=self.snapshot,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": self.image} if self.image is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
                 **({"cpu": self.cpu} if self.cpu is not None else {}),
                 **({"memory": self.memory} if self.memory is not None else {}),
@@ -988,6 +994,7 @@ class RemoteFunction(Generic[T]):
                 mounts=self.mounts,
                 on_exit=self.on_exit,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": self.image} if self.image is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
                 **({"cpu": self.cpu} if self.cpu is not None else {}),
                 **({"memory": self.memory} if self.memory is not None else {}),
@@ -1130,6 +1137,7 @@ class AsyncRemoteFunction(Generic[T]):
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Any] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -1182,6 +1190,7 @@ class AsyncRemoteFunction(Generic[T]):
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.image = image
         self.reserve_key = reserve_key
         self.cpu = cpu
         self.memory = memory
@@ -1235,6 +1244,7 @@ class AsyncRemoteFunction(Generic[T]):
             "branch": self.branch,
             "clone": self.clone,
             "snapshot": self.snapshot,
+            "image": self.image,
             "reserve_key": self.reserve_key,
             "cpu": self.cpu,
             "memory": self.memory,
@@ -1311,6 +1321,7 @@ class AsyncRemoteFunction(Generic[T]):
                 branch=self.branch,
                 snapshot=self.snapshot,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": self.image} if self.image is not None else {}),
                 **({"reserve_key": eff_key} if eff_key is not None else {}),
                 **({"cpu": self.cpu} if self.cpu is not None else {}),
                 **({"memory": self.memory} if self.memory is not None else {}),
@@ -1427,6 +1438,7 @@ class AsyncRemoteFunction(Generic[T]):
             mounts=self.mounts,
             on_exit=self.on_exit,
             **({"clone": self.clone} if self.clone is not None else {}),
+            **({"image": self.image} if self.image is not None else {}),
             **({"reserve_key": eff_key} if eff_key is not None else {}),
             **({"cpu": self.cpu} if self.cpu is not None else {}),
             **({"memory": self.memory} if self.memory is not None else {}),

@@ -12,13 +12,16 @@ import shlex
 from pathlib import Path
 from typing import Any, AsyncIterable, AsyncIterator, BinaryIO, Callable, Iterable, Mapping, Optional, Sequence, TypeVar, overload
 
-from ._client import STREAM_CHUNK_BYTES, STREAM_THRESHOLD_BYTES, _apply_override_params, _apply_resource_params, _apply_stdin_param, _auto_name, _merge_setup_cmds, _rpc_timeout
+from ._client import STREAM_CHUNK_BYTES, STREAM_THRESHOLD_BYTES, _apply_override_params, _apply_resource_params, _apply_stdin_param, _auto_name, _merge_setup_cmds, _rpc_timeout, _serialize_image_arg
+from ._image import Image
 from ._mounts import (
+    Mount,
     MountSpec,
     apply_mounts_async,
     merge_mounts,
     normalize_mounts,
     pack_directory_tar_gz,
+    partition_mounts,
     unpack_directory_tar_gz,
 )
 from ._pool import AsyncSandboxPool
@@ -28,6 +31,7 @@ from .errors import SbxError, SbxNotFoundError, SbxUnsupportedError
 from .types import (
     ActivityInfo,
     BridgeVersion,
+    BuiltImage,
     DoctorResult,
     ExecResult,
     FileEntry,
@@ -214,6 +218,7 @@ class AsyncSandboxInstance:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         provider: Optional[str] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
@@ -248,6 +253,8 @@ class AsyncSandboxInstance:
             params["clone"] = clone
         if snapshot is not None:
             params["snapshot"] = snapshot
+        if image is not None:
+            params["image"] = _serialize_image_arg(image)
         if provider is not None:
             params["provider"] = provider
         if reserve_key is not None:
@@ -1059,6 +1066,7 @@ class AsyncSandbox:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
         gpu: Optional[str] = None,
@@ -1114,6 +1122,7 @@ class AsyncSandbox:
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.image = image
         self.cpu = cpu
         self.memory = memory
         self.gpu = gpu
@@ -1424,6 +1433,51 @@ class AsyncSandbox:
         data = await self._call("sandbox.check", params)
         return tuple(SandboxInfo.from_dict(item) for item in (data.get("sandboxes") or []))
 
+    async def build_image(
+        self,
+        image: Image,
+        *,
+        profile: Optional[str] = None,
+        provider: Optional[str] = None,
+    ) -> BuiltImage:
+        params: dict[str, Any] = image.to_spec()
+        p = self._profile(profile)
+        prov = self._provider(provider)
+        if p is not None:
+            params["profile"] = p
+        if prov is not None:
+            params["provider"] = prov
+        return BuiltImage.from_dict(await self._call("image.build", params))
+
+    async def rm_image(
+        self,
+        image: BuiltImage | str,
+        *,
+        profile: Optional[str] = None,
+        provider: Optional[str] = None,
+    ) -> dict[str, Any]:
+        image_id = image.image_id if isinstance(image, BuiltImage) else str(image)
+        params: dict[str, Any] = {"imageId": image_id}
+        p = self._profile(profile)
+        prov = self._provider(provider)
+        if p is not None:
+            params["profile"] = p
+        if prov is not None:
+            params["provider"] = prov
+        return dict(await self._call("image.rm", params))
+
+    async def dataset_push(
+        self,
+        local_dir: str | Path,
+        target: str,
+        *,
+        format: Optional[str] = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"localDir": str(local_dir), "target": target}
+        if format is not None:
+            params["format"] = format
+        return dict(await self._call("dataset.push", params))
+
     async def _up_raw(
         self,
         name: str,
@@ -1434,6 +1488,9 @@ class AsyncSandbox:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
+        volumes: Optional[Sequence[Mapping[str, Any]]] = None,
+        s3_mounts: Optional[Sequence[Mapping[str, Any]]] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -1466,6 +1523,7 @@ class AsyncSandbox:
         eff_branch = self.branch if branch is None else branch
         eff_clone = self.clone if clone is None else clone
         eff_snapshot = self.snapshot if snapshot is None else snapshot
+        eff_image = self.image if image is None else image
         eff_reserve_key = self._resolve_reserve_key(reserve_key)
         eff_cpu = self.cpu if cpu is None else cpu
         eff_memory = self.memory if memory is None else memory
@@ -1493,6 +1551,12 @@ class AsyncSandbox:
             params["clone"] = eff_clone
         if eff_snapshot is not None:
             params["snapshot"] = eff_snapshot
+        if eff_image is not None:
+            params["image"] = _serialize_image_arg(eff_image)
+        if volumes:
+            params["volumes"] = list(volumes)
+        if s3_mounts:
+            params["s3Mounts"] = list(s3_mounts)
         if eff_reserve_key is not None:
             params["reserveKey"] = eff_reserve_key
         _apply_resource_params(params, cpu=eff_cpu, memory=eff_memory, gpu=eff_gpu)
@@ -1527,6 +1591,7 @@ class AsyncSandbox:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -1547,6 +1612,7 @@ class AsyncSandbox:
         open: bool = False,
     ) -> AsyncSandboxInstance:
         merged_mounts = merge_mounts(self.mounts, mounts)
+        volumes, s3_mounts, upload_mounts = partition_mounts(merged_mounts)
         box = await self._up_raw(
             name,
             profile=profile,
@@ -1555,6 +1621,9 @@ class AsyncSandbox:
             branch=branch,
             clone=clone,
             snapshot=snapshot,
+            image=image,
+            volumes=volumes,
+            s3_mounts=s3_mounts,
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
@@ -1573,8 +1642,8 @@ class AsyncSandbox:
             pair=pair,
             open=open,
         )
-        if merged_mounts:
-            await apply_mounts_async(box, merged_mounts)
+        if upload_mounts:
+            await apply_mounts_async(box, upload_mounts)
         return box
 
     async def spawn(
@@ -1588,6 +1657,7 @@ class AsyncSandbox:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -1615,6 +1685,7 @@ class AsyncSandbox:
             branch=branch,
             clone=clone,
             snapshot=snapshot,
+            image=image,
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
@@ -1786,6 +1857,7 @@ class AsyncSandbox:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -1807,6 +1879,7 @@ class AsyncSandbox:
         if on_exit not in ("rm", "sleep", "keep"):
             raise ValueError(f"on_exit must be 'rm', 'sleep', or 'keep', got {on_exit!r}")
         merged_mounts = merge_mounts(self.mounts, mounts)
+        volumes, s3_mounts, upload_mounts = partition_mounts(merged_mounts)
         eff_ephemeral = (on_exit == "rm") if (ephemeral is None and self.ephemeral_default is None) else ephemeral
         box = await self._up_raw(
             name or _auto_name(prefix),
@@ -1816,6 +1889,9 @@ class AsyncSandbox:
             branch=branch,
             clone=clone,
             snapshot=snapshot,
+            image=image,
+            volumes=volumes,
+            s3_mounts=s3_mounts,
             reserve_key=reserve_key,
             cpu=cpu,
             memory=memory,
@@ -1835,8 +1911,8 @@ class AsyncSandbox:
             open=False,
         )
         try:
-            if merged_mounts:
-                await apply_mounts_async(box, merged_mounts)
+            if upload_mounts:
+                await apply_mounts_async(box, upload_mounts)
             yield box
         finally:
             if on_exit == "rm":
@@ -1858,10 +1934,13 @@ class AsyncSandbox:
         wait: bool = False,
         warm: bool = False,
         key: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         no_image: bool = False,
         profile: Optional[str] = None,
+        provider: Optional[str] = None,
     ) -> AsyncReservation:
         p = self._profile(profile)
+        prov = self._provider(provider)
         params: dict[str, Any] = {
             "count": int(count),
             "wait": wait,
@@ -1870,10 +1949,14 @@ class AsyncSandbox:
         }
         if key is not None:
             params["key"] = key
+        if image is not None:
+            params["image"] = _serialize_image_arg(image)
         if ttl is not None:
             params["ttl"] = f"{ttl}s" if isinstance(ttl, int) else ttl
         if p is not None:
             params["profile"] = p
+        if prov is not None:
+            params["provider"] = prov
         info = ReservationInfo.from_dict(await self._call("reserve.create", params))
         return AsyncReservation(self, info, profile=p)
 
@@ -1917,6 +2000,7 @@ class AsyncSandbox:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -1957,6 +2041,7 @@ class AsyncSandbox:
             branch=self.branch if branch is None else branch,
             clone=self.clone if clone is None else clone,
             snapshot=self.snapshot if snapshot is None else snapshot,
+            image=self.image if image is None else image,
             reserve_key=self._resolve_reserve_key(reserve_key),
             cpu=self.cpu if cpu is None else cpu,
             memory=self.memory if memory is None else memory,
@@ -2017,6 +2102,7 @@ class AsyncSandbox:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -2069,6 +2155,7 @@ class AsyncSandbox:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -2125,6 +2212,7 @@ class AsyncSandbox:
                 branch=self.branch if branch is None else branch,
                 clone=self.clone if clone is None else clone,
                 snapshot=self.snapshot if snapshot is None else snapshot,
+                image=self.image if image is None else image,
                 reserve_key=reserve_key,
                 cpu=self.cpu if cpu is None else cpu,
                 memory=self.memory if memory is None else memory,

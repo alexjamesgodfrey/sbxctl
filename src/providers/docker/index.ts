@@ -12,11 +12,13 @@
  */
 import { spawn } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
+import { mkdirSync } from "node:fs"
+import { join } from "node:path"
 import { Effect, Layer } from "effect"
 import { validateExecEnv, validateExecUser } from "../../core/exec.ts"
-import { run, sq } from "../../core/host.ts"
+import { run, sq, STATE_DIR } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
-import type { Capability, ImageSpec, VolumeMountSpec } from "../../core/plugin.ts"
+import type { Capability, ImageSpec, S3MountSpec, VolumeMountSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type FileReadStreamOptions, type FileWriteOptions, type FileWriteStream, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
 
 export interface DockerOptions {
@@ -26,7 +28,11 @@ export interface DockerOptions {
   readonly platform?: string
 }
 
-const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "volumes", "images", "gpu"])
+const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "volumes", "volumes.subPath", "mounts.s3", "images", "gpu"])
+
+/** `docker run` bind-mount arguments for locally synced S3 mount cache directories. */
+export const s3BindArgs = (mounts: ReadonlyArray<{ readonly hostDir: string; readonly mountPath: string; readonly readOnly: boolean }>): string[] =>
+  mounts.flatMap((m) => ["-v", `${m.hostDir}:${m.mountPath}${m.readOnly ? ":ro" : ""}`])
 
 const dockerGpuArgs = (gpu: string | undefined): string[] => {
   if (!gpu) return []
@@ -377,6 +383,23 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         if (taken.code === 0 && taken.stdout.trim() === "true") return yield* new NameInUse({ name: request.name })
         if (taken.code === 0) yield* docker("rm", ["rm", "-f", request.name]) // a stopped leftover
         yield* prepareSubPaths(image, spec.volumes ?? [])
+        const s3Binds: Array<{ hostDir: string; mountPath: string; readOnly: boolean }> = []
+        for (const m of spec.s3Mounts ?? []) {
+          if (!m.readOnly) {
+            return yield* new SbxError({ message: `docker S3 mounts are read-only (got readOnly=false for s3://${m.bucket}/${m.key ?? m.prefix ?? ""})` })
+          }
+          const target = m.key ?? m.prefix ?? ""
+          const digest = createHash("sha256").update(`${m.bucket}/${target}`).digest("hex").slice(0, 16)
+          const hostDir = join(STATE_DIR, "s3-cache", digest)
+          mkdirSync(hostDir, { recursive: true, mode: 0o700 })
+          const uri = `s3://${m.bucket}${target ? `/${target}` : ""}`
+          const syncArgs = m.key ? ["s3", "cp", uri, hostDir] : ["s3", "sync", uri, hostDir]
+          const r = yield* Effect.promise(() => run("aws", syncArgs, { timeoutMs: 600_000 }))
+          if (r.code !== 0) {
+            return yield* new SbxError({ message: `docker S3 mount sync failed for ${uri}: ${r.stderr.trim().split("\n").pop() || `exit ${r.code}`}` })
+          }
+          s3Binds.push({ hostDir, mountPath: m.mountPath, readOnly: true })
+        }
         const id = yield* docker("run", [
           "run", "-d", ...platform, "--name", request.name, "--hostname", request.name.replace(/^sbx-/, ""), "--label", "sbxctl=1",
           ...(request.ephemeral ? ["--label", "sbxctl.ephemeral=1"] : []),
@@ -385,6 +408,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
           ...dockerGpuArgs(request.gpu),
           ...Object.entries(spec.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
           ...volumeArgs(spec.volumes ?? []),
+          ...s3BindArgs(s3Binds),
           image, ...request.command,
         ])
         return wrap(id)

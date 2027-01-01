@@ -25,6 +25,7 @@ import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pul
 import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, rebaseRepos, trust, trustOf } from "./core/repo.ts"
 import { moveProfileFiles, renamePins } from "./core/rename.ts"
+import { parseS3MountFlag, parseVolumeFlag, pushDatasetLocal, resolveModalDatasetOptions } from "./core/mounts.ts"
 import { formatGpu, parseCpu, parseGpu, parseMemoryMiB } from "./core/resources.ts"
 import { profilesOf, sandboxReport, sandboxReportOf, scheduleReport, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { controlOff, runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
@@ -2275,6 +2276,36 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       printJson(await engine((e) => Effect.succeed(e.facts)))
       return 0
     }
+    // Internal: build or remove an ad-hoc custom image (for HTTP SDK control-plane transport).
+    case "_image": {
+      const given = values({})
+      const sub = given.positionals[0]
+      if (sub === "build") {
+        let spec: { base?: string; commands?: string[] }
+        try {
+          const parsed = JSON.parse((await readStdin()) || "{}")
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object")
+          spec = parsed as { base?: string; commands?: string[] }
+        } catch {
+          throw fail("_image build reads a JSON spec on stdin")
+        }
+        if (spec.base !== undefined && typeof spec.base !== "string") throw fail("_image build: base must be a string")
+        if (spec.commands !== undefined && (!Array.isArray(spec.commands) || spec.commands.some((c) => typeof c !== "string"))) {
+          throw fail("_image build: commands must be a string array")
+        }
+        const built = await quietly(true, () => engine((e) => e.buildCustomImage(spec)))
+        printJson(built)
+        return 0
+      }
+      if (sub === "rm") {
+        const imageId = given.positionals[1]
+        if (!imageId) throw fail("usage: _image rm IMAGE_ID")
+        const res = await quietly(true, () => engine((e) => e.rmCustomImage(imageId)))
+        printJson(res)
+        return 0
+      }
+      throw fail("usage: sbx _image build|rm ...")
+    }
     // Internal: something asked of a running instance by its id (stdin: the request, as JSON).
     case "_instance": {
       values({})
@@ -2365,9 +2396,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, clone: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, gpu: { type: "string" }, timeout: { type: "string" }, "idle-minutes": { type: "string" }, workdir: { type: "string" }, "block-network": { type: "boolean" }, "egress-allow": { type: "string", multiple: true }, ephemeral: { type: "boolean" }, "no-snapshot": { type: "boolean" }, ttl: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, branch: { type: "string" }, clone: { type: "string" }, snapshot: { type: "string" }, "image-id": { type: "string" }, volume: { type: "string", multiple: true }, "s3-mount": { type: "string", multiple: true }, "reserve-key": { type: "string" }, cpu: { type: "string" }, memory: { type: "string" }, gpu: { type: "string" }, timeout: { type: "string" }, "idle-minutes": { type: "string" }, workdir: { type: "string" }, "block-network": { type: "boolean" }, "egress-allow": { type: "string", multiple: true }, ephemeral: { type: "boolean" }, "no-snapshot": { type: "boolean" }, ttl: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
       const clone: GitCloneMode | undefined = v.clone
+      const volumes = (v.volume ?? []).map((spec) => { try { return parseVolumeFlag(spec) } catch (cause) { throw fail(text(cause)) } })
+      const s3Mounts = (v["s3-mount"] ?? []).map((spec) => { try { return parseS3MountFlag(spec) } catch (cause) { throw fail(text(cause)) } })
       const cpu = v.cpu !== undefined ? parseCpu(v.cpu) : undefined
       const memoryMiB = v.memory !== undefined ? parseMemoryMiB(v.memory) : undefined
       if (v.gpu !== undefined) {
@@ -2415,6 +2448,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
                 ...(v.branch ? { branch: v.branch } : {}),
                 ...(clone ? { clone } : {}),
                 ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
+                ...(v["image-id"] !== undefined ? { image: v["image-id"] } : {}),
+                ...(volumes.length ? { volumes } : {}),
+                ...(s3Mounts.length ? { s3Mounts } : {}),
                 ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),
                 ...(memoryMiB !== undefined ? { memoryMiB } : {}),
@@ -2690,6 +2726,32 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           urls: resized.status === "awake" ? addresses(await engine((e) => e.urls(sandboxName, { refresh: false }), providerFor(sandboxName))) : [],
         })
       }
+      return 0
+    }
+    case "dataset": {
+      const [sub, ...subRest] = rest
+      if (sub !== "push") throw fail(`usage: ${prog} dataset push LOCAL_DIR TARGET [--format rafs|raw] [--json]`)
+      const parsed = parseArgs({
+        args: subRest,
+        strict: true,
+        allowPositionals: true,
+        options: { format: { type: "string" }, json: { type: "boolean" } },
+      })
+      const [localDir, target, extra] = parsed.positionals
+      if (!localDir || !target || extra !== undefined) {
+        throw fail(`usage: ${prog} dataset push LOCAL_DIR TARGET [--format rafs|raw] [--json]`)
+      }
+      const rawFmt = parsed.values.format
+      if (rawFmt !== undefined && rawFmt !== "rafs" && rawFmt !== "raw") {
+        throw fail(`--format is "rafs" or "raw", not ${JSON.stringify(rawFmt)}`)
+      }
+      const modalOpts = target.trim().startsWith("modal-volume://") ? resolveModalDatasetOptions(profileName) : undefined
+      const pushed = await pushDatasetLocal(localDir, target, {
+        ...(rawFmt ? { format: rawFmt } : {}),
+        ...(modalOpts ? { modal: modalOpts } : {}),
+      })
+      if (parsed.values.json) printJson(pushed)
+      else console.log(`pushed ${pushed.localDir} -> ${pushed.uri} (${pushed.format})`)
       return 0
     }
     case "pair": {
@@ -3027,7 +3089,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       )
     }
     case "plan": {
-      const v = values({ repo: { type: "string", multiple: true }, clone: { type: "string" }, gpu: { type: "string" }, timeout: { type: "string" }, "idle-minutes": { type: "string" }, workdir: { type: "string" }, "block-network": { type: "boolean" }, "egress-allow": { type: "string", multiple: true }, tag: { type: "string", multiple: true }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string", multiple: true }, clone: { type: "string" }, "image-id": { type: "string" }, volume: { type: "string", multiple: true }, "s3-mount": { type: "string", multiple: true }, gpu: { type: "string" }, timeout: { type: "string" }, "idle-minutes": { type: "string" }, workdir: { type: "string" }, "block-network": { type: "boolean" }, "egress-allow": { type: "string", multiple: true }, tag: { type: "string", multiple: true }, json: { type: "boolean" } }).values
       // Held to what `up` takes, so that a plan answers for the `up` with the same arguments.
       let tags: Record<string, string> | undefined
       try {
@@ -3037,6 +3099,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       }
       if (v.clone !== undefined && !isGitCloneMode(v.clone)) throw fail(`--clone is "full", "thin" or "blobless", not ${JSON.stringify(v.clone)}`)
       const clone: GitCloneMode | undefined = v.clone
+      const volumes = (v.volume ?? []).map((spec) => { try { return parseVolumeFlag(spec) } catch (cause) { throw fail(text(cause)) } })
+      const s3Mounts = (v["s3-mount"] ?? []).map((spec) => { try { return parseS3MountFlag(spec) } catch (cause) { throw fail(text(cause)) } })
       if (v.gpu !== undefined) {
         try { parseGpu(v.gpu) } catch (cause) { throw fail(text(cause)) }
       }
@@ -3057,6 +3121,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
           ...(v.repo?.length ? { repo: v.repo[0]! } : {}),
           ...(v.repo && v.repo.length > 1 ? { repos: v.repo.slice(1) } : {}),
           ...(clone ? { clone } : {}),
+          ...(v["image-id"] !== undefined ? { image: v["image-id"] } : {}),
+          ...(volumes.length ? { volumes } : {}),
+          ...(s3Mounts.length ? { s3Mounts } : {}),
           ...(v.gpu !== undefined ? { gpu: v.gpu } : {}),
           ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
           ...(idleMinutes !== undefined ? { idleMinutes } : {}),

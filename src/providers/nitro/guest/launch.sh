@@ -419,7 +419,7 @@ _sbx_claim_cleanup() {
   for f in disk-mode disk-gib hosts egress-ca.crt egress-ca.hash snapshot-url exit-id restore-compression snapshot-format restore.json restore-meta.json timeout-seconds; do
     rm -f "${NITRO_DIR}/${f}" 2>/dev/null || true
   done
-  rm -f "${SNAPSHOT_DIR}/token" "${SNAPSHOT_DIR}/direct-restore.json" \
+  rm -f "${SNAPSHOT_DIR}/token" "${SNAPSHOT_DIR}/direct-restore.json" "${SNAPSHOT_DIR}/dataset-mounts.json" \
     "${RUN_DIR}/sbx-claim-env.sh" "${RUN_DIR}/sbx-claim-env.json" "${RUN_DIR}/sbx-claim-command.json" "${RUN_DIR}/sbx-bundle-ready" 2>/dev/null || true
   rm -rf "${RUN_DIR}/sbx-bundle" "${RUN_DIR}/sbx-bundle-root" 2>/dev/null || true
   rmdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || true
@@ -825,6 +825,7 @@ _sbx_spawn_guest() {
 
 _sbx_cleanup_daemons() {
   [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true
+  _sbx_umount_datasets || true
   if [ -s "$LAZY_PIDS_FILE" ] || [ -s "$LAZY_DAEMON_PID_FILE" ]; then
     _sbx_umount_root || true
     _sbx_umount_lazy_mounts 0 >/dev/null 2>&1 || true
@@ -949,6 +950,7 @@ if [ -s "${NITRO_DIR}/restore.json" ] || { [ -s "${SNAPSHOT_DIR}/direct-restore.
   needs_sync_restore=1
 fi
 if [ "$needs_sync_restore" -eq 1 ] && [ -e "${RUN_DIR}/sbx-standby-premounted" ]; then
+  _sbx_umount_datasets || true
   _sbx_umount_root || die "could not unmount standby root before restore"
   rm -f "${RUN_DIR}/sbx-standby-premounted"
   rm -rf "$DISK/upper" "$DISK/work"
@@ -969,6 +971,7 @@ fi
 
 t_overlay=$(_sbx_now_ms)
 [ -e "${RUN_DIR}/sbx-standby-premounted" ] || _sbx_mount_root "$lowerdir" || die "could not layer the filesystem over the disk"
+_sbx_mount_datasets || die "could not mount .rafs datasets"
 _sbx_install_bundle || die "could not install guest bundle"
 _sbx_maybe_rewrite_boot_cmd "$@" && set -- bash /run/sbx/boot.sh
 

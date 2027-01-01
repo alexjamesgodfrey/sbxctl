@@ -201,7 +201,7 @@ const REFUSED = /may not use|not for this profile|lacks |this profile takes|is n
 const BARE = new Set(["profile add", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "profile rename", "profile rm", "team ls", "team add", "team change", "team rm", "team email add", "team email rm", "team merge", "team domain", "team settings", "team set", "team unset", "team history"])
 
 /** Commands the control plane runs for a client's own half, which are not in the table. */
-const INTERNAL = new Set(["_records", "_instance", "_provider"])
+const INTERNAL = new Set(["_records", "_instance", "_provider", "_image"])
 /** What a command of a client may not carry: where it runs is the request's to say. */
 const PROFILE_FLAG = /^(-p|--profile)(=|$)/
 

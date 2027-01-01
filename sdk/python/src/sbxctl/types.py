@@ -51,6 +51,23 @@ class WakeInfo:
 
 
 @dataclass(frozen=True)
+class BuiltImage:
+    image_id: str
+    provider: str
+    hash: str
+    cached: bool = False
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BuiltImage:
+        return cls(
+            image_id=str(data["imageId"]),
+            provider=str(data.get("provider", "")),
+            hash=str(data.get("hash", "")),
+            cached=bool(data.get("cached", False)),
+        )
+
+
+@dataclass(frozen=True)
 class SandboxResources:
     cpu: float
     memory_mib: int

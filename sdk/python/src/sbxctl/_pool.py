@@ -12,9 +12,10 @@ import time
 from collections import deque
 from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator, Mapping, Optional, Sequence
 
-from ._mounts import MountSpec, apply_mounts_async, apply_mounts_sync, normalize_mounts
+from ._image import Image
+from ._mounts import MountSpec, apply_mounts_async, apply_mounts_sync, normalize_mounts, partition_mounts
 from .errors import SbxPoolExhaustedError
-from .types import PoolStats
+from .types import BuiltImage, PoolStats
 
 if TYPE_CHECKING:
     from ._async_client import AsyncSandbox, AsyncSandboxInstance
@@ -65,6 +66,7 @@ class SandboxPool:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -103,6 +105,8 @@ class SandboxPool:
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.image = image
+        self._resolved_image: Optional[str] = image.image_id if isinstance(image, BuiltImage) else (image if isinstance(image, str) else None)
         self.reserve_key = reserve_key
         self.cpu = cpu
         self.memory = memory
@@ -151,6 +155,8 @@ class SandboxPool:
     def _boot_one(self, *, state: str) -> SandboxInstance:
         sb_name = _make_sandbox_name(self.prefix)
         up_fn = getattr(self._client, "_up_raw", self._client.up)
+        volumes, s3_mounts, upload_mounts = partition_mounts(self.mounts)
+        eff_image = self._resolved_image if self._resolved_image is not None else self.image
         box = up_fn(
             sb_name,
             profile=self.profile,
@@ -163,6 +169,9 @@ class SandboxPool:
             pair=False,
             open=False,
             **({"clone": self.clone} if self.clone is not None else {}),
+            **({"image": eff_image} if eff_image is not None else {}),
+            **({"volumes": volumes} if volumes else {}),
+            **({"s3_mounts": s3_mounts} if s3_mounts else {}),
             **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
             **({"cpu": self.cpu} if self.cpu is not None else {}),
             **({"memory": self.memory} if self.memory is not None else {}),
@@ -176,9 +185,9 @@ class SandboxPool:
             **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
             **({"ttl": self.ttl} if self.ttl is not None else {}),
         )
-        if self.mounts:
+        if upload_mounts:
             try:
-                apply_mounts_sync(box, self.mounts)
+                apply_mounts_sync(box, upload_mounts)
             except BaseException:
                 self._dispose_box(box, "rm")
                 raise
@@ -243,6 +252,10 @@ class SandboxPool:
             if self._started:
                 return self
             self._started = True
+
+        if isinstance(self.image, Image) and self._resolved_image is None:
+            built = self._client.build_image(self.image, profile=self.profile, provider=self.provider)
+            self._resolved_image = built.image_id
 
         adopted_awake: list[SandboxInstance] = []
         to_wake: list[SandboxInstance] = []
@@ -574,6 +587,7 @@ class AsyncSandboxPool:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        image: Optional[Image | BuiltImage | str] = None,
         reserve_key: Optional[str] = None,
         cpu: Optional[float | int | str] = None,
         memory: Optional[int | str] = None,
@@ -612,6 +626,8 @@ class AsyncSandboxPool:
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.image = image
+        self._resolved_image: Optional[str] = image.image_id if isinstance(image, BuiltImage) else (image if isinstance(image, str) else None)
         self.reserve_key = reserve_key
         self.cpu = cpu
         self.memory = memory
@@ -664,6 +680,8 @@ class AsyncSandboxPool:
         sb_name = _make_sandbox_name(self.prefix)
         async with self._sem:
             up_fn = getattr(self._client, "_up_raw", self._client.up)
+            volumes, s3_mounts, upload_mounts = partition_mounts(self.mounts)
+            eff_image = self._resolved_image if self._resolved_image is not None else self.image
             box = await up_fn(
                 sb_name,
                 profile=self.profile,
@@ -676,6 +694,9 @@ class AsyncSandboxPool:
                 pair=False,
                 open=False,
                 **({"clone": self.clone} if self.clone is not None else {}),
+                **({"image": eff_image} if eff_image is not None else {}),
+                **({"volumes": volumes} if volumes else {}),
+                **({"s3_mounts": s3_mounts} if s3_mounts else {}),
                 **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
                 **({"cpu": self.cpu} if self.cpu is not None else {}),
                 **({"memory": self.memory} if self.memory is not None else {}),
@@ -689,9 +710,9 @@ class AsyncSandboxPool:
                 **({"no_snapshot": self.no_snapshot} if self.no_snapshot is not None else {}),
                 **({"ttl": self.ttl} if self.ttl is not None else {}),
             )
-            if self.mounts:
+            if upload_mounts:
                 try:
-                    await apply_mounts_async(box, self.mounts)
+                    await apply_mounts_async(box, upload_mounts)
                 except BaseException:
                     await self._dispose_box(box, "rm")
                     raise
@@ -751,6 +772,10 @@ class AsyncSandboxPool:
             if self._started:
                 return self
             self._started = True
+
+        if isinstance(self.image, Image) and self._resolved_image is None:
+            built = await self._client.build_image(self.image, profile=self.profile, provider=self.provider)
+            self._resolved_image = built.image_id
 
         adopted_awake: list[AsyncSandboxInstance] = []
         to_wake: list[AsyncSandboxInstance] = []

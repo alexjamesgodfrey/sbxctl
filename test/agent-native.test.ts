@@ -52,7 +52,7 @@ describe("the command table", () => {
     }
     // Not for people: the ssh plugin's own, one the CLI runs on itself, and what a control plane
     // and the machines that use a profile through one ask of each other (control/server.ts).
-    for (const internal of ["ssh-proxy", "ssh-forward", "_export-secret", "help", "_records", "_instance", "_provider", "_connect", "_secret"]) handled.delete(internal)
+    for (const internal of ["ssh-proxy", "ssh-forward", "_export-secret", "help", "_records", "_instance", "_provider", "_image", "_connect", "_secret"]) handled.delete(internal)
     const listed = new Set(COMMANDS.map((c) => c.name.split(" ")[0]!))
     expect([...handled].sort()).toEqual([...listed].sort())
   })

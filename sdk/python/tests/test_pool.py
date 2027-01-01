@@ -446,6 +446,49 @@ class PoolTests(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_pool_builds_image_once_and_partitions_creation_mounts(self) -> None:
+        from sbxctl import BuiltImage, Image
+
+        built_calls: list[Image] = []
+        up_calls: list[dict[str, object]] = []
+        sync_client = _MemoryClient(boot_delay=0.005)
+        orig_up = sync_client.up
+
+        def fake_build_image(img: Image, *, profile=None, provider=None) -> BuiltImage:
+            built_calls.append(img)
+            return BuiltImage(image_id="im-pooled-1", provider="modal", hash="h1", cached=False)
+
+        def recording_up(name: str, **kwargs):
+            up_calls.append({"name": name, **kwargs})
+            return orig_up(name, **{k: v for k, v in kwargs.items() if k not in ("image", "volumes", "s3_mounts")})
+
+        sync_client.build_image = fake_build_image  # type: ignore[attr-defined]
+        sync_client.up = recording_up  # type: ignore[method-assign]
+
+        img = Image.from_registry("python:3.12-slim").apt_install("jq")
+        with SandboxPool(
+            sync_client,  # type: ignore[arg-type]
+            size=3,
+            image=img,
+            mounts=[
+                Mount.from_volume("weights", "/mnt/weights", read_only=True),
+                Mount.from_s3("s3://acme-data/ds.rafs", "/mnt/ds", read_only=True),
+                Mount.from_text("cfg", "/work/cfg"),
+            ],
+            on_exit="rm",
+        ) as pool:
+            self.assertEqual(pool.stats().ready, 3)
+
+        # Built ONCE for all 3 pool workers
+        self.assertEqual(len(built_calls), 1)
+        self.assertEqual(len(up_calls), 3)
+        for call in up_calls:
+            self.assertEqual(call["image"], "im-pooled-1")
+            self.assertEqual(call["volumes"], [{"name": "weights", "mountPath": "/mnt/weights", "readOnly": True}])
+            self.assertEqual(call["s3_mounts"], [{"bucket": "acme-data", "mountPath": "/mnt/ds", "readOnly": True, "prefix": "ds.rafs", "key": "ds.rafs"}])
+        # Only the upload mount (not volume/s3) is applied post-boot
+        self.assertEqual(len(sync_client.mount_ops), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

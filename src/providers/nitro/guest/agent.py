@@ -743,7 +743,11 @@ def stage_claim_payload(payload: dict, run_dir: str) -> tuple[dict[str, object],
         ("restore-meta.json", str(payload.get("restoreMetaJson") or "")),
         ("timeout-seconds", str(payload.get("timeoutSeconds") if payload.get("timeoutSeconds") is not None else 0)),
     ]
-    snap_fields = [("token", str(payload.get("token") or "")), ("direct-restore.json", str(payload.get("directRestoreJson") or ""))]
+    snap_fields = [
+        ("token", str(payload.get("token") or "")),
+        ("direct-restore.json", str(payload.get("directRestoreJson") or "")),
+        ("dataset-mounts.json", str(payload.get("datasetMountsJson") or "")),
+    ]
     cached_env, env_sh = _build_env_artifacts(payload.get("env"), strict=False)
     cmd = payload.get("command") or []
     cmd = cmd if isinstance(cmd, list) else []

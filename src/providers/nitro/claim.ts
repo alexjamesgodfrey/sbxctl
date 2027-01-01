@@ -177,6 +177,7 @@ export const buildClaimPayload = (opts: {
   readonly timeoutSeconds: number
   readonly token: string
   readonly directRestoreJson: string
+  readonly datasetMountsJson?: string
   readonly snapshotFormat?: string
   readonly bundleB64?: string
   readonly env: Readonly<Record<string, string>>
@@ -195,6 +196,7 @@ export const buildClaimPayload = (opts: {
   timeoutSeconds: opts.timeoutSeconds,
   token: opts.token,
   directRestoreJson: opts.directRestoreJson,
+  ...(opts.datasetMountsJson ? { datasetMountsJson: opts.datasetMountsJson } : {}),
   ...(opts.snapshotFormat && opts.snapshotFormat !== "auto" ? { snapshotFormat: opts.snapshotFormat } : {}),
   ...(opts.bundleB64 ? { bundleB64: opts.bundleB64 } : {}),
   env: opts.env,
@@ -221,6 +223,7 @@ export const assembleClaimPayload = (opts: {
   readonly timeoutSeconds: number
   readonly token: string
   readonly directRestoreJson: string
+  readonly datasetMountsJson?: string
   readonly snapshotFormat?: string
   readonly bundleB64?: string
   readonly env: Readonly<Record<string, string>>
@@ -237,6 +240,7 @@ export const assembleClaimPayload = (opts: {
     timeoutSeconds: opts.timeoutSeconds,
     token: opts.token,
     directRestoreJson: opts.directRestoreJson,
+    ...(opts.datasetMountsJson ? { datasetMountsJson: opts.datasetMountsJson } : {}),
     ...(opts.snapshotFormat ? { snapshotFormat: opts.snapshotFormat } : {}),
     ...(opts.bundleB64 ? { bundleB64: opts.bundleB64 } : {}),
     env: opts.env,

@@ -125,18 +125,18 @@ WORDS` more about it.
 
 | sandboxes | |
 | --- | --- |
-| `sbx up NAME --no-open` | create it, or wake it (`--repo R`..., `--branch B`, `--tag KEY=VALUE`..., `--wait-setup`) |
-| `sbx sleep NAME`; `sbx rm NAME...` | snapshot and stop it; delete it for good: ask first (rule 5) |
-| `sbx ls`; `sbx inspect NAME`; `sbx activity NAME` | all of them; what runs in one; what is in use in it, and when it sleeps |
-| `sbx run NAME [--cwd DIR] -- COMMAND` | run a command in it, as root |
-| `sbx logs NAME`, `sbx url NAME`, `sbx plan NAME` | its logs; where it is reached; what it would be made of (creates nothing) |
-| `sbx repos NAME`, `sbx tag NAME` | its repos next to the main one; notes on it: read, add, take away. Wakes nothing |
-| `sbx snapshot NAME`, `sbx restore NAME`, `sbx resize NAME` | snapshot it while it runs; roll it back; change its CPU or memory |
-| `sbx spawn PARENT`, `sbx children PARENT` | a child sandbox of one; its children |
-| `sbx setup NAME`, `sbx welcome run NAME` | run its setup scripts, or its welcome script, again |
-| `sbx preview [BRANCH]`, `sbx preview ls`, `sbx preview rm NAME` | a sandbox for one branch, to look at the app |
-| `sbx wake NAME --cron "..."`, `sbx wake` | when it wakes by itself (`sbx skill show schedules`) |
-| `sbx webhook add NAME`, `sbx webhook change`, `sbx webhook rm`, `sbx webhook ls`, `sbx webhook test`, `sbx webhook deliveries` | wake it by a service's request (`sbx skill show webhooks`) |
+| `sbx up NAME --no-open` | create or wake (`--repo R`..., `--branch B`, `--tag K=V`..., `--wait-setup`) |
+| `sbx sleep NAME`; `sbx rm NAME...` | stop/snapshot; delete: ask first (rule 5) |
+| `sbx ls`; `sbx inspect NAME`; `sbx activity NAME` | list; running state; use & idle sleep |
+| `sbx run NAME [--cwd DIR] -- COMMAND` | run command as root |
+| `sbx logs NAME`, `sbx url NAME`, `sbx plan NAME` | logs; URLs; dry-run spec |
+| `sbx repos NAME`, `sbx tag NAME` | extra repos; tags (wakes nothing) |
+| `sbx snapshot NAME`, `sbx restore NAME`, `sbx resize NAME` | snapshot; roll back; resize CPU/mem/GPU |
+| `sbx spawn PARENT`, `sbx children PARENT` | child sandbox; its children |
+| `sbx setup NAME`, `sbx welcome run NAME`, `sbx dataset push` | re-run setup/welcome; push dataset |
+| `sbx preview [BRANCH]`, `sbx preview ls`, `sbx preview rm NAME` | branch preview sandboxes |
+| `sbx wake NAME --cron "..."`, `sbx wake` | scheduled wakes (`sbx skill show schedules`) |
+| `sbx webhook add NAME`, `sbx webhook change`, `sbx webhook rm`, `sbx webhook ls`, `sbx webhook test`, `sbx webhook deliveries` | wake by service request (`sbx skill show webhooks`) |
 | `sbx pair NAME`, `sbx t3-link` | put it in the person's apps, link T3 Codes: only when they ask |
 
 | profiles and configuration | |

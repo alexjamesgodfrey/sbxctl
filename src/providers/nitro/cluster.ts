@@ -8,7 +8,7 @@ import { join } from "node:path"
 import { awsStateDir } from "../../core/aws-sigv4.ts"
 import { validateExecEnv, validateExecUser, wrapExecArgv } from "../../core/exec.ts"
 import { STATE_DIR } from "../../core/host.ts"
-import type { ExecResult, ImageSpec } from "../../core/plugin.ts"
+import type { ExecResult, ImageSpec, S3MountSpec } from "../../core/plugin.ts"
 import { NameInUse, validateReserveKey, type CreateRequest, type ExitSnapshot, type FileReadStreamOptions, type FileWriteOptions, type FileWriteStream, type PrepareRequest } from "../../core/provider.ts"
 import { served, servedAdmin } from "../../core/served.ts"
 import { me } from "../../core/shared.ts"
@@ -184,6 +184,22 @@ const podToRuntimeMeta = (podName: string, boot: string, found: KubeObject): Pod
     ...(hasCustomSidecars ? { hasCustomSidecars: true } : {}),
     ...(nfsAbi ? { nfsAbi } : {}),
   }
+}
+
+/** Resolve a Nitro `.rafs` object key for an `S3MountSpec`, returning null when none exists. */
+export const resolveNitroRafsKey = async (
+  mount: S3MountSpec,
+  hasObject: (bucket: string, key: string) => Promise<boolean>,
+): Promise<string | null> => {
+  if (mount.format === "raw") return null
+  if (mount.key) return mount.key
+  const prefix = (mount.prefix ?? "").replace(/^\/+|\/+$/g, "")
+  if (prefix.endsWith(".rafs")) return prefix
+  const candidates = prefix ? [`${prefix}/dataset.rafs`, `${prefix}.rafs`] : ["dataset.rafs"]
+  for (const key of candidates) {
+    if (await hasObject(mount.bucket, key)) return key
+  }
+  return null
 }
 
 export const createCluster = (config: NitroConfig, aws: AwsServices, images: ImageBuilder, transport: NitroTransport) => {
@@ -1524,6 +1540,64 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       if (sched) for (const candName of victims) sched.releaseStandbyLease(clusterKey, candName, pod)
     }
 
+    const resolveDatasetMountsJson = async (s3Mounts: ReadonlyArray<S3MountSpec> | undefined, lifetimeSeconds: number): Promise<string> => {
+      if (!s3Mounts?.length) return ""
+      if (!aws.hasS3Object || !aws.presignS3Get) {
+        throw fail("nitro .rafs dataset mounts require S3 HeadObject and presign support on this cluster")
+      }
+      if (!blobCacheInfo && allowOnly) {
+        throw fail(
+          "nitro .rafs dataset mounts with --block-network require the cluster blob-cache service (none found); omit --block-network or configure blob-cache",
+        )
+      }
+      const entries: Array<{ part: string; mount: string; target: string; cache_dir: string; url: string; fallback_url?: string }> = []
+      const urlTtl = Math.max(3600, lifetimeSeconds)
+      for (let i = 0; i < s3Mounts.length; i++) {
+        const m = s3Mounts[i]!
+        if (!m.readOnly) {
+          throw fail(`nitro .rafs dataset mounts are read-only (got readOnly=false for s3://${m.bucket}/${m.key ?? m.prefix ?? ""})`)
+        }
+        const rafsKey = await resolveNitroRafsKey(m, aws.hasS3Object)
+        if (!rafsKey) {
+          const targetUri = `s3://${m.bucket}${m.prefix ? `/${m.prefix}` : ""}`
+          throw fail(
+            `nitro S3 mounts require a .rafs image (none found for ${targetUri}): push one with \`sbx dataset push LOCAL_DIR ${targetUri} --format rafs\` or use --provider modal`,
+          )
+        }
+        const s3Url = await aws.presignS3Get(m.bucket, rafsKey, urlTtl)
+        if (!s3Url) {
+          throw fail(`could not presign s3://${m.bucket}/${rafsKey} for nitro .rafs mount; ensure direct AWS HTTP credentials are available`)
+        }
+        let mountUrl = s3Url
+        let fallbackUrl: string | undefined
+        if (blobCacheInfo) {
+          const cacheKey = `datasets/${m.bucket}/${rafsKey.replace(/^\/+/, "")}`
+          const getUrl = signBlobCacheUrl(blobCacheInfo, "GET", cacheKey, urlTtl)
+          const warmUrl = signBlobCacheUrl(blobCacheInfo, "WARM", cacheKey, urlTtl, s3Url)
+          const warmParsed = new URL(warmUrl)
+          const originExp = warmParsed.searchParams.get("exp") ?? ""
+          const originSig = warmParsed.searchParams.get("sig") ?? ""
+          mountUrl = `${getUrl}&origin=${encodeURIComponent(s3Url)}&origin_exp=${originExp}&origin_sig=${originSig}`
+          if (!allowOnly) fallbackUrl = s3Url
+          void fetch(warmUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ url: s3Url }),
+          }).catch(() => {})
+        }
+        entries.push({
+          part: `ds${i}`,
+          mount: `/run/sbx-lazy/ds${i}`,
+          target: m.mountPath,
+          cache_dir: `/tmp/sbx-ds-cache/ds${i}`,
+          url: mountUrl,
+          ...(fallbackUrl ? { fallback_url: fallbackUrl } : {}),
+        })
+      }
+      return JSON.stringify(entries)
+    }
+    const datasetMountsJson = await resolveDatasetMountsJson(spec.s3Mounts, lifetime)
+
     const placeholderAkid = flags.useSharedNodeProxy && edgeSidecar ? randomPlaceholderAkid() : undefined
     const effectiveEnv: Record<string, string> = placeholderAkid
       ? { ...spec.env, ...(spec.env.AWS_ACCESS_KEY_ID ? { AWS_ACCESS_KEY_ID: placeholderAkid } : {}) }
@@ -1715,6 +1789,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           timeoutSeconds: request.timeoutSeconds,
           token: snapToken,
           directRestoreJson: stagedDirectRestoreJson,
+          ...(datasetMountsJson ? { datasetMountsJson } : {}),
           ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}),
           ...(bundleB64 ? { bundleB64 } : {}),
           env: effectiveEnv,
@@ -1930,7 +2005,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         settled(holdNodeHasHeadroom || !releaseHoldP ? createPod(coldPod, true) : releaseHoldP.then(() => createPod(coldPod, true))),
         Promise.all(companionServices.map((svc) => k8s.createOrApply(svc))),
         customObjs.some((o) => o.kind === "Pod") ? k8s.createOrApply(fence(pod, allowOnly)) : Promise.resolve(null),
-        allowOnly ? k8s.createOrApply(egressOnlyPolicy(pod, spec.outbound?.allow ?? [])) : Promise.resolve(null),
+        allowOnly
+          ? k8s.createOrApply(
+              egressOnlyPolicy(
+                pod,
+                spec.outbound?.allow ?? [],
+                blobCacheInfo ? { blobCacheNamespace: sharedProxyInfo.systemNamespace ?? systemNs } : undefined,
+              ),
+            )
+          : Promise.resolve(null),
         Promise.all([...secretPromises.values()]),
         ...(holdNodeHasHeadroom && releaseHoldP ? [releaseHoldP] : []),
       ])
@@ -2008,6 +2091,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         diskMode, diskGib: config.diskGiB, exitId, restoreCompression: restore?.compression ?? "",
         restoreJson: restoreParts.restoreJson, restoreMetaJson: restoreParts.restoreMetaJson, timeoutSeconds: request.timeoutSeconds,
         token: snapToken, directRestoreJson: coldDirectRestoreJson,
+        ...(datasetMountsJson ? { datasetMountsJson } : {}),
         ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}), ...(bundleB64 ? { bundleB64 } : {}),
         env: claimEnv, command: request.command,
       })

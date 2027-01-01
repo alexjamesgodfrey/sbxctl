@@ -20,15 +20,23 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class Mount:
-    """Declarative upload/mount entry applied to a sandbox or pool."""
+    """Declarative upload or creation-time mount entry applied to a sandbox or pool."""
 
-    kind: Literal["dir", "file", "bytes"]
+    kind: Literal["dir", "file", "bytes", "volume", "s3"]
     remote_path: str
     local_path: Optional[Path] = None
     data: Optional[bytes] = None
     exclude: tuple[str, ...] = ()
     mode: Optional[str] = None
     clean: bool = False
+    name: Optional[str] = None
+    sub_path: Optional[str] = None
+    read_only: bool = True
+    bucket: Optional[str] = None
+    prefix: Optional[str] = None
+    key: Optional[str] = None
+    secret: Optional[str] = None
+    format: Optional[Literal["auto", "rafs", "raw"]] = None
 
     @classmethod
     def from_local_dir(
@@ -116,6 +124,101 @@ class Mount:
         mode: Optional[str] = None,
     ) -> Mount:
         return cls.from_bytes(text.encode(encoding), remote_path, mode=mode)
+
+    @classmethod
+    def from_volume(
+        cls,
+        name: str,
+        remote_path: str,
+        *,
+        read_only: bool = True,
+        sub_path: Optional[str] = None,
+    ) -> Mount:
+        cleaned = name.strip()
+        if not cleaned:
+            raise ValueError("volume name must not be empty")
+        if not remote_path or not remote_path.startswith("/"):
+            raise ValueError(f"volume remote_path must be absolute, got {remote_path!r}")
+        return cls(
+            kind="volume",
+            name=cleaned,
+            remote_path=remote_path,
+            read_only=bool(read_only),
+            sub_path=sub_path,
+        )
+
+    @classmethod
+    def from_s3(
+        cls,
+        uri: str,
+        remote_path: str,
+        *,
+        read_only: bool = True,
+        secret: Optional[str] = None,
+        format: Optional[Literal["auto", "rafs", "raw"]] = None,
+    ) -> Mount:
+        cleaned = uri.strip()
+        if not cleaned.startswith("s3://"):
+            raise ValueError(f"S3 mount URI must start with s3://, got {uri!r}")
+        if not remote_path or not remote_path.startswith("/"):
+            raise ValueError(f"S3 mount remote_path must be absolute, got {remote_path!r}")
+        rest = cleaned[len("s3://") :]
+        slash = rest.find("/")
+        bucket = (rest if slash < 0 else rest[:slash]).strip()
+        path = "" if slash < 0 else rest[slash + 1 :].lstrip("/")
+        if not bucket:
+            raise ValueError(f"S3 mount URI missing bucket name: {uri!r}")
+        key = path if path.endswith(".rafs") else None
+        prefix = path.rstrip("/") if path else None
+        return cls(
+            kind="s3",
+            remote_path=remote_path,
+            bucket=bucket,
+            prefix=prefix or None,
+            key=key,
+            read_only=bool(read_only),
+            secret=secret,
+            format=format,
+        )
+
+
+def partition_mounts(
+    mounts: Sequence[Mount],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], tuple[Mount, ...]]:
+    """Split `mounts` into `(volume_specs, s3_specs, upload_mounts)`."""
+    volumes: list[dict[str, Any]] = []
+    s3_mounts: list[dict[str, Any]] = []
+    uploads: list[Mount] = []
+    for m in mounts:
+        if m.kind == "volume":
+            assert m.name is not None
+            entry: dict[str, Any] = {
+                "name": m.name,
+                "mountPath": m.remote_path,
+                "readOnly": m.read_only,
+            }
+            if m.sub_path is not None:
+                entry["subPath"] = m.sub_path
+            volumes.append(entry)
+        elif m.kind == "s3":
+            assert m.bucket is not None
+            s3_entry: dict[str, Any] = {
+                "bucket": m.bucket,
+                "mountPath": m.remote_path,
+                "readOnly": m.read_only,
+            }
+            if m.prefix is not None:
+                s3_entry["prefix"] = m.prefix
+            if m.key is not None:
+                s3_entry["key"] = m.key
+            if m.secret is not None:
+                s3_entry["secret"] = m.secret
+            if m.format is not None:
+                s3_entry["format"] = m.format
+            s3_mounts.append(s3_entry)
+        else:
+            uploads.append(m)
+    return volumes, s3_mounts, tuple(uploads)
 
 
 MountSpec = Mount | tuple[str | Path, str]
