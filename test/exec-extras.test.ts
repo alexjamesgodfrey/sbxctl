@@ -19,14 +19,21 @@ describe("exec extras wrapper and validation", () => {
     const dashArgv = wrapExecArgv(["-cmd"], { env: { FOO: "1" } })
     expect(dashArgv.slice(0, 3)).toEqual(["python3", "-I", "-c"])
 
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0
+    const targetUser = isRoot ? "65534:65534" : `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`
     const userArgv = wrapExecArgv(["bash", "-c", 'printf "%s:%s:%s" "$FOO" "$HOME" "${USER:-none}"'], {
-      user: "65534:65534",
+      user: targetUser,
       env: { FOO: "ok", PATH: "/nonexistent" },
     })
     expect(userArgv.slice(0, 3)).toEqual(["python3", "-I", "-c"])
     const done = Bun.spawnSync(userArgv)
-    expect(done.exitCode).toBe(0)
+    expect(done.exitCode, done.stderr.toString()).toBe(0)
     expect(done.stdout.toString().startsWith("ok:")).toBe(true)
+    if (!isRoot) {
+      const denied = Bun.spawnSync(wrapExecArgv(["bash", "-c", "echo hi"], { user: "65534:65534" }))
+      expect(denied.exitCode).toBe(126)
+      expect(denied.stderr.toString()).toContain("cannot switch to user")
+    }
   })
 
   test("validateExecUser rejects leading dashes", () => {
