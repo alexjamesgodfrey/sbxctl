@@ -182,6 +182,31 @@ describe("per-sandbox overrides", () => {
       expect(pSub.spec.outbound).toEqual({ only: true, allow: ["sub.example.com", "pypi.org"] })
 
       await expect(run(eRestr.plan("p-wide", { egressAllow: ["evil.org"] }))).rejects.toThrow(/cannot widen/)
+
+      // Header-injection rules are stripped on blockNetwork and filtered on egressAllow; CIDR tightening works
+      const hdrPlugin: SandboxPlugin = {
+        id: "hdr",
+        kind: "core",
+        sandbox: () => ({
+          egress: [
+            { domain: "api.github.com", headers: { Authorization: "Bearer x" } },
+            { domain: "api.example.com", headers: { Authorization: "Bearer y" } },
+          ],
+          outbound: { only: true, allow: ["10.0.0.0/8", "2001:db8::/32"] },
+        }),
+      }
+      const hdrProfile = mkProfile("hdr", provider, dir, { plugins: [sleep(), hdrPlugin] })
+      const eHdr = await run(makeEngine(hdrProfile, store).pipe(Effect.provide(provider.layer)))
+
+      const pBlockHdr = await run(eHdr.plan("p-block-hdr", { blockNetwork: true }))
+      expect(pBlockHdr.spec.egress).toEqual([])
+      expect(pBlockHdr.spec.outbound).toEqual({ only: true, allow: [] })
+
+      const pAllowHdr = await run(eHdr.plan("p-allow-hdr", { egressAllow: ["api.example.com", "10.1.0.0/16", "2001:db8:1::/48"] }))
+      expect(pAllowHdr.spec.egress.map((r) => r.domain)).toEqual(["api.example.com"])
+      expect(pAllowHdr.spec.outbound).toEqual({ only: true, allow: ["api.example.com", "10.1.0.0/16", "2001:db8:1::/48"] })
+
+      await expect(run(eHdr.plan("p-cidr-wide", { egressAllow: ["10.0.0.0/7"] }))).rejects.toThrow(/cannot widen/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

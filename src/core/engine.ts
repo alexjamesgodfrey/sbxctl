@@ -622,10 +622,54 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       return out
     }
 
+    const parseCidr = (raw: string): { readonly family: 4 | 6; readonly network: bigint; readonly prefixLen: number } | null => {
+      const slash = raw.indexOf("/")
+      if (slash <= 0) return null
+      const ip = raw.slice(0, slash)
+      const prefixStr = raw.slice(slash + 1)
+      if (!/^\d+$/.test(prefixStr)) return null
+      const prefixLen = Number(prefixStr)
+      if (!ip.includes(":")) {
+        const octets = ip.split(".")
+        if (octets.length !== 4 || prefixLen < 0 || prefixLen > 32) return null
+        let val = 0n
+        for (const o of octets) {
+          if (!/^\d+$/.test(o)) return null
+          const n = Number(o)
+          if (n < 0 || n > 255) return null
+          val = (val << 8n) | BigInt(n)
+        }
+        return { family: 4, network: val, prefixLen }
+      }
+      if (prefixLen < 0 || prefixLen > 128) return null
+      const halves = ip.split("::")
+      if (halves.length > 2) return null
+      const left = halves[0] ? halves[0].split(":").filter(Boolean) : []
+      const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : []
+      const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0
+      if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null
+      const groups = [...left, ...Array<string>(missing).fill("0"), ...right]
+      if (groups.length !== 8) return null
+      let val = 0n
+      for (const g of groups) {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null
+        val = (val << 16n) | BigInt(parseInt(g, 16))
+      }
+      return { family: 6, network: val, prefixLen }
+    }
+
     const outboundCovers = (allowedEntry: string, candidate: string): boolean => {
       const a = allowedEntry.toLowerCase()
       const c = candidate.toLowerCase()
       if (a === c) return true
+      const aCidr = parseCidr(a)
+      const cCidr = parseCidr(c)
+      if (aCidr && cCidr && aCidr.family === cCidr.family) {
+        if (cCidr.prefixLen < aCidr.prefixLen) return false
+        const width = aCidr.family === 4 ? 32n : 128n
+        const shift = width - BigInt(aCidr.prefixLen)
+        return (aCidr.network >> shift) === (cCidr.network >> shift)
+      }
       if (a.startsWith("*.")) {
         const suffix = a.slice(1) // ".example.com"
         if (c.startsWith("*.")) return c.slice(2).endsWith(suffix)
@@ -690,6 +734,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         let gpuOverride: string | null | undefined
         if (opts.gpu !== undefined) {
+          if (isLocked("sandbox.gpu", lockedRules)) {
+            return yield* fail(`profile ${profile.name} locks sandbox.gpu; per-sandbox --gpu is not allowed`)
+          }
           const parsed = yield* Effect.try({ try: () => parseGpu(opts.gpu!), catch: asSbx("gpu") })
           gpuOverride = parsed ? formatGpu(parsed)! : null
         }
@@ -1017,7 +1064,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             if (egressOverride.allow && egressOverride.allow.length > 0) {
               return yield* fail(`sandbox ${sandbox.name} cannot combine block_network with non-empty egress allow list`)
             }
-            spec = { ...spec, outbound: { only: true, allow: [] } }
+            spec = { ...spec, egress: [], outbound: { only: true, allow: [] } }
           } else if (egressOverride.allow !== undefined) {
             const normalized = yield* Effect.try({ try: () => normalizeEgressList(egressOverride.allow!), catch: asSbx("egress-allow") })
             if (spec.outbound?.only) {
@@ -1030,7 +1077,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 }
               }
             }
-            spec = { ...spec, outbound: { only: true, allow: normalized } }
+            spec = {
+              ...spec,
+              egress: spec.egress.filter((r) => normalized.some((entry) => outboundCovers(entry, r.domain))),
+              outbound: { only: true, allow: normalized },
+            }
           }
         }
         if (spec.outbound && !provider.capabilities.has("egress.allowlist")) {
@@ -2981,6 +3032,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         const parsedCpu = options.cpu !== undefined ? yield* Effect.try({ try: () => parseCpu(options.cpu!), catch: asSbx("cpu") }) : undefined
         const parsedMem = options.memoryMiB !== undefined ? yield* Effect.try({ try: () => parseMemoryMiB(options.memoryMiB!), catch: asSbx("memory") }) : undefined
+        if (options.gpu !== undefined && isLocked("sandbox.gpu", lockedRules)) {
+          return yield* fail(`profile ${profile.name} locks sandbox.gpu; resizing GPU is not allowed`)
+        }
         const parsedGpuOpt = options.gpu !== undefined ? yield* Effect.try({ try: () => parseGpu(options.gpu!), catch: asSbx("gpu") }) : undefined
         const gpuOverride: string | null | undefined =
           options.gpu !== undefined ? (parsedGpuOpt ? formatGpu(parsedGpuOpt)! : null) : undefined

@@ -647,7 +647,6 @@ export interface SandboxInfo {
   /** true: an unattended background wake (`sbx wake --due`), where no caller is connecting from this machine. */
   readonly unattended?: boolean
   /** true: this boot was asked not to run the profile's start command (`sbx up NAME --no-start`). */
-  /** true: this boot was asked not to run the profile's start command (`sbx up NAME --no-start`). */
   readonly skipStart?: boolean
   /** Per-sandbox idle timeout override in minutes (`0` disables idle sleep). */
   readonly idleMinutes?: number

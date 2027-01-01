@@ -134,6 +134,14 @@ describe("GPU allocation", () => {
       const eNoGpu = await run(makeEngine(noGpuProfile, noGpuStore).pipe(Effect.provide(noGpuProvider.layer)))
       await expect(run(eNoGpu.up("g4", { gpu: "T4", open: false }))).rejects.toThrow(/does not support GPUs/)
       await expect(run(eNoGpu.plan("g4", { gpu: "T4" }))).rejects.toThrow(/does not support GPUs/)
+
+      // Locked sandbox.gpu blocks overrides on both up and resize
+      const lockedProfile: ProfileConfig = { ...profile, name: "gpulock", locked: ["sandbox.gpu"] }
+      const lockedStore = new Store(":memory:")
+      const eLocked = await run(makeEngine(lockedProfile, lockedStore).pipe(Effect.provide(provider.layer)))
+      await expect(run(eLocked.up("gl1", { gpu: "H100:8", open: false }))).rejects.toThrow(/locks sandbox\.gpu/)
+      await run(eLocked.up("gl2", { open: false }))
+      await expect(run(eLocked.resize("gl2", { gpu: "H100:8", open: false }))).rejects.toThrow(/locks sandbox\.gpu/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
