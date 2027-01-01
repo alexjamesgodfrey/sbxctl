@@ -4,10 +4,39 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Optional
 
 from .errors import SbxBinaryNotFoundError
+
+
+def is_in_sandbox() -> bool:
+    """Return True when running inside an sbx sandbox guest environment."""
+    return Path("/run/sbx/config.json").is_file() or Path("/run/sbx/guest.json").is_file()
+
+
+def _is_guest_cli(exe: str) -> bool:
+    """Detect the stripped-down in-sandbox guest `sbx` CLI (which lacks `bridge`)."""
+    p = Path(exe)
+    if not p.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [exe, "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+        )
+        out = (proc.stdout + proc.stderr).decode("utf-8", errors="replace")
+        if "sbx (inside a sandbox)" in out:
+            return True
+        if is_in_sandbox() and "bridge" not in out:
+            return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return False
 
 
 def _is_executable(path: Path) -> bool:
@@ -68,6 +97,12 @@ def resolve_bridge_command(binary: Optional[str | Path] = None) -> list[str]:
     for name in ("sbx", "sbxctl"):
         on_path = shutil.which(name)
         if on_path:
+            if _is_guest_cli(on_path):
+                raise SbxBinaryNotFoundError(
+                    f"{on_path} is the in-sandbox guest `sbx` CLI (it has no `bridge` subcommand). "
+                    "Pass `control_url=...` (or set `SBX_CONTROL_URL`) to connect over HTTP, "
+                    "or set `SBX_BIN` / `binary=` to a full `sbx` CLI binary."
+                )
             return [on_path, "bridge", "--stdio"]
 
     bun = shutil.which("bun")

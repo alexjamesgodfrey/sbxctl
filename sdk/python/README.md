@@ -1,8 +1,8 @@
 # sbxctl for Python
 
-A Python 3.10+ SDK for managing `sbxctl` sandboxes, warm pools, AWS Nitro capacity reservations, snapshots, directory sync, and Modal-style remote Python functions (`Sandbox`, `SandboxInstance`, `AsyncSandbox`, `AsyncSandboxInstance`), with zero third-party runtime dependencies.
+A Python 3.10+ SDK for managing `sbxctl` sandboxes, warm pools, AWS Nitro capacity reservations, custom images, volume/S3 mounts, snapshots, directory sync, and Modal-style remote Python functions (`Sandbox`, `SandboxInstance`, `AsyncSandbox`, `AsyncSandboxInstance`), using `httpx>=0.27` for control-plane HTTP transport.
 
-Under the hood, `Sandbox` and `AsyncSandbox` talk to a persistent `sbx bridge --stdio` subprocess over JSON-RPC 2.0 (started lazily on first use), so all providers, plugins, `sbxctl.config.ts`, secrets, and egress rules behave the same as the CLI without per-call startup overhead.
+Under the hood, `Sandbox` and `AsyncSandbox` talk either to a persistent `sbx bridge --stdio` subprocess over JSON-RPC 2.0 (for local/direct profiles) or directly to a control plane over HTTP (`control_url=...` / `SBX_CONTROL_URL` / `/run/sbx/config.json`) via `httpx`, so all providers, plugins, `sbxctl.config.ts`, secrets, and egress rules behave the same as the CLI.
 
 ## Install
 
@@ -18,7 +18,25 @@ Or install a platform wheel that bundles the compiled `sbx` binary:
 pip install sbxctl-<version>-py3-none-<platform>.whl
 ```
 
-If needed, set `SBX_BIN=/path/to/sbx` (or pass `binary="/path/to/sbx"`).
+If needed, set `SBX_BIN=/path/to/sbx` (or pass `binary="/path/to/sbx"`). When running against a remote control plane (including from inside a sandbox where the guest `sbx` CLI has no `bridge` subcommand), pass `control_url="https://..."` and optional `token="..."` (or set `SBX_CONTROL_URL` and `SBX_TOKEN`).
+
+### Custom images and mounts
+
+```python
+from sbxctl import Image, Mount, Sandbox
+
+img = Image.from_registry("python:3.12-slim").apt_install("git").pip_install("numpy")
+
+with Sandbox(profile="work") as sbx:
+    built = sbx.build_image(img)  # content-addressed; skip rm_image() on normal teardown to keep cache
+    box = sbx.spawn(
+        image=built,
+        mounts=[
+            Mount.from_s3("s3://my-bucket/datasets/bench.rafs", "/data", read_only=True),
+            Mount.from_volume("my-cache", "/cache", read_only=False),
+        ],
+    )
+```
 
 ## Quick start: `@sbx.function` + `with sbx.run():`
 

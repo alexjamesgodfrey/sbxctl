@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, AsyncIterable, AsyncIterator, BinaryIO, Callable, Iterable, Mapping, Optional, Sequence, TypeVar, overload
 
 from ._client import STREAM_CHUNK_BYTES, STREAM_THRESHOLD_BYTES, _apply_override_params, _apply_resource_params, _apply_stdin_param, _auto_name, _merge_setup_cmds, _rpc_timeout, _serialize_image_arg
+from ._http_transport import AsyncHttpControlTransport, resolve_control_url, resolve_guest_profile
 from ._image import Image
 from ._mounts import (
     Mount,
@@ -1048,6 +1049,8 @@ class AsyncSandbox:
         name: str = "sbx",
         provider: Optional[str] = None,
         binary: Optional[str | Path] = None,
+        control_url: Optional[str] = None,
+        token: Optional[str] = None,
         cwd: Optional[str | Path] = None,
         env: Optional[Mapping[str, str]] = None,
         config_dir: Optional[str | Path] = None,
@@ -1097,6 +1100,8 @@ class AsyncSandbox:
         self.profile = profile
         self.provider = provider
         self._binary = binary
+        self._control_url = control_url
+        self._token = token
         self._cwd = cwd
         self._config_dir = config_dir
         self._state_dir = state_dir
@@ -1149,7 +1154,7 @@ class AsyncSandbox:
         self.serializer = serializer
         self.max_concurrency = max_concurrency
 
-        self._transport: Optional[AsyncBridgeTransport] = None
+        self._transport: Optional[AsyncBridgeTransport | AsyncHttpControlTransport] = None
         self._capabilities: Optional[frozenset[str]] = None
         self._functions: list[AsyncRemoteFunction[Any]] = []
         self._owned_pools: list[AsyncSandboxPool] = []
@@ -1169,7 +1174,19 @@ class AsyncSandbox:
     def default_pool(self) -> Optional[AsyncSandboxPool]:
         return self._shared_pool
 
-    def _new_transport(self) -> AsyncBridgeTransport:
+    def _new_transport(self) -> AsyncBridgeTransport | AsyncHttpControlTransport:
+        resolved_url = resolve_control_url(self._control_url, env=self._merged_env, binary=self._binary)
+        if resolved_url is not None:
+            if self.profile is None and self._control_url is None and not (self._merged_env or {}).get("SBX_CONTROL_URL"):
+                self.profile = resolve_guest_profile(self._merged_env)
+            return AsyncHttpControlTransport(
+                url=resolved_url,
+                token=self._token,
+                state_dir=self._state_dir,
+                env=self._merged_env,
+                on_stderr=self._on_stderr,
+                default_timeout=self._timeout,
+            )
         return AsyncBridgeTransport(
             binary=self._binary,
             cwd=self._cwd,
@@ -1178,7 +1195,7 @@ class AsyncSandbox:
             default_timeout=self._timeout,
         )
 
-    def _ensure_transport(self) -> AsyncBridgeTransport:
+    def _ensure_transport(self) -> AsyncBridgeTransport | AsyncHttpControlTransport:
         if self._transport is None:
             self._transport = self._new_transport()
         return self._transport
