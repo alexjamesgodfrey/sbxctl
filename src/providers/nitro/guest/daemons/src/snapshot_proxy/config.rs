@@ -134,7 +134,9 @@ impl SnapshotProxyConfig {
             .or_else(|| non_empty_trim(raw.blob_cache_url.as_deref()))
             .map(|s| s.trim_end_matches('/').to_string());
         let cache_url = if cache_key.is_some() { raw_cache_url } else { None };
-        let async_s3_writeback = raw.async_s3_writeback.unwrap_or(true) && cache_url.is_some() && cache_key.is_some();
+        // Off unless asked for: with it a snapshot is answered as saved while only this machine's cache
+        // has it, and a machine that goes before its copy to S3 is finished takes the snapshot with it.
+        let async_s3_writeback = raw.async_s3_writeback.unwrap_or(false) && cache_url.is_some() && cache_key.is_some();
         let env_node = env::var("NODE_NAME").ok();
         let node_name = non_empty_trim(raw.node_name.as_deref())
             .or_else(|| non_empty_trim(env_node.as_deref()))
