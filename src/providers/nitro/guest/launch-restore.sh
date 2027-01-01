@@ -353,6 +353,7 @@ _sbx_do_rollback() {
   _sbx_stop_guest_pids "${child:-}"
 
   # 2. Unmount $ROOT and nested bind mounts strictly (NO lazy umount; abort on EBUSY).
+  _sbx_umount_datasets || true
   local um_try=0 um_ok=0
   while [ "$um_try" -lt 10 ]; do
     _sbx_umount_root_strict && { um_ok=1; break; }
@@ -509,6 +510,7 @@ _sbx_do_rollback() {
 
   # 5. Remount $ROOT, install guest bundle, sync CA/hosts, mark $READY.
   _sbx_mount_root "$(_sbx_build_lowerdir)" || { _sbx_rollback_fail "mount root failed"; return 1; }
+  _sbx_mount_datasets || { _sbx_rollback_fail "mount datasets failed"; return 1; }
   _sbx_bundle_installed=0
   _sbx_install_bundle || { _sbx_rollback_fail "install bundle failed"; return 1; }
   _sbx_sync_ca_and_hosts

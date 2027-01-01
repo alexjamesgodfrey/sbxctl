@@ -3,8 +3,10 @@
  */
 import { createHash } from "node:crypto"
 import { existsSync, statSync } from "node:fs"
-import { resolve } from "node:path"
-import { run } from "./host.ts"
+import { basename, resolve } from "node:path"
+import { parse as parseToml } from "smol-toml"
+import { modalProfiles } from "./found.ts"
+import { CONFIG_DIR, run } from "./host.ts"
 import { VOLUME_NAME_RE, type S3MountSpec, type VolumeMountSpec } from "./plugin.ts"
 import { SbxError } from "./provider.ts"
 
@@ -180,9 +182,59 @@ export const checkS3Allow = (
   }
 }
 
-/** Compute a stable content-addressed hash for a custom image spec. */
-export const customImageHash = (base: string, commands: ReadonlyArray<string>, provider: string): string =>
-  createHash("sha256").update(JSON.stringify({ provider, base, commands })).digest("hex").slice(0, 16)
+/** Compute a stable content-addressed hash for a custom image spec (including base steps/prebuilt). */
+export const customImageHash = (
+  base: string,
+  commands: ReadonlyArray<string>,
+  provider: string,
+  baseSteps?: ReadonlyArray<{ readonly id: string; readonly order: number; readonly commands: ReadonlyArray<string> }>,
+  prebuilt?: string | null,
+  hasCustom = true,
+): string =>
+  createHash("sha256")
+    .update(JSON.stringify({ provider, base, commands, hasCustom, prebuilt: prebuilt ?? null, baseSteps: baseSteps ?? [] }))
+    .digest("hex")
+    .slice(0, 16)
+
+/** Build CLI arguments for packing a local directory into a `sbx-nfs`-compatible `.rafs` file. */
+export const resolveRafsPackCommand = (packerPath: string, absDir: string, outFile: string): string[] => {
+  const name = basename(packerPath)
+  if (name === "sbx-nfs" || name.startsWith("sbx-nfs-")) {
+    return ["pack", "--src", absDir, "-o", outFile, "--compressor", "zstd"]
+  }
+  if (name === "mkfs.rafs") {
+    return ["-o", outFile, absDir]
+  }
+  return ["create", "--type", "tar-rafs", "--fs-version", "6", "--compressor", "zstd", "--blob-inline-meta", "--blob", outFile, absDir]
+}
+
+/** Resolve Modal credentials options for `modal-volume://` dataset uploads from config, env, or `~/.modal.toml`. */
+export const resolveModalDatasetOptions = (
+  profileName?: string,
+): { readonly profile?: string; readonly environment?: string; readonly token?: () => Promise<{ readonly tokenId: string; readonly tokenSecret: string }> } | undefined => {
+  const envId = process.env.MODAL_TOKEN_ID?.trim()
+  const envSecret = process.env.MODAL_TOKEN_SECRET?.trim()
+  if (envId && envSecret) {
+    return { token: async () => ({ tokenId: envId, tokenSecret: envSecret }) }
+  }
+  try {
+    const { readFileSync } = require("node:fs") as typeof import("node:fs")
+    const { join } = require("node:path") as typeof import("node:path")
+    const cfgPath = join(CONFIG_DIR, "config.toml")
+    if (existsSync(cfgPath)) {
+      const parsed = parseToml(readFileSync(cfgPath, "utf8")) as { default_profile?: string; profiles?: Record<string, { modal?: { profile?: string; environment?: string } }> }
+      const chosen = profileName || parsed.default_profile
+      const m = chosen ? parsed.profiles?.[chosen]?.modal : undefined
+      if (m?.profile) {
+        return { profile: m.profile, ...(m.environment ? { environment: m.environment } : {}) }
+      }
+    }
+  } catch {
+    // Fall back to ~/.modal.toml active profile below.
+  }
+  const active = modalProfiles()[0]
+  return active ? { profile: active } : undefined
+}
 
 export interface DatasetPushResult {
   readonly localDir: string
@@ -219,26 +271,38 @@ export const pushDatasetLocal = async (
     if (fmt === "rafs") {
       const key = parsed.key ?? `${parsed.prefix ? `${parsed.prefix}/` : ""}dataset.rafs`
       const outUri = `s3://${parsed.bucket}/${key}`
-      // Look for nydus-image or mkfs.rafs on PATH.
-      const whichNydus = await run("sh", ["-c", "command -v nydus-image || command -v mkfs.rafs || true"])
-      const packer = whichNydus.stdout.trim().split("\n")[0]?.trim()
+      // Prefer sbx-nfs (produces exact rafs.blob.toc format), then nydus-image or mkfs.rafs on PATH.
+      const envBin = process.env.SBX_NFS_BIN?.trim()
+      let packer = envBin && existsSync(envBin) ? envBin : ""
+      if (!packer) {
+        const whichPacker = await run("sh", ["-c", "command -v sbx-nfs || command -v nydus-image || command -v mkfs.rafs || true"])
+        packer = whichPacker.stdout.trim().split("\n")[0]?.trim() ?? ""
+      }
       if (!packer) {
         throw new SbxError({
-          message: `packing .rafs images requires nydus-image or mkfs.rafs on PATH (install nydus-image, or push raw files with --format raw for Modal/Docker)`,
+          message: `packing .rafs images requires sbx-nfs, nydus-image, or mkfs.rafs on PATH (or push raw files with --format raw for Modal/Docker)`,
         })
       }
-      const { mkdtempSync, rmSync } = await import("node:fs")
+      const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
       const { tmpdir } = await import("node:os")
       const { join } = await import("node:path")
       const td = mkdtempSync(join(tmpdir(), "sbx-rafs-"))
       const outFile = join(td, "dataset.rafs")
       try {
-        const packArgs = packer.endsWith("mkfs.rafs")
-          ? ["-o", outFile, absDir]
-          : ["create", "--type", "dir-rafs", "--fs-version", "6", "--compressor", "zstd", "--blob-inline-meta", "--bootstrap", outFile, absDir]
+        const packArgs = resolveRafsPackCommand(packer, absDir, outFile)
         const pack = await run(packer, packArgs, { timeoutMs: 600_000 })
         if (pack.code !== 0) {
           throw new SbxError({ message: `${packer} failed: ${pack.stderr.trim() || `exit ${pack.code}`}` })
+        }
+        if (!existsSync(outFile)) {
+          throw new SbxError({ message: `${packer} completed without producing ${outFile}` })
+        }
+        const buf = readFileSync(outFile)
+        const tail = buf.subarray(Math.max(0, buf.byteLength - 4096)).toString("latin1")
+        if (!tail.includes("rafs.blob.toc")) {
+          throw new SbxError({
+            message: `${packer} output is missing the rafs.blob.toc trailer required by sbx-nfs; use sbx-nfs pack or nydus-image --type tar-rafs --blob-inline-meta`,
+          })
         }
         const up = await run("aws", ["s3", "cp", outFile, outUri], { timeoutMs: 600_000 })
         if (up.code !== 0) {

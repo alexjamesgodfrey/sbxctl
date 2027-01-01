@@ -25,7 +25,7 @@ import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pul
 import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, rebaseRepos, trust, trustOf } from "./core/repo.ts"
 import { moveProfileFiles, renamePins } from "./core/rename.ts"
-import { parseS3MountFlag, parseVolumeFlag, pushDatasetLocal } from "./core/mounts.ts"
+import { parseS3MountFlag, parseVolumeFlag, pushDatasetLocal, resolveModalDatasetOptions } from "./core/mounts.ts"
 import { formatGpu, parseCpu, parseGpu, parseMemoryMiB } from "./core/resources.ts"
 import { profilesOf, sandboxReport, sandboxReportOf, scheduleReport, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { controlOff, runWithQuietStdout, sandboxCaller, served, servedAdmin, servedUser, servedWakeFor } from "./core/served.ts"
@@ -2276,6 +2276,36 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       printJson(await engine((e) => Effect.succeed(e.facts)))
       return 0
     }
+    // Internal: build or remove an ad-hoc custom image (for HTTP SDK control-plane transport).
+    case "_image": {
+      const given = values({})
+      const sub = given.positionals[0]
+      if (sub === "build") {
+        let spec: { base?: string; commands?: string[] }
+        try {
+          const parsed = JSON.parse((await readStdin()) || "{}")
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object")
+          spec = parsed as { base?: string; commands?: string[] }
+        } catch {
+          throw fail("_image build reads a JSON spec on stdin")
+        }
+        if (spec.base !== undefined && typeof spec.base !== "string") throw fail("_image build: base must be a string")
+        if (spec.commands !== undefined && (!Array.isArray(spec.commands) || spec.commands.some((c) => typeof c !== "string"))) {
+          throw fail("_image build: commands must be a string array")
+        }
+        const built = await quietly(true, () => engine((e) => e.buildCustomImage(spec)))
+        printJson(built)
+        return 0
+      }
+      if (sub === "rm") {
+        const imageId = given.positionals[1]
+        if (!imageId) throw fail("usage: _image rm IMAGE_ID")
+        const res = await quietly(true, () => engine((e) => e.rmCustomImage(imageId)))
+        printJson(res)
+        return 0
+      }
+      throw fail("usage: sbx _image build|rm ...")
+    }
     // Internal: something asked of a running instance by its id (stdin: the request, as JSON).
     case "_instance": {
       values({})
@@ -2715,8 +2745,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
       if (rawFmt !== undefined && rawFmt !== "rafs" && rawFmt !== "raw") {
         throw fail(`--format is "rafs" or "raw", not ${JSON.stringify(rawFmt)}`)
       }
+      const modalOpts = target.trim().startsWith("modal-volume://") ? resolveModalDatasetOptions(profileName) : undefined
       const pushed = await pushDatasetLocal(localDir, target, {
         ...(rawFmt ? { format: rawFmt } : {}),
+        ...(modalOpts ? { modal: modalOpts } : {}),
       })
       if (parsed.values.json) printJson(pushed)
       else console.log(`pushed ${pushed.localDir} -> ${pushed.uri} (${pushed.format})`)

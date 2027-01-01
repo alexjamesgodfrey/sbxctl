@@ -137,4 +137,42 @@ describe("custom per-task images", () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test("rmCustomImage never deletes unknown snapshots, hashes baseSteps/prebuilt, and merges concurrent builds", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-img-sec-"))
+    try {
+      const provider = fakeProvider()
+      provider.snapshots.add("victim-snap-1")
+      const store = new Store(":memory:")
+      const engine = await run(makeEngine(mkProfile("img", provider, dir), store).pipe(Effect.provide(provider.layer)))
+
+      // Unknown image ID must NOT invoke deleteSnapshot
+      const unknownRm = await run(engine.rmCustomImage("victim-snap-1"))
+      expect(unknownRm).toEqual({ imageId: "victim-snap-1", removed: false })
+      expect(provider.deletedSnapshots).not.toContain("victim-snap-1")
+      expect(provider.snapshots.has("victim-snap-1")).toBe(true)
+
+      // Different base steps produce different hashes
+      const e2 = await run(
+        makeEngine(mkProfile("img", provider, dir, { ...SETTINGS, image: ["RUN echo step-change"] }), store).pipe(
+          Effect.provide(provider.layer),
+        ),
+      )
+      const [b1, b2] = await Promise.all([
+        run(engine.buildCustomImage({ base: "python:3.12-slim", commands: ["RUN echo a"] })),
+        run(engine.buildCustomImage({ base: "python:3.12-slim", commands: ["RUN echo b"] })),
+      ])
+      const b3 = await run(e2.buildCustomImage({ base: "python:3.12-slim", commands: ["RUN echo a"] }))
+      expect(b1.hash).not.toBe(b2.hash)
+      expect(b1.hash).not.toBe(b3.hash)
+
+      // Both concurrent entries survive in cache
+      const hit1 = await run(engine.buildCustomImage({ base: "python:3.12-slim", commands: ["RUN echo a"] }))
+      const hit2 = await run(engine.buildCustomImage({ base: "python:3.12-slim", commands: ["RUN echo b"] }))
+      expect(hit1.cached).toBe(true)
+      expect(hit2.cached).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

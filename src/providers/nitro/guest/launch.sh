@@ -950,6 +950,7 @@ if [ -s "${NITRO_DIR}/restore.json" ] || { [ -s "${SNAPSHOT_DIR}/direct-restore.
   needs_sync_restore=1
 fi
 if [ "$needs_sync_restore" -eq 1 ] && [ -e "${RUN_DIR}/sbx-standby-premounted" ]; then
+  _sbx_umount_datasets || true
   _sbx_umount_root || die "could not unmount standby root before restore"
   rm -f "${RUN_DIR}/sbx-standby-premounted"
   rm -rf "$DISK/upper" "$DISK/work"

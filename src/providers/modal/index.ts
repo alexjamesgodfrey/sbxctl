@@ -659,6 +659,11 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               if (request.gpu && spec.runtime === "vm") {
                 throw new SbxError({ message: `Modal does not support GPUs (${request.gpu}) with runtime = "vm"; remove runtime = "vm" or omit --gpu` })
               }
+              if (request.gpu && spec.s3Mounts?.length) {
+                throw new SbxError({
+                  message: `Modal does not support S3 cloudBucketMounts on GPU sandboxes (${request.gpu}); use a Modal Volume (Mount.from_volume) or omit --gpu`,
+                })
+              }
               const { OutboundPolicy, OutboundRoute } = await loadModal()
               const tok = request.prepared?.token as Partial<ModalPrepared> | undefined
               const matchingPrepared =
@@ -689,7 +694,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               }
               const cloudBucketMountsMap: Record<string, ReturnType<ModalClient["cloudBucketMounts"]["create"]>> = {}
               for (const m of spec.s3Mounts ?? []) {
-                const keyPrefix = m.key ?? m.prefix
+                const keyPrefix = m.key ?? (m.prefix ? `${m.prefix.replace(/\/+$/, "")}/` : undefined)
                 cloudBucketMountsMap[m.mountPath] = modalClient.cloudBucketMounts.create(m.bucket, {
                   readOnly: m.readOnly,
                   ...(keyPrefix ? { keyPrefix } : {}),

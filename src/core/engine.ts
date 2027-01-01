@@ -9,7 +9,7 @@
 import { delegationContext, delegationFrom, delegationOfContext, notForDelegation, sameDelegation, stampContext } from "./delegation.ts"
 import { randomBytes } from "node:crypto"
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Schedule } from "effect"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
@@ -1790,6 +1790,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 }
               }
             }
+        const remoteImageId =
+          options.image === undefined
+            ? undefined
+            : typeof options.image === "string"
+              ? options.image
+              : yield* buildCustomImage(options.image).pipe(Effect.map((b) => b.imageId))
         const { exit, result } = yield* ask(
           [
             "up", name,
@@ -1805,7 +1811,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.timeoutSeconds !== undefined ? ["--timeout", `${Math.ceil(options.timeoutSeconds)}s`] : []),
             ...(options.idleMinutes !== undefined ? ["--idle-minutes", String(options.idleMinutes)] : []),
             ...(options.workdir !== undefined ? ["--workdir", options.workdir] : []),
-            ...(typeof options.image === "string" ? ["--image-id", options.image] : []),
+            ...(remoteImageId !== undefined ? ["--image-id", remoteImageId] : []),
             ...(options.volumes ?? []).flatMap((vol) => [
               "--volume",
               `${vol.name}:${vol.mountPath}${vol.readOnly ? ":ro" : ""}${vol.subPath ? `:subPath=${vol.subPath}` : ""}`,
@@ -4506,8 +4512,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ),
     })
 
+    type CustomImageEntry = { imageId: string; provider: string; base: string; owner?: string }
     const customImageCachePath = join(profile.dir, "custom-images.json")
-    const readCustomImageCache = (): Record<string, { imageId: string; provider: string; base: string }> => {
+    const readCustomImageCache = (): Record<string, CustomImageEntry> => {
       try {
         const raw = JSON.parse(readFileSync(customImageCachePath, "utf8"))
         return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
@@ -4515,13 +4522,64 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return {}
       }
     }
-    const writeCustomImageCache = (cache: Record<string, { imageId: string; provider: string; base: string }>) => {
+    const writeCustomImageCache = (cache: Record<string, CustomImageEntry>) => {
       mkdirSync(dirname(customImageCachePath), { recursive: true, mode: 0o700 })
-      writeFileSync(customImageCachePath, JSON.stringify(cache, null, 2), { mode: 0o600 })
+      const tmp = `${customImageCachePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`
+      writeFileSync(tmp, JSON.stringify(cache, null, 2), { mode: 0o600 })
+      renameSync(tmp, customImageCachePath)
     }
+    const withCustomImageLock = async <T>(fn: () => T): Promise<T> => {
+      mkdirSync(dirname(customImageCachePath), { recursive: true, mode: 0o700 })
+      const lockDir = `${customImageCachePath}.lock`
+      let held = false
+      for (let attempt = 0; attempt < 200 && !held; attempt++) {
+        try {
+          mkdirSync(lockDir)
+          held = true
+        } catch {
+          try {
+            if (Date.now() - statSync(lockDir).mtimeMs > 30_000) rmSync(lockDir, { recursive: true, force: true })
+          } catch {
+            // Released concurrently.
+          }
+          await new Promise((r) => setTimeout(r, 25))
+        }
+      }
+      if (!held) throw fail(`timed out waiting for custom image cache lock (${lockDir})`)
+      try {
+        return fn()
+      } finally {
+        try {
+          rmSync(lockDir, { recursive: true, force: true })
+        } catch {
+          // Best-effort unlock.
+        }
+      }
+    }
+    const askControlJson = <A>(argv: ReadonlyArray<string>, stdin?: string) =>
+      Effect.tryPromise({
+        try: async () => {
+          let stdout = ""
+          let stderr = ""
+          const res = await askControl(
+            control!.url,
+            { profile: profile.name, argv: own ? argv : ["--provider", provider.name, ...argv], ...(stdin !== undefined ? { stdin } : {}) },
+            {
+              stdout: (chunk) => { stdout += chunk },
+              stderr: (chunk) => { stderr += chunk; process.stderr.write(chunk) },
+            },
+          )
+          if (res.exit !== 0) throw fail(stderr.trim() || `${profile.name}'s control plane did not finish \`sbx ${argv.join(" ")}\``)
+          return JSON.parse(stdout) as A
+        },
+        catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
+      })
 
     const buildCustomImage = (spec: CustomImageSpec): Effect.Effect<BuiltImage, SbxError> =>
       Effect.gen(function* () {
+        if (control) {
+          return yield* askControlJson<BuiltImage>(["_image", "build"], JSON.stringify(spec))
+        }
         const hasCustom = Boolean(spec.base?.trim() || spec.commands?.length)
         if (hasCustom && settings.adHocImages === false) {
           return yield* fail(`profile ${profile.name} disables ad-hoc custom images ([image] ad_hoc = false)`)
@@ -4533,11 +4591,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         })
         const baseSpec = hasCustom ? imageSpec() : yield* startSpec
         const effectiveBase = spec.base?.trim() || baseSpec.base
-        const hash = customImageHash(effectiveBase, commands, provider.name)
-        const cache = readCustomImageCache()
-        const hit = cache[hash]
-        if (hit && hit.provider === provider.name && hit.imageId) {
-          return { imageId: hit.imageId, provider: provider.name, hash, cached: true }
+        const hash = customImageHash(effectiveBase, commands, provider.name, baseSpec.steps, baseSpec.prebuilt ?? null, hasCustom)
+        const cachedHit = yield* Effect.tryPromise({
+          try: () =>
+            withCustomImageLock(() => {
+              const hit = readCustomImageCache()[hash]
+              return hit && hit.provider === provider.name && hit.imageId ? hit : null
+            }),
+          catch: asSbx("image"),
+        })
+        if (cachedHit) {
+          return { imageId: cachedHit.imageId, provider: provider.name, hash, cached: true }
         }
         const imgSpec: ImageSpec = hasCustom
           ? {
@@ -4549,24 +4613,45 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             }
           : baseSpec
         const imageId = yield* provider.buildImage!(imgSpec, { announceBuild: say })
-        cache[hash] = { imageId, provider: provider.name, base: effectiveBase }
-        writeCustomImageCache(cache)
+        const owner = account() || me()
+        yield* Effect.tryPromise({
+          try: () =>
+            withCustomImageLock(() => {
+              const cache = readCustomImageCache()
+              cache[hash] = { imageId, provider: provider.name, base: effectiveBase, ...(owner ? { owner } : {}) }
+              writeCustomImageCache(cache)
+            }),
+          catch: asSbx("image"),
+        })
         return { imageId, provider: provider.name, hash, cached: false }
       })
 
     const rmCustomImage = (imageId: string): Effect.Effect<{ readonly imageId: string; readonly removed: boolean }, SbxError> =>
       Effect.gen(function* () {
-        const cache = readCustomImageCache()
-        let removed = false
-        for (const [k, v] of Object.entries(cache)) {
-          if (v.imageId === imageId && v.provider === provider.name) {
-            delete cache[k]
-            removed = true
-          }
+        if (control) {
+          return yield* askControlJson<{ readonly imageId: string; readonly removed: boolean }>(["_image", "rm", imageId])
         }
-        if (removed) writeCustomImageCache(cache)
+        const outcome = yield* Effect.tryPromise({
+          try: () =>
+            withCustomImageLock(() => {
+              const cache = readCustomImageCache()
+              const matches = Object.entries(cache).filter(([, v]) => v.imageId === imageId && v.provider === provider.name)
+              if (!matches.length) return { removed: false as const }
+              if (acting && !servedAdmin()) {
+                const caller = account()
+                if (!caller || matches.some(([, v]) => !v.owner || v.owner !== caller)) {
+                  throw fail(`only an admin or the image's creator may remove custom image ${imageId}`)
+                }
+              }
+              for (const [k] of matches) delete cache[k]
+              writeCustomImageCache(cache)
+              return { removed: true as const }
+            }),
+          catch: asSbx("image"),
+        })
+        if (!outcome.removed) return { imageId, removed: false }
         yield* provider.deleteSnapshot(imageId).pipe(Effect.catch(() => Effect.void))
-        return { imageId, removed }
+        return { imageId, removed: true }
       })
 
     return {

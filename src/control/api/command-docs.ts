@@ -468,9 +468,9 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   "dataset push": {
     title: "Push a local dataset directory to S3 or a Modal Volume",
     params: {
-      localDir: "path to the local directory to upload",
+      local_dir: "path to the local directory to upload",
       target: "`s3://BUCKET[/PREFIX]` or `modal-volume://NAME[/PREFIX]`",
-      format: "`raw` (default for prefixes) or `rafs` (packs a lazy `.rafs` image for Nitro with `nydus-image`/`mkfs.rafs`)",
+      format: "`raw` (default for prefixes) or `rafs` (packs a lazy `.rafs` image for Nitro with `sbx-nfs`/`nydus-image`/`mkfs.rafs`)",
     },
     output: open(
       { localDir: str("local directory pushed"), target: str("requested target URI"), format: str("raw or rafs"), uri: str("final uploaded URI"), fileCount: int("number of uploaded files, when known") },

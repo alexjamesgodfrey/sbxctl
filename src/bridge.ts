@@ -17,7 +17,7 @@ import { runRemote } from "./control/client.ts"
 import { makeEngine, type CustomImageSpec, type Engine } from "./core/engine.ts"
 import { validateExecEnv, validateExecUser } from "./core/exec.ts"
 import { parseDurationSeconds, sq } from "./core/host.ts"
-import { normalizeS3Mount, pushDatasetLocal } from "./core/mounts.ts"
+import { normalizeS3Mount, pushDatasetLocal, resolveModalDatasetOptions } from "./core/mounts.ts"
 import { ownCommit } from "./core/pin.ts"
 import { isGitCloneMode, type Finding, type GitCloneMode, type PluginCommand, type S3MountSpec, type SandboxPlugin, type VolumeMountSpec } from "./core/plugin.ts"
 import { fail, SandboxProvider, SbxError, type FileWriteStream } from "./core/provider.ts"
@@ -1560,7 +1560,11 @@ export const runBridge = async (): Promise<number> => {
         if (fmt !== undefined && fmt !== "rafs" && fmt !== "raw") {
           throw rpcError(-32602, "invalid_params", `format must be "rafs" or "raw", got ${JSON.stringify(fmt)}`)
         }
-        return await pushDatasetLocal(localDir, target, { ...(fmt ? { format: fmt } : {}) })
+        const modalOpts = target.trim().startsWith("modal-volume://") ? resolveModalDatasetOptions(optString(params, "profile")) : undefined
+        return await pushDatasetLocal(localDir, target, {
+          ...(fmt ? { format: fmt } : {}),
+          ...(modalOpts ? { modal: modalOpts } : {}),
+        })
       }
       case "reserve.create": {
         const root = await getRoot()

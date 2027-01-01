@@ -1114,7 +1114,7 @@
     "volumes": []
   },
   "modal/cache-image": {
-    "refused": "profile matrix: the cache plugin needs \"volumes\", which the modal provider doesn't have"
+    "refused": "profile matrix: the cache plugin needs \"volumes.subPath\", which the modal provider doesn't have"
   },
   "modal/company-net": {
     "layers": ["base", "node", "cli-tools", "tailscale"],

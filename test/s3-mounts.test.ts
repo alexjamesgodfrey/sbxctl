@@ -9,7 +9,7 @@ import { join } from "node:path"
 import { Effect } from "effect"
 import type { ProfileConfig } from "../src/core/config.ts"
 import { makeEngine } from "../src/core/engine.ts"
-import { checkS3Allow, parseS3MountFlag, parseS3Uri, parseVolumeFlag, pushDatasetLocal } from "../src/core/mounts.ts"
+import { checkS3Allow, parseS3MountFlag, parseS3Uri, parseVolumeFlag, pushDatasetLocal, resolveRafsPackCommand } from "../src/core/mounts.ts"
 import type { CoreSettings } from "../src/core/plugin.ts"
 import { Store } from "../src/core/state.ts"
 import { cache } from "../src/plugins/cache/index.ts"
@@ -145,6 +145,12 @@ describe("volume & S3 mounts", () => {
     ).toBeNull()
 
     expect(s3BindArgs([{ hostDir: "/tmp/c", mountPath: "/mnt/data", readOnly: true }])).toEqual(["-v", "/tmp/c:/mnt/data:ro"])
+    expect(resolveRafsPackCommand("/usr/local/bin/sbx-nfs", "/data", "/tmp/out.rafs")).toEqual([
+      "pack", "--src", "/data", "-o", "/tmp/out.rafs", "--compressor", "zstd",
+    ])
+    expect(resolveRafsPackCommand("/usr/local/bin/nydus-image", "/data", "/tmp/out.rafs")).toEqual([
+      "create", "--type", "tar-rafs", "--fs-version", "6", "--compressor", "zstd", "--blob-inline-meta", "--blob", "/tmp/out.rafs", "/data",
+    ])
 
     const dir = mkdtempSync(join(tmpdir(), "sbx-push-"))
     try {

@@ -342,8 +342,11 @@ export const modalVolumePutBytes = async (
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(volume)) {
     throw new Error(`volume is the name of a Modal Volume, not ${JSON.stringify(options.volume)}`)
   }
-  if (!overrides.cpClient && !options.profile && !options.secret && !options.token) {
-    throw new Error("modal-volume:// upload requires Modal credentials (~/.modal.toml profile, secret, or token)")
+  const envTokenId = process.env.MODAL_TOKEN_ID?.trim()
+  const envTokenSecret = process.env.MODAL_TOKEN_SECRET?.trim()
+  const hasEnvToken = Boolean(envTokenId && envTokenSecret)
+  if (!overrides.cpClient && !options.profile && !options.secret && !options.token && !hasEnvToken) {
+    throw new Error("modal-volume:// upload requires Modal credentials (~/.modal.toml profile, secret, MODAL_TOKEN_ID/MODAL_TOKEN_SECRET, or token)")
   }
   const environment = options.environment || "dev"
   const blockSize = overrides.blockSize ?? BLOCK_SIZE
@@ -351,8 +354,11 @@ export const modalVolumePutBytes = async (
   const resolveToken = async () => {
     if (options.token) return options.token()
     if (options.profile) return credentials(options.profile)
-    const found = await secretFields(options.secret!, "the Modal token", ["token_id", "token_secret"])
-    return { tokenId: found.token_id!, tokenSecret: found.token_secret! }
+    if (options.secret) {
+      const found = await secretFields(options.secret, "the Modal token", ["token_id", "token_secret"])
+      return { tokenId: found.token_id!, tokenSecret: found.token_secret! }
+    }
+    return { tokenId: envTokenId!, tokenSecret: envTokenSecret! }
   }
   let madeClient: ModalClient | undefined
   try {
