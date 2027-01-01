@@ -2882,6 +2882,68 @@ export const serve = (options: ServeOptions) => {
     // A sandbox's address, or the sign-in for one: the gateway's.
     const gated = await gate.handle(whole, upgrade, client)
     if (gated !== "not-mine") return gated
+    if (path === "/v1/files") {
+      if (changing && sandboxes) {
+        need = await fresh(await current(need))
+        const refusedFiles = nobody()
+        if (refusedFiles) return refusedFiles
+      }
+      if (request.method !== "GET" && request.method !== "PUT") return json({ error: `${request.method} /v1/files: GET or PUT only` }, 405)
+      const bearerFiles = /^Bearer\s+(\S+)$/i.exec(whole.headers.get("authorization") ?? "")?.[1] ?? ""
+      if (bearerFiles.startsWith("v1.")) throw new Refused(403, "a sandbox runs its commands with POST /v1/call or /v1/run, and nothing else")
+      const who = await caller(whole, url.searchParams.get("profile") || undefined)
+      if (!inProcess) return json({ error: "streaming /v1/files requires the in-process control-plane engine" }, 501)
+      const name = (url.searchParams.get("name") ?? url.searchParams.get("sandbox") ?? "").trim()
+      const filePath = url.searchParams.get("path") ?? ""
+      if (!name || !filePath) throw new Refused(400, "query parameters name and path are required")
+      const providerParam = url.searchParams.get("provider") || undefined
+      const userParam = url.searchParams.get("user") || undefined
+      const timeoutRaw = url.searchParams.get("timeout")
+      const timeoutSeconds = timeoutRaw !== null && timeoutRaw !== "" ? Number(timeoutRaw) : undefined
+      if (timeoutSeconds !== undefined && (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0)) {
+        throw new Refused(400, "timeout must be a positive number of seconds")
+      }
+      const fileError = (cause: unknown): never => {
+        if (cause instanceof Refused) throw cause
+        const message = text(cause)
+        if (/no such file|not found|no sandbox|does not exist/i.test(message)) throw new Refused(404, message)
+        if (/is a directory|must be octal|required|invalid/i.test(message)) throw new Refused(400, message)
+        throw new Refused(500, message)
+      }
+      if (request.method === "PUT") {
+        const modeParam = url.searchParams.get("mode") || undefined
+        const mkdirRaw = url.searchParams.get("mkdir")
+        const mkdir = mkdirRaw === null || mkdirRaw === "" ? true : mkdirRaw !== "false" && mkdirRaw !== "0"
+        const bodyStream = whole.body ?? new ReadableStream<Uint8Array>({ start: (c) => c.close() })
+        try {
+          const res = await inProcess.writeFileFromStream(who, name, filePath, bodyStream, {
+            ...(providerParam ? { provider: providerParam } : {}),
+            ...(userParam ? { user: userParam } : {}),
+            ...(modeParam ? { mode: modeParam } : {}),
+            mkdir,
+            ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+            signal: whole.signal,
+          })
+          return json({ ok: true, path: filePath, size: res.size })
+        } catch (cause) {
+          return fileError(cause)
+        }
+      }
+      try {
+        const stream = await inProcess.readFileAsStream(who, name, filePath, {
+          ...(providerParam ? { provider: providerParam } : {}),
+          ...(userParam ? { user: userParam } : {}),
+          ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+          signal: whole.signal,
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream", "x-content-type-options": "nosniff" },
+        })
+      } catch (cause) {
+        return fileError(cause)
+      }
+    }
     if ((lengthOf(whole) ?? 0) > MOST_HELD) throw new TooLarge()
     // Not a sandbox's address after all.
     if (changing && sandboxes) {

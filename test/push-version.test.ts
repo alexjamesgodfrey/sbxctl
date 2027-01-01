@@ -3,6 +3,7 @@ import { afterAll, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { replacePyprojectVersion, replacePythonVersion, semverToPep440 } from "../scripts/sync-sdk-version.ts"
 
 const dir = mkdtempSync(join(tmpdir(), "sbx-push-version-"))
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
@@ -55,3 +56,18 @@ test("a version someone set meanwhile stops it, with nothing pushed", () => {
   expect(run(release, "bash", script).code).not.toBe(0)
   expect(git(w.at, "rev-parse", "main")).toBe(theirs)
 }, 60_000)
+
+test("sync-sdk-version converts SemVer to PEP 440 and updates SDK files", () => {
+  expect(semverToPep440("0.5.119")).toBe("0.5.119")
+  expect(semverToPep440("v1.2.3-rc.1")).toBe("1.2.3rc1")
+  expect(semverToPep440("0.6.0-alpha.2")).toBe("0.6.0a2")
+  expect(semverToPep440("0.6.0-beta.3")).toBe("0.6.0b3")
+  expect(semverToPep440("0.6.0-dev.4")).toBe("0.6.0.dev4")
+  expect(() => semverToPep440("not-a-version")).toThrow(/unsupported semver/)
+
+  expect(replacePyprojectVersion('[project]\nversion = "0.5.15"\n', "0.5.119")).toBe('[project]\nversion = "0.5.119"\n')
+  expect(replacePythonVersion('__version__ = "0.5.15"\n', "0.5.119")).toBe('__version__ = "0.5.119"\n')
+
+  const check = run(join(import.meta.dir, ".."), "bun", "scripts/sync-sdk-version.ts", "--check")
+  expect(check.code).toBe(0)
+})

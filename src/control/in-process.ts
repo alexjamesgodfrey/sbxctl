@@ -208,6 +208,21 @@ export interface InProcessRunner {
   ) => Promise<{ readonly url: string; readonly token: string; readonly header?: string } | { readonly refused: string } | null>
   /** Clear cached runtimes/profiles when `profileName` changed. */
   readonly invalidateProfile: (profileName: string) => void
+  /** Stream a binary upload into a sandbox file using the warm provider runtime. */
+  readonly writeFileFromStream: (
+    who: InProcessCaller,
+    sandboxName: string,
+    filePath: string,
+    body: ReadableStream<Uint8Array>,
+    opts?: { readonly provider?: string; readonly user?: string; readonly mode?: string; readonly mkdir?: boolean; readonly timeoutSeconds?: number; readonly signal?: AbortSignal },
+  ) => Promise<{ readonly size: number }>
+  /** Stream a binary download from a sandbox file using the warm provider runtime (rejects before returning if open fails). */
+  readonly readFileAsStream: (
+    who: InProcessCaller,
+    sandboxName: string,
+    filePath: string,
+    opts?: { readonly provider?: string; readonly user?: string; readonly timeoutSeconds?: number; readonly signal?: AbortSignal },
+  ) => Promise<ReadableStream<Uint8Array>>
   /** Clear all cached runtimes/profiles when the served catalog reloads. */
   readonly invalidateAll: () => void
   /** Flush any queued Store writes to SQLite before spawning external child processes. */
@@ -695,5 +710,132 @@ export const createInProcessRunner = (options: {
     }
   }
 
-  return { canHandle, run, complete, providerFactsFor, findInstance, openDirectTunnel, connectToken, wayIn, invalidateProfile, invalidateAll, flushStore, dispose }
+  const writeFileFromStream: InProcessRunner["writeFileFromStream"] = async (who, sandboxName, filePath, body, opts = {}) => {
+    const root = currentRoot()
+    const profile = callerProfile(who)
+    const hostRoot: Root = { ...root, profile: (name) => callerProfile(who, name) }
+    const record = store.get(sandboxName)
+    const made = record?.profile === profile.name && typeof record.plugins.core?.provider === "string"
+      ? record.plugins.core.provider
+      : undefined
+    const effProvider = opts.provider ?? made
+    return withRequestContext(
+      { env: buildRequestEnv(who, ["_file"]), stdout: [], stderr: [], scope: {}, root: hostRoot, store },
+      () =>
+        runWithEngineFor(
+          profile,
+          (engine) =>
+            Effect.gen(function* () {
+              const stream = yield* engine.openFileWrite(sandboxName, filePath, {
+                mkdir: opts.mkdir ?? true,
+                ...(opts.mode ? { mode: opts.mode } : {}),
+                ...(opts.user ? { user: opts.user } : {}),
+                ...(opts.timeoutSeconds !== undefined ? { timeoutSeconds: opts.timeoutSeconds } : {}),
+              })
+              return yield* Effect.tryPromise({
+                try: async () => {
+                  const reader = body.getReader()
+                  try {
+                    for (;;) {
+                      const { value, done } = await reader.read()
+                      if (done) break
+                      if (value && value.byteLength > 0) await stream.write(value)
+                    }
+                    return await stream.close()
+                  } catch (cause) {
+                    await stream.abort().catch(() => {})
+                    await reader.cancel(cause).catch(() => {})
+                    throw cause
+                  }
+                },
+                catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: cause instanceof Error ? cause.message : String(cause) })),
+              })
+            }),
+          effProvider,
+          opts.signal,
+        ),
+    )
+  }
+
+  const readFileAsStream: InProcessRunner["readFileAsStream"] = async (who, sandboxName, filePath, opts = {}) => {
+    const root = currentRoot()
+    const profile = callerProfile(who)
+    const hostRoot: Root = { ...root, profile: (name) => callerProfile(who, name) }
+    const record = store.get(sandboxName)
+    const made = record?.profile === profile.name && typeof record.plugins.core?.provider === "string"
+      ? record.plugins.core.provider
+      : undefined
+    const effProvider = opts.provider ?? made
+    let resolveReady!: (stream: ReadableStream<Uint8Array>) => void
+    let rejectReady!: (err: unknown) => void
+    let settled = false
+    const ready = new Promise<ReadableStream<Uint8Array>>((res, rej) => {
+      resolveReady = (s) => {
+        if (!settled) {
+          settled = true
+          res(s)
+        }
+      }
+      rejectReady = (e) => {
+        if (!settled) {
+          settled = true
+          rej(e)
+        }
+      }
+    })
+    void withRequestContext(
+      { env: buildRequestEnv(who, ["_file"]), stdout: [], stderr: [], scope: {}, root: hostRoot, store },
+      () =>
+        runWithEngineFor(
+          profile,
+          (engine) =>
+            Effect.gen(function* () {
+              const inner = yield* engine.readFileStream(sandboxName, filePath, {
+                ...(opts.user ? { user: opts.user } : {}),
+                ...(opts.timeoutSeconds !== undefined ? { timeoutSeconds: opts.timeoutSeconds } : {}),
+              })
+              yield* Effect.tryPromise({
+                try: () =>
+                  new Promise<void>((finishStream) => {
+                    const reader = inner.getReader()
+                    let doneOnce = false
+                    const finish = () => {
+                      if (!doneOnce) {
+                        doneOnce = true
+                        finishStream()
+                      }
+                    }
+                    const wrapped = new ReadableStream<Uint8Array>({
+                      async pull(controller) {
+                        try {
+                          const { value, done } = await reader.read()
+                          if (done) {
+                            controller.close()
+                            finish()
+                            return
+                          }
+                          if (value && value.byteLength > 0) controller.enqueue(value)
+                        } catch (err) {
+                          controller.error(err)
+                          finish()
+                        }
+                      },
+                      async cancel(reason) {
+                        await reader.cancel(reason).catch(() => {})
+                        finish()
+                      },
+                    })
+                    resolveReady(wrapped)
+                  }),
+                catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: cause instanceof Error ? cause.message : String(cause) })),
+              })
+            }),
+          effProvider,
+          opts.signal,
+        ),
+    ).catch((err) => rejectReady(err))
+    return ready
+  }
+
+  return { canHandle, run, complete, providerFactsFor, findInstance, openDirectTunnel, connectToken, wayIn, writeFileFromStream, readFileAsStream, invalidateProfile, invalidateAll, flushStore, dispose }
 }
