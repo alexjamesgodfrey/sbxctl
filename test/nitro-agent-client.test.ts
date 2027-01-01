@@ -717,6 +717,36 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
       Date.now = origDateNow
     }
   })
+
+  test("exec encodes binary Uint8Array stdin as base64 and forwards env and user", async () => {
+    const gatewayKey = randomBytes(32)
+    const podTok = "tok-exec-extras"
+    let receivedBody: Record<string, unknown> | null = null
+    const srv = startMockGateway(gatewayKey, { "10.0.0.9": podTok }, {
+      customFetch: (req, _pwq, _podIp, rest) => {
+        if (rest !== "exec") return null
+        return req.text().then((body) => {
+          receivedBody = JSON.parse(body) as Record<string, unknown>
+          return new Response(
+            `${JSON.stringify({ t: "o", d: Buffer.from("ok\n", "utf8").toString("base64") })}\n${JSON.stringify({ t: "x", code: 0 })}\n`,
+            { status: 200, headers: { "content-type": "application/x-ndjson" } },
+          )
+        })
+      },
+    })
+    const client = mkAgentClient({ gatewayHmacKey: gatewayKey, gatewayPort: srv.port, tcpProbe: async () => true })
+    const raw = new Uint8Array([0x00, 0xff, 0xfe, 0x01, 0x42])
+    const target = { clusterKey: "c-exec", nodeInternalIp: "127.0.0.1", podIp: "10.0.0.9", podToken: podTok }
+    const res = await client.exec(target, { cmd: ["cat"], inSandbox: true, stdin: raw, env: { FOO: "bar" }, user: "1000:1000", timeoutMs: 5000 })
+    expect(res.exitCode).toBe(0)
+    expect(receivedBody).toMatchObject({
+      cmd: ["cat"],
+      inSandbox: true,
+      stdinB64: Buffer.from(raw).toString("base64"),
+      env: { FOO: "bar" },
+      user: "1000:1000",
+    })
+  })
 })
 
 

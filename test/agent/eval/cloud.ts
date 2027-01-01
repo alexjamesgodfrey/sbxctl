@@ -88,7 +88,7 @@ export const modal = (options: { readonly profile?: string; readonly workspace?:
     exec: (command, opts) =>
       Effect.suspend(() => {
         if (!read().instances[id]?.running) return failed(`Modal exec: sandbox ${id} is not running`)
-        const r = exec(id, command, opts?.stdin, opts?.timeoutSeconds ?? 120)
+        const r = exec(id, command, typeof opts?.stdin === "string" ? opts.stdin : opts?.stdin ? Buffer.from(opts.stdin).toString("utf8") : undefined, opts?.timeoutSeconds ?? 120)
         if (opts?.onStdout && r.stdout) opts.onStdout(r.stdout)
         return Effect.succeed(r)
       }),

@@ -88,7 +88,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
   command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--clone full|thin|blobless] [--tag KEY=VALUE] [--provider P] [--json]", "what it would be made of, creating nothing (--repo, --clone and --tag as for up)"),
-  command("sandboxes", "change", "no", "run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...", "run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)"),
+  command("sandboxes", "change", "no", "run NAME [--cwd DIR] [--timeout SECONDS] [--env K=V] [--user USER] [--stdin] -- COMMAND...", "run a command in a sandbox (stdout streams as it runs; --env sets environment variables, --user runs as USER, --stdin forwards standard input)"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),
   command("sandboxes", "change", "flag", "preview [BRANCH] [--name N] [--pr N] [--provider P] [--pair] [--comment] [--no-open] [--json]", "a sandbox for one branch, at that branch's head"),

@@ -598,8 +598,9 @@ export type AgentClaimSessionResult =
 export interface AgentExecRequest {
   readonly cmd: ReadonlyArray<string>
   readonly stdinB64?: string
-  readonly stdin?: string
+  readonly stdin?: string | Uint8Array
   readonly env?: Readonly<Record<string, string>>
+  readonly user?: string
   readonly cwd?: string
   readonly inSandbox?: boolean
   readonly timeoutMs?: number
@@ -1113,8 +1114,13 @@ export class AgentClient {
   ): Promise<AgentExecResult> {
     const payload: Record<string, unknown> = {
       cmd: req.cmd,
-      ...(req.stdinB64 !== undefined ? { stdinB64: req.stdinB64 } : req.stdin !== undefined ? { stdinB64: Buffer.from(req.stdin, "utf8").toString("base64") } : {}),
+      ...(req.stdinB64 !== undefined
+        ? { stdinB64: req.stdinB64 }
+        : req.stdin !== undefined
+          ? { stdinB64: (typeof req.stdin === "string" ? Buffer.from(req.stdin, "utf8") : Buffer.from(req.stdin.buffer, req.stdin.byteOffset, req.stdin.byteLength)).toString("base64") }
+          : {}),
       ...(req.env ? { env: req.env } : {}),
+      ...(req.user ? { user: req.user } : {}),
       ...(req.cwd !== undefined ? { cwd: req.cwd } : {}),
       ...(req.inSandbox !== undefined ? { inSandbox: req.inSandbox } : {}),
       ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),

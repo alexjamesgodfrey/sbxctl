@@ -654,11 +654,13 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   },
   run: {
     title: "Run a command in a sandbox",
-    more: "Runs as root. The sandbox has to be awake (`up` wakes it). The answer's `exit` is the command's own exit status. It gives up after 600 seconds unless `timeout` says otherwise: start long jobs in the background there.",
+    more: "Runs as root unless `user` says otherwise. The sandbox has to be awake (`up` wakes it). The answer's `exit` is the command's own exit status. It gives up after 600 seconds unless `timeout` says otherwise: start long jobs in the background there.",
     params: {
       name: P.name,
       cwd: "the directory to start in; without it, the repo's (/work/<repo>)",
       timeout: "seconds before giving up (default 600)",
+      env: "environment variable entries as KEY=VALUE (may be repeated)",
+      user: "user, uid, user:group, or uid:gid to run the command as (default root)",
       command: "the command: one string is run by the sandbox's shell (`bash -lc`), a list is the program and its arguments",
     },
     output: PRINTED("the command's own exit status", "what it printed on stdout"),

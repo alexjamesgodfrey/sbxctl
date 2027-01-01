@@ -12,6 +12,7 @@ import { join } from "node:path"
 import { Effect, Layer } from "effect"
 import type { App, Image, ModalClient, OutboundRoute, Sandbox } from "modal"
 import { parse as parseToml } from "smol-toml"
+import { stdinToBytes, validateExecEnv, validateExecUser, wrapExecArgv } from "../../core/exec.ts"
 import { STATE_DIR } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
@@ -353,15 +354,22 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
 
       type SidecarOutcome = { readonly ok: true } | { readonly ok: false; readonly cause: unknown }
 
-      type ExecIn = { readonly timeoutSeconds?: number; readonly stdin?: string; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean; readonly stopOnLine?: string; readonly onStarted?: () => void }
+      type ExecIn = { readonly timeoutSeconds?: number; readonly stdin?: string | Uint8Array; readonly env?: Readonly<Record<string, string>>; readonly user?: string; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean; readonly stopOnLine?: string; readonly onStarted?: () => void }
       const execIn = async (sb: Sandbox, command: string, opts?: ExecIn): Promise<ExecResult> => {
-        const p = await sb.exec(["bash", "-c", command], { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000 })
+        const env = validateExecEnv(opts?.env)
+        const user = validateExecUser(opts?.user)
+        const argv = user ? wrapExecArgv(["bash", "-c", command], { user, ...(env ? { env } : {}) }) : ["bash", "-c", command]
+        const p = await sb.exec(argv, {
+          mode: "binary",
+          timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000,
+          ...(!user && env ? { env } : {}),
+        })
         opts?.onStarted?.()
         if (opts?.onStdout) {
           const writePromise =
             opts.stdin !== undefined
               ? (async () => {
-                  await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin!))
+                  await p.stdin.writeBytes(stdinToBytes(opts.stdin!))
                   await p.stdin.close()
                 })().catch(() => {})
               : Promise.resolve()
@@ -375,7 +383,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           return { code, stdout: decoder.decode(outBytes), stderr: decoder.decode(err) }
         }
         if (opts?.stdin !== undefined) {
-          await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin))
+          await p.stdin.writeBytes(stdinToBytes(opts.stdin))
           await p.stdin.close()
         }
         const [out, err] = await Promise.all([p.stdout.readBytes(), p.stderr.readBytes()])

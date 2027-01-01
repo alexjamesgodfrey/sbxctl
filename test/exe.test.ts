@@ -211,7 +211,7 @@ describe("an image", () => {
       {
         ...fake.transport,
         vm: (name, command, options) =>
-          options?.stdin?.includes("sbx-build:") ? Promise.resolve({ code: 1, stdout: "sbx-build: step 001-base FAILED\nE: no such package\n", stderr: "" }) : inVm(name, command, options),
+          typeof options?.stdin === "string" && options.stdin.includes("sbx-build:") ? Promise.resolve({ code: 1, stdout: "sbx-build: step 001-base FAILED\nE: no such package\n", stderr: "" }) : inVm(name, command, options),
       },
       noWait,
     )
@@ -253,7 +253,7 @@ describe("a sandbox's VM", () => {
     const vm = vmOf(instance.id)
     const calls = fake.vmCalls.filter((c) => c.vm === vm)
     expect(calls.map((c) => c.command)).toEqual([DEV_LINKS, "bash -s"])
-    const script = calls[1]!.stdin!
+    const script = String(calls[1]!.stdin!)
     // The bundle, then its flag, then the main process, whose umask is the usual one.
     const at = (text: string) => { const i = script.indexOf(text); expect(i).toBeGreaterThan(-1); return i }
     expect(at("SBX_GZ")).toBeLessThan(at("touch '/run/sbx/go-0a1b'"))
@@ -286,7 +286,7 @@ describe("a sandbox's VM", () => {
     let attached: string[] | undefined
     const real = fake.transport.vm
     const instance = await run(exeWith({ sshKey: "k" }, { ...fake.transport, vm: async (name, command, options) => {
-      if (options?.stdin?.includes("guest.py agent")) attached = [...fake.integrations.values()].filter((i) => i.attachments.has(`vm:${name}`)).map((i) => i.name)
+      if (typeof options?.stdin === "string" && options.stdin.includes("guest.py agent")) attached = [...fake.integrations.values()].filter((i) => i.attachments.has(`vm:${name}`)).map((i) => i.name)
       return real(name, command, options)
     } }).layer.pipe((layer) => Effect.gen(function* () {
       const s = yield* SandboxProvider
@@ -359,7 +359,7 @@ describe("a sandbox's VM", () => {
     expect({ target: pause.target, bearer: pause.bearer, attachments: [...pause.attachments] }).toEqual({ target: "https://exe.dev/", bearer: `exe1.KEY-OF-${vm}-pause`, attachments: [`vm:${vm}`] })
     // The key went to exe.dev on stdin: it is in no command line, and in nothing sent to the VM.
     expect(fake.lobbyCalls.some((c) => c.includes("KEY-OF"))).toBe(false)
-    expect(fake.vmCalls.some((c) => c.command.includes("KEY-OF") || c.stdin?.includes("KEY-OF"))).toBe(false)
+    expect(fake.vmCalls.some((c) => c.command.includes("KEY-OF") || (typeof c.stdin === "string" && c.stdin.includes("KEY-OF")))).toBe(false)
   })
 
   test("pool placement, a disk size and fractional sizes", async () => {
@@ -626,7 +626,7 @@ describe("egress header rules", () => {
     expect(fake.privateCalls.map((c) => c.verb)).toEqual(["integrations add", "integrations add"])
     expect(fake.lobbyCalls.some((c) => c.includes("SECRET") || c.includes("dXNlcjpnaHBf"))).toBe(false)
     // In the VM: only the request for the secret itself is sent to the vault's VM, none to a sandbox.
-    expect(fake.vmCalls.filter((c) => !c.vm.includes("vault")).some((c) => c.command.includes("SECRET") || c.stdin?.includes("SECRET"))).toBe(false)
+    expect(fake.vmCalls.filter((c) => !c.vm.includes("vault")).some((c) => c.command.includes("SECRET") || (typeof c.stdin === "string" && c.stdin.includes("SECRET")))).toBe(false)
   })
 
   test("the same rules for another sandbox use the same integrations; removing a sandbox removes the ones nothing uses", async () => {

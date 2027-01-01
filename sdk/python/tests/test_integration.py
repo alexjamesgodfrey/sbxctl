@@ -382,6 +382,78 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
             ) as verify_async_sbx:
                 self.assertEqual(verify_async_sbx.ls(), ())
 
+    def test_exec_env_user_binary_stdin_resources_and_resize(self) -> None:
+        base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
+        current_uid = str(os.getuid())
+        with Sandbox(
+            profile="local",
+            cwd=REPO_ROOT,
+            env=base_env,
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+        ) as sbx:
+            box = sbx.up("m1-box", cpu=2, memory="4G")
+            self.assertIsNotNone(box.info)
+            self.assertIsNotNone(box.info.resources)  # type: ignore[union-attr]
+            self.assertEqual(box.info.resources.cpu, 2.0)  # type: ignore[union-attr]
+            self.assertEqual(box.info.resources.memory_mib, 4096)  # type: ignore[union-attr]
+
+            # tags() must preserve resources on self.info
+            box.tags(set={"k": "v"})
+            self.assertEqual(box.info.resources.memory_mib, 4096)  # type: ignore[union-attr]
+
+            # env, user (current uid works even when non-root), and raw binary stdin
+            raw_stdin = b"\x00\xff\xfe\x01hello\x00world"
+            res = box.run(
+                "python3 -c 'import hashlib, os, sys; data = sys.stdin.buffer.read(); print(os.environ[\"EVAL_KEY\"], hashlib.sha256(data).hexdigest())'",
+                env={"EVAL_KEY": "ok-val"},
+                user=current_uid,
+                stdin=raw_stdin,
+                check=True,
+            )
+            import hashlib
+
+            self.assertEqual(res.stdout.strip(), f"ok-val {hashlib.sha256(raw_stdin).hexdigest()}")
+
+            # stream() supports env + binary stdin
+            chunks = list(
+                box.stream(
+                    "python3 -c 'import os, sys; print(os.environ[\"S_KEY\"], len(sys.stdin.buffer.read()))'",
+                    env={"S_KEY": "streamed"},
+                    stdin=raw_stdin,
+                    check=True,
+                )
+            )
+            self.assertEqual("".join(chunks).strip(), f"streamed {len(raw_stdin)}")
+
+            # file.* with user=
+            box.write_bytes("u/test.bin", raw_stdin, user=current_uid)
+            self.assertEqual(box.read_bytes("u/test.bin", user=current_uid), raw_stdin)
+            self.assertTrue(box.stat("u/test.bin", user=current_uid).is_file)
+            self.assertEqual([e.name for e in box.list_dir("u", user=current_uid)], ["test.bin"])
+            self.assertTrue(box.rm_file("u/test.bin", user=current_uid))
+
+            # resize() updates SandboxInfo and returns ResizeResult
+            resized = box.resize(cpu=4, memory="8G", wake=False)
+            self.assertTrue(resized.changed)
+            self.assertEqual(resized.resources.cpu, 4.0)
+            self.assertEqual(resized.resources.memory_mib, 8192)
+            self.assertEqual(box.info.resources.cpu, 4.0)  # type: ignore[union-attr]
+            self.assertEqual(box.info.resources.memory_mib, 8192)  # type: ignore[union-attr]
+
+            # Pool & RemoteFunction forward cpu/memory cleanly
+            with sbx.pool(size=1, cpu=2, memory=2048, on_exit="rm") as pool:
+                with pool.acquire() as worker:
+                    self.assertEqual(worker.info.resources.cpu, 2.0)  # type: ignore[union-attr]
+                    self.assertEqual(worker.info.resources.memory_mib, 2048)  # type: ignore[union-attr]
+
+            @sbx.function(cpu=2, memory="2G")
+            def get_ok() -> str:
+                return "ok"
+
+            self.assertEqual(get_ok.remote(), "ok")
+            box.rm(force=True)
+
 
 if __name__ == "__main__":
     unittest.main()

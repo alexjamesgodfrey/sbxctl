@@ -10,7 +10,7 @@ import shlex
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence, TypeVar, overload
 
-from ._client import _auto_name, _merge_setup_cmds, _rpc_timeout
+from ._client import _apply_resource_params, _apply_stdin_param, _auto_name, _merge_setup_cmds, _rpc_timeout
 from ._mounts import (
     MountSpec,
     apply_mounts_async,
@@ -35,6 +35,7 @@ from .types import (
     ReleaseResult,
     ReservationInfo,
     ReservationList,
+    ResizeResult,
     SandboxInfo,
     SetupResult,
     SnapshotInfo,
@@ -213,6 +214,8 @@ class AsyncSandboxInstance:
         snapshot: Optional[str] = None,
         provider: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         pair: bool = False,
@@ -237,6 +240,7 @@ class AsyncSandboxInstance:
             params["provider"] = provider
         if reserve_key is not None:
             params["reserveKey"] = reserve_key
+        _apply_resource_params(params, cpu=cpu, memory=memory)
         if tags:
             params["tags"] = dict(tags)
         data = await self._client._call("sandbox.up", params)
@@ -246,6 +250,29 @@ class AsyncSandboxInstance:
         return self
 
     wake = up
+
+    async def resize(
+        self,
+        *,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
+        reset: bool = False,
+        wake: bool = True,
+        wait_setup: bool = False,
+    ) -> ResizeResult:
+        res = await self._client.resize(
+            self.name,
+            cpu=cpu,
+            memory=memory,
+            reset=reset,
+            wake=wake,
+            wait_setup=wait_setup,
+            profile=self.profile,
+        )
+        self.info = res.sandbox
+        self._profile = res.sandbox.profile
+        self.urls = res.urls
+        return res
 
     async def sleep(self) -> SandboxInfo:
         data = await self._client._call("sandbox.sleep", {"name": self.name, **self._pargs()})
@@ -301,6 +328,8 @@ class AsyncSandboxInstance:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         clone: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         prefix: Optional[str] = None,
@@ -324,6 +353,8 @@ class AsyncSandboxInstance:
             branch=branch,
             clone=clone,
             snapshot=target_snapshot,
+            cpu=cpu,
+            memory=memory,
             tags=tags,
             wait_setup=wait_setup,
             pair=False,
@@ -335,8 +366,10 @@ class AsyncSandboxInstance:
         command: str | Sequence[str],
         *,
         cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        user: Optional[str] = None,
         timeout: Optional[float] = None,
-        stdin: Optional[str] = None,
+        stdin: Optional[str | bytes | bytearray | memoryview] = None,
         check: bool = False,
         on_stdout: Optional[Callable[[str], Any]] = None,
         on_stderr: Optional[Callable[[str], Any]] = None,
@@ -350,10 +383,13 @@ class AsyncSandboxInstance:
         }
         if cwd is not None:
             params["cwd"] = cwd
+        if env is not None:
+            params["env"] = dict(env)
+        if user is not None:
+            params["user"] = user
         if timeout is not None:
             params["timeoutSeconds"] = float(timeout)
-        if stdin is not None:
-            params["stdin"] = stdin
+        _apply_stdin_param(params, stdin)
 
         if on_stdout is None and on_stderr is None:
             data = await self._client._call("sandbox.exec", params, timeout=_rpc_timeout(timeout))
@@ -385,8 +421,10 @@ class AsyncSandboxInstance:
         command: str | Sequence[str],
         *,
         cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        user: Optional[str] = None,
         timeout: Optional[float] = None,
-        stdin: Optional[str] = None,
+        stdin: Optional[str | bytes | bytearray | memoryview] = None,
         include_stderr: bool = False,
         check: bool = False,
     ) -> AsyncIterator[str]:
@@ -399,10 +437,13 @@ class AsyncSandboxInstance:
         }
         if cwd is not None:
             params["cwd"] = cwd
+        if env is not None:
+            params["env"] = dict(env)
+        if user is not None:
+            params["user"] = user
         if timeout is not None:
             params["timeoutSeconds"] = float(timeout)
-        if stdin is not None:
-            params["stdin"] = stdin
+        _apply_stdin_param(params, stdin)
 
         res_dict: Optional[dict[str, Any]] = None
         async for kind, payload in self._client._ensure_transport().stream(
@@ -487,8 +528,16 @@ class AsyncSandboxInstance:
             command=getattr(fn, "__name__", "<callable>"),
         )
 
-    async def read_bytes(self, path: str, *, timeout: Optional[float] = None) -> bytes:
+    async def read_bytes(
+        self,
+        path: str,
+        *,
+        user: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> bytes:
         params: dict[str, Any] = {"name": self.name, "path": path, **self._pargs()}
+        if user is not None:
+            params["user"] = user
         if timeout is not None:
             params["timeoutSeconds"] = float(timeout)
         data = await self._client._call("file.read", params, timeout=_rpc_timeout(timeout))
@@ -500,9 +549,10 @@ class AsyncSandboxInstance:
         *,
         encoding: str = "utf-8",
         errors: str = "strict",
+        user: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> str:
-        raw = await self.read_bytes(path, timeout=timeout)
+        raw = await self.read_bytes(path, user=user, timeout=timeout)
         return raw.decode(encoding, errors=errors)
 
     async def write_bytes(
@@ -512,6 +562,7 @@ class AsyncSandboxInstance:
         *,
         mode: Optional[str] = None,
         mkdir: bool = True,
+        user: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> int:
         raw = bytes(data)
@@ -524,6 +575,8 @@ class AsyncSandboxInstance:
         }
         if mode is not None:
             params["mode"] = mode
+        if user is not None:
+            params["user"] = user
         if timeout is not None:
             params["timeoutSeconds"] = float(timeout)
         res = await self._client._call("file.write", params, timeout=_rpc_timeout(timeout))
@@ -537,9 +590,10 @@ class AsyncSandboxInstance:
         encoding: str = "utf-8",
         mode: Optional[str] = None,
         mkdir: bool = True,
+        user: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> int:
-        return await self.write_bytes(path, content.encode(encoding), mode=mode, mkdir=mkdir, timeout=timeout)
+        return await self.write_bytes(path, content.encode(encoding), mode=mode, mkdir=mkdir, user=user, timeout=timeout)
 
     async def upload(
         self,
@@ -548,6 +602,7 @@ class AsyncSandboxInstance:
         *,
         mode: Optional[str] = None,
         mkdir: bool = True,
+        user: Optional[str] = None,
         exclude: Sequence[str] = (),
         clean: bool = False,
         timeout: Optional[float] = None,
@@ -556,7 +611,7 @@ class AsyncSandboxInstance:
         if await asyncio.to_thread(p.is_dir):
             return await self.upload_dir(p, remote_path, exclude=exclude, mkdir=mkdir, clean=clean, timeout=timeout)
         raw = await asyncio.to_thread(p.read_bytes)
-        return await self.write_bytes(remote_path, raw, mode=mode, mkdir=mkdir, timeout=timeout)
+        return await self.write_bytes(remote_path, raw, mode=mode, mkdir=mkdir, user=user, timeout=timeout)
 
     async def upload_dir(
         self,
@@ -577,8 +632,15 @@ class AsyncSandboxInstance:
         await self.run(cmd, stdin=encoded, timeout=timeout, check=True)
         return file_count
 
-    async def download(self, remote_path: str, local_path: str | Path, *, timeout: Optional[float] = None) -> int:
-        data = await self.read_bytes(remote_path, timeout=timeout)
+    async def download(
+        self,
+        remote_path: str,
+        local_path: str | Path,
+        *,
+        user: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> int:
+        data = await self.read_bytes(remote_path, user=user, timeout=timeout)
 
         def _save() -> None:
             dest = Path(local_path)
@@ -648,24 +710,43 @@ class AsyncSandboxInstance:
                     if not errored:
                         raise
 
-    async def stat(self, path: str, *, timeout: Optional[float] = None) -> FileStat:
+    async def stat(self, path: str, *, user: Optional[str] = None, timeout: Optional[float] = None) -> FileStat:
         params: dict[str, Any] = {"name": self.name, "path": path, **self._pargs()}
+        if user is not None:
+            params["user"] = user
         if timeout is not None:
             params["timeoutSeconds"] = float(timeout)
         return FileStat.from_dict(await self._client._call("file.stat", params, timeout=_rpc_timeout(timeout)))
 
-    async def exists(self, path: str, *, timeout: Optional[float] = None) -> bool:
-        return (await self.stat(path, timeout=timeout)).exists
+    async def exists(self, path: str, *, user: Optional[str] = None, timeout: Optional[float] = None) -> bool:
+        return (await self.stat(path, user=user, timeout=timeout)).exists
 
-    async def list_dir(self, path: str = ".", *, timeout: Optional[float] = None) -> tuple[FileEntry, ...]:
+    async def list_dir(
+        self,
+        path: str = ".",
+        *,
+        user: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> tuple[FileEntry, ...]:
         params: dict[str, Any] = {"name": self.name, "path": path, **self._pargs()}
+        if user is not None:
+            params["user"] = user
         if timeout is not None:
             params["timeoutSeconds"] = float(timeout)
         data = await self._client._call("file.list", params, timeout=_rpc_timeout(timeout))
         return tuple(FileEntry.from_dict(e) for e in (data.get("entries") or []))
 
-    async def rm_file(self, path: str, *, recursive: bool = False, timeout: Optional[float] = None) -> bool:
+    async def rm_file(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        user: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> bool:
         params: dict[str, Any] = {"name": self.name, "path": path, "recursive": recursive, **self._pargs()}
+        if user is not None:
+            params["user"] = user
         if timeout is not None:
             params["timeoutSeconds"] = float(timeout)
         data = await self._client._call("file.rm", params, timeout=_rpc_timeout(timeout))
@@ -719,6 +800,7 @@ class AsyncSandboxInstance:
                 slept_at=self.info.slept_at,
                 wake=self.info.wake,
                 tags=tags_dict,
+                resources=self.info.resources,
             )
         return tags_dict
 
@@ -794,6 +876,8 @@ class AsyncSandbox:
         branch: Optional[str] = None,
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         wait_setup: bool = False,
         reset_cmd: Optional[str] = None,
         on_release: str = "reuse",
@@ -838,6 +922,8 @@ class AsyncSandbox:
         self.branch = branch
         self.clone = clone
         self.snapshot = snapshot
+        self.cpu = cpu
+        self.memory = memory
         self.wait_setup = wait_setup
         self.reset_cmd = reset_cmd
         self.on_release = on_release
@@ -945,6 +1031,8 @@ class AsyncSandbox:
                     branch=self.branch,
                     clone=self.clone,
                     snapshot=self.snapshot,
+                    cpu=self.cpu,
+                    memory=self.memory,
                     reserve_key=reserve_key,
                     wait_setup=self.wait_setup,
                     on_release=self.on_release,
@@ -1132,6 +1220,8 @@ class AsyncSandbox:
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         pair: bool = False,
@@ -1150,6 +1240,8 @@ class AsyncSandbox:
         eff_clone = self.clone if clone is None else clone
         eff_snapshot = self.snapshot if snapshot is None else snapshot
         eff_reserve_key = self._resolve_reserve_key(reserve_key)
+        eff_cpu = self.cpu if cpu is None else cpu
+        eff_memory = self.memory if memory is None else memory
         merged_tags = {**(self.tags or {}), **({str(k): str(v) for k, v in tags.items()} if tags else {})}
         if p is not None:
             params["profile"] = p
@@ -1165,6 +1257,7 @@ class AsyncSandbox:
             params["snapshot"] = eff_snapshot
         if eff_reserve_key is not None:
             params["reserveKey"] = eff_reserve_key
+        _apply_resource_params(params, cpu=eff_cpu, memory=eff_memory)
         if merged_tags:
             params["tags"] = merged_tags
         data = await self._call("sandbox.up", params)
@@ -1183,6 +1276,8 @@ class AsyncSandbox:
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1199,6 +1294,8 @@ class AsyncSandbox:
             clone=clone,
             snapshot=snapshot,
             reserve_key=reserve_key,
+            cpu=cpu,
+            memory=memory,
             tags=tags,
             wait_setup=wait_setup,
             pair=pair,
@@ -1220,6 +1317,8 @@ class AsyncSandbox:
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1235,12 +1334,37 @@ class AsyncSandbox:
             clone=clone,
             snapshot=snapshot,
             reserve_key=reserve_key,
+            cpu=cpu,
+            memory=memory,
             tags=tags,
             mounts=mounts,
             wait_setup=wait_setup,
             pair=pair,
             open=open,
         )
+
+    async def resize(
+        self,
+        name: str,
+        *,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
+        reset: bool = False,
+        wake: bool = True,
+        wait_setup: bool = False,
+        profile: Optional[str] = None,
+    ) -> ResizeResult:
+        params: dict[str, Any] = {
+            "name": name,
+            "reset": reset,
+            "wake": wake,
+            "waitSetup": wait_setup,
+        }
+        _apply_resource_params(params, cpu=cpu, memory=memory)
+        p = self._profile(profile)
+        if p is not None:
+            params["profile"] = p
+        return ResizeResult.from_dict(await self._call("sandbox.resize", params))
 
     async def wake(
         self,
@@ -1334,6 +1458,8 @@ class AsyncSandbox:
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1351,6 +1477,8 @@ class AsyncSandbox:
             clone=clone,
             snapshot=snapshot,
             reserve_key=reserve_key,
+            cpu=cpu,
+            memory=memory,
             tags=tags,
             wait_setup=wait_setup,
             pair=False,
@@ -1440,6 +1568,8 @@ class AsyncSandbox:
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         wait_setup: Optional[bool] = None,
         on_release: Optional[str] = None,
         on_exit: Optional[str] = None,
@@ -1465,6 +1595,8 @@ class AsyncSandbox:
             clone=self.clone if clone is None else clone,
             snapshot=self.snapshot if snapshot is None else snapshot,
             reserve_key=self._resolve_reserve_key(reserve_key),
+            cpu=self.cpu if cpu is None else cpu,
+            memory=self.memory if memory is None else memory,
             wait_setup=self.wait_setup if wait_setup is None else wait_setup,
             on_release=self.on_release if on_release is None else on_release,
             on_exit=self.pool_on_exit if on_exit is None else on_exit,
@@ -1514,6 +1646,8 @@ class AsyncSandbox:
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         on_exit: str = "rm",
@@ -1555,6 +1689,8 @@ class AsyncSandbox:
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         on_exit: str = "rm",
@@ -1600,6 +1736,8 @@ class AsyncSandbox:
                 clone=self.clone if clone is None else clone,
                 snapshot=self.snapshot if snapshot is None else snapshot,
                 reserve_key=reserve_key,
+                cpu=self.cpu if cpu is None else cpu,
+                memory=self.memory if memory is None else memory,
                 tags=merged_tags,
                 wait_setup=self.wait_setup if wait_setup is None else wait_setup,
                 on_exit=on_exit,

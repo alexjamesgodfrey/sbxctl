@@ -36,7 +36,7 @@ export interface ExeTransport {
   readonly vm: (
     name: string,
     command: string,
-    options?: { readonly stdin?: string; readonly timeoutSeconds?: number; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean },
+    options?: { readonly stdin?: string | Uint8Array; readonly timeoutSeconds?: number; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean },
   ) => Promise<VmResult>
   /** A token signed with the account's key: for the HTTPS API, or with `vm` for that VM's HTTPS
    * endpoints. */

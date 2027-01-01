@@ -61,6 +61,54 @@ ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 SNAP_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 BOOT_FLAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 EXPORT_LINE_RE = re.compile(r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)\Z")
+USER_SPEC_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}(?::[A-Za-z0-9._-]{1,64})?\Z")
+_EXEC_AS_USER_PY = (
+    "import base64, grp, json, os, pwd, sys\n"
+    "cfg = json.loads(base64.b64decode(sys.argv[1]).decode('utf-8'))\n"
+    "parts = cfg['user'].split(':', 1)\n"
+    "u_part, g_part = parts[0], (parts[1] if len(parts) > 1 else None)\n"
+    "pw = None\n"
+    "try:\n"
+    "    uid = int(u_part)\n"
+    "    try: pw = pwd.getpwuid(uid)\n"
+    "    except KeyError: pw = None\n"
+    "except ValueError:\n"
+    "    try: pw = pwd.getpwnam(u_part)\n"
+    "    except KeyError:\n"
+    "        sys.stderr.write(f'sbx: unknown user: {u_part}\\n'); sys.exit(126)\n"
+    "    uid = pw.pw_uid\n"
+    "if g_part is not None:\n"
+    "    try: gid = int(g_part)\n"
+    "    except ValueError:\n"
+    "        try: gid = grp.getgrnam(g_part).gr_gid\n"
+    "        except KeyError:\n"
+    "            sys.stderr.write(f'sbx: unknown group: {g_part}\\n'); sys.exit(126)\n"
+    "elif pw is not None:\n"
+    "    gid = pw.pw_gid\n"
+    "else:\n"
+    "    gid = uid\n"
+    "if os.geteuid() == 0:\n"
+    "    if g_part is not None or pw is None:\n"
+    "        os.setgroups([gid])\n"
+    "    else:\n"
+    "        try: os.initgroups(pw.pw_name, gid)\n"
+    "        except OSError: os.setgroups([gid])\n"
+    "    os.setgid(gid)\n"
+    "    os.setuid(uid)\n"
+    "elif uid != os.getuid() or (g_part is not None and gid != os.getgid()):\n"
+    "    sys.stderr.write(f\"sbx: cannot switch to user {cfg['user']} without root privileges\\n\"); sys.exit(126)\n"
+    "env = dict(os.environ)\n"
+    "if pw is not None:\n"
+    "    env['USER'] = pw.pw_name\n"
+    "    env['LOGNAME'] = pw.pw_name\n"
+    "    env['HOME'] = pw.pw_dir\n"
+    "for k, v in (cfg.get('env') or {}).items():\n"
+    "    env[k] = v\n"
+    "if cfg.get('cwd'):\n"
+    "    os.chdir(cfg['cwd'])\n"
+    "argv = cfg['cmd']\n"
+    "os.execvpe(argv[0], argv, env)\n"
+)
 INTERNAL_SBX_ENV_KEYS = frozenset({
     "SBX_RUN_DIR", "SBX_NITRO_DIR", "SBX_SNAPSHOT_DIR",
     "SBX_ROOT_DIR", "SBX_DISK_DIR", "SBX_RUNTIME_DIR", "SBX_STREAM_FD",
@@ -1326,6 +1374,10 @@ class SbxAgent:
             req_env = body.get("env") or {}
             if not isinstance(req_env, dict):
                 raise ValueError("env must be object")
+            req_user = body.get("user")
+            if req_user is not None:
+                if not isinstance(req_user, str) or not USER_SPEC_RE.fullmatch(req_user):
+                    raise ValueError(f"invalid user: {req_user!r}")
             cwd = body.get("cwd")
             if cwd is not None and not isinstance(cwd, str):
                 raise ValueError("cwd must be string")
@@ -1350,11 +1402,21 @@ class SbxAgent:
                     return False
                 await asyncio.sleep(0.01)
 
+        clean_req_env = {k: str(v) for k, v in req_env.items() if isinstance(k, str) and k and not k.startswith("SBX_AGENT_")}
         child_env = _clean_child_env()
         child_env.update(self._effective_claim_env())
-        child_env.update({k: str(v) for k, v in req_env.items() if isinstance(k, str) and k and not k.startswith("SBX_AGENT_")})
+        child_env.update(clean_req_env)
 
-        if use_chroot:
+        if req_user is not None:
+            wrap_cfg = {"user": req_user, "cmd": list(cmd), "env": clean_req_env, **({"cwd": cwd} if cwd else {})}
+            wrap_b64 = base64.b64encode(_j(wrap_cfg).encode("utf-8")).decode("ascii")
+            inner = ["python3", "-c", _EXEC_AS_USER_PY, wrap_b64]
+            if use_chroot:
+                _, argv = _enter_sandbox_argv(self.run_dir, self.root_dir, inner)
+                proc_cwd = None
+            else:
+                argv, proc_cwd = inner, None
+        elif use_chroot:
             inner = ["sh", "-c", 'cd -- "$1" && shift && exec "$@"', "--", cwd, *cmd] if cwd else list(cmd)
             _, argv = _enter_sandbox_argv(self.run_dir, self.root_dir, inner)
             proc_cwd = None

@@ -14,6 +14,7 @@ import pkg from "../package.json" with { type: "json" }
 import { loadRoot, onProvider, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { runRemote } from "./control/client.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
+import { validateExecEnv, validateExecUser } from "./core/exec.ts"
 import { sq } from "./core/host.ts"
 import { ownCommit } from "./core/pin.ts"
 import { isGitCloneMode, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
@@ -88,6 +89,34 @@ const optStringArray = (params: Record<string, unknown>, key: string): string[] 
     throw rpcError(-32602, "invalid_params", `${key} must be an array of strings`)
   }
   return v
+}
+
+const optExecEnv = (params: Record<string, unknown>, key = "env"): Record<string, string> | undefined => {
+  const v = params[key]
+  if (v === undefined || v === null) return undefined
+  if (typeof v !== "object" || Array.isArray(v)) {
+    throw rpcError(-32602, "invalid_params", `${key} must be an object mapping strings to strings`)
+  }
+  const out: Record<string, string> = {}
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof val !== "string") throw rpcError(-32602, "invalid_params", `${key}.${k} must be a string`)
+    out[k] = val
+  }
+  try {
+    return validateExecEnv(out)
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
+}
+
+const optExecUser = (params: Record<string, unknown>): string | undefined => {
+  const v = optString(params, "user")
+  if (v === undefined) return undefined
+  try {
+    return validateExecUser(v)
+  } catch (cause) {
+    throw rpcError(-32602, "invalid_params", text(cause))
+  }
 }
 
 const optCpuParam = (params: Record<string, unknown>): number | undefined => {
@@ -916,7 +945,15 @@ export const runBridge = async (): Promise<number> => {
         const command = needString(params, "command")
         const cwd = optString(params, "cwd")
         const timeoutSeconds = optNumber(params, "timeoutSeconds")
-        const stdin = optString(params, "stdin")
+        const stdinText = optString(params, "stdin")
+        const stdinBase64 = optString(params, "stdinBase64")
+        if (stdinText !== undefined && stdinBase64 !== undefined) {
+          throw rpcError(-32602, "invalid_params", "pass either stdin or stdinBase64, not both")
+        }
+        const stdin: string | Uint8Array | undefined =
+          stdinBase64 !== undefined ? new Uint8Array(Buffer.from(stdinBase64, "base64")) : stdinText
+        const env = optExecEnv(params)
+        const user = optExecUser(params)
         const stream = optBool(params, "stream") ?? false
         if (cwd !== undefined && cwd === "") throw rpcError(-32602, "invalid_params", "cwd must not be empty")
         if (timeoutSeconds !== undefined && timeoutSeconds <= 0) {
@@ -931,6 +968,8 @@ export const runBridge = async (): Promise<number> => {
             e.exec(name, command, {
               ...(cwd !== undefined ? { cwd } : {}),
               ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+              ...(env !== undefined ? { env } : {}),
+              ...(user !== undefined ? { user } : {}),
               ...(stdin !== undefined ? { stdin } : {}),
               ...(stream
                 ? {
@@ -955,6 +994,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 120
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const script =
@@ -962,7 +1002,13 @@ export const runBridge = async (): Promise<number> => {
           `if [ -d "$p" ]; then exit 67; fi\n` +
           `if [ ! -e "$p" ]; then exit 66; fi\n` +
           `base64 < "$p" | tr -d '\\n'`
-        const out = await withEngine(root, profileName, (e) => e.exec(name, script, { timeoutSeconds }), madeOn(root, name), id)
+        const out = await withEngine(
+          root,
+          profileName,
+          (e) => e.exec(name, script, { timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
         if (out.code === 66) throw rpcError(-32001, "not_found", `no such file in ${name}: ${path}`)
         if (out.code === 67) throw rpcError(-32602, "invalid_params", `path in ${name} is a directory: ${path}`)
         if (out.code !== 0) {
@@ -976,6 +1022,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         const rawB64 = params.contentBase64
         if (typeof rawB64 !== "string") throw rpcError(-32602, "invalid_params", "contentBase64 must be a string")
         const mode = optString(params, "mode")
@@ -993,7 +1040,7 @@ export const runBridge = async (): Promise<number> => {
         const out = await withEngine(
           root,
           profileName,
-          (e) => e.exec(name, script, { stdin: cleanB64, timeoutSeconds }),
+          (e) => e.exec(name, script, { stdin: cleanB64, timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
           madeOn(root, name),
           id,
         )
@@ -1006,6 +1053,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 60
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const script =
@@ -1015,7 +1063,13 @@ export const runBridge = async (): Promise<number> => {
           `elif [ -e "$p" ] || [ -L "$p" ]; then printf 'other|0\\n'\n` +
           `else printf 'missing|0\\n'\n` +
           `fi`
-        const out = await withEngine(root, profileName, (e) => e.exec(name, script, { timeoutSeconds }), madeOn(root, name), id)
+        const out = await withEngine(
+          root,
+          profileName,
+          (e) => e.exec(name, script, { timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
         if (out.code !== 0) {
           throw fail(`stating ${path} in ${name}: ${(out.stderr || out.stdout).trim() || `exit ${out.code}`}`)
         }
@@ -1034,6 +1088,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 60
         const profileName = pickProfile(root, optString(params, "profile"), name)
         const script =
@@ -1051,7 +1106,13 @@ export const runBridge = async (): Promise<number> => {
           `    printf 'o\\t0\\t%s\\n' "$n"\n` +
           `  fi\n` +
           `done`
-        const out = await withEngine(root, profileName, (e) => e.exec(name, script, { timeoutSeconds }), madeOn(root, name), id)
+        const out = await withEngine(
+          root,
+          profileName,
+          (e) => e.exec(name, script, { timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
         if (out.code === 66) throw rpcError(-32001, "not_found", `no such directory in ${name}: ${path}`)
         if (out.code === 67) throw rpcError(-32602, "invalid_params", `path in ${name} is not a directory: ${path}`)
         if (out.code !== 0) {
@@ -1075,6 +1136,7 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const path = needString(params, "path")
+        const user = optExecUser(params)
         if (path === "/") throw rpcError(-32602, "invalid_params", "refusing to remove /")
         const recursive = optBool(params, "recursive") ?? false
         const timeoutSeconds = optNumber(params, "timeoutSeconds") ?? 60
@@ -1083,7 +1145,13 @@ export const runBridge = async (): Promise<number> => {
           `p=${sq(path)}\n` +
           `if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf '0\\n'; exit 0; fi\n` +
           `rm -${recursive ? "rf" : "f"} "$p" && printf '1\\n'`
-        const out = await withEngine(root, profileName, (e) => e.exec(name, script, { timeoutSeconds }), madeOn(root, name), id)
+        const out = await withEngine(
+          root,
+          profileName,
+          (e) => e.exec(name, script, { timeoutSeconds, ...(user !== undefined ? { user } : {}) }),
+          madeOn(root, name),
+          id,
+        )
         if (out.code !== 0) {
           throw fail(`removing ${path} in ${name}: ${(out.stderr || out.stdout).trim() || `exit ${out.code}`}`)
         }

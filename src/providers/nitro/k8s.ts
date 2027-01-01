@@ -484,7 +484,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
 
   const execWs = options.execWs
   const exec = execWs
-    ? (pod: string, container: string, command: ReadonlyArray<string>, opts: { readonly stdin?: string; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean } = {}) => {
+    ? (pod: string, container: string, command: ReadonlyArray<string>, opts: { readonly stdin?: string | Uint8Array; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean } = {}) => {
         const params = new URLSearchParams({ container, stdout: "true", stderr: "true" })
         if (opts.stdin !== undefined) params.set("stdin", "true")
         for (const arg of command) params.append("command", arg)

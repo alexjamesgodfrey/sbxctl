@@ -6,6 +6,7 @@
 import { createHash, randomBytes } from "node:crypto"
 import { join } from "node:path"
 import { awsStateDir } from "../../core/aws-sigv4.ts"
+import { validateExecEnv, validateExecUser, wrapExecArgv } from "../../core/exec.ts"
 import { STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, ImageSpec } from "../../core/plugin.ts"
 import { NameInUse, validateReserveKey, type CreateRequest, type ExitSnapshot, type PrepareRequest } from "../../core/provider.ts"
@@ -73,7 +74,7 @@ export const edgeNoProxy = (intercept: string | undefined): string[] =>
 
 export { restoreBlobKeys, type BlobCacheInfo, type BootStream, type DirectRestoreLayer, type SharedProxyInfo }
 
-type ExecOptions = { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean }
+type ExecOptions = { timeoutSeconds?: number; stdin?: string | Uint8Array; env?: Readonly<Record<string, string>>; user?: string; onStdout?: (text: string) => void; onlyStream?: boolean }
 
 /** A running sandbox pod, as the provider's instance uses it. */
 export interface Running {
@@ -363,7 +364,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     )
   }
 
-  const kubectl = async (args: ReadonlyArray<string>, options: { input?: string; timeoutMs?: number; namespaced?: boolean; onStdout?: (text: string) => void; onlyStream?: boolean } = {}) => {
+  const kubectl = async (args: ReadonlyArray<string>, options: { input?: string | Uint8Array; timeoutMs?: number; namespaced?: boolean; onStdout?: (text: string) => void; onlyStream?: boolean } = {}) => {
     const done = await signedIn(
       (flags) =>
         transport.exec("kubectl", [...flags, ...(options.namespaced === false ? [] : ["-n", ns]), ...args], {
@@ -454,7 +455,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     podName: string,
     container: string,
     commandVec: ReadonlyArray<string>,
-    options: { timeoutMs: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean; maxRetries?: number },
+    options: { timeoutMs: number; stdin?: string | Uint8Array; onStdout?: (text: string) => void; onlyStream?: boolean; maxRetries?: number },
   ): Promise<ExecResult> => {
     const maxRetries = options.maxRetries ?? 5
     const execBackoffs = [25, 50, 100, 150, 200]
@@ -489,12 +490,21 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
   const execIn = async (podName: string, container: string, command: string, options: ExecOptions = {}, running?: Running): Promise<ExecResult> => {
     const timeoutMs = (options.timeoutSeconds ?? 120) * 1000
-    const execOpts = { timeoutMs, ...(options.stdin !== undefined ? { stdin: options.stdin } : {}), ...(options.onStdout ? { onStdout: options.onStdout, onlyStream: options.onlyStream === true } : {}) }
+    const env = validateExecEnv(options.env)
+    const user = validateExecUser(options.user)
+    const execOpts = {
+      timeoutMs,
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+      ...(env ? { env } : {}),
+      ...(user ? { user } : {}),
+      ...(options.onStdout ? { onStdout: options.onStdout, onlyStream: options.onlyStream === true } : {}),
+    }
     if (container === "sandbox") {
       const viaAgent = await sharedProxies.tryAgentExec(podName, ["bash", "-c", command], true, execOpts, running)
       if (viaAgent) return viaAgent
     }
-    return runPodExec(podName, container, [...(container === "sandbox" ? IN_SANDBOX : []), "bash", "-c", command], execOpts)
+    const wrapped = wrapExecArgv(["bash", "-c", command], { ...(user ? { user } : {}), ...(env ? { env } : {}) })
+    return runPodExec(podName, container, [...(container === "sandbox" ? IN_SANDBOX : []), ...wrapped], execOpts)
   }
 
   /** Instances whose agent is being tried (Infinity) or could not be used (until when it is not tried again). */
@@ -543,7 +553,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const parsed = parseInstanceId(id)
     if (!parsed) return null
     const timeoutMs = (options.timeoutSeconds ?? 120) * 1000
-    const execOpts = { timeoutMs, ...(options.stdin !== undefined ? { stdin: options.stdin } : {}), ...(options.onStdout ? { onStdout: options.onStdout, onlyStream: options.onlyStream === true } : {}) }
+    const env = validateExecEnv(options.env)
+    const user = validateExecUser(options.user)
+    const execOpts = {
+      timeoutMs,
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+      ...(env ? { env } : {}),
+      ...(user ? { user } : {}),
+      ...(options.onStdout ? { onStdout: options.onStdout, onlyStream: options.onlyStream === true } : {}),
+    }
     if (agentMayTake(id, parsed.pod, parsed.boot)) {
       const viaAgent = await sharedProxies.tryAgentExec(parsed.pod, ["bash", "-c", command], true, execOpts, { pod: parsed.pod, expectedBoot: parsed.boot }).catch((cause) => {
         // It answers null when the command certainly never ran. Anything else may have run it: not again.
@@ -553,8 +571,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       if (viaAgent) return viaAgent
     }
     if (!k8s?.exec) return null
+    const wrapped = wrapExecArgv(["bash", "-c", command], { ...(user ? { user } : {}), ...(env ? { env } : {}) })
     let emittedStdout = false
-    const res = await k8s.exec(parsed.pod, "sandbox", [...IN_SANDBOX, "bash", "-c", command], {
+    const res = await k8s.exec(parsed.pod, "sandbox", [...IN_SANDBOX, ...wrapped], {
       ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
       ...(options.onStdout ? { onStdout: (t) => { if (t.length > 0) emittedStdout = true; options.onStdout!(t) }, onlyStream: options.onlyStream === true } : {}),
       timeoutMs,

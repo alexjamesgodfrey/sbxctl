@@ -12,6 +12,7 @@
  */
 import { createHash } from "node:crypto"
 import { Effect, Layer } from "effect"
+import { validateExecEnv, validateExecUser } from "../../core/exec.ts"
 import { run } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ImageSpec, VolumeMountSpec } from "../../core/plugin.ts"
@@ -115,12 +116,32 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
   const wrap = (id: string): ProviderInstance => ({
     id,
     exec: (command, opts) =>
-      Effect.promise(() =>
-        run(cli, ["exec", "-i", id, "bash", "-c", command], {
-          input: opts?.stdin ?? "",
-          timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000,
-          ...(opts?.onStdout ? { onStdout: opts.onStdout, onlyStream: opts.onlyStream === true } : {}),
-        }),
+      Effect.try({
+        try: () => ({ env: validateExecEnv(opts?.env), user: validateExecUser(opts?.user) }),
+        catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: String(cause), cause })),
+      }).pipe(
+        Effect.flatMap(({ env, user }) =>
+          Effect.promise(() =>
+            run(
+              cli,
+              [
+                "exec",
+                "-i",
+                ...(user ? ["-u", user] : []),
+                ...Object.entries(env ?? {}).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
+                id,
+                "bash",
+                "-c",
+                command,
+              ],
+              {
+                input: opts?.stdin ?? "",
+                timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000,
+                ...(opts?.onStdout ? { onStdout: opts.onStdout, onlyStream: opts.onlyStream === true } : {}),
+              },
+            ),
+          ),
+        ),
       ),
     alive: runs(id),
     snapshot: commit(id),
