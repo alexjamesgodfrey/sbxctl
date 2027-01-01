@@ -74,7 +74,7 @@ jobs:
           python-version: "3.12"
       - run: bun install --frozen-lockfile
       - run: bun scripts/sync-sdk-version.ts --check
-      - run: python3 -m pip install --upgrade "httpx>=0.27"
+      - run: python3 -m pip install -e sdk/python
       - run: SBX_BIN="$PWD/src/cli.ts" python3 -W error::ResourceWarning -m unittest discover -s sdk/python/tests -v
 
   # The one check to wait for: all of the above.

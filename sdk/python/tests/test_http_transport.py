@@ -17,11 +17,13 @@ from sbxctl import AsyncSandbox, Image, Sandbox
 from sbxctl._http_transport import (
     AsyncHttpControlTransport,
     SyncHttpControlTransport,
+    _format_s3_flag,
     resolve_control_url,
     resolve_guest_profile,
 )
 from sbxctl.errors import (
     SbxConfigError,
+    SbxNotAwakeError,
     SbxNotFoundError,
     SbxTimeoutError,
     SbxUnsupportedError,
@@ -241,7 +243,7 @@ class HttpControlTransportTests(unittest.TestCase):
                 # Exec (sync + streaming + binary stdin wrapping)
                 exec_res = transport.call("sandbox.exec", {"name": "box1", "command": "cat", "stdinBase64": base64.b64encode(b"\x00\xff").decode("ascii")})
                 self.assertEqual(exec_res, {"code": 0, "stdout": "hi world", "stderr": "note\n"})
-                self.assertIn("base64 -d | sh -c", seen_argv[-1][-1])
+                self.assertIn("base64 -d | bash -c", seen_argv[-1][-1])
                 streamed = list(transport.stream("sandbox.exec", {"name": "box1", "command": "echo hi"}))
                 self.assertEqual(
                     streamed,
@@ -304,6 +306,13 @@ class HttpControlTransportTests(unittest.TestCase):
                 tt.call("version")
         finally:
             tt.close()
+
+        asleep_t = make_err(500, "box1 is asleep")
+        try:
+            with self.assertRaises(SbxNotAwakeError):
+                asleep_t.call("file.read", {"name": "box1", "path": "/tmp/a"})
+        finally:
+            asleep_t.close()
 
         # Sandbox & AsyncSandbox select HTTP transport automatically when control_url or guest config is set
         sbx = Sandbox(control_url="http://127.0.0.1:8321", token="tok")
@@ -381,6 +390,58 @@ class HttpControlTransportTests(unittest.TestCase):
                 self.assertEqual(list(inst.stream("echo hi")), ["hi", "\n"])
             finally:
                 sbx.close()
+
+    def test_s3_flag_idle_timeout_tags_and_write_close_on_early_500(self) -> None:
+        self.assertEqual(
+            _format_s3_flag({"bucket": "my-bkt", "key": "/ds/data.rafs", "mountPath": "/data", "readOnly": True, "format": "rafs", "secret": "aws-ro"}),
+            "s3://my-bkt/ds/data.rafs:/data:ro:format=rafs:secret=aws-ro",
+        )
+        self.assertEqual(
+            _format_s3_flag({"bucket": "my-bkt", "prefix": "sub/", "mountPath": "/out", "readOnly": False}),
+            "s3://my-bkt/sub/:/out:rw",
+        )
+
+        seen_argv: list[list[str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/files" and request.method == "PUT":
+                return httpx.Response(500, json={"error": "boom"})
+            if request.url.path == "/v1/run":
+                argv = json.loads(request.read().decode("utf-8"))["argv"]
+                seen_argv.append(argv)
+                if argv[0] == "ls":
+                    return httpx.Response(200, content=_ndjson({"out": json.dumps({"sandboxes": []})}, {"exit": 0}))
+                return httpx.Response(200, content=_ndjson({"out": json.dumps({"ok": True})}, {"exit": 0}))
+            return httpx.Response(404, json={"error": "nope"})
+
+        transport = SyncHttpControlTransport(url="http://127.0.0.1:8321", transport=httpx.MockTransport(handler))
+        try:
+            transport.call("sandbox.up", {"name": "box1", "idleTimeout": "15m"})
+            idx = seen_argv[-1].index("--idle-minutes")
+            self.assertEqual(seen_argv[-1][idx + 1], "15")
+
+            transport.call("sandbox.up", {"name": "box1", "idleTimeout": "300s"})
+            idx = seen_argv[-1].index("--idle-minutes")
+            self.assertEqual(seen_argv[-1][idx + 1], "5")
+
+            transport.call("sandbox.plan", {"name": "box1", "idleTimeout": "0"})
+            idx = seen_argv[-1].index("--idle-minutes")
+            self.assertEqual(seen_argv[-1][idx + 1], "0")
+
+            transport.call("sandbox.list", {"tags": {"env": None, "team": "ml"}})
+            self.assertIn("--tag", seen_argv[-1])
+            pairs = [seen_argv[-1][i + 1] for i, tok in enumerate(seen_argv[-1]) if tok == "--tag"]
+            self.assertEqual(pairs, ["env", "team=ml"])
+
+            # Early HTTP 500 with full queue must fail promptly without deadlocking
+            hid = transport.call("file.write.open", {"name": "box1", "path": "/tmp/fail.bin"})["handleId"]
+            chunk_b64 = base64.b64encode(b"x" * 16).decode("ascii")
+            with self.assertRaises(Exception):
+                for seq in range(8):
+                    transport.call("file.write.chunk", {"handleId": hid, "seq": seq, "dataBase64": chunk_b64})
+                transport.call("file.write.close", {"handleId": hid})
+        finally:
+            transport.close()
 
 
 class AsyncHttpControlTransportTests(unittest.IsolatedAsyncioTestCase):
@@ -505,6 +566,35 @@ class AsyncHttpControlTransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(streamed, ["hi", "\n"])
             finally:
                 await sbx.aclose()
+
+    async def test_async_logs_setup_and_write_close_on_early_500(self) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/files" and request.method == "PUT":
+                return httpx.Response(500, json={"error": "boom"})
+            if request.url.path == "/v1/run":
+                argv = json.loads((await request.aread()).decode("utf-8"))["argv"]
+                if argv[0] == "logs":
+                    return httpx.Response(200, content=_ndjson({"out": "boot ok\n"}, {"exit": 0}))
+                if argv[0] == "setup":
+                    return httpx.Response(200, content=_ndjson({"out": "ready\n"}, {"err": "note\n"}, {"exit": 0}))
+            return httpx.Response(404, json={"error": "nope"})
+
+        transport = AsyncHttpControlTransport(url="http://127.0.0.1:8321", transport=httpx.MockTransport(handler))
+        try:
+            logs_res = await transport.call("sandbox.logs", {"name": "box1", "lines": 50})
+            self.assertEqual(logs_res, {"sandbox": "box1", "logs": "boot ok\n"})
+
+            setup_res = await transport.call("sandbox.setup", {"name": "box1"})
+            self.assertEqual(setup_res, {"sandbox": "box1", "exitCode": 0, "output": "ready\nnote\n"})
+
+            hid = (await transport.call("file.write.open", {"name": "box1", "path": "/tmp/fail.bin"}))["handleId"]
+            chunk_b64 = base64.b64encode(b"x" * 16).decode("ascii")
+            with self.assertRaises(Exception):
+                for seq in range(8):
+                    await transport.call("file.write.chunk", {"handleId": hid, "seq": seq, "dataBase64": chunk_b64})
+                await transport.call("file.write.close", {"handleId": hid})
+        finally:
+            await transport.aclose()
 
 
 if __name__ == "__main__":

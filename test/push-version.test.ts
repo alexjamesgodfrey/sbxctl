@@ -70,4 +70,14 @@ test("sync-sdk-version converts SemVer to PEP 440 and updates SDK files", () => 
 
   const check = run(join(import.meta.dir, ".."), "bun", "scripts/sync-sdk-version.ts", "--check")
   expect(check.code).toBe(0)
+
+  const checkExplicit = run(join(import.meta.dir, ".."), "bun", "scripts/sync-sdk-version.ts", "--version", "v9.9.9-rc.1", "--check")
+  expect(checkExplicit.code).toBe(1)
+  expect(checkExplicit.err).toContain("9.9.9rc1")
+
+  const missingVal = run(join(import.meta.dir, ".."), "bun", "scripts/sync-sdk-version.ts", "--version")
+  expect(missingVal.code).toBe(2)
+
+  const badFlag = run(join(import.meta.dir, ".."), "bun", "scripts/sync-sdk-version.ts", "--bogus")
+  expect(badFlag.code).toBe(2)
 })

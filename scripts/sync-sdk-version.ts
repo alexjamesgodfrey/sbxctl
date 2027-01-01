@@ -4,8 +4,9 @@
  * from `package.json`'s `version`, converting SemVer prereleases to PEP 440.
  *
  * Usage:
- *   bun scripts/sync-sdk-version.ts         # write synced versions
- *   bun scripts/sync-sdk-version.ts --check # exit 1 if out of sync
+ *   bun scripts/sync-sdk-version.ts                    # write synced versions from package.json
+ *   bun scripts/sync-sdk-version.ts --check            # exit 1 if out of sync
+ *   bun scripts/sync-sdk-version.ts --version v1.2.3-rc.1  # sync to an explicit semver/tag
  */
 import { readFileSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
@@ -54,14 +55,35 @@ export function replacePythonVersion(content: string, pep440: string): string {
 
 if (import.meta.main) {
   const args = process.argv.slice(2)
-  const check = args.includes("--check")
-  const unknown = args.filter((a) => a !== "--check")
-  if (unknown.length > 0) {
-    console.error(`sync-sdk-version: unknown option(s): ${unknown.join(" ")}`)
-    process.exit(2)
+  let check = false
+  let versionOverride: string | undefined
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (a === "--check") {
+      check = true
+    } else if (a === "--version") {
+      const next = args[i + 1]
+      if (!next || next.startsWith("-")) {
+        console.error("sync-sdk-version: --version requires a value")
+        process.exit(2)
+      }
+      versionOverride = next
+      i++
+    } else if (a.startsWith("--version=")) {
+      const val = a.slice("--version=".length)
+      if (!val) {
+        console.error("sync-sdk-version: --version requires a value")
+        process.exit(2)
+      }
+      versionOverride = val
+    } else {
+      console.error(`sync-sdk-version: unknown option(s): ${a}`)
+      process.exit(2)
+    }
   }
-  const pkg = JSON.parse(readFileSync(PKG_JSON, "utf8")) as { version: string }
-  const target = semverToPep440(pkg.version)
+  const sourceLabel = versionOverride !== undefined ? `--version (${versionOverride})` : `package.json (${(JSON.parse(readFileSync(PKG_JSON, "utf8")) as { version: string }).version})`
+  const sourceVersion = versionOverride !== undefined ? versionOverride : (JSON.parse(readFileSync(PKG_JSON, "utf8")) as { version: string }).version
+  const target = semverToPep440(sourceVersion)
 
   const pyprojBefore = readFileSync(PYPROJECT, "utf8")
   const pyprojAfter = replacePyprojectVersion(pyprojBefore, target)
@@ -75,7 +97,7 @@ if (import.meta.main) {
 
   if (check) {
     if (drift.length > 0) {
-      console.error(`sync-sdk-version: out of sync with package.json (${pkg.version} -> ${target}): ${drift.join(", ")}. Run \`bun scripts/sync-sdk-version.ts\`.`)
+      console.error(`sync-sdk-version: out of sync with ${sourceLabel} -> ${target}: ${drift.join(", ")}. Run \`bun scripts/sync-sdk-version.ts${versionOverride !== undefined ? ` --version ${versionOverride}` : ""}\`.`)
       process.exit(1)
     }
     console.log(`sync-sdk-version: ok (${target})`)

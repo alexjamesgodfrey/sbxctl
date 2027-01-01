@@ -214,14 +214,14 @@ export interface InProcessRunner {
     sandboxName: string,
     filePath: string,
     body: ReadableStream<Uint8Array>,
-    opts?: { readonly provider?: string; readonly user?: string; readonly mode?: string; readonly mkdir?: boolean; readonly timeoutSeconds?: number; readonly signal?: AbortSignal },
+    opts?: { readonly provider?: string; readonly user?: string; readonly mode?: string; readonly mkdir?: boolean; readonly timeoutSeconds?: number; readonly signal?: AbortSignal; readonly extraEnv?: Readonly<Record<string, string>> },
   ) => Promise<{ readonly size: number }>
   /** Stream a binary download from a sandbox file using the warm provider runtime (rejects before returning if open fails). */
   readonly readFileAsStream: (
     who: InProcessCaller,
     sandboxName: string,
     filePath: string,
-    opts?: { readonly provider?: string; readonly user?: string; readonly timeoutSeconds?: number; readonly signal?: AbortSignal },
+    opts?: { readonly provider?: string; readonly user?: string; readonly timeoutSeconds?: number; readonly signal?: AbortSignal; readonly extraEnv?: Readonly<Record<string, string>> },
   ) => Promise<ReadableStream<Uint8Array>>
   /** Clear all cached runtimes/profiles when the served catalog reloads. */
   readonly invalidateAll: () => void
@@ -720,7 +720,7 @@ export const createInProcessRunner = (options: {
       : undefined
     const effProvider = opts.provider ?? made
     return withRequestContext(
-      { env: buildRequestEnv(who, ["_file"]), stdout: [], stderr: [], scope: {}, root: hostRoot, store },
+      { env: buildRequestEnv(who, ["_file"], { env: opts.extraEnv }), stdout: [], stderr: [], scope: {}, root: hostRoot, store },
       () =>
         runWithEngineFor(
           profile,
@@ -758,6 +758,9 @@ export const createInProcessRunner = (options: {
   }
 
   const readFileAsStream: InProcessRunner["readFileAsStream"] = async (who, sandboxName, filePath, opts = {}) => {
+    if (opts.signal?.aborted) {
+      throw new SbxError({ message: "aborted" })
+    }
     const root = currentRoot()
     const profile = callerProfile(who)
     const hostRoot: Root = { ...root, profile: (name) => callerProfile(who, name) }
@@ -784,7 +787,7 @@ export const createInProcessRunner = (options: {
       }
     })
     void withRequestContext(
-      { env: buildRequestEnv(who, ["_file"]), stdout: [], stderr: [], scope: {}, root: hostRoot, store },
+      { env: buildRequestEnv(who, ["_file"], { env: opts.extraEnv }), stdout: [], stderr: [], scope: {}, root: hostRoot, store },
       () =>
         runWithEngineFor(
           profile,
@@ -794,17 +797,31 @@ export const createInProcessRunner = (options: {
                 ...(opts.user ? { user: opts.user } : {}),
                 ...(opts.timeoutSeconds !== undefined ? { timeoutSeconds: opts.timeoutSeconds } : {}),
               })
+              const reader = inner.getReader()
+              let doneOnce = false
+              let finishStream: (() => void) | undefined
+              const onAbort = () => {
+                void reader.cancel(opts.signal?.reason).catch(() => {})
+                finish()
+              }
+              const finish = () => {
+                if (!doneOnce) {
+                  doneOnce = true
+                  opts.signal?.removeEventListener("abort", onAbort)
+                  finishStream?.()
+                }
+              }
               yield* Effect.tryPromise({
                 try: () =>
-                  new Promise<void>((finishStream) => {
-                    const reader = inner.getReader()
-                    let doneOnce = false
-                    const finish = () => {
-                      if (!doneOnce) {
-                        doneOnce = true
-                        finishStream()
-                      }
+                  new Promise<void>((resolve) => {
+                    finishStream = resolve
+                    if (opts.signal?.aborted) {
+                      void reader.cancel(opts.signal.reason).catch(() => {})
+                      rejectReady(new SbxError({ message: "aborted" }))
+                      finish()
+                      return
                     }
+                    opts.signal?.addEventListener("abort", onAbort, { once: true })
                     const wrapped = new ReadableStream<Uint8Array>({
                       async pull(controller) {
                         try {
@@ -828,12 +845,18 @@ export const createInProcessRunner = (options: {
                     resolveReady(wrapped)
                   }),
                 catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: cause instanceof Error ? cause.message : String(cause) })),
-              })
+              }).pipe(
+                Effect.onInterrupt(() =>
+                  Effect.promise(() => reader.cancel().catch(() => {})).pipe(Effect.ensuring(Effect.sync(finish))),
+                ),
+              )
             }),
           effProvider,
           opts.signal,
         ),
-    ).catch((err) => rejectReady(err))
+    )
+      .catch((err) => rejectReady(err))
+      .finally(() => rejectReady(new SbxError({ message: "file read stream ended before opening" })))
     return ready
   }
 

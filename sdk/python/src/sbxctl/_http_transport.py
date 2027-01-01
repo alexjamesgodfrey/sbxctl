@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import shlex
 import threading
 import time
@@ -227,7 +228,7 @@ def _http_error(response: httpx.Response, *, body_text: Optional[str] = None) ->
         return SbxTimeoutError(message)
     if status == 501:
         return SbxUnsupportedError(message)
-    return SbxError(message)
+    return _classify_message_error(message)
 
 
 def _encode_exec_stdin(command: str, params: Mapping[str, Any]) -> tuple[str, Optional[str]]:
@@ -245,7 +246,7 @@ def _encode_exec_stdin(command: str, params: Mapping[str, Any]) -> tuple[str, Op
                 return command, decoded
         except UnicodeDecodeError:
             pass
-        wrapped = f"base64 -d | sh -c {shlex.quote(command)}"
+        wrapped = f"base64 -d | bash -c {shlex.quote(command)}"
         return wrapped, base64.b64encode(raw).decode("ascii")
     return command, None
 
@@ -275,6 +276,38 @@ def _provider_prefix(params: Mapping[str, Any]) -> list[str]:
     return ["--provider", str(prov)] if prov else []
 
 
+_DURATION_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_duration_seconds(raw: Any) -> float:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    text = str(raw).strip()
+    m = _DURATION_RE.match(text)
+    if not m:
+        raise SbxError(f"invalid duration: {raw!r}")
+    value = float(m.group(1))
+    unit = (m.group(2) or "s").lower()
+    if unit.startswith("m"):
+        return value * 60.0
+    if unit.startswith("h"):
+        return value * 3600.0
+    if unit.startswith("d"):
+        return value * 86400.0
+    return value
+
+
+def _format_minutes(minutes: float) -> str:
+    if minutes == 0:
+        return "0"
+    if float(minutes).is_integer():
+        return str(int(minutes))
+    return f"{minutes:g}"
+
+
 def _format_duration_param(val: Any) -> str:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         n = float(val)
@@ -293,11 +326,19 @@ def _format_volume_flag(vol: Mapping[str, Any]) -> str:
 
 def _format_s3_flag(mount: Mapping[str, Any]) -> str:
     bucket = str(mount["bucket"])
-    prefix = str(mount.get("prefix") or "").lstrip("/")
-    uri = f"s3://{bucket}/{prefix}" if prefix else f"s3://{bucket}"
+    key_or_prefix = str(mount.get("key") or mount.get("prefix") or "").lstrip("/")
+    uri = f"s3://{bucket}/{key_or_prefix}" if key_or_prefix else f"s3://{bucket}"
     spec = f"{uri}:{mount['mountPath']}"
     if mount.get("readOnly") is False:
         spec += ":rw"
+    elif mount.get("readOnly") is True:
+        spec += ":ro"
+    fmt = mount.get("format")
+    if fmt:
+        spec += f":format={fmt}"
+    secret = mount.get("secret")
+    if secret:
+        spec += f":secret={secret}"
     return spec
 
 
@@ -336,11 +377,7 @@ def _build_up_argv(params: Mapping[str, Any], *, image_id: Optional[str]) -> lis
     elif params.get("idleTimeoutSeconds") is not None:
         argv.extend(["--idle-minutes", str(float(params["idleTimeoutSeconds"]) / 60.0)])
     elif params.get("idleTimeout") is not None:
-        raw = str(params["idleTimeout"]).strip()
-        if raw in ("0", "0s", "0m", "0h"):
-            argv.extend(["--idle-minutes", "0"])
-        else:
-            argv.extend(["--idle-minutes", raw])
+        argv.extend(["--idle-minutes", _format_minutes(_parse_duration_seconds(params["idleTimeout"]) / 60.0)])
     if params.get("workdir") is not None:
         argv.extend(["--workdir", str(params["workdir"])])
     if params.get("blockNetwork"):
@@ -387,6 +424,8 @@ def _build_plan_argv(params: Mapping[str, Any], *, image_id: Optional[str]) -> l
         argv.extend(["--idle-minutes", str(params["idleMinutes"])])
     elif params.get("idleTimeoutSeconds") is not None:
         argv.extend(["--idle-minutes", str(float(params["idleTimeoutSeconds"]) / 60.0)])
+    elif params.get("idleTimeout") is not None:
+        argv.extend(["--idle-minutes", _format_minutes(_parse_duration_seconds(params["idleTimeout"]) / 60.0)])
     if params.get("workdir") is not None:
         argv.extend(["--workdir", str(params["workdir"])])
     if params.get("blockNetwork"):
@@ -525,7 +564,7 @@ def _build_simple_cli_argv(method: str, params: Mapping[str, Any]) -> tuple[list
         raw_tags = params.get("tag") or params.get("tags")
         if isinstance(raw_tags, Mapping):
             for k, v in raw_tags.items():
-                argv.extend(["--tag", f"{k}={v}"])
+                argv.extend(["--tag", str(k) if v is None else f"{k}={v}"])
         elif isinstance(raw_tags, (list, tuple)):
             for t in raw_tags:
                 argv.extend(["--tag", str(t)])
@@ -1011,6 +1050,10 @@ class SyncHttpControlTransport:
             while True:
                 if entry.error is not None:
                     raise entry.error
+                if entry.thread is not None and not entry.thread.is_alive():
+                    if entry.error is not None:
+                        raise entry.error
+                    raise SbxBridgeError("file write worker exited unexpectedly")
                 try:
                     entry.q.put(chunk, timeout=0.1)
                     break
@@ -1042,7 +1085,16 @@ class SyncHttpControlTransport:
                 if entry.thread is not None:
                     entry.thread.join(timeout=5.0)
                 return {"path": entry.path, "size": 0, "aborted": True}
-            entry.q.put(None)
+            while True:
+                if entry.error is not None:
+                    raise entry.error
+                if entry.thread is not None and not entry.thread.is_alive():
+                    break
+                try:
+                    entry.q.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
             if entry.thread is not None:
                 entry.thread.join(timeout=(timeout or 600.0))
             if entry.error is not None:
@@ -1558,6 +1610,10 @@ class AsyncHttpControlTransport:
             while True:
                 if entry.error is not None:
                     raise entry.error
+                if entry.task is not None and entry.task.done():
+                    if entry.error is not None:
+                        raise entry.error
+                    raise SbxBridgeError("file write worker exited unexpectedly")
                 try:
                     await asyncio.wait_for(entry.q.put(chunk), timeout=0.1)
                     break
@@ -1581,7 +1637,16 @@ class AsyncHttpControlTransport:
                     except (asyncio.CancelledError, Exception):
                         pass
                 return {"path": entry.path, "size": 0, "aborted": True}
-            await entry.q.put(None)
+            while True:
+                if entry.error is not None:
+                    raise entry.error
+                if entry.task is not None and entry.task.done():
+                    break
+                try:
+                    await asyncio.wait_for(entry.q.put(None), timeout=0.1)
+                    break
+                except asyncio.TimeoutError:
+                    continue
             if entry.task is not None:
                 await entry.task
             if entry.error is not None:
@@ -1643,16 +1708,6 @@ class AsyncHttpControlTransport:
                 raise _classify_message_error((res["stderr"] or res["stdout"]).strip() or f"rm failed (exit {res['code']})")
             names = list(p.get("names") or ([p["name"]] if p.get("name") else []))
             return {"removed": names}
-        if method == "sandbox.logs":
-            argv, stdin = _build_simple_cli_argv(method, p)
-            res = self._run_ndjson(argv, profile=p.get("profile"), stdin=stdin, timeout=timeout)
-            if res["code"] != 0:
-                raise _classify_message_error((res["stderr"] or res["stdout"]).strip() or f"logs failed (exit {res['code']})")
-            return {"sandbox": str(p["name"]), "logs": res["stdout"]}
-        if method == "sandbox.setup":
-            argv, stdin = _build_simple_cli_argv(method, p)
-            res = self._run_ndjson(argv, profile=p.get("profile"), stdin=stdin, timeout=timeout)
-            return {"sandbox": str(p["name"]), "exitCode": res["code"], "output": res["stdout"] + res["stderr"]}
         if method == "sandbox.logs":
             argv, stdin = _build_simple_cli_argv(method, p)
             res = await self._run_ndjson(argv, profile=p.get("profile"), stdin=stdin, timeout=timeout)

@@ -2890,13 +2890,34 @@ export const serve = (options: ServeOptions) => {
       }
       if (request.method !== "GET" && request.method !== "PUT") return json({ error: `${request.method} /v1/files: GET or PUT only` }, 405)
       const bearerFiles = /^Bearer\s+(\S+)$/i.exec(whole.headers.get("authorization") ?? "")?.[1] ?? ""
-      if (bearerFiles.startsWith("v1.")) throw new Refused(403, "a sandbox runs its commands with POST /v1/call or /v1/run, and nothing else")
-      const who = await caller(whole, url.searchParams.get("profile") || undefined)
+      const reqProfile = url.searchParams.get("profile") || undefined
+      const providerParam = url.searchParams.get("provider") || undefined
+      let who: Caller
+      let extraEnv: Record<string, string> | undefined
+      if (bearerFiles.startsWith("v1.")) {
+        const claims = verifySandboxToken(bearerFiles, getSigningKey())
+        if (!claims) throw new Refused(401, "this sandbox's token is not good here (it ran out, or another control plane signed it): the sandbox gets a new one when it wakes")
+        if (claims.use) throw new Refused(403, `a token for the ${claims.use} runs no commands: the sandbox uses its own (/run/sbx/token)`)
+        const profile = now.profiles.get(claims.profile)
+        if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
+        if (reqProfile && reqProfile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} accesses files in its own profile only`)
+        const why = claims.owner ? profile.auth?.barred?.(claims.owner) : undefined
+        if (why) throw new Refused(403, `${claims.sandbox} runs nothing here any more: ${why}`)
+        if ((profile.settings.maxDepth ?? 0) <= 0) throw new Refused(403, `a sandbox may not access /v1/files when [sandbox] max_depth = 0 for profile ${profile.name}`)
+        if (providerParam) throw new Refused(400, "a sandbox's file request names no provider")
+        who = { profile, identity: null, person: {} }
+        extraEnv = {
+          SBX_SERVED: "1",
+          SBX_USER: claims.owner ?? "",
+          SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }),
+        }
+      } else {
+        who = await caller(whole, reqProfile)
+      }
       if (!inProcess) return json({ error: "streaming /v1/files requires the in-process control-plane engine" }, 501)
       const name = (url.searchParams.get("name") ?? url.searchParams.get("sandbox") ?? "").trim()
       const filePath = url.searchParams.get("path") ?? ""
       if (!name || !filePath) throw new Refused(400, "query parameters name and path are required")
-      const providerParam = url.searchParams.get("provider") || undefined
       const userParam = url.searchParams.get("user") || undefined
       const timeoutRaw = url.searchParams.get("timeout")
       const timeoutSeconds = timeoutRaw !== null && timeoutRaw !== "" ? Number(timeoutRaw) : undefined
@@ -2907,6 +2928,7 @@ export const serve = (options: ServeOptions) => {
         if (cause instanceof Refused) throw cause
         const message = text(cause)
         if (/no such file|not found|no sandbox|does not exist/i.test(message)) throw new Refused(404, message)
+        if (/may only manage itself or its descendants|not allowed|forbidden/i.test(message)) throw new Refused(403, message)
         if (/is a directory|must be octal|required|invalid/i.test(message)) throw new Refused(400, message)
         throw new Refused(500, message)
       }
@@ -2922,6 +2944,7 @@ export const serve = (options: ServeOptions) => {
             ...(modeParam ? { mode: modeParam } : {}),
             mkdir,
             ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+            ...(extraEnv ? { extraEnv } : {}),
             signal: whole.signal,
           })
           return json({ ok: true, path: filePath, size: res.size })
@@ -2934,6 +2957,7 @@ export const serve = (options: ServeOptions) => {
           ...(providerParam ? { provider: providerParam } : {}),
           ...(userParam ? { user: userParam } : {}),
           ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+          ...(extraEnv ? { extraEnv } : {}),
           signal: whole.signal,
         })
         return new Response(stream, {

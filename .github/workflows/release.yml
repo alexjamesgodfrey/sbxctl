@@ -120,7 +120,11 @@ jobs:
       - name: Build Python SDK wheels and sdist
         if: steps.which.outputs.tag
         run: |
-          bun scripts/sync-sdk-version.ts --check
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            bun scripts/sync-sdk-version.ts --version "$GITHUB_REF_NAME"
+          else
+            bun scripts/sync-sdk-version.ts --check
+          fi
           for target in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
             python3 sdk/python/scripts/build_wheel.py --target "$target" --out-dir dist
           done
@@ -168,6 +172,7 @@ jobs:
     if: github.ref_type == 'tag'
     needs: release
     runs-on: ubuntu-latest
+    environment: pypi
     timeout-minutes: 10
     permissions:
       id-token: write

@@ -206,4 +206,166 @@ describe("control plane /v1/files and _image", () => {
       store.close()
     }
   })
+
+  test("v1 sandbox tokens on /v1/files require maxDepth > 0, enforce self/descendant scope, and clean up aborted GET streams", async () => {
+    let streamCancelled = false
+    const base = fakeProvider({ name: "fake" })
+    const files = new Map<string, Uint8Array>()
+    const wrapInstance = (inner: ProviderInstance): ProviderInstance => ({
+      ...inner,
+      openFileWrite: (filePath) =>
+        Effect.sync(() => {
+          const chunks: Uint8Array[] = []
+          return {
+            write: async (chunk: Uint8Array) => {
+              chunks.push(new Uint8Array(chunk))
+            },
+            close: async () => {
+              const total = chunks.reduce((n, c) => n + c.byteLength, 0)
+              const merged = new Uint8Array(total)
+              let off = 0
+              for (const c of chunks) {
+                merged.set(c, off)
+                off += c.byteLength
+              }
+              files.set(filePath, merged)
+              return { size: total }
+            },
+            abort: async () => {},
+          }
+        }),
+      readFileStream: (filePath) =>
+        Effect.suspend(() => {
+          if (filePath === "/tmp/slow.dat") {
+            return Effect.succeed(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(new Uint8Array([1, 2, 3, 4]))
+                },
+                cancel() {
+                  streamCancelled = true
+                },
+              }),
+            )
+          }
+          const data = files.get(filePath)
+          if (!data) return Effect.fail(new SbxError({ message: `no such file: ${filePath}` }))
+          return Effect.succeed(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(data)
+                controller.close()
+              },
+            }),
+          )
+        }),
+    })
+    const wrappedLayer = Layer.effect(
+      SandboxProvider,
+      Effect.gen(function* () {
+        const inner = yield* SandboxProvider
+        const shape: SandboxProviderShape = {
+          ...inner,
+          create: (req, opts) => inner.create(req, opts).pipe(Effect.map(wrapInstance)),
+          find: (id) => inner.find(id).pipe(Effect.map((inst) => (inst ? wrapInstance(inst) : null))),
+        }
+        return shape
+      }),
+    ).pipe(Layer.provide(base.layer))
+    const fake = { ...base.definition, layer: wrappedLayer }
+
+    const store = new Store(":memory:")
+    const root = rootFromInput(join(TMP, "sbxctl-agents.config.ts"), {
+      defaultProfile: "agents",
+      profiles: {
+        agents: {
+          provider: fake,
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutHours: 24,
+          idleMinutes: 30,
+          keepSnapshots: 2,
+          maxDepth: 2,
+          git: { name: "Test", email: "test@example.com" },
+          welcome: { enabled: false, prompt: "" },
+          repos: [],
+          repoPanes: {},
+          image: [],
+          ports: [],
+          preview: {},
+        },
+      },
+    })
+
+    const profile: ProfileConfig = root.profile("agents")
+    const eng = await Effect.runPromise(makeEngine(profile, store).pipe(Effect.provide(fake.layer)))
+    await Effect.runPromise(eng.up("parent", { open: false }))
+    await Effect.runPromise(eng.up("child", { open: false }))
+    await Effect.runPromise(eng.up("other", { open: false }))
+    // Tag child as a descendant of parent in the store.
+    store.plugin("child", "core").set({ tags: { "sbx.parent": "parent" } })
+    const owner = store.get("parent")!.owner ?? "test"
+
+    const srv = serve({
+      root,
+      store,
+      host: "127.0.0.1",
+      port: 0,
+      wakeEveryMs: 0,
+      say: () => {},
+    })
+    try {
+      const baseUrl = `http://127.0.0.1:${srv.server.port}`
+      const key = resolveSigningKey({ stateDir: process.env.SBX_STATE_DIR })
+      const parentTok = signSandboxToken({ profile: "agents", sandbox: "parent", owner, bootId: "boot-p" }, key)
+      const edgeTok = signSandboxToken({ profile: "agents", sandbox: "parent", owner, bootId: "boot-p", use: "edge" }, key)
+      const payload = new Uint8Array([0xde, 0xad, 0xbe, 0xef])
+
+      // Self PUT/GET -> 200
+      expect((await fetch(`${baseUrl}/v1/files?name=parent&path=/tmp/p.bin`, { method: "PUT", headers: { authorization: `Bearer ${parentTok}` }, body: payload })).status).toBe(200)
+      const selfGet = await fetch(`${baseUrl}/v1/files?name=parent&path=/tmp/p.bin`, { headers: { authorization: `Bearer ${parentTok}` } })
+      expect(selfGet.status).toBe(200)
+      expect(new Uint8Array(await selfGet.arrayBuffer())).toEqual(payload)
+
+      // Descendant PUT/GET -> 200
+      expect((await fetch(`${baseUrl}/v1/files?name=child&path=/tmp/c.bin`, { method: "PUT", headers: { authorization: `Bearer ${parentTok}` }, body: payload })).status).toBe(200)
+      const childGet = await fetch(`${baseUrl}/v1/files?name=child&path=/tmp/c.bin`, { headers: { authorization: `Bearer ${parentTok}` } })
+      expect(childGet.status).toBe(200)
+      expect(new Uint8Array(await childGet.arrayBuffer())).toEqual(payload)
+
+      // Unrelated sandbox -> 403
+      expect((await fetch(`${baseUrl}/v1/files?name=other&path=/tmp/o.bin`, { method: "PUT", headers: { authorization: `Bearer ${parentTok}` }, body: payload })).status).toBe(403)
+      expect((await fetch(`${baseUrl}/v1/files?name=other&path=/tmp/o.bin`, { headers: { authorization: `Bearer ${parentTok}` } })).status).toBe(403)
+
+      // Explicit provider -> 400
+      expect((await fetch(`${baseUrl}/v1/files?name=parent&path=/tmp/p.bin&provider=fake`, { headers: { authorization: `Bearer ${parentTok}` } })).status).toBe(400)
+
+      // Wrong profile -> 403
+      expect((await fetch(`${baseUrl}/v1/files?name=parent&path=/tmp/p.bin&profile=other`, { headers: { authorization: `Bearer ${parentTok}` } })).status).toBe(403)
+
+      // Edge-use token -> 403
+      expect((await fetch(`${baseUrl}/v1/files?name=parent&path=/tmp/p.bin`, { headers: { authorization: `Bearer ${edgeTok}` } })).status).toBe(403)
+
+      // Forged v1 token -> 401
+      expect((await fetch(`${baseUrl}/v1/files?name=parent&path=/tmp/p.bin`, { headers: { authorization: "Bearer v1.bad" } })).status).toBe(401)
+
+      // Aborted streaming GET cleans up underlying stream
+      const ac = new AbortController()
+      const slowResp = await fetch(`${baseUrl}/v1/files?name=parent&path=/tmp/slow.dat`, {
+        headers: { authorization: `Bearer ${parentTok}` },
+        signal: ac.signal,
+      })
+      expect(slowResp.status).toBe(200)
+      const reader = slowResp.body!.getReader()
+      const first = await reader.read()
+      expect(first.value).toEqual(new Uint8Array([1, 2, 3, 4]))
+      ac.abort()
+      await reader.cancel().catch(() => {})
+      for (let i = 0; i < 40 && !streamCancelled; i++) await Bun.sleep(25)
+      expect(streamCancelled).toBe(true)
+    } finally {
+      await srv.stop()
+      store.close()
+    }
+  })
 })
