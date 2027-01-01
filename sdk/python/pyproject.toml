@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sbxctl"
-version = "0.5.119"
+version = "0.5.120"
 description = "Python SDK for sbxctl: programmatic sandboxes, warm pools, snapshots, and remote functions"
 readme = "README.md"
 license = { text = "MIT" }
