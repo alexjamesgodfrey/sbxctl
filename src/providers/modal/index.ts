@@ -60,7 +60,7 @@ export const outboundRoutes = (
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens", "images", "egress.allowlist", "gpu",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "mounts.s3", "tunnels", "connectTokens", "images", "egress.allowlist", "gpu",
 ])
 
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
@@ -678,6 +678,24 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               const [initialImage, { routes, sidecarPreps }] = matchingPrepared
                 ? [await resolveImage(), matchingPrepared]
                 : await Promise.all([resolveImage(), prepareResources(spec, announceBuild)])
+              const modalClient = await client()
+              const volumesMap: Record<string, Awaited<ReturnType<ModalClient["volumes"]["fromName"]>>> = {}
+              for (const v of spec.volumes ?? []) {
+                if (v.subPath) {
+                  throw new SbxError({ message: `Modal does not support volume subPath mounting (${v.subPath} of ${v.name})` })
+                }
+                const vol = await modalClient.volumes.fromName(v.name, { createIfMissing: !v.readOnly })
+                volumesMap[v.mountPath] = v.readOnly ? vol.withMountOptions({ readOnly: true }) : vol
+              }
+              const cloudBucketMountsMap: Record<string, ReturnType<ModalClient["cloudBucketMounts"]["create"]>> = {}
+              for (const m of spec.s3Mounts ?? []) {
+                const keyPrefix = m.key ?? m.prefix
+                cloudBucketMountsMap[m.mountPath] = modalClient.cloudBucketMounts.create(m.bucket, {
+                  readOnly: m.readOnly,
+                  ...(keyPrefix ? { keyPrefix } : {}),
+                  ...(m.secret ? { secret: await getSecretRef(m.secret) } : {}),
+                })
+              }
               // On a VM a sidecar's memory comes out of a reserve declared up front, itself part of
               // the sandbox's memory.
               const reserve = spec.runtime === "vm" ? spec.sidecars.reduce((n, s) => n + s.memoryMiB, 0) : 0
@@ -706,6 +724,8 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                   : {}),
                 ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
                 ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
+                ...(Object.keys(volumesMap).length ? { volumes: volumesMap } : {}),
+                ...(Object.keys(cloudBucketMountsMap).length ? { cloudBucketMounts: cloudBucketMountsMap } : {}),
                 // Snapshot the filesystem whenever the instance exits, which is what lets a
                 // sandbox put itself to sleep (see `exitSnapshot`).
                 experimentalOptions: { enable_exit_snapshot: !request.noSnapshot, ...(reserve ? { vm_sidecar_memory_reserve_mib: String(reserve) } : {}) },

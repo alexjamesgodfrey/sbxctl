@@ -70,7 +70,7 @@ export const cache = (options: CacheOptions = {}): SandboxPlugin => {
   return {
     id: "cache",
     kind: "tool",
-    requires: ["volumes"],
+    requires: ["volumes", "volumes.subPath"],
     doctor: (): Finding[] => [
       {
         level: "info",

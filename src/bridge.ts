@@ -14,11 +14,12 @@ import { Cause, Effect, Exit, Fiber, ManagedRuntime } from "effect"
 import pkg from "../package.json" with { type: "json" }
 import { loadRoot, onProvider, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { runRemote } from "./control/client.ts"
-import { makeEngine, type Engine } from "./core/engine.ts"
+import { makeEngine, type CustomImageSpec, type Engine } from "./core/engine.ts"
 import { validateExecEnv, validateExecUser } from "./core/exec.ts"
 import { parseDurationSeconds, sq } from "./core/host.ts"
+import { normalizeS3Mount, pushDatasetLocal } from "./core/mounts.ts"
 import { ownCommit } from "./core/pin.ts"
-import { isGitCloneMode, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
+import { isGitCloneMode, type Finding, type GitCloneMode, type PluginCommand, type S3MountSpec, type SandboxPlugin, type VolumeMountSpec } from "./core/plugin.ts"
 import { fail, SandboxProvider, SbxError, type FileWriteStream } from "./core/provider.ts"
 import { profilesOf, sandboxReport, sandboxReportOf } from "./core/report.ts"
 import { parseCpu, parseGpu, parseMemoryMiB } from "./core/resources.ts"
@@ -769,6 +770,55 @@ export const runBridge = async (): Promise<number> => {
         }
         const clone: GitCloneMode | undefined = rawClone
         const snapshot = optString(params, "snapshot")
+        const rawImage = params.image
+        let image: string | CustomImageSpec | undefined
+        if (rawImage !== undefined && rawImage !== null) {
+          if (typeof rawImage === "string") {
+            image = rawImage
+          } else if (typeof rawImage === "object" && !Array.isArray(rawImage)) {
+            const obj = rawImage as Record<string, unknown>
+            const base = optString(obj, "base")
+            const commands = optStringArray(obj, "commands")
+            image = { ...(base !== undefined ? { base } : {}), ...(commands !== undefined ? { commands } : {}) }
+          } else {
+            throw rpcError(-32602, "invalid_params", "image must be a string image ID or { base?, commands? } object")
+          }
+        }
+        const rawVolumes = params.volumes
+        let volumes: VolumeMountSpec[] | undefined
+        if (rawVolumes !== undefined && rawVolumes !== null) {
+          if (!Array.isArray(rawVolumes)) throw rpcError(-32602, "invalid_params", "volumes must be an array")
+          volumes = rawVolumes.map((item) => {
+            const o = asObject(item, "volume")
+            return {
+              name: needString(o, "name"),
+              mountPath: needString(o, "mountPath"),
+              ...(optBool(o, "readOnly") !== undefined ? { readOnly: optBool(o, "readOnly") } : {}),
+              ...(optString(o, "subPath") !== undefined ? { subPath: optString(o, "subPath") } : {}),
+            }
+          })
+        }
+        const rawS3 = params.s3Mounts
+        let s3Mounts: S3MountSpec[] | undefined
+        if (rawS3 !== undefined && rawS3 !== null) {
+          if (!Array.isArray(rawS3)) throw rpcError(-32602, "invalid_params", "s3Mounts must be an array")
+          s3Mounts = rawS3.map((item) => {
+            const o = asObject(item, "s3Mount")
+            const fmt = optString(o, "format")
+            if (fmt !== undefined && fmt !== "auto" && fmt !== "rafs" && fmt !== "raw") {
+              throw rpcError(-32602, "invalid_params", `s3Mount.format must be auto, rafs, or raw, got ${JSON.stringify(fmt)}`)
+            }
+            return normalizeS3Mount({
+              bucket: needString(o, "bucket"),
+              mountPath: needString(o, "mountPath"),
+              readOnly: optBool(o, "readOnly") ?? true,
+              ...(optString(o, "prefix") !== undefined ? { prefix: optString(o, "prefix") } : {}),
+              ...(optString(o, "key") !== undefined ? { key: optString(o, "key") } : {}),
+              ...(optString(o, "secret") !== undefined ? { secret: optString(o, "secret") } : {}),
+              ...(fmt ? { format: fmt } : {}),
+            })
+          })
+        }
         const reserveKey = optString(params, "reserveKey")
         const waitSetup = optBool(params, "waitSetup") ?? false
         const pair = optBool(params, "pair") ?? false
@@ -820,6 +870,9 @@ export const runBridge = async (): Promise<number> => {
                 ...(branch ? { branch } : {}),
                 ...(clone ? { clone } : {}),
                 ...(snapshot !== undefined ? { snapshot } : {}),
+                ...(image !== undefined ? { image } : {}),
+                ...(volumes?.length ? { volumes } : {}),
+                ...(s3Mounts?.length ? { s3Mounts } : {}),
                 ...(reserveKey !== undefined ? { reserveKey } : {}),
                 ...(cpu !== undefined ? { cpu } : {}),
                 ...(memoryMiB !== undefined ? { memoryMiB } : {}),
@@ -1000,6 +1053,38 @@ export const runBridge = async (): Promise<number> => {
         const root = await getRoot()
         const name = needString(params, "name")
         const repo = optString(params, "repo")
+        const image = optString(params, "image")
+        const rawVolumes = params.volumes
+        const volumes: VolumeMountSpec[] | undefined = Array.isArray(rawVolumes)
+          ? rawVolumes.map((item) => {
+              const o = asObject(item, "volume")
+              return {
+                name: needString(o, "name"),
+                mountPath: needString(o, "mountPath"),
+                ...(optBool(o, "readOnly") !== undefined ? { readOnly: optBool(o, "readOnly") } : {}),
+                ...(optString(o, "subPath") !== undefined ? { subPath: optString(o, "subPath") } : {}),
+              }
+            })
+          : undefined
+        const rawS3 = params.s3Mounts
+        const s3Mounts: S3MountSpec[] | undefined = Array.isArray(rawS3)
+          ? rawS3.map((item) => {
+              const o = asObject(item, "s3Mount")
+              const fmt = optString(o, "format")
+              if (fmt !== undefined && fmt !== "auto" && fmt !== "rafs" && fmt !== "raw") {
+                throw rpcError(-32602, "invalid_params", `s3Mount.format must be auto, rafs, or raw, got ${JSON.stringify(fmt)}`)
+              }
+              return normalizeS3Mount({
+                bucket: needString(o, "bucket"),
+                mountPath: needString(o, "mountPath"),
+                readOnly: optBool(o, "readOnly") ?? true,
+                ...(optString(o, "prefix") !== undefined ? { prefix: optString(o, "prefix") } : {}),
+                ...(optString(o, "key") !== undefined ? { key: optString(o, "key") } : {}),
+                ...(optString(o, "secret") !== undefined ? { secret: optString(o, "secret") } : {}),
+                ...(fmt ? { format: fmt } : {}),
+              })
+            })
+          : undefined
         const gpu = optGpuParam(params)
         const timeoutSeconds = optTimeoutSecondsParam(params)
         const idleMinutes = optIdleMinutesParam(params)
@@ -1015,6 +1100,9 @@ export const runBridge = async (): Promise<number> => {
           (e) =>
             e.plan(name, {
               ...(repo ? { repo } : {}),
+              ...(image !== undefined ? { image } : {}),
+              ...(volumes?.length ? { volumes } : {}),
+              ...(s3Mounts?.length ? { s3Mounts } : {}),
               ...(gpu !== undefined ? { gpu } : {}),
               ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
               ...(idleMinutes !== undefined ? { idleMinutes } : {}),
@@ -1440,6 +1528,40 @@ export const runBridge = async (): Promise<number> => {
         }
         return await invokePluginCommand(root, profileName, words, positionals, valuesObj, provider, id)
       }
+      case "image.build": {
+        const root = await getRoot()
+        const profileName = pickProfile(root, optString(params, "profile"))
+        const providerName = optString(params, "provider")
+        const base = optString(params, "base")
+        const commands = optStringArray(params, "commands")
+        return await withEngine(
+          root,
+          profileName,
+          (e) =>
+            e.buildCustomImage({
+              ...(base !== undefined ? { base } : {}),
+              ...(commands !== undefined ? { commands } : {}),
+            }),
+          providerName,
+          id,
+        )
+      }
+      case "image.rm": {
+        const root = await getRoot()
+        const profileName = pickProfile(root, optString(params, "profile"))
+        const providerName = optString(params, "provider")
+        const imageId = needString(params, "imageId")
+        return await withEngine(root, profileName, (e) => e.rmCustomImage(imageId), providerName, id)
+      }
+      case "dataset.push": {
+        const localDir = needString(params, "localDir")
+        const target = needString(params, "target")
+        const fmt = optString(params, "format")
+        if (fmt !== undefined && fmt !== "rafs" && fmt !== "raw") {
+          throw rpcError(-32602, "invalid_params", `format must be "rafs" or "raw", got ${JSON.stringify(fmt)}`)
+        }
+        return await pushDatasetLocal(localDir, target, { ...(fmt ? { format: fmt } : {}) })
+      }
       case "reserve.create": {
         const root = await getRoot()
         const count = params.count
@@ -1451,7 +1573,28 @@ export const runBridge = async (): Promise<number> => {
         const warm = optBool(params, "warm") ?? false
         const key = optString(params, "key")
         const noImage = optBool(params, "noImage") ?? false
+        const providerName = optString(params, "provider")
         const profileName = pickProfile(root, optString(params, "profile"))
+        let imageId: string | undefined
+        if (params.image !== undefined && params.image !== null) {
+          if (typeof params.image === "string") {
+            imageId = params.image
+          } else if (typeof params.image === "object" && !Array.isArray(params.image)) {
+            const imgObj = params.image as Record<string, unknown>
+            const base = optString(imgObj, "base")
+            const commands = optStringArray(imgObj, "commands")
+            const built = await withEngine(
+              root,
+              profileName,
+              (e) => e.buildCustomImage({ ...(base !== undefined ? { base } : {}), ...(commands !== undefined ? { commands } : {}) }),
+              providerName,
+              id,
+            )
+            imageId = built.imageId
+          } else {
+            throw rpcError(-32602, "invalid_params", "image must be an image ID string or { base?, commands? } object")
+          }
+        }
         const res = await invokePluginCommand(
           root,
           profileName,
@@ -1463,10 +1606,11 @@ export const runBridge = async (): Promise<number> => {
             ...(wait ? { wait: true } : {}),
             ...(warm ? { warm: true } : {}),
             ...(key !== undefined ? { key } : {}),
+            ...(imageId !== undefined ? { "image-id": imageId } : {}),
             ...(noImage ? { "no-image": true } : {}),
             json: true,
           },
-          undefined,
+          providerName,
           id,
         )
         if (!res.json || typeof res.json !== "object") {

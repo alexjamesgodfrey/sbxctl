@@ -178,6 +178,67 @@ _sbx_umount_lazy_mounts() {
   rm -f "${RUN_DIR}/sbx-lazy-overlay-mounts" "${RUN_DIR}/sbx-lazy-mounted.names" "${RUN_DIR}"/sbx-lazy-*.pid "${RUN_DIR}"/sbx-lazy-*.mode 2>/dev/null || true
 }
 
+_sbx_mount_datasets() {
+  local ds_file="${SNAPSHOT_DIR}/dataset-mounts.json"
+  [ -s "$ds_file" ] || return 0
+  command -v python3 >/dev/null 2>&1 || die "python3 required to mount .rafs datasets"
+  _sbx_ensure_lazy_daemon >/dev/null || die "sbx-nfs daemon unavailable for .rafs dataset mounts"
+  local req_json
+  while IFS= read -r mp; do
+    [ -n "$mp" ] && mkdir -p "$mp" || true
+  done < <(python3 - "$ds_file" <<'PY'
+import json, sys
+for item in json.load(open(sys.argv[1], "r", encoding="utf-8")):
+    if item.get("mount"):
+        print(item["mount"])
+PY
+)
+  req_json=$(python3 - "$ds_file" <<'PY'
+import json, sys
+items = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+layers = []
+for item in items:
+    layer = {"url": item["url"]}
+    if item.get("fallback_url"):
+        layer["fallback_url"] = item["fallback_url"]
+    layers.append({
+        "part": item["part"],
+        "mount": item["mount"],
+        "cache_dir": item.get("cache_dir", ""),
+        **layer,
+    })
+print(json.dumps({"keep_existing": True, "layers": layers}))
+PY
+) || die "invalid dataset-mounts.json"
+  _sbx_lazy_ctrl mount-stack "$req_json" || die "sbx-nfs mount-stack failed for .rafs dataset mounts"
+  local rec_file="${RUN_DIR}/sbx-dataset-mounts"
+  : > "$rec_file"
+  while IFS=$'\t' read -r src dst; do
+    [ -n "$src" ] && [ -n "$dst" ] || continue
+    local full="${ROOT}${dst}"
+    mkdir -p "$full" || die "failed to create dataset mountpoint ${dst}"
+    mount --bind "$src" "$full" || die "failed to bind-mount dataset at ${dst}"
+    mount -o remount,ro,bind "$full" || die "failed to mark dataset read-only at ${dst}"
+    printf '%s\n' "$full" >> "$rec_file"
+  done < <(python3 - "$ds_file" <<'PY'
+import json, sys
+for item in json.load(open(sys.argv[1], "r", encoding="utf-8")):
+    print(f"{item['mount']}\t{item['target']}")
+PY
+)
+}
+
+_sbx_umount_datasets() {
+  local rec_file="${RUN_DIR}/sbx-dataset-mounts"
+  [ -s "$rec_file" ] || return 0
+  local mp
+  while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
+    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+  done < <(tac "$rec_file" 2>/dev/null || cat "$rec_file")
+  rm -f "$rec_file" 2>/dev/null || true
+}
+
 _sbx_build_lowerdir() {
   local -a ovls=() parts=()
   local omp i base_lazy="" joined="" part

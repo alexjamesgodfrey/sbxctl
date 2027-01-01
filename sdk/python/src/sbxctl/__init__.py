@@ -2,6 +2,7 @@
 
 from ._async_client import AsyncReservation, AsyncSandbox, AsyncSandboxInstance
 from ._client import Reservation, Sandbox, SandboxInstance
+from ._image import Image
 from ._mounts import Mount
 from ._pool import AsyncSandboxPool, SandboxPool
 from ._remote import AsyncFunctionCall, AsyncRemoteFunction, FunctionCall, RemoteFunction
@@ -25,6 +26,7 @@ from .types import (
     ActivitySource,
     ActivityVerdict,
     BridgeVersion,
+    BuiltImage,
     ContainerInfo,
     DoctorFinding,
     DoctorProviderResult,
@@ -56,6 +58,7 @@ __all__ = [
     "__version__",
     "PROTOCOL_VERSION",
     # Clients, Instances & Orchestration
+    "Image",
     "Mount",
     "Sandbox",
     "SandboxInstance",
@@ -84,6 +87,7 @@ __all__ = [
     "SbxPoolExhaustedError",
     # Types
     "BridgeVersion",
+    "BuiltImage",
     "WakeInfo",
     "SandboxInfo",
     "UrlInfo",

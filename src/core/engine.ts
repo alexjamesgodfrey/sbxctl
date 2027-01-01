@@ -18,7 +18,10 @@ import { validateExecEnv, validateExecUser } from "./exec.ts"
 import { assemble, bootFromStdin, encodeBootPayload, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { duration, extraRepos, isRepo, isRepoSpec, repoClash, repoDirname, repoSpecUrl, repoUrl, reposOf, say, splitRepoSpec, sq, STATE_DIR, uniqueRepos } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
+import { checkedImage } from "./config.ts"
 import { orderedSteps } from "./image.ts"
+import { checkS3Allow, customImageHash, normalizeS3Mount, validateMountPath } from "./mounts.ts"
+import type { S3MountSpec } from "./plugin.ts"
 import type {
   Awaitable, CommandContext, ExecResult, Finding, GitCloneMode, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, SidecarSpec, SpawnChildContribution, SpawnChildRequest,
 } from "./plugin.ts"
@@ -229,6 +232,18 @@ export interface ExecOptions extends RunOptions {
   readonly onlyStream?: boolean
 }
 
+export interface CustomImageSpec {
+  readonly base?: string
+  readonly commands?: ReadonlyArray<string>
+}
+
+export interface BuiltImage {
+  readonly imageId: string
+  readonly provider: string
+  readonly hash: string
+  readonly cached: boolean
+}
+
 export interface UpOptions {
   readonly repo?: string
   /** More repos cloned next to the main one, for this sandbox only (`sbx up NAME --repo A --repo
@@ -287,6 +302,12 @@ export interface UpOptions {
   readonly blockNetwork?: boolean
   /** Restrict outbound access to these domains/CIDRs (tightening-only; subset of profile allowlist when restricted). */
   readonly egressAllow?: ReadonlyArray<string>
+  /** Prebuilt image ID or custom image spec (`Image.from_registry(...)`) for a new sandbox. */
+  readonly image?: string | CustomImageSpec
+  /** Per-sandbox persistent named volumes mounted at creation time. */
+  readonly volumes?: ReadonlyArray<VolumeMountSpec>
+  /** Per-sandbox S3 bucket/prefix or `.rafs` dataset mounts. */
+  readonly s3Mounts?: ReadonlyArray<S3MountSpec>
   /** Ephemeral sandbox: no exit snapshot by default, hidden from default `ls`, auto-reaped on exit/TTL. */
   readonly ephemeral?: boolean
   /** Disable exit snapshotting for this sandbox (refuses `sleep`). */
@@ -378,6 +399,9 @@ export interface PlanOptions {
   readonly workdir?: string
   readonly blockNetwork?: boolean
   readonly egressAllow?: ReadonlyArray<string>
+  readonly image?: string
+  readonly volumes?: ReadonlyArray<VolumeMountSpec>
+  readonly s3Mounts?: ReadonlyArray<S3MountSpec>
 }
 
 /** Whether an edge may fetch a sandbox's secrets from `url`: https, or plain http to a control
@@ -985,20 +1009,58 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const parts = yield* eachParallelRaw((p) => (p.sandbox ? () => p.sandbox!(wctx(p, sandbox, flags)) : undefined))
         // A volume is mounted where the plugin that asks for it says, and one place holds one volume.
         const mounts = new Map<string, { readonly plugin: string; readonly volume: VolumeMountSpec }>()
+        const registerVolume = (who: string, volume: VolumeMountSpec) => {
+          const refuse = (why: string) => fail(`profile ${profile.name}: ${who} ${why}`)
+          if (!provider.capabilities.has("volumes")) return refuse(`mounts a volume, which the ${provider.name} provider doesn't have ("volumes")`)
+          if (!VOLUME_NAME_RE.test(volume.name)) return refuse(`names a volume ${JSON.stringify(volume.name)}: a volume's name is letters, digits, dots, dashes and underscores (max 64)`)
+          let at: string
+          try {
+            at = validateMountPath(volume.mountPath, "volume mountPath")
+          } catch {
+            return refuse(`mounts volume ${volume.name} at ${JSON.stringify(volume.mountPath)}: a mount path is an absolute path in the sandbox, without blanks, colons or commas`)
+          }
+          const sub = volume.subPath
+          if (sub !== undefined) {
+            if (!provider.capabilities.has("volumes.subPath")) {
+              return refuse(`mounts ${JSON.stringify(sub)} of volume ${volume.name}, which the ${provider.name} provider doesn't support ("volumes.subPath")`)
+            }
+            if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(sub) || sub.split("/").some((part) => part === "." || part === "..")) {
+              return refuse(`mounts ${JSON.stringify(sub)} of volume ${volume.name}: a sub-path is a directory in the volume, like "users/ada"`)
+            }
+          }
+          const taken = mounts.get(at)
+          if (taken) {
+            return fail(`profile ${profile.name}: ${taken.plugin === who ? `${who} mounts two volumes` : `${taken.plugin} and ${who} both mount a volume`} at ${at} (${taken.volume.name} and ${volume.name}); give one of them another path`)
+          }
+          mounts.set(at, { plugin: who, volume: { ...volume, mountPath: at } })
+          return Effect.void
+        }
         for (const { plugin, value: part } of parts) {
           for (const volume of part.volumes ?? []) {
-            const refuse = (why: string) => fail(`profile ${profile.name}: the ${plugin.id} plugin ${why}`)
-            if (!provider.capabilities.has("volumes")) return yield* refuse(`mounts a volume, which the ${provider.name} provider doesn't have ("volumes")`)
-            if (!VOLUME_NAME_RE.test(volume.name)) return yield* refuse(`names a volume ${JSON.stringify(volume.name)}: a volume's name is letters, digits, dots, dashes and underscores (max 64)`)
-            const at = volume.mountPath.replace(/\/+$/, "")
-            if (!/^\/[^\s:,]+$/.test(at) || at.split("/").includes("..")) return yield* refuse(`mounts volume ${volume.name} at ${JSON.stringify(volume.mountPath)}: a mount path is an absolute path in the sandbox, without blanks, colons or commas`)
-            const sub = volume.subPath
-            if (sub !== undefined && (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(sub) || sub.split("/").some((part) => part === "." || part === ".."))) {
-              return yield* refuse(`mounts ${JSON.stringify(sub)} of volume ${volume.name}: a sub-path is a directory in the volume, like "users/ada"`)
+            yield* registerVolume(`the ${plugin.id} plugin`, volume)
+          }
+        }
+        const rawSandboxVolumes = sandbox.plugins.core?.volumes
+        if (Array.isArray(rawSandboxVolumes)) {
+          for (const volume of rawSandboxVolumes as ReadonlyArray<VolumeMountSpec>) {
+            yield* registerVolume(`sandbox ${sandbox.name}`, volume)
+          }
+        }
+        const s3MountsList: S3MountSpec[] = []
+        const s3MountPaths = new Set<string>()
+        const rawS3Mounts = sandbox.plugins.core?.s3_mounts
+        if (Array.isArray(rawS3Mounts) && rawS3Mounts.length) {
+          if (!provider.capabilities.has("mounts.s3")) {
+            return yield* fail(`S3 mounts require a provider with capability "mounts.s3", which ${provider.name} lacks`)
+          }
+          for (const rawMount of rawS3Mounts as ReadonlyArray<S3MountSpec>) {
+            const norm = yield* Effect.try({ try: () => normalizeS3Mount(rawMount), catch: asSbx("s3-mount") })
+            yield* Effect.try({ try: () => checkS3Allow(norm, settings.s3Allow, served(), profile.name), catch: asSbx("s3-mount") })
+            if (mounts.has(norm.mountPath) || s3MountPaths.has(norm.mountPath)) {
+              return yield* fail(`sandbox ${sandbox.name}: duplicate mount path ${norm.mountPath}`)
             }
-            const taken = mounts.get(at)
-            if (taken) return yield* fail(`profile ${profile.name}: ${taken.plugin === plugin.id ? `the ${plugin.id} plugin mounts two volumes` : `the ${taken.plugin} plugin and the ${plugin.id} plugin both mount a volume`} at ${at} (${taken.volume.name} and ${volume.name}); give one of them another path`)
-            mounts.set(at, { plugin: plugin.id, volume: { ...volume, mountPath: at } })
+            s3MountPaths.add(norm.mountPath)
+            s3MountsList.push(norm)
           }
         }
         // Headers are added per host: one host takes one rule. Two plugins (or two servers of one)
@@ -1088,6 +1150,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           return yield* fail(`profile ${profile.name}: its sandboxes are held to a list of destinations ([egress] allow), which the ${provider.name} provider can't do ("egress.allowlist")`)
         }
         if (mounts.size) spec = { ...spec, volumes: [...mounts.values()].map((m) => m.volume) }
+        if (s3MountsList.length) spec = { ...spec, s3Mounts: s3MountsList }
         // A secret named for a person is, in a sandbox, its maker's own. One made for a delegator
         // is no person's: whatever name its owner has, no person's secret is loaded for it.
         const maker = account(sandbox.owner || me())
@@ -1742,6 +1805,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.timeoutSeconds !== undefined ? ["--timeout", `${Math.ceil(options.timeoutSeconds)}s`] : []),
             ...(options.idleMinutes !== undefined ? ["--idle-minutes", String(options.idleMinutes)] : []),
             ...(options.workdir !== undefined ? ["--workdir", options.workdir] : []),
+            ...(typeof options.image === "string" ? ["--image-id", options.image] : []),
+            ...(options.volumes ?? []).flatMap((vol) => [
+              "--volume",
+              `${vol.name}:${vol.mountPath}${vol.readOnly ? ":ro" : ""}${vol.subPath ? `:subPath=${vol.subPath}` : ""}`,
+            ]),
+            ...(options.s3Mounts ?? []).flatMap((m) => [
+              "--s3-mount",
+              `s3://${m.bucket}${m.key ?? m.prefix ? `/${m.key ?? m.prefix}` : ""}:${m.mountPath}${m.readOnly ? ":ro" : ":rw"}${m.format ? `:format=${m.format}` : ""}${m.secret ? `:secret=${m.secret}` : ""}`,
+            ]),
             ...(options.blockNetwork ? ["--block-network"] : []),
             ...(options.egressAllow ?? []).flatMap((e) => ["--egress-allow", e]),
             ...(options.ephemeral ? ["--ephemeral"] : []),
@@ -1857,7 +1929,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const part = takesPart(options.scratch?.plugin ?? null)
           yield* eachParallel((p) => (part(p) && p.preflight ? lift(p.id, () => p.preflight!(pctx)) : undefined))
           // And if what it would start from can't be used (an image built ahead on another base).
-          if (!options.scratch && !options.snapshot) yield* memoizedStartSpec()
+          if (!options.scratch && !options.snapshot && options.image === undefined) yield* memoizedStartSpec()
+          if (options.image !== undefined && !canPrebuild) return yield* noImages()
+          if (options.s3Mounts?.length && !provider.capabilities.has("mounts.s3")) {
+            return yield* fail(`S3 mounts require a provider with capability "mounts.s3", which ${provider.name} lacks`)
+          }
+          for (const m of options.s3Mounts ?? []) {
+            const norm = yield* Effect.try({ try: () => normalizeS3Mount(m), catch: asSbx("s3-mount") })
+            yield* Effect.try({ try: () => checkS3Allow(norm, settings.s3Allow, served(), profile.name), catch: asSbx("s3-mount") })
+          }
           const initialOverride: ResourceOverride | null =
             options.cpu !== undefined || options.memoryMiB !== undefined || validatedOverrides.gpuOverride !== undefined
               ? {
@@ -1905,6 +1985,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             resources: toCoreResources(initialRes),
             ...(Object.keys(overridesPatch).length ? { overrides: overridesPatch } : {}),
             ...(egressPatch ? { egress: egressPatch } : {}),
+            ...(options.volumes?.length ? { volumes: [...options.volumes] } : {}),
+            ...(options.s3Mounts?.length ? { s3_mounts: options.s3Mounts.map((m) => normalizeS3Mount(m)) } : {}),
             ...(wantEphemeral ? { ephemeral: true } : {}),
             ...(wantNoSnapshot ? { no_snapshot: true } : {}),
             ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
@@ -2033,6 +2115,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           } else if (validatedOverrides.egressAllow !== undefined) {
             coreUpdates.egress = { block_network: false, allow: [...validatedOverrides.egressAllow] }
           }
+          if (options.volumes?.length) coreUpdates.volumes = [...options.volumes]
+          if (options.s3Mounts?.length) {
+            if (!provider.capabilities.has("mounts.s3")) {
+              return yield* fail(`S3 mounts require a provider with capability "mounts.s3", which ${provider.name} lacks`)
+            }
+            const normalized = options.s3Mounts.map((m) => normalizeS3Mount(m))
+            for (const m of normalized) {
+              yield* Effect.try({ try: () => checkS3Allow(m, settings.s3Allow, served(), profile.name), catch: asSbx("s3-mount") })
+            }
+            coreUpdates.s3_mounts = normalized
+          }
           if (Object.keys(coreUpdates).length) {
             notes(name).set(coreUpdates)
             sandbox = store.get(name)!
@@ -2054,7 +2147,18 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           skipStart: options.start === false,
           ...(options.requestContext ? { requestContext: options.requestContext } : {}),
         }
-        const from = !firstBoot ? undefined : (options.scratch?.image ?? (yield* memoizedStartSpec()))
+        const explicitImageFrom: Effect.Effect<ImageSpec | undefined, SbxError> = !firstBoot
+          ? Effect.succeed(undefined)
+          : options.scratch?.image
+            ? Effect.succeed(options.scratch.image)
+            : typeof options.image === "string"
+              ? canPrebuild
+                ? Effect.succeed({ ...imageSpec(), prebuilt: options.image, steps: [] })
+                : Effect.fail(noImages())
+              : options.image
+                ? buildCustomImage(options.image).pipe(Effect.map((built) => ({ ...imageSpec(), prebuilt: built.imageId, steps: [] })))
+                : memoizedStartSpec()
+        const from = yield* explicitImageFrom
         const spec = yield* sandboxSpec(sandbox, flags)
         const bootId = randomBytes(6).toString("hex")
         // With the one store of sandbox secrets, the boot its edge's token is for is the sandbox's
@@ -3685,6 +3789,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ...(nextSize && validatedOverrides.gpuOverride !== undefined ? { size: toCoreSize(nextSize) } : {}),
           ...(Object.keys(nextOverrides).length ? { overrides: nextOverrides } : {}),
           ...(nextEgress ? { egress: nextEgress } : {}),
+          ...(options.volumes?.length ? { volumes: [...options.volumes] } : {}),
+          ...(options.s3Mounts?.length ? { s3_mounts: options.s3Mounts.map((m) => normalizeS3Mount(m)) } : {}),
         }
         const sandbox: Sandbox = Object.keys(corePatch).length ? { ...given, plugins: { ...given.plugins, core: { ...given.plugins.core, ...corePatch } } } : given
         const flags = { firstBoot: sandbox.snapshotId === null, planning: true }
@@ -3694,7 +3800,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const bundle: GuestBundle = yield* guestBundle(sandbox, flags)
         // One that has a snapshot wakes from it, whatever a new one would start from: a plugin's
         // refusal of that is not about this sandbox.
-        const image = yield* flags.firstBoot ? startSpec : startSpec.pipe(Effect.catch(() => Effect.succeed(imageSpec())))
+        const image =
+          options.image !== undefined && flags.firstBoot
+            ? canPrebuild
+              ? { ...imageSpec(), prebuilt: options.image, steps: [] }
+              : yield* noImages()
+            : yield* flags.firstBoot
+              ? startSpec
+              : startSpec.pipe(Effect.catch(() => Effect.succeed(imageSpec())))
         const effectiveTimeoutHours = nextOverrides.timeout_seconds !== undefined ? nextOverrides.timeout_seconds / 3600 : settings.timeoutHours
         const effectiveIdleMinutes = nextOverrides.idle_minutes
         const plan: Plan = {
@@ -4393,8 +4506,71 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ),
     })
 
+    const customImageCachePath = join(profile.dir, "custom-images.json")
+    const readCustomImageCache = (): Record<string, { imageId: string; provider: string; base: string }> => {
+      try {
+        const raw = JSON.parse(readFileSync(customImageCachePath, "utf8"))
+        return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
+      } catch {
+        return {}
+      }
+    }
+    const writeCustomImageCache = (cache: Record<string, { imageId: string; provider: string; base: string }>) => {
+      mkdirSync(dirname(customImageCachePath), { recursive: true, mode: 0o700 })
+      writeFileSync(customImageCachePath, JSON.stringify(cache, null, 2), { mode: 0o600 })
+    }
+
+    const buildCustomImage = (spec: CustomImageSpec): Effect.Effect<BuiltImage, SbxError> =>
+      Effect.gen(function* () {
+        const hasCustom = Boolean(spec.base?.trim() || spec.commands?.length)
+        if (hasCustom && settings.adHocImages === false) {
+          return yield* fail(`profile ${profile.name} disables ad-hoc custom images ([image] ad_hoc = false)`)
+        }
+        if (!canPrebuild) return yield* noImages()
+        const commands = yield* Effect.try({
+          try: () => checkedImage((msg) => { throw fail(msg) }, spec.commands ?? []),
+          catch: asSbx("image"),
+        })
+        const baseSpec = hasCustom ? imageSpec() : yield* startSpec
+        const effectiveBase = spec.base?.trim() || baseSpec.base
+        const hash = customImageHash(effectiveBase, commands, provider.name)
+        const cache = readCustomImageCache()
+        const hit = cache[hash]
+        if (hit && hit.provider === provider.name && hit.imageId) {
+          return { imageId: hit.imageId, provider: provider.name, hash, cached: true }
+        }
+        const imgSpec: ImageSpec = hasCustom
+          ? {
+              base: effectiveBase,
+              steps: [
+                ...baseSpec.steps,
+                ...(commands.length ? [{ id: "custom", order: 9999, commands }] : []),
+              ],
+            }
+          : baseSpec
+        const imageId = yield* provider.buildImage!(imgSpec, { announceBuild: say })
+        cache[hash] = { imageId, provider: provider.name, base: effectiveBase }
+        writeCustomImageCache(cache)
+        return { imageId, provider: provider.name, hash, cached: false }
+      })
+
+    const rmCustomImage = (imageId: string): Effect.Effect<{ readonly imageId: string; readonly removed: boolean }, SbxError> =>
+      Effect.gen(function* () {
+        const cache = readCustomImageCache()
+        let removed = false
+        for (const [k, v] of Object.entries(cache)) {
+          if (v.imageId === imageId && v.provider === provider.name) {
+            delete cache[k]
+            removed = true
+          }
+        }
+        if (removed) writeCustomImageCache(cache)
+        yield* provider.deleteSnapshot(imageId).pipe(Effect.catch(() => Effect.void))
+        return { imageId, removed }
+      })
+
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, openFileWrite, readFileStream, inspect, check, activity, plan, planned, doctor, finish, sync, pull: sharing.pull, schedule, tag, reown, repos, wakeDue, scheduledRuns, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, rmTree, spawn, children, snapshot, snapshots, restore, resize, setup, runSetup, runWelcome, logs, readLogs, exec, run, openFileWrite, readFileStream, inspect, check, activity, plan, planned, doctor, finish, sync, pull: sharing.pull, schedule, tag, reown, repos, wakeDue, scheduledRuns, lastRun, buildCustomImage, rmCustomImage,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

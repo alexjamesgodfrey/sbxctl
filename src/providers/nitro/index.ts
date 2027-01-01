@@ -81,6 +81,7 @@ const CAPABILITIES: ReadonlySet<Capability> = new Set([
   "sidecars",
   "sidecars.identity",
   "connectTokens",
+  "mounts.s3",
 ])
 
 /** `nitro` with its local commands and image builder replaced, for tests. */

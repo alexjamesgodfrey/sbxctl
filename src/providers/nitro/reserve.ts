@@ -387,10 +387,11 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
       "no-scale": { type: "boolean", description: "only fill spare headroom on existing Ready nodes without scaling out new nodes" },
       key: { type: "string", description: "hold these slots exclusively for sandboxes created with --reserve-key KEY" },
       "no-image": { type: "boolean", description: "hold the nodes only, without the profile's image on them" },
+      "image-id": { type: "string", description: "hold/warm slots using a prebuilt image ID instead of the profile's default image" },
       json: { type: "boolean", description: "print the reservation as JSON" },
     },
     run: async (ctx, { values, positionals }) => {
-      const usage = "usage: sbx reserve --count N [--ttl 30m] [--wait] [--warm] [--no-scale] [--key KEY] [--no-image] [--json]"
+      const usage = "usage: sbx reserve --count N [--ttl 30m] [--wait] [--warm] [--no-scale] [--key KEY] [--image-id ID] [--no-image] [--json]"
       if (positionals.length) throw new Error(`${usage} (\`sbx reserve ls\` lists what is held, \`sbx reserve rm ID\` lets it go)`)
       const count = Number(values.count)
       if (typeof values.count !== "string" || !Number.isInteger(count) || count < 1) throw new Error(`${usage}: --count is how many sandboxes to hold room for, 1 or more`)
@@ -398,10 +399,16 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
       const seconds = ttlSeconds(values.ttl as string | undefined)
       const { cpu, memoryMiB } = ctx.settings
       const noImage = values["no-image"] === true
+      const imageId = typeof values["image-id"] === "string" && values["image-id"].trim() ? values["image-id"].trim() : undefined
       const warm = values.warm === true
       const noScale = values["no-scale"] === true
       if (warm && noImage) throw new Error(`${usage}: --warm cannot be combined with --no-image`)
-      const startImage = noImage ? undefined : await (ctx.startSpec ? ctx.startSpec() : ctx.imageSpec())
+      if (imageId && noImage) throw new Error(`${usage}: --image-id cannot be combined with --no-image`)
+      const startImage = noImage
+        ? undefined
+        : imageId
+          ? { ...(await ctx.imageSpec()), prebuilt: imageId, steps: [] }
+          : await (ctx.startSpec ? ctx.startSpec() : ctx.imageSpec())
       const companions = await ctx.companionSpecs?.().catch(() => undefined)
       let made = await held.reserve(
         ctx.profile.name,
