@@ -66,6 +66,8 @@ class SandboxPool:
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         wait_setup: bool = False,
         on_release: str = "reuse",
         on_exit: str = "rm",
@@ -90,6 +92,8 @@ class SandboxPool:
         self.clone = clone
         self.snapshot = snapshot
         self.reserve_key = reserve_key
+        self.cpu = cpu
+        self.memory = memory
         self.wait_setup = wait_setup
         self.on_release = on_release
         self.on_exit = on_exit
@@ -139,6 +143,8 @@ class SandboxPool:
             open=False,
             **({"clone": self.clone} if self.clone is not None else {}),
             **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
+            **({"cpu": self.cpu} if self.cpu is not None else {}),
+            **({"memory": self.memory} if self.memory is not None else {}),
         )
         if self.mounts:
             try:
@@ -539,6 +545,8 @@ class AsyncSandboxPool:
         clone: Optional[str] = None,
         snapshot: Optional[str] = None,
         reserve_key: Optional[str] = None,
+        cpu: Optional[float | int | str] = None,
+        memory: Optional[int | str] = None,
         wait_setup: bool = False,
         on_release: str = "reuse",
         on_exit: str = "rm",
@@ -563,6 +571,8 @@ class AsyncSandboxPool:
         self.clone = clone
         self.snapshot = snapshot
         self.reserve_key = reserve_key
+        self.cpu = cpu
+        self.memory = memory
         self.wait_setup = wait_setup
         self.on_release = on_release
         self.on_exit = on_exit
@@ -616,6 +626,8 @@ class AsyncSandboxPool:
                 open=False,
                 **({"clone": self.clone} if self.clone is not None else {}),
                 **({"reserve_key": self.reserve_key} if self.reserve_key is not None else {}),
+                **({"cpu": self.cpu} if self.cpu is not None else {}),
+                **({"memory": self.memory} if self.memory is not None else {}),
             )
             if self.mounts:
                 try:

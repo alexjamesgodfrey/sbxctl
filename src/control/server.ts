@@ -251,7 +251,7 @@ export const ownResize = (words: ReadonlyArray<string>, sandbox: string): boolea
  * spawned, never another (engine.ts, sandboxCallerCanManage). Null: allowed; else why not.
  */
 const CHILD_OPTIONS: Readonly<Record<string, { readonly flags: ReadonlySet<string>; readonly valued: ReadonlySet<string> }>> = {
-  run: { flags: new Set(["--stdin"]), valued: new Set(["--cwd", "--timeout"]) },
+  run: { flags: new Set(["--stdin"]), valued: new Set(["--cwd", "--timeout", "--env", "--user"]) },
   sleep: { flags: new Set(["--json"]), valued: new Set() },
   up: { flags: new Set(["--no-open", "--json", "--wait-setup"]), valued: new Set() },
 }

@@ -14,6 +14,7 @@ import { hostname } from "node:os"
 import { dirname, join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
 import { currentRequestContext, envOf, currentSandboxRequestContext, readStdinText } from "./context.ts"
+import { validateExecEnv, validateExecUser } from "./exec.ts"
 import { assemble, bootFromStdin, encodeBootPayload, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { duration, extraRepos, isRepo, isRepoSpec, repoClash, repoDirname, repoSpecUrl, repoUrl, reposOf, say, splitRepoSpec, sq, STATE_DIR, uniqueRepos } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
@@ -213,7 +214,9 @@ export interface Verdict {
 export interface RunOptions {
   readonly cwd?: string
   readonly timeoutSeconds?: number
-  readonly stdin?: string
+  readonly stdin?: string | Uint8Array
+  readonly env?: Readonly<Record<string, string>>
+  readonly user?: string
 }
 
 export interface ExecOptions extends RunOptions {
@@ -2948,12 +2951,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       Effect.gen(function* () {
         const denied = sandboxCallerCanManage(name)
         if (denied) return yield* fail(denied)
+        const env = yield* Effect.try({ try: () => validateExecEnv(options.env), catch: asSbx("env") })
+        const user = yield* Effect.try({ try: () => validateExecUser(options.user), catch: asSbx("user") })
         const sandbox = yield* need(name)
         const full = options.cwd !== undefined ? `cd ${sq(options.cwd)} || exit $?\n${command}` : command
         let streamed = false
         const execOpts = {
           timeoutSeconds: options.timeoutSeconds ?? 600,
           ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+          ...(env !== undefined ? { env } : {}),
+          ...(user !== undefined ? { user } : {}),
           ...(options.onStdout
             ? {
                 onStdout: (chunk: string) => {

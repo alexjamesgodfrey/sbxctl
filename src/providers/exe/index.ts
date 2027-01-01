@@ -25,6 +25,7 @@
  */
 import { createHash, randomBytes } from "node:crypto"
 import { Effect, Layer } from "effect"
+import { wrapExecShell } from "../../core/exec.ts"
 import { unpackCompact, uploadScript, WATCH_BOOT } from "../../core/guest.ts"
 import { say, sleep as hostSleep, sq } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
@@ -678,15 +679,17 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
   // ---------------------------------------------------------------- instances
 
   const inVm = (command: string) => `set -a; [ -f /etc/sbx-image.env ] && . /etc/sbx-image.env; [ -f ${D}/env ] && . ${D}/env; set +a; cd /; ${command}`
-  const exec = (vm: string, what: string) => (command: string, opts?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean }) =>
+  const exec = (vm: string, what: string) => (command: string, opts?: { timeoutSeconds?: number; stdin?: string | Uint8Array; env?: Readonly<Record<string, string>>; user?: string; onStdout?: (text: string) => void; onlyStream?: boolean }) =>
     attempt(
       what,
-      (): Promise<ExecResult> =>
-        transport.vm(vm, inVm(command), {
+      (): Promise<ExecResult> => {
+        const wrapped = wrapExecShell(command, { ...(opts?.user ? { user: opts.user } : {}), ...(opts?.env ? { env: opts.env } : {}) })
+        return transport.vm(vm, inVm(wrapped), {
           ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
           ...(opts?.onStdout ? { onStdout: opts.onStdout, onlyStream: opts.onlyStream === true } : {}),
           timeoutSeconds: opts?.timeoutSeconds ?? 120,
-        }))
+        })
+      })
 
   /**
    * What became of one wake's main process: "alive"; "over" (it ended, and the VM is still that

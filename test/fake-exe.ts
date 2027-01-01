@@ -90,7 +90,7 @@ export const fakeExe = () => {
   const lobbyCalls: string[] = []
   /** Lobby commands sent in a request's body. */
   const privateCalls: Array<{ command: string; verb: string }> = []
-  const vmCalls: Array<{ vm: string; command: string; stdin?: string }> = []
+  const vmCalls: Array<{ vm: string; command: string; stdin?: string | Uint8Array }> = []
   const signed: Array<{ permissions: Readonly<Record<string, unknown>>; vm?: string }> = []
   /** Answers a command the engine or a plugin runs in a VM (after the provider's own wrapper). */
   let script: (vm: FakeVm, command: string, stdin: string | undefined) => Partial<VmResult> | undefined = (_vm, command) =>
@@ -291,7 +291,8 @@ export const fakeExe = () => {
         return { code: result.code ?? 0, stdout: result.stdout ?? "", stderr: result.stderr ?? "" }
       }
       const stdin = options?.stdin
-      if (/^python3 \/opt\/sbx-vault\//.test(command)) return done(vaultCall(vm, command, stdin ?? "{}"))
+      const stdinText = typeof stdin === "string" ? stdin : undefined
+      if (/^python3 \/opt\/sbx-vault\//.test(command)) return done(vaultCall(vm, command, stdinText ?? "{}"))
       if (command.includes("echo replaced")) {
         const boot = /!= '([^']+)'/.exec(command)?.[1]
         return done({ stdout: `${!vm.main || vm.main.boot !== boot ? "replaced" : vm.main.alive ? "alive" : "over"}\n` })
@@ -301,31 +302,31 @@ export const fakeExe = () => {
       if (command.includes("/var/lib/sbx-exe/build/pid")) return done({ stdout: vm.building ? "going\n" : "over\n" })
       // What the provider itself runs is one of the above; the rest comes wrapped with the instance's environment.
       const inner = command.includes("; cd /; ") ? command.slice(command.indexOf("; cd /; ") + 8) : command
-      if (inner === "bash -s" && stdin !== undefined) {
-        if (stdin.includes("sbx-build:")) return done({ stdout: "sbx-build: done\n" })
-        const upload = readUpload(stdin)
+      if (inner === "bash -s" && stdinText !== undefined) {
+        if (stdinText.includes("sbx-build:")) return done({ stdout: "sbx-build: done\n" })
+        const upload = readUpload(stdinText)
         if (upload.clears) for (const path of [...vm.files.keys()]) if (path.startsWith("/run/sbx/")) vm.files.delete(path)
         for (const [path, file] of upload.files) vm.files.set(path, file.content)
         if (upload.flag) vm.files.set(upload.flag, "")
-        const compact = /<<'SBX_GZ'\n([\s\S]*?)\nSBX_GZ\n/.exec(stdin)?.[1]
+        const compact = /<<'SBX_GZ'\n([\s\S]*?)\nSBX_GZ\n/.exec(stdinText)?.[1]
         if (compact) for (const line of gunzipSync(Buffer.from(compact, "base64")).toString().split("\n")) {
           const [path, , content] = line.split("\0")
           if (path) vm.files.set(path, Buffer.from(content!, "base64").toString())
         }
-        vm.files.set("(last upload's script)", stdin)
+        vm.files.set("(last upload's script)", stdinText)
         // The script that starts a sandbox's main process, and with the bundle watches its boot.
-        if (stdin.includes("/var/lib/sbx-exe/instance 2>/dev/null")) {
+        if (stdinText.includes("/var/lib/sbx-exe/instance 2>/dev/null")) {
           const boot = /BOOT='([^']*)'/.exec(vm.files.get("/var/lib/sbx-exe/boot") ?? "")?.[1]
           if (!boot) return done({ code: 1, stdout: "no boot file" })
           vm.main = { boot, alive: true }
-          if (stdin.includes("__SBX_STARTED__")) {
+          if (stdinText.includes("__SBX_STARTED__")) {
             const said = script(vm, "cat /run/sbx/state", undefined)?.stdout ?? ""
             return done({ stdout: `__SBX_STARTED__\n${said.split("\n").filter(Boolean).map((l) => (/^[ES]:/.test(l) ? l : `S:${l}`)).join("\n")}\n` })
           }
         }
         return done()
       }
-      return done(script(vm, inner, stdin) ?? {})
+      return done(script(vm, inner, stdinText ?? (stdin ? Buffer.from(stdin).toString("utf8") : undefined)) ?? {})
     },
   }
 

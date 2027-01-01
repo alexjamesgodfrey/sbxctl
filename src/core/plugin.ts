@@ -451,7 +451,7 @@ export interface ExecResult {
 export interface Instance {
   readonly id: string
   /** Run a shell command (bash -c). Never throws on a non-zero exit. */
-  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }) => Promise<ExecResult>
+  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string | Uint8Array; env?: Readonly<Record<string, string>>; user?: string; onStdout?: (text: string) => void }) => Promise<ExecResult>
   /** Public URL of a port the provider publishes (capability `tunnels`). */
   readonly tunnelUrl: (port: number) => Promise<string>
   /** A token that lets one client through the provider's proxy to `port` of this instance, and

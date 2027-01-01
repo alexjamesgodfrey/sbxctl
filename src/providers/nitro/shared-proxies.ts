@@ -1124,7 +1124,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     podName: string,
     cmd: ReadonlyArray<string>,
     inSandbox: boolean,
-    options: { timeoutMs: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean },
+    options: { timeoutMs: number; stdin?: string | Uint8Array; env?: Readonly<Record<string, string>>; user?: string; onStdout?: (text: string) => void; onlyStream?: boolean },
     running?: RunningAgentRef,
   ): Promise<ExecResult | null> => {
     let emittedOutput = false
@@ -1145,7 +1145,14 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
       if (!resolved) return null
       const res = await resolved.client.exec(
         resolved.target,
-        { cmd, inSandbox, ...(options.stdin !== undefined ? { stdin: options.stdin } : {}), timeoutMs: options.timeoutMs },
+        {
+          cmd,
+          inSandbox,
+          ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+          ...(options.env ? { env: options.env } : {}),
+          ...(options.user ? { user: options.user } : {}),
+          timeoutMs: options.timeoutMs,
+        },
         { onStdout, onlyStream: options.onlyStream === true && options.onStdout !== undefined, onStderr, ...(transportTimeoutMs !== undefined ? { timeoutMs: transportTimeoutMs } : {}) },
       )
       if (res.certSha256) {

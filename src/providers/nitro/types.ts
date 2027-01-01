@@ -145,7 +145,7 @@ export type NitroFetch = (url: string, init?: NitroFetchInit) => Promise<NitroFe
 export interface NitroExecWsOptions {
   readonly headers?: Readonly<Record<string, string>>
   readonly ca?: string
-  readonly stdin?: string
+  readonly stdin?: string | Uint8Array
   readonly timeoutMs?: number
   readonly onStdout?: (text: string) => void
   /** What `onStdout` was given is not kept for the result too. */
@@ -185,7 +185,7 @@ export interface NitroTransport {
   readonly exec: (
     command: string,
     args: ReadonlyArray<string>,
-    options?: { readonly input?: string; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean },
+    options?: { readonly input?: string | Uint8Array; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void; readonly onlyStream?: boolean },
   ) => Promise<RunResult>
   readonly sleep: (ms: number) => Promise<void>
   readonly forward: (command: string, args: ReadonlyArray<string>) => Promise<number>
@@ -304,7 +304,7 @@ const nitroExecWs: NitroExecWs = (url, options = {}) =>
           try { ws.close() } catch { done() }
           return
         }
-        sendWsFrames(ws, WS_TEXT_ENCODER.encode(options.stdin), WS_STDIN_CHUNK_BYTES)
+        sendWsFrames(ws, typeof options.stdin === "string" ? WS_TEXT_ENCODER.encode(options.stdin) : options.stdin, WS_STDIN_CHUNK_BYTES)
         ws.send(new Uint8Array([255, 0]))
       } catch (cause) {
         exitCode ??= 1

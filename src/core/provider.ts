@@ -76,7 +76,7 @@ export interface ProviderInstance {
   readonly bundleDelivered?: boolean
   /** `onlyStream`: what `onStdout` was given is not wanted in the result too, which then has no
    * stdout. A provider may pass over it, and gives both. */
-  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; onlyStream?: boolean; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
+  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string | Uint8Array; env?: Readonly<Record<string, string>>; user?: string; onStdout?: (text: string) => void; onlyStream?: boolean; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
   readonly alive: Effect.Effect<boolean, SbxError>
   readonly awaitSidecars?: Effect.Effect<void, SbxError>
   readonly streamBoot?: (
@@ -188,7 +188,9 @@ export interface SandboxProviderShape {
     command: string,
     options?: {
       readonly timeoutSeconds?: number
-      readonly stdin?: string
+      readonly stdin?: string | Uint8Array
+      readonly env?: Readonly<Record<string, string>>
+      readonly user?: string
       readonly onStdout?: (text: string) => void
       /** As in `ProviderInstance.exec`. */
       readonly onlyStream?: boolean

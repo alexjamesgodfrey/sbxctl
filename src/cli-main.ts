@@ -16,6 +16,7 @@ import { checkConfig, configPaths, lockedProblems, meantCommand, meantSetting } 
 import { PROFILE_NAME_RULE, PROFILE_RE } from "./core/names.ts"
 import { accessOf, closedTo, loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type LoadOptions, type ProfileConfig, type Root } from "./core/config.ts"
 import { currentRequestContext, envOf, readStdinText } from "./core/context.ts"
+import { parseEnvFlag, validateExecEnv, validateExecUser } from "./core/exec.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoDirname, repoUrl, reposOf, say } from "./core/host.ts"
 import { EXTERNAL, isExternalCommand, isGitCloneMode, publishedPorts, type Finding, type GitCloneMode, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
@@ -2661,13 +2662,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
     }
     case "run": {
       const dashes = rest.indexOf("--")
-      const runUsage = `usage: ${prog} run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...`
-      const runOpts = { cwd: { type: "string" }, timeout: { type: "string" }, stdin: { type: "boolean" } } as const
+      const runUsage = `usage: ${prog} run NAME [--cwd DIR] [--timeout SECONDS] [--env K=V] [--user USER] [--stdin] -- COMMAND...`
+      const runOpts = { cwd: { type: "string" }, timeout: { type: "string" }, stdin: { type: "boolean" }, env: { type: "string", multiple: true }, user: { type: "string" } } as const
       let sandbox: string
       let words: string[]
       let cwd: string | undefined
       let timeoutSeconds: number | undefined
       let useStdin = false
+      let env: Record<string, string> | undefined
+      let user: string | undefined
       if (dashes >= 0) {
         const before = parseArgs({ args: rest.slice(0, dashes), options: runOpts, allowPositionals: true, strict: true })
         if (before.positionals.length !== 1) throw fail(runUsage)
@@ -2682,6 +2685,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
             throw fail(`--timeout must be a positive number of seconds, not ${JSON.stringify(before.values.timeout)}`)
           }
           timeoutSeconds = parsedTimeout
+        }
+        if (before.values.env?.length) {
+          env = {}
+          for (const raw of before.values.env) {
+            const [k, val] = parseEnvFlag(raw)
+            env[k] = val
+          }
+          env = validateExecEnv(env)
+        }
+        if (before.values.user !== undefined) {
+          user = validateExecUser(before.values.user)
         }
       } else {
         if (rest[0]?.startsWith("-")) {
@@ -2708,6 +2722,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         e.run(sandbox, line, {
           ...(cwd !== undefined ? { cwd } : {}),
           ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+          ...(env !== undefined ? { env } : {}),
+          ...(user !== undefined ? { user } : {}),
           ...(stdin !== undefined ? { stdin } : {}),
         }),
       )

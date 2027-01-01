@@ -393,7 +393,7 @@ describe("up", () => {
     expect(flag).toBeDefined()
     expect(instance.request.command.join(" ")).toContain("exec bash /run/sbx/boot.sh")
     expect(instance.files.has(flag!)).toBe(true)
-    expect(instance.execs[0]!.stdin!.trimEnd().split("\n").at(-1)).toBe(`touch '${flag}'`)
+    expect(String(instance.execs[0]!.stdin!).trimEnd().split("\n").at(-1)).toBe(`touch '${flag}'`)
   })
 
   test("tells the plugins: afterBoot, then ready (introducing it on the first boot), then info", async () => {
@@ -559,7 +559,7 @@ describe("up", () => {
     const provider = fakeProvider({
       exec: (command, call) => {
         if (!command.startsWith("bash -s -- ")) return undefined
-        const done = spawnSync("bash", ["-c", `set -- ${command.slice("bash -s -- ".length)}\n${call.stdin!.replaceAll("/work/", `${root}/work/`)}`], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: root, GIT_CONFIG_NOSYSTEM: "1" } })
+        const done = spawnSync("bash", ["-c", `set -- ${command.slice("bash -s -- ".length)}\n${String(call.stdin!).replaceAll("/work/", `${root}/work/`)}`], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: root, GIT_CONFIG_NOSYSTEM: "1" } })
         return { code: done.status ?? 1, stdout: done.stdout.replaceAll(`${root}/work/`, "/work/"), stderr: done.stderr }
       },
     })

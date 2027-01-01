@@ -80,7 +80,7 @@ export interface RunResult {
 export const run = (
   command: string,
   args: ReadonlyArray<string> = [],
-  options: { input?: string; timeoutMs?: number; env?: Record<string, string>; cwd?: string; onStdout?: (text: string) => void; onlyStream?: boolean } = {},
+  options: { input?: string | Uint8Array; timeoutMs?: number; env?: Record<string, string>; cwd?: string; onStdout?: (text: string) => void; onlyStream?: boolean } = {},
 ) =>
   new Promise<RunResult>((done) => {
     let stdout = ""
