@@ -209,7 +209,16 @@ const LAST_RUN: JsonSchema = open(
 const NAMED_URL: JsonSchema = open({ name: str("what it is: a port's name, t3, rex ..."), url: str("its address") }, ["name", "url"])
 
 /** CPU and memory of a sandbox. */
-const RESOURCES: JsonSchema = open({ cpu: num("vCPUs"), memoryMiB: int("memory in MiB") }, ["cpu", "memoryMiB"], "its CPU and memory")
+const RESOURCES: JsonSchema = open(
+  {
+    cpu: num("vCPUs"),
+    memoryMiB: int("memory in MiB"),
+    gpu: str("GPU type, when allocated (e.g. T4, A100)"),
+    gpuCount: int("number of GPUs, when allocated"),
+  },
+  ["cpu", "memoryMiB"],
+  "its CPU, memory, and optional GPU",
+)
 
 /** A sandbox as `sbx ls --json` prints it (report.ts, SandboxReport). */
 const SANDBOX: JsonSchema = open(
@@ -408,6 +417,12 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
       clone: "how repos are cloned (`full`, `thin`, or `blobless`): `thin` clones only the current state of the target branch (`--depth=1 --single-branch --no-tags`) without background unshallowing, fetching history/tags/branches lazily on demand",
       snapshot: "boot a brand-new sandbox from this existing snapshot (where snapshots are separate images)",
       reserveKey: "target a keyed nitro reservation (only claim standby pods matching this key)",
+      gpu: "GPU accelerator spec (e.g. `T4`, `A100:2`, or `none` to clear profile default); requires provider capability `gpu`",
+      timeout: "per-sandbox lifetime timeout override (e.g. `30m`, `2h`, `90s`); allowed to increase or decrease unless `sandbox.timeout_hours` is locked",
+      idleMinutes: "per-sandbox idle sleep timeout in minutes (`0` disables idle sleep); allowed to increase or decrease unless `idle_minutes` is locked",
+      workdir: "working directory on sandbox creation (absolute path without `..`, whitespace, or NUL); refused if `sandbox.workdir` is locked",
+      blockNetwork: "block all outbound network traffic (tightening-only; cannot combine with non-empty `egressAllow`; refused if `egress.allow` is locked)",
+      egressAllow: "restrict outbound traffic to these domains or CIDRs (tightening-only subset when profile restricts egress; refused if `egress.allow` is locked)",
       ephemeral: "skip exit snapshots, hide from default `ls`, and auto-reap on exit",
       noSnapshot: "disable exit snapshotting (refuses `sleep`)",
       ttl: "maximum lifetime before auto-reaping (e.g. `30m`, `2h`, `90s`)",
@@ -514,9 +529,9 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
     long: true,
   },
   resize: {
-    title: "Change a sandbox's CPU or memory",
+    title: "Change a sandbox's CPU, memory, or GPU",
     more: "Pre-stages compute/resources while the sandbox is still running, then snapshots, sleeps, and wakes that snapshot at the new size. Stops running processes during the swap and bills at the new size: run when the person asks.",
-    params: { name: P.name, reset: "return to the profile's default CPU and memory", noWake: "save the new size and leave it asleep afterwards", waitSetup: P.waitSetup },
+    params: { name: P.name, gpu: "GPU accelerator spec (e.g. `T4`, `A100:2`, or `none` to remove); requires provider capability `gpu`", reset: "return to the profile's default CPU, memory, and GPU", noWake: "save the new size and leave it asleep afterwards", waitSetup: P.waitSetup },
     stdin: { cpu: STDIN.cpu, memory: STDIN.memory },
     output: open(
       {
@@ -610,7 +625,19 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
   plan: {
     title: "What a sandbox would be made of",
     more: "Creates nothing, and the sandbox need not exist.",
-    params: { name: P.name, repo: "the repos, as for up: the first its main one", clone: "how repos would be cloned (`full`, `thin`, or `blobless`), as for up", tag: "the tags `up` would set, each KEY=VALUE", provider: P.provider },
+    params: {
+      name: P.name,
+      repo: "the repos, as for up: the first its main one",
+      clone: "how repos would be cloned (`full`, `thin`, or `blobless`), as for up",
+      gpu: "GPU accelerator spec, as for up",
+      timeout: "lifetime timeout override, as for up",
+      idleMinutes: "idle sleep timeout in minutes, as for up",
+      workdir: "working directory on creation, as for up",
+      blockNetwork: "block all outbound network traffic, as for up",
+      egressAllow: "restrict outbound traffic to these domains or CIDRs, as for up",
+      tag: "the tags `up` would set, each KEY=VALUE",
+      provider: P.provider,
+    },
     output: open(
       {
         sandbox: str("the sandbox"),
@@ -628,7 +655,16 @@ export const COMMAND_DOCS: Readonly<Record<string, CommandDoc>> = {
           ["base", "steps"],
         ),
         resources: open(
-          { cpu: num("CPUs"), memoryMiB: num("memory, MiB"), timeoutHours: num("how long it may run at most"), lifetimeLimit: bool("false: the provider has no limit, and timeoutHours applies to nothing"), region: str("where it runs") },
+          {
+            cpu: num("CPUs"),
+            memoryMiB: num("memory, MiB"),
+            timeoutHours: num("how long it may run at most"),
+            lifetimeLimit: bool("false: the provider has no limit, and timeoutHours applies to nothing"),
+            idleMinutes: num("per-sandbox idle sleep timeout override in minutes, when set"),
+            gpu: str("GPU type, when allocated"),
+            gpuCount: int("number of GPUs, when allocated"),
+            region: str("where it runs"),
+          },
           ["cpu", "memoryMiB", "timeoutHours", "lifetimeLimit"],
         ),
         spec: open(

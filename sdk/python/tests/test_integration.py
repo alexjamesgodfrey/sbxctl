@@ -503,6 +503,40 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
             ) as verify_sbx:
                 self.assertEqual(verify_sbx.ls(include_ephemeral=True), ())
 
+    def test_overrides_and_gpu_plan_and_resize(self) -> None:
+        base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
+        with Sandbox(
+            profile="local",
+            cwd=REPO_ROOT,
+            env=base_env,
+            config_dir=self.cfg_dir,
+            state_dir=self.state_dir,
+        ) as sbx:
+            planned = sbx.plan(
+                "ov-plan",
+                timeout="4h",
+                idle_timeout=0,
+                workdir="/task/app",
+            )
+            self.assertEqual(planned["resources"]["timeoutHours"], 4)
+            self.assertEqual(planned["resources"]["idleMinutes"], 0)
+            self.assertEqual(planned["guest"]["env"]["SBX_WORKDIR"], "/task/app")
+
+            # Local test provider lacks "gpu" capability -> raises SbxUnsupportedError
+            from sbxctl.errors import SbxUnsupportedError
+
+            with self.assertRaises(SbxUnsupportedError):
+                sbx.plan("ov-gpu", gpu="T4:2")
+
+            # Passing block_network + egress_allow fails clearly
+            with self.assertRaises(Exception):
+                sbx.plan("bad-eg", block_network=True, egress_allow=["example.com"])
+
+            box = sbx.up("ov-live", timeout=1800, idle_timeout=0, workdir="/task/live")
+            self.assertEqual(box.workdir, "/task/live")
+            self.assertTrue(box.run("pwd").ok)
+            box.rm(force=True)
+
 
 if __name__ == "__main__":
     unittest.main()

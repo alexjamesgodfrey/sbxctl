@@ -37,6 +37,7 @@ export type Capability =
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
   | "images" // images built ahead of a sandbox (`buildImage`), each of which any number of sandboxes start from
   | "egress.allowlist" // a sandbox can be held to a list of destinations, everything else refused outside it
+  | "gpu" // GPU accelerators attached to sandboxes
 
 /**
  * What a profile's network can do for people and their machines. A plugin lists the ones it cannot
@@ -507,6 +508,7 @@ export interface CoreSettings {
   readonly idleMinutes: number
   readonly keepSnapshots: number
   readonly region?: string
+  readonly gpu?: string
   readonly runtime?: "gvisor" | "vm"
   /** Who sees sandboxes on a shared control plane: `"profile"` (everyone admitted) or `"owner"` (owner + admins only). */
   readonly visibility?: "profile" | "owner"
@@ -645,7 +647,12 @@ export interface SandboxInfo {
   /** true: an unattended background wake (`sbx wake --due`), where no caller is connecting from this machine. */
   readonly unattended?: boolean
   /** true: this boot was asked not to run the profile's start command (`sbx up NAME --no-start`). */
+  /** true: this boot was asked not to run the profile's start command (`sbx up NAME --no-start`). */
   readonly skipStart?: boolean
+  /** Per-sandbox idle timeout override in minutes (`0` disables idle sleep). */
+  readonly idleMinutes?: number
+  /** Per-sandbox lifetime timeout override in seconds. */
+  readonly timeoutSeconds?: number
   /** The delegator it was made for (core/delegation.ts): it acts as no person, so no person's own
    * credential (a `{person}` secret, a GitHub token, a role per person) is ever loaded for it,
    * whatever name its owner has. */

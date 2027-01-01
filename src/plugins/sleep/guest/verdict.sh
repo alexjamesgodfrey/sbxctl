@@ -40,6 +40,7 @@ verdict=$(
     END {
       if (life + 0 > 0 && now - booted >= life + 0) print "lifetime", now - booted, "-"
       else if (busy != "") print "busy", 0, busy
+      else if (idle + 0 <= 0) print "idle", now - last, from
       else print (now - last >= idle + 0 ? "sleep" : "idle"), now - last, from
     }'
 )

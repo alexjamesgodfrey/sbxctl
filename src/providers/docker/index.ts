@@ -26,7 +26,15 @@ export interface DockerOptions {
   readonly platform?: string
 }
 
-const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "volumes", "images"])
+const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "volumes", "images", "gpu"])
+
+const dockerGpuArgs = (gpu: string | undefined): string[] => {
+  if (!gpu) return []
+  const [kind = "", rawCount] = gpu.split(":")
+  const count = rawCount ? Number(rawCount) : 1
+  if (kind.toLowerCase() === "any" && (!rawCount || count === 1)) return ["--gpus", "all"]
+  return ["--gpus", `count=${count}`]
+}
 
 /** Mounting one directory of a volume came with Docker Engine 26 (API 1.45). */
 const SUBPATH_API = [1, 45] as const
@@ -374,6 +382,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
           ...(request.ephemeral ? ["--label", "sbxctl.ephemeral=1"] : []),
           ...(request.noSnapshot ? ["--label", "sbxctl.no-snapshot=1"] : []),
           "--cpus", String(request.cpu), "--memory", `${request.memoryMiB}m`,
+          ...dockerGpuArgs(request.gpu),
           ...Object.entries(spec.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
           ...volumeArgs(spec.volumes ?? []),
           image, ...request.command,
